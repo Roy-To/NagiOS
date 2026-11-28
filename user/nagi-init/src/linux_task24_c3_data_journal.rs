@@ -32,6 +32,7 @@ pub(super) struct Task24C3DataJournalDirectory {
     _directory: File,
     journal_path: PathBuf,
     product_bootstrap: Option<ProductBootstrap>,
+    product_journal_open_authorization: Option<ProductC3JournalOpenAuthorization>,
 }
 
 struct ProductBootstrap {
@@ -53,7 +54,22 @@ pub(super) struct ProductC3FirstProvisionAuthorization {
     journal_path: PathBuf,
 }
 
+/// Proof that the selected product Data root, service identity, and exact
+/// journal directory were validated before C3 opens this journal. This permits
+/// a validated genesis-only journal to reopen without granting permission to
+/// create or repair one.
+pub(super) struct ProductC3JournalOpenAuthorization {
+    service_id: String,
+    journal_path: PathBuf,
+}
+
 impl ProductC3FirstProvisionAuthorization {
+    pub(super) fn matches(&self, service_id: &str, journal_path: &Path) -> bool {
+        self.service_id == service_id && self.journal_path == journal_path
+    }
+}
+
+impl ProductC3JournalOpenAuthorization {
     pub(super) fn matches(&self, service_id: &str, journal_path: &Path) -> bool {
         self.service_id == service_id && self.journal_path == journal_path
     }
@@ -79,6 +95,7 @@ impl Task24C3DataJournalDirectory {
             _directory: directory,
             journal_path,
             product_bootstrap: None,
+            product_journal_open_authorization: None,
         })
     }
 
@@ -104,13 +121,17 @@ impl Task24C3DataJournalDirectory {
         });
         Ok(Self {
             _directory: directory,
-            journal_path,
             product_bootstrap: Some(ProductBootstrap {
                 data_root: root,
                 marker_bytes,
                 state,
                 authorization,
             }),
+            product_journal_open_authorization: Some(ProductC3JournalOpenAuthorization {
+                service_id: service_id.to_owned(),
+                journal_path: journal_path.clone(),
+            }),
+            journal_path,
         })
     }
 
@@ -124,6 +145,12 @@ impl Task24C3DataJournalDirectory {
         self.product_bootstrap
             .as_ref()
             .and_then(|bootstrap| bootstrap.authorization.as_ref())
+    }
+
+    pub(super) fn product_journal_open_authorization(
+        &self,
+    ) -> Option<&ProductC3JournalOpenAuthorization> {
+        self.product_journal_open_authorization.as_ref()
     }
 
     /// Call only after C3 has opened and validated the exact journal. This
@@ -871,10 +898,20 @@ mod tests {
         let reopened = Task24C3DataJournalDirectory::open_product(&data, service_id)
             .expect("reopen initialized product journal");
         assert!(reopened.product_first_provision_authorization().is_none());
-        let reopened_owner = super::super::linux_init_c3_system_service_owner::
+        let open_authorization = reopened
+            .product_journal_open_authorization()
+            .expect("validated product root authorizes open-only genesis readback");
+        assert!(super::super::linux_init_c3_system_service_owner::
             LinuxC3SystemServiceSlotOwner::new_with_journal(
                 service_id,
                 reopened.journal_path(),
+            )
+            .is_err(), "generic journal open cannot consume product-root genesis authority");
+        let reopened_owner = super::super::linux_init_c3_system_service_owner::
+            LinuxC3SystemServiceSlotOwner::new_with_product_journal_open(
+                service_id,
+                reopened.journal_path(),
+                open_authorization,
             )
             .expect("existing product journal is open-only");
         assert!(reopened_owner
@@ -911,16 +948,27 @@ mod tests {
 
         let resumed = Task24C3DataJournalDirectory::open_product(&data, service_id)
             .expect("resume the same selected Data root");
-        let authorization = resumed
-            .product_first_provision_authorization()
-            .expect("pending root retains its one-time authorization");
-        let resumed_owner = super::super::linux_init_c3_system_service_owner::
-            LinuxC3SystemServiceSlotOwner::new_with_product_first_provision(
-                service_id,
-                resumed.journal_path(),
-                authorization,
-            )
-            .expect("re-read exact genesis without inventing terminal evidence");
+        let authorization = resumed.product_first_provision_authorization();
+        let resumed_owner = if let Some(authorization) = authorization {
+            super::super::linux_init_c3_system_service_owner::
+                LinuxC3SystemServiceSlotOwner::new_with_product_first_provision(
+                    service_id,
+                    resumed.journal_path(),
+                    authorization,
+                )
+                .expect("resume the exact authorized product genesis stage")
+        } else {
+            let open_authorization = resumed
+                .product_journal_open_authorization()
+                .expect("validated pending product root authorizes existing journal open");
+            super::super::linux_init_c3_system_service_owner::
+                LinuxC3SystemServiceSlotOwner::new_with_product_journal_open(
+                    service_id,
+                    resumed.journal_path(),
+                    open_authorization,
+                )
+                .expect("reopen the exact durable genesis without exit evidence")
+        };
         assert!(resumed_owner
             .latest_durable_normal_exit_scope_snapshot()
             .expect("read resumed history")
@@ -1001,12 +1049,16 @@ mod tests {
         let bootstrap = Task24C3DataJournalDirectory::open_product(&data, service_id)
             .expect("open existing product journal without first-provision state");
         assert!(bootstrap.product_first_provision_authorization().is_none());
+        let open_authorization = bootstrap
+            .product_journal_open_authorization()
+            .expect("selected product root authorizes existing journal open");
         let owner = super::super::linux_init_c3_system_service_owner::
-            LinuxC3SystemServiceSlotOwner::new_with_journal(
+            LinuxC3SystemServiceSlotOwner::new_with_product_journal_open(
                 service_id,
                 bootstrap.journal_path(),
+                open_authorization,
             )
-            .expect("existing journal uses the ordinary open-only owner path");
+            .expect("existing journal uses the verified product-root open-only path");
 
         let marker_bytes = product_data_journal_bootstrap_bytes(
             service_id,
@@ -1037,10 +1089,14 @@ mod tests {
         let resumed = Task24C3DataJournalDirectory::open_product(&data, service_id)
             .expect("reopen selected Data after interrupted completion marker");
         assert!(resumed.product_first_provision_authorization().is_none());
+        let open_authorization = resumed
+            .product_journal_open_authorization()
+            .expect("selected product root authorizes exact journal readback");
         let resumed_owner = super::super::linux_init_c3_system_service_owner::
-            LinuxC3SystemServiceSlotOwner::new_with_journal(
+            LinuxC3SystemServiceSlotOwner::new_with_product_journal_open(
                 service_id,
                 resumed.journal_path(),
+                open_authorization,
             )
             .expect("revalidate existing journal before completing root marker");
         resumed

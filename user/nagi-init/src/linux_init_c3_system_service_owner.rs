@@ -11,7 +11,9 @@ use super::linux_init_c3_slot_journal::{
     C3SlotJournalReadback, C3SlotReservation, C3SlotState, PriorBootClear, PriorBootClearedReceipt,
 };
 #[cfg(not(linux_dev_preview_smoke))]
-use super::linux_task24_c3_data_journal::ProductC3FirstProvisionAuthorization;
+use super::linux_task24_c3_data_journal::{
+    ProductC3FirstProvisionAuthorization, ProductC3JournalOpenAuthorization,
+};
 use super::linux_x86_64_process::LinuxProcessOs;
 use super::{
     BackendError, ExecutablePayload, FdDelegationRestrictionAttestation, GateCommit,
@@ -448,7 +450,7 @@ impl LinuxC3SystemServiceSlotOwner {
         service_id: &str,
         journal_path: impl AsRef<Path>,
     ) -> io::Result<Self> {
-        Self::new_with_journal_authorization(service_id, journal_path.as_ref(), None)
+        Self::new_with_journal_authorization(service_id, journal_path.as_ref(), None, false)
     }
 
     #[cfg(linux_dev_preview_smoke)]
@@ -509,7 +511,23 @@ impl LinuxC3SystemServiceSlotOwner {
                 "product C3 bootstrap authorization is not bound to this service journal",
             ));
         }
-        Self::new_with_journal_authorization(service_id, journal_path, Some(authorization))
+        Self::new_with_journal_authorization(service_id, journal_path, Some(authorization), false)
+    }
+
+    #[cfg(not(linux_dev_preview_smoke))]
+    pub(super) fn new_with_product_journal_open(
+        service_id: &str,
+        journal_path: impl AsRef<Path>,
+        authorization: &ProductC3JournalOpenAuthorization,
+    ) -> io::Result<Self> {
+        let journal_path = journal_path.as_ref();
+        if !authorization.matches(service_id, journal_path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "product C3 journal-open authorization is not bound to this service journal",
+            ));
+        }
+        Self::new_with_journal_authorization(service_id, journal_path, None, true)
     }
 
     #[cfg(not(linux_dev_preview_smoke))]
@@ -517,8 +535,10 @@ impl LinuxC3SystemServiceSlotOwner {
         service_id: &str,
         journal_path: &Path,
         product_authorization: Option<&ProductC3FirstProvisionAuthorization>,
+        allow_product_genesis_only: bool,
     ) -> io::Result<Self> {
         let (state, fresh_registration) = reserve_slot_owner_registration(service_id)?;
+        let allow_genesis_only = product_authorization.is_some() || allow_product_genesis_only;
         let opened_journal = (|| {
             if fresh_registration {
                 if product_authorization.is_some() {
@@ -529,16 +549,19 @@ impl LinuxC3SystemServiceSlotOwner {
                     return Ok((Arc::new(journal), true));
                 }
                 #[cfg(not(nagi_release_build))]
-                if let Some(journal) =
-                    C3SlotJournal::create_from_first_provision_marker(journal_path, service_id)?
-                {
-                    return Ok((Arc::new(journal), true));
+                if !allow_product_genesis_only {
+                    if let Some(journal) =
+                        C3SlotJournal::create_from_first_provision_marker(journal_path, service_id)?
+                    {
+                        return Ok((Arc::new(journal), true));
+                    }
                 }
             }
             // A registered or previously provisioned slot is open-only. The
             // first-provision marker is considered only after this owner has
             // reserved a fresh service slot in the PID-1 registry.
-            C3SlotJournal::open(journal_path, service_id).map(|journal| (Arc::new(journal), false))
+            C3SlotJournal::open(journal_path, service_id)
+                .map(|journal| (Arc::new(journal), allow_genesis_only))
         })();
         let (journal, allow_genesis_only) = match opened_journal {
             Ok(opened) => opened,

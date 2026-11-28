@@ -173,10 +173,28 @@ impl LinuxBootServiceOwner {
                 &journal,
                 authorization,
             )?,
-            None => LinuxC3SystemServiceSlotOwner::new_with_journal(
-                metadata.service_id().as_str(),
-                &journal,
-            )?,
+            None => match task24_data_journal
+                .as_ref()
+                .and_then(Task24C3DataJournalDirectory::product_journal_open_authorization)
+            {
+                Some(authorization) => {
+                    LinuxC3SystemServiceSlotOwner::new_with_product_journal_open(
+                        metadata.service_id().as_str(),
+                        &journal,
+                        authorization,
+                    )?
+                }
+                None if product_data.is_some() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "product C3 journal open lacks selected-root authorization",
+                    ));
+                }
+                None => LinuxC3SystemServiceSlotOwner::new_with_journal(
+                    metadata.service_id().as_str(),
+                    &journal,
+                )?,
+            },
         };
         if let Some(data_journal) = task24_data_journal.as_ref() {
             data_journal.finish_product_bootstrap_after_journal_open()?;
