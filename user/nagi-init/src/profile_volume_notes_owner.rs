@@ -12,6 +12,7 @@ use std::path::{Component, Path};
 use crate::VerifiedDataRoot;
 use nagi_linux_account_verifier::LinuxAccountVerifier;
 use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
+use sha2::{Digest, Sha256};
 
 #[cfg(linux_task24_initial_login_runtime)]
 use nagi_identity_session::{
@@ -112,20 +113,36 @@ impl SelectedDataRoot {
 #[cfg(not(nagi_release_build))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DevelopmentBootVolumeIdentity {
-    device_serial: String,
-    filesystem_uuid: String,
     mount_id: u64,
+    notes_app_root_data_identity_sha256: [u8; 32],
 }
 
 #[cfg(not(nagi_release_build))]
 impl DevelopmentBootVolumeIdentity {
     pub(crate) fn new(device_serial: String, filesystem_uuid: String, mount_id: u64) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(b"nagi-notes-app-root-selected-data-v1\0");
+        hasher.update((device_serial.len() as u64).to_le_bytes());
+        hasher.update(device_serial.as_bytes());
+        hasher.update((filesystem_uuid.len() as u64).to_le_bytes());
+        hasher.update(filesystem_uuid.as_bytes());
         Self {
-            device_serial,
-            filesystem_uuid,
             mount_id,
+            notes_app_root_data_identity_sha256: hasher.finalize().into(),
         }
     }
+
+    fn notes_app_root_data_identity_sha256(&self) -> &[u8; 32] {
+        &self.notes_app_root_data_identity_sha256
+    }
+}
+
+fn release_data_notes_root_identity_sha256(filesystem_uuid: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"nagi-notes-app-root-selected-release-data-v1\0");
+    hasher.update((filesystem_uuid.len() as u64).to_le_bytes());
+    hasher.update(filesystem_uuid.as_bytes());
+    hasher.finalize().into()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -151,23 +168,36 @@ enum BootVolumeIdentityKind {
 #[derive(Clone)]
 pub(crate) struct BootVolumeIdentity {
     pub(crate) mount_id: u64,
+    notes_app_root_data_identity_sha256: [u8; 32],
     kind: BootVolumeIdentityKind,
 }
 
 impl BootVolumeIdentity {
     #[cfg(not(nagi_release_build))]
     fn from_development(identity: DevelopmentBootVolumeIdentity) -> Self {
+        let notes_app_root_data_identity_sha256 = *identity.notes_app_root_data_identity_sha256();
         Self {
             mount_id: identity.mount_id,
+            notes_app_root_data_identity_sha256,
             kind: BootVolumeIdentityKind::Development(identity),
         }
     }
 
     fn from_release_data(identity: ReleaseDataMountIdentity) -> Self {
+        // The verified filesystem UUID is stable across boots. Device numbers
+        // and mount IDs are checked for the live mount but must not alter the
+        // durable Notes app-root identity.
+        let notes_app_root_data_identity_sha256 =
+            release_data_notes_root_identity_sha256(&identity.filesystem_uuid);
         Self {
             mount_id: identity.mount_id,
+            notes_app_root_data_identity_sha256,
             kind: BootVolumeIdentityKind::ReleaseData(identity),
         }
+    }
+
+    fn notes_app_root_data_identity_sha256(&self) -> &[u8; 32] {
+        &self.notes_app_root_data_identity_sha256
     }
 
     fn release_data(&self) -> Option<&ReleaseDataMountIdentity> {
@@ -192,6 +222,58 @@ impl BootVolumeIdentity {
 pub(crate) struct BootVolumeInput {
     directory: File,
     identity: BootVolumeIdentity,
+}
+
+#[cfg(linux_task24_initial_login_runtime)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct C1SessionBinding<'a> {
+    session_id: &'a SessionId,
+    principal_id: &'a PrincipalId,
+    caller_context_id: &'a CallerContextId,
+    profile_id: &'a ProfileId,
+    user_id: Option<UserId>,
+    kind: SessionKind,
+}
+
+#[cfg(linux_task24_initial_login_runtime)]
+fn same_c1_session_binding(left: C1SessionBinding<'_>, right: C1SessionBinding<'_>) -> bool {
+    left == right
+}
+
+#[cfg(linux_task24_initial_login_runtime)]
+fn validate_c1_revalidation_binding(
+    caller: &C1AuthenticatedInteractiveCaller,
+    identity: &ResolvedIdentity,
+    revalidation: &nagi_identity_session::SessionLeaseRevalidationHandle,
+) -> Result<(), ProfileVolumeNotesOwnerError> {
+    if caller.principal_id() != identity.principal_id()
+        || caller.context_id() != identity.caller_context_id()
+    {
+        return Err(ProfileVolumeNotesOwnerError::CallerMismatch);
+    }
+    let identity_binding = C1SessionBinding {
+        session_id: identity.session_id(),
+        principal_id: identity.principal_id(),
+        caller_context_id: identity.caller_context_id(),
+        profile_id: identity.profile_id(),
+        user_id: identity.user_id(),
+        kind: identity.kind(),
+    };
+    let revalidation_binding = C1SessionBinding {
+        session_id: revalidation.session_id(),
+        principal_id: revalidation.principal_id(),
+        caller_context_id: revalidation.caller_context_id(),
+        profile_id: revalidation.profile_id(),
+        user_id: revalidation.user_id(),
+        kind: revalidation.kind(),
+    };
+    if !same_c1_session_binding(identity_binding, revalidation_binding)
+        || caller.principal_id() != revalidation.principal_id()
+        || caller.context_id() != revalidation.caller_context_id()
+    {
+        return Err(ProfileVolumeNotesOwnerError::CallerMismatch);
+    }
+    Ok(())
 }
 
 impl BootVolumeInput {
@@ -665,6 +747,7 @@ impl AppStorageOwners {
         revalidation: &std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
         kind: ProfileSnapshotKind,
     ) -> Result<AuthorizedProfileSnapshot, ProfileVolumeNotesOwnerError> {
+        validate_c1_revalidation_binding(caller, identity, revalidation)?;
         self.attach_session_profile(caller, identity)?;
         let storage = match kind {
             ProfileSnapshotKind::Settings => {
@@ -689,6 +772,7 @@ impl AppStorageOwners {
     ) -> Result<AuthorizedFilesRoot, ProfileVolumeNotesOwnerError> {
         use ProfileVolumeNotesOwnerError::Unavailable;
 
+        validate_c1_revalidation_binding(caller, identity, revalidation)?;
         let user = self.attach_session_profile(caller, identity)?;
         let boot_volume = self.boot_volume.as_ref().ok_or(Unavailable)?;
         let owner = self.inner.user_files();
@@ -696,6 +780,7 @@ impl AppStorageOwners {
             owner.attach_linux_profile(
                 &boot_volume.directory,
                 boot_volume.identity.mount_id,
+                boot_volume.identity.notes_app_root_data_identity_sha256(),
                 user.to_model(),
                 identity.profile_id().as_str(),
                 identity.principal_id().as_str(),
@@ -725,6 +810,7 @@ impl AppStorageOwners {
     ) -> Result<AuthorizedNotesAppProcessRoot, ProfileVolumeNotesOwnerError> {
         use ProfileVolumeNotesOwnerError::Unavailable;
 
+        validate_c1_revalidation_binding(caller, identity, revalidation)?;
         self.attach_session_profile(caller, identity)?;
         let boot_volume = self.boot_volume.as_ref().ok_or(Unavailable)?;
         let root = self.inner.notes().issue_notes_app_process_root()?;
@@ -763,6 +849,7 @@ impl AppStorageOwners {
                 owner.attach_linux_profile(
                     &boot_volume.directory,
                     boot_volume.identity.mount_id,
+                    boot_volume.identity.notes_app_root_data_identity_sha256(),
                     user.to_model(),
                     identity.profile_id().as_str(),
                     identity.principal_id().as_str(),
@@ -791,6 +878,45 @@ impl AppStorageOwners {
         let result = self.inner.end();
         self.boot_volume.take();
         result
+    }
+}
+
+#[cfg(all(test, linux_task24_initial_login_runtime))]
+mod c1_session_binding_tests {
+    use super::*;
+
+    #[test]
+    fn revalidation_binding_includes_exact_session_and_profile_scope() {
+        let session_a = SessionId::new("session_a").unwrap();
+        let session_b = SessionId::new("session_b").unwrap();
+        let principal = PrincipalId::new("service:notes").unwrap();
+        let caller_context = CallerContextId::new("caller_notes").unwrap();
+        let profile = ProfileId::new("profile_notes").unwrap();
+        let other_profile = ProfileId::new("profile_other").unwrap();
+        let user = UserId::new(7).unwrap();
+        let expected = C1SessionBinding {
+            session_id: &session_a,
+            principal_id: &principal,
+            caller_context_id: &caller_context,
+            profile_id: &profile,
+            user_id: Some(user),
+            kind: SessionKind::LocalUser,
+        };
+        assert!(same_c1_session_binding(expected, expected));
+        assert!(!same_c1_session_binding(
+            expected,
+            C1SessionBinding {
+                session_id: &session_b,
+                ..expected
+            }
+        ));
+        assert!(!same_c1_session_binding(
+            expected,
+            C1SessionBinding {
+                profile_id: &other_profile,
+                ..expected
+            }
+        ));
     }
 }
 
@@ -903,6 +1029,10 @@ mod tests {
         assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
         assert_eq!(boot_volume.identity.mount_id, 42);
         assert_eq!(
+            boot_volume.identity.notes_app_root_data_identity_sha256(),
+            &release_data_notes_root_identity_sha256("12345678-1234-4234-8234-123456789abc")
+        );
+        assert_eq!(
             boot_volume.verified_identity_paths().unwrap(),
             (Path::new("accounts"), Path::new("identity/snapshots"))
         );
@@ -920,5 +1050,18 @@ mod tests {
         owners.end().unwrap();
         drop(owners);
         fs::remove_dir(path).unwrap();
+    }
+
+    #[test]
+    fn release_data_notes_root_identity_is_stable_and_bound_to_filesystem_uuid() {
+        let uuid = "12345678-1234-4234-8234-123456789abc";
+        assert_eq!(
+            release_data_notes_root_identity_sha256(uuid),
+            release_data_notes_root_identity_sha256(uuid)
+        );
+        assert_ne!(
+            release_data_notes_root_identity_sha256(uuid),
+            release_data_notes_root_identity_sha256("87654321-4321-4321-8321-cba987654321")
+        );
     }
 }
