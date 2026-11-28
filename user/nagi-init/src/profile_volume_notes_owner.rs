@@ -5,6 +5,7 @@
 
 use std::fs::File;
 use std::io;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
@@ -48,6 +49,14 @@ impl SelectedDataRoot {
             ));
         }
         Ok(Self { directory })
+    }
+
+    pub(crate) fn as_fd(&self) -> BorrowedFd<'_> {
+        self.directory.as_fd()
+    }
+
+    pub(crate) fn sync_all(&self) -> io::Result<()> {
+        self.directory.sync_all()
     }
 
     /// Build the verifier once from the selected Data volume's protected
@@ -233,6 +242,18 @@ impl BootVolumeInput {
             Path::new(&identity.accounts_path),
             Path::new(&identity.snapshots_path),
         ))
+    }
+
+    pub(crate) fn verified_filesystem_uuid(&self) -> io::Result<&str> {
+        self.identity
+            .release_data()
+            .map(|identity| identity.filesystem_uuid.as_str())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "verified release Data selection is unavailable",
+                )
+            })
     }
 
     /// Open C1's account verifier and snapshot directory only at paths from

@@ -7,14 +7,19 @@
 //! for exact replay after a process restart.
 
 use crate::c3_system_service_recovery::RecoveryScopeSnapshot;
+use crate::task24_c3_journal_bootstrap_contract::{
+    product_c3_first_provision_marker_bytes, DATA_JOURNAL_FILE,
+    PRODUCT_C3_FIRST_PROVISION_MARKER_NAME, PRODUCT_C3_JOURNAL_STAGING_NAME,
+};
 use nagi_system_service_recovery_contract::{
     C1RecoveryOperationCorrelation, C3DurablePriorBootClearedReceipt, C3DurableRecoverySlotReceipt,
     C3RecoverySlotState, RecoveryLifecycleTransition, SystemServiceRecoveryAdmissionScope,
 };
+use rustix::fs::{renameat_with, RenameFlags};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::num::NonZeroU64;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -367,6 +372,8 @@ pub(super) struct C3SlotJournal {
     path: PathBuf,
     lock_path: PathBuf,
     first_provision_marker_path: PathBuf,
+    product_first_provision_marker_path: PathBuf,
+    product_journal_staging_path: PathBuf,
     // Keep the selected directory object alive and address children through
     // this descriptor, so replacing its display pathname cannot redirect C3
     // journal operations to another Data directory.
@@ -553,6 +560,174 @@ impl C3SlotJournal {
         )
     }
 
+    /// Create or resume only the product Data genesis journal authorized by
+    /// the exact verified-root marker. A staged genesis record is rewritten
+    /// only while the one-time marker is present and the final journal name is
+    /// still absent; existing or partial durable journal state is never
+    /// replaced.
+    pub(super) fn create_from_product_first_provision_marker(
+        path: impl AsRef<Path>,
+        service_id: &str,
+    ) -> Result<Self, C3SlotJournalError> {
+        let journal = Self::from_path(path, service_id)?;
+        if journal.path.file_name() != Some(std::ffi::OsStr::new(DATA_JOURNAL_FILE))
+            || journal.product_first_provision_marker_path.file_name()
+                != Some(std::ffi::OsStr::new(PRODUCT_C3_FIRST_PROVISION_MARKER_NAME))
+            || journal.product_journal_staging_path.file_name()
+                != Some(std::ffi::OsStr::new(PRODUCT_C3_JOURNAL_STAGING_NAME))
+        {
+            return Err(C3SlotJournalError::InvalidInput);
+        }
+        let marker_bytes = product_c3_first_provision_marker_bytes(service_id)
+            .ok_or(C3SlotJournalError::InvalidInput)?;
+        let mut marker =
+            match open_existing_private_marker(&journal.product_first_provision_marker_path) {
+                Ok(marker) => Some(marker),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(_) => return Err(C3SlotJournalError::Unknown),
+            };
+        if let Some(marker) = marker.as_mut() {
+            validate_private_file_before_write(marker)?;
+            let mut actual = Vec::new();
+            Read::take(&mut *marker, (marker_bytes.len() + 1) as u64)
+                .read_to_end(&mut actual)
+                .map_err(|_| C3SlotJournalError::Unknown)?;
+            if actual != marker_bytes {
+                return Err(C3SlotJournalError::RejectedBeforeWrite);
+            }
+        }
+
+        let mut durable_write_started = false;
+        let result = (|| {
+            let journal_exists = path_exists(&journal.path)?;
+            let lock_exists = path_exists(&journal.lock_path)?;
+            let staging_exists = path_exists(&journal.product_journal_staging_path)?;
+            if marker.is_none() && (!journal_exists || !lock_exists || staging_exists) {
+                return Err(C3SlotJournalError::Unknown);
+            }
+            if staging_exists && !lock_exists {
+                return Err(C3SlotJournalError::Unknown);
+            }
+            if journal_exists && (!lock_exists || staging_exists) {
+                return Err(C3SlotJournalError::Unknown);
+            }
+            if !lock_exists {
+                durable_write_started = true;
+                let lock_file = create_new_private_file(&journal.lock_path)
+                    .map_err(|_| C3SlotJournalError::Unknown)?;
+                validate_private_file_after_write(&lock_file)?;
+                lock_file
+                    .sync_all()
+                    .map_err(|_| C3SlotJournalError::Unknown)?;
+                journal
+                    ._parent_directory
+                    .sync_all()
+                    .map_err(|_| C3SlotJournalError::Unknown)?;
+            }
+
+            let _lock = journal.lock_exclusive()?;
+            if path_exists(&journal.path)? {
+                let scan = scan_journal(&journal.path, service_id, None)
+                    .map_err(|_| C3SlotJournalError::Unknown)?;
+                if !scan_is_exact_genesis(&scan, service_id) {
+                    return Err(C3SlotJournalError::Unknown);
+                }
+            } else {
+                let encoded = encode_record(&genesis_record(service_id))
+                    .map_err(|_| C3SlotJournalError::Unknown)?;
+                let mut staging = if path_exists(&journal.product_journal_staging_path)? {
+                    open_existing_private_file(&journal.product_journal_staging_path, false)
+                        .map_err(|_| C3SlotJournalError::Unknown)?
+                } else {
+                    let staging = create_new_private_file(&journal.product_journal_staging_path)
+                        .map_err(|_| C3SlotJournalError::Unknown)?;
+                    durable_write_started = true;
+                    staging
+                };
+                validate_private_file_after_write(&staging)?;
+                durable_write_started = true;
+                staging
+                    .set_len(0)
+                    .map_err(|_| C3SlotJournalError::Unknown)?;
+                staging
+                    .seek(io::SeekFrom::Start(0))
+                    .map_err(|_| C3SlotJournalError::Unknown)?;
+                staging
+                    .write_all(&encoded)
+                    .map_err(|_| C3SlotJournalError::Unknown)?;
+                staging
+                    .sync_all()
+                    .map_err(|_| C3SlotJournalError::Unknown)?;
+                staging
+                    .seek(io::SeekFrom::Start(0))
+                    .map_err(|_| C3SlotJournalError::Unknown)?;
+                let mut readback = Vec::with_capacity(encoded.len());
+                Read::take(&mut staging, (encoded.len() + 1) as u64)
+                    .read_to_end(&mut readback)
+                    .map_err(|_| C3SlotJournalError::Unknown)?;
+                if readback != encoded {
+                    return Err(C3SlotJournalError::Unknown);
+                }
+                drop(staging);
+                let journal_name = journal
+                    .path
+                    .file_name()
+                    .ok_or(C3SlotJournalError::InvalidInput)?;
+                renameat_with(
+                    &journal._parent_directory,
+                    journal
+                        .product_journal_staging_path
+                        .file_name()
+                        .ok_or(C3SlotJournalError::InvalidInput)?,
+                    &journal._parent_directory,
+                    journal_name,
+                    RenameFlags::NOREPLACE,
+                )
+                .map_err(|_| C3SlotJournalError::Unknown)?;
+                journal
+                    ._parent_directory
+                    .sync_all()
+                    .map_err(|_| C3SlotJournalError::Unknown)?;
+                let scan = scan_journal(&journal.path, service_id, None)
+                    .map_err(|_| C3SlotJournalError::Unknown)?;
+                if !scan_is_exact_genesis(&scan, service_id) {
+                    return Err(C3SlotJournalError::Unknown);
+                }
+            }
+
+            if let Some(marker) = marker.as_ref() {
+                let marker_descriptor_metadata =
+                    marker.metadata().map_err(|_| C3SlotJournalError::Unknown)?;
+                let marker_path_metadata =
+                    fs::symlink_metadata(&journal.product_first_provision_marker_path)
+                        .map_err(|_| C3SlotJournalError::Unknown)?;
+                if !marker_path_metadata.file_type().is_file()
+                    || marker_path_metadata.dev() != marker_descriptor_metadata.dev()
+                    || marker_path_metadata.ino() != marker_descriptor_metadata.ino()
+                {
+                    return Err(C3SlotJournalError::Unknown);
+                }
+                marker.sync_all().map_err(|_| C3SlotJournalError::Unknown)?;
+                journal
+                    ._parent_directory
+                    .sync_all()
+                    .map_err(|_| C3SlotJournalError::Unknown)?;
+                fs::remove_file(&journal.product_first_provision_marker_path)
+                    .map_err(|_| C3SlotJournalError::Unknown)?;
+                journal
+                    ._parent_directory
+                    .sync_all()
+                    .map_err(|_| C3SlotJournalError::Unknown)?;
+            }
+            Ok(journal)
+        })();
+        if durable_write_started {
+            result.map_err(|_| C3SlotJournalError::Unknown)
+        } else {
+            result
+        }
+    }
+
     fn consume_first_provision_marker_if_genesis(
         &self,
         marker: &File,
@@ -619,10 +794,16 @@ impl C3SlotJournal {
         lock_name.push(".lock");
         let mut first_provision_marker_name = file_name.to_os_string();
         first_provision_marker_name.push(".first-provision");
+        let mut product_first_provision_marker_name = file_name.to_os_string();
+        product_first_provision_marker_name.push(".product-first-provision");
+        let mut product_journal_staging_name = file_name.to_os_string();
+        product_journal_staging_name.push(".product-journal.pending");
         Ok(Self {
             path,
             lock_path: parent.join(lock_name),
             first_provision_marker_path: parent.join(first_provision_marker_name),
+            product_first_provision_marker_path: parent.join(product_first_provision_marker_name),
+            product_journal_staging_path: parent.join(product_journal_staging_name),
             _parent_directory: parent_directory,
             service_id: service_id.to_owned(),
         })
