@@ -12,9 +12,9 @@ use nagi_localization::Locale;
 use nagi_persistence_contract::Revision;
 use nagi_ui::ThemeMode;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "m10-desktop"))]
 use super::password::PasswordPanel;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "m10-desktop"))]
 use libnagi::InputEvent;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,12 +106,12 @@ impl<'a, S: PreferencesPersistence> SettingsSession<'a, S> {
         panel
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "m10-desktop"))]
     pub(crate) fn password_key(&mut self, panel: &mut PasswordPanel, event: InputEvent) -> bool {
         panel.on_key(event, &mut *self.runtime.change_password)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "m10-desktop"))]
     pub(crate) fn render_password(
         &self,
         panel: &PasswordPanel,

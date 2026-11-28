@@ -7,8 +7,8 @@
 use super::{
     panel::{SettingsAction, SettingsPanel},
     password::PasswordPanel,
-    preferences::{Preferences, PreferencesPersistence},
-    runtime::{SettingsRuntime, SettingsSession},
+    preferences::Preferences,
+    runtime::{PreferencesPersistence, SettingsRuntime, SettingsSession},
 };
 use libnagi::InputEvent;
 
