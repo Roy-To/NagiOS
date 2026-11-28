@@ -130,6 +130,7 @@ nagi-account-credential = { path = "../../crates/nagi-account-credential" }
 nagi-calendar-core = { path = "../../crates/nagi-calendar-core" }
 nagi-persistence-contract = { path = "../../crates/nagi-persistence-contract" }
 serde_json = "1"
+zeroize = { version = "=1.9.0", features = ["alloc"] }
 
 [dev-dependencies]
 notes-event-bridge-candidate = { path = "../../tools/linux-boot/notes-desktop-dev-20261116/notes-event-bridge" }
