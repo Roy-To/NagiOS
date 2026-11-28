@@ -24,6 +24,19 @@ use std::io;
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, OnceLock};
 
+impl crate::linux_init::pid1_live_peer_supplier::c3_fd_attestation_seal::Sealed
+    for FdDelegationRestrictionAttestation
+{
+}
+
+impl crate::linux_init::pid1_live_peer_supplier::C3FdDelegationAttestation
+    for FdDelegationRestrictionAttestation
+{
+    fn matches_process(&self, process: &SpawnedProcessIdentity) -> bool {
+        FdDelegationRestrictionAttestation::matches_process(self, process)
+    }
+}
+
 pub(in crate::linux_init) fn pin_boot_package_key(key: &[u8; 32]) -> io::Result<&'static [u8; 32]> {
     static BOOT_PACKAGE_KEY: OnceLock<[u8; 32]> = OnceLock::new();
     let pinned = BOOT_PACKAGE_KEY.get_or_init(|| *key);
@@ -108,10 +121,10 @@ impl PendingIdentityListener {
         package: &VerifiedServicePackageBinding<'_>,
         bytes: &[u8],
     ) -> io::Result<Self> {
-        let plan = run
+        let identity_ready = run
             .identity_ready
             .as_ref()
-            .ok_or_else(|| denied("Identity plan unavailable"))?;
+            .ok_or_else(|| denied("Identity readiness route unavailable"))?;
         let snapshot = owner
             .capture_for_system_service(bytes, package.package_id().as_bytes())
             .map_err(|error| {
@@ -120,7 +133,7 @@ impl PendingIdentityListener {
         if snapshot.app_id() != package.app_id()
             || snapshot.signed_package_sha256() != package.signed_package_sha256()
             || snapshot.generation() != package.package_generation()
-            || plan.destination_app_id() != package.app_id()
+            || identity_ready.destination_app_id() != package.app_id()
         {
             return Err(denied(
                 "Identity package differs from its admitted generation",
@@ -197,17 +210,19 @@ impl C3PendingIdentityListener for PendingIdentityListener {
         binding: &C3IdentityLaunchBinding,
     ) -> io::Result<Box<dyn C3IdentityListenerLaunchLease>> {
         let identity = child.identity();
-        let plan = self
+        let identity_ready = self
             .run
             .identity_ready
             .as_ref()
-            .ok_or_else(|| denied("Identity plan unavailable"))?;
+            .ok_or_else(|| denied("Identity readiness route unavailable"))?;
         if !identity.same_instance(binding.process_identity())
             || !c3_launch_record_matches_binding(binding, binding.launch_record())
-            || plan.system_service_slot()
+            || identity_ready.system_service_slot()
                 != Some((binding.service_id(), binding.catalog_generation()))
         {
-            return Err(denied("C3 Identity spawn does not match the signed plan"));
+            return Err(denied(
+                "C3 Identity spawn differs from the readiness binding",
+            ));
         }
         let mut lease_slot = self
             .lease

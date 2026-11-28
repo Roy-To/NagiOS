@@ -420,7 +420,8 @@ mod linux_initial_login_c2;
     target_os = "linux",
     target_arch = "x86_64",
     feature = "desktop-login",
-    not(any(linux_dev_preview_smoke, nagi_release_build))
+    not(linux_dev_preview_smoke),
+    any(linux_task24_initial_login_runtime, nagi_release_build)
 ))]
 #[path = "../candidates/linux-broker-stage25/stage25/pid1_live_peer_supplier.rs"]
 pub(crate) mod pid1_live_peer_supplier;
@@ -430,7 +431,9 @@ pub(crate) mod pid1_live_peer_supplier;
     target_os = "linux",
     target_arch = "x86_64",
     feature = "desktop-login",
-    not(any(linux_dev_preview_smoke, nagi_release_build))
+    feature = "system-service-readiness",
+    not(linux_dev_preview_smoke),
+    any(linux_task24_initial_login_runtime, nagi_release_build)
 ))]
 #[path = "linux_task24_endpoint_launch.rs"]
 mod linux_task24_endpoint_launch;
@@ -9391,10 +9394,10 @@ impl InitBackend for UnconnectedBackend {
                 target_os = "linux",
                 target_arch = "x86_64",
                 linux_task24_owner_co_location,
-                linux_task24_initial_login_runtime,
                 feature = "desktop-login",
                 feature = "system-service-readiness",
-                not(any(linux_dev_preview_smoke, nagi_release_build))
+                not(linux_dev_preview_smoke),
+                any(linux_task24_initial_login_runtime, nagi_release_build)
             ))]
             let trusted_key = trusted_key
                 .map(linux_task24_endpoint_launch::identity_listener::pin_boot_package_key)
@@ -9419,10 +9422,10 @@ impl InitBackend for UnconnectedBackend {
                 target_os = "linux",
                 target_arch = "x86_64",
                 linux_task24_owner_co_location,
-                linux_task24_initial_login_runtime,
                 feature = "desktop-login",
                 feature = "system-service-readiness",
-                not(any(linux_dev_preview_smoke, nagi_release_build))
+                not(linux_dev_preview_smoke),
+                any(linux_task24_initial_login_runtime, nagi_release_build)
             ))]
             let package_owner = std::sync::Arc::new(package_owner);
             #[cfg(all(target_os = "linux", not(linux_dev_preview_smoke)))]
@@ -9474,6 +9477,22 @@ impl InitBackend for UnconnectedBackend {
                 } else {
                     None
                 };
+                #[cfg(all(
+                    linux_task24_owner_co_location,
+                    target_arch = "x86_64",
+                    feature = "desktop-login",
+                    feature = "system-service-readiness",
+                    nagi_release_build
+                ))]
+                let _login_run = if inputs.catalog.descriptor().package_id()
+                    == linux_c3_boot_launch::TASK24_IDENTITY_PACKAGE_ID
+                {
+                    Some(std::sync::Arc::new(
+                        linux_task24_endpoint_launch::BootLoginRun::begin(inputs)?,
+                    ))
+                } else {
+                    None
+                };
                 let catalog = &inputs.catalog;
                 let descriptor = catalog.descriptor();
                 let report = linux_boot_package_inputs::LinuxBootArtifactPreflight::new()
@@ -9519,10 +9538,10 @@ impl InitBackend for UnconnectedBackend {
                         target_os = "linux",
                         target_arch = "x86_64",
                         linux_task24_owner_co_location,
-                        linux_task24_initial_login_runtime,
                         feature = "desktop-login",
                         feature = "system-service-readiness",
-                        not(any(linux_dev_preview_smoke, nagi_release_build))
+                        not(linux_dev_preview_smoke),
+                        any(linux_task24_initial_login_runtime, nagi_release_build)
                     ))]
                     let mut pending_identity = _login_run
                         .as_ref()
@@ -9544,10 +9563,10 @@ impl InitBackend for UnconnectedBackend {
                         target_os = "linux",
                         target_arch = "x86_64",
                         linux_task24_owner_co_location,
-                        linux_task24_initial_login_runtime,
                         feature = "desktop-login",
                         feature = "system-service-readiness",
-                        not(any(linux_dev_preview_smoke, nagi_release_build))
+                        not(linux_dev_preview_smoke),
+                        any(linux_task24_initial_login_runtime, nagi_release_build)
                     ))]
                     let identity_arguments = pending_identity
                         .as_ref()
@@ -9558,10 +9577,10 @@ impl InitBackend for UnconnectedBackend {
                         target_os = "linux",
                         target_arch = "x86_64",
                         linux_task24_owner_co_location,
-                        linux_task24_initial_login_runtime,
                         feature = "desktop-login",
                         feature = "system-service-readiness",
-                        not(any(linux_dev_preview_smoke, nagi_release_build))
+                        not(linux_dev_preview_smoke),
+                        any(linux_task24_initial_login_runtime, nagi_release_build)
                     ))]
                     let arguments = identity_arguments
                         .as_ref()
@@ -9571,10 +9590,10 @@ impl InitBackend for UnconnectedBackend {
                         target_os = "linux",
                         target_arch = "x86_64",
                         linux_task24_owner_co_location,
-                        linux_task24_initial_login_runtime,
                         feature = "desktop-login",
                         feature = "system-service-readiness",
-                        not(any(linux_dev_preview_smoke, nagi_release_build))
+                        not(linux_dev_preview_smoke),
+                        any(linux_task24_initial_login_runtime, nagi_release_build)
                     ))]
                     let identity_listener = pending_identity.as_mut().map(|pending| {
                         linux_c3_boot_launch::IdentityListenerHandoff {
@@ -9588,10 +9607,10 @@ impl InitBackend for UnconnectedBackend {
                             target_os = "linux",
                             target_arch = "x86_64",
                             linux_task24_owner_co_location,
-                            linux_task24_initial_login_runtime,
                             feature = "desktop-login",
                             feature = "system-service-readiness",
-                            not(any(linux_dev_preview_smoke, nagi_release_build))
+                            not(linux_dev_preview_smoke),
+                            any(linux_task24_initial_login_runtime, nagi_release_build)
                         ))
                     ))]
                     let identity_listener = None;
