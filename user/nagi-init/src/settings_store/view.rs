@@ -107,6 +107,21 @@ mod tests {
     use nagi_ui::ThemeMode;
     use std::{cell::RefCell, rc::Rc};
 
+    thread_local! {
+        static PASSWORD_CALLS: RefCell<Vec<(Vec<u8>, Vec<u8>)>> = RefCell::new(Vec::new());
+    }
+
+    fn unavailable_password_change(_: &[u8], _: &[u8]) -> PasswordResult {
+        PasswordResult::Unavailable
+    }
+
+    fn record_password_change(current: &[u8], next: &[u8]) -> PasswordResult {
+        PASSWORD_CALLS.with(|calls| {
+            calls.borrow_mut().push((current.to_vec(), next.to_vec()));
+        });
+        PasswordResult::Changed
+    }
+
     #[derive(Default)]
     struct Persisted {
         preferences: Option<Preferences>,
@@ -154,7 +169,7 @@ mod tests {
             mirror_state.borrow_mut().push(locale);
             Ok(())
         };
-        let mut change = |_, _| PasswordResult::Unavailable;
+        let mut change = unavailable_password_change;
         let mut view = SettingsView::open(SettingsRuntime {
             pre_login_locale: Locale::EnUs,
             open: &mut open,
@@ -199,7 +214,7 @@ mod tests {
             mirror_state.borrow_mut().push(locale);
             Ok(())
         };
-        let mut change = |_, _| PasswordResult::Unavailable;
+        let mut change = unavailable_password_change;
         let reopened = SettingsView::open(SettingsRuntime {
             pre_login_locale: Locale::EnUs,
             open: &mut open,
@@ -222,14 +237,8 @@ mod tests {
         let open_state = persisted.clone();
         let mut open = move || Ok(TestStore(open_state.clone()));
         let mut mirror = |_| Ok(());
-        let calls = Rc::new(RefCell::new(Vec::new()));
-        let callback_calls = calls.clone();
-        let mut change = move |current: &[u8], next: &[u8]| {
-            callback_calls
-                .borrow_mut()
-                .push((current.to_vec(), next.to_vec()));
-            PasswordResult::Changed
-        };
+        PASSWORD_CALLS.with(|calls| calls.borrow_mut().clear());
+        let mut change = record_password_change;
         let mut view = SettingsView::open(SettingsRuntime {
             pre_login_locale: Locale::EnUs,
             open: &mut open,
@@ -260,7 +269,10 @@ mod tests {
             SettingsViewAction::Redraw(_)
         ));
 
-        assert_eq!(*calls.borrow(), [(b"aaaa".to_vec(), b"bbbbbbbb".to_vec())]);
+        assert_eq!(
+            PASSWORD_CALLS.with(|calls| calls.borrow().clone()),
+            [(b"aaaa".to_vec(), b"bbbbbbbb".to_vec())]
+        );
         assert!(matches!(
             view.handle_key(key(INPUT_KEY_ENTER)),
             SettingsViewAction::Redraw(_)
