@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 cap-std = "=4.0.3"
 nagi-ui = { path = "../../user/nagi-ui" }
+nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-contract" }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.4", features = ["fs", "linux_latest"] }
@@ -32,6 +33,10 @@ required-features = ["linux-guest-smoke"]
 
 [features]
 linux-guest-smoke = []
+
+[dev-dependencies]
+nagi-nipc-v1-stream = { path = "../../crates/nagi-nipc-v1-stream" }
+nagi-sdk = { path = "../../sdk/rust" }
 
 [lints.rust]
 unsafe_code = "forbid"

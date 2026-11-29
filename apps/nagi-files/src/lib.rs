@@ -18,6 +18,7 @@ pub mod preview_cli;
 mod sandbox;
 mod search;
 mod service;
+mod surface_adapter;
 mod ui;
 
 pub use action_api::{FilesActionApi, FilesActionCall, FilesActionResponse};
@@ -39,6 +40,7 @@ pub use service::{
     HookStatus, NoopActivitySink, NoopCheckpointHook, OperationOutcome, OperationResult,
     WaybackCheckpointRequest, WorkspaceReferenceResult, WorkspaceReferenceSink,
 };
+pub use surface_adapter::{FilesRgba8Canvas, FilesSurfaceAdapter};
 pub use ui::{
     render_three_pane, ContextPublisher, FilesApp, FilesLayout, FilesViewState, InspectorTab,
     LocationItem, SidebarItem, ViewLoadState,
