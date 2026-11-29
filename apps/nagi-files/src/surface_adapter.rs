@@ -380,7 +380,7 @@ mod tests {
         let (adapter, _desktop) = surface_pair();
         let mut adapter = adapter;
         adapter.initialize().unwrap();
-        let (_presenter, mut input, cancel) = adapter.into_split().unwrap();
+        let (mut presenter, mut input, cancel) = adapter.into_split().unwrap();
         let (started_tx, started_rx) = mpsc::channel();
         let (input_tx, input_rx) = mpsc::channel();
         let reader = std::thread::spawn(move || {
@@ -393,6 +393,11 @@ mod tests {
         assert!(matches!(
             result,
             Ok(None) | Err(nagi_desktop_surface_contract::SurfaceClientError::Transport(_))
+        ));
+        let canvas = RasterCanvas::new(1, 1);
+        assert!(matches!(
+            presenter.present_canvas(&canvas),
+            Err(nagi_desktop_surface_contract::SurfaceClientError::ChannelPoisoned)
         ));
         reader.join().unwrap();
     }
