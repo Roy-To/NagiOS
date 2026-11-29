@@ -18,6 +18,7 @@ pub mod preview_cli;
 mod sandbox;
 mod search;
 mod service;
+#[cfg(unix)]
 mod surface_adapter;
 mod ui;
 
@@ -40,6 +41,7 @@ pub use service::{
     HookStatus, NoopActivitySink, NoopCheckpointHook, OperationOutcome, OperationResult,
     WaybackCheckpointRequest, WorkspaceReferenceResult, WorkspaceReferenceSink,
 };
+#[cfg(unix)]
 pub use surface_adapter::{
     FilesRgba8Canvas, FilesSurfaceAdapter, FilesSurfaceFramePresenter, FilesSurfaceInputReader,
 };
