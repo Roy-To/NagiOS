@@ -303,6 +303,11 @@ jobs:
           cargo fmt --manifest-path crates/nagi-clipboard-core/Cargo.toml -- --check
           cargo clippy --manifest-path crates/nagi-clipboard-core/Cargo.toml --all-targets --locked -- -D warnings
           cargo test --manifest-path crates/nagi-clipboard-core/Cargo.toml --locked
+      - name: Standalone Desktop surface contract (C2)
+        run: |
+          cargo fmt --manifest-path crates/nagi-desktop-surface-contract/Cargo.toml -- --check
+          cargo clippy --manifest-path crates/nagi-desktop-surface-contract/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path crates/nagi-desktop-surface-contract/Cargo.toml --locked
       - name: Standalone search core (SEARCH-CORE-01)
         run: |
           cargo fmt --manifest-path crates/nagi-search-core/Cargo.toml -- --check
