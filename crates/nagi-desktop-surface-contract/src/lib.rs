@@ -7,6 +7,8 @@
 //! call [`SurfaceLease::receive_frame`] with that authenticated binding rather
 //! than values supplied by the application payload.
 
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::Arc;
 use std::vec::Vec;
 use std::{io, net::Shutdown, os::unix::net::UnixStream};
 use std::{io::Read, io::Write};
@@ -1025,14 +1027,15 @@ impl<S: Read + Write> SurfaceClient<S> {
 }
 
 /// App-side frame sender returned by [`SurfaceClient<UnixStream>::into_split`].
-/// It shares the inherited full-duplex channel with the input reader.
+/// It shares the inherited full-duplex channel and terminal state with the
+/// input reader; any terminal error shuts down both directions.
 pub struct SurfaceFrameWriter {
     stream: UnixStream,
     config: SurfaceClientConfig,
     ready: SurfaceReady,
     next_frame_id: u64,
     next_event_sequence: u64,
-    poisoned: bool,
+    shared: Arc<SharedSurfaceChannel>,
 }
 
 impl SurfaceFrameWriter {
@@ -1064,7 +1067,7 @@ impl SurfaceFrameWriter {
         ))?;
         let result = self.present_frame_inner(begin, pixels);
         if result.is_err() {
-            self.poisoned = true;
+            self.shared.poison();
         }
         result.map(|()| frame_id)
     }
@@ -1135,7 +1138,7 @@ impl SurfaceFrameWriter {
     }
 
     fn ensure_usable(&self) -> Result<(), SurfaceClientError> {
-        if self.poisoned {
+        if self.shared.is_poisoned() {
             Err(SurfaceClientError::ChannelPoisoned)
         } else {
             Ok(())
@@ -1152,25 +1155,26 @@ pub struct SurfaceInputReceiver {
     ready: SurfaceReady,
     last_input_sequence: u64,
     last_focus_generation: u64,
-    poisoned: bool,
+    shared: Arc<SharedSurfaceChannel>,
 }
 
 impl SurfaceInputReceiver {
     /// Block until the next Desktop input event, EOF, or a transport/protocol
     /// error. A separate event loop can keep checking Session state while this
-    /// receiver runs on its own task.
+    /// receiver runs on its own task. A terminal error poisons and shuts down the
+    /// same channel used by the frame writer.
     pub fn receive_input_event(&mut self) -> Result<Option<SurfaceInputEvent>, SurfaceClientError> {
-        if self.poisoned {
+        if self.shared.is_poisoned() {
             return Err(SurfaceClientError::ChannelPoisoned);
         }
         let Some(wire) = (match read_frame(&mut self.stream) {
             Ok(frame) => frame,
             Err(error) => {
-                self.poisoned = true;
+                self.shared.poison();
                 return Err(SurfaceClientError::Transport(error));
             }
         }) else {
-            self.poisoned = true;
+            self.shared.poison();
             return Ok(None);
         };
         let envelope = match IpcEnvelope::decode(&wire) {
@@ -1199,22 +1203,43 @@ impl SurfaceInputReceiver {
     }
 
     fn poison_contract<T>(&mut self, error: SurfaceError) -> Result<T, SurfaceClientError> {
-        self.poisoned = true;
+        self.shared.poison();
         Err(SurfaceClientError::Contract(error))
     }
 }
 
-/// Shutdown handle for an app's split surface stream. Calling `cancel` wakes
-/// a blocked [`SurfaceInputReceiver`] and closes both directions of the
-/// inherited channel; Desktop must independently close its endpoint when the
-/// bound Session or child lease is revoked.
+struct SharedSurfaceChannel {
+    poisoned: AtomicBool,
+    shutdown_stream: UnixStream,
+}
+
+impl SharedSurfaceChannel {
+    fn is_poisoned(&self) -> bool {
+        self.poisoned.load(AtomicOrdering::Acquire)
+    }
+
+    fn poison(&self) {
+        self.poisoned.store(true, AtomicOrdering::Release);
+        let _ = self.shutdown_stream.shutdown(Shutdown::Both);
+    }
+
+    fn cancel(&self) -> io::Result<()> {
+        self.poisoned.store(true, AtomicOrdering::Release);
+        self.shutdown_stream.shutdown(Shutdown::Both)
+    }
+}
+
+/// Shutdown handle for an app's split surface stream. Calling `cancel` marks
+/// the shared channel terminal, wakes a blocked [`SurfaceInputReceiver`], and
+/// closes both directions; Desktop must independently close its endpoint when
+/// the bound Session or child lease is revoked.
 pub struct SurfaceInputCancel {
-    stream: UnixStream,
+    shared: Arc<SharedSurfaceChannel>,
 }
 
 impl SurfaceInputCancel {
     pub fn cancel(&self) -> io::Result<()> {
-        self.stream.shutdown(Shutdown::Both)
+        self.shared.cancel()
     }
 }
 
@@ -1236,10 +1261,14 @@ impl SurfaceClient<UnixStream> {
             .stream
             .try_clone()
             .map_err(SurfaceClientError::StreamClone)?;
-        let cancel_stream = self
+        let shutdown_stream = self
             .stream
             .try_clone()
             .map_err(SurfaceClientError::StreamClone)?;
+        let shared = Arc::new(SharedSurfaceChannel {
+            poisoned: AtomicBool::new(self.poisoned),
+            shutdown_stream,
+        });
         Ok((
             SurfaceFrameWriter {
                 stream: self.stream,
@@ -1247,7 +1276,7 @@ impl SurfaceClient<UnixStream> {
                 ready,
                 next_frame_id: self.next_frame_id,
                 next_event_sequence: self.next_event_sequence,
-                poisoned: self.poisoned,
+                shared: Arc::clone(&shared),
             },
             SurfaceInputReceiver {
                 stream: input_stream,
@@ -1255,11 +1284,9 @@ impl SurfaceClient<UnixStream> {
                 ready,
                 last_input_sequence: self.last_input_sequence,
                 last_focus_generation: self.last_focus_generation,
-                poisoned: self.poisoned,
+                shared: Arc::clone(&shared),
             },
-            SurfaceInputCancel {
-                stream: cancel_stream,
-            },
+            SurfaceInputCancel { shared },
         ))
     }
 }
@@ -1820,7 +1847,7 @@ mod tests {
         };
         let mut client = SurfaceClient::new(app_stream, config);
         client.initialize().unwrap();
-        let (_frames, mut input, cancel) = client.into_split().unwrap();
+        let (mut frames, mut input, cancel) = client.into_split().unwrap();
 
         let barrier = Arc::new(Barrier::new(2));
         let reader_barrier = Arc::clone(&barrier);
@@ -1836,6 +1863,111 @@ mod tests {
             result,
             Ok(None) | Err(SurfaceClientError::Transport(_))
         ));
+        assert!(matches!(
+            frames.present_frame(1, 1, &[0; 4]),
+            Err(SurfaceClientError::ChannelPoisoned)
+        ));
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn split_input_protocol_error_poisons_frame_writer() {
+        let app = AppId::from_identifier(b"org.nagi.calendar");
+        let desktop = AppId::from_identifier(b"org.nagi.desktop");
+        let ready = SurfaceReady {
+            surface_id: 53,
+            surface_generation: 4,
+            max_width: 16,
+            max_height: 16,
+        };
+        let (mut desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        let ready_payload = ready.encode_payload().unwrap();
+        write_frame(
+            &mut desktop_stream,
+            &routed_event(desktop, app, SURFACE_READY_PAYLOAD_TYPE, &ready_payload, 1),
+        )
+        .unwrap();
+        let config = SurfaceClientConfig {
+            app_id: app,
+            desktop_id: desktop,
+            correlation_id: CorrelationId([0; 16]),
+        };
+        let mut client = SurfaceClient::new(app_stream, config);
+        client.initialize().unwrap();
+        let (mut frames, mut input, _cancel) = client.into_split().unwrap();
+
+        write_frame(
+            &mut desktop_stream,
+            &routed_event(desktop, app, "nagi.desktop.unknown@1", &[], 2),
+        )
+        .unwrap();
+        assert!(matches!(
+            input.receive_input_event(),
+            Err(SurfaceClientError::Contract(SurfaceError::InvalidEnvelope))
+        ));
+        assert!(matches!(
+            frames.present_frame(1, 1, &[0; 4]),
+            Err(SurfaceClientError::ChannelPoisoned)
+        ));
+    }
+
+    #[test]
+    fn split_frame_writer_error_shuts_down_blocked_input_reader() {
+        use std::sync::{mpsc, Arc, Barrier};
+        use std::time::Duration;
+
+        let app = AppId::from_identifier(b"org.nagi.calendar");
+        let desktop = AppId::from_identifier(b"org.nagi.desktop");
+        let ready = SurfaceReady {
+            surface_id: 64,
+            surface_generation: 3,
+            max_width: MAX_SURFACE_WIDTH,
+            max_height: MAX_SURFACE_HEIGHT,
+        };
+        let (mut desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        app_stream
+            .set_write_timeout(Some(Duration::from_millis(25)))
+            .unwrap();
+        let ready_payload = ready.encode_payload().unwrap();
+        write_frame(
+            &mut desktop_stream,
+            &routed_event(desktop, app, SURFACE_READY_PAYLOAD_TYPE, &ready_payload, 1),
+        )
+        .unwrap();
+        let config = SurfaceClientConfig {
+            app_id: app,
+            desktop_id: desktop,
+            correlation_id: CorrelationId([0; 16]),
+        };
+        let mut client = SurfaceClient::new(app_stream, config);
+        client.initialize().unwrap();
+        let (mut frames, mut input, cancel) = client.into_split().unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let reader_barrier = Arc::clone(&barrier);
+        let (input_tx, input_rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            reader_barrier.wait();
+            input_tx.send(input.receive_input_event()).unwrap();
+        });
+        barrier.wait();
+
+        let pixels = vec![0; MAX_FRAME_BYTES];
+        let write_result = frames.present_frame(MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT, &pixels);
+        assert!(matches!(
+            write_result,
+            Err(SurfaceClientError::Transport(_))
+        ));
+        let input_result = input_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            input_result,
+            Ok(None) | Err(SurfaceClientError::Transport(_))
+        ));
+        assert!(matches!(
+            frames.present_frame(1, 1, &[0; 4]),
+            Err(SurfaceClientError::ChannelPoisoned)
+        ));
+        let _ = cancel.cancel();
         reader.join().unwrap();
     }
 

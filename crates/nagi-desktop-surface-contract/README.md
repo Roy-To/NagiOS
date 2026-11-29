@@ -82,6 +82,9 @@ their existing cadence; run the receiver on a dedicated task and forward
 events to the app loop for normal processing. `cancel` shuts down both local
 directions of the shared channel and wakes a blocked reader. Desktop must also
 close its peer endpoint when the bound Session or C3 child lease is revoked.
+The split halves share one terminal state: a transport/protocol error on
+either the reader or writer poisons both and shuts down the complete channel,
+so the other half cannot continue using or wait indefinitely on it.
 That production endpoint-close wiring is not present in the fixed main source
 inspected for this contract, so the API alone does not prove prompt revoke
 delivery or app teardown.
