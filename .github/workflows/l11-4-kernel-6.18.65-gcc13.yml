@@ -15,8 +15,6 @@ jobs:
     name: Build x86_64 bzImage and modules
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    env:
-      KERNEL_ARTIFACT_ROOT: ${{ runner.temp }}/l11-4-kernel-6.18.65-gcc13-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Check out the selected ref
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -24,6 +22,8 @@ jobs:
           persist-credentials: false
 
       - name: Build pinned Linux source with GCC 13
+        env:
+          KERNEL_ARTIFACT_ROOT: ${{ runner.temp }}/l11-4-kernel-6.18.65-gcc13-${{ github.run_id }}-${{ github.run_attempt }}
         shell: bash
         run: >-
           bash tools/linux-boot/kernel-pins/linux-6.18.65/build-gcc13-artifact.sh
@@ -32,6 +32,8 @@ jobs:
       - name: Upload kernel outputs and build evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        env:
+          KERNEL_ARTIFACT_ROOT: ${{ runner.temp }}/l11-4-kernel-6.18.65-gcc13-${{ github.run_id }}-${{ github.run_attempt }}
         with:
           name: linux-6.18.65-x86_64-gcc13-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.KERNEL_ARTIFACT_ROOT }}

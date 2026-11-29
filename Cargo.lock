@@ -525,10 +525,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagi-desktop-surface-contract"
+version = "0.1.0"
+dependencies = [
+ "nagi-nipc-v1-stream",
+ "nagi-sdk",
+]
+
+[[package]]
 name = "nagi-files"
 version = "0.1.0"
 dependencies = [
  "cap-std",
+ "nagi-desktop-surface-contract",
  "nagi-identity-session",
  "nagi-profile-volume-notes-owner",
  "nagi-ui",

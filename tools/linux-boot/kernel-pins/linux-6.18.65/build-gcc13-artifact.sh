@@ -247,7 +247,9 @@ build_phase="generate-gcc13-config"
 export SOURCE_DATE_EPOCH="$(date -u -d "${source_release_date}T00:00:00Z" +%s)"
 export KBUILD_BUILD_TIMESTAMP="$(date -u -d "@$SOURCE_DATE_EPOCH" '+%a %b %e %T UTC %Y')"
 run_logged "$artifact_root/logs/config-x86_64-defconfig.log" make -C "$source_root" x86_64_defconfig
-run_logged "$artifact_root/logs/config-merge-fragment.log" "$source_root/scripts/kconfig/merge_config.sh" \
+# merge_config.sh otherwise writes to .config in the workflow's repository-root cwd.
+run_logged "$artifact_root/logs/config-merge-fragment.log" env KCONFIG_CONFIG="$source_root/.config" \
+  "$source_root/scripts/kconfig/merge_config.sh" \
   -m "$source_root/.config" "$fragment"
 run_logged "$artifact_root/logs/config-olddefconfig.log" make -C "$source_root" olddefconfig
 kernel_release="$(make -s -C "$source_root" kernelrelease)"
@@ -257,6 +259,8 @@ if [[ "$kernel_release" != "$kernel_version" ]]; then
 fi
 generated_config="$source_root/.config"
 generated_config_sha256="$(sha256_file "$generated_config")"
+# Preserve the effective config even when a validation below rejects it.
+cp -p "$generated_config" "$artifact_root/config/x86_64.config"
 if ! grep -Fxq 'CONFIG_CC_IS_GCC=y' "$generated_config"; then
   echo "generated config does not identify GCC" >&2
   exit 1
@@ -325,7 +329,6 @@ if missing:
 print(f"validated_fragment_entries={len(fragment)}")
 print(f"validated_required_symbols={len(required_intent)}")
 PY
-cp "$generated_config" "$artifact_root/config/x86_64.config"
 python3 - "$previous_config" "$generated_config" "$artifact_root/config/previous-config-diff.tsv" \
   "$artifact_root/config/previous-enabled-options-changed.tsv" <<'PY'
 import re

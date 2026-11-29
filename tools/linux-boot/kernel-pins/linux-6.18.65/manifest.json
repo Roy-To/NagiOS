@@ -37,12 +37,13 @@
     "fragment": "nagi-x86_64.config.fragment",
     "fragment_sha256": "09bf9a090749fa27564e34d9f9ae5b80a4c6993c214502ac99c70853a1d7f707",
     "full_config": "x86_64.config",
-    "full_config_sha256": "197864794fa2c650f3e920b59656d3d9c765a37ced889af30c53ee2abf9e56c9",
+    "full_config_sha256": "7f91cc433a619aeb90ad3314f1cd7be5a29c3c6ba7e4dd21022f9e944cc5ef12",
+    "previous_full_config_sha256": "197864794fa2c650f3e920b59656d3d9c765a37ced889af30c53ee2abf9e56c9",
     "generation": [
-      "make ARCH=x86 x86_64_defconfig",
-      "scripts/kconfig/merge_config.sh -m .config nagi-x86_64.config.fragment",
-      "make ARCH=x86 olddefconfig",
-      "make ARCH=x86 kernelrelease"
+      "make -C \"$source_root\" ARCH=x86 x86_64_defconfig",
+      "env KCONFIG_CONFIG=\"$source_root/.config\" \"$source_root/scripts/kconfig/merge_config.sh\" -m \"$source_root/.config\" \"$fragment\"",
+      "make -C \"$source_root\" ARCH=x86 olddefconfig",
+      "make -s -C \"$source_root\" ARCH=x86 kernelrelease"
     ],
     "required_symbols": {
       "CONFIG_BLK_DEV_INITRD": "y",
@@ -50,21 +51,54 @@
       "CONFIG_VIRTIO_BLK": "y",
       "CONFIG_EXT4_FS": "y",
       "CONFIG_DM_VERITY": "y",
+      "CONFIG_DRM_BOCHS": "y",
+      "CONFIG_DRM_FBDEV_EMULATION": "y",
+      "CONFIG_FB": "y",
+      "CONFIG_FB_CORE": "y",
+      "CONFIG_FB_DEVICE": "y",
       "CONFIG_SECURITY_LANDLOCK": "y",
       "CONFIG_LSM": "landlock,lockdown,yama,loadpin,safesetid,selinux,smack,tomoyo,apparmor,ipe,bpf",
       "CONFIG_NAMESPACES": "y",
-      "CONFIG_TMPFS": "y"
+      "CONFIG_TMPFS": "y",
+      "CONFIG_USER_NS": "y"
     },
-    "local_generation_environment": {
-      "host": "Darwin arm64",
-      "gnu_make": "4.4.1",
-      "host_compiler": "Apple clang 21.0.4",
-      "linker_for_kconfig_checks": "LLD 19.1.7"
+    "verified_generation_environment": {
+      "workflow": ".github/workflows/l11-4-kernel-6.18.65-gcc13.yml",
+      "workflow_run_id": "46266114822",
+      "workflow_run_attempt": 1,
+      "source_commit": "f7abbee2dc6041846e08e48968d99cdc89c19e1a",
+      "runner": "ubuntu-24.04",
+      "runner_image_version": "20261122.23.1",
+      "architecture": "x86_64",
+      "compiler_command": "x86_64-linux-gnu-gcc",
+      "compiler_version": "13.3.0",
+      "gcc_package_version": "13.3.0-6ubuntu2~24.04.1",
+      "gnu_make": "4.3",
+      "binutils_version": "2.42"
     },
-    "config_result": "kernelrelease reported 6.18.65; all 35 fragment entries resolved by olddefconfig"
+    "config_result": "kernelrelease reported 6.18.65; all 35 fragment entries exactly matched after GCC 13.3.0 olddefconfig; generated config SHA-256 7f91cc433a619aeb90ad3314f1cd7be5a29c3c6ba7e4dd21022f9e944cc5ef12"
+  },
+  "verified_build": {
+    "status": "success",
+    "workflow_run_id": "46266114822",
+    "workflow_run_attempt": 1,
+    "source_commit": "f7abbee2dc6041846e08e48968d99cdc89c19e1a",
+    "artifact_id": "15311693701",
+    "artifact_name": "linux-6.18.65-x86_64-gcc13-46266114822-1",
+    "artifact_size_bytes": 15845786,
+    "build_receipt_sha256": "bf9ecc751d4487e13afa3d3c64ae8772365eab3f4e242260bc684bfeb71795ef",
+    "toolchain_manifest_sha256": "54f7307e28fdda8119b7ad6e710b8f16d01e39c331b744652c8aeaae96b000b8",
+    "checksums_file_sha256": "a959c59adbc2e208dc6fe4bb18383acb748a15d65e1cb9b6905115a7a78c7418",
+    "bzimage_sha256": "e060d113779af47b1a03b3ac5a82d3faf654ecee9b36d1bd62233a348cacb55e",
+    "system_map_sha256": "df34dcf09ad1080b6a4de79c7c30bed82a7f048a4c40ad554a9e4f14e8beece4",
+    "module_count": 9,
+    "module_regular_file_count": 22,
+    "module_symlink_count_excluded": 1,
+    "qemu_started": false,
+    "linux_image_acceptance": false
   },
   "acceptance": {
-    "kernel_build_performed": false,
+    "kernel_build_performed": true,
     "qemu_started": false,
     "linux_image_acceptance": false
   }

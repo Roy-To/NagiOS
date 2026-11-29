@@ -422,7 +422,8 @@ mod linux_initial_login_c2;
     target_os = "linux",
     target_arch = "x86_64",
     feature = "desktop-login",
-    not(any(linux_dev_preview_smoke, nagi_release_build))
+    not(linux_dev_preview_smoke),
+    any(linux_task24_initial_login_runtime, nagi_release_build)
 ))]
 #[path = "../candidates/linux-broker-stage25/stage25/pid1_live_peer_supplier.rs"]
 pub(crate) mod pid1_live_peer_supplier;
@@ -432,7 +433,9 @@ pub(crate) mod pid1_live_peer_supplier;
     target_os = "linux",
     target_arch = "x86_64",
     feature = "desktop-login",
-    not(any(linux_dev_preview_smoke, nagi_release_build))
+    feature = "system-service-readiness",
+    not(linux_dev_preview_smoke),
+    any(linux_task24_initial_login_runtime, nagi_release_build)
 ))]
 #[path = "linux_task24_endpoint_launch.rs"]
 mod linux_task24_endpoint_launch;
@@ -552,6 +555,26 @@ pub(crate) fn run() -> ExitCode {
             wait_in_pid1(wait_for_pid1_os_event);
         }
     };
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        linux_boot_identity_runtime,
+        linux_task24_initial_login_runtime,
+        feature = "system-service-readiness",
+        nagi_release_build
+    ))]
+    if backend.boot_catalog.as_ref().is_some_and(|inputs| {
+        inputs.catalog.descriptor().package_id() == linux_c3_boot_launch::TASK24_IDENTITY_PACKAGE_ID
+    }) {
+        match ReleaseIdentityData::mount() {
+            Ok(data) => backend.release_identity_data = Some(data),
+            Err(reason) => {
+                linux_mount_prerequisites::report_data_failure(reason);
+                wait_in_pid1(wait_for_pid1_os_event);
+            }
+        }
+    }
 
     #[cfg(all(
         target_os = "linux",
@@ -9279,6 +9302,56 @@ struct PackageStoreDirectoryInput {
     expected_owner_uid: u32,
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    linux_boot_identity_runtime,
+    linux_task24_initial_login_runtime,
+    feature = "system-service-readiness",
+    nagi_release_build
+))]
+struct ReleaseIdentityData {
+    // The AppStorageOwners' root FD must close before the mount owner drops.
+    storage: crate::profile_volume_notes_owner::AppStorageOwners,
+    _mount: linux_mount_prerequisites::ReleaseDataMountOwner,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    linux_boot_identity_runtime,
+    linux_task24_initial_login_runtime,
+    feature = "system-service-readiness",
+    nagi_release_build
+))]
+impl ReleaseIdentityData {
+    fn mount() -> Result<Self, &'static str> {
+        use nagi_data_boot_selection::{DataBootSelection, MAX_CONFIG_BYTES};
+        use std::io::Read as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open("/nagi-data-selection.signed")
+            .map_err(|_| "data_selection_unavailable")?;
+        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            return Err("data_selection_unavailable");
+        }
+        let mut bytes = Vec::new();
+        file.take((MAX_CONFIG_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "data_selection_unavailable")?;
+        let selection = DataBootSelection::verify_release(&bytes)
+            .map_err(|_| "data_selection_verification_failed")?;
+        let (mount, root) = linux_mount_prerequisites::mount_release_data(&selection)?;
+        Ok(Self {
+            storage: crate::profile_volume_notes_owner::pending_with_verified_data_root(root),
+            _mount: mount,
+        })
+    }
+}
+
 #[cfg(unix)]
 impl PackageStoreDirectoryInput {
     fn new(directory: std::fs::File, expected_owner_uid: u32) -> Self {
@@ -9304,6 +9377,15 @@ struct UnconnectedBackend {
         not(any(linux_dev_preview_smoke, nagi_release_build))
     ))]
     identity_data: Option<linux_mount_prerequisites::data_mount_owner::DevelopmentIdentityData>,
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        linux_boot_identity_runtime,
+        linux_task24_initial_login_runtime,
+        feature = "system-service-readiness",
+        nagi_release_build
+    ))]
+    release_identity_data: Option<ReleaseIdentityData>,
     #[cfg(test)]
     wait_calls: usize,
 }
@@ -9325,6 +9407,15 @@ impl UnconnectedBackend {
                 not(any(linux_dev_preview_smoke, nagi_release_build))
             ))]
             identity_data: None,
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                linux_boot_identity_runtime,
+                linux_task24_initial_login_runtime,
+                feature = "system-service-readiness",
+                nagi_release_build
+            ))]
+            release_identity_data: None,
             #[cfg(test)]
             wait_calls: 0,
         }
@@ -9405,10 +9496,10 @@ impl InitBackend for UnconnectedBackend {
                 target_os = "linux",
                 target_arch = "x86_64",
                 linux_task24_owner_co_location,
-                linux_task24_initial_login_runtime,
                 feature = "desktop-login",
                 feature = "system-service-readiness",
-                not(any(linux_dev_preview_smoke, nagi_release_build))
+                not(linux_dev_preview_smoke),
+                any(linux_task24_initial_login_runtime, nagi_release_build)
             ))]
             let trusted_key = trusted_key
                 .map(linux_task24_endpoint_launch::identity_listener::pin_boot_package_key)
@@ -9433,10 +9524,10 @@ impl InitBackend for UnconnectedBackend {
                 target_os = "linux",
                 target_arch = "x86_64",
                 linux_task24_owner_co_location,
-                linux_task24_initial_login_runtime,
                 feature = "desktop-login",
                 feature = "system-service-readiness",
-                not(any(linux_dev_preview_smoke, nagi_release_build))
+                not(linux_dev_preview_smoke),
+                any(linux_task24_initial_login_runtime, nagi_release_build)
             ))]
             let package_owner = std::sync::Arc::new(package_owner);
             #[cfg(all(target_os = "linux", not(linux_dev_preview_smoke)))]
@@ -9488,6 +9579,22 @@ impl InitBackend for UnconnectedBackend {
                 } else {
                     None
                 };
+                #[cfg(all(
+                    linux_task24_owner_co_location,
+                    target_arch = "x86_64",
+                    feature = "desktop-login",
+                    feature = "system-service-readiness",
+                    nagi_release_build
+                ))]
+                let _login_run = if inputs.catalog.descriptor().package_id()
+                    == linux_c3_boot_launch::TASK24_IDENTITY_PACKAGE_ID
+                {
+                    Some(std::sync::Arc::new(
+                        linux_task24_endpoint_launch::BootLoginRun::begin(inputs)?,
+                    ))
+                } else {
+                    None
+                };
                 let catalog = &inputs.catalog;
                 let descriptor = catalog.descriptor();
                 let report = linux_boot_package_inputs::LinuxBootArtifactPreflight::new()
@@ -9533,10 +9640,10 @@ impl InitBackend for UnconnectedBackend {
                         target_os = "linux",
                         target_arch = "x86_64",
                         linux_task24_owner_co_location,
-                        linux_task24_initial_login_runtime,
                         feature = "desktop-login",
                         feature = "system-service-readiness",
-                        not(any(linux_dev_preview_smoke, nagi_release_build))
+                        not(linux_dev_preview_smoke),
+                        any(linux_task24_initial_login_runtime, nagi_release_build)
                     ))]
                     let mut pending_identity = _login_run
                         .as_ref()
@@ -9558,10 +9665,10 @@ impl InitBackend for UnconnectedBackend {
                         target_os = "linux",
                         target_arch = "x86_64",
                         linux_task24_owner_co_location,
-                        linux_task24_initial_login_runtime,
                         feature = "desktop-login",
                         feature = "system-service-readiness",
-                        not(any(linux_dev_preview_smoke, nagi_release_build))
+                        not(linux_dev_preview_smoke),
+                        any(linux_task24_initial_login_runtime, nagi_release_build)
                     ))]
                     let identity_arguments = pending_identity
                         .as_ref()
@@ -9572,10 +9679,10 @@ impl InitBackend for UnconnectedBackend {
                         target_os = "linux",
                         target_arch = "x86_64",
                         linux_task24_owner_co_location,
-                        linux_task24_initial_login_runtime,
                         feature = "desktop-login",
                         feature = "system-service-readiness",
-                        not(any(linux_dev_preview_smoke, nagi_release_build))
+                        not(linux_dev_preview_smoke),
+                        any(linux_task24_initial_login_runtime, nagi_release_build)
                     ))]
                     let arguments = identity_arguments
                         .as_ref()
@@ -9585,10 +9692,10 @@ impl InitBackend for UnconnectedBackend {
                         target_os = "linux",
                         target_arch = "x86_64",
                         linux_task24_owner_co_location,
-                        linux_task24_initial_login_runtime,
                         feature = "desktop-login",
                         feature = "system-service-readiness",
-                        not(any(linux_dev_preview_smoke, nagi_release_build))
+                        not(linux_dev_preview_smoke),
+                        any(linux_task24_initial_login_runtime, nagi_release_build)
                     ))]
                     let identity_listener = pending_identity.as_mut().map(|pending| {
                         linux_c3_boot_launch::IdentityListenerHandoff {
@@ -9602,10 +9709,10 @@ impl InitBackend for UnconnectedBackend {
                             target_os = "linux",
                             target_arch = "x86_64",
                             linux_task24_owner_co_location,
-                            linux_task24_initial_login_runtime,
                             feature = "desktop-login",
                             feature = "system-service-readiness",
-                            not(any(linux_dev_preview_smoke, nagi_release_build))
+                            not(linux_dev_preview_smoke),
+                            any(linux_task24_initial_login_runtime, nagi_release_build)
                         ))
                     ))]
                     let identity_listener = None;
@@ -9640,6 +9747,61 @@ impl InitBackend for UnconnectedBackend {
                     };
                     #[cfg(nagi_release_build)]
                     let task24_data_root = None;
+                    #[cfg(all(
+                        nagi_release_build,
+                        linux_boot_identity_runtime,
+                        linux_task24_initial_login_runtime,
+                        feature = "system-service-readiness"
+                    ))]
+                    if descriptor.package_id() == linux_c3_boot_launch::TASK24_IDENTITY_PACKAGE_ID {
+                        let data = self
+                            .release_identity_data
+                            .as_ref()
+                            .ok_or(BackendError::Unavailable)?
+                            .storage
+                            .verified_boot_volume()
+                            .map_err(|_| BackendError::Unavailable)?;
+                        let listener = identity_listener.ok_or(BackendError::IdentityRejected)?;
+                        let authenticated =
+                            linux_c3_boot_launch::authenticate_verified_identity_boot_service(
+                                &package_store,
+                                catalog,
+                                &report,
+                                package,
+                                data,
+                                listener,
+                            )
+                            .map_err(|error| {
+                                pid1_log!(
+                                    "nagi-init: release Identity authentication rejected ({error})"
+                                );
+                                BackendError::IdentityRejected
+                            })?;
+                        let recovery = (|| {
+                            let mut runtime = authenticated
+                                .recover_verified_identity_data(&inputs.recovery_catalog)?;
+                            runtime.verify_continuing_admission()?;
+                            Ok::<_, linux_c3_boot_launch::linux_c1_boot_recovery::BootIdentityRecoveryError>(runtime)
+                        })();
+                        match recovery {
+                            Ok(_runtime) => {
+                                pid1_log!("nagi-init: release Identity recovery and live C3 continuation verified");
+                                wait_in_pid1(wait_for_pid1_os_event);
+                            }
+                            Err(error) => {
+                                pid1_log!(
+                                    "nagi-init: release Identity recovery rejected ({error:?})"
+                                );
+                            }
+                        }
+                        authenticated.retire().map_err(|error| {
+                            pid1_log!(
+                                "nagi-init: release Identity retirement unavailable ({error})"
+                            );
+                            BackendError::Unavailable
+                        })?;
+                        return Err(BackendError::IdentityRejected);
+                    }
                     let authenticated = linux_c3_boot_launch::authenticate_boot_service(
                         &package_store,
                         catalog,
