@@ -143,7 +143,9 @@ jobs:
           export CODEC_CANDIDATE_TMP
           cargo test --workspace --locked -- "${host_args[@]}"
       - name: Test Notes surface adapter
-        run: cargo test --manifest-path user/nagi-notes/Cargo.toml --locked
+        run: |
+          cargo fmt --manifest-path user/nagi-notes/Cargo.toml -- --check
+          cargo test --manifest-path user/nagi-notes/Cargo.toml --locked
       - name: Required Linux PID1 lifecycle tests in diskless QEMU
         run: |
           mkdir -p out/logs/linux-pid1-inputs
