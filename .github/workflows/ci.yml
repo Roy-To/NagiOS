@@ -136,7 +136,7 @@ jobs:
           # These exact cases require real clone3, root-owned markers, or privileged mounts.
           # The next required step runs every listed case in a diskless guest.
           mapfile -t guest_only < <(python3 -c 'import json; from pathlib import Path; print(*json.loads(Path("tools/linux-boot/live_pid1_ci_tests.json").read_text()), sep=chr(10))')
-          test "${#guest_only[@]}" -eq 26
+          test "${#guest_only[@]}" -eq 32
           host_args=(--exact)
           for test_name in "${guest_only[@]}"; do host_args+=(--skip "$test_name"); done
           CODEC_CANDIDATE_TMP=$(mktemp -d "$RUNNER_TEMP/nagi-notes-codec.XXXXXX")
@@ -347,6 +347,16 @@ jobs:
         run: |
           rustup toolchain install nightly-2025-08-01 --profile minimal
           rustup target add --toolchain nightly-2025-08-01 x86_64-unknown-linux-musl
+      - name: Run release-only C2 Identity listener binding regression
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/task24-identity-listener-release-target
+          RUSTFLAGS: --cfg linux_task24_initial_login_runtime
+        run: |
+          cargo +nightly-2025-08-01 fetch --manifest-path user/nagi-init/Cargo.toml --locked --target x86_64-unknown-linux-gnu
+          cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --release --target x86_64-unknown-linux-gnu --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session \
+            --bin nagi-init -- --exact linux_init::linux_c3_boot_launch::identity_package_profile_tests::c3_identity_package_binding_is_profile_scoped
       - name: Regression tests for Task24 release gate validation
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/linux-boot -p 'test_task24_release_gate.py' -v
       - name: Test owner-side signing with disposable keys
