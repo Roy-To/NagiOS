@@ -73,7 +73,50 @@ pub(in crate::linux_init) struct SelectedBootIdentityRuntime<'boot, 'package> {
     receipt: C3DurableSlotReceipt,
 }
 
+#[cfg(all(nagi_release_build, linux_task24_initial_login_runtime))]
+fn recover_after_current_boot_live_receipt<R>(
+    require_receipt: impl FnOnce() -> io::Result<()>,
+    recover_from_verified_data: impl FnOnce() -> Result<R, BootIdentityRecoveryError>,
+) -> Result<R, BootIdentityRecoveryError> {
+    require_receipt().map_err(BootIdentityRecoveryError::LiveEffect)?;
+    recover_from_verified_data()
+}
+
+#[cfg(all(test, nagi_release_build, linux_task24_initial_login_runtime))]
+pub(in crate::linux_init) fn recover_after_current_boot_live_receipt_for_test(
+    require_receipt: impl FnOnce() -> io::Result<()>,
+    recover_from_verified_data: impl FnOnce() -> Result<(), BootIdentityRecoveryError>,
+) -> Result<(), BootIdentityRecoveryError> {
+    recover_after_current_boot_live_receipt(require_receipt, recover_from_verified_data)
+}
+
 impl<'package> AuthenticatedBootService<'package> {
+    #[cfg(all(nagi_release_build, linux_task24_initial_login_runtime))]
+    pub(in crate::linux_init) fn recover_verified_identity_data<'boot>(
+        &'boot self,
+        catalog: &VerifiedRecoveryBootCatalog,
+    ) -> Result<SelectedBootIdentityRuntime<'boot, 'package>, BootIdentityRecoveryError> {
+        recover_after_current_boot_live_receipt(
+            || {
+                self.owner
+                    .c3
+                    .require_current_boot_live_receipt(self.recovery_scope(), &self.proof)
+            },
+            || {
+                let data = self.verified_identity_data.as_ref().ok_or_else(|| {
+                    BootIdentityRecoveryError::Data(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "C3 authenticated boot did not retain its verified Identity Data root",
+                    ))
+                })?;
+                let (accounts, snapshots) = data
+                    .verified_identity_paths()
+                    .map_err(BootIdentityRecoveryError::Data)?;
+                self.recover_selected_identity_data_inner(catalog, data, snapshots, accounts)
+            },
+        )
+    }
+
     #[cfg(not(nagi_release_build))]
     pub(in crate::linux_init) fn recover_selected_identity_data<'boot>(
         &'boot self,
@@ -85,23 +128,6 @@ impl<'package> AuthenticatedBootService<'package> {
         self.recover_selected_identity_data_inner(catalog, data, snapshot_path, account_path)
     }
 
-    #[cfg(all(nagi_release_build, linux_task24_initial_login_runtime))]
-    pub(in crate::linux_init) fn recover_verified_identity_data<'boot>(
-        &'boot self,
-        catalog: &VerifiedRecoveryBootCatalog,
-    ) -> Result<SelectedBootIdentityRuntime<'boot, 'package>, BootIdentityRecoveryError> {
-        let data = self.verified_identity_data.as_ref().ok_or_else(|| {
-            BootIdentityRecoveryError::Data(io::Error::new(
-                io::ErrorKind::NotFound,
-                "C3 authenticated boot did not retain its verified Identity Data root",
-            ))
-        })?;
-        let (accounts, snapshots) = data
-            .verified_identity_paths()
-            .map_err(BootIdentityRecoveryError::Data)?;
-        self.recover_selected_identity_data_inner(catalog, data, snapshots, accounts)
-    }
-
     fn recover_selected_identity_data_inner<'boot>(
         &'boot self,
         catalog: &VerifiedRecoveryBootCatalog,
@@ -111,11 +137,12 @@ impl<'package> AuthenticatedBootService<'package> {
     ) -> Result<SelectedBootIdentityRuntime<'boot, 'package>, BootIdentityRecoveryError> {
         let principal = seal_boot_service_principal(self, catalog)
             .map_err(BootIdentityRecoveryError::Principal)?;
+        let previous = previous_identity_terminal(self)?;
         let (store, mut verifier) = open_boot_identity(data, snapshot_path, account_path)
             .map_err(BootIdentityRecoveryError::Data)?;
         let (mut identity, mut event_reader) =
             c1_linux_boot_identity_service_from_store(store, &principal);
-        if let Some(previous) = previous_identity_terminal(self)? {
+        if let Some(previous) = previous {
             // C1's terminal write may report OutcomeUnknown after a durable
             // rename. Preserve this exact C3 receipt across one same-Data
             // reopen so C1 can read back and C3 can revalidate before retry.
@@ -1364,16 +1391,26 @@ impl C1PreviousBootTerminalGate for BootPreviousBootTerminalGate<'_, '_, '_> {
 fn previous_identity_terminal(
     boot: &AuthenticatedBootService<'_>,
 ) -> Result<Option<PreviousIdentityTerminal>, BootIdentityRecoveryError> {
-    let current_scope = boot.recovery_scope();
+    validate_previous_identity_terminal(
+        boot.lifecycle.previous_identity_terminal.as_ref(),
+        boot.lifecycle.slot.c3_launch_generation(),
+        boot.recovery_scope(),
+    )
+}
+
+fn validate_previous_identity_terminal(
+    previous: Option<&PreviousIdentityTerminal>,
+    reserved_generation: std::num::NonZeroU64,
+    current_scope: &dyn SystemServiceRecoveryAdmissionScope,
+) -> Result<Option<PreviousIdentityTerminal>, BootIdentityRecoveryError> {
     let current_generation = current_scope.c3_launch_generation();
-    if boot.lifecycle.slot.c3_launch_generation() != current_scope.c3_launch_generation() {
+    if reserved_generation != current_generation {
         return Err(BootIdentityRecoveryError::LiveEffect(io::Error::new(
             io::ErrorKind::InvalidData,
             "C3 current scope differs from its reserved boot generation",
         )));
     }
 
-    let previous = boot.lifecycle.previous_identity_terminal.as_ref();
     let catalog = previous.map(PreviousIdentityTerminal::service_and_catalog);
     super::validate_previous_launch_catalog(
         catalog,
@@ -1393,6 +1430,20 @@ fn previous_identity_terminal(
             PreviousIdentityTerminal::PriorBootCleared(clear) => clear.has_c1_claim(),
         })
         .cloned())
+}
+
+#[cfg(all(test, nagi_release_build, linux_task24_initial_login_runtime))]
+pub(in crate::linux_init) fn validate_previous_identity_terminal_for_test(
+    clear: Option<PriorBootClear>,
+    normal_exit: Option<C3DurableNormalExitReceipt>,
+    reserved_generation: std::num::NonZeroU64,
+    current_scope: &dyn SystemServiceRecoveryAdmissionScope,
+) -> Result<bool, BootIdentityRecoveryError> {
+    let previous = clear
+        .map(PreviousIdentityTerminal::PriorBootCleared)
+        .or_else(|| normal_exit.map(PreviousIdentityTerminal::NormalExit));
+    validate_previous_identity_terminal(previous.as_ref(), reserved_generation, current_scope)
+        .map(|receipt| receipt.is_some())
 }
 
 fn ensure_normal_exit_deadline(deadline: std::time::Instant) -> io::Result<()> {
@@ -1478,7 +1529,7 @@ where
     adapter
         .consume_previous_launch_terminal_receipt(terminal)
         .map_err(|_| PreviousLaunchReconcileAttempt::RetryAfterReopen)?;
-    #[cfg(linux_task24_initial_login_runtime)]
+    #[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
     match previous {
         PreviousIdentityTerminal::NormalExit(receipt) => log_task24_c3_normal_exit_receipt(
             "NAGI_DEV_TASK24_PREVIOUS_IDENTITY_TERMINAL_CONSUMED",
@@ -1611,7 +1662,7 @@ where
 
 /// Open the actual C1 snapshot store and retain the verifier on the same
 /// owner-selected Data volume. Both relative paths come from the boot owner.
-pub(super) fn open_boot_identity(
+fn open_boot_identity(
     data: &BootVolumeInput,
     snapshot_path: &Path,
     account_path: &Path,

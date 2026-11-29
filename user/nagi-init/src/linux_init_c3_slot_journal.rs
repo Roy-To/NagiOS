@@ -1863,6 +1863,49 @@ impl C3SlotJournal {
         self.readback_with_timeout(DEFAULT_JOURNAL_LOCK_WAIT)
     }
 
+    /// Read the completed Live transition for this boot's exact launch.
+    /// An intent or reservation cannot stand in for a committed receipt.
+    #[cfg(any(nagi_release_build, test))]
+    pub(super) fn read_current_boot_live_receipt(
+        &self,
+        scope: &RecoveryScopeSnapshot,
+        process_id: u32,
+        launch_operation: NonZeroU64,
+    ) -> Result<C3DurableSlotReceipt, C3SlotJournalError> {
+        self.read_live_receipt_for_boot(scope, process_id, launch_operation, linux_boot_id()?)
+    }
+
+    #[cfg(any(nagi_release_build, test))]
+    fn read_live_receipt_for_boot(
+        &self,
+        scope: &RecoveryScopeSnapshot,
+        process_id: u32,
+        launch_operation: NonZeroU64,
+        boot: BootId,
+    ) -> Result<C3DurableSlotReceipt, C3SlotJournalError> {
+        let _lock = self.lock_exclusive()?;
+        let scan = scan_journal(&self.path, &self.service_id, None)
+            .map_err(|_| C3SlotJournalError::Unknown)?;
+        if scan.pending.is_some() || scan.reservation.is_some() {
+            return Err(C3SlotJournalError::Unknown);
+        }
+        let record = scan.current.as_ref().ok_or(C3SlotJournalError::Unknown)?;
+        let row = &record.row;
+        if record.boot_id != Some(boot)
+            || row.state != C3SlotState::Live
+            || row.scope_snapshot.as_ref() != Some(scope)
+            || row.operation_id != launch_operation.get()
+            || !row.launch_evidence.is_some_and(|evidence| {
+                !evidence.is_normal_exit()
+                    && evidence.process_id() == process_id
+                    && evidence.launch_operation_id() == launch_operation
+            })
+        {
+            return Err(C3SlotJournalError::Rejected);
+        }
+        C3DurableSlotReceipt::from_completed_readback(record)
+    }
+
     pub(super) fn readback_with_timeout(&self, lock_wait: Duration) -> C3SlotJournalReadback {
         let Ok(_lock) = self.lock_exclusive_with_timeout(lock_wait) else {
             return C3SlotJournalReadback::Unknown;
@@ -3903,6 +3946,184 @@ mod tests {
         assert_eq!(receipt.service_id(), SERVICE_ID);
         assert_eq!(receipt.catalog_generation(), nonzero(1));
         assert_eq!(receipt.scope_binding_digest(), expected_digest);
+    }
+
+    #[test]
+    fn c3_boot_live_receipt_rejects_missing_and_mismatched_recovery_inputs() {
+        let directory = TestDirectory::new();
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        let scope = scope_snapshot(1);
+        let recovery_reached = std::cell::Cell::new(0);
+        let try_recovery = |scope: &RecoveryScopeSnapshot, process_id, operation| {
+            journal
+                .read_current_boot_live_receipt(scope, process_id, operation)
+                .inspect(|_| {
+                    recovery_reached.set(recovery_reached.get() + 1);
+                })
+        };
+
+        assert!(try_recovery(&scope, 4107, nonzero(1)).is_err());
+        let launch = reserved_live_launch(&journal, 1, || Ok(())).unwrap();
+        let operation = launch.operation_id();
+        let mut other_boot = super::linux_boot_id().unwrap();
+        other_boot[0] ^= 1;
+        assert!(journal
+            .read_live_receipt_for_boot(&scope, 4107, operation, other_boot)
+            .is_err());
+        assert!(try_recovery(&scope_snapshot(2), 4107, operation).is_err());
+        assert!(try_recovery(&scope, 4108, operation).is_err());
+        assert!(try_recovery(&scope, 4107, nonzero(operation.get() + 1)).is_err());
+        assert_eq!(recovery_reached.get(), 0);
+
+        let receipt = try_recovery(&scope, 4107, operation).unwrap();
+        assert_eq!(receipt.state(), C3SlotState::Live);
+        assert_eq!(recovery_reached.get(), 1);
+    }
+
+    #[cfg(all(
+        nagi_release_build,
+        linux_boot_identity_runtime,
+        linux_task24_initial_login_runtime
+    ))]
+    #[test]
+    fn release_identity_recovery_stops_before_store_without_exact_live_receipt() {
+        use crate::linux_init::linux_c3_boot_launch::linux_c1_boot_recovery::{
+            recover_after_current_boot_live_receipt_for_test, BootIdentityRecoveryError,
+        };
+        use crate::linux_init::linux_init_c3_system_service_owner::c3_journal_io_error;
+        use std::cell::Cell;
+
+        let directory = TestDirectory::new();
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        let scope = scope_snapshot(1);
+        let store_open_attempts = Cell::new(0);
+        let recover = |scope, process_id, operation| {
+            recover_after_current_boot_live_receipt_for_test(
+                || {
+                    journal
+                        .read_current_boot_live_receipt(scope, process_id, operation)
+                        .map(|_| ())
+                        .map_err(c3_journal_io_error)
+                },
+                || {
+                    store_open_attempts.set(store_open_attempts.get() + 1);
+                    Ok(())
+                },
+            )
+        };
+        let assert_rejected = |result, expected| {
+            let Err(BootIdentityRecoveryError::LiveEffect(error)) = result else {
+                panic!("release recovery did not reject the C3 receipt: {result:?}");
+            };
+            assert_eq!(error.kind(), expected);
+            assert_eq!(store_open_attempts.get(), 0);
+        };
+
+        assert_rejected(recover(&scope, 4107, nonzero(1)), io::ErrorKind::Other);
+        let launch = reserved_live_launch(&journal, 1, || Ok(())).unwrap();
+        let operation = launch.operation_id();
+        let other_scope = scope_snapshot(2);
+        assert_rejected(
+            recover(&other_scope, 4107, operation),
+            io::ErrorKind::PermissionDenied,
+        );
+        assert_rejected(
+            recover(&scope, 4108, operation),
+            io::ErrorKind::PermissionDenied,
+        );
+        assert_rejected(
+            recover(&scope, 4107, nonzero(operation.get() + 1)),
+            io::ErrorKind::PermissionDenied,
+        );
+        recover(&scope, 4107, operation).unwrap();
+        assert_eq!(store_open_attempts.get(), 1);
+    }
+
+    #[cfg(all(
+        nagi_release_build,
+        linux_boot_identity_runtime,
+        linux_task24_initial_login_runtime
+    ))]
+    #[test]
+    fn release_identity_previous_terminal_requires_exact_catalog_and_successor() {
+        use crate::linux_init::linux_c3_boot_launch::linux_c1_boot_recovery::{
+            validate_previous_identity_terminal_for_test, BootIdentityRecoveryError,
+        };
+
+        let directory = TestDirectory::new();
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        let validate = |journal: &C3SlotJournal, reserved, scope: &RecoveryScopeSnapshot| {
+            let clear = journal.latest_prior_boot_clear().unwrap();
+            let normal_exit = clear
+                .is_none()
+                .then(|| journal.latest_normal_exit_scope_snapshot().unwrap())
+                .flatten();
+            validate_previous_identity_terminal_for_test(clear, normal_exit, reserved, scope)
+        };
+        let assert_terminal_mismatch = |result| {
+            let Err(BootIdentityRecoveryError::LiveEffect(error)) = result else {
+                panic!("release accepted mismatched previous terminal: {result:?}");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        };
+
+        assert!(!validate(&journal, nonzero(1), &scope_snapshot(1)).unwrap());
+        assert_terminal_mismatch(validate(&journal, nonzero(2), &scope_snapshot(2)));
+
+        let scope = scope_snapshot(1);
+        let live = reserved_live_launch(&journal, 1, || Ok(())).unwrap();
+        let claim = C1RecoveryOperationCorrelation::new(nonzero(77), scope.binding_digest);
+        journal
+            .with_c1_correlated_live_receipt(
+                scope.catalog_generation,
+                scope.c3_launch_generation,
+                &scope.binding_digest,
+                claim,
+                || Ok(()),
+            )
+            .unwrap();
+        journal
+            .record_normal_exit_after_reap(
+                scope.catalog_generation,
+                scope.c3_launch_generation,
+                scope.binding_digest,
+                live.operation_id(),
+                4107,
+                claim,
+                None,
+                || Ok(()),
+            )
+            .unwrap();
+        assert!(validate(&journal, nonzero(2), &scope_snapshot(2)).unwrap());
+        assert_terminal_mismatch(validate(&journal, nonzero(3), &scope_snapshot(3)));
+        assert_terminal_mismatch(validate(&journal, nonzero(3), &scope_snapshot(2)));
+        let mut wrong_catalog = scope_snapshot(2);
+        wrong_catalog.catalog_generation = nonzero(2);
+        wrong_catalog.binding_digest = wrong_catalog.canonical_digest();
+        assert_terminal_mismatch(validate(&journal, nonzero(2), &wrong_catalog));
+        let mut wrong_service = scope_snapshot(2);
+        wrong_service.service_id = "org.nagi.wrong-service".to_owned();
+        wrong_service.binding_digest = wrong_service.canonical_digest();
+        assert_terminal_mismatch(validate(&journal, nonzero(2), &wrong_service));
+
+        let directory = TestDirectory::new();
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        reserved_live_launch(&journal, 1, || Ok(())).unwrap();
+        let mut next_boot = super::linux_boot_id().unwrap();
+        next_boot[0] ^= 1;
+        if next_boot == [0; 16] {
+            next_boot[1] = 1;
+        }
+        journal
+            .readback_for_fresh_owner_with(|| Ok(next_boot))
+            .unwrap();
+        let clear = journal.latest_prior_boot_clear().unwrap().unwrap();
+        assert!(!clear.has_c1_claim());
+        assert!(!validate(&journal, nonzero(3), &scope_snapshot(3)).unwrap());
+        assert_terminal_mismatch(validate(&journal, nonzero(2), &scope_snapshot(2)));
+        wrong_catalog.c3_launch_generation = nonzero(3);
+        wrong_catalog.binding_digest = wrong_catalog.canonical_digest();
+        assert_terminal_mismatch(validate(&journal, nonzero(3), &wrong_catalog));
     }
 
     #[test]

@@ -414,6 +414,7 @@ name = "nagi-files"
 version = "0.1.0"
 dependencies = [
  "cap-std",
+ "nagi-desktop-surface-contract",
  "nagi-identity-session",
  "nagi-profile-volume-notes-owner",
  "nagi-ui",

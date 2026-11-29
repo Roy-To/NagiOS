@@ -1809,6 +1809,48 @@ impl LinuxC3SystemServiceSlotOwner {
         Ok(entry.launch_record.process_identity())
     }
 
+    #[cfg(nagi_release_build)]
+    pub(super) fn require_current_boot_live_receipt(
+        &self,
+        scope: &dyn SystemServiceRecoveryAdmissionScope,
+        proof: &SystemServiceEndpointOwnerProof,
+    ) -> io::Result<()> {
+        let snapshot = capture_scope(scope)?;
+        let state = self.lock_state()?;
+        let entry = current_launch(&state)?
+            .ok_or_else(|| permission_denied("system-service slot has no current launch"))?;
+        validate_entry_scope(
+            entry,
+            scope,
+            &snapshot,
+            scope_data_address(scope),
+            &self.service_id,
+        )?;
+        if entry.state != LaunchState::Running
+            || proof.launch_generation() != snapshot.c3_launch_generation
+            || !entry
+                .launch_record
+                .process_identity()
+                .same_instance(&proof.process_identity())
+            || !proof.is_live()?
+        {
+            return Err(permission_denied(
+                "C3 boot receipt requires the exact live child",
+            ));
+        }
+        let journal = state
+            .durable_journal
+            .as_ref()
+            .ok_or_else(|| permission_denied("C3 boot receipt requires a durable journal"))?;
+        let launch_operation = entry
+            .launch_instance_id
+            .ok_or_else(|| permission_denied("C3 boot receipt requires a durable launch ID"))?;
+        journal
+            .read_current_boot_live_receipt(&snapshot, proof.process_id(), launch_operation)
+            .map_err(c3_journal_io_error)?;
+        Ok(())
+    }
+
     /// Borrow the real C3 endpoint nondelegation attestation only for the
     /// current, unreaped clone3 process and exact A admission. The owner uses
     /// `try_lock`, checks the live pidfd without waiting, and keeps the slot
@@ -3339,7 +3381,7 @@ fn exact_durable_receipt(
         && receipt.state() == state
 }
 
-fn c3_journal_io_error(error: C3SlotJournalError) -> io::Error {
+pub(super) fn c3_journal_io_error(error: C3SlotJournalError) -> io::Error {
     let (kind, message) = match error {
         C3SlotJournalError::InvalidInput => (
             io::ErrorKind::InvalidInput,

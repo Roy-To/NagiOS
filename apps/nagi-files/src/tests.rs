@@ -875,6 +875,62 @@ fn files_component_lists_opens_and_draws_a_sandbox_provider_selection() {
 }
 
 #[test]
+fn files_component_selects_the_resource_under_its_drawn_pointer_row() {
+    let target = Location::parse("report.txt").unwrap();
+    let mut provider = InMemoryProvider::new();
+    let entry = provider.insert_file(&target, b"report").unwrap();
+    let mut component = FilesComponent::new(
+        FilesService::new(provider, full_capabilities()),
+        Location::root(),
+    );
+    component.refresh().unwrap();
+    let bounds = FilesCanvasRect::new(0, 0, 640, 360);
+    let mut canvas = FilesComponentCanvas::default();
+    component.draw(&mut canvas, bounds, "This folder is empty.", Locale::EnUs);
+    let (row_text, text_bounds) = canvas
+        .texts
+        .iter()
+        .zip(&canvas.text_bounds)
+        .find(|(text, _)| text.contains("F: report.txt"))
+        .expect("visible Files resource row is drawn");
+    assert_eq!(row_text, "F: report.txt");
+
+    assert_eq!(
+        component
+            .select_resource_at(bounds, text_bounds.x, text_bounds.y + 1)
+            .unwrap(),
+        Some(entry.id)
+    );
+    assert_eq!(
+        component
+            .state()
+            .selected
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![entry.id]
+    );
+    assert_eq!(component.state().focused, Some(entry.id));
+    assert_eq!(
+        component
+            .state()
+            .layout()
+            .inspector
+            .as_ref()
+            .map(|item| item.id),
+        Some(entry.id)
+    );
+
+    assert_eq!(
+        component
+            .select_resource_at(bounds, text_bounds.x - 5, text_bounds.y + 1)
+            .unwrap(),
+        None
+    );
+    assert_eq!(component.state().focused, Some(entry.id));
+}
+
+#[test]
 fn files_component_selects_explicit_resource_id_after_refresh_before_open() {
     const CONTENTS: &[u8] = b"open the explicitly selected resource after refresh";
     let temp = TempSandbox::new();

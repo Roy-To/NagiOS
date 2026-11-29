@@ -354,16 +354,24 @@ jobs:
         run: |
           rustup toolchain install nightly-2025-08-01 --profile minimal
           rustup target add --toolchain nightly-2025-08-01 x86_64-unknown-linux-musl
-      - name: Run release-only C2 Identity listener binding regression
+      - name: Run release Identity listener and C3 boot receipt regressions
+        shell: bash
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/task24-identity-listener-release-target
-          RUSTFLAGS: --cfg linux_task24_initial_login_runtime
+          RUSTFLAGS: --cfg linux_boot_identity_runtime --cfg linux_task24_initial_login_runtime
         run: |
+          recovery_test=linux_init::linux_init_c3_slot_journal::tests::release_identity_recovery_stops_before_store_without_exact_live_receipt
+          prior_terminal_test=linux_init::linux_init_c3_slot_journal::tests::release_identity_previous_terminal_requires_exact_catalog_and_successor
           cargo +nightly-2025-08-01 fetch --manifest-path user/nagi-init/Cargo.toml --locked --target x86_64-unknown-linux-gnu
           cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
             --locked --offline --release --target x86_64-unknown-linux-gnu --no-default-features \
             --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session \
-            --bin nagi-init -- --exact linux_init::linux_c3_boot_launch::identity_package_profile_tests::c3_identity_package_binding_is_profile_scoped
+            --bin nagi-init -- --exact \
+            linux_init::linux_c3_boot_launch::identity_package_profile_tests::c3_identity_package_binding_is_profile_scoped \
+            linux_init::linux_init_c3_slot_journal::tests::c3_boot_live_receipt_rejects_missing_and_mismatched_recovery_inputs \
+            "$recovery_test" "$prior_terminal_test" | tee "$RUNNER_TEMP/release-identity-regressions.log"
+          grep -Fx "test $recovery_test ... ok" "$RUNNER_TEMP/release-identity-regressions.log"
+          grep -Fx "test $prior_terminal_test ... ok" "$RUNNER_TEMP/release-identity-regressions.log"
       - name: Regression tests for Task24 release gate validation
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/linux-boot -p 'test_task24_release_gate.py' -v
       - name: Test owner-side signing with disposable keys
