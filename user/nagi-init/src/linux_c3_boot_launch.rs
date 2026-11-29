@@ -816,12 +816,7 @@ fn authenticate_boot_service_inner<'package>(
     let has_identity_listener = identity_listener.is_some();
     #[cfg(not(feature = "system-service-readiness"))]
     let has_identity_listener = false;
-    if (catalog.descriptor().package_id() == TASK24_IDENTITY_PACKAGE_ID) != has_identity_listener {
-        return Err(io::Error::new(
-            io::ErrorKind::NotConnected,
-            "Task24 Identity requires its C2 pending listener adapter",
-        ));
-    }
+    validate_identity_listener_presence(catalog.descriptor().package_id(), has_identity_listener)?;
 
     let mut lifecycle = owner
         .reserve_launch(&catalog.descriptor().launch_metadata(), &package)
@@ -851,6 +846,20 @@ fn authenticate_boot_service_inner<'package>(
                 "C3 boot authentication failed: {error:?}"
             )))
         }
+    }
+}
+
+fn validate_identity_listener_presence(
+    package_id: &str,
+    has_identity_listener: bool,
+) -> io::Result<()> {
+    if (package_id == TASK24_IDENTITY_PACKAGE_ID) == has_identity_listener {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "Task24 Identity requires its C2 pending listener adapter",
+        ))
     }
 }
 
@@ -895,7 +904,7 @@ pub(super) fn authenticate_verified_identity_boot_service<'package>(
 
 #[cfg(test)]
 mod identity_package_profile_tests {
-    use super::TASK24_IDENTITY_PACKAGE_ID;
+    use super::{validate_identity_listener_presence, TASK24_IDENTITY_PACKAGE_ID};
 
     #[test]
     fn c3_identity_package_binding_is_profile_scoped() {
@@ -906,5 +915,20 @@ mod identity_package_profile_tests {
             assert_eq!(TASK24_IDENTITY_PACKAGE_ID, "org.nagi.dev.task24-identity");
             assert_ne!(TASK24_IDENTITY_PACKAGE_ID, "org.nagi.identity");
         }
+
+        assert!(validate_identity_listener_presence(TASK24_IDENTITY_PACKAGE_ID, true).is_ok());
+        assert_eq!(
+            validate_identity_listener_presence(TASK24_IDENTITY_PACKAGE_ID, false)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotConnected
+        );
+        assert!(validate_identity_listener_presence("org.nagi.other-service", false).is_ok());
+        assert_eq!(
+            validate_identity_listener_presence("org.nagi.other-service", true)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotConnected
+        );
     }
 }
