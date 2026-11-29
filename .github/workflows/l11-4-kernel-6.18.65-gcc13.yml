@@ -38,3 +38,4 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
           compression-level: 6
+          include-hidden-files: true

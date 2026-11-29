@@ -13,6 +13,16 @@ readonly artifact_root="${1:?usage: build-gcc13-artifact.sh ARTIFACT_DIR [BUILD_
 readonly run_id="${GITHUB_RUN_ID:-local}"
 readonly run_attempt="${GITHUB_RUN_ATTEMPT:-1}"
 readonly build_dir="${2:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/l11-4-linux-$kernel_version-gcc13-$run_id-$run_attempt}"
+readonly modules_install_root="$build_dir/modules-installed"
+
+python3 - "$artifact_root" "$build_dir" <<'PY'
+import pathlib
+import sys
+
+artifact_root, build_root = (pathlib.Path(value).resolve() for value in sys.argv[1:])
+if artifact_root == build_root or artifact_root in build_root.parents or build_root in artifact_root.parents:
+    raise SystemExit("artifact and build directories must not overlap")
+PY
 
 export ARCH=x86
 export CC="$cc"
@@ -47,7 +57,28 @@ pathlib.Path(path).write_text(
 )
 PY
   fi
-  if [[ -f "$artifact_root/SHA256SUMS" ]]; then
+  if [[ -d "$artifact_root" ]]; then
+    python3 - "$artifact_root" <<'PY'
+import os
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+removed = 0
+for current, directories, files in os.walk(root, topdown=True, followlinks=False):
+    for name in list(directories):
+        path = pathlib.Path(current) / name
+        if path.is_symlink():
+            path.unlink()
+            directories.remove(name)
+            removed += 1
+    for name in files:
+        path = pathlib.Path(current) / name
+        if path.is_symlink():
+            path.unlink()
+            removed += 1
+print(f"removed_artifact_stage_symlinks={removed}")
+PY
     (
       cd "$artifact_root"
       find . -type f ! -name SHA256SUMS -print0 \
@@ -338,23 +369,42 @@ run_logged "$artifact_root/logs/kernel-build.log" make -C "$source_root" -j"$job
 
 build_phase="install-modules"
 run_logged "$artifact_root/logs/modules-install.log" make -C "$source_root" \
-  INSTALL_MOD_PATH="$artifact_root/modules" modules_install
+  INSTALL_MOD_PATH="$modules_install_root" modules_install
 
 build_phase="validate-and-package-output"
+readonly installed_module_root="$modules_install_root/lib/modules/$kernel_release"
 readonly module_root="$artifact_root/modules/lib/modules/$kernel_release"
 if [[ ! -s "$source_root/arch/x86/boot/bzImage" ]]; then
   echo "bzImage output is missing or empty" >&2
   exit 1
 fi
-if [[ ! -d "$module_root" || ! -s "$module_root/modules.dep" ]]; then
+if [[ ! -d "$installed_module_root" || ! -s "$installed_module_root/modules.dep" ]]; then
   echo "installed kernel modules tree or modules.dep is missing" >&2
   exit 1
 fi
-module_count="$(find "$module_root" -type f \( -name '*.ko' -o -name '*.ko.*' \) | wc -l | tr -d ' ')"
+module_count="$(find "$installed_module_root" -type f \( -name '*.ko' -o -name '*.ko.*' \) | wc -l | tr -d ' ')"
 if ((module_count == 0)); then
   echo "no loadable kernel modules were installed" >&2
   exit 1
 fi
+module_regular_file_count="$(find "$installed_module_root" -type f | wc -l | tr -d ' ')"
+module_symlink_count="$(find "$installed_module_root" -type l | wc -l | tr -d ' ')"
+mkdir -p "$module_root"
+while IFS= read -r -d '' source_file; do
+  relative_path="${source_file#"$installed_module_root"/}"
+  destination_path="$module_root/$relative_path"
+  mkdir -p "$(dirname "$destination_path")"
+  cp -p "$source_file" "$destination_path"
+done < <(find "$installed_module_root" -type f -print0)
+module_staged_file_count="$(find "$module_root" -type f | wc -l | tr -d ' ')"
+if [[ "$module_staged_file_count" != "$module_regular_file_count" ]]; then
+  echo "regular module files were lost while assembling the artifact stage" >&2
+  exit 1
+fi
+{
+  printf 'regular_files_staged=%s\n' "$module_staged_file_count"
+  printf 'symlinks_excluded=%s\n' "$module_symlink_count"
+} | tee "$artifact_root/logs/modules-staging.txt"
 install -m 0644 "$source_root/arch/x86/boot/bzImage" "$artifact_root/boot/bzImage"
 install -m 0644 "$source_root/System.map" "$artifact_root/boot/System.map"
 install -m 0644 "$generated_config" "$artifact_root/boot/config-$kernel_release"
@@ -380,6 +430,10 @@ dependency_versions = {}
 for line in (artifact_root / "logs/build-dependencies.tsv").read_text(encoding="utf-8").splitlines()[1:]:
     package, version = line.split("\t", 1)
     dependency_versions[package] = version
+module_staging = {}
+for line in (artifact_root / "logs/modules-staging.txt").read_text(encoding="utf-8").splitlines():
+    key, value = line.split("=", 1)
+    module_staging[key] = int(value)
 toolchain = {
     "runner": "ubuntu-24.04",
     "runner_image_version": runner_image,
@@ -429,6 +483,8 @@ receipt = {
         "targets": ["bzImage", "modules", "modules_install"],
         "kernelrelease": kernel_release,
         "module_count": int(module_count),
+        "module_regular_file_count": module_staging["regular_files_staged"],
+        "module_symlink_count_excluded": module_staging["symlinks_excluded"],
         "bzimage_sha256": sha256(artifact_root / "boot/bzImage"),
         "system_map_sha256": sha256(artifact_root / "boot/System.map"),
         "installed_modules_dir": f"modules/lib/modules/{kernel_release}",
@@ -450,11 +506,21 @@ receipt = {
 PY
 
 build_phase="finalize-checksums"
+if [[ -n "$(find "$artifact_root" -type l -print -quit)" ]]; then
+  echo "artifact stage contains a symlink; upload is refused" >&2
+  exit 1
+fi
+payload_file_count="$(find "$artifact_root" -type f ! -name SHA256SUMS | wc -l | tr -d ' ')"
 (
   cd "$artifact_root"
   find . -type f ! -name SHA256SUMS -print0 \
     | sort -z \
     | xargs -0 sha256sum > SHA256SUMS
+  checksum_file_count="$(wc -l < SHA256SUMS | tr -d ' ')"
+  if [[ "$checksum_file_count" != "$payload_file_count" ]]; then
+    echo "checksum inventory does not match the regular-file upload payload" >&2
+    exit 1
+  fi
   sha256sum --check SHA256SUMS
 )
 trap - EXIT
