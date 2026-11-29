@@ -719,6 +719,16 @@ pub(crate) struct AppStorageOwners {
 }
 
 impl AppStorageOwners {
+    #[cfg(nagi_release_build)]
+    pub(crate) fn verified_boot_volume(&self) -> io::Result<&BootVolumeInput> {
+        let input = self
+            .boot_volume
+            .as_ref()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        input.verified_identity_paths()?;
+        Ok(input)
+    }
+
     pub(crate) fn status(&self) -> ProfileVolumeNotesOwnerStatus {
         self.inner.notes().status()
     }
