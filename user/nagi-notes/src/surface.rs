@@ -11,11 +11,19 @@
 //! This transport boundary does not add a Notes pixel rasterizer or connect a
 //! product process launcher. Those producers/callers remain separate work.
 
-use std::io::{Read, Write};
+use std::{
+    io,
+    os::unix::net::UnixStream,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 use nagi_desktop_surface_contract::{
-    SurfaceClient, SurfaceClientConfig, SurfaceClientError, SurfaceInputEvent, SurfaceReady,
-    MAX_FRAME_BYTES, MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH,
+    SurfaceClient, SurfaceClientConfig, SurfaceClientError, SurfaceFrameWriter, SurfaceInputCancel,
+    SurfaceInputEvent, SurfaceInputReceiver, SurfaceReady, MAX_FRAME_BYTES, MAX_SURFACE_HEIGHT,
+    MAX_SURFACE_WIDTH,
 };
 use nagi_model::AppId;
 
@@ -68,96 +76,169 @@ pub enum NotesSurfaceError {
     FrameDimensions,
     FrameByteLength { expected: usize, actual: usize },
     Contract(SurfaceClientError),
+    Cancel(io::Error),
+}
+
+#[derive(Clone, Debug, Default)]
+struct SurfaceChannelState(Arc<AtomicBool>);
+
+impl SurfaceChannelState {
+    fn ensure_open(&self) -> Result<(), NotesSurfaceError> {
+        if self.0.load(Ordering::Acquire) {
+            Err(NotesSurfaceError::Closed)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn close(&self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 /// App-side transport adapter. Construct it inside the Notes child with the
 /// C3-created inherited stream and its route configuration. C1 Session and C3
 /// process identity/generation remain server-side; `SurfaceReady` values are
 /// routing metadata, not credentials.
-pub struct NotesSurfaceAdapter<S> {
-    client: SurfaceClient<S>,
+pub struct NotesSurfaceAdapter {
+    client: Option<SurfaceClient<UnixStream>>,
     ready: Option<SurfaceReady>,
-    closed: bool,
+    channel: SurfaceChannelState,
 }
 
-impl<S: Read + Write> NotesSurfaceAdapter<S> {
+impl NotesSurfaceAdapter {
     /// Reject a route configured for a development or different app identity.
-    pub fn new(stream: S, config: SurfaceClientConfig) -> Result<Self, NotesSurfaceError> {
+    pub fn new(stream: UnixStream, config: SurfaceClientConfig) -> Result<Self, NotesSurfaceError> {
         if !is_product_notes_app_id(config.app_id.0) {
             return Err(NotesSurfaceError::ProductAppIdMismatch);
         }
         Ok(Self {
-            client: SurfaceClient::new(stream, config),
+            client: Some(SurfaceClient::new(stream, config)),
             ready: None,
-            closed: false,
+            channel: SurfaceChannelState::default(),
         })
     }
 
     /// Receive the server-assigned surface route before presenting any frame.
     pub fn initialize(&mut self) -> Result<SurfaceReady, NotesSurfaceError> {
-        self.ensure_open()?;
-        match self.client.initialize() {
+        self.channel.ensure_open()?;
+        let client = self.client.as_mut().ok_or(NotesSurfaceError::Closed)?;
+        match client.initialize() {
             Ok(ready) => {
                 self.ready = Some(ready);
                 Ok(ready)
             }
             Err(error) => {
-                self.closed = true;
+                self.channel.close();
                 Err(NotesSurfaceError::Contract(error))
             }
         }
     }
 
-    /// Present one bounded RGBA8 frame produced by the app's rendering layer.
-    pub fn present_frame(&mut self, frame: NotesRgbaFrame<'_>) -> Result<u64, NotesSurfaceError> {
-        self.ensure_open()?;
+    /// Split the initialized stream so the blocking input reader can run on a
+    /// dedicated task while the app loop keeps its existing Session checks.
+    pub fn into_split(
+        self,
+    ) -> Result<
+        (
+            NotesSurfaceFrameWriter,
+            NotesSurfaceInputReceiver,
+            NotesSurfaceCancel,
+        ),
+        NotesSurfaceError,
+    > {
+        self.channel.ensure_open()?;
         let ready = self.ready.ok_or(NotesSurfaceError::NotInitialized)?;
-        frame.validate_for(ready)?;
-        match self
-            .client
-            .present_frame(frame.width, frame.height, frame.pixels)
-        {
-            Ok(frame_id) => Ok(frame_id),
-            Err(error) => {
-                // The client may have written part of a frame before the
-                // transport failed. Do not retry on an uncertain stream.
-                self.closed = true;
-                Err(NotesSurfaceError::Contract(error))
-            }
-        }
-    }
-
-    /// Receive the focused physical event unchanged. The Desktop routes only
-    /// ordinary input to the focused lease; secret text remains on C1's path.
-    /// EOF or any contract/transport error makes this adapter terminal.
-    pub fn receive_input_event(&mut self) -> Result<Option<SurfaceInputEvent>, NotesSurfaceError> {
-        self.ensure_open()?;
-        if self.ready.is_none() {
-            return Err(NotesSurfaceError::NotInitialized);
-        }
-        match self.client.receive_input_event() {
-            Ok(Some(event)) => Ok(Some(event)),
-            Ok(None) => {
-                self.closed = true;
-                Ok(None)
-            }
-            Err(error) => {
-                self.closed = true;
-                Err(NotesSurfaceError::Contract(error))
-            }
-        }
+        let client = self.client.ok_or(NotesSurfaceError::Closed)?;
+        let (frames, input, cancel) = client.into_split().map_err(NotesSurfaceError::Contract)?;
+        Ok((
+            NotesSurfaceFrameWriter {
+                frames,
+                ready,
+                channel: self.channel.clone(),
+            },
+            NotesSurfaceInputReceiver {
+                input,
+                channel: self.channel.clone(),
+            },
+            NotesSurfaceCancel {
+                cancel,
+                channel: self.channel,
+            },
+        ))
     }
 
     pub fn surface_ready(&self) -> Option<SurfaceReady> {
         self.ready
     }
+}
 
-    fn ensure_open(&self) -> Result<(), NotesSurfaceError> {
-        if self.closed {
-            Err(NotesSurfaceError::Closed)
-        } else {
-            Ok(())
+/// App-side writer for bounded RGBA8 frames.
+pub struct NotesSurfaceFrameWriter {
+    frames: SurfaceFrameWriter,
+    ready: SurfaceReady,
+    channel: SurfaceChannelState,
+}
+
+impl NotesSurfaceFrameWriter {
+    /// Present a frame produced by Notes' rendering layer.
+    pub fn present_frame(&mut self, frame: NotesRgbaFrame<'_>) -> Result<u64, NotesSurfaceError> {
+        self.channel.ensure_open()?;
+        frame.validate_for(self.ready)?;
+        match self
+            .frames
+            .present_frame(frame.width, frame.height, frame.pixels)
+        {
+            Ok(frame_id) => Ok(frame_id),
+            Err(error) => {
+                // A frame may be partially written; never retry on this stream.
+                self.channel.close();
+                Err(NotesSurfaceError::Contract(error))
+            }
         }
+    }
+}
+
+/// Blocking physical-input receiver. Run it on a dedicated reader task.
+pub struct NotesSurfaceInputReceiver {
+    input: SurfaceInputReceiver,
+    channel: SurfaceChannelState,
+}
+
+impl NotesSurfaceInputReceiver {
+    /// Receive the focused physical event unchanged. Secret text remains on
+    /// C1's path. EOF or any contract/transport error makes the channel terminal.
+    pub fn receive_input_event(&mut self) -> Result<Option<SurfaceInputEvent>, NotesSurfaceError> {
+        self.channel.ensure_open()?;
+        match self.input.receive_input_event() {
+            Ok(Some(event)) => {
+                // Drop a concurrently received event if cancellation won the race.
+                self.channel.ensure_open()?;
+                Ok(Some(event))
+            }
+            Ok(None) => {
+                self.channel.close();
+                Ok(None)
+            }
+            Err(error) => {
+                self.channel.close();
+                Err(NotesSurfaceError::Contract(error))
+            }
+        }
+    }
+}
+
+/// Cancels the shared stream and wakes a blocked input reader on revocation.
+pub struct NotesSurfaceCancel {
+    cancel: SurfaceInputCancel,
+    channel: SurfaceChannelState,
+}
+
+impl NotesSurfaceCancel {
+    /// Mark this adapter terminal before shutting down both local stream sides.
+    pub fn cancel(&self) -> Result<(), NotesSurfaceError> {
+        self.channel.close();
+        self.cancel.cancel().map_err(NotesSurfaceError::Cancel)
     }
 }
 
@@ -243,6 +324,28 @@ mod tests {
         ));
         assert!(!is_product_notes_app_id(
             AppId::from_identifier(b"com.nagi.notes").0
+        ));
+    }
+
+    #[test]
+    fn channel_close_is_shared_by_frame_reader_and_cancel_handles() {
+        let frames = SurfaceChannelState::default();
+        let reader = frames.clone();
+        let cancel = reader.clone();
+
+        cancel.close();
+
+        assert!(matches!(
+            frames.ensure_open(),
+            Err(NotesSurfaceError::Closed)
+        ));
+        assert!(matches!(
+            reader.ensure_open(),
+            Err(NotesSurfaceError::Closed)
+        ));
+        assert!(matches!(
+            cancel.ensure_open(),
+            Err(NotesSurfaceError::Closed)
         ));
     }
 }
