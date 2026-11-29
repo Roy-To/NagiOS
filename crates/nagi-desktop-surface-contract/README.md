@@ -59,6 +59,14 @@ The event payload types are:
 - `nagi.desktop.frame-commit@1`
 - `nagi.desktop.input-event@1`
 
+The current `SurfaceInputKind` covers physical `Key { code, pressed }`,
+`PointerMotion`, and `PointerButton` events. Key codes are not Unicode text.
+This API does not define text commit, IME composition/preedit, or software
+keyboard events. The fixed main SDK app contract inspected for this PR has no
+shared NIPC text/IME event to reuse, so app-specific wire extensions must not
+be introduced here. Text/IME delivery needs a shared Input Service/C2 contract
+before it is claimed as implemented.
+
 ## Desktop-side API and authority boundary
 
 The Desktop adapter creates `SurfaceOwnerBinding` only from its trusted C1
