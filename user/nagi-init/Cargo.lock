@@ -271,7 +271,7 @@ dependencies = [
  "getrandom",
  "nagi-abi",
  "nagi-account-credential",
- "nagi-model 0.1.0",
+ "nagi-model",
 ]
 
 [[package]]
@@ -294,7 +294,7 @@ name = "linux-peer-credentials-supplier"
 version = "0.1.0"
 dependencies = [
  "libc",
- "nagi-sdk 0.1.0",
+ "nagi-sdk",
 ]
 
 [[package]]
@@ -357,7 +357,7 @@ dependencies = [
 name = "nagi-calendar-core"
 version = "0.2.0"
 dependencies = [
- "nagi-model 0.1.0",
+ "nagi-model",
 ]
 
 [[package]]
@@ -390,10 +390,9 @@ dependencies = [
 [[package]]
 name = "nagi-desktop-surface-contract"
 version = "0.1.0"
-source = "git+https://github.com/Roy-To/NagiOS.git?rev=960ec24188bed5a72262efe73c376db8610c5981#960ec24188bed5a72262efe73c376db8610c5981"
 dependencies = [
- "nagi-nipc-v1-stream 0.1.0 (git+https://github.com/Roy-To/NagiOS.git?rev=960ec24188bed5a72262efe73c376db8610c5981)",
- "nagi-sdk 0.1.0 (git+https://github.com/Roy-To/NagiOS.git?rev=960ec24188bed5a72262efe73c376db8610c5981)",
+ "nagi-nipc-v1-stream",
+ "nagi-sdk",
 ]
 
 [[package]]
@@ -401,7 +400,7 @@ name = "nagi-dev-service-catalog-consumer"
 version = "0.1.0"
 dependencies = [
  "nagi-init-package-provider",
- "nagi-model 0.1.0",
+ "nagi-model",
  "nagi-model-manager",
  "nagi-package",
 ]
@@ -434,7 +433,7 @@ dependencies = [
 name = "nagi-history"
 version = "0.1.0"
 dependencies = [
- "nagi-model 0.1.0",
+ "nagi-model",
  "sha2",
 ]
 
@@ -446,7 +445,7 @@ dependencies = [
  "nagi-c2-accepted-connection-proof-contract",
  "nagi-capability",
  "nagi-linux-account-verifier",
- "nagi-model 0.1.0",
+ "nagi-model",
  "nagi-peer-authenticated-connection",
  "nagi-system-service-recovery-contract",
  "serde",
@@ -483,19 +482,17 @@ dependencies = [
  "nagi-init-spawn-contract",
  "nagi-linux-account-verifier",
  "nagi-localization",
- "nagi-model 0.1.0",
+ "nagi-model",
  "nagi-model-manager",
  "nagi-net",
- "nagi-nipc-v1-stream 0.1.0",
- "nagi-nipc-v1-stream 0.1.0 (git+https://github.com/Roy-To/NagiOS.git?rev=960ec24188bed5a72262efe73c376db8610c5981)",
+ "nagi-nipc-v1-stream",
  "nagi-package",
  "nagi-pal",
  "nagi-peer-authenticated-connection",
  "nagi-persistence-contract",
  "nagi-posix",
  "nagi-profile-volume-notes-owner",
- "nagi-sdk 0.1.0",
- "nagi-sdk 0.1.0 (git+https://github.com/Roy-To/NagiOS.git?rev=960ec24188bed5a72262efe73c376db8610c5981)",
+ "nagi-sdk",
  "nagi-search",
  "nagi-search-ipc",
  "nagi-service-contract",
@@ -517,7 +514,7 @@ dependencies = [
 name = "nagi-init-package-provider"
 version = "0.1.0"
 dependencies = [
- "nagi-model 0.1.0",
+ "nagi-model",
  "nagi-package",
  "sha2",
 ]
@@ -528,8 +525,8 @@ version = "0.1.0"
 dependencies = [
  "nagi-abi",
  "nagi-action-ipc",
- "nagi-nipc-v1-stream 0.1.0",
- "nagi-sdk 0.1.0",
+ "nagi-nipc-v1-stream",
+ "nagi-sdk",
  "nagi-service-contract",
 ]
 
@@ -558,15 +555,10 @@ name = "nagi-model"
 version = "0.1.0"
 
 [[package]]
-name = "nagi-model"
-version = "0.1.0"
-source = "git+https://github.com/Roy-To/NagiOS.git?rev=960ec24188bed5a72262efe73c376db8610c5981#960ec24188bed5a72262efe73c376db8610c5981"
-
-[[package]]
 name = "nagi-model-manager"
 version = "0.1.0"
 dependencies = [
- "nagi-model 0.1.0",
+ "nagi-model",
  "serde",
  "serde_json",
  "sha2",
@@ -584,15 +576,7 @@ dependencies = [
 name = "nagi-nipc-v1-stream"
 version = "0.1.0"
 dependencies = [
- "nagi-sdk 0.1.0",
-]
-
-[[package]]
-name = "nagi-nipc-v1-stream"
-version = "0.1.0"
-source = "git+https://github.com/Roy-To/NagiOS.git?rev=960ec24188bed5a72262efe73c376db8610c5981#960ec24188bed5a72262efe73c376db8610c5981"
-dependencies = [
- "nagi-sdk 0.1.0 (git+https://github.com/Roy-To/NagiOS.git?rev=960ec24188bed5a72262efe73c376db8610c5981)",
+ "nagi-sdk",
 ]
 
 [[package]]
@@ -600,7 +584,7 @@ name = "nagi-package"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
- "nagi-model 0.1.0",
+ "nagi-model",
 ]
 
 [[package]]
@@ -623,7 +607,7 @@ dependencies = [
 name = "nagi-persistence-contract"
 version = "0.1.0"
 dependencies = [
- "nagi-model 0.1.0",
+ "nagi-model",
 ]
 
 [[package]]
@@ -639,7 +623,7 @@ dependencies = [
 name = "nagi-profile-volume-notes-owner"
 version = "0.1.0"
 dependencies = [
- "nagi-model 0.1.0",
+ "nagi-model",
  "nagi-persistence-contract",
  "nagi-service-contract",
  "rustix",
@@ -649,15 +633,7 @@ dependencies = [
 name = "nagi-sdk"
 version = "0.1.0"
 dependencies = [
- "nagi-model 0.1.0",
-]
-
-[[package]]
-name = "nagi-sdk"
-version = "0.1.0"
-source = "git+https://github.com/Roy-To/NagiOS.git?rev=960ec24188bed5a72262efe73c376db8610c5981#960ec24188bed5a72262efe73c376db8610c5981"
-dependencies = [
- "nagi-model 0.1.0 (git+https://github.com/Roy-To/NagiOS.git?rev=960ec24188bed5a72262efe73c376db8610c5981)",
+ "nagi-model",
 ]
 
 [[package]]
@@ -665,7 +641,7 @@ name = "nagi-search"
 version = "0.1.0"
 dependencies = [
  "libc",
- "nagi-model 0.1.0",
+ "nagi-model",
 ]
 
 [[package]]
@@ -706,7 +682,7 @@ dependencies = [
  "nagi-identity-session",
  "nagi-init-package-provider",
  "nagi-init-spawn-contract",
- "nagi-model 0.1.0",
+ "nagi-model",
  "nagi-package",
  "nagi-service-contract",
  "nagi-system-principal-contract",
@@ -757,7 +733,7 @@ dependencies = [
  "libnagi",
  "nagi-files",
  "nagi-identity-session",
- "nagi-model 0.1.0",
+ "nagi-model",
  "nagi-profile-volume-notes-owner",
  "rustix",
  "sha2",

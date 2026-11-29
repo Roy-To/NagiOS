@@ -164,8 +164,8 @@ mod tests {
         SurfaceClientConfig, SurfaceReady, FRAME_BEGIN_PAYLOAD_TYPE, FRAME_CHUNK_PAYLOAD_TYPE,
         FRAME_COMMIT_PAYLOAD_TYPE, INPUT_EVENT_PAYLOAD_TYPE, SURFACE_READY_PAYLOAD_TYPE,
     };
-    use nagi_nipc_v1_stream_surface_contract::{read_frame, write_frame};
-    use nagi_sdk_surface_contract::{
+    use nagi_nipc_v1_stream_candidate::{read_frame, write_frame};
+    use nagi_sdk::{
         app_contract::{
             CorrelationId, IpcEnvelope, MessageKind, OrderingMetadata, IPC_PROTOCOL_VERSION,
         },
