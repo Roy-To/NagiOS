@@ -90,6 +90,10 @@ impl<'package> AuthenticatedBootService<'package> {
         &'boot self,
         catalog: &VerifiedRecoveryBootCatalog,
     ) -> Result<SelectedBootIdentityRuntime<'boot, 'package>, BootIdentityRecoveryError> {
+        self.owner
+            .c3
+            .require_current_boot_live_receipt(self.recovery_scope(), &self.proof)
+            .map_err(BootIdentityRecoveryError::LiveEffect)?;
         let data = self.verified_identity_data.as_ref().ok_or_else(|| {
             BootIdentityRecoveryError::Data(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1478,7 +1482,7 @@ where
     adapter
         .consume_previous_launch_terminal_receipt(terminal)
         .map_err(|_| PreviousLaunchReconcileAttempt::RetryAfterReopen)?;
-    #[cfg(linux_task24_initial_login_runtime)]
+    #[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
     match previous {
         PreviousIdentityTerminal::NormalExit(receipt) => log_task24_c3_normal_exit_receipt(
             "NAGI_DEV_TASK24_PREVIOUS_IDENTITY_TERMINAL_CONSUMED",

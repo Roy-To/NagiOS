@@ -1863,6 +1863,49 @@ impl C3SlotJournal {
         self.readback_with_timeout(DEFAULT_JOURNAL_LOCK_WAIT)
     }
 
+    /// Read the completed Live transition for this boot's exact launch.
+    /// An intent or reservation cannot stand in for a committed receipt.
+    #[cfg(any(nagi_release_build, test))]
+    pub(super) fn read_current_boot_live_receipt(
+        &self,
+        scope: &RecoveryScopeSnapshot,
+        process_id: u32,
+        launch_operation: NonZeroU64,
+    ) -> Result<C3DurableSlotReceipt, C3SlotJournalError> {
+        self.read_live_receipt_for_boot(scope, process_id, launch_operation, linux_boot_id()?)
+    }
+
+    #[cfg(any(nagi_release_build, test))]
+    fn read_live_receipt_for_boot(
+        &self,
+        scope: &RecoveryScopeSnapshot,
+        process_id: u32,
+        launch_operation: NonZeroU64,
+        boot: BootId,
+    ) -> Result<C3DurableSlotReceipt, C3SlotJournalError> {
+        let _lock = self.lock_exclusive()?;
+        let scan = scan_journal(&self.path, &self.service_id, None)
+            .map_err(|_| C3SlotJournalError::Unknown)?;
+        if scan.pending.is_some() || scan.reservation.is_some() {
+            return Err(C3SlotJournalError::Unknown);
+        }
+        let record = scan.current.as_ref().ok_or(C3SlotJournalError::Unknown)?;
+        let row = &record.row;
+        if record.boot_id != Some(boot)
+            || row.state != C3SlotState::Live
+            || row.scope_snapshot.as_ref() != Some(scope)
+            || row.operation_id != launch_operation.get()
+            || !row.launch_evidence.is_some_and(|evidence| {
+                !evidence.is_normal_exit()
+                    && evidence.process_id() == process_id
+                    && evidence.launch_operation_id() == launch_operation
+            })
+        {
+            return Err(C3SlotJournalError::Rejected);
+        }
+        C3DurableSlotReceipt::from_completed_readback(record)
+    }
+
     pub(super) fn readback_with_timeout(&self, lock_wait: Duration) -> C3SlotJournalReadback {
         let Ok(_lock) = self.lock_exclusive_with_timeout(lock_wait) else {
             return C3SlotJournalReadback::Unknown;
@@ -3903,6 +3946,38 @@ mod tests {
         assert_eq!(receipt.service_id(), SERVICE_ID);
         assert_eq!(receipt.catalog_generation(), nonzero(1));
         assert_eq!(receipt.scope_binding_digest(), expected_digest);
+    }
+
+    #[test]
+    fn c3_boot_live_receipt_rejects_missing_and_mismatched_recovery_inputs() {
+        let directory = TestDirectory::new();
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        let scope = scope_snapshot(1);
+        let recovery_reached = std::cell::Cell::new(0);
+        let try_recovery = |scope: &RecoveryScopeSnapshot, process_id, operation| {
+            journal
+                .read_current_boot_live_receipt(scope, process_id, operation)
+                .inspect(|_| {
+                    recovery_reached.set(recovery_reached.get() + 1);
+                })
+        };
+
+        assert!(try_recovery(&scope, 4107, nonzero(1)).is_err());
+        let launch = reserved_live_launch(&journal, 1, || Ok(())).unwrap();
+        let operation = launch.operation_id();
+        let mut other_boot = super::linux_boot_id().unwrap();
+        other_boot[0] ^= 1;
+        assert!(journal
+            .read_live_receipt_for_boot(&scope, 4107, operation, other_boot)
+            .is_err());
+        assert!(try_recovery(&scope_snapshot(2), 4107, operation).is_err());
+        assert!(try_recovery(&scope, 4108, operation).is_err());
+        assert!(try_recovery(&scope, 4107, nonzero(operation.get() + 1)).is_err());
+        assert_eq!(recovery_reached.get(), 0);
+
+        let receipt = try_recovery(&scope, 4107, operation).unwrap();
+        assert_eq!(receipt.state(), C3SlotState::Live);
+        assert_eq!(recovery_reached.get(), 1);
     }
 
     #[test]
