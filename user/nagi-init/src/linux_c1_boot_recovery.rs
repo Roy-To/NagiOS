@@ -73,7 +73,50 @@ pub(in crate::linux_init) struct SelectedBootIdentityRuntime<'boot, 'package> {
     receipt: C3DurableSlotReceipt,
 }
 
+#[cfg(all(nagi_release_build, linux_task24_initial_login_runtime))]
+fn recover_after_current_boot_live_receipt<R>(
+    require_receipt: impl FnOnce() -> io::Result<()>,
+    recover_from_verified_data: impl FnOnce() -> Result<R, BootIdentityRecoveryError>,
+) -> Result<R, BootIdentityRecoveryError> {
+    require_receipt().map_err(BootIdentityRecoveryError::LiveEffect)?;
+    recover_from_verified_data()
+}
+
+#[cfg(all(test, nagi_release_build, linux_task24_initial_login_runtime))]
+pub(in crate::linux_init) fn recover_after_current_boot_live_receipt_for_test(
+    require_receipt: impl FnOnce() -> io::Result<()>,
+    recover_from_verified_data: impl FnOnce() -> Result<(), BootIdentityRecoveryError>,
+) -> Result<(), BootIdentityRecoveryError> {
+    recover_after_current_boot_live_receipt(require_receipt, recover_from_verified_data)
+}
+
 impl<'package> AuthenticatedBootService<'package> {
+    #[cfg(all(nagi_release_build, linux_task24_initial_login_runtime))]
+    pub(in crate::linux_init) fn recover_verified_identity_data<'boot>(
+        &'boot self,
+        catalog: &VerifiedRecoveryBootCatalog,
+    ) -> Result<SelectedBootIdentityRuntime<'boot, 'package>, BootIdentityRecoveryError> {
+        recover_after_current_boot_live_receipt(
+            || {
+                self.owner
+                    .c3
+                    .require_current_boot_live_receipt(self.recovery_scope(), &self.proof)
+            },
+            || {
+                let data = self.verified_identity_data.as_ref().ok_or_else(|| {
+                    BootIdentityRecoveryError::Data(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "C3 authenticated boot did not retain its verified Identity Data root",
+                    ))
+                })?;
+                let (accounts, snapshots) = data
+                    .verified_identity_paths()
+                    .map_err(BootIdentityRecoveryError::Data)?;
+                self.recover_selected_identity_data_inner(catalog, data, snapshots, accounts)
+            },
+        )
+    }
+
     #[cfg(not(nagi_release_build))]
     pub(in crate::linux_init) fn recover_selected_identity_data<'boot>(
         &'boot self,
@@ -83,23 +126,6 @@ impl<'package> AuthenticatedBootService<'package> {
         account_path: &Path,
     ) -> Result<SelectedBootIdentityRuntime<'boot, 'package>, BootIdentityRecoveryError> {
         self.recover_selected_identity_data_inner(catalog, data, snapshot_path, account_path)
-    }
-
-    #[cfg(all(nagi_release_build, linux_task24_initial_login_runtime))]
-    pub(in crate::linux_init) fn recover_verified_identity_data<'boot>(
-        &'boot self,
-        catalog: &VerifiedRecoveryBootCatalog,
-    ) -> Result<SelectedBootIdentityRuntime<'boot, 'package>, BootIdentityRecoveryError> {
-        let data = self.verified_identity_data.as_ref().ok_or_else(|| {
-            BootIdentityRecoveryError::Data(io::Error::new(
-                io::ErrorKind::NotFound,
-                "C3 authenticated boot did not retain its verified Identity Data root",
-            ))
-        })?;
-        let (accounts, snapshots) = data
-            .verified_identity_paths()
-            .map_err(BootIdentityRecoveryError::Data)?;
-        self.recover_selected_identity_data_inner(catalog, data, snapshots, accounts)
     }
 
     fn recover_selected_identity_data_inner<'boot>(
@@ -1478,7 +1504,7 @@ where
     adapter
         .consume_previous_launch_terminal_receipt(terminal)
         .map_err(|_| PreviousLaunchReconcileAttempt::RetryAfterReopen)?;
-    #[cfg(linux_task24_initial_login_runtime)]
+    #[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
     match previous {
         PreviousIdentityTerminal::NormalExit(receipt) => log_task24_c3_normal_exit_receipt(
             "NAGI_DEV_TASK24_PREVIOUS_IDENTITY_TERMINAL_CONSUMED",
@@ -1611,7 +1637,7 @@ where
 
 /// Open the actual C1 snapshot store and retain the verifier on the same
 /// owner-selected Data volume. Both relative paths come from the boot owner.
-pub(super) fn open_boot_identity(
+fn open_boot_identity(
     data: &BootVolumeInput,
     snapshot_path: &Path,
     account_path: &Path,
