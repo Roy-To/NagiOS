@@ -40,7 +40,9 @@ pub use service::{
     HookStatus, NoopActivitySink, NoopCheckpointHook, OperationOutcome, OperationResult,
     WaybackCheckpointRequest, WorkspaceReferenceResult, WorkspaceReferenceSink,
 };
-pub use surface_adapter::{FilesRgba8Canvas, FilesSurfaceAdapter};
+pub use surface_adapter::{
+    FilesRgba8Canvas, FilesSurfaceAdapter, FilesSurfaceFramePresenter, FilesSurfaceInputReader,
+};
 pub use ui::{
     render_three_pane, ContextPublisher, FilesApp, FilesLayout, FilesViewState, InspectorTab,
     LocationItem, SidebarItem, ViewLoadState,

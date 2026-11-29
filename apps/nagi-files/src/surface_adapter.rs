@@ -1,16 +1,16 @@
 //! App-side bridge from the existing Files drawing contract to the shared
 //! Desktop surface client.
 //!
-//! This module does not create or authenticate the stream. C3 supplies the
-//! inherited stream and the caller supplies the NIPC route configuration.
-//! C2 remains responsible for surface assignment, focus routing, generation
-//! checks, and revocation; Files remains responsible for operation-specific
-//! C1 and capability checks.
+//! The production C3 launcher is expected to supply the per-child stream;
+//! this module neither creates nor authenticates it. C2 remains responsible
+//! for assignment, focus routing, generation checks, and revocation. Files
+//! remains responsible for operation-specific C1 and capability checks.
 
-use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 
 use nagi_desktop_surface_contract::{
-    SurfaceClient, SurfaceClientConfig, SurfaceClientError, SurfaceInputEvent, SurfaceReady,
+    SurfaceClient, SurfaceClientConfig, SurfaceClientError, SurfaceFrameWriter, SurfaceInputCancel,
+    SurfaceInputEvent, SurfaceInputReceiver, SurfaceReady,
 };
 
 use crate::FilesCanvas;
@@ -27,20 +27,19 @@ pub trait FilesRgba8Canvas: FilesCanvas {
     fn rgba8_pixels(&self) -> &[u8];
 }
 
-/// Thin Files app adapter over the shared C2 surface contract.
+/// Initialization phase for the shared C2 surface channel.
 ///
-/// The caller draws the existing Files view through [`FilesCanvas`] into a
-/// `FilesRgba8Canvas`, then this adapter presents that raster. Input events
-/// are returned unchanged from C2 so the app's common physical-input mapping
-/// can interpret them; this adapter does not assign key/button meanings or
-/// authorize filesystem effects.
-pub struct FilesSurfaceAdapter<S> {
-    client: SurfaceClient<S>,
+/// Call `initialize` to receive the server-assigned route, then `into_split`
+/// before running the app loop. The returned blocking input reader should be
+/// moved to a dedicated task; frame production can continue through the
+/// separate presenter while that task waits for input.
+pub struct FilesSurfaceAdapter {
+    client: SurfaceClient<UnixStream>,
 }
 
-impl<S: Read + Write> FilesSurfaceAdapter<S> {
-    /// Wrap the C3-provided stream without opening or authenticating a channel.
-    pub fn new(stream: S, config: SurfaceClientConfig) -> Self {
+impl FilesSurfaceAdapter {
+    /// Wrap a caller-supplied Unix stream without opening or authenticating it.
+    pub fn new(stream: UnixStream, config: SurfaceClientConfig) -> Self {
         Self {
             client: SurfaceClient::new(stream, config),
         }
@@ -51,13 +50,40 @@ impl<S: Read + Write> FilesSurfaceAdapter<S> {
         self.client.initialize()
     }
 
+    /// Split frame output, blocking physical input, and cancellation according
+    /// to the shared C2 contract. The input reader must not block the app loop.
+    pub fn into_split(
+        self,
+    ) -> Result<
+        (
+            FilesSurfaceFramePresenter,
+            FilesSurfaceInputReader,
+            SurfaceInputCancel,
+        ),
+        SurfaceClientError,
+    > {
+        let (frames, input, cancel) = self.client.into_split()?;
+        Ok((
+            FilesSurfaceFramePresenter { writer: frames },
+            FilesSurfaceInputReader { receiver: input },
+            cancel,
+        ))
+    }
+}
+
+/// Files drawing adapter for the nonblocking app loop's frame path.
+pub struct FilesSurfaceFramePresenter {
+    writer: SurfaceFrameWriter,
+}
+
+impl FilesSurfaceFramePresenter {
     /// Submit the pixels already drawn by the Files painter.
     pub fn present_canvas<C: FilesRgba8Canvas>(
         &mut self,
         canvas: &C,
     ) -> Result<u64, SurfaceClientError> {
         let (width, height) = canvas.raster_size();
-        self.client
+        self.writer
             .present_frame(width, height, canvas.rgba8_pixels())
     }
 
@@ -75,26 +101,31 @@ impl<S: Read + Write> FilesSurfaceAdapter<S> {
         draw(canvas);
         self.present_canvas(canvas)
     }
+}
 
-    /// Receive the next focus-routed physical input event from C2 unchanged.
-    /// The wire contract has no text/IME event; secure input remains on C1.
+/// Blocking physical key/pointer input path. Keep this reader on a dedicated
+/// task and forward its typed C2 events to the app loop for normal processing.
+/// This adapter does not define key/button mappings, Unicode/IME wire events,
+/// or permission for Files operations.
+pub struct FilesSurfaceInputReader {
+    receiver: SurfaceInputReceiver,
+}
+
+impl FilesSurfaceInputReader {
+    /// Receive the next C2-routed event. This call blocks until input or EOF.
     pub fn receive_input_event(&mut self) -> Result<Option<SurfaceInputEvent>, SurfaceClientError> {
-        self.client.receive_input_event()
-    }
-
-    /// Return the wrapped stream to its owner for lifecycle handling.
-    pub fn into_inner(self) -> S {
-        self.client.into_inner()
+        self.receiver.receive_input_event()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use std::{os::unix::net::UnixStream, sync::mpsc, time::Duration};
 
     use nagi_desktop_surface_contract::{
-        decode_frame_message, FrameBegin, SurfaceFrameMessage, SurfaceInputKind,
-        INPUT_EVENT_PAYLOAD_TYPE, MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH,
+        decode_frame_message, FrameBegin, SurfaceFrameMessage, SurfaceInputEvent, SurfaceInputKind,
+        SurfaceReady, FRAME_BEGIN_PAYLOAD_TYPE, FRAME_CHUNK_PAYLOAD_TYPE,
+        FRAME_COMMIT_PAYLOAD_TYPE, INPUT_EVENT_PAYLOAD_TYPE, MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH,
         SURFACE_READY_PAYLOAD_TYPE,
     };
     use nagi_nipc_v1_stream::{read_frame, write_frame};
@@ -106,9 +137,9 @@ mod tests {
     };
     use nagi_ui::{ColorRole, TypeRole};
 
-    use super::{FilesRgba8Canvas, FilesSurfaceAdapter};
+    use super::{FilesRgba8Canvas, FilesSurfaceAdapter, FilesSurfaceFramePresenter};
     use crate::{FilesCanvas, FilesCanvasRect};
-    use nagi_desktop_surface_contract::{SurfaceClientConfig, SurfaceInputEvent, SurfaceReady};
+    use nagi_desktop_surface_contract::{SurfaceClientConfig, SurfaceInputCancel};
 
     const APP_ID: &str = "org.nagi.files";
     const DESKTOP_ID: &str = "org.nagi.desktop";
@@ -175,7 +206,7 @@ mod tests {
             source,
             destination: Some(destination),
             kind: MessageKind::Event,
-            correlation_id: CorrelationId([4; 16]),
+            correlation_id: CorrelationId([0; 16]),
             request_id: None,
             ordering: OrderingMetadata {
                 timestamp_micros: None,
@@ -186,13 +217,13 @@ mod tests {
         }
     }
 
-    fn stream_with_ready_and_inputs(inputs: &[SurfaceInputEvent]) -> Cursor<Vec<u8>> {
+    fn surface_pair() -> (FilesSurfaceAdapter, UnixStream) {
         let app_id = AppId::from_identifier(APP_ID.as_bytes());
         let desktop_id = AppId::from_identifier(DESKTOP_ID.as_bytes());
+        let (mut desktop, app) = UnixStream::pair().unwrap();
         let ready_payload = ready().encode_payload().unwrap();
-        let mut bytes = Vec::new();
         write_frame(
-            &mut bytes,
+            &mut desktop,
             &routed_event(
                 desktop_id,
                 app_id,
@@ -202,39 +233,53 @@ mod tests {
             ),
         )
         .unwrap();
-        for (index, input) in inputs.iter().enumerate() {
-            let payload = input.encode_payload().unwrap();
-            write_frame(
-                &mut bytes,
-                &routed_event(
-                    desktop_id,
-                    app_id,
-                    INPUT_EVENT_PAYLOAD_TYPE,
-                    &payload,
-                    index as u64 + 2,
-                ),
-            )
-            .unwrap();
-        }
-        Cursor::new(bytes)
+        let config = SurfaceClientConfig {
+            app_id,
+            desktop_id,
+            correlation_id: CorrelationId([0; 16]),
+        };
+        (FilesSurfaceAdapter::new(app, config), desktop)
     }
 
-    fn adapter(stream: Cursor<Vec<u8>>) -> FilesSurfaceAdapter<Cursor<Vec<u8>>> {
-        let config = SurfaceClientConfig {
-            app_id: AppId::from_identifier(APP_ID.as_bytes()),
-            desktop_id: AppId::from_identifier(DESKTOP_ID.as_bytes()),
-            correlation_id: CorrelationId([4; 16]),
-        };
-        FilesSurfaceAdapter::new(stream, config)
+    fn input_event(sequence: u64, kind: SurfaceInputKind) -> SurfaceInputEvent {
+        SurfaceInputEvent {
+            surface_id: 71,
+            surface_generation: 12,
+            focus_generation: 3,
+            sequence,
+            kind,
+        }
+    }
+
+    fn write_input(desktop: &mut UnixStream, event: SurfaceInputEvent, envelope_sequence: u64) {
+        let payload = event.encode_payload().unwrap();
+        write_frame(
+            desktop,
+            &routed_event(
+                AppId::from_identifier(DESKTOP_ID.as_bytes()),
+                AppId::from_identifier(APP_ID.as_bytes()),
+                INPUT_EVENT_PAYLOAD_TYPE,
+                &payload,
+                envelope_sequence,
+            ),
+        )
+        .unwrap();
+    }
+
+    fn presenter_and_ready(
+        mut adapter: FilesSurfaceAdapter,
+    ) -> (FilesSurfaceFramePresenter, SurfaceInputCancel) {
+        assert_eq!(adapter.initialize().unwrap(), ready());
+        let (presenter, _input, cancel) = adapter.into_split().unwrap();
+        (presenter, cancel)
     }
 
     #[test]
     fn existing_files_draw_callback_is_submitted_as_a_bounded_rgba_frame() {
-        let mut surface = adapter(stream_with_ready_and_inputs(&[]));
-        assert_eq!(surface.initialize().unwrap(), ready());
-
+        let (adapter, mut desktop) = surface_pair();
+        let (mut presenter, _cancel) = presenter_and_ready(adapter);
         let mut canvas = RasterCanvas::new(2, 2);
-        let frame_id = surface
+        let frame_id = presenter
             .render_and_present(&mut canvas, |canvas| {
                 canvas.draw_count += 1;
                 canvas.pixels.fill(0x5a);
@@ -243,10 +288,7 @@ mod tests {
         assert_eq!(frame_id, 1);
         assert_eq!(canvas.draw_count, 1);
 
-        let bytes = surface.into_inner().into_inner();
-        let mut cursor = Cursor::new(bytes);
-        let _ready = read_frame(&mut cursor).unwrap().unwrap();
-        let begin_wire = read_frame(&mut cursor).unwrap().unwrap();
+        let begin_wire = read_frame(&mut desktop).unwrap().unwrap();
         let begin_envelope = IpcEnvelope::decode(&begin_wire).unwrap();
         assert_eq!(
             decode_frame_message(&begin_envelope),
@@ -258,8 +300,14 @@ mod tests {
                 height: 2,
             }))
         );
-        assert!(read_frame(&mut cursor).unwrap().is_some());
-        let commit_wire = read_frame(&mut cursor).unwrap().unwrap();
+        let chunk_wire = read_frame(&mut desktop).unwrap().unwrap();
+        let chunk_envelope = IpcEnvelope::decode(&chunk_wire).unwrap();
+        let SurfaceFrameMessage::Chunk(chunk) = decode_frame_message(&chunk_envelope).unwrap()
+        else {
+            panic!("expected frame chunk");
+        };
+        assert_eq!(chunk.pixels, &[0x5a; 16]);
+        let commit_wire = read_frame(&mut desktop).unwrap().unwrap();
         let commit_envelope = IpcEnvelope::decode(&commit_wire).unwrap();
         assert!(matches!(
             decode_frame_message(&commit_envelope),
@@ -268,27 +316,84 @@ mod tests {
     }
 
     #[test]
-    fn c2_physical_key_and_pointer_are_returned_without_app_specific_remapping() {
-        let key = SurfaceInputEvent {
-            surface_id: 71,
-            surface_generation: 12,
-            focus_generation: 3,
-            sequence: 1,
-            kind: SurfaceInputKind::Key {
+    fn dedicated_input_reader_forwards_physical_events_while_frames_continue() {
+        let (adapter, mut desktop) = surface_pair();
+        let mut adapter = adapter;
+        assert_eq!(adapter.initialize().unwrap(), ready());
+        let (mut presenter, mut input, _cancel) = adapter.into_split().unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (input_tx, input_rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            input_tx.send(input.receive_input_event()).unwrap();
+            input_tx.send(input.receive_input_event()).unwrap();
+        });
+        started_rx.recv().unwrap();
+
+        let mut canvas = RasterCanvas::new(2, 2);
+        assert_eq!(
+            presenter
+                .render_and_present(&mut canvas, |canvas| canvas.pixels.fill(0x44))
+                .unwrap(),
+            1
+        );
+        for expected_type in [
+            FRAME_BEGIN_PAYLOAD_TYPE,
+            FRAME_CHUNK_PAYLOAD_TYPE,
+            FRAME_COMMIT_PAYLOAD_TYPE,
+        ] {
+            let wire = read_frame(&mut desktop).unwrap().unwrap();
+            let envelope = IpcEnvelope::decode(&wire).unwrap();
+            assert_eq!(envelope.payload_type, expected_type);
+        }
+
+        let key = input_event(
+            1,
+            SurfaceInputKind::Key {
                 code: 30,
                 pressed: true,
             },
-        };
-        let pointer = SurfaceInputEvent {
-            surface_id: 71,
-            surface_generation: 12,
-            focus_generation: 3,
-            sequence: 2,
-            kind: SurfaceInputKind::PointerMotion { x: 11, y: 19 },
-        };
-        let mut surface = adapter(stream_with_ready_and_inputs(&[key, pointer]));
-        assert_eq!(surface.initialize().unwrap(), ready());
-        assert_eq!(surface.receive_input_event().unwrap(), Some(key));
-        assert_eq!(surface.receive_input_event().unwrap(), Some(pointer));
+        );
+        let pointer = input_event(2, SurfaceInputKind::PointerMotion { x: 11, y: 19 });
+        write_input(&mut desktop, key, 2);
+        write_input(&mut desktop, pointer, 3);
+        assert_eq!(
+            input_rx
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .unwrap(),
+            Some(key)
+        );
+        assert_eq!(
+            input_rx
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .unwrap(),
+            Some(pointer)
+        );
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn surface_cancel_wakes_the_blocking_input_reader() {
+        let (adapter, _desktop) = surface_pair();
+        let mut adapter = adapter;
+        adapter.initialize().unwrap();
+        let (_presenter, mut input, cancel) = adapter.into_split().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (input_tx, input_rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            input_tx.send(input.receive_input_event()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert_eq!(cancel.cancel().unwrap(), ());
+        let result = input_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            result,
+            Ok(None) | Err(nagi_desktop_surface_contract::SurfaceClientError::Transport(_))
+        ));
+        reader.join().unwrap();
     }
 }
