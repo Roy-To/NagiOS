@@ -17,21 +17,6 @@ use super::pid1_live_peer_supplier::{
 use super::{BackendError, BoundLaunchLease, GateCommit, ProcessOs};
 use std::time::Instant;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-impl super::pid1_live_peer_supplier::c3_fd_attestation_seal::Sealed
-    for FdDelegationRestrictionAttestation
-{
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-impl super::pid1_live_peer_supplier::C3FdDelegationAttestation
-    for FdDelegationRestrictionAttestation
-{
-    fn matches_process(&self, process: &nagi_init_spawn_contract::SpawnedProcessIdentity) -> bool {
-        FdDelegationRestrictionAttestation::matches_process(self, process)
-    }
-}
-
 /// Retain only the pending listener and exact-child binding before the release
 /// gate. No C2 endpoint-owner or live-peer registration is installed here.
 /// Return a same-instance pidfd duplicate for C3's later activation and slot
