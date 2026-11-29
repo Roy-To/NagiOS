@@ -225,6 +225,10 @@ jobs:
           cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
             --locked --offline --no-default-features \
             --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-desktop \
+            --bin nagi-init -- --exact linux_task24_c3_data_journal::tests::release_rejection_preserves_development_bootstrap_marker
+          cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-desktop \
             --bin nagi-init -- linux_task24_files_keys::tests
           cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
             --locked --offline --no-default-features \
