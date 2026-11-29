@@ -4039,6 +4039,93 @@ mod tests {
         assert_eq!(store_open_attempts.get(), 1);
     }
 
+    #[cfg(all(
+        nagi_release_build,
+        linux_boot_identity_runtime,
+        linux_task24_initial_login_runtime
+    ))]
+    #[test]
+    fn release_identity_previous_terminal_requires_exact_catalog_and_successor() {
+        use crate::linux_init::linux_c3_boot_launch::linux_c1_boot_recovery::{
+            validate_previous_identity_terminal_for_test, BootIdentityRecoveryError,
+        };
+
+        let directory = TestDirectory::new();
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        let validate = |journal: &C3SlotJournal, reserved, scope: &RecoveryScopeSnapshot| {
+            let clear = journal.latest_prior_boot_clear().unwrap();
+            let normal_exit = clear
+                .is_none()
+                .then(|| journal.latest_normal_exit_scope_snapshot().unwrap())
+                .flatten();
+            validate_previous_identity_terminal_for_test(clear, normal_exit, reserved, scope)
+        };
+        let assert_terminal_mismatch = |result| {
+            let Err(BootIdentityRecoveryError::LiveEffect(error)) = result else {
+                panic!("release accepted mismatched previous terminal: {result:?}");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        };
+
+        assert!(!validate(&journal, nonzero(1), &scope_snapshot(1)).unwrap());
+        assert_terminal_mismatch(validate(&journal, nonzero(2), &scope_snapshot(2)));
+
+        let scope = scope_snapshot(1);
+        let live = reserved_live_launch(&journal, 1, || Ok(())).unwrap();
+        let claim = C1RecoveryOperationCorrelation::new(nonzero(77), scope.binding_digest);
+        journal
+            .with_c1_correlated_live_receipt(
+                scope.catalog_generation,
+                scope.c3_launch_generation,
+                &scope.binding_digest,
+                claim,
+                || Ok(()),
+            )
+            .unwrap();
+        journal
+            .record_normal_exit_after_reap(
+                scope.catalog_generation,
+                scope.c3_launch_generation,
+                scope.binding_digest,
+                live.operation_id(),
+                4107,
+                claim,
+                None,
+                || Ok(()),
+            )
+            .unwrap();
+        assert!(validate(&journal, nonzero(2), &scope_snapshot(2)).unwrap());
+        assert_terminal_mismatch(validate(&journal, nonzero(3), &scope_snapshot(3)));
+        assert_terminal_mismatch(validate(&journal, nonzero(3), &scope_snapshot(2)));
+        let mut wrong_catalog = scope_snapshot(2);
+        wrong_catalog.catalog_generation = nonzero(2);
+        wrong_catalog.binding_digest = wrong_catalog.canonical_digest();
+        assert_terminal_mismatch(validate(&journal, nonzero(2), &wrong_catalog));
+        let mut wrong_service = scope_snapshot(2);
+        wrong_service.service_id = "org.nagi.wrong-service".to_owned();
+        wrong_service.binding_digest = wrong_service.canonical_digest();
+        assert_terminal_mismatch(validate(&journal, nonzero(2), &wrong_service));
+
+        let directory = TestDirectory::new();
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        reserved_live_launch(&journal, 1, || Ok(())).unwrap();
+        let mut next_boot = super::linux_boot_id().unwrap();
+        next_boot[0] ^= 1;
+        if next_boot == [0; 16] {
+            next_boot[1] = 1;
+        }
+        journal
+            .readback_for_fresh_owner_with(|| Ok(next_boot))
+            .unwrap();
+        let clear = journal.latest_prior_boot_clear().unwrap().unwrap();
+        assert!(!clear.has_c1_claim());
+        assert!(!validate(&journal, nonzero(3), &scope_snapshot(3)).unwrap());
+        assert_terminal_mismatch(validate(&journal, nonzero(2), &scope_snapshot(2)));
+        wrong_catalog.c3_launch_generation = nonzero(3);
+        wrong_catalog.binding_digest = wrong_catalog.canonical_digest();
+        assert_terminal_mismatch(validate(&journal, nonzero(3), &wrong_catalog));
+    }
+
     #[test]
     fn c3_slot_journal_keeps_proc_fd_parent_identity_after_path_replacement() {
         let directory = TestDirectory::new();
