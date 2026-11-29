@@ -740,7 +740,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode_utf8(value: &str) -> Option<String> {
-    if !value.len().is_multiple_of(2) || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if value.len() % 2 != 0 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let bytes = value
