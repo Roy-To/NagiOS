@@ -9,6 +9,24 @@ pub(crate) const DATA_JOURNAL_LOCK_FILE: &str = "system-service-slot.v1.lock";
 pub(crate) const DATA_BOOTSTRAP_MARKER_NAME: &str = "task24-c3-first-provision";
 pub(crate) const DATA_BOOTSTRAP_MARKER_BYTES: &[u8] = b"NAGI-TASK24-C3-DATA-FIRST-PROVISION-V1\n";
 pub(crate) const C3_FIRST_PROVISION_MARKER_MAGIC: &[u8] = b"NAGI-C3-SLOT-FIRST-PROVISION-V1\n";
+pub(crate) const PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_NAME: &str =
+    ".system-service-journal.bootstrap.pending";
+pub(crate) const PRODUCT_DATA_JOURNAL_BOOTSTRAP_COMPLETE_NAME: &str =
+    ".system-service-journal.bootstrap.complete";
+pub(crate) const PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_STAGING_NAME: &str =
+    ".system-service-journal.bootstrap.pending.new";
+pub(crate) const PRODUCT_DATA_JOURNAL_BOOTSTRAP_COMPLETE_STAGING_NAME: &str =
+    ".system-service-journal.bootstrap.complete.new";
+pub(crate) const PRODUCT_DATA_JOURNAL_BOOTSTRAP_MAGIC: &[u8] =
+    b"NAGI-C3-PRODUCT-DATA-JOURNAL-BOOTSTRAP-V1\n";
+pub(crate) const PRODUCT_C3_FIRST_PROVISION_MARKER_NAME: &str =
+    "system-service-slot.v1.product-first-provision";
+pub(crate) const PRODUCT_C3_FIRST_PROVISION_STAGING_NAME: &str =
+    "system-service-slot.v1.product-first-provision.pending";
+pub(crate) const PRODUCT_C3_JOURNAL_STAGING_NAME: &str =
+    "system-service-slot.v1.product-journal.pending";
+pub(crate) const PRODUCT_C3_FIRST_PROVISION_MARKER_MAGIC: &[u8] =
+    b"NAGI-C3-PRODUCT-DATA-FIRST-PROVISION-V1\n";
 
 /// A new ext4 development Data image contains only its normal empty
 /// `lost+found` directory and the Data-owner persistence marker before the
@@ -53,10 +71,21 @@ pub(crate) fn identity_paths_avoid_data_journal(accounts: &Path, snapshots: &Pat
     let Some(snapshots) = normal_relative_components(snapshots) else {
         return false;
     };
-    let Some(journal) = normal_relative_components(Path::new(DATA_JOURNAL_DIRECTORY)) else {
-        return false;
-    };
-    !path_components_overlap(&accounts, &journal) && !path_components_overlap(&snapshots, &journal)
+    [
+        DATA_JOURNAL_DIRECTORY,
+        PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_NAME,
+        PRODUCT_DATA_JOURNAL_BOOTSTRAP_COMPLETE_NAME,
+        PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_STAGING_NAME,
+        PRODUCT_DATA_JOURNAL_BOOTSTRAP_COMPLETE_STAGING_NAME,
+    ]
+    .iter()
+    .all(|reserved| {
+        let Some(reserved) = normal_relative_components(Path::new(reserved)) else {
+            return false;
+        };
+        !path_components_overlap(&accounts, &reserved)
+            && !path_components_overlap(&snapshots, &reserved)
+    })
 }
 
 fn normal_relative_components(path: &Path) -> Option<Vec<&OsStr>> {
@@ -89,6 +118,48 @@ pub(crate) fn c3_first_provision_marker_bytes(service_id: &str) -> Option<Vec<u8
     Some(bytes)
 }
 
+/// Product Data bootstrap state is distinct from development provisioning.
+/// It binds the official catalog service to the filesystem UUID selected by
+/// the release Mount owner; it contains no launch or exit evidence.
+pub(crate) fn product_data_journal_bootstrap_bytes(
+    service_id: &str,
+    filesystem_uuid: &str,
+) -> Option<Vec<u8>> {
+    if !canonical_service_id(service_id) || !canonical_filesystem_uuid(filesystem_uuid) {
+        return None;
+    }
+    let mut bytes = PRODUCT_DATA_JOURNAL_BOOTSTRAP_MAGIC.to_vec();
+    bytes.extend_from_slice(service_id.as_bytes());
+    bytes.push(b'\n');
+    bytes.extend_from_slice(filesystem_uuid.as_bytes());
+    bytes.push(b'\n');
+    Some(bytes)
+}
+
+/// Marker consumed only while creating the genesis row for the official
+/// product Data journal. It is intentionally not the development marker.
+pub(crate) fn product_c3_first_provision_marker_bytes(service_id: &str) -> Option<Vec<u8>> {
+    if !canonical_service_id(service_id) {
+        return None;
+    }
+    let mut bytes = PRODUCT_C3_FIRST_PROVISION_MARKER_MAGIC.to_vec();
+    bytes.extend_from_slice(service_id.as_bytes());
+    bytes.push(b'\n');
+    Some(bytes)
+}
+
+fn canonical_filesystem_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
 fn canonical_service_id(value: &str) -> bool {
     value.len() <= 128
         && !value.is_empty()
@@ -116,8 +187,15 @@ mod tests {
     use super::{
         c3_first_provision_marker_bytes, has_only_known_data_journal_entries,
         identity_paths_avoid_data_journal, is_fresh_data_journal_bootstrap,
-        is_fresh_development_data_root, C3_FIRST_PROVISION_MARKER_MAGIC,
-        DATA_BOOTSTRAP_MARKER_NAME, DATA_JOURNAL_FILE, DATA_JOURNAL_LOCK_FILE,
+        is_fresh_development_data_root, product_c3_first_provision_marker_bytes,
+        product_data_journal_bootstrap_bytes, C3_FIRST_PROVISION_MARKER_MAGIC,
+        DATA_BOOTSTRAP_MARKER_BYTES, DATA_BOOTSTRAP_MARKER_NAME, DATA_JOURNAL_FILE,
+        DATA_JOURNAL_LOCK_FILE, PRODUCT_C3_FIRST_PROVISION_MARKER_MAGIC,
+        PRODUCT_C3_FIRST_PROVISION_MARKER_NAME, PRODUCT_C3_FIRST_PROVISION_STAGING_NAME,
+        PRODUCT_DATA_JOURNAL_BOOTSTRAP_COMPLETE_NAME,
+        PRODUCT_DATA_JOURNAL_BOOTSTRAP_COMPLETE_STAGING_NAME, PRODUCT_DATA_JOURNAL_BOOTSTRAP_MAGIC,
+        PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_NAME,
+        PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_STAGING_NAME,
     };
     use std::ffi::OsString;
     use std::path::Path;
@@ -167,6 +245,45 @@ mod tests {
         ] {
             assert_eq!(c3_first_provision_marker_bytes(service_id), None);
         }
+    }
+
+    #[test]
+    fn product_bootstrap_markers_are_service_and_data_bound_not_development_markers() {
+        let service_id = "nagi.identity";
+        let uuid = "12345678-1234-4234-8234-123456789abc";
+        let bootstrap = product_data_journal_bootstrap_bytes(service_id, uuid).unwrap();
+        assert!(bootstrap.starts_with(PRODUCT_DATA_JOURNAL_BOOTSTRAP_MAGIC));
+        assert!(bootstrap
+            .windows(service_id.len())
+            .any(|part| part == service_id.as_bytes()));
+        assert!(bootstrap
+            .windows(uuid.len())
+            .any(|part| part == uuid.as_bytes()));
+        assert_ne!(bootstrap, DATA_BOOTSTRAP_MARKER_BYTES);
+        let product_marker = product_c3_first_provision_marker_bytes(service_id).unwrap();
+        assert!(product_marker.starts_with(PRODUCT_C3_FIRST_PROVISION_MARKER_MAGIC));
+        assert_ne!(
+            product_marker,
+            c3_first_provision_marker_bytes(service_id).unwrap()
+        );
+        assert!(product_data_journal_bootstrap_bytes(service_id, "not-a-uuid").is_none());
+        assert!(product_c3_first_provision_marker_bytes("Nagi.Identity").is_none());
+        assert_ne!(
+            PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_NAME,
+            PRODUCT_DATA_JOURNAL_BOOTSTRAP_COMPLETE_NAME
+        );
+        assert_ne!(
+            PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_STAGING_NAME,
+            PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_NAME
+        );
+        assert_ne!(
+            PRODUCT_DATA_JOURNAL_BOOTSTRAP_COMPLETE_STAGING_NAME,
+            PRODUCT_DATA_JOURNAL_BOOTSTRAP_COMPLETE_NAME
+        );
+        assert_ne!(
+            PRODUCT_C3_FIRST_PROVISION_MARKER_NAME,
+            PRODUCT_C3_FIRST_PROVISION_STAGING_NAME
+        );
     }
 
     #[test]
@@ -238,6 +355,18 @@ mod tests {
         ));
         assert!(!identity_paths_avoid_data_journal(
             Path::new("system-service-journal/../accounts"),
+            Path::new("snapshots"),
+        ));
+        assert!(!identity_paths_avoid_data_journal(
+            Path::new(PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_NAME),
+            Path::new("snapshots"),
+        ));
+        assert!(!identity_paths_avoid_data_journal(
+            Path::new("accounts"),
+            Path::new(".system-service-journal.bootstrap.complete/nested"),
+        ));
+        assert!(!identity_paths_avoid_data_journal(
+            Path::new(PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_STAGING_NAME),
             Path::new("snapshots"),
         ));
     }
