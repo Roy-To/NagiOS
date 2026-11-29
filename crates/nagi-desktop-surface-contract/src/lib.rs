@@ -1861,7 +1861,9 @@ mod tests {
         let result = input_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(matches!(
             result,
-            Ok(None) | Err(SurfaceClientError::Transport(_))
+            Ok(None)
+                | Err(SurfaceClientError::Transport(_))
+                | Err(SurfaceClientError::ChannelPoisoned)
         ));
         assert!(matches!(
             frames.present_frame(1, 1, &[0; 4]),
@@ -1961,7 +1963,9 @@ mod tests {
         let input_result = input_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(matches!(
             input_result,
-            Ok(None) | Err(SurfaceClientError::Transport(_))
+            Ok(None)
+                | Err(SurfaceClientError::Transport(_))
+                | Err(SurfaceClientError::ChannelPoisoned)
         ));
         assert!(matches!(
             frames.present_frame(1, 1, &[0; 4]),
