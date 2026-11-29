@@ -1,0 +1,13 @@
+[package]
+name = "nagi-desktop-surface-contract"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+nagi-sdk = { path = "../../sdk/rust" }
+nagi-nipc-v1-stream = { path = "../nagi-nipc-v1-stream" }
+
+[workspace]
+members = ["."]
+resolver = "2"

@@ -46,3 +46,12 @@ PCのキーボード・マウス、タブレット／スマートフォンのタ
 |---|---|
 | 2026-11-16 | ユーザーがFoundation #20の方式Bを承認。Linux入力基盤を活用し、キーボード・マウス・タッチを共通Nagi Input Serviceで扱う。PC・Tablet・Mobileの適応設計とDEC-060のIME方針を継承。具体stack・IME契約・対象機器・性能・提供版・受入は未確定。 |
 | 2026-11-25 | DEC-108の条件付き採用と、通常入力・意図解釈・認可された操作の分離を反映。新規入力技術と具体実装は未確定。 |
+| 2026-11-29 | Linux 0.1の通常GUI入力をフォーカス中のsurface向け型付きNIPCにし、秘密入力をC1経路に留める決定を追記。 |
+
+## 2026-11-29 — Linux 0.1のfocus-routed input
+
+**CONFIRMED（Linux 0.1）:** Desktopからアプリへの通常入力は、[DEC-108](DEC-108-display-gpu-nagi-shell-oss-graphics.md)の型付きNIPC surface channelを使い、Desktopが現在フォーカス中と判断したsurfaceにだけ配送する。Desktop側のsurface leaseはC1 Session、C3 process generation、surface generationに結び付ける。いずれかが失効した後の入力を拒否する。アプリはSessionやauthority tokenを選択・提示せず、受け取るのは割当済みsurface channel上の通常入力だけである。
+
+秘密入力・パスワードは既存のC1 secure input経路に留め、アプリ向けsurface eventには含めない。入力デバイスの取得をLinux基盤から選択的に再利用する方針、Nagi Input Service、意味的な操作と画面座標の分離、通常操作のAI非依存は維持する。
+
+Wayland／Smithayのsurface/input transportはLinux 0.2の対象とする。具体的なNIPC payload、上限、device／seat／focusの実装、失効caller、Linux Release／guest受入は本決定だけでは確定・合格しない。
