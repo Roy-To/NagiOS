@@ -9,7 +9,6 @@ use super::{
     linux_init_c3_system_service_owner::LinuxC3SystemServiceSlotOwner,
     linux_initial_login_owner::LinuxInitialLoginOwner,
 };
-#[cfg(nagi_release_build)]
 use crate::profile_volume_notes_owner::BootVolumeInput;
 use crate::profile_volume_notes_owner::SelectedDataRoot;
 use nagi_init_package_provider::package_trust::{
@@ -134,26 +133,76 @@ impl LinuxBootServiceOwner {
         package_store: &File,
         catalog: &VerifiedBootCatalog,
         task24_data_root: Option<&SelectedDataRoot>,
-        _verified_identity_receiver: bool,
+        product_data: Option<&BootVolumeInput>,
     ) -> io::Result<Self> {
         let metadata = catalog.descriptor().launch_metadata();
         let selected_data_root =
             identity_c3_data_root(catalog.descriptor().package_id(), task24_data_root)?;
-        let task24_data_journal = selected_data_root
-            .map(|root| Task24C3DataJournalDirectory::open(root, metadata.service_id().as_str()))
-            .transpose()?;
+        if product_data.is_some()
+            && (!cfg!(nagi_release_build)
+                || catalog.descriptor().package_id() != TASK24_IDENTITY_PACKAGE_ID
+                || selected_data_root.is_none())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "product C3 bootstrap requires the release Identity Data selection",
+            ));
+        }
+        let task24_data_journal = match (selected_data_root, product_data) {
+            (Some(_), Some(data)) => Some(Task24C3DataJournalDirectory::open_product(
+                data,
+                metadata.service_id().as_str(),
+            )?),
+            (Some(root), None) => Some(Task24C3DataJournalDirectory::open(
+                root,
+                metadata.service_id().as_str(),
+            )?),
+            (None, None) => None,
+            (None, Some(_)) => unreachable!("product Data selection was validated above"),
+        };
         let journal = task24_data_journal
             .as_ref()
             .map(|directory| directory.journal_path().to_path_buf())
             .unwrap_or_else(|| package_store_journal_path(package_store));
-        let c3 = LinuxC3SystemServiceSlotOwner::new_with_journal(
-            metadata.service_id().as_str(),
-            journal,
-        )?;
+        let c3 = match task24_data_journal
+            .as_ref()
+            .and_then(Task24C3DataJournalDirectory::product_first_provision_authorization)
+        {
+            Some(authorization) => LinuxC3SystemServiceSlotOwner::new_with_product_first_provision(
+                metadata.service_id().as_str(),
+                &journal,
+                authorization,
+            )?,
+            None => match task24_data_journal
+                .as_ref()
+                .and_then(Task24C3DataJournalDirectory::product_journal_open_authorization)
+            {
+                Some(authorization) => {
+                    LinuxC3SystemServiceSlotOwner::new_with_product_journal_open(
+                        metadata.service_id().as_str(),
+                        &journal,
+                        authorization,
+                    )?
+                }
+                None if product_data.is_some() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "product C3 journal open lacks selected-root authorization",
+                    ));
+                }
+                None => LinuxC3SystemServiceSlotOwner::new_with_journal(
+                    metadata.service_id().as_str(),
+                    &journal,
+                )?,
+            },
+        };
+        if let Some(data_journal) = task24_data_journal.as_ref() {
+            data_journal.finish_product_bootstrap_after_journal_open()?;
+        }
         #[cfg(linux_boot_identity_runtime)]
         let validate_previous_identity_terminal = should_validate_previous_identity_terminal(
             cfg!(nagi_release_build),
-            _verified_identity_receiver,
+            product_data.is_some(),
         );
         #[cfg(linux_boot_identity_runtime)]
         let previous_identity_terminal = if validate_previous_identity_terminal {
@@ -779,7 +828,7 @@ pub(super) fn authenticate_boot_service<'package>(
         report,
         package,
         task24_data_root,
-        false,
+        None,
         #[cfg(feature = "system-service-readiness")]
         identity_listener,
     )
@@ -791,17 +840,13 @@ fn authenticate_boot_service_inner<'package>(
     report: &ArtifactPreflightReport,
     package: VerifiedServicePackageBinding<'package>,
     task24_data_root: Option<&SelectedDataRoot>,
-    verified_identity_receiver: bool,
+    product_data: Option<&BootVolumeInput>,
     #[cfg(feature = "system-service-readiness")] identity_listener: Option<
         IdentityListenerHandoff<'_>,
     >,
 ) -> io::Result<AuthenticatedBootService<'package>> {
-    let mut owner = LinuxBootServiceOwner::new(
-        package_store,
-        catalog,
-        task24_data_root,
-        verified_identity_receiver,
-    )?;
+    let mut owner =
+        LinuxBootServiceOwner::new(package_store, catalog, task24_data_root, product_data)?;
     super::log_pid1_stderr(format_args!(
         "nagi-init: C3 boot slot journal opened backing={}",
         if catalog.descriptor().package_id() == TASK24_IDENTITY_PACKAGE_ID
@@ -886,7 +931,7 @@ pub(super) fn authenticate_verified_identity_boot_service<'package>(
         report,
         package,
         Some(&selected_data_root),
-        true,
+        Some(data),
         Some(identity_listener),
     )?;
     authenticated.verified_identity_data = Some(retained_data);
