@@ -655,3 +655,7 @@ DEC-050の索引・概要を更新し、[実設定と検証の運用記録](../d
 ## 2026-11-25 — Linux版0.1の公開範囲B
 
 [DEC-123](DEC-123-kernel-unification-and-linux-0.1.md)を更新。Linux版0.1の公開範囲はDesktop、Notes、Files、Settings、Calendarを含むB案とCONFIRMED。狭いQEMU previewのA案は不採用で、#247 §6に歴史的候補として保持する。各アプリの機能深度と受入詳細はPROVISIONAL。公開受入・実装完了を意味しない。
+
+## 2026-11-29 — Linux版0.1 Desktop surface／通常入力
+
+[DEC-108](DEC-108-display-gpu-nagi-shell-oss-graphics.md)・[DEC-109](DEC-109-input-system-cross-device-linux-foundation.md)追補: Linux 0.1のDesktop／アプリ間表示は型付きNIPC v1のサイズ制限付きframe copy、通常入力はC1 Session・C3 process generation・surface generationに結び付くフォーカス中surfaceへの配送とする。秘密入力は既存C1経路に留める。Wayland／Smithayのsurface/input transportはLinux 0.2。個別payload・実装・runtime接続・Release／guest受入は別途検証し、決定だけで合格とはしない。
