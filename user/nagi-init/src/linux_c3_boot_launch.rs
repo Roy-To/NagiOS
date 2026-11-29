@@ -949,7 +949,10 @@ pub(super) fn authenticate_verified_identity_boot_service<'package>(
 
 #[cfg(test)]
 mod identity_package_profile_tests {
-    use super::{validate_identity_listener_presence, TASK24_IDENTITY_PACKAGE_ID};
+    use super::{
+        validate_generic_boot_service_receiver, validate_identity_listener_presence,
+        TASK24_IDENTITY_PACKAGE_ID,
+    };
 
     #[test]
     fn c3_identity_package_binding_is_profile_scoped() {
@@ -962,6 +965,22 @@ mod identity_package_profile_tests {
         }
 
         assert!(validate_identity_listener_presence(TASK24_IDENTITY_PACKAGE_ID, true).is_ok());
+        if cfg!(nagi_release_build) {
+            // The generic receiver must reject release Identity before it
+            // considers the listener-presence predicate. Only the dedicated,
+            // verified Data receiver can admit this package in release.
+            assert_eq!(
+                validate_generic_boot_service_receiver(TASK24_IDENTITY_PACKAGE_ID, true)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::NotConnected
+            );
+            assert!(validate_generic_boot_service_receiver("org.nagi.calendar", true).is_ok());
+        } else {
+            assert!(
+                validate_generic_boot_service_receiver(TASK24_IDENTITY_PACKAGE_ID, false).is_ok()
+            );
+        }
         assert_eq!(
             validate_identity_listener_presence(TASK24_IDENTITY_PACKAGE_ID, false)
                 .unwrap_err()
