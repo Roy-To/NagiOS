@@ -1,0 +1,1460 @@
+//! Bounded NIPC v1 surface and focus-input payloads for the Linux 0.1 Desktop.
+//!
+//! This crate defines wire validation and a host-testable surface lease state
+//! machine. It does not authenticate a socket, mint a C1 Session, or prove C3
+//! ownership. The Desktop adapter must construct [`SurfaceOwnerBinding`] only
+//! from its already-validated C1 Session and live C3 process record, and must
+//! call [`SurfaceLease::receive_frame`] with that authenticated binding rather
+//! than values supplied by the application payload.
+
+use std::vec::Vec;
+use std::{io::Read, io::Write};
+
+use nagi_nipc_v1_stream::{read_frame, write_frame, FrameError};
+use nagi_sdk::app_contract::{
+    CorrelationId, IpcEnvelope, MessageKind, OrderingMetadata, IPC_PROTOCOL_VERSION,
+    MAX_IPC_PAYLOAD_BYTES,
+};
+use nagi_sdk::AppId;
+
+pub const MAX_SURFACE_WIDTH: u16 = 1024;
+pub const MAX_SURFACE_HEIGHT: u16 = 768;
+pub const BYTES_PER_PIXEL: usize = 4;
+pub const MAX_FRAME_BYTES: usize =
+    MAX_SURFACE_WIDTH as usize * MAX_SURFACE_HEIGHT as usize * BYTES_PER_PIXEL;
+pub const MAX_FRAME_CHUNK_BYTES: usize = 256 * 1024;
+
+pub const FRAME_BEGIN_PAYLOAD_TYPE: &str = "nagi.desktop.frame-begin@1";
+pub const FRAME_CHUNK_PAYLOAD_TYPE: &str = "nagi.desktop.frame-chunk@1";
+pub const FRAME_COMMIT_PAYLOAD_TYPE: &str = "nagi.desktop.frame-commit@1";
+pub const INPUT_EVENT_PAYLOAD_TYPE: &str = "nagi.desktop.input-event@1";
+pub const SURFACE_READY_PAYLOAD_TYPE: &str = "nagi.desktop.surface-ready@1";
+
+const FRAME_BEGIN_BYTES: usize = 28;
+const FRAME_CHUNK_HEADER_BYTES: usize = 28;
+const FRAME_COMMIT_BYTES: usize = 24;
+const INPUT_COMMON_BYTES: usize = 33;
+const SURFACE_READY_BYTES: usize = 20;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceError {
+    InvalidOwnerBinding,
+    InvalidEnvelope,
+    UnknownPayloadType,
+    InvalidPayload,
+    InvalidFrameSize,
+    FrameTooLarge,
+    FrameSequenceNotIncreasing,
+    FrameInProgressMismatch,
+    InvalidChunkLength,
+    InvalidChunkOffset,
+    IncompleteFrame,
+    InvalidFocusGeneration,
+    InvalidInputEvent,
+    UnauthorizedOwner,
+    Revoked,
+    InvalidLifecycleTransition,
+    ReapDoesNotMatchOwner,
+    SurfaceNotReady,
+    StaleInputEvent,
+}
+
+/// Server-side binding copied from trusted C1/C3 owners after authentication.
+/// The numeric fields are correlation values, not proofs and must never be
+/// accepted from a frame payload as authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SurfaceOwnerBinding {
+    session_id: [u8; 16],
+    process_id: u32,
+    c3_process_generation: u64,
+    surface_id: u64,
+    surface_generation: u64,
+}
+
+impl SurfaceOwnerBinding {
+    pub fn new(
+        session_id: [u8; 16],
+        process_id: u32,
+        c3_process_generation: u64,
+        surface_id: u64,
+        surface_generation: u64,
+    ) -> Result<Self, SurfaceError> {
+        if session_id == [0; 16]
+            || process_id == 0
+            || c3_process_generation == 0
+            || surface_id == 0
+            || surface_generation == 0
+        {
+            return Err(SurfaceError::InvalidOwnerBinding);
+        }
+        Ok(Self {
+            session_id,
+            process_id,
+            c3_process_generation,
+            surface_id,
+            surface_generation,
+        })
+    }
+
+    pub const fn session_id(&self) -> &[u8; 16] {
+        &self.session_id
+    }
+
+    pub const fn process_id(&self) -> u32 {
+        self.process_id
+    }
+
+    pub const fn c3_process_generation(&self) -> u64 {
+        self.c3_process_generation
+    }
+
+    pub const fn surface_id(&self) -> u64 {
+        self.surface_id
+    }
+
+    pub const fn surface_generation(&self) -> u64 {
+        self.surface_generation
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameBegin {
+    pub surface_id: u64,
+    pub surface_generation: u64,
+    pub frame_id: u64,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl FrameBegin {
+    pub fn encode_payload(self) -> Result<Vec<u8>, SurfaceError> {
+        self.validate()?;
+        let mut bytes = Vec::with_capacity(FRAME_BEGIN_BYTES);
+        push_u64(&mut bytes, self.surface_id);
+        push_u64(&mut bytes, self.surface_generation);
+        push_u64(&mut bytes, self.frame_id);
+        push_u16(&mut bytes, self.width);
+        push_u16(&mut bytes, self.height);
+        Ok(bytes)
+    }
+
+    fn decode(payload: &[u8]) -> Result<Self, SurfaceError> {
+        if payload.len() != FRAME_BEGIN_BYTES {
+            return Err(SurfaceError::InvalidPayload);
+        }
+        let value = Self {
+            surface_id: read_u64(payload, 0)?,
+            surface_generation: read_u64(payload, 8)?,
+            frame_id: read_u64(payload, 16)?,
+            width: read_u16(payload, 24)?,
+            height: read_u16(payload, 26)?,
+        };
+        value.validate()?;
+        Ok(value)
+    }
+
+    fn validate(self) -> Result<usize, SurfaceError> {
+        if self.surface_id == 0 || self.surface_generation == 0 || self.frame_id == 0 {
+            return Err(SurfaceError::InvalidPayload);
+        }
+        if self.width == 0
+            || self.height == 0
+            || self.width > MAX_SURFACE_WIDTH
+            || self.height > MAX_SURFACE_HEIGHT
+        {
+            return Err(SurfaceError::InvalidFrameSize);
+        }
+        let bytes = usize::from(self.width)
+            .checked_mul(usize::from(self.height))
+            .and_then(|pixels| pixels.checked_mul(BYTES_PER_PIXEL))
+            .ok_or(SurfaceError::FrameTooLarge)?;
+        if bytes > MAX_FRAME_BYTES {
+            return Err(SurfaceError::FrameTooLarge);
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameChunk<'a> {
+    pub surface_id: u64,
+    pub surface_generation: u64,
+    pub frame_id: u64,
+    pub offset: u32,
+    pub pixels: &'a [u8],
+}
+
+impl FrameChunk<'_> {
+    pub fn encode_payload(&self) -> Result<Vec<u8>, SurfaceError> {
+        validate_chunk_bytes(self.pixels.len())?;
+        let payload_len = FRAME_CHUNK_HEADER_BYTES
+            .checked_add(self.pixels.len())
+            .ok_or(SurfaceError::FrameTooLarge)?;
+        if payload_len > MAX_IPC_PAYLOAD_BYTES {
+            return Err(SurfaceError::FrameTooLarge);
+        }
+        if self.surface_id == 0 || self.surface_generation == 0 || self.frame_id == 0 {
+            return Err(SurfaceError::InvalidPayload);
+        }
+        let mut bytes = Vec::with_capacity(payload_len);
+        push_u64(&mut bytes, self.surface_id);
+        push_u64(&mut bytes, self.surface_generation);
+        push_u64(&mut bytes, self.frame_id);
+        push_u32(&mut bytes, self.offset);
+        bytes.extend_from_slice(self.pixels);
+        Ok(bytes)
+    }
+
+    fn decode(payload: &[u8]) -> Result<FrameChunk<'_>, SurfaceError> {
+        if payload.len() <= FRAME_CHUNK_HEADER_BYTES {
+            return Err(SurfaceError::InvalidChunkLength);
+        }
+        let pixels = &payload[FRAME_CHUNK_HEADER_BYTES..];
+        validate_chunk_bytes(pixels.len())?;
+        let value = FrameChunk {
+            surface_id: read_u64(payload, 0)?,
+            surface_generation: read_u64(payload, 8)?,
+            frame_id: read_u64(payload, 16)?,
+            offset: read_u32(payload, 24)?,
+            pixels,
+        };
+        if value.surface_id == 0 || value.surface_generation == 0 || value.frame_id == 0 {
+            return Err(SurfaceError::InvalidPayload);
+        }
+        Ok(value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameCommit {
+    pub surface_id: u64,
+    pub surface_generation: u64,
+    pub frame_id: u64,
+}
+
+impl FrameCommit {
+    pub fn encode_payload(self) -> Result<Vec<u8>, SurfaceError> {
+        self.validate()?;
+        let mut bytes = Vec::with_capacity(FRAME_COMMIT_BYTES);
+        push_u64(&mut bytes, self.surface_id);
+        push_u64(&mut bytes, self.surface_generation);
+        push_u64(&mut bytes, self.frame_id);
+        Ok(bytes)
+    }
+
+    fn decode(payload: &[u8]) -> Result<Self, SurfaceError> {
+        if payload.len() != FRAME_COMMIT_BYTES {
+            return Err(SurfaceError::InvalidPayload);
+        }
+        let value = Self {
+            surface_id: read_u64(payload, 0)?,
+            surface_generation: read_u64(payload, 8)?,
+            frame_id: read_u64(payload, 16)?,
+        };
+        value.validate()?;
+        Ok(value)
+    }
+
+    fn validate(self) -> Result<(), SurfaceError> {
+        if self.surface_id == 0 || self.surface_generation == 0 || self.frame_id == 0 {
+            return Err(SurfaceError::InvalidPayload);
+        }
+        Ok(())
+    }
+}
+
+/// The Desktop assigns this route after accepting the app's C3-owned channel.
+/// Surface identifiers are routing data only; they are not authentication or
+/// authority tokens.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SurfaceReady {
+    pub surface_id: u64,
+    pub surface_generation: u64,
+    pub max_width: u16,
+    pub max_height: u16,
+}
+
+impl SurfaceReady {
+    pub fn encode_payload(self) -> Result<Vec<u8>, SurfaceError> {
+        self.validate()?;
+        let mut bytes = Vec::with_capacity(SURFACE_READY_BYTES);
+        push_u64(&mut bytes, self.surface_id);
+        push_u64(&mut bytes, self.surface_generation);
+        push_u16(&mut bytes, self.max_width);
+        push_u16(&mut bytes, self.max_height);
+        Ok(bytes)
+    }
+
+    fn decode(payload: &[u8]) -> Result<Self, SurfaceError> {
+        if payload.len() != SURFACE_READY_BYTES {
+            return Err(SurfaceError::InvalidPayload);
+        }
+        let ready = Self {
+            surface_id: read_u64(payload, 0)?,
+            surface_generation: read_u64(payload, 8)?,
+            max_width: read_u16(payload, 16)?,
+            max_height: read_u16(payload, 18)?,
+        };
+        ready.validate()?;
+        Ok(ready)
+    }
+
+    fn validate(self) -> Result<(), SurfaceError> {
+        if self.surface_id == 0
+            || self.surface_generation == 0
+            || self.max_width == 0
+            || self.max_height == 0
+            || self.max_width > MAX_SURFACE_WIDTH
+            || self.max_height > MAX_SURFACE_HEIGHT
+        {
+            return Err(SurfaceError::InvalidPayload);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceFrameMessage<'a> {
+    Begin(FrameBegin),
+    Chunk(FrameChunk<'a>),
+    Commit(FrameCommit),
+}
+
+/// Decode a typed NIPC v1 event. The transport adapter remains responsible for
+/// validating its socket peer, app route, and C1/C3 binding.
+pub fn decode_frame_message<'a>(
+    envelope: &IpcEnvelope<'a>,
+) -> Result<SurfaceFrameMessage<'a>, SurfaceError> {
+    validate_event_envelope(envelope)?;
+    match envelope.payload_type {
+        FRAME_BEGIN_PAYLOAD_TYPE => Ok(SurfaceFrameMessage::Begin(FrameBegin::decode(
+            envelope.payload,
+        )?)),
+        FRAME_CHUNK_PAYLOAD_TYPE => Ok(SurfaceFrameMessage::Chunk(FrameChunk::decode(
+            envelope.payload,
+        )?)),
+        FRAME_COMMIT_PAYLOAD_TYPE => Ok(SurfaceFrameMessage::Commit(FrameCommit::decode(
+            envelope.payload,
+        )?)),
+        _ => Err(SurfaceError::UnknownPayloadType),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceInputKind {
+    Key {
+        code: u16,
+        pressed: bool,
+    },
+    PointerMotion {
+        x: u16,
+        y: u16,
+    },
+    PointerButton {
+        button: u16,
+        pressed: bool,
+        x: u16,
+        y: u16,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SurfaceInputEvent {
+    pub surface_id: u64,
+    pub surface_generation: u64,
+    pub focus_generation: u64,
+    pub sequence: u64,
+    pub kind: SurfaceInputKind,
+}
+
+impl SurfaceInputEvent {
+    pub fn encode_payload(self) -> Result<Vec<u8>, SurfaceError> {
+        self.validate()?;
+        let mut bytes = Vec::with_capacity(44);
+        push_u64(&mut bytes, self.surface_id);
+        push_u64(&mut bytes, self.surface_generation);
+        push_u64(&mut bytes, self.focus_generation);
+        push_u64(&mut bytes, self.sequence);
+        match self.kind {
+            SurfaceInputKind::Key { code, pressed } => {
+                bytes.push(1);
+                push_u16(&mut bytes, code);
+                bytes.push(u8::from(pressed));
+            }
+            SurfaceInputKind::PointerMotion { x, y } => {
+                bytes.push(2);
+                push_u16(&mut bytes, x);
+                push_u16(&mut bytes, y);
+            }
+            SurfaceInputKind::PointerButton {
+                button,
+                pressed,
+                x,
+                y,
+            } => {
+                bytes.push(3);
+                push_u16(&mut bytes, button);
+                bytes.push(u8::from(pressed));
+                push_u16(&mut bytes, x);
+                push_u16(&mut bytes, y);
+            }
+        }
+        if bytes.len() > MAX_IPC_PAYLOAD_BYTES {
+            return Err(SurfaceError::InvalidInputEvent);
+        }
+        Ok(bytes)
+    }
+
+    pub fn decode(envelope: &IpcEnvelope<'_>) -> Result<Self, SurfaceError> {
+        validate_event_envelope(envelope)?;
+        if envelope.payload_type != INPUT_EVENT_PAYLOAD_TYPE
+            || envelope.payload.len() < INPUT_COMMON_BYTES
+        {
+            return Err(SurfaceError::InvalidPayload);
+        }
+        let payload = envelope.payload;
+        let common = Self {
+            surface_id: read_u64(payload, 0)?,
+            surface_generation: read_u64(payload, 8)?,
+            focus_generation: read_u64(payload, 16)?,
+            sequence: read_u64(payload, 24)?,
+            kind: match payload[32] {
+                1 if payload.len() == 36 => SurfaceInputKind::Key {
+                    code: read_u16(payload, 33)?,
+                    pressed: read_bool(payload, 35)?,
+                },
+                2 if payload.len() == 37 => SurfaceInputKind::PointerMotion {
+                    x: read_u16(payload, 33)?,
+                    y: read_u16(payload, 35)?,
+                },
+                3 if payload.len() == 40 => SurfaceInputKind::PointerButton {
+                    button: read_u16(payload, 33)?,
+                    pressed: read_bool(payload, 35)?,
+                    x: read_u16(payload, 36)?,
+                    y: read_u16(payload, 38)?,
+                },
+                _ => return Err(SurfaceError::InvalidInputEvent),
+            },
+        };
+        common.validate()?;
+        Ok(common)
+    }
+
+    fn validate(self) -> Result<(), SurfaceError> {
+        if self.surface_id == 0
+            || self.surface_generation == 0
+            || self.focus_generation == 0
+            || self.sequence == 0
+        {
+            return Err(SurfaceError::InvalidInputEvent);
+        }
+        match self.kind {
+            SurfaceInputKind::Key { code, .. } if code != 0 => Ok(()),
+            SurfaceInputKind::PointerMotion { x, y }
+                if x < MAX_SURFACE_WIDTH && y < MAX_SURFACE_HEIGHT =>
+            {
+                Ok(())
+            }
+            SurfaceInputKind::PointerButton { button, x, y, .. }
+                if button != 0 && x < MAX_SURFACE_WIDTH && y < MAX_SURFACE_HEIGHT =>
+            {
+                Ok(())
+            }
+            _ => Err(SurfaceError::InvalidInputEvent),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceLeaseState {
+    Active,
+    RevokedAwaitingExactReap,
+    Retired,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InputSecurityMode {
+    Ordinary,
+    Secure,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SurfaceFrame {
+    pub frame_id: u64,
+    pub width: u16,
+    pub height: u16,
+    /// RGBA8 bytes in little-endian channel order with a tight stride.
+    pub pixels: Vec<u8>,
+}
+
+struct PendingFrame {
+    frame_id: u64,
+    width: u16,
+    height: u16,
+    expected_bytes: usize,
+    pixels: Vec<u8>,
+}
+
+struct FrameAssembler {
+    surface_id: u64,
+    surface_generation: u64,
+    last_committed_frame_id: u64,
+    pending: Option<PendingFrame>,
+}
+
+impl FrameAssembler {
+    fn new(surface_id: u64, surface_generation: u64) -> Self {
+        Self {
+            surface_id,
+            surface_generation,
+            last_committed_frame_id: 0,
+            pending: None,
+        }
+    }
+
+    fn begin(&mut self, begin: FrameBegin) -> Result<(), SurfaceError> {
+        let expected_bytes = begin.validate()?;
+        self.ensure_surface(begin.surface_id, begin.surface_generation)?;
+        if self.pending.is_some() {
+            return Err(SurfaceError::FrameInProgressMismatch);
+        }
+        if begin.frame_id <= self.last_committed_frame_id {
+            return Err(SurfaceError::FrameSequenceNotIncreasing);
+        }
+        self.pending = Some(PendingFrame {
+            frame_id: begin.frame_id,
+            width: begin.width,
+            height: begin.height,
+            expected_bytes,
+            pixels: Vec::with_capacity(expected_bytes),
+        });
+        Ok(())
+    }
+
+    fn push_chunk(&mut self, chunk: FrameChunk<'_>) -> Result<(), SurfaceError> {
+        self.ensure_surface(chunk.surface_id, chunk.surface_generation)?;
+        validate_chunk_bytes(chunk.pixels.len())?;
+        let Some(pending) = self.pending.as_mut() else {
+            return Err(SurfaceError::FrameInProgressMismatch);
+        };
+        let current_offset =
+            u32::try_from(pending.pixels.len()).map_err(|_| SurfaceError::InvalidChunkOffset)?;
+        if chunk.frame_id != pending.frame_id {
+            return Err(SurfaceError::FrameInProgressMismatch);
+        }
+        if chunk.offset != current_offset {
+            self.pending = None;
+            return Err(SurfaceError::InvalidChunkOffset);
+        }
+        let end = pending
+            .pixels
+            .len()
+            .checked_add(chunk.pixels.len())
+            .ok_or(SurfaceError::FrameTooLarge)?;
+        if end > pending.expected_bytes {
+            self.pending = None;
+            return Err(SurfaceError::FrameTooLarge);
+        }
+        pending.pixels.extend_from_slice(chunk.pixels);
+        Ok(())
+    }
+
+    fn commit(&mut self, commit: FrameCommit) -> Result<SurfaceFrame, SurfaceError> {
+        commit.validate()?;
+        self.ensure_surface(commit.surface_id, commit.surface_generation)?;
+        let Some(pending) = self.pending.take() else {
+            return Err(SurfaceError::FrameInProgressMismatch);
+        };
+        if commit.frame_id != pending.frame_id {
+            return Err(SurfaceError::FrameInProgressMismatch);
+        }
+        if pending.pixels.len() != pending.expected_bytes {
+            return Err(SurfaceError::IncompleteFrame);
+        }
+        self.last_committed_frame_id = pending.frame_id;
+        Ok(SurfaceFrame {
+            frame_id: pending.frame_id,
+            width: pending.width,
+            height: pending.height,
+            pixels: pending.pixels,
+        })
+    }
+
+    fn abort(&mut self) {
+        self.pending = None;
+    }
+
+    fn ensure_surface(&self, surface_id: u64, surface_generation: u64) -> Result<(), SurfaceError> {
+        if surface_id != self.surface_id || surface_generation != self.surface_generation {
+            return Err(SurfaceError::FrameInProgressMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// Desktop-owned state for one server-created surface lease.
+pub struct SurfaceLease {
+    owner: SurfaceOwnerBinding,
+    state: SurfaceLeaseState,
+    assembler: FrameAssembler,
+    presented: Option<SurfaceFrame>,
+    quarantined: Option<SurfaceFrame>,
+    last_focus_generation: u64,
+    focused_generation: Option<u64>,
+    input_sequence: u64,
+}
+
+impl SurfaceLease {
+    pub fn new(owner: SurfaceOwnerBinding) -> Self {
+        Self {
+            owner,
+            state: SurfaceLeaseState::Active,
+            assembler: FrameAssembler::new(owner.surface_id, owner.surface_generation),
+            presented: None,
+            quarantined: None,
+            last_focus_generation: 0,
+            focused_generation: None,
+            input_sequence: 0,
+        }
+    }
+
+    pub const fn state(&self) -> SurfaceLeaseState {
+        self.state
+    }
+
+    pub fn presented_frame(&self) -> Option<&SurfaceFrame> {
+        (self.state == SurfaceLeaseState::Active)
+            .then_some(self.presented.as_ref())
+            .flatten()
+    }
+
+    /// Accept one already-decoded app frame message from a peer authenticated
+    /// against the C1/C3 values retained by this server-side lease.
+    pub fn receive_frame(
+        &mut self,
+        authenticated_owner: &SurfaceOwnerBinding,
+        message: SurfaceFrameMessage<'_>,
+    ) -> Result<bool, SurfaceError> {
+        self.ensure_active()?;
+        self.ensure_owner(authenticated_owner)?;
+        match message {
+            SurfaceFrameMessage::Begin(begin) => {
+                self.assembler.begin(begin)?;
+                Ok(false)
+            }
+            SurfaceFrameMessage::Chunk(chunk) => {
+                self.assembler.push_chunk(chunk)?;
+                Ok(false)
+            }
+            SurfaceFrameMessage::Commit(commit) => {
+                self.presented = Some(self.assembler.commit(commit)?);
+                Ok(true)
+            }
+        }
+    }
+
+    /// Advance focus only from the Desktop's focus owner; app input cannot
+    /// select or change its own destination.
+    pub fn focus(&mut self, focus_generation: u64) -> Result<(), SurfaceError> {
+        self.ensure_active()?;
+        if focus_generation == 0 || focus_generation <= self.last_focus_generation {
+            return Err(SurfaceError::InvalidFocusGeneration);
+        }
+        self.last_focus_generation = focus_generation;
+        self.focused_generation = Some(focus_generation);
+        Ok(())
+    }
+
+    pub fn blur(&mut self, focus_generation: u64) -> Result<(), SurfaceError> {
+        self.ensure_active()?;
+        if focus_generation == 0 || focus_generation <= self.last_focus_generation {
+            return Err(SurfaceError::InvalidFocusGeneration);
+        }
+        self.last_focus_generation = focus_generation;
+        self.focused_generation = None;
+        Ok(())
+    }
+
+    /// The Desktop sends input only to the focused lease. Secure input mode
+    /// intentionally produces no app event; C1 retains its existing password
+    /// path.
+    pub fn dispatch_input(
+        &mut self,
+        authenticated_owner: &SurfaceOwnerBinding,
+        mode: InputSecurityMode,
+        kind: SurfaceInputKind,
+    ) -> Result<Option<SurfaceInputEvent>, SurfaceError> {
+        self.ensure_active()?;
+        self.ensure_owner(authenticated_owner)?;
+        if mode == InputSecurityMode::Secure {
+            return Ok(None);
+        }
+        let Some(focus_generation) = self.focused_generation else {
+            return Ok(None);
+        };
+        let sequence = self
+            .input_sequence
+            .checked_add(1)
+            .ok_or(SurfaceError::InvalidInputEvent)?;
+        let event = SurfaceInputEvent {
+            surface_id: self.owner.surface_id,
+            surface_generation: self.owner.surface_generation,
+            focus_generation,
+            sequence,
+            kind,
+        };
+        event.validate()?;
+        self.input_sequence = sequence;
+        Ok(Some(event))
+    }
+
+    /// Immediately stop accepting frames and input. Committed pixels become
+    /// invisible but remain quarantined until the exact C3 child has been
+    /// reaped; uncertain reap results must not call `confirm_exact_reap`.
+    pub fn revoke(&mut self) -> Result<(), SurfaceError> {
+        self.ensure_active()?;
+        self.state = SurfaceLeaseState::RevokedAwaitingExactReap;
+        self.focused_generation = None;
+        self.assembler.abort();
+        self.quarantined = self.presented.take();
+        Ok(())
+    }
+
+    /// Release quarantined pixels only after the caller has received C3's
+    /// exact-reap confirmation for the same retained owner binding.
+    pub fn confirm_exact_reap(
+        &mut self,
+        reaped_owner: &SurfaceOwnerBinding,
+    ) -> Result<(), SurfaceError> {
+        if reaped_owner != &self.owner {
+            return Err(SurfaceError::ReapDoesNotMatchOwner);
+        }
+        if self.state != SurfaceLeaseState::RevokedAwaitingExactReap {
+            return Err(SurfaceError::InvalidLifecycleTransition);
+        }
+        self.quarantined = None;
+        self.state = SurfaceLeaseState::Retired;
+        Ok(())
+    }
+
+    fn ensure_active(&self) -> Result<(), SurfaceError> {
+        if self.state == SurfaceLeaseState::Active {
+            Ok(())
+        } else {
+            Err(SurfaceError::Revoked)
+        }
+    }
+
+    fn ensure_owner(&self, observed: &SurfaceOwnerBinding) -> Result<(), SurfaceError> {
+        if observed == &self.owner {
+            Ok(())
+        } else {
+            Err(SurfaceError::UnauthorizedOwner)
+        }
+    }
+}
+
+/// App-side configuration for the inherited per-child stream. The Desktop
+/// server and app IDs identify the NIPC route; C1 Session and C3 process
+/// generation remain server-side and are never app-supplied credentials.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SurfaceClientConfig {
+    pub app_id: AppId,
+    pub desktop_id: AppId,
+    pub correlation_id: CorrelationId,
+}
+
+/// Minimal app-side NIPC surface client over a C3-created inherited stream.
+/// `initialize` obtains the server-assigned surface route before any frame is
+/// accepted. A transport/protocol failure after sending starts poisons the
+/// client so the app cannot retry a partial frame on the same stream.
+pub struct SurfaceClient<S> {
+    stream: S,
+    config: SurfaceClientConfig,
+    ready: Option<SurfaceReady>,
+    next_frame_id: u64,
+    next_event_sequence: u64,
+    last_input_sequence: u64,
+    last_focus_generation: u64,
+    poisoned: bool,
+}
+
+#[derive(Debug)]
+pub enum SurfaceClientError {
+    Contract(SurfaceError),
+    Transport(FrameError),
+    ChannelPoisoned,
+}
+
+impl<S: Read + Write> SurfaceClient<S> {
+    pub fn new(stream: S, config: SurfaceClientConfig) -> Self {
+        Self {
+            stream,
+            config,
+            ready: None,
+            next_frame_id: 1,
+            next_event_sequence: 1,
+            last_input_sequence: 0,
+            last_focus_generation: 0,
+            poisoned: false,
+        }
+    }
+
+    /// Read the Desktop's one-time surface assignment. Repeating this call
+    /// returns the same non-authoritative surface route.
+    pub fn initialize(&mut self) -> Result<SurfaceReady, SurfaceClientError> {
+        self.ensure_usable()?;
+        if let Some(ready) = self.ready {
+            return Ok(ready);
+        }
+        let Some(wire) = self.read_wire()? else {
+            return self.poison_contract(SurfaceError::InvalidEnvelope);
+        };
+        let envelope = match IpcEnvelope::decode(&wire) {
+            Ok(envelope) => envelope,
+            Err(_) => return self.poison_contract(SurfaceError::InvalidEnvelope),
+        };
+        if !self.route_matches(&envelope, self.config.desktop_id, self.config.app_id)
+            || envelope.payload_type != SURFACE_READY_PAYLOAD_TYPE
+        {
+            return self.poison_contract(SurfaceError::InvalidEnvelope);
+        }
+        let ready = match SurfaceReady::decode(envelope.payload) {
+            Ok(ready) => ready,
+            Err(error) => return self.poison_contract(error),
+        };
+        self.ready = Some(ready);
+        Ok(ready)
+    }
+
+    /// Copy a full RGBA8 little-endian frame using bounded NIPC v1 chunks.
+    pub fn present_frame(
+        &mut self,
+        width: u16,
+        height: u16,
+        pixels: &[u8],
+    ) -> Result<u64, SurfaceClientError> {
+        self.ensure_usable()?;
+        let ready = self
+            .ready
+            .ok_or(SurfaceClientError::Contract(SurfaceError::SurfaceNotReady))?;
+        if width > ready.max_width || height > ready.max_height {
+            return Err(SurfaceClientError::Contract(SurfaceError::InvalidFrameSize));
+        }
+        let frame_id = self.next_frame_id;
+        let begin = FrameBegin {
+            surface_id: ready.surface_id,
+            surface_generation: ready.surface_generation,
+            frame_id,
+            width,
+            height,
+        };
+        let expected_bytes = begin.validate().map_err(SurfaceClientError::Contract)?;
+        if pixels.len() != expected_bytes {
+            return Err(SurfaceClientError::Contract(SurfaceError::InvalidFrameSize));
+        }
+        self.next_frame_id = frame_id.checked_add(1).ok_or(SurfaceClientError::Contract(
+            SurfaceError::FrameSequenceNotIncreasing,
+        ))?;
+        let result = self.present_frame_inner(begin, pixels);
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result.map(|()| frame_id)
+    }
+
+    /// Receive focus-routed input from the Desktop. EOF means the channel was
+    /// closed; stale generation, sequence, or route data poisons the client.
+    pub fn receive_input_event(&mut self) -> Result<Option<SurfaceInputEvent>, SurfaceClientError> {
+        self.ensure_usable()?;
+        let ready = self
+            .ready
+            .ok_or(SurfaceClientError::Contract(SurfaceError::SurfaceNotReady))?;
+        let Some(wire) = self.read_wire()? else {
+            self.poisoned = true;
+            return Ok(None);
+        };
+        let envelope = match IpcEnvelope::decode(&wire) {
+            Ok(envelope) => envelope,
+            Err(_) => return self.poison_contract(SurfaceError::InvalidEnvelope),
+        };
+        if !self.route_matches(&envelope, self.config.desktop_id, self.config.app_id)
+            || envelope.payload_type != INPUT_EVENT_PAYLOAD_TYPE
+        {
+            return self.poison_contract(SurfaceError::InvalidEnvelope);
+        }
+        let event = match SurfaceInputEvent::decode(&envelope) {
+            Ok(event) => event,
+            Err(error) => return self.poison_contract(error),
+        };
+        if event.surface_id != ready.surface_id
+            || event.surface_generation != ready.surface_generation
+            || event.sequence <= self.last_input_sequence
+            || event.focus_generation < self.last_focus_generation
+        {
+            return self.poison_contract(SurfaceError::StaleInputEvent);
+        }
+        self.last_input_sequence = event.sequence;
+        self.last_focus_generation = event.focus_generation;
+        Ok(Some(event))
+    }
+
+    pub fn into_inner(self) -> S {
+        self.stream
+    }
+
+    fn present_frame_inner(
+        &mut self,
+        begin: FrameBegin,
+        pixels: &[u8],
+    ) -> Result<(), SurfaceClientError> {
+        let begin_payload = begin
+            .encode_payload()
+            .map_err(SurfaceClientError::Contract)?;
+        self.write_app_event(FRAME_BEGIN_PAYLOAD_TYPE, &begin_payload)?;
+        let mut offset = 0usize;
+        for chunk in pixels.chunks(MAX_FRAME_CHUNK_BYTES) {
+            let frame_chunk = FrameChunk {
+                surface_id: begin.surface_id,
+                surface_generation: begin.surface_generation,
+                frame_id: begin.frame_id,
+                offset: u32::try_from(offset)
+                    .map_err(|_| SurfaceClientError::Contract(SurfaceError::InvalidChunkOffset))?,
+                pixels: chunk,
+            };
+            let payload = frame_chunk
+                .encode_payload()
+                .map_err(SurfaceClientError::Contract)?;
+            self.write_app_event(FRAME_CHUNK_PAYLOAD_TYPE, &payload)?;
+            offset = offset
+                .checked_add(chunk.len())
+                .ok_or(SurfaceClientError::Contract(SurfaceError::FrameTooLarge))?;
+        }
+        let commit_payload = FrameCommit {
+            surface_id: begin.surface_id,
+            surface_generation: begin.surface_generation,
+            frame_id: begin.frame_id,
+        }
+        .encode_payload()
+        .map_err(SurfaceClientError::Contract)?;
+        self.write_app_event(FRAME_COMMIT_PAYLOAD_TYPE, &commit_payload)
+    }
+
+    fn write_app_event(
+        &mut self,
+        payload_type: &'static str,
+        payload: &[u8],
+    ) -> Result<(), SurfaceClientError> {
+        let sequence = self.next_event_sequence;
+        self.next_event_sequence = sequence
+            .checked_add(1)
+            .ok_or(SurfaceClientError::Contract(SurfaceError::InvalidPayload))?;
+        let envelope = IpcEnvelope {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            source: self.config.app_id,
+            destination: Some(self.config.desktop_id),
+            kind: MessageKind::Event,
+            correlation_id: self.config.correlation_id,
+            request_id: None,
+            ordering: OrderingMetadata {
+                timestamp_micros: None,
+                sequence: Some(sequence),
+            },
+            payload_type,
+            payload,
+        };
+        write_frame(&mut self.stream, &envelope)
+            .map(|_| ())
+            .map_err(SurfaceClientError::Transport)
+    }
+
+    fn read_wire(&mut self) -> Result<Option<Vec<u8>>, SurfaceClientError> {
+        match read_frame(&mut self.stream) {
+            Ok(frame) => Ok(frame),
+            Err(error) => {
+                self.poisoned = true;
+                Err(SurfaceClientError::Transport(error))
+            }
+        }
+    }
+
+    fn route_matches(&self, envelope: &IpcEnvelope<'_>, source: AppId, destination: AppId) -> bool {
+        envelope.protocol_version == IPC_PROTOCOL_VERSION
+            && envelope.kind == MessageKind::Event
+            && envelope.source == source
+            && envelope.destination == Some(destination)
+            && envelope.request_id.is_none()
+            && envelope.payload.len() <= MAX_IPC_PAYLOAD_BYTES
+    }
+
+    fn ensure_usable(&self) -> Result<(), SurfaceClientError> {
+        if self.poisoned {
+            Err(SurfaceClientError::ChannelPoisoned)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn poison_contract<T>(&mut self, error: SurfaceError) -> Result<T, SurfaceClientError> {
+        self.poisoned = true;
+        Err(SurfaceClientError::Contract(error))
+    }
+}
+
+fn validate_event_envelope(envelope: &IpcEnvelope<'_>) -> Result<(), SurfaceError> {
+    if envelope.protocol_version != IPC_PROTOCOL_VERSION
+        || envelope.kind != MessageKind::Event
+        || envelope.request_id.is_some()
+        || envelope.payload.len() > MAX_IPC_PAYLOAD_BYTES
+    {
+        return Err(SurfaceError::InvalidEnvelope);
+    }
+    Ok(())
+}
+
+fn validate_chunk_bytes(length: usize) -> Result<(), SurfaceError> {
+    if length == 0 || length > MAX_FRAME_CHUNK_BYTES {
+        return Err(SurfaceError::InvalidChunkLength);
+    }
+    Ok(())
+}
+
+fn push_u16(buffer: &mut Vec<u8>, value: u16) {
+    buffer.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u32(buffer: &mut Vec<u8>, value: u32) {
+    buffer.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u64(buffer: &mut Vec<u8>, value: u64) {
+    buffer.extend_from_slice(&value.to_le_bytes());
+}
+
+fn read_u16(buffer: &[u8], offset: usize) -> Result<u16, SurfaceError> {
+    let bytes = buffer
+        .get(offset..offset + 2)
+        .ok_or(SurfaceError::InvalidPayload)?;
+    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn read_u32(buffer: &[u8], offset: usize) -> Result<u32, SurfaceError> {
+    let bytes = buffer
+        .get(offset..offset + 4)
+        .ok_or(SurfaceError::InvalidPayload)?;
+    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn read_u64(buffer: &[u8], offset: usize) -> Result<u64, SurfaceError> {
+    let bytes = buffer
+        .get(offset..offset + 8)
+        .ok_or(SurfaceError::InvalidPayload)?;
+    Ok(u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
+}
+
+fn read_bool(buffer: &[u8], offset: usize) -> Result<bool, SurfaceError> {
+    match *buffer.get(offset).ok_or(SurfaceError::InvalidPayload)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(SurfaceError::InvalidPayload),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use nagi_nipc_v1_stream::{read_frame, write_frame};
+    use nagi_sdk::{
+        app_contract::{CorrelationId, IpcEnvelope, OrderingMetadata},
+        AppId,
+    };
+
+    use super::*;
+
+    fn owner() -> SurfaceOwnerBinding {
+        SurfaceOwnerBinding::new([7; 16], 41, 9, 3, 5).unwrap()
+    }
+
+    fn event_envelope<'a>(payload_type: &'a str, payload: &'a [u8]) -> IpcEnvelope<'a> {
+        IpcEnvelope {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            source: AppId::from_identifier(b"org.nagi.notes"),
+            destination: None,
+            kind: MessageKind::Event,
+            correlation_id: CorrelationId([0; 16]),
+            request_id: None,
+            ordering: nagi_sdk::app_contract::OrderingMetadata {
+                timestamp_micros: None,
+                sequence: Some(1),
+            },
+            payload_type,
+            payload,
+        }
+    }
+
+    fn routed_event<'a>(
+        source: AppId,
+        destination: AppId,
+        payload_type: &'a str,
+        payload: &'a [u8],
+        sequence: u64,
+    ) -> IpcEnvelope<'a> {
+        IpcEnvelope {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            source,
+            destination: Some(destination),
+            kind: MessageKind::Event,
+            correlation_id: CorrelationId([4; 16]),
+            request_id: None,
+            ordering: OrderingMetadata {
+                timestamp_micros: None,
+                sequence: Some(sequence),
+            },
+            payload_type,
+            payload,
+        }
+    }
+
+    fn append_envelope(wire: &mut Vec<u8>, envelope: &IpcEnvelope<'_>) {
+        write_frame(wire, envelope).unwrap();
+    }
+
+    fn begin(frame_id: u64, width: u16, height: u16) -> FrameBegin {
+        FrameBegin {
+            surface_id: 3,
+            surface_generation: 5,
+            frame_id,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn typed_nipc_frame_messages_are_bounded_and_decoded() {
+        let encoded = begin(1, 2, 2).encode_payload().unwrap();
+        let envelope = event_envelope(FRAME_BEGIN_PAYLOAD_TYPE, &encoded);
+        assert_eq!(
+            decode_frame_message(&envelope),
+            Ok(SurfaceFrameMessage::Begin(begin(1, 2, 2)))
+        );
+
+        let chunk = FrameChunk {
+            surface_id: 3,
+            surface_generation: 5,
+            frame_id: 1,
+            offset: 0,
+            pixels: &[0x11; MAX_FRAME_CHUNK_BYTES + 1],
+        };
+        assert_eq!(
+            chunk.encode_payload(),
+            Err(SurfaceError::InvalidChunkLength)
+        );
+
+        let oversized = FrameBegin {
+            width: MAX_SURFACE_WIDTH,
+            height: MAX_SURFACE_HEIGHT + 1,
+            ..begin(2, 1, 1)
+        };
+        assert_eq!(
+            oversized.encode_payload(),
+            Err(SurfaceError::InvalidFrameSize)
+        );
+    }
+
+    #[test]
+    fn copied_frame_is_not_visible_until_complete_commit() {
+        let owner = owner();
+        let mut lease = SurfaceLease::new(owner);
+        let pixels = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        assert!(!lease
+            .receive_frame(&owner, SurfaceFrameMessage::Begin(begin(1, 2, 2)))
+            .unwrap());
+        assert!(!lease
+            .receive_frame(
+                &owner,
+                SurfaceFrameMessage::Chunk(FrameChunk {
+                    surface_id: 3,
+                    surface_generation: 5,
+                    frame_id: 1,
+                    offset: 0,
+                    pixels: &pixels[..8],
+                }),
+            )
+            .unwrap());
+        assert!(lease.presented_frame().is_none());
+        assert!(!lease
+            .receive_frame(
+                &owner,
+                SurfaceFrameMessage::Chunk(FrameChunk {
+                    surface_id: 3,
+                    surface_generation: 5,
+                    frame_id: 1,
+                    offset: 8,
+                    pixels: &pixels[8..],
+                }),
+            )
+            .unwrap());
+        assert!(lease
+            .receive_frame(
+                &owner,
+                SurfaceFrameMessage::Commit(FrameCommit {
+                    surface_id: 3,
+                    surface_generation: 5,
+                    frame_id: 1,
+                }),
+            )
+            .unwrap());
+        let frame = lease.presented_frame().unwrap();
+        assert_eq!((frame.width, frame.height, frame.frame_id), (2, 2, 1));
+        assert_eq!(frame.pixels, pixels);
+    }
+
+    #[test]
+    fn overlapping_frame_and_bad_offset_are_rejected_and_bad_generation_is_rejected() {
+        let owner = owner();
+        let mut lease = SurfaceLease::new(owner);
+        lease
+            .receive_frame(&owner, SurfaceFrameMessage::Begin(begin(1, 1, 1)))
+            .unwrap();
+        assert_eq!(
+            lease.receive_frame(&owner, SurfaceFrameMessage::Begin(begin(2, 1, 1))),
+            Err(SurfaceError::FrameInProgressMismatch)
+        );
+        assert_eq!(
+            lease.receive_frame(
+                &owner,
+                SurfaceFrameMessage::Chunk(FrameChunk {
+                    surface_id: 3,
+                    surface_generation: 5,
+                    frame_id: 1,
+                    offset: 1,
+                    pixels: &[0; 4],
+                }),
+            ),
+            Err(SurfaceError::InvalidChunkOffset)
+        );
+        assert_eq!(
+            lease.receive_frame(
+                &owner,
+                SurfaceFrameMessage::Begin(FrameBegin {
+                    surface_generation: 4,
+                    ..begin(2, 1, 1)
+                }),
+            ),
+            Err(SurfaceError::FrameInProgressMismatch)
+        );
+    }
+
+    #[test]
+    fn input_requires_focus_suppresses_secure_mode_and_has_a_focus_epoch() {
+        let owner = owner();
+        let mut lease = SurfaceLease::new(owner);
+        let key = SurfaceInputKind::Key {
+            code: 30,
+            pressed: true,
+        };
+        assert_eq!(
+            lease
+                .dispatch_input(&owner, InputSecurityMode::Ordinary, key)
+                .unwrap(),
+            None
+        );
+        lease.focus(1).unwrap();
+        assert_eq!(
+            lease
+                .dispatch_input(&owner, InputSecurityMode::Secure, key)
+                .unwrap(),
+            None
+        );
+        let event = lease
+            .dispatch_input(&owner, InputSecurityMode::Ordinary, key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.focus_generation, 1);
+        assert_eq!(event.sequence, 1);
+        let encoded_event = event.encode_payload().unwrap();
+        let envelope = event_envelope(INPUT_EVENT_PAYLOAD_TYPE, &encoded_event);
+        assert_eq!(SurfaceInputEvent::decode(&envelope), Ok(event));
+        lease.blur(2).unwrap();
+        assert_eq!(
+            lease
+                .dispatch_input(&owner, InputSecurityMode::Ordinary, key)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn revocation_hides_and_blocks_surface_until_exact_reap() {
+        let owner = owner();
+        let wrong_reap = SurfaceOwnerBinding::new([8; 16], 41, 9, 3, 5).unwrap();
+        let mut lease = SurfaceLease::new(owner);
+        lease
+            .receive_frame(&owner, SurfaceFrameMessage::Begin(begin(1, 1, 1)))
+            .unwrap();
+        lease
+            .receive_frame(
+                &owner,
+                SurfaceFrameMessage::Chunk(FrameChunk {
+                    surface_id: 3,
+                    surface_generation: 5,
+                    frame_id: 1,
+                    offset: 0,
+                    pixels: &[1, 2, 3, 4],
+                }),
+            )
+            .unwrap();
+        lease
+            .receive_frame(
+                &owner,
+                SurfaceFrameMessage::Commit(FrameCommit {
+                    surface_id: 3,
+                    surface_generation: 5,
+                    frame_id: 1,
+                }),
+            )
+            .unwrap();
+        lease.revoke().unwrap();
+        assert_eq!(lease.state(), SurfaceLeaseState::RevokedAwaitingExactReap);
+        assert!(lease.presented_frame().is_none());
+        assert_eq!(lease.quarantined.as_ref().unwrap().pixels, [1, 2, 3, 4]);
+        assert_eq!(
+            lease.receive_frame(&owner, SurfaceFrameMessage::Begin(begin(2, 1, 1))),
+            Err(SurfaceError::Revoked)
+        );
+        assert_eq!(
+            lease.confirm_exact_reap(&wrong_reap),
+            Err(SurfaceError::ReapDoesNotMatchOwner)
+        );
+        assert!(lease.quarantined.is_some());
+        lease.confirm_exact_reap(&owner).unwrap();
+        assert_eq!(lease.state(), SurfaceLeaseState::Retired);
+        assert!(lease.quarantined.is_none());
+    }
+
+    #[test]
+    fn app_client_uses_server_assigned_surface_and_sends_bounded_nipc_chunks() {
+        let app = AppId::from_identifier(b"org.nagi.notes");
+        let desktop = AppId::from_identifier(b"org.nagi.desktop");
+        let ready = SurfaceReady {
+            surface_id: 71,
+            surface_generation: 12,
+            max_width: MAX_SURFACE_WIDTH,
+            max_height: MAX_SURFACE_HEIGHT,
+        };
+        let ready_payload = ready.encode_payload().unwrap();
+        let mut pipe = Vec::new();
+        append_envelope(
+            &mut pipe,
+            &routed_event(desktop, app, SURFACE_READY_PAYLOAD_TYPE, &ready_payload, 1),
+        );
+
+        let config = SurfaceClientConfig {
+            app_id: app,
+            desktop_id: desktop,
+            correlation_id: CorrelationId([4; 16]),
+        };
+        let mut client = SurfaceClient::new(Cursor::new(pipe), config);
+        assert_eq!(client.initialize().unwrap(), ready);
+        assert_eq!(client.present_frame(2, 2, &[0x5a; 16]).unwrap(), 1);
+        let encoded = client.into_inner().into_inner();
+
+        let mut cursor = Cursor::new(encoded);
+        let _ready = read_frame(&mut cursor).unwrap().unwrap();
+        let begin_wire = read_frame(&mut cursor).unwrap().unwrap();
+        let chunk_wire = read_frame(&mut cursor).unwrap().unwrap();
+        let commit_wire = read_frame(&mut cursor).unwrap().unwrap();
+        assert!(read_frame(&mut cursor).unwrap().is_none());
+
+        let begin_envelope = IpcEnvelope::decode(&begin_wire).unwrap();
+        assert_eq!(begin_envelope.source, app);
+        assert_eq!(begin_envelope.destination, Some(desktop));
+        assert_eq!(begin_envelope.ordering.sequence, Some(1));
+        assert_eq!(
+            decode_frame_message(&begin_envelope),
+            Ok(SurfaceFrameMessage::Begin(FrameBegin {
+                surface_id: 71,
+                surface_generation: 12,
+                frame_id: 1,
+                width: 2,
+                height: 2,
+            }))
+        );
+
+        let chunk_envelope = IpcEnvelope::decode(&chunk_wire).unwrap();
+        assert_eq!(chunk_envelope.ordering.sequence, Some(2));
+        let SurfaceFrameMessage::Chunk(chunk) = decode_frame_message(&chunk_envelope).unwrap()
+        else {
+            panic!("expected frame chunk");
+        };
+        assert_eq!(chunk.pixels, &[0x5a; 16]);
+        assert_eq!(chunk.offset, 0);
+
+        let commit_envelope = IpcEnvelope::decode(&commit_wire).unwrap();
+        assert_eq!(commit_envelope.ordering.sequence, Some(3));
+        assert!(matches!(
+            decode_frame_message(&commit_envelope),
+            Ok(SurfaceFrameMessage::Commit(FrameCommit { frame_id: 1, .. }))
+        ));
+    }
+
+    #[test]
+    fn app_client_accepts_only_current_focus_input_from_desktop_route() {
+        let app = AppId::from_identifier(b"org.nagi.files");
+        let desktop = AppId::from_identifier(b"org.nagi.desktop");
+        let ready = SurfaceReady {
+            surface_id: 9,
+            surface_generation: 4,
+            max_width: 800,
+            max_height: 600,
+        };
+        let ready_payload = ready.encode_payload().unwrap();
+        let input = SurfaceInputEvent {
+            surface_id: ready.surface_id,
+            surface_generation: ready.surface_generation,
+            focus_generation: 2,
+            sequence: 1,
+            kind: SurfaceInputKind::PointerButton {
+                button: 1,
+                pressed: true,
+                x: 17,
+                y: 23,
+            },
+        };
+        let input_payload = input.encode_payload().unwrap();
+        assert_eq!(input_payload.len(), 40);
+        let mut pipe = Vec::new();
+        append_envelope(
+            &mut pipe,
+            &routed_event(desktop, app, SURFACE_READY_PAYLOAD_TYPE, &ready_payload, 1),
+        );
+        append_envelope(
+            &mut pipe,
+            &routed_event(desktop, app, INPUT_EVENT_PAYLOAD_TYPE, &input_payload, 2),
+        );
+        append_envelope(
+            &mut pipe,
+            &routed_event(desktop, app, INPUT_EVENT_PAYLOAD_TYPE, &input_payload, 3),
+        );
+
+        let config = SurfaceClientConfig {
+            app_id: app,
+            desktop_id: desktop,
+            correlation_id: CorrelationId([4; 16]),
+        };
+        let mut client = SurfaceClient::new(Cursor::new(pipe), config);
+        client.initialize().unwrap();
+        assert_eq!(client.receive_input_event().unwrap(), Some(input));
+        assert!(matches!(
+            client.receive_input_event(),
+            Err(SurfaceClientError::Contract(SurfaceError::StaleInputEvent))
+        ));
+        assert!(matches!(
+            client.receive_input_event(),
+            Err(SurfaceClientError::ChannelPoisoned)
+        ));
+    }
+}
