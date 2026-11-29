@@ -6,6 +6,7 @@ build = "build.rs"
 publish = false
 
 [features]
+linux-settings-surface = ["m10-desktop", "dep:nagi-desktop-surface-contract"]
 linux-files-desktop = [
     "dep:nagi-files",
     "dep:nagi-files-c1-session-consumer",
