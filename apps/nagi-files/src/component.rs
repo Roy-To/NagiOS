@@ -4,10 +4,11 @@
 #[cfg(unix)]
 use crate::SandboxProvider;
 use crate::{
+    draw_three_pane,
+    localization::{self, Locale},
     Actor, CancellationToken, CapabilityAuthorizer, EntryKind, FileEntry, FileName, FilesApp,
     FilesCanvas, FilesCanvasRect, FilesError, FilesErrorKind, FilesService, FilesViewState,
-    FilesystemProvider, Location, OperationResult, TrashEntry, draw_three_pane,
-    localization::{self, Locale},
+    FilesystemProvider, Location, OperationResult, TrashEntry,
 };
 use nagi_ui::{ColorRole, TypeRole};
 #[cfg(unix)]
@@ -349,6 +350,23 @@ where
         self.app.state.select(id, additive)
     }
 
+    /// Selects the visible resource row under an app-local pixel position.
+    /// The caller maps the shared surface-contract input event to these
+    /// coordinates; this method does not decode or authorize transport input.
+    pub fn select_resource_at(
+        &mut self,
+        bounds: FilesCanvasRect,
+        x: i32,
+        y: i32,
+    ) -> Result<Option<crate::ResourceId>, FilesError> {
+        let content_bounds = self.content_bounds(bounds);
+        let id = crate::canvas::hit_test_resource(content_bounds, &self.app.state.layout(), x, y);
+        if let Some(id) = id {
+            self.select(id, false)?;
+        }
+        Ok(id)
+    }
+
     pub fn clear_selection(&mut self) {
         self.last_feedback_error = None;
         self.app.state.clear_selection();
@@ -386,17 +404,7 @@ where
         empty_message: &str,
         locale: Locale,
     ) {
-        let status_height = if self.last_feedback_error.is_some() && bounds.height >= 24 {
-            22
-        } else {
-            0
-        };
-        let content_bounds = FilesCanvasRect::new(
-            bounds.x,
-            bounds.y,
-            bounds.width,
-            bounds.height - status_height,
-        );
+        let content_bounds = self.content_bounds(bounds);
         draw_three_pane(
             canvas,
             content_bounds,
@@ -404,7 +412,10 @@ where
             empty_message,
             locale,
         );
-        if let Some(error) = self.last_feedback_error.filter(|_| status_height > 0) {
+        if let Some(error) = self
+            .last_feedback_error
+            .filter(|_| content_bounds.height < bounds.height)
+        {
             let message = localization::error_message(locale, &FilesError::new(error));
             canvas.text(
                 FilesCanvasRect::new(
@@ -418,6 +429,20 @@ where
                 ColorRole::TextPrimary,
             );
         }
+    }
+
+    fn content_bounds(&self, bounds: FilesCanvasRect) -> FilesCanvasRect {
+        let status_height = if self.last_feedback_error.is_some() && bounds.height >= 24 {
+            22
+        } else {
+            0
+        };
+        FilesCanvasRect::new(
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height - status_height,
+        )
     }
 
     fn focused_selected_entry(&self) -> Result<Option<FileEntry>, FilesError> {

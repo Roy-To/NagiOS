@@ -289,6 +289,18 @@ where
         self.component.select(id, additive)
     }
 
+    /// Selects the visible Files row at an app-local surface pixel position.
+    /// The caller maps the shared Desktop surface-contract input to these
+    /// coordinates; this method does not decode wire events or grant authority.
+    pub fn select_resource_at(
+        &mut self,
+        bounds: FilesCanvasRect,
+        x: i32,
+        y: i32,
+    ) -> Result<Option<nagi_files::ResourceId>, FilesError> {
+        self.component.select_resource_at(bounds, x, y)
+    }
+
     /// Routes the screen's focused rename through its existing selection and
     /// state-update logic, under the C1 live-Session gate.
     pub fn rename_selected(
