@@ -57,3 +57,12 @@ Foundation #19の方針は、Linuxカーネル＋Nagi専用ユーザーランド
 | 2026-11-16 | ユーザーがAndroidの「独自OS体験の上位層＋ハードウェア寄り技術の再利用」との比較を確認し、Foundation #19の「B改良案：Nagi独自Shell＋OSS描画基盤」を明示採用。PC／タブレット／モバイル共通契約と端末適応を維持。Wayland／Smithay等の具体採用、対応実機・性能・実装版は未決定。 |
 | 2026-11-25 | DEC-127で共通2D描画のVello採用方針を確定。その他の描画・合成基盤の採否と実装・受入は未確定。 |
 | 2026-11-25 | ユーザーがWayland・Smithayの条件付き採用と、次世代操作を妨げない独立した意味的操作体系を承認。実装・具体規約・センサー・性能・版はPROVISIONAL。 |
+| 2026-11-29 | Linux 0.1 Desktop／アプリ間は型付きNIPC frame-copy、Wayland／Smithayのsurface経路は0.2とする決定を追記。 |
+
+## 2026-11-29 — Linux 0.1 Desktop surface transport
+
+**CONFIRMED（Versionごとの表示経路）:** Linux版0.1のDesktopとアプリ間の表示surfaceは、型付きNIPC v1によるサイズ制限付きframe copyを使う。Wayland／Smithayのsurface表示経路はLinux版0.2に置き、同版ではper-surface buffer方式を使う。この決定は、2026-11-25追補のWayland／Smithayを「現在の2D表示規約」とした適用Versionを0.2へ移すもので、Nagi独自Shell、共通2D描画APIとしてのVello、意味的な操作体系の方針は変更しない。
+
+0.1の通常入力はフォーカス中のsurfaceに型付きNIPCで届ける。C1 Session、C3 process generation、surface generationはDesktop側のowner bindingに結び付け、失効時は直ちに拒否する。秘密入力・パスワードは既存のC1経路に留め、アプリsurfaceへ送らない。入力の詳細は[DEC-109](DEC-109-input-system-cross-device-linux-foundation.md)に記録する。
+
+この方針は実装完了・Release／Activation／Acceptanceの合格を意味しない。wire payload、上限、runtime caller、C1/C3 owner接続、実機・guest受入はそれぞれ実装契約と既存Gateで検証する。
