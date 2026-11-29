@@ -137,11 +137,12 @@ impl<'package> AuthenticatedBootService<'package> {
     ) -> Result<SelectedBootIdentityRuntime<'boot, 'package>, BootIdentityRecoveryError> {
         let principal = seal_boot_service_principal(self, catalog)
             .map_err(BootIdentityRecoveryError::Principal)?;
+        let previous = previous_identity_terminal(self)?;
         let (store, mut verifier) = open_boot_identity(data, snapshot_path, account_path)
             .map_err(BootIdentityRecoveryError::Data)?;
         let (mut identity, mut event_reader) =
             c1_linux_boot_identity_service_from_store(store, &principal);
-        if let Some(previous) = previous_identity_terminal(self)? {
+        if let Some(previous) = previous {
             // C1's terminal write may report OutcomeUnknown after a durable
             // rename. Preserve this exact C3 receipt across one same-Data
             // reopen so C1 can read back and C3 can revalidate before retry.
@@ -1390,16 +1391,26 @@ impl C1PreviousBootTerminalGate for BootPreviousBootTerminalGate<'_, '_, '_> {
 fn previous_identity_terminal(
     boot: &AuthenticatedBootService<'_>,
 ) -> Result<Option<PreviousIdentityTerminal>, BootIdentityRecoveryError> {
-    let current_scope = boot.recovery_scope();
+    validate_previous_identity_terminal(
+        boot.lifecycle.previous_identity_terminal.as_ref(),
+        boot.lifecycle.slot.c3_launch_generation(),
+        boot.recovery_scope(),
+    )
+}
+
+fn validate_previous_identity_terminal(
+    previous: Option<&PreviousIdentityTerminal>,
+    reserved_generation: std::num::NonZeroU64,
+    current_scope: &dyn SystemServiceRecoveryAdmissionScope,
+) -> Result<Option<PreviousIdentityTerminal>, BootIdentityRecoveryError> {
     let current_generation = current_scope.c3_launch_generation();
-    if boot.lifecycle.slot.c3_launch_generation() != current_scope.c3_launch_generation() {
+    if reserved_generation != current_generation {
         return Err(BootIdentityRecoveryError::LiveEffect(io::Error::new(
             io::ErrorKind::InvalidData,
             "C3 current scope differs from its reserved boot generation",
         )));
     }
 
-    let previous = boot.lifecycle.previous_identity_terminal.as_ref();
     let catalog = previous.map(PreviousIdentityTerminal::service_and_catalog);
     super::validate_previous_launch_catalog(
         catalog,
@@ -1419,6 +1430,20 @@ fn previous_identity_terminal(
             PreviousIdentityTerminal::PriorBootCleared(clear) => clear.has_c1_claim(),
         })
         .cloned())
+}
+
+#[cfg(all(test, nagi_release_build, linux_task24_initial_login_runtime))]
+pub(in crate::linux_init) fn validate_previous_identity_terminal_for_test(
+    clear: Option<PriorBootClear>,
+    normal_exit: Option<C3DurableNormalExitReceipt>,
+    reserved_generation: std::num::NonZeroU64,
+    current_scope: &dyn SystemServiceRecoveryAdmissionScope,
+) -> Result<bool, BootIdentityRecoveryError> {
+    let previous = clear
+        .map(PreviousIdentityTerminal::PriorBootCleared)
+        .or_else(|| normal_exit.map(PreviousIdentityTerminal::NormalExit));
+    validate_previous_identity_terminal(previous.as_ref(), reserved_generation, current_scope)
+        .map(|receipt| receipt.is_some())
 }
 
 fn ensure_normal_exit_deadline(deadline: std::time::Instant) -> io::Result<()> {
