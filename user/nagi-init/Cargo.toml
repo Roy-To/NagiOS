@@ -22,7 +22,12 @@ linux-files-app = [
 # Product Calendar consumer. The normal Desktop supplies an already-issued
 # app-scoped snapshot handle; this feature does not create an app launcher or
 # alter process authorization.
-linux-calendar-app = ["desktop-login"]
+linux-calendar-app = [
+    "desktop-login",
+    "dep:nagi-desktop-surface-contract",
+    "dep:nagi-nipc-v1-stream-surface-contract",
+    "dep:nagi-sdk-surface-contract",
+]
 system-service-readiness = []
 production-session = []
 linux-service-action-bridge = [
@@ -110,6 +115,9 @@ nagi-abi = { path = "../../crates/nagi-abi" }
 nagi-account-credential = { path = "../../crates/nagi-account-credential" }
 nagi-calendar-core = { path = "../../crates/nagi-calendar-core" }
 nagi-calendar-input-adapter = { path = "../../crates/nagi-calendar-input-adapter" }
+nagi-desktop-surface-contract = { git = "https://github.com/Roy-To/NagiOS.git", rev = "960ec24188bed5a72262efe73c376db8610c5981", optional = true }
+nagi-nipc-v1-stream-surface-contract = { package = "nagi-nipc-v1-stream", git = "https://github.com/Roy-To/NagiOS.git", rev = "960ec24188bed5a72262efe73c376db8610c5981", optional = true }
+nagi-sdk-surface-contract = { package = "nagi-sdk", git = "https://github.com/Roy-To/NagiOS.git", rev = "960ec24188bed5a72262efe73c376db8610c5981", optional = true }
 nagi-persistence-contract = { path = "../../crates/nagi-persistence-contract" }
 libc = "=0.2.189"
 linux-peer-credentials-supplier = { path = "candidates/linux-broker-stage25/stage25/task39-contract-overlay" }
