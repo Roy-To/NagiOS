@@ -8,6 +8,7 @@
 //! than values supplied by the application payload.
 
 use std::vec::Vec;
+use std::{io, net::Shutdown, os::unix::net::UnixStream};
 use std::{io::Read, io::Write};
 
 use nagi_nipc_v1_stream::{read_frame, write_frame, FrameError};
@@ -783,6 +784,7 @@ pub struct SurfaceClient<S> {
 pub enum SurfaceClientError {
     Contract(SurfaceError),
     Transport(FrameError),
+    StreamClone(io::Error),
     ChannelPoisoned,
 }
 
@@ -999,6 +1001,255 @@ impl<S: Read + Write> SurfaceClient<S> {
         self.poisoned = true;
         Err(SurfaceClientError::Contract(error))
     }
+}
+
+/// App-side frame sender returned by [`SurfaceClient<UnixStream>::into_split`].
+/// It shares the inherited full-duplex channel with the input reader.
+pub struct SurfaceFrameWriter {
+    stream: UnixStream,
+    config: SurfaceClientConfig,
+    ready: SurfaceReady,
+    next_frame_id: u64,
+    next_event_sequence: u64,
+    poisoned: bool,
+}
+
+impl SurfaceFrameWriter {
+    /// Copy a complete bounded RGBA8 frame to Desktop.
+    pub fn present_frame(
+        &mut self,
+        width: u16,
+        height: u16,
+        pixels: &[u8],
+    ) -> Result<u64, SurfaceClientError> {
+        self.ensure_usable()?;
+        if width > self.ready.max_width || height > self.ready.max_height {
+            return Err(SurfaceClientError::Contract(SurfaceError::InvalidFrameSize));
+        }
+        let frame_id = self.next_frame_id;
+        let begin = FrameBegin {
+            surface_id: self.ready.surface_id,
+            surface_generation: self.ready.surface_generation,
+            frame_id,
+            width,
+            height,
+        };
+        let expected_bytes = begin.validate().map_err(SurfaceClientError::Contract)?;
+        if pixels.len() != expected_bytes {
+            return Err(SurfaceClientError::Contract(SurfaceError::InvalidFrameSize));
+        }
+        self.next_frame_id = frame_id.checked_add(1).ok_or(SurfaceClientError::Contract(
+            SurfaceError::FrameSequenceNotIncreasing,
+        ))?;
+        let result = self.present_frame_inner(begin, pixels);
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result.map(|()| frame_id)
+    }
+
+    fn present_frame_inner(
+        &mut self,
+        begin: FrameBegin,
+        pixels: &[u8],
+    ) -> Result<(), SurfaceClientError> {
+        let begin_payload = begin
+            .encode_payload()
+            .map_err(SurfaceClientError::Contract)?;
+        self.write_app_event(FRAME_BEGIN_PAYLOAD_TYPE, &begin_payload)?;
+        let mut offset = 0usize;
+        for chunk in pixels.chunks(MAX_FRAME_CHUNK_BYTES) {
+            let frame_chunk = FrameChunk {
+                surface_id: begin.surface_id,
+                surface_generation: begin.surface_generation,
+                frame_id: begin.frame_id,
+                offset: u32::try_from(offset)
+                    .map_err(|_| SurfaceClientError::Contract(SurfaceError::InvalidChunkOffset))?,
+                pixels: chunk,
+            };
+            let payload = frame_chunk
+                .encode_payload()
+                .map_err(SurfaceClientError::Contract)?;
+            self.write_app_event(FRAME_CHUNK_PAYLOAD_TYPE, &payload)?;
+            offset = offset
+                .checked_add(chunk.len())
+                .ok_or(SurfaceClientError::Contract(SurfaceError::FrameTooLarge))?;
+        }
+        let commit_payload = FrameCommit {
+            surface_id: begin.surface_id,
+            surface_generation: begin.surface_generation,
+            frame_id: begin.frame_id,
+        }
+        .encode_payload()
+        .map_err(SurfaceClientError::Contract)?;
+        self.write_app_event(FRAME_COMMIT_PAYLOAD_TYPE, &commit_payload)
+    }
+
+    fn write_app_event(
+        &mut self,
+        payload_type: &'static str,
+        payload: &[u8],
+    ) -> Result<(), SurfaceClientError> {
+        let sequence = self.next_event_sequence;
+        self.next_event_sequence = sequence
+            .checked_add(1)
+            .ok_or(SurfaceClientError::Contract(SurfaceError::InvalidPayload))?;
+        let envelope = IpcEnvelope {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            source: self.config.app_id,
+            destination: Some(self.config.desktop_id),
+            kind: MessageKind::Event,
+            correlation_id: self.config.correlation_id,
+            request_id: None,
+            ordering: OrderingMetadata {
+                timestamp_micros: None,
+                sequence: Some(sequence),
+            },
+            payload_type,
+            payload,
+        };
+        write_frame(&mut self.stream, &envelope)
+            .map(|_| ())
+            .map_err(SurfaceClientError::Transport)
+    }
+
+    fn ensure_usable(&self) -> Result<(), SurfaceClientError> {
+        if self.poisoned {
+            Err(SurfaceClientError::ChannelPoisoned)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Dedicated blocking input reader returned by
+/// [`SurfaceClient<UnixStream>::into_split`]. Run it on a reader task and
+/// forward received events to the app's normal event loop.
+pub struct SurfaceInputReceiver {
+    stream: UnixStream,
+    config: SurfaceClientConfig,
+    ready: SurfaceReady,
+    last_input_sequence: u64,
+    last_focus_generation: u64,
+    poisoned: bool,
+}
+
+impl SurfaceInputReceiver {
+    /// Block until the next Desktop input event, EOF, or a transport/protocol
+    /// error. A separate event loop can keep checking Session state while this
+    /// receiver runs on its own task.
+    pub fn receive_input_event(&mut self) -> Result<Option<SurfaceInputEvent>, SurfaceClientError> {
+        if self.poisoned {
+            return Err(SurfaceClientError::ChannelPoisoned);
+        }
+        let Some(wire) = (match read_frame(&mut self.stream) {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.poisoned = true;
+                return Err(SurfaceClientError::Transport(error));
+            }
+        }) else {
+            self.poisoned = true;
+            return Ok(None);
+        };
+        let envelope = match IpcEnvelope::decode(&wire) {
+            Ok(envelope) => envelope,
+            Err(_) => return self.poison_contract(SurfaceError::InvalidEnvelope),
+        };
+        if !route_matches(&envelope, self.config.desktop_id, self.config.app_id)
+            || envelope.payload_type != INPUT_EVENT_PAYLOAD_TYPE
+        {
+            return self.poison_contract(SurfaceError::InvalidEnvelope);
+        }
+        let event = match SurfaceInputEvent::decode(&envelope) {
+            Ok(event) => event,
+            Err(error) => return self.poison_contract(error),
+        };
+        if event.surface_id != self.ready.surface_id
+            || event.surface_generation != self.ready.surface_generation
+            || event.sequence <= self.last_input_sequence
+            || event.focus_generation < self.last_focus_generation
+        {
+            return self.poison_contract(SurfaceError::StaleInputEvent);
+        }
+        self.last_input_sequence = event.sequence;
+        self.last_focus_generation = event.focus_generation;
+        Ok(Some(event))
+    }
+
+    fn poison_contract<T>(&mut self, error: SurfaceError) -> Result<T, SurfaceClientError> {
+        self.poisoned = true;
+        Err(SurfaceClientError::Contract(error))
+    }
+}
+
+/// Shutdown handle for an app's split surface stream. Calling `cancel` wakes
+/// a blocked [`SurfaceInputReceiver`] and closes both directions of the
+/// inherited channel; Desktop must independently close its endpoint when the
+/// bound Session or child lease is revoked.
+pub struct SurfaceInputCancel {
+    stream: UnixStream,
+}
+
+impl SurfaceInputCancel {
+    pub fn cancel(&self) -> io::Result<()> {
+        self.stream.shutdown(Shutdown::Both)
+    }
+}
+
+impl SurfaceClient<UnixStream> {
+    /// Split the initialized inherited channel into a frame writer, a
+    /// blocking input reader, and a cancellation handle. The input reader can
+    /// live on a dedicated task so the app's main loop can revalidate Session
+    /// state on its existing timer cadence. Cancelling shuts down the complete
+    /// shared channel.
+    pub fn into_split(
+        self,
+    ) -> Result<(SurfaceFrameWriter, SurfaceInputReceiver, SurfaceInputCancel), SurfaceClientError>
+    {
+        self.ensure_usable()?;
+        let ready = self
+            .ready
+            .ok_or(SurfaceClientError::Contract(SurfaceError::SurfaceNotReady))?;
+        let input_stream = self
+            .stream
+            .try_clone()
+            .map_err(SurfaceClientError::StreamClone)?;
+        let cancel_stream = self
+            .stream
+            .try_clone()
+            .map_err(SurfaceClientError::StreamClone)?;
+        Ok((
+            SurfaceFrameWriter {
+                stream: self.stream,
+                config: self.config,
+                ready,
+                next_frame_id: self.next_frame_id,
+                next_event_sequence: self.next_event_sequence,
+                poisoned: self.poisoned,
+            },
+            SurfaceInputReceiver {
+                stream: input_stream,
+                config: self.config,
+                ready,
+                last_input_sequence: self.last_input_sequence,
+                last_focus_generation: self.last_focus_generation,
+                poisoned: self.poisoned,
+            },
+            SurfaceInputCancel {
+                stream: cancel_stream,
+            },
+        ))
+    }
+}
+
+fn route_matches(envelope: &IpcEnvelope<'_>, source: AppId, destination: AppId) -> bool {
+    envelope.protocol_version == IPC_PROTOCOL_VERSION
+        && envelope.kind == MessageKind::Event
+        && envelope.source == source
+        && envelope.destination == Some(destination)
+        && envelope.request_id.is_none()
+        && envelope.payload.len() <= MAX_IPC_PAYLOAD_BYTES
 }
 
 fn validate_event_envelope(envelope: &IpcEnvelope<'_>) -> Result<(), SurfaceError> {
@@ -1399,6 +1650,124 @@ mod tests {
             decode_frame_message(&commit_envelope),
             Ok(SurfaceFrameMessage::Commit(FrameCommit { frame_id: 1, .. }))
         ));
+    }
+
+    #[test]
+    fn split_client_keeps_frame_writes_available_while_input_reader_waits() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let app = AppId::from_identifier(b"org.nagi.calendar");
+        let desktop = AppId::from_identifier(b"org.nagi.desktop");
+        let ready = SurfaceReady {
+            surface_id: 32,
+            surface_generation: 7,
+            max_width: 16,
+            max_height: 16,
+        };
+        let (mut desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        let ready_payload = ready.encode_payload().unwrap();
+        write_frame(
+            &mut desktop_stream,
+            &routed_event(desktop, app, SURFACE_READY_PAYLOAD_TYPE, &ready_payload, 1),
+        )
+        .unwrap();
+
+        let config = SurfaceClientConfig {
+            app_id: app,
+            desktop_id: desktop,
+            correlation_id: CorrelationId([0; 16]),
+        };
+        let mut client = SurfaceClient::new(app_stream, config);
+        assert_eq!(client.initialize().unwrap(), ready);
+        let (mut frames, mut input, _cancel) = client.into_split().unwrap();
+
+        let (input_tx, input_rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            input_tx.send(input.receive_input_event()).unwrap();
+        });
+
+        assert_eq!(frames.present_frame(2, 2, &[0x44; 16]).unwrap(), 1);
+        for expected_type in [
+            FRAME_BEGIN_PAYLOAD_TYPE,
+            FRAME_CHUNK_PAYLOAD_TYPE,
+            FRAME_COMMIT_PAYLOAD_TYPE,
+        ] {
+            let wire = read_frame(&mut desktop_stream).unwrap().unwrap();
+            let envelope = IpcEnvelope::decode(&wire).unwrap();
+            assert_eq!(envelope.payload_type, expected_type);
+        }
+
+        let input_event = SurfaceInputEvent {
+            surface_id: ready.surface_id,
+            surface_generation: ready.surface_generation,
+            focus_generation: 1,
+            sequence: 1,
+            kind: SurfaceInputKind::Key {
+                code: 28,
+                pressed: true,
+            },
+        };
+        let input_payload = input_event.encode_payload().unwrap();
+        write_frame(
+            &mut desktop_stream,
+            &routed_event(desktop, app, INPUT_EVENT_PAYLOAD_TYPE, &input_payload, 2),
+        )
+        .unwrap();
+        assert_eq!(
+            input_rx
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .unwrap(),
+            Some(input_event)
+        );
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn split_client_cancel_unblocks_a_waiting_input_reader() {
+        use std::sync::{mpsc, Arc, Barrier};
+        use std::time::Duration;
+
+        let app = AppId::from_identifier(b"org.nagi.calendar");
+        let desktop = AppId::from_identifier(b"org.nagi.desktop");
+        let ready = SurfaceReady {
+            surface_id: 45,
+            surface_generation: 2,
+            max_width: 16,
+            max_height: 16,
+        };
+        let (mut desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        let ready_payload = ready.encode_payload().unwrap();
+        write_frame(
+            &mut desktop_stream,
+            &routed_event(desktop, app, SURFACE_READY_PAYLOAD_TYPE, &ready_payload, 1),
+        )
+        .unwrap();
+        let config = SurfaceClientConfig {
+            app_id: app,
+            desktop_id: desktop,
+            correlation_id: CorrelationId([0; 16]),
+        };
+        let mut client = SurfaceClient::new(app_stream, config);
+        client.initialize().unwrap();
+        let (_frames, mut input, cancel) = client.into_split().unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let reader_barrier = Arc::clone(&barrier);
+        let (input_tx, input_rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            reader_barrier.wait();
+            input_tx.send(input.receive_input_event()).unwrap();
+        });
+        barrier.wait();
+        cancel.cancel().unwrap();
+        let result = input_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            result,
+            Ok(None) | Err(SurfaceClientError::Transport(_))
+        ));
+        reader.join().unwrap();
     }
 
     #[test]
