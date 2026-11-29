@@ -6,9 +6,10 @@ app-side client, and a host-testable Desktop lease state machine.
 
 ## App-side API
 
-Apps use `SurfaceClient<S>` over the per-child stream inherited from the C3
-launcher. The C2 Desktop assigns the surface route before an app can submit a
-frame. `present_frame` writes the `frame-begin`, one or more `frame-chunk`, and
+Apps use `SurfaceClient<S>` over the per-child stream intended to be supplied
+by the C3 launcher. This crate does not create or authenticate that stream.
+The C2 Desktop assigns the surface route before an app can submit a frame.
+`present_frame` writes the `frame-begin`, one or more `frame-chunk`, and
 `frame-commit` events; `receive_input_event` returns only input events routed
 by Desktop to that app's surface.
 
@@ -22,16 +23,18 @@ let mut surface = SurfaceClient::new(
     },
 );
 let ready = surface.initialize()?;
-surface.present_frame(width, height, rgba8_pixels)?;
-if let Some(input) = surface.receive_input_event()? {
-    handle_ordinary_input(input);
-}
+let (mut frames, mut input, cancel) = surface.into_split()?;
+frames.present_frame(width, height, rgba8_pixels)?;
+// Run `input.receive_input_event()` on a dedicated reader task and forward
+// events to the app loop, which continues its normal Session checks.
+// Call `cancel.cancel()` when this app's Session or child lease is revoked.
 ```
 
 `SurfaceClient::new` requires a stream implementing `std::io::Read + Write`.
-The client does not open or authenticate the stream. C3 creates the per-child
-channel; the Desktop binds that channel to the already-validated C1 Session,
-the exact C3 process generation, and a server-assigned surface generation.
+The client does not open or authenticate the stream. The production C3
+launcher must provide the per-child channel; the Desktop must bind that
+channel to the already-validated C1 Session, the exact C3 process generation,
+and a server-assigned surface generation.
 Apps receive no Session, process-generation, or authority token. NIPC envelope
 IDs are routing/correlation fields and do not authenticate the peer; the
 Desktop must validate the channel's authenticated owner before dispatch.
@@ -60,17 +63,37 @@ The event payload types are:
 - `nagi.desktop.input-event@1`
 
 The current `SurfaceInputKind` covers physical `Key { code, pressed }`,
-`PointerMotion`, and `PointerButton` events. Key codes are not Unicode text.
+`PointerMotion`, and `PointerButton` events. `Key.code` uses Linux evdev
+`KEY_*` codes, matching the values translated by `CalendarKeys` and carried in
+`nagi-abi::InputEvent.code`; `pressed` carries press/release only, not evdev
+key-repeat value 2. Key codes are not Unicode text.
 This API does not define text commit, IME composition/preedit, or software
 keyboard events. The fixed main SDK app contract inspected for this PR has no
 shared NIPC text/IME event to reuse, so app-specific wire extensions must not
 be introduced here. Text/IME delivery needs a shared Input Service/C2 contract
 before it is claimed as implemented.
 
+`SurfaceClient::receive_input_event` is a blocking read and should not run on
+an app event loop that must periodically revalidate Session state. After
+`initialize`, Unix stream clients can call `into_split` to get a
+`SurfaceFrameWriter`, a blocking `SurfaceInputReceiver`, and a
+`SurfaceInputCancel` handle. Keep frame production and the app event loop on
+their existing cadence; run the receiver on a dedicated task and forward
+events to the app loop for normal processing. `cancel` shuts down both local
+directions of the shared channel and wakes a blocked reader. Desktop must also
+close its peer endpoint when the bound Session or C3 child lease is revoked.
+That production endpoint-close wiring is not present in the fixed main source
+inspected for this contract, so the API alone does not prove prompt revoke
+delivery or app teardown.
+
 ## Desktop-side API and authority boundary
 
 The Desktop adapter creates `SurfaceOwnerBinding` only from its trusted C1
-Session and C3-owned process record, then creates a `SurfaceLease`. It passes
+Session and C3-owned process record, then creates a `SurfaceLease` with the
+exact `max_width` and `max_height` assigned in `SurfaceReady`. The lease
+retains those limits and rejects an over-assignment `frame-begin` before the
+assembler allocates its pixel buffer; the protocol-wide 1024x768 cap is also
+enforced. It passes
 already-decoded app events to `receive_frame`, advances focus using
 `focus`/`blur`, and calls `dispatch_input` only for the focused lease. These
 numeric IDs are correlation values used to reject stale or mismatched calls;
