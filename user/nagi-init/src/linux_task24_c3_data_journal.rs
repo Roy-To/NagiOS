@@ -26,6 +26,22 @@ const C3_FIRST_PROVISION_SUFFIX: &str = ".first-provision";
 const C3_FIRST_PROVISION_STAGING_SUFFIX: &str = ".pending";
 const C3_LOCK_SUFFIX: &str = ".lock";
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum C3DataBootstrapMode {
+    DevelopmentPreview,
+    Release,
+}
+
+impl C3DataBootstrapMode {
+    const fn current_build() -> Self {
+        if cfg!(nagi_release_build) {
+            Self::Release
+        } else {
+            Self::DevelopmentPreview
+        }
+    }
+}
+
 /// Keeps the selected Data journal directory alive for the entire C3 owner
 /// lifetime while supplying a path C3 can canonicalize beneath that mount.
 pub(super) struct Task24C3DataJournalDirectory {
@@ -90,7 +106,11 @@ impl Task24C3DataJournalDirectory {
             directory.as_raw_fd(),
             DATA_JOURNAL_FILE
         ));
-        prepare_c3_first_provision_marker(&directory, service_id)?;
+        prepare_c3_first_provision_marker(
+            &directory,
+            service_id,
+            C3DataBootstrapMode::current_build(),
+        )?;
         Ok(Self {
             _directory: directory,
             journal_path,
@@ -451,7 +471,11 @@ fn promote_pending_product_marker(
     }
 }
 
-fn prepare_c3_first_provision_marker(directory: &File, service_id: &str) -> io::Result<()> {
+fn prepare_c3_first_provision_marker(
+    directory: &File,
+    service_id: &str,
+    mode: C3DataBootstrapMode,
+) -> io::Result<()> {
     let names = read_directory_entries(directory)?;
     let c3_marker_name = format!("{DATA_JOURNAL_FILE}{C3_FIRST_PROVISION_SUFFIX}");
     let lock_name = format!("{DATA_JOURNAL_FILE}{C3_LOCK_SUFFIX}");
@@ -459,6 +483,19 @@ fn prepare_c3_first_provision_marker(directory: &File, service_id: &str) -> io::
         return Err(invalid_marker(
             "Task24 C3 journal directory has an unexpected entry",
         ));
+    }
+    if mode == C3DataBootstrapMode::Release {
+        if names
+            .iter()
+            .any(|name| name == std::ffi::OsStr::new(DATA_BOOTSTRAP_MARKER_NAME))
+        {
+            return Err(invalid_marker(
+                "development Task24 C3 bootstrap marker is unavailable in release Data",
+            ));
+        }
+        // Release opens only a pre-provisioned C3 journal. Do not create,
+        // rewrite, or consume first-provision evidence in this path.
+        return Ok(());
     }
     let Some(bootstrap_marker) = open_private_marker(directory, DATA_BOOTSTRAP_MARKER_NAME)? else {
         // Once the generic first-provision marker is gone, C3 must open its
@@ -697,7 +734,8 @@ mod tests {
     use super::{open_private_marker, publish_marker_without_replacement};
     #[cfg(target_os = "linux")]
     use super::{
-        prepare_c3_first_provision_marker, Task24C3DataJournalDirectory, C3_FIRST_PROVISION_SUFFIX,
+        prepare_c3_first_provision_marker, C3DataBootstrapMode, Task24C3DataJournalDirectory,
+        C3_FIRST_PROVISION_SUFFIX, C3_LOCK_SUFFIX,
     };
     use crate::task24_c3_journal_bootstrap_contract::DATA_BOOTSTRAP_MARKER_NAME;
     #[cfg(target_os = "linux")]
@@ -835,8 +873,12 @@ mod tests {
             .sync_all()
             .expect("sync pre-existing marker entries");
 
-        prepare_c3_first_provision_marker(&marker_directory, service_id)
-            .expect("reuse and sync exact existing C3 marker");
+        prepare_c3_first_provision_marker(
+            &marker_directory,
+            service_id,
+            C3DataBootstrapMode::DevelopmentPreview,
+        )
+        .expect("reuse and sync exact existing C3 marker");
 
         assert!(
             !bootstrap_path.exists(),
@@ -1185,6 +1227,66 @@ mod tests {
             )
             .expect("create opaque verified-root fixture"),
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn release_rejection_preserves_development_bootstrap_marker() {
+        let service_id = "org.nagi.dev.task24-identity";
+        let directory = TestDirectory::new();
+        let marker_directory = File::open(directory.path()).expect("open marker directory");
+        let bootstrap_path = directory.path().join(DATA_BOOTSTRAP_MARKER_NAME);
+        let c3_marker_name = format!("{DATA_JOURNAL_FILE}{C3_FIRST_PROVISION_SUFFIX}");
+        let c3_marker_path = directory.path().join(&c3_marker_name);
+
+        let mut bootstrap = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&bootstrap_path)
+            .expect("create generic development bootstrap marker");
+        bootstrap
+            .write_all(DATA_BOOTSTRAP_MARKER_BYTES)
+            .expect("write generic development bootstrap marker");
+        bootstrap.sync_all().expect("sync generic bootstrap marker");
+        drop(bootstrap);
+        marker_directory
+            .sync_all()
+            .expect("sync development marker entry");
+
+        let error = prepare_c3_first_provision_marker(
+            &marker_directory,
+            service_id,
+            C3DataBootstrapMode::Release,
+        )
+        .expect_err("release must reject a development bootstrap marker");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+
+        let mut names = fs::read_dir(directory.path())
+            .expect("read marker directory after release rejection")
+            .map(|entry| entry.expect("read marker entry").file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from(DATA_BOOTSTRAP_MARKER_NAME)]
+        );
+        assert_eq!(
+            fs::read(&bootstrap_path).expect("read preserved bootstrap marker"),
+            DATA_BOOTSTRAP_MARKER_BYTES,
+        );
+        assert!(!c3_marker_path.exists(), "release created a C3 marker");
+        assert!(
+            !directory.path().join(DATA_JOURNAL_FILE).exists(),
+            "release created a C3 journal"
+        );
+        assert!(
+            !directory
+                .path()
+                .join(format!("{DATA_JOURNAL_FILE}{C3_LOCK_SUFFIX}"))
+                .exists(),
+            "release created a C3 journal lock"
+        );
     }
 
     fn run_fifo_marker_checks(directory: &Path) {
