@@ -5,7 +5,6 @@ version = 4
 [[package]]
 name = "nagi-desktop-surface-contract"
 version = "0.1.0"
-source = "git+https://github.com/Roy-To/NagiOS.git?rev=960ec24188bed5a72262efe73c376db8610c5981#960ec24188bed5a72262efe73c376db8610c5981"
 dependencies = [
  "nagi-nipc-v1-stream",
  "nagi-sdk",
@@ -16,14 +15,8 @@ name = "nagi-model"
 version = "0.1.0"
 
 [[package]]
-name = "nagi-model"
-version = "0.1.0"
-source = "git+https://github.com/Roy-To/NagiOS.git?rev=960ec24188bed5a72262efe73c376db8610c5981#960ec24188bed5a72262efe73c376db8610c5981"
-
-[[package]]
 name = "nagi-nipc-v1-stream"
 version = "0.1.0"
-source = "git+https://github.com/Roy-To/NagiOS.git?rev=960ec24188bed5a72262efe73c376db8610c5981#960ec24188bed5a72262efe73c376db8610c5981"
 dependencies = [
  "nagi-sdk",
 ]
@@ -33,13 +26,12 @@ name = "nagi-notes"
 version = "0.1.0"
 dependencies = [
  "nagi-desktop-surface-contract",
- "nagi-model 0.1.0",
+ "nagi-model",
 ]
 
 [[package]]
 name = "nagi-sdk"
 version = "0.1.0"
-source = "git+https://github.com/Roy-To/NagiOS.git?rev=960ec24188bed5a72262efe73c376db8610c5981#960ec24188bed5a72262efe73c376db8610c5981"
 dependencies = [
- "nagi-model 0.1.0 (git+https://github.com/Roy-To/NagiOS.git?rev=960ec24188bed5a72262efe73c376db8610c5981)",
+ "nagi-model",
 ]
