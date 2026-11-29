@@ -8,7 +8,7 @@ use nagi_ui::{ColorRole, TypeRole};
 
 use crate::{
     localization::{self, Locale},
-    EntryKind, FilesLayout, InspectorTab,
+    EntryKind, FilesLayout, InspectorTab, ResourceId,
 };
 
 const OUTER_INSET: i32 = 5;
@@ -80,27 +80,7 @@ pub fn draw_three_pane(
         ColorRole::TextSecondary,
     );
 
-    let content_x = bounds.x + OUTER_INSET;
-    let content_y = bounds.y + BREADCRUMB_HEIGHT;
-    let content_width = (bounds.width - OUTER_INSET * 2 - PANE_GAP * 2).max(0);
-    let content_height = (bounds.height - BREADCRUMB_HEIGHT - OUTER_INSET).max(0);
-    let sidebar_width = content_width * 26 / 100;
-    let resources_width = content_width * 44 / 100;
-    let inspector_width = content_width - sidebar_width - resources_width;
-
-    let sidebar = FilesCanvasRect::new(content_x, content_y, sidebar_width, content_height);
-    let resources = FilesCanvasRect::new(
-        content_x + sidebar_width + PANE_GAP,
-        content_y,
-        resources_width,
-        content_height,
-    );
-    let inspector = FilesCanvasRect::new(
-        resources.x + resources.width + PANE_GAP,
-        content_y,
-        inspector_width,
-        content_height,
-    );
+    let [sidebar, resources, inspector] = pane_bounds(bounds);
 
     draw_pane(canvas, sidebar, localized(locale, "files.pane.locations"));
     draw_pane(canvas, resources, localized(locale, "files.pane.resources"));
@@ -109,6 +89,70 @@ pub fn draw_three_pane(
     draw_sidebar(canvas, sidebar, layout, locale);
     draw_resources(canvas, resources, layout, empty_message);
     draw_inspector(canvas, inspector, layout, locale);
+}
+
+/// Resolves a pointer position to the visible resource row that is actually
+/// drawn at that position. Coordinates use the same pixel space as `bounds`;
+/// this is an app-local hit test and does not interpret transport events.
+pub(crate) fn hit_test_resource(
+    bounds: FilesCanvasRect,
+    layout: &FilesLayout,
+    x: i32,
+    y: i32,
+) -> Option<ResourceId> {
+    if bounds.width <= 0 || bounds.height <= 0 {
+        return None;
+    }
+    let resources = pane_bounds(bounds)[1];
+    let rows_top = resources.y + PANE_TITLE_HEIGHT;
+    if y < rows_top {
+        return None;
+    }
+    let row_index = ((y - rows_top) / ROW_HEIGHT) as usize;
+    let entry = layout.resources.get(row_index)?;
+    let row = resource_row_bounds(resources, row_index)?;
+    (x >= row.x && x < row.x + row.width && y >= row.y && y < row.y + row.height)
+        .then_some(entry.id)
+}
+
+fn pane_bounds(bounds: FilesCanvasRect) -> [FilesCanvasRect; 3] {
+    let content_x = bounds.x + OUTER_INSET;
+    let content_y = bounds.y + BREADCRUMB_HEIGHT;
+    let content_width = (bounds.width - OUTER_INSET * 2 - PANE_GAP * 2).max(0);
+    let content_height = (bounds.height - BREADCRUMB_HEIGHT - OUTER_INSET).max(0);
+    let sidebar_width = content_width * 26 / 100;
+    let resources_width = content_width * 44 / 100;
+    let inspector_width = content_width - sidebar_width - resources_width;
+
+    [
+        FilesCanvasRect::new(content_x, content_y, sidebar_width, content_height),
+        FilesCanvasRect::new(
+            content_x + sidebar_width + PANE_GAP,
+            content_y,
+            resources_width,
+            content_height,
+        ),
+        FilesCanvasRect::new(
+            content_x + sidebar_width + PANE_GAP + resources_width + PANE_GAP,
+            content_y,
+            inspector_width,
+            content_height,
+        ),
+    ]
+}
+
+fn resource_row_bounds(bounds: FilesCanvasRect, index: usize) -> Option<FilesCanvasRect> {
+    let rows_top = bounds.y + PANE_TITLE_HEIGHT;
+    let visible_rows = ((bounds.y + bounds.height - rows_top).max(0) / ROW_HEIGHT) as usize;
+    if index >= visible_rows {
+        return None;
+    }
+    Some(FilesCanvasRect::new(
+        bounds.x + 3,
+        rows_top + index as i32 * ROW_HEIGHT,
+        (bounds.width - 6).max(0),
+        ROW_HEIGHT,
+    ))
 }
 
 fn draw_pane(canvas: &mut impl FilesCanvas, bounds: FilesCanvasRect, title: &str) {
@@ -173,12 +217,9 @@ fn draw_resources(
     }
 
     for (index, entry) in layout.resources.iter().take(visible_rows).enumerate() {
-        let row = FilesCanvasRect::new(
-            bounds.x + 3,
-            rows_top + index as i32 * ROW_HEIGHT,
-            (bounds.width - 6).max(0),
-            ROW_HEIGHT,
-        );
+        let Some(row) = resource_row_bounds(bounds, index) else {
+            continue;
+        };
         let selected = layout.selected.contains(&entry.id);
         if selected {
             canvas.fill_rect(row, ColorRole::Selection);
