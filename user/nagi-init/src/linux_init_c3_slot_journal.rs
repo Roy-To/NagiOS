@@ -3980,6 +3980,85 @@ mod tests {
         assert_eq!(recovery_reached.get(), 1);
     }
 
+    #[cfg(all(
+        nagi_release_build,
+        linux_boot_identity_runtime,
+        linux_task24_initial_login_runtime
+    ))]
+    #[test]
+    fn release_identity_recovery_stops_before_store_without_exact_live_receipt() {
+        use crate::linux_init::linux_c3_boot_launch::linux_c1_boot_recovery::{
+            recover_verified_identity_data, BootIdentityRecoveryError, ReleaseIdentityRecovery,
+        };
+        use crate::linux_init::linux_init_c3_system_service_owner::c3_journal_io_error;
+        use std::cell::Cell;
+
+        struct RecoveryFixture<'a> {
+            journal: &'a C3SlotJournal,
+            scope: &'a RecoveryScopeSnapshot,
+            process_id: u32,
+            operation: NonZeroU64,
+            store_open_attempts: &'a Cell<u32>,
+        }
+
+        impl ReleaseIdentityRecovery for RecoveryFixture<'_> {
+            type Runtime = ();
+
+            fn require_current_boot_live_receipt(&self) -> io::Result<()> {
+                self.journal
+                    .read_current_boot_live_receipt(self.scope, self.process_id, self.operation)
+                    .map(|_| ())
+                    .map_err(c3_journal_io_error)
+            }
+
+            fn recover_from_verified_data(self) -> Result<(), BootIdentityRecoveryError> {
+                self.store_open_attempts
+                    .set(self.store_open_attempts.get() + 1);
+                Ok(())
+            }
+        }
+
+        let directory = TestDirectory::new();
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        let scope = scope_snapshot(1);
+        let store_open_attempts = Cell::new(0);
+        let recover = |scope, process_id, operation| {
+            recover_verified_identity_data(RecoveryFixture {
+                journal: &journal,
+                scope,
+                process_id,
+                operation,
+                store_open_attempts: &store_open_attempts,
+            })
+        };
+        let assert_rejected = |result, expected| {
+            let Err(BootIdentityRecoveryError::LiveEffect(error)) = result else {
+                panic!("release recovery did not reject the C3 receipt: {result:?}");
+            };
+            assert_eq!(error.kind(), expected);
+            assert_eq!(store_open_attempts.get(), 0);
+        };
+
+        assert_rejected(recover(&scope, 4107, nonzero(1)), io::ErrorKind::Other);
+        let launch = reserved_live_launch(&journal, 1, || Ok(())).unwrap();
+        let operation = launch.operation_id();
+        let other_scope = scope_snapshot(2);
+        assert_rejected(
+            recover(&other_scope, 4107, operation),
+            io::ErrorKind::PermissionDenied,
+        );
+        assert_rejected(
+            recover(&scope, 4108, operation),
+            io::ErrorKind::PermissionDenied,
+        );
+        assert_rejected(
+            recover(&scope, 4107, nonzero(operation.get() + 1)),
+            io::ErrorKind::PermissionDenied,
+        );
+        recover(&scope, 4107, operation).unwrap();
+        assert_eq!(store_open_attempts.get(), 1);
+    }
+
     #[test]
     fn c3_slot_journal_keeps_proc_fd_parent_identity_after_path_replacement() {
         let directory = TestDirectory::new();

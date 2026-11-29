@@ -3381,7 +3381,7 @@ fn exact_durable_receipt(
         && receipt.state() == state
 }
 
-fn c3_journal_io_error(error: C3SlotJournalError) -> io::Error {
+pub(super) fn c3_journal_io_error(error: C3SlotJournalError) -> io::Error {
     let (kind, message) = match error {
         C3SlotJournalError::InvalidInput => (
             io::ErrorKind::InvalidInput,
