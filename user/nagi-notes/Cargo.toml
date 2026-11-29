@@ -17,7 +17,7 @@ path = "src/bin/preview.rs"
 
 [dependencies]
 nagi-model = { path = "../../crates/nagi-model" }
-nagi-desktop-surface-contract = { git = "https://github.com/Roy-To/NagiOS.git", rev = "6674216bed805df98b28d817a85896bea4116574" }
+nagi-desktop-surface-contract = { git = "https://github.com/Roy-To/NagiOS.git", rev = "d43e9da92cfd6d0fd9611d223daaece052ba8bcc" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("nagi"))'] }

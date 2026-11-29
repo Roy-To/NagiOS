@@ -191,7 +191,7 @@ impl NotesSurfaceFrameWriter {
         {
             Ok(frame_id) => Ok(frame_id),
             Err(error) => {
-                // A frame may be partially written; never retry on this stream.
+                // The C2 split client poisons and shuts down both halves.
                 self.channel.close();
                 Err(NotesSurfaceError::Contract(error))
             }
@@ -221,6 +221,7 @@ impl NotesSurfaceInputReceiver {
                 Ok(None)
             }
             Err(error) => {
+                // The C2 split client poisons and shuts down both halves.
                 self.channel.close();
                 Err(NotesSurfaceError::Contract(error))
             }
