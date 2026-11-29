@@ -1002,9 +1002,21 @@ mod tests {
             .expect("persist first lock entry");
         lock.sync_all().unwrap();
         let staging_path = journal_directory.join(PRODUCT_C3_JOURNAL_STAGING_NAME);
-        fs::write(&staging_path, b"interrupted genesis bytes")
+        let mut staged = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staging_path)
+            .expect("create private partial task-owned staging journal");
+        staged
+            .write_all(b"interrupted genesis bytes")
             .expect("write partial task-owned staging journal");
+        staged
+            .sync_all()
+            .expect("sync partial task-owned staging journal");
+        drop(staged);
         File::open(journal_directory).unwrap().sync_all().unwrap();
+        drop(lock);
         let authorization = bootstrap.product_first_provision_authorization().unwrap();
         let owner = super::super::linux_init_c3_system_service_owner::
             LinuxC3SystemServiceSlotOwner::new_with_product_first_provision(
