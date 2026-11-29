@@ -388,6 +388,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagi-desktop-surface-contract"
+version = "0.1.0"
+dependencies = [
+ "nagi-nipc-v1-stream",
+ "nagi-sdk",
+]
+
+[[package]]
 name = "nagi-dev-service-catalog-consumer"
 version = "0.1.0"
 dependencies = [
@@ -462,6 +470,7 @@ dependencies = [
  "nagi-calendar-input-adapter",
  "nagi-clipboard",
  "nagi-data-boot-selection",
+ "nagi-desktop-surface-contract",
  "nagi-dev-service-catalog-consumer",
  "nagi-fat32",
  "nagi-files",

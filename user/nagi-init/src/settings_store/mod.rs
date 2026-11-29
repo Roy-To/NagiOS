@@ -2,7 +2,11 @@ pub(crate) mod codec;
 pub(crate) mod panel;
 pub(crate) mod preferences;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "m10-desktop"))]
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "linux-settings-surface"
+))]
 pub(crate) mod surface;
 
 #[cfg(all(target_os = "linux", linux_task24_settings))]

@@ -86,3 +86,33 @@ fn save_failed_preferences_remain_retryable_until_successful_readback() {
     assert_eq!(panel.preferences, restored);
     assert_eq!(panel.status, SettingsStatus::Idle);
 }
+
+#[test]
+fn pointer_motion_focuses_rows_and_primary_press_activates_only_hit_targets() {
+    let mut panel = SettingsPanel::new(INITIAL);
+    let dark_y = 24 + 3 * 20 + 1;
+
+    assert_eq!(panel.on_pointer_motion(12, dark_y), SettingsAction::Redraw);
+    assert_eq!(panel.on_pointer_motion(12, dark_y), SettingsAction::Ignored);
+    assert_eq!(
+        panel.on_primary_pointer_button(12, dark_y),
+        SettingsAction::Save(Preferences {
+            theme: ThemeMode::Dark,
+            ..INITIAL
+        })
+    );
+    assert_eq!(
+        panel.on_primary_pointer_button(12, dark_y + 18),
+        SettingsAction::Ignored
+    );
+    assert_eq!(
+        panel.on_primary_pointer_button(312, dark_y),
+        SettingsAction::Ignored
+    );
+
+    let password_y = 24 + 4 * 20 + 1;
+    assert_eq!(
+        panel.on_primary_pointer_button(12, password_y),
+        SettingsAction::ChangePassword
+    );
+}
