@@ -9778,10 +9778,8 @@ impl InitBackend for UnconnectedBackend {
                                 BackendError::IdentityRejected
                             })?;
                         let recovery = (|| {
-                            let mut runtime =
-                                linux_c3_boot_launch::linux_c1_boot_recovery::recover_verified_identity_data(
-                                    (&authenticated, &inputs.recovery_catalog),
-                                )?;
+                            let mut runtime = authenticated
+                                .recover_verified_identity_data(&inputs.recovery_catalog)?;
                             runtime.verify_continuing_admission()?;
                             Ok::<_, linux_c3_boot_launch::linux_c1_boot_recovery::BootIdentityRecoveryError>(runtime)
                         })();

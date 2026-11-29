@@ -3988,48 +3988,28 @@ mod tests {
     #[test]
     fn release_identity_recovery_stops_before_store_without_exact_live_receipt() {
         use crate::linux_init::linux_c3_boot_launch::linux_c1_boot_recovery::{
-            recover_verified_identity_data, BootIdentityRecoveryError, ReleaseIdentityRecovery,
+            recover_after_current_boot_live_receipt_for_test, BootIdentityRecoveryError,
         };
         use crate::linux_init::linux_init_c3_system_service_owner::c3_journal_io_error;
         use std::cell::Cell;
-
-        struct RecoveryFixture<'a> {
-            journal: &'a C3SlotJournal,
-            scope: &'a RecoveryScopeSnapshot,
-            process_id: u32,
-            operation: NonZeroU64,
-            store_open_attempts: &'a Cell<u32>,
-        }
-
-        impl ReleaseIdentityRecovery for RecoveryFixture<'_> {
-            type Runtime = ();
-
-            fn require_current_boot_live_receipt(&self) -> io::Result<()> {
-                self.journal
-                    .read_current_boot_live_receipt(self.scope, self.process_id, self.operation)
-                    .map(|_| ())
-                    .map_err(c3_journal_io_error)
-            }
-
-            fn recover_from_verified_data(self) -> Result<(), BootIdentityRecoveryError> {
-                self.store_open_attempts
-                    .set(self.store_open_attempts.get() + 1);
-                Ok(())
-            }
-        }
 
         let directory = TestDirectory::new();
         let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
         let scope = scope_snapshot(1);
         let store_open_attempts = Cell::new(0);
         let recover = |scope, process_id, operation| {
-            recover_verified_identity_data(RecoveryFixture {
-                journal: &journal,
-                scope,
-                process_id,
-                operation,
-                store_open_attempts: &store_open_attempts,
-            })
+            recover_after_current_boot_live_receipt_for_test(
+                || {
+                    journal
+                        .read_current_boot_live_receipt(scope, process_id, operation)
+                        .map(|_| ())
+                        .map_err(c3_journal_io_error)
+                },
+                || {
+                    store_open_attempts.set(store_open_attempts.get() + 1);
+                    Ok(())
+                },
+            )
         };
         let assert_rejected = |result, expected| {
             let Err(BootIdentityRecoveryError::LiveEffect(error)) = result else {
