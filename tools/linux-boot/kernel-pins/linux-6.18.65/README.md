@@ -45,3 +45,17 @@ cmp .config /path/to/x86_64.config
 
 The final command before `cmp` must report `6.18.65`. This is a source and
 configuration pin only; the kernel was not built and no QEMU result is claimed.
+
+## GCC 13 build artifact
+
+The `L11-4 Linux 6.18.65 GCC 13 build` GitHub Actions workflow is manual-only
+(`workflow_dispatch`) and runs on `ubuntu-24.04`. It verifies the source archive
+against the SHA-256 above, regenerates the complete config from the upstream
+`x86_64_defconfig` and this unchanged fragment with x86_64 GCC 13.3.0, then
+builds `bzImage` and modules. The artifact includes the generated `.config`,
+the full config diff from the previous Clang pin, a list of changed previously
+enabled symbols, toolchain manifest, logs, output hashes, and build receipt.
+
+This workflow does not change the checked-in config pin. Review the successful
+artifact and its config differences first; a separate L11-4 follow-up PR will
+update the pin only after that review.
