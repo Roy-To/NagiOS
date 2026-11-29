@@ -21,6 +21,7 @@
   "linux_init::linux_task24_c3_data_journal::tests::product_data_bootstrap_rewrites_only_its_partial_genesis_stage",
   "linux_init::linux_task24_c3_data_journal::tests::product_data_existing_journal_stays_open_only_and_resumes_complete_marker",
   "linux_init::linux_task24_c3_data_journal::tests::product_data_bootstrap_rejects_markers_from_another_service_or_data_root",
+  "linux_init::linux_task24_c3_data_journal::tests::product_bootstrap_rejects_identity_path_overlap_before_persistent_changes",
   "linux_init::linux_init_process_owner_candidate::linux_x86_64_process::ws04_landlock_integration_tests::idle_reaper_exactly_reaps_after_failed_shutdown_drops_owner",
   "linux_init::linux_process_resource_tests::clone3_endpoint_handoff_binds_peer_and_exact_record_once",
   "linux_init::linux_process_resource_tests::disabled_endpoint_policy_does_not_offer_handoff",

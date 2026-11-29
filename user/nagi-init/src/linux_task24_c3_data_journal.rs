@@ -4,11 +4,12 @@
 use crate::profile_volume_notes_owner::{BootVolumeInput, SelectedDataRoot};
 use crate::task24_c3_journal_bootstrap_contract::{
     c3_first_provision_marker_bytes, has_only_known_data_journal_entries,
-    is_fresh_data_journal_bootstrap, product_c3_first_provision_marker_bytes,
-    product_data_journal_bootstrap_bytes, DATA_BOOTSTRAP_MARKER_BYTES, DATA_BOOTSTRAP_MARKER_NAME,
-    DATA_JOURNAL_DIRECTORY, DATA_JOURNAL_FILE, DATA_JOURNAL_LOCK_FILE,
-    PRODUCT_C3_FIRST_PROVISION_MARKER_NAME, PRODUCT_C3_FIRST_PROVISION_STAGING_NAME,
-    PRODUCT_C3_JOURNAL_STAGING_NAME, PRODUCT_DATA_JOURNAL_BOOTSTRAP_COMPLETE_NAME,
+    identity_paths_avoid_data_journal, is_fresh_data_journal_bootstrap,
+    product_c3_first_provision_marker_bytes, product_data_journal_bootstrap_bytes,
+    DATA_BOOTSTRAP_MARKER_BYTES, DATA_BOOTSTRAP_MARKER_NAME, DATA_JOURNAL_DIRECTORY,
+    DATA_JOURNAL_FILE, DATA_JOURNAL_LOCK_FILE, PRODUCT_C3_FIRST_PROVISION_MARKER_NAME,
+    PRODUCT_C3_FIRST_PROVISION_STAGING_NAME, PRODUCT_C3_JOURNAL_STAGING_NAME,
+    PRODUCT_DATA_JOURNAL_BOOTSTRAP_COMPLETE_NAME,
     PRODUCT_DATA_JOURNAL_BOOTSTRAP_COMPLETE_STAGING_NAME,
     PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_NAME,
     PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_STAGING_NAME,
@@ -123,7 +124,25 @@ impl Task24C3DataJournalDirectory {
     /// exact Mount-verified Data root. Product bootstrap uses distinct
     /// persistent markers and never consumes the development marker.
     pub(super) fn open_product(data: &BootVolumeInput, service_id: &str) -> io::Result<Self> {
-        data.verified_identity_paths()?;
+        let (accounts, snapshots) = data.verified_identity_paths()?;
+        Self::open_product_with_verified_identity_paths(data, service_id, accounts, snapshots)
+    }
+
+    fn open_product_with_verified_identity_paths(
+        data: &BootVolumeInput,
+        service_id: &str,
+        accounts: &Path,
+        snapshots: &Path,
+    ) -> io::Result<Self> {
+        // This must run before open_or_begin_product_bootstrap, which can
+        // publish durable markers and create the journal directory. The
+        // paths come from the same signed Data selection retained by
+        // BootVolumeInput; do not let C3 reserve a C1 account/snapshot path.
+        if !identity_paths_avoid_data_journal(accounts, snapshots) {
+            return Err(invalid_marker(
+                "verified C1 account or snapshot path overlaps C3 Data journal reservations",
+            ));
+        }
         let filesystem_uuid = data.verified_filesystem_uuid()?.to_owned();
         let marker_bytes = product_data_journal_bootstrap_bytes(service_id, &filesystem_uuid)
             .ok_or_else(|| invalid_marker("verified product Data bootstrap identity is invalid"))?;
@@ -964,6 +983,106 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn product_bootstrap_rejects_identity_path_overlap_before_persistent_changes() {
+        let service_id = "nagi.identity.fixture.path-overlap";
+        for (accounts_path, snapshots_path) in [
+            (DATA_JOURNAL_DIRECTORY, "identity/snapshots"),
+            ("accounts", PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_NAME),
+        ] {
+            let directory = TestDirectory::new();
+            assert_eq!(unsafe { libc::geteuid() }, 0, "fixture requires PID-1 root");
+            if accounts_path == "accounts" {
+                fs::create_dir(directory.path().join("accounts")).expect("create C1 accounts data");
+                fs::write(
+                    directory.path().join("accounts/profile.bin"),
+                    b"account bytes",
+                )
+                .expect("write existing C1 account data");
+            }
+            if snapshots_path == "identity/snapshots" {
+                fs::create_dir_all(directory.path().join("identity/snapshots"))
+                    .expect("create C1 snapshot data");
+                fs::write(
+                    directory.path().join("identity/snapshots/snapshot.bin"),
+                    b"snapshot bytes",
+                )
+                .expect("write existing C1 snapshot data");
+            }
+
+            let data =
+                product_boot_volume_with_identity_paths(&directory, accounts_path, snapshots_path);
+            let mut entries_before: Vec<_> = fs::read_dir(directory.path())
+                .expect("read Data root before C3 open")
+                .map(|entry| entry.expect("read Data root entry").file_name())
+                .collect();
+            entries_before.sort();
+
+            let error = Task24C3DataJournalDirectory::open_product(&data, service_id)
+                .err()
+                .expect("overlapping verified C1 and C3 paths must be rejected");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(error
+                .to_string()
+                .contains("verified C1 account or snapshot path overlaps"));
+
+            let mut entries_after: Vec<_> = fs::read_dir(directory.path())
+                .expect("read Data root after rejected C3 open")
+                .map(|entry| entry.expect("read Data root entry").file_name())
+                .collect();
+            entries_after.sort();
+            assert_eq!(
+                entries_after, entries_before,
+                "rejected open changed Data root"
+            );
+            if accounts_path == "accounts" {
+                assert_eq!(
+                    fs::read(directory.path().join("accounts/profile.bin")).unwrap(),
+                    b"account bytes"
+                );
+            }
+            if snapshots_path == "identity/snapshots" {
+                assert_eq!(
+                    fs::read(directory.path().join("identity/snapshots/snapshot.bin")).unwrap(),
+                    b"snapshot bytes"
+                );
+            }
+            assert!(
+                !directory
+                    .path()
+                    .join(PRODUCT_DATA_JOURNAL_BOOTSTRAP_COMPLETE_NAME)
+                    .exists(),
+                "rejected open published a completion marker"
+            );
+            assert!(
+                !directory.path().join(DATA_JOURNAL_DIRECTORY).exists(),
+                "rejected open created the C3 journal in a C1-selected path"
+            );
+            assert!(
+                !directory
+                    .path()
+                    .join(PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_NAME)
+                    .exists(),
+                "rejected open published a pending marker over a C1 path"
+            );
+            for name in [
+                DATA_JOURNAL_FILE,
+                DATA_JOURNAL_LOCK_FILE,
+                PRODUCT_C3_JOURNAL_STAGING_NAME,
+            ] {
+                assert!(
+                    !directory
+                        .path()
+                        .join(DATA_JOURNAL_DIRECTORY)
+                        .join(name)
+                        .exists(),
+                    "rejected open wrote C3 journal data"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn product_data_bootstrap_resumes_after_genesis_marker_consumption() {
         let service_id = "nagi.identity.fixture.resume";
         let directory = TestDirectory::new();
@@ -1226,6 +1345,22 @@ mod tests {
                 File::open(directory.path()).expect("open verified fixture Data root"),
             )
             .expect("create opaque verified-root fixture"),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn product_boot_volume_with_identity_paths(
+        directory: &TestDirectory,
+        accounts_path: &str,
+        snapshots_path: &str,
+    ) -> crate::profile_volume_notes_owner::BootVolumeInput {
+        crate::profile_volume_notes_owner::BootVolumeInput::from_verified_data_root(
+            crate::VerifiedDataRoot::test_fixture_with_identity_paths(
+                File::open(directory.path()).expect("open verified fixture Data root"),
+                accounts_path,
+                snapshots_path,
+            )
+            .expect("create verified-root identity-path fixture"),
         )
     }
 
