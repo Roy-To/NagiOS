@@ -50,6 +50,7 @@ exclude = [
     "crates/nagi-service-contract",
     "crates/nagi-nipc-v1-stream",
     "crates/nagi-init-service-call",
+    "crates/nagi-desktop-surface-contract",
     "crates/nagi-profile-volume-owner",
     "crates/nagi-persistence-contract",
     # This standalone app workspace is a path dependency of the Notes codec.

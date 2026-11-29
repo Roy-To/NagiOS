@@ -63,7 +63,10 @@ The event payload types are:
 - `nagi.desktop.input-event@1`
 
 The current `SurfaceInputKind` covers physical `Key { code, pressed }`,
-`PointerMotion`, and `PointerButton` events. Key codes are not Unicode text.
+`PointerMotion`, and `PointerButton` events. `Key.code` uses Linux evdev
+`KEY_*` codes, matching the values translated by `CalendarKeys` and carried in
+`nagi-abi::InputEvent.code`; `pressed` carries press/release only, not evdev
+key-repeat value 2. Key codes are not Unicode text.
 This API does not define text commit, IME composition/preedit, or software
 keyboard events. The fixed main SDK app contract inspected for this PR has no
 shared NIPC text/IME event to reuse, so app-specific wire extensions must not
@@ -86,7 +89,11 @@ delivery or app teardown.
 ## Desktop-side API and authority boundary
 
 The Desktop adapter creates `SurfaceOwnerBinding` only from its trusted C1
-Session and C3-owned process record, then creates a `SurfaceLease`. It passes
+Session and C3-owned process record, then creates a `SurfaceLease` with the
+exact `max_width` and `max_height` assigned in `SurfaceReady`. The lease
+retains those limits and rejects an over-assignment `frame-begin` before the
+assembler allocates its pixel buffer; the protocol-wide 1024x768 cap is also
+enforced. It passes
 already-decoded app events to `receive_frame`, advances focus using
 `focus`/`blur`, and calls `dispatch_input` only for the focused lease. These
 numeric IDs are correlation values used to reject stale or mismatched calls;

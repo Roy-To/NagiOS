@@ -596,6 +596,8 @@ impl FrameAssembler {
 /// Desktop-owned state for one server-created surface lease.
 pub struct SurfaceLease {
     owner: SurfaceOwnerBinding,
+    max_width: u16,
+    max_height: u16,
     state: SurfaceLeaseState,
     assembler: FrameAssembler,
     presented: Option<SurfaceFrame>,
@@ -606,9 +608,25 @@ pub struct SurfaceLease {
 }
 
 impl SurfaceLease {
-    pub fn new(owner: SurfaceOwnerBinding) -> Self {
-        Self {
+    /// Create a server-side lease using the dimensions assigned to the app.
+    /// The limits are retained here so decoded app frame messages cannot
+    /// exceed the Desktop assignment even if they fit the protocol-wide cap.
+    pub fn new(
+        owner: SurfaceOwnerBinding,
+        max_width: u16,
+        max_height: u16,
+    ) -> Result<Self, SurfaceError> {
+        if max_width == 0
+            || max_height == 0
+            || max_width > MAX_SURFACE_WIDTH
+            || max_height > MAX_SURFACE_HEIGHT
+        {
+            return Err(SurfaceError::InvalidFrameSize);
+        }
+        Ok(Self {
             owner,
+            max_width,
+            max_height,
             state: SurfaceLeaseState::Active,
             assembler: FrameAssembler::new(owner.surface_id, owner.surface_generation),
             presented: None,
@@ -616,7 +634,7 @@ impl SurfaceLease {
             last_focus_generation: 0,
             focused_generation: None,
             input_sequence: 0,
-        }
+        })
     }
 
     pub const fn state(&self) -> SurfaceLeaseState {
@@ -640,6 +658,9 @@ impl SurfaceLease {
         self.ensure_owner(authenticated_owner)?;
         match message {
             SurfaceFrameMessage::Begin(begin) => {
+                if begin.width > self.max_width || begin.height > self.max_height {
+                    return Err(SurfaceError::InvalidFrameSize);
+                }
                 self.assembler.begin(begin)?;
                 Ok(false)
             }
@@ -1418,7 +1439,7 @@ mod tests {
     #[test]
     fn copied_frame_is_not_visible_until_complete_commit() {
         let owner = owner();
-        let mut lease = SurfaceLease::new(owner);
+        let mut lease = SurfaceLease::new(owner, MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
         let pixels = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         assert!(!lease
             .receive_frame(&owner, SurfaceFrameMessage::Begin(begin(1, 2, 2)))
@@ -1466,7 +1487,7 @@ mod tests {
     #[test]
     fn overlapping_frame_and_bad_offset_are_rejected_and_bad_generation_is_rejected() {
         let owner = owner();
-        let mut lease = SurfaceLease::new(owner);
+        let mut lease = SurfaceLease::new(owner, MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
         lease
             .receive_frame(&owner, SurfaceFrameMessage::Begin(begin(1, 1, 1)))
             .unwrap();
@@ -1500,9 +1521,57 @@ mod tests {
     }
 
     #[test]
+    fn lease_rejects_frames_over_assigned_and_protocol_limits_before_allocation() {
+        let owner = owner();
+        let mut assigned = SurfaceLease::new(owner, 320, 200).unwrap();
+        assert_eq!(
+            assigned.receive_frame(&owner, SurfaceFrameMessage::Begin(begin(1, 321, 200)),),
+            Err(SurfaceError::InvalidFrameSize)
+        );
+        assert!(assigned.assembler.pending.is_none());
+
+        assert!(!assigned
+            .receive_frame(&owner, SurfaceFrameMessage::Begin(begin(1, 320, 200)))
+            .unwrap());
+        assert_eq!(
+            assigned.assembler.pending.as_ref().unwrap().expected_bytes,
+            320 * 200 * BYTES_PER_PIXEL
+        );
+        assigned.assembler.abort();
+
+        let mut protocol_limited =
+            SurfaceLease::new(owner, MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
+        assert_eq!(
+            protocol_limited.receive_frame(
+                &owner,
+                SurfaceFrameMessage::Begin(FrameBegin {
+                    width: MAX_SURFACE_WIDTH,
+                    height: MAX_SURFACE_HEIGHT + 1,
+                    ..begin(1, 1, 1)
+                }),
+            ),
+            Err(SurfaceError::InvalidFrameSize)
+        );
+        assert!(protocol_limited.assembler.pending.is_none());
+    }
+
+    #[test]
+    fn lease_rejects_invalid_assigned_dimensions() {
+        let owner = owner();
+        assert!(matches!(
+            SurfaceLease::new(owner, 0, 200),
+            Err(SurfaceError::InvalidFrameSize)
+        ));
+        assert!(matches!(
+            SurfaceLease::new(owner, MAX_SURFACE_WIDTH + 1, 200),
+            Err(SurfaceError::InvalidFrameSize)
+        ));
+    }
+
+    #[test]
     fn input_requires_focus_suppresses_secure_mode_and_has_a_focus_epoch() {
         let owner = owner();
-        let mut lease = SurfaceLease::new(owner);
+        let mut lease = SurfaceLease::new(owner, MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
         let key = SurfaceInputKind::Key {
             code: 30,
             pressed: true,
@@ -1542,7 +1611,7 @@ mod tests {
     fn revocation_hides_and_blocks_surface_until_exact_reap() {
         let owner = owner();
         let wrong_reap = SurfaceOwnerBinding::new([8; 16], 41, 9, 3, 5).unwrap();
-        let mut lease = SurfaceLease::new(owner);
+        let mut lease = SurfaceLease::new(owner, MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
         lease
             .receive_frame(&owner, SurfaceFrameMessage::Begin(begin(1, 1, 1)))
             .unwrap();
