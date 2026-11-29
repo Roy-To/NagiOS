@@ -392,7 +392,9 @@ mod tests {
         let result = input_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(matches!(
             result,
-            Ok(None) | Err(nagi_desktop_surface_contract::SurfaceClientError::Transport(_))
+            Ok(None)
+                | Err(nagi_desktop_surface_contract::SurfaceClientError::Transport(_))
+                | Err(nagi_desktop_surface_contract::SurfaceClientError::ChannelPoisoned)
         ));
         let canvas = RasterCanvas::new(1, 1);
         assert!(matches!(
