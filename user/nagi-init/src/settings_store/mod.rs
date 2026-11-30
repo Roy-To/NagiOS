@@ -9,8 +9,18 @@ pub(crate) mod preferences;
 ))]
 pub(crate) mod surface;
 
-#[cfg(all(target_os = "linux", linux_task24_settings))]
+#[cfg(any(
+    all(target_os = "linux", linux_task24_settings),
+    all(target_os = "linux", feature = "m10-desktop"),
+    all(test, target_os = "macos")
+))]
 pub(crate) mod password;
 
 #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 pub(crate) mod runtime;
+
+#[cfg(any(
+    all(target_os = "linux", feature = "m10-desktop"),
+    all(test, target_os = "macos")
+))]
+pub(crate) mod view;

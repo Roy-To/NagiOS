@@ -211,6 +211,13 @@ jobs:
             --bin nagi-init -- --exact "$calendar_test")
           printf '%s\n' "$calendar_test_output"
           grep -F "test $calendar_test ... ok" <<< "$calendar_test_output"
+          calendar_surface_tests=$(cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-calendar-app \
+            --bin nagi-init -- calendar_surface_console::tests)
+          printf '%s\n' "$calendar_surface_tests"
+          grep -F 'test calendar_surface_console::tests::shared_surface_client_copies_calendar_frame_and_keeps_input_polling_timed ... ok' <<< "$calendar_surface_tests"
+          grep -F 'test calendar_surface_console::tests::pointer_events_do_not_become_calendar_keyboard_input ... ok' <<< "$calendar_surface_tests"
       - name: Settings copied-frame surface regressions
         run: |
           export RUSTFLAGS='--cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer'
@@ -304,6 +311,13 @@ jobs:
           CARGO_NET_OFFLINE=false cargo +nightly-2025-08-01 --config net.offline=false -Z unstable-options test \
             --manifest-path crates/nagi-profile-volume-owner/Cargo.toml \
             --lockfile-path "$owner_lock" --locked --target x86_64-unknown-linux-gnu --doc
+      - name: Settings release screen host regressions
+        run: |
+          export RUSTFLAGS='--cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer'
+          cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --target x86_64-unknown-linux-musl --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session \
+            --bin nagi-init -- settings_store::view::tests
       - name: Standalone installer format, lint, and tests
         run: |
           cargo fmt --manifest-path tools/nagi-installer/Cargo.toml -- --check

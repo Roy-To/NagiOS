@@ -205,6 +205,12 @@ mod calendar_profile_scope;
     all(test, target_os = "macos")
 ))]
 mod calendar_session;
+#[cfg(all(
+    target_os = "linux",
+    feature = "linux-calendar-app",
+    linux_task24_initial_login_runtime
+))]
+mod calendar_surface_console;
 #[cfg(any(
     all(target_os = "nagi", feature = "consent-dialog"),
     all(
