@@ -23,7 +23,10 @@ linux-files-app = [
 # Product Calendar consumer. The normal Desktop supplies an already-issued
 # app-scoped snapshot handle; this feature does not create an app launcher or
 # alter process authorization.
-linux-calendar-app = ["desktop-login"]
+linux-calendar-app = [
+    "desktop-login",
+    "dep:nagi-desktop-surface-contract",
+]
 system-service-readiness = []
 production-session = []
 linux-service-action-bridge = [
