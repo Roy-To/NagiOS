@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nagi_model::{AppSessionId, ObjectId, WorkspaceId};
 use nagi_notes::{
@@ -646,6 +646,12 @@ fn activity_failure_does_not_fail_note_persistence_or_leak_body_text() {
     let saved = session.flush().unwrap();
     assert_eq!(saved.revision, 1);
     assert!(!session.is_dirty());
+    // Persistence completion is published before the asynchronous activity
+    // sink returns, so wait for its independent failure counter to catch up.
+    let activity_deadline = Instant::now() + Duration::from_secs(1);
+    while session.activity_failures() == 0 && Instant::now() < activity_deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
     assert!(session.activity_failures() > 0);
     assert_eq!(app.activity_failures(), 0);
     let id = saved.id;
