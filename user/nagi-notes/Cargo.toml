@@ -17,6 +17,7 @@ path = "src/bin/preview.rs"
 
 [dependencies]
 nagi-model = { path = "../../crates/nagi-model" }
+nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-contract" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("nagi"))'] }

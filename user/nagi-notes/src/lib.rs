@@ -16,6 +16,7 @@ mod references;
 mod search;
 mod session;
 mod store;
+pub mod surface;
 
 pub use actions::{
     ActionError, ActionPolicyError, ActionPrincipal, ActionResult, NotesAction,
