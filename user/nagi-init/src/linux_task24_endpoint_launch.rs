@@ -94,7 +94,11 @@ mod notes_console;
 mod desktop_shell;
 
 #[cfg(any(
-    all(feature = "linux-calendar-app", linux_task24_initial_login_runtime),
+    all(
+        feature = "linux-calendar-app",
+        linux_task24_initial_login_runtime,
+        not(nagi_release_build)
+    ),
     all(
         linux_task24_notes_consumer,
         linux_task24_initial_login_runtime,
