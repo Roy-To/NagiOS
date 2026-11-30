@@ -2,7 +2,8 @@
 
 This crate defines the bounded typed NIPC v1 contract shared by the Linux 0.1
 Desktop and first-party app adapters. It provides frame-copy payloads, an
-app-side client, and a host-testable Desktop lease state machine.
+app-side client, a Desktop-side per-child stream endpoint, and the
+host-testable Desktop lease state machine.
 
 ## App-side API
 
@@ -91,18 +92,32 @@ delivery or app teardown.
 
 ## Desktop-side API and authority boundary
 
-The Desktop adapter creates `SurfaceOwnerBinding` only from its trusted C1
-Session and C3-owned process record, then creates a `SurfaceLease` with the
-exact `max_width` and `max_height` assigned in `SurfaceReady`. The lease
-retains those limits and rejects an over-assignment `frame-begin` before the
-assembler allocates its pixel buffer; the protocol-wide 1024x768 cap is also
-enforced. It passes
-already-decoded app events to `receive_frame`, advances focus using
-`focus`/`blur`, and calls `dispatch_input` only for the focused lease. These
-numeric IDs are correlation values used to reject stale or mismatched calls;
-they are not proofs or permission grants. Authentication, C1 Session
-revalidation, C3 liveness, and exact-child ownership remain the caller's
-responsibility.
+The Desktop caller creates `SurfaceOwnerBinding` only from its trusted C1
+Session and C3-owned process record, and supplies the exclusive per-child
+`UnixStream` from the C3 launcher. The binding retains the exact C1
+`SessionId::as_str()` value (up to C1's 128-byte identifier limit) without
+hashing, truncating, or normalizing it; this value is owner-side metadata and
+is not added to the app wire protocol. `SurfaceServer` sends the one-time
+`SurfaceReady`, validates each app event's NIPC route and increasing sequence,
+and passes decoded frame events through `SurfaceLease` with the retained owner
+binding. A committed frame becomes visible only after the complete commit.
+The assignment's exact `max_width` and `max_height` are retained by the lease;
+an oversized `frame-begin` is rejected before pixel allocation, alongside the
+protocol-wide 1024x768 cap. `focus`/`blur` and `dispatch_input` let the Desktop
+route ordinary input only to its focused lease.
+
+`SurfaceServer` does not authenticate the stream, create a C1 Session, or
+prove C3 ownership. The C2 caller must retain and revalidate the real C1
+Session, bind the stream to the exact C3 app-process record, and call `revoke`
+when either owner expires. `revoke` closes both stream directions immediately;
+the lease keeps committed pixels quarantined until `confirm_exact_reap` is
+called with the same owner binding after C3 confirms that exact child's reap.
+`receive_frame` performs a blocking read and belongs on a per-child reader
+worker, not the Desktop input/focus loop. A malformed event or peer close also
+poisons and closes the channel, hides the last committed frame, and leaves its
+pixels quarantined until exact reap is confirmed.
+The numeric IDs and NIPC correlation metadata remain routing values, not
+proofs or permission grants.
 
 Ordinary input is not delivered while the surface is unfocused. Secure input
 returns no app event and stays on C1's existing password path. Revocation
@@ -114,9 +129,9 @@ binding; an unknown reap result must not be treated as success.
 
 The crate tests cover typed payload bounds, complete frame copies, rejection
 of overlapping/stale frames, focus-only ordinary input, secure-input
-suppression, revocation and exact-reap quarantine, and the app client's NIPC
-event routing. These are host contract tests. They do not establish the
-production C1/C3 caller composition, authenticated endpoint creation, Linux
-release integration, or guest acceptance. Those remain separate integration
-and release gates; no app-side code should invent a second wire or authority
-contract.
+suppression, revocation and exact-reap quarantine, app-client routing, and
+Desktop/app exchange over a Unix child stream. These are host contract tests.
+They do not establish the production C1/C3 caller composition, authenticated
+endpoint creation, Linux release integration, or guest acceptance. Those
+remain separate integration and release gates; no app-side code should invent
+a second wire or authority contract.

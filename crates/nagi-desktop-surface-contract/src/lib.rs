@@ -10,7 +10,7 @@
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::vec::Vec;
-use std::{io, net::Shutdown, os::unix::net::UnixStream};
+use std::{fmt, io, net::Shutdown, os::unix::net::UnixStream};
 use std::{io::Read, io::Write};
 
 use nagi_nipc_v1_stream::{read_frame, write_frame, FrameError};
@@ -38,6 +38,7 @@ const FRAME_CHUNK_HEADER_BYTES: usize = 28;
 const FRAME_COMMIT_BYTES: usize = 24;
 const INPUT_COMMON_BYTES: usize = 33;
 const SURFACE_READY_BYTES: usize = 20;
+const MAX_C1_SESSION_ID_BYTES: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SurfaceError {
@@ -63,26 +64,40 @@ pub enum SurfaceError {
 }
 
 /// Server-side binding copied from trusted C1/C3 owners after authentication.
+/// The exact opaque C1 Session ID is retained without hashing or truncation.
 /// The numeric fields are correlation values, not proofs and must never be
 /// accepted from a frame payload as authority.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct SurfaceOwnerBinding {
-    session_id: [u8; 16],
+    session_id: Arc<str>,
     process_id: u32,
     c3_process_generation: u64,
     surface_id: u64,
     surface_generation: u64,
 }
 
+impl fmt::Debug for SurfaceOwnerBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SurfaceOwnerBinding")
+            .field("session_id", &"<redacted>")
+            .field("process_id", &self.process_id)
+            .field("c3_process_generation", &self.c3_process_generation)
+            .field("surface_id", &self.surface_id)
+            .field("surface_generation", &self.surface_generation)
+            .finish()
+    }
+}
+
 impl SurfaceOwnerBinding {
     pub fn new(
-        session_id: [u8; 16],
+        c1_session_id: &str,
         process_id: u32,
         c3_process_generation: u64,
         surface_id: u64,
         surface_generation: u64,
     ) -> Result<Self, SurfaceError> {
-        if session_id == [0; 16]
+        if c1_session_id.is_empty()
+            || c1_session_id.len() > MAX_C1_SESSION_ID_BYTES
             || process_id == 0
             || c3_process_generation == 0
             || surface_id == 0
@@ -91,7 +106,7 @@ impl SurfaceOwnerBinding {
             return Err(SurfaceError::InvalidOwnerBinding);
         }
         Ok(Self {
-            session_id,
+            session_id: Arc::from(c1_session_id),
             process_id,
             c3_process_generation,
             surface_id,
@@ -99,7 +114,7 @@ impl SurfaceOwnerBinding {
         })
     }
 
-    pub const fn session_id(&self) -> &[u8; 16] {
+    pub fn session_id(&self) -> &str {
         &self.session_id
     }
 
@@ -625,12 +640,13 @@ impl SurfaceLease {
         {
             return Err(SurfaceError::InvalidFrameSize);
         }
+        let assembler = FrameAssembler::new(owner.surface_id, owner.surface_generation);
         Ok(Self {
             owner,
             max_width,
             max_height,
             state: SurfaceLeaseState::Active,
-            assembler: FrameAssembler::new(owner.surface_id, owner.surface_generation),
+            assembler,
             presented: None,
             quarantined: None,
             last_focus_generation: 0,
@@ -778,9 +794,270 @@ impl SurfaceLease {
     }
 }
 
-/// App-side configuration for the inherited per-child stream. The Desktop
-/// server and app IDs identify the NIPC route; C1 Session and C3 process
-/// generation remain server-side and are never app-supplied credentials.
+/// Desktop-side NIPC endpoint for one C3-provisioned child stream.
+///
+/// This adapter owns only the surface protocol and lease state. Its caller
+/// must supply the per-child stream and construct the owner binding from the
+/// already-validated C1 Session and exact C3 app-process record. App IDs,
+/// correlation IDs, and the numeric owner fields remain routing/correlation
+/// data; this type does not authenticate a peer or create authority.
+pub struct SurfaceServer {
+    stream: UnixStream,
+    owner: SurfaceOwnerBinding,
+    config: SurfaceClientConfig,
+    assignment: SurfaceReady,
+    lease: SurfaceLease,
+    last_app_sequence: u64,
+    next_desktop_sequence: u64,
+    initialized: bool,
+    poisoned: bool,
+}
+
+#[derive(Debug)]
+pub enum SurfaceServerError {
+    Contract(SurfaceError),
+    Transport(FrameError),
+    Io(io::Error),
+    ChannelPoisoned,
+    PeerClosed,
+}
+
+impl SurfaceServer {
+    /// Create the protocol endpoint after C3 has supplied an exclusive child
+    /// stream and the C2 caller has checked the C1/C3 owner binding.
+    pub fn new(
+        stream: UnixStream,
+        owner: SurfaceOwnerBinding,
+        config: SurfaceClientConfig,
+        assignment: SurfaceReady,
+    ) -> Result<Self, SurfaceError> {
+        assignment.validate()?;
+        if owner.surface_id() != assignment.surface_id
+            || owner.surface_generation() != assignment.surface_generation
+        {
+            return Err(SurfaceError::InvalidOwnerBinding);
+        }
+        let lease = SurfaceLease::new(owner.clone(), assignment.max_width, assignment.max_height)?;
+        Ok(Self {
+            stream,
+            owner,
+            config,
+            assignment,
+            lease,
+            last_app_sequence: 0,
+            next_desktop_sequence: 1,
+            initialized: false,
+            poisoned: false,
+        })
+    }
+
+    /// Send the Desktop-assigned surface route. Repeated calls return the
+    /// original assignment without sending a second event.
+    pub fn initialize(&mut self) -> Result<SurfaceReady, SurfaceServerError> {
+        self.ensure_usable()?;
+        if self.initialized {
+            return Ok(self.assignment);
+        }
+        let payload = self
+            .assignment
+            .encode_payload()
+            .map_err(SurfaceServerError::Contract)?;
+        self.write_desktop_event(SURFACE_READY_PAYLOAD_TYPE, &payload)?;
+        self.initialized = true;
+        Ok(self.assignment)
+    }
+
+    pub const fn state(&self) -> SurfaceLeaseState {
+        self.lease.state()
+    }
+
+    pub const fn assignment(&self) -> SurfaceReady {
+        self.assignment
+    }
+
+    pub fn presented_frame(&self) -> Option<&SurfaceFrame> {
+        self.lease.presented_frame()
+    }
+
+    pub fn focus(&mut self, focus_generation: u64) -> Result<(), SurfaceServerError> {
+        self.ensure_initialized()?;
+        self.lease
+            .focus(focus_generation)
+            .map_err(SurfaceServerError::Contract)
+    }
+
+    pub fn blur(&mut self, focus_generation: u64) -> Result<(), SurfaceServerError> {
+        self.ensure_initialized()?;
+        self.lease
+            .blur(focus_generation)
+            .map_err(SurfaceServerError::Contract)
+    }
+
+    /// Read one app frame event. A complete commit returns Some(true), an
+    /// accepted begin/chunk returns Some(false), and an orderly peer close is
+    /// reported as PeerClosed. Any malformed event terminally closes the
+    /// channel before returning its error.
+    pub fn receive_frame(&mut self) -> Result<Option<bool>, SurfaceServerError> {
+        self.ensure_initialized()?;
+        self.ensure_usable()?;
+        let wire = match read_frame(&mut self.stream) {
+            Ok(Some(wire)) => wire,
+            Ok(None) => return self.poison(SurfaceServerError::PeerClosed),
+            Err(error) => return self.poison(SurfaceServerError::Transport(error)),
+        };
+        let envelope = match IpcEnvelope::decode(&wire) {
+            Ok(envelope) => envelope,
+            Err(_) => {
+                return self.poison(SurfaceServerError::Contract(SurfaceError::InvalidEnvelope));
+            }
+        };
+        if !self.app_route_matches(&envelope) {
+            return self.poison(SurfaceServerError::Contract(SurfaceError::InvalidEnvelope));
+        }
+        let expected_sequence = match self.last_app_sequence.checked_add(1) {
+            Some(sequence) => sequence,
+            None => {
+                return self.poison(SurfaceServerError::Contract(SurfaceError::InvalidEnvelope));
+            }
+        };
+        if envelope.ordering.sequence != Some(expected_sequence) {
+            return self.poison(SurfaceServerError::Contract(SurfaceError::InvalidEnvelope));
+        }
+        let message = match decode_frame_message(&envelope) {
+            Ok(message) => message,
+            Err(error) => return self.poison(SurfaceServerError::Contract(error)),
+        };
+        match self.lease.receive_frame(&self.owner, message) {
+            Ok(presented) => {
+                self.last_app_sequence = expected_sequence;
+                Ok(Some(presented))
+            }
+            Err(error) => self.poison(SurfaceServerError::Contract(error)),
+        }
+    }
+
+    /// Send normal input only when this lease is focused. Secure input and
+    /// input for an unfocused surface produce no app event.
+    pub fn dispatch_input(
+        &mut self,
+        mode: InputSecurityMode,
+        kind: SurfaceInputKind,
+    ) -> Result<bool, SurfaceServerError> {
+        self.ensure_initialized()?;
+        self.ensure_usable()?;
+        let event = match self.lease.dispatch_input(&self.owner, mode, kind) {
+            Ok(Some(event)) => event,
+            Ok(None) => return Ok(false),
+            Err(error) => return self.poison(SurfaceServerError::Contract(error)),
+        };
+        let payload = match event.encode_payload() {
+            Ok(payload) => payload,
+            Err(error) => return self.poison(SurfaceServerError::Contract(error)),
+        };
+        self.write_desktop_event(INPUT_EVENT_PAYLOAD_TYPE, &payload)?;
+        Ok(true)
+    }
+
+    /// Stop frame and input traffic immediately. Pixels remain quarantined in
+    /// the lease until the caller confirms C3's exact reap for this owner.
+    pub fn revoke(&mut self) -> Result<(), SurfaceServerError> {
+        match self.lease.state() {
+            SurfaceLeaseState::Active => {
+                self.lease.revoke().map_err(SurfaceServerError::Contract)?;
+            }
+            SurfaceLeaseState::RevokedAwaitingExactReap => {}
+            SurfaceLeaseState::Retired => {
+                return Err(SurfaceServerError::Contract(
+                    SurfaceError::InvalidLifecycleTransition,
+                ));
+            }
+        }
+        self.poisoned = true;
+        self.stream
+            .shutdown(Shutdown::Both)
+            .map_err(SurfaceServerError::Io)
+    }
+
+    pub fn confirm_exact_reap(
+        &mut self,
+        reaped_owner: &SurfaceOwnerBinding,
+    ) -> Result<(), SurfaceServerError> {
+        self.lease
+            .confirm_exact_reap(reaped_owner)
+            .map_err(SurfaceServerError::Contract)
+    }
+
+    fn ensure_initialized(&self) -> Result<(), SurfaceServerError> {
+        self.ensure_usable()?;
+        if self.initialized {
+            Ok(())
+        } else {
+            Err(SurfaceServerError::Contract(SurfaceError::SurfaceNotReady))
+        }
+    }
+
+    fn ensure_usable(&self) -> Result<(), SurfaceServerError> {
+        if self.poisoned {
+            Err(SurfaceServerError::ChannelPoisoned)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn app_route_matches(&self, envelope: &IpcEnvelope<'_>) -> bool {
+        envelope.protocol_version == IPC_PROTOCOL_VERSION
+            && envelope.kind == MessageKind::Event
+            && envelope.source == self.config.app_id
+            && envelope.destination == Some(self.config.desktop_id)
+            && envelope.correlation_id == self.config.correlation_id
+            && envelope.request_id.is_none()
+            && envelope.payload.len() <= MAX_IPC_PAYLOAD_BYTES
+    }
+
+    fn write_desktop_event(
+        &mut self,
+        payload_type: &'static str,
+        payload: &[u8],
+    ) -> Result<(), SurfaceServerError> {
+        self.ensure_usable()?;
+        let sequence = self.next_desktop_sequence;
+        let Some(next_sequence) = sequence.checked_add(1) else {
+            return self.poison(SurfaceServerError::Contract(SurfaceError::InvalidEnvelope));
+        };
+        let envelope = IpcEnvelope {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            source: self.config.desktop_id,
+            destination: Some(self.config.app_id),
+            kind: MessageKind::Event,
+            correlation_id: self.config.correlation_id,
+            request_id: None,
+            ordering: OrderingMetadata {
+                timestamp_micros: None,
+                sequence: Some(sequence),
+            },
+            payload_type,
+            payload,
+        };
+        if let Err(error) = write_frame(&mut self.stream, &envelope) {
+            return self.poison(SurfaceServerError::Transport(error));
+        }
+        self.next_desktop_sequence = next_sequence;
+        Ok(())
+    }
+
+    fn poison<T>(&mut self, error: SurfaceServerError) -> Result<T, SurfaceServerError> {
+        self.poisoned = true;
+        if self.lease.state() == SurfaceLeaseState::Active {
+            let _ = self.lease.revoke();
+        }
+        let _ = self.stream.shutdown(Shutdown::Both);
+        Err(error)
+    }
+}
+
+/// Per-child NIPC route configuration shared by the Desktop endpoint and app
+/// client. The app and Desktop IDs identify the route; C1 Session and C3
+/// process generation remain server-side and are never app-supplied credentials.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SurfaceClientConfig {
     pub app_id: AppId,
@@ -1374,7 +1651,52 @@ mod tests {
     use super::*;
 
     fn owner() -> SurfaceOwnerBinding {
-        SurfaceOwnerBinding::new([7; 16], 41, 9, 3, 5).unwrap()
+        SurfaceOwnerBinding::new("session_epoch.41_surface_test", 41, 9, 3, 5).unwrap()
+    }
+
+    #[test]
+    fn owner_binding_keeps_the_exact_c1_session_id_and_redacts_debug() {
+        let c1_session_id = "session_epoch.17_issued_session";
+        let binding = SurfaceOwnerBinding::new(c1_session_id, 41, 9, 3, 5).unwrap();
+        assert_eq!(binding.session_id(), c1_session_id);
+        assert!(!format!("{binding:?}").contains(c1_session_id));
+
+        let foreign_session =
+            SurfaceOwnerBinding::new("session_epoch.17_other_session", 41, 9, 3, 5).unwrap();
+        let lease = SurfaceLease::new(binding, MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
+        assert_eq!(
+            lease.ensure_owner(&foreign_session),
+            Err(SurfaceError::UnauthorizedOwner)
+        );
+    }
+
+    #[test]
+    fn owner_binding_rejects_empty_or_overlong_c1_session_ids() {
+        assert_eq!(
+            SurfaceOwnerBinding::new("", 41, 9, 3, 5),
+            Err(SurfaceError::InvalidOwnerBinding)
+        );
+        assert_eq!(
+            SurfaceOwnerBinding::new(&"s".repeat(MAX_C1_SESSION_ID_BYTES + 1), 41, 9, 3, 5),
+            Err(SurfaceError::InvalidOwnerBinding)
+        );
+    }
+
+    fn route_config() -> SurfaceClientConfig {
+        SurfaceClientConfig {
+            app_id: AppId::from_identifier(b"org.nagi.notes"),
+            desktop_id: AppId::from_identifier(b"org.nagi.desktop"),
+            correlation_id: CorrelationId([4; 16]),
+        }
+    }
+
+    fn assignment() -> SurfaceReady {
+        SurfaceReady {
+            surface_id: 3,
+            surface_generation: 5,
+            max_width: 32,
+            max_height: 24,
+        }
     }
 
     fn event_envelope<'a>(payload_type: &'a str, payload: &'a [u8]) -> IpcEnvelope<'a> {
@@ -1464,9 +1786,151 @@ mod tests {
     }
 
     #[test]
+    fn desktop_server_and_app_client_exchange_a_committed_frame_on_the_child_stream() {
+        let (desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        let config = route_config();
+        let ready = assignment();
+        let mut server = SurfaceServer::new(desktop_stream, owner(), config, ready).unwrap();
+        let mut client = SurfaceClient::new(app_stream, config);
+
+        assert_eq!(server.initialize().unwrap(), ready);
+        assert_eq!(server.initialize().unwrap(), ready);
+        assert_eq!(client.initialize().unwrap(), ready);
+        client.present_frame(2, 2, &[0x5a; 16]).unwrap();
+
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(true));
+        let frame = server.presented_frame().unwrap();
+        assert_eq!((frame.frame_id, frame.width, frame.height), (1, 2, 2));
+        assert_eq!(frame.pixels, [0x5a; 16]);
+    }
+
+    #[test]
+    fn desktop_server_routes_only_focused_ordinary_input_and_closes_on_revoke() {
+        let (desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        let config = route_config();
+        let ready = assignment();
+        let owner = owner();
+        let mut server = SurfaceServer::new(desktop_stream, owner.clone(), config, ready).unwrap();
+        let mut client = SurfaceClient::new(app_stream, config);
+
+        server.initialize().unwrap();
+        client.initialize().unwrap();
+        server.focus(1).unwrap();
+        assert!(!server
+            .dispatch_input(
+                InputSecurityMode::Secure,
+                SurfaceInputKind::Key {
+                    code: 30,
+                    pressed: true
+                }
+            )
+            .unwrap());
+        assert!(server
+            .dispatch_input(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::PointerMotion { x: 4, y: 7 }
+            )
+            .unwrap());
+        assert_eq!(
+            client.receive_input_event().unwrap().unwrap().kind,
+            SurfaceInputKind::PointerMotion { x: 4, y: 7 }
+        );
+        server.blur(2).unwrap();
+        assert!(!server
+            .dispatch_input(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::Key {
+                    code: 30,
+                    pressed: true
+                }
+            )
+            .unwrap());
+        server.focus(3).unwrap();
+        assert!(server
+            .dispatch_input(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::Key {
+                    code: 30,
+                    pressed: true
+                }
+            )
+            .unwrap());
+        assert_eq!(
+            client.receive_input_event().unwrap().unwrap().kind,
+            SurfaceInputKind::Key {
+                code: 30,
+                pressed: true
+            }
+        );
+
+        server.revoke().unwrap();
+        assert_eq!(server.state(), SurfaceLeaseState::RevokedAwaitingExactReap);
+        assert_eq!(client.receive_input_event().unwrap(), None);
+        server.confirm_exact_reap(&owner).unwrap();
+        assert_eq!(server.state(), SurfaceLeaseState::Retired);
+    }
+
+    #[test]
+    fn desktop_server_rejects_owner_assignment_mismatch_before_channel_use() {
+        let (desktop_stream, _app_stream) = UnixStream::pair().unwrap();
+        let mut ready = assignment();
+        ready.surface_generation += 1;
+        assert!(matches!(
+            SurfaceServer::new(desktop_stream, owner(), route_config(), ready),
+            Err(SurfaceError::InvalidOwnerBinding)
+        ));
+    }
+
+    #[test]
+    fn desktop_server_rejects_a_foreign_route_and_closes_the_child_channel() {
+        let (desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        let config = route_config();
+        let ready = assignment();
+        let owner = owner();
+        let mut server = SurfaceServer::new(desktop_stream, owner.clone(), config, ready).unwrap();
+        server.initialize().unwrap();
+        let mut client = SurfaceClient::new(app_stream, config);
+        client.initialize().unwrap();
+        client.present_frame(1, 1, &[0x5a; 4]).unwrap();
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(true));
+        assert!(server.presented_frame().is_some());
+
+        let mut app_stream = client.into_inner();
+        let begin_payload = begin(2, 1, 1).encode_payload().unwrap();
+        let foreign_app = AppId::from_identifier(b"org.nagi.files");
+        let event = routed_event(
+            foreign_app,
+            config.desktop_id,
+            FRAME_BEGIN_PAYLOAD_TYPE,
+            &begin_payload,
+            4,
+        );
+        write_frame(&mut app_stream, &event).unwrap();
+
+        assert!(matches!(
+            server.receive_frame(),
+            Err(SurfaceServerError::Contract(SurfaceError::InvalidEnvelope))
+        ));
+        assert!(matches!(
+            server.receive_frame(),
+            Err(SurfaceServerError::ChannelPoisoned)
+        ));
+        assert_eq!(server.state(), SurfaceLeaseState::RevokedAwaitingExactReap);
+        assert!(server.presented_frame().is_none());
+        server.confirm_exact_reap(&owner).unwrap();
+        assert_eq!(server.state(), SurfaceLeaseState::Retired);
+        assert!(read_frame(&mut app_stream).unwrap().is_none());
+    }
+
+    #[test]
     fn copied_frame_is_not_visible_until_complete_commit() {
         let owner = owner();
-        let mut lease = SurfaceLease::new(owner, MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
+        let mut lease =
+            SurfaceLease::new(owner.clone(), MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
         let pixels = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         assert!(!lease
             .receive_frame(&owner, SurfaceFrameMessage::Begin(begin(1, 2, 2)))
@@ -1514,7 +1978,8 @@ mod tests {
     #[test]
     fn overlapping_frame_and_bad_offset_are_rejected_and_bad_generation_is_rejected() {
         let owner = owner();
-        let mut lease = SurfaceLease::new(owner, MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
+        let mut lease =
+            SurfaceLease::new(owner.clone(), MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
         lease
             .receive_frame(&owner, SurfaceFrameMessage::Begin(begin(1, 1, 1)))
             .unwrap();
@@ -1550,7 +2015,7 @@ mod tests {
     #[test]
     fn lease_rejects_frames_over_assigned_and_protocol_limits_before_allocation() {
         let owner = owner();
-        let mut assigned = SurfaceLease::new(owner, 320, 200).unwrap();
+        let mut assigned = SurfaceLease::new(owner.clone(), 320, 200).unwrap();
         assert_eq!(
             assigned.receive_frame(&owner, SurfaceFrameMessage::Begin(begin(1, 321, 200)),),
             Err(SurfaceError::InvalidFrameSize)
@@ -1567,7 +2032,7 @@ mod tests {
         assigned.assembler.abort();
 
         let mut protocol_limited =
-            SurfaceLease::new(owner, MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
+            SurfaceLease::new(owner.clone(), MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
         assert_eq!(
             protocol_limited.receive_frame(
                 &owner,
@@ -1586,11 +2051,11 @@ mod tests {
     fn lease_rejects_invalid_assigned_dimensions() {
         let owner = owner();
         assert!(matches!(
-            SurfaceLease::new(owner, 0, 200),
+            SurfaceLease::new(owner.clone(), 0, 200),
             Err(SurfaceError::InvalidFrameSize)
         ));
         assert!(matches!(
-            SurfaceLease::new(owner, MAX_SURFACE_WIDTH + 1, 200),
+            SurfaceLease::new(owner.clone(), MAX_SURFACE_WIDTH + 1, 200),
             Err(SurfaceError::InvalidFrameSize)
         ));
     }
@@ -1598,7 +2063,8 @@ mod tests {
     #[test]
     fn input_requires_focus_suppresses_secure_mode_and_has_a_focus_epoch() {
         let owner = owner();
-        let mut lease = SurfaceLease::new(owner, MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
+        let mut lease =
+            SurfaceLease::new(owner.clone(), MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
         let key = SurfaceInputKind::Key {
             code: 30,
             pressed: true,
@@ -1637,8 +2103,9 @@ mod tests {
     #[test]
     fn revocation_hides_and_blocks_surface_until_exact_reap() {
         let owner = owner();
-        let wrong_reap = SurfaceOwnerBinding::new([8; 16], 41, 9, 3, 5).unwrap();
-        let mut lease = SurfaceLease::new(owner, MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
+        let wrong_reap = SurfaceOwnerBinding::new("session_epoch.41_foreign", 41, 9, 3, 5).unwrap();
+        let mut lease =
+            SurfaceLease::new(owner.clone(), MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
         lease
             .receive_frame(&owner, SurfaceFrameMessage::Begin(begin(1, 1, 1)))
             .unwrap();
