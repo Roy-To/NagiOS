@@ -12,9 +12,9 @@ use nagi_localization::Locale;
 use nagi_persistence_contract::Revision;
 use nagi_ui::ThemeMode;
 
-#[cfg(all(target_os = "linux", linux_task24_settings))]
+#[cfg(all(target_os = "linux", feature = "m10-desktop"))]
 use super::password::PasswordPanel;
-#[cfg(all(target_os = "linux", linux_task24_settings))]
+#[cfg(all(target_os = "linux", feature = "m10-desktop"))]
 use libnagi::InputEvent;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +46,9 @@ impl<S: super::preferences::SettingsSnapshotScope> PreferencesPersistence
 }
 
 /// Callbacks supplied by the signed-in desktop's existing C1 and Settings
-/// owner. In particular, `open` must return an already-authorized app root.
+/// owner. In particular, `open` must return an already-authorized app root,
+/// and `change_password` must delegate to the owner's
+/// `nagi-linux-account-verifier::replace_owner_credential` path.
 pub(crate) struct SettingsRuntime<'a, S: PreferencesPersistence> {
     pub(crate) pre_login_locale: Locale,
     pub(crate) open: &'a mut dyn FnMut() -> Result<S, PreferencesError>,
@@ -104,12 +106,12 @@ impl<'a, S: PreferencesPersistence> SettingsSession<'a, S> {
         panel
     }
 
-    #[cfg(all(target_os = "linux", linux_task24_settings))]
+    #[cfg(all(target_os = "linux", feature = "m10-desktop"))]
     pub(crate) fn password_key(&mut self, panel: &mut PasswordPanel, event: InputEvent) -> bool {
         panel.on_key(event, &mut *self.runtime.change_password)
     }
 
-    #[cfg(all(target_os = "linux", linux_task24_settings))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "m10-desktop"))]
     pub(crate) fn render_password(
         &self,
         panel: &PasswordPanel,
