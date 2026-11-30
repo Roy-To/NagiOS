@@ -10,7 +10,7 @@
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::vec::Vec;
-use std::{io, net::Shutdown, os::unix::net::UnixStream};
+use std::{fmt, io, net::Shutdown, os::unix::net::UnixStream};
 use std::{io::Read, io::Write};
 
 use nagi_nipc_v1_stream::{read_frame, write_frame, FrameError};
@@ -38,6 +38,7 @@ const FRAME_CHUNK_HEADER_BYTES: usize = 28;
 const FRAME_COMMIT_BYTES: usize = 24;
 const INPUT_COMMON_BYTES: usize = 33;
 const SURFACE_READY_BYTES: usize = 20;
+const MAX_C1_SESSION_ID_BYTES: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SurfaceError {
@@ -63,26 +64,40 @@ pub enum SurfaceError {
 }
 
 /// Server-side binding copied from trusted C1/C3 owners after authentication.
+/// The exact opaque C1 Session ID is retained without hashing or truncation.
 /// The numeric fields are correlation values, not proofs and must never be
 /// accepted from a frame payload as authority.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct SurfaceOwnerBinding {
-    session_id: [u8; 16],
+    session_id: Arc<str>,
     process_id: u32,
     c3_process_generation: u64,
     surface_id: u64,
     surface_generation: u64,
 }
 
+impl fmt::Debug for SurfaceOwnerBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SurfaceOwnerBinding")
+            .field("session_id", &"<redacted>")
+            .field("process_id", &self.process_id)
+            .field("c3_process_generation", &self.c3_process_generation)
+            .field("surface_id", &self.surface_id)
+            .field("surface_generation", &self.surface_generation)
+            .finish()
+    }
+}
+
 impl SurfaceOwnerBinding {
     pub fn new(
-        session_id: [u8; 16],
+        c1_session_id: &str,
         process_id: u32,
         c3_process_generation: u64,
         surface_id: u64,
         surface_generation: u64,
     ) -> Result<Self, SurfaceError> {
-        if session_id == [0; 16]
+        if c1_session_id.is_empty()
+            || c1_session_id.len() > MAX_C1_SESSION_ID_BYTES
             || process_id == 0
             || c3_process_generation == 0
             || surface_id == 0
@@ -91,7 +106,7 @@ impl SurfaceOwnerBinding {
             return Err(SurfaceError::InvalidOwnerBinding);
         }
         Ok(Self {
-            session_id,
+            session_id: Arc::from(c1_session_id),
             process_id,
             c3_process_generation,
             surface_id,
@@ -99,7 +114,7 @@ impl SurfaceOwnerBinding {
         })
     }
 
-    pub const fn session_id(&self) -> &[u8; 16] {
+    pub fn session_id(&self) -> &str {
         &self.session_id
     }
 
@@ -625,12 +640,13 @@ impl SurfaceLease {
         {
             return Err(SurfaceError::InvalidFrameSize);
         }
+        let assembler = FrameAssembler::new(owner.surface_id, owner.surface_generation);
         Ok(Self {
             owner,
             max_width,
             max_height,
             state: SurfaceLeaseState::Active,
-            assembler: FrameAssembler::new(owner.surface_id, owner.surface_generation),
+            assembler,
             presented: None,
             quarantined: None,
             last_focus_generation: 0,
@@ -821,7 +837,7 @@ impl SurfaceServer {
         {
             return Err(SurfaceError::InvalidOwnerBinding);
         }
-        let lease = SurfaceLease::new(owner, assignment.max_width, assignment.max_height)?;
+        let lease = SurfaceLease::new(owner.clone(), assignment.max_width, assignment.max_height)?;
         Ok(Self {
             stream,
             owner,
@@ -1635,7 +1651,35 @@ mod tests {
     use super::*;
 
     fn owner() -> SurfaceOwnerBinding {
-        SurfaceOwnerBinding::new([7; 16], 41, 9, 3, 5).unwrap()
+        SurfaceOwnerBinding::new("session_epoch.41_surface_test", 41, 9, 3, 5).unwrap()
+    }
+
+    #[test]
+    fn owner_binding_keeps_the_exact_c1_session_id_and_redacts_debug() {
+        let c1_session_id = "session_epoch.17_issued_session";
+        let binding = SurfaceOwnerBinding::new(c1_session_id, 41, 9, 3, 5).unwrap();
+        assert_eq!(binding.session_id(), c1_session_id);
+        assert!(!format!("{binding:?}").contains(c1_session_id));
+
+        let foreign_session =
+            SurfaceOwnerBinding::new("session_epoch.17_other_session", 41, 9, 3, 5).unwrap();
+        let lease = SurfaceLease::new(binding, MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
+        assert_eq!(
+            lease.ensure_owner(&foreign_session),
+            Err(SurfaceError::UnauthorizedOwner)
+        );
+    }
+
+    #[test]
+    fn owner_binding_rejects_empty_or_overlong_c1_session_ids() {
+        assert_eq!(
+            SurfaceOwnerBinding::new("", 41, 9, 3, 5),
+            Err(SurfaceError::InvalidOwnerBinding)
+        );
+        assert_eq!(
+            SurfaceOwnerBinding::new(&"s".repeat(MAX_C1_SESSION_ID_BYTES + 1), 41, 9, 3, 5),
+            Err(SurfaceError::InvalidOwnerBinding)
+        );
     }
 
     fn route_config() -> SurfaceClientConfig {
@@ -1768,7 +1812,7 @@ mod tests {
         let config = route_config();
         let ready = assignment();
         let owner = owner();
-        let mut server = SurfaceServer::new(desktop_stream, owner, config, ready).unwrap();
+        let mut server = SurfaceServer::new(desktop_stream, owner.clone(), config, ready).unwrap();
         let mut client = SurfaceClient::new(app_stream, config);
 
         server.initialize().unwrap();
@@ -1845,7 +1889,7 @@ mod tests {
         let config = route_config();
         let ready = assignment();
         let owner = owner();
-        let mut server = SurfaceServer::new(desktop_stream, owner, config, ready).unwrap();
+        let mut server = SurfaceServer::new(desktop_stream, owner.clone(), config, ready).unwrap();
         server.initialize().unwrap();
         let mut client = SurfaceClient::new(app_stream, config);
         client.initialize().unwrap();
@@ -1885,7 +1929,8 @@ mod tests {
     #[test]
     fn copied_frame_is_not_visible_until_complete_commit() {
         let owner = owner();
-        let mut lease = SurfaceLease::new(owner, MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
+        let mut lease =
+            SurfaceLease::new(owner.clone(), MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
         let pixels = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         assert!(!lease
             .receive_frame(&owner, SurfaceFrameMessage::Begin(begin(1, 2, 2)))
@@ -1933,7 +1978,8 @@ mod tests {
     #[test]
     fn overlapping_frame_and_bad_offset_are_rejected_and_bad_generation_is_rejected() {
         let owner = owner();
-        let mut lease = SurfaceLease::new(owner, MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
+        let mut lease =
+            SurfaceLease::new(owner.clone(), MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
         lease
             .receive_frame(&owner, SurfaceFrameMessage::Begin(begin(1, 1, 1)))
             .unwrap();
@@ -1969,7 +2015,7 @@ mod tests {
     #[test]
     fn lease_rejects_frames_over_assigned_and_protocol_limits_before_allocation() {
         let owner = owner();
-        let mut assigned = SurfaceLease::new(owner, 320, 200).unwrap();
+        let mut assigned = SurfaceLease::new(owner.clone(), 320, 200).unwrap();
         assert_eq!(
             assigned.receive_frame(&owner, SurfaceFrameMessage::Begin(begin(1, 321, 200)),),
             Err(SurfaceError::InvalidFrameSize)
@@ -1986,7 +2032,7 @@ mod tests {
         assigned.assembler.abort();
 
         let mut protocol_limited =
-            SurfaceLease::new(owner, MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
+            SurfaceLease::new(owner.clone(), MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
         assert_eq!(
             protocol_limited.receive_frame(
                 &owner,
@@ -2005,11 +2051,11 @@ mod tests {
     fn lease_rejects_invalid_assigned_dimensions() {
         let owner = owner();
         assert!(matches!(
-            SurfaceLease::new(owner, 0, 200),
+            SurfaceLease::new(owner.clone(), 0, 200),
             Err(SurfaceError::InvalidFrameSize)
         ));
         assert!(matches!(
-            SurfaceLease::new(owner, MAX_SURFACE_WIDTH + 1, 200),
+            SurfaceLease::new(owner.clone(), MAX_SURFACE_WIDTH + 1, 200),
             Err(SurfaceError::InvalidFrameSize)
         ));
     }
@@ -2017,7 +2063,8 @@ mod tests {
     #[test]
     fn input_requires_focus_suppresses_secure_mode_and_has_a_focus_epoch() {
         let owner = owner();
-        let mut lease = SurfaceLease::new(owner, MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
+        let mut lease =
+            SurfaceLease::new(owner.clone(), MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
         let key = SurfaceInputKind::Key {
             code: 30,
             pressed: true,
@@ -2056,8 +2103,9 @@ mod tests {
     #[test]
     fn revocation_hides_and_blocks_surface_until_exact_reap() {
         let owner = owner();
-        let wrong_reap = SurfaceOwnerBinding::new([8; 16], 41, 9, 3, 5).unwrap();
-        let mut lease = SurfaceLease::new(owner, MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
+        let wrong_reap = SurfaceOwnerBinding::new("session_epoch.41_foreign", 41, 9, 3, 5).unwrap();
+        let mut lease =
+            SurfaceLease::new(owner.clone(), MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT).unwrap();
         lease
             .receive_frame(&owner, SurfaceFrameMessage::Begin(begin(1, 1, 1)))
             .unwrap();

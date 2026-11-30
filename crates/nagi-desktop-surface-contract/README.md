@@ -94,7 +94,10 @@ delivery or app teardown.
 
 The Desktop caller creates `SurfaceOwnerBinding` only from its trusted C1
 Session and C3-owned process record, and supplies the exclusive per-child
-`UnixStream` from the C3 launcher. `SurfaceServer` sends the one-time
+`UnixStream` from the C3 launcher. The binding retains the exact C1
+`SessionId::as_str()` value (up to C1's 128-byte identifier limit) without
+hashing, truncating, or normalizing it; this value is owner-side metadata and
+is not added to the app wire protocol. `SurfaceServer` sends the one-time
 `SurfaceReady`, validates each app event's NIPC route and increasing sequence,
 and passes decoded frame events through `SurfaceLease` with the retained owner
 binding. A committed frame becomes visible only after the complete commit.
