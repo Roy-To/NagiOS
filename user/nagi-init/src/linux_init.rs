@@ -8,6 +8,7 @@
 
 use std::convert::Infallible;
 use std::ffi::CString;
+use std::num::NonZeroU64;
 use std::process::ExitCode;
 #[cfg(feature = "linux-service-action-bridge")]
 use std::time::Duration;
@@ -1589,6 +1590,17 @@ trait ProcessOs {
     }
 
     #[cfg(target_os = "linux")]
+    fn take_application_surface_resources(
+        &mut self,
+        _child: &mut ProcessHandle<Running, Self::Raw>,
+    ) -> std::io::Result<ProcessEndpointResources> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "process owner does not expose an application surface channel",
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
     fn duplicate_pidfd_for_prepared(
         &mut self,
         _child: &ProcessHandle<Prepared, Self::Raw>,
@@ -1808,6 +1820,18 @@ struct ProcessLaunch<'a, ServiceId> {
 enum ProcessEndpointPolicy {
     Disabled,
     InheritedPeerChannel,
+    /// A channel used only by the C3-owned app surface path. Unlike a service
+    /// peer channel, this policy is valid only with one app-owned storage root.
+    ApplicationSurfaceChannel,
+}
+
+impl ProcessEndpointPolicy {
+    const fn carries_peer_channel(self) -> bool {
+        matches!(
+            self,
+            Self::InheritedPeerChannel | Self::ApplicationSurfaceChannel
+        )
+    }
 }
 
 enum ProcessFilesystemPolicy {
@@ -1823,6 +1847,52 @@ enum ProcessFilesystemPolicy {
 struct ProcessEndpointResources {
     pidfd: nagi_init_spawn_contract::SpawnedProcessPidfd,
     endpoint: std::os::fd::OwnedFd,
+}
+
+#[cfg(target_os = "linux")]
+struct C3ApplicationProcessIdentity<LaunchRecord> {
+    process_id: u32,
+    process_generation: NonZeroU64,
+    launch_record: LaunchRecord,
+}
+
+#[cfg(target_os = "linux")]
+impl<LaunchRecord> C3ApplicationProcessIdentity<LaunchRecord> {
+    fn process_id(&self) -> u32 {
+        self.process_id
+    }
+
+    fn process_generation(&self) -> NonZeroU64 {
+        self.process_generation
+    }
+
+    fn launch_record(&self) -> &LaunchRecord {
+        &self.launch_record
+    }
+}
+
+/// C3-owned half of a Desktop/app surface lease. The numeric generation is a
+/// correlation field; C3 retains exact process/revoke/reap authority in the
+/// lifecycle owner. C1 Session identity and Desktop surface IDs are supplied
+/// and validated by Desktop, never inferred here.
+#[cfg(target_os = "linux")]
+struct C3ApplicationSurfaceHandoff<LaunchRecord> {
+    owner: C3ApplicationProcessIdentity<LaunchRecord>,
+    pidfd: nagi_init_spawn_contract::SpawnedProcessPidfd,
+    stream: std::os::unix::net::UnixStream,
+}
+
+#[cfg(target_os = "linux")]
+impl<LaunchRecord> C3ApplicationSurfaceHandoff<LaunchRecord> {
+    fn into_parts(
+        self,
+    ) -> (
+        C3ApplicationProcessIdentity<LaunchRecord>,
+        nagi_init_spawn_contract::SpawnedProcessPidfd,
+        std::os::unix::net::UnixStream,
+    ) {
+        (self.owner, self.pidfd, self.stream)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1899,8 +1969,10 @@ enum LaunchLeaseActivationState {
 
 struct ManagedProcess<OsChild, ServiceId, LaunchRecord, LaunchLease = ()> {
     process_id: u32,
+    process_generation: NonZeroU64,
     service: ServiceId,
     required: bool,
+    endpoint_policy: ProcessEndpointPolicy,
     child: OsChild,
     record: LaunchRecord,
     reaped: Option<ServiceExitStatus>,
@@ -1935,6 +2007,9 @@ type RunningChild<Raw, ServiceId, LaunchRecord, LaunchLease> =
 struct ProcessLifecycle<Os: ProcessOs, ServiceId, LaunchRecord, LaunchLease = ()> {
     os: Os,
     children: Vec<RunningChild<Os::Raw, ServiceId, LaunchRecord, LaunchLease>>,
+    /// Monotonic within this C3 lifecycle owner. Gaps from failed launches are
+    /// intentional; values are correlation, never process authority.
+    next_process_generation: Option<NonZeroU64>,
     /// Handles awaiting cleanup/revocation are hidden from live_record and block
     /// PID reuse until both obligations have completed.
     quarantine: Vec<QuarantinedProcess<Os::Raw, LaunchRecord, LaunchLease>>,
@@ -1945,6 +2020,7 @@ impl<Os: ProcessOs, ServiceId, LaunchRecord> ProcessLifecycle<Os, ServiceId, Lau
         Self {
             os,
             children: Vec::new(),
+            next_process_generation: NonZeroU64::new(1),
             quarantine: Vec::new(),
         }
     }
@@ -1957,6 +2033,7 @@ impl<Os: ProcessOs, ServiceId, LaunchRecord, LaunchLease>
         Self {
             os,
             children: Vec::new(),
+            next_process_generation: NonZeroU64::new(1),
             quarantine: Vec::new(),
         }
     }
@@ -2070,6 +2147,10 @@ where
         if cancelled() {
             return Err(BackendError::Cancelled);
         }
+
+        let process_generation = self
+            .reserve_process_generation()
+            .ok_or(BackendError::Unavailable)?;
 
         let mut prepared = self
             .os
@@ -2292,8 +2373,10 @@ where
                 }
                 self.children.push(ManagedProcess {
                     process_id,
+                    process_generation,
                     service: launch.service,
                     required: launch.required,
+                    endpoint_policy: launch.endpoint_policy,
                     child,
                     record,
                     reaped: None,
@@ -2397,8 +2480,10 @@ where
             let child = self.children.remove(index);
             let ManagedProcess {
                 process_id,
+                process_generation: _,
                 service,
                 required,
+                endpoint_policy: _,
                 child,
                 record: _,
                 reaped: _,
@@ -2480,6 +2565,59 @@ where
             ));
         }
         self.os.take_handoff_resources(&mut entry.child)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn take_live_application_surface_handoff(
+        &mut self,
+        process_id: u32,
+        expected_record: LaunchRecord,
+        expected_generation: NonZeroU64,
+    ) -> std::io::Result<C3ApplicationSurfaceHandoff<LaunchRecord>>
+    where
+        LaunchRecord: Eq,
+    {
+        let entry = self
+            .children
+            .iter_mut()
+            .find(|entry| {
+                entry.process_id == process_id
+                    && entry.reaped.is_none()
+                    && entry.record == expected_record
+                    && entry.process_generation == expected_generation
+                    && entry.endpoint_policy == ProcessEndpointPolicy::ApplicationSurfaceChannel
+            })
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "application process or exact C3 launch identity is not live",
+                )
+            })?;
+        if let Some(status) = self.os.try_wait(&mut entry.child)? {
+            entry.reaped = Some(status);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "application exited before surface-channel handoff",
+            ));
+        }
+        let resources = self
+            .os
+            .take_application_surface_resources(&mut entry.child)?;
+        if resources.pidfd.process_id() != process_id {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "surface channel pidfd does not match the exact live child",
+            ));
+        }
+        Ok(C3ApplicationSurfaceHandoff {
+            owner: C3ApplicationProcessIdentity {
+                process_id,
+                process_generation: expected_generation,
+                launch_record: expected_record,
+            },
+            pidfd: resources.pidfd,
+            stream: std::os::unix::net::UnixStream::from(resources.endpoint),
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -2670,6 +2808,12 @@ where
 
     fn active_len(&self) -> usize {
         self.children.len() + self.quarantine.len()
+    }
+
+    fn reserve_process_generation(&mut self) -> Option<NonZeroU64> {
+        let current = self.next_process_generation?;
+        self.next_process_generation = current.get().checked_add(1).and_then(NonZeroU64::new);
+        Some(current)
     }
 
     fn tracks_record(&self, expected_record: &LaunchRecord) -> bool
@@ -2965,6 +3109,88 @@ where
             }
             Ok(None) | Err(_) => false,
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<Os, ServiceId, LaunchRecord> ProcessLifecycle<Os, ServiceId, LaunchRecord, ()>
+where
+    Os: ProcessOs,
+    ServiceId: Clone + std::fmt::Debug + Eq,
+    LaunchRecord: Copy + Eq,
+{
+    /// Spawn and transfer the channel for a single app-scoped surface. The
+    /// launch record and C3 generation stay paired with the pidfd and channel;
+    /// a failed transfer is synchronously revoked/reaped or retained in the
+    /// existing quarantine path before this returns an error.
+    fn spawn_authorized_application_surface(
+        &mut self,
+        launch: ProcessLaunch<'_, ServiceId>,
+        cancelled: impl FnMut() -> bool,
+        register: impl FnOnce(u32) -> Result<LaunchRecord, BackendError>,
+        authorize: impl FnOnce(
+            u32,
+            &LaunchRecord,
+            &mut GateCommit<'_, Os, LaunchRecord, ()>,
+        ) -> Result<(), BackendError>,
+        mut revoke: impl FnMut(u32, &LaunchRecord) -> Result<(), BackendError>,
+    ) -> Result<C3ApplicationSurfaceHandoff<LaunchRecord>, BackendError> {
+        if launch.endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel
+            || !matches!(
+                &launch.filesystem_policy,
+                ProcessFilesystemPolicy::Application(_)
+            )
+        {
+            return Err(BackendError::ProtocolViolation);
+        }
+
+        let process_id =
+            self.spawn_authorized(launch, cancelled, register, authorize, &mut revoke)?;
+        let Some((record, generation)) = self
+            .children
+            .iter()
+            .find(|entry| entry.process_id == process_id)
+            .map(|entry| (entry.record, entry.process_generation))
+        else {
+            return Err(BackendError::ProtocolViolation);
+        };
+
+        match self.take_live_application_surface_handoff(process_id, record, generation) {
+            Ok(handoff) => Ok(handoff),
+            Err(error) => {
+                if self
+                    .terminate_exact(process_id, record, &mut revoke)
+                    .is_err()
+                {
+                    return Err(BackendError::TransportFailure);
+                }
+                if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    Err(BackendError::Revoked)
+                } else {
+                    Err(BackendError::TransportFailure)
+                }
+            }
+        }
+    }
+
+    /// A Desktop revoke can be followed by exact C3 cleanup using the token
+    /// retained with the app channel. Reused PIDs, records, or stale C3
+    /// generations cannot select another child.
+    fn terminate_exact_application_surface(
+        &mut self,
+        owner: &C3ApplicationProcessIdentity<LaunchRecord>,
+        revoke: impl FnMut(u32, &LaunchRecord) -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
+        let matches = self.children.iter().any(|entry| {
+            entry.process_id == owner.process_id
+                && entry.process_generation == owner.process_generation
+                && entry.record == owner.launch_record
+                && entry.endpoint_policy == ProcessEndpointPolicy::ApplicationSurfaceChannel
+        });
+        if !matches {
+            return Err(BackendError::Revoked);
+        }
+        self.terminate_exact(owner.process_id, owner.launch_record, revoke)
     }
 }
 
@@ -5100,7 +5326,7 @@ mod linux_x86_64_process {
     // descriptor-passing route and prevents a separate process from inheriting
     // the connected endpoint. CLONE_THREAD remains available for ordinary
     // in-process worker threads; clone3 remains denied by the preceding filter.
-    const SERVICE_FD_DELEGATION_SECCOMP_FILTER: [LinuxSockFilter; 31] = [
+    const PEER_CHANNEL_FD_DELEGATION_SECCOMP_FILTER: [LinuxSockFilter; 31] = [
         LinuxSockFilter {
             code: 0x20,
             jt: 0,
@@ -5406,10 +5632,10 @@ mod linux_x86_64_process {
         Ok(())
     }
 
-    fn install_service_fd_delegation_seccomp() -> Result<(), usize> {
+    fn install_peer_channel_fd_delegation_seccomp() -> Result<(), usize> {
         let mut program = LinuxSockFprog {
-            len: SERVICE_FD_DELEGATION_SECCOMP_FILTER.len() as u16,
-            filter: SERVICE_FD_DELEGATION_SECCOMP_FILTER.as_ptr(),
+            len: PEER_CHANNEL_FD_DELEGATION_SECCOMP_FILTER.len() as u16,
+            filter: PEER_CHANNEL_FD_DELEGATION_SECCOMP_FILTER.as_ptr(),
         };
         let installed = unsafe {
             syscall3(
@@ -5726,7 +5952,7 @@ mod linux_x86_64_process {
     /// cgroup namespace and a tmpfs-only root before credentials and all
     /// namespace-changing authority are dropped. The exact C2 Task24 listener,
     /// when present, is the only pathname projected into that root. Their only
-    /// inherited C3 service channel remains fd 3. Every setup error aborts
+    /// inherited C3 peer channel, when requested, remains fd 3. Every setup error aborts
     /// before exec.
     ///
     /// # Safety
@@ -5975,8 +6201,7 @@ mod linux_x86_64_process {
                     (-closed) as usize,
                 );
             }
-            if endpoint_policy == ProcessEndpointPolicy::InheritedPeerChannel || private_filesystem
-            {
+            if endpoint_policy.carries_peer_channel() || private_filesystem {
                 let (endpoint_source, endpoint_target) =
                     if endpoint_policy == ProcessEndpointPolicy::InheritedPeerChannel {
                         (task24_endpoint_source, task24_endpoint_target)
@@ -6067,8 +6292,8 @@ mod linux_x86_64_process {
             }
 
             let mut exec_fd = executable_fd;
-            if endpoint_policy == ProcessEndpointPolicy::InheritedPeerChannel {
-                // The service endpoint occupies fd 3 after exec. Preserve the
+            if endpoint_policy.carries_peer_channel() {
+                // The C3-owned peer channel occupies fd 3 after exec. Preserve the
                 // sealed executable above the ordinary descriptor range first.
                 let preserved_exec_fd = syscall3(NR_FCNTL, exec_fd as usize, F_DUPFD_CLOEXEC, 64);
                 if preserved_exec_fd < 0 {
@@ -6114,7 +6339,7 @@ mod linux_x86_64_process {
                 if sent != 1 {
                     send_child_error(error_write, if sent < 0 { (-sent) as usize } else { 5 });
                 }
-                if let Err(errno) = install_service_fd_delegation_seccomp() {
+                if let Err(errno) = install_peer_channel_fd_delegation_seccomp() {
                     send_child_error(error_write, errno);
                 }
             }
@@ -6123,12 +6348,11 @@ mod linux_x86_64_process {
             // remaining unapproved descriptors now as well, including any
             // opened during setup; the only exec-bound descriptors are the
             // sealed ELF, the CLOEXEC error pipe, and (for services) fd 3.
-            let delegated_endpoint_fd =
-                if endpoint_policy == ProcessEndpointPolicy::InheritedPeerChannel {
-                    SERVICE_ENDPOINT_FD
-                } else {
-                    -1
-                };
+            let delegated_endpoint_fd = if endpoint_policy.carries_peer_channel() {
+                SERVICE_ENDPOINT_FD
+            } else {
+                -1
+            };
             #[cfg(test)]
             if app_filesystem {
                 if let Err(errno) = install_post_setup_inheritable_test_fd([
@@ -6144,7 +6368,7 @@ mod linux_x86_64_process {
             {
                 send_child_error(error_write, errno);
             }
-            if endpoint_policy == ProcessEndpointPolicy::InheritedPeerChannel
+            if endpoint_policy.carries_peer_channel()
                 && !send_child_fd_delegation_ready(error_write)
             {
                 loop {
@@ -7138,7 +7362,7 @@ mod linux_x86_64_process {
             cancel_check_interval: std::time::Duration,
             cancelled: &mut dyn FnMut() -> bool,
         ) -> Result<(), ReleaseFailureReason> {
-            if self.endpoint_policy == ProcessEndpointPolicy::InheritedPeerChannel {
+            if self.endpoint_policy.carries_peer_channel() {
                 if let Err(reason) = self.wait_for_endpoint(
                     process_id,
                     started,
@@ -7275,13 +7499,17 @@ mod linux_x86_64_process {
                 }
                 ProcessFilesystemPolicy::Inherited | ProcessFilesystemPolicy::PrivateTmpfs => None,
             };
-            if endpoint_policy == ProcessEndpointPolicy::InheritedPeerChannel && private_filesystem
-            {
+            let endpoint_filesystem_is_valid = match endpoint_policy {
+                ProcessEndpointPolicy::Disabled => true,
+                ProcessEndpointPolicy::InheritedPeerChannel => !private_filesystem,
+                ProcessEndpointPolicy::ApplicationSurfaceChannel => app_filesystem,
+            };
+            if !endpoint_filesystem_is_valid {
                 return process_prepare_stage(
                     "app_storage.validate_endpoint_policy",
                     Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "system-service endpoint and app filesystem policies cannot be combined",
+                        "peer channel must use its designated service or app filesystem policy",
                     )),
                 );
             }
@@ -7477,6 +7705,36 @@ mod linux_x86_64_process {
                 .endpoint
                 .take()
                 .ok_or_else(|| io::Error::other("launch endpoint transfer raced"))?;
+            Ok(ProcessEndpointResources { pidfd, endpoint })
+        }
+
+        fn take_application_surface_resources(
+            &mut self,
+            child: &mut ProcessHandle<Running, Self::Raw>,
+        ) -> io::Result<ProcessEndpointResources> {
+            if child.raw.endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "launch did not request an app surface channel",
+                ));
+            }
+            if child.raw.endpoint.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "app surface channel was already transferred or is unavailable",
+                ));
+            }
+            let pidfd = child
+                .raw
+                .spawned
+                .as_ref()
+                .ok_or_else(|| io::Error::other("launch lost its clone3 pidfd"))?
+                .duplicate_for_authority()?;
+            let endpoint = child
+                .raw
+                .endpoint
+                .take()
+                .ok_or_else(|| io::Error::other("app surface channel transfer raced"))?;
             Ok(ProcessEndpointResources { pidfd, endpoint })
         }
 
@@ -7828,7 +8086,7 @@ fn backend_error_for_package_session_owner(error: PackageServiceSessionOwnerErro
 /// trust, session, consent, inventory, package bytes, and service transport
 /// inputs are unavailable. The explicit `linux_dev_preview_smoke` build calls
 /// this adapter only with its clearly labeled development fixtures.
-#[cfg(all(target_arch = "x86_64", feature = "m10-desktop"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "m10-desktop"))]
 fn spawn_with_supervisor<Os, ServiceId, Inventory>(
     lifecycle: &mut ProcessLifecycle<Os, ServiceId, LaunchRecord>,
     package_security: &PackageSecurityProvider<'_, Inventory>,
@@ -7843,7 +8101,7 @@ fn spawn_with_supervisor<Os, ServiceId, Inventory>(
     release_wait_budget: std::time::Duration,
     cancel_check_interval: std::time::Duration,
     cancelled: impl FnMut() -> bool,
-) -> Result<u32, BackendError>
+) -> Result<C3ApplicationSurfaceHandoff<LaunchRecord>, BackendError>
 where
     Os: ProcessOs,
     ServiceId: Clone + std::fmt::Debug + Eq,
@@ -7901,13 +8159,13 @@ where
             BackendError::IdentityRejected
         })?;
 
-    let result = lifecycle.spawn_authorized(
+    let result = lifecycle.spawn_authorized_application_surface(
         ProcessLaunch {
             service,
             executable,
             arguments: &[],
             execution_identity,
-            endpoint_policy: ProcessEndpointPolicy::Disabled,
+            endpoint_policy: ProcessEndpointPolicy::ApplicationSurfaceChannel,
             filesystem_policy: ProcessFilesystemPolicy::Application(application_storage),
             required,
             release_wait_budget,
@@ -12028,6 +12286,7 @@ mod linux_process_resource_tests {
         const OWN_MARKER_OFFSET: usize = 1024;
         const FOREIGN_MARKER_OFFSET: usize = 1056;
         const FOREIGN_PROFILE_OFFSET: usize = 1088;
+        const SURFACE_READY_OFFSET: usize = 1152;
 
         let mut code = Vec::new();
         let mut failure_branches = Vec::new();
@@ -12093,6 +12352,22 @@ mod linux_process_resource_tests {
         code.extend_from_slice(&[0x83, 0xf8, 0xfe]); // cmp eax, -ENOENT
         append_failure_branch(&mut code, 0x85); // jne fail
 
+        code.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]); // SYS_write
+        code.extend_from_slice(&[0xbf, 0x03, 0x00, 0x00, 0x00]); // fd 3
+        code.push(0xbe); // surface-ready marker
+        code.extend_from_slice(&((0x400000 + SURFACE_READY_OFFSET) as u32).to_le_bytes());
+        code.extend_from_slice(&[0xba, 0x08, 0x00, 0x00, 0x00, 0x0f, 0x05]); // write 8
+        code.extend_from_slice(&[0x83, 0xf8, 0x08]); // cmp eax, 8
+        append_failure_branch(&mut code, 0x85); // jne fail
+        code.extend_from_slice(&[0xb8, 0x00, 0x00, 0x00, 0x00]); // SYS_read
+        code.extend_from_slice(&[0xbf, 0x03, 0x00, 0x00, 0x00]); // fd 3
+        code.extend_from_slice(&[0x48, 0x89, 0xe6]); // rsi = rsp
+        code.extend_from_slice(&[0xba, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05]); // read 1
+        code.extend_from_slice(&[0x83, 0xf8, 0x01]); // cmp eax, 1
+        append_failure_branch(&mut code, 0x85); // jne fail
+        code.extend_from_slice(&[0x80, 0x3c, 0x24, b'Q']); // require parent release byte
+        append_failure_branch(&mut code, 0x85); // jne fail
+
         code.extend_from_slice(&[0xb8, 0x3c, 0x00, 0x00, 0x00]); // mov eax, SYS_exit
         code.extend_from_slice(&[0x31, 0xff, 0x0f, 0x05]); // exit 0
         let failure_offset = code.len();
@@ -12112,7 +12387,8 @@ mod linux_process_resource_tests {
         assert!(code.len() < OWN_MARKER_OFFSET - 120);
         assert!(OWN_MARKER_OFFSET + b"/data/own.marker\0".len() <= FOREIGN_MARKER_OFFSET);
         assert!(FOREIGN_MARKER_OFFSET + b"/data/foreign.marker\0".len() <= FOREIGN_PROFILE_OFFSET);
-        assert!(FOREIGN_PROFILE_OFFSET + foreign_profile_bytes.len() < IMAGE_BYTES);
+        assert!(FOREIGN_PROFILE_OFFSET + foreign_profile_bytes.len() < SURFACE_READY_OFFSET);
+        assert!(SURFACE_READY_OFFSET + b"APPREADY".len() < IMAGE_BYTES);
 
         let mut image = process_lifecycle_tests::synthetic_static_elf().to_vec();
         image.resize(IMAGE_BYTES, 0);
@@ -12126,6 +12402,8 @@ mod linux_process_resource_tests {
         image[FOREIGN_PROFILE_OFFSET..FOREIGN_PROFILE_OFFSET + foreign_profile_bytes.len()]
             .copy_from_slice(foreign_profile_bytes);
         image[FOREIGN_PROFILE_OFFSET + foreign_profile_bytes.len()] = 0;
+        image[SURFACE_READY_OFFSET..SURFACE_READY_OFFSET + b"APPREADY".len()]
+            .copy_from_slice(b"APPREADY");
         image
     }
 
@@ -12884,14 +13162,14 @@ mod linux_process_resource_tests {
             optional_namespace_identity(std::path::Path::new("/proc/self/ns/user"))
                 .expect("read parent user namespace identity when supported");
         let mut table = ProcessLifecycle::new(linux_x86_64_process::LinuxProcessOs);
-        let process_id = table
-            .spawn_authorized(
+        let handoff = table
+            .spawn_authorized_application_surface(
                 ProcessLaunch {
                     service: "app-profile-isolation-test",
                     executable: ExecutablePayload::from_package_executable(&executable).unwrap(),
                     arguments: &[],
                     execution_identity: LinuxExecutionIdentity::APP_FILES,
-                    endpoint_policy: ProcessEndpointPolicy::Disabled,
+                    endpoint_policy: ProcessEndpointPolicy::ApplicationSurfaceChannel,
                     filesystem_policy: ProcessFilesystemPolicy::Application(storage),
                     required: true,
                     release_wait_budget: TEST_RELEASE_BUDGET,
@@ -12938,7 +13216,21 @@ mod linux_process_resource_tests {
                 },
                 no_revoke,
             )
-            .expect("spawn app behind its per-app filesystem root");
+            .expect("spawn app and transfer its C3-owned surface channel");
+
+        let (owner, pidfd, mut surface_channel) = handoff.into_parts();
+        let process_id = owner.process_id();
+        assert_eq!(owner.process_generation().get(), 1);
+        assert_eq!(owner.launch_record(), &TEST_RECORD);
+        assert_eq!(pidfd.process_id(), process_id);
+        let peer = peer_credentials(surface_channel.as_raw_fd()).unwrap();
+        assert_eq!(peer.process_id as u32, process_id);
+        assert_eq!(peer.uid, LinuxExecutionIdentity::APP_FILES.uid);
+        assert_eq!(peer.gid, LinuxExecutionIdentity::APP_FILES.gid);
+        let mut surface_ready = [0u8; 8];
+        surface_channel.read_exact(&mut surface_ready).unwrap();
+        assert_eq!(&surface_ready, b"APPREADY");
+        surface_channel.write_all(b"Q").unwrap();
 
         assert!(matches!(
             wait_for_exit(&mut table, process_id),
@@ -12951,6 +13243,11 @@ mod linux_process_resource_tests {
                 required: true,
             }
         ));
+        assert_eq!(
+            table.terminate_exact_application_surface(&owner, no_revoke),
+            Err(BackendError::Revoked),
+            "a reaped app generation cannot be selected for a later child",
+        );
         assert_eq!(table.active_len(), 0);
         for inherited_fd in [data_root_fd, pid1_only_fd] {
             assert!(
@@ -13125,6 +13422,23 @@ mod linux_process_resource_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn app_surface_channel_rejects_a_root_without_authorized_app_storage() {
+        let executable = process_lifecycle_tests::synthetic_static_elf();
+        let mut os = linux_x86_64_process::LinuxProcessOs;
+        let error = os
+            .prepare(
+                ExecutablePayload::from_package_executable(&executable).unwrap(),
+                &[],
+                LinuxExecutionIdentity::APP_FILES,
+                ProcessEndpointPolicy::ApplicationSurfaceChannel,
+                ProcessFilesystemPolicy::PrivateTmpfs,
+            )
+            .err()
+            .expect("app surface channels require a C1-authorized app root");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
