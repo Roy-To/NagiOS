@@ -158,12 +158,19 @@ mod tests {
             package_identity(DEVELOPMENT, true),
             Err(ManifestError::DevelopmentIdentityForProduct)
         );
+        let other_development_id =
+            b"id=org.nagi.dev.other-login\nname=Login\nversion=1.0.0\nentry=task24-login.elf\n";
+        assert_eq!(
+            package_identity(other_development_id, true),
+            Err(ManifestError::DevelopmentIdentityForProduct)
+        );
     }
 
     #[test]
     fn manifest_rejects_wrong_entry_grants_and_duplicate_identity() {
         let wrong_entry = b"id=com.example.login\nname=Login\nversion=1\nentry=other.elf\n";
         let grants = b"id=com.example.login\nname=Login\nversion=1\nentry=task24-login.elf\ngrant=files.read\n";
+        let surfaces = b"id=com.example.login\nname=Login\nversion=1\nentry=task24-login.elf\nsurfaces=compact\n";
         let duplicate_id = b"id=com.example.login\nid=com.example.other\nname=Login\nversion=1\nentry=task24-login.elf\n";
         assert_eq!(
             package_identity(wrong_entry, true),
@@ -171,6 +178,10 @@ mod tests {
         );
         assert_eq!(
             package_identity(grants, true),
+            Err(ManifestError::UnsupportedField)
+        );
+        assert_eq!(
+            package_identity(surfaces, true),
             Err(ManifestError::UnsupportedField)
         );
         assert_eq!(
