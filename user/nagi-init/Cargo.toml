@@ -6,6 +6,7 @@ build = "build.rs"
 publish = false
 
 [features]
+linux-settings-surface = ["m10-desktop", "dep:nagi-desktop-surface-contract"]
 linux-files-desktop = [
     "dep:nagi-files",
     "dep:nagi-files-c1-session-consumer",
@@ -22,7 +23,10 @@ linux-files-app = [
 # Product Calendar consumer. The normal Desktop supplies an already-issued
 # app-scoped snapshot handle; this feature does not create an app launcher or
 # alter process authorization.
-linux-calendar-app = ["desktop-login"]
+linux-calendar-app = [
+    "desktop-login",
+    "dep:nagi-desktop-surface-contract",
+]
 system-service-readiness = []
 production-session = []
 linux-service-action-bridge = [
@@ -110,6 +114,7 @@ nagi-abi = { path = "../../crates/nagi-abi" }
 nagi-account-credential = { path = "../../crates/nagi-account-credential" }
 nagi-calendar-core = { path = "../../crates/nagi-calendar-core" }
 nagi-calendar-input-adapter = { path = "../../crates/nagi-calendar-input-adapter" }
+nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-contract", optional = true }
 nagi-persistence-contract = { path = "../../crates/nagi-persistence-contract" }
 libc = "=0.2.189"
 linux-peer-credentials-supplier = { path = "candidates/linux-broker-stage25/stage25/task39-contract-overlay" }
@@ -142,6 +147,7 @@ nagi-account-credential = { path = "../../crates/nagi-account-credential" }
 nagi-calendar-core = { path = "../../crates/nagi-calendar-core" }
 nagi-persistence-contract = { path = "../../crates/nagi-persistence-contract" }
 serde_json = "1"
+zeroize = { version = "=1.9.0", features = ["alloc"] }
 
 [dev-dependencies]
 notes-event-bridge-candidate = { path = "../../tools/linux-boot/notes-desktop-dev-20261116/notes-event-bridge" }
