@@ -892,10 +892,13 @@ pub(super) fn run_release_login(
         let input = console
             .read_unlock(&mut unlock, || boot.poll_task24_required_identity_exit())
             .map_err(|_| BackendError::Unavailable)?;
+        if !matches!(boot.poll_task24_required_identity_exit(), Ok(false)) {
+            return Err(BackendError::Revoked);
+        }
         let UnlockInputOutcome::Submitted(submission) = input else {
-            return authority
-                .require_unattached()
-                .map_err(|_| BackendError::IdentityRejected);
+            // read_unlock has already erased the password and repainted the form.
+            confirm_release_unlock_idle(&authority, &lifecycle, run)?;
+            continue;
         };
         let deadline = Instant::now() + Duration::from_secs(300);
         let wire = RequestRoute {
@@ -1027,6 +1030,9 @@ pub(super) fn run_release_login(
                     .present_unlock(&unlock)
                     .map_err(|_| BackendError::Unavailable)?;
             }
+            Err(PeerDenial::RequestDeadlineExpired) => {
+                confirm_release_unlock_idle(&authority, &lifecycle, run)?;
+            }
             Err(_)
                 if lifecycle.active_len() != 0
                     || run.instances.has_unresolved_cleanup().unwrap_or(true) =>
@@ -1039,6 +1045,26 @@ pub(super) fn run_release_login(
             Err(_) => return Err(BackendError::IdentityRejected),
         }
     }
+}
+
+#[cfg(all(
+    nagi_release_build,
+    linux_task24_initial_login_runtime,
+    linux_boot_owner_registration
+))]
+fn confirm_release_unlock_idle(
+    authority: &BootLoginIssuer<'_>,
+    lifecycle: &LoginLifecycle,
+    run: &BootLoginRun,
+) -> Result<(), BackendError> {
+    VerifiedLoginCancellation::from_input_close(
+        || authority.require_unattached(),
+        || lifecycle.active_len(),
+        || run.instances.has_unresolved_cleanup(),
+        PeerDenial::UnresolvedSpawnCleanup,
+    )
+    .map(|_| ())
+    .map_err(|_| BackendError::IdentityRejected)
 }
 
 #[cfg(all(
