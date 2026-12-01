@@ -14914,6 +14914,16 @@ mod tests {
                 Ok(Task24InputPoll::Input(received)) if received == key
             ));
         }
+        #[cfg(linux_boot_owner_registration)]
+        assert!(matches!(
+            poll_task24_input::<()>(
+                || Err(std::io::Error::other(
+                    linux_owner_registration_console::KeyboardEventsLost,
+                )),
+                || Ok(true)
+            ),
+            Ok(Task24InputPoll::RequiredServiceExited)
+        ));
         assert!(matches!(
             poll_task24_input::<()>(
                 || Err(ErrorKind::InvalidData.into()),

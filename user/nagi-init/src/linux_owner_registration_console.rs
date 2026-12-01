@@ -659,12 +659,25 @@ impl BootOwnerConsole {
             let event = match poll_task24_input(
                 || self.next_key_timeout(slice),
                 &mut poll_required_identity_exit,
-            )? {
-                Task24InputPoll::Pending => continue,
-                Task24InputPoll::Input(event) => event,
-                Task24InputPoll::RequiredServiceExited => {
+            ) {
+                Ok(Task24InputPoll::Pending) => continue,
+                Ok(Task24InputPoll::Input(event)) => event,
+                Ok(Task24InputPoll::RequiredServiceExited) => {
                     return Err(io::Error::other("required Identity exited during unlock"));
                 }
+                #[cfg(nagi_release_build)]
+                Err(error)
+                    if error
+                        .get_ref()
+                        .is_some_and(|cause| cause.is::<KeyboardEventsLost>()) =>
+                {
+                    // The evdev reader is discarding input through SYN_REPORT.
+                    // No partial credential survives into the next input epoch.
+                    screen.reset_after_input_loss();
+                    self.present_unlock(screen)?;
+                    continue;
+                }
+                Err(error) => return Err(error),
             };
             if event.code == libnagi::INPUT_KEY_ESCAPE && event.value == 1 {
                 screen.clear_secrets();
