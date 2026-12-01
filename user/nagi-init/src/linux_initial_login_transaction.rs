@@ -198,8 +198,9 @@ where
         ),
         crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
     > {
-        self.with_attached_profile_session(lease, admission, |issued, identity, _| {
-            let attachment = notes.issue_for_attached_session(issued.caller(), &identity)?;
+        self.with_attached_profile_session(lease, admission, |issued, identity, revalidation| {
+            let attachment =
+                notes.issue_for_attached_session(issued.caller(), &identity, revalidation)?;
             Ok((attachment, identity, Arc::clone(issued)))
         })
     }
@@ -235,6 +236,26 @@ where
     > {
         self.with_attached_profile_session(lease, admission, |issued, identity, revalidation| {
             owners.issue_snapshot_for_attached_session(
+                issued.caller(),
+                &identity,
+                revalidation,
+                kind,
+            )
+        })
+    }
+
+    pub(super) fn request_profile_app_process_root(
+        &mut self,
+        lease: SessionLease,
+        owners: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+        kind: crate::profile_volume_notes_owner::ProfileAppProcessRootKind,
+        admission: &C1SystemServiceRuntimeAdmission<'_>,
+    ) -> Result<
+        crate::profile_volume_notes_owner::AuthorizedProfileAppProcessRoot,
+        crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
+    > {
+        self.with_attached_profile_session(lease, admission, |issued, identity, revalidation| {
+            owners.issue_profile_app_process_root_for_attached_session(
                 issued.caller(),
                 &identity,
                 revalidation,

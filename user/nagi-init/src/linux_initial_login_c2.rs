@@ -237,6 +237,57 @@ where
         owner.request_profile_snapshot(lease, owners, kind, &admission)
     }
 
+    pub(super) fn request_profile_app_process_root(
+        &self,
+        lease: SessionLease,
+        owners: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+        kind: crate::profile_volume_notes_owner::ProfileAppProcessRootKind,
+    ) -> Result<
+        crate::profile_volume_notes_owner::AuthorizedProfileAppProcessRoot,
+        crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
+    > {
+        use crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError::Unavailable;
+
+        let mut owner = self.owner.try_lock().map_err(|_| Unavailable)?;
+        let admission = owner
+            .identity_mut()
+            .enter_system_service_runtime_admission(&self.handoff, self.boot_admission.scope())
+            .map_err(|_| Unavailable)?;
+        owner.request_profile_app_process_root(lease, owners, kind, &admission)
+    }
+
+    #[cfg(all(linux_task24_initial_login_runtime, feature = "desktop-login"))]
+    pub(super) fn request_settings_app_process_root(
+        &self,
+        lease: SessionLease,
+        owners: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+    ) -> Result<
+        crate::profile_volume_notes_owner::AuthorizedProfileAppProcessRoot,
+        crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
+    > {
+        self.request_profile_app_process_root(
+            lease,
+            owners,
+            crate::profile_volume_notes_owner::ProfileAppProcessRootKind::Settings,
+        )
+    }
+
+    #[cfg(all(linux_task24_initial_login_runtime, feature = "desktop-login"))]
+    pub(super) fn request_calendar_app_process_root(
+        &self,
+        lease: SessionLease,
+        owners: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+    ) -> Result<
+        crate::profile_volume_notes_owner::AuthorizedProfileAppProcessRoot,
+        crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
+    > {
+        self.request_profile_app_process_root(
+            lease,
+            owners,
+            crate::profile_volume_notes_owner::ProfileAppProcessRootKind::Calendar,
+        )
+    }
+
     pub(super) fn request_files_root(
         &self,
         lease: SessionLease,

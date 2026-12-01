@@ -1,8 +1,9 @@
 //! Volume Manager storage for the boot-selected development Data mount.
 
 use super::{
-    AppStorageKind, FilesRootEntry, FilesRootEntryKind, FilesRootMetadata, NOTES_APP_GID,
-    NOTES_APP_UID, USER_FILES_APP_GID, USER_FILES_APP_UID,
+    AppStorageKind, FilesRootEntry, FilesRootEntryKind, FilesRootMetadata, CALENDAR_APP_GID,
+    CALENDAR_APP_ID, CALENDAR_APP_UID, NOTES_APP_GID, NOTES_APP_UID, SETTINGS_APP_GID,
+    SETTINGS_APP_ID, SETTINGS_APP_UID, USER_FILES_APP_GID, USER_FILES_APP_UID,
 };
 use nagi_model::{ObjectId, UserId};
 use rustix::fs::{
@@ -23,6 +24,8 @@ const FILES_ROOT: &str = "root";
 const NOTES_APP_ROOT: &str = "app-root";
 const NOTES_APP_ROOT_RESERVATION: &str = "app-root.v2";
 const LEGACY_NOTES_APP_ROOT_RESERVATION: &str = "app-root.v1";
+const PROFILE_APP_ROOT: &str = "app-root";
+const PROFILE_APP_ROOT_RESERVATION: &str = "app-root.v1";
 const RESERVATION: &str = "reservation.v1";
 const MAX_ID_BYTES: usize = 128;
 const MAX_RECORD_BYTES: u64 = 512;
@@ -137,8 +140,8 @@ pub(super) fn reserve(
         }
         Err(error) => return Err(error.into()),
     };
-    let app_process_directory = if kind == AppStorageKind::Notes {
-        Some(reserve_notes_app_process_root(
+    let app_process_directory = match kind {
+        AppStorageKind::Notes => Some(reserve_notes_app_process_root(
             &profile_root,
             selected_mount_id,
             selected_data_identity_sha256,
@@ -147,9 +150,19 @@ pub(super) fn reserve(
             principal,
             NOTES_APP_UID,
             NOTES_APP_GID,
-        )?)
-    } else {
-        None
+        )?),
+        AppStorageKind::Settings | AppStorageKind::Calendar => {
+            Some(reserve_profile_app_process_root(
+                &profile_root,
+                selected_mount_id,
+                selected_data_identity_sha256,
+                user,
+                profile,
+                principal,
+                kind,
+            )?)
+        }
+        AppStorageKind::UserFiles => return Err(io::ErrorKind::InvalidInput.into()),
     };
     profile_root.sync_all()?;
     Ok((
@@ -158,6 +171,142 @@ pub(super) fn reserve(
         allow_initial_index,
         app_process_directory.map(OwnedFd::from),
     ))
+}
+
+fn profile_app_process_binding(
+    kind: AppStorageKind,
+) -> io::Result<(&'static str, u32, u32, &'static str)> {
+    match kind {
+        AppStorageKind::Settings => Ok((
+            "NAGI-SETTINGS-APP-ROOT-1",
+            SETTINGS_APP_UID,
+            SETTINGS_APP_GID,
+            SETTINGS_APP_ID,
+        )),
+        AppStorageKind::Calendar => Ok((
+            "NAGI-CALENDAR-APP-ROOT-1",
+            CALENDAR_APP_UID,
+            CALENDAR_APP_GID,
+            CALENDAR_APP_ID,
+        )),
+        _ => Err(io::ErrorKind::InvalidInput.into()),
+    }
+}
+
+/// Reserve an app-owned Settings or Calendar directory. A missing marker is
+/// accepted only when this call creates the directory; an existing unmarked
+/// directory fails closed even when empty.
+fn reserve_profile_app_process_root(
+    profile_root: &impl AsFd,
+    selected_mount_id: u64,
+    selected_data_identity_sha256: &[u8; 32],
+    user: UserId,
+    profile: &str,
+    principal: &str,
+    kind: AppStorageKind,
+) -> io::Result<File> {
+    let (heading, uid, gid, app_id) = profile_app_process_binding(kind)?;
+    let existing_record = match open_beneath(
+        profile_root,
+        PROFILE_APP_ROOT_RESERVATION,
+        OFlags::RDONLY | OFlags::NONBLOCK,
+    ) {
+        Ok(fd) => Some(File::from(fd)),
+        Err(Errno::NOENT) => None,
+        Err(error) => return Err(error.into()),
+    };
+
+    let root = if existing_record.is_some() {
+        open_private_app_directory(profile_root, PROFILE_APP_ROOT, uid, gid)?
+    } else {
+        match mkdirat(profile_root, PROFILE_APP_ROOT, Mode::RWXU) {
+            Ok(()) => {
+                let root = File::from(open_beneath(
+                    profile_root,
+                    PROFILE_APP_ROOT,
+                    OFlags::RDONLY | OFlags::DIRECTORY,
+                )?);
+                let attributes = root.metadata()?;
+                if attributes.uid() != 0 || attributes.gid() != 0 {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                fchown(&root, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))?;
+                root.sync_all()?;
+                fsync(profile_root)?;
+                root
+            }
+            Err(Errno::EXIST) => return Err(io::ErrorKind::InvalidData.into()),
+            Err(error) => return Err(error.into()),
+        }
+    };
+    require_same_mount(&root, selected_mount_id)?;
+    let metadata = root.metadata()?;
+    if metadata.uid() != uid || metadata.gid() != gid || metadata.mode() & 0o777 != 0o700 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let expected = format!(
+        "{heading}\n{:016x}\n{profile}\n{principal}\n{app_id}\n{uid:08x}\n{gid:08x}\n{:016x}\n{:016x}\n{}\n",
+        user.0,
+        metadata.dev(),
+        metadata.ino(),
+        lowercase_hex(selected_data_identity_sha256),
+    );
+
+    match existing_record {
+        Some(record) => {
+            validate_private_root_reservation(&record)?;
+            let mut observed = String::new();
+            (&record)
+                .take(MAX_RECORD_BYTES + 1)
+                .read_to_string(&mut observed)?;
+            if observed != expected {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            record.sync_all()?;
+        }
+        None => {
+            for entry in Dir::read_from(&root)? {
+                if !matches!(entry?.file_name().to_bytes(), b"." | b"..") {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            }
+            let mut pending = File::from(rustix::fs::openat(
+                profile_root,
+                ".",
+                OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?);
+            pending.write_all(expected.as_bytes())?;
+            pending.sync_all()?;
+            linkat(
+                &pending,
+                c"",
+                profile_root,
+                PROFILE_APP_ROOT_RESERVATION,
+                AtFlags::EMPTY_PATH,
+            )?;
+            fsync(profile_root)?;
+        }
+    }
+    Ok(root)
+}
+
+fn open_private_app_directory(
+    parent: &impl AsFd,
+    name: &str,
+    uid: u32,
+    gid: u32,
+) -> io::Result<File> {
+    let directory = File::from(open_beneath(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY,
+    )?);
+    let metadata = directory.metadata()?;
+    if metadata.uid() != uid || metadata.gid() != gid || metadata.mode() & 0o777 != 0o700 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(directory)
 }
 
 fn open_profile_root(
@@ -1494,6 +1643,116 @@ mod tests {
         drop((first, reopened, reopened_objects, remounted_data, data));
         bind_mount.unmount().unwrap();
         fs::remove_dir(remounted).unwrap();
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn settings_and_calendar_roots_are_separate_and_reopen_with_exact_bindings() {
+        use std::fs::{self, DirBuilder};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let path =
+            std::env::temp_dir().join(format!("nagi-profile-app-roots-{}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let data = File::open(&path).unwrap();
+        assert_eq!(
+            data.metadata().unwrap().uid(),
+            0,
+            "run this focused fixture as root; an unprivileged skip would hide coverage"
+        );
+        let mount_id = statx(&data, c"", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+            .unwrap()
+            .stx_mnt_id;
+        let selected_data_identity = [0x69; 32];
+        let user = UserId(12);
+        let profile = "profile_apps";
+        let principal = "principal_apps";
+        let reserve_kind = |kind| {
+            reserve(
+                &data,
+                mount_id,
+                &selected_data_identity,
+                user,
+                profile,
+                principal,
+                kind,
+            )
+        };
+
+        let (settings_objects, _, _, settings_root) =
+            reserve_kind(AppStorageKind::Settings).unwrap();
+        let settings_root = File::from(settings_root.unwrap());
+        let settings_metadata = settings_root.metadata().unwrap();
+        assert_eq!(settings_metadata.uid(), SETTINGS_APP_UID);
+        assert_eq!(settings_metadata.gid(), SETTINGS_APP_GID);
+        assert_eq!(settings_metadata.mode() & 0o777, 0o700);
+        let settings_marker = path.join("profile-settings-v1/profile_apps/app-root.v1");
+        let settings_record = fs::read_to_string(&settings_marker).unwrap();
+        let (_, settings_uid, settings_gid, settings_app) =
+            profile_app_process_binding(AppStorageKind::Settings).unwrap();
+        assert!(settings_record.contains(settings_app));
+        assert!(settings_record.contains(&format!("{settings_uid:08x}")));
+        assert!(settings_record.contains(&format!("{settings_gid:08x}")));
+        assert!(settings_record.contains(&lowercase_hex(&selected_data_identity)));
+
+        let (calendar_objects, _, _, calendar_root) =
+            reserve_kind(AppStorageKind::Calendar).unwrap();
+        let calendar_root = File::from(calendar_root.unwrap());
+        let calendar_metadata = calendar_root.metadata().unwrap();
+        assert_eq!(calendar_metadata.uid(), CALENDAR_APP_UID);
+        assert_eq!(calendar_metadata.gid(), CALENDAR_APP_GID);
+        assert_eq!(calendar_metadata.mode() & 0o777, 0o700);
+        let calendar_marker = path.join("profile-calendar-v1/profile_apps/app-root.v1");
+        let calendar_record = fs::read_to_string(&calendar_marker).unwrap();
+        let (_, calendar_uid, calendar_gid, calendar_app) =
+            profile_app_process_binding(AppStorageKind::Calendar).unwrap();
+        assert!(calendar_record.contains(calendar_app));
+        assert!(calendar_record.contains(&format!("{calendar_uid:08x}")));
+        assert!(calendar_record.contains(&format!("{calendar_gid:08x}")));
+        assert!(calendar_record.contains(&lowercase_hex(&selected_data_identity)));
+        assert_ne!(settings_metadata.ino(), calendar_metadata.ino());
+
+        let (_, _, _, reopened_settings_root) = reserve_kind(AppStorageKind::Settings).unwrap();
+        let reopened_settings_root = File::from(reopened_settings_root.unwrap());
+        let (_, _, _, reopened_calendar_root) = reserve_kind(AppStorageKind::Calendar).unwrap();
+        let reopened_calendar_root = File::from(reopened_calendar_root.unwrap());
+        assert_eq!(
+            reopened_settings_root.metadata().unwrap().ino(),
+            settings_metadata.ino()
+        );
+        assert_eq!(
+            reopened_calendar_root.metadata().unwrap().ino(),
+            calendar_metadata.ino()
+        );
+        assert_eq!(
+            reserve(
+                &data,
+                mount_id,
+                &[0x68; 32],
+                user,
+                profile,
+                principal,
+                AppStorageKind::Settings,
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        fs::set_permissions(&settings_marker, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            reserve_kind(AppStorageKind::Settings).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        drop((
+            settings_objects,
+            calendar_objects,
+            settings_root,
+            calendar_root,
+            reopened_settings_root,
+            reopened_calendar_root,
+            data,
+        ));
         fs::remove_dir_all(path).unwrap();
     }
 

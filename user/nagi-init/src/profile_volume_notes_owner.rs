@@ -22,12 +22,16 @@ use nagi_identity_session::{
 };
 
 pub(crate) use nagi_profile_volume_notes_owner::{
-    ProfileVolumeNotesBundle, ProfileVolumeNotesOwnerError, ProfileVolumeNotesOwnerStatus,
-    NOTES_APP_GID, NOTES_APP_UID, USER_FILES_APP_GID, USER_FILES_APP_UID,
+    AppStorageKind, NotesObject, ProfileVolumeNotesBundle, ProfileVolumeNotesOwnerError,
+    ProfileVolumeNotesOwnerStatus, CALENDAR_APP_GID, CALENDAR_APP_ID, CALENDAR_APP_UID,
+    NOTES_APP_GID, NOTES_APP_UID, SETTINGS_APP_GID, SETTINGS_APP_ID, SETTINGS_APP_UID,
+    USER_FILES_APP_GID, USER_FILES_APP_UID,
 };
 
 #[cfg(linux_task24_initial_login_runtime)]
-use nagi_profile_volume_notes_owner::ProfileVolumeNotesAppProcessRoot;
+use nagi_profile_volume_notes_owner::{
+    ProfileVolumeAppProcessRoot, ProfileVolumeNotesAppProcessRoot,
+};
 
 /// Data root selected by the trusted volume owner. Opening a directory
 /// through this root proves containment on the same mount. Profile
@@ -411,8 +415,34 @@ impl BootVolumeInput {
 /// and descriptor ownership during each operation.
 #[cfg(linux_task24_initial_login_runtime)]
 pub(crate) struct AuthorizedNotesAttachment {
+    #[cfg(not(nagi_release_build))]
     pub(crate) bundle: ProfileVolumeNotesBundle,
+    #[cfg(nagi_release_build)]
+    bundle: ProfileVolumeNotesBundle,
+    #[cfg(not(nagi_release_build))]
     pub(crate) authorizer: NotesProfileRootAuthorizer,
+    #[cfg(nagi_release_build)]
+    authorizer: NotesProfileRootAuthorizer,
+    revalidation: std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
+}
+
+#[cfg(linux_task24_initial_login_runtime)]
+impl AuthorizedNotesAttachment {
+    pub(crate) fn notes_object_id(&self) -> nagi_model::ObjectId {
+        self.bundle.notes_object_id()
+    }
+
+    /// Run one bounded Notes object operation under the exact C1 Session and
+    /// the Volume Manager attachment lifecycle. No FD or NotesObject escapes.
+    pub(crate) fn with_notes_object<R>(
+        &self,
+        io_budget: std::time::Duration,
+        operation: impl for<'owner> FnOnce(NotesObject<'owner>) -> R,
+    ) -> Result<R, ProfileVolumeNotesOwnerError> {
+        self.revalidation
+            .with_live_session_effect(|| self.bundle.with_notes_object(io_budget, operation))
+            .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?
+    }
 }
 
 #[cfg(linux_task24_initial_login_runtime)]
@@ -467,6 +497,13 @@ pub(crate) enum ProfileSnapshotKind {
 }
 
 #[cfg(linux_task24_initial_login_runtime)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProfileAppProcessRootKind {
+    Settings,
+    Calendar,
+}
+
+#[cfg(linux_task24_initial_login_runtime)]
 pub(crate) struct AuthorizedProfileSnapshot {
     storage: ProfileSnapshotStorage,
     revalidation: std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
@@ -508,6 +545,13 @@ pub(crate) struct AuthorizedFilesRoot {
 #[cfg(linux_task24_initial_login_runtime)]
 pub(crate) struct AuthorizedNotesAppProcessRoot {
     root: ProfileVolumeNotesAppProcessRoot,
+    revalidation: std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
+}
+
+#[cfg(linux_task24_initial_login_runtime)]
+pub(crate) struct AuthorizedProfileAppProcessRoot {
+    kind: ProfileAppProcessRootKind,
+    root: ProfileVolumeAppProcessRoot,
     revalidation: std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
 }
 
@@ -614,9 +658,59 @@ impl AuthorizedNotesAppProcessRoot {
 }
 
 #[cfg(linux_task24_initial_login_runtime)]
+impl AuthorizedProfileAppProcessRoot {
+    /// Transfer this owner-issued Data root to the matching signed app
+    /// launch. The C1 lease and owner root remain retained through exact reap.
+    pub(crate) fn into_process_storage(
+        self,
+        app_id: nagi_model::AppId,
+    ) -> Result<AuthorizedAppStorageRoot, ProfileVolumeNotesOwnerError> {
+        let expected = match self.kind {
+            ProfileAppProcessRootKind::Settings => {
+                nagi_model::AppId::from_identifier(SETTINGS_APP_ID.as_bytes())
+            }
+            ProfileAppProcessRootKind::Calendar => {
+                nagi_model::AppId::from_identifier(CALENDAR_APP_ID.as_bytes())
+            }
+        };
+        if app_id != expected
+            || self.root.kind()
+                != match self.kind {
+                    ProfileAppProcessRootKind::Settings => {
+                        nagi_profile_volume_notes_owner::AppStorageKind::Settings
+                    }
+                    ProfileAppProcessRootKind::Calendar => {
+                        nagi_profile_volume_notes_owner::AppStorageKind::Calendar
+                    }
+                }
+        {
+            return Err(ProfileVolumeNotesOwnerError::ForeignAttachment);
+        }
+        let directory = self
+            .revalidation
+            .with_live_session_effect(|| self.root.duplicate_directory_for_app_process(&app_id))
+            .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?
+            .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?;
+        let owner = match self.kind {
+            ProfileAppProcessRootKind::Settings => AuthorizedAppStorageOwner::Settings(self),
+            ProfileAppProcessRootKind::Calendar => AuthorizedAppStorageOwner::Calendar(self),
+        };
+        Ok(AuthorizedAppStorageRoot {
+            app_id,
+            directory,
+            owner: Some(owner),
+            #[cfg(test)]
+            allow_unbound_session_guard_for_test: false,
+        })
+    }
+}
+
+#[cfg(linux_task24_initial_login_runtime)]
 enum AuthorizedAppStorageOwner {
     Files(AuthorizedFilesRoot),
     Notes(AuthorizedNotesAppProcessRoot),
+    Settings(AuthorizedProfileAppProcessRoot),
+    Calendar(AuthorizedProfileAppProcessRoot),
 }
 
 #[cfg(linux_task24_initial_login_runtime)]
@@ -627,6 +721,7 @@ impl AuthorizedAppStorageOwner {
         match self {
             Self::Files(owner) => &owner.revalidation,
             Self::Notes(owner) => &owner.revalidation,
+            Self::Settings(owner) | Self::Calendar(owner) => &owner.revalidation,
         }
     }
 }
@@ -746,7 +841,9 @@ impl AppStorageOwners {
         &mut self,
         caller: &C1AuthenticatedInteractiveCaller,
         identity: &ResolvedIdentity,
+        revalidation: &std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
     ) -> Result<AuthorizedNotesAttachment, ProfileVolumeNotesOwnerError> {
+        validate_c1_revalidation_binding(caller, identity, revalidation)?;
         let user = self.attach_session_profile(caller, identity)?;
         let bundle = self.issue_bundle()?;
         Ok(AuthorizedNotesAttachment {
@@ -758,6 +855,7 @@ impl AppStorageOwners {
                 profile: identity.profile_id().clone(),
                 user,
             },
+            revalidation: std::sync::Arc::clone(revalidation),
         })
     }
 
@@ -843,6 +941,44 @@ impl AppStorageOwners {
             boot_volume.identity.mount_id,
         )?;
         Ok(AuthorizedNotesAppProcessRoot {
+            root,
+            revalidation: std::sync::Arc::clone(revalidation),
+        })
+    }
+
+    #[cfg(linux_task24_initial_login_runtime)]
+    pub(crate) fn issue_profile_app_process_root_for_attached_session(
+        &mut self,
+        caller: &C1AuthenticatedInteractiveCaller,
+        identity: &ResolvedIdentity,
+        revalidation: &std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
+        kind: ProfileAppProcessRootKind,
+    ) -> Result<AuthorizedProfileAppProcessRoot, ProfileVolumeNotesOwnerError> {
+        use ProfileVolumeNotesOwnerError::Unavailable;
+
+        validate_c1_revalidation_binding(caller, identity, revalidation)?;
+        self.attach_session_profile(caller, identity)?;
+        let boot_volume = self.boot_volume.as_ref().ok_or(Unavailable)?;
+        let (owner, app_storage_kind) = match kind {
+            ProfileAppProcessRootKind::Settings => {
+                (self.inner.settings(), AppStorageKind::Settings)
+            }
+            ProfileAppProcessRootKind::Calendar => {
+                (self.inner.calendar(), AppStorageKind::Calendar)
+            }
+        };
+        if owner.kind() != app_storage_kind {
+            return Err(ProfileVolumeNotesOwnerError::ForeignAttachment);
+        }
+        let root = owner.issue_profile_app_process_root()?;
+        root.validate_scope(
+            identity.principal_id().as_str(),
+            identity.profile_id().as_str(),
+            &boot_volume.directory,
+            boot_volume.identity.mount_id,
+        )?;
+        Ok(AuthorizedProfileAppProcessRoot {
+            kind,
             root,
             revalidation: std::sync::Arc::clone(revalidation),
         })
