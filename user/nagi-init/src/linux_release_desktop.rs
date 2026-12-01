@@ -138,7 +138,7 @@ pub(super) fn run(
                             "nagi-init: release application rejected ({error:?})"
                         ));
                     }
-                    _ => fence(children, ()),
+                    _ => fence_app_cleanup(console, false, (children, ())),
                 }
                 if !login_live() || !matches!(boot.poll_task24_required_identity_exit(), Ok(false))
                 {
@@ -341,7 +341,7 @@ fn launch(
                 )
                 .is_err()
             {
-                fence(children, surface);
+                fence_app_cleanup(console, display_cleared, (children, surface));
             }
             if !display_cleared {
                 display_cleared = clear_surface_view(console).is_ok();
@@ -354,7 +354,7 @@ fn launch(
     };
     if !initialized {
         let mut display_cleared = clear_surface_view(console).is_ok();
-        retire_before_worker(children, reaper, server, ());
+        retire_before_worker(console, &mut display_cleared, children, reaper, server, ());
         if !display_cleared {
             display_cleared = clear_surface_view(console).is_ok();
         }
@@ -369,7 +369,14 @@ fn launch(
             Ok(broker) => Some(broker),
             Err(root) => {
                 let mut display_cleared = clear_surface_view(console).is_ok();
-                retire_before_worker(children, reaper, server, root);
+                retire_before_worker(
+                    console,
+                    &mut display_cleared,
+                    children,
+                    reaper,
+                    server,
+                    root,
+                );
                 if !display_cleared {
                     display_cleared = clear_surface_view(console).is_ok();
                 }
@@ -410,10 +417,18 @@ fn launch(
                 broker.stop();
             }
             if worker.is_some_and(|worker| worker.join().is_err()) {
-                fence(children, (reaper, server, files_broker));
+                fence_app_cleanup(
+                    console,
+                    display_cleared,
+                    (children, reaper, server, files_broker),
+                );
             }
             if reaper.cancel_pending_io().is_err() {
-                fence(children, (reaper, server, files_broker));
+                fence_app_cleanup(
+                    console,
+                    display_cleared,
+                    (children, reaper, server, files_broker),
+                );
             }
             let retired = retire_app(
                 console,
@@ -544,10 +559,18 @@ fn launch(
         )
     }) {
         Ok(result) => result,
-        Err(_) => fence(children, (reaper, worker, files_broker)),
+        Err(_) => fence_app_cleanup(
+            console,
+            display_cleared,
+            (children, reaper, worker, files_broker),
+        ),
     };
     if worker.join().is_err() || (!cancelled && reaper.cancel_pending_io().is_err()) {
-        fence(children, (reaper, server, files_broker));
+        fence_app_cleanup(
+            console,
+            display_cleared,
+            (children, reaper, server, files_broker),
+        );
     }
     let retired = retire_app(
         console,
@@ -606,6 +629,8 @@ fn escape_closes_application(app: AppId, code: u16, value: i32) -> bool {
 }
 
 fn retire_before_worker(
+    console: &mut BootOwnerConsole,
+    display_cleared: &mut bool,
     children: &mut AppLifecycle,
     mut reaper: SurfaceReaper,
     mut server: SurfaceServer,
@@ -614,7 +639,11 @@ fn retire_before_worker(
     if reaper.cancel_pending_io().is_err()
         || retire_surface(children, &mut reaper, &mut server).is_err()
     {
-        fence(children, (reaper, server, retained));
+        fence_app_cleanup(
+            console,
+            *display_cleared,
+            (children, reaper, server, retained),
+        );
     }
 }
 
@@ -700,16 +729,6 @@ fn retire_surface(
             |_| BackendError::TransportFailure,
         )
         .map_err(|_| BackendError::TransportFailure)
-}
-
-fn fence<T, U>(owner: T, retained: U) -> ! {
-    super::log_pid1_stderr(format_args!(
-        "nagi-init: release app ownership retained after uncertain cleanup"
-    ));
-    super::wait_in_pid1(move || {
-        let _retained = (&owner, &retained);
-        super::wait_for_pid1_os_event();
-    });
 }
 
 fn surface_worker(
