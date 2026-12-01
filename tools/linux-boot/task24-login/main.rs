@@ -9,6 +9,7 @@ use core::arch::{asm, global_asm};
 use core::ffi::CStr;
 use core::panic::PanicInfo;
 use linux_initial_login_sender::{broker_path, send_initial_login};
+use nagi_sdk::AppId;
 
 const CONTROL_FD: usize = 3;
 
@@ -133,6 +134,7 @@ fn run(argument: &[u8]) -> bool {
         return false;
     };
     let sent = send_initial_login(
+        AppId::from_identifier(env!("NAGI_LOGIN_PACKAGE_ID").as_bytes()),
         submitted.route.destination,
         submitted.route.request,
         submitted.account(),

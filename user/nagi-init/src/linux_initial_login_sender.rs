@@ -13,7 +13,6 @@ const MAX_BODY: usize = 8 + MAX_ACCOUNT_NAME_BYTES + MAX_PASSWORD_BYTES;
 const MAX_FRAME: usize = 78 + PAYLOAD_TYPE.len() + MAX_BODY;
 const LOCATOR: &[u8] = b"--nagi-service-endpoint-v1=";
 const SOCKET_ROOT: &[u8] = b"/run/nagi/ipc/";
-const LOGIN_PACKAGE: AppId = AppId::from_identifier(b"org.nagi.dev.task24-login");
 
 pub(super) fn broker_path(argument: &[u8]) -> Option<&[u8]> {
     let path = argument.strip_prefix(LOCATOR)?;
@@ -33,6 +32,7 @@ pub(super) fn broker_path(argument: &[u8]) -> Option<&[u8]> {
 }
 
 pub(super) fn send_initial_login(
+    source: AppId,
     destination: AppId,
     request: [u8; 16],
     account: &[u8],
@@ -59,7 +59,7 @@ pub(super) fn send_initial_login(
     let mut frame = Zeroizing::new([0; MAX_FRAME]);
     let envelope = IpcEnvelope {
         protocol_version: IPC_PROTOCOL_VERSION,
-        source: LOGIN_PACKAGE,
+        source,
         destination: Some(destination),
         kind: MessageKind::Request,
         correlation_id: CorrelationId(request),
