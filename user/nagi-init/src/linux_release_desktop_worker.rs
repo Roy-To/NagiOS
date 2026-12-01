@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::Mutex;
@@ -51,6 +52,54 @@ pub(super) fn flush_input<T: Copy>(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct AppKey {
+    pub(super) code: u16,
+    pub(super) pressed: bool,
+}
+
+#[derive(Default)]
+pub(super) struct AppKeyInput {
+    pending: Option<AppKey>,
+    pressed: BTreeSet<u16>,
+    resetting: bool,
+}
+
+impl AppKeyInput {
+    pub(super) fn queue(&mut self, key: AppKey) {
+        debug_assert!(self.pending.is_none() && !self.resetting);
+        self.pending = Some(key);
+    }
+
+    pub(super) fn reset_after_sync_loss(&mut self) {
+        // Key events already accepted by the FIFO precede the synthetic
+        // releases. A key still held only in the producer was never sent.
+        self.pending = None;
+        self.resetting = !self.pressed.is_empty();
+    }
+
+    pub(super) fn flush(
+        &mut self,
+        worker: &SyncSender<AppKey>,
+    ) -> Result<bool, mpsc::SendError<AppKey>> {
+        if self.resetting && self.pending.is_none() {
+            self.pending = self.pressed.first().map(|&code| AppKey {
+                code,
+                pressed: false,
+            });
+        }
+        if let Some(key) = flush_input(&mut self.pending, worker)? {
+            if key.pressed {
+                self.pressed.insert(key.code);
+            } else {
+                self.pressed.remove(&key.code);
+            }
+        }
+        self.resetting &= !self.pressed.is_empty();
+        Ok(self.pending.is_none() && !self.resetting)
+    }
+}
+
 pub(super) struct LatestFrame<T>(Mutex<Option<T>>);
 
 impl<T> LatestFrame<T> {
@@ -82,10 +131,47 @@ pub(super) fn with_nonblocking_socket<T>(
 #[cfg(test)]
 mod tests {
     use super::{
-        flush_input, start_with_input, wait_for_return, with_nonblocking_socket, LatestFrame,
+        flush_input, start_with_input, wait_for_return, with_nonblocking_socket, AppKey,
+        AppKeyInput, LatestFrame,
     };
     use std::io;
     use std::thread;
+
+    #[test]
+    fn sync_loss_releases_only_accepted_keys_in_fifo_order_before_new_input() {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let mut input = AppKeyInput::default();
+        let pressed = AppKey {
+            code: 42,
+            pressed: true,
+        };
+        let released = AppKey {
+            pressed: false,
+            ..pressed
+        };
+        input.queue(pressed);
+        assert!(input.flush(&send).unwrap());
+        input.queue(AppKey {
+            code: 44,
+            pressed: true,
+        });
+        assert!(!input.flush(&send).unwrap());
+
+        input.reset_after_sync_loss();
+        assert!(!input.flush(&send).unwrap());
+        assert_eq!(receive.try_recv().unwrap(), pressed);
+        assert!(input.flush(&send).unwrap());
+        assert_eq!(receive.try_recv().unwrap(), released);
+        assert!(receive.try_recv().is_err());
+
+        let fresh = AppKey {
+            code: 45,
+            pressed: true,
+        };
+        input.queue(fresh);
+        assert!(input.flush(&send).unwrap());
+        assert_eq!(receive.try_recv().unwrap(), fresh);
+    }
 
     #[test]
     fn full_input_queue_retains_the_pending_key_and_distinguishes_disconnect() {

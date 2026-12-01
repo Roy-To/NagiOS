@@ -2,7 +2,7 @@
 
 use super::linux_c3_boot_launch::AuthenticatedBootService;
 use super::linux_desktop_surface_entry::{C2DesktopSession, C2DesktopSurfaceReaper};
-use super::linux_owner_registration_console::BootOwnerConsole;
+use super::linux_owner_registration_console::{BootOwnerConsole, DesktopInput};
 use super::linux_task24_endpoint_launch::{revoke_login_record, BootLoginIssuer};
 use super::linux_x86_64_process::LinuxProcessOs;
 use super::{
@@ -59,14 +59,23 @@ pub(super) fn run(
             .with_live_session_effect(|_| ())
             .map_err(|_| BackendError::Revoked)?;
         let input = console
-            .next_console_key_timeout(Duration::from_millis(50))
+            .next_desktop_input(Duration::from_millis(50))
             .map_err(|_| BackendError::Unavailable)?;
-        let Some(input) = input else { continue };
         if !login_live() || !matches!(boot.poll_task24_required_identity_exit(), Ok(false)) {
             return Err(BackendError::Revoked);
         }
+        let event = match input {
+            DesktopInput::Idle => continue,
+            DesktopInput::SyncLost => {
+                // The shell uses only press edges and has no held-key state.
+                // Repaint its current focus; the console discards to SYN_REPORT.
+                render_desktop(console, &desktop, &model)?;
+                continue;
+            }
+            DesktopInput::Key(event) => event,
+        };
         let action = desktop
-            .with_live_session_effect(|_| model.on_key(input.event))
+            .with_live_session_effect(|_| model.on_key(event))
             .map_err(|_| BackendError::Revoked)?;
         match action {
             ShellAction::Ignored => {}
@@ -310,43 +319,54 @@ fn launch(
         }
     };
     let first_frame_deadline = Instant::now() + Duration::from_secs(3);
-    let mut rendered = false;
+    let mut displayed_frame = None;
     let mut worker_return = None;
-    let mut pending_input = None;
+    let mut key_input = worker::AppKeyInput::default();
     while login_live() && reaper.c1_session_is_live().is_ok() {
-        if let Ok(server) = returned_rx.try_recv() {
-            worker_return = Some(server);
-            break;
+        match returned_rx.try_recv() {
+            Ok(server) => {
+                worker_return = Some(server);
+                break;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => break,
+            Err(mpsc::TryRecvError::Empty) => {}
         }
         if let Some(frame) = frames.take() {
             if !login_live() || present_frame(console, desktop, &frame).is_err() {
                 break;
             }
-            rendered = true;
-        } else if !rendered && Instant::now() >= first_frame_deadline {
+            displayed_frame = Some(frame);
+        } else if displayed_frame.is_none() && Instant::now() >= first_frame_deadline {
             break;
         }
-        if worker::flush_input(&mut pending_input, &input_tx).is_err() {
-            break;
+        match key_input.flush(&input_tx) {
+            Ok(true) => {}
+            Ok(false) => {
+                // Backpressure the evdev reader without tearing down the app.
+                std::thread::park_timeout(Duration::from_millis(10));
+                continue;
+            }
+            Err(_) => break,
         }
-        if pending_input.is_some() {
-            // Backpressure the evdev reader without tearing down the app.
-            std::thread::park_timeout(Duration::from_millis(10));
-            continue;
-        }
-        match console.next_console_key_timeout(Duration::from_millis(10)) {
-            Ok(Some(key)) if key.event.event_type == libnagi::INPUT_EVENT_KEY => {
-                if key.event.code == libnagi::INPUT_KEY_ESCAPE && key.event.value == 1 {
+        match console.next_desktop_input(Duration::from_millis(10)) {
+            Ok(DesktopInput::Key(event)) => {
+                if event.code == libnagi::INPUT_KEY_ESCAPE && event.value == 1 {
                     break;
                 }
-                if matches!(key.event.value, 0 | 1) {
-                    pending_input = Some(SurfaceInputKind::Key {
-                        code: key.event.code,
-                        pressed: key.event.value == 1,
-                    });
+                key_input.queue(worker::AppKey {
+                    code: event.code,
+                    pressed: event.value == 1,
+                });
+            }
+            Ok(DesktopInput::SyncLost) => {
+                key_input.reset_after_sync_loss();
+                if let Some(frame) = &displayed_frame {
+                    if !login_live() || present_frame(console, desktop, frame).is_err() {
+                        break;
+                    }
                 }
             }
-            Ok(_) => {}
+            Ok(DesktopInput::Idle) => {}
             Err(_) => break,
         }
     }
@@ -373,7 +393,7 @@ fn launch(
         fence(children, (reaper, server));
     }
     outcome?;
-    if rendered {
+    if displayed_frame.is_some() {
         Ok(())
     } else {
         Err(BackendError::Unavailable)
@@ -449,7 +469,7 @@ fn surface_worker(
     mut server: SurfaceServer,
     observer: UnixStream,
     session: &nagi_identity_session::SessionLeaseRevalidationHandle,
-    input: Receiver<SurfaceInputKind>,
+    input: Receiver<worker::AppKey>,
     frames: &worker::LatestFrame<SurfaceFrame>,
 ) -> (SurfaceServer, Result<(), BackendError>) {
     let outcome = (|| {
@@ -461,7 +481,11 @@ fn surface_worker(
             .map_err(|_| BackendError::TransportFailure)?;
         while session.check_live().is_ok() {
             match input.try_recv() {
-                Ok(event) => {
+                Ok(key) => {
+                    let event = SurfaceInputKind::Key {
+                        code: key.code,
+                        pressed: key.pressed,
+                    };
                     // The worker owns all reads and writes on this endpoint.
                     // Set nonblocking only for the bounded input send, then
                     // restore the existing timed frame reads on this socket.

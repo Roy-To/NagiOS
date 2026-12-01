@@ -334,6 +334,13 @@ pub(super) struct ConsoleKey {
     pub(super) monotonic_ns: Option<u64>,
 }
 
+#[cfg(nagi_release_build)]
+pub(super) enum DesktopInput {
+    Idle,
+    Key(InputEvent),
+    SyncLost,
+}
+
 #[derive(Debug)]
 pub(super) struct KeyboardEventsLost;
 
@@ -540,6 +547,29 @@ impl BootOwnerConsole {
             return Err(io::Error::other("keyboard poll returned an invalid event"));
         }
         self.read_key_event()
+    }
+
+    #[cfg(all(
+        nagi_release_build,
+        linux_task24_owner_co_location,
+        linux_task24_initial_login_runtime
+    ))]
+    pub(super) fn next_desktop_input(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> io::Result<DesktopInput> {
+        match self.next_console_key_timeout(timeout) {
+            Ok(Some(key)) => Ok(DesktopInput::Key(key.event)),
+            Ok(None) => Ok(DesktopInput::Idle),
+            Err(error)
+                if error
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<KeyboardEventsLost>()) =>
+            {
+                Ok(DesktopInput::SyncLost)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn run_registration<SaveAccount, E>(
