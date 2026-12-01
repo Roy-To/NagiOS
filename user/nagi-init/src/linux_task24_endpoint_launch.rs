@@ -1050,6 +1050,14 @@ pub(super) fn run_release_login(
                 }
                 super::wait_in_pid1(move || {
                     let _retained = (&attached, &authority, &lifecycle);
+                    if !display_cleared {
+                        display_cleared =
+                            super::linux_release_desktop::clear_surface_view(&mut console).is_ok();
+                        if !display_cleared {
+                            std::thread::park_timeout(Duration::from_millis(250));
+                            return;
+                        }
+                    }
                     super::wait_for_pid1_os_event();
                 });
             }
