@@ -12726,6 +12726,7 @@ mod linux_process_resource_tests {
 
         let mut code = Vec::new();
         let mut failure_branches = Vec::new();
+        let mut failure_check = 0u32;
         let append_openat = |code: &mut Vec<u8>, path_offset: usize| {
             code.extend_from_slice(&[0xb8, 0x01, 0x01, 0x00, 0x00]); // mov eax, SYS_openat
             code.extend_from_slice(&[0xbf, 0x9c, 0xff, 0xff, 0xff]); // mov edi, AT_FDCWD
@@ -12734,6 +12735,11 @@ mod linux_process_resource_tests {
             code.extend_from_slice(&[0x31, 0xd2, 0x0f, 0x05]); // O_RDONLY; syscall
         };
         let mut append_failure_branch = |code: &mut Vec<u8>, condition: u8| {
+            failure_check += 1;
+            // Preserve the failing check number for the parent-side EOF
+            // diagnostic. MOV leaves the preceding comparison flags intact.
+            code.extend_from_slice(&[0x41, 0xbc]); // mov r12d, immediate
+            code.extend_from_slice(&failure_check.to_le_bytes());
             code.extend_from_slice(&[0x0f, condition]);
             failure_branches.push(code.len());
             code.extend_from_slice(&[0; 4]); // patched to the common failure exit
@@ -12808,7 +12814,7 @@ mod linux_process_resource_tests {
         code.extend_from_slice(&[0x31, 0xff, 0x0f, 0x05]); // exit 0
         let failure_offset = code.len();
         code.extend_from_slice(&[0xb8, 0x3c, 0x00, 0x00, 0x00]); // mov eax, SYS_exit
-        code.extend_from_slice(&[0xbf, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05]); // exit 1
+        code.extend_from_slice(&[0x44, 0x89, 0xe7, 0x0f, 0x05]); // exit with failed check number
         for displacement_offset in failure_branches {
             let next_instruction = displacement_offset + 4;
             let displacement = i32::try_from(failure_offset)
@@ -13665,7 +13671,15 @@ mod linux_process_resource_tests {
         assert_eq!(peer.uid, LinuxExecutionIdentity::APP_FILES.uid);
         assert_eq!(peer.gid, LinuxExecutionIdentity::APP_FILES.gid);
         let mut surface_ready = [0u8; 8];
-        surface_channel.read_exact(&mut surface_ready).unwrap();
+        if let Err(error) = surface_channel.read_exact(&mut surface_ready) {
+            let (exit_code, signal) = match wait_for_exit(&mut table, process_id) {
+                LifecycleEvent::ServiceExited { status, .. } => (status.exit_code, status.signal),
+                _ => (None, None),
+            };
+            panic!(
+                "app isolation probe closed before SurfaceReady: {error}; failed_check={exit_code:?}; signal={signal:?}"
+            );
+        }
         assert_eq!(&surface_ready, b"APPREADY");
         surface_channel.write_all(b"Q").unwrap();
 
