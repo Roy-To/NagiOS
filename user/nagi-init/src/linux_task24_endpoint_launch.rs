@@ -848,7 +848,6 @@ pub(super) fn run_release_login(
     use super::linux_owner_registration_console::{
         task24_input::RequestRoute, BootOwnerConsole, UnlockInputOutcome,
     };
-    use std::io::Read;
 
     let route = BootInitialLoginRoute::from_recovered_boot(boot, run)
         .map_err(|_| BackendError::IdentityRejected)?;
@@ -871,18 +870,8 @@ pub(super) fn run_release_login(
         run,
         consent: &consent,
     };
-    let mut request = [0; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut source| source.read_exact(&mut request))
-        .map_err(|_| BackendError::Unavailable)?;
-    let key = nagi_identity_session::IdempotencyKey::new(
-        request
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>(),
-    )
-    .map_err(|_| BackendError::ProtocolViolation)?;
-    let authority = recovered
+    let (mut request, key) = new_release_unlock_request()?;
+    let mut authority = recovered
         .into_initial_login_authority(key, None)
         .map_err(|_| BackendError::IdentityRejected)?;
     unlock.resume_throttle(
@@ -891,7 +880,7 @@ pub(super) fn run_release_login(
             .map_err(|_| BackendError::Unavailable)?,
     );
 
-    let selection = LoginChildLaunch {
+    let mut selection = LoginChildLaunch {
         service: ServiceId::new("org.nagi.login").map_err(|_| BackendError::ProtocolViolation)?,
         credentials: LinuxExecutionIdentity {
             uid: 65_534,
@@ -977,9 +966,34 @@ pub(super) fn run_release_login(
                     && authority
                         .finish_release_session(attached.lease, end)
                         .is_ok()
-                    && storage.end().is_ok()
                 {
-                    return desktop.map(|_| ());
+                    if desktop.is_ok() {
+                        if storage.end_session_for_release_unlock().is_ok() {
+                            let (next_request, next_key) = new_release_unlock_request()?;
+                            authority
+                                .prepare_release_unlock(attached.lease, next_key)
+                                .map_err(|_| BackendError::IdentityRejected)?;
+                            request = next_request;
+                            let placement = &mut selection.placement.app_session_id;
+                            placement.0 = placement
+                                .0
+                                .checked_add(1)
+                                .ok_or(BackendError::Unavailable)?;
+                            drop(attached);
+                            unlock = crate::login_screen::LinuxOwnerUnlock::new(&name, locale);
+                            unlock.resume_throttle(
+                                authority
+                                    .login_failures()
+                                    .map_err(|_| BackendError::Unavailable)?,
+                            );
+                            console
+                                .present_unlock(&unlock)
+                                .map_err(|_| BackendError::Unavailable)?;
+                            continue;
+                        }
+                    } else if storage.end().is_ok() {
+                        return desktop.map(|_| ());
+                    }
                 }
                 super::wait_in_pid1(move || {
                     let _retained = (&attached, &authority, &lifecycle);
@@ -1011,6 +1025,29 @@ pub(super) fn run_release_login(
             Err(_) => return Err(BackendError::IdentityRejected),
         }
     }
+}
+
+#[cfg(all(
+    nagi_release_build,
+    linux_task24_initial_login_runtime,
+    linux_boot_owner_registration
+))]
+fn new_release_unlock_request(
+) -> Result<([u8; 16], nagi_identity_session::IdempotencyKey), BackendError> {
+    use std::io::Read;
+
+    let mut request = [0; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut request))
+        .map_err(|_| BackendError::Unavailable)?;
+    let key = nagi_identity_session::IdempotencyKey::new(
+        request
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>(),
+    )
+    .map_err(|_| BackendError::ProtocolViolation)?;
+    Ok((request, key))
 }
 
 #[cfg(all(

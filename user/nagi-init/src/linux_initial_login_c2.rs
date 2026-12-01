@@ -310,6 +310,24 @@ where
     }
 
     #[cfg(nagi_release_build)]
+    pub(super) fn prepare_release_unlock(
+        &mut self,
+        ended: SessionLease,
+        next_key: IdempotencyKey,
+    ) -> Result<(), PeerDenial> {
+        if next_key == self.request_key {
+            return Err(PeerDenial::SessionMismatch);
+        }
+        self.validate_runtime()?;
+        self.owner
+            .get_mut()
+            .map_err(|_| PeerDenial::Unavailable)?
+            .rearm_after_release_logout(ended)?;
+        self.request_key = next_key;
+        Ok(())
+    }
+
+    #[cfg(nagi_release_build)]
     pub(super) fn request_notes_process_root(
         &self,
         lease: SessionLease,

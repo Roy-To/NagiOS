@@ -896,6 +896,19 @@ impl AppStorageOwners {
         self.inner.revoke()
     }
 
+    /// Close the old Session's scoped attachments while holding the same
+    /// boot-verified Data root for the next independently authorized Session.
+    #[cfg(nagi_release_build)]
+    pub(crate) fn end_session_for_release_unlock(
+        &mut self,
+    ) -> Result<(), ProfileVolumeNotesOwnerError> {
+        self.verified_boot_volume()
+            .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?;
+        self.inner.end()?;
+        self.inner = nagi_profile_volume_notes_owner::AppStorageOwners::pending();
+        Ok(())
+    }
+
     pub(crate) fn end(&mut self) -> Result<(), ProfileVolumeNotesOwnerError> {
         let result = self.inner.end();
         self.boot_volume.take();

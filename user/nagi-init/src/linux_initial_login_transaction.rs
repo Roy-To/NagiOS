@@ -160,6 +160,31 @@ where
     G: GuestProfileCleaner,
     E: IdentityEventSink,
 {
+    #[cfg(nagi_release_build)]
+    pub(super) fn rearm_after_release_logout(
+        &mut self,
+        lease: SessionLease,
+    ) -> Result<(), PeerDenial> {
+        use nagi_identity_session::{SessionEndReason, SessionLifecycle};
+
+        let (issued, _) = self.attached_session(lease)?;
+        if !self.identity.snapshot().sessions.iter().any(|session| {
+            &session.session_id == issued.session_id()
+                && matches!(
+                    session.lifecycle,
+                    SessionLifecycle::Ended {
+                        reason: SessionEndReason::UserLogout,
+                        ..
+                    }
+                )
+        }) {
+            return Err(PeerDenial::SessionMismatch);
+        }
+        self.outcome = InitialSessionOutcome::Unattached;
+        self.lease = None;
+        Ok(())
+    }
+
     pub(super) fn request_notes_attachment(
         &mut self,
         lease: SessionLease,
