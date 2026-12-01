@@ -844,7 +844,7 @@ impl AppStorageOwners {
         revalidation: &std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
     ) -> Result<AuthorizedNotesAttachment, ProfileVolumeNotesOwnerError> {
         validate_c1_revalidation_binding(caller, identity, revalidation)?;
-        let user = self.attach_session_profile(caller, identity)?;
+        let user = self.attach_session_profile(caller, identity, AppStorageKind::Notes)?;
         let bundle = self.issue_bundle()?;
         Ok(AuthorizedNotesAttachment {
             bundle,
@@ -868,7 +868,11 @@ impl AppStorageOwners {
         kind: ProfileSnapshotKind,
     ) -> Result<AuthorizedProfileSnapshot, ProfileVolumeNotesOwnerError> {
         validate_c1_revalidation_binding(caller, identity, revalidation)?;
-        self.attach_session_profile(caller, identity)?;
+        let app_storage_kind = match kind {
+            ProfileSnapshotKind::Settings => AppStorageKind::Settings,
+            ProfileSnapshotKind::Calendar => AppStorageKind::Calendar,
+        };
+        self.attach_session_profile(caller, identity, app_storage_kind)?;
         let storage = match kind {
             ProfileSnapshotKind::Settings => {
                 ProfileSnapshotStorage::open_settings(self.inner.settings().issue_bundle()?)
@@ -893,7 +897,7 @@ impl AppStorageOwners {
         use ProfileVolumeNotesOwnerError::Unavailable;
 
         validate_c1_revalidation_binding(caller, identity, revalidation)?;
-        let user = self.attach_session_profile(caller, identity)?;
+        let user = self.attach_session_profile(caller, identity, AppStorageKind::UserFiles)?;
         let boot_volume = self.boot_volume.as_ref().ok_or(Unavailable)?;
         let owner = self.inner.user_files();
         if owner.status() == ProfileVolumeNotesOwnerStatus::Pending {
@@ -931,7 +935,7 @@ impl AppStorageOwners {
         use ProfileVolumeNotesOwnerError::Unavailable;
 
         validate_c1_revalidation_binding(caller, identity, revalidation)?;
-        self.attach_session_profile(caller, identity)?;
+        self.attach_session_profile(caller, identity, AppStorageKind::Notes)?;
         let boot_volume = self.boot_volume.as_ref().ok_or(Unavailable)?;
         let root = self.inner.notes().issue_notes_app_process_root()?;
         root.validate_scope(
@@ -957,15 +961,15 @@ impl AppStorageOwners {
         use ProfileVolumeNotesOwnerError::Unavailable;
 
         validate_c1_revalidation_binding(caller, identity, revalidation)?;
-        self.attach_session_profile(caller, identity)?;
+        let app_storage_kind = match kind {
+            ProfileAppProcessRootKind::Settings => AppStorageKind::Settings,
+            ProfileAppProcessRootKind::Calendar => AppStorageKind::Calendar,
+        };
+        self.attach_session_profile(caller, identity, app_storage_kind)?;
         let boot_volume = self.boot_volume.as_ref().ok_or(Unavailable)?;
-        let (owner, app_storage_kind) = match kind {
-            ProfileAppProcessRootKind::Settings => {
-                (self.inner.settings(), AppStorageKind::Settings)
-            }
-            ProfileAppProcessRootKind::Calendar => {
-                (self.inner.calendar(), AppStorageKind::Calendar)
-            }
+        let owner = match kind {
+            ProfileAppProcessRootKind::Settings => self.inner.settings(),
+            ProfileAppProcessRootKind::Calendar => self.inner.calendar(),
         };
         if owner.kind() != app_storage_kind {
             return Err(ProfileVolumeNotesOwnerError::ForeignAttachment);
@@ -989,6 +993,7 @@ impl AppStorageOwners {
         &mut self,
         caller: &C1AuthenticatedInteractiveCaller,
         identity: &ResolvedIdentity,
+        requested: AppStorageKind,
     ) -> Result<UserId, ProfileVolumeNotesOwnerError> {
         use ProfileVolumeNotesOwnerError::{CallerMismatch, Unavailable};
 
@@ -1003,6 +1008,11 @@ impl AppStorageOwners {
         }
         let user = identity.user_id().ok_or(Unavailable)?;
         for owner in self.inner.owners_mut() {
+            // A release launch must not provision or depend on a sibling app's
+            // root. UserFiles is attached separately by its own caller.
+            if cfg!(nagi_release_build) && owner.kind() != requested {
+                continue;
+            }
             if owner.status() == ProfileVolumeNotesOwnerStatus::Pending {
                 owner.attach_linux_profile(
                     &boot_volume.directory,
