@@ -3359,9 +3359,32 @@ where
     fn reap_application_surface_for_release(
         &mut self,
         owner: &C3ApplicationProcessIdentity<LaunchRecord>,
-        mut revoke: impl FnMut(u32, &LaunchRecord) -> Result<(), BackendError>,
+        revoke: impl FnMut(u32, &LaunchRecord) -> Result<(), BackendError>,
     ) -> Result<C3ApplicationExactReapReceipt<LaunchRecord>, BackendError> {
-        use task24_login_cancellation::{wait_for_release_child_cleanup, LoginCleanupPoll};
+        self.reap_application_surface_for_release_with_pending_clear(owner, revoke, || true)
+    }
+
+    /// Run a host-owned retry while this exact application child remains in
+    /// C3 quarantine and its exact-reap receipt is absent. Returning true
+    /// confirms the host operation (for example, a neutral display frame),
+    /// suppressing later retries without changing child, record, or lease
+    /// retention. The callback cannot complete or substitute for exact reap.
+    #[cfg(all(
+        nagi_release_build,
+        target_arch = "x86_64",
+        linux_task24_owner_co_location,
+        feature = "desktop-login",
+        not(linux_dev_preview_smoke)
+    ))]
+    fn reap_application_surface_for_release_with_pending_clear(
+        &mut self,
+        owner: &C3ApplicationProcessIdentity<LaunchRecord>,
+        mut revoke: impl FnMut(u32, &LaunchRecord) -> Result<(), BackendError>,
+        retry_pending_clear: impl FnMut() -> bool,
+    ) -> Result<C3ApplicationExactReapReceipt<LaunchRecord>, BackendError> {
+        use task24_login_cancellation::{
+            wait_for_release_child_cleanup_with_pending_clear, LoginCleanupPoll,
+        };
 
         if let Some(receipt) = owner.exact_reap_receipt() {
             return Ok(receipt);
@@ -3371,23 +3394,37 @@ where
             Err(BackendError::TransportFailure) => {}
             Err(error) => return Err(error),
         }
-        wait_for_release_child_cleanup(|| {
-            let still_owned = self.quarantine.iter().any(|entry| {
-                entry
-                    .application_surface_reap_signal
-                    .as_ref()
-                    .is_some_and(|signal| std::sync::Arc::ptr_eq(signal, &owner.exact_reap_signal))
-            });
-            if !still_owned {
-                return LoginCleanupPoll::Unknown;
-            }
-            let _ = self.poll(&mut revoke);
-            if owner.exact_reap_receipt().is_some() {
-                LoginCleanupPoll::Complete
-            } else {
-                LoginCleanupPoll::Pending
-            }
-        });
+        wait_for_release_child_cleanup_with_pending_clear(
+            || {
+                let still_owned = self.quarantine.iter().any(|entry| {
+                    entry
+                        .application_surface_reap_signal
+                        .as_ref()
+                        .is_some_and(|signal| {
+                            std::sync::Arc::ptr_eq(signal, &owner.exact_reap_signal)
+                        })
+                });
+                if !still_owned {
+                    return LoginCleanupPoll::Unknown;
+                }
+                let _ = self.poll(&mut revoke);
+                if owner.exact_reap_receipt().is_some() {
+                    LoginCleanupPoll::Complete
+                } else if self.quarantine.iter().any(|entry| {
+                    entry
+                        .application_surface_reap_signal
+                        .as_ref()
+                        .is_some_and(|signal| {
+                            std::sync::Arc::ptr_eq(signal, &owner.exact_reap_signal)
+                        })
+                }) {
+                    LoginCleanupPoll::Pending
+                } else {
+                    LoginCleanupPoll::Unknown
+                }
+            },
+            retry_pending_clear,
+        );
         owner
             .exact_reap_receipt()
             .ok_or(BackendError::TransportFailure)
@@ -10655,7 +10692,7 @@ mod task24_login_cancellation;
 #[cfg(test)]
 mod process_lifecycle_tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::io;
     use std::rc::Rc;
@@ -10856,6 +10893,7 @@ mod process_lifecycle_tests {
         pending_status: Option<ServiceExitStatus>,
         executable: Option<FakeMemfdHandle>,
         lifetime: Rc<RefCell<FakeChildLifetime>>,
+        allow_exit_after_clear: Rc<Cell<bool>>,
     }
 
     impl Drop for FakeChild {
@@ -11182,7 +11220,16 @@ mod process_lifecycle_tests {
             if self.fail_try_wait {
                 return Err(io::Error::other("injected try_wait failure"));
             }
-            let status = child.raw.pending_status.take();
+            let status = child.raw.pending_status.take().or_else(|| {
+                child
+                    .raw
+                    .allow_exit_after_clear
+                    .get()
+                    .then_some(ServiceExitStatus {
+                        exit_code: None,
+                        signal: Some(9),
+                    })
+            });
             if status.is_some() {
                 self.events
                     .borrow_mut()
@@ -11218,6 +11265,7 @@ mod process_lifecycle_tests {
             pending_status,
             executable: None,
             lifetime: Rc::new(RefCell::new(FakeChildLifetime::default())),
+            allow_exit_after_clear: Rc::new(Cell::new(false)),
         }
     }
 
@@ -12051,7 +12099,11 @@ mod process_lifecycle_tests {
             exact_reap_signal: owner.exact_reap_signal.clone(),
         };
         assert_eq!(
-            table.reap_application_surface_for_release(&wrong_owner, |_, _| panic!("stale owner")),
+            table.reap_application_surface_for_release_with_pending_clear(
+                &wrong_owner,
+                |_, _| panic!("stale owner"),
+                || panic!("stale owner must not trigger display work"),
+            ),
             Err(BackendError::Revoked)
         );
         let mut revocations = 0;
@@ -12069,6 +12121,72 @@ mod process_lifecycle_tests {
             .unwrap();
         assert_eq!(revocations, 2);
         assert_eq!(Some(receipt), owner.exact_reap_receipt());
+        assert_eq!(table.active_len(), 0);
+    }
+
+    #[cfg(all(
+        nagi_release_build,
+        target_os = "linux",
+        target_arch = "x86_64",
+        linux_task24_owner_co_location,
+        feature = "desktop-login",
+        not(linux_dev_preview_smoke)
+    ))]
+    #[test]
+    fn release_surface_pending_clear_runs_before_exact_child_reap() {
+        let mut table = Table::new(FakeOs {
+            children: [child(43, None)].into(),
+            hold_running_after_terminate: true,
+            ..FakeOs::default()
+        });
+        let lifetime = table.os.children.front().unwrap().lifetime.clone();
+        let permit_exit = table
+            .os
+            .children
+            .front()
+            .unwrap()
+            .allow_exit_after_clear
+            .clone();
+        assert_eq!(
+            table.spawn(launch("notes", true), || false, Ok, no_revoke),
+            Ok(43)
+        );
+        let entry = &mut table.children[0];
+        entry.endpoint_policy = ProcessEndpointPolicy::ApplicationSurfaceChannel;
+        let exact_reap_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        entry.application_surface_reap_signal = Some(exact_reap_signal.clone());
+        let owner = C3ApplicationProcessIdentity {
+            process_id: 43,
+            process_generation: entry.process_generation,
+            launch_record: 43,
+            exact_reap_signal,
+        };
+
+        let mut clear_attempts = 0;
+        let receipt = table
+            .reap_application_surface_for_release_with_pending_clear(&owner, no_revoke, || {
+                assert_eq!(
+                    owner.exact_reap_receipt(),
+                    None,
+                    "host clear runs before C3 publishes exact reap"
+                );
+                assert!(
+                    !lifetime.borrow().dropped,
+                    "the exact child remains retained while host clear is pending"
+                );
+                clear_attempts += 1;
+                if clear_attempts == 2 {
+                    permit_exit.set(true);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap();
+
+        assert_eq!(clear_attempts, 2);
+        assert_eq!(receipt, owner.exact_reap_receipt().unwrap());
+        assert!(lifetime.borrow().dropped);
         assert_eq!(table.active_len(), 0);
     }
 
