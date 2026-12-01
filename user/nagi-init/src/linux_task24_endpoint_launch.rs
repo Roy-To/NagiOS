@@ -17,8 +17,8 @@ use super::linux_x86_64_process::LinuxProcessOs;
 use super::pid1_live_peer_supplier;
 use super::pid1_owned_launch_lease::{BoundLaunchLease, ExactChildLaunchLease};
 use super::task24_login_cancellation::{
-    classify_login_denial_after_cleanup, wait_for_login_cleanup_until, LoginCleanupPoll,
-    LoginCleanupWait, VerifiedLoginCancellation,
+    classify_login_denial_after_cleanup, LoginCleanupPoll, LoginCleanupWait,
+    VerifiedLoginCancellation,
 };
 use super::BackendError;
 use super::{
@@ -938,6 +938,7 @@ pub(super) fn run_release_login(
                             BackendError::IdentityRejected
                         })?;
                     }
+                    let mut login_live = true;
                     super::linux_release_desktop::run(
                         &mut console,
                         boot,
@@ -948,12 +949,16 @@ pub(super) fn run_release_login(
                         storage,
                         locale,
                         || {
-                            matches!(
-                                lifecycle
-                                    .poll_with_launch_lease(revoke_login_record, |lease, _| owners
-                                        .retire(lease)),
-                                Ok(None)
-                            )
+                            login_live = login_live
+                                && lifecycle.active_len() == 1
+                                && matches!(
+                                    lifecycle
+                                        .poll_with_launch_lease(revoke_login_record, |lease, _| {
+                                            owners.retire(lease)
+                                        }),
+                                    Ok(None)
+                                );
+                            login_live
                         },
                     )
                 })();
@@ -969,12 +974,15 @@ pub(super) fn run_release_login(
                         0,
                     )
                 });
-                let cleaned = lifecycle
-                    .shutdown_with_launch_lease(revoke_login_record, |lease, _| {
-                        owners.retire(lease)
-                    })
-                    .is_ok()
-                    && !run.instances.has_unresolved_cleanup().unwrap_or(true);
+                let _ = lifecycle.shutdown_with_launch_lease(revoke_login_record, |lease, _| {
+                    owners.retire(lease)
+                });
+                let cleaned = matches!(
+                    super::task24_login_cancellation::wait_for_release_child_cleanup(|| {
+                        poll_login_cleanup(&mut lifecycle, &owners)
+                    }),
+                    LoginCleanupWait::Complete
+                );
                 let end = match &desktop {
                     Ok(_) => ReleaseSessionEnd::UserLogout,
                     Err(_) => ReleaseSessionEnd::Revoked,
@@ -1616,37 +1624,42 @@ pub(super) enum LoginCompletion {
     Cancelled(VerifiedLoginCancellation),
 }
 
-#[cfg(linux_task24_initial_login_runtime)]
+#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
 fn wait_for_rejected_login_cleanup(
     lifecycle: &mut LoginLifecycle,
     owners: &EndpointOwners<'_>,
     deadline: Instant,
 ) -> LoginCleanupWait {
-    wait_for_login_cleanup_until(
+    super::task24_login_cancellation::wait_for_login_cleanup_until(
         deadline,
-        || {
-            if lifecycle.active_len() != 0 {
-                // Keep using this lifecycle's one reaper and the exact C2
-                // record/endpoint retirement callbacks. Errors remain pending
-                // only while the same child stays owned here.
-                let _ = lifecycle.poll_with_launch_lease(revoke_login_record, |lease, _status| {
-                    owners.retire(lease)
-                });
-            }
-            if lifecycle.active_len() != 0 {
-                return LoginCleanupPoll::Pending;
-            }
-            match owners.run.instances.has_unresolved_cleanup() {
-                Ok(false) => LoginCleanupPoll::Complete,
-                Ok(true) | Err(_) => LoginCleanupPoll::Unknown,
-            }
-        },
+        || poll_login_cleanup(lifecycle, owners),
         |remaining| {
             // Re-poll the same owned child at a short bounded cadence so this
             // wait cannot overshoot the login attempt's absolute deadline.
             std::thread::park_timeout(remaining.min(std::time::Duration::from_millis(10)));
         },
     )
+}
+
+#[cfg(linux_task24_initial_login_runtime)]
+fn poll_login_cleanup(
+    lifecycle: &mut LoginLifecycle,
+    owners: &EndpointOwners<'_>,
+) -> LoginCleanupPoll {
+    if lifecycle.active_len() != 0 {
+        // Keep using this lifecycle's one reaper and the exact C2
+        // record/endpoint retirement callbacks. Errors remain pending
+        // only while the same child stays owned here.
+        let _ = lifecycle
+            .poll_with_launch_lease(revoke_login_record, |lease, _status| owners.retire(lease));
+    }
+    if lifecycle.active_len() != 0 {
+        return LoginCleanupPoll::Pending;
+    }
+    match owners.run.instances.has_unresolved_cleanup() {
+        Ok(false) => LoginCleanupPoll::Complete,
+        Ok(true) | Err(_) => LoginCleanupPoll::Unknown,
+    }
 }
 
 #[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
@@ -1797,10 +1810,14 @@ pub(super) fn start_verified_login(
                     .unwrap_or(true);
             let may_retry_after_cleanup = is_retryable_login_denial(&error);
             if !cleanup_confirmed && may_retry_after_cleanup {
-                cleanup_confirmed = matches!(
-                    wait_for_rejected_login_cleanup(lifecycle, owners, deadline),
-                    LoginCleanupWait::Complete
-                );
+                #[cfg(nagi_release_build)]
+                let cleanup =
+                    super::task24_login_cancellation::wait_for_release_child_cleanup(|| {
+                        poll_login_cleanup(lifecycle, owners)
+                    });
+                #[cfg(not(nagi_release_build))]
+                let cleanup = wait_for_rejected_login_cleanup(lifecycle, owners, deadline);
+                cleanup_confirmed = matches!(cleanup, LoginCleanupWait::Complete);
                 if !cleanup_confirmed {
                     #[cfg(not(nagi_release_build))]
                     super::log_pid1_stderr(format_args!("NAGI_DEV_TASK24_CLEANUP_PENDING"));

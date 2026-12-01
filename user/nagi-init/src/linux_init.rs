@@ -3340,6 +3340,52 @@ where
         }
     }
 
+    /// Continue polling only after the same C3 owner has entered quarantine,
+    /// until its exact reap receipt is published or the release budget expires.
+    #[cfg(all(
+        nagi_release_build,
+        target_arch = "x86_64",
+        linux_task24_owner_co_location,
+        feature = "desktop-login",
+        not(linux_dev_preview_smoke)
+    ))]
+    fn reap_application_surface_for_release(
+        &mut self,
+        owner: &C3ApplicationProcessIdentity<LaunchRecord>,
+        mut revoke: impl FnMut(u32, &LaunchRecord) -> Result<(), BackendError>,
+    ) -> Result<C3ApplicationExactReapReceipt<LaunchRecord>, BackendError> {
+        use task24_login_cancellation::{wait_for_release_child_cleanup, LoginCleanupPoll};
+
+        if let Some(receipt) = owner.exact_reap_receipt() {
+            return Ok(receipt);
+        }
+        match self.terminate_exact_application_surface(owner, &mut revoke) {
+            Ok(()) => return owner.exact_reap_receipt().ok_or(BackendError::Revoked),
+            Err(BackendError::TransportFailure) => {}
+            Err(error) => return Err(error),
+        }
+        wait_for_release_child_cleanup(|| {
+            let still_owned = self.quarantine.iter().any(|entry| {
+                entry
+                    .application_surface_reap_signal
+                    .as_ref()
+                    .is_some_and(|signal| std::sync::Arc::ptr_eq(signal, &owner.exact_reap_signal))
+            });
+            if !still_owned {
+                return LoginCleanupPoll::Unknown;
+            }
+            let _ = self.poll(&mut revoke);
+            if owner.exact_reap_receipt().is_some() {
+                LoginCleanupPoll::Complete
+            } else {
+                LoginCleanupPoll::Pending
+            }
+        });
+        owner
+            .exact_reap_receipt()
+            .ok_or(BackendError::TransportFailure)
+    }
+
     /// A Desktop revoke can be followed by exact C3 cleanup using the token
     /// retained with the app channel. Reused PIDs, records, or stale C3
     /// generations cannot select another child.

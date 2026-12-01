@@ -101,6 +101,20 @@ pub(super) fn wait_for_login_cleanup_until(
     }
 }
 
+/// Allow a signaled child time to exit while its original owner retains the
+/// process handle, record and lease.
+pub(super) fn wait_for_release_child_cleanup(
+    poll_cleanup: impl FnMut() -> LoginCleanupPoll,
+) -> LoginCleanupWait {
+    use std::time::Duration;
+
+    wait_for_login_cleanup_until(
+        Instant::now() + Duration::from_secs(3),
+        poll_cleanup,
+        |remaining| std::thread::park_timeout(remaining.min(Duration::from_millis(10))),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

@@ -63,6 +63,9 @@ pub(super) fn run(
             .next_console_key_timeout(Duration::from_millis(50))
             .map_err(|_| BackendError::Unavailable)?;
         let Some(input) = input else { continue };
+        if !login_live() || !matches!(boot.poll_task24_required_identity_exit(), Ok(false)) {
+            return Err(BackendError::Revoked);
+        }
         desktop
             .with_live_session_effect(|_| ())
             .map_err(|_| BackendError::Revoked)?;
@@ -102,6 +105,10 @@ pub(super) fn run(
                         ));
                     }
                     _ => fence(children, ()),
+                }
+                if !login_live() || !matches!(boot.poll_task24_required_identity_exit(), Ok(false))
+                {
+                    return Err(BackendError::Revoked);
                 }
                 desktop
                     .with_live_session_effect(|_| ())
@@ -216,8 +223,26 @@ fn launch(
         Duration::from_secs(3),
         Duration::from_millis(10),
         || !login_live(),
-    )?;
-    let (owner, pidfd, stream) = handoff.into_parts();
+    );
+    let (owner, pidfd, stream) = match handoff {
+        Ok(handoff) => handoff.into_parts(),
+        Err(error) => {
+            use super::task24_login_cancellation::{
+                wait_for_release_child_cleanup, LoginCleanupPoll,
+            };
+            if children.active_len() != 0 {
+                wait_for_release_child_cleanup(|| {
+                    let _ = children.shutdown(revoke_login_record);
+                    if children.active_len() == 0 {
+                        LoginCleanupPoll::Complete
+                    } else {
+                        LoginCleanupPoll::Pending
+                    }
+                });
+            }
+            return Err(error);
+        }
+    };
     let observer = match stream.try_clone().and_then(|observer| {
         observer.set_read_timeout(Some(Duration::from_secs(1)))?;
         observer.set_write_timeout(Some(Duration::from_secs(1)))?;
@@ -225,7 +250,7 @@ fn launch(
     }) {
         Ok(observer) => observer,
         Err(_) => {
-            let _ = children.terminate_exact_application_surface(&owner, revoke_login_record);
+            let _ = children.reap_application_surface_for_release(&owner, revoke_login_record);
             return Err(BackendError::TransportFailure);
         }
     };
@@ -239,7 +264,7 @@ fn launch(
         Ok(surface) => surface,
         Err(failure) => {
             let _ =
-                children.terminate_exact_application_surface(&failure.owner, revoke_login_record);
+                children.reap_application_surface_for_release(&failure.owner, revoke_login_record);
             return Err(BackendError::IdentityRejected);
         }
     };
@@ -395,11 +420,7 @@ fn revoke_and_reap(
     revoke_surface: &mut dyn FnMut() -> Result<(), BackendError>,
 ) -> Result<C3ApplicationExactReapReceipt<LaunchRecord>, BackendError> {
     revoke_surface()?;
-    if let Some(receipt) = owner.exact_reap_receipt() {
-        return Ok(receipt);
-    }
-    children.terminate_exact_application_surface(owner, revoke_login_record)?;
-    owner.exact_reap_receipt().ok_or(BackendError::Revoked)
+    children.reap_application_surface_for_release(owner, revoke_login_record)
 }
 
 fn retire_surface(
