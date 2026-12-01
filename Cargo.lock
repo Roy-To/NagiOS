@@ -537,10 +537,22 @@ name = "nagi-files"
 version = "0.1.0"
 dependencies = [
  "cap-std",
+ "nagi-abi",
  "nagi-desktop-surface-contract",
+ "nagi-files-inherited-fd",
  "nagi-identity-session",
  "nagi-profile-volume-notes-owner",
  "nagi-ui",
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nagi-files-inherited-fd"
+version = "0.1.0"
+dependencies = [
+ "libc",
  "rustix",
 ]
 
@@ -621,6 +633,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "sha2",
+ "zeroize",
 ]
 
 [[package]]
@@ -1258,6 +1271,12 @@ dependencies = [
  "syn 3.0.6",
  "synstructure",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
 
 [[package]]
 name = "zerotrie"

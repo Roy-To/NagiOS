@@ -1829,8 +1829,11 @@ pub(crate) use linux_init::VerifiedDataRoot;
 #[cfg(all(
     test,
     target_os = "linux",
+    target_arch = "x86_64",
     linux_task24_owner_co_location,
-    not(nagi_release_build)
+    feature = "desktop-login",
+    not(linux_dev_preview_smoke),
+    any(linux_task24_initial_login_runtime, nagi_release_build)
 ))]
 pub(crate) use linux_init::pid1_live_peer_supplier as supplier_root;
 

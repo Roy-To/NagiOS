@@ -63,7 +63,7 @@ consent-dialog = ["m10-desktop"]
 consent-dialog-acceptance = ["consent-dialog"]
 # ADR 0063: first-run owner account and lock-screen sign-in before the
 # desktop and its readiness report.
-desktop-login = ["m10-desktop", "m19-runtime"]
+desktop-login = ["m10-desktop", "m19-runtime", "dep:nagi-desktop-surface-contract"]
 desktop-login-acceptance = ["desktop-login"]
 # ADR 0069: route normal Files panel searches through one signed product client.
 m19-files-search-production = ["desktop-login", "consent-dialog", "dep:nagi-search-ipc"]

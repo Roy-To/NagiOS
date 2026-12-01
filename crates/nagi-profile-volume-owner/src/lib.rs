@@ -50,6 +50,16 @@ pub const USER_FILES_APP_GID: u32 = 65_532;
 pub const NOTES_APP_UID: u32 = 65_531;
 pub const NOTES_APP_GID: u32 = 65_531;
 
+/// Linux identity assigned by C3 to the isolated Settings application.
+pub const SETTINGS_APP_ID: &str = "org.nagi.settings";
+pub const SETTINGS_APP_UID: u32 = 65_530;
+pub const SETTINGS_APP_GID: u32 = 65_530;
+
+/// Linux identity assigned by C3 to the isolated Calendar application.
+pub const CALENDAR_APP_ID: &str = "org.nagi.calendar";
+pub const CALENDAR_APP_UID: u32 = 65_529;
+pub const CALENDAR_APP_GID: u32 = 65_529;
+
 /// Current terminal or live state of the startup attachment owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProfileVolumeNotesOwnerStatus {
@@ -285,6 +295,22 @@ impl ProfileVolumeAppOwner {
         Ok(ProfileVolumeNotesAppProcessRoot(Arc::clone(
             &bundle.attachment,
         )))
+    }
+
+    /// Issue the Settings or Calendar process root from this exact verified
+    /// profile attachment. Notes retains its dedicated root type and format.
+    #[cfg(target_os = "linux")]
+    pub fn issue_profile_app_process_root(
+        &self,
+    ) -> Result<ProfileVolumeAppProcessRoot, ProfileVolumeNotesOwnerError> {
+        if !matches!(
+            self.kind,
+            AppStorageKind::Settings | AppStorageKind::Calendar
+        ) {
+            return Err(ProfileVolumeNotesOwnerError::ForeignAttachment);
+        }
+        let bundle = self.issue_active_attachment()?;
+        Ok(ProfileVolumeAppProcessRoot(Arc::clone(&bundle.attachment)))
     }
 
     fn issue_active_attachment(
@@ -588,8 +614,7 @@ impl ProfileVolumeNotesBundle {
         self.with_duplicated_object_directory(|directory| directory)
     }
 
-    // Used only by the Files process launch handoff and descriptor tests.
-    #[cfg(any(target_os = "linux", test))]
+    // Internal FD handoff for owner-scoped providers and process roots.
     fn with_duplicated_object_directory<R>(
         &self,
         operation: impl FnOnce(OwnedFd) -> R,
@@ -712,6 +737,91 @@ impl ProfileVolumeNotesAppProcessRoot {
             .app_process_directory
             .as_ref()
             .ok_or(ProfileVolumeNotesOwnerError::Unavailable)?;
+        fcntl_dupfd_cloexec(directory, 0).map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)
+    }
+}
+
+/// Owner-issued process root for the canonical Settings or Calendar app.
+/// The attached AppStorageKind selects both the root namespace and AppId.
+#[cfg(target_os = "linux")]
+pub struct ProfileVolumeAppProcessRoot(Arc<VerifiedProfileVolumeAttachment>);
+
+#[cfg(target_os = "linux")]
+impl ProfileVolumeAppProcessRoot {
+    pub fn kind(&self) -> AppStorageKind {
+        self.0.kind
+    }
+
+    pub fn validate_scope(
+        &self,
+        principal: &str,
+        profile: &str,
+        selected_data: impl std::os::fd::AsFd,
+        mount_id: u64,
+    ) -> Result<(), ProfileVolumeNotesOwnerError> {
+        if principal != self.0.principal_id {
+            return Err(ProfileVolumeNotesOwnerError::CallerMismatch);
+        }
+        if profile != self.0.profile_id {
+            return Err(ProfileVolumeNotesOwnerError::ProfileMismatch);
+        }
+        if !matches!(
+            self.0.kind,
+            AppStorageKind::Settings | AppStorageKind::Calendar
+        ) {
+            return Err(ProfileVolumeNotesOwnerError::ForeignAttachment);
+        }
+        let lifecycle = self.0.lifecycle()?;
+        if lifecycle.status != AttachmentStatus::Active {
+            return Err(attachment_status_error(lifecycle.status));
+        }
+        let directory = self
+            .0
+            .app_process_directory
+            .as_ref()
+            .ok_or(ProfileVolumeNotesOwnerError::Unavailable)?;
+        linux_data::require_same_mount(&selected_data, mount_id)
+            .and_then(|()| linux_data::require_same_mount(directory, mount_id))
+            .map_err(|_| ProfileVolumeNotesOwnerError::ForeignAttachment)
+    }
+
+    /// Duplicate the one canonical process root selected by this attachment.
+    /// Callers cannot supply a path, UID, GID, or arbitrary AppId.
+    #[doc(hidden)]
+    pub fn duplicate_directory_for_app_process(
+        &self,
+        app_id: &nagi_model::AppId,
+    ) -> Result<OwnedFd, ProfileVolumeNotesOwnerError> {
+        let (expected_app_id, uid, gid) = match self.0.kind {
+            AppStorageKind::Settings => (
+                nagi_model::AppId::from_identifier(SETTINGS_APP_ID.as_bytes()),
+                SETTINGS_APP_UID,
+                SETTINGS_APP_GID,
+            ),
+            AppStorageKind::Calendar => (
+                nagi_model::AppId::from_identifier(CALENDAR_APP_ID.as_bytes()),
+                CALENDAR_APP_UID,
+                CALENDAR_APP_GID,
+            ),
+            _ => return Err(ProfileVolumeNotesOwnerError::ForeignAttachment),
+        };
+        if app_id != &expected_app_id {
+            return Err(ProfileVolumeNotesOwnerError::ForeignAttachment);
+        }
+        let lifecycle = self.0.lifecycle()?;
+        if lifecycle.status != AttachmentStatus::Active {
+            return Err(attachment_status_error(lifecycle.status));
+        }
+        let directory = self
+            .0
+            .app_process_directory
+            .as_ref()
+            .ok_or(ProfileVolumeNotesOwnerError::Unavailable)?;
+        let metadata =
+            rustix::fs::fstat(directory).map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?;
+        if metadata.st_uid != uid || metadata.st_gid != gid || metadata.st_mode & 0o777 != 0o700 {
+            return Err(ProfileVolumeNotesOwnerError::ForeignAttachment);
+        }
         fcntl_dupfd_cloexec(directory, 0).map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)
     }
 }
@@ -940,6 +1050,16 @@ mod tests {
         profile_id: &str,
     ) -> Result<ProfileVolumeNotesBundle, ProfileVolumeNotesOwnerError> {
         owner.issue_for_claims("principal_notes_owner_test", profile_id)
+    }
+
+    #[test]
+    fn settings_and_calendar_process_identities_match_c3_assignment() {
+        assert_eq!(SETTINGS_APP_ID, "org.nagi.settings");
+        assert_eq!((SETTINGS_APP_UID, SETTINGS_APP_GID), (65_530, 65_530));
+        assert_eq!(CALENDAR_APP_ID, "org.nagi.calendar");
+        assert_eq!((CALENDAR_APP_UID, CALENDAR_APP_GID), (65_529, 65_529));
+        assert_ne!(SETTINGS_APP_UID, CALENDAR_APP_UID);
+        assert_ne!(SETTINGS_APP_GID, CALENDAR_APP_GID);
     }
 
     #[cfg(target_os = "linux")]

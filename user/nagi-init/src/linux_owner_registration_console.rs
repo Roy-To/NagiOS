@@ -100,7 +100,14 @@ impl Framebuffer {
     fn open() -> io::Result<Self> {
         let device = OpenOptions::new()
             .write(true)
-            .custom_flags(O_NOFOLLOW)
+            .custom_flags(
+                O_NOFOLLOW
+                    | if cfg!(nagi_release_build) {
+                        libc::O_NONBLOCK
+                    } else {
+                        0
+                    },
+            )
             .open("/dev/fb0")?;
         let metadata = device.metadata()?;
         if !metadata.file_type().is_char_device() || metadata.uid() != 0 {
@@ -166,20 +173,68 @@ impl Framebuffer {
     }
 
     fn present(&mut self, pixels: &[u32]) -> io::Result<()> {
+        Self::write_rows(
+            pixels,
+            self.width,
+            self.height,
+            self.stride,
+            self.swap_red_blue,
+            |offset, row| {
+                self.device.seek(SeekFrom::Start(offset))?;
+                self.device.write_all(row)
+            },
+        )?;
+        self.device.flush()
+    }
+
+    #[cfg(nagi_release_build)]
+    fn present_session_frame(&self, pixels: &[u32]) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        use std::time::{Duration, Instant};
+
+        let deadline = Instant::now() + Duration::from_millis(100);
+        Self::write_rows(
+            pixels,
+            self.width,
+            self.height,
+            self.stride,
+            self.swap_red_blue,
+            |offset, row| {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
+                // One attempt per row. Do not wait for output readiness,
+                // retry a short write or flush under the C1 lease.
+                if self.device.write_at(row, offset)? != row.len() {
+                    return Err(io::Error::from(io::ErrorKind::WriteZero));
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn write_rows(
+        pixels: &[u32],
+        device_width: usize,
+        device_height: usize,
+        stride: u64,
+        swap_red_blue: bool,
+        mut write_row: impl FnMut(u64, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
         let encode = |pixel: u32| {
             let mut channels = pixel.to_le_bytes();
-            if self.swap_red_blue {
+            if swap_red_blue {
                 channels.swap(0, 2);
             }
             channels
         };
         let width = SURFACE_WIDTH as usize;
         let height = SURFACE_HEIGHT as usize;
-        let left = (self.width - width) / 2;
-        let top = (self.height - height) / 2;
-        let background = encode(pixels[0]).repeat(self.width);
+        let left = (device_width - width) / 2;
+        let top = (device_height - height) / 2;
+        let background = encode(pixels[0]).repeat(device_width);
         let mut row = background.clone();
-        for y in 0..self.height {
+        for y in 0..device_height {
             let bytes = if (top..top + height).contains(&y) {
                 let source = &pixels[(y - top) * width..(y - top + 1) * width];
                 for (dest, &pixel) in row[left * 4..(left + width) * 4]
@@ -192,10 +247,9 @@ impl Framebuffer {
             } else {
                 &background
             };
-            self.device.seek(SeekFrom::Start(y as u64 * self.stride))?;
-            self.device.write_all(bytes)?;
+            write_row(y as u64 * stride, bytes)?;
         }
-        self.device.flush()
+        Ok(())
     }
 }
 
@@ -280,6 +334,13 @@ pub(super) struct ConsoleKey {
     pub(super) monotonic_ns: Option<u64>,
 }
 
+#[cfg(nagi_release_build)]
+pub(super) enum DesktopInput {
+    Idle,
+    Key(InputEvent),
+    SyncLost,
+}
+
 #[derive(Debug)]
 pub(super) struct KeyboardEventsLost;
 
@@ -356,6 +417,22 @@ impl BootOwnerConsole {
         self.frame_presented.store(false, Ordering::Release);
         render(&mut crate::ui::Painter::new(&mut self.pixels));
         self.framebuffer.present(&self.pixels)?;
+        self.frame_presented.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(super) fn prepare_session_frame(
+        &mut self,
+        render: impl FnOnce(&mut crate::ui::Painter<'_>),
+    ) {
+        render(&mut crate::ui::Painter::new(&mut self.pixels));
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(super) fn commit_session_frame(&mut self) -> io::Result<()> {
+        self.frame_presented.store(false, Ordering::Release);
+        self.framebuffer.present_session_frame(&self.pixels)?;
         self.frame_presented.store(true, Ordering::Release);
         Ok(())
     }
@@ -472,6 +549,29 @@ impl BootOwnerConsole {
         self.read_key_event()
     }
 
+    #[cfg(all(
+        nagi_release_build,
+        linux_task24_owner_co_location,
+        linux_task24_initial_login_runtime
+    ))]
+    pub(super) fn next_desktop_input(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> io::Result<DesktopInput> {
+        match self.next_console_key_timeout(timeout) {
+            Ok(Some(key)) => Ok(DesktopInput::Key(key.event)),
+            Ok(None) => Ok(DesktopInput::Idle),
+            Err(error)
+                if error
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<KeyboardEventsLost>()) =>
+            {
+                Ok(DesktopInput::SyncLost)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub(super) fn run_registration<SaveAccount, E>(
         &mut self,
         mut screen: LinuxOwnerRegistration<SaveAccount>,
@@ -541,9 +641,11 @@ impl BootOwnerConsole {
         mut poll_required_identity_exit: impl FnMut() -> io::Result<bool>,
     ) -> io::Result<UnlockInputOutcome> {
         use super::{poll_task24_input, Task24InputPoll};
+        #[cfg(not(nagi_release_build))]
         super::log_pid1_stderr(format_args!("NAGI_DEV_TASK24_UNLOCK_WAITING_FOR_INPUT"));
         loop {
             if screen.tick() {
+                #[cfg(not(nagi_release_build))]
                 super::log_pid1_stderr(format_args!("NAGI_DEV_TASK24_LOGIN_RETRY_ALLOWED"));
                 self.present_unlock(screen)?;
             }
@@ -592,6 +694,7 @@ impl BootOwnerConsole {
 
     /// The authenticated desktop and Supervisor still own the consent
     /// request, its Session, and recording its answer.
+    #[cfg(not(nagi_release_build))]
     pub(super) fn wait_for_consent(
         &mut self,
         dialog: &mut crate::consent_dialog::ConsentDialog,
@@ -681,6 +784,28 @@ mod tests {
     use std::cell::Cell;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn framebuffer_rows_keep_the_stride_and_stop_on_failed_commit() {
+        let width = SURFACE_WIDTH as usize;
+        let height = SURFACE_HEIGHT as usize;
+        let stride = (width as u64 + 2) * 4;
+        let pixels = vec![0x123456; width * height];
+        let mut offsets = Vec::new();
+        let result =
+            Framebuffer::write_rows(&pixels, width, height, stride, true, |offset, row| {
+                offsets.push(offset);
+                assert_eq!(row.len(), width * 4);
+                assert_eq!(&row[..4], &[0x12, 0x34, 0x56, 0]);
+                if offset == stride {
+                    Err(io::Error::from(io::ErrorKind::TimedOut))
+                } else {
+                    Ok(())
+                }
+            });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(offsets, [0, stride]);
+    }
 
     #[test]
     fn registration_clears_input_after_syn_dropped_and_accepts_fresh_submission() {
