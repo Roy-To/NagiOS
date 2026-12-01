@@ -22,6 +22,9 @@ use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
+#[path = "linux_release_desktop_worker.rs"]
+mod worker;
+
 type AppLifecycle = ProcessLifecycle<LinuxProcessOs, ServiceId, LaunchRecord>;
 
 pub(super) fn run(
@@ -210,41 +213,50 @@ fn launch(
     let (server, mut reaper) = match surface.into_io_worker_parts() {
         Ok(parts) => parts,
         Err((mut surface, _)) => {
-            if surface.server_mut().revoke().is_err() {
+            clear_surface_view(console);
+            // The server never left Desktop ownership. Revoke it directly
+            // before asking C3 to reap its child.
+            let binding = surface.owner_binding().clone();
+            if surface.server_mut().revoke().is_err()
+                || require_exact_reap(children, surface.c3_owner()).is_err()
+                || surface.server_mut().confirm_exact_reap(&binding).is_err()
+            {
                 fence(children, surface);
             }
-            let _ = children
-                .terminate_exact_application_surface(surface.c3_owner(), revoke_login_record);
             return Err(BackendError::TransportFailure);
         }
     };
     if !initialized {
-        let mut server = server;
-        if reaper.cancel_pending_io().is_err()
-            || retire_surface(children, &mut reaper, &mut server).is_err()
-        {
-            fence(children, (reaper, server));
-        }
+        clear_surface_view(console);
+        retire_before_worker(children, reaper, server);
         return Err(BackendError::TransportFailure);
     }
     let (input_tx, inputs) = mpsc::sync_channel(16);
     let (frames, frame_rx) = mpsc::sync_channel(1);
     let (returned, returned_rx) = mpsc::sync_channel(1);
-    let worker = match std::thread::Builder::new()
-        .name("nagi-app-surface".into())
-        .spawn(move || {
-            let _ = returned.send(surface_worker(
-                server,
-                observer,
-                &worker_session,
-                inputs,
-                frames,
-            ));
-        }) {
+    let worker = match worker::start_with_input(server, |start| {
+        std::thread::Builder::new()
+            .name("nagi-app-surface".into())
+            .spawn(move || {
+                if let Ok(server) = start.recv() {
+                    let _ = returned.send(surface_worker(
+                        server,
+                        observer,
+                        &worker_session,
+                        inputs,
+                        frames,
+                    ));
+                }
+            })
+    }) {
         Ok(worker) => worker,
-        Err(_) => {
-            let _ = reaper.cancel_pending_io();
-            fence(children, reaper);
+        Err((server, worker)) => {
+            clear_surface_view(console);
+            if worker.is_some_and(|worker| worker.join().is_err()) {
+                fence(children, (reaper, server));
+            }
+            retire_before_worker(children, reaper, server);
+            return Err(BackendError::TransportFailure);
         }
     };
     let first_frame_deadline = Instant::now() + Duration::from_secs(3);
@@ -288,17 +300,7 @@ fn launch(
     }
 
     // Discard cached presentation before waiting on the child or worker.
-    let _ = console.present(|painter| {
-        painter.fill(
-            crate::ui::Rect::new(
-                0,
-                0,
-                libnagi::SURFACE_WIDTH as i32,
-                libnagi::SURFACE_HEIGHT as i32,
-            ),
-            0,
-        )
-    });
+    clear_surface_view(console);
     if reaper.cancel_pending_io().is_err() {
         fence(children, (reaper, worker_return, worker));
     }
@@ -322,12 +324,57 @@ fn launch(
     }
 }
 
+fn clear_surface_view(console: &mut BootOwnerConsole) {
+    let _ = console.present(|painter| {
+        painter.fill(
+            crate::ui::Rect::new(
+                0,
+                0,
+                libnagi::SURFACE_WIDTH as i32,
+                libnagi::SURFACE_HEIGHT as i32,
+            ),
+            0,
+        )
+    });
+}
+
+type SurfaceReaper = C2DesktopSurfaceReaper<
+    C3ApplicationProcessIdentity<LaunchRecord>,
+    nagi_init_spawn_contract::SpawnedProcessPidfd,
+>;
+
+fn retire_before_worker(
+    children: &mut AppLifecycle,
+    mut reaper: SurfaceReaper,
+    mut server: SurfaceServer,
+) {
+    if reaper.cancel_pending_io().is_err()
+        || retire_surface(children, &mut reaper, &mut server).is_err()
+    {
+        fence(children, (reaper, server));
+    }
+}
+
+fn require_exact_reap(
+    children: &mut AppLifecycle,
+    owner: &C3ApplicationProcessIdentity<LaunchRecord>,
+) -> Result<(), BackendError> {
+    if owner.exact_reap_receipt().is_none() {
+        children.terminate_exact_application_surface(owner, revoke_login_record)?;
+    }
+    let receipt = owner.exact_reap_receipt().ok_or(BackendError::Revoked)?;
+    if receipt.process_id != owner.process_id()
+        || receipt.process_generation != owner.process_generation()
+        || &receipt.launch_record != owner.launch_record()
+    {
+        return Err(BackendError::Revoked);
+    }
+    Ok(())
+}
+
 fn retire_surface(
     children: &mut AppLifecycle,
-    reaper: &mut C2DesktopSurfaceReaper<
-        C3ApplicationProcessIdentity<LaunchRecord>,
-        nagi_init_spawn_contract::SpawnedProcessPidfd,
-    >,
+    reaper: &mut SurfaceReaper,
     server: &mut SurfaceServer,
 ) -> Result<(), BackendError> {
     reaper
@@ -335,13 +382,7 @@ fn retire_surface(
             server,
             |owner, revoke| {
                 revoke()?;
-                if owner.exact_reap_receipt().is_none() {
-                    children.terminate_exact_application_surface(owner, revoke_login_record)?;
-                }
-                owner
-                    .exact_reap_receipt()
-                    .map(|_| ())
-                    .ok_or(BackendError::Revoked)
+                require_exact_reap(children, owner)
             },
             |_| BackendError::TransportFailure,
         )
