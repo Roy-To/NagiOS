@@ -461,6 +461,30 @@ mod tests {
     }
 
     #[test]
+    fn split_cancel_reports_closed_to_input_and_frame_adapters() {
+        let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
+        let _server = initialized_server(desktop_stream);
+        let mut adapter = NotesSurfaceAdapter::new(app_stream, client_config()).unwrap();
+        adapter.initialize().unwrap();
+        let (mut frames, mut input, cancel) = adapter.into_split().unwrap();
+
+        cancel.cancel().unwrap();
+
+        assert!(matches!(
+            input.receive_input_event(),
+            Err(NotesSurfaceError::Closed)
+        ));
+        assert!(matches!(
+            frames.present_frame(NotesRgbaFrame {
+                width: 1,
+                height: 1,
+                pixels: &[0; 4],
+            }),
+            Err(NotesSurfaceError::Closed)
+        ));
+    }
+
+    #[test]
     fn input_error_after_cancel_is_reported_as_closed() {
         use std::io::Write;
         use std::net::Shutdown;
