@@ -541,9 +541,11 @@ impl BootOwnerConsole {
         mut poll_required_identity_exit: impl FnMut() -> io::Result<bool>,
     ) -> io::Result<UnlockInputOutcome> {
         use super::{poll_task24_input, Task24InputPoll};
+        #[cfg(not(nagi_release_build))]
         super::log_pid1_stderr(format_args!("NAGI_DEV_TASK24_UNLOCK_WAITING_FOR_INPUT"));
         loop {
             if screen.tick() {
+                #[cfg(not(nagi_release_build))]
                 super::log_pid1_stderr(format_args!("NAGI_DEV_TASK24_LOGIN_RETRY_ALLOWED"));
                 self.present_unlock(screen)?;
             }
@@ -592,6 +594,7 @@ impl BootOwnerConsole {
 
     /// The authenticated desktop and Supervisor still own the consent
     /// request, its Session, and recording its answer.
+    #[cfg(not(nagi_release_build))]
     pub(super) fn wait_for_consent(
         &mut self,
         dialog: &mut crate::consent_dialog::ConsentDialog,

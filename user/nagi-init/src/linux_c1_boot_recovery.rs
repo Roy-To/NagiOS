@@ -287,19 +287,39 @@ impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
         .map_err(BootIdentityRecoveryError::Recovery)
     }
 
+    #[cfg(all(
+        nagi_release_build,
+        linux_boot_owner_registration,
+        feature = "desktop-login"
+    ))]
+    pub(in crate::linux_init) fn release_owner_login_name(
+        &mut self,
+        console: &mut super::super::linux_owner_registration_console::BootOwnerConsole,
+    ) -> io::Result<Vec<u8>> {
+        use nagi_linux_account_verifier::OwnerAccountSaveError;
+        match self.verifier.require_unprovisioned_private_directory() {
+            Ok(()) => self.run_owner_registration(console)?,
+            Err(OwnerAccountSaveError::AlreadyExists) => {}
+            Err(error) => return Err(io::Error::other(format!("{error:?}"))),
+        }
+        self.verifier
+            .owner_login_name()
+            .map_err(|_| io::Error::other("owner account unavailable"))
+    }
+
     pub(in crate::linux_init) fn system_locale(&self) -> nagi_localization::Locale {
         pre_login_locale(&self.verifier)
     }
 
-    #[cfg(all(
-        linux_boot_owner_registration,
-        feature = "desktop-login",
-        not(nagi_release_build)
-    ))]
+    #[cfg(all(linux_boot_owner_registration, feature = "desktop-login"))]
     pub(in crate::linux_init) fn run_owner_registration(
         &mut self,
         console: &mut super::super::linux_owner_registration_console::BootOwnerConsole,
     ) -> io::Result<()> {
+        #[cfg(nagi_release_build)]
+        let label = "nagi-init: owner registration denied";
+        #[cfg(not(nagi_release_build))]
+        let label = "NAGI_DEV_OWNER_REGISTRATION_DENIED";
         let Self {
             boot,
             verifier,
@@ -317,7 +337,7 @@ impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
                     .enter_system_service_runtime_admission(handoff, boot.recovery_scope())
                     .inspect_err(|_| {
                         super::super::log_pid1_stderr(format_args!(
-                            "NAGI_DEV_OWNER_REGISTRATION_DENIED stage=c1-admission"
+                            "{label} stage=c1-admission"
                         ));
                     })
                     .map_err(|_| io::Error::other("owner registration admission denied"))?;
@@ -325,7 +345,7 @@ impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
                 let claim = correlated_c3_claim(boot, scope, admission.operation_identity())
                     .inspect_err(|_| {
                         super::super::log_pid1_stderr(format_args!(
-                            "NAGI_DEV_OWNER_REGISTRATION_DENIED stage=c1-c3-correlation"
+                            "{label} stage=c1-c3-correlation"
                         ));
                     })?;
                 let (binding, current_receipt) = boot
@@ -341,21 +361,21 @@ impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
                         .inspect_err(|error| {
                             // The C1 provisioning error is an enum with no account data.
                             super::super::log_pid1_stderr(format_args!(
-                                "NAGI_DEV_OWNER_REGISTRATION_DENIED stage=c1-provision error={error:?}"
+                                "{label} stage=c1-provision error={error:?}"
                             ));
                         })
                         .map_err(|_| io::Error::other("C1 owner provisioning denied"))
                     })
                     .inspect_err(|error| {
                         super::super::log_pid1_stderr(format_args!(
-                            "NAGI_DEV_OWNER_REGISTRATION_DENIED stage=c3-continuation kind={}",
+                            "{label} stage=c3-continuation kind={}",
                             error.kind()
                         ));
                     })?;
                 require_correlated_live_receipt(scope, claim, &current_receipt).inspect_err(
                     |_| {
                         super::super::log_pid1_stderr(format_args!(
-                            "NAGI_DEV_OWNER_REGISTRATION_DENIED stage=c3-receipt"
+                            "{label} stage=c3-receipt"
                         ));
                     },
                 )?;
@@ -393,21 +413,15 @@ impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
                         "account-store"
                     }
                 };
-                super::super::log_pid1_stderr(format_args!(
-                    "NAGI_DEV_OWNER_REGISTRATION_DENIED stage={stage}"
-                ));
+                super::super::log_pid1_stderr(format_args!("{label} stage={stage}"));
                 io::Error::other("owner registration failed")
             })
     }
 }
 
-#[cfg(all(
-    linux_task24_owner_co_location,
-    linux_task24_initial_login_runtime,
-    not(nagi_release_build)
-))]
+#[cfg(all(linux_task24_owner_co_location, linux_task24_initial_login_runtime))]
 impl AuthenticatedBootService<'_> {
-    fn poll_task24_required_identity_exit(&self) -> io::Result<bool> {
+    pub(in crate::linux_init) fn poll_task24_required_identity_exit(&self) -> io::Result<bool> {
         let result = match self.owner.c3.poll() {
             Ok(None) => self.proof.with_live_authority_effect(|| false),
             Ok(Some(crate::linux_init::LifecycleEvent::ServiceExited {
@@ -415,6 +429,7 @@ impl AuthenticatedBootService<'_> {
                 status,
                 required: true,
             })) => {
+                #[cfg(not(nagi_release_build))]
                 crate::linux_init::log_pid1_stderr(format_args!(
                     "NAGI_DEV_TASK24_REQUIRED_IDENTITY_EXIT status={status:?} service={service}"
                 ));
@@ -426,6 +441,7 @@ impl AuthenticatedBootService<'_> {
             Err(error) => Err(error),
         };
         result.inspect_err(|_| {
+            #[cfg(not(nagi_release_build))]
             crate::linux_init::log_pid1_stderr(format_args!(
                 "NAGI_DEV_TASK24_REQUIRED_IDENTITY_MONITOR_UNAVAILABLE"
             ));

@@ -3,42 +3,32 @@
 //! package and the existing policy owners.
 
 use super::linux_boot_package_inputs::BootCatalogInputs;
-#[cfg(not(nagi_release_build))]
 use super::linux_c3_boot_launch::AuthenticatedBootService;
 use super::linux_c3_boot_launch::TASK24_IDENTITY_PACKAGE_ID;
-#[cfg(not(nagi_release_build))]
 use super::linux_owner_registration_console::BootConsentUiConnection;
 #[path = "linux_task24_identity_readiness_wire.rs"]
 mod wire;
 use self::wire::{
     challenge_for as readiness_challenge, BROKER_APP, CHALLENGE_BYTES, REQUEST_TYPE, RESPONSE_TYPE,
 };
-#[cfg(not(nagi_release_build))]
 use super::linux_x86_64_process::LinuxProcessOs;
 use super::pid1_live_peer_supplier;
-#[cfg(not(nagi_release_build))]
 use super::pid1_owned_launch_lease::{BoundLaunchLease, ExactChildLaunchLease};
-#[cfg(not(nagi_release_build))]
 use super::task24_login_cancellation::{
     classify_login_denial_after_cleanup, wait_for_login_cleanup_until, LoginCleanupPoll,
     LoginCleanupWait, VerifiedLoginCancellation,
 };
 use super::BackendError;
-#[cfg(not(nagi_release_build))]
 use super::{
     ExecutablePayload, LinuxExecutionIdentity, ProcessEndpointPolicy, ProcessLaunch,
     ProcessLifecycle,
 };
-#[cfg(not(nagi_release_build))]
 use super::{GateCommit, ProcessOs};
 use libnagi::launch::LaunchRecord;
-#[cfg(not(nagi_release_build))]
 use libnagi::launch::{AppManifest, GrantCheck, LaunchPlacement};
-#[cfg(not(nagi_release_build))]
 use nagi_init_package_provider::package_trust::{
     InstalledPackageBlobStore, PackageServiceGenerationLease, PackageServiceSessionOwner,
 };
-#[cfg(not(nagi_release_build))]
 use nagi_init_spawn_contract::SpawnedProcessIdentity;
 use nagi_sdk::app_contract::OrderingMetadata;
 use nagi_sdk::AppId;
@@ -49,7 +39,6 @@ use nagi_task37_receipt_supplier::service_effect::ServiceEffectOwnerId;
 use pid1_live_peer_supplier::pidfd_process_instance::{
     LinuxPidfdKernel, PidfdProcessInstanceAuthority,
 };
-#[cfg(not(nagi_release_build))]
 use pid1_live_peer_supplier::{LaunchRecordView, Pid1RunInstance, SupervisorLaunchAuthority};
 use pid1_live_peer_supplier::{
     PeerDenial, PendingSpawnOwnedEndpoint, Pid1EndpointOwnerRegistry, Pid1LivePeerDirectory,
@@ -59,7 +48,6 @@ use pid1_live_peer_supplier::{
 };
 use std::num::NonZeroU64;
 use std::sync::Mutex;
-#[cfg(not(nagi_release_build))]
 use std::time::{Duration, Instant};
 
 #[cfg(any(
@@ -67,9 +55,9 @@ use std::time::{Duration, Instant};
     all(nagi_release_build, feature = "desktop-login")
 ))]
 use super::linux_initial_login_c2::C1InitialLoginAuthority;
-#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
+#[cfg(linux_task24_initial_login_runtime)]
 use super::linux_initial_login_c2::C2InitialLogin;
-#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
+#[cfg(linux_task24_initial_login_runtime)]
 use super::linux_initial_login_owner::LinuxInitialLoginOwner;
 #[cfg(all(
     linux_task24_initial_login_runtime,
@@ -78,7 +66,7 @@ use super::linux_initial_login_owner::LinuxInitialLoginOwner;
     not(nagi_release_build)
 ))]
 use pid1_live_peer_supplier::Pid1CompletedServiceHandshakeOwner;
-#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
+#[cfg(linux_task24_initial_login_runtime)]
 use pid1_live_peer_supplier::SessionLease;
 
 #[cfg(all(
@@ -180,17 +168,100 @@ pub(super) mod identity_listener;
 const LOGIN_PACKAGE_ID: &[u8] = b"org.nagi.dev.task24-login";
 #[cfg(not(nagi_release_build))]
 const LOGIN_PACKAGE_ENTRY: &[u8] = b"task24-login.elf";
-#[cfg(not(nagi_release_build))]
+#[cfg(nagi_release_build)]
+const LOGIN_PACKAGE_ID: &[u8] = b"org.nagi.login";
+#[cfg(nagi_release_build)]
+const LOGIN_PACKAGE_ENTRY: &[u8] = b"login.elf";
 const LOGIN_OPERATION: &str = "initial-login";
-#[cfg(not(nagi_release_build))]
 const LOGIN_PAYLOAD: &str = "nagi.auth.initial-login@1";
 #[cfg(not(nagi_release_build))]
 const LOGIN_PACKAGE_PIN: &str =
     include_str!(concat!(env!("OUT_DIR"), "/linux-dev-login-package-sha256"));
 
-/// A development package selected by the init image and verified against
-/// the installed index using the signer from the authenticated boot catalog.
-#[cfg(not(nagi_release_build))]
+#[cfg(nagi_release_build)]
+pub(super) fn admit_release_login_package(
+    owner: &mut PackageServiceSessionOwner<'_>,
+    product_key: &[u8; 32],
+    system: &std::fs::File,
+    root: &std::fs::File,
+    owner_uid: u32,
+    installed: &super::LinuxInstalledPackagePersistence,
+) -> Result<(), BackendError> {
+    use nagi_init_package_provider::package_trust::PackageServiceSessionOwnerError;
+    use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
+    use std::io::Read;
+
+    let file = openat2(
+        system,
+        "login.xapp",
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    )
+    .map(std::fs::File::from)
+    .map_err(|_| BackendError::Unavailable)?;
+    if !file
+        .metadata()
+        .map_err(|_| BackendError::Unavailable)?
+        .is_file()
+    {
+        return Err(BackendError::IdentityRejected);
+    }
+    let limit = nagi_package::MAX_PACKAGE_BYTES;
+    let mut bytes = Vec::new();
+    file.take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| BackendError::Unavailable)?;
+    verify_release_login_package(&bytes, product_key)?;
+
+    match owner.read_installed_system_service_package(LOGIN_PACKAGE_ID, installed) {
+        Ok(current) if current == bytes => Ok(()),
+        Err(PackageServiceSessionOwnerError::NotInstalled) => {
+            let open_store = || {
+                let directory = root.try_clone().map_err(|_| BackendError::Unavailable)?;
+                super::LinuxInstalledPackagePersistence::from_trusted_directory(
+                    directory, owner_uid,
+                )
+                .map_err(|_| BackendError::Unavailable)
+            };
+            owner
+                .install_with_persistent_storage(
+                    &bytes,
+                    nagi_package::InstallPolicy {
+                        developer_mode: false,
+                        require_signature: true,
+                    },
+                    &mut open_store()?,
+                    &mut open_store()?,
+                )
+                .map_err(|_| BackendError::IdentityRejected)?;
+            Ok(())
+        }
+        _ => Err(BackendError::IdentityRejected),
+    }
+}
+
+#[cfg(nagi_release_build)]
+fn verify_release_login_package(bytes: &[u8], product_key: &[u8; 32]) -> Result<(), BackendError> {
+    let package =
+        nagi_package::PackageView::parse(bytes).map_err(|_| BackendError::IdentityRejected)?;
+    let expected = nagi_package::PackageManifest::parse(include_bytes!(
+        "../manifests/org.nagi.login.manifest"
+    ))
+    .map_err(|_| BackendError::IdentityRejected)?;
+    if !package.is_signed_by(product_key)
+        || package.manifest() != expected
+        || !package.resources().is_empty()
+        || !package.schemas().is_empty()
+    {
+        return Err(BackendError::IdentityRejected);
+    }
+    super::ExecutablePayload::from_package_executable(package.executable())
+        .map_err(|_| BackendError::IdentityRejected)?;
+    Ok(())
+}
+
+/// A boot-selected Login package with its exact installed generation retained.
 pub(super) struct VerifiedLoginChild<'owner> {
     executable: Box<[u8]>,
     manifest: AppManifest,
@@ -199,8 +270,8 @@ pub(super) struct VerifiedLoginChild<'owner> {
     generation: PackageServiceGenerationLease<'owner>,
 }
 
-#[cfg(not(nagi_release_build))]
 impl<'owner> VerifiedLoginChild<'owner> {
+    #[cfg(not(nagi_release_build))]
     pub(super) fn load(
         owner: &'owner PackageServiceSessionOwner<'owner>,
         blobs: &dyn InstalledPackageBlobStore,
@@ -211,15 +282,33 @@ impl<'owner> VerifiedLoginChild<'owner> {
         let bytes = owner
             .read_installed_system_service_package(LOGIN_PACKAGE_ID, blobs)
             .map_err(|_| BackendError::Unavailable)?;
-        let snapshot = owner
-            .capture_for_system_service(&bytes, LOGIN_PACKAGE_ID)
-            .map_err(|_| BackendError::IdentityRejected)?;
         use sha2::{Digest, Sha256};
         if format!("{:x}", Sha256::digest(&bytes)) != LOGIN_PACKAGE_PIN {
             return Err(BackendError::IdentityRejected);
         }
+        Self::bind(owner, &bytes).map(Some)
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(super) fn load_release(
+        owner: &'owner PackageServiceSessionOwner<'owner>,
+        blobs: &dyn InstalledPackageBlobStore,
+    ) -> Result<Self, BackendError> {
+        let bytes = owner
+            .read_installed_system_service_package(LOGIN_PACKAGE_ID, blobs)
+            .map_err(|_| BackendError::Unavailable)?;
+        Self::bind(owner, &bytes)
+    }
+
+    fn bind(
+        owner: &'owner PackageServiceSessionOwner<'owner>,
+        bytes: &[u8],
+    ) -> Result<Self, BackendError> {
+        let snapshot = owner
+            .capture_for_system_service(bytes, LOGIN_PACKAGE_ID)
+            .map_err(|_| BackendError::IdentityRejected)?;
         let package =
-            nagi_package::PackageView::parse(&bytes).map_err(|_| BackendError::IdentityRejected)?;
+            nagi_package::PackageView::parse(bytes).map_err(|_| BackendError::IdentityRejected)?;
         let signed = package.manifest();
         if signed.entry() != LOGIN_PACKAGE_ENTRY || signed.grants().next().is_some() {
             return Err(BackendError::IdentityRejected);
@@ -238,13 +327,13 @@ impl<'owner> VerifiedLoginChild<'owner> {
         let generation = owner
             .lease_for_system_service_dispatch(&snapshot)
             .map_err(|_| BackendError::IdentityRejected)?;
-        Ok(Some(Self {
+        Ok(Self {
             executable,
             manifest,
             trusted_manifest,
             owner,
             generation,
-        }))
+        })
     }
 
     pub(super) fn package_generation(&self) -> u64 {
@@ -252,7 +341,6 @@ impl<'owner> VerifiedLoginChild<'owner> {
     }
 }
 
-#[cfg(not(nagi_release_build))]
 impl TrustedInventory for VerifiedLoginChild<'_> {
     fn installed_manifest(&self, app_id: u64) -> Result<Option<TrustedManifest>, PeerDenial> {
         if app_id != self.generation.snapshot().app_id().0 {
@@ -299,10 +387,8 @@ impl TrustedInventory for VerifiedLoginChild<'_> {
     }
 }
 
-#[cfg(not(nagi_release_build))]
 pub(super) struct BootLoginSupervisor;
 
-#[cfg(not(nagi_release_build))]
 impl SupervisorLaunchAuthority for BootLoginSupervisor {
     type Record = LaunchRecord;
 
@@ -337,11 +423,9 @@ impl SupervisorLaunchAuthority for BootLoginSupervisor {
     }
 }
 
-#[cfg(not(nagi_release_build))]
 #[path = "../candidates/linux-broker-stage25/stage25/task24_gate_callsite.rs"]
 mod gate;
 
-#[cfg(not(nagi_release_build))]
 impl<R: LaunchRecordView> ExactChildLaunchLease<R> for Task24EndpointLaunchLease<R> {
     fn matches_spawn(&self, process: &SpawnedProcessIdentity, record: &R) -> bool {
         Task24EndpointLaunchLease::matches_spawn(self, process, record)
@@ -349,7 +433,6 @@ impl<R: LaunchRecordView> ExactChildLaunchLease<R> for Task24EndpointLaunchLease
 }
 
 pub(super) type LoginLease = Task24EndpointLaunchLease<LaunchRecord>;
-#[cfg(not(nagi_release_build))]
 pub(super) type LoginLifecycle =
     ProcessLifecycle<LinuxProcessOs, ServiceId, LaunchRecord, LoginLease>;
 
@@ -617,7 +700,6 @@ impl ServiceHandshakeProtocol for IdentityReadyProtocol {
 
 /// Pre-Session route from the recovered system-service binding and this
 /// exact C2 run. Only the first-checkout path can take its broker route.
-#[cfg(not(nagi_release_build))]
 pub(super) struct BootInitialLoginRoute {
     run: Pid1RunInstance,
     boot_binding: [u8; 32],
@@ -625,7 +707,6 @@ pub(super) struct BootInitialLoginRoute {
     route: TrustedNipcOperationRoute,
 }
 
-#[cfg(not(nagi_release_build))]
 impl BootInitialLoginRoute {
     pub(super) fn from_recovered_boot(
         boot: &AuthenticatedBootService<'_>,
@@ -695,13 +776,11 @@ impl BootInitialLoginRoute {
     }
 }
 
-#[cfg(not(nagi_release_build))]
 pub(super) struct EndpointOwners<'a> {
     pub(super) run: &'a BootLoginRun,
     pub(super) consent: &'a BootConsentUiConnection,
 }
 
-#[cfg(not(nagi_release_build))]
 impl EndpointOwners<'_> {
     fn retire(
         &self,
@@ -716,7 +795,6 @@ impl EndpointOwners<'_> {
     }
 }
 
-#[cfg(not(nagi_release_build))]
 fn revoke_login_record(pid: u32, launch: &LaunchRecord) -> Result<(), BackendError> {
     if crate::supervisor::record_exit_if_matches(pid, launch) {
         Ok(())
@@ -725,12 +803,10 @@ fn revoke_login_record(pid: u32, launch: &LaunchRecord) -> Result<(), BackendErr
     }
 }
 
-#[cfg(not(nagi_release_build))]
 pub(super) fn new_lifecycle() -> LoginLifecycle {
     LoginLifecycle::new_with_launch_lease(LinuxProcessOs)
 }
 
-#[cfg(not(nagi_release_build))]
 pub(super) struct LoginChildLaunch {
     pub(super) service: ServiceId,
     pub(super) credentials: LinuxExecutionIdentity,
@@ -750,6 +826,164 @@ pub(super) type BootLoginIssuer<'boot> = C1InitialLoginAuthority<
     nagi_identity_session::C1LinuxGuestProfileCleanupUnavailable,
     nagi_identity_session::LinuxIdentityEventSink,
 >;
+
+#[cfg(all(
+    nagi_release_build,
+    linux_task24_initial_login_runtime,
+    linux_boot_owner_registration
+))]
+pub(super) fn run_release_login(
+    boot: &AuthenticatedBootService<'_>,
+    mut recovered: super::linux_c3_boot_launch::linux_c1_boot_recovery::SelectedBootIdentityRuntime<
+        '_,
+        '_,
+    >,
+    package: &VerifiedLoginChild<'_>,
+    run: &BootLoginRun,
+) -> Result<(), BackendError> {
+    use super::linux_owner_registration_console::{
+        task24_input::RequestRoute, BootOwnerConsole, UnlockInputOutcome,
+    };
+    use std::io::Read;
+
+    let route = BootInitialLoginRoute::from_recovered_boot(boot, run)
+        .map_err(|_| BackendError::IdentityRejected)?;
+    if !route.matches(boot, run) {
+        return Err(BackendError::IdentityRejected);
+    }
+    let mut console = BootOwnerConsole::open().map_err(|_| BackendError::Unavailable)?;
+    let name = recovered
+        .release_owner_login_name(&mut console)
+        .map_err(|_| BackendError::Unavailable)?;
+    let mut unlock = crate::login_screen::LinuxOwnerUnlock::new(&name, recovered.system_locale());
+    console
+        .present_unlock(&unlock)
+        .map_err(|_| BackendError::Unavailable)?;
+    let consent = console
+        .consent_connection()
+        .map_err(|_| BackendError::Unavailable)?;
+    let owners = EndpointOwners {
+        run,
+        consent: &consent,
+    };
+    let mut request = [0; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut request))
+        .map_err(|_| BackendError::Unavailable)?;
+    let key = nagi_identity_session::IdempotencyKey::new(
+        request
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>(),
+    )
+    .map_err(|_| BackendError::ProtocolViolation)?;
+    let authority = recovered
+        .into_initial_login_authority(key, None)
+        .map_err(|_| BackendError::IdentityRejected)?;
+    unlock.resume_throttle(
+        authority
+            .login_failures()
+            .map_err(|_| BackendError::Unavailable)?,
+    );
+
+    let selection = LoginChildLaunch {
+        service: ServiceId::new("org.nagi.login").map_err(|_| BackendError::ProtocolViolation)?,
+        credentials: LinuxExecutionIdentity {
+            uid: 65_534,
+            gid: 65_534,
+        },
+        placement: LaunchPlacement {
+            app_session_id: nagi_model::AppSessionId(1),
+            node_id: nagi_model::NodeId(1),
+            workspace_id: None,
+        },
+    };
+    let mut lifecycle = new_lifecycle();
+    loop {
+        let input = console
+            .read_unlock(&mut unlock, || boot.poll_task24_required_identity_exit())
+            .map_err(|_| BackendError::Unavailable)?;
+        let UnlockInputOutcome::Submitted(submission) = input else {
+            return authority
+                .require_unattached()
+                .map_err(|_| BackendError::IdentityRejected);
+        };
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let wire = RequestRoute {
+            destination: route.destination,
+            request,
+        };
+        match start_verified_login(
+            &mut lifecycle,
+            &selection,
+            package,
+            &route,
+            &owners,
+            &authority,
+            |channel| submission.submit(channel, wire, deadline),
+            deadline,
+        ) {
+            Ok(attached) => {
+                if authority
+                    .with_ready_session(attached.lease, || Ok(()))
+                    .is_ok()
+                    && authority.reset_login_failures().is_ok()
+                {
+                    super::log_pid1_stderr(format_args!(
+                        "nagi-init: release Login Session attached"
+                    ));
+                    // The Desktop recipient must take this exact Session before
+                    // boot readiness is published. Retain the child meanwhile.
+                    while matches!(boot.poll_task24_required_identity_exit(), Ok(false))
+                        && authority
+                            .with_ready_session(attached.lease, || Ok(()))
+                            .is_ok()
+                        && matches!(
+                            lifecycle
+                                .poll_with_launch_lease(revoke_login_record, |lease, _| owners
+                                    .retire(lease)),
+                            Ok(None)
+                        )
+                    {
+                        std::thread::park_timeout(Duration::from_millis(100));
+                    }
+                }
+                let cleaned = lifecycle
+                    .shutdown_with_launch_lease(revoke_login_record, |lease, _| {
+                        owners.retire(lease)
+                    })
+                    .is_ok()
+                    && !run.instances.has_unresolved_cleanup().unwrap_or(true);
+                if cleaned {
+                    return Err(BackendError::Unavailable);
+                }
+                super::wait_in_pid1(move || {
+                    let _retained = (&attached, &authority, &lifecycle);
+                    super::wait_for_pid1_os_event();
+                });
+            }
+            Err(PeerDenial::AccountRejected | PeerDenial::AccountThrottled) => {
+                let failures = authority
+                    .login_failures()
+                    .map_err(|_| BackendError::Unavailable)?;
+                unlock.resume_throttle(failures);
+                console
+                    .present_unlock(&unlock)
+                    .map_err(|_| BackendError::Unavailable)?;
+            }
+            Err(_)
+                if lifecycle.active_len() != 0
+                    || run.instances.has_unresolved_cleanup().unwrap_or(true) =>
+            {
+                super::wait_in_pid1(move || {
+                    let _retained = (&authority, &lifecycle);
+                    super::wait_for_pid1_os_event();
+                });
+            }
+            Err(_) => return Err(BackendError::IdentityRejected),
+        }
+    }
+}
 
 #[cfg(all(
     linux_task24_initial_login_runtime,
@@ -1274,7 +1508,7 @@ pub(super) fn run_owner_login(
     })
 }
 
-#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
+#[cfg(linux_task24_initial_login_runtime)]
 pub(super) struct AttachedLogin {
     lease: SessionLease,
     control: std::os::unix::net::UnixStream,
@@ -1287,7 +1521,7 @@ pub(super) enum LoginCompletion {
     Cancelled(VerifiedLoginCancellation),
 }
 
-#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
+#[cfg(linux_task24_initial_login_runtime)]
 fn wait_for_rejected_login_cleanup(
     lifecycle: &mut LoginLifecycle,
     owners: &EndpointOwners<'_>,
@@ -1365,14 +1599,14 @@ fn wait_for_login_cleanup(lifecycle: &mut LoginLifecycle, owners: &EndpointOwner
     normal_exit
 }
 
-#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
+#[cfg(linux_task24_initial_login_runtime)]
 #[derive(Debug)]
 enum LoginStartError {
     DeadlineExpired,
     Backend(BackendError),
 }
 
-#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
+#[cfg(linux_task24_initial_login_runtime)]
 impl LoginStartError {
     fn from_spawn(error: BackendError, deadline_cancelled_spawn: bool) -> Self {
         if error == BackendError::Cancelled && deadline_cancelled_spawn {
@@ -1392,7 +1626,7 @@ impl LoginStartError {
     }
 }
 
-#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
+#[cfg(linux_task24_initial_login_runtime)]
 impl From<BackendError> for LoginStartError {
     fn from(error: BackendError) -> Self {
         Self::Backend(error)
@@ -1401,7 +1635,7 @@ impl From<BackendError> for LoginStartError {
 
 /// Start and check out the exact child while the caller retains the recovered
 /// C1 issuer, signed package, and C3 process lifecycle.
-#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
+#[cfg(linux_task24_initial_login_runtime)]
 pub(super) fn start_verified_login(
     lifecycle: &mut LoginLifecycle,
     selection: &LoginChildLaunch,
@@ -1453,6 +1687,7 @@ pub(super) fn start_verified_login(
             // Preserve the admission failure even if bounded cleanup has
             // an independently unresolved outcome.
             if !matches!(error, PeerDenial::AccountRejected) {
+                #[cfg(not(nagi_release_build))]
                 super::log_pid1_stderr(format_args!(
                     "NAGI_DEV_TASK24_INITIAL_ADMISSION_FAILED ({error:?})"
                 ));
@@ -1472,6 +1707,7 @@ pub(super) fn start_verified_login(
                     LoginCleanupWait::Complete
                 );
                 if !cleanup_confirmed {
+                    #[cfg(not(nagi_release_build))]
                     super::log_pid1_stderr(format_args!("NAGI_DEV_TASK24_CLEANUP_PENDING"));
                 }
             }
@@ -1481,7 +1717,7 @@ pub(super) fn start_verified_login(
     }
 }
 
-#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
+#[cfg(linux_task24_initial_login_runtime)]
 fn login_attempt_denial_after_cleanup(error: PeerDenial, cleanup_confirmed: bool) -> PeerDenial {
     classify_login_denial_after_cleanup(
         error,
@@ -1492,7 +1728,7 @@ fn login_attempt_denial_after_cleanup(error: PeerDenial, cleanup_confirmed: bool
     )
 }
 
-#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
+#[cfg(linux_task24_initial_login_runtime)]
 fn is_retryable_login_denial(error: &PeerDenial) -> bool {
     matches!(
         error,
@@ -1569,7 +1805,7 @@ mod login_attempt_cleanup_tests {
     }
 }
 
-#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
+#[cfg(linux_task24_initial_login_runtime)]
 fn start_and_borrow<'slot>(
     lifecycle: &'slot mut LoginLifecycle,
     selection: &LoginChildLaunch,
@@ -1586,14 +1822,17 @@ fn start_and_borrow<'slot>(
     let app_id = package.generation.snapshot().app_id();
     let readiness = owners.run.run_owner.readiness_boundary();
     if package.manifest.app_id() != app_id {
+        #[cfg(not(nagi_release_build))]
         super::log_pid1_stderr(format_args!("NAGI_DEV_TASK24_LAUNCH_PACKAGE_ID_MISMATCH"));
         return Err(BackendError::IdentityRejected.into());
     }
     crate::supervisor::register_or_match_manifest(package.manifest).map_err(|error| {
+        #[cfg(not(nagi_release_build))]
         super::log_pid1_stderr(format_args!("NAGI_DEV_TASK24_LAUNCH_MANIFEST ({error:?})"));
         BackendError::IdentityRejected
     })?;
     crate::supervisor::check_launch(app_id, selection.placement).map_err(|error| {
+        #[cfg(not(nagi_release_build))]
         super::log_pid1_stderr(format_args!("NAGI_DEV_TASK24_LAUNCH_CHECK ({error:?})"));
         BackendError::IdentityRejected
     })?;
@@ -1645,6 +1884,7 @@ fn start_and_borrow<'slot>(
             |pid, _, _| {
                 crate::supervisor::record_launch(pid, app_id, selection.placement).map_err(
                     |error| {
+                        #[cfg(not(nagi_release_build))]
                         super::log_pid1_stderr(format_args!(
                             "NAGI_DEV_TASK24_LAUNCH_RECORD ({error:?})"
                         ));
@@ -1670,11 +1910,13 @@ fn start_and_borrow<'slot>(
             retire,
         )
         .map_err(|error| {
+            #[cfg(not(nagi_release_build))]
             super::log_pid1_stderr(format_args!(
                 "NAGI_DEV_TASK24_CHILD_START_FAILED ({error:?})"
             ));
             LoginStartError::from_spawn(error, deadline_cancelled_spawn)
         })?;
+    #[cfg(not(nagi_release_build))]
     super::log_pid1_stderr(format_args!("NAGI_DEV_TASK24_CHILD_EXEC_ACK"));
     let proof = boot_proof.ok_or(BackendError::ProtocolViolation)?;
     let record = record.ok_or(BackendError::ProtocolViolation)?;
@@ -1702,6 +1944,7 @@ fn start_and_borrow<'slot>(
             .map_err(LoginStartError::from)
     };
     if let Err(error) = activation {
+        #[cfg(not(nagi_release_build))]
         super::log_pid1_stderr(format_args!(
             "NAGI_DEV_TASK24_CHILD_ACTIVATE_FAILED ({error:?})"
         ));
@@ -1709,6 +1952,7 @@ fn start_and_borrow<'slot>(
         return Err(error);
     }
     lifecycle.borrow_current_launch_lease(&proof, record)?;
+    #[cfg(not(nagi_release_build))]
     super::log_pid1_stderr(format_args!(
         "NAGI_DEV_TASK24_CHILD_ACK_ATTESTED_AND_BORROWED"
     ));
@@ -1739,6 +1983,7 @@ fn start_and_borrow<'slot>(
     if ready != [super::linux_owner_registration_console::task24_input::CONNECTED] {
         return Err(BackendError::ProtocolViolation.into());
     }
+    #[cfg(not(nagi_release_build))]
     super::log_pid1_stderr(format_args!("NAGI_DEV_TASK24_CHILD_BROKER_CONNECTED"));
     receive_control(channel)?;
     lifecycle

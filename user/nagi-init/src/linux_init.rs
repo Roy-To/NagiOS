@@ -471,7 +471,7 @@ mod linux_task24_identity_ready;
     feature = "desktop-login",
     target_os = "linux",
     target_arch = "x86_64",
-    not(any(linux_dev_preview_smoke, nagi_release_build))
+    not(linux_dev_preview_smoke)
 ))]
 #[path = "linux_owner_registration_console.rs"]
 mod linux_owner_registration_console;
@@ -559,6 +559,20 @@ pub(crate) fn run() -> ExitCode {
             wait_in_pid1(wait_for_pid1_os_event);
         }
     };
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        nagi_release_build,
+        not(linux_dev_preview_smoke)
+    ))]
+    match _system_mount.try_clone_root() {
+        Ok(root) => backend.release_system_root = Some(root),
+        Err(_) => {
+            pid1_log!("nagi-init: verified System root unavailable");
+            wait_in_pid1(wait_for_pid1_os_event);
+        }
+    }
 
     #[cfg(all(
         target_os = "linux",
@@ -9647,6 +9661,8 @@ struct UnconnectedBackend {
         nagi_release_build
     ))]
     release_identity_data: Option<ReleaseIdentityData>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_release_build))]
+    release_system_root: Option<std::fs::File>,
     #[cfg(test)]
     wait_calls: usize,
 }
@@ -9677,6 +9693,8 @@ impl UnconnectedBackend {
                 nagi_release_build
             ))]
             release_identity_data: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_release_build))]
+            release_system_root: None,
             #[cfg(test)]
             wait_calls: 0,
         }
@@ -9790,7 +9808,34 @@ impl InitBackend for UnconnectedBackend {
                 not(linux_dev_preview_smoke),
                 any(linux_task24_initial_login_runtime, nagi_release_build)
             ))]
-            let package_owner = std::sync::Arc::new(package_owner);
+            let package_owner = {
+                #[cfg(all(nagi_release_build, linux_task24_initial_login_runtime))]
+                let package_owner = {
+                    let mut owner = package_owner;
+                    if catalog.as_ref().is_some_and(|inputs| {
+                        inputs.catalog.descriptor().package_id()
+                            == linux_c3_boot_launch::TASK24_IDENTITY_PACKAGE_ID
+                    }) {
+                        linux_task24_endpoint_launch::admit_release_login_package(
+                            &mut owner,
+                            trusted_key.ok_or(BackendError::IdentityRejected)?,
+                            self.release_system_root
+                                .as_ref()
+                                .ok_or(BackendError::Unavailable)?,
+                            &package_store,
+                            input.expected_owner_uid,
+                            &persistence,
+                        )
+                        .inspect_err(|error| {
+                            pid1_log!(
+                                "nagi-init: release Login package admission failed ({error:?})"
+                            );
+                        })?;
+                    }
+                    owner
+                };
+                std::sync::Arc::new(package_owner)
+            };
             #[cfg(all(target_os = "linux", not(linux_dev_preview_smoke)))]
             if let Some(inputs) = catalog.as_ref() {
                 use nagi_system_service_launch::ArtifactPreflight as _;
@@ -10045,9 +10090,36 @@ impl InitBackend for UnconnectedBackend {
                             Ok::<_, linux_c3_boot_launch::linux_c1_boot_recovery::BootIdentityRecoveryError>(runtime)
                         })();
                         match recovery {
-                            Ok(_runtime) => {
+                            Ok(runtime) => {
                                 pid1_log!("nagi-init: release Identity recovery and live C3 continuation verified");
-                                wait_in_pid1(wait_for_pid1_os_event);
+                                #[cfg(all(
+                                    linux_boot_owner_registration,
+                                    linux_task24_owner_co_location,
+                                    feature = "desktop-login"
+                                ))]
+                                let login = (|| {
+                                    let run =
+                                        _login_run.as_ref().ok_or(BackendError::Unavailable)?;
+                                    let login = linux_task24_endpoint_launch::VerifiedLoginChild::load_release(
+                                        &package_owner,
+                                        &persistence,
+                                    )?;
+                                    linux_task24_endpoint_launch::run_release_login(
+                                        &authenticated,
+                                        runtime,
+                                        &login,
+                                        run,
+                                    )
+                                })();
+                                #[cfg(not(all(
+                                    linux_boot_owner_registration,
+                                    linux_task24_owner_co_location,
+                                    feature = "desktop-login"
+                                )))]
+                                let login = Err::<(), _>(BackendError::Unavailable);
+                                if let Err(error) = login {
+                                    pid1_log!("nagi-init: release Login stopped ({error:?})");
+                                }
                             }
                             Err(error) => {
                                 pid1_log!(
@@ -10261,7 +10333,7 @@ mod linux_init_process_owner_candidate;
         target_arch = "x86_64",
         linux_task24_owner_co_location,
         feature = "desktop-login",
-        not(any(linux_dev_preview_smoke, nagi_release_build))
+        not(linux_dev_preview_smoke)
     ),
     all(test, target_os = "macos")
 ))]
