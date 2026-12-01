@@ -422,6 +422,15 @@ mod linux_initial_login_owner;
 mod linux_initial_login_c2;
 
 #[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "desktop-login",
+    not(linux_dev_preview_smoke)
+))]
+#[path = "linux_desktop_surface_entry.rs"]
+pub(crate) mod linux_desktop_surface_entry;
+
+#[cfg(all(
     linux_task24_owner_co_location,
     target_os = "linux",
     target_arch = "x86_64",

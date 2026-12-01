@@ -8,7 +8,7 @@
 //! than values supplied by the application payload.
 
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::vec::Vec;
 use std::{fmt, io, net::Shutdown, os::unix::net::UnixStream};
 use std::{io::Read, io::Write};
@@ -803,6 +803,7 @@ impl SurfaceLease {
 /// data; this type does not authenticate a peer or create authority.
 pub struct SurfaceServer {
     stream: UnixStream,
+    channel: Arc<SharedSurfaceServerChannel>,
     owner: SurfaceOwnerBinding,
     config: SurfaceClientConfig,
     assignment: SurfaceReady,
@@ -810,7 +811,54 @@ pub struct SurfaceServer {
     last_app_sequence: u64,
     next_desktop_sequence: u64,
     initialized: bool,
-    poisoned: bool,
+}
+
+struct SharedSurfaceServerChannel {
+    poisoned: AtomicBool,
+    shutdown_complete: Mutex<bool>,
+}
+
+impl SharedSurfaceServerChannel {
+    fn is_poisoned(&self) -> bool {
+        self.poisoned.load(AtomicOrdering::Acquire)
+    }
+
+    fn mark_poisoned(&self) {
+        self.poisoned.store(true, AtomicOrdering::Release);
+    }
+
+    fn shutdown(&self, stream: &UnixStream) -> io::Result<()> {
+        let mut shutdown_complete = self
+            .shutdown_complete
+            .lock()
+            .map_err(|_| io::Error::other("surface server shutdown state poisoned"))?;
+        if *shutdown_complete {
+            return Ok(());
+        }
+        stream.shutdown(Shutdown::Both)?;
+        *shutdown_complete = true;
+        Ok(())
+    }
+}
+
+/// Owner-only handle for interrupting blocking Desktop-side surface I/O.
+/// It carries no authority or wire data; callers must still revoke the lease
+/// and confirm the exact C3 reap in order.
+#[derive(Clone)]
+pub struct SurfaceServerIoCancelHandle {
+    stream: Arc<UnixStream>,
+    channel: Arc<SharedSurfaceServerChannel>,
+}
+
+impl SurfaceServerIoCancelHandle {
+    /// Wake a pending server read or write and prevent new server operations.
+    /// A blocked operation returns through the server's terminal error path,
+    /// which revokes the lease. The owner must still call `revoke` after the
+    /// worker returns, including when the operation completed during the race.
+    pub fn cancel_pending_io(&self) -> io::Result<()> {
+        self.channel.mark_poisoned();
+        self.channel.shutdown(&self.stream)
+    }
 }
 
 #[derive(Debug)]
@@ -840,6 +888,10 @@ impl SurfaceServer {
         let lease = SurfaceLease::new(owner.clone(), assignment.max_width, assignment.max_height)?;
         Ok(Self {
             stream,
+            channel: Arc::new(SharedSurfaceServerChannel {
+                poisoned: AtomicBool::new(false),
+                shutdown_complete: Mutex::new(false),
+            }),
             owner,
             config,
             assignment,
@@ -847,7 +899,18 @@ impl SurfaceServer {
             last_app_sequence: 0,
             next_desktop_sequence: 1,
             initialized: false,
-            poisoned: false,
+        })
+    }
+
+    /// Create an owner-held cancellation handle before moving this server into
+    /// a blocking per-child worker. After cancelling, wait for that worker to
+    /// return, call `revoke`, then wait for C3's exact reap before retiring the
+    /// lease with `confirm_exact_reap`.
+    pub fn io_cancel_handle(&self) -> Result<SurfaceServerIoCancelHandle, SurfaceServerError> {
+        let stream = Arc::new(self.stream.try_clone().map_err(SurfaceServerError::Io)?);
+        Ok(SurfaceServerIoCancelHandle {
+            stream,
+            channel: Arc::clone(&self.channel),
         })
     }
 
@@ -875,8 +938,14 @@ impl SurfaceServer {
         self.assignment
     }
 
+    /// Return the last committed frame only while the shared channel remains
+    /// live. Cancellation hides it immediately, before lease revocation.
     pub fn presented_frame(&self) -> Option<&SurfaceFrame> {
-        self.lease.presented_frame()
+        if self.channel.is_poisoned() {
+            None
+        } else {
+            self.lease.presented_frame()
+        }
     }
 
     pub fn focus(&mut self, focus_generation: u64) -> Result<(), SurfaceServerError> {
@@ -899,12 +968,26 @@ impl SurfaceServer {
     /// channel before returning its error.
     pub fn receive_frame(&mut self) -> Result<Option<bool>, SurfaceServerError> {
         self.ensure_initialized()?;
-        self.ensure_usable()?;
         let wire = match read_frame(&mut self.stream) {
             Ok(Some(wire)) => wire,
-            Ok(None) => return self.poison(SurfaceServerError::PeerClosed),
-            Err(error) => return self.poison(SurfaceServerError::Transport(error)),
+            Ok(None) => {
+                if self.channel.is_poisoned() {
+                    let _ = self.ensure_usable();
+                    return Err(SurfaceServerError::ChannelPoisoned);
+                }
+                return self.poison(SurfaceServerError::PeerClosed);
+            }
+            Err(error) => {
+                if self.channel.is_poisoned() {
+                    let _ = self.ensure_usable();
+                    return Err(SurfaceServerError::ChannelPoisoned);
+                }
+                return self.poison(SurfaceServerError::Transport(error));
+            }
         };
+        // Cancellation may race with a successful read. Do not decode or
+        // publish data received after the owner has made the channel terminal.
+        self.ensure_usable()?;
         let envelope = match IpcEnvelope::decode(&wire) {
             Ok(envelope) => envelope,
             Err(_) => {
@@ -929,6 +1012,9 @@ impl SurfaceServer {
         };
         match self.lease.receive_frame(&self.owner, message) {
             Ok(presented) => {
+                // If cancellation raced with frame assembly, revoke before the
+                // worker can return a newly committed frame to its owner.
+                self.ensure_usable()?;
                 self.last_app_sequence = expected_sequence;
                 Ok(Some(presented))
             }
@@ -972,9 +1058,9 @@ impl SurfaceServer {
                 ));
             }
         }
-        self.poisoned = true;
-        self.stream
-            .shutdown(Shutdown::Both)
+        self.channel.mark_poisoned();
+        self.channel
+            .shutdown(&self.stream)
             .map_err(SurfaceServerError::Io)
     }
 
@@ -987,7 +1073,7 @@ impl SurfaceServer {
             .map_err(SurfaceServerError::Contract)
     }
 
-    fn ensure_initialized(&self) -> Result<(), SurfaceServerError> {
+    fn ensure_initialized(&mut self) -> Result<(), SurfaceServerError> {
         self.ensure_usable()?;
         if self.initialized {
             Ok(())
@@ -996,8 +1082,12 @@ impl SurfaceServer {
         }
     }
 
-    fn ensure_usable(&self) -> Result<(), SurfaceServerError> {
-        if self.poisoned {
+    fn ensure_usable(&mut self) -> Result<(), SurfaceServerError> {
+        if self.channel.is_poisoned() {
+            if self.lease.state() == SurfaceLeaseState::Active {
+                let _ = self.lease.revoke();
+            }
+            let _ = self.channel.shutdown(&self.stream);
             Err(SurfaceServerError::ChannelPoisoned)
         } else {
             Ok(())
@@ -1039,18 +1129,26 @@ impl SurfaceServer {
             payload,
         };
         if let Err(error) = write_frame(&mut self.stream, &envelope) {
+            if self.channel.is_poisoned() {
+                let _ = self.ensure_usable();
+                return Err(SurfaceServerError::ChannelPoisoned);
+            }
             return self.poison(SurfaceServerError::Transport(error));
         }
+        // A small write can complete just before shutdown reaches the socket.
+        // Recheck terminal state so the caller observes cancellation and the
+        // lease is revoked before this worker relinquishes the server.
+        self.ensure_usable()?;
         self.next_desktop_sequence = next_sequence;
         Ok(())
     }
 
     fn poison<T>(&mut self, error: SurfaceServerError) -> Result<T, SurfaceServerError> {
-        self.poisoned = true;
+        self.channel.mark_poisoned();
         if self.lease.state() == SurfaceLeaseState::Active {
             let _ = self.lease.revoke();
         }
-        let _ = self.stream.shutdown(Shutdown::Both);
+        let _ = self.channel.shutdown(&self.stream);
         Err(error)
     }
 }
@@ -1641,6 +1739,10 @@ fn read_bool(buffer: &[u8], offset: usize) -> Result<bool, SurfaceError> {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use nagi_nipc_v1_stream::{read_frame, write_frame};
     use nagi_sdk::{
@@ -1868,6 +1970,166 @@ mod tests {
         server.revoke().unwrap();
         assert_eq!(server.state(), SurfaceLeaseState::RevokedAwaitingExactReap);
         assert_eq!(client.receive_input_event().unwrap(), None);
+        server.confirm_exact_reap(&owner).unwrap();
+        assert_eq!(server.state(), SurfaceLeaseState::Retired);
+    }
+
+    #[test]
+    fn owner_cancel_interrupts_blocking_frame_read_before_exact_reap() {
+        let (desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        let config = route_config();
+        let ready = assignment();
+        let owner = owner();
+        let mut server = SurfaceServer::new(desktop_stream, owner.clone(), config, ready).unwrap();
+        let mut client = SurfaceClient::new(app_stream, config);
+
+        server.initialize().unwrap();
+        client.initialize().unwrap();
+        client.present_frame(1, 1, &[0x5a; 4]).unwrap();
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(true));
+        assert_eq!(server.presented_frame().unwrap().pixels, [0x5a; 4]);
+        let cancel = server.io_cancel_handle().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = server.receive_frame();
+            result_tx.send((server, result)).unwrap();
+        });
+
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            result_rx.recv_timeout(Duration::from_millis(40)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        cancel.cancel_pending_io().unwrap();
+        let (mut server, result) = result_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        worker.join().unwrap();
+
+        assert!(matches!(result, Err(SurfaceServerError::ChannelPoisoned)));
+        assert_eq!(server.state(), SurfaceLeaseState::RevokedAwaitingExactReap);
+        assert!(server.presented_frame().is_none());
+        // The cancel handle only interrupts I/O. The owner still performs the
+        // explicit revoke before exact-reap retirement.
+        server.revoke().unwrap();
+        server.confirm_exact_reap(&owner).unwrap();
+        assert_eq!(server.state(), SurfaceLeaseState::Retired);
+    }
+
+    #[test]
+    fn owner_cancel_hides_committed_frame_before_lease_revocation() {
+        let (desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        let config = route_config();
+        let ready = assignment();
+        let owner = owner();
+        let mut server = SurfaceServer::new(desktop_stream, owner.clone(), config, ready).unwrap();
+        let mut client = SurfaceClient::new(app_stream, config);
+
+        server.initialize().unwrap();
+        client.initialize().unwrap();
+        client.present_frame(1, 1, &[0x5a; 4]).unwrap();
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(true));
+        assert_eq!(server.presented_frame().unwrap().pixels, [0x5a; 4]);
+
+        let cancel = server.io_cancel_handle().unwrap();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel(1);
+        let (result_tx, result_rx) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            let frame_hidden = server.presented_frame().is_none();
+            let lease_state_before_revoke = server.state();
+            let result = server.receive_frame();
+            result_tx
+                .send((server, frame_hidden, lease_state_before_revoke, result))
+                .unwrap();
+        });
+
+        ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        cancel.cancel_pending_io().unwrap();
+        resume_tx.send(()).unwrap();
+        let (mut server, frame_hidden, lease_state_before_revoke, result) =
+            result_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        worker.join().unwrap();
+
+        assert!(frame_hidden);
+        // Cancellation hides the server view immediately but does not fake a
+        // lifecycle transition or weaken the exact-reap retirement gate.
+        assert_eq!(lease_state_before_revoke, SurfaceLeaseState::Active);
+        assert!(matches!(result, Err(SurfaceServerError::ChannelPoisoned)));
+        assert_eq!(server.state(), SurfaceLeaseState::RevokedAwaitingExactReap);
+        assert!(server.presented_frame().is_none());
+        server.revoke().unwrap();
+        server.confirm_exact_reap(&owner).unwrap();
+        assert_eq!(server.state(), SurfaceLeaseState::Retired);
+    }
+
+    #[test]
+    fn owner_cancel_interrupts_stalled_input_write_before_exact_reap() {
+        let (desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        let config = route_config();
+        let ready = assignment();
+        let owner = owner();
+        let mut server = SurfaceServer::new(desktop_stream, owner.clone(), config, ready).unwrap();
+        let mut client = SurfaceClient::new(app_stream, config);
+
+        server.initialize().unwrap();
+        client.initialize().unwrap();
+        server.focus(1).unwrap();
+        let cancel = server.io_cancel_handle().unwrap();
+        let progress = Arc::new(AtomicU64::new(0));
+        let worker_progress = Arc::clone(&progress);
+        let (result_tx, result_rx) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || loop {
+            match server.dispatch_input(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::PointerMotion { x: 4, y: 7 },
+            ) {
+                Ok(true) => {
+                    worker_progress.fetch_add(1, Ordering::Release);
+                }
+                Ok(false) => break,
+                Err(error) => {
+                    let _ = result_tx.send((server, error));
+                    return;
+                }
+            }
+        });
+
+        // The app keeps the stream open without reading. Wait for writes to
+        // fill the socket buffer and stop making progress, proving there is a
+        // pending blocking write before cancellation is requested.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut stable_samples = 0;
+        let mut previous = 0;
+        while Instant::now() < deadline && stable_samples < 3 {
+            thread::sleep(Duration::from_millis(20));
+            let current = progress.load(Ordering::Acquire);
+            if current > 0 && current == previous {
+                stable_samples += 1;
+            } else {
+                stable_samples = 0;
+                previous = current;
+            }
+        }
+        assert!(progress.load(Ordering::Acquire) > 0);
+        assert_eq!(stable_samples, 3, "server output did not stall");
+        assert!(matches!(
+            result_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        cancel.cancel_pending_io().unwrap();
+        let (mut server, error) = result_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        worker.join().unwrap();
+        assert!(matches!(error, SurfaceServerError::ChannelPoisoned));
+        assert_eq!(server.state(), SurfaceLeaseState::RevokedAwaitingExactReap);
+        server.revoke().unwrap();
         server.confirm_exact_reap(&owner).unwrap();
         assert_eq!(server.state(), SurfaceLeaseState::Retired);
     }
