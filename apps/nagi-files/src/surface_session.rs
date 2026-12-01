@@ -1,6 +1,11 @@
 //! Product Files display/input loop over the C3-inherited Desktop surface.
 
-use std::{io, os::unix::net::UnixStream, sync::mpsc, thread};
+use std::{
+    io,
+    os::unix::net::UnixStream,
+    sync::mpsc::{self, Receiver, SyncSender},
+    thread,
+};
 
 use nagi_abi::{INPUT_KEY_DOWN, INPUT_KEY_ESCAPE, INPUT_KEY_UP};
 use nagi_desktop_surface_contract::{SurfaceInputEvent, SurfaceInputKind};
@@ -14,6 +19,17 @@ use crate::{
 
 use super::surface_canvas::FilesSurfaceCanvas;
 
+/// Bound queued C2 input while preserving event order. When the app loop falls
+/// behind, the blocking sender applies backpressure to the single stream reader
+/// instead of dropping key transitions or treating a full queue as disconnect.
+const INPUT_EVENT_QUEUE_CAPACITY: usize = 32;
+
+type InputWorkerMessage = Result<Option<SurfaceInputEvent>, io::Error>;
+
+fn input_event_channel() -> (SyncSender<InputWorkerMessage>, Receiver<InputWorkerMessage>) {
+    mpsc::sync_channel(INPUT_EVENT_QUEUE_CAPACITY)
+}
+
 /// Runs Files on the C3-provided surface stream.
 ///
 /// The current product tree does not yet provide Files' authenticated C1 root
@@ -25,24 +41,14 @@ pub fn run_files_surface_session(stream: UnixStream, locale: Locale) -> io::Resu
     let mut canvas = FilesSurfaceCanvas::for_assignment(ready.max_width, ready.max_height)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty Files surface bounds"))?;
     let (mut presenter, mut reader, cancel) = adapter.into_split().map_err(surface_error)?;
-    let (events_tx, events_rx) = mpsc::channel();
+    let (events_tx, events_rx) = input_event_channel();
     let input_worker = thread::Builder::new()
         .name("nagi-files-surface-input".to_owned())
         .spawn(move || loop {
-            match reader.receive_input_event() {
-                Ok(Some(event)) => {
-                    if events_tx.send(Ok(Some(event))).is_err() {
-                        return;
-                    }
-                }
-                Ok(None) => {
-                    let _ = events_tx.send(Ok(None));
-                    return;
-                }
-                Err(error) => {
-                    let _ = events_tx.send(Err(surface_error(error)));
-                    return;
-                }
+            let message = reader.receive_input_event().map_err(surface_error);
+            let terminal = !matches!(&message, Ok(Some(_)));
+            if events_tx.send(message).is_err() || terminal {
+                return;
             }
         })?;
 
@@ -56,15 +62,16 @@ pub fn run_files_surface_session(stream: UnixStream, locale: Locale) -> io::Resu
     if result.is_ok() {
         loop {
             match events_rx.recv() {
-                Ok(Ok(Some(event))) => {
-                    if apply_focused_input(&mut app, event) {
-                        break;
+                Ok(Ok(Some(event))) => match apply_focused_input(&mut app, event) {
+                    InputDisposition::Close => break,
+                    InputDisposition::StateChanged => {
+                        result = redraw(&app, &unavailable, locale, &mut canvas, &mut presenter);
+                        if result.is_err() {
+                            break;
+                        }
                     }
-                    result = redraw(&app, &unavailable, locale, &mut canvas, &mut presenter);
-                    if result.is_err() {
-                        break;
-                    }
-                }
+                    InputDisposition::Unchanged => {}
+                },
                 Ok(Ok(None)) | Err(_) => break,
                 Ok(Err(error)) => {
                     result = Err(error);
@@ -74,6 +81,9 @@ pub fn run_files_surface_session(stream: UnixStream, locale: Locale) -> io::Resu
         }
     }
 
+    // Dropping the receiver releases a worker blocked by a full queue. Cancel
+    // then wakes a worker blocked in the stream read before it is joined.
+    drop(events_rx);
     let cancel_result = cancel.cancel().map_err(surface_error);
     if input_worker.join().is_err() && result.is_ok() {
         result = Err(io::Error::other("Files surface input worker panicked"));
@@ -104,33 +114,48 @@ fn redraw(
         .map_err(surface_error)
 }
 
-/// Returns true when the focused input requests that the child close.
-fn apply_focused_input(app: &mut FilesApp, event: SurfaceInputEvent) -> bool {
+/// Describes whether focused input closes the child or changes visible state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InputDisposition {
+    Close,
+    StateChanged,
+    Unchanged,
+}
+
+fn apply_focused_input(app: &mut FilesApp, event: SurfaceInputEvent) -> InputDisposition {
     let SurfaceInputKind::Key {
         code,
         pressed: true,
     } = event.kind
     else {
-        return false;
+        return InputDisposition::Unchanged;
     };
     match code {
-        INPUT_KEY_ESCAPE => true,
+        INPUT_KEY_ESCAPE => InputDisposition::Close,
         INPUT_KEY_UP => {
-            move_selection(&mut app.state, -1);
-            false
+            if move_selection(&mut app.state, -1) {
+                InputDisposition::StateChanged
+            } else {
+                InputDisposition::Unchanged
+            }
         }
         INPUT_KEY_DOWN => {
-            move_selection(&mut app.state, 1);
-            false
+            if move_selection(&mut app.state, 1) {
+                InputDisposition::StateChanged
+            } else {
+                InputDisposition::Unchanged
+            }
         }
-        _ => false,
+        _ => InputDisposition::Unchanged,
     }
 }
 
-fn move_selection(state: &mut crate::FilesViewState, delta: isize) {
+fn move_selection(state: &mut crate::FilesViewState, delta: isize) -> bool {
     if state.entries.is_empty() {
-        return;
+        return false;
     }
+    let previous_focus = state.focused;
+    let previous_selection = state.selected.clone();
     let current = state
         .focused
         .and_then(|focused| state.entries.iter().position(|entry| entry.id == focused));
@@ -144,6 +169,7 @@ fn move_selection(state: &mut crate::FilesViewState, delta: isize) {
     };
     let id = state.entries[next].id;
     let _ = state.select(id, false);
+    state.focused != previous_focus || state.selected != previous_selection
 }
 
 fn surface_error(error: impl std::fmt::Debug) -> io::Error {
@@ -155,9 +181,9 @@ fn surface_error(error: impl std::fmt::Debug) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use std::{io, os::unix::net::UnixStream, thread, time::Duration};
+    use std::{io, os::unix::net::UnixStream, sync::mpsc::TrySendError, thread, time::Duration};
 
-    use nagi_abi::INPUT_KEY_DOWN;
+    use nagi_abi::{INPUT_KEY_DOWN, INPUT_KEY_ESCAPE, INPUT_KEY_UP};
     use nagi_desktop_surface_contract::{
         decode_frame_message, FrameBegin, SurfaceFrameMessage, SurfaceInputEvent, SurfaceInputKind,
         SurfaceReady, FRAME_BEGIN_PAYLOAD_TYPE, FRAME_CHUNK_PAYLOAD_TYPE,
@@ -171,7 +197,10 @@ mod tests {
         AppId,
     };
 
-    use super::{apply_focused_input, run_files_surface_session, Locale};
+    use super::{
+        apply_focused_input, input_event_channel, run_files_surface_session, InputDisposition,
+        Locale, INPUT_EVENT_QUEUE_CAPACITY,
+    };
     use crate::{
         EntryAvailability, EntryKind, FileEntry, FileName, FilesApp, Location, ResourceId,
     };
@@ -212,18 +241,20 @@ mod tests {
         }
     }
 
-    fn write_input(stream: &mut UnixStream, sequence: u64, code: u16) {
+    fn key_input(sequence: u64, code: u16, pressed: bool) -> SurfaceInputEvent {
         let ready = surface_ready();
-        let input = SurfaceInputEvent {
+        SurfaceInputEvent {
             surface_id: ready.surface_id,
             surface_generation: ready.surface_generation,
             focus_generation: 1,
             sequence,
-            kind: SurfaceInputKind::Key {
-                code,
-                pressed: true,
-            },
-        };
+            kind: SurfaceInputKind::Key { code, pressed },
+        }
+    }
+
+    fn write_input(stream: &mut UnixStream, sequence: u64, code: u16, pressed: bool) {
+        let ready = surface_ready();
+        let input = key_input(sequence, code, pressed);
         let payload = input.encode_payload().unwrap();
         let event = routed_event(
             AppId::from_identifier(DESKTOP_ID.as_bytes()),
@@ -307,13 +338,71 @@ mod tests {
             usize::from(ready.max_width) * usize::from(ready.max_height) * 4
         );
 
-        write_input(&mut desktop, 1, nagi_abi::INPUT_KEY_ESCAPE);
+        let mut trailing_desktop = desktop.try_clone()?;
+        let trailing_frame_commits = thread::spawn(move || -> io::Result<usize> {
+            let mut commits = 0;
+            loop {
+                let wire = read_frame(&mut trailing_desktop).map_err(|error| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}"))
+                })?;
+                let Some(wire) = wire else {
+                    return Ok(commits);
+                };
+                let envelope = IpcEnvelope::decode(&wire).map_err(|error| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}"))
+                })?;
+                if envelope.payload_type == FRAME_COMMIT_PAYLOAD_TYPE {
+                    commits += 1;
+                }
+            }
+        });
+
+        write_input(&mut desktop, 1, nagi_abi::INPUT_KEY_UP, true);
+        write_input(&mut desktop, 2, INPUT_KEY_DOWN, false);
+        write_input(&mut desktop, 3, 0x04, true);
+        write_input(&mut desktop, 4, nagi_abi::INPUT_KEY_ESCAPE, true);
         assert!(child.join().unwrap().is_ok());
+        assert_eq!(trailing_frame_commits.join().unwrap()?, 0);
         Ok(pixels)
     }
 
     #[test]
-    fn focused_arrow_input_uses_existing_files_selection_state() {
+    fn input_event_queue_is_bounded_and_distinguishes_full_from_disconnect() {
+        let (sender, receiver) = input_event_channel();
+        for sequence in 0..INPUT_EVENT_QUEUE_CAPACITY {
+            sender
+                .try_send(Ok(Some(key_input(
+                    sequence as u64 + 1,
+                    INPUT_KEY_DOWN,
+                    true,
+                ))))
+                .unwrap();
+        }
+
+        assert!(matches!(
+            sender.try_send(Ok(None)),
+            Err(TrySendError::Full(_))
+        ));
+        assert_eq!(receiver.try_recv().unwrap().unwrap().unwrap().sequence, 1);
+        sender.try_send(Ok(None)).unwrap();
+
+        let blocked_sender = sender.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let forwarder = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            blocked_sender.send(Ok(None))
+        });
+        started_rx.recv().unwrap();
+        drop(receiver);
+        assert!(forwarder.join().unwrap().is_err());
+        assert!(matches!(
+            sender.try_send(Ok(None)),
+            Err(TrySendError::Disconnected(_))
+        ));
+    }
+
+    #[test]
+    fn focused_arrow_input_reports_only_visible_selection_changes() {
         let mut app = FilesApp::new(Location::root());
         for (id, name) in [(1, "first.txt"), (2, "second.txt")] {
             app.state.entries.push(FileEntry {
@@ -328,21 +417,40 @@ mod tests {
                 availability: EntryAvailability::Available,
             });
         }
-        let event = SurfaceInputEvent {
-            surface_id: 1,
-            surface_generation: 1,
-            focus_generation: 1,
-            sequence: 1,
-            kind: SurfaceInputKind::Key {
-                code: INPUT_KEY_DOWN,
-                pressed: true,
-            },
-        };
-        assert!(!apply_focused_input(&mut app, event));
+        assert_eq!(
+            apply_focused_input(&mut app, key_input(1, INPUT_KEY_DOWN, true)),
+            InputDisposition::StateChanged
+        );
         assert_eq!(app.state.focused, Some(ResourceId(1)));
         assert_eq!(
             app.state.selected.iter().copied().collect::<Vec<_>>(),
             [ResourceId(1)]
+        );
+        assert_eq!(
+            apply_focused_input(&mut app, key_input(2, INPUT_KEY_DOWN, true)),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(app.state.focused, Some(ResourceId(2)));
+        assert_eq!(
+            apply_focused_input(&mut app, key_input(3, INPUT_KEY_DOWN, true)),
+            InputDisposition::Unchanged
+        );
+        assert_eq!(
+            apply_focused_input(&mut app, key_input(4, INPUT_KEY_UP, true)),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(app.state.focused, Some(ResourceId(1)));
+        assert_eq!(
+            apply_focused_input(&mut app, key_input(5, INPUT_KEY_UP, true)),
+            InputDisposition::Unchanged
+        );
+        assert_eq!(
+            apply_focused_input(&mut app, key_input(6, INPUT_KEY_ESCAPE, false)),
+            InputDisposition::Unchanged
+        );
+        assert_eq!(
+            apply_focused_input(&mut app, key_input(7, INPUT_KEY_ESCAPE, true)),
+            InputDisposition::Close
         );
     }
 }
