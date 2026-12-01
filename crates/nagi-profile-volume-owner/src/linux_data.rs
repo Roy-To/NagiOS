@@ -324,7 +324,9 @@ fn validate_legacy_profile_app_root_record(
     let lines: Vec<_> = observed.split_terminator('\n').collect();
     let heading = legacy_profile_app_process_heading(identity.kind)?;
     let data_identity = lowercase_hex(identity.data_identity_sha256);
-    let valid_device = lines.get(2).is_some_and(|value| {
+    // The v1 writer persisted the boot-local device after the app binding:
+    // heading, user, profile, principal, AppId, uid, gid, device, inode, Data.
+    let valid_device = lines.get(7).is_some_and(|value| {
         value.len() == 16
             && value
                 .bytes()
@@ -334,12 +336,12 @@ fn validate_legacy_profile_app_root_record(
     if lines.len() != 10
         || lines[0] != heading
         || lines[1] != format!("{:016x}", identity.user.0)
+        || lines[2] != identity.profile
+        || lines[3] != identity.principal
+        || lines[4] != policy.app_id
+        || lines[5] != format!("{:08x}", policy.uid)
+        || lines[6] != format!("{:08x}", policy.gid)
         || !valid_device
-        || lines[3] != identity.profile
-        || lines[4] != identity.principal
-        || lines[5] != policy.app_id
-        || lines[6] != format!("{:08x}", policy.uid)
-        || lines[7] != format!("{:08x}", policy.gid)
         || lines[8] != format!("{inode:016x}")
         || lines[9] != data_identity
     {
@@ -1988,18 +1990,69 @@ mod tests {
         // A v1 record's device number is a boot-local mount detail. The same
         // stable Data identity and root inode permit one-way migration to v2.
         let legacy_device = settings_metadata.dev().wrapping_add(1);
+        // Match the historical v1 writer exactly: heading, user, profile,
+        // principal, AppId, uid, gid, boot-local device, inode, Data identity.
+        let legacy_heading = legacy_profile_app_process_heading(AppStorageKind::Settings).unwrap();
         let legacy_record = format!(
-            "{}\n{:016x}\n{legacy_device:016x}\n{profile}\n{principal}\n{settings_app}\n{settings_uid:08x}\n{settings_gid:08x}\n{:016x}\n{}\n",
-            legacy_profile_app_process_heading(AppStorageKind::Settings).unwrap(),
+            "{legacy_heading}\n{:016x}\n{profile}\n{principal}\n{settings_app}\n{settings_uid:08x}\n{settings_gid:08x}\n{legacy_device:016x}\n{:016x}\n{}\n",
             user.0,
             settings_metadata.ino(),
             lowercase_hex(&selected_data_identity),
         );
+        let legacy_fields: Vec<_> = legacy_record.lines().collect();
+        assert_eq!(legacy_fields.len(), 10);
+        assert_eq!(legacy_fields[0], legacy_heading);
+        assert_eq!(legacy_fields[1], format!("{:016x}", user.0));
+        assert_eq!(legacy_fields[2], profile);
+        assert_eq!(legacy_fields[3], principal);
+        assert_eq!(legacy_fields[4], settings_app);
+        assert_eq!(legacy_fields[5], format!("{settings_uid:08x}"));
+        assert_eq!(legacy_fields[6], format!("{settings_gid:08x}"));
+        assert_eq!(legacy_fields[7], format!("{legacy_device:016x}"));
+        assert_eq!(
+            legacy_fields[8],
+            format!("{:016x}", settings_metadata.ino())
+        );
+        assert_eq!(legacy_fields[9], lowercase_hex(&selected_data_identity));
         assert_ne!(legacy_device, settings_metadata.dev());
         fs::remove_file(&settings_marker).unwrap();
         let legacy_marker = settings_marker.with_file_name("app-root.v1");
         fs::write(&legacy_marker, legacy_record).unwrap();
         fs::set_permissions(&legacy_marker, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            reserve(
+                &data,
+                mount_id,
+                &[0x68; 32],
+                user,
+                profile,
+                principal,
+                AppStorageKind::Settings,
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData,
+            "legacy migration must retain the selected stable Data identity"
+        );
+        assert!(legacy_marker.exists());
+        assert!(!settings_marker.exists());
+        assert_eq!(
+            reserve(
+                &data,
+                mount_id ^ 1,
+                &selected_data_identity,
+                user,
+                profile,
+                principal,
+                AppStorageKind::Settings,
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData,
+            "legacy migration must still check the current live mount"
+        );
+        assert!(legacy_marker.exists());
+        assert!(!settings_marker.exists());
         let (_, _, _, migrated_root) = reserve_kind(AppStorageKind::Settings).unwrap();
         assert_eq!(
             File::from(migrated_root.unwrap()).metadata().unwrap().ino(),
