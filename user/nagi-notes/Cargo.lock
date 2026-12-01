@@ -27,6 +27,7 @@ version = "0.1.0"
 dependencies = [
  "nagi-desktop-surface-contract",
  "nagi-model",
+ "nagi-sdk",
 ]
 
 [[package]]

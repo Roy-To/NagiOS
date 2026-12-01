@@ -91,8 +91,21 @@ impl SurfaceChannelState {
         }
     }
 
-    fn close(&self) {
-        self.0.store(true, Ordering::Release);
+    fn close(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
+
+    fn contract_failure(&self, error: SurfaceClientError) -> NotesSurfaceError {
+        if self.close() {
+            NotesSurfaceError::Contract(error)
+        } else {
+            NotesSurfaceError::Closed
+        }
+    }
+
+    fn value_if_open<T>(&self, value: T) -> Result<T, NotesSurfaceError> {
+        self.ensure_open()?;
+        Ok(value)
     }
 }
 
@@ -128,10 +141,7 @@ impl NotesSurfaceAdapter {
                 self.ready = Some(ready);
                 Ok(ready)
             }
-            Err(error) => {
-                self.channel.close();
-                Err(NotesSurfaceError::Contract(error))
-            }
+            Err(error) => Err(self.channel.contract_failure(error)),
         }
     }
 
@@ -183,17 +193,25 @@ pub struct NotesSurfaceFrameWriter {
 impl NotesSurfaceFrameWriter {
     /// Present a frame produced by Notes' rendering layer.
     pub fn present_frame(&mut self, frame: NotesRgbaFrame<'_>) -> Result<u64, NotesSurfaceError> {
+        self.present_frame_with_after_write(frame, || {})
+    }
+
+    fn present_frame_with_after_write(
+        &mut self,
+        frame: NotesRgbaFrame<'_>,
+        after_write: impl FnOnce(),
+    ) -> Result<u64, NotesSurfaceError> {
         self.channel.ensure_open()?;
         frame.validate_for(self.ready)?;
-        match self
+        let result = self
             .frames
-            .present_frame(frame.width, frame.height, frame.pixels)
-        {
-            Ok(frame_id) => Ok(frame_id),
+            .present_frame(frame.width, frame.height, frame.pixels);
+        after_write();
+        match result {
+            Ok(frame_id) => self.channel.value_if_open(frame_id),
             Err(error) => {
                 // The C2 split client poisons and shuts down both halves.
-                self.channel.close();
-                Err(NotesSurfaceError::Contract(error))
+                Err(self.channel.contract_failure(error))
             }
         }
     }
@@ -209,21 +227,31 @@ impl NotesSurfaceInputReceiver {
     /// Receive the focused physical event unchanged. Secret text remains on
     /// C1's path. EOF or any contract/transport error makes the channel terminal.
     pub fn receive_input_event(&mut self) -> Result<Option<SurfaceInputEvent>, NotesSurfaceError> {
+        self.receive_input_event_with_after_read(|| {})
+    }
+
+    fn receive_input_event_with_after_read(
+        &mut self,
+        after_read: impl FnOnce(),
+    ) -> Result<Option<SurfaceInputEvent>, NotesSurfaceError> {
         self.channel.ensure_open()?;
-        match self.input.receive_input_event() {
+        let result = self.input.receive_input_event();
+        after_read();
+        match result {
             Ok(Some(event)) => {
                 // Drop a concurrently received event if cancellation won the race.
-                self.channel.ensure_open()?;
-                Ok(Some(event))
+                self.channel.value_if_open(Some(event))
             }
             Ok(None) => {
-                self.channel.close();
-                Ok(None)
+                if self.channel.close() {
+                    Ok(None)
+                } else {
+                    Err(NotesSurfaceError::Closed)
+                }
             }
             Err(error) => {
-                // The C2 split client poisons and shuts down both halves.
-                self.channel.close();
-                Err(NotesSurfaceError::Contract(error))
+                // Cancellation wins over the read-side error it triggers.
+                Err(self.channel.contract_failure(error))
             }
         }
     }
@@ -246,6 +274,7 @@ impl NotesSurfaceCancel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nagi_desktop_surface_contract::{SurfaceOwnerBinding, SurfaceServer};
 
     fn ready() -> SurfaceReady {
         SurfaceReady {
@@ -254,6 +283,29 @@ mod tests {
             max_width: 800,
             max_height: 600,
         }
+    }
+
+    fn client_config() -> SurfaceClientConfig {
+        SurfaceClientConfig {
+            app_id: PRODUCT_NOTES_APP_ID,
+            desktop_id: AppId::from_identifier(b"org.nagi.desktop"),
+            correlation_id: nagi_sdk::app_contract::CorrelationId([4; 16]),
+        }
+    }
+
+    fn initialized_server(stream: UnixStream) -> SurfaceServer {
+        let assignment = ready();
+        let owner = SurfaceOwnerBinding::new(
+            "notes-session",
+            42,
+            7,
+            assignment.surface_id,
+            assignment.surface_generation,
+        )
+        .unwrap();
+        let mut server = SurfaceServer::new(stream, owner, client_config(), assignment).unwrap();
+        server.initialize().unwrap();
+        server
     }
 
     #[test]
@@ -325,6 +377,131 @@ mod tests {
         ));
         assert!(!is_product_notes_app_id(
             AppId::from_identifier(b"com.nagi.notes").0
+        ));
+    }
+
+    #[test]
+    fn frame_writer_returns_only_after_a_complete_frame_is_sent() {
+        let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
+        let mut server = initialized_server(desktop_stream);
+        let mut adapter = NotesSurfaceAdapter::new(app_stream, client_config()).unwrap();
+        assert_eq!(adapter.initialize().unwrap(), ready());
+        let (mut frames, _input, _cancel) = adapter.into_split().unwrap();
+
+        assert!(matches!(
+            frames.present_frame(NotesRgbaFrame {
+                width: 2,
+                height: 2,
+                pixels: &[0x5a; 16],
+            }),
+            Ok(1)
+        ));
+        assert!(matches!(server.receive_frame(), Ok(Some(false))));
+        assert!(matches!(server.receive_frame(), Ok(Some(false))));
+        assert!(matches!(server.receive_frame(), Ok(Some(true))));
+        assert_eq!(server.presented_frame().unwrap().pixels, &[0x5a; 16]);
+    }
+
+    #[test]
+    fn frame_writer_reports_closed_if_cancel_wins_after_write() {
+        let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
+        let mut server = initialized_server(desktop_stream);
+        let mut adapter = NotesSurfaceAdapter::new(app_stream, client_config()).unwrap();
+        adapter.initialize().unwrap();
+        let (mut frames, _input, cancel) = adapter.into_split().unwrap();
+
+        assert!(matches!(
+            frames.present_frame_with_after_write(
+                NotesRgbaFrame {
+                    width: 2,
+                    height: 2,
+                    pixels: &[0x5a; 16],
+                },
+                || {
+                    let _ = cancel.cancel();
+                }
+            ),
+            Err(NotesSurfaceError::Closed)
+        ));
+        assert!(matches!(server.receive_frame(), Ok(Some(false))));
+        assert!(matches!(server.receive_frame(), Ok(Some(false))));
+        assert!(matches!(server.receive_frame(), Ok(Some(true))));
+    }
+
+    #[test]
+    fn input_eof_closes_the_adapter_channel() {
+        let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
+        let server = initialized_server(desktop_stream);
+        let mut adapter = NotesSurfaceAdapter::new(app_stream, client_config()).unwrap();
+        adapter.initialize().unwrap();
+        let (_frames, mut input, _cancel) = adapter.into_split().unwrap();
+
+        drop(server);
+
+        assert!(matches!(input.receive_input_event(), Ok(None)));
+        assert!(matches!(
+            input.receive_input_event(),
+            Err(NotesSurfaceError::Closed)
+        ));
+    }
+
+    #[test]
+    fn input_error_after_cancel_is_reported_as_closed() {
+        use std::io::Write;
+        use std::net::Shutdown;
+
+        let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
+        let mut desktop_writer = desktop_stream.try_clone().unwrap();
+        let _server = initialized_server(desktop_stream);
+        let mut adapter = NotesSurfaceAdapter::new(app_stream, client_config()).unwrap();
+        adapter.initialize().unwrap();
+        let (_frames, mut input, cancel) = adapter.into_split().unwrap();
+
+        // A truncated NIPC header produces a real C2 transport error. The
+        // cancellation hook runs before the adapter maps that result.
+        desktop_writer.write_all(b"N").unwrap();
+        desktop_writer.shutdown(Shutdown::Write).unwrap();
+        assert!(matches!(
+            input.receive_input_event_with_after_read(|| {
+                let _ = cancel.cancel();
+            }),
+            Err(NotesSurfaceError::Closed)
+        ));
+    }
+
+    #[test]
+    fn late_contract_error_after_cancel_is_reported_as_closed() {
+        let channel = SurfaceChannelState::default();
+        assert!(channel.close());
+
+        assert!(matches!(
+            channel.contract_failure(SurfaceClientError::ChannelPoisoned),
+            NotesSurfaceError::Closed
+        ));
+    }
+
+    #[test]
+    fn contract_error_closes_an_open_channel() {
+        let channel = SurfaceChannelState::default();
+
+        assert!(matches!(
+            channel.contract_failure(SurfaceClientError::ChannelPoisoned),
+            NotesSurfaceError::Contract(SurfaceClientError::ChannelPoisoned)
+        ));
+        assert!(matches!(
+            channel.ensure_open(),
+            Err(NotesSurfaceError::Closed)
+        ));
+    }
+
+    #[test]
+    fn successful_operation_is_rejected_when_cancel_wins_before_return() {
+        let channel = SurfaceChannelState::default();
+        assert!(channel.close());
+
+        assert!(matches!(
+            channel.value_if_open(17_u64),
+            Err(NotesSurfaceError::Closed)
         ));
     }
 

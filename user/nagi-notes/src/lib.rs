@@ -16,6 +16,7 @@ mod references;
 mod search;
 mod session;
 mod store;
+#[cfg(unix)]
 pub mod surface;
 
 pub use actions::{
