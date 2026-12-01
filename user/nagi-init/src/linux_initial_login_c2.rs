@@ -1,11 +1,15 @@
+#[cfg(not(nagi_release_build))]
 use super::linux_initial_login_owner::LinuxInitialLoginOwner;
 #[cfg(linux_task24_owner_co_location)]
 use super::pid1_live_peer_supplier as broker;
 use broker::{
-    AcceptedInitialLoginRequest, ConsentSource, LaunchRecordView, LiveSessionAuthority, PeerDenial,
-    PeerProcessInstanceAuthority, PendingInitialSession, Pid1LivePeerDirectory,
-    Pid1ReadinessAtomicBoundary, SessionLease, SupervisorLaunchAuthority,
-    Task24EndpointLaunchLease,
+    AcceptedInitialLoginRequest, LiveSessionAuthority, PeerDenial, PendingInitialSession,
+    SessionLease,
+};
+#[cfg(not(nagi_release_build))]
+use broker::{
+    ConsentSource, LaunchRecordView, PeerProcessInstanceAuthority, Pid1LivePeerDirectory,
+    Pid1ReadinessAtomicBoundary, SupervisorLaunchAuthority, Task24EndpointLaunchLease,
 };
 use nagi_c2_accepted_connection_proof_contract::C2AcceptedConnectionProof;
 use nagi_identity_session::{
@@ -362,6 +366,7 @@ where
 
 /// Starts login via the configured Task24 owner after C1 recovers. Task24
 /// retains the child's lease and remains its exact cleanup owner.
+#[cfg(not(nagi_release_build))]
 pub(super) struct C2InitialLogin<'run, R: LaunchRecordView, C, P, A, B, Start> {
     pub(super) directory: &'run Pid1LivePeerDirectory<R>,
     pub(super) start_login_child: Option<Start>,
@@ -372,6 +377,7 @@ pub(super) struct C2InitialLogin<'run, R: LaunchRecordView, C, P, A, B, Start> {
     pub(super) deadline: Instant,
 }
 
+#[cfg(not(nagi_release_build))]
 impl<'run, 'boot, R, S, I, C, IA, G, E, Consent, P, Supervisor, B, Start>
     LinuxInitialLoginOwner<C1InitialLoginAuthority<'boot, S, I, C, IA, G, E>>
     for C2InitialLogin<'run, R, Consent, P, Supervisor, B, Start>

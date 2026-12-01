@@ -3,11 +3,13 @@ use super::super::linux_init_c3_slot_journal::{
     PriorBootClearedReceipt,
 };
 use super::super::linux_init_c3_system_service_owner::C3DurableNormalExitTerminalReceipt;
+#[cfg(any(
+    all(linux_task24_initial_login_runtime, not(nagi_release_build)),
+    all(nagi_release_build, feature = "desktop-login")
+))]
+use super::super::linux_initial_login_c2::C1InitialLoginAuthority;
 #[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
-use super::super::{
-    linux_initial_login_c2::C1InitialLoginAuthority,
-    linux_initial_login_owner::LinuxInitialLoginOwner,
-};
+use super::super::linux_initial_login_owner::LinuxInitialLoginOwner;
 use super::{AuthenticatedBootService, PreviousIdentityTerminal};
 use crate::profile_volume_notes_owner::BootVolumeInput;
 use nagi_identity_session::{
@@ -18,7 +20,10 @@ use nagi_identity_session::{
     GuestProfileCleaner, IdentityAuthorizer, IdentityError, IdentityEventSink, IdentityIdSource,
     IdentityService, LinuxIdentitySnapshotStore, RecoveryEffectGateError,
 };
-#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
+#[cfg(any(
+    all(linux_task24_initial_login_runtime, not(nagi_release_build)),
+    all(nagi_release_build, feature = "desktop-login")
+))]
 use nagi_identity_session::{IdempotencyKey, UnixMillis};
 use nagi_linux_account_verifier::LinuxAccountVerifier;
 use nagi_system_service_recovery_contract::{
@@ -229,7 +234,7 @@ fn pre_login_locale(verifier: &LinuxAccountVerifier) -> nagi_localization::Local
     }
 }
 
-impl SelectedBootIdentityRuntime<'_, '_> {
+impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
     pub(in crate::linux_init) fn verify_continuing_admission(
         &mut self,
     ) -> Result<(), BootIdentityRecoveryError> {
@@ -255,6 +260,31 @@ impl SelectedBootIdentityRuntime<'_, '_> {
         self.receipt = receipt;
         drop(admission);
         Ok(())
+    }
+
+    #[cfg(all(
+        nagi_release_build,
+        linux_task24_initial_login_runtime,
+        feature = "desktop-login"
+    ))]
+    pub(in crate::linux_init) fn into_initial_login_authority(
+        self,
+        request_key: IdempotencyKey,
+        expires_at: Option<UnixMillis>,
+    ) -> Result<
+        super::super::linux_task24_endpoint_launch::BootLoginIssuer<'boot>,
+        BootIdentityRecoveryError,
+    > {
+        let admission = self.boot.recovery_admission();
+        C1InitialLoginAuthority::new(
+            self.identity,
+            self.handoff,
+            admission,
+            self.verifier,
+            request_key,
+            expires_at,
+        )
+        .map_err(BootIdentityRecoveryError::Recovery)
     }
 
     pub(in crate::linux_init) fn system_locale(&self) -> nagi_localization::Locale {

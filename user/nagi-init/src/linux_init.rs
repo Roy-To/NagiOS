@@ -410,10 +410,13 @@ macro_rules! pid1_log {
 mod linux_initial_login_owner;
 
 #[cfg(all(
-    linux_task24_initial_login_runtime,
     target_os = "linux",
     target_arch = "x86_64",
-    not(any(linux_dev_preview_smoke, nagi_release_build))
+    not(linux_dev_preview_smoke),
+    any(
+        all(linux_task24_initial_login_runtime, not(nagi_release_build)),
+        all(nagi_release_build, feature = "desktop-login")
+    )
 ))]
 #[path = "linux_initial_login_c2.rs"]
 mod linux_initial_login_c2;

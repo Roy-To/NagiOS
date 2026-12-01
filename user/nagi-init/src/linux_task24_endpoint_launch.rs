@@ -62,8 +62,13 @@ use std::sync::Mutex;
 #[cfg(not(nagi_release_build))]
 use std::time::{Duration, Instant};
 
+#[cfg(any(
+    all(linux_task24_initial_login_runtime, not(nagi_release_build)),
+    all(nagi_release_build, feature = "desktop-login")
+))]
+use super::linux_initial_login_c2::C1InitialLoginAuthority;
 #[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
-use super::linux_initial_login_c2::{C1InitialLoginAuthority, C2InitialLogin};
+use super::linux_initial_login_c2::C2InitialLogin;
 #[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
 use super::linux_initial_login_owner::LinuxInitialLoginOwner;
 #[cfg(all(
@@ -732,7 +737,10 @@ pub(super) struct LoginChildLaunch {
     pub(super) placement: LaunchPlacement,
 }
 
-#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
+#[cfg(any(
+    all(linux_task24_initial_login_runtime, not(nagi_release_build)),
+    all(nagi_release_build, feature = "desktop-login")
+))]
 pub(super) type BootLoginIssuer<'boot> = C1InitialLoginAuthority<
     'boot,
     nagi_identity_session::LinuxIdentitySnapshotStore,
