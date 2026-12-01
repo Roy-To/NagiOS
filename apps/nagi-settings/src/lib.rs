@@ -11,7 +11,7 @@ mod ui;
 
 use std::{io, os::fd::RawFd, os::unix::net::UnixStream};
 
-use nagi_desktop_surface_contract::SurfaceClientConfig;
+use nagi_desktop_surface_contract::{SurfaceClientConfig, DESKTOP_SURFACE_APP_ID};
 use nagi_localization::Locale;
 use nagi_sdk::{app_contract::CorrelationId, AppId};
 
@@ -26,7 +26,7 @@ pub const PRODUCT_SETTINGS_APP_ID: AppId = AppId::from_identifier(b"org.nagi.set
 
 /// The ordinary Desktop's routed identity. The C2 server still validates the
 /// channel owner; this value is routing metadata and grants no authority.
-pub const PRODUCT_DESKTOP_APP_ID: AppId = AppId::from_identifier(b"org.nagi.desktop");
+pub const PRODUCT_DESKTOP_APP_ID: AppId = DESKTOP_SURFACE_APP_ID;
 
 struct UnavailableSettingsProvider;
 
@@ -169,17 +169,18 @@ fn validate_connected_unix_stream(fd: RawFd) -> io::Result<()> {
 mod tests {
     use std::{cell::Cell, os::fd::AsRawFd, os::unix::net::UnixStream, rc::Rc};
 
-    use nagi_localization::Locale;
-    use nagi_persistence_contract::Revision;
-    use nagi_sdk::AppId;
-
     use crate::settings_store::{
         preferences::{Preferences, PreferencesError, ReadPreferences},
         runtime::{PasswordResult, PreferencesPersistence, SettingsRuntime},
         surface::{SettingsSurface, SettingsSurfaceAction, SettingsSurfaceInput},
     };
+    use nagi_localization::Locale;
+    use nagi_persistence_contract::Revision;
 
-    use super::{validate_connected_unix_stream, PRODUCT_DESKTOP_APP_ID, PRODUCT_SETTINGS_APP_ID};
+    use super::{
+        validate_connected_unix_stream, DESKTOP_SURFACE_APP_ID, PRODUCT_DESKTOP_APP_ID,
+        PRODUCT_SETTINGS_APP_ID,
+    };
 
     struct RejectedProvider {
         reads: Rc<Cell<usize>>,
@@ -208,10 +209,7 @@ mod tests {
         assert_eq!(manifest.entry(), b"nagi-settings.elf");
         assert_eq!(manifest.grants().count(), 0);
         assert_eq!(PRODUCT_SETTINGS_APP_ID.0, manifest.app_id().0);
-        assert_eq!(
-            PRODUCT_DESKTOP_APP_ID,
-            AppId::from_identifier(b"org.nagi.desktop")
-        );
+        assert_eq!(PRODUCT_DESKTOP_APP_ID, DESKTOP_SURFACE_APP_ID);
     }
 
     #[test]

@@ -2,11 +2,10 @@
 
 `nagi-settings` reuses the existing Settings panel, surface adapter, and
 session callback interfaces. C3 launches it as `org.nagi.settings` and passes
-the connected C2 AF_UNIX surface stream on inherited FD 3. The current app
-adapter uses `org.nagi.desktop` as routing metadata; the release Desktop
-caller's value still needs owner confirmation, and a mismatch fails surface
-setup. C2 remains responsible for authenticating the channel owner. The app
-requests no package grants.
+the connected C2 AF_UNIX surface stream on inherited FD 3. The app uses the
+shared `DESKTOP_SURFACE_APP_ID` routing constant, which the release Desktop
+also supplies. C2 remains responsible for authenticating the channel owner;
+the routing value grants no authority. The app requests no package grants.
 
 The signed-in Settings implementation currently runs inside PID 1, where the
 normal caller supplies `SettingsRuntime` callbacks backed by the C1 live
