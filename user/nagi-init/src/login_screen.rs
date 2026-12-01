@@ -631,7 +631,8 @@ mod task24_unlock_tests {
             code,
             value: 1,
         };
-        let _ = unlock.handle_event_at(key(30), 4_999, |_, _| unreachable!());
+        let _: LinuxRegistrationOutcome<()> =
+            unlock.handle_event_at(key(30), 4_999, |_, _| unreachable!());
         assert_eq!(unlock.screen.form.length(LoginField::Password), 1);
         unlock.reset_after_input_loss();
         assert_eq!(unlock.screen.form.length(LoginField::Password), 0);
@@ -643,7 +644,8 @@ mod task24_unlock_tests {
             Ok::<_, ()>(())
         });
         assert_eq!(attempts, 0);
-        let _ = unlock.handle_event_at(key(48), 5_000, |_, _| unreachable!());
+        let _: LinuxRegistrationOutcome<()> =
+            unlock.handle_event_at(key(48), 5_000, |_, _| unreachable!());
         let outcome =
             unlock.handle_event_at(key(libnagi::INPUT_KEY_ENTER), 5_000, |name, password| {
                 assert_eq!(name, b"fixture");
