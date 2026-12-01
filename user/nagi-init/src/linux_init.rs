@@ -1945,6 +1945,9 @@ impl<LaunchRecord> C3ApplicationProcessIdentity<LaunchRecord> {
 impl linux_desktop_surface_entry::C3DesktopApplicationIdentity
     for C3ApplicationProcessIdentity<LaunchRecord>
 {
+    type LaunchRecord = LaunchRecord;
+    type ExactReapReceipt = C3ApplicationExactReapReceipt<LaunchRecord>;
+
     fn process_id(&self) -> u32 {
         self.process_id
     }
@@ -1955,6 +1958,32 @@ impl linux_desktop_surface_entry::C3DesktopApplicationIdentity
 
     fn app_id(&self) -> nagi_sdk::AppId {
         self.launch_record.app_id
+    }
+
+    fn launch_record(&self) -> &LaunchRecord {
+        &self.launch_record
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "desktop-login",
+    not(linux_dev_preview_smoke)
+))]
+impl linux_desktop_surface_entry::C3DesktopExactReapReceipt<LaunchRecord>
+    for C3ApplicationExactReapReceipt<LaunchRecord>
+{
+    fn process_id(&self) -> u32 {
+        self.process_id
+    }
+
+    fn process_generation(&self) -> NonZeroU64 {
+        self.process_generation
+    }
+
+    fn launch_record(&self) -> &LaunchRecord {
+        &self.launch_record
     }
 }
 

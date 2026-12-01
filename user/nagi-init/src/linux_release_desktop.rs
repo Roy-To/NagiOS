@@ -5,7 +5,10 @@ use super::linux_desktop_surface_entry::{C2DesktopSession, C2DesktopSurfaceReape
 use super::linux_owner_registration_console::BootOwnerConsole;
 use super::linux_task24_endpoint_launch::{revoke_login_record, BootLoginIssuer};
 use super::linux_x86_64_process::LinuxProcessOs;
-use super::{spawn_with_supervisor, BackendError, C3ApplicationProcessIdentity, ProcessLifecycle};
+use super::{
+    spawn_with_supervisor, BackendError, C3ApplicationExactReapReceipt,
+    C3ApplicationProcessIdentity, ProcessLifecycle,
+};
 use crate::desktop_shell_model::{AppId, ShellAction, ShellModel};
 use crate::profile_volume_notes_owner::AppStorageOwners;
 use libnagi::launch::{LaunchPlacement, LaunchRecord};
@@ -214,12 +217,12 @@ fn launch(
         Ok(parts) => parts,
         Err((mut surface, _)) => {
             clear_surface_view(console);
-            // The server never left Desktop ownership. Revoke it directly
-            // before asking C3 to reap its child.
-            let binding = surface.owner_binding().clone();
-            if surface.server_mut().revoke().is_err()
-                || require_exact_reap(children, surface.c3_owner()).is_err()
-                || surface.server_mut().confirm_exact_reap(&binding).is_err()
+            if surface
+                .retire_before_worker(
+                    |owner, revoke| revoke_and_reap(children, owner, revoke),
+                    |_| BackendError::TransportFailure,
+                )
+                .is_err()
             {
                 fence(children, surface);
             }
@@ -355,21 +358,17 @@ fn retire_before_worker(
     }
 }
 
-fn require_exact_reap(
+fn revoke_and_reap(
     children: &mut AppLifecycle,
     owner: &C3ApplicationProcessIdentity<LaunchRecord>,
-) -> Result<(), BackendError> {
-    if owner.exact_reap_receipt().is_none() {
-        children.terminate_exact_application_surface(owner, revoke_login_record)?;
+    revoke_surface: &mut dyn FnMut() -> Result<(), BackendError>,
+) -> Result<C3ApplicationExactReapReceipt<LaunchRecord>, BackendError> {
+    revoke_surface()?;
+    if let Some(receipt) = owner.exact_reap_receipt() {
+        return Ok(receipt);
     }
-    let receipt = owner.exact_reap_receipt().ok_or(BackendError::Revoked)?;
-    if receipt.process_id != owner.process_id()
-        || receipt.process_generation != owner.process_generation()
-        || &receipt.launch_record != owner.launch_record()
-    {
-        return Err(BackendError::Revoked);
-    }
-    Ok(())
+    children.terminate_exact_application_surface(owner, revoke_login_record)?;
+    owner.exact_reap_receipt().ok_or(BackendError::Revoked)
 }
 
 fn retire_surface(
@@ -380,10 +379,7 @@ fn retire_surface(
     reaper
         .retire_after_worker(
             server,
-            |owner, revoke| {
-                revoke()?;
-                require_exact_reap(children, owner)
-            },
+            |owner, revoke| revoke_and_reap(children, owner, revoke),
             |_| BackendError::TransportFailure,
         )
         .map_err(|_| BackendError::TransportFailure)

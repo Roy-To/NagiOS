@@ -22,9 +22,23 @@ static NEXT_SURFACE_GENERATION: AtomicU64 = AtomicU64::new(1);
 /// These values bind the Desktop surface; exact child authorization remains
 /// with C3 and its retained launch record.
 pub(crate) trait C3DesktopApplicationIdentity {
+    /// C3's receipt remains private to its integration module. The adapter
+    /// selects the concrete type without exporting the launch-record type.
+    type LaunchRecord: Eq;
+    type ExactReapReceipt: C3DesktopExactReapReceipt<Self::LaunchRecord>;
+
     fn process_id(&self) -> u32;
     fn process_generation(&self) -> NonZeroU64;
     fn app_id(&self) -> AppId;
+    fn launch_record(&self) -> &Self::LaunchRecord;
+}
+
+/// Typed field view over C3's private exact-reap receipt. C2 performs the
+/// comparisons against the retained owner before retiring its surface lease.
+pub(crate) trait C3DesktopExactReapReceipt<LaunchRecord> {
+    fn process_id(&self) -> u32;
+    fn process_generation(&self) -> NonZeroU64;
+    fn launch_record(&self) -> &LaunchRecord;
 }
 
 /// PID descriptor carried with the exact C3 handoff. C2 checks that it names
@@ -322,6 +336,28 @@ impl<Owner, Pidfd> C2DesktopApplicationSurface<Owner, Pidfd> {
             .map_err(C2DesktopInitializeError::Surface)
     }
 
+    /// Retire a surface whose server is still owned by Desktop, before any
+    /// worker has taken it.
+    pub(super) fn retire_before_worker<E>(
+        &mut self,
+        exact_reap: impl FnOnce(
+            &Owner,
+            &mut dyn FnMut() -> Result<(), E>,
+        ) -> Result<Owner::ExactReapReceipt, E>,
+        mut map_surface_error: impl FnMut(SurfaceServerError) -> E,
+    ) -> Result<(), C2DesktopRetireError<E>>
+    where
+        Owner: C3DesktopApplicationIdentity,
+    {
+        finish_exact_surface_reap(
+            &self.owner,
+            &mut self.server,
+            &self.binding,
+            exact_reap,
+            &mut map_surface_error,
+        )
+    }
+
     /// Move the blocking endpoint into its per-child worker while retaining
     /// C1/C3 ownership and cancellation with the Desktop caller.
     pub(crate) fn into_io_worker_parts(
@@ -401,15 +437,22 @@ impl<Owner, Pidfd> C2DesktopSurfaceReaper<Owner, Pidfd> {
 
     /// Call only after the worker has returned its `SurfaceServer`. C3's
     /// exact-reap callback must invoke `revoke_surface` before terminating or
-    /// reaping its retained exact child. C2 retires pixels only after that
-    /// callback succeeds. Errors preserve this owner and the caller's server
-    /// for fail-closed reconciliation/retry.
+    /// reaping its retained exact child, then return C3's typed receipt. C2
+    /// compares that receipt with the retained owner before retiring pixels.
+    /// Errors or a mismatch preserve this owner and server for fail-closed
+    /// reconciliation/retry.
     pub(crate) fn retire_after_worker<E>(
         &mut self,
         server: &mut SurfaceServer,
-        exact_reap: impl FnOnce(&Owner, &mut dyn FnMut() -> Result<(), E>) -> Result<(), E>,
+        exact_reap: impl FnOnce(
+            &Owner,
+            &mut dyn FnMut() -> Result<(), E>,
+        ) -> Result<Owner::ExactReapReceipt, E>,
         mut map_surface_error: impl FnMut(SurfaceServerError) -> E,
-    ) -> Result<(), C2DesktopRetireError<E>> {
+    ) -> Result<(), C2DesktopRetireError<E>>
+    where
+        Owner: C3DesktopApplicationIdentity,
+    {
         if self.retired {
             return Err(C2DesktopRetireError::AlreadyRetired);
         }
@@ -433,6 +476,7 @@ pub(crate) enum C2DesktopRetireError<E> {
     AlreadyRetired,
     CancellationNotConfirmed,
     ExactReap(E),
+    ReceiptMismatch,
     Surface(SurfaceServerError),
 }
 
@@ -440,11 +484,24 @@ fn finish_exact_surface_reap<Owner, E>(
     owner: &Owner,
     server: &mut SurfaceServer,
     binding: &SurfaceOwnerBinding,
-    exact_reap: impl FnOnce(&Owner, &mut dyn FnMut() -> Result<(), E>) -> Result<(), E>,
+    exact_reap: impl FnOnce(
+        &Owner,
+        &mut dyn FnMut() -> Result<(), E>,
+    ) -> Result<Owner::ExactReapReceipt, E>,
     map_surface_error: &mut impl FnMut(SurfaceServerError) -> E,
-) -> Result<(), C2DesktopRetireError<E>> {
+) -> Result<(), C2DesktopRetireError<E>>
+where
+    Owner: C3DesktopApplicationIdentity,
+{
     let mut revoke_surface = || server.revoke().map_err(&mut *map_surface_error);
-    exact_reap(owner, &mut revoke_surface).map_err(C2DesktopRetireError::ExactReap)?;
+    let receipt =
+        exact_reap(owner, &mut revoke_surface).map_err(C2DesktopRetireError::ExactReap)?;
+    if receipt.process_id() != owner.process_id()
+        || receipt.process_generation() != owner.process_generation()
+        || receipt.launch_record() != owner.launch_record()
+    {
+        return Err(C2DesktopRetireError::ReceiptMismatch);
+    }
     server
         .confirm_exact_reap(binding)
         .map_err(C2DesktopRetireError::Surface)
@@ -463,9 +520,20 @@ mod tests {
     struct TestChild {
         process_id: u32,
         generation: NonZeroU64,
+        launch_record: u32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct TestReceipt {
+        process_id: u32,
+        generation: NonZeroU64,
+        launch_record: u32,
     }
 
     impl C3DesktopApplicationIdentity for TestChild {
+        type LaunchRecord = u32;
+        type ExactReapReceipt = TestReceipt;
+
         fn process_id(&self) -> u32 {
             self.process_id
         }
@@ -476,6 +544,40 @@ mod tests {
 
         fn app_id(&self) -> AppId {
             AppId::from_identifier(b"org.nagi.notes")
+        }
+
+        fn launch_record(&self) -> &Self::LaunchRecord {
+            &self.launch_record
+        }
+    }
+
+    impl C3DesktopExactReapReceipt<u32> for TestReceipt {
+        fn process_id(&self) -> u32 {
+            self.process_id
+        }
+
+        fn process_generation(&self) -> NonZeroU64 {
+            self.generation
+        }
+
+        fn launch_record(&self) -> &u32 {
+            &self.launch_record
+        }
+    }
+
+    fn test_child() -> TestChild {
+        TestChild {
+            process_id: 41,
+            generation: NonZeroU64::new(9).unwrap(),
+            launch_record: 17,
+        }
+    }
+
+    fn receipt_for(child: &TestChild) -> TestReceipt {
+        TestReceipt {
+            process_id: child.process_id,
+            generation: child.generation,
+            launch_record: child.launch_record,
         }
     }
 
@@ -510,10 +612,7 @@ mod tests {
 
     #[test]
     fn c1_session_and_exact_c3_identity_bind_the_assigned_surface() {
-        let child = TestChild {
-            process_id: 41,
-            generation: NonZeroU64::new(9).unwrap(),
-        };
+        let child = test_child();
         let pidfd = TestPidfd(41);
         let binding = surface_owner_binding(
             "c1-session-private-test",
@@ -534,10 +633,7 @@ mod tests {
 
     #[test]
     fn mismatched_c3_pidfd_is_rejected_before_server_creation() {
-        let child = TestChild {
-            process_id: 41,
-            generation: NonZeroU64::new(9).unwrap(),
-        };
+        let child = test_child();
         let error = surface_owner_binding(
             "c1-session-private-test",
             &child,
@@ -566,10 +662,7 @@ mod tests {
 
     #[test]
     fn surface_client_route_uses_c3_package_identity_and_desktop_owned_correlation() {
-        let child = TestChild {
-            process_id: 41,
-            generation: NonZeroU64::new(9).unwrap(),
-        };
+        let child = test_child();
         let ready = SurfaceAssignmentAllocator::new().issue(32, 24).unwrap();
         let config = surface_client_config(&child, ready);
         let mut expected_correlation = [0; 16];
@@ -586,17 +679,18 @@ mod tests {
     #[test]
     fn exact_surface_reap_revokes_before_retiring_pixels() {
         let (mut server, binding) = test_server();
+        let owner = test_child();
         let mut revoke_called = false;
         let mut c3_reaped = false;
         let result = finish_exact_surface_reap(
-            &(),
+            &owner,
             &mut server,
             &binding,
-            |_, revoke_surface| {
+            |owner, revoke_surface| {
                 revoke_surface().unwrap();
                 revoke_called = true;
                 c3_reaped = true;
-                Ok::<_, ()>(())
+                Ok::<_, ()>(receipt_for(owner))
             },
             &mut |_| (),
         );
@@ -608,13 +702,14 @@ mod tests {
     #[test]
     fn failed_exact_reap_keeps_revoked_surface_unretired() {
         let (mut server, binding) = test_server();
+        let owner = test_child();
         let result = finish_exact_surface_reap(
-            &(),
+            &owner,
             &mut server,
             &binding,
             |_, revoke_surface| {
                 revoke_surface().unwrap();
-                Err::<(), _>("exact child reap uncertain")
+                Err::<TestReceipt, _>("exact child reap uncertain")
             },
             &mut |_| "surface error",
         );
@@ -627,12 +722,12 @@ mod tests {
         assert_eq!(server.state(), SurfaceLeaseState::RevokedAwaitingExactReap);
 
         let retried = finish_exact_surface_reap(
-            &(),
+            &owner,
             &mut server,
             &binding,
-            |_, revoke_surface| {
+            |owner, revoke_surface| {
                 revoke_surface().unwrap();
-                Ok::<_, &str>(())
+                Ok::<_, &str>(receipt_for(owner))
             },
             &mut |_| "surface error",
         );
@@ -643,14 +738,43 @@ mod tests {
     #[test]
     fn c3_success_without_surface_revoke_cannot_retire_the_lease() {
         let (mut server, binding) = test_server();
+        let owner = test_child();
         let result = finish_exact_surface_reap(
-            &(),
+            &owner,
             &mut server,
             &binding,
-            |_, _revoke_surface| Ok::<_, ()>(()),
+            |owner, _revoke_surface| Ok::<_, ()>(receipt_for(owner)),
             &mut |_| (),
         );
         assert!(matches!(result, Err(C2DesktopRetireError::Surface(_))));
         assert_eq!(server.state(), SurfaceLeaseState::Active);
+    }
+
+    #[test]
+    fn mismatched_c3_receipt_cannot_retire_the_surface() {
+        let owner = test_child();
+        let exact = receipt_for(&owner);
+        let mut mismatched_pid = exact;
+        mismatched_pid.process_id += 1;
+        let mut mismatched_generation = exact;
+        mismatched_generation.generation = NonZeroU64::new(10).unwrap();
+        let mut mismatched_record = exact;
+        mismatched_record.launch_record += 1;
+
+        for receipt in [mismatched_pid, mismatched_generation, mismatched_record] {
+            let (mut server, binding) = test_server();
+            let result = finish_exact_surface_reap(
+                &owner,
+                &mut server,
+                &binding,
+                |_, revoke_surface| {
+                    revoke_surface().unwrap();
+                    Ok::<_, ()>(receipt)
+                },
+                &mut |_| (),
+            );
+            assert!(matches!(result, Err(C2DesktopRetireError::ReceiptMismatch)));
+            assert_eq!(server.state(), SurfaceLeaseState::RevokedAwaitingExactReap);
+        }
     }
 }
