@@ -137,9 +137,15 @@ impl<'package> AuthenticatedBootService<'package> {
     ) -> Result<SelectedBootIdentityRuntime<'boot, 'package>, BootIdentityRecoveryError> {
         let principal = seal_boot_service_principal(self, catalog)
             .map_err(BootIdentityRecoveryError::Principal)?;
-        let previous = previous_identity_terminal(self)?;
-        let (store, mut verifier) = open_boot_identity(data, snapshot_path, account_path)
-            .map_err(BootIdentityRecoveryError::Data)?;
+        let (previous, (store, mut verifier)) = validate_previous_identity_terminal_before_open(
+            self.lifecycle.previous_identity_terminal.as_ref(),
+            self.lifecycle.slot.c3_launch_generation(),
+            self.recovery_scope(),
+            || {
+                open_boot_identity(data, snapshot_path, account_path)
+                    .map_err(BootIdentityRecoveryError::Data)
+            },
+        )?;
         let (mut identity, mut event_reader) =
             c1_linux_boot_identity_service_from_store(store, &principal);
         if let Some(previous) = previous {
@@ -1388,16 +1394,6 @@ impl C1PreviousBootTerminalGate for BootPreviousBootTerminalGate<'_, '_, '_> {
     }
 }
 
-fn previous_identity_terminal(
-    boot: &AuthenticatedBootService<'_>,
-) -> Result<Option<PreviousIdentityTerminal>, BootIdentityRecoveryError> {
-    validate_previous_identity_terminal(
-        boot.lifecycle.previous_identity_terminal.as_ref(),
-        boot.lifecycle.slot.c3_launch_generation(),
-        boot.recovery_scope(),
-    )
-}
-
 fn validate_previous_identity_terminal(
     previous: Option<&PreviousIdentityTerminal>,
     reserved_generation: std::num::NonZeroU64,
@@ -1432,18 +1428,19 @@ fn validate_previous_identity_terminal(
         .cloned())
 }
 
-#[cfg(all(test, nagi_release_build, linux_task24_initial_login_runtime))]
-pub(in crate::linux_init) fn validate_previous_identity_terminal_for_test(
-    clear: Option<PriorBootClear>,
-    normal_exit: Option<C3DurableNormalExitReceipt>,
+/// Validate previous C3 evidence before opening the selected C1 store. Keeping
+/// the open operation behind this boundary makes fail-closed ordering testable
+/// without touching any selected Data root.
+pub(in crate::linux_init) fn validate_previous_identity_terminal_before_open<T>(
+    previous: Option<&PreviousIdentityTerminal>,
     reserved_generation: std::num::NonZeroU64,
     current_scope: &dyn SystemServiceRecoveryAdmissionScope,
-) -> Result<bool, BootIdentityRecoveryError> {
-    let previous = clear
-        .map(PreviousIdentityTerminal::PriorBootCleared)
-        .or_else(|| normal_exit.map(PreviousIdentityTerminal::NormalExit));
-    validate_previous_identity_terminal(previous.as_ref(), reserved_generation, current_scope)
-        .map(|receipt| receipt.is_some())
+    open: impl FnOnce() -> Result<T, BootIdentityRecoveryError>,
+) -> Result<(Option<PreviousIdentityTerminal>, T), BootIdentityRecoveryError> {
+    let previous =
+        validate_previous_identity_terminal(previous, reserved_generation, current_scope)?;
+    let opened = open()?;
+    Ok((previous, opened))
 }
 
 fn ensure_normal_exit_deadline(deadline: std::time::Instant) -> io::Result<()> {

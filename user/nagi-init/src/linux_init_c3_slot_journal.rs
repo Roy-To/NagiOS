@@ -3942,6 +3942,54 @@ mod tests {
         )
     }
 
+    fn prior_boot_clear_with_c1_claim() -> super::PriorBootClear {
+        let directory = TestDirectory::new();
+        let path = directory.journal_path();
+        let journal = C3SlotJournal::create(&path, SERVICE_ID).unwrap();
+        let old_scope = scope_snapshot(1);
+        let live = reserved_live_launch(&journal, 1, || Ok(())).unwrap();
+        let claim = C1RecoveryOperationCorrelation::new(nonzero(77), old_scope.binding_digest);
+        journal
+            .with_c1_correlated_live_receipt(
+                old_scope.catalog_generation,
+                old_scope.c3_launch_generation,
+                &old_scope.binding_digest,
+                claim,
+                || Ok(()),
+            )
+            .unwrap();
+        assert!(matches!(
+            journal.record_normal_exit_after_reap(
+                old_scope.catalog_generation,
+                old_scope.c3_launch_generation,
+                old_scope.binding_digest,
+                live.operation_id(),
+                4107,
+                claim,
+                None,
+                || Err(io::Error::other(
+                    "synthetic interruption after terminal intent"
+                )),
+            ),
+            Err(C3SlotJournalError::Unknown)
+        ));
+        drop(journal);
+
+        let journal = C3SlotJournal::open(&path, SERVICE_ID).unwrap();
+        let mut previous_boot = super::linux_boot_id().unwrap();
+        previous_boot[0] ^= 1;
+        if previous_boot == [0; 16] {
+            previous_boot[1] = 1;
+        }
+        assert!(matches!(
+            journal.readback_for_fresh_owner_with(|| Ok(previous_boot)),
+            Ok(C3SlotJournalReadback::Committed(_))
+        ));
+        let clear = journal.latest_prior_boot_clear().unwrap().unwrap();
+        assert!(clear.has_c1_claim());
+        clear
+    }
+
     fn receipt_row(receipt: &C3DurableSlotReceipt, expected_digest: &[u8; 32]) {
         assert_eq!(receipt.service_id(), SERVICE_ID);
         assert_eq!(receipt.catalog_generation(), nonzero(1));
@@ -4046,19 +4094,30 @@ mod tests {
     ))]
     #[test]
     fn release_identity_previous_terminal_requires_exact_catalog_and_successor() {
-        use crate::linux_init::linux_c3_boot_launch::linux_c1_boot_recovery::{
-            validate_previous_identity_terminal_for_test, BootIdentityRecoveryError,
+        use crate::linux_init::linux_c3_boot_launch::{
+            linux_c1_boot_recovery::{
+                validate_previous_identity_terminal_before_open, BootIdentityRecoveryError,
+            },
+            PreviousIdentityTerminal,
         };
 
         let directory = TestDirectory::new();
         let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
         let validate = |journal: &C3SlotJournal, reserved, scope: &RecoveryScopeSnapshot| {
-            let clear = journal.latest_prior_boot_clear().unwrap();
-            let normal_exit = clear
-                .is_none()
-                .then(|| journal.latest_normal_exit_scope_snapshot().unwrap())
-                .flatten();
-            validate_previous_identity_terminal_for_test(clear, normal_exit, reserved, scope)
+            let previous = match journal.latest_prior_boot_clear().unwrap() {
+                Some(clear) => Some(PreviousIdentityTerminal::PriorBootCleared(clear)),
+                None => journal
+                    .latest_normal_exit_scope_snapshot()
+                    .unwrap()
+                    .map(PreviousIdentityTerminal::NormalExit),
+            };
+            validate_previous_identity_terminal_before_open(
+                previous.as_ref(),
+                reserved,
+                scope,
+                || Ok(()),
+            )
+            .map(|(previous, ())| previous.is_some())
         };
         let assert_terminal_mismatch = |result| {
             let Err(BootIdentityRecoveryError::LiveEffect(error)) = result else {
@@ -4124,6 +4183,77 @@ mod tests {
         wrong_catalog.c3_launch_generation = nonzero(3);
         wrong_catalog.binding_digest = wrong_catalog.canonical_digest();
         assert_terminal_mismatch(validate(&journal, nonzero(3), &wrong_catalog));
+    }
+
+    #[cfg(all(
+        nagi_release_build,
+        linux_boot_identity_runtime,
+        linux_task24_initial_login_runtime
+    ))]
+    #[test]
+    fn release_identity_prior_boot_claim_is_preserved_and_validated_before_store_open() {
+        use crate::linux_init::linux_c3_boot_launch::{
+            linux_c1_boot_recovery::{
+                validate_previous_identity_terminal_before_open, BootIdentityRecoveryError,
+            },
+            PreviousIdentityTerminal,
+        };
+
+        let clear = prior_boot_clear_with_c1_claim();
+        let previous = PreviousIdentityTerminal::PriorBootCleared(clear.clone());
+        let successor = scope_snapshot(2);
+        let mut store_open_attempts = 0usize;
+
+        let (validated, value) = validate_previous_identity_terminal_before_open(
+            Some(&previous),
+            nonzero(2),
+            &successor,
+            || {
+                store_open_attempts += 1;
+                Ok("opened")
+            },
+        )
+        .unwrap();
+        assert_eq!(value, "opened");
+        assert_eq!(store_open_attempts, 1);
+        assert!(matches!(
+            validated,
+            Some(PreviousIdentityTerminal::PriorBootCleared(ref retained)) if retained == &clear
+        ));
+
+        let opens_before_rejections = store_open_attempts;
+        let mut wrong_catalog = scope_snapshot(2);
+        wrong_catalog.catalog_generation = nonzero(2);
+        wrong_catalog.binding_digest = wrong_catalog.canonical_digest();
+        assert!(matches!(
+            validate_previous_identity_terminal_before_open(
+                Some(&previous),
+                nonzero(2),
+                &wrong_catalog,
+                || {
+                    store_open_attempts += 1;
+                    Ok(())
+                },
+            ),
+            Err(BootIdentityRecoveryError::LiveEffect(error))
+                if error.kind() == io::ErrorKind::InvalidData
+        ));
+        assert_eq!(store_open_attempts, opens_before_rejections);
+
+        assert!(matches!(
+            validate_previous_identity_terminal_before_open(
+                Some(&previous),
+                nonzero(3),
+                &successor,
+                || {
+                    store_open_attempts += 1;
+                    Ok(())
+                },
+            ),
+            Err(BootIdentityRecoveryError::LiveEffect(error))
+                if error.kind() == io::ErrorKind::InvalidData
+        ));
+        assert_eq!(store_open_attempts, opens_before_rejections);
     }
 
     #[test]
