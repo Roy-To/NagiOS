@@ -236,6 +236,21 @@ where
         self.with_operation(|service| service.list_page(location, cursor, direction))
     }
 
+    /// Lists one page and checks the exact owner channel during a streamed
+    /// provider scan. The callback remains inside the ordinary authorized
+    /// provider operation scope.
+    pub fn list_page_cancellable(
+        &mut self,
+        location: &Location,
+        cursor: Option<&ListingCursor>,
+        direction: ListingDirection,
+        mut check_active: impl FnMut() -> Result<(), FilesError>,
+    ) -> Result<ListingPage, FilesError> {
+        self.with_operation(|service| {
+            service.list_page_cancellable(location, cursor, direction, &mut check_active)
+        })
+    }
+
     pub fn metadata(&mut self, location: &Location) -> Result<FileEntry, FilesError> {
         self.with_operation(|service| service.metadata(location))
     }
@@ -415,6 +430,24 @@ where
             cursor,
             direction,
             crate::backend::DIRECTORY_PAGE_SIZE,
+        )
+    }
+
+    fn list_page_cancellable(
+        &self,
+        location: &Location,
+        cursor: Option<&ListingCursor>,
+        direction: ListingDirection,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<ListingPage, FilesError> {
+        self.ensure_available()?;
+        self.authorize(CapabilityRight::Enumerate, location)?;
+        self.provider.list_page_cancellable(
+            location,
+            cursor,
+            direction,
+            crate::backend::DIRECTORY_PAGE_SIZE,
+            check_active,
         )
     }
 

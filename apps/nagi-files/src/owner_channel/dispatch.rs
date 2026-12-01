@@ -3,17 +3,33 @@ use crate::{
     Actor, CapabilityAuthorizer, FileEntry, FileName, FilesErrorKind, FilesService,
     FilesystemProvider, ListingDirection, Location,
 };
+use std::io;
 
 pub fn dispatch<P: FilesystemProvider, A: CapabilityAuthorizer>(
     service: &mut FilesService<P, A>,
     request: Request,
 ) -> Reply {
-    dispatch_checked(service, request).unwrap_or(Reply::Rejected)
+    let mut check_active = || Ok(());
+    dispatch_with_check(service, request, &mut check_active)
+}
+
+/// Dispatches one request and lets a trusted owner poll the exact child while
+/// a streaming list operation is in progress. The callback conveys no Files
+/// authority and is only consulted inside the existing Enumerate operation.
+pub fn dispatch_with_check<P: FilesystemProvider, A: CapabilityAuthorizer>(
+    service: &mut FilesService<P, A>,
+    request: Request,
+    check_active: &mut dyn FnMut() -> io::Result<()>,
+) -> Reply {
+    let mut check_files =
+        || check_active().map_err(|_| crate::FilesError::new(FilesErrorKind::ProviderUnavailable));
+    dispatch_checked(service, request, &mut check_files).unwrap_or(Reply::Rejected)
 }
 
 fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
     service: &mut FilesService<P, A>,
     request: Request,
+    check_active: &mut dyn FnMut() -> Result<(), crate::FilesError>,
 ) -> Option<Reply> {
     let actor = Actor::App;
     Some(match request {
@@ -25,10 +41,11 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
         } => {
             let (cursor, direction) = listing_position(after, before)?;
             let page = service
-                .list_page(
+                .list_page_cancellable(
                     &Location::parse(&directory).ok()?,
                     cursor.as_ref(),
                     direction,
+                    check_active,
                 )
                 .ok()?;
             Reply::Listed {
@@ -416,6 +433,43 @@ mod tests {
         assert!(has_previous);
         assert!(has_next);
         assert!(first.last().unwrap().name < second.first().unwrap().name);
+    }
+
+    #[test]
+    fn listing_channel_rechecks_owner_cancellation_before_returning_the_page() {
+        use CapabilityRight::Enumerate;
+
+        let mut provider = InMemoryProvider::new();
+        provider
+            .insert_file(&Location::parse("item").unwrap(), b"x")
+            .unwrap();
+        let rights =
+            CapabilitySet::from_grants([CapabilityGrant::allow(Location::root(), Enumerate)]);
+        let mut files = FilesService::new(provider, rights);
+        let mut checks = 0;
+        let mut check_active = || {
+            checks += 1;
+            if checks == 2 {
+                Err(io::ErrorKind::BrokenPipe.into())
+            } else {
+                Ok(())
+            }
+        };
+
+        assert!(matches!(
+            dispatch_with_check(
+                &mut files,
+                Request::List {
+                    directory: String::new(),
+                    trash: false,
+                    after: None,
+                    before: None,
+                },
+                &mut check_active,
+            ),
+            Reply::Rejected
+        ));
+        assert_eq!(checks, 2);
     }
 
     #[test]

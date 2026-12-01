@@ -622,11 +622,28 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         direction: ListingDirection,
         limit: usize,
     ) -> Result<ListingPage, FilesError> {
+        let mut check_active = || Ok(());
+        self.list_page_cancellable(location, cursor, direction, limit, &mut check_active)
+    }
+
+    fn list_page_cancellable(
+        &self,
+        location: &Location,
+        cursor: Option<&ListingCursor>,
+        direction: ListingDirection,
+        limit: usize,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<ListingPage, FilesError> {
         let state = self.ensure_state()?;
         let path = self.public_path(location)?;
         let mut page = ListingPageBuilder::new(cursor, direction, limit);
         let mut conversion_error = None;
+        let mut cancellation_error = None;
         let visited = self.root.visit_directory(&path, |entry| {
+            if let Err(error) = check_active() {
+                cancellation_error = Some(error);
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
             if location.is_root() && is_internal_component(&entry.name) {
                 return Ok(());
             }
@@ -639,6 +656,9 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
             }
             Ok(())
         });
+        if let Some(error) = cancellation_error {
+            return Err(error);
+        }
         if let Some(error) = conversion_error {
             return Err(error);
         }

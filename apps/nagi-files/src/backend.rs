@@ -212,6 +212,22 @@ pub trait FilesystemProvider {
     ) -> Result<ListingPage, FilesError> {
         Ok(page_entries(self.list(location)?, cursor, direction, limit))
     }
+    /// A cooperative variant used by the owner channel. Providers that stream
+    /// a directory should call `check_active` while visiting entries so an
+    /// exited child can stop the scan before the whole directory is read.
+    fn list_page_cancellable(
+        &self,
+        location: &Location,
+        cursor: Option<&ListingCursor>,
+        direction: ListingDirection,
+        limit: usize,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<ListingPage, FilesError> {
+        check_active()?;
+        let page = self.list_page(location, cursor, direction, limit)?;
+        check_active()?;
+        Ok(page)
+    }
     fn metadata(&self, location: &Location) -> Result<FileEntry, FilesError>;
     fn verify_resource(
         &self,
