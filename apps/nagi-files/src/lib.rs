@@ -20,6 +20,10 @@ mod search;
 mod service;
 #[cfg(unix)]
 mod surface_adapter;
+#[cfg(unix)]
+mod surface_canvas;
+#[cfg(unix)]
+mod surface_session;
 mod ui;
 
 pub use action_api::{FilesActionApi, FilesActionCall, FilesActionResponse};
@@ -45,6 +49,8 @@ pub use service::{
 pub use surface_adapter::{
     FilesRgba8Canvas, FilesSurfaceAdapter, FilesSurfaceFramePresenter, FilesSurfaceInputReader,
 };
+#[cfg(unix)]
+pub use surface_session::run_files_surface_session;
 pub use ui::{
     render_three_pane, ContextPublisher, FilesApp, FilesLayout, FilesViewState, InspectorTab,
     LocationItem, SidebarItem, ViewLoadState,

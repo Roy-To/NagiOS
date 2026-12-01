@@ -1,0 +1,12 @@
+[package]
+name = "nagi-files-inherited-fd"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+libc = "=0.2.189"
+rustix = { version = "=1.1.4", features = ["net"] }
+
+[lints.rust]
+unsafe_code = "deny"
