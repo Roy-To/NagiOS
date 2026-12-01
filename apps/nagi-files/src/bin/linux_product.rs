@@ -1,8 +1,8 @@
 #[cfg(target_os = "linux")]
 fn main() {
-    use std::{os::fd::RawFd, process};
+    use std::process;
 
-    let stream = match nagi_files_inherited_fd::take_inherited_unix_stream(3 as RawFd) {
+    let stream = match nagi_files_inherited_fd::take_c3_files_surface_stream() {
         Ok(stream) => stream,
         Err(error) => {
             eprintln!("nagi-files: inherited Desktop surface fd 3: {error}");
