@@ -19,7 +19,7 @@ use super::surface_canvas::FilesSurfaceCanvas;
 /// The current product tree does not yet provide Files' authenticated C1 root
 /// and per-operation authorizer to this child. The view therefore shows the
 /// localized unavailable state instead of an empty or host-backed listing.
-pub fn run_files_surface_session(stream: UnixStream) -> io::Result<()> {
+pub fn run_files_surface_session(stream: UnixStream, locale: Locale) -> io::Result<()> {
     let mut adapter = FilesSurfaceAdapter::from_inherited_stream(stream).map_err(surface_error)?;
     let ready = adapter.initialize().map_err(surface_error)?;
     let mut canvas = FilesSurfaceCanvas::for_assignment(ready.max_width, ready.max_height)
@@ -47,7 +47,6 @@ pub fn run_files_surface_session(stream: UnixStream) -> io::Result<()> {
         })?;
 
     let mut app = FilesApp::new(Location::root());
-    let locale = Locale::EnUs;
     let unavailable = localization::error_message(
         locale,
         &FilesError::new(FilesErrorKind::ProviderUnavailable),
@@ -172,7 +171,7 @@ mod tests {
         AppId,
     };
 
-    use super::{apply_focused_input, run_files_surface_session};
+    use super::{apply_focused_input, run_files_surface_session, Locale};
     use crate::{
         EntryAvailability, EntryKind, FileEntry, FileName, FilesApp, Location, ResourceId,
     };
@@ -238,7 +237,18 @@ mod tests {
     }
 
     #[test]
-    fn inherited_surface_renders_files_view_and_focused_escape_closes_child() -> io::Result<()> {
+    fn inherited_surface_renders_files_view_in_the_launch_locale_and_closes_on_escape(
+    ) -> io::Result<()> {
+        let english = read_first_frame_then_close(Locale::EnUs)?;
+        let japanese = read_first_frame_then_close(Locale::JaJp)?;
+        assert!(
+            english != japanese,
+            "the launch locale must change the first Files frame"
+        );
+        Ok(())
+    }
+
+    fn read_first_frame_then_close(locale: Locale) -> io::Result<Vec<u8>> {
         let (mut desktop, files) = UnixStream::pair()?;
         desktop.set_read_timeout(Some(Duration::from_secs(5)))?;
         let ready = surface_ready();
@@ -253,10 +263,10 @@ mod tests {
         );
         write_frame(&mut desktop, &event).unwrap();
 
-        let child = thread::spawn(move || run_files_surface_session(files));
+        let child = thread::spawn(move || run_files_surface_session(files, locale));
         let mut saw_begin = false;
         let mut saw_chunk = false;
-        let mut committed_bytes = 0;
+        let mut pixels = Vec::new();
         loop {
             let wire = read_frame(&mut desktop)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?
@@ -282,7 +292,7 @@ mod tests {
                 }
                 SurfaceFrameMessage::Chunk(chunk) => {
                     assert_eq!(envelope.payload_type, FRAME_CHUNK_PAYLOAD_TYPE);
-                    committed_bytes += chunk.pixels.len();
+                    pixels.extend_from_slice(chunk.pixels);
                     saw_chunk = true;
                 }
                 SurfaceFrameMessage::Commit(_) => {
@@ -293,13 +303,13 @@ mod tests {
         }
         assert!(saw_begin && saw_chunk);
         assert_eq!(
-            committed_bytes,
+            pixels.len(),
             usize::from(ready.max_width) * usize::from(ready.max_height) * 4
         );
 
         write_input(&mut desktop, 1, nagi_abi::INPUT_KEY_ESCAPE);
         assert!(child.join().unwrap().is_ok());
-        Ok(())
+        Ok(pixels)
     }
 
     #[test]

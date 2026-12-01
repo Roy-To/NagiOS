@@ -8243,6 +8243,7 @@ fn spawn_with_supervisor<Os, ServiceId, Inventory>(
     placement: LaunchPlacement,
     required_grants: &[&[u8]],
     application_storage: crate::profile_volume_notes_owner::AuthorizedAppStorageRoot,
+    locale: nagi_localization::Locale,
     release_wait_budget: std::time::Duration,
     cancel_check_interval: std::time::Duration,
     cancelled: impl FnMut() -> bool,
@@ -8298,11 +8299,17 @@ where
             BackendError::IdentityRejected
         })?;
 
+    let files_locale_arguments = ["--locale", locale.code()];
+    let arguments = if app_id == AppId::from_identifier(b"org.nagi.files") {
+        files_locale_arguments.as_slice()
+    } else {
+        &[]
+    };
     let result = lifecycle.spawn_authorized_application_surface(
         ProcessLaunch {
             service,
             executable,
-            arguments: &[],
+            arguments,
             execution_identity,
             endpoint_policy: ProcessEndpointPolicy::ApplicationSurfaceChannel,
             filesystem_policy: ProcessFilesystemPolicy::Application(application_storage),

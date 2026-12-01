@@ -87,6 +87,7 @@ pub(super) fn run(
                     packages,
                     blobs,
                     storage,
+                    locale,
                     &mut children,
                     console,
                     || {
@@ -123,6 +124,7 @@ fn launch(
     packages: &PackageServiceSessionOwner<'_>,
     blobs: &dyn InstalledPackageBlobStore,
     storage: &mut AppStorageOwners,
+    locale: nagi_localization::Locale,
     children: &mut AppLifecycle,
     console: &mut BootOwnerConsole,
     mut login_live: impl FnMut() -> bool,
@@ -184,6 +186,7 @@ fn launch(
         },
         &[],
         root,
+        locale,
         Duration::from_secs(3),
         Duration::from_millis(10),
         || !login_live(),
