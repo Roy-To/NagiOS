@@ -415,7 +415,11 @@ mod linux_initial_login_owner;
     not(linux_dev_preview_smoke),
     any(
         all(linux_task24_initial_login_runtime, not(nagi_release_build)),
-        all(nagi_release_build, feature = "desktop-login")
+        all(
+            nagi_release_build,
+            linux_task24_owner_co_location,
+            feature = "desktop-login"
+        )
     )
 ))]
 #[path = "linux_initial_login_c2.rs"]

@@ -5,7 +5,13 @@ use super::super::linux_init_c3_slot_journal::{
 use super::super::linux_init_c3_system_service_owner::C3DurableNormalExitTerminalReceipt;
 #[cfg(any(
     all(linux_task24_initial_login_runtime, not(nagi_release_build)),
-    all(nagi_release_build, feature = "desktop-login")
+    all(
+        nagi_release_build,
+        linux_task24_owner_co_location,
+        linux_task24_initial_login_runtime,
+        feature = "desktop-login",
+        feature = "system-service-readiness"
+    )
 ))]
 use super::super::linux_initial_login_c2::C1InitialLoginAuthority;
 #[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
@@ -22,7 +28,13 @@ use nagi_identity_session::{
 };
 #[cfg(any(
     all(linux_task24_initial_login_runtime, not(nagi_release_build)),
-    all(nagi_release_build, feature = "desktop-login")
+    all(
+        nagi_release_build,
+        linux_task24_owner_co_location,
+        linux_task24_initial_login_runtime,
+        feature = "desktop-login",
+        feature = "system-service-readiness"
+    )
 ))]
 use nagi_identity_session::{IdempotencyKey, UnixMillis};
 use nagi_linux_account_verifier::LinuxAccountVerifier;
@@ -264,8 +276,10 @@ impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
 
     #[cfg(all(
         nagi_release_build,
+        linux_task24_owner_co_location,
         linux_task24_initial_login_runtime,
-        feature = "desktop-login"
+        feature = "desktop-login",
+        feature = "system-service-readiness"
     ))]
     pub(in crate::linux_init) fn into_initial_login_authority(
         self,
