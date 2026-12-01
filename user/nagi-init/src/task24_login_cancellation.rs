@@ -115,11 +115,26 @@ pub(super) fn wait_for_release_child_cleanup(
     )
 }
 
+/// Pollers can consume an exit notification during nested Desktop work.
+pub(super) struct ReleaseLoginChildLiveness(bool);
+
+impl ReleaseLoginChildLiveness {
+    pub(super) fn new() -> Self {
+        Self(true)
+    }
+
+    pub(super) fn observe(&mut self, check: impl FnOnce() -> bool) -> bool {
+        self.0 = self.0 && check();
+        self.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         classify_login_denial_after_cleanup, login_input_action, wait_for_login_cleanup_until,
-        LoginCleanupPoll, LoginCleanupWait, LoginInputAction, VerifiedLoginCancellation,
+        wait_for_release_child_cleanup, LoginCleanupPoll, LoginCleanupWait, LoginInputAction,
+        ReleaseLoginChildLiveness, VerifiedLoginCancellation,
     };
     use std::io::BufRead;
     use std::process::{Command, Stdio};
@@ -132,6 +147,29 @@ mod tests {
         RequestDeadlineExpired,
         RequestOutcomeUnknown,
         Unavailable,
+    }
+
+    #[test]
+    fn release_login_child_loss_remains_visible_after_the_exit_was_consumed() {
+        let mut live = ReleaseLoginChildLiveness::new();
+        assert!(live.observe(|| true));
+        assert!(!live.observe(|| false));
+        assert!(!live.observe(|| panic!("the empty reaper must not restore liveness")));
+    }
+
+    #[test]
+    fn release_cleanup_repolls_pending_retirement() {
+        let mut passes = 0;
+        let outcome = wait_for_release_child_cleanup(|| {
+            passes += 1;
+            if passes == 1 {
+                LoginCleanupPoll::Pending
+            } else {
+                LoginCleanupPoll::Complete
+            }
+        });
+        assert_eq!(outcome, LoginCleanupWait::Complete);
+        assert_eq!(passes, 2);
     }
 
     #[test]

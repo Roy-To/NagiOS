@@ -11920,6 +11920,62 @@ mod process_lifecycle_tests {
         assert_eq!(table.active_len(), 0);
     }
 
+    #[cfg(all(
+        nagi_release_build,
+        target_os = "linux",
+        target_arch = "x86_64",
+        linux_task24_owner_co_location,
+        feature = "desktop-login",
+        not(linux_dev_preview_smoke)
+    ))]
+    #[test]
+    fn release_surface_reap_waits_for_the_exact_quarantined_record() {
+        let mut table = Table::new(FakeOs {
+            children: [child(42, None)].into(),
+            ..FakeOs::default()
+        });
+        assert_eq!(
+            table.spawn(launch("files", true), || false, Ok, no_revoke),
+            Ok(42)
+        );
+        let entry = &mut table.children[0];
+        entry.endpoint_policy = ProcessEndpointPolicy::ApplicationSurfaceChannel;
+        let exact_reap_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        entry.application_surface_reap_signal = Some(exact_reap_signal.clone());
+        let owner = C3ApplicationProcessIdentity {
+            process_id: 42,
+            process_generation: entry.process_generation,
+            launch_record: 42,
+            exact_reap_signal,
+        };
+        let wrong_owner = C3ApplicationProcessIdentity {
+            process_id: owner.process_id,
+            process_generation: owner.process_generation.checked_add(1).unwrap(),
+            launch_record: owner.launch_record,
+            exact_reap_signal: owner.exact_reap_signal.clone(),
+        };
+        assert_eq!(
+            table.reap_application_surface_for_release(&wrong_owner, |_, _| panic!("stale owner")),
+            Err(BackendError::Revoked)
+        );
+        let mut revocations = 0;
+        let receipt = table
+            .reap_application_surface_for_release(&owner, |pid, record| {
+                assert_eq!((pid, *record), (42, 42));
+                assert!(owner.exact_reap_receipt().is_none());
+                revocations += 1;
+                if revocations == 1 {
+                    Err(BackendError::TransportFailure)
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap();
+        assert_eq!(revocations, 2);
+        assert_eq!(Some(receipt), owner.exact_reap_receipt());
+        assert_eq!(table.active_len(), 0);
+    }
+
     #[test]
     fn shutdown_quarantines_unreaped_child_until_poll_reaps_and_revokes() {
         let mut table = Table::new(FakeOs {

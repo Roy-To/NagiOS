@@ -18,11 +18,46 @@ pub(super) fn start_with_input<T, W>(
     }
 }
 
+/// The stream and its duplicated server endpoint share the blocking mode.
+pub(super) fn with_nonblocking_socket<T>(
+    stream: &std::os::unix::net::UnixStream,
+    effect: impl FnOnce() -> T,
+) -> io::Result<T> {
+    stream.set_nonblocking(true)?;
+    let result = effect();
+    stream.set_nonblocking(false)?;
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::start_with_input;
+    use super::{start_with_input, with_nonblocking_socket};
     use std::io;
     use std::thread;
+
+    #[test]
+    fn bounded_socket_effect_restores_blocking_reads_on_the_server_duplicate() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let (observer, mut peer) = UnixStream::pair().unwrap();
+        let mut server = observer.try_clone().unwrap();
+        let mut bytes = [0; 1];
+        let result = with_nonblocking_socket(&observer, || server.read_exact(&mut bytes)).unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        server
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            peer.write_all(&[41]).unwrap();
+        });
+        server.read_exact(&mut bytes).unwrap();
+        writer.join().unwrap();
+        assert_eq!(bytes, [41]);
+    }
 
     #[test]
     fn spawn_failure_returns_the_original_input() {

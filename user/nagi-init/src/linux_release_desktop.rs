@@ -49,9 +49,7 @@ pub(super) fn run(
     let mut model = ShellModel::new(locale);
     let mut children = AppLifecycle::new(LinuxProcessOs);
     let mut placement_id = 1u64;
-    console
-        .present(|painter| model.render(painter))
-        .map_err(|_| BackendError::Unavailable)?;
+    render_desktop(console, &desktop, &model)?;
     loop {
         if !login_live() || !matches!(boot.poll_task24_required_identity_exit(), Ok(false)) {
             return Err(BackendError::Revoked);
@@ -66,16 +64,12 @@ pub(super) fn run(
         if !login_live() || !matches!(boot.poll_task24_required_identity_exit(), Ok(false)) {
             return Err(BackendError::Revoked);
         }
-        desktop
-            .with_live_session_effect(|_| ())
+        let action = desktop
+            .with_live_session_effect(|_| model.on_key(input.event))
             .map_err(|_| BackendError::Revoked)?;
-        match model.on_key(input.event) {
+        match action {
             ShellAction::Ignored => {}
-            ShellAction::Redraw => {
-                console
-                    .present(|painter| model.render(painter))
-                    .map_err(|_| BackendError::Unavailable)?;
-            }
+            ShellAction::Redraw => render_desktop(console, &desktop, &model)?,
             ShellAction::Logout => return Ok(UserLogout(())),
             ShellAction::Launch(app) => {
                 placement_id = placement_id
@@ -110,12 +104,7 @@ pub(super) fn run(
                 {
                     return Err(BackendError::Revoked);
                 }
-                desktop
-                    .with_live_session_effect(|_| ())
-                    .map_err(|_| BackendError::Revoked)?;
-                console
-                    .present(|painter| model.render(painter))
-                    .map_err(|_| BackendError::Unavailable)?;
+                render_desktop(console, &desktop, &model)?;
             }
         }
     }
@@ -327,10 +316,7 @@ fn launch(
             break;
         }
         if let Ok(frame) = frame_rx.try_recv() {
-            if !login_live()
-                || reaper.c1_session_is_live().is_err()
-                || present_frame(console, &frame).is_err()
-            {
+            if !login_live() || present_frame(console, desktop, &frame).is_err() {
                 break;
             }
             rendered = true;
@@ -383,8 +369,8 @@ fn launch(
     }
 }
 
-fn clear_surface_view(console: &mut BootOwnerConsole) {
-    let _ = console.present(|painter| {
+pub(super) fn clear_surface_view(console: &mut BootOwnerConsole) {
+    console.prepare_session_frame(|painter| {
         painter.fill(
             crate::ui::Rect::new(
                 0,
@@ -395,6 +381,7 @@ fn clear_surface_view(console: &mut BootOwnerConsole) {
             0,
         )
     });
+    let _ = console.commit_session_frame();
 }
 
 type SurfaceReaper = C2DesktopSurfaceReaper<
@@ -463,13 +450,27 @@ fn surface_worker(
             .map_err(|_| BackendError::TransportFailure)?;
         while session.check_live().is_ok() {
             match input.try_recv() {
-                Ok(event) => match server.dispatch_input(InputSecurityMode::Ordinary, event) {
-                    Ok(_) => {}
-                    Err(SurfaceServerError::ChannelPoisoned | SurfaceServerError::PeerClosed) => {
-                        break
+                Ok(event) => {
+                    // The worker owns all reads and writes on this endpoint.
+                    // Set nonblocking only for the bounded input send, then
+                    // restore the existing timed frame reads on this socket.
+                    let dispatched = worker::with_nonblocking_socket(&observer, || {
+                        session.with_live_session_effect(|| {
+                            server.dispatch_input(InputSecurityMode::Ordinary, event)
+                        })
+                    })
+                    .map_err(|_| BackendError::TransportFailure)?
+                    .map_err(|_| BackendError::Revoked)?;
+                    match dispatched {
+                        Ok(_) => {}
+                        Err(
+                            SurfaceServerError::ChannelPoisoned | SurfaceServerError::PeerClosed,
+                        ) => {
+                            break;
+                        }
+                        Err(_) => return Err(BackendError::TransportFailure),
                     }
-                    Err(_) => return Err(BackendError::TransportFailure),
-                },
+                }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => break,
             }
@@ -511,9 +512,32 @@ fn surface_worker(
     (server, outcome)
 }
 
-fn present_frame(console: &mut BootOwnerConsole, frame: &SurfaceFrame) -> std::io::Result<()> {
+fn render_desktop(
+    console: &mut BootOwnerConsole,
+    desktop: &C2DesktopSession,
+    model: &ShellModel,
+) -> Result<(), BackendError> {
+    console.prepare_session_frame(|painter| model.render(painter));
+    commit_session_frame(console, desktop)
+}
+
+fn commit_session_frame(
+    console: &mut BootOwnerConsole,
+    desktop: &C2DesktopSession,
+) -> Result<(), BackendError> {
+    desktop
+        .with_live_session_effect(|_| console.commit_session_frame())
+        .map_err(|_| BackendError::Revoked)?
+        .map_err(|_| BackendError::Unavailable)
+}
+
+fn present_frame(
+    console: &mut BootOwnerConsole,
+    desktop: &C2DesktopSession,
+    frame: &SurfaceFrame,
+) -> Result<(), BackendError> {
     let width = usize::from(frame.width);
-    console.present(|painter| {
+    console.prepare_session_frame(|painter| {
         painter.fill(
             crate::ui::Rect::new(
                 0,
@@ -531,5 +555,6 @@ fn present_frame(console: &mut BootOwnerConsole, frame: &SurfaceFrame) -> std::i
                 color,
             );
         }
-    })
+    });
+    commit_session_frame(console, desktop)
 }

@@ -938,7 +938,8 @@ pub(super) fn run_release_login(
                             BackendError::IdentityRejected
                         })?;
                     }
-                    let mut login_live = true;
+                    let mut login_live =
+                        super::task24_login_cancellation::ReleaseLoginChildLiveness::new();
                     super::linux_release_desktop::run(
                         &mut console,
                         boot,
@@ -949,31 +950,21 @@ pub(super) fn run_release_login(
                         storage,
                         locale,
                         || {
-                            login_live = login_live
-                                && lifecycle.active_len() == 1
-                                && matches!(
-                                    lifecycle
-                                        .poll_with_launch_lease(revoke_login_record, |lease, _| {
-                                            owners.retire(lease)
-                                        }),
-                                    Ok(None)
-                                );
-                            login_live
+                            login_live.observe(|| {
+                                lifecycle.active_len() == 1
+                                    && matches!(
+                                        lifecycle.poll_with_launch_lease(
+                                            revoke_login_record,
+                                            |lease, _| owners.retire(lease),
+                                        ),
+                                        Ok(None)
+                                    )
+                            })
                         },
                     )
                 })();
-                // Never leave the last Desktop frame visible after the Session ends.
-                let _ = console.present(|painter| {
-                    painter.fill(
-                        crate::ui::Rect::new(
-                            0,
-                            0,
-                            libnagi::SURFACE_WIDTH as i32,
-                            libnagi::SURFACE_HEIGHT as i32,
-                        ),
-                        0,
-                    )
-                });
+                // Only a neutral frame may be published outside a live lease.
+                super::linux_release_desktop::clear_surface_view(&mut console);
                 let _ = lifecycle.shutdown_with_launch_lease(revoke_login_record, |lease, _| {
                     owners.retire(lease)
                 });
