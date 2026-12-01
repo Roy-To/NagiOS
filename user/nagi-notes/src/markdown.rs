@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use nagi_model::{ObjectId, WorkspaceId};
+use sha2::{Digest, Sha256};
 
 use crate::domain::{AlbertReference, Block, BlockKind, NoteDocument, Timestamp};
 use crate::identity::ObjectIdSource;
@@ -13,6 +14,7 @@ pub enum MarkdownError {
     InvalidFrontMatter,
     MissingField(&'static str),
     InvalidField(&'static str),
+    BodyIntegrityMismatch,
     UnsupportedVersion,
 }
 
@@ -23,6 +25,7 @@ impl fmt::Display for MarkdownError {
             Self::InvalidFrontMatter => f.write_str("invalid Nagi Notes front matter"),
             Self::MissingField(field) => write!(f, "missing front matter field: {field}"),
             Self::InvalidField(field) => write!(f, "invalid front matter field: {field}"),
+            Self::BodyIntegrityMismatch => f.write_str("stored Notes integrity check failed"),
             Self::UnsupportedVersion => f.write_str("unsupported Nagi Notes file version"),
         }
     }
@@ -76,7 +79,83 @@ pub fn export_markdown(note: &NoteDocument) -> String {
     }
 }
 
+const VERSION_1: &str = "nagi-notes-version: 1";
+const VERSION_2: &str = "nagi-notes-version: 2";
+const VERSION_3: &str = "nagi-notes-version: 3";
+const BODY_LENGTH: &str = "body-byte-length";
+const BODY_DIGEST: &str = "body-sha256";
+const DOCUMENT_DIGEST: &str = "document-sha256";
+
+/// Encode the C1 reserved Notes object format. Version 3 protects the full
+/// document metadata and body; v1/v2 remain readable for existing profile data.
 pub(crate) fn encode_stored(note: &NoteDocument) -> String {
+    let retained = encode_stored_v1(note);
+    let (metadata, body) = split_front_matter(&retained)
+        .expect("retained Notes encoder always emits valid front matter");
+    let metadata = metadata.replacen(VERSION_1, VERSION_2, 1);
+    let body_hash = hex(&Sha256::digest(body.as_bytes()));
+    let metadata = format!(
+        "{metadata}\n{BODY_LENGTH}: {}\n{BODY_DIGEST}: {body_hash}",
+        body.len()
+    );
+    let metadata = metadata.replacen(VERSION_2, VERSION_3, 1);
+    let checksum_input = format!("---\n{metadata}\n---\n{body}");
+    let document_hash = hex(&Sha256::digest(checksum_input.as_bytes()));
+    format!("---\n{metadata}\n{DOCUMENT_DIGEST}: {document_hash}\n---\n{body}")
+}
+
+/// Refuse to persist a value that the canonical stored representation cannot
+/// reproduce exactly. The digest detects accidental corruption, not forgery.
+pub(crate) fn encode_stored_checked(note: &NoteDocument) -> Result<String, &'static str> {
+    let encoded = encode_stored(note);
+    let decoded = decode_stored(&encoded, &crate::identity::HostObjectIdSource::new())
+        .map_err(|_| "stored Markdown cannot reproduce this Notes document")?;
+    if decoded != *note {
+        return Err("stored Markdown would change this Notes document");
+    }
+    Ok(encoded)
+}
+
+pub(crate) fn decode_stored(
+    input: &str,
+    ids: &dyn ObjectIdSource,
+) -> Result<NoteDocument, MarkdownError> {
+    let (metadata, body) = split_front_matter(input)?;
+    let fields = parse_fields(metadata)?;
+    let version = fields
+        .get("nagi-notes-version")
+        .copied()
+        .ok_or(MarkdownError::MissingField("nagi-notes-version"))?;
+
+    match version {
+        "1" => {
+            if fields.contains_key(BODY_LENGTH)
+                || fields.contains_key(BODY_DIGEST)
+                || fields.contains_key(DOCUMENT_DIGEST)
+            {
+                return Err(MarkdownError::BodyIntegrityMismatch);
+            }
+            decode_stored_v1(input, ids)
+        }
+        "2" => {
+            if fields.contains_key(DOCUMENT_DIGEST) {
+                return Err(MarkdownError::BodyIntegrityMismatch);
+            }
+            verify_body_integrity(body, &fields)?;
+            decode_stored_v1(&as_v1(metadata, body), ids)
+        }
+        "3" => {
+            verify_document_digest(metadata, body, fields.get(DOCUMENT_DIGEST).copied())?;
+            verify_body_integrity(body, &fields)?;
+            let note = decode_stored_v1(&as_v1(metadata, body), ids)?;
+            validate_stored_block_ids(body, &note)?;
+            Ok(note)
+        }
+        _ => Err(MarkdownError::UnsupportedVersion),
+    }
+}
+
+fn encode_stored_v1(note: &NoteDocument) -> String {
     let workspace = note
         .workspace_id
         .map(|id| format!("{:016x}", id.0))
@@ -114,10 +193,7 @@ pub(crate) fn encode_stored(note: &NoteDocument) -> String {
     )
 }
 
-pub(crate) fn decode_stored(
-    input: &str,
-    ids: &dyn ObjectIdSource,
-) -> Result<NoteDocument, MarkdownError> {
+fn decode_stored_v1(input: &str, ids: &dyn ObjectIdSource) -> Result<NoteDocument, MarkdownError> {
     let (metadata, body) = split_front_matter(input)?;
     let mut fields = HashMap::<&str, &str>::new();
     for line in metadata.lines() {
@@ -193,6 +269,123 @@ fn split_front_matter(input: &str) -> Result<(&str, &str), MarkdownError> {
         .ok_or(MarkdownError::InvalidFrontMatter)?;
     let body_start = end + "\n---\n".len();
     Ok((&input[..end], &input[body_start..]))
+}
+
+fn parse_fields(metadata: &str) -> Result<HashMap<&str, &str>, MarkdownError> {
+    let mut fields = HashMap::new();
+    for line in metadata.lines() {
+        let (key, value) = line
+            .split_once(':')
+            .ok_or(MarkdownError::InvalidFrontMatter)?;
+        if fields.insert(key.trim(), value.trim()).is_some() {
+            return Err(MarkdownError::InvalidFrontMatter);
+        }
+    }
+    Ok(fields)
+}
+
+fn verify_body_integrity(body: &str, fields: &HashMap<&str, &str>) -> Result<(), MarkdownError> {
+    let expected_length = fields
+        .get(BODY_LENGTH)
+        .copied()
+        .ok_or(MarkdownError::MissingField(BODY_LENGTH))?
+        .parse::<usize>()
+        .map_err(|_| MarkdownError::InvalidField(BODY_LENGTH))?;
+    let expected_hash = fields
+        .get(BODY_DIGEST)
+        .copied()
+        .ok_or(MarkdownError::MissingField(BODY_DIGEST))?;
+    let actual_hash = hex(&Sha256::digest(body.as_bytes()));
+    if expected_length != body.len() || expected_hash != actual_hash {
+        return Err(MarkdownError::BodyIntegrityMismatch);
+    }
+    Ok(())
+}
+
+fn verify_document_digest(
+    metadata: &str,
+    body: &str,
+    expected: Option<&str>,
+) -> Result<(), MarkdownError> {
+    let expected = expected.ok_or(MarkdownError::MissingField(DOCUMENT_DIGEST))?;
+    if metadata.contains('\r') {
+        return Err(MarkdownError::InvalidFrontMatter);
+    }
+    let without_digest = metadata
+        .lines()
+        .filter(|line| !line.starts_with("document-sha256:"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let checksum_input = format!("---\n{without_digest}\n---\n{body}");
+    if expected != hex(&Sha256::digest(checksum_input.as_bytes())) {
+        return Err(MarkdownError::BodyIntegrityMismatch);
+    }
+    Ok(())
+}
+
+fn as_v1(metadata: &str, body: &str) -> String {
+    let fields = metadata
+        .lines()
+        .filter(|line| {
+            !line.starts_with("body-byte-length:")
+                && !line.starts_with("body-sha256:")
+                && !line.starts_with("document-sha256:")
+        })
+        .map(|line| {
+            if line == VERSION_2 || line == VERSION_3 {
+                VERSION_1
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("---\n{fields}\n---\n{body}")
+}
+
+fn validate_stored_block_ids(body: &str, note: &NoteDocument) -> Result<(), MarkdownError> {
+    let mut marker_ids = Vec::new();
+    for line in body.lines() {
+        let line = line.trim();
+        if !line.starts_with("<!--nagi:block-id=") {
+            continue;
+        }
+        let marker = line
+            .strip_prefix("<!--nagi:block-id=")
+            .and_then(|marker| marker.strip_suffix("-->"))
+            .ok_or(MarkdownError::InvalidFrontMatter)?;
+        let id = marker
+            .split(';')
+            .next()
+            .ok_or(MarkdownError::InvalidFrontMatter)?;
+        if id.len() != 16 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(MarkdownError::InvalidFrontMatter);
+        }
+        marker_ids
+            .push(u64::from_str_radix(id, 16).map_err(|_| MarkdownError::InvalidFrontMatter)?);
+    }
+    let mut unique = marker_ids.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    let block_ids = note
+        .blocks
+        .iter()
+        .map(|block| block.id.0)
+        .collect::<Vec<_>>();
+    if unique.len() != marker_ids.len() || marker_ids != block_ids {
+        return Err(MarkdownError::InvalidFrontMatter);
+    }
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(DIGITS[(byte >> 4) as usize] as char);
+        output.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    output
 }
 
 fn parse_u64(value: &str, field: &'static str) -> Result<u64, MarkdownError> {
@@ -753,4 +946,128 @@ fn hex_decode_utf8(value: &str) -> Option<String> {
         })
         .collect::<Option<Vec<_>>>()?;
     String::from_utf8(bytes).ok()
+}
+
+#[cfg(test)]
+mod stored_integrity_tests {
+    use super::*;
+    use crate::identity::HostObjectIdSource;
+
+    fn fixture() -> NoteDocument {
+        let mut note =
+            NoteDocument::new(ObjectId(0x1234), "integrity title".to_owned(), Timestamp(1));
+        note.revision = 1;
+        note.blocks.push(Block::new(
+            ObjectId(0x1235),
+            BlockKind::Paragraph("integrity body".to_owned()),
+        ));
+        note
+    }
+
+    fn legacy_bytes(stored: &str, version: &str) -> String {
+        let (metadata, body) = split_front_matter(stored).unwrap();
+        let fields = metadata
+            .lines()
+            .filter(|line| !line.starts_with("document-sha256:"))
+            .map(|line| {
+                if line.starts_with("nagi-notes-version:") {
+                    format!("nagi-notes-version: {version}")
+                } else if version == "1"
+                    && (line.starts_with("body-byte-length:") || line.starts_with("body-sha256:"))
+                {
+                    String::new()
+                } else {
+                    line.to_owned()
+                }
+            })
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("---\n{fields}\n---\n{body}")
+    }
+
+    fn refresh_v3_integrity(stored: &str) -> String {
+        let (metadata, body) = split_front_matter(stored).unwrap();
+        let body_hash = hex(&Sha256::digest(body.as_bytes()));
+        let mut fields = metadata
+            .lines()
+            .filter(|line| !line.starts_with("document-sha256:"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        for line in &mut fields {
+            if line.starts_with("body-byte-length:") {
+                *line = format!("body-byte-length: {}", body.len());
+            } else if line.starts_with("body-sha256:") {
+                *line = format!("body-sha256: {body_hash}");
+            }
+        }
+        let base_metadata = fields.join("\n");
+        let base = format!("---\n{base_metadata}\n---\n{body}");
+        let document_hash = hex(&Sha256::digest(base.as_bytes()));
+        format!("---\n{base_metadata}\ndocument-sha256: {document_hash}\n---\n{body}")
+    }
+
+    #[test]
+    fn new_stored_notes_use_v3_and_detect_metadata_or_body_corruption() {
+        let note = fixture();
+        let encoded = encode_stored(&note);
+        assert!(encoded.starts_with("---\nnagi-notes-version: 3\n"));
+        assert!(encoded.contains("body-sha256: "));
+        assert!(encoded.contains("document-sha256: "));
+        assert_eq!(
+            decode_stored(&encoded, &HostObjectIdSource::new()).unwrap(),
+            note
+        );
+
+        let changed_title = encoded.replace("integrity title", "integrity titlE");
+        assert_eq!(
+            decode_stored(&changed_title, &HostObjectIdSource::new()),
+            Err(MarkdownError::BodyIntegrityMismatch)
+        );
+        let changed_body = encoded.replace("integrity body", "integrity bodY");
+        assert_eq!(
+            decode_stored(&changed_body, &HostObjectIdSource::new()),
+            Err(MarkdownError::BodyIntegrityMismatch)
+        );
+    }
+
+    #[test]
+    fn existing_v1_and_v2_profile_documents_remain_readable() {
+        let note = fixture();
+        let v3 = encode_stored(&note);
+        for version in ["1", "2"] {
+            let legacy = legacy_bytes(&v3, version);
+            assert_eq!(
+                decode_stored(&legacy, &HostObjectIdSource::new()).unwrap(),
+                note,
+                "version {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn v3_rejects_missing_or_duplicate_block_ids_even_with_recomputed_digests() {
+        let mut note = fixture();
+        note.blocks.push(Block::new(
+            ObjectId(0x1236),
+            BlockKind::Paragraph("second block".to_owned()),
+        ));
+        let encoded = encode_stored(&note);
+        let first_marker = "<!--nagi:block-id=0000000000001235-->\n";
+        let missing = refresh_v3_integrity(&encoded.replacen(first_marker, "", 1));
+        assert_eq!(
+            decode_stored(&missing, &HostObjectIdSource::new()),
+            Err(MarkdownError::InvalidFrontMatter)
+        );
+
+        let duplicate = refresh_v3_integrity(&encoded.replacen(
+            "<!--nagi:block-id=0000000000001236-->",
+            "<!--nagi:block-id=0000000000001235-->",
+            1,
+        ));
+        assert_eq!(
+            decode_stored(&duplicate, &HostObjectIdSource::new()),
+            Err(MarkdownError::InvalidFrontMatter)
+        );
+    }
 }

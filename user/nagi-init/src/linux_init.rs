@@ -1890,6 +1890,13 @@ enum ProcessFilesystemPolicy {
         child_endpoint: std::os::unix::net::UnixStream,
         session: crate::profile_volume_notes_owner::AuthorizedFilesSessionGuard,
     },
+    /// Product Notes uses a private tmpfs root and one C3-owned storage
+    /// channel. The reserved Notes object and Data directory stay in PID 1.
+    BrokeredNotes {
+        child_endpoint: std::os::unix::net::UnixStream,
+        session: crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard,
+        attachment: std::sync::Arc<crate::profile_volume_notes_owner::AuthorizedNotesAttachment>,
+    },
 }
 
 #[cfg(target_os = "linux")]
@@ -3313,6 +3320,7 @@ where
                 &launch.filesystem_policy,
                 ProcessFilesystemPolicy::Application(_)
                     | ProcessFilesystemPolicy::BrokeredFiles { .. }
+                    | ProcessFilesystemPolicy::BrokeredNotes { .. }
             )
         {
             return Err(BackendError::ProtocolViolation);
@@ -6419,7 +6427,7 @@ mod linux_x86_64_process {
         task24_endpoint_source: *const i8,
         task24_endpoint_target: *const i8,
         app_storage_mount_fd: i32,
-        files_owner_source_fd: i32,
+        app_owner_channel_source_fd: i32,
         private_filesystem: bool,
         app_filesystem: bool,
         argv: *const *const i8,
@@ -6545,13 +6553,13 @@ mod linux_x86_64_process {
         }
 
         unsafe {
-            const FILES_OWNER_FD: i32 = 4;
-            let files_owner_fd = if files_owner_source_fd >= 0 {
+            const APP_OWNER_CHANNEL_FD: i32 = 4;
+            let app_owner_channel_fd = if app_owner_channel_source_fd >= 0 {
                 // Preserve the exclusively assigned source before fd 3 is
                 // installed by the normal C3 surface-channel path.
                 let fd = syscall3(
                     NR_FCNTL,
-                    files_owner_source_fd as usize,
+                    app_owner_channel_source_fd as usize,
                     F_DUPFD_CLOEXEC,
                     64,
                 );
@@ -6562,7 +6570,7 @@ mod linux_x86_64_process {
             } else {
                 -1
             };
-            let error_write = if files_owner_fd >= 0 && error_write == FILES_OWNER_FD {
+            let error_write = if app_owner_channel_fd >= 0 && error_write == APP_OWNER_CHANNEL_FD {
                 let fd = syscall3(NR_FCNTL, error_write as usize, F_DUPFD_CLOEXEC, 64);
                 if fd < 0 {
                     send_child_error(error_write, (-fd) as usize);
@@ -6628,20 +6636,25 @@ mod linux_x86_64_process {
                 }
             }
 
-            let delegated_files_fd = if files_owner_fd >= 0 {
-                let duplicated =
-                    syscall3(NR_DUP3, files_owner_fd as usize, FILES_OWNER_FD as usize, 0);
+            let delegated_app_owner_channel_fd = if app_owner_channel_fd >= 0 {
+                let duplicated = syscall3(
+                    NR_DUP3,
+                    app_owner_channel_fd as usize,
+                    APP_OWNER_CHANNEL_FD as usize,
+                    0,
+                );
                 if duplicated < 0 {
                     send_child_error(error_write, (-duplicated) as usize);
                 }
-                FILES_OWNER_FD
+                APP_OWNER_CHANNEL_FD
             } else {
                 -1
             };
             // CLOEXEC was set on inherited descriptors before setup. Close all
             // remaining unapproved descriptors now as well, including any
             // opened during setup; the only exec-bound descriptors are the
-            // sealed ELF, the CLOEXEC error pipe, and (for services) fd 3.
+            // sealed ELF, the CLOEXEC error pipe, fd 3 for the C3 surface,
+            // and fd 4 for a C3-issued app-owner channel when present.
             let delegated_endpoint_fd = if endpoint_policy.carries_peer_channel() {
                 SERVICE_ENDPOINT_FD
             } else {
@@ -6653,7 +6666,7 @@ mod linux_x86_64_process {
                     exec_fd,
                     error_write,
                     delegated_endpoint_fd,
-                    delegated_files_fd,
+                    delegated_app_owner_channel_fd,
                 ]) {
                     send_child_error(error_write, errno);
                 }
@@ -6662,7 +6675,7 @@ mod linux_x86_64_process {
                 exec_fd,
                 error_write,
                 delegated_endpoint_fd,
-                delegated_files_fd,
+                delegated_app_owner_channel_fd,
             ]) {
                 send_child_error(error_write, errno);
             }
@@ -7307,6 +7320,10 @@ mod linux_x86_64_process {
         app_storage: Option<crate::profile_volume_notes_owner::AuthorizedAppStorageRoot>,
         files_broker_session:
             Option<crate::profile_volume_notes_owner::AuthorizedFilesSessionGuard>,
+        notes_broker_session:
+            Option<crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard>,
+        notes_broker_attachment:
+            Option<std::sync::Arc<crate::profile_volume_notes_owner::AuthorizedNotesAttachment>>,
         app_storage_revocation_sent: bool,
         endpoint: Option<StdOwnedFd>,
         fd_delegation_attestation: Option<FdDelegationRestrictionAttestation>,
@@ -7754,8 +7771,9 @@ mod linux_x86_64_process {
                 &filesystem_policy,
                 ProcessFilesystemPolicy::Application(_)
                     | ProcessFilesystemPolicy::BrokeredFiles { .. }
+                    | ProcessFilesystemPolicy::BrokeredNotes { .. }
             );
-            let files_owner_fd = match &filesystem_policy {
+            let app_owner_channel_source_fd = match &filesystem_policy {
                 ProcessFilesystemPolicy::BrokeredFiles {
                     child_endpoint,
                     session,
@@ -7767,6 +7785,20 @@ mod linux_x86_64_process {
                             .as_app_session()
                             .with_live_session_effect(|| ())
                             .is_err()
+                    {
+                        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                    }
+                    child_endpoint.as_raw_fd()
+                }
+                ProcessFilesystemPolicy::BrokeredNotes {
+                    child_endpoint,
+                    session,
+                    attachment: _,
+                } => {
+                    use std::os::fd::AsRawFd;
+                    if execution_identity != LinuxExecutionIdentity::APP_NOTES
+                        || endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel
+                        || session.with_live_session_effect(|| ()).is_err()
                     {
                         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
                     }
@@ -7821,7 +7853,8 @@ mod linux_x86_64_process {
                 }
                 ProcessFilesystemPolicy::Inherited
                 | ProcessFilesystemPolicy::PrivateTmpfs
-                | ProcessFilesystemPolicy::BrokeredFiles { .. } => None,
+                | ProcessFilesystemPolicy::BrokeredFiles { .. }
+                | ProcessFilesystemPolicy::BrokeredNotes { .. } => None,
             };
             let endpoint_filesystem_is_valid = match endpoint_policy {
                 ProcessEndpointPolicy::Disabled => true,
@@ -7897,7 +7930,7 @@ mod linux_x86_64_process {
                             task24_endpoint_source,
                             task24_endpoint_target,
                             app_storage_mount.as_ref().map_or(-1, OwnedFd::raw),
-                            files_owner_fd,
+                            app_owner_channel_source_fd,
                             private_filesystem,
                             app_filesystem,
                             argv.as_ptr(),
@@ -7958,12 +7991,24 @@ mod linux_x86_64_process {
                         drop(owner_spawn);
                         return Err(launch_error);
                     }
-                    let (app_storage, files_broker_session) = match filesystem_policy {
-                        ProcessFilesystemPolicy::Application(storage) => (Some(storage), None),
-                        ProcessFilesystemPolicy::BrokeredFiles { session, .. } => {
-                            (None, Some(session))
+                    let (
+                        app_storage,
+                        files_broker_session,
+                        notes_broker_session,
+                        notes_broker_attachment,
+                    ) = match filesystem_policy {
+                        ProcessFilesystemPolicy::Application(storage) => {
+                            (Some(storage), None, None, None)
                         }
-                        _ => (None, None),
+                        ProcessFilesystemPolicy::BrokeredFiles { session, .. } => {
+                            (None, Some(session), None, None)
+                        }
+                        ProcessFilesystemPolicy::BrokeredNotes {
+                            session,
+                            attachment,
+                            ..
+                        } => (None, None, Some(session), Some(attachment)),
+                        _ => (None, None, None, None),
                     };
                     Ok(ProcessHandle::new(
                         process_id,
@@ -7977,6 +8022,8 @@ mod linux_x86_64_process {
                             endpoint_policy,
                             app_storage,
                             files_broker_session,
+                            notes_broker_session,
+                            notes_broker_attachment,
                             app_storage_revocation_sent: false,
                             endpoint: None,
                             fd_delegation_attestation: None,
@@ -8166,6 +8213,8 @@ mod linux_x86_64_process {
         ) -> io::Result<Option<ServiceExitStatus>> {
             if let Some(status) = reap_tracked_child(&child.raw.reap)? {
                 child.raw.app_storage.take();
+                child.raw.notes_broker_attachment.take();
+                child.raw.notes_broker_session.take();
                 return Ok(Some(status));
             }
             if !child.raw.app_storage_revocation_sent
@@ -8183,7 +8232,12 @@ mod linux_x86_64_process {
                                 .as_app_session()
                                 .with_live_session_effect(|| ())
                                 .is_err()
-                        }))
+                        })
+                    || child
+                        .raw
+                        .notes_broker_session
+                        .as_ref()
+                        .is_some_and(|session| session.with_live_session_effect(|| ()).is_err()))
             {
                 self.terminate(child)?;
                 child.raw.app_storage_revocation_sent = true;
@@ -8191,6 +8245,8 @@ mod linux_x86_64_process {
             let status = reap_tracked_child(&child.raw.reap)?;
             if status.is_some() {
                 child.raw.app_storage.take();
+                child.raw.notes_broker_attachment.take();
+                child.raw.notes_broker_session.take();
             }
             Ok(status)
         }
@@ -8449,6 +8505,9 @@ where
             AppId::from_identifier(b"org.nagi.files"),
             session.as_app_session().clone(),
         ),
+        ProcessFilesystemPolicy::BrokeredNotes { session, .. } => {
+            (AppId::from_identifier(b"org.nagi.notes"), session.clone())
+        }
         _ => return Err(BackendError::IdentityRejected),
     };
     let inspection = package_security.inspect(package_bytes).map_err(|error| {

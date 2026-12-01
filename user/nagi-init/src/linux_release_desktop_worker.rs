@@ -201,7 +201,7 @@ pub(super) fn with_nonblocking_socket<T>(
     Ok(result)
 }
 
-#[cfg(any(feature = "linux-files-app", test))]
+#[cfg(any(feature = "linux-files-app", feature = "linux-notes-app", test))]
 pub(super) mod files {
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;

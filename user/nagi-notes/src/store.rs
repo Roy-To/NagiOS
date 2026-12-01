@@ -16,9 +16,16 @@ use crate::markdown::{decode_stored, encode_stored, MarkdownError};
 const MAX_STORED_NOTE_BYTES: usize = 16 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
+#[path = "store/profile_object.rs"]
+mod profile_object;
+pub use profile_object::{
+    empty_profile_notes_object, NotesObjectAccess, NotesObjectIo, ProfileNotesObjectStore,
+};
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StoreError {
     Io(String),
+    Unavailable,
     Corrupt(String),
     RevisionConflict { expected: u64, actual: u64 },
     RevisionOverflow,
@@ -31,6 +38,7 @@ impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(message) => write!(f, "storage I/O failed: {message}"),
+            Self::Unavailable => f.write_str("Notes storage is unavailable"),
             Self::Corrupt(message) => write!(f, "stored note is invalid: {message}"),
             Self::RevisionConflict { expected, actual } => {
                 write!(f, "revision conflict: expected {expected}, found {actual}")
