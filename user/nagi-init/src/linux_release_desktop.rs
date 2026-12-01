@@ -30,6 +30,8 @@ mod worker;
 
 type AppLifecycle = ProcessLifecycle<LinuxProcessOs, ServiceId, LaunchRecord>;
 
+pub(super) struct UserLogout(());
+
 pub(super) fn run(
     console: &mut BootOwnerConsole,
     boot: &AuthenticatedBootService<'_>,
@@ -40,7 +42,7 @@ pub(super) fn run(
     storage: &mut AppStorageOwners,
     locale: nagi_localization::Locale,
     mut login_live: impl FnMut() -> bool,
-) -> Result<(), BackendError> {
+) -> Result<UserLogout, BackendError> {
     let desktop = authority
         .desktop_session(login_lease)
         .map_err(|_| BackendError::IdentityRejected)?;
@@ -71,7 +73,7 @@ pub(super) fn run(
                     .present(|painter| model.render(painter))
                     .map_err(|_| BackendError::Unavailable)?;
             }
-            ShellAction::Logout => return Ok(()),
+            ShellAction::Logout => return Ok(UserLogout(())),
             ShellAction::Launch(app) => {
                 placement_id = placement_id
                     .checked_add(1)

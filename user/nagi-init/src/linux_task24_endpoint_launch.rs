@@ -5,6 +5,8 @@
 use super::linux_boot_package_inputs::BootCatalogInputs;
 use super::linux_c3_boot_launch::AuthenticatedBootService;
 use super::linux_c3_boot_launch::TASK24_IDENTITY_PACKAGE_ID;
+#[cfg(nagi_release_build)]
+use super::linux_initial_login_c2::ReleaseSessionEnd;
 use super::linux_owner_registration_console::BootConsentUiConnection;
 #[path = "linux_task24_identity_readiness_wire.rs"]
 mod wire;
@@ -967,11 +969,17 @@ pub(super) fn run_release_login(
                     })
                     .is_ok()
                     && !run.instances.has_unresolved_cleanup().unwrap_or(true);
+                let end = match &desktop {
+                    Ok(_) => ReleaseSessionEnd::UserLogout,
+                    Err(_) => ReleaseSessionEnd::Revoked,
+                };
                 if cleaned
-                    && authority.end_release_session(attached.lease).is_ok()
+                    && authority
+                        .finish_release_session(attached.lease, end)
+                        .is_ok()
                     && storage.end().is_ok()
                 {
-                    return desktop;
+                    return desktop.map(|_| ());
                 }
                 super::wait_in_pid1(move || {
                     let _retained = (&attached, &authority, &lifecycle);

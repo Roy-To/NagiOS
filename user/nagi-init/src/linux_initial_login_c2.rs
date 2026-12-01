@@ -30,6 +30,12 @@ use std::time::Instant;
 #[path = "linux_initial_login_transaction.rs"]
 mod transaction;
 
+#[cfg(nagi_release_build)]
+pub(super) enum ReleaseSessionEnd {
+    UserLogout,
+    Revoked,
+}
+
 /// Own the recovered issuer and its verifier for the first attached C2 lease.
 pub(super) struct C1InitialLoginAuthority<'boot, S: IdentitySnapshotStore, I, C, A, G, E> {
     owner: Mutex<transaction::InitialLoginState<S, I, C, A, G, E>>,
@@ -276,7 +282,11 @@ where
     }
 
     #[cfg(nagi_release_build)]
-    pub(super) fn end_release_session(&self, lease: SessionLease) -> Result<(), PeerDenial> {
+    pub(super) fn finish_release_session(
+        &self,
+        lease: SessionLease,
+        end: ReleaseSessionEnd,
+    ) -> Result<(), PeerDenial> {
         use nagi_identity_session::EndSessionResult;
 
         let mut owner = self.owner.try_lock().map_err(|_| PeerDenial::Unavailable)?;
@@ -285,7 +295,15 @@ where
             .identity_mut()
             .enter_system_service_runtime_admission(&self.handoff, self.boot_admission.scope())
             .map_err(|_| PeerDenial::Unavailable)?;
-        match issued.end_session_with_runtime_admission(owner.identity_mut(), &admission) {
+        let result = match end {
+            ReleaseSessionEnd::UserLogout => {
+                issued.end_session_with_runtime_admission(owner.identity_mut(), &admission)
+            }
+            ReleaseSessionEnd::Revoked => {
+                issued.revoke_session_with_runtime_admission(owner.identity_mut(), &admission)
+            }
+        };
+        match result {
             Ok(EndSessionResult::Ended | EndSessionResult::AlreadyEnded) => Ok(()),
             _ => Err(PeerDenial::RequestOutcomeUnknown),
         }
