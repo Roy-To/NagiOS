@@ -2037,6 +2037,16 @@ impl LinuxExecutionIdentity {
         gid: APP_NOTES_GID,
     };
 
+    const APP_SETTINGS: Self = Self {
+        uid: APP_SETTINGS_UID,
+        gid: APP_SETTINGS_GID,
+    };
+
+    const APP_CALENDAR: Self = Self {
+        uid: APP_CALENDAR_UID,
+        gid: APP_CALENDAR_GID,
+    };
+
     fn for_application(app_id: nagi_model::AppId) -> Option<Self> {
         if app_id == nagi_model::AppId::from_identifier(b"org.nagi.notes") {
             Some(Self::APP_NOTES)
@@ -2044,6 +2054,10 @@ impl LinuxExecutionIdentity {
             Some(Self::DEV_NOTES_DESKTOP)
         } else if app_id == nagi_model::AppId::from_identifier(b"org.nagi.files") {
             Some(Self::APP_FILES)
+        } else if app_id == nagi_model::AppId::from_identifier(b"org.nagi.settings") {
+            Some(Self::APP_SETTINGS)
+        } else if app_id == nagi_model::AppId::from_identifier(b"org.nagi.calendar") {
+            Some(Self::APP_CALENDAR)
         } else {
             None
         }
@@ -8620,6 +8634,13 @@ const APP_FILES_UID: u32 = crate::profile_volume_notes_owner::USER_FILES_APP_UID
 const APP_FILES_GID: u32 = crate::profile_volume_notes_owner::USER_FILES_APP_GID;
 const APP_NOTES_UID: u32 = crate::profile_volume_notes_owner::NOTES_APP_UID;
 const APP_NOTES_GID: u32 = crate::profile_volume_notes_owner::NOTES_APP_GID;
+// Keep first-party app identities distinct from each other and from the
+// development-only Notes and service identities above. C1 owns the app root;
+// these values select only the child process UID/GID at C3 exec.
+const APP_SETTINGS_UID: u32 = 65_530;
+const APP_SETTINGS_GID: u32 = 65_530;
+const APP_CALENDAR_UID: u32 = 65_529;
+const APP_CALENDAR_GID: u32 = 65_529;
 #[cfg(all(linux_dev_preview_smoke, target_os = "linux", target_arch = "x86_64"))]
 const DEV_INPUT_PATH: &str = "/run/nagi/dev-service.runtime";
 #[cfg(all(linux_dev_preview_smoke, target_os = "linux", target_arch = "x86_64"))]
@@ -13893,6 +13914,49 @@ mod tests {
         assert_ne!(
             LinuxExecutionIdentity::APP_NOTES,
             LinuxExecutionIdentity::DEV_NOTES_DESKTOP
+        );
+    }
+
+    #[test]
+    fn settings_and_calendar_use_unique_nonroot_product_identities() {
+        let settings_app = nagi_model::AppId::from_identifier(b"org.nagi.settings");
+        let calendar_app = nagi_model::AppId::from_identifier(b"org.nagi.calendar");
+        let settings = LinuxExecutionIdentity::APP_SETTINGS;
+        let calendar = LinuxExecutionIdentity::APP_CALENDAR;
+
+        assert_eq!(
+            LinuxExecutionIdentity::for_application(settings_app),
+            Some(settings)
+        );
+        assert_eq!(
+            LinuxExecutionIdentity::for_application(calendar_app),
+            Some(calendar)
+        );
+        assert_eq!((settings.uid, settings.gid), (65_530, 65_530));
+        assert_eq!((calendar.uid, calendar.gid), (65_529, 65_529));
+
+        let product_and_service_identities = [
+            LinuxExecutionIdentity::APP_NOTES,
+            LinuxExecutionIdentity::APP_FILES,
+            settings,
+            calendar,
+            LinuxExecutionIdentity::DEV_NOTES_DESKTOP,
+            LinuxExecutionIdentity::DEV_SERVICE,
+        ];
+        for (index, identity) in product_and_service_identities.iter().enumerate() {
+            assert_ne!(identity.uid, 0);
+            assert_ne!(identity.gid, 0);
+            for other in product_and_service_identities.iter().skip(index + 1) {
+                assert_ne!(identity.uid, other.uid);
+                assert_ne!(identity.gid, other.gid);
+            }
+        }
+        assert_eq!(
+            LinuxExecutionIdentity::for_application(nagi_model::AppId::from_identifier(
+                b"com.nagi.settings"
+            )),
+            None,
+            "only the canonical product AppId receives this identity",
         );
     }
 
