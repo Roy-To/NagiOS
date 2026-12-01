@@ -100,7 +100,7 @@ if [[ "$profile" == debug ]]; then
     cfgs+=(linux_task24_desktop_shell linux_task24_settings linux_task24_calendar_app linux_task24_files_console)
     features+=,linux-files-desktop
 else
-    features+=,linux-files-app
+    features+=,linux-files-app,linux-calendar-app
 fi
 rustc_args=()
 for cfg in "${cfgs[@]}"; do
