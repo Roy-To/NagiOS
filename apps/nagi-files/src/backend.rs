@@ -1,4 +1,163 @@
-use crate::{CancellationToken, FileEntry, FileName, FilesError, Location, ResourceId, TrashEntry};
+use std::collections::BTreeMap;
+
+use crate::{
+    CancellationToken, EntryKind, FileEntry, FileName, FilesError, Location, ResourceId, TrashEntry,
+};
+
+pub const DIRECTORY_PAGE_SIZE: usize = 64;
+
+/// A handle-free position in the stable Files directory ordering.
+///
+/// This value only selects where a listing continues; it grants no access.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListingCursor {
+    pub is_folder: bool,
+    pub name: String,
+}
+
+impl ListingCursor {
+    pub fn from_entry(entry: &FileEntry) -> Self {
+        Self {
+            is_folder: entry.kind == EntryKind::Folder,
+            name: entry.name.as_str().to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ListingDirection {
+    First,
+    After,
+    Before,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListingPage {
+    pub entries: Vec<FileEntry>,
+    pub has_previous: bool,
+    pub has_next: bool,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ListingKey {
+    kind_order: bool,
+    folded_name: String,
+    name: String,
+}
+
+impl ListingKey {
+    fn for_entry(entry: &FileEntry) -> Self {
+        Self::new(entry.kind == EntryKind::Folder, entry.name.as_str())
+    }
+
+    fn for_cursor(cursor: &ListingCursor) -> Self {
+        Self::new(cursor.is_folder, &cursor.name)
+    }
+
+    fn new(is_folder: bool, name: &str) -> Self {
+        Self {
+            kind_order: !is_folder,
+            folded_name: name.to_lowercase(),
+            name: name.to_owned(),
+        }
+    }
+}
+
+/// Retains at most one requested page plus a sentinel while a provider streams
+/// directory entries. Exact names break case-fold ties deterministically.
+pub(crate) struct ListingPageBuilder {
+    cursor: Option<ListingKey>,
+    direction: ListingDirection,
+    limit: usize,
+    entries: BTreeMap<ListingKey, FileEntry>,
+}
+
+impl ListingPageBuilder {
+    pub(crate) fn new(
+        cursor: Option<&ListingCursor>,
+        direction: ListingDirection,
+        limit: usize,
+    ) -> Self {
+        Self {
+            cursor: cursor.map(ListingKey::for_cursor),
+            direction,
+            limit: limit.clamp(1, DIRECTORY_PAGE_SIZE),
+            entries: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, entry: FileEntry) {
+        let key = ListingKey::for_entry(&entry);
+        let in_range = match (&self.cursor, self.direction) {
+            (None, ListingDirection::First) => true,
+            (Some(cursor), ListingDirection::After) => key > *cursor,
+            (Some(cursor), ListingDirection::Before) => key < *cursor,
+            _ => false,
+        };
+        if !in_range {
+            return;
+        }
+
+        self.entries.insert(key, entry);
+        let capacity = self.limit.saturating_add(1);
+        if self.entries.len() > capacity {
+            match self.direction {
+                ListingDirection::Before => {
+                    self.entries.pop_first();
+                }
+                ListingDirection::First | ListingDirection::After => {
+                    self.entries.pop_last();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> ListingPage {
+        let has_sentinel = self.entries.len() > self.limit;
+        if has_sentinel {
+            match self.direction {
+                ListingDirection::Before => {
+                    self.entries.pop_first();
+                }
+                ListingDirection::First | ListingDirection::After => {
+                    self.entries.pop_last();
+                }
+            }
+        }
+        let has_entries = !self.entries.is_empty();
+        let entries = self.entries.into_values().collect();
+        match self.direction {
+            ListingDirection::First => ListingPage {
+                entries,
+                has_previous: false,
+                has_next: has_sentinel,
+            },
+            ListingDirection::After => ListingPage {
+                entries,
+                has_previous: has_entries,
+                has_next: has_sentinel,
+            },
+            ListingDirection::Before => ListingPage {
+                entries,
+                has_previous: has_sentinel,
+                has_next: has_entries,
+            },
+        }
+    }
+}
+
+fn page_entries(
+    entries: impl IntoIterator<Item = FileEntry>,
+    cursor: Option<&ListingCursor>,
+    direction: ListingDirection,
+    limit: usize,
+) -> ListingPage {
+    let mut page = ListingPageBuilder::new(cursor, direction, limit);
+    for entry in entries {
+        page.push(entry);
+    }
+    page.finish()
+}
 
 /// Unforgeable marker proving that a service operation entered the provider
 /// scope through `FilesService`. Scoped providers require it so callers cannot
@@ -41,6 +200,18 @@ pub trait FilesystemProvider {
 
     fn availability(&self) -> ProviderAvailability;
     fn list(&self, location: &Location) -> Result<Vec<FileEntry>, FilesError>;
+    /// Returns one page in stable folder-first, case-insensitive name order.
+    /// The default implementation supports preview providers; owner-backed
+    /// providers should override it to stream entries with bounded memory.
+    fn list_page(
+        &self,
+        location: &Location,
+        cursor: Option<&ListingCursor>,
+        direction: ListingDirection,
+        limit: usize,
+    ) -> Result<ListingPage, FilesError> {
+        Ok(page_entries(self.list(location)?, cursor, direction, limit))
+    }
     fn metadata(&self, location: &Location) -> Result<FileEntry, FilesError>;
     fn verify_resource(
         &self,
@@ -112,4 +283,98 @@ pub trait FilesystemProvider {
         self.restore(id)
     }
     fn permanently_delete(&mut self, id: ResourceId) -> Result<(), FilesError>;
+}
+
+#[cfg(test)]
+mod listing_page_tests {
+    use super::*;
+    use crate::{EntryAvailability, FileEntry};
+
+    fn entry(id: u128, name: &str, kind: EntryKind) -> FileEntry {
+        FileEntry {
+            id: ResourceId(id),
+            name: FileName::parse(name).unwrap(),
+            location: Location::root(),
+            kind,
+            size_bytes: None,
+            created_at: None,
+            modified_at: None,
+            tags: Vec::new(),
+            availability: EntryAvailability::Available,
+        }
+    }
+
+    #[test]
+    fn listing_pages_are_bounded_stable_and_navigate_in_both_directions() {
+        let mut entries = Vec::new();
+        for index in 0..70 {
+            entries.push(entry(
+                index,
+                &format!("folder-{index:03}"),
+                EntryKind::Folder,
+            ));
+        }
+        for index in 0..70 {
+            entries.push(entry(
+                1000 + index,
+                &format!("file-{index:03}"),
+                EntryKind::File,
+            ));
+        }
+
+        let first = page_entries(
+            entries.clone(),
+            None,
+            ListingDirection::First,
+            DIRECTORY_PAGE_SIZE,
+        );
+        assert_eq!(first.entries.len(), DIRECTORY_PAGE_SIZE);
+        assert!(!first.has_previous);
+        assert!(first.has_next);
+        assert!(first
+            .entries
+            .iter()
+            .all(|entry| entry.kind == EntryKind::Folder));
+
+        let after_first = ListingCursor::from_entry(first.entries.last().unwrap());
+        let second = page_entries(
+            entries.clone(),
+            Some(&after_first),
+            ListingDirection::After,
+            DIRECTORY_PAGE_SIZE,
+        );
+        assert_eq!(second.entries.len(), DIRECTORY_PAGE_SIZE);
+        assert!(second.has_previous);
+        assert!(second.has_next);
+
+        let after_second = ListingCursor::from_entry(second.entries.last().unwrap());
+        let final_page = page_entries(
+            entries.clone(),
+            Some(&after_second),
+            ListingDirection::After,
+            DIRECTORY_PAGE_SIZE,
+        );
+        assert_eq!(final_page.entries.len(), 12);
+        assert!(final_page.has_previous);
+        assert!(!final_page.has_next);
+
+        let before_final = ListingCursor::from_entry(final_page.entries.first().unwrap());
+        let previous_page = page_entries(
+            entries,
+            Some(&before_final),
+            ListingDirection::Before,
+            DIRECTORY_PAGE_SIZE,
+        );
+        assert_eq!(previous_page.entries.len(), DIRECTORY_PAGE_SIZE);
+        assert!(previous_page.has_previous);
+        assert!(previous_page.has_next);
+        assert_eq!(
+            previous_page.entries.first().unwrap().name.as_str(),
+            "folder-064"
+        );
+        assert_eq!(
+            previous_page.entries.last().unwrap().name.as_str(),
+            "file-057"
+        );
+    }
 }

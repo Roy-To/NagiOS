@@ -14,10 +14,11 @@ use nagi_profile_volume_notes_owner::{
 };
 use rustix::fs::{Mode, OFlags};
 
+use crate::backend::ListingPageBuilder;
 use crate::{
     CancellationToken, EntryAvailability, EntryKind, FileEntry, FileName, FilesError,
-    FilesErrorKind, FilesOperationScopeToken, FilesystemProvider, Location, ProviderAvailability,
-    ResourceId, TrashEntry,
+    FilesErrorKind, FilesOperationScopeToken, FilesystemProvider, ListingCursor, ListingDirection,
+    ListingPage, Location, ProviderAvailability, ResourceId, TrashEntry,
 };
 
 use super::{
@@ -612,6 +613,37 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
                 })
         });
         Ok(entries)
+    }
+
+    fn list_page(
+        &self,
+        location: &Location,
+        cursor: Option<&ListingCursor>,
+        direction: ListingDirection,
+        limit: usize,
+    ) -> Result<ListingPage, FilesError> {
+        let state = self.ensure_state()?;
+        let path = self.public_path(location)?;
+        let mut page = ListingPageBuilder::new(cursor, direction, limit);
+        let mut conversion_error = None;
+        let visited = self.root.visit_directory(&path, |entry| {
+            if location.is_root() && is_internal_component(&entry.name) {
+                return Ok(());
+            }
+            match self.entry_from_root_entry(&state, location, &entry.name, entry.metadata) {
+                Ok(entry) => page.push(entry),
+                Err(error) => {
+                    conversion_error = Some(error);
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+            }
+            Ok(())
+        });
+        if let Some(error) = conversion_error {
+            return Err(error);
+        }
+        visited.map_err(|error| map_io_error(error).at(location.clone()))?;
+        Ok(page.finish())
     }
 
     fn metadata(&self, location: &Location) -> Result<FileEntry, FilesError> {

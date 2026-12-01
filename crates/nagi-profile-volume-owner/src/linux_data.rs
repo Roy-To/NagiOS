@@ -782,10 +782,22 @@ pub(super) fn read_files_directory(
     root: &impl AsFd,
     relative: &Path,
 ) -> io::Result<Vec<FilesRootEntry>> {
+    let mut values = Vec::new();
+    visit_files_directory(root, relative, |entry| {
+        values.push(entry);
+        Ok(())
+    })?;
+    Ok(values)
+}
+
+pub(super) fn visit_files_directory(
+    root: &impl AsFd,
+    relative: &Path,
+    mut visitor: impl FnMut(FilesRootEntry) -> io::Result<()>,
+) -> io::Result<()> {
     let mount_id = files_mount_id(root)?;
     let directory = open_files_directory(root, mount_id, relative)?;
     let entries = Dir::read_from(&directory)?;
-    let mut values = Vec::new();
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
@@ -801,12 +813,12 @@ pub(super) fn read_files_directory(
         } else {
             relative.join(&name)
         };
-        values.push(FilesRootEntry {
+        visitor(FilesRootEntry {
             name,
             metadata: files_symlink_metadata_at(root, mount_id, &child)?,
-        });
+        })?;
     }
-    Ok(values)
+    Ok(())
 }
 
 pub(super) fn files_symlink_metadata(

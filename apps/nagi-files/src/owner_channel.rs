@@ -7,7 +7,10 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 mod dispatch;
 pub use dispatch::dispatch;
 
-use crate::{EntryAvailability, EntryKind, FileEntry, FileName, Location, ResourceId, TrashEntry};
+use crate::{
+    EntryAvailability, EntryKind, FileEntry, FileName, ListingCursor, Location, ResourceId,
+    TrashEntry,
+};
 
 pub const MAX_REQUEST: usize = 8192;
 pub const MAX_REPLY: usize = 5 * 1024 * 1024;
@@ -18,6 +21,10 @@ pub enum Request {
     List {
         directory: String,
         trash: bool,
+        #[serde(default)]
+        after: Option<PageCursor>,
+        #[serde(default)]
+        before: Option<PageCursor>,
     },
     Read {
         resource: Reference,
@@ -40,6 +47,10 @@ pub enum Request {
     },
     Restore {
         trash_id: String,
+        #[serde(default)]
+        destination: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
     },
 }
 
@@ -53,12 +64,53 @@ pub struct Reference {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
-    Listed { entries: Vec<Entry> },
-    TrashListed { entries: Vec<TrashItem> },
-    Read { contents: Vec<u8> },
-    Changed { entry: Entry },
-    Trashed { id: String },
+    Listed {
+        entries: Vec<Entry>,
+        has_previous: bool,
+        has_next: bool,
+    },
+    TrashListed {
+        entries: Vec<TrashItem>,
+    },
+    Read {
+        contents: Vec<u8>,
+    },
+    Changed {
+        entry: Entry,
+    },
+    RestoreConflict {
+        destination: Option<String>,
+    },
+    Trashed {
+        id: String,
+    },
     Rejected,
+}
+
+/// A handle-free listing position. It affects enumeration order only and is
+/// never used as an authority or resource identity.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageCursor {
+    pub folder: bool,
+    pub name: String,
+}
+
+impl PageCursor {
+    pub fn from_file_entry(entry: &FileEntry) -> Self {
+        Self {
+            folder: entry.kind == EntryKind::Folder,
+            name: entry.name.as_str().to_owned(),
+        }
+    }
+
+    pub(crate) fn into_listing_cursor(self) -> io::Result<ListingCursor> {
+        let name = FileName::parse(&self.name).map_err(|_| invalid())?;
+        Ok(ListingCursor {
+            is_folder: self.folder,
+            name: name.as_str().to_owned(),
+        })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -251,6 +303,8 @@ mod tests {
         let request = || Request::List {
             directory: String::new(),
             trash: false,
+            after: None,
+            before: None,
         };
         let disconnected = || io::Error::from(io::ErrorKind::BrokenPipe);
         assert!(complete_request(
@@ -274,6 +328,8 @@ mod tests {
                 live.set(false);
                 Reply::Listed {
                     entries: Vec::new(),
+                    has_previous: false,
+                    has_next: false,
                 }
             },
         );
@@ -294,6 +350,8 @@ mod tests {
         let request = Request::List {
             directory: String::new(),
             trash: false,
+            after: None,
+            before: None,
         };
         let frame = encode_message(&request, MAX_REQUEST).unwrap();
         assert!(matches!(
@@ -307,6 +365,8 @@ mod tests {
         let request = Request::List {
             directory: "abc".repeat(MAX_REQUEST),
             trash: false,
+            after: None,
+            before: None,
         };
         assert!(encode_message(&request, MAX_REQUEST).is_err());
         assert!(read_message::<Request>(&[0, 1, 0, 0][..], MAX_REQUEST).is_err());

@@ -1,8 +1,9 @@
 use crate::{
     Actor, CancellationToken, CapabilityAuthorizer, CapabilityRequest, CapabilityRight,
     ConfirmationChallenge, EntryKind, FileEntry, FileName, FilesError, FilesErrorKind,
-    FilesOperationScopeToken, FilesystemProvider, Location, OperationIntent, OperationKind,
-    PermissionDecision, ProviderAvailability, ResourceId, Reversibility, TransactionId, TrashEntry,
+    FilesOperationScopeToken, FilesystemProvider, ListingCursor, ListingDirection, ListingPage,
+    Location, OperationIntent, OperationKind, PermissionDecision, ProviderAvailability, ResourceId,
+    Reversibility, TransactionId, TrashEntry,
 };
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -224,6 +225,17 @@ where
         self.with_operation(|service| service.list(location))
     }
 
+    /// Lists one bounded page. Every page repeats the ordinary Enumerate
+    /// authorization and remains inside the provider's operation scope.
+    pub fn list_page(
+        &mut self,
+        location: &Location,
+        cursor: Option<&ListingCursor>,
+        direction: ListingDirection,
+    ) -> Result<ListingPage, FilesError> {
+        self.with_operation(|service| service.list_page(location, cursor, direction))
+    }
+
     pub fn metadata(&mut self, location: &Location) -> Result<FileEntry, FilesError> {
         self.with_operation(|service| service.metadata(location))
     }
@@ -388,6 +400,22 @@ where
         self.ensure_available()?;
         self.authorize(CapabilityRight::Enumerate, location)?;
         self.provider.list(location)
+    }
+
+    fn list_page(
+        &self,
+        location: &Location,
+        cursor: Option<&ListingCursor>,
+        direction: ListingDirection,
+    ) -> Result<ListingPage, FilesError> {
+        self.ensure_available()?;
+        self.authorize(CapabilityRight::Enumerate, location)?;
+        self.provider.list_page(
+            location,
+            cursor,
+            direction,
+            crate::backend::DIRECTORY_PAGE_SIZE,
+        )
     }
 
     fn metadata(&self, location: &Location) -> Result<FileEntry, FilesError> {

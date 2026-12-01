@@ -1,6 +1,7 @@
-use super::{parse_id, Entry, Reference, Reply, Request};
+use super::{parse_id, Entry, PageCursor, Reference, Reply, Request};
 use crate::{
-    Actor, CapabilityAuthorizer, FileEntry, FileName, FilesService, FilesystemProvider, Location,
+    Actor, CapabilityAuthorizer, FileEntry, FileName, FilesErrorKind, FilesService,
+    FilesystemProvider, ListingDirection, Location,
 };
 
 pub fn dispatch<P: FilesystemProvider, A: CapabilityAuthorizer>(
@@ -19,19 +20,30 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
         Request::List {
             directory,
             trash: false,
-        } => Reply::Listed {
-            entries: service
-                .list(&Location::parse(&directory).ok()?)
-                .ok()?
-                .into_iter()
-                .map(Entry::from)
-                .collect(),
-        },
+            after,
+            before,
+        } => {
+            let (cursor, direction) = listing_position(after, before)?;
+            let page = service
+                .list_page(
+                    &Location::parse(&directory).ok()?,
+                    cursor.as_ref(),
+                    direction,
+                )
+                .ok()?;
+            Reply::Listed {
+                entries: page.entries.into_iter().map(Entry::from).collect(),
+                has_previous: page.has_previous,
+                has_next: page.has_next,
+            }
+        }
         Request::List {
             directory,
             trash: true,
+            after,
+            before,
         } => {
-            if !directory.is_empty() {
+            if !directory.is_empty() || after.is_some() || before.is_some() {
                 return None;
             }
             Reply::TrashListed {
@@ -94,13 +106,58 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
                 id: entry.id.to_string(),
             }
         }
-        Request::Restore { trash_id } => {
-            let (entry, _) = service.restore(parse_id(&trash_id)?, actor).ok()?;
-            Reply::Changed {
-                entry: entry.into(),
+        Request::Restore {
+            trash_id,
+            destination,
+            name,
+        } => {
+            let trash_id = parse_id(&trash_id)?;
+            let result = match (destination, name) {
+                (None, None) => service.restore(trash_id, actor),
+                (Some(destination), Some(name)) => service.restore_as(
+                    trash_id,
+                    &Location::parse(&destination).ok()?,
+                    &FileName::parse(&name).ok()?,
+                    actor,
+                ),
+                _ => return None,
+            };
+            match result {
+                Ok((entry, _)) => Reply::Changed {
+                    entry: entry.into(),
+                },
+                Err(error)
+                    if matches!(
+                        error.kind,
+                        FilesErrorKind::Conflict | FilesErrorKind::AlreadyExists
+                    ) =>
+                {
+                    Reply::RestoreConflict {
+                        destination: error.location.map(|location| location.as_str().to_owned()),
+                    }
+                }
+                Err(_) => return None,
             }
         }
     })
+}
+
+fn listing_position(
+    after: Option<PageCursor>,
+    before: Option<PageCursor>,
+) -> Option<(Option<crate::ListingCursor>, ListingDirection)> {
+    match (after, before) {
+        (None, None) => Some((None, ListingDirection::First)),
+        (Some(cursor), None) => Some((
+            Some(cursor.into_listing_cursor().ok()?),
+            ListingDirection::After,
+        )),
+        (None, Some(cursor)) => Some((
+            Some(cursor.into_listing_cursor().ok()?),
+            ListingDirection::Before,
+        )),
+        (Some(_), Some(_)) => None,
+    }
 }
 
 fn checked_source<P: FilesystemProvider, A: CapabilityAuthorizer>(
@@ -115,6 +172,7 @@ fn checked_source<P: FilesystemProvider, A: CapabilityAuthorizer>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::owner_channel::{encode_message, MAX_REPLY};
     use crate::{CapabilityGrant, CapabilityRight, CapabilitySet, InMemoryProvider};
 
     fn reference(path: &str, entry: &Entry) -> Reference {
@@ -137,11 +195,13 @@ mod tests {
                 .map(|right| CapabilityGrant::allow(Location::root(), right)),
         );
         let mut files = FilesService::new(provider, rights);
-        let Reply::Listed { mut entries } = dispatch(
+        let Reply::Listed { mut entries, .. } = dispatch(
             &mut files,
             Request::List {
                 directory: String::new(),
                 trash: false,
+                after: None,
+                before: None,
             },
         ) else {
             panic!("list")
@@ -198,14 +258,21 @@ mod tests {
             Request::List {
                 directory: String::new(),
                 trash: true,
+                after: None,
+                before: None,
             },
         ) else {
             panic!("list trash")
         };
         assert_eq!(entries[0].id, id);
-        let Reply::Changed { entry: restored } =
-            dispatch(&mut files, Request::Restore { trash_id: id })
-        else {
+        let Reply::Changed { entry: restored } = dispatch(
+            &mut files,
+            Request::Restore {
+                trash_id: id,
+                destination: None,
+                name: None,
+            },
+        ) else {
             panic!("restore")
         };
         let Reply::Read { contents } = dispatch(
@@ -217,6 +284,138 @@ mod tests {
             panic!("read after restore")
         };
         assert_eq!(contents, b"hello");
+    }
+
+    #[test]
+    fn restore_conflict_is_typed_and_the_existing_restore_as_path_preserves_both_files() {
+        use std::fs;
+        use std::path::PathBuf;
+        use CapabilityRight::*;
+
+        struct TestDirectory(PathBuf);
+        impl Drop for TestDirectory {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "nagi-files-restore-as-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let root = TestDirectory(root);
+        fs::create_dir(root.0.join("archive")).unwrap();
+        fs::write(root.0.join("archive/report.txt"), b"trashed contents").unwrap();
+        let mut provider = crate::SandboxProvider::new(&root.0).unwrap();
+        let trashed = provider
+            .trash(&Location::parse("archive/report.txt").unwrap())
+            .unwrap();
+        fs::remove_dir(root.0.join("archive")).unwrap();
+        fs::write(root.0.join("report.txt"), b"new contents").unwrap();
+        let rights = CapabilitySet::from_grants(
+            [Enumerate, Read, Restore]
+                .into_iter()
+                .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let mut files = FilesService::new(provider, rights);
+        let id = trashed.id.to_string();
+
+        assert!(matches!(
+            dispatch(
+                &mut files,
+                Request::Restore {
+                    trash_id: id.clone(),
+                    destination: None,
+                    name: None,
+                }
+            ),
+            Reply::RestoreConflict { destination: Some(destination) }
+                if destination == "report.txt"
+        ));
+
+        let Reply::Changed { entry: _restored } = dispatch(
+            &mut files,
+            Request::Restore {
+                trash_id: id,
+                destination: Some(String::new()),
+                name: Some("report-restored.txt".into()),
+            },
+        ) else {
+            panic!("restore as")
+        };
+        assert_eq!(
+            fs::read(root.0.join("report.txt")).unwrap(),
+            b"new contents"
+        );
+        assert_eq!(
+            fs::read(root.0.join("report-restored.txt")).unwrap(),
+            b"trashed contents"
+        );
+    }
+
+    #[test]
+    fn list_channel_returns_bounded_pages_with_a_reusable_position() {
+        use CapabilityRight::Enumerate;
+
+        let mut provider = InMemoryProvider::new();
+        for index in 0..130 {
+            provider
+                .insert_file(&Location::parse(&format!("item-{index:03}")).unwrap(), b"x")
+                .unwrap();
+        }
+        let rights =
+            CapabilitySet::from_grants([CapabilityGrant::allow(Location::root(), Enumerate)]);
+        let mut files = FilesService::new(provider, rights);
+
+        let first_reply = dispatch(
+            &mut files,
+            Request::List {
+                directory: String::new(),
+                trash: false,
+                after: None,
+                before: None,
+            },
+        );
+        assert!(encode_message(&first_reply, MAX_REPLY).is_ok());
+        let Reply::Listed {
+            entries: first,
+            has_previous: first_previous,
+            has_next: first_next,
+        } = first_reply
+        else {
+            panic!("first page")
+        };
+        assert_eq!(first.len(), crate::DIRECTORY_PAGE_SIZE);
+        assert!(!first_previous);
+        assert!(first_next);
+        let cursor = PageCursor {
+            folder: false,
+            name: first.last().unwrap().name.clone(),
+        };
+        let Reply::Listed {
+            entries: second,
+            has_previous,
+            has_next,
+        } = dispatch(
+            &mut files,
+            Request::List {
+                directory: String::new(),
+                trash: false,
+                after: Some(cursor),
+                before: None,
+            },
+        )
+        else {
+            panic!("second page")
+        };
+        assert_eq!(second.len(), crate::DIRECTORY_PAGE_SIZE);
+        assert!(has_previous);
+        assert!(has_next);
+        assert!(first.last().unwrap().name < second.first().unwrap().name);
     }
 
     #[test]
@@ -232,6 +431,12 @@ mod tests {
         let mut files = FilesService::new(provider, rights);
         let entry = Entry::from(file);
         for request in [
+            Request::List {
+                directory: String::new(),
+                trash: false,
+                after: None,
+                before: None,
+            },
             Request::Trash {
                 resource: reference("document", &entry),
             },
