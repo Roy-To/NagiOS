@@ -18,7 +18,7 @@ use nagi_files::{
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
 
 use super::super::files_app::LinuxUserFilesAuthorizer;
-use crate::profile_volume_notes_owner::AuthorizedFilesRoot;
+use crate::profile_volume_notes_owner::{AuthorizedAppStorageSessionGuard, AuthorizedFilesRoot};
 
 const POLL_SLICE: Duration = Duration::from_millis(25);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(2);
@@ -105,6 +105,8 @@ fn serve(
             RequestReader {
                 channel,
                 child,
+                session: session.as_app_session(),
+                stopped,
                 deadline: Instant::now() + TRANSFER_BUDGET,
             },
             wire::MAX_REQUEST,
@@ -190,19 +192,37 @@ fn wait_socket(channel: &UnixStream, child: &SpawnedProcessPidfd, event: i16) ->
 struct RequestReader<'a> {
     channel: &'a UnixStream,
     child: &'a SpawnedProcessPidfd,
+    session: &'a AuthorizedAppStorageSessionGuard,
+    stopped: &'a AtomicBool,
     deadline: Instant,
 }
 
 impl Read for RequestReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
+            if self.stopped.load(Ordering::Acquire) {
+                return Err(revoked());
+            }
+            self.session
+                .with_live_session_effect(|| ())
+                .map_err(|_| revoked())?;
             if Instant::now() >= self.deadline {
                 return Err(io::Error::from(io::ErrorKind::TimedOut));
             }
             if !wait_socket(self.channel, self.child, libc::POLLIN)? {
                 continue;
             }
-            match (&*self.channel).read(buf) {
+            let read = self
+                .session
+                .with_live_session_effect(|| {
+                    if self.stopped.load(Ordering::Acquire) {
+                        return Err(revoked());
+                    }
+                    child_is_live(self.child)?;
+                    self.channel.read(buf)
+                })
+                .map_err(|_| revoked())?;
+            match read {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 result => return result,
             }
