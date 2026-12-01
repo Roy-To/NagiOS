@@ -112,10 +112,20 @@ Session, bind the stream to the exact C3 app-process record, and call `revoke`
 when either owner expires. `revoke` closes both stream directions immediately;
 the lease keeps committed pixels quarantined until `confirm_exact_reap` is
 called with the same owner binding after C3 confirms that exact child's reap.
-`receive_frame` performs a blocking read and belongs on a per-child reader
-worker, not the Desktop input/focus loop. A malformed event or peer close also
-poisons and closes the channel, hides the last committed frame, and leaves its
-pixels quarantined until exact reap is confirmed.
+`receive_frame` and input writes can block and belong on a per-child worker,
+not the Desktop input/focus loop. Before moving a server into such a worker,
+retain `server.io_cancel_handle()?`. On Session/child revocation or timeout,
+call `cancel_pending_io()` to poison the shared server channel and shut down
+both stream directions, waking either a pending read or write. The terminal
+worker path revokes the lease before returning the server. Once the worker has
+returned, call `revoke()` explicitly, then wait for C3's exact reap and call
+`confirm_exact_reap` with the same owner binding. If cancellation fails or the
+worker does not return, do not treat the child as reaped or retire its lease.
+The cancel handle only interrupts I/O; it carries no owner authority, does not
+confirm process termination, and does not replace exact-reap confirmation. A
+malformed event or peer close also poisons and closes the channel, hides the
+last committed frame, and leaves its pixels quarantined until exact reap is
+confirmed.
 The numeric IDs and NIPC correlation metadata remain routing values, not
 proofs or permission grants.
 
