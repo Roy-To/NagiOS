@@ -28,6 +28,8 @@ const PROFILE_APP_ROOT: &str = "app-root";
 const PROFILE_APP_ROOT_RESERVATION: &str = "app-root.v2";
 const LEGACY_PROFILE_APP_ROOT_RESERVATION: &str = "app-root.v1";
 const PROFILE_APP_ROOT_INTENT: &str = "app-root.intent.v1";
+const FILES_ROOT_RESERVATION: &str = "files-root.v2";
+const LEGACY_FILES_ROOT_RESERVATION: &str = "reservation.v1";
 const RESERVATION: &str = "reservation.v1";
 const MAX_ID_BYTES: usize = 128;
 const MAX_RECORD_BYTES: u64 = 512;
@@ -350,6 +352,52 @@ fn validate_legacy_profile_app_root_record(
     Ok(())
 }
 
+fn files_root_reservation_record(
+    user: UserId,
+    profile: &str,
+    principal: &str,
+    inode: u64,
+    data_identity_sha256: &[u8; 32],
+) -> String {
+    let data_identity = lowercase_hex(data_identity_sha256);
+    format!(
+        "NAGI-FILES-PROFILE-2\n{:016x}\n{profile}\n{principal}\n{inode:016x}\n{data_identity}\n",
+        user.0,
+    )
+}
+
+fn validate_legacy_files_root_record(
+    observed: &str,
+    user: UserId,
+    profile: &str,
+    principal: &str,
+    inode: u64,
+) -> io::Result<()> {
+    let lines: Vec<_> = observed.split_terminator('\n').collect();
+    // The v1 writer stored a boot-local device number. Require its canonical
+    // shape and the exact root inode, but do not compare that device number:
+    // Linux may assign a different st_dev to the same verified Data volume
+    // after restart.
+    let valid_legacy_device = lines.get(4).is_some_and(|value| {
+        value.len() == 16
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            && u64::from_str_radix(value, 16).is_ok_and(|parsed| format!("{parsed:016x}") == *value)
+    });
+    if lines.len() != 6
+        || lines[0] != "NAGI-FILES-PROFILE-1"
+        || lines[1] != format!("{:016x}", user.0)
+        || lines[2] != profile
+        || lines[3] != principal
+        || !valid_legacy_device
+        || lines[5] != format!("{inode:016x}")
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
 fn profile_app_root_path_exists(parent: &impl AsFd) -> io::Result<bool> {
     match open_beneath(parent, PROFILE_APP_ROOT, OFlags::RDONLY | OFlags::DIRECTORY) {
         Ok(_) => Ok(true),
@@ -504,6 +552,7 @@ fn open_profile_root(
 pub(super) fn reserve_files_root(
     data: &impl AsFd,
     selected_mount_id: u64,
+    selected_data_identity_sha256: &[u8; 32],
     user: UserId,
     profile: &str,
     principal: &str,
@@ -511,64 +560,39 @@ pub(super) fn reserve_files_root(
     let kind = AppStorageKind::UserFiles;
     let profile_root = open_profile_root(data, selected_mount_id, user, profile, principal, kind)?;
     flock(&profile_root, FlockOperation::NonBlockingLockExclusive)?;
-    let (root, existing) = match open_beneath(
-        &profile_root,
-        RESERVATION,
-        OFlags::RDONLY | OFlags::NONBLOCK,
-    ) {
-        Ok(record) => (
-            open_files_private_directory(&profile_root, FILES_ROOT)?,
-            Some(File::from(record)),
-        ),
-        Err(Errno::NOENT) => {
-            let root = provision_empty_files_directory(&profile_root, FILES_ROOT)?;
-            (root, None)
-        }
-        Err(error) => return Err(error.into()),
+    let current = read_private_profile_app_record(&profile_root, FILES_ROOT_RESERVATION)?;
+    let legacy = read_private_profile_app_record(&profile_root, LEGACY_FILES_ROOT_RESERVATION)?;
+    let root = if current.is_some() || legacy.is_some() {
+        open_files_private_directory(&profile_root, FILES_ROOT)?
+    } else {
+        provision_empty_files_directory(&profile_root, FILES_ROOT)?
     };
     require_same_mount(&root, selected_mount_id)?;
     let metadata = root.metadata()?;
-    let (_, heading) = storage_layout(kind);
-    let expected = format!(
-        "{heading}\n{:016x}\n{profile}\n{principal}\n{:016x}\n{:016x}\n",
-        user.0,
-        metadata.dev(),
+    let expected = files_root_reservation_record(
+        user,
+        profile,
+        principal,
         metadata.ino(),
+        selected_data_identity_sha256,
     );
 
-    if let Some(record) = existing {
-        let attributes = record.metadata()?;
-        if !attributes.is_file()
-            || attributes.uid() != 0
-            || attributes.mode() & 0o777 != 0o600
-            || attributes.nlink() != 1
-        {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        let mut observed = String::new();
-        (&record)
-            .take(MAX_RECORD_BYTES + 1)
-            .read_to_string(&mut observed)?;
-        if observed != expected {
+    if let Some((_, observed)) = current.as_ref() {
+        if observed != &expected {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        record.sync_all()?;
-    } else {
-        let mut pending = File::from(rustix::fs::openat(
-            &profile_root,
-            ".",
-            OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )?);
-        pending.write_all(expected.as_bytes())?;
-        pending.sync_all()?;
-        linkat(
-            &pending,
-            c"",
-            &profile_root,
-            RESERVATION,
-            AtFlags::EMPTY_PATH,
-        )?;
+    }
+    if let Some((_, observed)) = legacy.as_ref() {
+        validate_legacy_files_root_record(observed, user, profile, principal, metadata.ino())?;
+    }
+
+    if current.is_none() {
+        // Publish the stable identity first. If publication or the following
+        // directory sync fails, the v1 record remains available for retry.
+        publish_profile_app_record(&profile_root, FILES_ROOT_RESERVATION, &expected)?;
+    }
+    if let Some((_, observed)) = legacy.as_ref() {
+        retire_profile_app_record(&profile_root, LEGACY_FILES_ROOT_RESERVATION, observed)?;
     }
     profile_root.sync_all()?;
     Ok(root.into())
@@ -2372,21 +2396,64 @@ mod tests {
             .unwrap()
             .stx_mnt_id;
         let (user, profile, principal) = (UserId(3), "profile_fixture", "principal_fixture");
-        let attach = || reserve_files_root(&data, mount_id, user, profile, principal);
-        let root = File::from(attach().unwrap());
+        let data_identity = [0x42; 32];
+        let attach = |identity: &[u8; 32]| {
+            reserve_files_root(&data, mount_id, identity, user, profile, principal)
+        };
+        let root = File::from(attach(&data_identity).unwrap());
         assert_eq!(root.metadata().unwrap().uid(), USER_FILES_APP_UID);
         assert_eq!(root.metadata().unwrap().gid(), USER_FILES_APP_GID);
+        let root_metadata = root.metadata().unwrap();
+        assert_eq!(
+            fs::read_to_string(path.join("profile-files-v1/profile_fixture/files-root.v2"))
+                .unwrap(),
+            files_root_reservation_record(
+                user,
+                profile,
+                principal,
+                root_metadata.ino(),
+                &data_identity,
+            )
+        );
+        assert!(!path
+            .join("profile-files-v1/profile_fixture/reservation.v1")
+            .exists());
         fs::write(
             path.join("profile-files-v1/profile_fixture/root/file"),
             b"preserved",
         )
         .unwrap();
-        let reopened = File::from(attach().unwrap());
+        let reopened = File::from(attach(&data_identity).unwrap());
         assert_eq!(
             root.metadata().unwrap().ino(),
             reopened.metadata().unwrap().ino()
         );
-        assert!(reserve_files_root(&data, mount_id, user, profile, "another_principal").is_err());
+        assert_eq!(
+            attach(&[0x43; 32]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            fs::read(path.join("profile-files-v1/profile_fixture/root/file")).unwrap(),
+            b"preserved"
+        );
+        assert!(reserve_files_root(
+            &data,
+            mount_id,
+            &data_identity,
+            user,
+            profile,
+            "another_principal"
+        )
+        .is_err());
+        assert!(reserve_files_root(
+            &data,
+            mount_id.wrapping_add(1),
+            &data_identity,
+            user,
+            profile,
+            principal
+        )
+        .is_err());
         let original = path.join("profile-files-v1/profile_fixture/root");
         let displaced = original.with_file_name("old-root");
         fs::rename(&original, &displaced).unwrap();
@@ -2399,9 +2466,107 @@ mod tests {
         )
         .unwrap();
         drop(replacement);
-        assert_eq!(attach().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            attach(&data_identity).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         assert_eq!(fs::read(displaced.join("file")).unwrap(), b"preserved");
         drop((root, reopened, data));
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn files_reservation_migrates_legacy_device_binding_to_stable_data_identity() {
+        use std::fs::{self, DirBuilder, Permissions};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let path = std::env::temp_dir().join(format!(
+            "nagi-files-reservation-migration-{}",
+            std::process::id()
+        ));
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let data = File::open(&path).unwrap();
+        if data.metadata().unwrap().uid() != 0 {
+            fs::remove_dir(&path).unwrap();
+            return;
+        }
+        let mount_id = statx(&data, c"", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+            .unwrap()
+            .stx_mnt_id;
+        let (user, profile, principal) = (UserId(8), "profile_migration", "principal_migration");
+        let profile_root = open_profile_root(
+            &data,
+            mount_id,
+            user,
+            profile,
+            principal,
+            AppStorageKind::UserFiles,
+        )
+        .unwrap();
+        let root = provision_empty_files_directory(&profile_root, FILES_ROOT).unwrap();
+        fs::write(
+            path.join("profile-files-v1/profile_migration/root/preserved"),
+            b"keep across device renumbering",
+        )
+        .unwrap();
+        let metadata = root.metadata().unwrap();
+        let old_device = metadata.dev().wrapping_add(1);
+        let legacy_record = format!(
+            "NAGI-FILES-PROFILE-1\n{:016x}\n{profile}\n{principal}\n{old_device:016x}\n{:016x}\n",
+            user.0,
+            metadata.ino(),
+        );
+        let legacy_path = path.join("profile-files-v1/profile_migration/reservation.v1");
+        fs::write(&legacy_path, legacy_record.as_bytes()).unwrap();
+        fs::set_permissions(&legacy_path, Permissions::from_mode(0o600)).unwrap();
+        drop((root, profile_root));
+
+        let data_identity = [0x5a; 32];
+        let reopened = File::from(
+            reserve_files_root(&data, mount_id, &data_identity, user, profile, principal).unwrap(),
+        );
+        let reopened_metadata = reopened.metadata().unwrap();
+        let current_path = path.join("profile-files-v1/profile_migration/files-root.v2");
+        assert_eq!(
+            fs::read_to_string(&current_path).unwrap(),
+            files_root_reservation_record(
+                user,
+                profile,
+                principal,
+                reopened_metadata.ino(),
+                &data_identity,
+            )
+        );
+        assert!(!legacy_path.exists());
+        assert_eq!(
+            fs::read(path.join("profile-files-v1/profile_migration/root/preserved")).unwrap(),
+            b"keep across device renumbering"
+        );
+
+        // Model a crash after publishing v2 but before retiring the old
+        // reservation. A retry validates both records and finishes migration.
+        let legacy_path = path.join("profile-files-v1/profile_migration/reservation.v1");
+        fs::write(&legacy_path, legacy_record.as_bytes()).unwrap();
+        fs::set_permissions(&legacy_path, Permissions::from_mode(0o600)).unwrap();
+        let retried =
+            reserve_files_root(&data, mount_id, &data_identity, user, profile, principal).unwrap();
+        assert!(!legacy_path.exists());
+        assert_eq!(
+            File::from(retried).metadata().unwrap().ino(),
+            reopened_metadata.ino()
+        );
+
+        assert_eq!(
+            reserve_files_root(&data, mount_id, &[0x5b; 32], user, profile, principal,)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            fs::read(path.join("profile-files-v1/profile_migration/root/preserved")).unwrap(),
+            b"keep across device renumbering"
+        );
+        drop((reopened, data));
         fs::remove_dir_all(path).unwrap();
     }
 
@@ -2439,7 +2604,8 @@ mod tests {
         .unwrap();
         drop(legacy_root);
 
-        let error = reserve_files_root(&data, mount_id, user, profile, principal).unwrap_err();
+        let error =
+            reserve_files_root(&data, mount_id, &[0x63; 32], user, profile, principal).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         let reopened = File::open(path.join("profile-files-v1/profile_legacy/root")).unwrap();
         assert_eq!(reopened.metadata().unwrap().uid(), 0);
@@ -2450,6 +2616,9 @@ mod tests {
         );
         assert!(!path
             .join(format!("profile-files-v1/profile_legacy/{RESERVATION}"))
+            .exists());
+        assert!(!path
+            .join("profile-files-v1/profile_legacy/files-root.v2")
             .exists());
         drop((reopened, profile_root, data));
         fs::remove_dir_all(path).unwrap();
