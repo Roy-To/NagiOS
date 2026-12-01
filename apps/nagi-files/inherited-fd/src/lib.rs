@@ -14,14 +14,21 @@ static C3_FILES_FD3_TAKEN: AtomicBool = AtomicBool::new(false);
 
 /// Takes ownership of the C3-inherited Files surface descriptor 3 once.
 ///
-/// Call this once, at the start of the Files process, before starting threads
-/// or sharing descriptor 3. The function consumes the descriptor into an
-/// `OwnedFd`, validates that it is a connected Linux AF_UNIX/SOCK_STREAM, and
-/// then transfers that ownership into `UnixStream`. It cannot take an arbitrary
-/// caller-provided raw descriptor and does not create a connection or confer
-/// Files storage authority.
+/// The function consumes the descriptor into an `OwnedFd`, validates that it
+/// is a connected Linux AF_UNIX/SOCK_STREAM, and then transfers that ownership
+/// into `UnixStream`. It cannot take an arbitrary caller-provided raw descriptor
+/// and does not create a connection or confer Files storage authority.
+///
+/// # Safety
+///
+/// The caller must ensure that the C3 launcher transferred exclusive
+/// ownership of descriptor 3 to this process, and call this exactly once at
+/// process entry before any other code can read, close, duplicate, or take
+/// ownership of descriptor 3. Otherwise, adopting it as `OwnedFd` could close
+/// a descriptor still owned or used elsewhere in this process.
 #[cfg(target_os = "linux")]
-pub fn take_c3_files_surface_stream() -> io::Result<UnixStream> {
+#[allow(unsafe_code)]
+pub unsafe fn take_c3_files_surface_stream() -> io::Result<UnixStream> {
     if C3_FILES_FD3_TAKEN.swap(true, Ordering::AcqRel) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,

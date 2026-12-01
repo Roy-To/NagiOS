@@ -47,4 +47,4 @@ nagi-nipc-v1-stream = { path = "../../crates/nagi-nipc-v1-stream" }
 nagi-sdk = { path = "../../sdk/rust" }
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
