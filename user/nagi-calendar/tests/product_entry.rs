@@ -1,0 +1,149 @@
+#![cfg(unix)]
+
+use nagi_calendar_core::store::EventStore;
+use nagi_calendar_core::{
+    model::{CalendarId, EventDraft, EventId, EventRevision, Interval, Schedule},
+    time::Instant,
+    Error,
+};
+use nagi_calendar_product::product::{
+    C1SessionBoundCalendarProvider, CalendarProductRuntime, SessionBoundCalendarStore,
+    UnavailableProductCalendarStore,
+};
+use std::{
+    os::unix::net::UnixStream,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
+
+struct GateProbe {
+    calls: Arc<AtomicUsize>,
+    store: UnavailableProductCalendarStore,
+    live: bool,
+}
+
+impl C1SessionBoundCalendarProvider for GateProbe {
+    type Store = UnavailableProductCalendarStore;
+
+    fn with_live_session_effect<R>(
+        &mut self,
+        effect: impl FnOnce(&mut Self::Store) -> R,
+    ) -> Result<R, nagi_calendar_product::product::C1SessionUnavailable> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.live {
+            Ok(effect(&mut self.store))
+        } else {
+            Err(nagi_calendar_product::product::C1SessionUnavailable)
+        }
+    }
+}
+
+fn draft() -> EventDraft {
+    EventDraft::new(
+        CalendarId::new("cal_1").unwrap(),
+        "Calendar product",
+        Schedule::Instant(Interval::new(Instant(10), Instant(20)).unwrap()),
+    )
+}
+
+#[test]
+fn every_product_call_enters_the_c1_session_effect() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider = GateProbe {
+        calls: Arc::clone(&calls),
+        store: UnavailableProductCalendarStore,
+        live: true,
+    };
+    let mut store = SessionBoundCalendarStore::new(provider);
+    let calendar = CalendarId::new("cal_1").unwrap();
+    let id = EventId::new("event_1").unwrap();
+    let revision = EventRevision::new(1).unwrap();
+
+    assert_eq!(store.create(draft()), Err(Error::ProductStoreUnavailable));
+    assert_eq!(store.get(&id), Err(Error::ProductStoreUnavailable));
+    assert_eq!(
+        store.list(&calendar, 10),
+        Err(Error::ProductStoreUnavailable)
+    );
+    assert_eq!(
+        store.search(&calendar, "product", 10),
+        Err(Error::ProductStoreUnavailable)
+    );
+    assert_eq!(
+        store.update(&id, revision, draft()),
+        Err(Error::ProductStoreUnavailable)
+    );
+    assert_eq!(
+        store.delete(&id, revision),
+        Err(Error::ProductStoreUnavailable)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+}
+
+#[test]
+fn expired_c1_session_rejects_the_effect_before_store_access() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider = GateProbe {
+        calls: Arc::clone(&calls),
+        store: UnavailableProductCalendarStore,
+        live: false,
+    };
+    let mut store = SessionBoundCalendarStore::new(provider);
+
+    assert_eq!(store.create(draft()), Err(Error::ProductStoreUnavailable));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn unavailable_product_store_fails_closed_before_any_calendar_state_is_claimed() {
+    let mut store = UnavailableProductCalendarStore;
+    let calendar = CalendarId::new("cal_1").unwrap();
+    let id = EventId::new("event_1").unwrap();
+    let revision = EventRevision::new(1).unwrap();
+
+    assert_eq!(store.create(draft()), Err(Error::ProductStoreUnavailable));
+    assert_eq!(store.get(&id), Err(Error::ProductStoreUnavailable));
+    assert_eq!(
+        store.list(&calendar, 10),
+        Err(Error::ProductStoreUnavailable)
+    );
+    assert_eq!(
+        store.search(&calendar, "product", 10),
+        Err(Error::ProductStoreUnavailable)
+    );
+    assert_eq!(
+        store.update(&id, revision, draft()),
+        Err(Error::ProductStoreUnavailable)
+    );
+    assert_eq!(
+        store.delete(&id, revision),
+        Err(Error::ProductStoreUnavailable)
+    );
+}
+
+#[test]
+fn inherited_desktop_surface_is_server_assigned_and_keeps_store_unavailable() {
+    use nagi_desktop_surface_contract::{SurfaceClientConfig, SurfaceOwnerBinding, SurfaceServer};
+
+    let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
+    let ready = nagi_desktop_surface_contract::SurfaceReady {
+        surface_id: 19,
+        surface_generation: 7,
+        max_width: 800,
+        max_height: 600,
+    };
+    let owner = SurfaceOwnerBinding::new("calendar-session", 31, 4, 19, 7).unwrap();
+    let config = SurfaceClientConfig {
+        app_id: nagi_calendar_core::AppId::from_identifier(b"org.nagi.calendar"),
+        desktop_id: nagi_calendar_core::AppId::from_identifier(b"org.nagi.desktop"),
+        correlation_id: ready.correlation_id(),
+    };
+    let mut server = SurfaceServer::new(desktop_stream, owner, config, ready).unwrap();
+    server.initialize().unwrap();
+
+    let runtime = CalendarProductRuntime::from_inherited_stream(app_stream).unwrap();
+    assert_eq!(runtime.surface_ready(), ready);
+    assert!(!runtime.has_c1_provider());
+}
