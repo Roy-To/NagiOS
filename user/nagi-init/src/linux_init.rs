@@ -11054,6 +11054,21 @@ mod process_lifecycle_tests {
 
     type Table = ProcessLifecycle<FakeOs, &'static str, u32>;
 
+    struct TestLaunchLease {
+        process_instance: nagi_init_spawn_contract::SpawnedProcessIdentity,
+        record: u32,
+    }
+
+    impl pid1_owned_launch_lease::ExactChildLaunchLease<u32> for TestLaunchLease {
+        fn matches_spawn(
+            &self,
+            process_instance: &nagi_init_spawn_contract::SpawnedProcessIdentity,
+            record: &u32,
+        ) -> bool {
+            self.process_instance.same_instance(process_instance) && self.record == *record
+        }
+    }
+
     #[test]
     fn package_executable_shape_rejects_dynamic_and_wrong_arch_images() {
         let payload = ExecutablePayload::from_package_executable(&TEST_EXECUTABLE).unwrap();
@@ -11855,6 +11870,21 @@ mod process_lifecycle_tests {
             }
             _ => panic!("running child must remain quarantined"),
         }
+
+        let mut fail_revoke = |pid: u32, record: &u32| {
+            assert_eq!(pid, *record);
+            Err(BackendError::TransportFailure)
+        };
+        assert!(matches!(
+            table.poll(&mut fail_revoke),
+            Err(BackendError::TransportFailure)
+        ));
+        assert_eq!(table.quarantine.len(), 1);
+        assert_eq!(table.quarantine[0].record, Some(42));
+        assert!(!exact_reap_signal.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!revoked.borrow().contains(&42));
+        assert!(!lifetime.borrow().dropped);
+
         assert!(matches!(table.poll(&mut revoke), Ok(None)));
         assert_eq!(*revoked.borrow(), [42]);
         assert_eq!(table.active_len(), 0);
@@ -11863,6 +11893,59 @@ mod process_lifecycle_tests {
         assert!(lifetime.borrow().dropped);
         assert_eq!(table.os.try_wait_calls, [42, 42, 42, 42, 42]);
         assert_eq!(table.os.terminated, [42, 42]);
+    }
+
+    #[test]
+    fn application_surface_reap_signal_stays_pending_when_lease_retirement_is_unknown() {
+        let mut table: ProcessLifecycle<FakeOs, &'static str, u32, TestLaunchLease> =
+            ProcessLifecycle::new_with_launch_lease(FakeOs {
+                children: [child(43, None)].into(),
+                ..FakeOs::default()
+            });
+        assert_eq!(
+            table.spawn(launch("files", true), || false, Ok, no_revoke),
+            Ok(43)
+        );
+
+        let process_instance = nagi_init_spawn_contract::test_identity(43);
+        table.children[0].launch_lease = Some(pid1_owned_launch_lease::BoundLaunchLease {
+            process_instance: process_instance.clone(),
+            record: 43,
+            gate_disposition: pid1_owned_launch_lease::LaunchGateDisposition::Released,
+            lease: TestLaunchLease {
+                process_instance,
+                record: 43,
+            },
+        });
+        let exact_reap_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        table.children[0].application_surface_reap_signal =
+            Some(std::sync::Arc::clone(&exact_reap_signal));
+
+        let mut revoked = Vec::new();
+        let result = table.shutdown_with_launch_lease_inner(
+            |pid: u32, record: &u32| {
+                assert_eq!(pid, *record);
+                revoked.push(pid);
+                Ok(())
+            },
+            |lease, status| {
+                assert_eq!(lease.record, 43);
+                assert_eq!(status.signal, Some(9));
+                Err(BackendError::TransportFailure)
+            },
+        );
+
+        assert_eq!(result, Err(BackendError::TransportFailure));
+        assert_eq!(revoked, [43]);
+        assert_eq!(table.children.len(), 0);
+        assert_eq!(table.quarantine.len(), 1);
+        assert_eq!(table.quarantine[0].record, None);
+        assert_eq!(
+            table.quarantine[0].lease_retirement,
+            pid1_owned_launch_lease::LeaseRetirementState::Unknown
+        );
+        assert!(table.quarantine[0].launch_lease.is_some());
+        assert!(!exact_reap_signal.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[test]
