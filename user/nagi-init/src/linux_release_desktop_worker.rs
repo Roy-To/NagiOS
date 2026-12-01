@@ -18,6 +18,23 @@ pub(super) fn start_with_input<T, W>(
     }
 }
 
+/// Keep waiting for the same owner after the diagnostic grace period. A
+/// disconnected sender is the only terminal outcome without a returned value.
+pub(super) fn wait_for_return<T>(
+    returned: &Receiver<T>,
+    grace: std::time::Duration,
+    delayed: impl FnOnce(),
+) -> Result<T, mpsc::RecvError> {
+    match returned.recv_timeout(grace) {
+        Ok(value) => Ok(value),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            delayed();
+            returned.recv()
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(mpsc::RecvError),
+    }
+}
+
 /// The stream and its duplicated server endpoint share the blocking mode.
 pub(super) fn with_nonblocking_socket<T>(
     stream: &std::os::unix::net::UnixStream,
@@ -31,9 +48,30 @@ pub(super) fn with_nonblocking_socket<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::{start_with_input, with_nonblocking_socket};
+    use super::{start_with_input, wait_for_return, with_nonblocking_socket};
     use std::io;
     use std::thread;
+
+    #[test]
+    fn late_worker_hands_back_the_same_owner_after_the_grace_period() {
+        let (send, returned) = std::sync::mpsc::channel();
+        let owned = Box::new(19);
+        let original = std::ptr::from_ref(owned.as_ref());
+        let result = wait_for_return(&returned, std::time::Duration::ZERO, || {
+            send.send(owned).unwrap();
+        });
+        assert!(std::ptr::eq(result.unwrap().as_ref(), original));
+    }
+
+    #[test]
+    fn disconnected_worker_has_no_return_to_reconcile() {
+        let (send, returned) = std::sync::mpsc::channel::<u8>();
+        drop(send);
+        assert!(wait_for_return(&returned, std::time::Duration::ZERO, || {
+            panic!("confirmed disconnection is not a delay");
+        })
+        .is_err());
+    }
 
     #[test]
     fn bounded_socket_effect_restores_blocking_reads_on_the_server_duplicate() {

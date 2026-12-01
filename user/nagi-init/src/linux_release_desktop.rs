@@ -344,18 +344,22 @@ fn launch(
         }
     }
 
-    // Discard cached presentation before waiting on the child or worker.
-    clear_surface_view(console);
-    if reaper.cancel_pending_io().is_err() {
-        fence(children, (reaper, worker_return, worker));
-    }
+    // Stop acceptance and mark the channel terminal before waiting on I/O or
+    // painting the neutral frame. The worker may still be inside a C1 read.
     drop(input_tx);
-    let (mut server, outcome) =
-        match worker_return.or_else(|| returned_rx.recv_timeout(Duration::from_secs(2)).ok()) {
-            Some(result) => result,
-            None => fence(children, (reaper, worker)),
-        };
-    if worker.join().is_err() {
+    let cancelled = reaper.cancel_pending_io().is_ok();
+    clear_surface_view(console);
+    let (mut server, outcome) = match worker_return.map(Ok).unwrap_or_else(|| {
+        worker::wait_for_return(&returned_rx, Duration::from_secs(2), || {
+            super::log_pid1_stderr(format_args!(
+                "nagi-init: release app worker still draining after cancellation"
+            ));
+        })
+    }) {
+        Ok(result) => result,
+        Err(_) => fence(children, (reaper, worker)),
+    };
+    if worker.join().is_err() || (!cancelled && reaper.cancel_pending_io().is_err()) {
         fence(children, (reaper, server));
     }
     if retire_surface(children, &mut reaper, &mut server).is_err() {
