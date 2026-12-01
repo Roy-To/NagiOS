@@ -1875,11 +1875,22 @@ struct ProcessEndpointResources {
     endpoint: std::os::fd::OwnedFd,
 }
 
+type C3ApplicationSurfaceReapSignal = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct C3ApplicationExactReapReceipt<LaunchRecord> {
+    process_id: u32,
+    process_generation: NonZeroU64,
+    launch_record: LaunchRecord,
+}
+
 #[cfg(target_os = "linux")]
 struct C3ApplicationProcessIdentity<LaunchRecord> {
     process_id: u32,
     process_generation: NonZeroU64,
     launch_record: LaunchRecord,
+    exact_reap_signal: C3ApplicationSurfaceReapSignal,
 }
 
 #[cfg(target_os = "linux")]
@@ -1894,6 +1905,21 @@ impl<LaunchRecord> C3ApplicationProcessIdentity<LaunchRecord> {
 
     fn launch_record(&self) -> &LaunchRecord {
         &self.launch_record
+    }
+
+    /// Return a typed proof only after C3 has reaped this exact child, revoked
+    /// its retained launch record, and completed any attached lease retirement.
+    fn exact_reap_receipt(&self) -> Option<C3ApplicationExactReapReceipt<LaunchRecord>>
+    where
+        LaunchRecord: Copy,
+    {
+        self.exact_reap_signal
+            .load(std::sync::atomic::Ordering::Acquire)
+            .then_some(C3ApplicationExactReapReceipt {
+                process_id: self.process_id,
+                process_generation: self.process_generation,
+                launch_record: self.launch_record,
+            })
     }
 }
 
@@ -2005,6 +2031,7 @@ struct ManagedProcess<OsChild, ServiceId, LaunchRecord, LaunchLease = ()> {
     launch_lease: Option<pid1_owned_launch_lease::BoundLaunchLease<LaunchLease, LaunchRecord>>,
     lease_retirement: pid1_owned_launch_lease::LeaseRetirementState,
     lease_activation: LaunchLeaseActivationState,
+    application_surface_reap_signal: Option<C3ApplicationSurfaceReapSignal>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fd_delegation_attestation: Option<FdDelegationRestrictionAttestation>,
 }
@@ -2023,6 +2050,7 @@ struct QuarantinedProcess<Raw, LaunchRecord, LaunchLease = ()> {
     launch_lease: Option<pid1_owned_launch_lease::BoundLaunchLease<LaunchLease, LaunchRecord>>,
     lease_retirement: pid1_owned_launch_lease::LeaseRetirementState,
     lease_activation: LaunchLeaseActivationState,
+    application_surface_reap_signal: Option<C3ApplicationSurfaceReapSignal>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fd_delegation_attestation: Option<FdDelegationRestrictionAttestation>,
 }
@@ -2409,6 +2437,7 @@ where
                     launch_lease: acquiring_lease,
                     lease_retirement,
                     lease_activation,
+                    application_surface_reap_signal: None,
                     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                     fd_delegation_attestation,
                 });
@@ -2476,6 +2505,9 @@ where
                 false
             };
             if child_clean && record_clean && lease_clean {
+                if let Some(signal) = &entry.application_surface_reap_signal {
+                    signal.store(true, std::sync::atomic::Ordering::Release);
+                }
                 self.quarantine.remove(index);
             } else {
                 cleanup_failed = true;
@@ -2516,6 +2548,7 @@ where
                 mut launch_lease,
                 mut lease_retirement,
                 lease_activation,
+                application_surface_reap_signal,
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 fd_delegation_attestation,
             } = child;
@@ -2533,10 +2566,14 @@ where
                     launch_lease,
                     lease_retirement,
                     lease_activation,
+                    application_surface_reap_signal,
                     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                     fd_delegation_attestation,
                 });
                 return Err(BackendError::TransportFailure);
+            }
+            if let Some(signal) = &application_surface_reap_signal {
+                signal.store(true, std::sync::atomic::Ordering::Release);
             }
             return Ok(Some(LifecycleEvent::ServiceExited {
                 service,
@@ -2626,6 +2663,12 @@ where
                 "application exited before surface-channel handoff",
             ));
         }
+        if entry.application_surface_reap_signal.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "application surface handoff was already transferred",
+            ));
+        }
         let resources = self
             .os
             .take_application_surface_resources(&mut entry.child)?;
@@ -2635,11 +2678,14 @@ where
                 "surface channel pidfd does not match the exact live child",
             ));
         }
+        let exact_reap_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        entry.application_surface_reap_signal = Some(std::sync::Arc::clone(&exact_reap_signal));
         Ok(C3ApplicationSurfaceHandoff {
             owner: C3ApplicationProcessIdentity {
                 process_id,
                 process_generation: expected_generation,
                 launch_record: expected_record,
+                exact_reap_signal,
             },
             pidfd: resources.pidfd,
             stream: std::os::unix::net::UnixStream::from(resources.endpoint),
@@ -2803,6 +2849,7 @@ where
         let mut launch_lease = entry.launch_lease;
         let mut lease_retirement = entry.lease_retirement;
         let lease_activation = entry.lease_activation;
+        let application_surface_reap_signal = entry.application_surface_reap_signal;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let fd_delegation_attestation = entry.fd_delegation_attestation;
         let lease_clean = if child_clean && record_clean {
@@ -2816,6 +2863,9 @@ where
             false
         };
         if child_clean && record_clean && lease_clean {
+            if let Some(signal) = &application_surface_reap_signal {
+                signal.store(true, std::sync::atomic::Ordering::Release);
+            }
             return Ok(());
         }
         self.quarantine.push(QuarantinedProcess {
@@ -2826,6 +2876,7 @@ where
             launch_lease,
             lease_retirement,
             lease_activation,
+            application_surface_reap_signal,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             fd_delegation_attestation,
         });
@@ -2905,6 +2956,9 @@ where
                 false
             };
             if child_clean && record_clean && lease_clean {
+                if let Some(signal) = &entry.application_surface_reap_signal {
+                    signal.store(true, std::sync::atomic::Ordering::Release);
+                }
                 self.quarantine.remove(index);
             } else {
                 failed = true;
@@ -2926,6 +2980,7 @@ where
                     launch_lease: entry.launch_lease,
                     lease_retirement: entry.lease_retirement,
                     lease_activation: entry.lease_activation,
+                    application_surface_reap_signal: entry.application_surface_reap_signal,
                     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                     fd_delegation_attestation: entry.fd_delegation_attestation,
                 });
@@ -2956,10 +3011,13 @@ where
                         launch_lease,
                         lease_retirement,
                         lease_activation: entry.lease_activation,
+                        application_surface_reap_signal: entry.application_surface_reap_signal,
                         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                         fd_delegation_attestation: entry.fd_delegation_attestation,
                     });
                     failed = true;
+                } else if let Some(signal) = &entry.application_surface_reap_signal {
+                    signal.store(true, std::sync::atomic::Ordering::Release);
                 }
             }
         }
@@ -3024,6 +3082,7 @@ where
             launch_lease,
             lease_retirement,
             lease_activation,
+            application_surface_reap_signal: None,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             fd_delegation_attestation,
         });
@@ -11710,6 +11769,9 @@ mod process_lifecycle_tests {
             table.spawn(launch("files", true), || false, Ok, no_revoke),
             Ok(42)
         );
+        let exact_reap_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        table.children[0].application_surface_reap_signal =
+            Some(std::sync::Arc::clone(&exact_reap_signal));
         assert!(table.live_record(42).is_some());
 
         let revoked = Rc::new(RefCell::new(Vec::new()));
@@ -11727,6 +11789,7 @@ mod process_lifecycle_tests {
         assert_eq!(table.quarantine.len(), 1);
         assert_eq!(table.quarantine[0].process_id, 42);
         assert_eq!(table.quarantine[0].record, Some(42));
+        assert!(!exact_reap_signal.load(std::sync::atomic::Ordering::Acquire));
         assert!(table.live_record(42).is_none());
         assert!(revoked.borrow().is_empty());
         assert!(!lifetime.borrow().dropped);
@@ -11739,6 +11802,7 @@ mod process_lifecycle_tests {
         ));
         assert_eq!(table.quarantine.len(), 1);
         assert_eq!(table.quarantine[0].record, Some(42));
+        assert!(!exact_reap_signal.load(std::sync::atomic::Ordering::Acquire));
         assert!(revoked.borrow().is_empty());
         assert!(!lifetime.borrow().dropped);
         assert_eq!(table.os.try_wait_calls, [42, 42, 42, 42]);
@@ -11756,6 +11820,7 @@ mod process_lifecycle_tests {
         assert!(matches!(table.poll(&mut revoke), Ok(None)));
         assert_eq!(*revoked.borrow(), [42]);
         assert_eq!(table.active_len(), 0);
+        assert!(exact_reap_signal.load(std::sync::atomic::Ordering::Acquire));
         assert!(table.live_record(42).is_none());
         assert!(lifetime.borrow().dropped);
         assert_eq!(table.os.try_wait_calls, [42, 42, 42, 42, 42]);
@@ -13306,6 +13371,7 @@ mod linux_process_resource_tests {
         let process_id = owner.process_id();
         assert_eq!(owner.process_generation().get(), 1);
         assert_eq!(owner.launch_record(), &TEST_RECORD);
+        assert_eq!(owner.exact_reap_receipt(), None);
         assert_eq!(pidfd.process_id(), process_id);
         let peer = peer_credentials(surface_channel.as_raw_fd()).unwrap();
         assert_eq!(peer.process_id as u32, process_id);
@@ -13327,6 +13393,15 @@ mod linux_process_resource_tests {
                 required: true,
             }
         ));
+        assert_eq!(
+            owner.exact_reap_receipt(),
+            Some(C3ApplicationExactReapReceipt {
+                process_id,
+                process_generation: owner.process_generation(),
+                launch_record: TEST_RECORD,
+            }),
+            "C3 publishes the exact owner receipt only after its reaper completes cleanup",
+        );
         assert_eq!(
             table.terminate_exact_application_surface(&owner, no_revoke),
             Err(BackendError::Revoked),
