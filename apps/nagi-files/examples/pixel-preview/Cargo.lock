@@ -273,6 +273,8 @@ dependencies = [
  "nagi-profile-volume-notes-owner",
  "nagi-ui",
  "rustix",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

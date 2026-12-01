@@ -19,6 +19,9 @@ use crate::{
 
 use super::surface_canvas::FilesSurfaceCanvas;
 
+#[path = "surface_owner_view.rs"]
+mod owner_view;
+
 /// Bound queued C2 input while preserving event order. When the app loop falls
 /// behind, the blocking sender applies backpressure to the single stream reader
 /// instead of dropping key transitions or treating a full queue as disconnect.
@@ -30,12 +33,24 @@ fn input_event_channel() -> (SyncSender<InputWorkerMessage>, Receiver<InputWorke
     mpsc::sync_channel(INPUT_EVENT_QUEUE_CAPACITY)
 }
 
-/// Runs Files on the C3-provided surface stream.
-///
-/// The current product tree does not yet provide Files' authenticated C1 root
-/// and per-operation authorizer to this child. The view therefore shows the
-/// localized unavailable state instead of an empty or host-backed listing.
+/// Runs the display-only surface in the existing host fixtures.
 pub fn run_files_surface_session(stream: UnixStream, locale: Locale) -> io::Result<()> {
+    run_surface(stream, locale, None)
+}
+
+/// Product entry. The Files owner channel is separate from frames and keys.
+pub fn run_brokered_files_surface_session(
+    stream: UnixStream,
+    locale: Locale,
+    owner: UnixStream,
+) -> io::Result<()> {
+    let timeout = Some(std::time::Duration::from_secs(3));
+    owner.set_read_timeout(timeout)?;
+    owner.set_write_timeout(timeout)?;
+    run_surface(stream, locale, Some(owner))
+}
+
+fn run_surface(stream: UnixStream, locale: Locale, owner: Option<UnixStream>) -> io::Result<()> {
     let mut adapter = FilesSurfaceAdapter::from_inherited_stream(stream).map_err(surface_error)?;
     let ready = adapter.initialize().map_err(surface_error)?;
     let mut canvas = FilesSurfaceCanvas::for_assignment(ready.max_width, ready.max_height)
@@ -57,27 +72,49 @@ pub fn run_files_surface_session(stream: UnixStream, locale: Locale) -> io::Resu
         locale,
         &FilesError::new(FilesErrorKind::ProviderUnavailable),
     );
-    let mut result = redraw(&app, &unavailable, locale, &mut canvas, &mut presenter);
-
+    let mut owner = owner.map(owner_view::OwnerView::new);
+    let mut result = match owner.as_mut() {
+        Some(owner) => owner.refresh(&mut app, Location::root()),
+        None => Ok(()),
+    };
+    let message = if owner.is_some() { "" } else { &unavailable };
     if result.is_ok() {
-        loop {
-            match events_rx.recv() {
-                Ok(Ok(Some(event))) => match apply_focused_input(&mut app, event) {
-                    InputDisposition::Close => break,
-                    InputDisposition::StateChanged => {
-                        result = redraw(&app, &unavailable, locale, &mut canvas, &mut presenter);
-                        if result.is_err() {
-                            break;
-                        }
-                    }
-                    InputDisposition::Unchanged => {}
-                },
-                Ok(Ok(None)) | Err(_) => break,
-                Ok(Err(error)) => {
-                    result = Err(error);
-                    break;
-                }
+        result = redraw(
+            &app,
+            message,
+            owner.as_ref(),
+            locale,
+            &mut canvas,
+            &mut presenter,
+        );
+    }
+    while result.is_ok() {
+        let event = match events_rx.recv() {
+            Ok(Ok(Some(event))) => event,
+            Ok(Ok(None)) | Err(_) => break,
+            Ok(Err(error)) => {
+                result = Err(error);
+                break;
             }
+        };
+        let action = match owner.as_mut() {
+            Some(owner) => owner.on_input(&mut app, event),
+            None => Ok(apply_focused_input(&mut app, event)),
+        };
+        match action {
+            Ok(InputDisposition::Close) => break,
+            Ok(InputDisposition::StateChanged) => {
+                result = redraw(
+                    &app,
+                    message,
+                    owner.as_ref(),
+                    locale,
+                    &mut canvas,
+                    &mut presenter,
+                );
+            }
+            Ok(InputDisposition::Unchanged) => {}
+            Err(error) => result = Err(error),
         }
     }
 
@@ -94,6 +131,7 @@ pub fn run_files_surface_session(stream: UnixStream, locale: Locale) -> io::Resu
 fn redraw(
     app: &FilesApp,
     empty_message: &str,
+    owner: Option<&owner_view::OwnerView>,
     locale: Locale,
     canvas: &mut FilesSurfaceCanvas,
     presenter: &mut crate::FilesSurfaceFramePresenter,
@@ -108,7 +146,10 @@ fn redraw(
                 &layout,
                 empty_message,
                 locale,
-            )
+            );
+            if let Some(owner) = owner {
+                owner.draw_overlay(canvas, i32::from(width), i32::from(height), locale);
+            }
         })
         .map(|_| ())
         .map_err(surface_error)

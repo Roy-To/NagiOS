@@ -597,6 +597,15 @@ impl nagi_files::C1SessionBoundFilesRootScope for OwnerOnlyFilesRootScope<'_> {
 
 #[cfg(linux_task24_initial_login_runtime)]
 impl AuthorizedFilesRoot {
+    #[cfg(nagi_release_build)]
+    pub(crate) fn broker_session_guard(&self) -> AuthorizedFilesSessionGuard {
+        AuthorizedFilesSessionGuard(AuthorizedAppStorageSessionGuard {
+            revalidation: Some(std::sync::Arc::clone(&self.revalidation)),
+            #[cfg(test)]
+            allow_unbound_for_test: false,
+        })
+    }
+
     #[cfg(any(feature = "linux-files-desktop", feature = "linux-files-app"))]
     pub(crate) fn owner_only_scope(&self) -> OwnerOnlyFilesRootScope<'_> {
         OwnerOnlyFilesRootScope { owner: self }
@@ -736,6 +745,14 @@ pub(crate) struct AuthorizedAppStorageRoot {
     owner: Option<AuthorizedAppStorageOwner>,
     #[cfg(test)]
     allow_unbound_session_guard_for_test: bool,
+}
+
+pub(crate) struct AuthorizedFilesSessionGuard(AuthorizedAppStorageSessionGuard);
+
+impl AuthorizedFilesSessionGuard {
+    pub(crate) fn as_app_session(&self) -> &AuthorizedAppStorageSessionGuard {
+        &self.0
+    }
 }
 
 #[derive(Clone)]

@@ -26,6 +26,10 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "linux-files-app")]
+#[path = "linux_release_files_owner.rs"]
+mod files_owner;
+
 #[path = "linux_release_desktop_worker.rs"]
 mod worker;
 
@@ -164,36 +168,57 @@ fn launch(
     let product_key = super::linux_boot_package_inputs::boot_catalog_public_key()
         .map_err(|_| BackendError::IdentityRejected)?;
     let package_security = PackageSecurityProvider::new(Some(product_key), generation.inventory());
-    let root = match app {
-        AppId::Notes => authority
-            .request_notes_process_root(login_lease, storage)
-            .and_then(|root| root.into_process_storage(app_id)),
-        AppId::Files => authority
-            .request_files_root(login_lease, storage)
-            .and_then(|root| root.into_process_storage(app_id)),
-        #[cfg(any(linux_task24_settings, feature = "linux-settings-surface"))]
-        AppId::Settings => authority
-            .request_profile_app_process_root(
-                login_lease,
-                storage,
-                crate::profile_volume_notes_owner::ProfileAppProcessRootKind::Settings,
-            )
-            .and_then(|root| root.into_process_storage(app_id)),
-        #[cfg(any(
-            all(linux_task24_calendar_app, not(nagi_release_build)),
-            feature = "linux-calendar-app"
-        ))]
-        AppId::Calendar => authority
-            .request_profile_app_process_root(
-                login_lease,
-                storage,
-                crate::profile_volume_notes_owner::ProfileAppProcessRootKind::Calendar,
-            )
-            .and_then(|root| root.into_process_storage(app_id)),
-        #[allow(unreachable_patterns)]
-        _ => return Err(BackendError::Unavailable),
-    }
-    .map_err(|_| BackendError::IdentityRejected)?;
+    #[cfg(feature = "linux-files-app")]
+    let mut files_owner_channel = None;
+    let filesystem_policy = if app == AppId::Files {
+        #[cfg(feature = "linux-files-app")]
+        {
+            let owner = authority
+                .request_files_root(login_lease, storage)
+                .map_err(|_| BackendError::IdentityRejected)?;
+            let session = owner.broker_session_guard();
+            let (channel, child_endpoint) =
+                UnixStream::pair().map_err(|_| BackendError::TransportFailure)?;
+            files_owner_channel = Some((owner, channel));
+            super::ProcessFilesystemPolicy::BrokeredFiles {
+                child_endpoint,
+                session,
+            }
+        }
+        #[cfg(not(feature = "linux-files-app"))]
+        return Err(BackendError::Unavailable);
+    } else {
+        let root = match app {
+            AppId::Notes => authority
+                .request_notes_process_root(login_lease, storage)
+                .and_then(|root| root.into_process_storage(app_id)),
+            AppId::Files => return Err(BackendError::Unavailable),
+            #[cfg(any(linux_task24_settings, feature = "linux-settings-surface"))]
+            AppId::Settings => authority
+                .request_profile_app_process_root(
+                    login_lease,
+                    storage,
+                    crate::profile_volume_notes_owner::ProfileAppProcessRootKind::Settings,
+                )
+                .and_then(|root| root.into_process_storage(app_id)),
+            #[cfg(any(
+                all(linux_task24_calendar_app, not(nagi_release_build)),
+                feature = "linux-calendar-app"
+            ))]
+            AppId::Calendar => authority
+                .request_profile_app_process_root(
+                    login_lease,
+                    storage,
+                    crate::profile_volume_notes_owner::ProfileAppProcessRootKind::Calendar,
+                )
+                .and_then(|root| root.into_process_storage(app_id)),
+            #[allow(unreachable_patterns)]
+            _ => return Err(BackendError::Unavailable),
+        }
+        .map_err(|_| BackendError::IdentityRejected)?;
+
+        super::ProcessFilesystemPolicy::Application(root)
+    };
 
     if !login_live() {
         return Err(BackendError::Revoked);
@@ -217,7 +242,7 @@ fn launch(
             workspace_id: None,
         },
         &[],
-        root,
+        filesystem_policy,
         locale,
         Duration::from_secs(3),
         Duration::from_millis(10),
@@ -252,6 +277,17 @@ fn launch(
             let _ = children.reap_application_surface_for_release(&owner, revoke_login_record);
             return Err(BackendError::TransportFailure);
         }
+    };
+    #[cfg(feature = "linux-files-app")]
+    let files_broker_input = match files_owner_channel {
+        Some((root, channel)) => match pidfd.duplicate_for_authority() {
+            Ok(child) => Some((root, channel, child)),
+            Err(_) => {
+                let _ = children.reap_application_surface_for_release(&owner, revoke_login_record);
+                return Err(BackendError::TransportFailure);
+            }
+        },
+        None => None,
     };
     let mut surface = match desktop.attach_application_surface(
         owner,
@@ -289,6 +325,19 @@ fn launch(
         retire_before_worker(children, reaper, server);
         return Err(BackendError::TransportFailure);
     }
+    #[cfg(feature = "linux-files-app")]
+    let files_broker = match files_broker_input {
+        Some((root, channel, child)) => match files_owner::FilesBroker::start(root, channel, child)
+        {
+            Ok(broker) => Some(broker),
+            Err(_) => {
+                clear_surface_view(console);
+                retire_before_worker(children, reaper, server);
+                return Err(BackendError::TransportFailure);
+            }
+        },
+        None => None,
+    };
     let (input_tx, inputs) = mpsc::sync_channel(16);
     let frames = Arc::new(worker::LatestFrame::new());
     let worker_frames = Arc::clone(&frames);
@@ -310,6 +359,10 @@ fn launch(
     }) {
         Ok(worker) => worker,
         Err((server, worker)) => {
+            #[cfg(feature = "linux-files-app")]
+            if let Some(broker) = &files_broker {
+                broker.stop();
+            }
             clear_surface_view(console);
             if worker.is_some_and(|worker| worker.join().is_err()) {
                 fence(children, (reaper, server));
@@ -374,6 +427,10 @@ fn launch(
     // Stop acceptance and mark the channel terminal before waiting on I/O or
     // painting the neutral frame. The worker may still be inside a C1 read.
     drop(input_tx);
+    #[cfg(feature = "linux-files-app")]
+    if let Some(broker) = &files_broker {
+        broker.stop();
+    }
     let cancelled = reaper.cancel_pending_io().is_ok();
     clear_surface_view(console);
     let (mut server, outcome) = match worker_return.map(Ok).unwrap_or_else(|| {
@@ -389,6 +446,8 @@ fn launch(
     if worker.join().is_err() || (!cancelled && reaper.cancel_pending_io().is_err()) {
         fence(children, (reaper, server));
     }
+    #[cfg(feature = "linux-files-app")]
+    drop(files_broker);
     if retire_surface(children, &mut reaper, &mut server).is_err() {
         fence(children, (reaper, server));
     }

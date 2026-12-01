@@ -11,6 +11,8 @@ use std::os::fd::FromRawFd;
 
 #[cfg(target_os = "linux")]
 static C3_FILES_FD3_TAKEN: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static C3_FILES_FD4_TAKEN: AtomicBool = AtomicBool::new(false);
 
 /// Takes ownership of the C3-inherited Files surface descriptor 3 once.
 ///
@@ -35,25 +37,34 @@ pub unsafe fn take_c3_files_surface_stream() -> io::Result<UnixStream> {
             "C3 Files descriptor 3 was already consumed",
         ));
     }
-    into_connected_unix_stream(take_process_fd3()?)
+    into_connected_unix_stream(take_process_fd(3)?)
+}
+
+/// Consumes the exact C3-assigned Files owner channel on descriptor 4.
+///
+/// # Safety
+/// The C3 product launcher must have exclusively transferred descriptor 4.
+/// Call once at process entry before any other use of descriptor 4.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub unsafe fn take_c3_files_owner_stream() -> io::Result<UnixStream> {
+    if C3_FILES_FD4_TAKEN.swap(true, Ordering::AcqRel) {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    into_connected_unix_stream(take_process_fd(4)?)
 }
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-fn take_process_fd3() -> io::Result<OwnedFd> {
-    const C3_FILES_FD: libc::c_int = 3;
-
-    // SAFETY: fcntl accepts any integer descriptor and reports EBADF for a
-    // closed descriptor; it does not dereference caller memory.
-    let flags = unsafe { libc::fcntl(C3_FILES_FD, libc::F_GETFD) };
-    if flags == -1 {
+fn take_process_fd(fd: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: fcntl accepts a descriptor number and does not dereference
+    // caller memory. Callers have already reserved the one-shot ownership.
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
         return Err(io::Error::last_os_error());
     }
-
-    // SAFETY: the C3 launcher assigned its exclusive Files channel to fd 3;
-    // F_GETFD confirmed it is open, and the one-shot guard plus process-entry
-    // call ensure no Files code has taken or shared this descriptor yet.
-    Ok(unsafe { OwnedFd::from_raw_fd(C3_FILES_FD) })
+    // SAFETY: only the fixed C3 entry functions can call this helper. Their
+    // exclusive transfer contract and F_GETFD permit adoption of this fd.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 #[cfg(target_os = "linux")]

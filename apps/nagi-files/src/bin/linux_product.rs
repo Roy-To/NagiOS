@@ -13,7 +13,14 @@ fn main() {
         eprintln!("nagi-files: expected a system locale of en-US or ja-JP");
         process::exit(1);
     };
-    if let Err(error) = nagi_files::run_files_surface_session(stream, locale) {
+    let owner = match take_c3_files_owner_stream_at_entry() {
+        Ok(owner) => owner,
+        Err(error) => {
+            eprintln!("nagi-files: inherited owner channel fd 4: {error}");
+            process::exit(1);
+        }
+    };
+    if let Err(error) = nagi_files::run_brokered_files_surface_session(stream, locale, owner) {
         eprintln!("nagi-files: Desktop surface session: {error}");
         process::exit(1);
     }
@@ -26,6 +33,14 @@ fn take_c3_files_surface_stream_at_entry() -> std::io::Result<std::os::unix::net
     // creation. The C3 product launcher assigns exclusive ownership of the
     // Files surface endpoint to descriptor 3 for this process.
     unsafe { nagi_files_inherited_fd::take_c3_files_surface_stream() }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn take_c3_files_owner_stream_at_entry() -> std::io::Result<std::os::unix::net::UnixStream> {
+    // SAFETY: this is the exact product entry, before spawning any threads.
+    // C3 assigned and transferred the exclusive owner endpoint as fd 4.
+    unsafe { nagi_files_inherited_fd::take_c3_files_owner_stream() }
 }
 
 #[cfg(any(target_os = "linux", test))]

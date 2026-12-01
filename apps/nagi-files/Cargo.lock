@@ -275,6 +275,8 @@ dependencies = [
  "nagi-sdk",
  "nagi-ui",
  "rustix",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

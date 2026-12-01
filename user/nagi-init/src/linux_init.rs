@@ -1884,6 +1884,12 @@ enum ProcessFilesystemPolicy {
     PrivateTmpfs,
     /// Bind only the exact C1-authorized app root into a private tmpfs root.
     Application(crate::profile_volume_notes_owner::AuthorizedAppStorageRoot),
+    /// Product Files gets the private app sandbox and its exact owner socket,
+    /// with no profile-data mount.
+    BrokeredFiles {
+        child_endpoint: std::os::unix::net::UnixStream,
+        session: crate::profile_volume_notes_owner::AuthorizedFilesSessionGuard,
+    },
 }
 
 #[cfg(target_os = "linux")]
@@ -3306,6 +3312,7 @@ where
             || !matches!(
                 &launch.filesystem_policy,
                 ProcessFilesystemPolicy::Application(_)
+                    | ProcessFilesystemPolicy::BrokeredFiles { .. }
             )
         {
             return Err(BackendError::ProtocolViolation);
@@ -6312,7 +6319,7 @@ mod linux_x86_64_process {
         Ok(())
     }
 
-    unsafe fn close_child_fds_except(keep_fds: [i32; 3]) -> Result<(), usize> {
+    unsafe fn close_child_fds_except(keep_fds: [i32; 4]) -> Result<(), usize> {
         let mut keep_fds = keep_fds;
         keep_fds.sort_unstable();
         let mut next_fd = 3u64;
@@ -6341,7 +6348,7 @@ mod linux_x86_64_process {
     }
 
     #[cfg(test)]
-    unsafe fn install_post_setup_inheritable_test_fd(keep_fds: [i32; 3]) -> Result<(), usize> {
+    unsafe fn install_post_setup_inheritable_test_fd(keep_fds: [i32; 4]) -> Result<(), usize> {
         for test_fd in APP_ISOLATION_TEST_FD_CANDIDATES {
             if keep_fds.contains(&test_fd) {
                 continue;
@@ -6375,6 +6382,7 @@ mod linux_x86_64_process {
         task24_endpoint_source: *const i8,
         task24_endpoint_target: *const i8,
         app_storage_mount_fd: i32,
+        files_owner_source_fd: i32,
         private_filesystem: bool,
         app_filesystem: bool,
         argv: *const *const i8,
@@ -6500,6 +6508,32 @@ mod linux_x86_64_process {
         }
 
         unsafe {
+            const FILES_OWNER_FD: i32 = 4;
+            let files_owner_fd = if files_owner_source_fd >= 0 {
+                // Preserve the exclusively assigned source before fd 3 is
+                // installed by the normal C3 surface-channel path.
+                let fd = syscall3(
+                    NR_FCNTL,
+                    files_owner_source_fd as usize,
+                    F_DUPFD_CLOEXEC,
+                    64,
+                );
+                if fd < 0 {
+                    send_child_error(error_write, (-fd) as usize);
+                }
+                fd as i32
+            } else {
+                -1
+            };
+            let error_write = if files_owner_fd >= 0 && error_write == FILES_OWNER_FD {
+                let fd = syscall3(NR_FCNTL, error_write as usize, F_DUPFD_CLOEXEC, 64);
+                if fd < 0 {
+                    send_child_error(error_write, (-fd) as usize);
+                }
+                fd as i32
+            } else {
+                error_write
+            };
             if endpoint_policy == ProcessEndpointPolicy::Disabled {
                 syscall1(NR_CLOSE, gate_child as usize);
             }
@@ -6557,6 +6591,16 @@ mod linux_x86_64_process {
                 }
             }
 
+            let delegated_files_fd = if files_owner_fd >= 0 {
+                let duplicated =
+                    syscall3(NR_DUP3, files_owner_fd as usize, FILES_OWNER_FD as usize, 0);
+                if duplicated < 0 {
+                    send_child_error(error_write, (-duplicated) as usize);
+                }
+                FILES_OWNER_FD
+            } else {
+                -1
+            };
             // CLOEXEC was set on inherited descriptors before setup. Close all
             // remaining unapproved descriptors now as well, including any
             // opened during setup; the only exec-bound descriptors are the
@@ -6572,13 +6616,17 @@ mod linux_x86_64_process {
                     exec_fd,
                     error_write,
                     delegated_endpoint_fd,
+                    delegated_files_fd,
                 ]) {
                     send_child_error(error_write, errno);
                 }
             }
-            if let Err(errno) =
-                close_child_fds_except([exec_fd, error_write, delegated_endpoint_fd])
-            {
+            if let Err(errno) = close_child_fds_except([
+                exec_fd,
+                error_write,
+                delegated_endpoint_fd,
+                delegated_files_fd,
+            ]) {
                 send_child_error(error_write, errno);
             }
             if endpoint_policy.carries_peer_channel()
@@ -7220,6 +7268,8 @@ mod linux_x86_64_process {
         execution_identity: LinuxExecutionIdentity,
         endpoint_policy: ProcessEndpointPolicy,
         app_storage: Option<crate::profile_volume_notes_owner::AuthorizedAppStorageRoot>,
+        files_broker_session:
+            Option<crate::profile_volume_notes_owner::AuthorizedFilesSessionGuard>,
         app_storage_revocation_sent: bool,
         endpoint: Option<StdOwnedFd>,
         fd_delegation_attestation: Option<FdDelegationRestrictionAttestation>,
@@ -7663,8 +7713,30 @@ mod linux_x86_64_process {
             let task24_endpoint_target = task24_endpoint_mount
                 .as_ref()
                 .map_or(ptr::null(), |paths| paths.target.as_ptr());
-            let app_filesystem =
-                matches!(&filesystem_policy, ProcessFilesystemPolicy::Application(_));
+            let app_filesystem = matches!(
+                &filesystem_policy,
+                ProcessFilesystemPolicy::Application(_)
+                    | ProcessFilesystemPolicy::BrokeredFiles { .. }
+            );
+            let files_owner_fd = match &filesystem_policy {
+                ProcessFilesystemPolicy::BrokeredFiles {
+                    child_endpoint,
+                    session,
+                } => {
+                    use std::os::fd::AsRawFd;
+                    if execution_identity != LinuxExecutionIdentity::APP_FILES
+                        || endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel
+                        || session
+                            .as_app_session()
+                            .with_live_session_effect(|| ())
+                            .is_err()
+                    {
+                        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                    }
+                    child_endpoint.as_raw_fd()
+                }
+                _ => -1,
+            };
             let private_filesystem =
                 !matches!(&filesystem_policy, ProcessFilesystemPolicy::Inherited);
             let app_storage_mount = match &filesystem_policy {
@@ -7710,7 +7782,9 @@ mod linux_x86_64_process {
                     }
                     Some(prepare_app_storage_mount(storage.directory())?)
                 }
-                ProcessFilesystemPolicy::Inherited | ProcessFilesystemPolicy::PrivateTmpfs => None,
+                ProcessFilesystemPolicy::Inherited
+                | ProcessFilesystemPolicy::PrivateTmpfs
+                | ProcessFilesystemPolicy::BrokeredFiles { .. } => None,
             };
             let endpoint_filesystem_is_valid = match endpoint_policy {
                 ProcessEndpointPolicy::Disabled => true,
@@ -7786,6 +7860,7 @@ mod linux_x86_64_process {
                             task24_endpoint_source,
                             task24_endpoint_target,
                             app_storage_mount.as_ref().map_or(-1, OwnedFd::raw),
+                            files_owner_fd,
                             private_filesystem,
                             app_filesystem,
                             argv.as_ptr(),
@@ -7846,6 +7921,13 @@ mod linux_x86_64_process {
                         drop(owner_spawn);
                         return Err(launch_error);
                     }
+                    let (app_storage, files_broker_session) = match filesystem_policy {
+                        ProcessFilesystemPolicy::Application(storage) => (Some(storage), None),
+                        ProcessFilesystemPolicy::BrokeredFiles { session, .. } => {
+                            (None, Some(session))
+                        }
+                        _ => (None, None),
+                    };
                     Ok(ProcessHandle::new(
                         process_id,
                         LinuxChildRaw {
@@ -7856,11 +7938,8 @@ mod linux_x86_64_process {
                             reap: ticket,
                             execution_identity,
                             endpoint_policy,
-                            app_storage: match filesystem_policy {
-                                ProcessFilesystemPolicy::Application(storage) => Some(storage),
-                                ProcessFilesystemPolicy::Inherited
-                                | ProcessFilesystemPolicy::PrivateTmpfs => None,
-                            },
+                            app_storage,
+                            files_broker_session,
                             app_storage_revocation_sent: false,
                             endpoint: None,
                             fd_delegation_attestation: None,
@@ -8053,11 +8132,21 @@ mod linux_x86_64_process {
                 return Ok(Some(status));
             }
             if !child.raw.app_storage_revocation_sent
-                && child
+                && (child
                     .raw
                     .app_storage
                     .as_ref()
-                    .is_some_and(|storage| storage.session_is_live().is_err())
+                    .is_some_and(|root| root.session_is_live().is_err())
+                    || child
+                        .raw
+                        .files_broker_session
+                        .as_ref()
+                        .is_some_and(|session| {
+                            session
+                                .as_app_session()
+                                .with_live_session_effect(|| ())
+                                .is_err()
+                        }))
             {
                 self.terminate(child)?;
                 child.raw.app_storage_revocation_sent = true;
@@ -8306,7 +8395,7 @@ fn spawn_with_supervisor<Os, ServiceId, Inventory>(
     required: bool,
     placement: LaunchPlacement,
     required_grants: &[&[u8]],
-    application_storage: crate::profile_volume_notes_owner::AuthorizedAppStorageRoot,
+    filesystem_policy: ProcessFilesystemPolicy,
     locale: nagi_localization::Locale,
     release_wait_budget: std::time::Duration,
     cancel_check_interval: std::time::Duration,
@@ -8317,7 +8406,14 @@ where
     ServiceId: Clone + std::fmt::Debug + Eq,
     Inventory: InstalledPackageInventory,
 {
-    let application_session_guard = application_storage.session_guard();
+    let (storage_app_id, application_session_guard) = match &filesystem_policy {
+        ProcessFilesystemPolicy::Application(root) => (root.app_id(), root.session_guard()),
+        ProcessFilesystemPolicy::BrokeredFiles { session, .. } => (
+            AppId::from_identifier(b"org.nagi.files"),
+            session.as_app_session().clone(),
+        ),
+        _ => return Err(BackendError::IdentityRejected),
+    };
     let inspection = package_security.inspect(package_bytes).map_err(|error| {
         #[cfg(linux_dev_preview_smoke)]
         pid1_log!("nagi-init: dev preview package inspection failed: {error:?}");
@@ -8341,7 +8437,7 @@ where
     let app_id = signed_manifest.app_id();
     if app_id != expected_app_id
         || manifest.app_id() != app_id
-        || application_storage.app_id() != app_id
+        || storage_app_id != app_id
         || required_grants
             .iter()
             .any(|capability| !manifest.grants(capability))
@@ -8376,7 +8472,7 @@ where
             arguments,
             execution_identity,
             endpoint_policy: ProcessEndpointPolicy::ApplicationSurfaceChannel,
-            filesystem_policy: ProcessFilesystemPolicy::Application(application_storage),
+            filesystem_policy,
             required,
             release_wait_budget,
             cancel_check_interval,
