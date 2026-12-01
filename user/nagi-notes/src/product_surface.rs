@@ -1,31 +1,46 @@
-//! Minimal product Notes surface while its canonical storage provider is not
-//! connected. This path never opens HostPreviewStore or InMemoryNoteStore.
+//! Minimal product Notes surface over the canonical NoteStore boundary.
+//! Product startup may omit the provider until C3's inherited owner-channel
+//! adapter is integrated; that state remains visibly unavailable and fail-closed.
 
-use std::{io, os::unix::net::UnixStream};
+use std::{io, os::unix::net::UnixStream, sync::Arc};
 
-use nagi_abi::{INPUT_KEY_ENTER, INPUT_KEY_ESCAPE};
+use nagi_abi::{INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_UP};
 use nagi_desktop_surface_contract::{SurfaceInputEvent, SurfaceInputKind, MAX_FRAME_BYTES};
 use nagi_ui::{color, ColorRole, ThemeMode, TypeRole};
 
 use crate::{
     surface::{NotesRgbaFrame, NotesSurfaceAdapter, NotesSurfaceError},
-    Locale, Localizer,
+    Locale, Localizer, NoteDocument, NoteStore, NoteSummary,
 };
 
 const DEFAULT_WIDTH: u16 = 640;
 const DEFAULT_HEIGHT: u16 = 480;
 const LIGHT_THEME: ThemeMode = ThemeMode::Light;
 
-/// Runs the product-only, read-only Notes surface over the C3-inherited
-/// Desktop channel. Until the canonical Notes provider is connected, Enter
-/// reports a rejected save and never invokes a store.
+/// Runs the product-only Notes surface over the C3-inherited Desktop channel.
+/// Without a canonical provider this stays visibly unavailable and never
+/// falls back to either development store.
 pub fn run_product_surface_session(stream: UnixStream, locale: Locale) -> io::Result<()> {
+    run_product_surface_session_with_store(stream, locale, None)
+}
+
+/// Runs the product surface with a caller-owned Notes store. The product
+/// entrypoint supplies C3's inherited owner-channel adapter when that API is
+/// available in the integrated source; tests can inject a bounded host fixture.
+pub fn run_product_surface_session_with_store(
+    stream: UnixStream,
+    locale: Locale,
+    store: Option<Arc<dyn NoteStore>>,
+) -> io::Result<()> {
     let mut adapter = NotesSurfaceAdapter::from_inherited_stream(stream).map_err(surface_error)?;
     let ready = adapter.initialize().map_err(surface_error)?;
     let mut canvas = NotesProductCanvas::for_assignment(ready.max_width, ready.max_height)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty Notes surface bounds"))?;
     let (mut presenter, mut input, cancel) = adapter.into_split().map_err(surface_error)?;
-    let mut view = NotesProductView::new(locale);
+    let mut view = match store {
+        Some(store) => NotesProductView::with_store(locale, store),
+        None => NotesProductView::new(locale),
+    };
 
     let result = drive_surface(&mut view, &mut canvas, &mut presenter, &mut input);
     let cancel_result = cancel.cancel().map_err(surface_error);
@@ -45,7 +60,9 @@ fn drive_surface(
         };
         match view.apply_input(event) {
             ProductInputOutcome::Close => return Ok(()),
-            ProductInputOutcome::SaveRejected => view.render_and_present(canvas, presenter)?,
+            ProductInputOutcome::Refresh | ProductInputOutcome::SaveRejected => {
+                view.render_and_present(canvas, presenter)?
+            }
             ProductInputOutcome::Unchanged => {}
         }
     }
@@ -54,12 +71,25 @@ fn drive_surface(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProductInputOutcome {
     Close,
+    Refresh,
     SaveRejected,
     Unchanged,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProductStorageState {
+    Unavailable,
+    Empty,
+    Ready,
+}
+
 struct NotesProductView {
     localizer: Localizer,
+    store: Option<Arc<dyn NoteStore>>,
+    notes: Vec<NoteSummary>,
+    selected_index: usize,
+    selected_document: Option<NoteDocument>,
+    storage_state: ProductStorageState,
     save_rejected: bool,
 }
 
@@ -67,8 +97,79 @@ impl NotesProductView {
     fn new(locale: Locale) -> Self {
         Self {
             localizer: Localizer::new(locale),
+            store: None,
+            notes: Vec::new(),
+            selected_index: 0,
+            selected_document: None,
+            storage_state: ProductStorageState::Unavailable,
             save_rejected: false,
         }
+    }
+
+    fn with_store(locale: Locale, store: Arc<dyn NoteStore>) -> Self {
+        let mut view = Self::new(locale);
+        view.store = Some(store);
+        view.reload_notes();
+        view
+    }
+
+    fn reload_notes(&mut self) {
+        self.selected_document = None;
+        self.save_rejected = false;
+        let Some(store) = self.store.as_ref() else {
+            self.storage_state = ProductStorageState::Unavailable;
+            return;
+        };
+        match store.list(false) {
+            Ok(notes) => {
+                self.notes = notes;
+                self.selected_index = 0;
+                if self.notes.is_empty() {
+                    self.storage_state = ProductStorageState::Empty;
+                } else {
+                    self.load_selected_revision();
+                }
+            }
+            Err(_) => {
+                self.notes.clear();
+                self.selected_index = 0;
+                self.storage_state = ProductStorageState::Unavailable;
+            }
+        }
+    }
+
+    fn load_selected_revision(&mut self) {
+        self.selected_document = None;
+        let Some(summary) = self.notes.get(self.selected_index).cloned() else {
+            self.storage_state = ProductStorageState::Empty;
+            return;
+        };
+        let Some(store) = self.store.as_ref() else {
+            self.storage_state = ProductStorageState::Unavailable;
+            return;
+        };
+        match store.load_revision(summary.id, summary.revision) {
+            Ok(Some(note)) if note.id == summary.id && note.revision == summary.revision => {
+                self.selected_document = Some(note);
+                self.storage_state = ProductStorageState::Ready;
+            }
+            _ => self.storage_state = ProductStorageState::Unavailable,
+        }
+    }
+
+    fn move_selection(&mut self, direction: isize) -> ProductInputOutcome {
+        if self.storage_state != ProductStorageState::Ready || self.notes.len() < 2 {
+            return ProductInputOutcome::Unchanged;
+        }
+        let count = self.notes.len();
+        self.selected_index = if direction < 0 {
+            (self.selected_index + count - 1) % count
+        } else {
+            (self.selected_index + 1) % count
+        };
+        self.save_rejected = false;
+        self.load_selected_revision();
+        ProductInputOutcome::Refresh
     }
 
     fn apply_input(&mut self, event: SurfaceInputEvent) -> ProductInputOutcome {
@@ -81,9 +182,11 @@ impl NotesProductView {
         };
         match code {
             INPUT_KEY_ESCAPE => ProductInputOutcome::Close,
+            INPUT_KEY_UP => self.move_selection(-1),
+            INPUT_KEY_DOWN => self.move_selection(1),
             INPUT_KEY_ENTER => {
-                // The product storage provider is deliberately absent here.
-                // A rejected action cannot reach either preview or memory stores.
+                // Text/IME input is not part of the current Surface contract,
+                // so this read-only product view cannot produce a save candidate.
                 self.save_rejected = true;
                 ProductInputOutcome::SaveRejected
             }
@@ -173,21 +276,64 @@ impl NotesProductCanvas {
 
             let line_x = margin + 16;
             let first_y = card_y + 20;
+            let (notice, detail) = match view.storage_state {
+                ProductStorageState::Unavailable => {
+                    ("product.storage_notice", "product.storage_detail")
+                }
+                ProductStorageState::Empty => ("product.empty_notice", "product.empty_detail"),
+                ProductStorageState::Ready => {
+                    ("product.read_only_notice", "product.read_only_detail")
+                }
+            };
             self.draw_text(
                 line_x,
                 first_y,
-                view.localizer.text("product.storage_notice"),
+                view.localizer.text(notice),
                 1,
                 rgba(color(LIGHT_THEME, ColorRole::Warning)),
             );
             self.draw_text(
                 line_x,
                 first_y + 20,
-                view.localizer.text("product.storage_detail"),
+                view.localizer.text(detail),
                 1,
                 rgba(color(LIGHT_THEME, ColorRole::TextSecondary)),
             );
-            let footer_y = (card_y + card_height - 34).max(first_y + 42);
+            if let Some(note) = view.selected_document.as_ref() {
+                self.draw_text(
+                    line_x,
+                    first_y + 42,
+                    &note.title,
+                    1,
+                    rgba(color(LIGHT_THEME, ColorRole::TextPrimary)),
+                );
+                let position = format!(
+                    "{} {}/{} r{}",
+                    view.localizer.text("product.note_position"),
+                    view.selected_index + 1,
+                    view.notes.len(),
+                    note.revision
+                );
+                self.draw_text(
+                    line_x,
+                    first_y + 62,
+                    &position,
+                    1,
+                    rgba(color(LIGHT_THEME, ColorRole::TextSecondary)),
+                );
+                let body_y = first_y + 84;
+                let body_max_height = (card_y + card_height - 58 - body_y).max(0);
+                let body_lines = (body_max_height / 14) as usize;
+                self.draw_wrapped_text(
+                    line_x,
+                    body_y,
+                    &note.search_text(),
+                    (card_width - 32).max(0),
+                    body_lines,
+                    rgba(color(LIGHT_THEME, ColorRole::TextPrimary)),
+                );
+            }
+            let footer_y = (card_y + card_height - 50).max(first_y + 42);
             if view.save_rejected {
                 self.draw_text(
                     line_x,
@@ -200,13 +346,20 @@ impl NotesProductCanvas {
             self.draw_text(
                 line_x,
                 footer_y,
-                view.localizer.text("product.save_hint"),
+                view.localizer.text("product.selection_hint"),
                 1,
                 rgba(color(LIGHT_THEME, ColorRole::TextDisabled)),
             );
             self.draw_text(
                 line_x,
                 footer_y + 16,
+                view.localizer.text("product.save_hint"),
+                1,
+                rgba(color(LIGHT_THEME, ColorRole::TextSecondary)),
+            );
+            self.draw_text(
+                line_x,
+                footer_y + 32,
                 view.localizer.text("product.close_hint"),
                 1,
                 rgba(color(LIGHT_THEME, ColorRole::TextSecondary)),
@@ -243,29 +396,74 @@ impl NotesProductCanvas {
         let mut cursor = x;
         for character in text.chars() {
             let glyph = glyph(character);
-            for (row_index, row) in glyph
-                .rows
-                .iter()
-                .enumerate()
-                .take(usize::from(glyph.height))
-            {
-                for column in 0..glyph.width {
-                    let mask = 1_u16 << (glyph.width - 1 - column);
-                    if row & mask == 0 {
-                        continue;
-                    }
-                    self.fill_rect(
-                        cursor + i32::from(column) * scale,
-                        y + row_index as i32 * scale,
-                        scale,
-                        scale,
-                        color,
-                    );
-                }
-            }
+            self.draw_glyph(cursor, y, glyph, scale, color);
             cursor = cursor.saturating_add(i32::from(glyph.advance) * scale);
             if cursor >= i32::from(self.width) {
                 break;
+            }
+        }
+    }
+
+    fn draw_wrapped_text(
+        &mut self,
+        x: i32,
+        y: i32,
+        text: &str,
+        max_width: i32,
+        max_lines: usize,
+        color: [u8; 4],
+    ) {
+        if max_width <= 0 || max_lines == 0 {
+            return;
+        }
+        let right = x.saturating_add(max_width);
+        let mut cursor_x = x;
+        let mut cursor_y = y;
+        let mut line = 0;
+        for character in text.chars() {
+            if character == '\n' {
+                line += 1;
+                if line >= max_lines {
+                    break;
+                }
+                cursor_x = x;
+                cursor_y += 14;
+                continue;
+            }
+            let current = glyph(character);
+            let advance = i32::from(current.advance);
+            if cursor_x > x && cursor_x.saturating_add(advance) > right {
+                line += 1;
+                if line >= max_lines {
+                    break;
+                }
+                cursor_x = x;
+                cursor_y += 14;
+            }
+            self.draw_glyph(cursor_x, cursor_y, current, 1, color);
+            cursor_x = cursor_x.saturating_add(advance);
+        }
+    }
+
+    fn draw_glyph(&mut self, x: i32, y: i32, glyph: Glyph, scale: i32, color: [u8; 4]) {
+        for (row_index, row) in glyph
+            .rows
+            .iter()
+            .enumerate()
+            .take(usize::from(glyph.height))
+        {
+            for column in 0..glyph.width {
+                let mask = 1_u16 << (glyph.width - 1 - column);
+                if row & mask == 0 {
+                    continue;
+                }
+                self.fill_rect(
+                    x + i32::from(column) * scale,
+                    y + row_index as i32 * scale,
+                    scale,
+                    scale,
+                    color,
+                );
             }
         }
     }
@@ -336,14 +534,61 @@ fn surface_error(error: NotesSurfaceError) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{glyph, lookup_glyph, NotesProductCanvas, NotesProductView, ProductInputOutcome};
-    use crate::{surface::PRODUCT_NOTES_APP_ID, Locale};
-    use nagi_abi::{INPUT_KEY_ENTER, INPUT_KEY_ESCAPE};
+    use super::{
+        glyph, lookup_glyph, NotesProductCanvas, NotesProductView, ProductInputOutcome,
+        ProductStorageState,
+    };
+    use crate::{
+        surface::PRODUCT_NOTES_APP_ID, Block, BlockKind, InMemoryNoteStore, Locale, NoteDocument,
+        NoteStore, ObjectId, StoreError, Timestamp,
+    };
+    use nagi_abi::{INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_UP};
     use nagi_desktop_surface_contract::{
         InputSecurityMode, SurfaceClientConfig, SurfaceInputEvent, SurfaceInputKind,
         SurfaceOwnerBinding, SurfaceReady, SurfaceServer,
     };
-    use std::{os::unix::net::UnixStream, thread};
+    use std::{
+        os::unix::net::UnixStream,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        },
+        thread,
+    };
+
+    struct CountingNoteStore {
+        inner: InMemoryNoteStore,
+        commits: AtomicUsize,
+        revision_reads: Mutex<Vec<(ObjectId, u64)>>,
+    }
+
+    impl NoteStore for CountingNoteStore {
+        fn list(&self, include_deleted: bool) -> Result<Vec<crate::NoteSummary>, StoreError> {
+            self.inner.list(include_deleted)
+        }
+
+        fn load(&self, id: ObjectId) -> Result<Option<NoteDocument>, StoreError> {
+            self.inner.load(id)
+        }
+
+        fn load_revision(
+            &self,
+            id: ObjectId,
+            revision: u64,
+        ) -> Result<Option<NoteDocument>, StoreError> {
+            self.revision_reads.lock().unwrap().push((id, revision));
+            self.inner.load_revision(id, revision)
+        }
+
+        fn commit(
+            &self,
+            note: &NoteDocument,
+            expected_revision: u64,
+        ) -> Result<NoteDocument, StoreError> {
+            self.commits.fetch_add(1, Ordering::SeqCst);
+            self.inner.commit(note, expected_revision)
+        }
+    }
 
     fn key(code: u16, pressed: bool) -> SurfaceInputEvent {
         SurfaceInputEvent {
@@ -397,7 +642,12 @@ mod tests {
             "ノート",
             "保存先は未接続です",
             "ノートは保存できません",
-            "保存を拒否しました 保存先を利用できません",
+            "保存済みノートはありません",
+            "テキスト入力が利用可能になると作成できます",
+            "保存済みノートの表示",
+            "Surfaceではテキスト編集できません",
+            "Up/Down: ノートを選択",
+            "保存を拒否しました テキスト編集は利用できません",
             "Esc: 閉じる",
         ] {
             assert!(
@@ -411,6 +661,69 @@ mod tests {
             .pixels
             .chunks_exact(4)
             .any(|pixel| pixel != [0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn product_reads_selected_exact_revision_and_never_commits_without_text_input() {
+        let seed = InMemoryNoteStore::new();
+        let first = NoteDocument::new(ObjectId(0x10), "Older title", Timestamp(1));
+        let first = seed.commit(&first, 0).unwrap();
+        let mut latest = first.clone();
+        latest.title = "Latest title".to_owned();
+        latest.updated_at = Timestamp(3);
+        latest.blocks.push(Block::new(
+            ObjectId(0x110),
+            BlockKind::Paragraph("latest body".to_owned()),
+        ));
+        let latest = seed.commit(&latest, first.revision).unwrap();
+        let second = NoteDocument::new(ObjectId(0x20), "Second title", Timestamp(2));
+        let second = seed.commit(&second, 0).unwrap();
+        let store = Arc::new(CountingNoteStore {
+            inner: seed,
+            commits: AtomicUsize::new(0),
+            revision_reads: Mutex::new(Vec::new()),
+        });
+
+        let store_trait: Arc<dyn NoteStore> = store.clone();
+        let mut view = NotesProductView::with_store(Locale::EnUs, store_trait);
+        assert_eq!(view.storage_state, ProductStorageState::Ready);
+        let selected = view.selected_document.as_ref().unwrap();
+        assert_eq!(selected.id, latest.id);
+        assert_eq!(selected.revision, latest.revision);
+        assert_eq!(selected.title, "Latest title");
+        assert_eq!(selected.search_text(), "latest body");
+        let mut canvas = NotesProductCanvas::for_assignment(480, 300).unwrap();
+        canvas.render(&view);
+        let latest_frame = canvas.pixels.clone();
+
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_DOWN, true)),
+            ProductInputOutcome::Refresh
+        );
+        let selected = view.selected_document.as_ref().unwrap();
+        assert_eq!(selected.id, second.id);
+        assert_eq!(selected.revision, second.revision);
+        canvas.render(&view);
+        assert_ne!(canvas.pixels, latest_frame);
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_UP, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(view.selected_document.as_ref().unwrap().id, latest.id);
+        assert_eq!(
+            *store.revision_reads.lock().unwrap(),
+            vec![
+                (latest.id, latest.revision),
+                (second.id, second.revision),
+                (latest.id, latest.revision)
+            ]
+        );
+
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_ENTER, true)),
+            ProductInputOutcome::SaveRejected
+        );
+        assert_eq!(store.commits.load(Ordering::SeqCst), 0);
     }
 
     #[test]
