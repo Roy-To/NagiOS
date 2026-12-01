@@ -21,5 +21,8 @@ nagi-model = { path = "../../crates/nagi-model" }
 [target.'cfg(unix)'.dependencies]
 nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-contract" }
 
+[dev-dependencies]
+nagi-sdk = { path = "../../sdk/rust" }
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("nagi"))'] }
