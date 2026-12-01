@@ -12,12 +12,7 @@ pub(super) enum AppId {
     Notes,
     #[cfg(all(linux_task24_calendar_app, not(nagi_release_build)))]
     Calendar,
-    #[cfg(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        feature = "linux-files-desktop",
-        not(nagi_release_build)
-    ))]
+    #[cfg(any(nagi_release_build, feature = "linux-files-desktop"))]
     Files,
     #[cfg(linux_task24_settings)]
     Settings,
@@ -57,12 +52,7 @@ const SETTINGS_TILE: Rect = Rect::new(8, 24, 145, 70);
 const CALENDAR_TILE: Rect = Rect::new(8, 24, 96, 70);
 #[cfg(all(linux_task24_calendar_app, not(nagi_release_build)))]
 const NOTES_TILE: Rect = Rect::new(112, 24, 96, 70);
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    feature = "linux-files-desktop",
-    not(nagi_release_build)
-))]
+#[cfg(any(nagi_release_build, feature = "linux-files-desktop"))]
 const FILES_TILE: Rect = Rect::new(112, 104, 96, 70);
 #[cfg(not(all(linux_task24_calendar_app, not(nagi_release_build))))]
 const NOTES_TILE: Rect = Rect::new(167, 24, 145, 70);
@@ -103,12 +93,7 @@ impl ShellModel {
                     ShellFocus::App(AppId::Notes),
                     #[cfg(all(linux_task24_calendar_app, not(nagi_release_build)))]
                     ShellFocus::App(AppId::Calendar),
-                    #[cfg(all(
-                        target_os = "linux",
-                        target_arch = "x86_64",
-                        feature = "linux-files-desktop",
-                        not(nagi_release_build)
-                    ))]
+                    #[cfg(any(nagi_release_build, feature = "linux-files-desktop"))]
                     ShellFocus::App(AppId::Files),
                     #[cfg(linux_task24_settings)]
                     ShellFocus::App(AppId::Settings),
@@ -181,6 +166,14 @@ impl ShellModel {
             self.focus == ShellFocus::App(AppId::Files),
             self.theme,
         );
+        #[cfg(nagi_release_build)]
+        draw_window(
+            painter,
+            FILES_TILE,
+            nagi_localization::text(self.locale, "desktop.files.title").as_bytes(),
+            self.focus == ShellFocus::App(AppId::Files),
+            self.theme,
+        );
         draw_window(
             painter,
             LOGOUT_BUTTON,
@@ -229,12 +222,7 @@ mod tests {
             model.on_key(key(INPUT_KEY_SPACE, 1)),
             ShellAction::Launch(AppId::Calendar)
         );
-        #[cfg(all(
-            target_os = "linux",
-            target_arch = "x86_64",
-            feature = "linux-files-desktop",
-            not(nagi_release_build)
-        ))]
+        #[cfg(any(nagi_release_build, feature = "linux-files-desktop"))]
         {
             #[cfg(all(linux_task24_calendar_app, not(nagi_release_build)))]
             {
@@ -253,12 +241,7 @@ mod tests {
         assert_eq!(model.on_key(key(INPUT_KEY_TAB, 1)), ShellAction::Redraw);
         assert_eq!(model.on_key(key(INPUT_KEY_SPACE, 1)), ShellAction::Logout);
         assert_eq!(model.on_key(key(INPUT_KEY_UP, 1)), ShellAction::Redraw);
-        #[cfg(all(
-            target_os = "linux",
-            target_arch = "x86_64",
-            feature = "linux-files-desktop",
-            not(nagi_release_build)
-        ))]
+        #[cfg(any(nagi_release_build, feature = "linux-files-desktop"))]
         assert_eq!(
             model.on_key(key(INPUT_KEY_ENTER, 1)),
             ShellAction::Launch(AppId::Files)

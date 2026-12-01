@@ -1,0 +1,418 @@
+//! Product Desktop launch uses the C1 session, installed package and C3 child.
+
+use super::linux_c3_boot_launch::AuthenticatedBootService;
+use super::linux_desktop_surface_entry::C2DesktopSession;
+use super::linux_owner_registration_console::BootOwnerConsole;
+use super::linux_task24_endpoint_launch::{revoke_login_record, BootLoginIssuer};
+use super::linux_x86_64_process::LinuxProcessOs;
+use super::{spawn_with_supervisor, BackendError, ProcessLifecycle};
+use crate::desktop_shell_model::{AppId, ShellAction, ShellModel};
+use crate::profile_volume_notes_owner::AppStorageOwners;
+use libnagi::launch::{LaunchPlacement, LaunchRecord};
+use nagi_desktop_surface_contract::{
+    InputSecurityMode, SurfaceFrame, SurfaceInputKind, SurfaceServer,
+};
+use nagi_init_package_provider::package_trust::{
+    InstalledPackageBlobStore, PackageSecurityProvider, PackageServiceSessionOwner,
+    PackageServiceSessionOwnerError,
+};
+use nagi_service_contract::ServiceId;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::time::{Duration, Instant};
+
+type AppLifecycle = ProcessLifecycle<LinuxProcessOs, ServiceId, LaunchRecord>;
+
+pub(super) fn run(
+    console: &mut BootOwnerConsole,
+    boot: &AuthenticatedBootService<'_>,
+    authority: &BootLoginIssuer<'_>,
+    login_lease: super::pid1_live_peer_supplier::SessionLease,
+    packages: &PackageServiceSessionOwner<'_>,
+    blobs: &dyn InstalledPackageBlobStore,
+    storage: &mut AppStorageOwners,
+    locale: nagi_localization::Locale,
+    mut login_live: impl FnMut() -> bool,
+) -> Result<(), BackendError> {
+    let desktop = authority
+        .desktop_session(login_lease)
+        .map_err(|_| BackendError::IdentityRejected)?;
+    let mut model = ShellModel::new(locale);
+    let mut children = AppLifecycle::new(LinuxProcessOs);
+    let mut placement_id = 1u64;
+    console
+        .present(|painter| model.render(painter))
+        .map_err(|_| BackendError::Unavailable)?;
+    loop {
+        if !login_live() || !matches!(boot.poll_task24_required_identity_exit(), Ok(false)) {
+            return Err(BackendError::Revoked);
+        }
+        desktop
+            .with_live_session_effect(|_| ())
+            .map_err(|_| BackendError::Revoked)?;
+        let input = console
+            .next_console_key_timeout(Duration::from_millis(50))
+            .map_err(|_| BackendError::Unavailable)?;
+        let Some(input) = input else { continue };
+        desktop
+            .with_live_session_effect(|_| ())
+            .map_err(|_| BackendError::Revoked)?;
+        match model.on_key(input.event) {
+            ShellAction::Ignored => {}
+            ShellAction::Redraw => {
+                console
+                    .present(|painter| model.render(painter))
+                    .map_err(|_| BackendError::Unavailable)?;
+            }
+            ShellAction::Logout => {
+                authority
+                    .end_release_session(login_lease)
+                    .map_err(|_| BackendError::Unavailable)?;
+                storage.end().map_err(|_| BackendError::Unavailable)?;
+                return Ok(());
+            }
+            ShellAction::Launch(app) => {
+                placement_id = placement_id
+                    .checked_add(1)
+                    .ok_or(BackendError::Unavailable)?;
+                match launch(
+                    app,
+                    placement_id,
+                    &desktop,
+                    authority,
+                    login_lease,
+                    packages,
+                    blobs,
+                    storage,
+                    &mut children,
+                    console,
+                    || {
+                        login_live()
+                            && matches!(boot.poll_task24_required_identity_exit(), Ok(false))
+                    },
+                ) {
+                    Ok(()) if children.active_len() == 0 => {}
+                    Err(error) if children.active_len() == 0 => {
+                        super::log_pid1_stderr(format_args!(
+                            "nagi-init: release application rejected ({error:?})"
+                        ));
+                    }
+                    _ => fence(children, ()),
+                }
+                desktop
+                    .with_live_session_effect(|_| ())
+                    .map_err(|_| BackendError::Revoked)?;
+                console
+                    .present(|painter| model.render(painter))
+                    .map_err(|_| BackendError::Unavailable)?;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch(
+    app: AppId,
+    placement_id: u64,
+    desktop: &C2DesktopSession,
+    authority: &BootLoginIssuer<'_>,
+    login_lease: super::pid1_live_peer_supplier::SessionLease,
+    packages: &PackageServiceSessionOwner<'_>,
+    blobs: &dyn InstalledPackageBlobStore,
+    storage: &mut AppStorageOwners,
+    children: &mut AppLifecycle,
+    console: &mut BootOwnerConsole,
+    mut login_live: impl FnMut() -> bool,
+) -> Result<(), BackendError> {
+    let id: &str = match app {
+        AppId::Notes => "org.nagi.notes",
+        AppId::Files => "org.nagi.files",
+        #[allow(unreachable_patterns)]
+        _ => return Err(BackendError::Unavailable),
+    };
+    let app_id = nagi_sdk::AppId::from_identifier(id.as_bytes());
+    let bytes = packages
+        .read_installed_system_service_package(id.as_bytes(), blobs)
+        .map_err(|error| match error {
+            PackageServiceSessionOwnerError::NotInstalled => BackendError::Unavailable,
+            _ => BackendError::IdentityRejected,
+        })?;
+    let snapshot = packages
+        .capture_for_system_service(&bytes, id.as_bytes())
+        .map_err(|_| BackendError::IdentityRejected)?;
+    let generation = packages
+        .lease_for_system_service_dispatch(&snapshot)
+        .map_err(|_| BackendError::IdentityRejected)?;
+    let product_key = super::linux_boot_package_inputs::boot_catalog_public_key()
+        .map_err(|_| BackendError::IdentityRejected)?;
+    let package_security = PackageSecurityProvider::new(Some(product_key), generation.inventory());
+    let root = match app {
+        AppId::Notes => authority
+            .request_notes_process_root(login_lease, storage)
+            .and_then(|root| root.into_process_storage(app_id)),
+        AppId::Files => authority
+            .request_files_root(login_lease, storage)
+            .and_then(|root| root.into_process_storage(app_id)),
+        #[allow(unreachable_patterns)]
+        _ => return Err(BackendError::Unavailable),
+    }
+    .map_err(|_| BackendError::IdentityRejected)?;
+
+    if !login_live() {
+        return Err(BackendError::Revoked);
+    }
+    let worker_session = authority
+        .desktop_session_revalidation(login_lease)
+        .map_err(|_| BackendError::Revoked)?;
+    worker_session
+        .check_live()
+        .map_err(|_| BackendError::Revoked)?;
+    let handoff = spawn_with_supervisor(
+        children,
+        &package_security,
+        &bytes,
+        ServiceId::new(id).map_err(|_| BackendError::ProtocolViolation)?,
+        app_id,
+        false,
+        LaunchPlacement {
+            app_session_id: nagi_model::AppSessionId(placement_id),
+            node_id: nagi_model::NodeId(1),
+            workspace_id: None,
+        },
+        &[],
+        root,
+        Duration::from_secs(3),
+        Duration::from_millis(10),
+        || !login_live(),
+    )?;
+    let (owner, pidfd, stream) = handoff.into_parts();
+    let observer = match stream.try_clone().and_then(|observer| {
+        observer.set_read_timeout(Some(Duration::from_secs(1)))?;
+        observer.set_write_timeout(Some(Duration::from_secs(1)))?;
+        Ok(observer)
+    }) {
+        Ok(observer) => observer,
+        Err(_) => {
+            let _ = children.terminate_exact_application_surface(&owner, revoke_login_record);
+            return Err(BackendError::TransportFailure);
+        }
+    };
+    let surface = match desktop.attach_application_surface(
+        owner,
+        pidfd,
+        stream,
+        libnagi::SURFACE_WIDTH as u16,
+        libnagi::SURFACE_HEIGHT as u16,
+    ) {
+        Ok(surface) => surface,
+        Err(failure) => {
+            let _ =
+                children.terminate_exact_application_surface(&failure.owner, revoke_login_record);
+            return Err(BackendError::IdentityRejected);
+        }
+    };
+    let (server, mut reaper) = match surface.into_io_worker_parts() {
+        Ok(parts) => parts,
+        Err((mut surface, _)) => {
+            if surface.server_mut().revoke().is_err() {
+                fence(children, surface);
+            }
+            let _ = children
+                .terminate_exact_application_surface(surface.c3_owner(), revoke_login_record);
+            return Err(BackendError::TransportFailure);
+        }
+    };
+    let (input_tx, inputs) = mpsc::sync_channel(16);
+    let (frames, frame_rx) = mpsc::sync_channel(1);
+    let (returned, returned_rx) = mpsc::sync_channel(1);
+    if std::thread::Builder::new()
+        .name("nagi-app-surface".into())
+        .spawn(move || {
+            let _ = returned.send(surface_worker(
+                server,
+                observer,
+                &worker_session,
+                inputs,
+                frames,
+            ));
+        })
+        .is_err()
+    {
+        let _ = reaper.cancel_pending_io();
+        fence(children, reaper);
+    }
+    let first_frame_deadline = Instant::now() + Duration::from_secs(3);
+    let mut rendered = false;
+    let mut worker_return = None;
+    while login_live() && reaper.c1_session_is_live().is_ok() {
+        if let Ok(server) = returned_rx.try_recv() {
+            worker_return = Some(server);
+            break;
+        }
+        if let Ok(frame) = frame_rx.try_recv() {
+            if !login_live()
+                || reaper.c1_session_is_live().is_err()
+                || present_frame(console, &frame).is_err()
+            {
+                break;
+            }
+            rendered = true;
+        } else if !rendered && Instant::now() >= first_frame_deadline {
+            break;
+        }
+        match console.next_console_key_timeout(Duration::from_millis(10)) {
+            Ok(Some(key)) if key.event.event_type == libnagi::INPUT_EVENT_KEY => {
+                if key.event.code == libnagi::INPUT_KEY_ESCAPE && key.event.value == 1 {
+                    break;
+                }
+                if matches!(key.event.value, 0 | 1)
+                    && input_tx
+                        .try_send(SurfaceInputKind::Key {
+                            code: key.event.code,
+                            pressed: key.event.value == 1,
+                        })
+                        .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+
+    // Discard cached presentation before waiting on the child or worker.
+    let _ = console.present(|painter| {
+        painter.fill(
+            crate::ui::Rect::new(
+                0,
+                0,
+                libnagi::SURFACE_WIDTH as i32,
+                libnagi::SURFACE_HEIGHT as i32,
+            ),
+            0,
+        )
+    });
+    if reaper.cancel_pending_io().is_err() {
+        fence(children, (reaper, worker_return));
+    }
+    drop(input_tx);
+    let mut server =
+        match worker_return.or_else(|| returned_rx.recv_timeout(Duration::from_secs(2)).ok()) {
+            Some(server) => server,
+            None => fence(children, reaper),
+        };
+    if reaper
+        .retire_after_worker(
+            &mut server,
+            |owner, revoke| {
+                revoke()?;
+                if owner.exact_reap_receipt().is_none() {
+                    children.terminate_exact_application_surface(owner, revoke_login_record)?;
+                }
+                owner
+                    .exact_reap_receipt()
+                    .map(|_| ())
+                    .ok_or(BackendError::Revoked)
+            },
+            |_| BackendError::TransportFailure,
+        )
+        .is_err()
+    {
+        fence(children, (reaper, server));
+    }
+    Ok(())
+}
+
+fn fence<T, U>(owner: T, retained: U) -> ! {
+    super::log_pid1_stderr(format_args!(
+        "nagi-init: release app ownership retained after uncertain cleanup"
+    ));
+    super::wait_in_pid1(move || {
+        let _retained = (&owner, &retained);
+        super::wait_for_pid1_os_event();
+    });
+}
+
+fn surface_worker(
+    mut server: SurfaceServer,
+    observer: UnixStream,
+    session: &nagi_identity_session::SessionLeaseRevalidationHandle,
+    input: Receiver<SurfaceInputKind>,
+    frames: SyncSender<SurfaceFrame>,
+) -> SurfaceServer {
+    if session.check_live().is_err() || server.initialize().is_err() || server.focus(1).is_err() {
+        return server;
+    }
+    while session.check_live().is_ok() {
+        match input.try_recv() {
+            Ok(event)
+                if server
+                    .dispatch_input(InputSecurityMode::Ordinary, event)
+                    .is_err() =>
+            {
+                break
+            }
+            Ok(_) | Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => break,
+        }
+        let mut fd = libc::pollfd {
+            fd: observer.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // The worker owns an open duplicate for polling only. All protocol
+        // reads and writes remain with SurfaceServer.
+        let observed = unsafe { libc::poll(&mut fd, 1, 10) };
+        if observed < 0 || fd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            break;
+        }
+        if observed > 0 {
+            match server.receive_frame() {
+                Ok(Some(true)) => {
+                    if session.check_live().is_err() {
+                        break;
+                    }
+                    if let Some(frame) = server.presented_frame() {
+                        let frame = SurfaceFrame {
+                            frame_id: frame.frame_id,
+                            width: frame.width,
+                            height: frame.height,
+                            pixels: frame.pixels.clone(),
+                        };
+                        if let Err(mpsc::TrySendError::Disconnected(_)) = frames.try_send(frame) {
+                            break;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+    server
+}
+
+fn present_frame(console: &mut BootOwnerConsole, frame: &SurfaceFrame) -> std::io::Result<()> {
+    let width = usize::from(frame.width);
+    console.present(|painter| {
+        painter.fill(
+            crate::ui::Rect::new(
+                0,
+                0,
+                libnagi::SURFACE_WIDTH as i32,
+                libnagi::SURFACE_HEIGHT as i32,
+            ),
+            0,
+        );
+        for (index, pixel) in frame.pixels.chunks_exact(4).enumerate() {
+            let color =
+                (u32::from(pixel[0]) << 16) | (u32::from(pixel[1]) << 8) | u32::from(pixel[2]);
+            painter.fill(
+                crate::ui::Rect::new((index % width) as i32, (index / width) as i32, 1, 1),
+                color,
+            );
+        }
+    })
+}

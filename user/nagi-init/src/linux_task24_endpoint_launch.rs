@@ -795,7 +795,7 @@ impl EndpointOwners<'_> {
     }
 }
 
-fn revoke_login_record(pid: u32, launch: &LaunchRecord) -> Result<(), BackendError> {
+pub(super) fn revoke_login_record(pid: u32, launch: &LaunchRecord) -> Result<(), BackendError> {
     if crate::supervisor::record_exit_if_matches(pid, launch) {
         Ok(())
     } else {
@@ -840,6 +840,8 @@ pub(super) fn run_release_login(
     >,
     package: &VerifiedLoginChild<'_>,
     run: &BootLoginRun,
+    blobs: &dyn InstalledPackageBlobStore,
+    storage: &mut crate::profile_volume_notes_owner::AppStorageOwners,
 ) -> Result<(), BackendError> {
     use super::linux_owner_registration_console::{
         task24_input::RequestRoute, BootOwnerConsole, UnlockInputOutcome,
@@ -855,7 +857,8 @@ pub(super) fn run_release_login(
     let name = recovered
         .release_owner_login_name(&mut console)
         .map_err(|_| BackendError::Unavailable)?;
-    let mut unlock = crate::login_screen::LinuxOwnerUnlock::new(&name, recovered.system_locale());
+    let locale = recovered.system_locale();
+    let mut unlock = crate::login_screen::LinuxOwnerUnlock::new(&name, locale);
     console
         .present_unlock(&unlock)
         .map_err(|_| BackendError::Unavailable)?;
@@ -924,38 +927,48 @@ pub(super) fn run_release_login(
             deadline,
         ) {
             Ok(attached) => {
-                if authority
-                    .with_ready_session(attached.lease, || Ok(()))
-                    .is_ok()
-                    && authority.reset_login_failures().is_ok()
-                {
-                    super::log_pid1_stderr(format_args!(
-                        "nagi-init: release Login Session attached"
-                    ));
-                    // The Desktop recipient must take this exact Session before
-                    // boot readiness is published. Retain the child meanwhile.
-                    while matches!(boot.poll_task24_required_identity_exit(), Ok(false))
-                        && authority
-                            .with_ready_session(attached.lease, || Ok(()))
-                            .is_ok()
-                        && matches!(
-                            lifecycle
-                                .poll_with_launch_lease(revoke_login_record, |lease, _| owners
-                                    .retire(lease)),
-                            Ok(None)
-                        )
-                    {
-                        std::thread::park_timeout(Duration::from_millis(100));
-                    }
-                }
+                let desktop = if authority.reset_login_failures().is_ok() {
+                    super::linux_release_desktop::run(
+                        &mut console,
+                        boot,
+                        &authority,
+                        attached.lease,
+                        package.owner,
+                        blobs,
+                        storage,
+                        locale,
+                        || {
+                            matches!(
+                                lifecycle
+                                    .poll_with_launch_lease(revoke_login_record, |lease, _| owners
+                                        .retire(lease)),
+                                Ok(None)
+                            )
+                        },
+                    )
+                } else {
+                    Err(BackendError::Unavailable)
+                };
+                // Never leave the last Desktop frame visible after the Session ends.
+                let _ = console.present(|painter| {
+                    painter.fill(
+                        crate::ui::Rect::new(
+                            0,
+                            0,
+                            libnagi::SURFACE_WIDTH as i32,
+                            libnagi::SURFACE_HEIGHT as i32,
+                        ),
+                        0,
+                    )
+                });
                 let cleaned = lifecycle
                     .shutdown_with_launch_lease(revoke_login_record, |lease, _| {
                         owners.retire(lease)
                     })
                     .is_ok()
                     && !run.instances.has_unresolved_cleanup().unwrap_or(true);
-                if cleaned {
-                    return Err(BackendError::Unavailable);
+                if cleaned && desktop.is_ok() {
+                    return Ok(());
                 }
                 super::wait_in_pid1(move || {
                     let _retained = (&attached, &authority, &lifecycle);

@@ -429,6 +429,19 @@ mod linux_initial_login_c2;
 ))]
 #[path = "linux_desktop_surface_entry.rs"]
 pub(crate) mod linux_desktop_surface_entry;
+#[cfg(all(
+    nagi_release_build,
+    linux_boot_owner_registration,
+    linux_task24_owner_co_location,
+    linux_task24_initial_login_runtime,
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "desktop-login",
+    feature = "system-service-readiness",
+    not(linux_dev_preview_smoke)
+))]
+#[path = "linux_release_desktop.rs"]
+mod linux_release_desktop;
 
 #[cfg(all(
     linux_task24_owner_co_location,
@@ -1920,6 +1933,28 @@ impl<LaunchRecord> C3ApplicationProcessIdentity<LaunchRecord> {
                 process_generation: self.process_generation,
                 launch_record: self.launch_record,
             })
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "desktop-login",
+    not(linux_dev_preview_smoke)
+))]
+impl linux_desktop_surface_entry::C3DesktopApplicationIdentity
+    for C3ApplicationProcessIdentity<LaunchRecord>
+{
+    fn process_id(&self) -> u32 {
+        self.process_id
+    }
+
+    fn process_generation(&self) -> NonZeroU64 {
+        self.process_generation
+    }
+
+    fn app_id(&self) -> nagi_sdk::AppId {
+        self.launch_record.app_id
     }
 }
 
@@ -8165,12 +8200,9 @@ fn backend_error_for_package_session_owner(error: PackageServiceSessionOwnerErro
 /// authenticate this exact package bytes using the production trust input and
 /// confirmed installation inventory before calling. `PackageInspection` can
 /// only be created by the package trust provider, so this adapter cannot accept
-/// a raw `PackageView` or treat a missing package as installed. It consumes
-/// only the caller's existing Session and service-required grants and never
-/// creates a user decision. Normal `run()` remains fail closed while product
-/// trust, session, consent, inventory, package bytes, and service transport
-/// inputs are unavailable. The explicit `linux_dev_preview_smoke` build calls
-/// this adapter only with its clearly labeled development fixtures.
+/// a raw package or treat a missing package as installed. The exact C1
+/// Session is supplied by its app-scoped storage guard and checked again
+/// at C3 exec release.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "m10-desktop"))]
 fn spawn_with_supervisor<Os, ServiceId, Inventory>(
     lifecycle: &mut ProcessLifecycle<Os, ServiceId, LaunchRecord>,
@@ -8180,7 +8212,6 @@ fn spawn_with_supervisor<Os, ServiceId, Inventory>(
     expected_app_id: AppId,
     required: bool,
     placement: LaunchPlacement,
-    user: &Session,
     required_grants: &[&[u8]],
     application_storage: crate::profile_volume_notes_owner::AuthorizedAppStorageRoot,
     release_wait_budget: std::time::Duration,
@@ -8206,12 +8237,6 @@ where
             return Err(BackendError::Unavailable);
         }
     };
-    if user.token() == 0 || user.is_locked() {
-        #[cfg(linux_dev_preview_smoke)]
-        pid1_log!("nagi-init: dev preview Session validation failed");
-        return Err(BackendError::ConsentDenied);
-    }
-
     let signed_manifest = package.manifest();
     let manifest = AppManifest::from_declaration(signed_manifest.id(), signed_manifest.grants())
         .map_err(|error| {
@@ -10177,6 +10202,12 @@ impl InitBackend for UnconnectedBackend {
                                         runtime,
                                         &login,
                                         run,
+                                        &persistence,
+                                        &mut self
+                                            .release_identity_data
+                                            .as_mut()
+                                            .ok_or(BackendError::Unavailable)?
+                                            .storage,
                                     )
                                 })();
                                 #[cfg(not(all(
