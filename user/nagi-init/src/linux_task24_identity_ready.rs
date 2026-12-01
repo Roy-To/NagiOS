@@ -2,8 +2,11 @@
 //! the broker stream and its separate, inherited PID 1 control stream from
 //! the launch owner. Neither route IDs nor the request confer authority.
 
+#[cfg(test)]
 use nagi_nipc_v1_stream_candidate as nipc;
+#[cfg(test)]
 use nagi_sdk::app_contract::IpcEnvelope;
+#[cfg(test)]
 use nagi_sdk::AppId;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -11,9 +14,9 @@ use std::time::{Duration, Instant};
 
 #[path = "linux_task24_identity_readiness_wire.rs"]
 mod wire;
-pub(super) use wire::{
-    challenge_for as readiness_challenge, BROKER_APP, CHALLENGE_BYTES, REQUEST_TYPE, RESPONSE_TYPE,
-};
+use wire::CHALLENGE_BYTES;
+#[cfg(test)]
+use wire::{challenge_for as readiness_challenge, REQUEST_TYPE, RESPONSE_TYPE};
 
 struct Until<'a> {
     stream: &'a UnixStream,
@@ -51,6 +54,7 @@ impl Write for Until<'_> {
     }
 }
 
+#[cfg(test)]
 fn invalid_request() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -58,6 +62,7 @@ fn invalid_request() -> io::Error {
     )
 }
 
+#[cfg(test)]
 fn transport_error(error: nipc::FrameError) -> io::Error {
     match error {
         nipc::FrameError::Io(error) => error,
@@ -68,6 +73,7 @@ fn transport_error(error: nipc::FrameError) -> io::Error {
 /// Answer one real NIPC status request in the Identity process. The child
 /// returns a response only after PID 1 confirms this exact request on the
 /// separate authenticated control connection. The caller retains both FDs.
+#[cfg(test)]
 pub(super) fn serve_identity_readiness(
     broker: &UnixStream,
     control: &UnixStream,
@@ -220,6 +226,10 @@ mod tests {
                     .unwrap();
                 owner.read_exact(&mut challenge).unwrap();
                 owner.write_all(&challenge).unwrap();
+                // End the short reply while keeping the endpoint alive until
+                // the service has observed EOF.
+                owner.shutdown(std::net::Shutdown::Write).unwrap();
+                owner
             });
             let service_task = scope.spawn(move || {
                 serve_identity_readiness(&service, &control, AppId(7), AppId(8), deadline)
@@ -229,7 +239,7 @@ mod tests {
                 .unwrap();
             nipc::write_frame(&mut broker, &request).unwrap();
             assert!(nipc::read_frame(&mut broker).unwrap().is_none());
-            owner_task.join().unwrap();
+            let _owner = owner_task.join().unwrap();
             assert_eq!(
                 service_task.join().unwrap().unwrap_err().kind(),
                 io::ErrorKind::UnexpectedEof
