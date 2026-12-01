@@ -1,11 +1,15 @@
+#[cfg(linux_task24_initial_login_runtime)]
 use super::linux_initial_login_owner::LinuxInitialLoginOwner;
 #[cfg(linux_task24_owner_co_location)]
 use super::pid1_live_peer_supplier as broker;
 use broker::{
-    AcceptedInitialLoginRequest, ConsentSource, LaunchRecordView, LiveSessionAuthority, PeerDenial,
-    PeerProcessInstanceAuthority, PendingInitialSession, Pid1LivePeerDirectory,
-    Pid1ReadinessAtomicBoundary, SessionLease, SupervisorLaunchAuthority,
-    Task24EndpointLaunchLease,
+    AcceptedInitialLoginRequest, LiveSessionAuthority, PeerDenial, PendingInitialSession,
+    SessionLease,
+};
+#[cfg(linux_task24_initial_login_runtime)]
+use broker::{
+    ConsentSource, LaunchRecordView, PeerProcessInstanceAuthority, Pid1LivePeerDirectory,
+    Pid1ReadinessAtomicBoundary, SupervisorLaunchAuthority, Task24EndpointLaunchLease,
 };
 use nagi_c2_accepted_connection_proof_contract::C2AcceptedConnectionProof;
 use nagi_identity_session::{
@@ -25,6 +29,12 @@ use std::time::Instant;
 
 #[path = "linux_initial_login_transaction.rs"]
 mod transaction;
+
+#[cfg(nagi_release_build)]
+pub(super) enum ReleaseSessionEnd {
+    UserLogout,
+    Revoked,
+}
 
 /// Own the recovered issuer and its verifier for the first attached C2 lease.
 pub(super) struct C1InitialLoginAuthority<'boot, S: IdentitySnapshotStore, I, C, A, G, E> {
@@ -227,6 +237,57 @@ where
         owner.request_profile_snapshot(lease, owners, kind, &admission)
     }
 
+    pub(super) fn request_profile_app_process_root(
+        &self,
+        lease: SessionLease,
+        owners: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+        kind: crate::profile_volume_notes_owner::ProfileAppProcessRootKind,
+    ) -> Result<
+        crate::profile_volume_notes_owner::AuthorizedProfileAppProcessRoot,
+        crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
+    > {
+        use crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError::Unavailable;
+
+        let mut owner = self.owner.try_lock().map_err(|_| Unavailable)?;
+        let admission = owner
+            .identity_mut()
+            .enter_system_service_runtime_admission(&self.handoff, self.boot_admission.scope())
+            .map_err(|_| Unavailable)?;
+        owner.request_profile_app_process_root(lease, owners, kind, &admission)
+    }
+
+    #[cfg(all(linux_task24_initial_login_runtime, feature = "desktop-login"))]
+    pub(super) fn request_settings_app_process_root(
+        &self,
+        lease: SessionLease,
+        owners: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+    ) -> Result<
+        crate::profile_volume_notes_owner::AuthorizedProfileAppProcessRoot,
+        crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
+    > {
+        self.request_profile_app_process_root(
+            lease,
+            owners,
+            crate::profile_volume_notes_owner::ProfileAppProcessRootKind::Settings,
+        )
+    }
+
+    #[cfg(all(linux_task24_initial_login_runtime, feature = "desktop-login"))]
+    pub(super) fn request_calendar_app_process_root(
+        &self,
+        lease: SessionLease,
+        owners: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+    ) -> Result<
+        crate::profile_volume_notes_owner::AuthorizedProfileAppProcessRoot,
+        crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
+    > {
+        self.request_profile_app_process_root(
+            lease,
+            owners,
+            crate::profile_volume_notes_owner::ProfileAppProcessRootKind::Calendar,
+        )
+    }
+
     pub(super) fn request_files_root(
         &self,
         lease: SessionLease,
@@ -243,6 +304,97 @@ where
             .enter_system_service_runtime_admission(&self.handoff, self.boot_admission.scope())
             .map_err(|_| Unavailable)?;
         owner.request_files_root(lease, owners, &admission)
+    }
+
+    #[cfg(all(nagi_release_build, linux_task24_owner_co_location))]
+    pub(super) fn desktop_session(
+        &self,
+        lease: SessionLease,
+    ) -> Result<super::linux_desktop_surface_entry::C2DesktopSession, PeerDenial> {
+        let (issued, revalidation) = self
+            .owner
+            .try_lock()
+            .map_err(|_| PeerDenial::Unavailable)?
+            .attached_session(lease)?;
+        super::linux_desktop_surface_entry::C2DesktopSession::from_c1_session(issued, revalidation)
+            .map_err(|_| PeerDenial::SessionRevoked)
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(super) fn desktop_session_revalidation(
+        &self,
+        lease: SessionLease,
+    ) -> Result<std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>, PeerDenial>
+    {
+        self.owner
+            .try_lock()
+            .map_err(|_| PeerDenial::Unavailable)?
+            .retained_revalidation(lease)
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(super) fn finish_release_session(
+        &self,
+        lease: SessionLease,
+        end: ReleaseSessionEnd,
+    ) -> Result<(), PeerDenial> {
+        use nagi_identity_session::EndSessionResult;
+
+        let mut owner = self.owner.try_lock().map_err(|_| PeerDenial::Unavailable)?;
+        let (issued, _) = owner.attached_session(lease)?;
+        let admission = owner
+            .identity_mut()
+            .enter_system_service_runtime_admission(&self.handoff, self.boot_admission.scope())
+            .map_err(|_| PeerDenial::Unavailable)?;
+        let result = match end {
+            ReleaseSessionEnd::UserLogout => {
+                issued.end_session_with_runtime_admission(owner.identity_mut(), &admission)
+            }
+            ReleaseSessionEnd::Revoked => {
+                issued.revoke_session_with_runtime_admission(owner.identity_mut(), &admission)
+            }
+        };
+        match result {
+            Ok(EndSessionResult::Ended | EndSessionResult::AlreadyEnded) => Ok(()),
+            _ => Err(PeerDenial::RequestOutcomeUnknown),
+        }
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(super) fn prepare_release_unlock(
+        &mut self,
+        ended: SessionLease,
+        next_key: IdempotencyKey,
+    ) -> Result<(), PeerDenial> {
+        if next_key == self.request_key {
+            return Err(PeerDenial::SessionMismatch);
+        }
+        self.validate_runtime()?;
+        self.owner
+            .get_mut()
+            .map_err(|_| PeerDenial::Unavailable)?
+            .rearm_after_release_logout(ended)?;
+        self.request_key = next_key;
+        Ok(())
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(super) fn request_notes_process_root(
+        &self,
+        lease: SessionLease,
+        owners: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+    ) -> Result<
+        crate::profile_volume_notes_owner::AuthorizedNotesAppProcessRoot,
+        crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
+    > {
+        use crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError::Unavailable;
+
+        let mut owner = self.owner.try_lock().map_err(|_| Unavailable)?;
+        let admission = owner
+            .identity_mut()
+            .enter_system_service_runtime_admission(&self.handoff, self.boot_admission.scope())
+            .map_err(|_| Unavailable)?;
+        owner.request_notes_process_root(lease, owners, &admission)
     }
 
     pub(super) fn enter_runtime_admission<'runtime>(
@@ -362,6 +514,7 @@ where
 
 /// Starts login via the configured Task24 owner after C1 recovers. Task24
 /// retains the child's lease and remains its exact cleanup owner.
+#[cfg(linux_task24_initial_login_runtime)]
 pub(super) struct C2InitialLogin<'run, R: LaunchRecordView, C, P, A, B, Start> {
     pub(super) directory: &'run Pid1LivePeerDirectory<R>,
     pub(super) start_login_child: Option<Start>,
@@ -372,6 +525,7 @@ pub(super) struct C2InitialLogin<'run, R: LaunchRecordView, C, P, A, B, Start> {
     pub(super) deadline: Instant,
 }
 
+#[cfg(linux_task24_initial_login_runtime)]
 impl<'run, 'boot, R, S, I, C, IA, G, E, Consent, P, Supervisor, B, Start>
     LinuxInitialLoginOwner<C1InitialLoginAuthority<'boot, S, I, C, IA, G, E>>
     for C2InitialLogin<'run, R, Consent, P, Supervisor, B, Start>

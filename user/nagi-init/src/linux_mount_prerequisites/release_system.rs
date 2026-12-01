@@ -191,9 +191,15 @@ impl Drop for MountGuard {
 
 pub(in crate::linux_init) struct SystemMount {
     // This order closes the root before unmounting and removing the mapping.
-    _root: File,
+    root: File,
     _mount: MountGuard,
     _mapping: Mapping,
+}
+
+impl SystemMount {
+    pub(in crate::linux_init) fn try_clone_root(&self) -> io::Result<File> {
+        self.root.try_clone()
+    }
 }
 
 fn open_read(path: impl AsRef<Path>) -> io::Result<File> {
@@ -328,7 +334,7 @@ pub(in crate::linux_init) fn verify_and_mount(
         return Err("system_mount_verification_failed");
     }
     Ok(SystemMount {
-        _root: mounted,
+        root: mounted,
         _mount: guard,
         _mapping: mapping,
     })

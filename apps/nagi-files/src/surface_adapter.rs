@@ -45,6 +45,12 @@ impl FilesSurfaceAdapter {
         }
     }
 
+    /// Read the first assignment on the C3-inherited product Files stream.
+    pub fn from_inherited_stream(stream: UnixStream) -> Result<Self, SurfaceClientError> {
+        let (client, _) = SurfaceClient::from_inherited_stream(stream, b"org.nagi.files")?;
+        Ok(Self { client })
+    }
+
     /// Read the Desktop's one-time server-assigned surface route.
     pub fn initialize(&mut self) -> Result<SurfaceReady, SurfaceClientError> {
         self.client.initialize()
@@ -276,7 +282,14 @@ mod tests {
 
     #[test]
     fn existing_files_draw_callback_is_submitted_as_a_bounded_rgba_frame() {
-        let (adapter, mut desktop) = surface_pair();
+        let app_id = AppId::from_identifier(APP_ID.as_bytes());
+        let desktop_id = AppId::from_identifier(DESKTOP_ID.as_bytes());
+        let (mut desktop, app) = UnixStream::pair().unwrap();
+        let payload = ready().encode_payload().unwrap();
+        let mut event = routed_event(desktop_id, app_id, SURFACE_READY_PAYLOAD_TYPE, &payload, 1);
+        event.correlation_id = ready().correlation_id();
+        write_frame(&mut desktop, &event).unwrap();
+        let adapter = FilesSurfaceAdapter::from_inherited_stream(app).unwrap();
         let (mut presenter, _cancel) = presenter_and_ready(adapter);
         let mut canvas = RasterCanvas::new(2, 2);
         let frame_id = presenter
@@ -290,6 +303,7 @@ mod tests {
 
         let begin_wire = read_frame(&mut desktop).unwrap().unwrap();
         let begin_envelope = IpcEnvelope::decode(&begin_wire).unwrap();
+        assert_eq!(begin_envelope.correlation_id, ready().correlation_id());
         assert_eq!(
             decode_frame_message(&begin_envelope),
             Ok(SurfaceFrameMessage::Begin(FrameBegin {

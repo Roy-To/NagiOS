@@ -8,6 +8,7 @@
 
 use std::convert::Infallible;
 use std::ffi::CString;
+use std::num::NonZeroU64;
 use std::process::ExitCode;
 #[cfg(feature = "linux-service-action-bridge")]
 use std::time::Duration;
@@ -409,13 +410,42 @@ macro_rules! pid1_log {
 mod linux_initial_login_owner;
 
 #[cfg(all(
-    linux_task24_initial_login_runtime,
     target_os = "linux",
     target_arch = "x86_64",
-    not(any(linux_dev_preview_smoke, nagi_release_build))
+    not(linux_dev_preview_smoke),
+    any(
+        all(linux_task24_initial_login_runtime, not(nagi_release_build)),
+        all(
+            nagi_release_build,
+            linux_task24_owner_co_location,
+            feature = "desktop-login"
+        )
+    )
 ))]
 #[path = "linux_initial_login_c2.rs"]
 mod linux_initial_login_c2;
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "desktop-login",
+    not(linux_dev_preview_smoke)
+))]
+#[path = "linux_desktop_surface_entry.rs"]
+pub(crate) mod linux_desktop_surface_entry;
+#[cfg(all(
+    nagi_release_build,
+    linux_boot_owner_registration,
+    linux_task24_owner_co_location,
+    linux_task24_initial_login_runtime,
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "desktop-login",
+    feature = "system-service-readiness",
+    not(linux_dev_preview_smoke)
+))]
+#[path = "linux_release_desktop.rs"]
+mod linux_release_desktop;
 
 #[cfg(all(
     linux_task24_owner_co_location,
@@ -457,7 +487,7 @@ mod files_app;
     target_os = "linux",
     target_arch = "x86_64",
     feature = "desktop-login",
-    not(any(linux_dev_preview_smoke, nagi_release_build))
+    not(linux_dev_preview_smoke)
 ))]
 #[path = "linux_task24_identity_ready.rs"]
 mod linux_task24_identity_ready;
@@ -467,7 +497,7 @@ mod linux_task24_identity_ready;
     feature = "desktop-login",
     target_os = "linux",
     target_arch = "x86_64",
-    not(any(linux_dev_preview_smoke, nagi_release_build))
+    not(linux_dev_preview_smoke)
 ))]
 #[path = "linux_owner_registration_console.rs"]
 mod linux_owner_registration_console;
@@ -555,6 +585,20 @@ pub(crate) fn run() -> ExitCode {
             wait_in_pid1(wait_for_pid1_os_event);
         }
     };
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        nagi_release_build,
+        not(linux_dev_preview_smoke)
+    ))]
+    match _system_mount.try_clone_root() {
+        Ok(root) => backend.release_system_root = Some(root),
+        Err(_) => {
+            pid1_log!("nagi-init: verified System root unavailable");
+            wait_in_pid1(wait_for_pid1_os_event);
+        }
+    }
 
     #[cfg(all(
         target_os = "linux",
@@ -1589,6 +1633,17 @@ trait ProcessOs {
     }
 
     #[cfg(target_os = "linux")]
+    fn take_application_surface_resources(
+        &mut self,
+        _child: &mut ProcessHandle<Running, Self::Raw>,
+    ) -> std::io::Result<ProcessEndpointResources> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "process owner does not expose an application surface channel",
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
     fn duplicate_pidfd_for_prepared(
         &mut self,
         _child: &ProcessHandle<Prepared, Self::Raw>,
@@ -1808,6 +1863,18 @@ struct ProcessLaunch<'a, ServiceId> {
 enum ProcessEndpointPolicy {
     Disabled,
     InheritedPeerChannel,
+    /// A channel used only by the C3-owned app surface path. Unlike a service
+    /// peer channel, this policy is valid only with one app-owned storage root.
+    ApplicationSurfaceChannel,
+}
+
+impl ProcessEndpointPolicy {
+    const fn carries_peer_channel(self) -> bool {
+        matches!(
+            self,
+            Self::InheritedPeerChannel | Self::ApplicationSurfaceChannel
+        )
+    }
 }
 
 enum ProcessFilesystemPolicy {
@@ -1817,12 +1884,141 @@ enum ProcessFilesystemPolicy {
     PrivateTmpfs,
     /// Bind only the exact C1-authorized app root into a private tmpfs root.
     Application(crate::profile_volume_notes_owner::AuthorizedAppStorageRoot),
+    /// Product Files gets the private app sandbox and its exact owner socket,
+    /// with no profile-data mount.
+    BrokeredFiles {
+        child_endpoint: std::os::unix::net::UnixStream,
+        session: crate::profile_volume_notes_owner::AuthorizedFilesSessionGuard,
+    },
 }
 
 #[cfg(target_os = "linux")]
 struct ProcessEndpointResources {
     pidfd: nagi_init_spawn_contract::SpawnedProcessPidfd,
     endpoint: std::os::fd::OwnedFd,
+}
+
+type C3ApplicationSurfaceReapSignal = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct C3ApplicationExactReapReceipt<LaunchRecord> {
+    process_id: u32,
+    process_generation: NonZeroU64,
+    launch_record: LaunchRecord,
+}
+
+#[cfg(target_os = "linux")]
+struct C3ApplicationProcessIdentity<LaunchRecord> {
+    process_id: u32,
+    process_generation: NonZeroU64,
+    launch_record: LaunchRecord,
+    exact_reap_signal: C3ApplicationSurfaceReapSignal,
+}
+
+#[cfg(target_os = "linux")]
+impl<LaunchRecord> C3ApplicationProcessIdentity<LaunchRecord> {
+    fn process_id(&self) -> u32 {
+        self.process_id
+    }
+
+    fn process_generation(&self) -> NonZeroU64 {
+        self.process_generation
+    }
+
+    fn launch_record(&self) -> &LaunchRecord {
+        &self.launch_record
+    }
+
+    /// Return a typed proof only after C3 has reaped this exact child, revoked
+    /// its retained launch record, and completed any attached lease retirement.
+    fn exact_reap_receipt(&self) -> Option<C3ApplicationExactReapReceipt<LaunchRecord>>
+    where
+        LaunchRecord: Copy,
+    {
+        self.exact_reap_signal
+            .load(std::sync::atomic::Ordering::Acquire)
+            .then_some(C3ApplicationExactReapReceipt {
+                process_id: self.process_id,
+                process_generation: self.process_generation,
+                launch_record: self.launch_record,
+            })
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "desktop-login",
+    not(linux_dev_preview_smoke)
+))]
+impl linux_desktop_surface_entry::C3DesktopApplicationIdentity
+    for C3ApplicationProcessIdentity<LaunchRecord>
+{
+    type LaunchRecord = LaunchRecord;
+    type ExactReapReceipt = C3ApplicationExactReapReceipt<LaunchRecord>;
+
+    fn process_id(&self) -> u32 {
+        self.process_id
+    }
+
+    fn process_generation(&self) -> NonZeroU64 {
+        self.process_generation
+    }
+
+    fn app_id(&self) -> nagi_sdk::AppId {
+        self.launch_record.app_id
+    }
+
+    fn launch_record(&self) -> &LaunchRecord {
+        &self.launch_record
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "desktop-login",
+    not(linux_dev_preview_smoke)
+))]
+impl linux_desktop_surface_entry::C3DesktopExactReapReceipt<LaunchRecord>
+    for C3ApplicationExactReapReceipt<LaunchRecord>
+{
+    fn process_id(&self) -> u32 {
+        self.process_id
+    }
+
+    fn process_generation(&self) -> NonZeroU64 {
+        self.process_generation
+    }
+
+    fn launch_record(&self) -> &LaunchRecord {
+        &self.launch_record
+    }
+}
+
+/// C3-owned half of a Desktop/app surface lease. The numeric generation is a
+/// correlation field; C3 retains exact process/revoke/reap authority in the
+/// lifecycle owner. C1 Session identity and Desktop surface IDs are supplied
+/// and validated by Desktop, never inferred here.
+#[cfg(target_os = "linux")]
+struct C3ApplicationSurfaceHandoff<LaunchRecord> {
+    owner: C3ApplicationProcessIdentity<LaunchRecord>,
+    pidfd: nagi_init_spawn_contract::SpawnedProcessPidfd,
+    stream: std::os::unix::net::UnixStream,
+}
+
+#[cfg(target_os = "linux")]
+impl<LaunchRecord> C3ApplicationSurfaceHandoff<LaunchRecord> {
+    fn into_parts(
+        self,
+    ) -> (
+        C3ApplicationProcessIdentity<LaunchRecord>,
+        nagi_init_spawn_contract::SpawnedProcessPidfd,
+        std::os::unix::net::UnixStream,
+    ) {
+        (self.owner, self.pidfd, self.stream)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1851,6 +2047,16 @@ impl LinuxExecutionIdentity {
         gid: APP_NOTES_GID,
     };
 
+    const APP_SETTINGS: Self = Self {
+        uid: APP_SETTINGS_UID,
+        gid: APP_SETTINGS_GID,
+    };
+
+    const APP_CALENDAR: Self = Self {
+        uid: APP_CALENDAR_UID,
+        gid: APP_CALENDAR_GID,
+    };
+
     fn for_application(app_id: nagi_model::AppId) -> Option<Self> {
         if app_id == nagi_model::AppId::from_identifier(b"org.nagi.notes") {
             Some(Self::APP_NOTES)
@@ -1858,6 +2064,10 @@ impl LinuxExecutionIdentity {
             Some(Self::DEV_NOTES_DESKTOP)
         } else if app_id == nagi_model::AppId::from_identifier(b"org.nagi.files") {
             Some(Self::APP_FILES)
+        } else if app_id == nagi_model::AppId::from_identifier(b"org.nagi.settings") {
+            Some(Self::APP_SETTINGS)
+        } else if app_id == nagi_model::AppId::from_identifier(b"org.nagi.calendar") {
+            Some(Self::APP_CALENDAR)
         } else {
             None
         }
@@ -1899,14 +2109,17 @@ enum LaunchLeaseActivationState {
 
 struct ManagedProcess<OsChild, ServiceId, LaunchRecord, LaunchLease = ()> {
     process_id: u32,
+    process_generation: NonZeroU64,
     service: ServiceId,
     required: bool,
+    endpoint_policy: ProcessEndpointPolicy,
     child: OsChild,
     record: LaunchRecord,
     reaped: Option<ServiceExitStatus>,
     launch_lease: Option<pid1_owned_launch_lease::BoundLaunchLease<LaunchLease, LaunchRecord>>,
     lease_retirement: pid1_owned_launch_lease::LeaseRetirementState,
     lease_activation: LaunchLeaseActivationState,
+    application_surface_reap_signal: Option<C3ApplicationSurfaceReapSignal>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fd_delegation_attestation: Option<FdDelegationRestrictionAttestation>,
 }
@@ -1925,6 +2138,7 @@ struct QuarantinedProcess<Raw, LaunchRecord, LaunchLease = ()> {
     launch_lease: Option<pid1_owned_launch_lease::BoundLaunchLease<LaunchLease, LaunchRecord>>,
     lease_retirement: pid1_owned_launch_lease::LeaseRetirementState,
     lease_activation: LaunchLeaseActivationState,
+    application_surface_reap_signal: Option<C3ApplicationSurfaceReapSignal>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fd_delegation_attestation: Option<FdDelegationRestrictionAttestation>,
 }
@@ -1935,6 +2149,9 @@ type RunningChild<Raw, ServiceId, LaunchRecord, LaunchLease> =
 struct ProcessLifecycle<Os: ProcessOs, ServiceId, LaunchRecord, LaunchLease = ()> {
     os: Os,
     children: Vec<RunningChild<Os::Raw, ServiceId, LaunchRecord, LaunchLease>>,
+    /// Monotonic within this C3 lifecycle owner. Gaps from failed launches are
+    /// intentional; values are correlation, never process authority.
+    next_process_generation: Option<NonZeroU64>,
     /// Handles awaiting cleanup/revocation are hidden from live_record and block
     /// PID reuse until both obligations have completed.
     quarantine: Vec<QuarantinedProcess<Os::Raw, LaunchRecord, LaunchLease>>,
@@ -1945,6 +2162,7 @@ impl<Os: ProcessOs, ServiceId, LaunchRecord> ProcessLifecycle<Os, ServiceId, Lau
         Self {
             os,
             children: Vec::new(),
+            next_process_generation: NonZeroU64::new(1),
             quarantine: Vec::new(),
         }
     }
@@ -1957,6 +2175,7 @@ impl<Os: ProcessOs, ServiceId, LaunchRecord, LaunchLease>
         Self {
             os,
             children: Vec::new(),
+            next_process_generation: NonZeroU64::new(1),
             quarantine: Vec::new(),
         }
     }
@@ -2070,6 +2289,10 @@ where
         if cancelled() {
             return Err(BackendError::Cancelled);
         }
+
+        let process_generation = self
+            .reserve_process_generation()
+            .ok_or(BackendError::Unavailable)?;
 
         let mut prepared = self
             .os
@@ -2292,14 +2515,17 @@ where
                 }
                 self.children.push(ManagedProcess {
                     process_id,
+                    process_generation,
                     service: launch.service,
                     required: launch.required,
+                    endpoint_policy: launch.endpoint_policy,
                     child,
                     record,
                     reaped: None,
                     launch_lease: acquiring_lease,
                     lease_retirement,
                     lease_activation,
+                    application_surface_reap_signal: None,
                     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                     fd_delegation_attestation,
                 });
@@ -2367,6 +2593,9 @@ where
                 false
             };
             if child_clean && record_clean && lease_clean {
+                if let Some(signal) = &entry.application_surface_reap_signal {
+                    signal.store(true, std::sync::atomic::Ordering::Release);
+                }
                 self.quarantine.remove(index);
             } else {
                 cleanup_failed = true;
@@ -2397,14 +2626,17 @@ where
             let child = self.children.remove(index);
             let ManagedProcess {
                 process_id,
+                process_generation: _,
                 service,
                 required,
+                endpoint_policy: _,
                 child,
                 record: _,
                 reaped: _,
                 mut launch_lease,
                 mut lease_retirement,
                 lease_activation,
+                application_surface_reap_signal,
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 fd_delegation_attestation,
             } = child;
@@ -2422,10 +2654,14 @@ where
                     launch_lease,
                     lease_retirement,
                     lease_activation,
+                    application_surface_reap_signal,
                     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                     fd_delegation_attestation,
                 });
                 return Err(BackendError::TransportFailure);
+            }
+            if let Some(signal) = &application_surface_reap_signal {
+                signal.store(true, std::sync::atomic::Ordering::Release);
             }
             return Ok(Some(LifecycleEvent::ServiceExited {
                 service,
@@ -2480,6 +2716,68 @@ where
             ));
         }
         self.os.take_handoff_resources(&mut entry.child)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn take_live_application_surface_handoff(
+        &mut self,
+        process_id: u32,
+        expected_record: LaunchRecord,
+        expected_generation: NonZeroU64,
+    ) -> std::io::Result<C3ApplicationSurfaceHandoff<LaunchRecord>>
+    where
+        LaunchRecord: Eq,
+    {
+        let entry = self
+            .children
+            .iter_mut()
+            .find(|entry| {
+                entry.process_id == process_id
+                    && entry.reaped.is_none()
+                    && entry.record == expected_record
+                    && entry.process_generation == expected_generation
+                    && entry.endpoint_policy == ProcessEndpointPolicy::ApplicationSurfaceChannel
+            })
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "application process or exact C3 launch identity is not live",
+                )
+            })?;
+        if let Some(status) = self.os.try_wait(&mut entry.child)? {
+            entry.reaped = Some(status);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "application exited before surface-channel handoff",
+            ));
+        }
+        if entry.application_surface_reap_signal.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "application surface handoff was already transferred",
+            ));
+        }
+        let resources = self
+            .os
+            .take_application_surface_resources(&mut entry.child)?;
+        if resources.pidfd.process_id() != process_id {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "surface channel pidfd does not match the exact live child",
+            ));
+        }
+        let exact_reap_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        entry.application_surface_reap_signal = Some(std::sync::Arc::clone(&exact_reap_signal));
+        Ok(C3ApplicationSurfaceHandoff {
+            owner: C3ApplicationProcessIdentity {
+                process_id,
+                process_generation: expected_generation,
+                launch_record: expected_record,
+                exact_reap_signal,
+            },
+            pidfd: resources.pidfd,
+            stream: std::os::unix::net::UnixStream::from(resources.endpoint),
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -2639,6 +2937,7 @@ where
         let mut launch_lease = entry.launch_lease;
         let mut lease_retirement = entry.lease_retirement;
         let lease_activation = entry.lease_activation;
+        let application_surface_reap_signal = entry.application_surface_reap_signal;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let fd_delegation_attestation = entry.fd_delegation_attestation;
         let lease_clean = if child_clean && record_clean {
@@ -2652,6 +2951,9 @@ where
             false
         };
         if child_clean && record_clean && lease_clean {
+            if let Some(signal) = &application_surface_reap_signal {
+                signal.store(true, std::sync::atomic::Ordering::Release);
+            }
             return Ok(());
         }
         self.quarantine.push(QuarantinedProcess {
@@ -2662,6 +2964,7 @@ where
             launch_lease,
             lease_retirement,
             lease_activation,
+            application_surface_reap_signal,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             fd_delegation_attestation,
         });
@@ -2670,6 +2973,12 @@ where
 
     fn active_len(&self) -> usize {
         self.children.len() + self.quarantine.len()
+    }
+
+    fn reserve_process_generation(&mut self) -> Option<NonZeroU64> {
+        let current = self.next_process_generation?;
+        self.next_process_generation = current.get().checked_add(1).and_then(NonZeroU64::new);
+        Some(current)
     }
 
     fn tracks_record(&self, expected_record: &LaunchRecord) -> bool
@@ -2735,6 +3044,9 @@ where
                 false
             };
             if child_clean && record_clean && lease_clean {
+                if let Some(signal) = &entry.application_surface_reap_signal {
+                    signal.store(true, std::sync::atomic::Ordering::Release);
+                }
                 self.quarantine.remove(index);
             } else {
                 failed = true;
@@ -2756,6 +3068,7 @@ where
                     launch_lease: entry.launch_lease,
                     lease_retirement: entry.lease_retirement,
                     lease_activation: entry.lease_activation,
+                    application_surface_reap_signal: entry.application_surface_reap_signal,
                     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                     fd_delegation_attestation: entry.fd_delegation_attestation,
                 });
@@ -2786,10 +3099,13 @@ where
                         launch_lease,
                         lease_retirement,
                         lease_activation: entry.lease_activation,
+                        application_surface_reap_signal: entry.application_surface_reap_signal,
                         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                         fd_delegation_attestation: entry.fd_delegation_attestation,
                     });
                     failed = true;
+                } else if let Some(signal) = &entry.application_surface_reap_signal {
+                    signal.store(true, std::sync::atomic::Ordering::Release);
                 }
             }
         }
@@ -2854,6 +3170,7 @@ where
             launch_lease,
             lease_retirement,
             lease_activation,
+            application_surface_reap_signal: None,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             fd_delegation_attestation,
         });
@@ -2965,6 +3282,135 @@ where
             }
             Ok(None) | Err(_) => false,
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<Os, ServiceId, LaunchRecord> ProcessLifecycle<Os, ServiceId, LaunchRecord, ()>
+where
+    Os: ProcessOs,
+    ServiceId: Clone + std::fmt::Debug + Eq,
+    LaunchRecord: Copy + Eq,
+{
+    /// Spawn and transfer the channel for a single app-scoped surface. The
+    /// launch record and C3 generation stay paired with the pidfd and channel;
+    /// a failed transfer is synchronously revoked/reaped or retained in the
+    /// existing quarantine path before this returns an error.
+    fn spawn_authorized_application_surface(
+        &mut self,
+        launch: ProcessLaunch<'_, ServiceId>,
+        cancelled: impl FnMut() -> bool,
+        register: impl FnOnce(u32) -> Result<LaunchRecord, BackendError>,
+        authorize: impl FnOnce(
+            u32,
+            &LaunchRecord,
+            &mut GateCommit<'_, Os, LaunchRecord, ()>,
+        ) -> Result<(), BackendError>,
+        mut revoke: impl FnMut(u32, &LaunchRecord) -> Result<(), BackendError>,
+    ) -> Result<C3ApplicationSurfaceHandoff<LaunchRecord>, BackendError> {
+        if launch.endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel
+            || !matches!(
+                &launch.filesystem_policy,
+                ProcessFilesystemPolicy::Application(_)
+                    | ProcessFilesystemPolicy::BrokeredFiles { .. }
+            )
+        {
+            return Err(BackendError::ProtocolViolation);
+        }
+
+        let process_id =
+            self.spawn_authorized(launch, cancelled, register, authorize, &mut revoke)?;
+        let Some((record, generation)) = self
+            .children
+            .iter()
+            .find(|entry| entry.process_id == process_id)
+            .map(|entry| (entry.record, entry.process_generation))
+        else {
+            return Err(BackendError::ProtocolViolation);
+        };
+
+        match self.take_live_application_surface_handoff(process_id, record, generation) {
+            Ok(handoff) => Ok(handoff),
+            Err(error) => {
+                if self
+                    .terminate_exact(process_id, record, &mut revoke)
+                    .is_err()
+                {
+                    return Err(BackendError::TransportFailure);
+                }
+                if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    Err(BackendError::Revoked)
+                } else {
+                    Err(BackendError::TransportFailure)
+                }
+            }
+        }
+    }
+
+    /// Continue polling only after the same C3 owner has entered quarantine,
+    /// until its exact reap receipt is published or the release budget expires.
+    #[cfg(all(
+        nagi_release_build,
+        target_arch = "x86_64",
+        linux_task24_owner_co_location,
+        feature = "desktop-login",
+        not(linux_dev_preview_smoke)
+    ))]
+    fn reap_application_surface_for_release(
+        &mut self,
+        owner: &C3ApplicationProcessIdentity<LaunchRecord>,
+        mut revoke: impl FnMut(u32, &LaunchRecord) -> Result<(), BackendError>,
+    ) -> Result<C3ApplicationExactReapReceipt<LaunchRecord>, BackendError> {
+        use task24_login_cancellation::{wait_for_release_child_cleanup, LoginCleanupPoll};
+
+        if let Some(receipt) = owner.exact_reap_receipt() {
+            return Ok(receipt);
+        }
+        match self.terminate_exact_application_surface(owner, &mut revoke) {
+            Ok(()) => return owner.exact_reap_receipt().ok_or(BackendError::Revoked),
+            Err(BackendError::TransportFailure) => {}
+            Err(error) => return Err(error),
+        }
+        wait_for_release_child_cleanup(|| {
+            let still_owned = self.quarantine.iter().any(|entry| {
+                entry
+                    .application_surface_reap_signal
+                    .as_ref()
+                    .is_some_and(|signal| std::sync::Arc::ptr_eq(signal, &owner.exact_reap_signal))
+            });
+            if !still_owned {
+                return LoginCleanupPoll::Unknown;
+            }
+            let _ = self.poll(&mut revoke);
+            if owner.exact_reap_receipt().is_some() {
+                LoginCleanupPoll::Complete
+            } else {
+                LoginCleanupPoll::Pending
+            }
+        });
+        owner
+            .exact_reap_receipt()
+            .ok_or(BackendError::TransportFailure)
+    }
+
+    /// A Desktop revoke can be followed by exact C3 cleanup using the token
+    /// retained with the app channel. Reused PIDs, records, or stale C3
+    /// generations cannot select another child.
+    fn terminate_exact_application_surface(
+        &mut self,
+        owner: &C3ApplicationProcessIdentity<LaunchRecord>,
+        revoke: impl FnMut(u32, &LaunchRecord) -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
+        let matches = self.children.iter().any(|entry| {
+            entry.process_id == owner.process_id
+                && entry.process_generation == owner.process_generation
+                && entry.record == owner.launch_record
+                && entry.endpoint_policy == ProcessEndpointPolicy::ApplicationSurfaceChannel
+        });
+        if !matches {
+            return Err(BackendError::Revoked);
+        }
+        self.terminate_exact(owner.process_id, owner.launch_record, revoke)
     }
 }
 
@@ -5100,7 +5546,7 @@ mod linux_x86_64_process {
     // descriptor-passing route and prevents a separate process from inheriting
     // the connected endpoint. CLONE_THREAD remains available for ordinary
     // in-process worker threads; clone3 remains denied by the preceding filter.
-    const SERVICE_FD_DELEGATION_SECCOMP_FILTER: [LinuxSockFilter; 31] = [
+    const PEER_CHANNEL_FD_DELEGATION_SECCOMP_FILTER: [LinuxSockFilter; 31] = [
         LinuxSockFilter {
             code: 0x20,
             jt: 0,
@@ -5406,10 +5852,10 @@ mod linux_x86_64_process {
         Ok(())
     }
 
-    fn install_service_fd_delegation_seccomp() -> Result<(), usize> {
+    fn install_peer_channel_fd_delegation_seccomp() -> Result<(), usize> {
         let mut program = LinuxSockFprog {
-            len: SERVICE_FD_DELEGATION_SECCOMP_FILTER.len() as u16,
-            filter: SERVICE_FD_DELEGATION_SECCOMP_FILTER.as_ptr(),
+            len: PEER_CHANNEL_FD_DELEGATION_SECCOMP_FILTER.len() as u16,
+            filter: PEER_CHANNEL_FD_DELEGATION_SECCOMP_FILTER.as_ptr(),
         };
         let installed = unsafe {
             syscall3(
@@ -5726,7 +6172,7 @@ mod linux_x86_64_process {
     /// cgroup namespace and a tmpfs-only root before credentials and all
     /// namespace-changing authority are dropped. The exact C2 Task24 listener,
     /// when present, is the only pathname projected into that root. Their only
-    /// inherited C3 service channel remains fd 3. Every setup error aborts
+    /// inherited C3 peer channel, when requested, remains fd 3. Every setup error aborts
     /// before exec.
     ///
     /// # Safety
@@ -5873,7 +6319,7 @@ mod linux_x86_64_process {
         Ok(())
     }
 
-    unsafe fn close_child_fds_except(keep_fds: [i32; 3]) -> Result<(), usize> {
+    unsafe fn close_child_fds_except(keep_fds: [i32; 4]) -> Result<(), usize> {
         let mut keep_fds = keep_fds;
         keep_fds.sort_unstable();
         let mut next_fd = 3u64;
@@ -5902,7 +6348,7 @@ mod linux_x86_64_process {
     }
 
     #[cfg(test)]
-    unsafe fn install_post_setup_inheritable_test_fd(keep_fds: [i32; 3]) -> Result<(), usize> {
+    unsafe fn install_post_setup_inheritable_test_fd(keep_fds: [i32; 4]) -> Result<(), usize> {
         for test_fd in APP_ISOLATION_TEST_FD_CANDIDATES {
             if keep_fds.contains(&test_fd) {
                 continue;
@@ -5936,6 +6382,7 @@ mod linux_x86_64_process {
         task24_endpoint_source: *const i8,
         task24_endpoint_target: *const i8,
         app_storage_mount_fd: i32,
+        files_owner_source_fd: i32,
         private_filesystem: bool,
         app_filesystem: bool,
         argv: *const *const i8,
@@ -5975,8 +6422,7 @@ mod linux_x86_64_process {
                     (-closed) as usize,
                 );
             }
-            if endpoint_policy == ProcessEndpointPolicy::InheritedPeerChannel || private_filesystem
-            {
+            if endpoint_policy.carries_peer_channel() || private_filesystem {
                 let (endpoint_source, endpoint_target) =
                     if endpoint_policy == ProcessEndpointPolicy::InheritedPeerChannel {
                         (task24_endpoint_source, task24_endpoint_target)
@@ -6062,13 +6508,39 @@ mod linux_x86_64_process {
         }
 
         unsafe {
+            const FILES_OWNER_FD: i32 = 4;
+            let files_owner_fd = if files_owner_source_fd >= 0 {
+                // Preserve the exclusively assigned source before fd 3 is
+                // installed by the normal C3 surface-channel path.
+                let fd = syscall3(
+                    NR_FCNTL,
+                    files_owner_source_fd as usize,
+                    F_DUPFD_CLOEXEC,
+                    64,
+                );
+                if fd < 0 {
+                    send_child_error(error_write, (-fd) as usize);
+                }
+                fd as i32
+            } else {
+                -1
+            };
+            let error_write = if files_owner_fd >= 0 && error_write == FILES_OWNER_FD {
+                let fd = syscall3(NR_FCNTL, error_write as usize, F_DUPFD_CLOEXEC, 64);
+                if fd < 0 {
+                    send_child_error(error_write, (-fd) as usize);
+                }
+                fd as i32
+            } else {
+                error_write
+            };
             if endpoint_policy == ProcessEndpointPolicy::Disabled {
                 syscall1(NR_CLOSE, gate_child as usize);
             }
 
             let mut exec_fd = executable_fd;
-            if endpoint_policy == ProcessEndpointPolicy::InheritedPeerChannel {
-                // The service endpoint occupies fd 3 after exec. Preserve the
+            if endpoint_policy.carries_peer_channel() {
+                // The C3-owned peer channel occupies fd 3 after exec. Preserve the
                 // sealed executable above the ordinary descriptor range first.
                 let preserved_exec_fd = syscall3(NR_FCNTL, exec_fd as usize, F_DUPFD_CLOEXEC, 64);
                 if preserved_exec_fd < 0 {
@@ -6114,37 +6586,50 @@ mod linux_x86_64_process {
                 if sent != 1 {
                     send_child_error(error_write, if sent < 0 { (-sent) as usize } else { 5 });
                 }
-                if let Err(errno) = install_service_fd_delegation_seccomp() {
+                if let Err(errno) = install_peer_channel_fd_delegation_seccomp() {
                     send_child_error(error_write, errno);
                 }
             }
 
+            let delegated_files_fd = if files_owner_fd >= 0 {
+                let duplicated =
+                    syscall3(NR_DUP3, files_owner_fd as usize, FILES_OWNER_FD as usize, 0);
+                if duplicated < 0 {
+                    send_child_error(error_write, (-duplicated) as usize);
+                }
+                FILES_OWNER_FD
+            } else {
+                -1
+            };
             // CLOEXEC was set on inherited descriptors before setup. Close all
             // remaining unapproved descriptors now as well, including any
             // opened during setup; the only exec-bound descriptors are the
             // sealed ELF, the CLOEXEC error pipe, and (for services) fd 3.
-            let delegated_endpoint_fd =
-                if endpoint_policy == ProcessEndpointPolicy::InheritedPeerChannel {
-                    SERVICE_ENDPOINT_FD
-                } else {
-                    -1
-                };
+            let delegated_endpoint_fd = if endpoint_policy.carries_peer_channel() {
+                SERVICE_ENDPOINT_FD
+            } else {
+                -1
+            };
             #[cfg(test)]
             if app_filesystem {
                 if let Err(errno) = install_post_setup_inheritable_test_fd([
                     exec_fd,
                     error_write,
                     delegated_endpoint_fd,
+                    delegated_files_fd,
                 ]) {
                     send_child_error(error_write, errno);
                 }
             }
-            if let Err(errno) =
-                close_child_fds_except([exec_fd, error_write, delegated_endpoint_fd])
-            {
+            if let Err(errno) = close_child_fds_except([
+                exec_fd,
+                error_write,
+                delegated_endpoint_fd,
+                delegated_files_fd,
+            ]) {
                 send_child_error(error_write, errno);
             }
-            if endpoint_policy == ProcessEndpointPolicy::InheritedPeerChannel
+            if endpoint_policy.carries_peer_channel()
                 && !send_child_fd_delegation_ready(error_write)
             {
                 loop {
@@ -6783,6 +7268,8 @@ mod linux_x86_64_process {
         execution_identity: LinuxExecutionIdentity,
         endpoint_policy: ProcessEndpointPolicy,
         app_storage: Option<crate::profile_volume_notes_owner::AuthorizedAppStorageRoot>,
+        files_broker_session:
+            Option<crate::profile_volume_notes_owner::AuthorizedFilesSessionGuard>,
         app_storage_revocation_sent: bool,
         endpoint: Option<StdOwnedFd>,
         fd_delegation_attestation: Option<FdDelegationRestrictionAttestation>,
@@ -7138,7 +7625,7 @@ mod linux_x86_64_process {
             cancel_check_interval: std::time::Duration,
             cancelled: &mut dyn FnMut() -> bool,
         ) -> Result<(), ReleaseFailureReason> {
-            if self.endpoint_policy == ProcessEndpointPolicy::InheritedPeerChannel {
+            if self.endpoint_policy.carries_peer_channel() {
                 if let Err(reason) = self.wait_for_endpoint(
                     process_id,
                     started,
@@ -7226,8 +7713,30 @@ mod linux_x86_64_process {
             let task24_endpoint_target = task24_endpoint_mount
                 .as_ref()
                 .map_or(ptr::null(), |paths| paths.target.as_ptr());
-            let app_filesystem =
-                matches!(&filesystem_policy, ProcessFilesystemPolicy::Application(_));
+            let app_filesystem = matches!(
+                &filesystem_policy,
+                ProcessFilesystemPolicy::Application(_)
+                    | ProcessFilesystemPolicy::BrokeredFiles { .. }
+            );
+            let files_owner_fd = match &filesystem_policy {
+                ProcessFilesystemPolicy::BrokeredFiles {
+                    child_endpoint,
+                    session,
+                } => {
+                    use std::os::fd::AsRawFd;
+                    if execution_identity != LinuxExecutionIdentity::APP_FILES
+                        || endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel
+                        || session
+                            .as_app_session()
+                            .with_live_session_effect(|| ())
+                            .is_err()
+                    {
+                        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                    }
+                    child_endpoint.as_raw_fd()
+                }
+                _ => -1,
+            };
             let private_filesystem =
                 !matches!(&filesystem_policy, ProcessFilesystemPolicy::Inherited);
             let app_storage_mount = match &filesystem_policy {
@@ -7273,15 +7782,21 @@ mod linux_x86_64_process {
                     }
                     Some(prepare_app_storage_mount(storage.directory())?)
                 }
-                ProcessFilesystemPolicy::Inherited | ProcessFilesystemPolicy::PrivateTmpfs => None,
+                ProcessFilesystemPolicy::Inherited
+                | ProcessFilesystemPolicy::PrivateTmpfs
+                | ProcessFilesystemPolicy::BrokeredFiles { .. } => None,
             };
-            if endpoint_policy == ProcessEndpointPolicy::InheritedPeerChannel && private_filesystem
-            {
+            let endpoint_filesystem_is_valid = match endpoint_policy {
+                ProcessEndpointPolicy::Disabled => true,
+                ProcessEndpointPolicy::InheritedPeerChannel => !private_filesystem,
+                ProcessEndpointPolicy::ApplicationSurfaceChannel => app_filesystem,
+            };
+            if !endpoint_filesystem_is_valid {
                 return process_prepare_stage(
                     "app_storage.validate_endpoint_policy",
                     Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "system-service endpoint and app filesystem policies cannot be combined",
+                        "peer channel must use its designated service or app filesystem policy",
                     )),
                 );
             }
@@ -7345,6 +7860,7 @@ mod linux_x86_64_process {
                             task24_endpoint_source,
                             task24_endpoint_target,
                             app_storage_mount.as_ref().map_or(-1, OwnedFd::raw),
+                            files_owner_fd,
                             private_filesystem,
                             app_filesystem,
                             argv.as_ptr(),
@@ -7405,6 +7921,13 @@ mod linux_x86_64_process {
                         drop(owner_spawn);
                         return Err(launch_error);
                     }
+                    let (app_storage, files_broker_session) = match filesystem_policy {
+                        ProcessFilesystemPolicy::Application(storage) => (Some(storage), None),
+                        ProcessFilesystemPolicy::BrokeredFiles { session, .. } => {
+                            (None, Some(session))
+                        }
+                        _ => (None, None),
+                    };
                     Ok(ProcessHandle::new(
                         process_id,
                         LinuxChildRaw {
@@ -7415,11 +7938,8 @@ mod linux_x86_64_process {
                             reap: ticket,
                             execution_identity,
                             endpoint_policy,
-                            app_storage: match filesystem_policy {
-                                ProcessFilesystemPolicy::Application(storage) => Some(storage),
-                                ProcessFilesystemPolicy::Inherited
-                                | ProcessFilesystemPolicy::PrivateTmpfs => None,
-                            },
+                            app_storage,
+                            files_broker_session,
                             app_storage_revocation_sent: false,
                             endpoint: None,
                             fd_delegation_attestation: None,
@@ -7477,6 +7997,36 @@ mod linux_x86_64_process {
                 .endpoint
                 .take()
                 .ok_or_else(|| io::Error::other("launch endpoint transfer raced"))?;
+            Ok(ProcessEndpointResources { pidfd, endpoint })
+        }
+
+        fn take_application_surface_resources(
+            &mut self,
+            child: &mut ProcessHandle<Running, Self::Raw>,
+        ) -> io::Result<ProcessEndpointResources> {
+            if child.raw.endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "launch did not request an app surface channel",
+                ));
+            }
+            if child.raw.endpoint.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "app surface channel was already transferred or is unavailable",
+                ));
+            }
+            let pidfd = child
+                .raw
+                .spawned
+                .as_ref()
+                .ok_or_else(|| io::Error::other("launch lost its clone3 pidfd"))?
+                .duplicate_for_authority()?;
+            let endpoint = child
+                .raw
+                .endpoint
+                .take()
+                .ok_or_else(|| io::Error::other("app surface channel transfer raced"))?;
             Ok(ProcessEndpointResources { pidfd, endpoint })
         }
 
@@ -7582,11 +8132,21 @@ mod linux_x86_64_process {
                 return Ok(Some(status));
             }
             if !child.raw.app_storage_revocation_sent
-                && child
+                && (child
                     .raw
                     .app_storage
                     .as_ref()
-                    .is_some_and(|storage| storage.session_is_live().is_err())
+                    .is_some_and(|root| root.session_is_live().is_err())
+                    || child
+                        .raw
+                        .files_broker_session
+                        .as_ref()
+                        .is_some_and(|session| {
+                            session
+                                .as_app_session()
+                                .with_live_session_effect(|| ())
+                                .is_err()
+                        }))
             {
                 self.terminate(child)?;
                 child.raw.app_storage_revocation_sent = true;
@@ -7822,13 +8382,10 @@ fn backend_error_for_package_session_owner(error: PackageServiceSessionOwnerErro
 /// authenticate this exact package bytes using the production trust input and
 /// confirmed installation inventory before calling. `PackageInspection` can
 /// only be created by the package trust provider, so this adapter cannot accept
-/// a raw `PackageView` or treat a missing package as installed. It consumes
-/// only the caller's existing Session and service-required grants and never
-/// creates a user decision. Normal `run()` remains fail closed while product
-/// trust, session, consent, inventory, package bytes, and service transport
-/// inputs are unavailable. The explicit `linux_dev_preview_smoke` build calls
-/// this adapter only with its clearly labeled development fixtures.
-#[cfg(all(target_arch = "x86_64", feature = "m10-desktop"))]
+/// a raw package or treat a missing package as installed. The exact C1
+/// Session is supplied by its app-scoped storage guard and checked again
+/// at C3 exec release.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "m10-desktop"))]
 fn spawn_with_supervisor<Os, ServiceId, Inventory>(
     lifecycle: &mut ProcessLifecycle<Os, ServiceId, LaunchRecord>,
     package_security: &PackageSecurityProvider<'_, Inventory>,
@@ -7837,19 +8394,26 @@ fn spawn_with_supervisor<Os, ServiceId, Inventory>(
     expected_app_id: AppId,
     required: bool,
     placement: LaunchPlacement,
-    user: &Session,
     required_grants: &[&[u8]],
-    application_storage: crate::profile_volume_notes_owner::AuthorizedAppStorageRoot,
+    filesystem_policy: ProcessFilesystemPolicy,
+    locale: nagi_localization::Locale,
     release_wait_budget: std::time::Duration,
     cancel_check_interval: std::time::Duration,
     cancelled: impl FnMut() -> bool,
-) -> Result<u32, BackendError>
+) -> Result<C3ApplicationSurfaceHandoff<LaunchRecord>, BackendError>
 where
     Os: ProcessOs,
     ServiceId: Clone + std::fmt::Debug + Eq,
     Inventory: InstalledPackageInventory,
 {
-    let application_session_guard = application_storage.session_guard();
+    let (storage_app_id, application_session_guard) = match &filesystem_policy {
+        ProcessFilesystemPolicy::Application(root) => (root.app_id(), root.session_guard()),
+        ProcessFilesystemPolicy::BrokeredFiles { session, .. } => (
+            AppId::from_identifier(b"org.nagi.files"),
+            session.as_app_session().clone(),
+        ),
+        _ => return Err(BackendError::IdentityRejected),
+    };
     let inspection = package_security.inspect(package_bytes).map_err(|error| {
         #[cfg(linux_dev_preview_smoke)]
         pid1_log!("nagi-init: dev preview package inspection failed: {error:?}");
@@ -7863,12 +8427,6 @@ where
             return Err(BackendError::Unavailable);
         }
     };
-    if user.token() == 0 || user.is_locked() {
-        #[cfg(linux_dev_preview_smoke)]
-        pid1_log!("nagi-init: dev preview Session validation failed");
-        return Err(BackendError::ConsentDenied);
-    }
-
     let signed_manifest = package.manifest();
     let manifest = AppManifest::from_declaration(signed_manifest.id(), signed_manifest.grants())
         .map_err(|error| {
@@ -7879,7 +8437,7 @@ where
     let app_id = signed_manifest.app_id();
     if app_id != expected_app_id
         || manifest.app_id() != app_id
-        || application_storage.app_id() != app_id
+        || storage_app_id != app_id
         || required_grants
             .iter()
             .any(|capability| !manifest.grants(capability))
@@ -7901,14 +8459,20 @@ where
             BackendError::IdentityRejected
         })?;
 
-    let result = lifecycle.spawn_authorized(
+    let files_locale_arguments = ["--locale", locale.code()];
+    let arguments = if app_id == AppId::from_identifier(b"org.nagi.files") {
+        files_locale_arguments.as_slice()
+    } else {
+        &[]
+    };
+    let result = lifecycle.spawn_authorized_application_surface(
         ProcessLaunch {
             service,
             executable,
-            arguments: &[],
+            arguments,
             execution_identity,
-            endpoint_policy: ProcessEndpointPolicy::Disabled,
-            filesystem_policy: ProcessFilesystemPolicy::Application(application_storage),
+            endpoint_policy: ProcessEndpointPolicy::ApplicationSurfaceChannel,
+            filesystem_policy,
             required,
             release_wait_budget,
             cancel_check_interval,
@@ -8216,6 +8780,13 @@ const APP_FILES_UID: u32 = crate::profile_volume_notes_owner::USER_FILES_APP_UID
 const APP_FILES_GID: u32 = crate::profile_volume_notes_owner::USER_FILES_APP_GID;
 const APP_NOTES_UID: u32 = crate::profile_volume_notes_owner::NOTES_APP_UID;
 const APP_NOTES_GID: u32 = crate::profile_volume_notes_owner::NOTES_APP_GID;
+// Keep first-party app identities distinct from each other and from the
+// development-only Notes and service identities above. C1 owns the app root;
+// these values select only the child process UID/GID at C3 exec.
+const APP_SETTINGS_UID: u32 = crate::profile_volume_notes_owner::SETTINGS_APP_UID;
+const APP_SETTINGS_GID: u32 = crate::profile_volume_notes_owner::SETTINGS_APP_GID;
+const APP_CALENDAR_UID: u32 = crate::profile_volume_notes_owner::CALENDAR_APP_UID;
+const APP_CALENDAR_GID: u32 = crate::profile_volume_notes_owner::CALENDAR_APP_GID;
 #[cfg(all(linux_dev_preview_smoke, target_os = "linux", target_arch = "x86_64"))]
 const DEV_INPUT_PATH: &str = "/run/nagi/dev-service.runtime";
 #[cfg(all(linux_dev_preview_smoke, target_os = "linux", target_arch = "x86_64"))]
@@ -9386,6 +9957,8 @@ struct UnconnectedBackend {
         nagi_release_build
     ))]
     release_identity_data: Option<ReleaseIdentityData>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_release_build))]
+    release_system_root: Option<std::fs::File>,
     #[cfg(test)]
     wait_calls: usize,
 }
@@ -9416,6 +9989,8 @@ impl UnconnectedBackend {
                 nagi_release_build
             ))]
             release_identity_data: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_release_build))]
+            release_system_root: None,
             #[cfg(test)]
             wait_calls: 0,
         }
@@ -9529,7 +10104,34 @@ impl InitBackend for UnconnectedBackend {
                 not(linux_dev_preview_smoke),
                 any(linux_task24_initial_login_runtime, nagi_release_build)
             ))]
-            let package_owner = std::sync::Arc::new(package_owner);
+            let package_owner = {
+                #[cfg(all(nagi_release_build, linux_task24_initial_login_runtime))]
+                let package_owner = {
+                    let mut owner = package_owner;
+                    if catalog.as_ref().is_some_and(|inputs| {
+                        inputs.catalog.descriptor().package_id()
+                            == linux_c3_boot_launch::TASK24_IDENTITY_PACKAGE_ID
+                    }) {
+                        linux_task24_endpoint_launch::admit_release_login_package(
+                            &mut owner,
+                            trusted_key.ok_or(BackendError::IdentityRejected)?,
+                            self.release_system_root
+                                .as_ref()
+                                .ok_or(BackendError::Unavailable)?,
+                            &package_store,
+                            input.expected_owner_uid,
+                            &persistence,
+                        )
+                        .inspect_err(|error| {
+                            pid1_log!(
+                                "nagi-init: release Login package admission failed ({error:?})"
+                            );
+                        })?;
+                    }
+                    owner
+                };
+                std::sync::Arc::new(package_owner)
+            };
             #[cfg(all(target_os = "linux", not(linux_dev_preview_smoke)))]
             if let Some(inputs) = catalog.as_ref() {
                 use nagi_system_service_launch::ArtifactPreflight as _;
@@ -9783,10 +10385,48 @@ impl InitBackend for UnconnectedBackend {
                             runtime.verify_continuing_admission()?;
                             Ok::<_, linux_c3_boot_launch::linux_c1_boot_recovery::BootIdentityRecoveryError>(runtime)
                         })();
+                        let mut login_finished = false;
                         match recovery {
-                            Ok(_runtime) => {
+                            Ok(runtime) => {
                                 pid1_log!("nagi-init: release Identity recovery and live C3 continuation verified");
-                                wait_in_pid1(wait_for_pid1_os_event);
+                                #[cfg(all(
+                                    linux_boot_owner_registration,
+                                    linux_task24_owner_co_location,
+                                    feature = "desktop-login"
+                                ))]
+                                let login = (|| {
+                                    let run =
+                                        _login_run.as_ref().ok_or(BackendError::Unavailable)?;
+                                    let login = linux_task24_endpoint_launch::VerifiedLoginChild::load_release(
+                                        &package_owner,
+                                        &persistence,
+                                    )?;
+                                    linux_task24_endpoint_launch::run_release_login(
+                                        &authenticated,
+                                        runtime,
+                                        &login,
+                                        run,
+                                        pending_identity
+                                            .as_ref()
+                                            .ok_or(BackendError::Unavailable)?,
+                                        &persistence,
+                                        &mut self
+                                            .release_identity_data
+                                            .as_mut()
+                                            .ok_or(BackendError::Unavailable)?
+                                            .storage,
+                                    )
+                                })();
+                                #[cfg(not(all(
+                                    linux_boot_owner_registration,
+                                    linux_task24_owner_co_location,
+                                    feature = "desktop-login"
+                                )))]
+                                let login = Err::<(), _>(BackendError::Unavailable);
+                                login_finished = login.is_ok();
+                                if let Err(error) = login {
+                                    pid1_log!("nagi-init: release Login stopped ({error:?})");
+                                }
                             }
                             Err(error) => {
                                 pid1_log!(
@@ -9800,6 +10440,11 @@ impl InitBackend for UnconnectedBackend {
                             );
                             BackendError::Unavailable
                         })?;
+
+                        if login_finished {
+                            pid1_log!("nagi-init: release Login Session finished");
+                            wait_in_pid1(wait_for_pid1_os_event);
+                        }
                         return Err(BackendError::IdentityRejected);
                     }
                     let authenticated = linux_c3_boot_launch::authenticate_boot_service(
@@ -10000,7 +10645,7 @@ mod linux_init_process_owner_candidate;
         target_arch = "x86_64",
         linux_task24_owner_co_location,
         feature = "desktop-login",
-        not(any(linux_dev_preview_smoke, nagi_release_build))
+        not(linux_dev_preview_smoke)
     ),
     all(test, target_os = "macos")
 ))]
@@ -10614,6 +11259,21 @@ mod process_lifecycle_tests {
     }
 
     type Table = ProcessLifecycle<FakeOs, &'static str, u32>;
+
+    struct TestLaunchLease {
+        process_instance: nagi_init_spawn_contract::SpawnedProcessIdentity,
+        record: u32,
+    }
+
+    impl pid1_owned_launch_lease::ExactChildLaunchLease<u32> for TestLaunchLease {
+        fn matches_spawn(
+            &self,
+            process_instance: &nagi_init_spawn_contract::SpawnedProcessIdentity,
+            record: &u32,
+        ) -> bool {
+            self.process_instance.same_instance(process_instance) && self.record == *record
+        }
+    }
 
     #[test]
     fn package_executable_shape_rejects_dynamic_and_wrong_arch_images() {
@@ -11356,6 +12016,62 @@ mod process_lifecycle_tests {
         assert_eq!(table.active_len(), 0);
     }
 
+    #[cfg(all(
+        nagi_release_build,
+        target_os = "linux",
+        target_arch = "x86_64",
+        linux_task24_owner_co_location,
+        feature = "desktop-login",
+        not(linux_dev_preview_smoke)
+    ))]
+    #[test]
+    fn release_surface_reap_waits_for_the_exact_quarantined_record() {
+        let mut table = Table::new(FakeOs {
+            children: [child(42, None)].into(),
+            ..FakeOs::default()
+        });
+        assert_eq!(
+            table.spawn(launch("files", true), || false, Ok, no_revoke),
+            Ok(42)
+        );
+        let entry = &mut table.children[0];
+        entry.endpoint_policy = ProcessEndpointPolicy::ApplicationSurfaceChannel;
+        let exact_reap_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        entry.application_surface_reap_signal = Some(exact_reap_signal.clone());
+        let owner = C3ApplicationProcessIdentity {
+            process_id: 42,
+            process_generation: entry.process_generation,
+            launch_record: 42,
+            exact_reap_signal,
+        };
+        let wrong_owner = C3ApplicationProcessIdentity {
+            process_id: owner.process_id,
+            process_generation: owner.process_generation.checked_add(1).unwrap(),
+            launch_record: owner.launch_record,
+            exact_reap_signal: owner.exact_reap_signal.clone(),
+        };
+        assert_eq!(
+            table.reap_application_surface_for_release(&wrong_owner, |_, _| panic!("stale owner")),
+            Err(BackendError::Revoked)
+        );
+        let mut revocations = 0;
+        let receipt = table
+            .reap_application_surface_for_release(&owner, |pid, record| {
+                assert_eq!((pid, *record), (42, 42));
+                assert!(owner.exact_reap_receipt().is_none());
+                revocations += 1;
+                if revocations == 1 {
+                    Err(BackendError::TransportFailure)
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap();
+        assert_eq!(revocations, 2);
+        assert_eq!(Some(receipt), owner.exact_reap_receipt());
+        assert_eq!(table.active_len(), 0);
+    }
+
     #[test]
     fn shutdown_quarantines_unreaped_child_until_poll_reaps_and_revokes() {
         let mut table = Table::new(FakeOs {
@@ -11368,6 +12084,9 @@ mod process_lifecycle_tests {
             table.spawn(launch("files", true), || false, Ok, no_revoke),
             Ok(42)
         );
+        let exact_reap_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        table.children[0].application_surface_reap_signal =
+            Some(std::sync::Arc::clone(&exact_reap_signal));
         assert!(table.live_record(42).is_some());
 
         let revoked = Rc::new(RefCell::new(Vec::new()));
@@ -11385,6 +12104,7 @@ mod process_lifecycle_tests {
         assert_eq!(table.quarantine.len(), 1);
         assert_eq!(table.quarantine[0].process_id, 42);
         assert_eq!(table.quarantine[0].record, Some(42));
+        assert!(!exact_reap_signal.load(std::sync::atomic::Ordering::Acquire));
         assert!(table.live_record(42).is_none());
         assert!(revoked.borrow().is_empty());
         assert!(!lifetime.borrow().dropped);
@@ -11397,6 +12117,7 @@ mod process_lifecycle_tests {
         ));
         assert_eq!(table.quarantine.len(), 1);
         assert_eq!(table.quarantine[0].record, Some(42));
+        assert!(!exact_reap_signal.load(std::sync::atomic::Ordering::Acquire));
         assert!(revoked.borrow().is_empty());
         assert!(!lifetime.borrow().dropped);
         assert_eq!(table.os.try_wait_calls, [42, 42, 42, 42]);
@@ -11411,13 +12132,82 @@ mod process_lifecycle_tests {
             }
             _ => panic!("running child must remain quarantined"),
         }
+
+        let mut fail_revoke = |pid: u32, record: &u32| {
+            assert_eq!(pid, *record);
+            Err(BackendError::TransportFailure)
+        };
+        assert!(matches!(
+            table.poll(&mut fail_revoke),
+            Err(BackendError::TransportFailure)
+        ));
+        assert_eq!(table.quarantine.len(), 1);
+        assert_eq!(table.quarantine[0].record, Some(42));
+        assert!(!exact_reap_signal.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!revoked.borrow().contains(&42));
+        assert!(!lifetime.borrow().dropped);
+
         assert!(matches!(table.poll(&mut revoke), Ok(None)));
         assert_eq!(*revoked.borrow(), [42]);
         assert_eq!(table.active_len(), 0);
+        assert!(exact_reap_signal.load(std::sync::atomic::Ordering::Acquire));
         assert!(table.live_record(42).is_none());
         assert!(lifetime.borrow().dropped);
         assert_eq!(table.os.try_wait_calls, [42, 42, 42, 42, 42]);
         assert_eq!(table.os.terminated, [42, 42]);
+    }
+
+    #[test]
+    fn application_surface_reap_signal_stays_pending_when_lease_retirement_is_unknown() {
+        let mut table: ProcessLifecycle<FakeOs, &'static str, u32, TestLaunchLease> =
+            ProcessLifecycle::new_with_launch_lease(FakeOs {
+                children: [child(43, None)].into(),
+                ..FakeOs::default()
+            });
+        assert_eq!(
+            table.spawn(launch("files", true), || false, Ok, no_revoke),
+            Ok(43)
+        );
+
+        let process_instance = nagi_init_spawn_contract::test_identity(43);
+        table.children[0].launch_lease = Some(pid1_owned_launch_lease::BoundLaunchLease {
+            process_instance: process_instance.clone(),
+            record: 43,
+            gate_disposition: pid1_owned_launch_lease::LaunchGateDisposition::Released,
+            lease: TestLaunchLease {
+                process_instance,
+                record: 43,
+            },
+        });
+        let exact_reap_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        table.children[0].application_surface_reap_signal =
+            Some(std::sync::Arc::clone(&exact_reap_signal));
+
+        let mut revoked = Vec::new();
+        let result = table.shutdown_with_launch_lease_inner(
+            |pid: u32, record: &u32| {
+                assert_eq!(pid, *record);
+                revoked.push(pid);
+                Ok(())
+            },
+            |lease, status| {
+                assert_eq!(lease.record, 43);
+                assert_eq!(status.signal, Some(9));
+                Err(BackendError::TransportFailure)
+            },
+        );
+
+        assert_eq!(result, Err(BackendError::TransportFailure));
+        assert_eq!(revoked, [43]);
+        assert_eq!(table.children.len(), 0);
+        assert_eq!(table.quarantine.len(), 1);
+        assert_eq!(table.quarantine[0].record, None);
+        assert_eq!(
+            table.quarantine[0].lease_retirement,
+            pid1_owned_launch_lease::LeaseRetirementState::Unknown
+        );
+        assert!(table.quarantine[0].launch_lease.is_some());
+        assert!(!exact_reap_signal.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[test]
@@ -11911,7 +12701,7 @@ mod process_lifecycle_tests {
 mod linux_process_resource_tests {
     use super::*;
     use std::io::{self, Read, Write};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd};
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -12028,9 +12818,11 @@ mod linux_process_resource_tests {
         const OWN_MARKER_OFFSET: usize = 1024;
         const FOREIGN_MARKER_OFFSET: usize = 1056;
         const FOREIGN_PROFILE_OFFSET: usize = 1088;
+        const SURFACE_READY_OFFSET: usize = 1280;
 
         let mut code = Vec::new();
         let mut failure_branches = Vec::new();
+        let mut failure_check = 0u32;
         let append_openat = |code: &mut Vec<u8>, path_offset: usize| {
             code.extend_from_slice(&[0xb8, 0x01, 0x01, 0x00, 0x00]); // mov eax, SYS_openat
             code.extend_from_slice(&[0xbf, 0x9c, 0xff, 0xff, 0xff]); // mov edi, AT_FDCWD
@@ -12039,6 +12831,11 @@ mod linux_process_resource_tests {
             code.extend_from_slice(&[0x31, 0xd2, 0x0f, 0x05]); // O_RDONLY; syscall
         };
         let mut append_failure_branch = |code: &mut Vec<u8>, condition: u8| {
+            failure_check += 1;
+            // Preserve the failing check number for the parent-side EOF
+            // diagnostic. MOV leaves the preceding comparison flags intact.
+            code.extend_from_slice(&[0x41, 0xbc]); // mov r12d, immediate
+            code.extend_from_slice(&failure_check.to_le_bytes());
             code.extend_from_slice(&[0x0f, condition]);
             failure_branches.push(code.len());
             code.extend_from_slice(&[0; 4]); // patched to the common failure exit
@@ -12093,11 +12890,27 @@ mod linux_process_resource_tests {
         code.extend_from_slice(&[0x83, 0xf8, 0xfe]); // cmp eax, -ENOENT
         append_failure_branch(&mut code, 0x85); // jne fail
 
+        code.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]); // SYS_write
+        code.extend_from_slice(&[0xbf, 0x03, 0x00, 0x00, 0x00]); // fd 3
+        code.push(0xbe); // surface-ready marker
+        code.extend_from_slice(&((0x400000 + SURFACE_READY_OFFSET) as u32).to_le_bytes());
+        code.extend_from_slice(&[0xba, 0x08, 0x00, 0x00, 0x00, 0x0f, 0x05]); // write 8
+        code.extend_from_slice(&[0x83, 0xf8, 0x08]); // cmp eax, 8
+        append_failure_branch(&mut code, 0x85); // jne fail
+        code.extend_from_slice(&[0xb8, 0x00, 0x00, 0x00, 0x00]); // SYS_read
+        code.extend_from_slice(&[0xbf, 0x03, 0x00, 0x00, 0x00]); // fd 3
+        code.extend_from_slice(&[0x48, 0x89, 0xe6]); // rsi = rsp
+        code.extend_from_slice(&[0xba, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05]); // read 1
+        code.extend_from_slice(&[0x83, 0xf8, 0x01]); // cmp eax, 1
+        append_failure_branch(&mut code, 0x85); // jne fail
+        code.extend_from_slice(&[0x80, 0x3c, 0x24, b'Q']); // require parent release byte
+        append_failure_branch(&mut code, 0x85); // jne fail
+
         code.extend_from_slice(&[0xb8, 0x3c, 0x00, 0x00, 0x00]); // mov eax, SYS_exit
         code.extend_from_slice(&[0x31, 0xff, 0x0f, 0x05]); // exit 0
         let failure_offset = code.len();
         code.extend_from_slice(&[0xb8, 0x3c, 0x00, 0x00, 0x00]); // mov eax, SYS_exit
-        code.extend_from_slice(&[0xbf, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05]); // exit 1
+        code.extend_from_slice(&[0x44, 0x89, 0xe7, 0x0f, 0x05]); // exit with failed check number
         for displacement_offset in failure_branches {
             let next_instruction = displacement_offset + 4;
             let displacement = i32::try_from(failure_offset)
@@ -12112,7 +12925,8 @@ mod linux_process_resource_tests {
         assert!(code.len() < OWN_MARKER_OFFSET - 120);
         assert!(OWN_MARKER_OFFSET + b"/data/own.marker\0".len() <= FOREIGN_MARKER_OFFSET);
         assert!(FOREIGN_MARKER_OFFSET + b"/data/foreign.marker\0".len() <= FOREIGN_PROFILE_OFFSET);
-        assert!(FOREIGN_PROFILE_OFFSET + foreign_profile_bytes.len() < IMAGE_BYTES);
+        assert!(FOREIGN_PROFILE_OFFSET + foreign_profile_bytes.len() < SURFACE_READY_OFFSET);
+        assert!(SURFACE_READY_OFFSET + b"APPREADY".len() < IMAGE_BYTES);
 
         let mut image = process_lifecycle_tests::synthetic_static_elf().to_vec();
         image.resize(IMAGE_BYTES, 0);
@@ -12126,6 +12940,8 @@ mod linux_process_resource_tests {
         image[FOREIGN_PROFILE_OFFSET..FOREIGN_PROFILE_OFFSET + foreign_profile_bytes.len()]
             .copy_from_slice(foreign_profile_bytes);
         image[FOREIGN_PROFILE_OFFSET + foreign_profile_bytes.len()] = 0;
+        image[SURFACE_READY_OFFSET..SURFACE_READY_OFFSET + b"APPREADY".len()]
+            .copy_from_slice(b"APPREADY");
         image
     }
 
@@ -12718,6 +13534,16 @@ mod linux_process_resource_tests {
         let data_root = std::fs::File::open(&root).expect("open selected Data root fixture");
         let data_root_fd = data_root.as_raw_fd();
         assert!(data_root_fd > 2);
+        // The child reuses fd 3 for its authorized surface stream after
+        // closing inherited descriptors. Probe the original Data directory
+        // through a high, dedicated descriptor so that socket reuse at fd 3
+        // cannot look like the Data-root descriptor leaked into the app.
+        const DATA_ROOT_PROBE_FD_MIN: i32 = 256;
+        let data_root_probe_raw_fd =
+            unsafe { libc::fcntl(data_root_fd, libc::F_DUPFD_CLOEXEC, DATA_ROOT_PROBE_FD_MIN) };
+        assert!(data_root_probe_raw_fd >= DATA_ROOT_PROBE_FD_MIN);
+        let data_root_probe = unsafe { std::fs::File::from_raw_fd(data_root_probe_raw_fd) };
+        let data_root_probe_fd = data_root_probe.as_raw_fd();
         let data_root_flags = unsafe { libc::fcntl(data_root_fd, libc::F_GETFD) };
         assert!(data_root_flags >= 0);
         assert_eq!(
@@ -12730,6 +13556,19 @@ mod linux_process_resource_tests {
             },
             0,
             "make the PID-1 Data ancestor descriptor intentionally inheritable"
+        );
+        let data_root_probe_flags = unsafe { libc::fcntl(data_root_probe_fd, libc::F_GETFD) };
+        assert!(data_root_probe_flags >= 0);
+        assert_eq!(
+            unsafe {
+                libc::fcntl(
+                    data_root_probe_fd,
+                    libc::F_SETFD,
+                    data_root_probe_flags & !libc::FD_CLOEXEC,
+                )
+            },
+            0,
+            "make the dedicated high Data-root probe intentionally inheritable"
         );
         let mount_id = rustix::fs::statx(
             &data_root,
@@ -12867,7 +13706,7 @@ mod linux_process_resource_tests {
             foreign_root.join("foreign.marker").to_str().unwrap(),
             [
                 own_directory_fd,
-                data_root_fd,
+                data_root_probe_fd,
                 pid1_only_fd,
                 linux_x86_64_process::APP_ISOLATION_TEST_FD_CANDIDATES[0],
                 linux_x86_64_process::APP_ISOLATION_TEST_FD_CANDIDATES[1],
@@ -12884,14 +13723,14 @@ mod linux_process_resource_tests {
             optional_namespace_identity(std::path::Path::new("/proc/self/ns/user"))
                 .expect("read parent user namespace identity when supported");
         let mut table = ProcessLifecycle::new(linux_x86_64_process::LinuxProcessOs);
-        let process_id = table
-            .spawn_authorized(
+        let handoff = table
+            .spawn_authorized_application_surface(
                 ProcessLaunch {
                     service: "app-profile-isolation-test",
                     executable: ExecutablePayload::from_package_executable(&executable).unwrap(),
                     arguments: &[],
                     execution_identity: LinuxExecutionIdentity::APP_FILES,
-                    endpoint_policy: ProcessEndpointPolicy::Disabled,
+                    endpoint_policy: ProcessEndpointPolicy::ApplicationSurfaceChannel,
                     filesystem_policy: ProcessFilesystemPolicy::Application(storage),
                     required: true,
                     release_wait_budget: TEST_RELEASE_BUDGET,
@@ -12938,7 +13777,30 @@ mod linux_process_resource_tests {
                 },
                 no_revoke,
             )
-            .expect("spawn app behind its per-app filesystem root");
+            .expect("spawn app and transfer its C3-owned surface channel");
+
+        let (owner, pidfd, mut surface_channel) = handoff.into_parts();
+        let process_id = owner.process_id();
+        assert_eq!(owner.process_generation().get(), 1);
+        assert_eq!(owner.launch_record(), &TEST_RECORD);
+        assert_eq!(owner.exact_reap_receipt(), None);
+        assert_eq!(pidfd.process_id(), process_id);
+        let peer = peer_credentials(surface_channel.as_raw_fd()).unwrap();
+        assert_eq!(peer.process_id as u32, process_id);
+        assert_eq!(peer.uid, LinuxExecutionIdentity::APP_FILES.uid);
+        assert_eq!(peer.gid, LinuxExecutionIdentity::APP_FILES.gid);
+        let mut surface_ready = [0u8; 8];
+        if let Err(error) = surface_channel.read_exact(&mut surface_ready) {
+            let (exit_code, signal) = match wait_for_exit(&mut table, process_id) {
+                LifecycleEvent::ServiceExited { status, .. } => (status.exit_code, status.signal),
+                _ => (None, None),
+            };
+            panic!(
+                "app isolation probe closed before SurfaceReady: {error}; failed_check={exit_code:?}; signal={signal:?}"
+            );
+        }
+        assert_eq!(&surface_ready, b"APPREADY");
+        surface_channel.write_all(b"Q").unwrap();
 
         assert!(matches!(
             wait_for_exit(&mut table, process_id),
@@ -12951,6 +13813,20 @@ mod linux_process_resource_tests {
                 required: true,
             }
         ));
+        assert_eq!(
+            owner.exact_reap_receipt(),
+            Some(C3ApplicationExactReapReceipt {
+                process_id,
+                process_generation: owner.process_generation(),
+                launch_record: TEST_RECORD,
+            }),
+            "C3 publishes the exact owner receipt only after its reaper completes cleanup",
+        );
+        assert_eq!(
+            table.terminate_exact_application_surface(&owner, no_revoke),
+            Err(BackendError::Revoked),
+            "a reaped app generation cannot be selected for a later child",
+        );
         assert_eq!(table.active_len(), 0);
         for inherited_fd in [data_root_fd, pid1_only_fd] {
             assert!(
@@ -13128,6 +14004,23 @@ mod linux_process_resource_tests {
     }
 
     #[test]
+    fn app_surface_channel_rejects_a_root_without_authorized_app_storage() {
+        let executable = process_lifecycle_tests::synthetic_static_elf();
+        let mut os = linux_x86_64_process::LinuxProcessOs;
+        let error = os
+            .prepare(
+                ExecutablePayload::from_package_executable(&executable).unwrap(),
+                &[],
+                LinuxExecutionIdentity::APP_FILES,
+                ProcessEndpointPolicy::ApplicationSurfaceChannel,
+                ProcessFilesystemPolicy::PrivateTmpfs,
+            )
+            .err()
+            .expect("app surface channels require a C1-authorized app root");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
     fn exec_failure_reaps_child_and_closes_unhanded_pidfd_and_endpoint() {
         let _idle_reaper = IdleReaperGuard::start();
         let untracked_child = spawn_untracked_child_fixture();
@@ -13260,6 +14153,49 @@ mod tests {
         assert_ne!(
             LinuxExecutionIdentity::APP_NOTES,
             LinuxExecutionIdentity::DEV_NOTES_DESKTOP
+        );
+    }
+
+    #[test]
+    fn settings_and_calendar_use_unique_nonroot_product_identities() {
+        let settings_app = nagi_model::AppId::from_identifier(b"org.nagi.settings");
+        let calendar_app = nagi_model::AppId::from_identifier(b"org.nagi.calendar");
+        let settings = LinuxExecutionIdentity::APP_SETTINGS;
+        let calendar = LinuxExecutionIdentity::APP_CALENDAR;
+
+        assert_eq!(
+            LinuxExecutionIdentity::for_application(settings_app),
+            Some(settings)
+        );
+        assert_eq!(
+            LinuxExecutionIdentity::for_application(calendar_app),
+            Some(calendar)
+        );
+        assert_eq!((settings.uid, settings.gid), (65_530, 65_530));
+        assert_eq!((calendar.uid, calendar.gid), (65_529, 65_529));
+
+        let product_and_service_identities = [
+            LinuxExecutionIdentity::APP_NOTES,
+            LinuxExecutionIdentity::APP_FILES,
+            settings,
+            calendar,
+            LinuxExecutionIdentity::DEV_NOTES_DESKTOP,
+            LinuxExecutionIdentity::DEV_SERVICE,
+        ];
+        for (index, identity) in product_and_service_identities.iter().enumerate() {
+            assert_ne!(identity.uid, 0);
+            assert_ne!(identity.gid, 0);
+            for other in product_and_service_identities.iter().skip(index + 1) {
+                assert_ne!(identity.uid, other.uid);
+                assert_ne!(identity.gid, other.gid);
+            }
+        }
+        assert_eq!(
+            LinuxExecutionIdentity::for_application(nagi_model::AppId::from_identifier(
+                b"com.nagi.settings"
+            )),
+            None,
+            "only the canonical product AppId receives this identity",
         );
     }
 
