@@ -314,7 +314,10 @@ jobs:
               --exact \
               linux_data::tests::notes_reservation_returns_stable_private_app_process_root \
               linux_data::tests::settings_and_calendar_roots_are_separate_and_reopen_with_exact_bindings \
-              linux_data::tests::settings_and_calendar_roots_resume_trusted_interrupted_reservations
+              linux_data::tests::settings_and_calendar_roots_resume_trusted_interrupted_reservations \
+              linux_data::tests::files_reservation_pins_the_original_root_identity \
+              linux_data::tests::files_reservation_migrates_legacy_device_binding_to_stable_data_identity \
+              linux_data::tests::files_root_does_not_reassign_nonempty_legacy_storage
           CARGO_NET_OFFLINE=false cargo +nightly-2025-08-01 --config net.offline=false -Z unstable-options test \
             --manifest-path crates/nagi-profile-volume-owner/Cargo.toml \
             --lockfile-path "$owner_lock" --locked --target x86_64-unknown-linux-gnu --doc
