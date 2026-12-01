@@ -145,6 +145,18 @@ impl ReleaseLoginChildLiveness {
         self.0 = self.0 && check();
         self.0
     }
+
+    pub(super) fn publish_if_live<E>(
+        &mut self,
+        check: impl FnOnce() -> bool,
+        denied: E,
+        publish: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        if !self.observe(check) {
+            return Err(denied);
+        }
+        publish()
+    }
 }
 
 #[cfg(test)]
@@ -173,6 +185,21 @@ mod tests {
         assert!(live.observe(|| true));
         assert!(!live.observe(|| false));
         assert!(!live.observe(|| panic!("the empty reaper must not restore liveness")));
+    }
+
+    #[test]
+    fn release_ready_is_not_published_when_login_exits_during_the_handshake() {
+        let mut live = ReleaseLoginChildLiveness::new();
+        assert!(live.observe(|| true));
+        assert_eq!(
+            live.publish_if_live(
+                || false,
+                TestDenial::Unavailable,
+                || { panic!("READY must not be published after Login exit") }
+            ),
+            Err(TestDenial::Unavailable)
+        );
+        assert!(!live.observe(|| panic!("Desktop must not restore Login liveness")));
     }
 
     #[test]

@@ -917,6 +917,11 @@ pub(super) fn run_release_login(
         ) {
             Ok(attached) => {
                 let desktop = (|| {
+                    let mut login_live =
+                        super::task24_login_cancellation::ReleaseLoginChildLiveness::new();
+                    if !login_live.observe(|| attached.child.is_current()) {
+                        return Err(BackendError::Revoked);
+                    }
                     authority
                         .reset_login_failures()
                         .map_err(|_| BackendError::Unavailable)?;
@@ -927,8 +932,17 @@ pub(super) fn run_release_login(
                             run,
                             identity_listener,
                             || {
-                                super::publish_lifecycle_ready(&mut lifecycle_ready)
-                                    .map_err(|_| PeerDenial::Unavailable)
+                                // The Identity handshake can outlive Login. Check the
+                                // retained pidfd inside the final readiness callback,
+                                // without re-entering lifecycle or Supervisor gates.
+                                login_live.publish_if_live(
+                                    || attached.child.pidfd_is_live(),
+                                    PeerDenial::NotLive,
+                                    || {
+                                        super::publish_lifecycle_ready(&mut lifecycle_ready)
+                                            .map_err(|_| PeerDenial::Unavailable)
+                                    },
+                                )
                             },
                         )
                         .map_err(|error| {
@@ -938,8 +952,9 @@ pub(super) fn run_release_login(
                             BackendError::IdentityRejected
                         })?;
                     }
-                    let mut login_live =
-                        super::task24_login_cancellation::ReleaseLoginChildLiveness::new();
+                    if !login_live.observe(|| attached.child.is_current()) {
+                        return Err(BackendError::Revoked);
+                    }
                     super::linux_release_desktop::run(
                         &mut console,
                         boot,
@@ -951,7 +966,8 @@ pub(super) fn run_release_login(
                         locale,
                         || {
                             login_live.observe(|| {
-                                lifecycle.active_len() == 1
+                                attached.child.is_current()
+                                    && lifecycle.active_len() == 1
                                     && matches!(
                                         lifecycle.poll_with_launch_lease(
                                             revoke_login_record,
@@ -1602,10 +1618,42 @@ pub(super) fn run_owner_login(
     })
 }
 
+#[cfg(all(nagi_release_build, linux_task24_initial_login_runtime))]
+struct RetainedLoginChild {
+    pidfd: nagi_init_spawn_contract::SpawnedProcessPidfd,
+    record: LaunchRecord,
+}
+
+#[cfg(all(nagi_release_build, linux_task24_initial_login_runtime))]
+impl RetainedLoginChild {
+    fn pidfd_is_live(&self) -> bool {
+        if self.pidfd.process_id() != self.record.process_id {
+            return false;
+        }
+        let Ok(fd) = self.pidfd.as_raw_fd() else {
+            return false;
+        };
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: the retained pidfd stays open for this nonblocking poll.
+        unsafe { libc::poll(&mut descriptor, 1, 0) == 0 }
+    }
+
+    fn is_current(&self) -> bool {
+        crate::supervisor::resolve(self.record.process_id) == Some(self.record)
+            && self.pidfd_is_live()
+    }
+}
+
 #[cfg(linux_task24_initial_login_runtime)]
 pub(super) struct AttachedLogin {
     lease: SessionLease,
     control: std::os::unix::net::UnixStream,
+    #[cfg(nagi_release_build)]
+    child: RetainedLoginChild,
 }
 
 #[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
@@ -1749,6 +1797,8 @@ pub(super) fn start_verified_login(
     deadline: Instant,
 ) -> Result<AttachedLogin, PeerDenial> {
     let mut input_channel = None;
+    #[cfg(nagi_release_build)]
+    let mut retained_child = None;
     let result = C2InitialLogin {
         directory: &owners.run.directory,
         start_login_child: Some(|deadline| {
@@ -1758,7 +1808,14 @@ pub(super) fn start_verified_login(
                 package,
                 route,
                 owners,
-                |channel| {
+                |channel, _pidfd, _record| {
+                    #[cfg(nagi_release_build)]
+                    {
+                        retained_child = Some(RetainedLoginChild {
+                            pidfd: _pidfd,
+                            record: _record,
+                        });
+                    }
                     let stream = input_channel.insert(channel);
                     use super::linux_owner_registration_console::UnlockSubmissionError;
                     submit(stream).map_err(|error| match error {
@@ -1781,6 +1838,8 @@ pub(super) fn start_verified_login(
         Ok(session) => Ok(AttachedLogin {
             lease: session,
             control: input_channel.ok_or(PeerDenial::RequestOutcomeUnknown)?,
+            #[cfg(nagi_release_build)]
+            child: retained_child.ok_or(PeerDenial::RequestOutcomeUnknown)?,
         }),
         Err(error) => {
             // Preserve the admission failure even if bounded cleanup has
@@ -1915,7 +1974,11 @@ fn start_and_borrow<'slot>(
     package: &VerifiedLoginChild<'_>,
     route: &BootInitialLoginRoute,
     owners: &EndpointOwners<'_>,
-    receive_control: impl FnOnce(std::os::unix::net::UnixStream) -> Result<(), LoginStartError>,
+    receive_control: impl FnOnce(
+        std::os::unix::net::UnixStream,
+        nagi_init_spawn_contract::SpawnedProcessPidfd,
+        LaunchRecord,
+    ) -> Result<(), LoginStartError>,
     deadline: Instant,
 ) -> Result<&'slot LoginLease, LoginStartError> {
     let release_wait_budget = deadline.saturating_duration_since(Instant::now());
@@ -2088,7 +2151,7 @@ fn start_and_borrow<'slot>(
     }
     #[cfg(not(nagi_release_build))]
     super::log_pid1_stderr(format_args!("NAGI_DEV_TASK24_CHILD_BROKER_CONNECTED"));
-    receive_control(channel)?;
+    receive_control(channel, owner_channel.pidfd, record)?;
     lifecycle
         .borrow_current_launch_lease(&proof, record)
         .map_err(LoginStartError::from)
