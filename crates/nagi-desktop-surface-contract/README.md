@@ -121,6 +121,9 @@ worker path revokes the lease before returning the server. Once the worker has
 returned, call `revoke()` explicitly, then wait for C3's exact reap and call
 `confirm_exact_reap` with the same owner binding. If cancellation fails or the
 worker does not return, do not treat the child as reaped or retire its lease.
+`SurfaceServer::presented_frame()` returns `None` as soon as the shared channel
+is cancelled, even before explicit lease revocation; the lease lifecycle and
+exact-reap retirement gate remain unchanged.
 The cancel handle only interrupts I/O; it carries no owner authority, does not
 confirm process termination, and does not replace exact-reap confirmation. A
 malformed event or peer close also poisons and closes the channel, hides the

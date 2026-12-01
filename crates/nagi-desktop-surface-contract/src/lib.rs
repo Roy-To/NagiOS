@@ -938,8 +938,14 @@ impl SurfaceServer {
         self.assignment
     }
 
+    /// Return the last committed frame only while the shared channel remains
+    /// live. Cancellation hides it immediately, before lease revocation.
     pub fn presented_frame(&self) -> Option<&SurfaceFrame> {
-        self.lease.presented_frame()
+        if self.channel.is_poisoned() {
+            None
+        } else {
+            self.lease.presented_frame()
+        }
     }
 
     pub fn focus(&mut self, focus_generation: u64) -> Result<(), SurfaceServerError> {
@@ -1979,6 +1985,11 @@ mod tests {
 
         server.initialize().unwrap();
         client.initialize().unwrap();
+        client.present_frame(1, 1, &[0x5a; 4]).unwrap();
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(true));
+        assert_eq!(server.presented_frame().unwrap().pixels, [0x5a; 4]);
         let cancel = server.io_cancel_handle().unwrap();
         let (started_tx, started_rx) = mpsc::channel();
         let (result_tx, result_rx) = mpsc::sync_channel(1);
@@ -2002,6 +2013,57 @@ mod tests {
         assert!(server.presented_frame().is_none());
         // The cancel handle only interrupts I/O. The owner still performs the
         // explicit revoke before exact-reap retirement.
+        server.revoke().unwrap();
+        server.confirm_exact_reap(&owner).unwrap();
+        assert_eq!(server.state(), SurfaceLeaseState::Retired);
+    }
+
+    #[test]
+    fn owner_cancel_hides_committed_frame_before_lease_revocation() {
+        let (desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        let config = route_config();
+        let ready = assignment();
+        let owner = owner();
+        let mut server = SurfaceServer::new(desktop_stream, owner.clone(), config, ready).unwrap();
+        let mut client = SurfaceClient::new(app_stream, config);
+
+        server.initialize().unwrap();
+        client.initialize().unwrap();
+        client.present_frame(1, 1, &[0x5a; 4]).unwrap();
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(true));
+        assert_eq!(server.presented_frame().unwrap().pixels, [0x5a; 4]);
+
+        let cancel = server.io_cancel_handle().unwrap();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel(1);
+        let (result_tx, result_rx) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            let frame_hidden = server.presented_frame().is_none();
+            let lease_state_before_revoke = server.state();
+            let result = server.receive_frame();
+            result_tx
+                .send((server, frame_hidden, lease_state_before_revoke, result))
+                .unwrap();
+        });
+
+        ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        cancel.cancel_pending_io().unwrap();
+        resume_tx.send(()).unwrap();
+        let (mut server, frame_hidden, lease_state_before_revoke, result) =
+            result_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        worker.join().unwrap();
+
+        assert!(frame_hidden);
+        // Cancellation hides the server view immediately but does not fake a
+        // lifecycle transition or weaken the exact-reap retirement gate.
+        assert_eq!(lease_state_before_revoke, SurfaceLeaseState::Active);
+        assert!(matches!(result, Err(SurfaceServerError::ChannelPoisoned)));
+        assert_eq!(server.state(), SurfaceLeaseState::RevokedAwaitingExactReap);
+        assert!(server.presented_frame().is_none());
         server.revoke().unwrap();
         server.confirm_exact_reap(&owner).unwrap();
         assert_eq!(server.state(), SurfaceLeaseState::Retired);
