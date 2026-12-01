@@ -967,19 +967,26 @@ pub(super) fn run_release_login(
                     })
                     .is_ok()
                     && !run.instances.has_unresolved_cleanup().unwrap_or(true);
-                if cleaned && desktop.is_ok() {
-                    return Ok(());
+                if cleaned
+                    && authority.end_release_session(attached.lease).is_ok()
+                    && storage.end().is_ok()
+                {
+                    return desktop;
                 }
                 super::wait_in_pid1(move || {
                     let _retained = (&attached, &authority, &lifecycle);
                     super::wait_for_pid1_os_event();
                 });
             }
-            Err(PeerDenial::AccountRejected | PeerDenial::AccountThrottled) => {
+            Err(error @ (PeerDenial::AccountRejected | PeerDenial::AccountThrottled)) => {
                 let failures = authority
                     .login_failures()
                     .map_err(|_| BackendError::Unavailable)?;
-                unlock.resume_throttle(failures);
+                if matches!(error, PeerDenial::AccountThrottled) {
+                    unlock.resume_throttle(failures);
+                } else {
+                    unlock.rejected(failures);
+                }
                 console
                     .present_unlock(&unlock)
                     .map_err(|_| BackendError::Unavailable)?;

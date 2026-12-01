@@ -1,16 +1,16 @@
 //! Product Desktop launch uses the C1 session, installed package and C3 child.
 
 use super::linux_c3_boot_launch::AuthenticatedBootService;
-use super::linux_desktop_surface_entry::C2DesktopSession;
+use super::linux_desktop_surface_entry::{C2DesktopSession, C2DesktopSurfaceReaper};
 use super::linux_owner_registration_console::BootOwnerConsole;
 use super::linux_task24_endpoint_launch::{revoke_login_record, BootLoginIssuer};
 use super::linux_x86_64_process::LinuxProcessOs;
-use super::{spawn_with_supervisor, BackendError, ProcessLifecycle};
+use super::{spawn_with_supervisor, BackendError, C3ApplicationProcessIdentity, ProcessLifecycle};
 use crate::desktop_shell_model::{AppId, ShellAction, ShellModel};
 use crate::profile_volume_notes_owner::AppStorageOwners;
 use libnagi::launch::{LaunchPlacement, LaunchRecord};
 use nagi_desktop_surface_contract::{
-    InputSecurityMode, SurfaceFrame, SurfaceInputKind, SurfaceServer,
+    InputSecurityMode, SurfaceFrame, SurfaceInputKind, SurfaceServer, SurfaceServerError,
 };
 use nagi_init_package_provider::package_trust::{
     InstalledPackageBlobStore, PackageSecurityProvider, PackageServiceSessionOwner,
@@ -65,13 +65,7 @@ pub(super) fn run(
                     .present(|painter| model.render(painter))
                     .map_err(|_| BackendError::Unavailable)?;
             }
-            ShellAction::Logout => {
-                authority
-                    .end_release_session(login_lease)
-                    .map_err(|_| BackendError::Unavailable)?;
-                storage.end().map_err(|_| BackendError::Unavailable)?;
-                return Ok(());
-            }
+            ShellAction::Logout => return Ok(()),
             ShellAction::Launch(app) => {
                 placement_id = placement_id
                     .checked_add(1)
@@ -198,7 +192,7 @@ fn launch(
             return Err(BackendError::TransportFailure);
         }
     };
-    let surface = match desktop.attach_application_surface(
+    let mut surface = match desktop.attach_application_surface(
         owner,
         pidfd,
         stream,
@@ -212,6 +206,7 @@ fn launch(
             return Err(BackendError::IdentityRejected);
         }
     };
+    let initialized = surface.initialize().is_ok();
     let (server, mut reaper) = match surface.into_io_worker_parts() {
         Ok(parts) => parts,
         Err((mut surface, _)) => {
@@ -223,10 +218,19 @@ fn launch(
             return Err(BackendError::TransportFailure);
         }
     };
+    if !initialized {
+        let mut server = server;
+        if reaper.cancel_pending_io().is_err()
+            || retire_surface(children, &mut reaper, &mut server).is_err()
+        {
+            fence(children, (reaper, server));
+        }
+        return Err(BackendError::TransportFailure);
+    }
     let (input_tx, inputs) = mpsc::sync_channel(16);
     let (frames, frame_rx) = mpsc::sync_channel(1);
     let (returned, returned_rx) = mpsc::sync_channel(1);
-    if std::thread::Builder::new()
+    let worker = match std::thread::Builder::new()
         .name("nagi-app-surface".into())
         .spawn(move || {
             let _ = returned.send(surface_worker(
@@ -236,12 +240,13 @@ fn launch(
                 inputs,
                 frames,
             ));
-        })
-        .is_err()
-    {
-        let _ = reaper.cancel_pending_io();
-        fence(children, reaper);
-    }
+        }) {
+        Ok(worker) => worker,
+        Err(_) => {
+            let _ = reaper.cancel_pending_io();
+            fence(children, reaper);
+        }
+    };
     let first_frame_deadline = Instant::now() + Duration::from_secs(3);
     let mut rendered = false;
     let mut worker_return = None;
@@ -295,17 +300,39 @@ fn launch(
         )
     });
     if reaper.cancel_pending_io().is_err() {
-        fence(children, (reaper, worker_return));
+        fence(children, (reaper, worker_return, worker));
     }
     drop(input_tx);
-    let mut server =
+    let (mut server, outcome) =
         match worker_return.or_else(|| returned_rx.recv_timeout(Duration::from_secs(2)).ok()) {
-            Some(server) => server,
-            None => fence(children, reaper),
+            Some(result) => result,
+            None => fence(children, (reaper, worker)),
         };
-    if reaper
+    if worker.join().is_err() {
+        fence(children, (reaper, server));
+    }
+    if retire_surface(children, &mut reaper, &mut server).is_err() {
+        fence(children, (reaper, server));
+    }
+    outcome?;
+    if rendered {
+        Ok(())
+    } else {
+        Err(BackendError::Unavailable)
+    }
+}
+
+fn retire_surface(
+    children: &mut AppLifecycle,
+    reaper: &mut C2DesktopSurfaceReaper<
+        C3ApplicationProcessIdentity<LaunchRecord>,
+        nagi_init_spawn_contract::SpawnedProcessPidfd,
+    >,
+    server: &mut SurfaceServer,
+) -> Result<(), BackendError> {
+    reaper
         .retire_after_worker(
-            &mut server,
+            server,
             |owner, revoke| {
                 revoke()?;
                 if owner.exact_reap_receipt().is_none() {
@@ -318,11 +345,7 @@ fn launch(
             },
             |_| BackendError::TransportFailure,
         )
-        .is_err()
-    {
-        fence(children, (reaper, server));
-    }
-    Ok(())
+        .map_err(|_| BackendError::TransportFailure)
 }
 
 fn fence<T, U>(owner: T, retained: U) -> ! {
@@ -341,57 +364,62 @@ fn surface_worker(
     session: &nagi_identity_session::SessionLeaseRevalidationHandle,
     input: Receiver<SurfaceInputKind>,
     frames: SyncSender<SurfaceFrame>,
-) -> SurfaceServer {
-    if session.check_live().is_err() || server.initialize().is_err() || server.focus(1).is_err() {
-        return server;
-    }
-    while session.check_live().is_ok() {
-        match input.try_recv() {
-            Ok(event)
-                if server
-                    .dispatch_input(InputSecurityMode::Ordinary, event)
-                    .is_err() =>
-            {
-                break
-            }
-            Ok(_) | Err(mpsc::TryRecvError::Empty) => {}
-            Err(mpsc::TryRecvError::Disconnected) => break,
+) -> (SurfaceServer, Result<(), BackendError>) {
+    let outcome = (|| {
+        if session.check_live().is_err() {
+            return Err(BackendError::Revoked);
         }
-        let mut fd = libc::pollfd {
-            fd: observer.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // The worker owns an open duplicate for polling only. All protocol
-        // reads and writes remain with SurfaceServer.
-        let observed = unsafe { libc::poll(&mut fd, 1, 10) };
-        if observed < 0 || fd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
-            break;
-        }
-        if observed > 0 {
-            match server.receive_frame() {
-                Ok(Some(true)) => {
-                    if session.check_live().is_err() {
-                        break;
+        server
+            .focus(1)
+            .map_err(|_| BackendError::TransportFailure)?;
+        while session.check_live().is_ok() {
+            match input.try_recv() {
+                Ok(event) => match server.dispatch_input(InputSecurityMode::Ordinary, event) {
+                    Ok(_) => {}
+                    Err(SurfaceServerError::ChannelPoisoned | SurfaceServerError::PeerClosed) => {
+                        break
                     }
-                    if let Some(frame) = server.presented_frame() {
-                        let frame = SurfaceFrame {
-                            frame_id: frame.frame_id,
-                            width: frame.width,
-                            height: frame.height,
-                            pixels: frame.pixels.clone(),
-                        };
-                        if let Err(mpsc::TrySendError::Disconnected(_)) = frames.try_send(frame) {
+                    Err(_) => return Err(BackendError::TransportFailure),
+                },
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+            let mut fd = libc::pollfd {
+                fd: observer.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // The worker owns an open duplicate for polling only. All protocol
+            // reads and writes remain with SurfaceServer.
+            let observed = unsafe { libc::poll(&mut fd, 1, 10) };
+            if observed < 0 || fd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+                return Err(BackendError::TransportFailure);
+            }
+            if observed > 0 {
+                match server.receive_frame() {
+                    Ok(Some(true)) => {
+                        if session.check_live().is_err() {
                             break;
                         }
+                        if let Some(frame) = server.presented_frame() {
+                            if let Err(mpsc::TrySendError::Disconnected(_)) =
+                                frames.try_send(frame.clone())
+                            {
+                                break;
+                            }
+                        }
                     }
+                    Ok(_) => {}
+                    Err(SurfaceServerError::ChannelPoisoned | SurfaceServerError::PeerClosed) => {
+                        break
+                    }
+                    Err(_) => return Err(BackendError::TransportFailure),
                 }
-                Ok(_) => {}
-                Err(_) => break,
             }
         }
-    }
-    server
+        Ok(())
+    })();
+    (server, outcome)
 }
 
 fn present_frame(console: &mut BootOwnerConsole, frame: &SurfaceFrame) -> std::io::Result<()> {

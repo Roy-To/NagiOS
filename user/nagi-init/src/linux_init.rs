@@ -10182,6 +10182,7 @@ impl InitBackend for UnconnectedBackend {
                             runtime.verify_continuing_admission()?;
                             Ok::<_, linux_c3_boot_launch::linux_c1_boot_recovery::BootIdentityRecoveryError>(runtime)
                         })();
+                        let mut login_finished = false;
                         match recovery {
                             Ok(runtime) => {
                                 pid1_log!("nagi-init: release Identity recovery and live C3 continuation verified");
@@ -10216,6 +10217,7 @@ impl InitBackend for UnconnectedBackend {
                                     feature = "desktop-login"
                                 )))]
                                 let login = Err::<(), _>(BackendError::Unavailable);
+                                login_finished = login.is_ok();
                                 if let Err(error) = login {
                                     pid1_log!("nagi-init: release Login stopped ({error:?})");
                                 }
@@ -10232,6 +10234,11 @@ impl InitBackend for UnconnectedBackend {
                             );
                             BackendError::Unavailable
                         })?;
+
+                        if login_finished {
+                            pid1_log!("nagi-init: release Login Session finished");
+                            wait_in_pid1(wait_for_pid1_os_event);
+                        }
                         return Err(BackendError::IdentityRejected);
                     }
                     let authenticated = linux_c3_boot_launch::authenticate_boot_service(
