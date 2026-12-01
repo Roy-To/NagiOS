@@ -336,7 +336,14 @@ fn launch(
             let mut display_cleared = clear_surface_view(console).is_ok();
             if surface
                 .retire_before_worker(
-                    |owner, revoke| revoke_and_reap(children, owner, revoke),
+                    |owner, revoke| {
+                        revoke_and_reap(
+                            children,
+                            owner,
+                            revoke,
+                            pending_display_clear(console, &mut display_cleared),
+                        )
+                    },
                     |_| BackendError::TransportFailure,
                 )
                 .is_err()
@@ -637,7 +644,13 @@ fn retire_before_worker(
     retained: impl Sized,
 ) {
     if reaper.cancel_pending_io().is_err()
-        || retire_surface(children, &mut reaper, &mut server).is_err()
+        || retire_surface(
+            children,
+            &mut reaper,
+            &mut server,
+            pending_display_clear(console, display_cleared),
+        )
+        .is_err()
     {
         fence_app_cleanup(
             console,
@@ -657,29 +670,35 @@ fn retire_app(
 ) -> Result<(), BackendError> {
     #[cfg(feature = "linux-files-app")]
     let mut files_broker = files_broker;
-    #[cfg(feature = "linux-files-app")]
-    let mut next_display_retry = Instant::now() + DISPLAY_CLEAR_RETRY_INTERVAL;
-    #[cfg(feature = "linux-files-app")]
-    let result = match files_broker.as_mut() {
-        Some(broker) => broker.reap_and_wait(
-            || retire_surface(children, &mut reaper, &mut server),
-            Duration::from_secs(2),
-            || {
-                super::log_pid1_stderr(format_args!(
-                    "nagi-init: release Files worker still draining after exact child reap"
-                ))
-            },
-            || {
-                if !*display_cleared && Instant::now() >= next_display_retry {
-                    *display_cleared = clear_surface_view(console).is_ok();
-                    next_display_retry = Instant::now() + DISPLAY_CLEAR_RETRY_INTERVAL;
-                }
-            },
-        ),
-        None => retire_surface(children, &mut reaper, &mut server).map(|()| true),
+    let result = {
+        // C3 polling and the subsequent Files drain share one retry cadence.
+        let retry_clear = std::cell::RefCell::new(pending_display_clear(console, display_cleared));
+        let mut reap = || {
+            retire_surface(children, &mut reaper, &mut server, || {
+                retry_clear.borrow_mut()()
+            })
+        };
+        #[cfg(feature = "linux-files-app")]
+        {
+            match files_broker.as_mut() {
+                Some(broker) => broker.reap_and_wait(
+                    reap,
+                    Duration::from_secs(2),
+                    || {
+                        super::log_pid1_stderr(format_args!(
+                            "nagi-init: release Files worker still draining after exact child reap"
+                        ))
+                    },
+                    || {
+                        retry_clear.borrow_mut()();
+                    },
+                ),
+                None => reap().map(|()| true),
+            }
+        }
+        #[cfg(not(feature = "linux-files-app"))]
+        reap().map(|()| true)
     };
-    #[cfg(not(feature = "linux-files-app"))]
-    let result = retire_surface(children, &mut reaper, &mut server).map(|()| true);
 
     match result {
         Ok(true) => Ok(()),
@@ -708,24 +727,44 @@ fn fence_app_cleanup<T>(console: &mut BootOwnerConsole, display_cleared: bool, r
     });
 }
 
+fn pending_display_clear<'a>(
+    console: &'a mut BootOwnerConsole,
+    display_cleared: &'a mut bool,
+) -> impl FnMut() -> bool + 'a {
+    let mut next_attempt = Instant::now() + DISPLAY_CLEAR_RETRY_INTERVAL;
+    move || {
+        if !*display_cleared && Instant::now() >= next_attempt {
+            *display_cleared = clear_surface_view(console).is_ok();
+            next_attempt = Instant::now() + DISPLAY_CLEAR_RETRY_INTERVAL;
+        }
+        *display_cleared
+    }
+}
+
 fn revoke_and_reap(
     children: &mut AppLifecycle,
     owner: &C3ApplicationProcessIdentity<LaunchRecord>,
     revoke_surface: &mut dyn FnMut() -> Result<(), BackendError>,
+    retry_clear: impl FnMut() -> bool,
 ) -> Result<C3ApplicationExactReapReceipt<LaunchRecord>, BackendError> {
     revoke_surface()?;
-    children.reap_application_surface_for_release(owner, revoke_login_record)
+    children.reap_application_surface_for_release_with_pending_clear(
+        owner,
+        revoke_login_record,
+        retry_clear,
+    )
 }
 
 fn retire_surface(
     children: &mut AppLifecycle,
     reaper: &mut SurfaceReaper,
     server: &mut SurfaceServer,
+    retry_clear: impl FnMut() -> bool,
 ) -> Result<(), BackendError> {
     reaper
         .retire_after_worker(
             server,
-            |owner, revoke| revoke_and_reap(children, owner, revoke),
+            |owner, revoke| revoke_and_reap(children, owner, revoke, retry_clear),
             |_| BackendError::TransportFailure,
         )
         .map_err(|_| BackendError::TransportFailure)
