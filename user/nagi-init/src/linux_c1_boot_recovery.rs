@@ -453,34 +453,131 @@ impl AuthenticatedBootService<'_> {
     linux_task24_owner_co_location,
     linux_task24_initial_login_runtime,
     feature = "desktop-login",
+    feature = "system-service-readiness"
+))]
+mod identity_ready {
+    use super::AuthenticatedBootService;
+    use crate::linux_init::{
+        linux_task24_endpoint_launch::{
+            identity_listener::PendingIdentityListener, BootLoginIssuer, BootLoginRun,
+            BootLoginSupervisor,
+        },
+        pid1_live_peer_supplier::{PeerDenial, Pid1CompletedServiceHandshakeOwner, SessionLease},
+    };
+    use std::io;
+    use std::time::{Duration, Instant};
+
+    impl AuthenticatedBootService<'_> {
+        /// Complete the exact Identity handshake before publishing PID 1 READY.
+        /// Control I/O stays outside the C1/C3 effect gates.
+        pub(in crate::linux_init) fn complete_and_publish_identity_ready(
+            &self,
+            authority: &BootLoginIssuer<'_>,
+            attached: SessionLease,
+            run: &BootLoginRun,
+            listener: &PendingIdentityListener,
+            publish_ready: impl FnOnce() -> Result<(), PeerDenial>,
+        ) -> Result<(), PeerDenial> {
+            let plan = run
+                .identity_ready
+                .as_ref()
+                .ok_or(PeerDenial::RequiredServiceMissing)?;
+            let instance = run.run_owner.run();
+            let boundary = run.run_owner.readiness_boundary();
+            let handshakes = Pid1CompletedServiceHandshakeOwner::new(instance, &run.instances);
+            listener.with_ready_owner(|launch_lease, spawn_proof, supervisor_record| {
+                let control = self
+                    .proof
+                    .endpoint()
+                    .ok_or(PeerDenial::StalePeer)?
+                    .try_clone_to_owned()
+                    .map(std::os::unix::net::UnixStream::from)
+                    .map_err(|_| PeerDenial::Unavailable)?;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let event = std::thread::scope(|scope| {
+                    let worker = std::thread::Builder::new()
+                        .spawn_scoped(scope, || {
+                            launch_lease.complete_system_service_handshake_before_ready(
+                                instance,
+                                &self.proof,
+                                &run.directory,
+                                &handshakes,
+                                &BootLoginSupervisor,
+                                boundary,
+                                plan,
+                                deadline,
+                            )
+                        })
+                        .map_err(|_| PeerDenial::Unavailable)?;
+                    let status =
+                        crate::linux_init::linux_task24_identity_ready::confirm_identity_readiness(
+                            &control,
+                            deadline,
+                            |challenge| {
+                                self.with_ready_identity_session(authority, attached, || {
+                                    self.proof
+                                        .with_live_authority_effect(|| {
+                                            plan.confirm_control_challenge(challenge)
+                                        })
+                                        .map_err(|_| PeerDenial::StalePeer)?
+                                })
+                                .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
+                            },
+                        );
+                    let event = worker
+                        .join()
+                        .map_err(|_| PeerDenial::RequestOutcomeUnknown)??;
+                    status.map_err(|_| PeerDenial::HandshakeIncomplete)?;
+                    Ok(event)
+                })?;
+                #[cfg(not(nagi_release_build))]
+                crate::linux_init::log_pid1_stderr(format_args!(
+                    "NAGI_DEV_TASK24_IDENTITY_HANDSHAKE_COMPLETED"
+                ));
+                self.with_ready_identity_session(authority, attached, || {
+                    launch_lease.with_current_system_service_ready_owner(
+                        spawn_proof,
+                        supervisor_record,
+                        &event,
+                        |_registration, _endpoint| publish_ready(),
+                    )
+                })
+            })
+        }
+
+        fn with_ready_identity_session<T>(
+            &self,
+            authority: &BootLoginIssuer<'_>,
+            attached: SessionLease,
+            consume: impl FnOnce() -> Result<T, PeerDenial>,
+        ) -> Result<T, PeerDenial> {
+            let _runtime = authority
+                .enter_runtime_admission(self.recovery_scope())
+                .map_err(|_| PeerDenial::Unavailable)?;
+            authority.with_ready_session(attached, consume)
+        }
+    }
+}
+
+#[cfg(all(
+    linux_task24_owner_co_location,
+    linux_task24_initial_login_runtime,
+    feature = "desktop-login",
     not(nagi_release_build)
 ))]
 mod task24 {
     use super::*;
-    #[cfg(feature = "system-service-readiness")]
-    use crate::linux_init::pid1_live_peer_supplier::pidfd_process_instance::{
-        LinuxPidfdKernel, PidfdProcessInstanceAuthority,
-    };
     use crate::linux_init::task24_login_cancellation::{
         login_input_action, LoginInputAction, VerifiedLoginCancellation,
     };
     use crate::linux_init::{
         linux_owner_registration_console::UnlockInputOutcome,
         linux_task24_endpoint_launch::{
-            start_verified_login, BootInitialLoginRoute, BootLoginRun, BootLoginSupervisor,
-            EndpointOwners, LoginChildLaunch, LoginCompletion, LoginLifecycle, VerifiedLoginChild,
+            start_verified_login, BootInitialLoginRoute, BootLoginRun, EndpointOwners,
+            LoginChildLaunch, LoginCompletion, LoginLifecycle, VerifiedLoginChild,
         },
         pid1_live_peer_supplier::{PeerDenial, Pid1ReadinessAtomicBoundary, SessionLease},
     };
-    #[cfg(feature = "system-service-readiness")]
-    use crate::linux_init::{
-        linux_task24_endpoint_launch::{IdentityReadyProtocol, LoginLease},
-        pid1_live_peer_supplier::Pid1CompletedServiceHandshakeOwner,
-    };
-    #[cfg(feature = "system-service-readiness")]
-    use libnagi::launch::LaunchRecord;
-    #[cfg(feature = "system-service-readiness")]
-    use nagi_init_spawn_contract::SpawnedProcessPidfd;
     use std::time::Instant;
 
     type Runtime<'boot, 'package> = RecoveredBootIdentity<
@@ -498,117 +595,21 @@ mod task24 {
             self.boot.poll_task24_required_identity_exit()
         }
 
-        /// Read-only Identity status boundary for the already-attached
-        /// Session. The operation must perform bounded local work and must
-        /// not do transport I/O or re-enter these owners.
-        fn with_current_identity_status<T>(
-            &self,
-            attached: SessionLease,
-            read: impl FnOnce() -> Result<T, PeerDenial>,
-        ) -> Result<T, PeerDenial> {
-            self.with_current_identity_session(attached, || {
-                self.boot
-                    .proof
-                    .with_live_authority_effect(read)
-                    .map_err(|_| PeerDenial::StalePeer)?
-            })
-        }
-
-        fn with_current_identity_session<T>(
-            &self,
-            attached: SessionLease,
-            read: impl FnOnce() -> Result<T, PeerDenial>,
-        ) -> Result<T, PeerDenial> {
-            let _runtime = self
-                .identity
-                .enter_runtime_admission(self.boot.recovery_scope())
-                .map_err(|_| PeerDenial::Unavailable)?;
-            self.identity.with_ready_session(attached, read)
-        }
-
-        /// Answer the separately launched Identity process on the control
-        /// endpoint retained by its exact C3 proof. I/O stays outside the
-        /// C1/C3 effect gates and uses the handshake's absolute deadline.
-        #[cfg(feature = "system-service-readiness")]
-        pub(in crate::linux_init) fn confirm_task24_identity_readiness(
-            &self,
-            attached: SessionLease,
-            plan: &IdentityReadyProtocol,
-            deadline: Instant,
-        ) -> io::Result<()> {
-            let control = self
-                .boot
-                .proof
-                .endpoint()
-                .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?
-                .try_clone_to_owned()?;
-            let control = std::os::unix::net::UnixStream::from(control);
-            crate::linux_init::linux_task24_identity_ready::confirm_identity_readiness(
-                &control,
-                deadline,
-                |challenge| {
-                    self.with_current_identity_status(attached, || {
-                        plan.confirm_control_challenge(challenge)
-                    })
-                    .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
-                },
-            )
-        }
-
-        /// Complete the C2 request alongside the C3 control exchange, then
-        /// publish its retained evidence inside the current C1 Session gate.
         #[cfg(feature = "system-service-readiness")]
         pub(in crate::linux_init) fn complete_and_publish_task24_ready(
             &self,
             attached: SessionLease,
             run: &BootLoginRun,
-            launch_lease: &LoginLease,
-            spawn_proof: &SpawnedProcessPidfd,
-            supervisor_record: LaunchRecord,
-            handshakes: &Pid1CompletedServiceHandshakeOwner<
-                '_,
-                PidfdProcessInstanceAuthority<LinuxPidfdKernel>,
-            >,
-            deadline: Instant,
+            listener: &crate::linux_init::linux_task24_endpoint_launch::identity_listener::PendingIdentityListener,
             publish_ready: impl FnOnce() -> Result<(), PeerDenial>,
         ) -> Result<(), PeerDenial> {
-            let plan = run.identity_ready.as_ref().ok_or(PeerDenial::Unavailable)?;
-            let proof = &self.boot.proof;
-            let instance = run.run_owner.run();
-            let boundary = run.run_owner.readiness_boundary();
-            let event = std::thread::scope(|scope| {
-                let worker = std::thread::Builder::new()
-                    .spawn_scoped(scope, || {
-                        launch_lease.complete_system_service_handshake_before_ready(
-                            instance,
-                            proof,
-                            &run.directory,
-                            handshakes,
-                            &BootLoginSupervisor,
-                            boundary,
-                            plan,
-                            deadline,
-                        )
-                    })
-                    .map_err(|_| PeerDenial::Unavailable)?;
-                let control = self.confirm_task24_identity_readiness(attached, plan, deadline);
-                let event = worker
-                    .join()
-                    .map_err(|_| PeerDenial::RequestOutcomeUnknown)??;
-                control.map_err(|_| PeerDenial::HandshakeIncomplete)?;
-                Ok(event)
-            })?;
-            crate::linux_init::log_pid1_stderr(format_args!(
-                "NAGI_DEV_TASK24_IDENTITY_HANDSHAKE_COMPLETED"
-            ));
-            self.with_current_identity_session(attached, || {
-                launch_lease.with_current_system_service_ready_owner(
-                    spawn_proof,
-                    supervisor_record,
-                    &event,
-                    |_registration, _endpoint| publish_ready(),
-                )
-            })
+            self.boot.complete_and_publish_identity_ready(
+                &self.identity,
+                attached,
+                run,
+                listener,
+                publish_ready,
+            )
         }
     }
 

@@ -61,13 +61,6 @@ use super::linux_initial_login_c2::C1InitialLoginAuthority;
 use super::linux_initial_login_c2::C2InitialLogin;
 #[cfg(linux_task24_initial_login_runtime)]
 use super::linux_initial_login_owner::LinuxInitialLoginOwner;
-#[cfg(all(
-    linux_task24_initial_login_runtime,
-    linux_boot_owner_registration,
-    feature = "system-service-readiness",
-    not(nagi_release_build)
-))]
-use pid1_live_peer_supplier::Pid1CompletedServiceHandshakeOwner;
 #[cfg(linux_task24_initial_login_runtime)]
 use pid1_live_peer_supplier::SessionLease;
 
@@ -842,6 +835,7 @@ pub(super) fn run_release_login(
     >,
     package: &VerifiedLoginChild<'_>,
     run: &BootLoginRun,
+    identity_listener: &identity_listener::PendingIdentityListener,
     blobs: &dyn InstalledPackageBlobStore,
     storage: &mut crate::profile_volume_notes_owner::AppStorageOwners,
 ) -> Result<(), BackendError> {
@@ -893,6 +887,7 @@ pub(super) fn run_release_login(
         },
     };
     let mut lifecycle = new_lifecycle();
+    let mut lifecycle_ready = false;
     loop {
         let input = console
             .read_unlock(&mut unlock, || boot.poll_task24_required_identity_exit())
@@ -918,7 +913,28 @@ pub(super) fn run_release_login(
             deadline,
         ) {
             Ok(attached) => {
-                let desktop = if authority.reset_login_failures().is_ok() {
+                let desktop = (|| {
+                    authority
+                        .reset_login_failures()
+                        .map_err(|_| BackendError::Unavailable)?;
+                    if !lifecycle_ready {
+                        boot.complete_and_publish_identity_ready(
+                            &authority,
+                            attached.lease,
+                            run,
+                            identity_listener,
+                            || {
+                                super::publish_lifecycle_ready(&mut lifecycle_ready)
+                                    .map_err(|_| PeerDenial::Unavailable)
+                            },
+                        )
+                        .map_err(|error| {
+                            super::log_pid1_stderr(format_args!(
+                                "nagi-init: release Identity readiness failed ({error:?})"
+                            ));
+                            BackendError::IdentityRejected
+                        })?;
+                    }
                     super::linux_release_desktop::run(
                         &mut console,
                         boot,
@@ -937,9 +953,7 @@ pub(super) fn run_release_login(
                             )
                         },
                     )
-                } else {
-                    Err(BackendError::Unavailable)
-                };
+                })();
                 // Never leave the last Desktop frame visible after the Session ends.
                 let _ = console.present(|painter| {
                     painter.fill(
@@ -1155,9 +1169,6 @@ pub(super) fn run_owner_login(
             run,
             consent: &consent,
         };
-        #[cfg(feature = "system-service-readiness")]
-        let handshakes =
-            Pid1CompletedServiceHandshakeOwner::new(run.run_owner.run(), &run.instances);
         let mut lifecycle = new_lifecycle();
         let (runtime, attached) = runtime
             .start_task24_login(
@@ -1204,22 +1215,15 @@ pub(super) fn run_owner_login(
                     let readiness = identity_listener
                         .ok_or(PeerDenial::RequiredServiceMissing)
                         .and_then(|identity| {
-                            let deadline = Instant::now() + Duration::from_secs(5);
-                            identity.with_ready_owner(|lease, spawn_proof, supervisor_record| {
-                                runtime.complete_and_publish_task24_ready(
-                                    session.lease,
-                                    run,
-                                    lease,
-                                    spawn_proof,
-                                    supervisor_record,
-                                    &handshakes,
-                                    deadline,
-                                    || {
-                                        super::publish_lifecycle_ready(&mut lifecycle_ready)
-                                            .map_err(|_| PeerDenial::Unavailable)
-                                    },
-                                )
-                            })
+                            runtime.complete_and_publish_task24_ready(
+                                session.lease,
+                                run,
+                                identity,
+                                || {
+                                    super::publish_lifecycle_ready(&mut lifecycle_ready)
+                                        .map_err(|_| PeerDenial::Unavailable)
+                                },
+                            )
                         });
                     #[cfg(not(feature = "system-service-readiness"))]
                     let readiness: Result<(), PeerDenial> = Err(PeerDenial::Unavailable);

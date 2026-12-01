@@ -483,7 +483,7 @@ mod files_app;
     target_os = "linux",
     target_arch = "x86_64",
     feature = "desktop-login",
-    not(any(linux_dev_preview_smoke, nagi_release_build))
+    not(linux_dev_preview_smoke)
 ))]
 #[path = "linux_task24_identity_ready.rs"]
 mod linux_task24_identity_ready;
@@ -10232,6 +10232,9 @@ impl InitBackend for UnconnectedBackend {
                                         runtime,
                                         &login,
                                         run,
+                                        pending_identity
+                                            .as_ref()
+                                            .ok_or(BackendError::Unavailable)?,
                                         &persistence,
                                         &mut self
                                             .release_identity_data
