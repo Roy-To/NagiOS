@@ -43,6 +43,48 @@ manifest, and final boot procedure will be documented when those artifacts are
 fixed. No artifact filename is chosen here. For the current development flow,
 see the [developer guide](../developer-preview/README.md).
 
+## Signing and product boot status
+
+The source currently registers an Ed25519 public key for Linux 0.1 release
+verification. Its SHA-256 fingerprint is
+`6feb76c98097b74988b1cc2f61d6fae31d640a98aef40712dc325ba7b2a65794`. This is
+only a public-key fingerprint; this document does not publish signing-key
+material. Registering this key does not complete the trust chain. The concrete
+trust-anchor lifecycle, key rotation and revocation, rollback protection, and
+end-to-end boot assurance remain provisional under
+[DEC-087](../product-decisions/DEC-087-tiered-system-trust-and-signature-verification.md).
+
+The current release verification boundaries are:
+
+- **Data selection:** the exact selection record, including the expected Data
+  filesystem UUID, is signed with the registered product key. PID 1 verifies
+  the signature, checks the record's UUID against the observed ext4 UUID, and
+  only then mounts the selected Data filesystem. The Developer Preview test
+  key is separate and is not a product trust anchor.
+- **Login:** the `org.nagi.login` XAPP is signed with the registered product
+  key. The release package verifier requires a valid signature and checks the
+  package identity and executable. The signed system-service boot catalog and
+  the Login XAPP are separate inputs; verifying the catalog alone does not
+  prove that Login launches.
+- **System:** the System image is built read-only with a dm-verity tree. Its
+  canonical metadata records image hashes and dm-verity parameters, including
+  the root digest and salt; that exact metadata is signed with the product
+  key. PID 1 verifies the signature, activates dm-verity, and mounts System
+  read-only. UKI signing and UEFI Secure Boot are outside the 0.1 acceptance
+  scope.
+
+Host checks have verified candidate-specific Data-selection, Login-package,
+and System-metadata signatures for their respective fixed inputs. These are
+separate checks and do not establish one complete, matched release image. A
+bounded development-only QEMU check accepted a clean System fixture and rejected
+a tampered one; it did not validate the final product trust chain.
+
+The current source contains release verification and System-mount code, but no
+final release image has passed the complete power-on, owner registration or
+login, authenticated session, Desktop, app launch, and logout or restart flow.
+The matching Data, Login, System, and initramfs inputs still need final
+integration and guest acceptance. No final product boot is claimed here.
+
 ## Known limitations
 
 - Automatic idle lock is not implemented in 0.1.

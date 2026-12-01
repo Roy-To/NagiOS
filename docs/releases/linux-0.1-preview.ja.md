@@ -42,6 +42,39 @@ python3 tools/linux-boot/make_dev_bundle.py path/to/prepared-task24-run
 成果物が固定された後に記載します。この草案ではファイル名を決めません。現在の
 開発手順は[開発者ガイド](../developer-preview/README.md)を参照してください。
 
+## 署名と製品起動の状況
+
+現在のソースには、Linux版0.1のリリース検証用Ed25519公開鍵が登録されています。
+SHA-256指紋は
+`6feb76c98097b74988b1cc2f61d6fae31d640a98aef40712dc325ba7b2a65794`です。これは公開鍵の
+指紋であり、この文書で署名鍵の素材を公開するものではありません。この鍵の登録だけで
+信頼チェーンが完成するわけではありません。具体的な信頼起点の運用、鍵の更新・失効、
+rollback防止、起動全体の保証は、[DEC-087](../product-decisions/DEC-087-tiered-system-trust-and-signature-verification.md)
+で引き続き暫定扱いです。
+
+現在のリリース検証境界は次のとおりです。
+
+- **Data選択：** Dataファイルシステムの期待UUIDを含む選択レコード全体に、登録済み製品鍵で
+  署名します。PID 1は署名を検証し、記録されたUUIDと検出したext4 UUIDが一致することを確認してから、
+  選択したDataをマウントします。Developer Preview用のテスト鍵は別物で、製品の信頼起点ではありません。
+- **Login：** `org.nagi.login` XAPPは登録済み製品鍵で署名します。リリース用Package検証では
+  有効な署名を必須とし、Packageの識別情報と実行体を検査します。署名済みsystem-service用boot catalogと
+  Login XAPPは別の入力です。catalogの検証だけではLoginが起動することを証明しません。
+- **System：** Systemイメージはdm-verity treeを含む読み取り専用形式で作成します。イメージのhashと
+  root digest・saltを含むdm-verity設定を正規化metadataに記録し、そのmetadata全体に製品鍵で署名します。
+  PID 1は署名を検証し、dm-verityを有効にしてSystemを読み取り専用でマウントします。UKI署名とUEFI
+  Secure Bootは0.1の受入範囲外です。
+
+固定した候補入力について、Data選択、Login Package、System metadataの署名は、それぞれhost検査で
+検証されています。ただし、これらは別々の検査で、最終的に一致したリリースイメージの完成を示しません。
+開発専用の限定QEMU試験では、正常なSystem fixtureを受け入れ、改ざんfixtureを拒否しましたが、
+最終製品の信頼チェーンを検証したものではありません。
+
+現行ソースにはリリース署名検証とSystemマウントのコードがありますが、電源投入からOwner設定または
+ログイン、認証済みSession、Desktop、アプリ起動、ログアウトまたは再起動までの全経路を、最終製品
+イメージで受け入れた記録はありません。Data、Login、System、initramfsの最終入力を揃えた統合と
+ゲスト受入が残っています。この草案は製品の起動成功を主張しません。
+
 ## 既知の制限
 
 - 0.1には一定時間後の自動ロック（idle lock）がありません。
