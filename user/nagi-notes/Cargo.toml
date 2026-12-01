@@ -17,6 +17,8 @@ path = "src/bin/preview.rs"
 
 [dependencies]
 nagi-model = { path = "../../crates/nagi-model" }
+
+[target.'cfg(unix)'.dependencies]
 nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-contract" }
 
 [lints.rust]
