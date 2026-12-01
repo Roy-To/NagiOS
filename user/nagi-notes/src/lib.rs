@@ -14,6 +14,8 @@ mod localization;
 mod markdown;
 #[cfg(unix)]
 pub mod owner_channel;
+#[cfg(unix)]
+pub mod product_surface;
 mod references;
 mod search;
 mod session;

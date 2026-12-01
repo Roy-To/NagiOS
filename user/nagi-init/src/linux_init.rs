@@ -8555,9 +8555,11 @@ where
             BackendError::IdentityRejected
         })?;
 
-    let files_locale_arguments = ["--locale", locale.code()];
-    let arguments = if app_id == AppId::from_identifier(b"org.nagi.files") {
-        files_locale_arguments.as_slice()
+    let surface_locale_arguments = ["--locale", locale.code()];
+    let arguments = if app_id == AppId::from_identifier(b"org.nagi.files")
+        || app_id == AppId::from_identifier(b"org.nagi.notes")
+    {
+        surface_locale_arguments.as_slice()
     } else {
         &[]
     };

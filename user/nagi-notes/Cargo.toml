@@ -15,8 +15,15 @@ path = "src/lib.rs"
 name = "nagi-notes-preview"
 path = "src/bin/preview.rs"
 
+[[bin]]
+name = "nagi-notes-linux-product"
+path = "src/bin/linux_product.rs"
+required-features = ["linux-product"]
+
 [dependencies]
+nagi-abi = { path = "../../crates/nagi-abi" }
 nagi-model = { path = "../../crates/nagi-model" }
+nagi-ui = { path = "../nagi-ui" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10.9"
@@ -25,7 +32,11 @@ sha2 = "0.10.9"
 nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-contract" }
 
 [dev-dependencies]
+nagi-package = { path = "../nagi-package" }
 nagi-sdk = { path = "../../sdk/rust" }
+
+[features]
+linux-product = []
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("nagi"))'] }
