@@ -1,6 +1,10 @@
 //! PID 1's development first-run display and exclusive keyboard input.
 
 use super::select_development_keyboard;
+#[cfg(test)]
+use super::task24_display_clear::{clear_frame_with_fallback, CLEAR_FRAME_RETRIES};
+#[cfg(any(test, nagi_release_build))]
+use super::task24_display_clear::{ClearFrameOutcome, ClearFrameOutput};
 use crate::login_screen::{LinuxOwnerRegistration, LinuxRegistrationOutcome};
 use libnagi::credential::AccountRecord;
 use libnagi::{InputEvent, SURFACE_HEIGHT, SURFACE_WIDTH};
@@ -27,9 +31,6 @@ const FBIOBLANK: u64 = 0x4611;
 const FB_BLANK_UNBLANK: i32 = 0;
 const FB_BLANK_NORMAL: i32 = 1;
 const EVIOCGRAB: u64 = 0x40044590;
-#[cfg(any(test, nagi_release_build))]
-const CLEAR_FRAME_RETRIES: usize = 3;
-
 #[cfg(linux_task24_owner_co_location)]
 #[repr(C)]
 struct PollFd {
@@ -100,6 +101,7 @@ struct Framebuffer {
     height: usize,
     swap_red_blue: bool,
     display_blanked: bool,
+    clear_next_row: usize,
 }
 
 impl Framebuffer {
@@ -176,6 +178,7 @@ impl Framebuffer {
             height: variable.yres as usize,
             swap_red_blue,
             display_blanked: false,
+            clear_next_row: 0,
         })
     }
 
@@ -185,6 +188,9 @@ impl Framebuffer {
     }
 
     fn write_frame(&mut self, pixels: &[u32]) -> io::Result<()> {
+        // Ordinary frames always start at the top. A partial neutral-frame
+        // clear must not leave a cursor that a later session frame could use.
+        self.clear_next_row = 0;
         if let Err(error) = Self::write_rows(
             pixels,
             self.width,
@@ -234,6 +240,7 @@ impl Framebuffer {
 
     #[cfg(nagi_release_build)]
     fn present_session_frame(&mut self, pixels: &[u32]) -> io::Result<()> {
+        self.clear_next_row = 0;
         self.write_bounded_frame(pixels)?;
         // The full frame is committed before a previously blanked display is
         // made visible again.
@@ -270,14 +277,86 @@ impl Framebuffer {
         Ok(())
     }
 
+    #[cfg(any(test, nagi_release_build))]
+    fn write_bounded_clear_frame(
+        &mut self,
+        pixels: &[u32],
+        next_row: &mut usize,
+    ) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        use std::time::{Duration, Instant};
+
+        let deadline = Instant::now() + Duration::from_millis(100);
+        match Self::write_rows_from(
+            pixels,
+            self.width,
+            self.height,
+            self.stride,
+            self.swap_red_blue,
+            *next_row,
+            |offset, row| {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
+                // One attempt per row. A failed or short row remains the next
+                // row so a later clear slice overwrites it from its start.
+                if self.device.write_at(row, offset)? != row.len() {
+                    return Err(io::Error::from(io::ErrorKind::WriteZero));
+                }
+                Ok(())
+            },
+        ) {
+            Ok(row) => {
+                *next_row = row;
+                Ok(())
+            }
+            Err((row, error)) => {
+                *next_row = row;
+                let _ = self.set_display_blanked(true);
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(any(test, nagi_release_build))]
+    fn clear_frame_with_fallback(&mut self, pixels: &[u32]) -> io::Result<ClearFrameOutcome> {
+        let mut next_row = self.clear_next_row;
+        let result =
+            super::task24_display_clear::clear_frame_with_fallback(self, pixels, &mut next_row);
+        self.clear_next_row = next_row;
+        result
+    }
+
     fn write_rows(
         pixels: &[u32],
         device_width: usize,
         device_height: usize,
         stride: u64,
         swap_red_blue: bool,
-        mut write_row: impl FnMut(u64, &[u8]) -> io::Result<()>,
+        write_row: impl FnMut(u64, &[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
+        Self::write_rows_from(
+            pixels,
+            device_width,
+            device_height,
+            stride,
+            swap_red_blue,
+            0,
+            write_row,
+        )
+        .map(|_| ())
+        .map_err(|(_, error)| error)
+    }
+
+    fn write_rows_from(
+        pixels: &[u32],
+        device_width: usize,
+        device_height: usize,
+        stride: u64,
+        swap_red_blue: bool,
+        start_row: usize,
+        mut write_row: impl FnMut(u64, &[u8]) -> io::Result<()>,
+    ) -> Result<usize, (usize, io::Error)> {
         let encode = |pixel: u32| {
             let mut channels = pixel.to_le_bytes();
             if swap_red_blue {
@@ -291,7 +370,7 @@ impl Framebuffer {
         let top = (device_height - height) / 2;
         let background = encode(pixels[0]).repeat(device_width);
         let mut row = background.clone();
-        for y in 0..device_height {
+        super::task24_display_clear::write_rows_from(device_height, start_row, |y| {
             let bytes = if (top..top + height).contains(&y) {
                 let source = &pixels[(y - top) * width..(y - top + 1) * width];
                 for (dest, &pixel) in row[left * 4..(left + width) * 4]
@@ -304,17 +383,9 @@ impl Framebuffer {
             } else {
                 &background
             };
-            write_row(y as u64 * stride, bytes)?;
-        }
-        Ok(())
+            write_row(y as u64 * stride, bytes)
+        })
     }
-}
-
-#[cfg(any(test, nagi_release_build))]
-trait ClearFrameOutput {
-    fn blank_display(&mut self) -> io::Result<()>;
-    fn write_frame(&mut self, pixels: &[u32]) -> io::Result<()>;
-    fn unblank_display(&mut self) -> io::Result<()>;
 }
 
 #[cfg(any(test, nagi_release_build))]
@@ -323,51 +394,12 @@ impl ClearFrameOutput for Framebuffer {
         Framebuffer::blank_display(self)
     }
 
-    fn write_frame(&mut self, pixels: &[u32]) -> io::Result<()> {
-        Framebuffer::write_bounded_frame(self, pixels)
+    fn write_neutral_frame(&mut self, pixels: &[u32], next_row: &mut usize) -> io::Result<()> {
+        Framebuffer::write_bounded_clear_frame(self, pixels, next_row)
     }
 
     fn unblank_display(&mut self) -> io::Result<()> {
         Framebuffer::unblank_display(self)
-    }
-}
-
-#[cfg(any(test, nagi_release_build))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ClearFrameOutcome {
-    NeutralFrameWritten,
-    DisplayBlanked,
-}
-
-#[cfg(any(test, nagi_release_build))]
-fn clear_frame_with_fallback(
-    output: &mut impl ClearFrameOutput,
-    pixels: &[u32],
-) -> io::Result<ClearFrameOutcome> {
-    let mut display_blanked = output.blank_display().is_ok();
-    let mut last_error = None;
-    for _ in 0..CLEAR_FRAME_RETRIES {
-        match output.write_frame(pixels) {
-            Ok(()) => {
-                // If unblanking fails, the written neutral frame is already
-                // in the framebuffer and the device remains blanked.
-                if display_blanked {
-                    let _ = output.unblank_display();
-                }
-                return Ok(ClearFrameOutcome::NeutralFrameWritten);
-            }
-            Err(error) => {
-                last_error = Some(error);
-                if !display_blanked && output.blank_display().is_ok() {
-                    display_blanked = true;
-                }
-            }
-        }
-    }
-    if display_blanked {
-        Ok(ClearFrameOutcome::DisplayBlanked)
-    } else {
-        Err(last_error.unwrap_or_else(|| io::Error::other("neutral frame was not written")))
     }
 }
 
@@ -550,6 +582,7 @@ impl BootOwnerConsole {
     #[cfg(nagi_release_build)]
     pub(super) fn commit_session_frame(&mut self) -> io::Result<()> {
         self.frame_presented.store(false, Ordering::Release);
+        self.framebuffer.clear_next_row = 0;
         self.framebuffer.present_session_frame(&self.pixels)?;
         self.frame_presented.store(true, Ordering::Release);
         Ok(())
@@ -560,7 +593,7 @@ impl BootOwnerConsole {
         self.frame_presented.store(false, Ordering::Release);
         self.pixels.fill(0);
         if matches!(
-            clear_frame_with_fallback(&mut self.framebuffer, &self.pixels)?,
+            self.framebuffer.clear_frame_with_fallback(&self.pixels)?,
             ClearFrameOutcome::NeutralFrameWritten
         ) {
             self.frame_presented.store(true, Ordering::Release);
@@ -950,9 +983,10 @@ mod tests {
             }
         }
 
-        fn write_frame(&mut self, _pixels: &[u32]) -> io::Result<()> {
+        fn write_neutral_frame(&mut self, _pixels: &[u32], next_row: &mut usize) -> io::Result<()> {
             self.write_attempts += 1;
             if self.write_failures == 0 {
+                *next_row = 1;
                 Ok(())
             } else {
                 self.write_failures -= 1;
@@ -999,12 +1033,14 @@ mod tests {
             unblank_attempts: 0,
             blanked: false,
         };
-        let outcome = clear_frame_with_fallback(&mut output, &[0; 1]).unwrap();
+        let mut next_row = 0;
+        let outcome = clear_frame_with_fallback(&mut output, &[0; 1], &mut next_row).unwrap();
         assert_eq!(outcome, ClearFrameOutcome::NeutralFrameWritten);
         assert_eq!(output.write_attempts, 2);
         assert_eq!(output.blank_attempts, 2);
         assert_eq!(output.unblank_attempts, 0);
         assert!(!output.blanked);
+        assert_eq!(next_row, 0);
     }
 
     #[test]
@@ -1017,12 +1053,14 @@ mod tests {
             unblank_attempts: 0,
             blanked: false,
         };
-        let outcome = clear_frame_with_fallback(&mut output, &[0; 1]).unwrap();
+        let mut next_row = 0;
+        let outcome = clear_frame_with_fallback(&mut output, &[0; 1], &mut next_row).unwrap();
         assert_eq!(outcome, ClearFrameOutcome::DisplayBlanked);
         assert_eq!(output.write_attempts, CLEAR_FRAME_RETRIES);
         assert_eq!(output.blank_attempts, 1);
         assert_eq!(output.unblank_attempts, 0);
         assert!(output.blanked);
+        assert_eq!(next_row, 0);
     }
 
     #[test]
@@ -1035,8 +1073,9 @@ mod tests {
             unblank_attempts: 0,
             blanked: false,
         };
+        let mut next_row = 0;
         assert_eq!(
-            clear_frame_with_fallback(&mut output, &[0; 1])
+            clear_frame_with_fallback(&mut output, &[0; 1], &mut next_row)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::WouldBlock
@@ -1044,6 +1083,56 @@ mod tests {
         assert_eq!(output.write_attempts, CLEAR_FRAME_RETRIES);
         assert_eq!(output.blank_attempts, CLEAR_FRAME_RETRIES + 1);
         assert!(!output.blanked);
+        assert_eq!(next_row, 0);
+    }
+
+    #[test]
+    fn framebuffer_clear_resume_rewrites_the_incomplete_row_at_its_stride() {
+        let width = SURFACE_WIDTH as usize;
+        let height = SURFACE_HEIGHT as usize;
+        let stride = (width as u64 + 2) * 4;
+        let pixels = vec![0; width * height];
+        let mut next_row = 0;
+        let mut offsets = Vec::new();
+
+        let (row, error) = Framebuffer::write_rows_from(
+            &pixels,
+            width,
+            height,
+            stride,
+            false,
+            next_row,
+            |offset, _| {
+                offsets.push(offset);
+                if offset == stride * 2 {
+                    Err(io::Error::from(io::ErrorKind::TimedOut))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(row, 2);
+        next_row = row;
+
+        let completed = Framebuffer::write_rows_from(
+            &pixels,
+            width,
+            height,
+            stride,
+            false,
+            next_row,
+            |offset, _| {
+                offsets.push(offset);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(completed, height);
+        assert_eq!(&offsets[..4], [0, stride, stride * 2, stride * 2]);
+        assert_eq!(*offsets.last().unwrap(), stride * (height as u64 - 1));
     }
 
     #[test]
@@ -1090,6 +1179,7 @@ mod tests {
                 height,
                 swap_red_blue: false,
                 display_blanked: false,
+                clear_next_row: 0,
             },
             pixels: vec![0; width * height],
             frame_presented: Arc::new(AtomicBool::new(false)),

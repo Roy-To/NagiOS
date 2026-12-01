@@ -10689,6 +10689,19 @@ mod linux_init_process_owner_candidate;
 #[path = "task24_login_cancellation.rs"]
 mod task24_login_cancellation;
 
+#[cfg(any(
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        any(linux_boot_owner_registration, linux_task24_owner_co_location),
+        feature = "desktop-login",
+        not(linux_dev_preview_smoke)
+    ),
+    all(test, target_os = "macos")
+))]
+#[path = "task24_display_clear.rs"]
+mod task24_display_clear;
+
 #[cfg(test)]
 mod process_lifecycle_tests {
     use super::*;
