@@ -269,6 +269,7 @@ pub(super) mod files {
             reap: impl FnOnce() -> Result<(), E>,
             grace: Duration,
             delayed: impl FnOnce(),
+            mut retry: impl FnMut(),
         ) -> Result<bool, E> {
             self.stop();
             reap()?;
@@ -283,6 +284,7 @@ pub(super) mod files {
                         delayed();
                     }
                 }
+                retry();
                 thread::park_timeout(Duration::from_millis(10));
             }
             Ok(worker.join().is_ok())
@@ -344,6 +346,7 @@ mod tests {
                 },
                 Duration::ZERO,
                 || unblock.send(()).unwrap(),
+                || {},
             ),
             Ok(true)
         );
@@ -368,16 +371,63 @@ mod tests {
         assert_eq!(peer.read(&mut [0]).unwrap(), 0, "worker closed its socket");
 
         assert_eq!(
-            worker.reap_and_wait(|| Err(()), Duration::ZERO, || panic!("unconfirmed reap")),
+            worker.reap_and_wait(
+                || Err(()),
+                Duration::ZERO,
+                || panic!("unconfirmed reap"),
+                || panic!("unconfirmed reap retry"),
+            ),
             Err(())
         );
         assert!(retained.upgrade().is_some());
         assert_eq!(
-            worker.reap_and_wait(|| Ok::<_, ()>(()), Duration::from_secs(1), || {}),
+            worker.reap_and_wait(|| Ok::<_, ()>(()), Duration::from_secs(1), || {}, || {},),
             Ok(true)
         );
         drop(worker);
         assert!(retained.upgrade().is_none());
+    }
+
+    #[test]
+    fn files_retries_display_safety_action_while_data_worker_drains() {
+        use super::files::OwnerWorker;
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let owner = Arc::new(());
+        let (started, in_data_io) = mpsc::channel();
+        let (unblock, blocked) = mpsc::channel();
+        let mut worker = OwnerWorker::start(owner, socket, move |_, socket, _| {
+            started.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(socket.try_clone().unwrap().write_all(b"reply").is_err());
+        })
+        .unwrap();
+        in_data_io.recv_timeout(Duration::from_secs(1)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+
+        let mut retries = 0;
+        assert_eq!(
+            worker.reap_and_wait(
+                || {
+                    assert_eq!(peer.read(&mut [0]).unwrap(), 0, "close before reap");
+                    Ok::<_, ()>(())
+                },
+                Duration::from_secs(5),
+                || panic!("worker drain completed before the retry was needed"),
+                || {
+                    retries += 1;
+                    if retries == 2 {
+                        unblock.send(()).unwrap();
+                    }
+                },
+            ),
+            Ok(true)
+        );
+        assert_eq!(retries, 2);
     }
 
     #[test]

@@ -28,6 +28,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+const DISPLAY_CLEAR_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+
 #[cfg(feature = "linux-files-app")]
 #[path = "linux_release_files_owner.rs"]
 mod files_owner;
@@ -413,7 +415,14 @@ fn launch(
             if reaper.cancel_pending_io().is_err() {
                 fence(children, (reaper, server, files_broker));
             }
-            let retired = retire_app(children, reaper, server, files_broker);
+            let retired = retire_app(
+                console,
+                &mut display_cleared,
+                children,
+                reaper,
+                server,
+                files_broker,
+            );
             if !display_cleared {
                 display_cleared = clear_surface_view(console).is_ok();
             }
@@ -540,7 +549,14 @@ fn launch(
     if worker.join().is_err() || (!cancelled && reaper.cancel_pending_io().is_err()) {
         fence(children, (reaper, server, files_broker));
     }
-    let retired = retire_app(children, reaper, server, files_broker);
+    let retired = retire_app(
+        console,
+        &mut display_cleared,
+        children,
+        reaper,
+        server,
+        files_broker,
+    );
     if !display_cleared {
         display_cleared = clear_surface_view(console).is_ok();
     }
@@ -603,6 +619,8 @@ fn retire_before_worker(
 }
 
 fn retire_app(
+    console: &mut BootOwnerConsole,
+    display_cleared: &mut bool,
     children: &mut AppLifecycle,
     mut reaper: SurfaceReaper,
     mut server: SurfaceServer,
@@ -610,6 +628,8 @@ fn retire_app(
 ) -> Result<(), BackendError> {
     #[cfg(feature = "linux-files-app")]
     let mut files_broker = files_broker;
+    #[cfg(feature = "linux-files-app")]
+    let mut next_display_retry = Instant::now() + DISPLAY_CLEAR_RETRY_INTERVAL;
     #[cfg(feature = "linux-files-app")]
     let result = match files_broker.as_mut() {
         Some(broker) => broker.reap_and_wait(
@@ -620,6 +640,12 @@ fn retire_app(
                     "nagi-init: release Files worker still draining after exact child reap"
                 ))
             },
+            || {
+                if !*display_cleared && Instant::now() >= next_display_retry {
+                    *display_cleared = clear_surface_view(console).is_ok();
+                    next_display_retry = Instant::now() + DISPLAY_CLEAR_RETRY_INTERVAL;
+                }
+            },
         ),
         None => retire_surface(children, &mut reaper, &mut server).map(|()| true),
     };
@@ -629,8 +655,28 @@ fn retire_app(
     match result {
         Ok(true) => Ok(()),
         Ok(false) => Err(BackendError::TransportFailure),
-        Err(_) => fence(children, (reaper, server, files_broker)),
+        Err(_) => fence_app_cleanup(
+            console,
+            *display_cleared,
+            (children, reaper, server, files_broker),
+        ),
     }
+}
+
+fn fence_app_cleanup<T>(console: &mut BootOwnerConsole, display_cleared: bool, retained: T) -> ! {
+    super::log_pid1_stderr(format_args!(
+        "nagi-init: release app ownership retained after uncertain cleanup"
+    ));
+    if !display_cleared {
+        super::log_pid1_stderr(format_args!(
+            "nagi-init: release display clear remains unconfirmed; retrying while ownership is retained"
+        ));
+    }
+    super::wait_in_pid1(move || {
+        let _retained = &retained;
+        let _ = clear_surface_view(console);
+        std::thread::park_timeout(DISPLAY_CLEAR_RETRY_INTERVAL);
+    });
 }
 
 fn revoke_and_reap(
@@ -750,15 +796,6 @@ fn surface_worker(
     (server, outcome)
 }
 
-fn render_desktop(
-    console: &mut BootOwnerConsole,
-    desktop: &C2DesktopSession,
-    model: &ShellModel,
-) -> Result<(), BackendError> {
-    console.prepare_session_frame(|painter| model.render(painter));
-    commit_session_frame(console, desktop)
-}
-
 fn render_desktop_if_login_live(
     console: &mut BootOwnerConsole,
     desktop: &C2DesktopSession,
@@ -768,12 +805,23 @@ fn render_desktop_if_login_live(
     if !login_live() {
         return Err(BackendError::Revoked);
     }
-    render_desktop(console, desktop, model)?;
+    console.prepare_session_frame(|painter| model.render(painter));
+    commit_prepared_desktop_frame(login_live, || commit_session_frame(console, desktop))?;
     if !login_live() {
         clear_surface_view(console).map_err(|_| BackendError::Unavailable)?;
         return Err(BackendError::Revoked);
     }
     Ok(())
+}
+
+fn commit_prepared_desktop_frame(
+    login_live: &mut impl FnMut() -> bool,
+    commit: impl FnOnce() -> Result<(), BackendError>,
+) -> Result<(), BackendError> {
+    if !login_live() {
+        return Err(BackendError::Revoked);
+    }
+    commit()
 }
 
 fn commit_session_frame(
@@ -819,8 +867,24 @@ fn painter_pixel_from_rgba(pixel: [u8; 4]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_closes_application, painter_pixel_from_rgba};
+    use super::{
+        commit_prepared_desktop_frame, escape_closes_application, painter_pixel_from_rgba,
+        BackendError,
+    };
     use crate::desktop_shell_model::AppId;
+    use std::cell::Cell;
+
+    #[test]
+    fn login_exit_after_frame_preparation_prevents_commit() {
+        let committed = Cell::new(false);
+        let mut login_live = || false;
+        let result = commit_prepared_desktop_frame(&mut login_live, || {
+            committed.set(true);
+            Ok(())
+        });
+        assert!(matches!(result, Err(BackendError::Revoked)));
+        assert!(!committed.get());
+    }
 
     #[test]
     fn rgba_pixels_preserve_all_channels_in_painter_byte_order() {
