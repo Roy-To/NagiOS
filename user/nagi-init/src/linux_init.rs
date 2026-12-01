@@ -12722,7 +12722,7 @@ mod linux_process_resource_tests {
         const OWN_MARKER_OFFSET: usize = 1024;
         const FOREIGN_MARKER_OFFSET: usize = 1056;
         const FOREIGN_PROFILE_OFFSET: usize = 1088;
-        const SURFACE_READY_OFFSET: usize = 1152;
+        const SURFACE_READY_OFFSET: usize = 1280;
 
         let mut code = Vec::new();
         let mut failure_branches = Vec::new();
