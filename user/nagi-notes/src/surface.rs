@@ -1,8 +1,8 @@
 //! Notes-side adapter for the Desktop-owned surface channel.
 //!
 //! The Desktop/C2 contract owns focus, Session and C3 process binding, surface
-//! generations, and revocation. This module accepts only the inherited client
-//! configuration and the server-assigned route; it never supplies authority
+//! generations, and revocation. This module uses the C3-inherited stream
+//! and the server-assigned route; it never supplies authority
 //! claims. It transports already-rendered RGBA8 frames and preserves physical
 //! key/pointer events for Notes' input owner. It does not turn physical key
 //! codes into Unicode text or implement IME composition; those shared input
@@ -27,8 +27,10 @@ use nagi_desktop_surface_contract::{
 };
 use nagi_model::AppId;
 
+const PRODUCT_NOTES_IDENTIFIER: &[u8] = b"org.nagi.notes";
+
 /// Product Notes package identity. `APP_ID` remains the development Notes ID.
-pub const PRODUCT_NOTES_APP_ID: AppId = AppId::from_identifier(b"org.nagi.notes");
+pub const PRODUCT_NOTES_APP_ID: AppId = AppId::from_identifier(PRODUCT_NOTES_IDENTIFIER);
 
 fn is_product_notes_app_id(app_id: u64) -> bool {
     app_id == PRODUCT_NOTES_APP_ID.0
@@ -128,6 +130,18 @@ impl NotesSurfaceAdapter {
         Ok(Self {
             client: Some(SurfaceClient::new(stream, config)),
             ready: None,
+            channel: SurfaceChannelState::default(),
+        })
+    }
+
+    /// Read the first assignment on the C3-inherited product Notes stream.
+    pub fn from_inherited_stream(stream: UnixStream) -> Result<Self, NotesSurfaceError> {
+        let (client, ready) =
+            SurfaceClient::from_inherited_stream(stream, PRODUCT_NOTES_IDENTIFIER)
+                .map_err(NotesSurfaceError::Contract)?;
+        Ok(Self {
+            client: Some(client),
+            ready: Some(ready),
             channel: SurfaceChannelState::default(),
         })
     }
@@ -289,7 +303,7 @@ mod tests {
         SurfaceClientConfig {
             app_id: PRODUCT_NOTES_APP_ID,
             desktop_id: AppId::from_identifier(b"org.nagi.desktop"),
-            correlation_id: nagi_sdk::app_contract::CorrelationId([4; 16]),
+            correlation_id: ready().correlation_id(),
         }
     }
 
@@ -381,10 +395,11 @@ mod tests {
     }
 
     #[test]
-    fn frame_writer_returns_only_after_a_complete_frame_is_sent() {
+    fn inherited_stream_bootstraps_notes_and_commits_the_first_frame() {
         let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
         let mut server = initialized_server(desktop_stream);
-        let mut adapter = NotesSurfaceAdapter::new(app_stream, client_config()).unwrap();
+        let mut adapter = NotesSurfaceAdapter::from_inherited_stream(app_stream).unwrap();
+        assert_eq!(adapter.surface_ready(), Some(ready()));
         assert_eq!(adapter.initialize().unwrap(), ready());
         let (mut frames, _input, _cancel) = adapter.into_split().unwrap();
 
@@ -441,6 +456,30 @@ mod tests {
         assert!(matches!(input.receive_input_event(), Ok(None)));
         assert!(matches!(
             input.receive_input_event(),
+            Err(NotesSurfaceError::Closed)
+        ));
+    }
+
+    #[test]
+    fn split_cancel_reports_closed_to_input_and_frame_adapters() {
+        let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
+        let _server = initialized_server(desktop_stream);
+        let mut adapter = NotesSurfaceAdapter::new(app_stream, client_config()).unwrap();
+        adapter.initialize().unwrap();
+        let (mut frames, mut input, cancel) = adapter.into_split().unwrap();
+
+        cancel.cancel().unwrap();
+
+        assert!(matches!(
+            input.receive_input_event(),
+            Err(NotesSurfaceError::Closed)
+        ));
+        assert!(matches!(
+            frames.present_frame(NotesRgbaFrame {
+                width: 1,
+                height: 1,
+                pixels: &[0; 4],
+            }),
             Err(NotesSurfaceError::Closed)
         ));
     }

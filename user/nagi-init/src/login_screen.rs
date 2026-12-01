@@ -664,7 +664,7 @@ pub(crate) enum LinuxRegistrationOutcome<E> {
     Submitted(Result<(), E>),
 }
 
-#[cfg(all(target_os = "linux", not(nagi_release_build)))]
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub(crate) enum LinuxRegistrationError<E> {
     Identity(E),
@@ -674,7 +674,7 @@ pub(crate) enum LinuxRegistrationError<E> {
 /// Use the account verifier retained by PID 1 from the selected Data volume.
 /// The C1 owner receives only the name and issues the canonical binding after
 /// the user submits the form.
-#[cfg(all(target_os = "linux", not(nagi_release_build)))]
+#[cfg(target_os = "linux")]
 pub(crate) fn selected_data_owner_registration<'owner, E>(
     verifier: &'owner nagi_linux_account_verifier::LinuxAccountVerifier,
     locale: Locale,
@@ -728,7 +728,7 @@ where
         }
     }
 
-    #[cfg(not(any(linux_dev_preview_smoke, nagi_release_build)))]
+    #[cfg(not(linux_dev_preview_smoke))]
     pub(crate) fn reset_after_input_loss(&mut self) {
         self.screen.form.clear_secrets();
         self.screen.form = LoginForm::create();

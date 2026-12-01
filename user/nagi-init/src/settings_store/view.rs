@@ -105,7 +105,10 @@ mod tests {
     use nagi_localization::Locale;
     use nagi_persistence_contract::Revision;
     use nagi_ui::ThemeMode;
-    use std::{cell::RefCell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     thread_local! {
         static PASSWORD_CALLS: RefCell<Vec<(Vec<u8>, Vec<u8>)>> = RefCell::new(Vec::new());
@@ -156,6 +159,32 @@ mod tests {
             code,
             value: 1,
         }
+    }
+
+    fn open_password_panel<S: PreferencesPersistence>(view: &mut SettingsView<'_, S>) {
+        for _ in 0..4 {
+            view.handle_key(key(INPUT_KEY_TAB));
+        }
+        assert!(matches!(
+            view.handle_key(key(INPUT_KEY_ENTER)),
+            SettingsViewAction::Redraw(_)
+        ));
+    }
+
+    fn submit_valid_password_change<S: PreferencesPersistence>(
+        view: &mut SettingsView<'_, S>,
+    ) -> SettingsViewAction {
+        for code in [30, 30, 30, 30, INPUT_KEY_ENTER] {
+            view.handle_key(key(code));
+        }
+        for _ in 0..8 {
+            view.handle_key(key(48));
+        }
+        view.handle_key(key(INPUT_KEY_ENTER));
+        for _ in 0..8 {
+            view.handle_key(key(48));
+        }
+        view.handle_key(key(INPUT_KEY_ENTER))
     }
 
     #[test]
@@ -290,5 +319,109 @@ mod tests {
         );
         assert_eq!(view.session.status(), SettingsStatus::Idle);
         assert_eq!(persisted.borrow().writes, 0);
+    }
+
+    #[test]
+    fn retryable_password_failures_keep_the_form_open_and_unknown_stays_distinct() {
+        let persisted = Rc::new(RefCell::new(Persisted::default()));
+        let open_state = persisted.clone();
+        let mut open = move || Ok(TestStore(open_state.clone()));
+        let mut mirror = |_| Ok(());
+        let result = Cell::new(PasswordResult::WrongCurrent);
+        let calls = Cell::new(0);
+        let mut change = |_: &[u8], _: &[u8]| {
+            calls.set(calls.get() + 1);
+            result.get()
+        };
+        let mut view = SettingsView::open(SettingsRuntime {
+            pre_login_locale: Locale::EnUs,
+            open: &mut open,
+            mirror_locale: &mut mirror,
+            change_password: &mut change,
+        });
+
+        open_password_panel(&mut view);
+        for (outcome, expected_status) in [
+            (PasswordResult::WrongCurrent, "login.error.wrong"),
+            (PasswordResult::Wait, "login.error.wait"),
+            (PasswordResult::Same, "settings.password.error.same"),
+            (PasswordResult::Invalid, "login.error.short"),
+            (PasswordResult::Unavailable, "settings.password.error.save"),
+        ] {
+            result.set(outcome);
+            assert!(matches!(
+                submit_valid_password_change(&mut view),
+                SettingsViewAction::Redraw(_)
+            ));
+            let password = view.password.as_ref().unwrap();
+            assert_eq!(
+                password.appearance(),
+                (0, [false; 3], Some(expected_status), false)
+            );
+        }
+
+        result.set(PasswordResult::OutcomeUnknown);
+        assert!(matches!(
+            submit_valid_password_change(&mut view),
+            SettingsViewAction::Redraw(_)
+        ));
+        assert_eq!(
+            view.password.as_ref().unwrap().appearance(),
+            (0, [false; 3], Some("settings.password.error.unknown"), true)
+        );
+        assert_eq!(view.handle_key(key(30)), SettingsViewAction::Ignored);
+        assert!(matches!(
+            view.handle_key(key(INPUT_KEY_ENTER)),
+            SettingsViewAction::Redraw(_)
+        ));
+        assert!(view.password.is_none());
+        assert_eq!(calls.get(), 6);
+    }
+
+    #[test]
+    fn input_lost_clears_password_fields_before_the_owner_callback() {
+        let persisted = Rc::new(RefCell::new(Persisted::default()));
+        let open_state = persisted.clone();
+        let mut open = move || Ok(TestStore(open_state.clone()));
+        let mut mirror = |_| Ok(());
+        let calls = Cell::new(0);
+        let mut change = |_: &[u8], _: &[u8]| {
+            calls.set(calls.get() + 1);
+            PasswordResult::Changed
+        };
+        let mut view = SettingsView::open(SettingsRuntime {
+            pre_login_locale: Locale::EnUs,
+            open: &mut open,
+            mirror_locale: &mut mirror,
+            change_password: &mut change,
+        });
+
+        open_password_panel(&mut view);
+        for code in [30, 30, 30, 30, INPUT_KEY_ENTER] {
+            view.handle_key(key(code));
+        }
+        for _ in 0..8 {
+            view.handle_key(key(48));
+        }
+        view.handle_key(key(INPUT_KEY_ENTER));
+        for _ in 0..8 {
+            view.handle_key(key(48));
+        }
+        assert_eq!(
+            view.password.as_ref().unwrap().appearance(),
+            (2, [true; 3], None, false)
+        );
+
+        assert!(view.input_lost());
+        assert_eq!(
+            view.password.as_ref().unwrap().appearance(),
+            (0, [false; 3], Some("login.error.input_lost"), false)
+        );
+        assert_eq!(
+            view.handle_key(key(INPUT_KEY_ENTER)),
+            SettingsViewAction::Ignored
+        );
+        assert_eq!(view.handle_key(key(30)), SettingsViewAction::Ignored);
+        assert_eq!(calls.get(), 0);
     }
 }

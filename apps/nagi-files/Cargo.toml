@@ -6,13 +6,17 @@ publish = false
 
 [dependencies]
 cap-std = "=4.0.3"
+nagi-abi = { path = "../../crates/nagi-abi" }
 nagi-ui = { path = "../../user/nagi-ui" }
 
 [target.'cfg(unix)'.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-contract" }
 rustix = { version = "=1.1.4", features = ["fs", "linux_latest"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+nagi-files-inherited-fd = { path = "inherited-fd" }
 nagi-identity-session = { path = "../../crates/nagi-identity-session", default-features = false }
 nagi-profile-volume-notes-owner = { path = "../../crates/nagi-profile-volume-owner" }
 
@@ -31,12 +35,18 @@ name = "nagi-files-linux-guest-smoke"
 path = "src/bin/linux_guest_smoke.rs"
 required-features = ["linux-guest-smoke"]
 
+[[bin]]
+name = "nagi-files-linux-product"
+path = "src/bin/linux_product.rs"
+required-features = ["linux-product"]
+
 [features]
 linux-guest-smoke = []
+linux-product = []
 
 [target.'cfg(unix)'.dev-dependencies]
 nagi-nipc-v1-stream = { path = "../../crates/nagi-nipc-v1-stream" }
 nagi-sdk = { path = "../../sdk/rust" }
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"

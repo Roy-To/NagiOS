@@ -119,6 +119,24 @@ impl<S: IdentitySnapshotStore, I, C, A, G, E> InitialLoginState<S, I, C, A, G, E
             .map_err(|_| PeerDenial::Unavailable)
     }
 
+    #[cfg(nagi_release_build)]
+    pub(super) fn attached_session(
+        &self,
+        lease: SessionLease,
+    ) -> Result<
+        (
+            Arc<C1IssuedInteractiveSession>,
+            Arc<SessionLeaseRevalidationHandle>,
+        ),
+        PeerDenial,
+    > {
+        let revalidation = self.retained_revalidation(lease)?;
+        let InitialSessionOutcome::Attached { issued, .. } = &self.outcome else {
+            return Err(PeerDenial::SessionUnavailable);
+        };
+        Ok((Arc::clone(issued), revalidation))
+    }
+
     pub(super) fn retained_revalidation(
         &self,
         lease: SessionLease,
@@ -142,6 +160,31 @@ where
     G: GuestProfileCleaner,
     E: IdentityEventSink,
 {
+    #[cfg(nagi_release_build)]
+    pub(super) fn rearm_after_release_logout(
+        &mut self,
+        lease: SessionLease,
+    ) -> Result<(), PeerDenial> {
+        use nagi_identity_session::{SessionEndReason, SessionLifecycle};
+
+        let (issued, _) = self.attached_session(lease)?;
+        if !self.identity.snapshot().sessions.iter().any(|session| {
+            &session.session_id == issued.session_id()
+                && matches!(
+                    session.lifecycle,
+                    SessionLifecycle::Ended {
+                        reason: SessionEndReason::UserLogout,
+                        ..
+                    }
+                )
+        }) {
+            return Err(PeerDenial::SessionMismatch);
+        }
+        self.outcome = InitialSessionOutcome::Unattached;
+        self.lease = None;
+        Ok(())
+    }
+
     pub(super) fn request_notes_attachment(
         &mut self,
         lease: SessionLease,
@@ -155,9 +198,29 @@ where
         ),
         crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
     > {
-        self.with_attached_profile_session(lease, admission, |issued, identity, _| {
-            let attachment = notes.issue_for_attached_session(issued.caller(), &identity)?;
+        self.with_attached_profile_session(lease, admission, |issued, identity, revalidation| {
+            let attachment =
+                notes.issue_for_attached_session(issued.caller(), &identity, revalidation)?;
             Ok((attachment, identity, Arc::clone(issued)))
+        })
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(super) fn request_notes_process_root(
+        &mut self,
+        lease: SessionLease,
+        owners: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+        admission: &C1SystemServiceRuntimeAdmission<'_>,
+    ) -> Result<
+        crate::profile_volume_notes_owner::AuthorizedNotesAppProcessRoot,
+        crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
+    > {
+        self.with_attached_profile_session(lease, admission, |issued, identity, revalidation| {
+            owners.issue_notes_app_process_root_for_attached_session(
+                issued.caller(),
+                &identity,
+                revalidation,
+            )
         })
     }
 
@@ -173,6 +236,26 @@ where
     > {
         self.with_attached_profile_session(lease, admission, |issued, identity, revalidation| {
             owners.issue_snapshot_for_attached_session(
+                issued.caller(),
+                &identity,
+                revalidation,
+                kind,
+            )
+        })
+    }
+
+    pub(super) fn request_profile_app_process_root(
+        &mut self,
+        lease: SessionLease,
+        owners: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+        kind: crate::profile_volume_notes_owner::ProfileAppProcessRootKind,
+        admission: &C1SystemServiceRuntimeAdmission<'_>,
+    ) -> Result<
+        crate::profile_volume_notes_owner::AuthorizedProfileAppProcessRoot,
+        crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
+    > {
+        self.with_attached_profile_session(lease, admission, |issued, identity, revalidation| {
+            owners.issue_profile_app_process_root_for_attached_session(
                 issued.caller(),
                 &identity,
                 revalidation,

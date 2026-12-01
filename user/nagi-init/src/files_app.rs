@@ -39,7 +39,7 @@ impl<C: crate::ui_console::NagiConsole> FilesAppConsole for C {
     }
 }
 
-struct LinuxUserFilesAuthorizer;
+pub(crate) struct LinuxUserFilesAuthorizer;
 
 impl CapabilityAuthorizer for LinuxUserFilesAuthorizer {
     fn decide(&self, request: &CapabilityRequest) -> PermissionDecision {
@@ -218,7 +218,7 @@ where
         let mut operation = None;
         let result: Result<(), FilesSessionEffectError> = match action {
             FilesKeyAction::Ignored | FilesKeyAction::Close => unreachable!(),
-            FilesKeyAction::Redraw => Ok(()),
+            FilesKeyAction::Redraw | FilesKeyAction::MoveTo(_) => Ok(()),
             FilesKeyAction::Select(id) => files
                 .select(id, false)
                 .map_err(FilesSessionEffectError::Files),
