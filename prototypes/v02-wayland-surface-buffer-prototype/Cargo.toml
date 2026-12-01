@@ -1,0 +1,15 @@
+[package]
+name = "nagi-v02-wayland-surface-buffer-prototype"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+smithay-integration = ["dep:smithay"]
+
+[dependencies]
+nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-contract" }
+smithay = { version = "=0.7.0", default-features = false, features = ["wayland_frontend"], optional = true }
+
+[workspace]
