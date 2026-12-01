@@ -1221,10 +1221,17 @@ where
 {
     let caller =
         seal_boot_service_principal(boot, catalog).map_err(BootIdentityRecoveryError::Principal)?;
-    let (store, mut verifier) = open_boot_identity(data, snapshot_path, account_path)
-        .map_err(BootIdentityRecoveryError::Data)?;
+    let (previous, (store, mut verifier)) = validate_previous_identity_terminal_before_open(
+        boot.lifecycle.previous_identity_terminal.as_ref(),
+        boot.lifecycle.slot.c3_launch_generation(),
+        boot.recovery_scope(),
+        || {
+            open_boot_identity(data, snapshot_path, account_path)
+                .map_err(BootIdentityRecoveryError::Data)
+        },
+    )?;
     let mut identity = create_identity(store);
-    if let Some(previous) = previous_identity_terminal(boot)? {
+    if let Some(previous) = previous {
         match reconcile_previous_identity_terminal(boot, &caller, &mut identity, &previous) {
             Ok(()) => {}
             Err(PreviousLaunchReconcileAttempt::RetryAfterReopen) => {

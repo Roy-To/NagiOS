@@ -4201,12 +4201,14 @@ mod tests {
 
         let clear = prior_boot_clear_with_c1_claim();
         let previous = PreviousIdentityTerminal::PriorBootCleared(clear.clone());
-        let successor = scope_snapshot(2);
+        // Prior-boot clearance advances the slot generation after the old
+        // generation, so the admitted successor is generation three.
+        let successor = scope_snapshot(3);
         let mut store_open_attempts = 0usize;
 
         let (validated, value) = validate_previous_identity_terminal_before_open(
             Some(&previous),
-            nonzero(2),
+            nonzero(3),
             &successor,
             || {
                 store_open_attempts += 1;
@@ -4222,13 +4224,13 @@ mod tests {
         ));
 
         let opens_before_rejections = store_open_attempts;
-        let mut wrong_catalog = scope_snapshot(2);
+        let mut wrong_catalog = scope_snapshot(3);
         wrong_catalog.catalog_generation = nonzero(2);
         wrong_catalog.binding_digest = wrong_catalog.canonical_digest();
         assert!(matches!(
             validate_previous_identity_terminal_before_open(
                 Some(&previous),
-                nonzero(2),
+                nonzero(3),
                 &wrong_catalog,
                 || {
                     store_open_attempts += 1;
@@ -4243,7 +4245,7 @@ mod tests {
         assert!(matches!(
             validate_previous_identity_terminal_before_open(
                 Some(&previous),
-                nonzero(3),
+                nonzero(4),
                 &successor,
                 || {
                     store_open_attempts += 1;
