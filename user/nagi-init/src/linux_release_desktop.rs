@@ -33,6 +33,11 @@ mod files_owner;
 #[path = "linux_release_desktop_worker.rs"]
 mod worker;
 
+#[cfg(feature = "linux-files-app")]
+type AppFilesBroker = Option<files_owner::FilesBroker>;
+#[cfg(not(feature = "linux-files-app"))]
+type AppFilesBroker = ();
+
 type AppLifecycle = ProcessLifecycle<LinuxProcessOs, ServiceId, LaunchRecord>;
 
 pub(super) struct UserLogout(());
@@ -322,22 +327,23 @@ fn launch(
     };
     if !initialized {
         clear_surface_view(console);
-        retire_before_worker(children, reaper, server);
+        retire_before_worker(children, reaper, server, ());
         return Err(BackendError::TransportFailure);
     }
     #[cfg(feature = "linux-files-app")]
     let files_broker = match files_broker_input {
-        Some((root, channel, child)) => match files_owner::FilesBroker::start(root, channel, child)
-        {
+        Some((root, channel, child)) => match files_owner::start(root, channel, child) {
             Ok(broker) => Some(broker),
-            Err(_) => {
+            Err(root) => {
                 clear_surface_view(console);
-                retire_before_worker(children, reaper, server);
+                retire_before_worker(children, reaper, server, root);
                 return Err(BackendError::TransportFailure);
             }
         },
         None => None,
     };
+    #[cfg(not(feature = "linux-files-app"))]
+    let files_broker = ();
     let (input_tx, inputs) = mpsc::sync_channel(16);
     let frames = Arc::new(worker::LatestFrame::new());
     let worker_frames = Arc::clone(&frames);
@@ -365,9 +371,12 @@ fn launch(
             }
             clear_surface_view(console);
             if worker.is_some_and(|worker| worker.join().is_err()) {
-                fence(children, (reaper, server));
+                fence(children, (reaper, server, files_broker));
             }
-            retire_before_worker(children, reaper, server);
+            if reaper.cancel_pending_io().is_err() {
+                fence(children, (reaper, server, files_broker));
+            }
+            retire_app(children, reaper, server, files_broker)?;
             return Err(BackendError::TransportFailure);
         }
     };
@@ -433,7 +442,7 @@ fn launch(
     }
     let cancelled = reaper.cancel_pending_io().is_ok();
     clear_surface_view(console);
-    let (mut server, outcome) = match worker_return.map(Ok).unwrap_or_else(|| {
+    let (server, outcome) = match worker_return.map(Ok).unwrap_or_else(|| {
         worker::wait_for_return(&returned_rx, Duration::from_secs(2), || {
             super::log_pid1_stderr(format_args!(
                 "nagi-init: release app worker still draining after cancellation"
@@ -441,16 +450,12 @@ fn launch(
         })
     }) {
         Ok(result) => result,
-        Err(_) => fence(children, (reaper, worker)),
+        Err(_) => fence(children, (reaper, worker, files_broker)),
     };
     if worker.join().is_err() || (!cancelled && reaper.cancel_pending_io().is_err()) {
-        fence(children, (reaper, server));
+        fence(children, (reaper, server, files_broker));
     }
-    #[cfg(feature = "linux-files-app")]
-    drop(files_broker);
-    if retire_surface(children, &mut reaper, &mut server).is_err() {
-        fence(children, (reaper, server));
-    }
+    retire_app(children, reaper, server, files_broker)?;
     outcome?;
     if displayed_frame.is_some() {
         Ok(())
@@ -483,11 +488,43 @@ fn retire_before_worker(
     children: &mut AppLifecycle,
     mut reaper: SurfaceReaper,
     mut server: SurfaceServer,
+    retained: impl Sized,
 ) {
     if reaper.cancel_pending_io().is_err()
         || retire_surface(children, &mut reaper, &mut server).is_err()
     {
-        fence(children, (reaper, server));
+        fence(children, (reaper, server, retained));
+    }
+}
+
+fn retire_app(
+    children: &mut AppLifecycle,
+    mut reaper: SurfaceReaper,
+    mut server: SurfaceServer,
+    files_broker: AppFilesBroker,
+) -> Result<(), BackendError> {
+    #[cfg(feature = "linux-files-app")]
+    let mut files_broker = files_broker;
+    #[cfg(feature = "linux-files-app")]
+    let result = match files_broker.as_mut() {
+        Some(broker) => broker.reap_and_wait(
+            || retire_surface(children, &mut reaper, &mut server),
+            Duration::from_secs(2),
+            || {
+                super::log_pid1_stderr(format_args!(
+                    "nagi-init: release Files worker still draining after exact child reap"
+                ))
+            },
+        ),
+        None => retire_surface(children, &mut reaper, &mut server).map(|()| true),
+    };
+    #[cfg(not(feature = "linux-files-app"))]
+    let result = retire_surface(children, &mut reaper, &mut server).map(|()| true);
+
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(BackendError::TransportFailure),
+        Err(_) => fence(children, (reaper, server, files_broker)),
     }
 }
 

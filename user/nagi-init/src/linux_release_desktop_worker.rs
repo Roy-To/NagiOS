@@ -128,6 +128,109 @@ pub(super) fn with_nonblocking_socket<T>(
     Ok(result)
 }
 
+#[cfg(any(feature = "linux-files-app", test))]
+pub(super) mod files {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    pub(in super::super) struct OwnerWorker<Owner> {
+        control: UnixStream,
+        worker: Option<JoinHandle<()>>,
+        stopped: Arc<AtomicBool>,
+        // Replicate the worker's ownership until exact reap and worker exit
+        // have both been confirmed, including if the worker exits first.
+        _owner: Arc<Owner>,
+    }
+
+    impl<Owner: Send + Sync + 'static> OwnerWorker<Owner> {
+        pub(in super::super) fn start(
+            owner: Owner,
+            socket: UnixStream,
+            serve: impl FnOnce(&Owner, &UnixStream, &AtomicBool) + Send + 'static,
+        ) -> Result<Self, Arc<Owner>> {
+            let owner = Arc::new(owner);
+            let Ok(control) = socket.try_clone() else {
+                return Err(owner);
+            };
+            if socket.set_nonblocking(true).is_err() {
+                return Err(owner);
+            }
+            let stopped = Arc::new(AtomicBool::new(false));
+            let worker_stop = Arc::clone(&stopped);
+            let worker_owner = Arc::clone(&owner);
+            let Ok(worker) = thread::Builder::new()
+                .name("nagi-files-owner".into())
+                .spawn(move || {
+                    let socket = ShutdownOnDrop(socket);
+                    serve(&worker_owner, &socket.0, &worker_stop);
+                })
+            else {
+                return Err(owner);
+            };
+            Ok(Self {
+                control,
+                worker: Some(worker),
+                stopped,
+                _owner: owner,
+            })
+        }
+    }
+
+    impl<Owner> OwnerWorker<Owner> {
+        pub(in super::super) fn stop(&self) {
+            self.stopped.store(true, Ordering::Release);
+            let _ = self.control.shutdown(Shutdown::Both);
+        }
+
+        /// A blocked Data operation cannot postpone exact reap. With uncertain
+        /// reap the caller retains the entire worker and owner in its fence.
+        /// A panic confirms thread exit, but cannot report operation success.
+        pub(in super::super) fn reap_and_wait<E>(
+            &mut self,
+            reap: impl FnOnce() -> Result<(), E>,
+            grace: Duration,
+            delayed: impl FnOnce(),
+        ) -> Result<bool, E> {
+            self.stop();
+            reap()?;
+            let Some(worker) = self.worker.take() else {
+                return Ok(true);
+            };
+            let start = Instant::now();
+            let mut delayed = Some(delayed);
+            while !worker.is_finished() {
+                if start.elapsed() >= grace {
+                    if let Some(delayed) = delayed.take() {
+                        delayed();
+                    }
+                }
+                thread::park_timeout(Duration::from_millis(10));
+            }
+            Ok(worker.join().is_ok())
+        }
+    }
+
+    impl<Owner> Drop for OwnerWorker<Owner> {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    struct ShutdownOnDrop(UnixStream);
+
+    impl Drop for ShutdownOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -136,6 +239,73 @@ mod tests {
     };
     use std::io;
     use std::thread;
+
+    #[test]
+    fn files_reaps_the_child_while_the_data_worker_is_blocked() {
+        use super::files::OwnerWorker;
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let owner = Arc::new(());
+        let retained = Arc::downgrade(&owner);
+        let (started, in_data_io) = mpsc::channel();
+        let (unblock, blocked) = mpsc::channel();
+        let mut worker = OwnerWorker::start(owner, socket, move |_, socket, _| {
+            started.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(socket.try_clone().unwrap().write_all(b"reply").is_err());
+        })
+        .unwrap();
+        in_data_io.recv_timeout(Duration::from_secs(1)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+
+        assert_eq!(
+            worker.reap_and_wait(
+                || {
+                    assert_eq!(peer.read(&mut [0]).unwrap(), 0, "close before reap");
+                    assert!(retained.upgrade().is_some());
+                    Ok::<_, ()>(())
+                },
+                Duration::ZERO,
+                || unblock.send(()).unwrap(),
+            ),
+            Ok(true)
+        );
+        assert!(retained.upgrade().is_some());
+        drop(worker);
+        assert!(retained.upgrade().is_none());
+    }
+
+    #[test]
+    fn files_retains_the_owner_when_the_worker_exits_before_exact_reap() {
+        use super::files::OwnerWorker;
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let owner = Arc::new(());
+        let retained = Arc::downgrade(&owner);
+        let mut worker = OwnerWorker::start(owner, socket, |_, _, _| {}).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0, "worker closed its socket");
+
+        assert_eq!(
+            worker.reap_and_wait(|| Err(()), Duration::ZERO, || panic!("unconfirmed reap")),
+            Err(())
+        );
+        assert!(retained.upgrade().is_some());
+        assert_eq!(
+            worker.reap_and_wait(|| Ok::<_, ()>(()), Duration::from_secs(1), || {}),
+            Ok(true)
+        );
+        drop(worker);
+        assert!(retained.upgrade().is_none());
+    }
 
     #[test]
     fn sync_loss_releases_only_accepted_keys_in_fifo_order_before_new_input() {

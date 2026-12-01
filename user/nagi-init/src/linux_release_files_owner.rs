@@ -1,14 +1,12 @@
 //! PID 1 side of the Files-only channel handed to one exact C3 child.
 
 use std::io::{self, Read, Write};
-use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use nagi_files::{
@@ -23,56 +21,16 @@ use crate::profile_volume_notes_owner::{AuthorizedAppStorageSessionGuard, Author
 const POLL_SLICE: Duration = Duration::from_millis(25);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(2);
 
-pub(super) struct FilesBroker {
-    control: UnixStream,
-    worker: Option<JoinHandle<()>>,
-    stopped: Arc<AtomicBool>,
-}
+pub(super) type FilesBroker = super::worker::files::OwnerWorker<AuthorizedFilesRoot>;
 
-impl FilesBroker {
-    pub(super) fn start(
-        root: AuthorizedFilesRoot,
-        channel: UnixStream,
-        child: SpawnedProcessPidfd,
-    ) -> io::Result<Self> {
-        let control = channel.try_clone()?;
-        channel.set_nonblocking(true)?;
-        let stopped = Arc::new(AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stopped);
-        let worker = thread::Builder::new()
-            .name("nagi-files-owner".into())
-            .spawn(move || {
-                let channel = ShutdownOnDrop(channel);
-                let _ = serve(&root, &channel.0, &child, &worker_stop);
-            })?;
-        Ok(Self {
-            control,
-            worker: Some(worker),
-            stopped,
-        })
-    }
-
-    pub(super) fn stop(&self) {
-        self.stopped.store(true, Ordering::Release);
-        let _ = self.control.shutdown(Shutdown::Both);
-    }
-}
-
-impl Drop for FilesBroker {
-    fn drop(&mut self) {
-        self.stop();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-struct ShutdownOnDrop(UnixStream);
-
-impl Drop for ShutdownOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.shutdown(Shutdown::Both);
-    }
+pub(super) fn start(
+    root: AuthorizedFilesRoot,
+    channel: UnixStream,
+    child: SpawnedProcessPidfd,
+) -> Result<FilesBroker, Arc<AuthorizedFilesRoot>> {
+    FilesBroker::start(root, channel, move |root, channel, stopped| {
+        let _ = serve(root, channel, &child, stopped);
+    })
 }
 
 fn serve(
