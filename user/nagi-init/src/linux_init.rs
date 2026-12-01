@@ -12605,7 +12605,7 @@ mod process_lifecycle_tests {
 mod linux_process_resource_tests {
     use super::*;
     use std::io::{self, Read, Write};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd};
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -13438,6 +13438,16 @@ mod linux_process_resource_tests {
         let data_root = std::fs::File::open(&root).expect("open selected Data root fixture");
         let data_root_fd = data_root.as_raw_fd();
         assert!(data_root_fd > 2);
+        // The child reuses fd 3 for its authorized surface stream after
+        // closing inherited descriptors. Probe the original Data directory
+        // through a high, dedicated descriptor so that socket reuse at fd 3
+        // cannot look like the Data-root descriptor leaked into the app.
+        const DATA_ROOT_PROBE_FD_MIN: i32 = 256;
+        let data_root_probe_raw_fd =
+            unsafe { libc::fcntl(data_root_fd, libc::F_DUPFD_CLOEXEC, DATA_ROOT_PROBE_FD_MIN) };
+        assert!(data_root_probe_raw_fd >= DATA_ROOT_PROBE_FD_MIN);
+        let data_root_probe = unsafe { std::fs::File::from_raw_fd(data_root_probe_raw_fd) };
+        let data_root_probe_fd = data_root_probe.as_raw_fd();
         let data_root_flags = unsafe { libc::fcntl(data_root_fd, libc::F_GETFD) };
         assert!(data_root_flags >= 0);
         assert_eq!(
@@ -13450,6 +13460,19 @@ mod linux_process_resource_tests {
             },
             0,
             "make the PID-1 Data ancestor descriptor intentionally inheritable"
+        );
+        let data_root_probe_flags = unsafe { libc::fcntl(data_root_probe_fd, libc::F_GETFD) };
+        assert!(data_root_probe_flags >= 0);
+        assert_eq!(
+            unsafe {
+                libc::fcntl(
+                    data_root_probe_fd,
+                    libc::F_SETFD,
+                    data_root_probe_flags & !libc::FD_CLOEXEC,
+                )
+            },
+            0,
+            "make the dedicated high Data-root probe intentionally inheritable"
         );
         let mount_id = rustix::fs::statx(
             &data_root,
@@ -13587,7 +13610,7 @@ mod linux_process_resource_tests {
             foreign_root.join("foreign.marker").to_str().unwrap(),
             [
                 own_directory_fd,
-                data_root_fd,
+                data_root_probe_fd,
                 pid1_only_fd,
                 linux_x86_64_process::APP_ISOLATION_TEST_FD_CANDIDATES[0],
                 linux_x86_64_process::APP_ISOLATION_TEST_FD_CANDIDATES[1],
