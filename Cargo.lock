@@ -537,10 +537,20 @@ name = "nagi-files"
 version = "0.1.0"
 dependencies = [
  "cap-std",
+ "nagi-abi",
  "nagi-desktop-surface-contract",
+ "nagi-files-inherited-fd",
  "nagi-identity-session",
  "nagi-profile-volume-notes-owner",
  "nagi-ui",
+ "rustix",
+]
+
+[[package]]
+name = "nagi-files-inherited-fd"
+version = "0.1.0"
+dependencies = [
+ "libc",
  "rustix",
 ]
 
