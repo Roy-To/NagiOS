@@ -67,6 +67,9 @@ nagi-calendar-core = { path = "../../crates/nagi-calendar-core" }
 nagi-persistence-contract = { path = "../../crates/nagi-persistence-contract" }
 serde_json = "1"
 
+[build-dependencies]
+nagi-package = { path = "../nagi-package" }
+
 # The same-source host test module is enabled by main.rs for macOS tests.
 # Keep its bridge/store dependencies in this test-only manifest, not the
 # product dependency graph.
