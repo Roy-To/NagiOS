@@ -317,6 +317,15 @@ fn retire_profile_app_record(parent: &impl AsFd, name: &str, expected: &str) -> 
     Ok(())
 }
 
+fn retire_legacy_files_root_reservation_after_v2_sync(
+    profile_root: &impl AsFd,
+    expected: &str,
+    sync_v2_parent: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    sync_v2_parent()?;
+    retire_profile_app_record(profile_root, LEGACY_FILES_ROOT_RESERVATION, expected)
+}
+
 fn validate_legacy_profile_app_root_record(
     observed: &str,
     policy: ProfileAppRootPolicy,
@@ -592,7 +601,13 @@ pub(super) fn reserve_files_root(
         publish_profile_app_record(&profile_root, FILES_ROOT_RESERVATION, &expected)?;
     }
     if let Some((_, observed)) = legacy.as_ref() {
-        retire_profile_app_record(&profile_root, LEGACY_FILES_ROOT_RESERVATION, observed)?;
+        // A retry can observe both names even when the prior v2 parent sync
+        // failed. Re-sync the validated v2 name before unlinking the only
+        // legacy recovery record; if this fails, v1 remains untouched.
+        retire_legacy_files_root_reservation_after_v2_sync(&profile_root, observed, || {
+            fsync(&profile_root)?;
+            Ok(())
+        })?;
     }
     profile_root.sync_all()?;
     Ok(root.into())
@@ -2548,6 +2563,22 @@ mod tests {
         let legacy_path = path.join("profile-files-v1/profile_migration/reservation.v1");
         fs::write(&legacy_path, legacy_record.as_bytes()).unwrap();
         fs::set_permissions(&legacy_path, Permissions::from_mode(0o600)).unwrap();
+        let migration_profile =
+            File::open(path.join("profile-files-v1/profile_migration")).unwrap();
+        let sync_failure = retire_legacy_files_root_reservation_after_v2_sync(
+            &migration_profile,
+            &legacy_record,
+            || Err(io::Error::other("injected v2 parent sync failure")),
+        )
+        .unwrap_err();
+        assert_eq!(sync_failure.kind(), io::ErrorKind::Other);
+        assert_eq!(
+            fs::read(&legacy_path).unwrap(),
+            legacy_record.as_bytes(),
+            "a failed v2 parent sync must leave the legacy reservation intact"
+        );
+        drop(migration_profile);
+
         let retried =
             reserve_files_root(&data, mount_id, &data_identity, user, profile, principal).unwrap();
         assert!(!legacy_path.exists());
