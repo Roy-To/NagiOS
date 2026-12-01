@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nagi_model::{AppSessionId, ObjectId, WorkspaceId};
 use nagi_notes::{
@@ -53,11 +53,35 @@ impl ActivitySink for RecordingActivity {
     }
 }
 
-struct FailingActivity;
+struct FailingActivity {
+    first_call: AtomicBool,
+    entered: Sender<()>,
+    release_first: Mutex<Receiver<()>>,
+}
 
 impl ActivitySink for FailingActivity {
     fn record(&self, _event: ActivityEvent) -> Result<(), ActivityError> {
+        if self.first_call.swap(false, Ordering::AcqRel) {
+            self.entered.send(()).unwrap();
+            let _ = self.release_first.lock().unwrap().recv();
+        }
         Err(ActivityError("activity service unavailable".to_owned()))
+    }
+}
+
+struct ActivityReleaseGuard(Option<Sender<()>>);
+
+impl ActivityReleaseGuard {
+    fn release(&mut self) {
+        if let Some(release) = self.0.take() {
+            let _ = release.send(());
+        }
+    }
+}
+
+impl Drop for ActivityReleaseGuard {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -631,12 +655,19 @@ fn app_bound_search_includes_unsaved_edits_and_stable_block_ids() {
 
 #[test]
 fn activity_failure_does_not_fail_note_persistence_or_leak_body_text() {
+    let (activity_entered_tx, activity_entered_rx) = mpsc::channel();
+    let (release_first_activity_tx, release_first_activity_rx) = mpsc::channel();
     let app = make_app(
         Arc::new(InMemoryNoteStore::new()),
-        Arc::new(FailingActivity),
+        Arc::new(FailingActivity {
+            first_call: AtomicBool::new(true),
+            entered: activity_entered_tx,
+            release_first: Mutex::new(release_first_activity_rx),
+        }),
         Duration::from_secs(30),
     );
     let session = app.create_note("private title").unwrap();
+    let mut release_first_activity = ActivityReleaseGuard(Some(release_first_activity_tx));
     session
         .append_block(Block::new(
             app.new_block_id(),
@@ -646,12 +677,21 @@ fn activity_failure_does_not_fail_note_persistence_or_leak_body_text() {
     let saved = session.flush().unwrap();
     assert_eq!(saved.revision, 1);
     assert!(!session.is_dirty());
-    // Persistence completion is published before the asynchronous activity
-    // sink returns, so wait for its independent failure counter to catch up.
-    let activity_deadline = Instant::now() + Duration::from_secs(1);
-    while session.activity_failures() == 0 && Instant::now() < activity_deadline {
-        thread::sleep(Duration::from_millis(1));
-    }
+    // The save is published before its activity sink returns. Hold the first
+    // sink call while queuing a second save; completing that save proves the
+    // worker has recorded the first independent activity failure.
+    activity_entered_rx
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap();
+    session
+        .append_block(Block::new(
+            app.new_block_id(),
+            BlockKind::Paragraph("follow-up save".to_owned()),
+        ))
+        .unwrap();
+    release_first_activity.release();
+    let second_save = session.flush().unwrap();
+    assert_eq!(second_save.revision, 2);
     assert!(session.activity_failures() > 0);
     assert_eq!(app.activity_failures(), 0);
     let id = saved.id;
