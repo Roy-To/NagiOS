@@ -10,6 +10,8 @@ use nagi_sdk::app_contract::{
 use nagi_sdk::{AppId, AppSessionId, NodeId};
 use std::path::PathBuf;
 
+use nagi_package::{build_xapp, PackageView, MAX_PACKAGE_BYTES, SIGNATURE_BYTES};
+
 struct GrantAllDeclared;
 
 impl CapabilityResolver for GrantAllDeclared {
@@ -273,4 +275,64 @@ fn public_ipc_error_and_denial_contracts_are_usable_by_a_host_adapter() {
         ),
         Err(AppError::new(ErrorCode::PermissionDenied))
     );
+}
+
+#[test]
+#[ignore = "requires the current Settings and Calendar ELF artifacts"]
+fn current_settings_and_calendar_elfs_fit_xapp_v1_under_the_shared_limit() {
+    use super::read_bounded_file;
+
+    let products = [
+        (
+            "Settings",
+            "NAGI_SETTINGS_ELF",
+            b"id=org.nagi.settings\nname=Settings\nversion=1.0.0\nentry=settings.elf\n".as_slice(),
+            78usize,
+            b"Nagi OS first-party component\n".as_slice(),
+            436_072usize,
+            436_268usize,
+        ),
+        (
+            "Calendar",
+            "NAGI_CALENDAR_ELF",
+            b"id=org.nagi.calendar\nname=Calendar\nversion=1.0.0\nentry=calendar.elf\n".as_slice(),
+            94usize,
+            b"".as_slice(),
+            401_208usize,
+            401_390usize,
+        ),
+    ];
+
+    for (name, variable, manifest_source, manifest_length, license, elf_length, package_length) in
+        products
+    {
+        let path = std::env::var_os(variable)
+            .unwrap_or_else(|| panic!("{variable} must point to the current product ELF"));
+        let executable = read_bounded_file(&PathBuf::from(path), MAX_PACKAGE_BYTES)
+            .unwrap_or_else(|error| panic!("read bounded {name} ELF: {error}"));
+        assert_eq!(executable.len(), elf_length, "{name} ELF length");
+        assert!(executable.starts_with(b"\x7fELF"), "{name} must be ELF");
+
+        let mut manifest = manifest_source.to_vec();
+        assert!(manifest.len() <= manifest_length);
+        manifest.resize(manifest_length, b'\n');
+        let mut package = vec![0; MAX_PACKAGE_BYTES];
+        let placeholder_signature = [0; SIGNATURE_BYTES];
+        let length = build_xapp(
+            &manifest,
+            &executable,
+            b"",
+            b"",
+            license,
+            &placeholder_signature,
+            &mut package,
+        )
+        .unwrap_or_else(|error| panic!("build in-memory {name} XAPP layout: {error:?}"));
+        assert_eq!(length, package_length, "{name} XAPP length");
+        assert!(length <= MAX_PACKAGE_BYTES, "{name} exceeds XAPP v1 limit");
+        let parsed = PackageView::parse(&package[..length])
+            .unwrap_or_else(|error| panic!("parse {name} XAPP layout: {error:?}"));
+        assert_eq!(parsed.executable().len(), elf_length);
+        assert_eq!(parsed.signature().len(), SIGNATURE_BYTES);
+    }
 }

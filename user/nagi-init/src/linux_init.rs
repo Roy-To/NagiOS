@@ -8,6 +8,8 @@
 
 use std::convert::Infallible;
 use std::ffi::CString;
+use std::fs::File;
+use std::io::{self, Read};
 use std::process::ExitCode;
 #[cfg(feature = "linux-service-action-bridge")]
 use std::time::Duration;
@@ -38,6 +40,30 @@ use nagi_model::AppId;
 use nagi_model::{AppSessionId, NodeId};
 #[cfg(linux_dev_preview_smoke)]
 use nagi_package::{InstallPolicy, PackageService, PackageView, TRUSTED_SIGNING_PUBLIC_KEY};
+
+fn read_bounded_package_file(path: impl AsRef<std::path::Path>) -> io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let mut bytes = vec![0; nagi_package::MAX_PACKAGE_BYTES];
+    let mut length = 0;
+    while length < bytes.len() {
+        let count = file.read(&mut bytes[length..])?;
+        if count == 0 {
+            break;
+        }
+        length += count;
+    }
+    if length == bytes.len() {
+        let mut extra = [0; 1];
+        if file.read(&mut extra)? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "XAPP exceeds MAX_PACKAGE_BYTES",
+            ));
+        }
+    }
+    bytes.truncate(length);
+    Ok(bytes)
+}
 #[cfg(feature = "linux-service-action-bridge")]
 use nagi_service_contract::{
     CancellationToken, ContractVersion, IpcErrorCode, OperationId, ServiceClient, ServiceId,
@@ -9218,7 +9244,7 @@ impl InitBackend for LinuxDevPreviewBackend {
 
     fn initialize(&mut self) -> Result<Self::Session, BackendError> {
         let package_bytes =
-            std::fs::read(Self::PACKAGE_PATH).map_err(|_| BackendError::Unavailable)?;
+            read_bounded_package_file(Self::PACKAGE_PATH).map_err(|_| BackendError::Unavailable)?;
         Self::with_expected_package(&package_bytes, Self::EXPECTED_APP_ID, |package| {
             Self::initialize_verified_package(&package_bytes, package)
         })
@@ -13405,7 +13431,8 @@ mod tests {
 
         let path = std::env::var_os("NAGI_DEV_PREVIEW_PACKAGE")
             .expect("NAGI_DEV_PREVIEW_PACKAGE must name the signed Linux package input");
-        let package_bytes = std::fs::read(path).expect("read signed Linux package input");
+        let package_bytes =
+            read_bounded_package_file(path).expect("read bounded signed Linux package input");
         let actual_app_id = PackageView::parse(&package_bytes)
             .expect("parse signed Linux package input")
             .manifest()

@@ -1,7 +1,10 @@
-use nagi_package::{build_xapp, PackageManifest, PackageView, MAX_PACKAGE_BYTES, SIGNATURE_BYTES};
+use nagi_package::{
+    build_xapp, PackageManifest, PackageView, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES,
+    SIGNATURE_BYTES,
+};
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 const PRODUCT_LOGIN_ID: &[u8] = b"org.nagi.login";
@@ -26,8 +29,10 @@ fn main() {
         usage();
     }
 
-    let manifest = fs::read(&manifest_path).expect("read product Login manifest");
-    let executable = fs::read(&executable_path).expect("read product Login ELF");
+    let manifest = read_bounded_file(&manifest_path, MAX_MANIFEST_BYTES)
+        .expect("read bounded product Login manifest");
+    let executable = read_bounded_file(&executable_path, MAX_PACKAGE_BYTES)
+        .expect("read bounded product Login ELF");
     let preimage = build_login_signing_preimage(&manifest, &executable)
         .unwrap_or_else(|error| panic!("product Login package rejected: {error}"));
 
@@ -103,14 +108,54 @@ fn build_login_signing_preimage(manifest: &[u8], executable: &[u8]) -> Result<Ve
     Ok(package[..signed_region_length].to_vec())
 }
 
+fn read_bounded_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    read_bounded(&mut file, limit)
+}
+
+fn read_bounded(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; limit];
+    let mut length = 0;
+    while length < limit {
+        let count = reader.read(&mut bytes[length..])?;
+        if count == 0 {
+            break;
+        }
+        length += count;
+    }
+    if length == limit {
+        let mut extra = [0; 1];
+        if reader.read(&mut extra)? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "input exceeds its byte limit",
+            ));
+        }
+    }
+    bytes.truncate(length);
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::build_login_signing_preimage;
+    use super::{build_login_signing_preimage, read_bounded};
     use nagi_package::{PackageView, SIGNATURE_BYTES};
+    use std::io::{Cursor, ErrorKind};
 
     const PRODUCT_MANIFEST: &[u8] =
         include_bytes!("../../../../../user/nagi-init/manifests/org.nagi.login.manifest");
     const ELF: &[u8] = b"\x7fELFsynthetic login bytes";
+
+    #[test]
+    fn bounded_file_reader_accepts_limit_and_rejects_one_extra_byte() {
+        let mut exact = Cursor::new(b"abcd");
+        assert_eq!(read_bounded(&mut exact, 4).unwrap(), b"abcd");
+        let mut oversized = Cursor::new(b"abcde");
+        assert_eq!(
+            read_bounded(&mut oversized, 4).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn builds_only_the_canonical_unsigned_product_login_signing_region() {

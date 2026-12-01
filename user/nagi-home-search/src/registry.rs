@@ -326,7 +326,7 @@ mod tests {
     #[test]
     fn package_service_entries_merge_with_first_party_registry_as_unlaunchable_apps() {
         const MANIFEST: &[u8] = b"id=com.example.calendar\nname=Calendar\nversion=1.0\nentry=calendar\nsurfaces=compact\n";
-        let mut package_bytes = [0; MAX_PACKAGE_BYTES];
+        let mut package_bytes = vec![0; MAX_PACKAGE_BYTES];
         let package_len = build_xapp(
             MANIFEST,
             b"package payload",

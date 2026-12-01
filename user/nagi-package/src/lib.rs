@@ -1,11 +1,15 @@
 #![no_std]
 
+#[cfg(test)]
+extern crate std;
+
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use nagi_model::AppId;
 
-/// Bound on a whole `.xapp`. Raised from 8 KiB so isolated application
-/// ELFs (ADR 0049) fit; the M16 sample stays well below it.
-pub const MAX_PACKAGE_BYTES: usize = 64 * 1024;
+/// Bound on the complete serialized XAPP v1 package, including its header,
+/// sections, and signature. Every builder, parser, and package consumer uses
+/// this limit.
+pub const MAX_PACKAGE_BYTES: usize = 1_048_576;
 /// Capability grants a package manifest may declare (`grant=` lines).
 pub const MAX_PACKAGE_GRANTS: usize = 8;
 pub const MAX_GRANT_BYTES: usize = 32;
@@ -233,6 +237,11 @@ pub struct PackageView<'a> {
 
 impl<'a> PackageView<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, PackageError> {
+        // Reject an oversized input before inspecting its header or allowing
+        // any caller to proceed to signature verification.
+        if bytes.len() > MAX_PACKAGE_BYTES {
+            return Err(PackageError::Oversized);
+        }
         if bytes.len() < HEADER_BYTES {
             return Err(PackageError::Truncated);
         }
@@ -257,7 +266,10 @@ impl<'a> PackageView<'a> {
             .and_then(|value| value.checked_add(license_length))
             .and_then(|value| value.checked_add(signature_length))
             .ok_or(PackageError::Oversized)?;
-        if total != bytes.len() || total > MAX_PACKAGE_BYTES {
+        if total > MAX_PACKAGE_BYTES {
+            return Err(PackageError::Oversized);
+        }
+        if total != bytes.len() {
             return Err(PackageError::Truncated);
         }
         if executable_length == 0 {
@@ -714,10 +726,12 @@ fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
 mod tests {
     use super::{
         build_xapp, InstallPolicy, InstalledPackage, PackageError, PackageManifest, PackageService,
-        PackageStore, PackageView, MAX_PACKAGE_BYTES, MAX_SLOTS, SIGNATURE_BYTES,
+        PackageStore, PackageView, HEADER_BYTES, MAX_PACKAGE_BYTES, MAX_SLOTS, SIGNATURE_BYTES,
         TRUSTED_SIGNING_PUBLIC_KEY,
     };
     use ed25519_dalek::{Signer, SigningKey};
+    use std::vec;
+    use std::vec::Vec;
 
     const MANIFEST: &[u8] = b"id=com.example.hello\nname=Hello Nagi\nversion=0.1.0\nentry=hello.elf\nsurfaces=compact,expanded\n";
     const SAME_ID_REPLACEMENT_MANIFEST: &[u8] = b"id=com.example.hello\nname=Unsigned replacement\nversion=0.2.0\nentry=hello.elf\nsurfaces=compact,expanded\n";
@@ -729,9 +743,9 @@ mod tests {
         0x7f, 0x60,
     ];
 
-    fn package(signature: &[u8]) -> [u8; MAX_PACKAGE_BYTES] {
-        let mut bytes = [0; MAX_PACKAGE_BYTES];
-        let length = build_xapp(
+    fn package(signature: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0; MAX_PACKAGE_BYTES];
+        build_xapp(
             MANIFEST,
             b"HELLO NAGI ELF",
             b"asset",
@@ -741,12 +755,11 @@ mod tests {
             &mut bytes,
         )
         .expect("package");
-        bytes[length..].fill(0);
         bytes
     }
 
-    fn package_for_manifest(manifest: &[u8], signed: bool) -> ([u8; MAX_PACKAGE_BYTES], usize) {
-        let mut bytes = [0; MAX_PACKAGE_BYTES];
+    fn package_for_manifest(manifest: &[u8], signed: bool) -> (Vec<u8>, usize) {
+        let mut bytes = vec![0; MAX_PACKAGE_BYTES];
         let signature_placeholder = [0; SIGNATURE_BYTES];
         let signature = if signed {
             &signature_placeholder[..]
@@ -786,6 +799,43 @@ mod tests {
         assert_eq!(manifest.entry(), b"hello.elf");
         assert_ne!(manifest.app_id().0, 0);
         assert_eq!(manifest.supports_surfaces(), 5);
+    }
+
+    #[test]
+    fn package_limit_is_inclusive_and_oversize_precedes_header_and_signature_checks() {
+        let signature = [0; SIGNATURE_BYTES];
+        let executable_length = MAX_PACKAGE_BYTES - HEADER_BYTES - MANIFEST.len() - SIGNATURE_BYTES;
+        let executable = vec![0; executable_length];
+        let mut exact = vec![0; MAX_PACKAGE_BYTES];
+        let length = build_xapp(MANIFEST, &executable, b"", b"", b"", &signature, &mut exact)
+            .expect("the exact package limit is accepted");
+        assert_eq!(length, MAX_PACKAGE_BYTES);
+        let parsed = PackageView::parse(&exact[..length]).expect("exact-limit v1 package parses");
+        assert_eq!(parsed.executable().len(), executable_length);
+
+        let mut output = vec![0xa5; MAX_PACKAGE_BYTES];
+        let oversized_executable = vec![0; executable_length + 1];
+        assert_eq!(
+            build_xapp(
+                MANIFEST,
+                &oversized_executable,
+                b"",
+                b"",
+                b"",
+                &signature,
+                &mut output,
+            ),
+            Err(PackageError::Oversized)
+        );
+        assert!(output.iter().all(|byte| *byte == 0xa5));
+
+        // Invalid magic would win for a smaller buffer. Oversize must win,
+        // before parsing and therefore before any verifier can inspect a key.
+        let oversized_input = vec![0; MAX_PACKAGE_BYTES + 1];
+        assert!(matches!(
+            PackageView::parse(&oversized_input),
+            Err(PackageError::Oversized)
+        ));
     }
 
     #[test]
@@ -838,7 +888,7 @@ mod tests {
 
     #[test]
     fn replacement_is_atomic_and_list_info_remove_are_bounded() {
-        let mut bytes = [0; MAX_PACKAGE_BYTES];
+        let mut bytes = vec![0; MAX_PACKAGE_BYTES];
         let unsigned_signature = [0; SIGNATURE_BYTES];
         let length = build_xapp(
             MANIFEST,
@@ -895,7 +945,7 @@ mod tests {
 
     #[test]
     fn rejects_forged_and_tampered_signatures() {
-        let mut bytes = [0; MAX_PACKAGE_BYTES];
+        let mut bytes = vec![0; MAX_PACKAGE_BYTES];
         let signature = [0x5a; SIGNATURE_BYTES];
         let length = build_xapp(
             MANIFEST,

@@ -153,6 +153,9 @@ zeroize = { version = "=1.9.0", features = ["alloc"] }
 notes-event-bridge-candidate = { path = "../../tools/linux-boot/notes-desktop-dev-20261116/notes-event-bridge" }
 notes-files-codec-candidate = { path = "../../tools/linux-boot/notes-desktop-dev-20261116/notes-codec" }
 
+[build-dependencies]
+nagi-package = { path = "../nagi-package" }
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("nagi"))'] }
 
