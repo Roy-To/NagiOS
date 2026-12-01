@@ -1,0 +1,53 @@
+[workspace]
+members = ["."]
+resolver = "2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[package]
+name = "nagi-settings"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+linux-settings-product = ["m10-desktop"]
+# Source modules are shared with PID 1. Keep these feature names declared so
+# their existing cfg gates remain checked in this package too.
+m10-desktop = []
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "nagi-settings"
+path = "src/main.rs"
+required-features = ["linux-settings-product"]
+
+[dependencies]
+libnagi = { path = "../../user/libnagi" }
+nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-contract" }
+nagi-localization = { path = "../../user/nagi-localization" }
+nagi-model = { path = "../../crates/nagi-model" }
+nagi-persistence-contract = { path = "../../crates/nagi-persistence-contract" }
+nagi-account-credential = { path = "../../crates/nagi-account-credential" }
+nagi-ui = { path = "../../user/nagi-ui" }
+serde_json = "1"
+zeroize = { version = "=1.9.0", features = ["alloc"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.189"
+nagi-sdk = { path = "../../sdk/rust" }
+
+[dev-dependencies]
+nagi-nipc-v1-stream-candidate = { package = "nagi-nipc-v1-stream", path = "../../crates/nagi-nipc-v1-stream" }
+nagi-package = { path = "../../user/nagi-package" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("nagi"))', 'cfg(linux_task24_initial_login_runtime)'] }
