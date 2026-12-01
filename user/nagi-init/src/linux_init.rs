@@ -8637,10 +8637,10 @@ const APP_NOTES_GID: u32 = crate::profile_volume_notes_owner::NOTES_APP_GID;
 // Keep first-party app identities distinct from each other and from the
 // development-only Notes and service identities above. C1 owns the app root;
 // these values select only the child process UID/GID at C3 exec.
-const APP_SETTINGS_UID: u32 = 65_530;
-const APP_SETTINGS_GID: u32 = 65_530;
-const APP_CALENDAR_UID: u32 = 65_529;
-const APP_CALENDAR_GID: u32 = 65_529;
+const APP_SETTINGS_UID: u32 = crate::profile_volume_notes_owner::SETTINGS_APP_UID;
+const APP_SETTINGS_GID: u32 = crate::profile_volume_notes_owner::SETTINGS_APP_GID;
+const APP_CALENDAR_UID: u32 = crate::profile_volume_notes_owner::CALENDAR_APP_UID;
+const APP_CALENDAR_GID: u32 = crate::profile_volume_notes_owner::CALENDAR_APP_GID;
 #[cfg(all(linux_dev_preview_smoke, target_os = "linux", target_arch = "x86_64"))]
 const DEV_INPUT_PATH: &str = "/run/nagi/dev-service.runtime";
 #[cfg(all(linux_dev_preview_smoke, target_os = "linux", target_arch = "x86_64"))]

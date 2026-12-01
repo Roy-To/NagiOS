@@ -10,11 +10,16 @@ use nagi_ui::ThemeMode;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AppId {
     Notes,
-    #[cfg(all(linux_task24_calendar_app, not(nagi_release_build)))]
+    // Product client features make these identities available to C3's
+    // signed-package launch adapter; they do not add a Desktop tile or route.
+    #[cfg(any(
+        all(linux_task24_calendar_app, not(nagi_release_build)),
+        feature = "linux-calendar-app"
+    ))]
     Calendar,
     #[cfg(any(nagi_release_build, feature = "linux-files-desktop"))]
     Files,
-    #[cfg(linux_task24_settings)]
+    #[cfg(any(linux_task24_settings, feature = "linux-settings-surface"))]
     Settings,
 }
 

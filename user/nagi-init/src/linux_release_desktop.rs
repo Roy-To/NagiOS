@@ -132,6 +132,13 @@ fn launch(
     let id: &str = match app {
         AppId::Notes => "org.nagi.notes",
         AppId::Files => "org.nagi.files",
+        #[cfg(any(linux_task24_settings, feature = "linux-settings-surface"))]
+        AppId::Settings => "org.nagi.settings",
+        #[cfg(any(
+            all(linux_task24_calendar_app, not(nagi_release_build)),
+            feature = "linux-calendar-app"
+        ))]
+        AppId::Calendar => "org.nagi.calendar",
         #[allow(unreachable_patterns)]
         _ => return Err(BackendError::Unavailable),
     };
@@ -157,6 +164,25 @@ fn launch(
             .and_then(|root| root.into_process_storage(app_id)),
         AppId::Files => authority
             .request_files_root(login_lease, storage)
+            .and_then(|root| root.into_process_storage(app_id)),
+        #[cfg(any(linux_task24_settings, feature = "linux-settings-surface"))]
+        AppId::Settings => authority
+            .request_profile_app_process_root(
+                login_lease,
+                storage,
+                crate::profile_volume_notes_owner::ProfileAppProcessRootKind::Settings,
+            )
+            .and_then(|root| root.into_process_storage(app_id)),
+        #[cfg(any(
+            all(linux_task24_calendar_app, not(nagi_release_build)),
+            feature = "linux-calendar-app"
+        ))]
+        AppId::Calendar => authority
+            .request_profile_app_process_root(
+                login_lease,
+                storage,
+                crate::profile_volume_notes_owner::ProfileAppProcessRootKind::Calendar,
+            )
             .and_then(|root| root.into_process_storage(app_id)),
         #[allow(unreachable_patterns)]
         _ => return Err(BackendError::Unavailable),
