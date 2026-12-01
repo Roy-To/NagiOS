@@ -15,15 +15,10 @@ The C2 Desktop assigns the surface route before an app can submit a frame.
 by Desktop to that app's surface.
 
 ```rust,ignore
-let mut surface = SurfaceClient::new(
+let (surface, ready) = SurfaceClient::from_inherited_stream(
     inherited_stream,
-    SurfaceClientConfig {
-        app_id,
-        desktop_id,
-        correlation_id,
-    },
-);
-let ready = surface.initialize()?;
+    b"org.nagi.notes",
+)?;
 let (mut frames, mut input, cancel) = surface.into_split()?;
 frames.present_frame(width, height, rgba8_pixels)?;
 // Run `input.receive_input_event()` on a dedicated reader task and forward
@@ -31,17 +26,20 @@ frames.present_frame(width, height, rgba8_pixels)?;
 // Call `cancel.cancel()` when this app's Session or child lease is revoked.
 ```
 
-`SurfaceClient::new` requires a stream implementing `std::io::Read + Write`.
-The client does not open or authenticate the stream. The production C3
-launcher must provide the per-child channel; the Desktop must bind that
-channel to the already-validated C1 Session, the exact C3 process generation,
-and a server-assigned surface generation.
+The app entry supplies its connected Unix stream from C3's inherited fd 3
+and its fixed package identifier. The first event must be a
+`SurfaceReady` from Desktop to that package, with sequence 1 and the
+correlation assigned to its surface ID and generation. The client uses that
+correlation for its frames on the same stream. Callers that already know
+their route can use `SurfaceClient::new` with a `Read + Write` stream.
+Desktop binds the channel to the validated C1 Session, the exact C3 process
+generation, and the server-assigned surface generation.
 Apps receive no Session, process-generation, or authority token. NIPC envelope
 IDs are routing/correlation fields and do not authenticate the peer; the
 Desktop must validate the channel's authenticated owner before dispatch.
 
-There is no app-side `open_surface` or registration call: `initialize` reads
-the Desktop's one-time `SurfaceReady` assignment. Desktop supplies the maximum
+The Desktop's one-time `SurfaceReady` assignment initializes the app client
+and supplies the maximum
 per-frame dimensions. The app chooses each frame's raster width and height
 within those maxima; those values do not choose the window's logical geometry
 or placement. This API does not yet define a resize notification or device-pixel

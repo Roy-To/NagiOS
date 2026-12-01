@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 use nagi_desktop_surface_contract::{
     SurfaceClientConfig, SurfaceError, SurfaceOwnerBinding, SurfaceReady, SurfaceServer,
-    SurfaceServerError, SurfaceServerIoCancelHandle,
+    SurfaceServerError, SurfaceServerIoCancelHandle, DESKTOP_SURFACE_APP_ID,
 };
 use nagi_identity_session::{C1IssuedInteractiveSession, SessionLeaseRevalidationHandle};
-use nagi_sdk::{app_contract::CorrelationId, AppId};
+use nagi_sdk::AppId;
 
 static NEXT_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SURFACE_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -282,13 +282,10 @@ fn surface_client_config<Owner: C3DesktopApplicationIdentity>(
     owner: &Owner,
     assignment: DesktopSurfaceAssignment,
 ) -> SurfaceClientConfig {
-    let mut correlation = [0; 16];
-    correlation[..8].copy_from_slice(&assignment.ready.surface_id.to_be_bytes());
-    correlation[8..].copy_from_slice(&assignment.ready.surface_generation.to_be_bytes());
     SurfaceClientConfig {
         app_id: owner.app_id(),
-        desktop_id: AppId::from_identifier(b"org.nagi.desktop"),
-        correlation_id: CorrelationId(correlation),
+        desktop_id: DESKTOP_SURFACE_APP_ID,
+        correlation_id: assignment.ready.correlation_id(),
     }
 }
 

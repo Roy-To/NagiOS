@@ -20,6 +20,8 @@ use nagi_sdk::app_contract::{
 };
 use nagi_sdk::AppId;
 
+pub const DESKTOP_SURFACE_APP_ID: AppId = AppId::from_identifier(b"org.nagi.desktop");
+
 pub const MAX_SURFACE_WIDTH: u16 = 1024;
 pub const MAX_SURFACE_HEIGHT: u16 = 768;
 pub const BYTES_PER_PIXEL: usize = 4;
@@ -293,6 +295,14 @@ pub struct SurfaceReady {
 }
 
 impl SurfaceReady {
+    /// The Desktop's existing NIPC route correlation for this assignment.
+    pub fn correlation_id(self) -> CorrelationId {
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&self.surface_id.to_be_bytes());
+        bytes[8..].copy_from_slice(&self.surface_generation.to_be_bytes());
+        CorrelationId(bytes)
+    }
+
     pub fn encode_payload(self) -> Result<Vec<u8>, SurfaceError> {
         self.validate()?;
         let mut bytes = Vec::with_capacity(SURFACE_READY_BYTES);
@@ -1619,6 +1629,41 @@ impl SurfaceInputCancel {
 }
 
 impl SurfaceClient<UnixStream> {
+    /// Bootstrap on the exclusive stream inherited from C3. The launch owner
+    /// supplies the stream and the app supplies its own fixed package identity.
+    /// The first Desktop event provides routing metadata, not authentication.
+    pub fn from_inherited_stream(
+        mut stream: UnixStream,
+        app_identifier: &[u8],
+    ) -> Result<(Self, SurfaceReady), SurfaceClientError> {
+        let app_id = AppId::from_identifier(app_identifier);
+        let wire = read_frame(&mut stream)
+            .map_err(SurfaceClientError::Transport)?
+            .ok_or(SurfaceClientError::Contract(SurfaceError::InvalidEnvelope))?;
+        let envelope = IpcEnvelope::decode(&wire)
+            .map_err(|_| SurfaceClientError::Contract(SurfaceError::InvalidEnvelope))?;
+        if !route_matches(&envelope, DESKTOP_SURFACE_APP_ID, app_id)
+            || envelope.payload_type != SURFACE_READY_PAYLOAD_TYPE
+            || envelope.ordering.sequence != Some(1)
+        {
+            return Err(SurfaceClientError::Contract(SurfaceError::InvalidEnvelope));
+        }
+        let ready = SurfaceReady::decode(envelope.payload).map_err(SurfaceClientError::Contract)?;
+        if envelope.correlation_id != ready.correlation_id() {
+            return Err(SurfaceClientError::Contract(SurfaceError::InvalidEnvelope));
+        }
+        let mut client = Self::new(
+            stream,
+            SurfaceClientConfig {
+                app_id,
+                desktop_id: DESKTOP_SURFACE_APP_ID,
+                correlation_id: envelope.correlation_id,
+            },
+        );
+        client.ready = Some(ready);
+        Ok((client, ready))
+    }
+
     /// Split the initialized inherited channel into a frame writer, a
     /// blocking input reader, and a cancellation handle. The input reader can
     /// live on a dedicated task so the app's main loop can revalidate Session
@@ -1906,6 +1951,46 @@ mod tests {
         let frame = server.presented_frame().unwrap();
         assert_eq!((frame.frame_id, frame.width, frame.height), (1, 2, 2));
         assert_eq!(frame.pixels, [0x5a; 16]);
+    }
+
+    #[test]
+    fn inherited_stream_rejects_wrong_destination_correlation_or_initial_sequence() {
+        let config = route_config();
+        let ready = assignment();
+        let payload = ready.encode_payload().unwrap();
+        let mut valid = routed_event(
+            DESKTOP_SURFACE_APP_ID,
+            config.app_id,
+            SURFACE_READY_PAYLOAD_TYPE,
+            &payload,
+            1,
+        );
+        valid.correlation_id = ready.correlation_id();
+
+        for event in [
+            IpcEnvelope {
+                destination: Some(AppId::from_identifier(b"org.nagi.files")),
+                ..valid
+            },
+            IpcEnvelope {
+                correlation_id: CorrelationId([0; 16]),
+                ..valid
+            },
+            IpcEnvelope {
+                ordering: OrderingMetadata {
+                    sequence: Some(2),
+                    ..valid.ordering
+                },
+                ..valid
+            },
+        ] {
+            let (mut desktop, app) = UnixStream::pair().unwrap();
+            write_frame(&mut desktop, &event).unwrap();
+            assert!(matches!(
+                SurfaceClient::from_inherited_stream(app, b"org.nagi.notes"),
+                Err(SurfaceClientError::Contract(SurfaceError::InvalidEnvelope))
+            ));
+        }
     }
 
     #[test]
