@@ -1,5 +1,6 @@
 use std::io;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::Mutex;
 
 /// Transfer the input only after the worker has started, so a failed launch
 /// cannot drop it along with the thread closure.
@@ -35,6 +36,38 @@ pub(super) fn wait_for_return<T>(
     }
 }
 
+/// Keep a key in FIFO order when the bounded worker queue is temporarily full.
+pub(super) fn flush_input<T: Copy>(
+    pending: &mut Option<T>,
+    worker: &SyncSender<T>,
+) -> Result<Option<T>, mpsc::SendError<T>> {
+    let Some(input) = *pending else {
+        return Ok(None);
+    };
+    match worker.try_send(input) {
+        Ok(()) => Ok(pending.take()),
+        Err(TrySendError::Full(_)) => Ok(None),
+        Err(TrySendError::Disconnected(input)) => Err(mpsc::SendError(input)),
+    }
+}
+
+pub(super) struct LatestFrame<T>(Mutex<Option<T>>);
+
+impl<T> LatestFrame<T> {
+    pub(super) fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    pub(super) fn publish(&self, frame: T) {
+        let previous = self.0.lock().unwrap().replace(frame);
+        drop(previous);
+    }
+
+    pub(super) fn take(&self) -> Option<T> {
+        self.0.lock().unwrap().take()
+    }
+}
+
 /// The stream and its duplicated server endpoint share the blocking mode.
 pub(super) fn with_nonblocking_socket<T>(
     stream: &std::os::unix::net::UnixStream,
@@ -48,9 +81,40 @@ pub(super) fn with_nonblocking_socket<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::{start_with_input, wait_for_return, with_nonblocking_socket};
+    use super::{
+        flush_input, start_with_input, wait_for_return, with_nonblocking_socket, LatestFrame,
+    };
     use std::io;
     use std::thread;
+
+    #[test]
+    fn full_input_queue_retains_the_pending_key_and_distinguishes_disconnect() {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        send.try_send((42, true)).unwrap();
+        let mut pending = Some((42, false));
+        assert_eq!(flush_input(&mut pending, &send).unwrap(), None);
+        assert_eq!(pending, Some((42, false)));
+        assert_eq!(receive.try_recv().unwrap(), (42, true));
+        assert_eq!(flush_input(&mut pending, &send).unwrap(), Some((42, false)));
+        assert_eq!(pending, None);
+        assert_eq!(receive.try_recv().unwrap(), (42, false));
+
+        drop(receive);
+        pending = Some((44, true));
+        assert!(flush_input(&mut pending, &send).is_err());
+    }
+
+    #[test]
+    fn latest_frame_replaces_pending_frames_without_replaying_stale_pixels() {
+        let frames = LatestFrame::new();
+        frames.publish(1);
+        frames.publish(2);
+        frames.publish(3);
+        assert_eq!(frames.take(), Some(3));
+        assert_eq!(frames.take(), None);
+        frames.publish(4);
+        assert_eq!(frames.take(), Some(4));
+    }
 
     #[test]
     fn late_worker_hands_back_the_same_owner_after_the_grace_period() {

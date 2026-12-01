@@ -22,7 +22,8 @@ use nagi_init_package_provider::package_trust::{
 use nagi_service_contract::ServiceId;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[path = "linux_release_desktop_worker.rs"]
@@ -280,7 +281,8 @@ fn launch(
         return Err(BackendError::TransportFailure);
     }
     let (input_tx, inputs) = mpsc::sync_channel(16);
-    let (frames, frame_rx) = mpsc::sync_channel(1);
+    let frames = Arc::new(worker::LatestFrame::new());
+    let worker_frames = Arc::clone(&frames);
     let (returned, returned_rx) = mpsc::sync_channel(1);
     let worker = match worker::start_with_input(server, |start| {
         std::thread::Builder::new()
@@ -292,7 +294,7 @@ fn launch(
                         observer,
                         &worker_session,
                         inputs,
-                        frames,
+                        &worker_frames,
                     ));
                 }
             })
@@ -310,12 +312,13 @@ fn launch(
     let first_frame_deadline = Instant::now() + Duration::from_secs(3);
     let mut rendered = false;
     let mut worker_return = None;
+    let mut pending_input = None;
     while login_live() && reaper.c1_session_is_live().is_ok() {
         if let Ok(server) = returned_rx.try_recv() {
             worker_return = Some(server);
             break;
         }
-        if let Ok(frame) = frame_rx.try_recv() {
+        if let Some(frame) = frames.take() {
             if !login_live() || present_frame(console, desktop, &frame).is_err() {
                 break;
             }
@@ -323,20 +326,24 @@ fn launch(
         } else if !rendered && Instant::now() >= first_frame_deadline {
             break;
         }
+        if worker::flush_input(&mut pending_input, &input_tx).is_err() {
+            break;
+        }
+        if pending_input.is_some() {
+            // Backpressure the evdev reader without tearing down the app.
+            std::thread::park_timeout(Duration::from_millis(10));
+            continue;
+        }
         match console.next_console_key_timeout(Duration::from_millis(10)) {
             Ok(Some(key)) if key.event.event_type == libnagi::INPUT_EVENT_KEY => {
                 if key.event.code == libnagi::INPUT_KEY_ESCAPE && key.event.value == 1 {
                     break;
                 }
-                if matches!(key.event.value, 0 | 1)
-                    && input_tx
-                        .try_send(SurfaceInputKind::Key {
-                            code: key.event.code,
-                            pressed: key.event.value == 1,
-                        })
-                        .is_err()
-                {
-                    break;
+                if matches!(key.event.value, 0 | 1) {
+                    pending_input = Some(SurfaceInputKind::Key {
+                        code: key.event.code,
+                        pressed: key.event.value == 1,
+                    });
                 }
             }
             Ok(_) => {}
@@ -443,7 +450,7 @@ fn surface_worker(
     observer: UnixStream,
     session: &nagi_identity_session::SessionLeaseRevalidationHandle,
     input: Receiver<SurfaceInputKind>,
-    frames: SyncSender<SurfaceFrame>,
+    frames: &worker::LatestFrame<SurfaceFrame>,
 ) -> (SurfaceServer, Result<(), BackendError>) {
     let outcome = (|| {
         if session.check_live().is_err() {
@@ -496,11 +503,7 @@ fn surface_worker(
                             break;
                         }
                         if let Some(frame) = server.presented_frame() {
-                            if let Err(mpsc::TrySendError::Disconnected(_)) =
-                                frames.try_send(frame.clone())
-                            {
-                                break;
-                            }
+                            frames.publish(frame.clone());
                         }
                     }
                     Ok(_) => {}
