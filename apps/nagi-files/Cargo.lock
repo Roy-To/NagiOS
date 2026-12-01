@@ -242,6 +242,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "nagi-abi"
+version = "0.1.0"
+
+[[package]]
 name = "nagi-capability"
 version = "0.2.0"
 dependencies = [
@@ -262,12 +266,22 @@ name = "nagi-files"
 version = "0.1.0"
 dependencies = [
  "cap-std",
+ "nagi-abi",
  "nagi-desktop-surface-contract",
+ "nagi-files-inherited-fd",
  "nagi-identity-session",
  "nagi-nipc-v1-stream",
  "nagi-profile-volume-notes-owner",
  "nagi-sdk",
  "nagi-ui",
+ "rustix",
+]
+
+[[package]]
+name = "nagi-files-inherited-fd"
+version = "0.1.0"
+dependencies = [
+ "libc",
  "rustix",
 ]
 
