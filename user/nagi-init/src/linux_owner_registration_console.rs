@@ -23,7 +23,12 @@ pub(super) mod task24_input;
 const O_NOFOLLOW: i32 = 0x20000;
 const FBIOGET_VSCREENINFO: u64 = 0x4600;
 const FBIOGET_FSCREENINFO: u64 = 0x4602;
+const FBIOBLANK: u64 = 0x4611;
+const FB_BLANK_UNBLANK: i32 = 0;
+const FB_BLANK_NORMAL: i32 = 1;
 const EVIOCGRAB: u64 = 0x40044590;
+#[cfg(any(test, nagi_release_build))]
+const CLEAR_FRAME_RETRIES: usize = 3;
 
 #[cfg(linux_task24_owner_co_location)]
 #[repr(C)]
@@ -94,6 +99,7 @@ struct Framebuffer {
     width: usize,
     height: usize,
     swap_red_blue: bool,
+    display_blanked: bool,
 }
 
 impl Framebuffer {
@@ -169,11 +175,17 @@ impl Framebuffer {
             width: variable.xres as usize,
             height: variable.yres as usize,
             swap_red_blue,
+            display_blanked: false,
         })
     }
 
     fn present(&mut self, pixels: &[u32]) -> io::Result<()> {
-        Self::write_rows(
+        self.write_frame(pixels)?;
+        self.unblank_display()
+    }
+
+    fn write_frame(&mut self, pixels: &[u32]) -> io::Result<()> {
+        if let Err(error) = Self::write_rows(
             pixels,
             self.width,
             self.height,
@@ -183,17 +195,58 @@ impl Framebuffer {
                 self.device.seek(SeekFrom::Start(offset))?;
                 self.device.write_all(row)
             },
-        )?;
-        self.device.flush()
+        ) {
+            let _ = self.set_display_blanked(true);
+            return Err(error);
+        }
+        if let Err(error) = self.device.flush() {
+            let _ = self.set_display_blanked(true);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn set_display_blanked(&mut self, blanked: bool) -> io::Result<()> {
+        if self.display_blanked == blanked {
+            return Ok(());
+        }
+        let level = if blanked {
+            FB_BLANK_NORMAL
+        } else {
+            FB_BLANK_UNBLANK
+        };
+        // SAFETY: Linux fbdev's FBIOBLANK takes an integer blanking level.
+        if unsafe { ioctl(self.device.as_raw_fd(), FBIOBLANK, level) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.display_blanked = blanked;
+        Ok(())
+    }
+
+    #[cfg(any(test, nagi_release_build))]
+    fn blank_display(&mut self) -> io::Result<()> {
+        self.set_display_blanked(true)
+    }
+
+    fn unblank_display(&mut self) -> io::Result<()> {
+        self.set_display_blanked(false)
     }
 
     #[cfg(nagi_release_build)]
-    fn present_session_frame(&self, pixels: &[u32]) -> io::Result<()> {
+    fn present_session_frame(&mut self, pixels: &[u32]) -> io::Result<()> {
+        self.write_bounded_frame(pixels)?;
+        // The full frame is committed before a previously blanked display is
+        // made visible again.
+        self.unblank_display()
+    }
+
+    #[cfg(any(test, nagi_release_build))]
+    fn write_bounded_frame(&mut self, pixels: &[u32]) -> io::Result<()> {
         use std::os::unix::fs::FileExt;
         use std::time::{Duration, Instant};
 
         let deadline = Instant::now() + Duration::from_millis(100);
-        Self::write_rows(
+        if let Err(error) = Self::write_rows(
             pixels,
             self.width,
             self.height,
@@ -210,7 +263,11 @@ impl Framebuffer {
                 }
                 Ok(())
             },
-        )
+        ) {
+            let _ = self.set_display_blanked(true);
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn write_rows(
@@ -250,6 +307,67 @@ impl Framebuffer {
             write_row(y as u64 * stride, bytes)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(any(test, nagi_release_build))]
+trait ClearFrameOutput {
+    fn blank_display(&mut self) -> io::Result<()>;
+    fn write_frame(&mut self, pixels: &[u32]) -> io::Result<()>;
+    fn unblank_display(&mut self) -> io::Result<()>;
+}
+
+#[cfg(any(test, nagi_release_build))]
+impl ClearFrameOutput for Framebuffer {
+    fn blank_display(&mut self) -> io::Result<()> {
+        Framebuffer::blank_display(self)
+    }
+
+    fn write_frame(&mut self, pixels: &[u32]) -> io::Result<()> {
+        Framebuffer::write_bounded_frame(self, pixels)
+    }
+
+    fn unblank_display(&mut self) -> io::Result<()> {
+        Framebuffer::unblank_display(self)
+    }
+}
+
+#[cfg(any(test, nagi_release_build))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClearFrameOutcome {
+    NeutralFrameWritten,
+    DisplayBlanked,
+}
+
+#[cfg(any(test, nagi_release_build))]
+fn clear_frame_with_fallback(
+    output: &mut impl ClearFrameOutput,
+    pixels: &[u32],
+) -> io::Result<ClearFrameOutcome> {
+    let mut display_blanked = output.blank_display().is_ok();
+    let mut last_error = None;
+    for _ in 0..CLEAR_FRAME_RETRIES {
+        match output.write_frame(pixels) {
+            Ok(()) => {
+                // If unblanking fails, the written neutral frame is already
+                // in the framebuffer and the device remains blanked.
+                if display_blanked {
+                    let _ = output.unblank_display();
+                }
+                return Ok(ClearFrameOutcome::NeutralFrameWritten);
+            }
+            Err(error) => {
+                last_error = Some(error);
+                if !display_blanked && output.blank_display().is_ok() {
+                    display_blanked = true;
+                }
+            }
+        }
+    }
+    if display_blanked {
+        Ok(ClearFrameOutcome::DisplayBlanked)
+    } else {
+        Err(last_error.unwrap_or_else(|| io::Error::other("neutral frame was not written")))
     }
 }
 
@@ -434,6 +552,19 @@ impl BootOwnerConsole {
         self.frame_presented.store(false, Ordering::Release);
         self.framebuffer.present_session_frame(&self.pixels)?;
         self.frame_presented.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(super) fn clear_session_frame(&mut self) -> io::Result<()> {
+        self.frame_presented.store(false, Ordering::Release);
+        self.pixels.fill(0);
+        if matches!(
+            clear_frame_with_fallback(&mut self.framebuffer, &self.pixels)?,
+            ClearFrameOutcome::NeutralFrameWritten
+        ) {
+            self.frame_presented.store(true, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -795,8 +926,46 @@ impl super::pid1_live_peer_supplier::ConsentSource for BootConsentUiConnection {
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::collections::VecDeque;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
+
+    struct ClearOutputProbe {
+        blank_results: VecDeque<bool>,
+        write_failures: usize,
+        blank_attempts: usize,
+        write_attempts: usize,
+        unblank_attempts: usize,
+        blanked: bool,
+    }
+
+    impl ClearFrameOutput for ClearOutputProbe {
+        fn blank_display(&mut self) -> io::Result<()> {
+            self.blank_attempts += 1;
+            if self.blank_results.pop_front().unwrap_or(false) {
+                self.blanked = true;
+                Ok(())
+            } else {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+        }
+
+        fn write_frame(&mut self, _pixels: &[u32]) -> io::Result<()> {
+            self.write_attempts += 1;
+            if self.write_failures == 0 {
+                Ok(())
+            } else {
+                self.write_failures -= 1;
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+        }
+
+        fn unblank_display(&mut self) -> io::Result<()> {
+            self.unblank_attempts += 1;
+            self.blanked = false;
+            Ok(())
+        }
+    }
 
     #[test]
     fn framebuffer_rows_keep_the_stride_and_stop_on_failed_commit() {
@@ -818,6 +987,63 @@ mod tests {
             });
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert_eq!(offsets, [0, stride]);
+    }
+
+    #[test]
+    fn clear_retries_neutral_frame_when_fbdev_blanking_is_unavailable() {
+        let mut output = ClearOutputProbe {
+            blank_results: [false, false].into(),
+            write_failures: 1,
+            blank_attempts: 0,
+            write_attempts: 0,
+            unblank_attempts: 0,
+            blanked: false,
+        };
+        let outcome = clear_frame_with_fallback(&mut output, &[0; 1]).unwrap();
+        assert_eq!(outcome, ClearFrameOutcome::NeutralFrameWritten);
+        assert_eq!(output.write_attempts, 2);
+        assert_eq!(output.blank_attempts, 2);
+        assert_eq!(output.unblank_attempts, 0);
+        assert!(!output.blanked);
+    }
+
+    #[test]
+    fn clear_keeps_the_device_blanked_after_all_neutral_writes_fail() {
+        let mut output = ClearOutputProbe {
+            blank_results: [true].into(),
+            write_failures: CLEAR_FRAME_RETRIES,
+            blank_attempts: 0,
+            write_attempts: 0,
+            unblank_attempts: 0,
+            blanked: false,
+        };
+        let outcome = clear_frame_with_fallback(&mut output, &[0; 1]).unwrap();
+        assert_eq!(outcome, ClearFrameOutcome::DisplayBlanked);
+        assert_eq!(output.write_attempts, CLEAR_FRAME_RETRIES);
+        assert_eq!(output.blank_attempts, 1);
+        assert_eq!(output.unblank_attempts, 0);
+        assert!(output.blanked);
+    }
+
+    #[test]
+    fn clear_fails_closed_when_neutral_writes_and_fbdev_blanking_fail() {
+        let mut output = ClearOutputProbe {
+            blank_results: [false, false, false, false].into(),
+            write_failures: CLEAR_FRAME_RETRIES,
+            blank_attempts: 0,
+            write_attempts: 0,
+            unblank_attempts: 0,
+            blanked: false,
+        };
+        assert_eq!(
+            clear_frame_with_fallback(&mut output, &[0; 1])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(output.write_attempts, CLEAR_FRAME_RETRIES);
+        assert_eq!(output.blank_attempts, CLEAR_FRAME_RETRIES + 1);
+        assert!(!output.blanked);
     }
 
     #[test]
@@ -851,7 +1077,8 @@ mod tests {
                 linux_task24_owner_co_location,
                 linux_task24_initial_login_runtime,
                 linux_task24_notes_consumer,
-                linux_dev_notes_performance
+                linux_dev_notes_performance,
+                not(nagi_release_build)
             ))]
             keyboard_clock_ready_ns: None,
             keyboard: File::from(OwnedFd::from(keyboard)),
@@ -862,6 +1089,7 @@ mod tests {
                 width,
                 height,
                 swap_red_blue: false,
+                display_blanked: false,
             },
             pixels: vec![0; width * height],
             frame_presented: Arc::new(AtomicBool::new(false)),

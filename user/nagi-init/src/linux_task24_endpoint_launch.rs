@@ -979,22 +979,43 @@ pub(super) fn run_release_login(
                         },
                     )
                 })();
-                // Only a neutral frame may be published outside a live lease.
-                super::linux_release_desktop::clear_surface_view(&mut console);
+                // Clear immediately, then retry after exact child cleanup if
+                // the output path reported that neither a neutral frame nor a
+                // hardware blank was confirmed. Unlock stays closed until a
+                // safe display state is confirmed.
+                let mut display_cleared =
+                    super::linux_release_desktop::clear_surface_view(&mut console).is_ok();
                 let _ = lifecycle.shutdown_with_launch_lease(revoke_login_record, |lease, _| {
                     owners.retire(lease)
                 });
+                let mut next_display_retry = Instant::now();
                 let cleaned = matches!(
                     super::task24_login_cancellation::wait_for_release_child_cleanup(|| {
+                        if !display_cleared && Instant::now() >= next_display_retry {
+                            display_cleared =
+                                super::linux_release_desktop::clear_surface_view(&mut console)
+                                    .is_ok();
+                            next_display_retry = Instant::now() + Duration::from_millis(250);
+                        }
                         poll_login_cleanup(&mut lifecycle, &owners)
                     }),
                     LoginCleanupWait::Complete
                 );
+                if !display_cleared {
+                    display_cleared =
+                        super::linux_release_desktop::clear_surface_view(&mut console).is_ok();
+                }
+                if !display_cleared {
+                    super::log_pid1_stderr(format_args!(
+                        "nagi-init: release display could not be cleared; unlock remains closed"
+                    ));
+                }
                 let end = match &desktop {
                     Ok(_) => ReleaseSessionEnd::UserLogout,
                     Err(_) => ReleaseSessionEnd::Revoked,
                 };
                 if cleaned
+                    && display_cleared
                     && authority
                         .finish_release_session(attached.lease, end)
                         .is_ok()

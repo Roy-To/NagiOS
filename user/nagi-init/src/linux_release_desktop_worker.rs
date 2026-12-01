@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 /// Transfer the input only after the worker has started, so a failed launch
 /// cannot drop it along with the thread closure.
@@ -34,6 +34,32 @@ pub(super) fn wait_for_return<T>(
             returned.recv()
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(mpsc::RecvError),
+    }
+}
+
+/// Keep retrying a caller-supplied safety action while waiting for the same
+/// worker owner to return after the diagnostic grace period.
+pub(super) fn wait_for_return_while_retrying<T>(
+    returned: &Receiver<T>,
+    grace: std::time::Duration,
+    delayed: impl FnOnce(),
+    mut retry: impl FnMut(),
+) -> Result<T, mpsc::RecvError> {
+    let deadline = std::time::Instant::now() + grace;
+    let mut delayed = Some(delayed);
+    loop {
+        match returned.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(value) => return Ok(value),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(mpsc::RecvError),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if std::time::Instant::now() >= deadline {
+                    if let Some(delayed) = delayed.take() {
+                        delayed();
+                    }
+                }
+                retry();
+            }
+        }
     }
 }
 
@@ -100,20 +126,67 @@ impl AppKeyInput {
     }
 }
 
-pub(super) struct LatestFrame<T>(Mutex<Option<T>>);
+struct LatestFrameState<T> {
+    frame: Option<T>,
+    terminal: bool,
+}
+
+pub(super) struct LatestFrame<T>(Mutex<LatestFrameState<T>>);
 
 impl<T> LatestFrame<T> {
     pub(super) fn new() -> Self {
-        Self(Mutex::new(None))
+        Self(Mutex::new(LatestFrameState {
+            frame: None,
+            terminal: false,
+        }))
     }
 
     pub(super) fn publish(&self, frame: T) {
-        let previous = self.0.lock().unwrap().replace(frame);
+        let mut state = self.lock();
+        if state.terminal {
+            return;
+        }
+        let previous = state.frame.replace(frame);
         drop(previous);
     }
 
     pub(super) fn take(&self) -> Option<T> {
-        self.0.lock().unwrap().take()
+        let mut state = self.lock();
+        if state.terminal {
+            None
+        } else {
+            state.frame.take()
+        }
+    }
+
+    pub(super) fn mark_terminal(&self) {
+        let mut state = self.lock();
+        state.terminal = true;
+        state.frame = None;
+    }
+
+    pub(super) fn is_terminal(&self) -> bool {
+        self.lock().terminal
+    }
+
+    fn lock(&self) -> MutexGuard<'_, LatestFrameState<T>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+pub(super) struct LatestFrameTerminalGuard<'a, T>(&'a LatestFrame<T>);
+
+impl<'a, T> LatestFrameTerminalGuard<'a, T> {
+    pub(super) fn new(frames: &'a LatestFrame<T>) -> Self {
+        Self(frames)
+    }
+}
+
+impl<T> Drop for LatestFrameTerminalGuard<'_, T> {
+    fn drop(&mut self) {
+        self.0.mark_terminal();
     }
 }
 
@@ -373,6 +446,30 @@ mod tests {
     }
 
     #[test]
+    fn terminal_surface_discards_pending_frame_and_rejects_later_frames() {
+        let frames = LatestFrame::new();
+        frames.publish(17);
+        frames.mark_terminal();
+        frames.publish(18);
+        assert!(frames.is_terminal());
+        assert_eq!(frames.take(), None);
+    }
+
+    #[test]
+    fn panicking_surface_worker_marks_its_frame_stream_terminal() {
+        let frames = LatestFrame::new();
+        frames.publish(23);
+        let worker_frames = &frames;
+        let result = std::panic::catch_unwind(|| {
+            let _terminal = super::LatestFrameTerminalGuard::new(worker_frames);
+            panic!("worker stopped unexpectedly");
+        });
+        assert!(result.is_err());
+        assert!(frames.is_terminal());
+        assert_eq!(frames.take(), None);
+    }
+
+    #[test]
     fn late_worker_hands_back_the_same_owner_after_the_grace_period() {
         let (send, returned) = std::sync::mpsc::channel();
         let owned = Box::new(19);
@@ -391,6 +488,25 @@ mod tests {
             panic!("confirmed disconnection is not a delay");
         })
         .is_err());
+    }
+
+    #[test]
+    fn safety_action_retries_while_waiting_for_the_same_worker() {
+        let (send, returned) = std::sync::mpsc::channel();
+        let mut retries = 0;
+        let result = super::wait_for_return_while_retrying(
+            &returned,
+            std::time::Duration::ZERO,
+            || {},
+            || {
+                retries += 1;
+                if retries == 2 {
+                    send.send(37).unwrap();
+                }
+            },
+        );
+        assert_eq!(result, Ok(37));
+        assert_eq!(retries, 2);
     }
 
     #[test]
