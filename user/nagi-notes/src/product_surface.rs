@@ -560,6 +560,7 @@ mod tests {
         inner: InMemoryNoteStore,
         commits: AtomicUsize,
         revision_reads: Mutex<Vec<(ObjectId, u64)>>,
+        failed_revision_reads: Mutex<Vec<ObjectId>>,
     }
 
     impl NoteStore for CountingNoteStore {
@@ -577,6 +578,9 @@ mod tests {
             revision: u64,
         ) -> Result<Option<NoteDocument>, StoreError> {
             self.revision_reads.lock().unwrap().push((id, revision));
+            if self.failed_revision_reads.lock().unwrap().contains(&id) {
+                return Err(StoreError::Io("injected revision read failure".to_owned()));
+            }
             self.inner.load_revision(id, revision)
         }
 
@@ -682,6 +686,7 @@ mod tests {
             inner: seed,
             commits: AtomicUsize::new(0),
             revision_reads: Mutex::new(Vec::new()),
+            failed_revision_reads: Mutex::new(Vec::new()),
         });
 
         let store_trait: Arc<dyn NoteStore> = store.clone();
@@ -722,6 +727,43 @@ mod tests {
         assert_eq!(
             view.apply_input(key(INPUT_KEY_ENTER, true)),
             ProductInputOutcome::SaveRejected
+        );
+        assert_eq!(store.commits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn product_clears_previous_document_when_selected_revision_read_fails() {
+        let seed = InMemoryNoteStore::new();
+        let recent = NoteDocument::new(ObjectId(0x30), "Recent title", Timestamp(3));
+        seed.commit(&recent, 0).unwrap();
+        let older = NoteDocument::new(ObjectId(0x40), "Older title", Timestamp(2));
+        seed.commit(&older, 0).unwrap();
+        let store = Arc::new(CountingNoteStore {
+            inner: seed,
+            commits: AtomicUsize::new(0),
+            revision_reads: Mutex::new(Vec::new()),
+            failed_revision_reads: Mutex::new(Vec::new()),
+        });
+
+        let store_trait: Arc<dyn NoteStore> = store.clone();
+        let mut view = NotesProductView::with_store(Locale::EnUs, store_trait);
+        assert_eq!(view.storage_state, ProductStorageState::Ready);
+        let previous = view.selected_document.as_ref().unwrap().clone();
+        let failed_id = view.notes[1].id;
+        let failed_revision = view.notes[1].revision;
+        store.failed_revision_reads.lock().unwrap().push(failed_id);
+
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_DOWN, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(view.storage_state, ProductStorageState::Unavailable);
+        assert_eq!(view.notes[view.selected_index].id, failed_id);
+        assert!(view.selected_document.is_none());
+        assert_ne!(previous.id, failed_id);
+        assert_eq!(
+            store.revision_reads.lock().unwrap().last().copied(),
+            Some((failed_id, failed_revision))
         );
         assert_eq!(store.commits.load(Ordering::SeqCst), 0);
     }
