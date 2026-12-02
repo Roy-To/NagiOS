@@ -560,12 +560,17 @@ mod tests {
         inner: InMemoryNoteStore,
         commits: AtomicUsize,
         revision_reads: Mutex<Vec<(ObjectId, u64)>>,
+        fail_list: bool,
         failed_revision_reads: Mutex<Vec<ObjectId>>,
     }
 
     impl NoteStore for CountingNoteStore {
         fn list(&self, include_deleted: bool) -> Result<Vec<crate::NoteSummary>, StoreError> {
-            self.inner.list(include_deleted)
+            if self.fail_list {
+                Err(StoreError::Io("injected list failure".to_owned()))
+            } else {
+                self.inner.list(include_deleted)
+            }
         }
 
         fn load(&self, id: ObjectId) -> Result<Option<NoteDocument>, StoreError> {
@@ -686,6 +691,7 @@ mod tests {
             inner: seed,
             commits: AtomicUsize::new(0),
             revision_reads: Mutex::new(Vec::new()),
+            fail_list: false,
             failed_revision_reads: Mutex::new(Vec::new()),
         });
 
@@ -742,6 +748,7 @@ mod tests {
             inner: seed,
             commits: AtomicUsize::new(0),
             revision_reads: Mutex::new(Vec::new()),
+            fail_list: false,
             failed_revision_reads: Mutex::new(Vec::new()),
         });
 
@@ -766,6 +773,34 @@ mod tests {
             Some((failed_id, failed_revision))
         );
         assert_eq!(store.commits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn product_list_failure_renders_unavailable_without_loading_or_committing() {
+        let seed = InMemoryNoteStore::new();
+        let note = NoteDocument::new(ObjectId(0x50), "Hidden title", Timestamp(1));
+        seed.commit(&note, 0).unwrap();
+        let store = Arc::new(CountingNoteStore {
+            inner: seed,
+            commits: AtomicUsize::new(0),
+            revision_reads: Mutex::new(Vec::new()),
+            fail_list: true,
+            failed_revision_reads: Mutex::new(Vec::new()),
+        });
+
+        let store_trait: Arc<dyn NoteStore> = store.clone();
+        let view = NotesProductView::with_store(Locale::EnUs, store_trait);
+        assert_eq!(view.storage_state, ProductStorageState::Unavailable);
+        assert!(view.notes.is_empty());
+        assert!(view.selected_document.is_none());
+        assert!(store.revision_reads.lock().unwrap().is_empty());
+        assert_eq!(store.commits.load(Ordering::SeqCst), 0);
+
+        let mut error_canvas = NotesProductCanvas::for_assignment(480, 300).unwrap();
+        error_canvas.render(&view);
+        let mut unavailable_canvas = NotesProductCanvas::for_assignment(480, 300).unwrap();
+        unavailable_canvas.render(&NotesProductView::new(Locale::EnUs));
+        assert_eq!(error_canvas.pixels, unavailable_canvas.pixels);
     }
 
     #[test]
