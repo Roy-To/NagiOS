@@ -2,6 +2,8 @@
 
 use std::io;
 
+const MAX_INTERRUPTED_POLL_RETRIES: usize = 8;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ApplicationChildState {
     Live,
@@ -9,12 +11,21 @@ pub(super) enum ApplicationChildState {
     Unknown,
 }
 
+/// Retry an interrupted zero-timeout pidfd poll a bounded number of times.
+/// Exhaustion is returned as an error so the caller maps the state to Unknown
+/// and proceeds through its existing fail-closed cleanup/reap path.
 pub(super) fn poll_fd_is_quiet_with(
     mut poll_once: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<bool> {
+    let mut interrupted_retries = 0;
     loop {
         match poll_once() {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if error.kind() == io::ErrorKind::Interrupted
+                    && interrupted_retries < MAX_INTERRUPTED_POLL_RETRIES =>
+            {
+                interrupted_retries += 1;
+            }
             result => return result,
         }
     }
@@ -54,5 +65,20 @@ mod tests {
             application_child_state_from_poll(Err(io::Error::other("poll failed"))),
             ApplicationChildState::Unknown
         );
+    }
+
+    #[test]
+    fn repeated_interrupted_poll_is_bounded_and_remains_unknown() {
+        let mut attempts = 0;
+        let state = application_child_state_from_poll(poll_fd_is_quiet_with(|| {
+            attempts += 1;
+            Err(io::Error::from(io::ErrorKind::Interrupted))
+        }));
+        assert_eq!(
+            attempts,
+            MAX_INTERRUPTED_POLL_RETRIES + 1,
+            "retry budget permits at most eight retries"
+        );
+        assert_eq!(state, ApplicationChildState::Unknown);
     }
 }

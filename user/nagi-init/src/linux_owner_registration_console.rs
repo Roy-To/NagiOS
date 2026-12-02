@@ -19,7 +19,7 @@ use std::sync::{
 };
 #[path = "task24_fbdev_blank_state.rs"]
 mod fbdev_blank_state;
-use fbdev_blank_state::transition_display_blank_state;
+use fbdev_blank_state::{transition_display_blank_state, unblank_after_frame};
 #[cfg(linux_task24_initial_login_runtime)]
 use std::{os::unix::net::UnixStream, time::Instant};
 
@@ -233,7 +233,14 @@ impl Framebuffer {
     }
 
     fn unblank_display(&mut self) -> io::Result<()> {
-        self.set_display_blanked(false)
+        let fd = self.device.as_raw_fd();
+        unblank_after_frame(&mut self.display_blanked, |level| {
+            // SAFETY: Linux fbdev's FBIOBLANK takes an integer blanking level.
+            if unsafe { ioctl(fd, FBIOBLANK, level) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })
     }
 
     #[cfg(nagi_release_build)]
