@@ -726,6 +726,14 @@ fn host_backend_roundtrips_unicode_revisions_and_keeps_old_revision() {
         "日本語と emoji 🌊"
     );
     assert_eq!(store.load(rev1.id).unwrap().unwrap().blocks[0].id, block_id);
+    let stored = fs::read_to_string(
+        sandbox
+            .path()
+            .join(format!("{:016x}", rev1.id.0))
+            .join("rev-00000000000000000001.md"),
+    )
+    .unwrap();
+    assert!(stored.starts_with("---\nnagi-notes-version: 1\n"));
 }
 
 #[test]

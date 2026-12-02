@@ -1,0 +1,505 @@
+use super::{same_candidate, summary, validate_candidate, NoteStore, StoreError};
+use crate::domain::{NoteDocument, NoteSummary};
+use crate::identity::HostObjectIdSource;
+use crate::markdown::{decode_stored, encode_stored_checked};
+use nagi_model::ObjectId;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+const INDEX_MAGIC: &[u8] = b"NAGI-PROFILE-NOTES\0\x01";
+const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_INDEX_RECORDS: usize = 16_384;
+
+/// One operation-scoped view of the profile's reserved Notes object.
+/// Implementations must not expose its underlying descriptor.
+pub trait NotesObjectIo {
+    fn read(&mut self) -> Result<Vec<u8>, StoreError>;
+    fn write(&mut self, bytes: &[u8]) -> Result<(), StoreError>;
+    fn confirm_directory_sync(&mut self) -> Result<(), StoreError>;
+
+    /// Initialize only when the owner explicitly permits the first index.
+    /// Existing contents must be passed to `validate` before they are kept.
+    fn initialize(
+        &mut self,
+        empty_index: &[u8],
+        validate: &mut dyn FnMut(&[u8]) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError>;
+}
+
+/// C3 supplies an owner-issued object capability. Each callback encloses one
+/// complete Notes operation in the issuer's live Session effect gate.
+pub trait NotesObjectAccess: Send + Sync {
+    fn with_notes_object<R>(
+        &self,
+        operation: impl FnOnce(&mut dyn NotesObjectIo) -> Result<R, StoreError>,
+    ) -> Result<R, StoreError>;
+}
+
+/// Durable NoteStore backed by the single ObjectId reserved by the profile
+/// volume owner. Read-modify-write commits stay within one provider callback.
+pub struct ProfileNotesObjectStore<P> {
+    provider: P,
+    gate: Mutex<()>,
+}
+
+impl<P> ProfileNotesObjectStore<P> {
+    pub fn new(provider: P) -> Self {
+        Self {
+            provider,
+            gate: Mutex::new(()),
+        }
+    }
+}
+
+impl<P: NotesObjectAccess> ProfileNotesObjectStore<P> {
+    /// Validate and initialize the owner's reserved object before serving the
+    /// app. An existing malformed index is rejected and never replaced.
+    pub fn ensure_initialized(&self) -> Result<(), StoreError> {
+        let _guard = self
+            .gate
+            .lock()
+            .map_err(|_| StoreError::Io("profile Notes store lock poisoned".to_owned()))?;
+        self.provider.with_notes_object(|object| {
+            let mut validate = |bytes: &[u8]| ProfileNotesIndex::decode(bytes).map(|_| ());
+            object.initialize(&empty_profile_notes_object(), &mut validate)
+        })
+    }
+
+    fn with_index<R>(
+        &self,
+        effect: impl FnOnce(&mut ProfileNotesIndex, &mut dyn NotesObjectIo) -> Result<R, StoreError>,
+    ) -> Result<R, StoreError> {
+        let _guard = self
+            .gate
+            .lock()
+            .map_err(|_| StoreError::Io("profile Notes store lock poisoned".to_owned()))?;
+        self.provider.with_notes_object(|object| {
+            let mut index = ProfileNotesIndex::decode(&object.read()?)?;
+            effect(&mut index, object)
+        })
+    }
+}
+
+impl<P: NotesObjectAccess> NoteStore for ProfileNotesObjectStore<P> {
+    fn list(&self, include_deleted: bool) -> Result<Vec<NoteSummary>, StoreError> {
+        self.with_index(|index, _| {
+            let mut notes = index
+                .histories
+                .values()
+                .filter_map(|history| history.last())
+                .filter(|note| include_deleted || !note.deleted)
+                .map(summary)
+                .collect::<Vec<_>>();
+            notes.sort_by(|left, right| {
+                right
+                    .updated_at
+                    .cmp(&left.updated_at)
+                    .then_with(|| left.id.0.cmp(&right.id.0))
+            });
+            Ok(notes)
+        })
+    }
+
+    fn load(&self, id: ObjectId) -> Result<Option<NoteDocument>, StoreError> {
+        self.with_index(|index, _| {
+            Ok(index
+                .histories
+                .remove(&id.0)
+                .and_then(|history| history.last().cloned()))
+        })
+    }
+
+    fn load_revision(
+        &self,
+        id: ObjectId,
+        revision: u64,
+    ) -> Result<Option<NoteDocument>, StoreError> {
+        self.with_index(|index, _| {
+            Ok(index
+                .histories
+                .remove(&id.0)
+                .and_then(|history| history.into_iter().find(|note| note.revision == revision)))
+        })
+    }
+
+    fn commit(
+        &self,
+        note: &NoteDocument,
+        expected_revision: u64,
+    ) -> Result<NoteDocument, StoreError> {
+        validate_candidate(note, expected_revision)?;
+        self.with_index(|index, object| {
+            let history = index.histories.entry(note.id.0).or_default();
+            let actual = history.last().map(|current| current.revision).unwrap_or(0);
+            if actual != expected_revision {
+                if actual == expected_revision.saturating_add(1)
+                    && history
+                        .last()
+                        .is_some_and(|current| same_candidate(current, note))
+                {
+                    object.confirm_directory_sync()?;
+                    return Ok(history.last().expect("checked above").clone());
+                }
+                return Err(StoreError::RevisionConflict {
+                    expected: expected_revision,
+                    actual,
+                });
+            }
+            let revision = expected_revision
+                .checked_add(1)
+                .ok_or(StoreError::RevisionOverflow)?;
+            let mut saved = note.clone();
+            saved.revision = revision;
+            let encoded = encode_stored_checked(&saved).map_err(StoreError::InvalidDocument)?;
+            let checked = decode_stored(&encoded, &HostObjectIdSource::new())
+                .map_err(|_| StoreError::InvalidDocument("stored note is not representable"))?;
+            if checked != saved || encoded.len() > super::MAX_STORED_NOTE_BYTES {
+                return Err(StoreError::InvalidDocument(
+                    "stored note is not canonical or exceeds 16 MiB",
+                ));
+            }
+            history.push(saved.clone());
+            object.write(&index.encode()?)?;
+            Ok(saved)
+        })
+    }
+}
+
+pub fn empty_profile_notes_object() -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(INDEX_MAGIC.len() + 4);
+    bytes.extend_from_slice(INDEX_MAGIC);
+    bytes.extend_from_slice(&0_u32.to_be_bytes());
+    bytes
+}
+
+struct ProfileNotesIndex {
+    histories: BTreeMap<u64, Vec<NoteDocument>>,
+}
+
+impl ProfileNotesIndex {
+    fn decode(bytes: &[u8]) -> Result<Self, StoreError> {
+        if bytes.len() > MAX_INDEX_BYTES || !bytes.starts_with(INDEX_MAGIC) {
+            return Err(StoreError::Corrupt(
+                "invalid profile Notes object header".to_owned(),
+            ));
+        }
+        let mut cursor = INDEX_MAGIC.len();
+        let record_count = read_u32(bytes, &mut cursor)? as usize;
+        if record_count > MAX_INDEX_RECORDS {
+            return Err(StoreError::Corrupt(
+                "profile Notes object has too many revisions".to_owned(),
+            ));
+        }
+
+        let mut histories = BTreeMap::<u64, Vec<NoteDocument>>::new();
+        let mut previous = None;
+        for _ in 0..record_count {
+            let id = read_u64(bytes, &mut cursor)?;
+            let revision = read_u64(bytes, &mut cursor)?;
+            let payload_len = read_u32(bytes, &mut cursor)? as usize;
+            if revision == 0 || payload_len > super::MAX_STORED_NOTE_BYTES {
+                return Err(StoreError::Corrupt(
+                    "invalid profile Notes revision record".to_owned(),
+                ));
+            }
+            let key = (id, revision);
+            if previous.is_some_and(|prior| prior >= key) {
+                return Err(StoreError::Corrupt(
+                    "profile Notes revisions are not canonical".to_owned(),
+                ));
+            }
+            previous = Some(key);
+            let payload = take(bytes, &mut cursor, payload_len)?;
+            let stored = std::str::from_utf8(payload)
+                .map_err(|error| StoreError::Corrupt(error.to_string()))?;
+            let note = decode_stored(stored, &HostObjectIdSource::new())
+                .map_err(|error| StoreError::Corrupt(error.to_string()))?;
+            if note.id.0 != id || note.revision != revision {
+                return Err(StoreError::Corrupt(
+                    "profile Notes object key disagrees with document".to_owned(),
+                ));
+            }
+            validate_candidate(&note, revision)
+                .map_err(|error| StoreError::Corrupt(error.to_string()))?;
+            let canonical = encode_stored_checked(&note).map_err(StoreError::InvalidDocument)?;
+            if canonical.as_bytes() != payload {
+                return Err(StoreError::Corrupt(
+                    "profile Notes document is not canonical".to_owned(),
+                ));
+            }
+            let history = histories.entry(id).or_default();
+            let expected_revision = history
+                .last()
+                .and_then(|current| current.revision.checked_add(1))
+                .unwrap_or(1);
+            if revision != expected_revision {
+                return Err(StoreError::Corrupt(
+                    "profile Notes revision history has a gap".to_owned(),
+                ));
+            }
+            history.push(note);
+        }
+        if cursor != bytes.len() {
+            return Err(StoreError::Corrupt(
+                "profile Notes object has trailing bytes".to_owned(),
+            ));
+        }
+        Ok(Self { histories })
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, StoreError> {
+        let record_count = self
+            .histories
+            .values()
+            .try_fold(0_usize, |count, history| count.checked_add(history.len()))
+            .ok_or_else(|| {
+                StoreError::Corrupt("profile Notes revision count overflow".to_owned())
+            })?;
+        if record_count > MAX_INDEX_RECORDS {
+            return Err(StoreError::Unavailable);
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve(INDEX_MAGIC.len() + 4)
+            .map_err(|_| StoreError::Unavailable)?;
+        bytes.extend_from_slice(INDEX_MAGIC);
+        bytes.extend_from_slice(&(record_count as u32).to_be_bytes());
+        for (id, history) in &self.histories {
+            let mut expected_revision = 1_u64;
+            for note in history {
+                if note.id.0 != *id || note.revision != expected_revision {
+                    return Err(StoreError::Corrupt(
+                        "profile Notes history is not contiguous".to_owned(),
+                    ));
+                }
+                let payload = encode_stored_checked(note).map_err(StoreError::InvalidDocument)?;
+                if payload.len() > super::MAX_STORED_NOTE_BYTES {
+                    return Err(StoreError::InvalidDocument("note exceeds 16 MiB"));
+                }
+                let payload_len = u32::try_from(payload.len())
+                    .map_err(|_| StoreError::InvalidDocument("note exceeds 16 MiB"))?;
+                let additional = 20_usize
+                    .checked_add(payload.len())
+                    .ok_or(StoreError::Unavailable)?;
+                let total = bytes
+                    .len()
+                    .checked_add(additional)
+                    .ok_or(StoreError::Unavailable)?;
+                if total > MAX_INDEX_BYTES {
+                    return Err(StoreError::Unavailable);
+                }
+                bytes
+                    .try_reserve(additional)
+                    .map_err(|_| StoreError::Unavailable)?;
+                bytes.extend_from_slice(&id.to_be_bytes());
+                bytes.extend_from_slice(&note.revision.to_be_bytes());
+                bytes.extend_from_slice(&payload_len.to_be_bytes());
+                bytes.extend_from_slice(payload.as_bytes());
+                expected_revision = expected_revision
+                    .checked_add(1)
+                    .ok_or(StoreError::RevisionOverflow)?;
+            }
+        }
+        if bytes.len() > MAX_INDEX_BYTES {
+            return Err(StoreError::Unavailable);
+        }
+        Ok(bytes)
+    }
+}
+
+fn take<'a>(bytes: &'a [u8], cursor: &mut usize, length: usize) -> Result<&'a [u8], StoreError> {
+    let end = cursor
+        .checked_add(length)
+        .ok_or_else(|| StoreError::Corrupt("profile Notes length overflow".to_owned()))?;
+    let value = bytes
+        .get(*cursor..end)
+        .ok_or_else(|| StoreError::Corrupt("truncated profile Notes object".to_owned()))?;
+    *cursor = end;
+    Ok(value)
+}
+
+fn read_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, StoreError> {
+    let bytes = take(bytes, cursor, 4)?;
+    Ok(u32::from_be_bytes(
+        bytes.try_into().expect("checked length"),
+    ))
+}
+
+fn read_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64, StoreError> {
+    let bytes = take(bytes, cursor, 8)?;
+    Ok(u64::from_be_bytes(
+        bytes.try_into().expect("checked length"),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{Block, BlockKind, Timestamp};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct State {
+        bytes: Option<Vec<u8>>,
+        writes: usize,
+        syncs: usize,
+        allow_initial_index: bool,
+    }
+
+    #[derive(Clone)]
+    struct FakeAccess {
+        state: Arc<Mutex<State>>,
+        live: Arc<AtomicBool>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl FakeAccess {
+        fn new(allow_initial_index: bool) -> Self {
+            let state = State {
+                allow_initial_index,
+                ..State::default()
+            };
+            Self {
+                state: Arc::new(Mutex::new(state)),
+                live: Arc::new(AtomicBool::new(true)),
+                calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        fn revoke(&self) {
+            self.live.store(false, Ordering::Release);
+        }
+
+        fn counts(&self) -> (usize, usize, usize) {
+            let state = self.state.lock().unwrap();
+            (
+                self.calls.load(Ordering::Acquire),
+                state.writes,
+                state.syncs,
+            )
+        }
+    }
+
+    struct FakeIo<'a>(&'a mut State);
+
+    impl NotesObjectIo for FakeIo<'_> {
+        fn read(&mut self) -> Result<Vec<u8>, StoreError> {
+            self.0.bytes.clone().ok_or(StoreError::Unavailable)
+        }
+
+        fn write(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
+            self.0.bytes = Some(bytes.to_vec());
+            self.0.writes += 1;
+            Ok(())
+        }
+
+        fn confirm_directory_sync(&mut self) -> Result<(), StoreError> {
+            self.0.syncs += 1;
+            Ok(())
+        }
+
+        fn initialize(
+            &mut self,
+            empty_index: &[u8],
+            validate: &mut dyn FnMut(&[u8]) -> Result<(), StoreError>,
+        ) -> Result<(), StoreError> {
+            match self.0.bytes.as_deref() {
+                Some(bytes) => validate(bytes),
+                None if self.0.allow_initial_index => {
+                    validate(empty_index)?;
+                    self.write(empty_index)
+                }
+                None => Err(StoreError::Unavailable),
+            }
+        }
+    }
+
+    impl NotesObjectAccess for FakeAccess {
+        fn with_notes_object<R>(
+            &self,
+            operation: impl FnOnce(&mut dyn NotesObjectIo) -> Result<R, StoreError>,
+        ) -> Result<R, StoreError> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            if !self.live.load(Ordering::Acquire) {
+                return Err(StoreError::SessionGateRejected);
+            }
+            let mut state = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+            operation(&mut FakeIo(&mut state))
+        }
+    }
+
+    fn note() -> NoteDocument {
+        let mut note = NoteDocument::new(
+            ObjectId(0x1234),
+            "owner-backed note".to_owned(),
+            Timestamp(7),
+        );
+        note.blocks.push(Block::new(
+            ObjectId(0x1235),
+            BlockKind::Paragraph("stored through the owner".to_owned()),
+        ));
+        note
+    }
+
+    #[test]
+    fn profile_store_initializes_reads_and_commits_inside_one_owner_callback_each() {
+        let access = FakeAccess::new(true);
+        let store = ProfileNotesObjectStore::new(access.clone());
+        store.ensure_initialized().unwrap();
+        let input = note();
+        let saved = store.commit(&input, 0).unwrap();
+        assert_eq!(saved.revision, 1);
+        assert_eq!(store.load(saved.id).unwrap(), Some(saved.clone()));
+        assert_eq!(
+            store.load_revision(saved.id, 1).unwrap(),
+            Some(saved.clone())
+        );
+        assert_eq!(store.list(false).unwrap().len(), 1);
+        assert_eq!(access.counts().0, 5);
+    }
+
+    #[test]
+    fn profile_store_denies_each_operation_after_owner_session_revoke() {
+        let access = FakeAccess::new(true);
+        let store = ProfileNotesObjectStore::new(access.clone());
+        store.ensure_initialized().unwrap();
+        let saved = store.commit(&note(), 0).unwrap();
+        access.revoke();
+
+        assert_eq!(store.list(false), Err(StoreError::SessionGateRejected));
+        assert_eq!(store.load(saved.id), Err(StoreError::SessionGateRejected));
+        assert_eq!(
+            store.load_revision(saved.id, saved.revision),
+            Err(StoreError::SessionGateRejected)
+        );
+        assert_eq!(
+            store.commit(&saved, saved.revision),
+            Err(StoreError::SessionGateRejected)
+        );
+        let (callbacks, writes, _) = access.counts();
+        assert_eq!(callbacks, 6);
+        assert_eq!(writes, 2);
+    }
+
+    #[test]
+    fn profile_store_does_not_initialize_an_unreserved_or_corrupt_object() {
+        let unreserved = FakeAccess::new(false);
+        let store = ProfileNotesObjectStore::new(unreserved.clone());
+        assert_eq!(store.ensure_initialized(), Err(StoreError::Unavailable));
+        assert_eq!(unreserved.counts().1, 0);
+
+        let corrupt = FakeAccess::new(true);
+        corrupt.state.lock().unwrap().bytes = Some(b"unknown object contents".to_vec());
+        let store = ProfileNotesObjectStore::new(corrupt.clone());
+        assert!(matches!(
+            store.ensure_initialized(),
+            Err(StoreError::Corrupt(_))
+        ));
+        assert_eq!(
+            corrupt.state.lock().unwrap().bytes.as_deref(),
+            Some(b"unknown object contents".as_slice())
+        );
+        assert_eq!(corrupt.counts().1, 0);
+    }
+}

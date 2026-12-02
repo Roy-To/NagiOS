@@ -34,6 +34,10 @@ const DISPLAY_CLEAR_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 #[path = "linux_release_files_owner.rs"]
 mod files_owner;
 
+#[cfg(feature = "linux-notes-app")]
+#[path = "linux_release_notes_owner.rs"]
+mod notes_owner;
+
 #[path = "linux_release_desktop_worker.rs"]
 mod worker;
 
@@ -41,6 +45,11 @@ mod worker;
 type AppFilesBroker = Option<files_owner::FilesBroker>;
 #[cfg(not(feature = "linux-files-app"))]
 type AppFilesBroker = ();
+
+#[cfg(feature = "linux-notes-app")]
+type AppNotesBroker = Option<notes_owner::NotesBroker>;
+#[cfg(not(feature = "linux-notes-app"))]
+type AppNotesBroker = ();
 
 type AppLifecycle = ProcessLifecycle<LinuxProcessOs, ServiceId, LaunchRecord>;
 
@@ -196,54 +205,84 @@ fn launch(
     let package_security = PackageSecurityProvider::new(Some(product_key), generation.inventory());
     #[cfg(feature = "linux-files-app")]
     let mut files_owner_channel = None;
-    let filesystem_policy = if app == AppId::Files {
-        #[cfg(feature = "linux-files-app")]
-        {
-            let owner = authority
-                .request_files_root(login_lease, storage)
-                .map_err(|_| BackendError::IdentityRejected)?;
-            let session = owner.broker_session_guard();
+    #[cfg(feature = "linux-notes-app")]
+    let mut notes_owner_channel = None;
+    let filesystem_policy = match app {
+        AppId::Files => {
+            #[cfg(feature = "linux-files-app")]
+            {
+                let owner = authority
+                    .request_files_root(login_lease, storage)
+                    .map_err(|_| BackendError::IdentityRejected)?;
+                let session = owner.broker_session_guard();
+                let (channel, child_endpoint) =
+                    UnixStream::pair().map_err(|_| BackendError::TransportFailure)?;
+                files_owner_channel = Some((owner, channel));
+                super::ProcessFilesystemPolicy::BrokeredFiles {
+                    child_endpoint,
+                    session,
+                }
+            }
+            #[cfg(not(feature = "linux-files-app"))]
+            return Err(BackendError::Unavailable.into());
+        }
+        #[cfg(feature = "linux-notes-app")]
+        AppId::Notes => {
+            let attachment = authority
+                .request_notes_attachment(login_lease, storage)
+                .map_err(|_| BackendError::IdentityRejected)?
+                .0;
+            let attachment = Arc::new(attachment);
+            let session = attachment.broker_session_guard();
+            session
+                .with_live_session_effect(|| ())
+                .map_err(|_| BackendError::Revoked)?;
             let (channel, child_endpoint) =
                 UnixStream::pair().map_err(|_| BackendError::TransportFailure)?;
-            files_owner_channel = Some((owner, channel));
-            super::ProcessFilesystemPolicy::BrokeredFiles {
+            notes_owner_channel = Some((Arc::clone(&attachment), session.clone(), channel));
+            super::ProcessFilesystemPolicy::BrokeredNotes {
                 child_endpoint,
                 session,
+                attachment,
             }
         }
-        #[cfg(not(feature = "linux-files-app"))]
-        return Err(BackendError::Unavailable.into());
-    } else {
-        let root = match app {
-            AppId::Notes => authority
+        #[cfg(not(feature = "linux-notes-app"))]
+        AppId::Notes => {
+            let root = authority
                 .request_notes_process_root(login_lease, storage)
-                .and_then(|root| root.into_process_storage(app_id)),
-            AppId::Files => return Err(BackendError::Unavailable.into()),
-            #[cfg(any(linux_task24_settings, feature = "linux-settings-surface"))]
-            AppId::Settings => authority
+                .and_then(|root| root.into_process_storage(app_id))
+                .map_err(|_| BackendError::IdentityRejected)?;
+            super::ProcessFilesystemPolicy::Application(root)
+        }
+        #[cfg(any(linux_task24_settings, feature = "linux-settings-surface"))]
+        AppId::Settings => {
+            let root = authority
                 .request_profile_app_process_root(
                     login_lease,
                     storage,
                     crate::profile_volume_notes_owner::ProfileAppProcessRootKind::Settings,
                 )
-                .and_then(|root| root.into_process_storage(app_id)),
-            #[cfg(any(
-                all(linux_task24_calendar_app, not(nagi_release_build)),
-                feature = "linux-calendar-app"
-            ))]
-            AppId::Calendar => authority
+                .and_then(|root| root.into_process_storage(app_id))
+                .map_err(|_| BackendError::IdentityRejected)?;
+            super::ProcessFilesystemPolicy::Application(root)
+        }
+        #[cfg(any(
+            all(linux_task24_calendar_app, not(nagi_release_build)),
+            feature = "linux-calendar-app"
+        ))]
+        AppId::Calendar => {
+            let root = authority
                 .request_profile_app_process_root(
                     login_lease,
                     storage,
                     crate::profile_volume_notes_owner::ProfileAppProcessRootKind::Calendar,
                 )
-                .and_then(|root| root.into_process_storage(app_id)),
-            #[allow(unreachable_patterns)]
-            _ => return Err(BackendError::Unavailable.into()),
+                .and_then(|root| root.into_process_storage(app_id))
+                .map_err(|_| BackendError::IdentityRejected)?;
+            super::ProcessFilesystemPolicy::Application(root)
         }
-        .map_err(|_| BackendError::IdentityRejected)?;
-
-        super::ProcessFilesystemPolicy::Application(root)
+        #[allow(unreachable_patterns)]
+        _ => return Err(BackendError::Unavailable.into()),
     };
 
     if !login_live() {
@@ -308,6 +347,17 @@ fn launch(
     let files_broker_input = match files_owner_channel {
         Some((root, channel)) => match pidfd.duplicate_for_authority() {
             Ok(child) => Some((root, channel, child)),
+            Err(_) => {
+                let _ = children.reap_application_surface_for_release(&owner, revoke_login_record);
+                return Err(BackendError::TransportFailure.into());
+            }
+        },
+        None => None,
+    };
+    #[cfg(feature = "linux-notes-app")]
+    let notes_broker_input = match notes_owner_channel {
+        Some((attachment, session, channel)) => match pidfd.duplicate_for_authority() {
+            Ok(child) => Some((attachment, session, channel, child)),
             Err(_) => {
                 let _ = children.reap_application_surface_for_release(&owner, revoke_login_record);
                 return Err(BackendError::TransportFailure.into());
@@ -397,6 +447,32 @@ fn launch(
     };
     #[cfg(not(feature = "linux-files-app"))]
     let files_broker = ();
+    #[cfg(feature = "linux-notes-app")]
+    let notes_broker = match notes_broker_input {
+        Some((attachment, session, channel, child)) => {
+            match notes_owner::start(attachment, session, channel, child) {
+                Ok(broker) => Some(broker),
+                Err(owner) => {
+                    let mut display_cleared = clear_surface_view(console).is_ok();
+                    retire_before_worker(
+                        console,
+                        &mut display_cleared,
+                        children,
+                        reaper,
+                        server,
+                        owner,
+                    );
+                    if !display_cleared && clear_surface_view(console).is_err() {
+                        return Err(AppLaunchError::DisplayUnavailable);
+                    }
+                    return Err(BackendError::TransportFailure.into());
+                }
+            }
+        }
+        None => None,
+    };
+    #[cfg(not(feature = "linux-notes-app"))]
+    let notes_broker = ();
     let (input_tx, inputs) = mpsc::sync_channel(16);
     let frames = Arc::new(worker::LatestFrame::new());
     let worker_frames = Arc::clone(&frames);
@@ -423,18 +499,22 @@ fn launch(
             if let Some(broker) = &files_broker {
                 broker.stop();
             }
+            #[cfg(feature = "linux-notes-app")]
+            if let Some(broker) = &notes_broker {
+                broker.stop();
+            }
             if worker.is_some_and(|worker| worker.join().is_err()) {
                 fence_app_cleanup(
                     console,
                     display_cleared,
-                    (children, reaper, server, files_broker),
+                    (children, reaper, server, files_broker, notes_broker),
                 );
             }
             if reaper.cancel_pending_io().is_err() {
                 fence_app_cleanup(
                     console,
                     display_cleared,
-                    (children, reaper, server, files_broker),
+                    (children, reaper, server, files_broker, notes_broker),
                 );
             }
             let retired = retire_app(
@@ -444,6 +524,7 @@ fn launch(
                 reaper,
                 server,
                 files_broker,
+                notes_broker,
             );
             if !display_cleared {
                 display_cleared = clear_surface_view(console).is_ok();
@@ -547,6 +628,10 @@ fn launch(
     if let Some(broker) = &files_broker {
         broker.stop();
     }
+    #[cfg(feature = "linux-notes-app")]
+    if let Some(broker) = &notes_broker {
+        broker.stop();
+    }
     let cancelled = reaper.cancel_pending_io().is_ok();
     let mut display_cleared = clear_surface_view(console).is_ok();
     let (server, outcome) = match worker_return.map(Ok).unwrap_or_else(|| {
@@ -569,14 +654,14 @@ fn launch(
         Err(_) => fence_app_cleanup(
             console,
             display_cleared,
-            (children, reaper, worker, files_broker),
+            (children, reaper, worker, files_broker, notes_broker),
         ),
     };
     if worker.join().is_err() || (!cancelled && reaper.cancel_pending_io().is_err()) {
         fence_app_cleanup(
             console,
             display_cleared,
-            (children, reaper, server, files_broker),
+            (children, reaper, server, files_broker, notes_broker),
         );
     }
     let retired = retire_app(
@@ -586,6 +671,7 @@ fn launch(
         reaper,
         server,
         files_broker,
+        notes_broker,
     );
     if !display_cleared {
         display_cleared = clear_surface_view(console).is_ok();
@@ -667,38 +753,53 @@ fn retire_app(
     mut reaper: SurfaceReaper,
     mut server: SurfaceServer,
     files_broker: AppFilesBroker,
+    notes_broker: AppNotesBroker,
 ) -> Result<(), BackendError> {
     #[cfg(feature = "linux-files-app")]
     let mut files_broker = files_broker;
-    let result = {
-        // C3 polling and the subsequent Files drain share one retry cadence.
+    #[cfg(feature = "linux-notes-app")]
+    let mut notes_broker = notes_broker;
+    let result = (|| {
+        // C3 polling and the owner worker drain share one retry cadence.
         let retry_clear = std::cell::RefCell::new(pending_display_clear(console, display_cleared));
         let mut reap = || {
             retire_surface(children, &mut reaper, &mut server, || {
                 retry_clear.borrow_mut()()
             })
         };
-        #[cfg(feature = "linux-files-app")]
-        {
-            match files_broker.as_mut() {
-                Some(broker) => broker.reap_and_wait(
-                    reap,
-                    Duration::from_secs(2),
-                    || {
-                        super::log_pid1_stderr(format_args!(
-                            "nagi-init: release Files worker still draining after exact child reap"
-                        ))
-                    },
-                    || {
-                        retry_clear.borrow_mut()();
-                    },
-                ),
-                None => reap().map(|()| true),
-            }
+        // Each launch has at most one app-specific owner channel.
+        #[cfg(feature = "linux-notes-app")]
+        if let Some(broker) = notes_broker.as_mut() {
+            return broker.reap_and_wait(
+                reap,
+                Duration::from_secs(2),
+                || {
+                    super::log_pid1_stderr(format_args!(
+                        "nagi-init: release Notes worker still draining after exact child reap"
+                    ))
+                },
+                || {
+                    retry_clear.borrow_mut()();
+                },
+            );
         }
-        #[cfg(not(feature = "linux-files-app"))]
+        #[cfg(feature = "linux-files-app")]
+        if let Some(broker) = files_broker.as_mut() {
+            return broker.reap_and_wait(
+                reap,
+                Duration::from_secs(2),
+                || {
+                    super::log_pid1_stderr(format_args!(
+                        "nagi-init: release Files worker still draining after exact child reap"
+                    ))
+                },
+                || {
+                    retry_clear.borrow_mut()();
+                },
+            );
+        }
         reap().map(|()| true)
-    };
+    })();
 
     match result {
         Ok(true) => Ok(()),
@@ -706,7 +807,7 @@ fn retire_app(
         Err(_) => fence_app_cleanup(
             console,
             *display_cleared,
-            (children, reaper, server, files_broker),
+            (children, reaper, server, files_broker, notes_broker),
         ),
     }
 }

@@ -96,6 +96,18 @@ impl Localizer {
             "error.invalid_command",
             "error.preview_storage",
             "error.title_required",
+            "product.surface_title",
+            "product.storage_notice",
+            "product.storage_detail",
+            "product.empty_notice",
+            "product.empty_detail",
+            "product.read_only_notice",
+            "product.read_only_detail",
+            "product.note_position",
+            "product.selection_hint",
+            "product.save_rejected",
+            "product.save_hint",
+            "product.close_hint",
         ]
     }
 
