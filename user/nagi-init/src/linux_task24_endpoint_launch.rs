@@ -225,6 +225,9 @@ pub(super) fn restore_release_system_packages<'key>(
         require_signature: true,
     };
     let persistence = open_store()?;
+    persistence
+        .initialize_empty_index()
+        .map_err(|_| BackendError::IdentityRejected)?;
     let mut owner = PackageServiceSessionOwner::restore_from_persistent_storage(
         Some(product_key),
         policy,
