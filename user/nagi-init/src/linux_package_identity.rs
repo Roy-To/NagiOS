@@ -24,7 +24,8 @@ mod tests {
     fn wrong_expected_app_id_skips_install_inspect_provider_and_spawn() {
         let path = std::env::var_os("NAGI_DEV_PREVIEW_PACKAGE")
             .expect("NAGI_DEV_PREVIEW_PACKAGE must name the signed Linux package input");
-        let bytes = std::fs::read(path).expect("read signed package input");
+        let bytes = super::super::read_bounded_package_file(path)
+            .expect("read bounded signed package input");
         let package = PackageView::parse(&bytes).expect("parse signed package input");
         let actual = package.manifest().app_id();
         let wrong_expected = AppId(actual.0.wrapping_add(1));

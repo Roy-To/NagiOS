@@ -65,3 +65,24 @@ M16 Ed25519 package signature played no part in launching.
   later work.
 - Packages are embedded in the init image rather than installed through the
   Package Service store and VFS.
+
+## 2026-12-02 Amendment — XAPP v1 total-size bound
+
+For the existing Nagi 0.1 XAPP v1 implementation, the inclusive maximum size
+of the complete serialized package is **1,048,576 bytes**, including the
+header, every section, and the signature. Builders, parsers, verifiers, and
+package-input readers use the shared `MAX_PACKAGE_BYTES` constant. Readers
+allocate no more than that limit and use a one-byte probe to reject an
+oversized input. The parser returns `Oversized` before inspecting the header;
+the signature-verification path therefore does not run for oversized input.
+
+This changes only the size bound. XAPP v1 layout, signature bytes, signer
+trust, identity, grant, and install policy are unchanged. Earlier 0.1 readers
+that retain the former 65,536-byte limit are not required to accept packages
+above that earlier limit. This package-size bound is not a claim about guest
+memory capacity or Target acceptance. It also supersedes the earlier M16
+sample-specific 8 KiB check; M16 now uses the shared XAPP v1 bound. The two
+M16 package scratch buffers increase together by 1,966,080 bytes at this
+limit; the isolated-process tamper buffer increases by 983,040 bytes when
+that acceptance feature is enabled. No guest memory or Target acceptance
+measurement is implied.

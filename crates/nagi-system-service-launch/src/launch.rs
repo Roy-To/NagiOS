@@ -1843,7 +1843,7 @@ mod tests {
 
     fn fixture_package_with_key(executable: &[u8], key: &SigningKey) -> Vec<u8> {
         let placeholder = [0; SIGNATURE_BYTES];
-        let mut bytes = [0; MAX_PACKAGE_BYTES];
+        let mut bytes = vec![0; MAX_PACKAGE_BYTES];
         let length = build_xapp(
             FIXTURE_MANIFEST,
             executable,

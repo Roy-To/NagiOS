@@ -37,16 +37,26 @@ const POLICY: InstallPolicy = InstallPolicy {
 };
 
 fn read_package_input(path: &Path) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take((MAX_PACKAGE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_PACKAGE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "input exceeds XAPP capacity",
-        ));
+    let mut file = File::open(path)?;
+    let mut bytes = vec![0; MAX_PACKAGE_BYTES];
+    let mut length = 0;
+    while length < bytes.len() {
+        let count = file.read(&mut bytes[length..])?;
+        if count == 0 {
+            break;
+        }
+        length += count;
     }
+    if length == bytes.len() {
+        let mut extra = [0; 1];
+        if file.read(&mut extra)? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "input exceeds XAPP capacity",
+            ));
+        }
+    }
+    bytes.truncate(length);
     Ok(bytes)
 }
 

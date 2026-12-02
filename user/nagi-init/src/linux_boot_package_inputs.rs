@@ -191,17 +191,28 @@ impl ArtifactPreflight for LinuxBootArtifactPreflight {
             ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
         )
         .map_err(|_| LaunchPortError::Unavailable)?;
-        let file = File::from(descriptor);
+        let mut file = File::from(descriptor);
         if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
             return Err(LaunchPortError::Rejected);
         }
-        let mut artifact = Vec::new();
-        file.take((nagi_package::MAX_PACKAGE_BYTES + 1) as u64)
-            .read_to_end(&mut artifact)
-            .map_err(|_| LaunchPortError::Failed)?;
-        if artifact.len() > nagi_package::MAX_PACKAGE_BYTES {
-            return Err(LaunchPortError::Rejected);
+        let mut artifact = vec![0; nagi_package::MAX_PACKAGE_BYTES];
+        let mut length = 0;
+        while length < artifact.len() {
+            let count = file
+                .read(&mut artifact[length..])
+                .map_err(|_| LaunchPortError::Failed)?;
+            if count == 0 {
+                break;
+            }
+            length += count;
         }
+        if length == artifact.len() {
+            let mut extra = [0; 1];
+            if file.read(&mut extra).map_err(|_| LaunchPortError::Failed)? != 0 {
+                return Err(LaunchPortError::Rejected);
+            }
+        }
+        artifact.truncate(length);
         super::validate_static_x86_64_elf(&artifact).map_err(|_| LaunchPortError::Rejected)?;
         let artifact_digest = format!("{:x}", Sha256::digest(&artifact));
         if artifact_digest != request.expected_sha256() {
