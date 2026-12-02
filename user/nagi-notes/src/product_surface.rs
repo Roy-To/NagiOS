@@ -857,6 +857,34 @@ mod tests {
     }
 
     #[test]
+    fn product_empty_list_is_distinct_from_unavailable_storage() {
+        let store = Arc::new(CountingNoteStore {
+            inner: InMemoryNoteStore::new(),
+            commits: AtomicUsize::new(0),
+            revision_reads: Mutex::new(Vec::new()),
+            fail_list: false,
+            failed_revision_reads: Mutex::new(Vec::new()),
+            wrong_revision_responses: Mutex::new(Vec::new()),
+        });
+
+        let store_trait: Arc<dyn NoteStore> = store.clone();
+        let view = NotesProductView::with_store(Locale::EnUs, store_trait);
+        assert_eq!(view.storage_state, ProductStorageState::Empty);
+        assert!(view.notes.is_empty());
+        assert!(view.selected_document.is_none());
+        assert!(store.revision_reads.lock().unwrap().is_empty());
+        assert_eq!(store.commits.load(Ordering::SeqCst), 0);
+
+        let mut empty_canvas = NotesProductCanvas::for_assignment(480, 300).unwrap();
+        empty_canvas.render(&view);
+        let mut unavailable_view = NotesProductView::new(Locale::EnUs);
+        unavailable_view.storage_state = ProductStorageState::Unavailable;
+        let mut unavailable_canvas = NotesProductCanvas::for_assignment(480, 300).unwrap();
+        unavailable_canvas.render(&unavailable_view);
+        assert_ne!(empty_canvas.pixels, unavailable_canvas.pixels);
+    }
+
+    #[test]
     fn product_manifest_uses_surface_identity_without_storage_grants() {
         let manifest = nagi_package::PackageManifest::parse(include_bytes!(
             "../../nagi-init/manifests/org.nagi.notes.manifest"
