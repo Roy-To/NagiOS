@@ -85,7 +85,7 @@ pub(super) struct LinuxBootServiceLifecycle {
 
 #[cfg(linux_boot_identity_runtime)]
 #[derive(Clone)]
-enum PreviousIdentityTerminal {
+pub(super) enum PreviousIdentityTerminal {
     NormalExit(C3DurableNormalExitReceipt),
     PriorBootCleared(PriorBootClear),
 }

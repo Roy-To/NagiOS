@@ -876,6 +876,11 @@ fn agent_actions_require_policy_and_record_agent_provenance() {
         .execute(ActionPrincipal::Agent(AppSessionId(51)), action)
         .unwrap();
     assert!(matches!(result, ActionResult::Document(document) if document.blocks.len() == 1));
+
+    // `flush` waits for persistence, while the autosave worker publishes the
+    // activity event after waking flush waiters. Closing joins that worker so
+    // this assertion observes the completed activity callback deterministically.
+    app.close_note(note.id).unwrap();
     let events = activity.0.lock().unwrap();
     assert!(events.iter().any(|event| {
         event.kind == ActivityKind::Edited
