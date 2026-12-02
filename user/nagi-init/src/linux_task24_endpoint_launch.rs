@@ -174,21 +174,100 @@ const LOGIN_PACKAGE_PIN: &str =
     include_str!(concat!(env!("OUT_DIR"), "/linux-dev-login-package-sha256"));
 
 #[cfg(nagi_release_build)]
-pub(super) fn admit_release_login_package(
-    owner: &mut PackageServiceSessionOwner<'_>,
-    product_key: &[u8; 32],
+const RELEASE_SYSTEM_PACKAGES: [(&str, &[u8]); 5] = [
+    (
+        "login.xapp",
+        include_bytes!("../manifests/org.nagi.login.manifest"),
+    ),
+    (
+        "notes.xapp",
+        include_bytes!("../manifests/org.nagi.notes.manifest"),
+    ),
+    (
+        "files.xapp",
+        concat!(
+            include_str!("../../nagi-isolated-app/manifests/org.nagi.files.manifest"),
+            "entry=files.elf\n"
+        )
+        .as_bytes(),
+    ),
+    (
+        "settings.xapp",
+        include_bytes!("../../../apps/nagi-settings/manifests/org.nagi.settings.manifest"),
+    ),
+    (
+        "calendar.xapp",
+        include_bytes!("../manifests/org.nagi.calendar.manifest"),
+    ),
+];
+
+#[cfg(nagi_release_build)]
+pub(super) fn restore_release_system_packages<'key>(
+    product_key: &'key [u8; 32],
     system: &std::fs::File,
     root: &std::fs::File,
-    owner_uid: u32,
-    installed: &super::LinuxInstalledPackagePersistence,
-) -> Result<(), BackendError> {
+) -> Result<
+    (
+        PackageServiceSessionOwner<'key>,
+        super::LinuxInstalledPackagePersistence,
+    ),
+    BackendError,
+> {
     use nagi_init_package_provider::package_trust::PackageServiceSessionOwnerError;
+
+    let open_store = || {
+        let directory = root.try_clone().map_err(|_| BackendError::Unavailable)?;
+        super::LinuxInstalledPackagePersistence::from_trusted_directory(directory, 0)
+            .map_err(|_| BackendError::Unavailable)
+    };
+    let policy = nagi_package::InstallPolicy {
+        developer_mode: false,
+        require_signature: true,
+    };
+    let persistence = open_store()?;
+    persistence
+        .initialize_empty_index()
+        .map_err(|_| BackendError::IdentityRejected)?;
+    let mut owner = PackageServiceSessionOwner::restore_from_persistent_storage(
+        Some(product_key),
+        policy,
+        &persistence,
+        &persistence,
+    )
+    .map_err(|_| BackendError::IdentityRejected)?;
+
+    // Verify the full release set before changing the installed inventory.
+    // A previously installed package is reusable only if its bytes match.
+    let mut pending = Vec::new();
+    for (filename, manifest) in RELEASE_SYSTEM_PACKAGES {
+        let bytes = read_release_system_package(system, filename)?;
+        let expected = verify_release_system_package(&bytes, product_key, manifest)?;
+        match owner.read_installed_system_service_package(expected.id(), &persistence) {
+            Ok(current) if current == bytes => {}
+            Err(PackageServiceSessionOwnerError::NotInstalled) => pending.push(bytes),
+            _ => return Err(BackendError::IdentityRejected),
+        }
+    }
+
+    for bytes in pending {
+        owner
+            .install_with_persistent_storage(&bytes, policy, &mut open_store()?, &mut open_store()?)
+            .map_err(|_| BackendError::IdentityRejected)?;
+    }
+    Ok((owner, persistence))
+}
+
+#[cfg(nagi_release_build)]
+fn read_release_system_package(
+    system: &std::fs::File,
+    filename: &str,
+) -> Result<Vec<u8>, BackendError> {
     use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
     use std::io::Read;
 
     let file = openat2(
         system,
-        "login.xapp",
+        filename,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
         ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
@@ -202,48 +281,23 @@ pub(super) fn admit_release_login_package(
     {
         return Err(BackendError::IdentityRejected);
     }
-    let limit = nagi_package::MAX_PACKAGE_BYTES;
     let mut bytes = Vec::new();
-    file.take((limit + 1) as u64)
+    file.take((nagi_package::MAX_PACKAGE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| BackendError::Unavailable)?;
-    verify_release_login_package(&bytes, product_key)?;
-
-    match owner.read_installed_system_service_package(LOGIN_PACKAGE_ID, installed) {
-        Ok(current) if current == bytes => Ok(()),
-        Err(PackageServiceSessionOwnerError::NotInstalled) => {
-            let open_store = || {
-                let directory = root.try_clone().map_err(|_| BackendError::Unavailable)?;
-                super::LinuxInstalledPackagePersistence::from_trusted_directory(
-                    directory, owner_uid,
-                )
-                .map_err(|_| BackendError::Unavailable)
-            };
-            owner
-                .install_with_persistent_storage(
-                    &bytes,
-                    nagi_package::InstallPolicy {
-                        developer_mode: false,
-                        require_signature: true,
-                    },
-                    &mut open_store()?,
-                    &mut open_store()?,
-                )
-                .map_err(|_| BackendError::IdentityRejected)?;
-            Ok(())
-        }
-        _ => Err(BackendError::IdentityRejected),
-    }
+    Ok(bytes)
 }
 
 #[cfg(nagi_release_build)]
-fn verify_release_login_package(bytes: &[u8], product_key: &[u8; 32]) -> Result<(), BackendError> {
+fn verify_release_system_package(
+    bytes: &[u8],
+    product_key: &[u8; 32],
+    manifest: &[u8],
+) -> Result<nagi_package::PackageManifest, BackendError> {
     let package =
         nagi_package::PackageView::parse(bytes).map_err(|_| BackendError::IdentityRejected)?;
-    let expected = nagi_package::PackageManifest::parse(include_bytes!(
-        "../manifests/org.nagi.login.manifest"
-    ))
-    .map_err(|_| BackendError::IdentityRejected)?;
+    let expected = nagi_package::PackageManifest::parse(manifest)
+        .map_err(|_| BackendError::IdentityRejected)?;
     if !package.is_signed_by(product_key)
         || package.manifest() != expected
         || !package.resources().is_empty()
@@ -253,7 +307,7 @@ fn verify_release_login_package(bytes: &[u8], product_key: &[u8; 32]) -> Result<
     }
     super::ExecutablePayload::from_package_executable(package.executable())
         .map_err(|_| BackendError::IdentityRejected)?;
-    Ok(())
+    Ok(expected)
 }
 
 /// A boot-selected Login package with its exact installed generation retained.
