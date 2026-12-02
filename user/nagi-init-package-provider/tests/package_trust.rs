@@ -476,6 +476,62 @@ fn durable_digest_index_readback_binds_reconstructed_service_generation() {
         .is_ok());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn release_index_bootstrap_recovers_staging_without_resetting_used_store() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let signing_key = SigningKey::from_bytes(&TEST_ONLY_RFC8032_SEED);
+    let key = signing_key.verifying_key().to_bytes();
+    let bytes = signed_package(MANIFEST, &signing_key);
+    let policy = InstallPolicy {
+        developer_mode: false,
+        require_signature: true,
+    };
+    let persistence = TestPackagePersistence::new();
+    let mut index = persistence.open_adapter();
+    let mut blobs = persistence.open_adapter();
+    let staging = persistence.path.join(".package-index-bootstrap.tmp");
+    fs::write(&staging, b"interrupted").unwrap();
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o600)).unwrap();
+    index.initialize_empty_index().unwrap();
+    assert!(!staging.exists());
+
+    let mut owner = PackageServiceSessionOwner::restore_from_persistent_storage(
+        Some(&key),
+        policy,
+        &blobs,
+        &index,
+    )
+    .unwrap();
+    owner
+        .install_with_persistent_storage(&bytes, policy, &mut blobs, &mut index)
+        .unwrap();
+    let (expected_bytes, _) = durable_index_snapshot(&persistence);
+    drop((owner, blobs, index));
+
+    let reopened = persistence.open_adapter();
+    reopened.initialize_empty_index().unwrap();
+    let restored = PackageServiceSessionOwner::restore_from_persistent_storage(
+        Some(&key),
+        policy,
+        &reopened,
+        &reopened,
+    )
+    .unwrap();
+    assert_eq!(
+        restored
+            .read_installed_system_service_package(b"org.nagi.fixture", &reopened)
+            .unwrap(),
+        bytes
+    );
+    let index_path = persistence.path.join("package-digest-index.v1");
+    assert_eq!(fs::read(&index_path).unwrap(), expected_bytes);
+    fs::remove_file(&index_path).unwrap();
+    assert!(reopened.initialize_empty_index().is_err());
+    assert!(!index_path.exists());
+}
+
 #[test]
 fn durable_digest_index_rejects_old_generation() {
     let signing_key = SigningKey::from_bytes(&TEST_ONLY_RFC8032_SEED);
