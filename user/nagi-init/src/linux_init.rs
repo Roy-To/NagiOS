@@ -10248,7 +10248,7 @@ impl InitBackend for UnconnectedBackend {
                         inputs.catalog.descriptor().package_id()
                             == linux_c3_boot_launch::TASK24_IDENTITY_PACKAGE_ID
                     }) {
-                        linux_task24_endpoint_launch::admit_release_login_package(
+                        linux_task24_endpoint_launch::admit_release_system_packages(
                             &mut owner,
                             trusted_key.ok_or(BackendError::IdentityRejected)?,
                             self.release_system_root
@@ -10260,7 +10260,7 @@ impl InitBackend for UnconnectedBackend {
                         )
                         .inspect_err(|error| {
                             pid1_log!(
-                                "nagi-init: release Login package admission failed ({error:?})"
+                                "nagi-init: release System package admission failed ({error:?})"
                             );
                         })?;
                     }
