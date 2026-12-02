@@ -32,6 +32,6 @@ cargo build --manifest-path apps/nagi-settings/Cargo.toml \
 ```
 
 The independent package preparer documents unsigned XAPP preimage generation.
-The current release ELF is larger than `nagi-package`'s 64 KiB maximum XAPP;
-the preparer refuses to emit signing bytes until that package-size constraint
-is resolved by its owner.
+The canonical XAPP v1 format caps the complete package at 1 MiB. The preparer
+validates the full layout, including the signature field, against that limit
+before it emits only the unsigned signed-region preimage.
