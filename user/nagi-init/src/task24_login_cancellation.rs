@@ -102,30 +102,69 @@ pub(super) fn wait_for_login_cleanup_until(
 pub(super) fn wait_for_release_child_cleanup(
     poll_cleanup: impl FnMut() -> LoginCleanupPoll,
 ) -> LoginCleanupWait {
+    wait_for_release_child_cleanup_with_pending_clear(poll_cleanup, || true)
+}
+
+/// While the same child remains Pending, periodically retry the host's
+/// display-clear operation. Returning true confirms that clear and suppresses
+/// further clear attempts; it never completes or weakens child cleanup.
+pub(super) fn wait_for_release_child_cleanup_with_pending_clear(
+    poll_cleanup: impl FnMut() -> LoginCleanupPoll,
+    retry_pending_clear: impl FnMut() -> bool,
+) -> LoginCleanupWait {
     use std::time::Duration;
 
     let interval = Duration::from_millis(10);
-    wait_for_release_child_cleanup_with(
+    wait_for_release_child_cleanup_with_pending_clear_and(
         Instant::now() + Duration::from_secs(3),
         poll_cleanup,
         |remaining| std::thread::park_timeout(remaining.min(interval)),
         || std::thread::park_timeout(interval),
+        retry_pending_clear,
     )
 }
 
 fn wait_for_release_child_cleanup_with(
     deadline: Instant,
-    mut poll_cleanup: impl FnMut() -> LoginCleanupPoll,
+    poll_cleanup: impl FnMut() -> LoginCleanupPoll,
     wait_before_deadline: impl FnMut(std::time::Duration),
-    mut wait_after_deadline: impl FnMut(),
+    wait_after_deadline: impl FnMut(),
 ) -> LoginCleanupWait {
-    let first = wait_for_login_cleanup_until(deadline, &mut poll_cleanup, wait_before_deadline);
+    wait_for_release_child_cleanup_with_pending_clear_and(
+        deadline,
+        poll_cleanup,
+        wait_before_deadline,
+        wait_after_deadline,
+        || true,
+    )
+}
+
+fn wait_for_release_child_cleanup_with_pending_clear_and(
+    deadline: Instant,
+    mut poll_cleanup: impl FnMut() -> LoginCleanupPoll,
+    mut wait_before_deadline: impl FnMut(std::time::Duration),
+    mut wait_after_deadline: impl FnMut(),
+    mut retry_pending_clear: impl FnMut() -> bool,
+) -> LoginCleanupWait {
+    let mut clear_confirmed = false;
+    let mut poll_with_pending_clear = || {
+        let outcome = poll_cleanup();
+        if outcome == LoginCleanupPoll::Pending && !clear_confirmed {
+            clear_confirmed = retry_pending_clear();
+        }
+        outcome
+    };
+    let first = wait_for_login_cleanup_until(
+        deadline,
+        &mut poll_with_pending_clear,
+        &mut wait_before_deadline,
+    );
     if first != LoginCleanupWait::DeadlineExpired {
         return first;
     }
     loop {
         wait_after_deadline();
-        match poll_cleanup() {
+        match poll_with_pending_clear() {
             LoginCleanupPoll::Complete => return LoginCleanupWait::Complete,
             LoginCleanupPoll::Unknown => return LoginCleanupWait::Unknown,
             LoginCleanupPoll::Pending => {}
@@ -145,15 +184,29 @@ impl ReleaseLoginChildLiveness {
         self.0 = self.0 && check();
         self.0
     }
+
+    pub(super) fn publish_if_live<E>(
+        &mut self,
+        check: impl FnOnce() -> bool,
+        denied: E,
+        publish: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        if !self.observe(check) {
+            return Err(denied);
+        }
+        publish()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         classify_login_denial_after_cleanup, login_input_action, wait_for_login_cleanup_until,
-        wait_for_release_child_cleanup, wait_for_release_child_cleanup_with, LoginCleanupPoll,
-        LoginCleanupWait, LoginInputAction, ReleaseLoginChildLiveness, VerifiedLoginCancellation,
+        wait_for_release_child_cleanup, wait_for_release_child_cleanup_with,
+        wait_for_release_child_cleanup_with_pending_clear_and, LoginCleanupPoll, LoginCleanupWait,
+        LoginInputAction, ReleaseLoginChildLiveness, VerifiedLoginCancellation,
     };
+    use std::cell::Cell;
     use std::io::BufRead;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -173,6 +226,21 @@ mod tests {
         assert!(live.observe(|| true));
         assert!(!live.observe(|| false));
         assert!(!live.observe(|| panic!("the empty reaper must not restore liveness")));
+    }
+
+    #[test]
+    fn release_ready_is_not_published_when_login_exits_during_the_handshake() {
+        let mut live = ReleaseLoginChildLiveness::new();
+        assert!(live.observe(|| true));
+        assert_eq!(
+            live.publish_if_live(
+                || false,
+                TestDenial::Unavailable,
+                || { panic!("READY must not be published after Login exit") }
+            ),
+            Err(TestDenial::Unavailable)
+        );
+        assert!(!live.observe(|| panic!("Desktop must not restore Login liveness")));
     }
 
     #[test]
@@ -384,6 +452,37 @@ mod tests {
         );
         assert_eq!(result, LoginCleanupWait::Complete);
         assert_eq!(late_waits, 2);
+        assert_eq!(observations.next(), None);
+    }
+
+    #[test]
+    fn pending_clear_retries_until_confirmed_without_finishing_child_cleanup() {
+        let mut observations = [
+            LoginCleanupPoll::Pending,
+            LoginCleanupPoll::Pending,
+            LoginCleanupPoll::Pending,
+            LoginCleanupPoll::Complete,
+        ]
+        .into_iter();
+        let mut clear_attempts = 0;
+        let waits = Cell::new(0);
+        let result = wait_for_release_child_cleanup_with_pending_clear_and(
+            Instant::now() + Duration::from_secs(1),
+            || observations.next().expect("exact child remains tracked"),
+            |_| waits.set(waits.get() + 1),
+            || waits.set(waits.get() + 1),
+            || {
+                clear_attempts += 1;
+                clear_attempts == 2
+            },
+        );
+        assert_eq!(result, LoginCleanupWait::Complete);
+        assert_eq!(clear_attempts, 2, "retry stops only after confirmed clear");
+        assert_eq!(
+            waits.get(),
+            3,
+            "child cleanup keeps polling after display clear"
+        );
         assert_eq!(observations.next(), None);
     }
 

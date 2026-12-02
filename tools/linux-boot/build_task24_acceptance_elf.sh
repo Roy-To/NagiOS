@@ -148,6 +148,7 @@ from task24_release_gate import (  # noqa: E402
     validate_profile,
     validate_artifacts,
     validate_marker_counts,
+    validate_login_markers,
     validate_output_files,
 )
 
@@ -168,6 +169,8 @@ counts = {marker: data.count(marker.encode("ascii")) for marker in EXPECTED_MARK
 for marker, count in counts.items():
     print(f"{marker}: {count}")
 development_marker_total = validate_marker_counts(counts, profile)
+login_marker_counts = validate_login_markers(data, profile)
+print(f"Development-only Login marker total: {sum(login_marker_counts.values())}")
 print(f"Development-only entry marker total: {development_marker_total}")
 print(
     "Cargo artifact profile: "
@@ -221,6 +224,7 @@ receipt = {
     "development_marker_names": list(EXPECTED_MARKERS),
     "development_marker_expected_count": EXPECTED_MARKER_COUNT,
     "development_marker_total": development_marker_total,
+    "development_login_marker_counts": login_marker_counts,
 }
 elf = output / "nagi-init"
 with elf.open("xb") as stream:
