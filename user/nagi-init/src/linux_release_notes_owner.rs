@@ -133,18 +133,20 @@ fn revalidate_request_owner(
     child: &SpawnedProcessPidfd,
     stopped: &AtomicBool,
 ) -> io::Result<()> {
-    if stopped.load(Ordering::Acquire) {
-        return Err(revoked());
-    }
-    owner
-        .session
-        .with_live_session_effect(|| {
-            if stopped.load(Ordering::Acquire) {
-                return Err(revoked());
-            }
-            child_is_live(child)
-        })
-        .map_err(|_| revoked())?
+    wire::retry_interrupted(|| {
+        if stopped.load(Ordering::Acquire) {
+            return Err(revoked());
+        }
+        owner
+            .session
+            .with_live_session_effect(|| {
+                if stopped.load(Ordering::Acquire) {
+                    return Err(revoked());
+                }
+                child_is_live(child)
+            })
+            .map_err(|_| revoked())?
+    })
 }
 
 fn write_frame(
@@ -197,24 +199,21 @@ fn child_is_live(child: &SpawnedProcessPidfd) -> io::Result<()> {
 }
 
 fn child_is_live_until(child: &SpawnedProcessPidfd, deadline: Option<Instant>) -> io::Result<()> {
+    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        return Err(io::Error::from(io::ErrorKind::TimedOut));
+    }
     let mut fd = libc::pollfd {
         fd: child.as_raw_fd()?,
         events: libc::POLLIN,
         revents: 0,
     };
-    let result = wire::retry_interrupted(|| {
-        if deadline.is_some_and(|limit| Instant::now() >= limit) {
-            return Err(io::Error::from(io::ErrorKind::TimedOut));
-        }
-        fd.revents = 0;
-        // SAFETY: the owned pidfd stays open and poll borrows one writable slot.
-        let result = unsafe { libc::poll(&mut fd, 1, 0) };
-        if result < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(result)
-        }
-    })?;
+    // Do one poll attempt only. On EINTR, the caller's outer retry reruns its
+    // Session, stop, and absolute-deadline checks before polling again.
+    // SAFETY: the owned pidfd stays open and poll borrows one writable slot.
+    let result = unsafe { libc::poll(&mut fd, 1, 0) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
     if result == 0 {
         Ok(())
     } else {

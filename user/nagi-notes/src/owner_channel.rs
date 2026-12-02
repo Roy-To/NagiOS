@@ -542,6 +542,40 @@ mod tests {
             retry_interrupted(|| Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied)))
                 .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+
+        let mut stopped = false;
+        let mut attempts = 0;
+        let error = retry_interrupted(|| {
+            attempts += 1;
+            if attempts == 1 {
+                stopped = true;
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            } else if stopped {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(attempts, 2);
+
+        let mut deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let mut attempts = 0;
+        let error = retry_interrupted(|| {
+            attempts += 1;
+            if attempts == 1 {
+                deadline = std::time::Instant::now();
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            } else if std::time::Instant::now() >= deadline {
+                Err(io::Error::from(io::ErrorKind::TimedOut))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(attempts, 2);
     }
 
     #[test]
