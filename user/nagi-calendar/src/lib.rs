@@ -5,5 +5,6 @@
 //! default product store rejects every operation until that provider is
 //! supplied.
 
+#[cfg(feature = "linux-product-entry")]
 pub mod product;
 pub mod snapshot_session;
