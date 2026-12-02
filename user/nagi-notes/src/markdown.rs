@@ -155,7 +155,7 @@ pub(crate) fn decode_stored(
     }
 }
 
-fn encode_stored_v1(note: &NoteDocument) -> String {
+pub(crate) fn encode_stored_v1(note: &NoteDocument) -> String {
     let workspace = note
         .workspace_id
         .map(|id| format!("{:016x}", id.0))
@@ -193,7 +193,10 @@ fn encode_stored_v1(note: &NoteDocument) -> String {
     )
 }
 
-fn decode_stored_v1(input: &str, ids: &dyn ObjectIdSource) -> Result<NoteDocument, MarkdownError> {
+pub(crate) fn decode_stored_v1(
+    input: &str,
+    ids: &dyn ObjectIdSource,
+) -> Result<NoteDocument, MarkdownError> {
     let (metadata, body) = split_front_matter(input)?;
     let mut fields = HashMap::<&str, &str>::new();
     for line in metadata.lines() {

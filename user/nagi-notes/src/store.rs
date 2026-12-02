@@ -11,7 +11,7 @@ use nagi_model::ObjectId;
 
 use crate::domain::{NoteDocument, NoteSummary};
 use crate::identity::{HostObjectIdSource, ObjectIdSource};
-use crate::markdown::{decode_stored, encode_stored, MarkdownError};
+use crate::markdown::{decode_stored_v1, encode_stored_v1, MarkdownError};
 
 const MAX_STORED_NOTE_BYTES: usize = 16 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -255,7 +255,7 @@ impl NoteStore for InMemoryNoteStore {
             .ok_or(StoreError::RevisionOverflow)?;
         let mut saved = note.clone();
         saved.revision = revision;
-        if encode_stored(&saved).len() > MAX_STORED_NOTE_BYTES {
+        if encode_stored_v1(&saved).len() > MAX_STORED_NOTE_BYTES {
             return Err(StoreError::InvalidDocument("note exceeds 16 MiB"));
         }
         versions.push(saved.clone());
@@ -377,7 +377,7 @@ impl HostPreviewStore {
             return Err(StoreError::Corrupt("note exceeds 16 MiB".to_owned()));
         }
         let input = fs::read_to_string(path).map_err(|error| StoreError::Io(error.to_string()))?;
-        let parsed = decode_stored(&input, self.ids.as_ref())
+        let parsed = decode_stored_v1(&input, self.ids.as_ref())
             .map_err(|error| StoreError::Corrupt(error.to_string()))?;
         if parsed.id != id || parsed.revision != revision {
             return Err(StoreError::Corrupt(
@@ -403,7 +403,7 @@ impl HostPreviewStore {
             .ok_or_else(|| StoreError::Io("failed to create note directory".to_owned()))?;
         let mut saved = note.clone();
         saved.revision = revision;
-        let contents = encode_stored(&saved);
+        let contents = encode_stored_v1(&saved);
         if contents.len() > MAX_STORED_NOTE_BYTES {
             return Err(StoreError::InvalidDocument("note exceeds 16 MiB"));
         }
