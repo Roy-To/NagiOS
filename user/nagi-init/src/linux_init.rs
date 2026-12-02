@@ -1892,11 +1892,23 @@ enum ProcessFilesystemPolicy {
     },
     /// Product Notes uses a private tmpfs root and one C3-owned storage
     /// channel. The reserved Notes object and Data directory stay in PID 1.
+    #[cfg(all(feature = "linux-notes-app", linux_task24_initial_login_runtime))]
     BrokeredNotes {
         child_endpoint: std::os::unix::net::UnixStream,
         session: crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard,
         attachment: std::sync::Arc<crate::profile_volume_notes_owner::AuthorizedNotesAttachment>,
     },
+}
+
+impl ProcessFilesystemPolicy {
+    fn has_application_filesystem(&self) -> bool {
+        match self {
+            Self::Application(_) | Self::BrokeredFiles { .. } => true,
+            #[cfg(all(feature = "linux-notes-app", linux_task24_initial_login_runtime))]
+            Self::BrokeredNotes { .. } => true,
+            Self::Inherited | Self::PrivateTmpfs => false,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -3316,12 +3328,7 @@ where
         mut revoke: impl FnMut(u32, &LaunchRecord) -> Result<(), BackendError>,
     ) -> Result<C3ApplicationSurfaceHandoff<LaunchRecord>, BackendError> {
         if launch.endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel
-            || !matches!(
-                &launch.filesystem_policy,
-                ProcessFilesystemPolicy::Application(_)
-                    | ProcessFilesystemPolicy::BrokeredFiles { .. }
-                    | ProcessFilesystemPolicy::BrokeredNotes { .. }
-            )
+            || !launch.filesystem_policy.has_application_filesystem()
         {
             return Err(BackendError::ProtocolViolation);
         }
@@ -7322,6 +7329,7 @@ mod linux_x86_64_process {
             Option<crate::profile_volume_notes_owner::AuthorizedFilesSessionGuard>,
         notes_broker_session:
             Option<crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard>,
+        #[cfg(all(feature = "linux-notes-app", linux_task24_initial_login_runtime))]
         notes_broker_attachment:
             Option<std::sync::Arc<crate::profile_volume_notes_owner::AuthorizedNotesAttachment>>,
         app_storage_revocation_sent: bool,
@@ -7767,12 +7775,7 @@ mod linux_x86_64_process {
             let task24_endpoint_target = task24_endpoint_mount
                 .as_ref()
                 .map_or(ptr::null(), |paths| paths.target.as_ptr());
-            let app_filesystem = matches!(
-                &filesystem_policy,
-                ProcessFilesystemPolicy::Application(_)
-                    | ProcessFilesystemPolicy::BrokeredFiles { .. }
-                    | ProcessFilesystemPolicy::BrokeredNotes { .. }
-            );
+            let app_filesystem = filesystem_policy.has_application_filesystem();
             let app_owner_channel_source_fd = match &filesystem_policy {
                 ProcessFilesystemPolicy::BrokeredFiles {
                     child_endpoint,
@@ -7790,6 +7793,7 @@ mod linux_x86_64_process {
                     }
                     child_endpoint.as_raw_fd()
                 }
+                #[cfg(all(feature = "linux-notes-app", linux_task24_initial_login_runtime))]
                 ProcessFilesystemPolicy::BrokeredNotes {
                     child_endpoint,
                     session,
@@ -7853,8 +7857,9 @@ mod linux_x86_64_process {
                 }
                 ProcessFilesystemPolicy::Inherited
                 | ProcessFilesystemPolicy::PrivateTmpfs
-                | ProcessFilesystemPolicy::BrokeredFiles { .. }
-                | ProcessFilesystemPolicy::BrokeredNotes { .. } => None,
+                | ProcessFilesystemPolicy::BrokeredFiles { .. } => None,
+                #[cfg(all(feature = "linux-notes-app", linux_task24_initial_login_runtime))]
+                ProcessFilesystemPolicy::BrokeredNotes { .. } => None,
             };
             let endpoint_filesystem_is_valid = match endpoint_policy {
                 ProcessEndpointPolicy::Disabled => true,
@@ -7991,44 +7996,48 @@ mod linux_x86_64_process {
                         drop(owner_spawn);
                         return Err(launch_error);
                     }
-                    let (
-                        app_storage,
-                        files_broker_session,
-                        notes_broker_session,
-                        notes_broker_attachment,
-                    ) = match filesystem_policy {
+                    let mut child = LinuxChildRaw {
+                        gate: Some(gate_parent),
+                        exec_error: Some(error_read),
+                        executable: Some(executable_fd),
+                        spawned: Some(owner_spawn),
+                        reap: ticket,
+                        execution_identity,
+                        endpoint_policy,
+                        app_storage: None,
+                        files_broker_session: None,
+                        notes_broker_session: None,
+                        #[cfg(all(
+                            feature = "linux-notes-app",
+                            linux_task24_initial_login_runtime
+                        ))]
+                        notes_broker_attachment: None,
+                        app_storage_revocation_sent: false,
+                        endpoint: None,
+                        fd_delegation_attestation: None,
+                    };
+                    match filesystem_policy {
                         ProcessFilesystemPolicy::Application(storage) => {
-                            (Some(storage), None, None, None)
+                            child.app_storage = Some(storage);
                         }
                         ProcessFilesystemPolicy::BrokeredFiles { session, .. } => {
-                            (None, Some(session), None, None)
+                            child.files_broker_session = Some(session);
                         }
+                        #[cfg(all(
+                            feature = "linux-notes-app",
+                            linux_task24_initial_login_runtime
+                        ))]
                         ProcessFilesystemPolicy::BrokeredNotes {
                             session,
                             attachment,
                             ..
-                        } => (None, None, Some(session), Some(attachment)),
-                        _ => (None, None, None, None),
-                    };
-                    Ok(ProcessHandle::new(
-                        process_id,
-                        LinuxChildRaw {
-                            gate: Some(gate_parent),
-                            exec_error: Some(error_read),
-                            executable: Some(executable_fd),
-                            spawned: Some(owner_spawn),
-                            reap: ticket,
-                            execution_identity,
-                            endpoint_policy,
-                            app_storage,
-                            files_broker_session,
-                            notes_broker_session,
-                            notes_broker_attachment,
-                            app_storage_revocation_sent: false,
-                            endpoint: None,
-                            fd_delegation_attestation: None,
-                        },
-                    ))
+                        } => {
+                            child.notes_broker_session = Some(session);
+                            child.notes_broker_attachment = Some(attachment);
+                        }
+                        _ => {}
+                    }
+                    Ok(ProcessHandle::new(process_id, child))
                 }
                 Clone3Pid1Child::ParentWithoutPidfd { process_id } => {
                     // The child exists but cannot be authenticated. Register
@@ -8213,6 +8222,7 @@ mod linux_x86_64_process {
         ) -> io::Result<Option<ServiceExitStatus>> {
             if let Some(status) = reap_tracked_child(&child.raw.reap)? {
                 child.raw.app_storage.take();
+                #[cfg(all(feature = "linux-notes-app", linux_task24_initial_login_runtime))]
                 child.raw.notes_broker_attachment.take();
                 child.raw.notes_broker_session.take();
                 return Ok(Some(status));
@@ -8245,6 +8255,7 @@ mod linux_x86_64_process {
             let status = reap_tracked_child(&child.raw.reap)?;
             if status.is_some() {
                 child.raw.app_storage.take();
+                #[cfg(all(feature = "linux-notes-app", linux_task24_initial_login_runtime))]
                 child.raw.notes_broker_attachment.take();
                 child.raw.notes_broker_session.take();
             }
@@ -8505,6 +8516,7 @@ where
             AppId::from_identifier(b"org.nagi.files"),
             session.as_app_session().clone(),
         ),
+        #[cfg(all(feature = "linux-notes-app", linux_task24_initial_login_runtime))]
         ProcessFilesystemPolicy::BrokeredNotes { session, .. } => {
             (AppId::from_identifier(b"org.nagi.notes"), session.clone())
         }
