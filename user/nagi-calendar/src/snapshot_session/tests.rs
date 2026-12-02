@@ -16,7 +16,8 @@ struct MemoryObject {
 impl Default for MemoryObject {
     fn default() -> Self {
         Self {
-            object: ObjectId(701),
+            // Existing Calendar fixture key; it is supplied by this test scope.
+            object: ObjectId(17),
             saved: None,
             writes: 0,
             claimed: false,
@@ -153,6 +154,34 @@ fn reopened_session_reads_the_saved_event_without_writing_again() {
 }
 
 #[test]
+fn updated_event_reopens_from_the_owner_supplied_object_without_another_write() {
+    let mut io = MemoryObject::default();
+    let updated = {
+        let mut session = CalendarSession::open(&mut io, FixedClock(1000)).unwrap();
+        let created = session
+            .commit(CalendarEdit::Create(draft(session.calendar_id())))
+            .unwrap();
+        let mut edit = created.draft.clone();
+        edit.title = "Reopened update".into();
+        session
+            .commit(CalendarEdit::Update(created.id, created.revision, edit))
+            .unwrap()
+    };
+    let saved = io.saved.clone().unwrap();
+    let writes_before_reopen = io.writes;
+    assert_eq!(io.object, ObjectId(17));
+    assert_eq!(updated.id.as_str(), "event_1");
+    assert_eq!(updated.revision.get(), 2);
+
+    let reopened = CalendarSession::open(&mut io, FixedClock(2000)).unwrap();
+
+    assert_eq!(reopened.events().unwrap(), [updated]);
+    assert_eq!(reopened.snapshot_bytes().unwrap(), saved.bytes);
+    assert_eq!(io.saved.as_ref().unwrap().revision, saved.revision);
+    assert_eq!(io.writes, writes_before_reopen);
+}
+
+#[test]
 fn known_failure_rolls_back_and_unverified_readback_fences_further_writes() {
     let mut io = MemoryObject::default();
     CalendarSession::open(&mut io, FixedClock(1000)).unwrap();
@@ -178,6 +207,29 @@ fn known_failure_rolls_back_and_unverified_readback_fences_further_writes() {
         assert_eq!(session.commit(edit()), Err(SaveRejected::StateUnknown));
     }
     assert_eq!(io.writes, 3);
+}
+
+#[test]
+fn storage_conflict_rolls_back_and_fences_the_open_session() {
+    let mut io = MemoryObject::default();
+    CalendarSession::open(&mut io, FixedClock(1000)).unwrap();
+    io.mode = WriteMode::Conflict;
+    {
+        let mut session = CalendarSession::open(&mut io, FixedClock(1000)).unwrap();
+        let calendar = session.calendar_id().clone();
+
+        assert_eq!(
+            session.commit(CalendarEdit::Create(draft(&calendar))),
+            Err(SaveRejected::Conflict)
+        );
+        assert!(session.events().unwrap().is_empty());
+
+        assert_eq!(
+            session.commit(CalendarEdit::Create(draft(&calendar))),
+            Err(SaveRejected::StateUnknown)
+        );
+    }
+    assert_eq!(io.writes, 2);
 }
 
 #[test]

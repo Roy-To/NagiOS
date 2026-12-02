@@ -130,6 +130,7 @@ dependencies = [
  "nagi-calendar-core",
  "nagi-desktop-surface-contract",
  "nagi-package",
+ "nagi-persistence-contract",
 ]
 
 [[package]]
@@ -156,6 +157,13 @@ name = "nagi-package"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "nagi-model",
+]
+
+[[package]]
+name = "nagi-persistence-contract"
+version = "0.1.0"
+dependencies = [
  "nagi-model",
 ]
 

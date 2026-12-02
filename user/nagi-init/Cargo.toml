@@ -26,6 +26,7 @@ linux-files-app = [
 linux-calendar-app = [
     "desktop-login",
     "dep:nagi-desktop-surface-contract",
+    "nagi-calendar-product/linux-product-entry",
 ]
 system-service-readiness = []
 production-session = []
@@ -113,6 +114,7 @@ nagi-files-c1-session-consumer = { path = "../../tools/nagi-files-c1-session-con
 nagi-abi = { path = "../../crates/nagi-abi" }
 nagi-account-credential = { path = "../../crates/nagi-account-credential" }
 nagi-calendar-core = { path = "../../crates/nagi-calendar-core" }
+nagi-calendar-product = { path = "../nagi-calendar", default-features = false }
 nagi-calendar-input-adapter = { path = "../../crates/nagi-calendar-input-adapter" }
 nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-contract", optional = true }
 nagi-persistence-contract = { path = "../../crates/nagi-persistence-contract" }

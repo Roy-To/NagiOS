@@ -22,15 +22,16 @@ path = "src/bin/package_prep.rs"
 required-features = ["package-prep"]
 
 [features]
-default = []
-linux-product-entry = []
+default = ["linux-product-entry"]
+linux-product-entry = ["dep:nagi-desktop-surface-contract"]
 package-prep = ["dep:nagi-package"]
 
 [dependencies]
 nagi-calendar-core = { path = "../../crates/nagi-calendar-core" }
+nagi-persistence-contract = { path = "../../crates/nagi-persistence-contract" }
 
 [target.'cfg(unix)'.dependencies]
-nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-contract" }
+nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-contract", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "=0.2.189"

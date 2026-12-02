@@ -6,3 +6,4 @@
 //! supplied.
 
 pub mod product;
+pub mod snapshot_session;
