@@ -18,6 +18,5 @@ cargo run --offline --locked --release \
 The manifest must keep the canonical AppId, name, version, and `nagi-settings.elf`
 entry, with no grants or surfaces. C3's non-root execution UID/GID is a runtime
 assignment and is not a package grant. The current `nagi-package` format caps a
-complete XAPP at 64 KiB; the present product ELF exceeds that limit, so this
-utility refuses to emit signing bytes until the package-size constraint is
-resolved by its owner.
+complete XAPP at 1 MiB. This utility validates the complete package layout and
+emits only the canonical signed region for later owner-controlled signing.

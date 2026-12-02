@@ -175,6 +175,9 @@ mod tests {
         oversized_elf[..4].copy_from_slice(b"\x7fELF");
         let error = build_settings_signing_preimage(PRODUCT_MANIFEST, &oversized_elf)
             .expect_err("oversized ELF cannot produce signing bytes");
-        assert!(error.contains("complete XAPP package limit is 65536 bytes"));
+        assert!(error.contains(&format!(
+            "complete XAPP package limit is {} bytes",
+            nagi_package::MAX_PACKAGE_BYTES
+        )));
     }
 }
