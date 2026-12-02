@@ -1,9 +1,12 @@
 use std::env;
 use std::fs;
+use std::io::{self, Read};
 use std::path::PathBuf;
 
 use ed25519_dalek::{Signer, SigningKey};
-use nagi_package::{build_xapp, PackageView, MAX_PACKAGE_BYTES, SIGNATURE_BYTES};
+use nagi_package::{
+    build_xapp, PackageView, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES, SIGNATURE_BYTES,
+};
 
 mod app_manifest;
 
@@ -17,7 +20,8 @@ fn main() {
         "build-signed" => build_signed(&mut args),
         "info" => {
             let path = PathBuf::from(args.next().unwrap_or_else(|| usage("missing package path")));
-            let bytes = fs::read(&path).unwrap_or_else(|error| panic!("read package: {error}"));
+            let bytes = read_bounded_file(&path, MAX_PACKAGE_BYTES)
+                .unwrap_or_else(|error| panic!("read package: {error}"));
             let package = PackageView::parse(&bytes)
                 .unwrap_or_else(|error| panic!("parse package: {error:?}"));
             println!(
@@ -86,8 +90,8 @@ fn build_signed(args: &mut impl Iterator<Item = String>) {
     if args.next().is_some() {
         usage("too many arguments");
     }
-    let mut manifest =
-        fs::read(&manifest_path).unwrap_or_else(|error| panic!("read manifest: {error}"));
+    let mut manifest = read_bounded_file(&manifest_path, MAX_MANIFEST_BYTES)
+        .unwrap_or_else(|error| panic!("read manifest: {error}"));
     // Manifests shared by several packages of one application omit
     // `entry=`; each package names its own ELF.
     if !manifest
@@ -103,8 +107,8 @@ fn build_signed(args: &mut impl Iterator<Item = String>) {
         }
         manifest.extend_from_slice(format!("entry={name}\n").as_bytes());
     }
-    let executable =
-        fs::read(&executable_path).unwrap_or_else(|error| panic!("read executable: {error}"));
+    let executable = read_bounded_file(&executable_path, MAX_PACKAGE_BYTES)
+        .unwrap_or_else(|error| panic!("read executable: {error}"));
     if executable.len() < 4 || &executable[..4] != b"\x7fELF" {
         usage("executable is not an ELF image");
     }
@@ -152,8 +156,8 @@ fn build_hello(args: &mut impl Iterator<Item = String>, signed: bool) {
     if args.next().is_some() {
         usage("too many arguments");
     }
-    let executable =
-        fs::read(&executable_path).unwrap_or_else(|error| panic!("read NAPP executable: {error}"));
+    let executable = read_bounded_file(&executable_path, MAX_PACKAGE_BYTES)
+        .unwrap_or_else(|error| panic!("read NAPP executable: {error}"));
     if executable.len() < 8 || &executable[..4] != b"NAPP" {
         usage("sample executable is not a NAPP artifact");
     }
@@ -190,4 +194,54 @@ fn build_hello(args: &mut impl Iterator<Item = String>, signed: bool) {
         output.display(),
         parsed.manifest().app_id().0
     );
+}
+
+fn read_bounded_file(path: &std::path::Path, limit: usize) -> io::Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    read_bounded(&mut file, limit)
+}
+
+fn read_bounded(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    // Allocate no more than the format limit. Probe one byte separately so an
+    // oversized input is rejected without growing the package buffer.
+    let mut bytes = vec![0; limit];
+    let mut length = 0;
+    while length < limit {
+        let count = reader.read(&mut bytes[length..])?;
+        if count == 0 {
+            break;
+        }
+        length += count;
+    }
+    if length == limit {
+        let mut extra = [0; 1];
+        if reader.read(&mut extra)? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "input exceeds its byte limit",
+            ));
+        }
+    }
+    bytes.truncate(length);
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod bounded_read_tests {
+    use super::read_bounded;
+    use std::io::{Cursor, ErrorKind};
+
+    #[test]
+    fn bounded_reader_accepts_limit_and_rejects_one_more_byte() {
+        let mut exact = Cursor::new(b"1234");
+        let bytes = read_bounded(&mut exact, 4).expect("exact limit");
+        assert_eq!(bytes, b"1234");
+        assert!(bytes.capacity() <= 4);
+
+        let mut oversized = Cursor::new(b"12345");
+        assert_eq!(
+            read_bounded(&mut oversized, 4).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
 }

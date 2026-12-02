@@ -106,7 +106,7 @@ fn signed_package(manifest: &[u8], key: &SigningKey) -> Vec<u8> {
 }
 
 fn signed_package_with_executable(manifest: &[u8], executable: &[u8], key: &SigningKey) -> Vec<u8> {
-    let mut bytes = [0; MAX_PACKAGE_BYTES];
+    let mut bytes = vec![0; MAX_PACKAGE_BYTES];
     let placeholder = [0; SIGNATURE_BYTES];
     let length = build_xapp(
         manifest,
@@ -124,7 +124,7 @@ fn signed_package_with_executable(manifest: &[u8], executable: &[u8], key: &Sign
 }
 
 fn unsigned_package(manifest: &[u8]) -> Vec<u8> {
-    let mut bytes = [0; MAX_PACKAGE_BYTES];
+    let mut bytes = vec![0; MAX_PACKAGE_BYTES];
     let length = build_xapp(
         manifest,
         b"fixture ELF bytes",
@@ -148,6 +148,25 @@ fn raw_package(manifest: &[u8]) -> Vec<u8> {
     bytes[24..24 + manifest.len()].copy_from_slice(manifest);
     bytes[24 + manifest.len()..].copy_from_slice(executable);
     bytes
+}
+
+#[test]
+fn oversized_xapp_is_rejected_before_package_signature_verification() {
+    let trusted_key = SigningKey::from_bytes(&TEST_ONLY_RFC8032_SEED)
+        .verifying_key()
+        .to_bytes();
+    let service = PackageService::new();
+    let provider = PackageSecurityProvider::new(Some(&trusted_key), &service);
+    let oversized = vec![0; MAX_PACKAGE_BYTES + 1];
+
+    assert_eq!(
+        provider.inspect(&oversized).map(|_| ()),
+        Err(PackageProviderError::InvalidPackage(
+            PackageError::Oversized
+        ))
+    );
+    let mut inventory = [None; MAX_SLOTS];
+    assert_eq!(service.list_inventory(&mut inventory), Ok(0));
 }
 
 #[test]
