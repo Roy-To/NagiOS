@@ -104,15 +104,16 @@ fn serve(
             .session
             .with_live_session_effect(|| ())
             .map_err(|_| revoked())?;
-        if !wait_socket(channel, child, libc::POLLIN)? {
+        if !wait_socket(channel, child, libc::POLLIN, None)? {
             continue;
         }
+        let request_deadline = Instant::now() + TRANSFER_BUDGET;
         let request = wire::read_request(&mut RequestReader {
             channel,
             child,
             session: &owner.session,
             stopped,
-            deadline: Instant::now() + TRANSFER_BUDGET,
+            deadline: request_deadline,
         })?;
 
         let reply = wire::dispatch_after_owner_revalidation(
@@ -122,8 +123,7 @@ fn serve(
             || owner.store.ensure_initialized(),
             |request| wire::dispatch(&owner.store, request),
         )?;
-        let mut frame = Vec::new();
-        wire::write_reply(&mut frame, &reply)?;
+        let frame = wire::encode_reply_frame_or_unavailable(&reply)?;
         write_frame(owner, channel, child, stopped, &frame)?;
     }
 }
@@ -163,20 +163,25 @@ fn write_frame(
         if stopped.load(Ordering::Acquire) {
             return Err(revoked());
         }
-        if !wait_socket(channel, child, libc::POLLOUT)? {
+        if !wait_socket(channel, child, libc::POLLOUT, Some(deadline))? {
             continue;
         }
         let end = frame.len().min(sent + WRITE_CHUNK);
-        let written = owner
-            .session
-            .with_live_session_effect(|| {
-                if stopped.load(Ordering::Acquire) {
-                    return Err(revoked());
-                }
-                child_is_live(child)?;
-                (&*channel).write(&frame[sent..end])
-            })
-            .map_err(|_| revoked())?;
+        let written = wire::retry_interrupted(|| {
+            if Instant::now() >= deadline {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            owner
+                .session
+                .with_live_session_effect(|| {
+                    if stopped.load(Ordering::Acquire) {
+                        return Err(revoked());
+                    }
+                    child_is_live_until(child, Some(deadline))?;
+                    (&*channel).write(&frame[sent..end])
+                })
+                .map_err(|_| revoked())?
+        });
         match written {
             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
             Ok(count) => sent += count,
@@ -188,20 +193,48 @@ fn write_frame(
 }
 
 fn child_is_live(child: &SpawnedProcessPidfd) -> io::Result<()> {
+    child_is_live_until(child, None)
+}
+
+fn child_is_live_until(child: &SpawnedProcessPidfd, deadline: Option<Instant>) -> io::Result<()> {
     let mut fd = libc::pollfd {
         fd: child.as_raw_fd()?,
         events: libc::POLLIN,
         revents: 0,
     };
-    // SAFETY: the owned pidfd stays open and poll borrows one writable slot.
-    if unsafe { libc::poll(&mut fd, 1, 0) } == 0 {
+    let result = wire::retry_interrupted(|| {
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        fd.revents = 0;
+        // SAFETY: the owned pidfd stays open and poll borrows one writable slot.
+        let result = unsafe { libc::poll(&mut fd, 1, 0) };
+        if result < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(result)
+        }
+    })?;
+    if result == 0 {
         Ok(())
     } else {
         Err(revoked())
     }
 }
 
-fn wait_socket(channel: &UnixStream, child: &SpawnedProcessPidfd, event: i16) -> io::Result<bool> {
+fn wait_socket(
+    channel: &UnixStream,
+    child: &SpawnedProcessPidfd,
+    event: i16,
+    deadline: Option<Instant>,
+) -> io::Result<bool> {
+    let now = Instant::now();
+    if deadline.is_some_and(|limit| now >= limit) {
+        return Err(io::Error::from(io::ErrorKind::TimedOut));
+    }
+    let timeout = deadline
+        .map(|limit| POLL_SLICE.min(limit.saturating_duration_since(now)))
+        .unwrap_or(POLL_SLICE);
     let mut descriptors = [
         libc::pollfd {
             fd: channel.as_raw_fd(),
@@ -215,9 +248,25 @@ fn wait_socket(channel: &UnixStream, child: &SpawnedProcessPidfd, event: i16) ->
         },
     ];
     // SAFETY: both owned descriptors remain live for this bounded poll.
-    let result = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, POLL_SLICE.as_millis() as i32) };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
+    let result = unsafe {
+        libc::poll(
+            descriptors.as_mut_ptr(),
+            2,
+            timeout.as_millis().min(i32::MAX as u128) as i32,
+        )
+    };
+    let result = if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(result)
+    };
+    let Some(_result) = wire::poll_slice_result(result)? else {
+        // The outer request/transfer loop rechecks its same absolute deadline
+        // and owner gates before polling again.
+        return Ok(false);
+    };
+    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        return Err(io::Error::from(io::ErrorKind::TimedOut));
     }
     if descriptors[1].revents != 0 {
         return Err(revoked());
@@ -248,19 +297,23 @@ impl Read for RequestReader<'_> {
             if Instant::now() >= self.deadline {
                 return Err(io::Error::from(io::ErrorKind::TimedOut));
             }
-            if !wait_socket(self.channel, self.child, libc::POLLIN)? {
+            if !wait_socket(self.channel, self.child, libc::POLLIN, Some(self.deadline))? {
                 continue;
             }
-            let read = self
-                .session
-                .with_live_session_effect(|| {
-                    if self.stopped.load(Ordering::Acquire) {
-                        return Err(revoked());
-                    }
-                    child_is_live(self.child)?;
-                    self.channel.read(buffer)
-                })
-                .map_err(|_| revoked())?;
+            let read = wire::retry_interrupted(|| {
+                if Instant::now() >= self.deadline {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
+                self.session
+                    .with_live_session_effect(|| {
+                        if self.stopped.load(Ordering::Acquire) {
+                            return Err(revoked());
+                        }
+                        child_is_live_until(self.child, Some(self.deadline))?;
+                        self.channel.read(buffer)
+                    })
+                    .map_err(|_| revoked())?
+            });
             match read {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 result => return result,

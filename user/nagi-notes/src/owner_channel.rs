@@ -213,6 +213,45 @@ pub fn write_reply(writer: &mut impl Write, reply: &Reply) -> io::Result<()> {
     write_message(writer, reply, MAX_REPLY)
 }
 
+/// Encode a bounded reply frame. If a valid owner result cannot fit in the
+/// existing reply limit, replace it with the existing `Unavailable` result;
+/// this keeps the wire schema and the maximum frame size unchanged.
+pub fn encode_reply_frame_or_unavailable(reply: &Reply) -> io::Result<Vec<u8>> {
+    let mut frame = Vec::new();
+    match write_reply(&mut frame, reply) {
+        Ok(()) => Ok(frame),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData && frame.is_empty() => {
+            let rejected = Reply::Rejected {
+                error: WireStoreError::Unavailable,
+            };
+            write_reply(&mut frame, &rejected)?;
+            Ok(frame)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Retry an I/O operation after `EINTR`. A caller with an absolute deadline
+/// must check that same deadline inside the operation closure on every retry.
+pub fn retry_interrupted<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match operation() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+/// Classify one bounded `poll` slice. An interrupted slice is reported as no
+/// readiness so the caller can recheck its owner and absolute deadline.
+pub fn poll_slice_result(result: io::Result<i32>) -> io::Result<Option<i32>> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(None),
+        Err(error) => Err(error),
+        Ok(result) => Ok(Some(result)),
+    }
+}
+
 /// Run one decoded request after fresh owner checks. The callback must be
 /// bound to the same live C3 child and C1 Session. It is checked immediately
 /// after decode, before lazy initialization, and again before dispatch.
@@ -451,6 +490,71 @@ mod tests {
             io::ErrorKind::InvalidData
         );
         assert!(reply_frame.is_empty());
+    }
+
+    #[test]
+    fn owner_channel_returns_bounded_rejection_for_oversized_reply_and_keeps_channel_open() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            assert!(matches!(
+                read_request(&mut server).unwrap(),
+                Request::Load { id: 0x2401 }
+            ));
+
+            let oversized = Reply::Loaded {
+                document: Some("x".repeat(MAX_REPLY)),
+            };
+            let frame = encode_reply_frame_or_unavailable(&oversized).unwrap();
+            assert!(frame.len() <= MAX_REPLY);
+            server.write_all(&frame).unwrap();
+
+            assert!(matches!(
+                read_request(&mut server).unwrap(),
+                Request::List {
+                    include_deleted: false
+                }
+            ));
+            write_reply(&mut server, &Reply::Listed { notes: Vec::new() }).unwrap();
+        });
+
+        let store = OwnerChannelNoteStore::new(client).unwrap();
+        assert_eq!(store.load(ObjectId(0x2401)), Err(StoreError::Unavailable));
+        assert!(store.list(false).unwrap().is_empty());
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn owner_channel_retries_interrupted_io_without_masking_other_errors() {
+        let mut attempts = 0;
+        let result = retry_interrupted(|| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            } else {
+                Ok(7)
+            }
+        })
+        .unwrap();
+        assert_eq!(result, 7);
+        assert_eq!(attempts, 2);
+
+        let error =
+            retry_interrupted(|| Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied)))
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn owner_channel_treats_interrupted_poll_as_an_empty_slice() {
+        assert_eq!(
+            poll_slice_result(Err(io::Error::from(io::ErrorKind::Interrupted))).unwrap(),
+            None
+        );
+        assert_eq!(poll_slice_result(Ok(0)).unwrap(), Some(0));
+
+        let error =
+            poll_slice_result(Err(io::Error::from(io::ErrorKind::PermissionDenied))).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]
