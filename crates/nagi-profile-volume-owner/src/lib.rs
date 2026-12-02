@@ -218,9 +218,15 @@ impl ProfileVolumeAppOwner {
         }
         let (directory, object, allow_initial_index, app_process_directory) =
             if self.kind == AppStorageKind::UserFiles {
-                let directory =
-                    linux_data::reserve_files_root(data_root, mount_id, user, profile, principal)
-                        .map_err(|_| Unavailable)?;
+                let directory = linux_data::reserve_files_root(
+                    data_root,
+                    mount_id,
+                    selected_data_identity_sha256,
+                    user,
+                    profile,
+                    principal,
+                )
+                .map_err(|_| Unavailable)?;
                 (directory, None, false, None)
             } else {
                 let (directory, object, allow_initial_index, app_process_directory) =
