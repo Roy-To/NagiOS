@@ -19,12 +19,16 @@ use nagi_init_package_provider::package_trust::{
     InstalledPackageBlobStore, PackageSecurityProvider, PackageServiceSessionOwner,
     PackageServiceSessionOwnerError,
 };
+use nagi_init_spawn_contract::SpawnedProcessPidfd;
 use nagi_service_contract::ServiceId;
-use std::os::fd::AsRawFd;
+use std::io;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const DISPLAY_CLEAR_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 #[cfg(feature = "linux-files-app")]
 #[path = "linux_release_files_owner.rs"]
@@ -41,6 +45,18 @@ type AppFilesBroker = ();
 type AppLifecycle = ProcessLifecycle<LinuxProcessOs, ServiceId, LaunchRecord>;
 
 pub(super) struct UserLogout(());
+
+#[derive(Debug)]
+enum AppLaunchError {
+    Backend(BackendError),
+    DisplayUnavailable,
+}
+
+impl From<BackendError> for AppLaunchError {
+    fn from(error: BackendError) -> Self {
+        Self::Backend(error)
+    }
+}
 
 pub(super) fn run(
     console: &mut BootOwnerConsole,
@@ -59,7 +75,7 @@ pub(super) fn run(
     let mut model = ShellModel::new(locale);
     let mut children = AppLifecycle::new(LinuxProcessOs);
     let mut placement_id = 1u64;
-    render_desktop(console, &desktop, &model)?;
+    render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?;
     loop {
         if !login_live() || !matches!(boot.poll_task24_required_identity_exit(), Ok(false)) {
             return Err(BackendError::Revoked);
@@ -78,7 +94,7 @@ pub(super) fn run(
             DesktopInput::SyncLost => {
                 // The shell uses only press edges and has no held-key state.
                 // Repaint its current focus; the console discards to SYN_REPORT.
-                render_desktop(console, &desktop, &model)?;
+                render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?;
                 continue;
             }
             DesktopInput::Key(event) => event,
@@ -88,7 +104,9 @@ pub(super) fn run(
             .map_err(|_| BackendError::Revoked)?;
         match action {
             ShellAction::Ignored => {}
-            ShellAction::Redraw => render_desktop(console, &desktop, &model)?,
+            ShellAction::Redraw => {
+                render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?
+            }
             ShellAction::Logout => return Ok(UserLogout(())),
             ShellAction::Launch(app) => {
                 placement_id = placement_id
@@ -112,18 +130,21 @@ pub(super) fn run(
                     },
                 ) {
                     Ok(()) if children.active_len() == 0 => {}
-                    Err(error) if children.active_len() == 0 => {
+                    Err(AppLaunchError::DisplayUnavailable) => {
+                        return Err(BackendError::Unavailable);
+                    }
+                    Err(AppLaunchError::Backend(error)) if children.active_len() == 0 => {
                         super::log_pid1_stderr(format_args!(
                             "nagi-init: release application rejected ({error:?})"
                         ));
                     }
-                    _ => fence(children, ()),
+                    _ => fence_app_cleanup(console, false, (children, ())),
                 }
                 if !login_live() || !matches!(boot.poll_task24_required_identity_exit(), Ok(false))
                 {
                     return Err(BackendError::Revoked);
                 }
-                render_desktop(console, &desktop, &model)?;
+                render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?;
             }
         }
     }
@@ -143,7 +164,7 @@ fn launch(
     children: &mut AppLifecycle,
     console: &mut BootOwnerConsole,
     mut login_live: impl FnMut() -> bool,
-) -> Result<(), BackendError> {
+) -> Result<(), AppLaunchError> {
     let id: &str = match app {
         AppId::Notes => "org.nagi.notes",
         AppId::Files => "org.nagi.files",
@@ -155,7 +176,7 @@ fn launch(
         ))]
         AppId::Calendar => "org.nagi.calendar",
         #[allow(unreachable_patterns)]
-        _ => return Err(BackendError::Unavailable),
+        _ => return Err(BackendError::Unavailable.into()),
     };
     let app_id = nagi_sdk::AppId::from_identifier(id.as_bytes());
     let bytes = packages
@@ -191,13 +212,13 @@ fn launch(
             }
         }
         #[cfg(not(feature = "linux-files-app"))]
-        return Err(BackendError::Unavailable);
+        return Err(BackendError::Unavailable.into());
     } else {
         let root = match app {
             AppId::Notes => authority
                 .request_notes_process_root(login_lease, storage)
                 .and_then(|root| root.into_process_storage(app_id)),
-            AppId::Files => return Err(BackendError::Unavailable),
+            AppId::Files => return Err(BackendError::Unavailable.into()),
             #[cfg(any(linux_task24_settings, feature = "linux-settings-surface"))]
             AppId::Settings => authority
                 .request_profile_app_process_root(
@@ -218,7 +239,7 @@ fn launch(
                 )
                 .and_then(|root| root.into_process_storage(app_id)),
             #[allow(unreachable_patterns)]
-            _ => return Err(BackendError::Unavailable),
+            _ => return Err(BackendError::Unavailable.into()),
         }
         .map_err(|_| BackendError::IdentityRejected)?;
 
@@ -226,7 +247,7 @@ fn launch(
     };
 
     if !login_live() {
-        return Err(BackendError::Revoked);
+        return Err(BackendError::Revoked.into());
     }
     let worker_session = authority
         .desktop_session_revalidation(login_lease)
@@ -269,7 +290,7 @@ fn launch(
                     }
                 });
             }
-            return Err(error);
+            return Err(error.into());
         }
     };
     let observer = match stream.try_clone().and_then(|observer| {
@@ -280,7 +301,7 @@ fn launch(
         Ok(observer) => observer,
         Err(_) => {
             let _ = children.reap_application_surface_for_release(&owner, revoke_login_record);
-            return Err(BackendError::TransportFailure);
+            return Err(BackendError::TransportFailure.into());
         }
     };
     #[cfg(feature = "linux-files-app")]
@@ -289,7 +310,7 @@ fn launch(
             Ok(child) => Some((root, channel, child)),
             Err(_) => {
                 let _ = children.reap_application_surface_for_release(&owner, revoke_login_record);
-                return Err(BackendError::TransportFailure);
+                return Err(BackendError::TransportFailure.into());
             }
         },
         None => None,
@@ -305,39 +326,71 @@ fn launch(
         Err(failure) => {
             let _ =
                 children.reap_application_surface_for_release(&failure.owner, revoke_login_record);
-            return Err(BackendError::IdentityRejected);
+            return Err(BackendError::IdentityRejected.into());
         }
     };
     let initialized = surface.initialize().is_ok();
     let (server, mut reaper) = match surface.into_io_worker_parts() {
         Ok(parts) => parts,
         Err((mut surface, _)) => {
-            clear_surface_view(console);
+            let mut display_cleared = clear_surface_view(console).is_ok();
             if surface
                 .retire_before_worker(
-                    |owner, revoke| revoke_and_reap(children, owner, revoke),
+                    |owner, revoke| {
+                        revoke_and_reap(
+                            children,
+                            owner,
+                            revoke,
+                            pending_display_clear(console, &mut display_cleared),
+                        )
+                    },
                     |_| BackendError::TransportFailure,
                 )
                 .is_err()
             {
-                fence(children, surface);
+                fence_app_cleanup(console, display_cleared, (children, surface));
             }
-            return Err(BackendError::TransportFailure);
+            if !display_cleared {
+                display_cleared = clear_surface_view(console).is_ok();
+            }
+            if !display_cleared {
+                return Err(AppLaunchError::DisplayUnavailable);
+            }
+            return Err(BackendError::TransportFailure.into());
         }
     };
     if !initialized {
-        clear_surface_view(console);
-        retire_before_worker(children, reaper, server, ());
-        return Err(BackendError::TransportFailure);
+        let mut display_cleared = clear_surface_view(console).is_ok();
+        retire_before_worker(console, &mut display_cleared, children, reaper, server, ());
+        if !display_cleared {
+            display_cleared = clear_surface_view(console).is_ok();
+        }
+        if !display_cleared {
+            return Err(AppLaunchError::DisplayUnavailable);
+        }
+        return Err(BackendError::TransportFailure.into());
     }
     #[cfg(feature = "linux-files-app")]
     let files_broker = match files_broker_input {
         Some((root, channel, child)) => match files_owner::start(root, channel, child) {
             Ok(broker) => Some(broker),
             Err(root) => {
-                clear_surface_view(console);
-                retire_before_worker(children, reaper, server, root);
-                return Err(BackendError::TransportFailure);
+                let mut display_cleared = clear_surface_view(console).is_ok();
+                retire_before_worker(
+                    console,
+                    &mut display_cleared,
+                    children,
+                    reaper,
+                    server,
+                    root,
+                );
+                if !display_cleared {
+                    display_cleared = clear_surface_view(console).is_ok();
+                }
+                if !display_cleared {
+                    return Err(AppLaunchError::DisplayUnavailable);
+                }
+                return Err(BackendError::TransportFailure.into());
             }
         },
         None => None,
@@ -365,26 +418,52 @@ fn launch(
     }) {
         Ok(worker) => worker,
         Err((server, worker)) => {
+            let mut display_cleared = clear_surface_view(console).is_ok();
             #[cfg(feature = "linux-files-app")]
             if let Some(broker) = &files_broker {
                 broker.stop();
             }
-            clear_surface_view(console);
             if worker.is_some_and(|worker| worker.join().is_err()) {
-                fence(children, (reaper, server, files_broker));
+                fence_app_cleanup(
+                    console,
+                    display_cleared,
+                    (children, reaper, server, files_broker),
+                );
             }
             if reaper.cancel_pending_io().is_err() {
-                fence(children, (reaper, server, files_broker));
+                fence_app_cleanup(
+                    console,
+                    display_cleared,
+                    (children, reaper, server, files_broker),
+                );
             }
-            retire_app(children, reaper, server, files_broker)?;
-            return Err(BackendError::TransportFailure);
+            let retired = retire_app(
+                console,
+                &mut display_cleared,
+                children,
+                reaper,
+                server,
+                files_broker,
+            );
+            if !display_cleared {
+                display_cleared = clear_surface_view(console).is_ok();
+            }
+            if !display_cleared {
+                return Err(AppLaunchError::DisplayUnavailable);
+            }
+            retired?;
+            return Err(BackendError::TransportFailure.into());
         }
     };
     let first_frame_deadline = Instant::now() + Duration::from_secs(3);
     let mut displayed_frame = None;
     let mut worker_return = None;
     let mut key_input = worker::AppKeyInput::default();
-    while login_live() && reaper.c1_session_is_live().is_ok() {
+    while login_live()
+        && reaper.c1_session_is_live().is_ok()
+        && application_child_is_live(&reaper)
+        && !frames.is_terminal()
+    {
         match returned_rx.try_recv() {
             Ok(server) => {
                 worker_return = Some(server);
@@ -394,7 +473,19 @@ fn launch(
             Err(mpsc::TryRecvError::Empty) => {}
         }
         if let Some(frame) = frames.take() {
-            if !login_live() || present_frame(console, desktop, &frame).is_err() {
+            if !login_live()
+                || reaper.c1_session_is_live().is_err()
+                || !application_child_is_live(&reaper)
+                || frames.is_terminal()
+            {
+                frames.mark_terminal();
+                break;
+            }
+            if present_frame(console, desktop, &frame).is_err() {
+                break;
+            }
+            if !application_child_is_live(&reaper) || frames.is_terminal() {
+                frames.mark_terminal();
                 break;
             }
             displayed_frame = Some(frame);
@@ -412,7 +503,7 @@ fn launch(
         }
         match console.next_desktop_input(Duration::from_millis(10)) {
             Ok(DesktopInput::Key(event)) => {
-                if event.code == libnagi::INPUT_KEY_ESCAPE && event.value == 1 {
+                if escape_closes_application(app, event.code, event.value) {
                     break;
                 }
                 key_input.queue(worker::AppKey {
@@ -423,7 +514,19 @@ fn launch(
             Ok(DesktopInput::SyncLost) => {
                 key_input.reset_after_sync_loss();
                 if let Some(frame) = &displayed_frame {
-                    if !login_live() || present_frame(console, desktop, frame).is_err() {
+                    if !login_live()
+                        || reaper.c1_session_is_live().is_err()
+                        || !application_child_is_live(&reaper)
+                        || frames.is_terminal()
+                    {
+                        frames.mark_terminal();
+                        break;
+                    }
+                    if present_frame(console, desktop, frame).is_err() {
+                        break;
+                    }
+                    if !application_child_is_live(&reaper) || frames.is_terminal() {
+                        frames.mark_terminal();
                         break;
                     }
                 }
@@ -433,6 +536,10 @@ fn launch(
         }
     }
 
+    // Never carry a copied app frame past its worker or child lifetime.
+    frames.mark_terminal();
+    let displayed_any_frame = displayed_frame.take().is_some();
+
     // Stop acceptance and mark the channel terminal before waiting on I/O or
     // painting the neutral frame. The worker may still be inside a C1 read.
     drop(input_tx);
@@ -441,63 +548,121 @@ fn launch(
         broker.stop();
     }
     let cancelled = reaper.cancel_pending_io().is_ok();
-    clear_surface_view(console);
+    let mut display_cleared = clear_surface_view(console).is_ok();
     let (server, outcome) = match worker_return.map(Ok).unwrap_or_else(|| {
-        worker::wait_for_return(&returned_rx, Duration::from_secs(2), || {
-            super::log_pid1_stderr(format_args!(
-                "nagi-init: release app worker still draining after cancellation"
-            ));
-        })
+        worker::wait_for_return_while_retrying(
+            &returned_rx,
+            Duration::from_secs(2),
+            || {
+                super::log_pid1_stderr(format_args!(
+                    "nagi-init: release app worker still draining after cancellation"
+                ));
+            },
+            || {
+                if !display_cleared {
+                    display_cleared = clear_surface_view(console).is_ok();
+                }
+            },
+        )
     }) {
         Ok(result) => result,
-        Err(_) => fence(children, (reaper, worker, files_broker)),
+        Err(_) => fence_app_cleanup(
+            console,
+            display_cleared,
+            (children, reaper, worker, files_broker),
+        ),
     };
     if worker.join().is_err() || (!cancelled && reaper.cancel_pending_io().is_err()) {
-        fence(children, (reaper, server, files_broker));
+        fence_app_cleanup(
+            console,
+            display_cleared,
+            (children, reaper, server, files_broker),
+        );
     }
-    retire_app(children, reaper, server, files_broker)?;
+    let retired = retire_app(
+        console,
+        &mut display_cleared,
+        children,
+        reaper,
+        server,
+        files_broker,
+    );
+    if !display_cleared {
+        display_cleared = clear_surface_view(console).is_ok();
+    }
+    if !display_cleared {
+        return Err(AppLaunchError::DisplayUnavailable);
+    }
+    retired?;
     outcome?;
-    if displayed_frame.is_some() {
+    if displayed_any_frame {
         Ok(())
     } else {
-        Err(BackendError::Unavailable)
+        Err(BackendError::Unavailable.into())
     }
 }
 
-pub(super) fn clear_surface_view(console: &mut BootOwnerConsole) {
-    console.prepare_session_frame(|painter| {
-        painter.fill(
-            crate::ui::Rect::new(
-                0,
-                0,
-                libnagi::SURFACE_WIDTH as i32,
-                libnagi::SURFACE_HEIGHT as i32,
-            ),
-            0,
-        )
-    });
-    let _ = console.commit_session_frame();
+pub(super) fn clear_surface_view(console: &mut BootOwnerConsole) -> io::Result<()> {
+    console.clear_session_frame()
 }
 
-type SurfaceReaper = C2DesktopSurfaceReaper<
-    C3ApplicationProcessIdentity<LaunchRecord>,
-    nagi_init_spawn_contract::SpawnedProcessPidfd,
->;
+type SurfaceReaper =
+    C2DesktopSurfaceReaper<C3ApplicationProcessIdentity<LaunchRecord>, SpawnedProcessPidfd>;
+
+fn poll_fd_is_quiet(fd: RawFd) -> bool {
+    let mut descriptor = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
+    result == 0 && descriptor.revents == 0
+}
+
+fn application_child_is_live(reaper: &SurfaceReaper) -> bool {
+    reaper.c3_pidfd().as_raw_fd().is_ok_and(poll_fd_is_quiet)
+}
+
+fn escape_closes_application(app: AppId, code: u16, value: i32) -> bool {
+    if code != libnagi::INPUT_KEY_ESCAPE || value != 1 {
+        return false;
+    }
+    #[cfg(any(nagi_release_build, feature = "linux-files-desktop"))]
+    if app == AppId::Files {
+        return false;
+    }
+    let _ = app;
+    true
+}
 
 fn retire_before_worker(
+    console: &mut BootOwnerConsole,
+    display_cleared: &mut bool,
     children: &mut AppLifecycle,
     mut reaper: SurfaceReaper,
     mut server: SurfaceServer,
     retained: impl Sized,
 ) {
     if reaper.cancel_pending_io().is_err()
-        || retire_surface(children, &mut reaper, &mut server).is_err()
+        || retire_surface(
+            children,
+            &mut reaper,
+            &mut server,
+            pending_display_clear(console, display_cleared),
+        )
+        .is_err()
     {
-        fence(children, (reaper, server, retained));
+        fence_app_cleanup(
+            console,
+            *display_cleared,
+            (children, reaper, server, retained),
+        );
     }
 }
 
 fn retire_app(
+    console: &mut BootOwnerConsole,
+    display_cleared: &mut bool,
     children: &mut AppLifecycle,
     mut reaper: SurfaceReaper,
     mut server: SurfaceServer,
@@ -505,26 +670,74 @@ fn retire_app(
 ) -> Result<(), BackendError> {
     #[cfg(feature = "linux-files-app")]
     let mut files_broker = files_broker;
-    #[cfg(feature = "linux-files-app")]
-    let result = match files_broker.as_mut() {
-        Some(broker) => broker.reap_and_wait(
-            || retire_surface(children, &mut reaper, &mut server),
-            Duration::from_secs(2),
-            || {
-                super::log_pid1_stderr(format_args!(
-                    "nagi-init: release Files worker still draining after exact child reap"
-                ))
-            },
-        ),
-        None => retire_surface(children, &mut reaper, &mut server).map(|()| true),
+    let result = {
+        // C3 polling and the subsequent Files drain share one retry cadence.
+        let retry_clear = std::cell::RefCell::new(pending_display_clear(console, display_cleared));
+        let mut reap = || {
+            retire_surface(children, &mut reaper, &mut server, || {
+                retry_clear.borrow_mut()()
+            })
+        };
+        #[cfg(feature = "linux-files-app")]
+        {
+            match files_broker.as_mut() {
+                Some(broker) => broker.reap_and_wait(
+                    reap,
+                    Duration::from_secs(2),
+                    || {
+                        super::log_pid1_stderr(format_args!(
+                            "nagi-init: release Files worker still draining after exact child reap"
+                        ))
+                    },
+                    || {
+                        retry_clear.borrow_mut()();
+                    },
+                ),
+                None => reap().map(|()| true),
+            }
+        }
+        #[cfg(not(feature = "linux-files-app"))]
+        reap().map(|()| true)
     };
-    #[cfg(not(feature = "linux-files-app"))]
-    let result = retire_surface(children, &mut reaper, &mut server).map(|()| true);
 
     match result {
         Ok(true) => Ok(()),
         Ok(false) => Err(BackendError::TransportFailure),
-        Err(_) => fence(children, (reaper, server, files_broker)),
+        Err(_) => fence_app_cleanup(
+            console,
+            *display_cleared,
+            (children, reaper, server, files_broker),
+        ),
+    }
+}
+
+fn fence_app_cleanup<T>(console: &mut BootOwnerConsole, display_cleared: bool, retained: T) -> ! {
+    super::log_pid1_stderr(format_args!(
+        "nagi-init: release app ownership retained after uncertain cleanup"
+    ));
+    if !display_cleared {
+        super::log_pid1_stderr(format_args!(
+            "nagi-init: release display clear remains unconfirmed; retrying while ownership is retained"
+        ));
+    }
+    super::wait_in_pid1(move || {
+        let _retained = &retained;
+        let _ = clear_surface_view(console);
+        std::thread::park_timeout(DISPLAY_CLEAR_RETRY_INTERVAL);
+    });
+}
+
+fn pending_display_clear<'a>(
+    console: &'a mut BootOwnerConsole,
+    display_cleared: &'a mut bool,
+) -> impl FnMut() -> bool + 'a {
+    let mut next_attempt = Instant::now() + DISPLAY_CLEAR_RETRY_INTERVAL;
+    move || {
+        if !*display_cleared && Instant::now() >= next_attempt {
+            *display_cleared = clear_surface_view(console).is_ok();
+            next_attempt = Instant::now() + DISPLAY_CLEAR_RETRY_INTERVAL;
+        }
+        *display_cleared
     }
 }
 
@@ -532,33 +745,29 @@ fn revoke_and_reap(
     children: &mut AppLifecycle,
     owner: &C3ApplicationProcessIdentity<LaunchRecord>,
     revoke_surface: &mut dyn FnMut() -> Result<(), BackendError>,
+    retry_clear: impl FnMut() -> bool,
 ) -> Result<C3ApplicationExactReapReceipt<LaunchRecord>, BackendError> {
     revoke_surface()?;
-    children.reap_application_surface_for_release(owner, revoke_login_record)
+    children.reap_application_surface_for_release_with_pending_clear(
+        owner,
+        revoke_login_record,
+        retry_clear,
+    )
 }
 
 fn retire_surface(
     children: &mut AppLifecycle,
     reaper: &mut SurfaceReaper,
     server: &mut SurfaceServer,
+    retry_clear: impl FnMut() -> bool,
 ) -> Result<(), BackendError> {
     reaper
         .retire_after_worker(
             server,
-            |owner, revoke| revoke_and_reap(children, owner, revoke),
+            |owner, revoke| revoke_and_reap(children, owner, revoke, retry_clear),
             |_| BackendError::TransportFailure,
         )
         .map_err(|_| BackendError::TransportFailure)
-}
-
-fn fence<T, U>(owner: T, retained: U) -> ! {
-    super::log_pid1_stderr(format_args!(
-        "nagi-init: release app ownership retained after uncertain cleanup"
-    ));
-    super::wait_in_pid1(move || {
-        let _retained = (&owner, &retained);
-        super::wait_for_pid1_os_event();
-    });
 }
 
 fn surface_worker(
@@ -568,6 +777,7 @@ fn surface_worker(
     input: Receiver<worker::AppKey>,
     frames: &worker::LatestFrame<SurfaceFrame>,
 ) -> (SurfaceServer, Result<(), BackendError>) {
+    let _terminal = worker::LatestFrameTerminalGuard::new(frames);
     let outcome = (|| {
         if session.check_live().is_err() {
             return Err(BackendError::Revoked);
@@ -616,6 +826,11 @@ fn surface_worker(
             if observed < 0 || fd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
                 return Err(BackendError::TransportFailure);
             }
+            // A closed peer may leave its final bytes readable alongside
+            // POLLHUP. Treat the lifetime end as terminal and discard them.
+            if observed > 0 && fd.revents & libc::POLLHUP != 0 {
+                break;
+            }
             if observed > 0 {
                 match server.receive_frame() {
                     Ok(Some(true)) => {
@@ -639,13 +854,32 @@ fn surface_worker(
     (server, outcome)
 }
 
-fn render_desktop(
+fn render_desktop_if_login_live(
     console: &mut BootOwnerConsole,
     desktop: &C2DesktopSession,
     model: &ShellModel,
+    login_live: &mut impl FnMut() -> bool,
 ) -> Result<(), BackendError> {
+    if !login_live() {
+        return Err(BackendError::Revoked);
+    }
     console.prepare_session_frame(|painter| model.render(painter));
-    commit_session_frame(console, desktop)
+    commit_prepared_desktop_frame(login_live, || commit_session_frame(console, desktop))?;
+    if !login_live() {
+        clear_surface_view(console).map_err(|_| BackendError::Unavailable)?;
+        return Err(BackendError::Revoked);
+    }
+    Ok(())
+}
+
+fn commit_prepared_desktop_frame(
+    login_live: &mut impl FnMut() -> bool,
+    commit: impl FnOnce() -> Result<(), BackendError>,
+) -> Result<(), BackendError> {
+    if !login_live() {
+        return Err(BackendError::Revoked);
+    }
+    commit()
 }
 
 fn commit_session_frame(
@@ -675,8 +909,7 @@ fn present_frame(
             0,
         );
         for (index, pixel) in frame.pixels.chunks_exact(4).enumerate() {
-            let color =
-                (u32::from(pixel[0]) << 16) | (u32::from(pixel[1]) << 8) | u32::from(pixel[2]);
+            let color = painter_pixel_from_rgba([pixel[0], pixel[1], pixel[2], pixel[3]]);
             painter.fill(
                 crate::ui::Rect::new((index % width) as i32, (index / width) as i32, 1, 1),
                 color,
@@ -684,4 +917,60 @@ fn present_frame(
         }
     });
     commit_session_frame(console, desktop)
+}
+
+fn painter_pixel_from_rgba(pixel: [u8; 4]) -> u32 {
+    u32::from_le_bytes(pixel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        commit_prepared_desktop_frame, escape_closes_application, painter_pixel_from_rgba,
+        BackendError,
+    };
+    use crate::desktop_shell_model::AppId;
+    use std::cell::Cell;
+
+    #[test]
+    fn login_exit_after_frame_preparation_prevents_commit() {
+        let committed = Cell::new(false);
+        let mut login_live = || false;
+        let result = commit_prepared_desktop_frame(&mut login_live, || {
+            committed.set(true);
+            Ok(())
+        });
+        assert!(matches!(result, Err(BackendError::Revoked)));
+        assert!(!committed.get());
+    }
+
+    #[test]
+    fn rgba_pixels_preserve_all_channels_in_painter_byte_order() {
+        assert_eq!(
+            painter_pixel_from_rgba([0x11, 0x27, 0xa3, 0xf4]),
+            0xf4a32711
+        );
+    }
+
+    #[test]
+    fn files_escape_is_forwarded_while_other_apps_keep_close_shortcut() {
+        let escape = libnagi::INPUT_KEY_ESCAPE;
+        assert!(!escape_closes_application(AppId::Notes, escape, 0));
+        assert!(!escape_closes_application(AppId::Notes, escape, 2));
+        assert!(escape_closes_application(AppId::Notes, escape, 1));
+        #[cfg(any(nagi_release_build, feature = "linux-files-desktop"))]
+        assert!(!escape_closes_application(AppId::Files, escape, 1));
+    }
+
+    #[test]
+    fn application_fd_liveness_requires_a_nonready_pidfd() {
+        use super::poll_fd_is_quiet;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let (monitor, peer) = UnixStream::pair().unwrap();
+        assert!(poll_fd_is_quiet(monitor.as_raw_fd()));
+        drop(peer);
+        assert!(!poll_fd_is_quiet(monitor.as_raw_fd()));
+    }
 }

@@ -1098,6 +1098,11 @@ impl SessionLeaseRevalidationHandle {
         self.identity.session_id()
     }
 
+    #[cfg(all(feature = "linux-interactive-account", target_os = "linux"))]
+    pub(crate) fn belongs_to_issuer(&self, issuer: &IdentityIssuerBinding) -> bool {
+        std::sync::Arc::ptr_eq(&self.identity.issuer_admission, &issuer.0)
+    }
+
     pub fn principal_id(&self) -> &PrincipalId {
         self.identity.principal_id()
     }

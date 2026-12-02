@@ -1,0 +1,5 @@
+id=org.nagi.calendar
+name=Calendar
+version=0.1.0
+entry=nagi-calendar-product
+surfaces=compact

@@ -55,7 +55,7 @@ impl C3DesktopApplicationPidfd for nagi_init_spawn_contract::SpawnedProcessPidfd
 
 #[derive(Debug)]
 pub(crate) enum C2DesktopSessionError {
-    SessionMismatch,
+    C1BindingMismatch,
     SessionRevoked,
 }
 
@@ -84,8 +84,8 @@ impl C2DesktopSession {
         issued: Arc<C1IssuedInteractiveSession>,
         revalidation: Arc<SessionLeaseRevalidationHandle>,
     ) -> Result<Self, C2DesktopSessionError> {
-        if issued.session_id() != revalidation.session_id() {
-            return Err(C2DesktopSessionError::SessionMismatch);
+        if !issued.matches_revalidation_handle(&revalidation) {
+            return Err(C2DesktopSessionError::C1BindingMismatch);
         }
         revalidation
             .check_live()
@@ -472,6 +472,7 @@ impl<Owner, Pidfd> C2DesktopSurfaceReaper<Owner, Pidfd> {
 pub(crate) enum C2DesktopRetireError<E> {
     AlreadyRetired,
     CancellationNotConfirmed,
+    SurfaceOwnerMismatch,
     ExactReap(E),
     ReceiptMismatch,
     Surface(SurfaceServerError),
@@ -490,6 +491,12 @@ fn finish_exact_surface_reap<Owner, E>(
 where
     Owner: C3DesktopApplicationIdentity,
 {
+    if !server.matches_owner_binding(binding)
+        || owner.process_id() != binding.process_id()
+        || owner.process_generation().get() != binding.c3_process_generation()
+    {
+        return Err(C2DesktopRetireError::SurfaceOwnerMismatch);
+    }
     let mut revoke_surface = || server.revoke().map_err(&mut *map_surface_error);
     let receipt =
         exact_reap(owner, &mut revoke_surface).map_err(C2DesktopRetireError::ExactReap)?;
@@ -694,6 +701,59 @@ mod tests {
         assert!(result.is_ok());
         assert!(revoke_called && c3_reaped);
         assert_eq!(server.state(), SurfaceLeaseState::Retired);
+    }
+
+    #[test]
+    fn mismatched_surface_or_c3_owner_is_rejected_before_exact_reap() {
+        let expected = SurfaceOwnerBinding::new("c1-session-private-test", 41, 9, 3, 5).unwrap();
+        let returned = SurfaceOwnerBinding::new("another-session", 41, 9, 3, 5).unwrap();
+        let (desktop, _app) = UnixStream::pair().unwrap();
+        let config = SurfaceClientConfig {
+            app_id: AppId::from_identifier(b"org.nagi.notes"),
+            desktop_id: AppId::from_identifier(b"org.nagi.desktop"),
+            correlation_id: CorrelationId([4; 16]),
+        };
+        let mut server = SurfaceServer::new(desktop, returned, config, assignment()).unwrap();
+        let owner = test_child();
+        let mut c3_reaped = false;
+
+        let result = finish_exact_surface_reap(
+            &owner,
+            &mut server,
+            &expected,
+            |owner, _revoke_surface| {
+                c3_reaped = true;
+                Ok::<_, ()>(receipt_for(owner))
+            },
+            &mut |_| (),
+        );
+
+        assert!(matches!(
+            result,
+            Err(C2DesktopRetireError::SurfaceOwnerMismatch)
+        ));
+        assert!(!c3_reaped);
+        assert_eq!(server.state(), SurfaceLeaseState::Active);
+
+        let (mut server, matching_binding) = test_server();
+        let mut foreign_owner = test_child();
+        foreign_owner.process_id += 1;
+        let result = finish_exact_surface_reap(
+            &foreign_owner,
+            &mut server,
+            &matching_binding,
+            |owner, _revoke_surface| {
+                c3_reaped = true;
+                Ok::<_, ()>(receipt_for(owner))
+            },
+            &mut |_| (),
+        );
+        assert!(matches!(
+            result,
+            Err(C2DesktopRetireError::SurfaceOwnerMismatch)
+        ));
+        assert!(!c3_reaped);
+        assert_eq!(server.state(), SurfaceLeaseState::Active);
     }
 
     #[test]

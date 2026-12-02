@@ -196,6 +196,53 @@ jobs:
           export CODEC_CANDIDATE_TMP
           trap 'rm -rf "$CODEC_CANDIDATE_TMP"' EXIT
           cargo test --manifest-path tools/linux-boot/notes-desktop-dev-20261116/notes-codec/Cargo.toml --locked
+      - name: Build and inspect the Linux product Files ELF
+        shell: bash
+        run: |
+          rustup target add --toolchain nightly-2025-08-01 x86_64-unknown-linux-musl
+          sysroot=$(rustc +nightly-2025-08-01 --print sysroot)
+          rust_lld="$sysroot/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+          test -x "$rust_lld"
+          target_libdir=$(rustc +nightly-2025-08-01 --print target-libdir --target x86_64-unknown-linux-musl)
+          test -f "$target_libdir/self-contained/libc.a"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$rust_lld"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C relocation-model=static -C link-self-contained=no -L native=$target_libdir/self-contained -l static=c"
+          export CARGO_PROFILE_RELEASE_OPT_LEVEL=z
+          export CARGO_PROFILE_RELEASE_PANIC=abort
+          export CARGO_PROFILE_RELEASE_LTO=true
+          export CARGO_PROFILE_RELEASE_STRIP=true
+          export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+          cargo +nightly-2025-08-01 fetch --manifest-path apps/nagi-files/Cargo.toml \
+            --locked --target x86_64-unknown-linux-musl
+          build_log="$RUNNER_TEMP/nagi-files-product-build.jsonl"
+          cargo +nightly-2025-08-01 build --manifest-path apps/nagi-files/Cargo.toml \
+            --locked --offline --release --target x86_64-unknown-linux-musl \
+            --features linux-product --bin nagi-files-linux-product \
+            --message-format=json > "$build_log"
+          product_elf=$(python3 -c 'import json,sys; xs=[r["executable"] for r in map(json.loads,sys.stdin) if r.get("reason")=="compiler-artifact" and r.get("executable") and r.get("target",{}).get("name")=="nagi-files-linux-product" and "bin" in r.get("target",{}).get("kind",[])]; assert len(xs)==1, xs; print(xs[0])' < "$build_log")
+          python3 - "$product_elf" <<'PY'
+          import struct
+          import sys
+
+          path = sys.argv[1]
+          with open(path, "rb") as artifact:
+              data = artifact.read()
+          assert len(data) >= 64, "truncated ELF header"
+          assert data[:4] == b"\x7fELF", "not an ELF file"
+          assert data[4] == 2, "not ELF64"
+          assert data[5] == 1, "not little-endian"
+          assert struct.unpack_from("<H", data, 16)[0] == 2, "not ET_EXEC"
+          assert struct.unpack_from("<H", data, 18)[0] == 62, "not EM_X86_64"
+          phoff = struct.unpack_from("<Q", data, 32)[0]
+          phentsize = struct.unpack_from("<H", data, 54)[0]
+          phnum = struct.unpack_from("<H", data, 56)[0]
+          assert phentsize >= 56, "invalid ELF64 program-header size"
+          for index in range(phnum):
+              offset = phoff + index * phentsize
+              assert offset + 4 <= len(data), "truncated program header"
+              assert struct.unpack_from("<I", data, offset)[0] != 3, "PT_INTERP is not allowed"
+          print("nagi-files-linux-product: ELF64 little-endian x86_64 ET_EXEC without PT_INTERP")
+          PY
       - name: Compile Linux Calendar PID 1 integration and tests
         run: |
           export RUSTFLAGS='--cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer --cfg linux_dev_ws10 --cfg linux_dev_notes_performance --cfg linux_dev_system_mount --cfg linux_task24_desktop_shell --cfg linux_task24_settings --cfg linux_task24_calendar_app'
@@ -314,7 +361,10 @@ jobs:
               --exact \
               linux_data::tests::notes_reservation_returns_stable_private_app_process_root \
               linux_data::tests::settings_and_calendar_roots_are_separate_and_reopen_with_exact_bindings \
-              linux_data::tests::settings_and_calendar_roots_resume_trusted_interrupted_reservations
+              linux_data::tests::settings_and_calendar_roots_resume_trusted_interrupted_reservations \
+              linux_data::tests::files_reservation_pins_the_original_root_identity \
+              linux_data::tests::files_reservation_migrates_legacy_device_binding_to_stable_data_identity \
+              linux_data::tests::files_root_does_not_reassign_nonempty_legacy_storage
           CARGO_NET_OFFLINE=false cargo +nightly-2025-08-01 --config net.offline=false -Z unstable-options test \
             --manifest-path crates/nagi-profile-volume-owner/Cargo.toml \
             --lockfile-path "$owner_lock" --locked --target x86_64-unknown-linux-gnu --doc
