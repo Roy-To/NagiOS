@@ -499,6 +499,7 @@ dependencies = [
  "nagi-model-manager",
  "nagi-net",
  "nagi-nipc-v1-stream",
+ "nagi-notes",
  "nagi-package",
  "nagi-pal",
  "nagi-peer-authenticated-connection",
@@ -590,6 +591,19 @@ name = "nagi-nipc-v1-stream"
 version = "0.1.0"
 dependencies = [
  "nagi-sdk",
+]
+
+[[package]]
+name = "nagi-notes"
+version = "0.1.0"
+dependencies = [
+ "nagi-abi",
+ "nagi-desktop-surface-contract",
+ "nagi-model",
+ "nagi-ui",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
