@@ -14,8 +14,10 @@ use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 
-pub const MAX_REQUEST: usize = 100 * 1024 * 1024;
-pub const MAX_REPLY: usize = 100 * 1024 * 1024;
+/// Maximum complete wire frame, including the four-byte length prefix.
+pub const MAX_REQUEST: usize = 16 * 1024 * 1024;
+/// Maximum complete wire frame, including the four-byte length prefix.
+pub const MAX_REPLY: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -211,11 +213,36 @@ pub fn write_reply(writer: &mut impl Write, reply: &Reply) -> io::Result<()> {
     write_message(writer, reply, MAX_REPLY)
 }
 
+/// Run one decoded request after fresh owner checks. The callback must be
+/// bound to the same live C3 child and C1 Session. It is checked immediately
+/// after decode, before lazy initialization, and again before dispatch.
+pub fn dispatch_after_owner_revalidation(
+    request: Request,
+    initialized: &mut bool,
+    mut revalidate_owner: impl FnMut() -> io::Result<()>,
+    initialize: impl FnOnce() -> Result<(), StoreError>,
+    dispatch: impl FnOnce(Request) -> Reply,
+) -> io::Result<Reply> {
+    revalidate_owner()?;
+    if !*initialized {
+        revalidate_owner()?;
+        if initialize().is_err() {
+            return Ok(Reply::Rejected {
+                error: WireStoreError::Unavailable,
+            });
+        }
+        *initialized = true;
+    }
+    revalidate_owner()?;
+    Ok(dispatch(request))
+}
+
 fn read_message<T: DeserializeOwned>(reader: &mut impl Read, maximum: usize) -> io::Result<T> {
     let mut header = [0_u8; 4];
     reader.read_exact(&mut header)?;
     let length = u32::from_be_bytes(header) as usize;
-    if length == 0 || length > maximum {
+    let frame_length = length.checked_add(header.len()).ok_or_else(invalid_frame)?;
+    if length == 0 || frame_length > maximum {
         return Err(invalid_frame());
     }
     let mut bytes = Vec::new();
@@ -234,12 +261,13 @@ fn write_message<T: Serialize>(
 ) -> io::Result<()> {
     let mut counter = CountingWriter::default();
     serde_json::to_writer(&mut counter, message).map_err(|_| invalid_frame())?;
-    if counter.bytes == 0 || counter.bytes > maximum || counter.bytes > u32::MAX as usize {
+    let frame_length = counter.bytes.checked_add(4).ok_or_else(invalid_frame)?;
+    if counter.bytes == 0 || frame_length > maximum || counter.bytes > u32::MAX as usize {
         return Err(invalid_frame());
     }
     let mut frame = Vec::new();
     frame
-        .try_reserve_exact(counter.bytes.saturating_add(4))
+        .try_reserve_exact(frame_length)
         .map_err(|_| invalid_frame())?;
     frame.extend_from_slice(&(counter.bytes as u32).to_be_bytes());
     serde_json::to_writer(&mut frame, message).map_err(|_| invalid_frame())?;
@@ -334,6 +362,7 @@ impl From<NoteSummary> for WireSummary {
 mod tests {
     use super::*;
     use crate::{InMemoryNoteStore, NoteDocument};
+    use std::cell::RefCell;
     use std::thread;
 
     #[test]
@@ -393,6 +422,164 @@ mod tests {
         let mut encoded = Vec::new();
         write_message(&mut encoded, &request, 64).unwrap_err();
         assert!(encoded.is_empty());
+    }
+
+    #[test]
+    fn owner_channel_rejects_oversized_request_and_reply_sends_before_writing() {
+        let oversized = "x".repeat(MAX_REQUEST);
+        let request = Request::Commit {
+            expected_revision: 0,
+            document: oversized.clone(),
+        };
+        let mut request_frame = Vec::new();
+        assert_eq!(
+            write_message(&mut request_frame, &request, MAX_REQUEST)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(request_frame.is_empty());
+
+        let reply = Reply::Committed {
+            document: oversized,
+        };
+        let mut reply_frame = Vec::new();
+        assert_eq!(
+            write_message(&mut reply_frame, &reply, MAX_REPLY)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(reply_frame.is_empty());
+    }
+
+    #[test]
+    fn owner_channel_accepts_a_frame_at_the_complete_sixteen_mibibyte_limit() {
+        let value = "x".repeat(MAX_REQUEST - 4 - 2);
+        let mut frame = Vec::new();
+        write_message(&mut frame, &value, MAX_REQUEST).unwrap();
+
+        assert_eq!(frame.len(), MAX_REQUEST);
+        assert_eq!(
+            read_message::<String>(&mut frame.as_slice(), MAX_REQUEST).unwrap(),
+            value
+        );
+    }
+
+    #[test]
+    fn owner_channel_rechecks_after_decode_before_initialize_and_dispatch() {
+        let events = RefCell::new(vec!["decoded"]);
+        let mut initialized = false;
+        let reply = dispatch_after_owner_revalidation(
+            Request::List {
+                include_deleted: false,
+            },
+            &mut initialized,
+            || {
+                events.borrow_mut().push("same-child-session-live");
+                Ok(())
+            },
+            || {
+                events.borrow_mut().push("initialize");
+                Ok(())
+            },
+            |_| {
+                events.borrow_mut().push("dispatch");
+                Reply::Listed { notes: Vec::new() }
+            },
+        )
+        .unwrap();
+
+        assert!(initialized);
+        assert!(matches!(reply, Reply::Listed { notes } if notes.is_empty()));
+        assert_eq!(
+            events.into_inner(),
+            [
+                "decoded",
+                "same-child-session-live",
+                "same-child-session-live",
+                "initialize",
+                "same-child-session-live",
+                "dispatch",
+            ]
+        );
+    }
+
+    #[test]
+    fn owner_channel_denies_if_owner_revalidation_fails_before_dispatch() {
+        let mut checks = 0;
+        let mut initialized = false;
+        let result = dispatch_after_owner_revalidation(
+            Request::List {
+                include_deleted: false,
+            },
+            &mut initialized,
+            || {
+                checks += 1;
+                if checks == 3 {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                } else {
+                    Ok(())
+                }
+            },
+            || Ok(()),
+            |_| panic!("dispatch must not run after owner revalidation fails"),
+        );
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(checks, 3);
+        assert!(initialized);
+    }
+
+    #[test]
+    fn owner_channel_denies_if_owner_revalidation_fails_before_initialize() {
+        let mut checks = 0;
+        let mut initialized = false;
+        let result = dispatch_after_owner_revalidation(
+            Request::List {
+                include_deleted: false,
+            },
+            &mut initialized,
+            || {
+                checks += 1;
+                if checks == 2 {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                } else {
+                    Ok(())
+                }
+            },
+            || panic!("initialization must not run after owner revalidation fails"),
+            |_| panic!("dispatch must not run after owner revalidation fails"),
+        );
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(checks, 2);
+        assert!(!initialized);
+    }
+
+    #[test]
+    fn owner_channel_uses_sixteen_mibibyte_request_and_reply_caps() {
+        assert_eq!(MAX_REQUEST, 16 * 1024 * 1024);
+        assert_eq!(MAX_REPLY, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn owner_channel_rejects_oversized_request_and_reply_headers_before_body_read() {
+        let request_header = ((MAX_REQUEST - 3) as u32).to_be_bytes();
+        let mut request_header = &request_header[..];
+        assert_eq!(
+            read_request(&mut request_header).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let reply_header = ((MAX_REPLY - 3) as u32).to_be_bytes();
+        let mut reply_header = &reply_header[..];
+        assert_eq!(
+            read_message::<Reply>(&mut reply_header, MAX_REPLY)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }
 

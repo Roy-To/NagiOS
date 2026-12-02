@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
-use nagi_notes::owner_channel::{self as wire, Reply, WireStoreError};
+use nagi_notes::owner_channel as wire;
 use nagi_notes::{NotesObjectAccess, NotesObjectIo, ProfileNotesObjectStore, StoreError};
 
 use crate::profile_volume_notes_owner::{
@@ -96,12 +96,7 @@ fn serve(
     child: &SpawnedProcessPidfd,
     stopped: &AtomicBool,
 ) -> io::Result<()> {
-    let check_child = || {
-        if stopped.load(Ordering::Acquire) {
-            return Err(revoked());
-        }
-        child_is_live(child)
-    };
+    let check_child = || revalidate_request_owner(owner, child, stopped);
     let mut initialized = false;
     loop {
         check_child()?;
@@ -120,23 +115,36 @@ fn serve(
             deadline: Instant::now() + TRANSFER_BUDGET,
         })?;
 
-        let reply = if !initialized {
-            match owner.store.ensure_initialized() {
-                Ok(()) => {
-                    initialized = true;
-                    wire::dispatch(&owner.store, request)
-                }
-                Err(_) => Reply::Rejected {
-                    error: WireStoreError::Unavailable,
-                },
-            }
-        } else {
-            wire::dispatch(&owner.store, request)
-        };
+        let reply = wire::dispatch_after_owner_revalidation(
+            request,
+            &mut initialized,
+            || revalidate_request_owner(owner, child, stopped),
+            || owner.store.ensure_initialized(),
+            |request| wire::dispatch(&owner.store, request),
+        )?;
         let mut frame = Vec::new();
         wire::write_reply(&mut frame, &reply)?;
         write_frame(owner, channel, child, stopped, &frame)?;
     }
+}
+
+fn revalidate_request_owner(
+    owner: &NotesOwner,
+    child: &SpawnedProcessPidfd,
+    stopped: &AtomicBool,
+) -> io::Result<()> {
+    if stopped.load(Ordering::Acquire) {
+        return Err(revoked());
+    }
+    owner
+        .session
+        .with_live_session_effect(|| {
+            if stopped.load(Ordering::Acquire) {
+                return Err(revoked());
+            }
+            child_is_live(child)
+        })
+        .map_err(|_| revoked())?
 }
 
 fn write_frame(
