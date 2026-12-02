@@ -198,4 +198,5 @@ fn row_at(x: u16, y: u16) -> Option<usize> {
 }
 
 #[cfg(test)]
+#[path = "panel/tests.rs"]
 mod tests;
