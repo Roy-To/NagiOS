@@ -17,6 +17,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+#[path = "task24_fbdev_blank_state.rs"]
+mod fbdev_blank_state;
+use fbdev_blank_state::{transition_display_blank_state, unblank_after_frame};
 #[cfg(linux_task24_initial_login_runtime)]
 use std::{os::unix::net::UnixStream, time::Instant};
 
@@ -28,9 +31,8 @@ const O_NOFOLLOW: i32 = 0x20000;
 const FBIOGET_VSCREENINFO: u64 = 0x4600;
 const FBIOGET_FSCREENINFO: u64 = 0x4602;
 const FBIOBLANK: u64 = 0x4611;
-const FB_BLANK_UNBLANK: i32 = 0;
-const FB_BLANK_NORMAL: i32 = 1;
 const EVIOCGRAB: u64 = 0x40044590;
+
 #[cfg(linux_task24_owner_co_location)]
 #[repr(C)]
 struct PollFd {
@@ -100,7 +102,9 @@ struct Framebuffer {
     width: usize,
     height: usize,
     swap_red_blue: bool,
-    display_blanked: bool,
+    // `None` means fbdev's initial hardware blank state has not been queried
+    // or changed by this owner yet.
+    display_blanked: Option<bool>,
     clear_next_row: usize,
 }
 
@@ -177,7 +181,7 @@ impl Framebuffer {
             width: variable.xres as usize,
             height: variable.yres as usize,
             swap_red_blue,
-            display_blanked: false,
+            display_blanked: None,
             clear_next_row: 0,
         })
     }
@@ -213,20 +217,14 @@ impl Framebuffer {
     }
 
     fn set_display_blanked(&mut self, blanked: bool) -> io::Result<()> {
-        if self.display_blanked == blanked {
-            return Ok(());
-        }
-        let level = if blanked {
-            FB_BLANK_NORMAL
-        } else {
-            FB_BLANK_UNBLANK
-        };
-        // SAFETY: Linux fbdev's FBIOBLANK takes an integer blanking level.
-        if unsafe { ioctl(self.device.as_raw_fd(), FBIOBLANK, level) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        self.display_blanked = blanked;
-        Ok(())
+        let fd = self.device.as_raw_fd();
+        transition_display_blank_state(&mut self.display_blanked, blanked, |level| {
+            // SAFETY: Linux fbdev's FBIOBLANK takes an integer blanking level.
+            if unsafe { ioctl(fd, FBIOBLANK, level) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })
     }
 
     #[cfg(any(test, nagi_release_build))]
@@ -235,7 +233,14 @@ impl Framebuffer {
     }
 
     fn unblank_display(&mut self) -> io::Result<()> {
-        self.set_display_blanked(false)
+        let fd = self.device.as_raw_fd();
+        unblank_after_frame(&mut self.display_blanked, |level| {
+            // SAFETY: Linux fbdev's FBIOBLANK takes an integer blanking level.
+            if unsafe { ioctl(fd, FBIOBLANK, level) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })
     }
 
     #[cfg(nagi_release_build)]
@@ -1178,7 +1183,7 @@ mod tests {
                 width,
                 height,
                 swap_red_blue: false,
-                display_blanked: false,
+                display_blanked: Some(false),
                 clear_next_row: 0,
             },
             pixels: vec![0; width * height],
