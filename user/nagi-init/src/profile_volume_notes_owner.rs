@@ -432,6 +432,17 @@ impl AuthorizedNotesAttachment {
         self.bundle.notes_object_id()
     }
 
+    /// Retain the exact C1 Session revalidation authority for one Notes child.
+    /// The child receives only the broker channel; this guard stays in PID 1
+    /// until exact reap and is checked before each broker operation.
+    pub(crate) fn broker_session_guard(&self) -> AuthorizedAppStorageSessionGuard {
+        AuthorizedAppStorageSessionGuard {
+            revalidation: Some(std::sync::Arc::clone(&self.revalidation)),
+            #[cfg(test)]
+            allow_unbound_for_test: false,
+        }
+    }
+
     /// Run one bounded Notes object operation under the exact C1 Session and
     /// the Volume Manager attachment lifecycle. No FD or NotesObject escapes.
     pub(crate) fn with_notes_object<R>(

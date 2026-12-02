@@ -504,6 +504,8 @@ jobs:
       - name: Check standalone Notes package on Windows
         shell: pwsh
         run: |
+          cargo fetch --manifest-path user/nagi-notes/Cargo.toml --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo check --manifest-path user/nagi-notes/Cargo.toml --locked --offline --all-targets
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Prepare and verify standalone Legal before offline CLI delegation
