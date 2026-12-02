@@ -94,19 +94,8 @@ fn build_signed(args: &mut impl Iterator<Item = String>) {
         .unwrap_or_else(|error| panic!("read manifest: {error}"));
     // Manifests shared by several packages of one application omit
     // `entry=`; each package names its own ELF.
-    if !manifest
-        .split(|byte| *byte == b'\n')
-        .any(|line| line.starts_with(b"entry="))
-    {
-        let name = executable_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_else(|| usage("executable path has no file name"));
-        if !manifest.ends_with(b"\n") {
-            manifest.push(b'\n');
-        }
-        manifest.extend_from_slice(format!("entry={name}\n").as_bytes());
-    }
+    let name = executable_path.file_name().and_then(|name| name.to_str());
+    append_default_entry(&mut manifest, name).unwrap_or_else(|message| usage(&message));
     let executable = read_bounded_file(&executable_path, MAX_PACKAGE_BYTES)
         .unwrap_or_else(|error| panic!("read executable: {error}"));
     if executable.len() < 4 || &executable[..4] != b"\x7fELF" {
@@ -207,7 +196,12 @@ fn read_bounded(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
     let mut bytes = vec![0; limit];
     let mut length = 0;
     while length < limit {
-        let count = reader.read(&mut bytes[length..])?;
+        let count = loop {
+            match reader.read(&mut bytes[length..]) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => break result?,
+            }
+        };
         if count == 0 {
             break;
         }
@@ -215,7 +209,13 @@ fn read_bounded(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
     }
     if length == limit {
         let mut extra = [0; 1];
-        if reader.read(&mut extra)? != 0 {
+        let count = loop {
+            match reader.read(&mut extra) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => break result?,
+            }
+        };
+        if count != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "input exceeds its byte limit",
@@ -226,10 +226,62 @@ fn read_bounded(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn append_default_entry(manifest: &mut Vec<u8>, name: Option<&str>) -> Result<(), String> {
+    if manifest
+        .split(|byte| *byte == b'\n')
+        .any(|line| line.starts_with(b"entry="))
+    {
+        return Ok(());
+    }
+    let name = name.ok_or_else(|| "executable path has no file name".to_owned())?;
+    let entry = format!("entry={name}\n");
+    let separator_length = if manifest.ends_with(b"\n") { 0 } else { 1 };
+    let completed_length = manifest
+        .len()
+        .checked_add(separator_length)
+        .and_then(|length| length.checked_add(entry.len()));
+    if completed_length.map_or(true, |length| length > MAX_MANIFEST_BYTES) {
+        return Err(format!(
+            "manifest byte limit ({MAX_MANIFEST_BYTES}) exceeded after adding entry"
+        ));
+    }
+    if separator_length != 0 {
+        manifest.push(b'\n');
+    }
+    manifest.extend_from_slice(entry.as_bytes());
+    Ok(())
+}
+
 #[cfg(test)]
 mod bounded_read_tests {
     use super::read_bounded;
-    use std::io::{Cursor, ErrorKind};
+    use std::io::{self, Cursor, ErrorKind, Read};
+
+    struct InterruptOnCalls<R> {
+        inner: R,
+        calls: usize,
+        interrupt_on: Vec<usize>,
+    }
+
+    impl<R> InterruptOnCalls<R> {
+        fn new(inner: R, interrupt_on: &[usize]) -> Self {
+            Self {
+                inner,
+                calls: 0,
+                interrupt_on: interrupt_on.to_vec(),
+            }
+        }
+    }
+
+    impl<R: Read> Read for InterruptOnCalls<R> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.interrupt_on.contains(&self.calls) {
+                return Err(io::Error::from(ErrorKind::Interrupted));
+            }
+            self.inner.read(buffer)
+        }
+    }
 
     #[test]
     fn bounded_reader_accepts_limit_and_rejects_one_more_byte() {
@@ -243,5 +295,52 @@ mod bounded_read_tests {
             read_bounded(&mut oversized, 4).unwrap_err().kind(),
             ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn bounded_reader_retries_interrupted_reads_and_probe() {
+        let mut reader = InterruptOnCalls::new(Cursor::new(b"1234"), &[1, 3]);
+        let bytes = read_bounded(&mut reader, 4).expect("retry interrupted reads");
+        assert_eq!(bytes, b"1234");
+    }
+
+    #[test]
+    fn bounded_reader_retries_interrupted_probe_before_rejecting_oversize() {
+        let mut reader = InterruptOnCalls::new(Cursor::new(b"12345"), &[2]);
+        assert_eq!(
+            read_bounded(&mut reader, 4).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+}
+
+#[cfg(test)]
+mod manifest_completion_tests {
+    use super::append_default_entry;
+    use nagi_package::MAX_MANIFEST_BYTES;
+
+    #[test]
+    fn default_entry_completes_only_within_manifest_limit() {
+        let suffix_length = b"\nentry=x\n".len();
+        let mut manifest = vec![b'a'; MAX_MANIFEST_BYTES - suffix_length];
+        append_default_entry(&mut manifest, Some("x")).expect("entry fits exact limit");
+        assert_eq!(manifest.len(), MAX_MANIFEST_BYTES);
+        assert!(manifest.ends_with(b"\nentry=x\n"));
+
+        let mut at_limit_without_entry = vec![b'a'; MAX_MANIFEST_BYTES];
+        let before = at_limit_without_entry.clone();
+        let error = append_default_entry(&mut at_limit_without_entry, Some("x"))
+            .expect_err("entry must not exceed manifest limit");
+        assert!(error.contains("manifest byte limit"));
+        assert_eq!(at_limit_without_entry, before);
+    }
+
+    #[test]
+    fn existing_entry_at_manifest_limit_is_preserved() {
+        let mut manifest = b"entry=existing.elf\n".to_vec();
+        manifest.resize(MAX_MANIFEST_BYTES, b'#');
+        let before = manifest.clone();
+        append_default_entry(&mut manifest, None).expect("existing entry fits");
+        assert_eq!(manifest, before);
     }
 }

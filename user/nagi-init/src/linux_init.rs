@@ -69,6 +69,9 @@ fn read_bounded_package_file(path: impl AsRef<std::path::Path>) -> io::Result<Ve
 use nagi_service_contract::{
     CancellationToken, ContractVersion, IpcErrorCode, OperationId, ServiceClient, ServiceId,
 };
+#[cfg(any(target_os = "linux", test))]
+#[path = "bounded_package_reader.rs"]
+mod bounded_package_reader;
 #[cfg(all(target_os = "linux", not(linux_dev_preview_smoke)))]
 #[path = "linux_boot_package_inputs.rs"]
 mod linux_boot_package_inputs;
