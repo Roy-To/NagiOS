@@ -9,9 +9,31 @@ const EXT4_SUPERBLOCK_END_SECTORS: u64 =
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CandidateCountFailure {
-    DeviceNotFound,
+    NoExt4Candidate,
     FilesystemUuidMismatch,
     DeviceAmbiguous,
+}
+
+/// Stable, non-secret diagnostics for the release Data device scan.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DataScanFailure {
+    SysfsEnumeration,
+    SysfsEntryUnreadable,
+    DeviceNodeUnavailable,
+    Ext4SuperblockUnreadable,
+    NoExt4Candidate,
+}
+
+impl DataScanFailure {
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::SysfsEnumeration => "sysfs_enumeration_failed",
+            Self::SysfsEntryUnreadable => "sysfs_entry_unreadable",
+            Self::DeviceNodeUnavailable => "device_node_unavailable",
+            Self::Ext4SuperblockUnreadable => "ext4_superblock_unreadable",
+            Self::NoExt4Candidate => "ext4_candidate_not_found",
+        }
+    }
 }
 
 /// Gate the ext4 UUID read using Linux block `size` (512-byte sectors).
@@ -32,7 +54,7 @@ pub(super) fn require_single_uuid_match(
 ) -> Result<(), CandidateCountFailure> {
     match matches {
         0 if saw_ext4_candidate => Err(CandidateCountFailure::FilesystemUuidMismatch),
-        0 => Err(CandidateCountFailure::DeviceNotFound),
+        0 => Err(CandidateCountFailure::NoExt4Candidate),
         1 => Ok(()),
         _ => Err(CandidateCountFailure::DeviceAmbiguous),
     }
@@ -77,7 +99,7 @@ pub(super) fn verify_mount_identity(
 mod tests {
     use super::{
         probe_ext4_candidate, require_single_uuid_match, verify_mount_identity,
-        CandidateCountFailure, MountIdentityFailure, MountIdentityObservation,
+        CandidateCountFailure, DataScanFailure, MountIdentityFailure, MountIdentityObservation,
     };
 
     #[test]
@@ -116,12 +138,39 @@ mod tests {
         );
         assert_eq!(
             require_single_uuid_match(0, false),
-            Err(CandidateCountFailure::DeviceNotFound)
+            Err(CandidateCountFailure::NoExt4Candidate)
         );
         assert_eq!(
             require_single_uuid_match(2, true),
             Err(CandidateCountFailure::DeviceAmbiguous)
         );
+    }
+
+    #[test]
+    fn data_scan_failure_labels_are_fixed_distinct_and_non_secret() {
+        let labels = [
+            DataScanFailure::SysfsEnumeration.label(),
+            DataScanFailure::SysfsEntryUnreadable.label(),
+            DataScanFailure::DeviceNodeUnavailable.label(),
+            DataScanFailure::Ext4SuperblockUnreadable.label(),
+            DataScanFailure::NoExt4Candidate.label(),
+        ];
+        assert_eq!(
+            labels,
+            [
+                "sysfs_enumeration_failed",
+                "sysfs_entry_unreadable",
+                "device_node_unavailable",
+                "ext4_superblock_unreadable",
+                "ext4_candidate_not_found",
+            ]
+        );
+        for (index, label) in labels.iter().enumerate() {
+            assert!(label
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'));
+            assert!(labels[index + 1..].iter().all(|other| other != label));
+        }
     }
 
     #[test]
