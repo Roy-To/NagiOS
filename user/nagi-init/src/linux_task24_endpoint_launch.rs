@@ -202,15 +202,36 @@ const RELEASE_SYSTEM_PACKAGES: [(&str, &[u8]); 5] = [
 ];
 
 #[cfg(nagi_release_build)]
-pub(super) fn admit_release_system_packages(
-    owner: &mut PackageServiceSessionOwner<'_>,
-    product_key: &[u8; 32],
+pub(super) fn restore_release_system_packages<'key>(
+    product_key: &'key [u8; 32],
     system: &std::fs::File,
     root: &std::fs::File,
-    owner_uid: u32,
-    installed: &super::LinuxInstalledPackagePersistence,
-) -> Result<(), BackendError> {
+) -> Result<
+    (
+        PackageServiceSessionOwner<'key>,
+        super::LinuxInstalledPackagePersistence,
+    ),
+    BackendError,
+> {
     use nagi_init_package_provider::package_trust::PackageServiceSessionOwnerError;
+
+    let open_store = || {
+        let directory = root.try_clone().map_err(|_| BackendError::Unavailable)?;
+        super::LinuxInstalledPackagePersistence::from_trusted_directory(directory, 0)
+            .map_err(|_| BackendError::Unavailable)
+    };
+    let policy = nagi_package::InstallPolicy {
+        developer_mode: false,
+        require_signature: true,
+    };
+    let persistence = open_store()?;
+    let mut owner = PackageServiceSessionOwner::restore_from_persistent_storage(
+        Some(product_key),
+        policy,
+        &persistence,
+        &persistence,
+    )
+    .map_err(|_| BackendError::IdentityRejected)?;
 
     // Verify the full release set before changing the installed inventory.
     // A previously installed package is reusable only if its bytes match.
@@ -218,32 +239,19 @@ pub(super) fn admit_release_system_packages(
     for (filename, manifest) in RELEASE_SYSTEM_PACKAGES {
         let bytes = read_release_system_package(system, filename)?;
         let expected = verify_release_system_package(&bytes, product_key, manifest)?;
-        match owner.read_installed_system_service_package(expected.id(), installed) {
+        match owner.read_installed_system_service_package(expected.id(), &persistence) {
             Ok(current) if current == bytes => {}
             Err(PackageServiceSessionOwnerError::NotInstalled) => pending.push(bytes),
             _ => return Err(BackendError::IdentityRejected),
         }
     }
 
-    let open_store = || {
-        let directory = root.try_clone().map_err(|_| BackendError::Unavailable)?;
-        super::LinuxInstalledPackagePersistence::from_trusted_directory(directory, owner_uid)
-            .map_err(|_| BackendError::Unavailable)
-    };
     for bytes in pending {
         owner
-            .install_with_persistent_storage(
-                &bytes,
-                nagi_package::InstallPolicy {
-                    developer_mode: false,
-                    require_signature: true,
-                },
-                &mut open_store()?,
-                &mut open_store()?,
-            )
+            .install_with_persistent_storage(&bytes, policy, &mut open_store()?, &mut open_store()?)
             .map_err(|_| BackendError::IdentityRejected)?;
     }
-    Ok(())
+    Ok((owner, persistence))
 }
 
 #[cfg(nagi_release_build)]

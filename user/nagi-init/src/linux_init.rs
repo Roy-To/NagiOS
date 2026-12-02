@@ -10057,6 +10057,42 @@ impl ReleaseIdentityData {
             _mount: mount,
         })
     }
+
+    /// Keep the application inventory on the same verified Data mount used
+    /// for Identity recovery. The initramfs store remains the boot-service
+    /// source and is never used as a fallback for this inventory.
+    fn open_package_store(&self) -> std::io::Result<std::fs::File> {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::path::Path;
+
+        const PACKAGE_STORE: &str = "package-store";
+        let volume = self.storage.verified_boot_volume()?;
+        let (accounts, snapshots) = volume.verified_identity_paths()?;
+        let path = Path::new(PACKAGE_STORE);
+        if accounts.starts_with(path) || snapshots.starts_with(path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "release Data package store overlaps the signed Identity paths",
+            ));
+        }
+        let root = volume.selected_data_root()?;
+        match rustix::fs::mkdirat(root.as_fd(), PACKAGE_STORE, rustix::fs::Mode::RWXU) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let directory = root.retain_profile_directory(path)?;
+        let metadata = directory.metadata()?;
+        if metadata.uid() != 0 || metadata.mode() & 0o7777 != 0o700 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "release Data package store must be root-owned mode 0700",
+            ));
+        }
+        // Retry the parent sync even when the directory already exists: a
+        // prior boot may have failed between mkdir and the parent sync.
+        root.sync_all()?;
+        Ok(directory)
+    }
 }
 
 #[cfg(unix)]
@@ -10240,34 +10276,7 @@ impl InitBackend for UnconnectedBackend {
                 not(linux_dev_preview_smoke),
                 any(linux_task24_initial_login_runtime, nagi_release_build)
             ))]
-            let package_owner = {
-                #[cfg(all(nagi_release_build, linux_task24_initial_login_runtime))]
-                let package_owner = {
-                    let mut owner = package_owner;
-                    if catalog.as_ref().is_some_and(|inputs| {
-                        inputs.catalog.descriptor().package_id()
-                            == linux_c3_boot_launch::TASK24_IDENTITY_PACKAGE_ID
-                    }) {
-                        linux_task24_endpoint_launch::admit_release_system_packages(
-                            &mut owner,
-                            trusted_key.ok_or(BackendError::IdentityRejected)?,
-                            self.release_system_root
-                                .as_ref()
-                                .ok_or(BackendError::Unavailable)?,
-                            &package_store,
-                            input.expected_owner_uid,
-                            &persistence,
-                        )
-                        .inspect_err(|error| {
-                            pid1_log!(
-                                "nagi-init: release System package admission failed ({error:?})"
-                            );
-                        })?;
-                    }
-                    owner
-                };
-                std::sync::Arc::new(package_owner)
-            };
+            let package_owner = std::sync::Arc::new(package_owner);
             #[cfg(all(target_os = "linux", not(linux_dev_preview_smoke)))]
             if let Some(inputs) = catalog.as_ref() {
                 use nagi_system_service_launch::ArtifactPreflight as _;
@@ -10533,9 +10542,36 @@ impl InitBackend for UnconnectedBackend {
                                 let login = (|| {
                                     let run =
                                         _login_run.as_ref().ok_or(BackendError::Unavailable)?;
+                                    let data = self
+                                        .release_identity_data
+                                        .as_mut()
+                                        .ok_or(BackendError::Unavailable)?;
+                                    let product_key =
+                                        trusted_key.ok_or(BackendError::IdentityRejected)?;
+                                    let system = self
+                                        .release_system_root
+                                        .as_ref()
+                                        .ok_or(BackendError::Unavailable)?;
+                                    let app_root = data.open_package_store().map_err(|error| {
+                                        pid1_log!(
+                                            "nagi-init: release Data package store unavailable ({error})"
+                                        );
+                                        BackendError::Unavailable
+                                    })?;
+                                    let (app_owner, app_persistence) =
+                                        linux_task24_endpoint_launch::restore_release_system_packages(
+                                            product_key,
+                                            system,
+                                            &app_root,
+                                        )
+                                        .inspect_err(|error| {
+                                            pid1_log!(
+                                                "nagi-init: release System package admission failed ({error:?})"
+                                            );
+                                        })?;
                                     let login = linux_task24_endpoint_launch::VerifiedLoginChild::load_release(
-                                        &package_owner,
-                                        &persistence,
+                                        &app_owner,
+                                        &app_persistence,
                                     )?;
                                     linux_task24_endpoint_launch::run_release_login(
                                         &authenticated,
@@ -10545,12 +10581,8 @@ impl InitBackend for UnconnectedBackend {
                                         pending_identity
                                             .as_ref()
                                             .ok_or(BackendError::Unavailable)?,
-                                        &persistence,
-                                        &mut self
-                                            .release_identity_data
-                                            .as_mut()
-                                            .ok_or(BackendError::Unavailable)?
-                                            .storage,
+                                        &app_persistence,
+                                        &mut data.storage,
                                     )
                                 })();
                                 #[cfg(not(all(
