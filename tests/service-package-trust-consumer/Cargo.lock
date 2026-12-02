@@ -121,6 +121,7 @@ version = "0.1.0"
 dependencies = [
  "nagi-model",
  "nagi-package",
+ "sha2",
 ]
 
 [[package]]

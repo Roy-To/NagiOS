@@ -2096,6 +2096,12 @@ Package contents may include:
 - licenses;
 - signature.
 
+The existing XAPP v1 implementation accepts complete packages up to and
+including 1,048,576 bytes. This total includes the header and all sections.
+Builders, parsers, verifiers, and package-input readers share the same limit;
+readers bound their allocation to it, and the parser rejects an oversized
+input before inspecting its header or allowing signature verification.
+
 App bundles should be immutable/read-only-ish.
 
 User data is stored separately as:
