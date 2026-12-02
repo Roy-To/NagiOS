@@ -1,11 +1,16 @@
 #[cfg(target_os = "linux")]
 fn main() {
-    use std::process;
+    use nagi_notes::owner_channel::OwnerChannelNoteStore;
+    use std::{process, sync::Arc};
 
-    let stream = match take_c3_notes_surface_stream_at_entry() {
-        Ok(stream) => stream,
+    // SAFETY: C3 exclusively transfers the Notes Surface and owner channels
+    // on fd 3 and 4. Each is taken once here, before starting any worker.
+    let (surface, owner) = match unsafe {
+        take_c3_stream(3).and_then(|surface| take_c3_stream(4).map(|owner| (surface, owner)))
+    } {
+        Ok(streams) => streams,
         Err(error) => {
-            eprintln!("nagi-notes: inherited Desktop surface fd 3: {error}");
+            eprintln!("nagi-notes: inherited C3 channel: {error}");
             process::exit(1);
         }
     };
@@ -13,29 +18,54 @@ fn main() {
         eprintln!("nagi-notes: expected a system locale of en-US or ja-JP");
         process::exit(1);
     };
-    if let Err(error) = nagi_notes::product_surface::run_product_surface_session(stream, locale) {
+    let store = match OwnerChannelNoteStore::new(owner) {
+        Ok(store) => Arc::new(store),
+        Err(error) => {
+            eprintln!("nagi-notes: C1 owner channel: {error}");
+            process::exit(1);
+        }
+    };
+    if let Err(error) = nagi_notes::product_surface::run_product_surface_session_with_store(
+        surface,
+        locale,
+        Some(store),
+    ) {
         eprintln!("nagi-notes: Desktop surface session: {error}");
         process::exit(1);
     }
 }
 
 #[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn take_c3_notes_surface_stream_at_entry() -> std::io::Result<std::os::unix::net::UnixStream> {
+/// # Safety
+/// The C3 launcher must have transferred exclusive ownership of this fd.
+/// Only call once at product entry, before any other use of the descriptor.
+unsafe fn take_c3_stream(
+    fd: std::os::fd::RawFd,
+) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use rustix::net::{getpeername, sockopt, AddressFamily, SocketType};
     use std::{
-        os::fd::FromRawFd,
+        io,
+        os::fd::{FromRawFd, OwnedFd},
         os::unix::net::UnixStream,
-        sync::atomic::{AtomicBool, Ordering},
     };
 
-    static FD3_TAKEN: AtomicBool = AtomicBool::new(false);
-    if FD3_TAKEN.swap(true, Ordering::AcqRel) {
-        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    // SAFETY: F_GETFD takes a descriptor number and doesn't dereference memory.
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+        return Err(io::Error::last_os_error());
     }
-    // SAFETY: C3 transfers exclusive ownership of its connected Notes Surface
-    // endpoint as fd 3. This is the first product-entry operation and occurs
-    // before any thread or other Notes initialization is started.
-    Ok(unsafe { UnixStream::from_raw_fd(3) })
+    // SAFETY: the descriptor exists and the caller transfers exclusive ownership.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    if sockopt::socket_domain(&fd)? != AddressFamily::UNIX
+        || sockopt::socket_type(&fd)? != SocketType::STREAM
+        || sockopt::socket_acceptconn(&fd)?
+        || getpeername(&fd)?.is_none()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "C3 Notes channel is not a connected AF_UNIX stream",
+        ));
+    }
+    Ok(UnixStream::from(fd))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -63,6 +93,23 @@ mod tests {
     use super::launch_locale;
     use nagi_notes::Locale;
     use std::ffi::OsString;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn product_inherited_channel_requires_a_connected_unix_stream() {
+        use std::os::{
+            fd::IntoRawFd,
+            unix::net::{UnixDatagram, UnixStream},
+        };
+
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        // SAFETY: into_raw_fd transfers exclusive ownership to the helper.
+        assert!(unsafe { super::take_c3_stream(stream.into_raw_fd()) }.is_ok());
+
+        let (datagram, _peer) = UnixDatagram::pair().unwrap();
+        // SAFETY: into_raw_fd transfers exclusive ownership to the helper.
+        assert!(unsafe { super::take_c3_stream(datagram.into_raw_fd()) }.is_err());
+    }
 
     #[test]
     fn product_launch_accepts_only_canonical_system_locales() {

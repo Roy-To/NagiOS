@@ -31,12 +31,16 @@ sha2 = "0.10.9"
 [target.'cfg(unix)'.dependencies]
 nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-contract" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
+rustix = { version = "1", features = ["net"], optional = true }
+
 [dev-dependencies]
 nagi-package = { path = "../nagi-package" }
 nagi-sdk = { path = "../../sdk/rust" }
 
 [features]
-linux-product = []
+linux-product = ["dep:libc", "dep:rustix"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("nagi"))'] }
