@@ -30,6 +30,10 @@ use std::time::{Duration, Instant};
 
 const DISPLAY_CLEAR_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
+#[path = "linux_release_desktop_pidfd.rs"]
+mod pidfd_liveness;
+use pidfd_liveness::{application_child_state_from_poll, ApplicationChildState};
+
 #[cfg(feature = "linux-files-app")]
 #[path = "linux_release_files_owner.rs"]
 mod files_owner;
@@ -540,9 +544,12 @@ fn launch(
     let mut displayed_frame = None;
     let mut worker_return = None;
     let mut key_input = worker::AppKeyInput::default();
+    // Only a definitively live pidfd permits continued presentation/input.
+    // Exited and Unknown both close this path; the exact reaper remains the
+    // authority for child retirement.
     while login_live()
         && reaper.c1_session_is_live().is_ok()
-        && application_child_is_live(&reaper)
+        && application_child_state(&reaper) == ApplicationChildState::Live
         && !frames.is_terminal()
     {
         match returned_rx.try_recv() {
@@ -556,7 +563,7 @@ fn launch(
         if let Some(frame) = frames.take() {
             if !login_live()
                 || reaper.c1_session_is_live().is_err()
-                || !application_child_is_live(&reaper)
+                || application_child_state(&reaper) != ApplicationChildState::Live
                 || frames.is_terminal()
             {
                 frames.mark_terminal();
@@ -565,7 +572,9 @@ fn launch(
             if present_frame(console, desktop, &frame).is_err() {
                 break;
             }
-            if !application_child_is_live(&reaper) || frames.is_terminal() {
+            if application_child_state(&reaper) != ApplicationChildState::Live
+                || frames.is_terminal()
+            {
                 frames.mark_terminal();
                 break;
             }
@@ -597,7 +606,7 @@ fn launch(
                 if let Some(frame) = &displayed_frame {
                     if !login_live()
                         || reaper.c1_session_is_live().is_err()
-                        || !application_child_is_live(&reaper)
+                        || application_child_state(&reaper) != ApplicationChildState::Live
                         || frames.is_terminal()
                     {
                         frames.mark_terminal();
@@ -606,7 +615,9 @@ fn launch(
                     if present_frame(console, desktop, frame).is_err() {
                         break;
                     }
-                    if !application_child_is_live(&reaper) || frames.is_terminal() {
+                    if application_child_state(&reaper) != ApplicationChildState::Live
+                        || frames.is_terminal()
+                    {
                         frames.mark_terminal();
                         break;
                     }
@@ -695,18 +706,32 @@ pub(super) fn clear_surface_view(console: &mut BootOwnerConsole) -> io::Result<(
 type SurfaceReaper =
     C2DesktopSurfaceReaper<C3ApplicationProcessIdentity<LaunchRecord>, SpawnedProcessPidfd>;
 
-fn poll_fd_is_quiet(fd: RawFd) -> bool {
-    let mut descriptor = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
-    result == 0 && descriptor.revents == 0
+fn poll_fd_is_quiet(fd: RawFd) -> io::Result<bool> {
+    pidfd_liveness::poll_fd_is_quiet_with(|| {
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if result == 0 && descriptor.revents == 0 {
+            return Ok(true);
+        }
+        if result > 0 && descriptor.revents & libc::POLLIN != 0 {
+            return Ok(false);
+        }
+        Err(io::Error::other("pidfd poll returned an unexpected state"))
+    })
 }
 
-fn application_child_is_live(reaper: &SurfaceReaper) -> bool {
-    reaper.c3_pidfd().as_raw_fd().is_ok_and(poll_fd_is_quiet)
+fn application_child_state(reaper: &SurfaceReaper) -> ApplicationChildState {
+    match reaper.c3_pidfd().as_raw_fd() {
+        Ok(fd) => application_child_state_from_poll(poll_fd_is_quiet(fd)),
+        Err(_) => ApplicationChildState::Unknown,
+    }
 }
 
 fn escape_closes_application(app: AppId, code: u16, value: i32) -> bool {
@@ -1066,12 +1091,13 @@ mod tests {
     #[test]
     fn application_fd_liveness_requires_a_nonready_pidfd() {
         use super::poll_fd_is_quiet;
+        use std::io::Write;
         use std::os::fd::AsRawFd;
         use std::os::unix::net::UnixStream;
 
-        let (monitor, peer) = UnixStream::pair().unwrap();
-        assert!(poll_fd_is_quiet(monitor.as_raw_fd()));
-        drop(peer);
-        assert!(!poll_fd_is_quiet(monitor.as_raw_fd()));
+        let (monitor, mut peer) = UnixStream::pair().unwrap();
+        assert!(poll_fd_is_quiet(monitor.as_raw_fd()).unwrap());
+        peer.write_all(b"ready").unwrap();
+        assert!(!poll_fd_is_quiet(monitor.as_raw_fd()).unwrap());
     }
 }
