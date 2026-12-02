@@ -447,6 +447,10 @@ jobs:
             "$recovery_test" "$prior_terminal_test" | tee "$RUNNER_TEMP/release-identity-regressions.log"
           grep -Fx "test $recovery_test ... ok" "$RUNNER_TEMP/release-identity-regressions.log"
           grep -Fx "test $prior_terminal_test ... ok" "$RUNNER_TEMP/release-identity-regressions.log"
+      - name: Test release Data package index bootstrap
+        run: |
+          cargo +nightly-2025-08-01 test --locked --manifest-path user/nagi-init-package-provider/Cargo.toml \
+            --test package_trust release_index_bootstrap_recovers_staging_without_resetting_used_store -- --exact
       - name: Regression tests for Task24 release gate validation
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/linux-boot -p 'test_task24_release_gate.py' -v
       - name: Test owner-side signing with disposable keys
