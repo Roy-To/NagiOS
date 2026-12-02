@@ -948,6 +948,12 @@ impl SurfaceServer {
         self.assignment
     }
 
+    /// Check the complete C1/C3/surface owner before a caller performs
+    /// revoke or exact-reap side effects on a returned server.
+    pub fn matches_owner_binding(&self, expected: &SurfaceOwnerBinding) -> bool {
+        &self.owner == expected
+    }
+
     /// Return the last committed frame only while the shared channel remains
     /// live. Cancellation hides it immediately, before lease revocation.
     pub fn presented_frame(&self) -> Option<&SurfaceFrame> {
@@ -1815,6 +1821,25 @@ mod tests {
             lease.ensure_owner(&foreign_session),
             Err(SurfaceError::UnauthorizedOwner)
         );
+    }
+
+    #[test]
+    fn desktop_server_matches_the_complete_owner_binding() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let binding = owner();
+        let server =
+            SurfaceServer::new(stream, binding.clone(), route_config(), assignment()).unwrap();
+        assert!(server.matches_owner_binding(&binding));
+
+        for foreign in [
+            SurfaceOwnerBinding::new("other-session", 41, 9, 3, 5).unwrap(),
+            SurfaceOwnerBinding::new("session_epoch.41_surface_test", 42, 9, 3, 5).unwrap(),
+            SurfaceOwnerBinding::new("session_epoch.41_surface_test", 41, 10, 3, 5).unwrap(),
+            SurfaceOwnerBinding::new("session_epoch.41_surface_test", 41, 9, 4, 5).unwrap(),
+            SurfaceOwnerBinding::new("session_epoch.41_surface_test", 41, 9, 3, 6).unwrap(),
+        ] {
+            assert!(!server.matches_owner_binding(&foreign));
+        }
     }
 
     #[test]
