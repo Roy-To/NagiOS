@@ -745,6 +745,7 @@ impl BootOwnerConsole {
         &mut self,
         mut screen: LinuxOwnerRegistration<SaveAccount>,
         mut next_key: impl FnMut(&mut Self) -> io::Result<InputEvent>,
+        mut report_stage: impl FnMut(&'static str),
     ) -> Result<(), RegistrationConsoleError<E>>
     where
         SaveAccount: FnOnce(AccountRecord) -> Result<(), E>,
@@ -761,6 +762,11 @@ impl BootOwnerConsole {
         super::log_pid1_stderr(format_args!(
             "NAGI_LINUX_OWNER_REGISTRATION_WAITING_FOR_INPUT"
         ));
+        // Once the first language choice completes, never resume diagnostics,
+        // even if lost input later resets the registration form.
+        let mut language_chosen = false;
+        let mut reported_navigation = false;
+        let mut reported_confirmation = false;
         loop {
             let event = match next_key(self) {
                 Ok(event) => event,
@@ -778,10 +784,39 @@ impl BootOwnerConsole {
             if event.value == 0 {
                 continue;
             }
+            if !language_chosen && event.event_type == libnagi::INPUT_EVENT_KEY && event.value == 1
+            {
+                let reported = match event.code {
+                    libnagi::INPUT_KEY_UP | libnagi::INPUT_KEY_DOWN | libnagi::INPUT_KEY_TAB => {
+                        Some(&mut reported_navigation)
+                    }
+                    libnagi::INPUT_KEY_ENTER | libnagi::INPUT_KEY_SPACE => {
+                        Some(&mut reported_confirmation)
+                    }
+                    _ => None,
+                };
+                if let Some(reported) = reported.filter(|reported| !**reported) {
+                    *reported = true;
+                    report_stage("NAGI_LINUX_OWNER_LANGUAGE_INPUT_ACCEPTED");
+                }
+            }
             match screen.handle_event(event) {
                 LinuxRegistrationOutcome::Ignored => {}
                 LinuxRegistrationOutcome::Redraw => {
-                    self.present(|painter| screen.render(painter)).map_err(Io)?;
+                    let just_chosen = !language_chosen && !screen.language_selection_pending();
+                    if just_chosen {
+                        language_chosen = true;
+                        report_stage("NAGI_LINUX_OWNER_LANGUAGE_CONFIRMED");
+                    }
+                    let presented = self.present(|painter| screen.render(painter));
+                    if just_chosen {
+                        report_stage(if presented.is_ok() {
+                            "NAGI_LINUX_OWNER_LANGUAGE_FRAME_PRESENTED"
+                        } else {
+                            "NAGI_LINUX_OWNER_LANGUAGE_FRAME_FAILED"
+                        });
+                    }
+                    presented.map_err(Io)?;
                 }
                 LinuxRegistrationOutcome::CredentialUnavailable => {
                     self.present(|painter| screen.render(painter)).map_err(Io)?;
@@ -1140,6 +1175,34 @@ mod tests {
         assert_eq!(*offsets.last().unwrap(), stride * (height as u64 - 1));
     }
 
+    fn registration_test_console(keyboard: File) -> BootOwnerConsole {
+        let width = SURFACE_WIDTH as usize;
+        let height = SURFACE_HEIGHT as usize;
+        BootOwnerConsole {
+            #[cfg(all(
+                linux_task24_owner_co_location,
+                linux_task24_initial_login_runtime,
+                linux_task24_notes_consumer,
+                linux_dev_notes_performance,
+                not(nagi_release_build)
+            ))]
+            keyboard_clock_ready_ns: None,
+            keyboard,
+            discard_until_sync_report: false,
+            framebuffer: Framebuffer {
+                device: File::options().write(true).open("/dev/null").unwrap(),
+                stride: u64::from(SURFACE_WIDTH) * 4,
+                width,
+                height,
+                swap_red_blue: false,
+                display_blanked: Some(false),
+                clear_next_row: 0,
+            },
+            pixels: vec![0; width * height],
+            frame_presented: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     #[test]
     fn registration_clears_input_after_syn_dropped_and_accepts_fresh_submission() {
         let (keyboard, mut writer) = UnixStream::pair().unwrap();
@@ -1152,6 +1215,12 @@ mod tests {
         };
         let enter = libnagi::INPUT_KEY_ENTER;
         let tab = libnagi::INPUT_KEY_TAB;
+        let down = libnagi::INPUT_KEY_DOWN;
+        record(libnagi::INPUT_EVENT_KEY, enter, 0);
+        record(libnagi::INPUT_EVENT_KEY, 30, 1);
+        for value in [1, 0, 1, 0] {
+            record(libnagi::INPUT_EVENT_KEY, down, value);
+        }
         for code in [enter, 30, tab, 30, 30, 30, 30, tab, 30, 30, 30, 30] {
             record(libnagi::INPUT_EVENT_KEY, code, 1);
         }
@@ -1166,29 +1235,7 @@ mod tests {
 
         let width = SURFACE_WIDTH as usize;
         let height = SURFACE_HEIGHT as usize;
-        let mut console = BootOwnerConsole {
-            #[cfg(all(
-                linux_task24_owner_co_location,
-                linux_task24_initial_login_runtime,
-                linux_task24_notes_consumer,
-                linux_dev_notes_performance,
-                not(nagi_release_build)
-            ))]
-            keyboard_clock_ready_ns: None,
-            keyboard: File::from(OwnedFd::from(keyboard)),
-            discard_until_sync_report: false,
-            framebuffer: Framebuffer {
-                device: File::options().write(true).open("/dev/null").unwrap(),
-                stride: u64::from(SURFACE_WIDTH) * 4,
-                width,
-                height,
-                swap_red_blue: false,
-                display_blanked: Some(false),
-                clear_next_row: 0,
-            },
-            pixels: vec![0; width * height],
-            frame_presented: Arc::new(AtomicBool::new(false)),
-        };
+        let mut console = registration_test_console(File::from(OwnedFd::from(keyboard)));
         let locale = nagi_localization::Locale::EnUs;
         let submitted = Cell::new(false);
         let screen = LinuxOwnerRegistration::new(locale, |record: AccountRecord| {
@@ -1207,21 +1254,67 @@ mod tests {
         blank.render(&mut crate::ui::Painter::new(&mut blank_pixels));
 
         let mut checked_reset = false;
+        let mut stages = Vec::new();
         console
-            .run_registration(screen, |console| {
-                // The previous read reported loss. The registration loop must
-                // redraw before reading the boundary and any further keys.
-                if console.discard_until_sync_report {
-                    assert!(!checked_reset);
-                    assert!(!submitted.get());
-                    let notice_row = 158 * width;
-                    assert_eq!(console.pixels[..notice_row], blank_pixels[..notice_row]);
-                    assert_ne!(console.pixels[notice_row..], blank_pixels[notice_row..]);
-                    checked_reset = true;
-                }
-                console.next_key()
-            })
+            .run_registration(
+                screen,
+                |console| {
+                    // The previous read reported loss. The registration loop must
+                    // redraw before reading the boundary and any further keys.
+                    if console.discard_until_sync_report {
+                        assert!(!checked_reset);
+                        assert!(!submitted.get());
+                        let notice_row = 158 * width;
+                        assert_eq!(console.pixels[..notice_row], blank_pixels[..notice_row]);
+                        assert_ne!(console.pixels[notice_row..], blank_pixels[notice_row..]);
+                        checked_reset = true;
+                    }
+                    console.next_key()
+                },
+                |stage| stages.push(stage),
+            )
             .unwrap();
         assert!(checked_reset && submitted.get());
+        assert_eq!(
+            stages,
+            [
+                "NAGI_LINUX_OWNER_LANGUAGE_INPUT_ACCEPTED",
+                "NAGI_LINUX_OWNER_LANGUAGE_INPUT_ACCEPTED",
+                "NAGI_LINUX_OWNER_LANGUAGE_CONFIRMED",
+                "NAGI_LINUX_OWNER_LANGUAGE_FRAME_PRESENTED",
+            ]
+        );
+    }
+
+    #[test]
+    fn registration_language_diagnostic_reports_a_failed_draw() {
+        let mut console = registration_test_console(File::open("/dev/null").unwrap());
+        let mut stages = Vec::new();
+        let screen =
+            LinuxOwnerRegistration::new(nagi_localization::Locale::EnUs, |_| -> Result<(), ()> {
+                panic!("language selection must not submit registration");
+            });
+        let result = console.run_registration(
+            screen,
+            |console| {
+                // Initial presentation has succeeded; fail only the redraw.
+                console.framebuffer.device = File::open("/dev/null")?;
+                Ok(InputEvent {
+                    event_type: libnagi::INPUT_EVENT_KEY,
+                    code: libnagi::INPUT_KEY_ENTER,
+                    value: 1,
+                })
+            },
+            |stage| stages.push(stage),
+        );
+        assert!(matches!(result, Err(RegistrationConsoleError::Io(_))));
+        assert_eq!(
+            stages,
+            [
+                "NAGI_LINUX_OWNER_LANGUAGE_INPUT_ACCEPTED",
+                "NAGI_LINUX_OWNER_LANGUAGE_CONFIRMED",
+                "NAGI_LINUX_OWNER_LANGUAGE_FRAME_FAILED",
+            ]
+        );
     }
 }
