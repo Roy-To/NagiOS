@@ -37,3 +37,24 @@ jobs:
         run: cargo +nightly-2025-08-01 clippy --manifest-path crates/nagi-identity-session/Cargo.toml --all-targets --locked -- -D warnings
       - name: Tests
         run: cargo +nightly-2025-08-01 test --manifest-path crates/nagi-identity-session/Cargo.toml --all-targets --locked
+      - name: Run exact C1 Linux revocation and recovery selectors
+        shell: bash
+        run: |
+          c1_tests=(
+            prior_boot_clear_ends_initial_session_and_recovers_after_power_loss
+            previous_launch_terminal_receipt_recovers_pre_session_login_rejection
+            runtime_revocation_stays_revoked_after_logout_retry_and_reopen
+            unknown_previous_boot_terminal_result_preserves_c1_quarantine
+            previous_launch_terminal_receipt_ends_unattached_initial_session_on_boot
+            issuer_shutdown_drains_multiple_live_effects_before_durable_recovery
+          )
+          log="$RUNNER_TEMP/c1-linux-exact.log"
+          for test_name in "${c1_tests[@]}"; do
+            selector="service::durable_store_failure_tests::$test_name"
+            cargo +nightly-2025-08-01 test \
+              --manifest-path crates/nagi-identity-session/Cargo.toml \
+              --features system-service-recovery-contract,linux-interactive-account \
+              --lib --locked -- --exact "$selector" --color never | tee "$log"
+            grep -Fx "running 1 test" "$log"
+            grep -Fx "test $selector ... ok" "$log"
+          done
