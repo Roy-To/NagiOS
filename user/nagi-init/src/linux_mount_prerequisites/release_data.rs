@@ -191,10 +191,9 @@ impl VerifiedDataRoot {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DataMountFailure {
     SelectionPolicy,
-    DeviceNotFound,
+    DataScan(mount_validation::DataScanFailure),
     DeviceAmbiguous,
     DeviceChanged,
-    DeviceUnreadable,
     NotExt4,
     FilesystemUuidMismatch,
     MountpointUnavailable,
@@ -207,10 +206,9 @@ impl DataMountFailure {
     const fn label(self) -> &'static str {
         match self {
             Self::SelectionPolicy => "selection_policy_rejected",
-            Self::DeviceNotFound => "device_not_found",
+            Self::DataScan(failure) => failure.label(),
             Self::DeviceAmbiguous => "device_ambiguous",
             Self::DeviceChanged => "device_changed",
-            Self::DeviceUnreadable => "device_unreadable",
             Self::NotExt4 => "not_ext4",
             Self::FilesystemUuidMismatch => "filesystem_uuid_mismatch",
             Self::MountpointUnavailable => "mountpoint_unavailable",
@@ -424,12 +422,16 @@ fn find_device_by_uuid(expected_uuid: &str) -> Result<SelectedBlockDevice, DataM
         return Err(DataMountFailure::SelectionPolicy);
     }
     let sysfs_root = Path::new(DEVICE_SYSFS_ROOT);
-    let entries = fs::read_dir(sysfs_root).map_err(|_| DataMountFailure::DeviceNotFound)?;
+    let entries = fs::read_dir(sysfs_root).map_err(|_| {
+        DataMountFailure::DataScan(mount_validation::DataScanFailure::SysfsEnumeration)
+    })?;
     let mut matches = Vec::new();
     let mut seen_device_numbers = Vec::new();
     let mut saw_ext4_candidate = false;
     for entry in entries {
-        let entry = entry.map_err(|_| DataMountFailure::DeviceNotFound)?;
+        let entry = entry.map_err(|_| {
+            DataMountFailure::DataScan(mount_validation::DataScanFailure::SysfsEnumeration)
+        })?;
         let name = entry
             .file_name()
             .into_string()
@@ -438,19 +440,25 @@ fn find_device_by_uuid(expected_uuid: &str) -> Result<SelectedBlockDevice, DataM
             continue;
         }
         let sysfs_path = sysfs_root.join(&name);
-        let size = fs::read_to_string(sysfs_path.join("size"))
-            .map_err(|_| DataMountFailure::DeviceUnreadable)?;
-        let size_512b_sectors = size
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| DataMountFailure::DeviceUnreadable)?;
+        let size = fs::read_to_string(sysfs_path.join("size")).map_err(|_| {
+            DataMountFailure::DataScan(mount_validation::DataScanFailure::SysfsEntryUnreadable)
+        })?;
+        let size_512b_sectors = size.trim().parse::<u64>().map_err(|_| {
+            DataMountFailure::DataScan(mount_validation::DataScanFailure::SysfsEntryUnreadable)
+        })?;
         let candidate = mount_validation::probe_ext4_candidate(size_512b_sectors, || {
             let device_path = Path::new(DEVICE_NODE_ROOT).join(&name);
             match fs::symlink_metadata(&device_path) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Err(DataMountFailure::DeviceNotFound)
+                    return Err(DataMountFailure::DataScan(
+                        mount_validation::DataScanFailure::DeviceNodeUnavailable,
+                    ))
                 }
-                Err(_) => return Err(DataMountFailure::DeviceNotFound),
+                Err(_) => {
+                    return Err(DataMountFailure::DataScan(
+                        mount_validation::DataScanFailure::DeviceNodeUnavailable,
+                    ))
+                }
                 Ok(metadata)
                     if metadata.file_type().is_symlink()
                         || !metadata.file_type().is_block_device() =>
@@ -479,8 +487,8 @@ fn find_device_by_uuid(expected_uuid: &str) -> Result<SelectedBlockDevice, DataM
     }
     mount_validation::require_single_uuid_match(matches.len(), saw_ext4_candidate).map_err(
         |error| match error {
-            mount_validation::CandidateCountFailure::DeviceNotFound => {
-                DataMountFailure::DeviceNotFound
+            mount_validation::CandidateCountFailure::NoExt4Candidate => {
+                DataMountFailure::DataScan(mount_validation::DataScanFailure::NoExt4Candidate)
             }
             mount_validation::CandidateCountFailure::FilesystemUuidMismatch => {
                 DataMountFailure::FilesystemUuidMismatch
@@ -490,7 +498,9 @@ fn find_device_by_uuid(expected_uuid: &str) -> Result<SelectedBlockDevice, DataM
             }
         },
     )?;
-    matches.pop().ok_or(DataMountFailure::DeviceNotFound)
+    matches.pop().ok_or(DataMountFailure::DataScan(
+        mount_validation::DataScanFailure::NoExt4Candidate,
+    ))
 }
 
 fn open_block_device(
@@ -498,8 +508,9 @@ fn open_block_device(
     sysfs_path: &Path,
 ) -> Result<SelectedBlockDevice, DataMountFailure> {
     let device_path = Path::new(DEVICE_NODE_ROOT).join(name);
-    let before =
-        fs::symlink_metadata(&device_path).map_err(|_| DataMountFailure::DeviceNotFound)?;
+    let before = fs::symlink_metadata(&device_path).map_err(|_| {
+        DataMountFailure::DataScan(mount_validation::DataScanFailure::DeviceNodeUnavailable)
+    })?;
     if before.file_type().is_symlink() || !before.file_type().is_block_device() {
         return Err(DataMountFailure::DeviceChanged);
     }
@@ -507,15 +518,18 @@ fn open_block_device(
         .read(true)
         .custom_flags(O_CLOEXEC | O_NOFOLLOW)
         .open(&device_path)
-        .map_err(|_| DataMountFailure::DeviceNotFound)?;
-    let metadata = file
-        .metadata()
-        .map_err(|_| DataMountFailure::DeviceNotFound)?;
+        .map_err(|_| {
+            DataMountFailure::DataScan(mount_validation::DataScanFailure::DeviceNodeUnavailable)
+        })?;
+    let metadata = file.metadata().map_err(|_| {
+        DataMountFailure::DataScan(mount_validation::DataScanFailure::DeviceNodeUnavailable)
+    })?;
     if !metadata.file_type().is_block_device() || metadata.rdev() == 0 {
         return Err(DataMountFailure::DeviceChanged);
     }
-    let dev =
-        fs::read_to_string(sysfs_path.join("dev")).map_err(|_| DataMountFailure::DeviceNotFound)?;
+    let dev = fs::read_to_string(sysfs_path.join("dev")).map_err(|_| {
+        DataMountFailure::DataScan(mount_validation::DataScanFailure::SysfsEntryUnreadable)
+    })?;
     let (major, minor) = parse_major_minor(dev.trim())?;
     if linux_device_major(metadata.rdev()) != major || linux_device_minor(metadata.rdev()) != minor
     {
@@ -530,10 +544,9 @@ fn open_block_device(
 }
 
 fn read_ext4_uuid(device: &SelectedBlockDevice) -> Result<String, DataMountFailure> {
-    let metadata = device
-        .file
-        .metadata()
-        .map_err(|_| DataMountFailure::DeviceNotFound)?;
+    let metadata = device.file.metadata().map_err(|_| {
+        DataMountFailure::DataScan(mount_validation::DataScanFailure::DeviceNodeUnavailable)
+    })?;
     if !metadata.file_type().is_block_device() || metadata.rdev() != device.device_number {
         return Err(DataMountFailure::DeviceChanged);
     }
@@ -544,9 +557,15 @@ fn read_ext4_uuid(device: &SelectedBlockDevice) -> Result<String, DataMountFailu
         let count = device
             .file
             .read_at(&mut superblock[read..], offset)
-            .map_err(|_| DataMountFailure::DeviceUnreadable)?;
+            .map_err(|_| {
+                DataMountFailure::DataScan(
+                    mount_validation::DataScanFailure::Ext4SuperblockUnreadable,
+                )
+            })?;
         if count == 0 {
-            return Err(DataMountFailure::DeviceUnreadable);
+            return Err(DataMountFailure::DataScan(
+                mount_validation::DataScanFailure::Ext4SuperblockUnreadable,
+            ));
         }
         read += count;
         offset += count as u64;
