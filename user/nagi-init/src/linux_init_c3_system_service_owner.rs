@@ -6179,6 +6179,16 @@ mod tests {
         owner
             .with_durable_live_effect_gate(&scope, &proof, claim, || ())
             .unwrap();
+        match journal.readback() {
+            C3SlotJournalReadback::Committed(row) => {
+                assert_eq!(row.state(), C3SlotState::Live);
+                assert_eq!(row.c1_operation_id(), Some(claim.operation_id()));
+            }
+            C3SlotJournalReadback::Empty | C3SlotJournalReadback::Unknown => {
+                panic!("WS-10 fixture did not read back its correlated live row")
+            }
+        }
+        let live_journal = std::fs::read(&journal_path).unwrap();
 
         owner
             .ws10_kill_and_reap(
@@ -6223,8 +6233,9 @@ mod tests {
                 assert_eq!(row.catalog_generation(), 1);
                 assert_eq!(row.c3_launch_generation(), generation.get());
                 assert_eq!(row.scope_binding_digest(), &scope.binding);
-                assert_eq!(row.c1_operation_id(), NonZeroU64::new(77));
                 assert_eq!(row.state(), C3SlotState::Quarantined);
+                // The quarantine row leaves the claim in the prior Live row.
+                assert_eq!(row.c1_operation_id(), None);
                 assert!(!row
                     .launch_evidence()
                     .is_some_and(|evidence| evidence.is_normal_exit()));
@@ -6238,13 +6249,21 @@ mod tests {
             owner.latest_durable_normal_exit_scope_snapshot().is_err(),
             "a signalled WS-10 stop must not issue a normal-exit receipt"
         );
+        let quarantined_journal = std::fs::read(&journal_path).unwrap();
+        assert!(quarantined_journal.len() > live_journal.len());
+        assert!(quarantined_journal.starts_with(&live_journal));
+        assert!(matches!(
+            journal.readback_for_fresh_owner(),
+            Err(super::C3SlotJournalError::Unknown)
+        ));
 
         assert!(owner.poll().unwrap().is_none());
         assert_eq!(*events.lock().unwrap(), events_after_reap);
+        assert_eq!(std::fs::read(&journal_path).unwrap(), quarantined_journal);
         match journal.readback() {
             C3SlotJournalReadback::Committed(row) => {
                 assert_eq!(row.state(), C3SlotState::Quarantined);
-                assert_eq!(row.c1_operation_id(), NonZeroU64::new(77));
+                assert_eq!(row.c1_operation_id(), None);
                 assert_eq!(
                     (row.durable_revision(), row.operation_id()),
                     terminal_receipt,
