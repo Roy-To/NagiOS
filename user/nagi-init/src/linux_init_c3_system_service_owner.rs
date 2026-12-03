@@ -6113,6 +6113,151 @@ mod tests {
         );
     }
 
+    #[cfg(all(linux_dev_ws10, not(nagi_release_build)))]
+    #[test]
+    fn ws10_stop_reaps_the_exact_owned_identity_child() {
+        let service_id = "system.fixture.identity-ws10-exact-reap";
+        let journal_directory = JournalDirectory::new();
+        let journal_path = journal_directory.journal_path();
+        let owner =
+            LinuxC3SystemServiceSlotOwner::create_with_journal(service_id, &journal_path).unwrap();
+        let _shutdown = OwnerShutdownGuard(&owner);
+        let journal = owner_journal(&owner);
+        let generation = owner.reserve_launch_generation().unwrap();
+        let scope = FixtureScope::new(
+            service_id,
+            1,
+            RecoveryLifecycleTransition::Initial,
+            generation,
+        );
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let retained_state = retained_owner_state(service_id);
+        let mut pending_listener = RecordingPendingIdentityListener::new(Arc::clone(&events));
+        let image = namespace_root_probe_elf();
+        let proof = unsafe {
+            owner.launch_and_authenticate_admitted_with_identity_listener(
+                &scope,
+                &image,
+                &[],
+                true,
+                Duration::from_secs(10),
+                Duration::from_millis(20),
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+                &mut pending_listener,
+                || false,
+            )
+        }
+        .unwrap();
+        let process_identity = proof.process_identity();
+        let process_id = process_identity.process_id();
+        assert!(proof.is_live().unwrap());
+        assert!(!pending_listener.pending);
+
+        let launch_token = {
+            let state = retained_state.lock().unwrap();
+            let token = state
+                .current
+                .expect("the WS-10 fixture child remains the current launch");
+            let entry = super::find_launch(&state.launches, token)
+                .expect("the fixture child has its exact C3 launch record");
+            let bound = entry
+                .identity_listener
+                .as_ref()
+                .expect("C3 retains its listener lease until exact reap");
+            assert_eq!(entry.process_id, process_id);
+            assert_eq!(bound.activation, super::IdentityListenerActivation::Active);
+            assert_eq!(
+                bound.retirement,
+                super::IdentityListenerRetirement::NotAttempted
+            );
+            token
+        };
+
+        let claim =
+            C1RecoveryOperationCorrelation::new(NonZeroU64::new(77).unwrap(), scope.binding);
+        owner
+            .with_durable_live_effect_gate(&scope, &proof, claim, || ())
+            .unwrap();
+
+        owner
+            .ws10_kill_and_reap(
+                &scope,
+                &process_identity,
+                Duration::from_secs(5),
+                Duration::from_millis(10),
+            )
+            .unwrap();
+
+        assert!(!proof.is_live().unwrap());
+        let events_after_reap = events.lock().unwrap().clone();
+        assert_eq!(
+            events_after_reap
+                .iter()
+                .map(|event| event.phase)
+                .collect::<Vec<_>>(),
+            vec![
+                IdentityListenerPhase::BoundBeforeExec,
+                IdentityListenerPhase::ActivatedAfterExecAck,
+                IdentityListenerPhase::RetiredAfterReap,
+            ],
+            "the exact listener lease retires once after C3 reaps the child"
+        );
+        assert!(events_after_reap.iter().all(|event| {
+            event.process_id == process_id && event.exact_spawn && event.pidfd_live
+        }));
+        let retired = events_after_reap
+            .last()
+            .expect("the exact listener lease has one retirement event");
+        assert!(retired.launch_record_revoked);
+        {
+            let state = retained_state.lock().unwrap();
+            assert!(state.current.is_none());
+            assert_eq!(state.lifecycle.active_len(), 0);
+            assert!(super::find_launch(&state.launches, launch_token).is_none());
+        }
+
+        let terminal_receipt = match journal.readback() {
+            C3SlotJournalReadback::Committed(row) => {
+                assert_eq!(row.service_id(), service_id);
+                assert_eq!(row.catalog_generation(), 1);
+                assert_eq!(row.c3_launch_generation(), generation.get());
+                assert_eq!(row.scope_binding_digest(), &scope.binding);
+                assert_eq!(row.c1_operation_id(), NonZeroU64::new(77));
+                assert_eq!(row.state(), C3SlotState::Quarantined);
+                assert!(!row
+                    .launch_evidence()
+                    .is_some_and(|evidence| evidence.is_normal_exit()));
+                (row.durable_revision(), row.operation_id())
+            }
+            C3SlotJournalReadback::Empty | C3SlotJournalReadback::Unknown => {
+                panic!("WS-10 exact SIGKILL reap did not read back its quarantine row")
+            }
+        };
+        assert!(
+            owner.latest_durable_normal_exit_scope_snapshot().is_err(),
+            "a signalled WS-10 stop must not issue a normal-exit receipt"
+        );
+
+        assert!(owner.poll().unwrap().is_none());
+        assert_eq!(*events.lock().unwrap(), events_after_reap);
+        match journal.readback() {
+            C3SlotJournalReadback::Committed(row) => {
+                assert_eq!(row.state(), C3SlotState::Quarantined);
+                assert_eq!(row.c1_operation_id(), NonZeroU64::new(77));
+                assert_eq!(
+                    (row.durable_revision(), row.operation_id()),
+                    terminal_receipt,
+                    "repeated polling must not append another terminal row"
+                );
+            }
+            C3SlotJournalReadback::Empty | C3SlotJournalReadback::Unknown => {
+                panic!("WS-10 quarantine disappeared after a repeated poll")
+            }
+        }
+        assert!(owner.latest_durable_normal_exit_scope_snapshot().is_err());
+    }
+
     fn assert_sigill_listener_retirement(service_id: &str, correlated: bool) {
         let journal_directory = JournalDirectory::new();
         let journal_path = journal_directory.journal_path();
