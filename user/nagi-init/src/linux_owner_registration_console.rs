@@ -1215,12 +1215,10 @@ mod tests {
         };
         let enter = libnagi::INPUT_KEY_ENTER;
         let tab = libnagi::INPUT_KEY_TAB;
-        let down = libnagi::INPUT_KEY_DOWN;
         record(libnagi::INPUT_EVENT_KEY, enter, 0);
         record(libnagi::INPUT_EVENT_KEY, 30, 1);
-        for value in [1, 0, 1, 0] {
-            record(libnagi::INPUT_EVENT_KEY, down, value);
-        }
+        // The first Tab after confirmation must not report navigation,
+        // even though no language navigation was reported before it.
         for code in [enter, 30, tab, 30, 30, 30, 30, tab, 30, 30, 30, 30] {
             record(libnagi::INPUT_EVENT_KEY, code, 1);
         }
@@ -1279,7 +1277,6 @@ mod tests {
             stages,
             [
                 "NAGI_LINUX_OWNER_LANGUAGE_INPUT_ACCEPTED",
-                "NAGI_LINUX_OWNER_LANGUAGE_INPUT_ACCEPTED",
                 "NAGI_LINUX_OWNER_LANGUAGE_CONFIRMED",
                 "NAGI_LINUX_OWNER_LANGUAGE_FRAME_PRESENTED",
             ]
@@ -1294,14 +1291,22 @@ mod tests {
             LinuxOwnerRegistration::new(nagi_localization::Locale::EnUs, |_| -> Result<(), ()> {
                 panic!("language selection must not submit registration");
             });
+        let down = libnagi::INPUT_KEY_DOWN;
+        let enter = libnagi::INPUT_KEY_ENTER;
+        let mut keys = [down, down, enter].into_iter();
         let result = console.run_registration(
             screen,
             |console| {
-                // Initial presentation has succeeded; fail only the redraw.
-                console.framebuffer.device = File::open("/dev/null")?;
+                let code = keys
+                    .next()
+                    .expect("registration should stop after the failed redraw");
+                if code == enter {
+                    // Initial and navigation frames succeeded; fail the confirmation redraw.
+                    console.framebuffer.device = File::open("/dev/null")?;
+                }
                 Ok(InputEvent {
                     event_type: libnagi::INPUT_EVENT_KEY,
-                    code: libnagi::INPUT_KEY_ENTER,
+                    code,
                     value: 1,
                 })
             },
@@ -1311,6 +1316,7 @@ mod tests {
         assert_eq!(
             stages,
             [
+                "NAGI_LINUX_OWNER_LANGUAGE_INPUT_ACCEPTED",
                 "NAGI_LINUX_OWNER_LANGUAGE_INPUT_ACCEPTED",
                 "NAGI_LINUX_OWNER_LANGUAGE_CONFIRMED",
                 "NAGI_LINUX_OWNER_LANGUAGE_FRAME_FAILED",
