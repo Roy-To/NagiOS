@@ -119,6 +119,18 @@ pub(super) fn probe_ext4_candidate<T, E>(
     probe()
 }
 
+/// Keep optical `srN` nodes out of the release Data scan. The closure holds
+/// all per-device sysfs reads and `/dev` opens so an excluded node is untouched.
+pub(super) fn probe_data_block_candidate<T, E>(
+    name: &str,
+    probe: impl FnOnce() -> Result<Option<T>, E>,
+) -> Result<Option<T>, E> {
+    if block_device_class(name) == "optical_block" {
+        return Ok(None);
+    }
+    probe()
+}
+
 pub(super) fn require_single_uuid_match(
     matches: usize,
     saw_ext4_candidate: bool,
@@ -169,9 +181,9 @@ pub(super) fn verify_mount_identity(
 #[cfg(test)]
 mod tests {
     use super::{
-        device_node_failure_diagnostic, probe_ext4_candidate, require_single_uuid_match,
-        verify_mount_identity, CandidateCountFailure, DataScanFailure, DeviceNodeOperation,
-        MountIdentityFailure, MountIdentityObservation,
+        device_node_failure_diagnostic, probe_data_block_candidate, probe_ext4_candidate,
+        require_single_uuid_match, verify_mount_identity, CandidateCountFailure, DataScanFailure,
+        DeviceNodeOperation, MountIdentityFailure, MountIdentityObservation,
     };
 
     #[test]
@@ -199,6 +211,27 @@ mod tests {
 
         let unreadable = probe_ext4_candidate(4, || Err::<Option<()>, _>("device unreadable"));
         assert_eq!(unreadable, Err("device unreadable"));
+    }
+
+    #[test]
+    fn data_scan_skips_optical_candidates_before_sysfs_or_device_io() {
+        for name in ["sr0", "sr10"] {
+            let mut touched = false;
+            let result = probe_data_block_candidate(name, || {
+                touched = true;
+                probe_ext4_candidate(4, || Err::<Option<()>, _>("open failed"))
+            });
+            assert_eq!(result, Ok(None), "{name} is outside the Data scan");
+            assert!(!touched, "{name} must not reach sysfs or /dev I/O");
+        }
+    }
+
+    #[test]
+    fn data_scan_propagates_open_failure_for_normal_virtio_candidate() {
+        let result = probe_data_block_candidate("vdb", || {
+            probe_ext4_candidate(4, || Err::<Option<()>, _>("open failed"))
+        });
+        assert_eq!(result, Err("open failed"));
     }
 
     #[test]
