@@ -163,6 +163,15 @@ jobs:
           runner_kernel="/boot/vmlinuz-$(uname -r)"
           sudo cat "$runner_kernel" > "$inputs/kernel"
           python3 -B tools/linux-boot/run_live_pid1_ci.py --kernel "$inputs/kernel" --test-elf "$test_elf" --init-elf "$inputs/init" --manifest tools/linux-boot/live_pid1_ci_tests.json --output-dir out/logs/linux-pid1-live --timeout-seconds 240
+          RUSTFLAGS='--cfg linux_dev_ws10' cargo +nightly-2025-08-01 test \
+            --manifest-path user/nagi-init-linux-tests/Cargo.toml \
+            --locked --features m10-desktop --bin nagi-init --target x86_64-unknown-linux-musl \
+            --no-run --message-format=json > "$inputs/ws10-test-build.jsonl"
+          ws10_elf=$(python3 -c 'import json,sys; xs=[r["executable"] for r in map(json.loads,sys.stdin) if r.get("reason")=="compiler-artifact" and r.get("executable") and r.get("target",{}).get("name")=="nagi-init" and r.get("profile",{}).get("test") is True]; assert len(xs)==1; print(xs[0])' < "$inputs/ws10-test-build.jsonl")
+          ws10_test='linux_init::linux_init_c3_system_service_owner::tests::ws10_stop_reaps_the_exact_owned_identity_child'
+          python3 -B tools/linux-boot/run_live_pid1_ci.py \
+            --kernel "$inputs/kernel" --test-elf "$ws10_elf" --init-elf "$inputs/init" \
+            --exact-test "$ws10_test" --output-dir out/logs/linux-pid1-ws10 --timeout-seconds 120
       - name: Compile release Files C1 consumer and retain the debug-only guard
         run: |
           export RUSTFLAGS='--cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer --cfg linux_dev_ws10 --cfg linux_dev_notes_performance --cfg linux_dev_system_mount --cfg linux_task24_desktop_shell --cfg linux_task24_settings --cfg linux_task24_calendar_app'
@@ -409,6 +418,10 @@ jobs:
             out/logs/linux-pid1-live/supervisor.log
             out/logs/linux-pid1-live/result.json
             out/logs/linux-pid1-live/failure.json
+            out/logs/linux-pid1-ws10/serial.log
+            out/logs/linux-pid1-ws10/supervisor.log
+            out/logs/linux-pid1-ws10/result.json
+            out/logs/linux-pid1-ws10/failure.json
           if-no-files-found: ignore
       - name: Verify development workstream state
         run: ./nagi dev verify
