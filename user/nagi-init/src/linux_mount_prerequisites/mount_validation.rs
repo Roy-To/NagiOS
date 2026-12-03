@@ -36,6 +36,77 @@ impl DataScanFailure {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DeviceNodeOperation {
+    NodeMetadata,
+    Open,
+    FdMetadata,
+}
+
+impl DeviceNodeOperation {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::NodeMetadata => "node_metadata",
+            Self::Open => "open",
+            Self::FdMetadata => "fd_metadata",
+        }
+    }
+}
+
+/// Build a fixed-format diagnostic without including paths, errno, or an
+/// unbounded sysfs name in PID 1's serial output.
+pub(super) fn device_node_failure_diagnostic(name: &str, operation: DeviceNodeOperation) -> String {
+    let class = block_device_class(name);
+    let candidate = if safe_diagnostic_candidate(name) {
+        name
+    } else {
+        "omitted"
+    };
+    format!(
+        "nagi-init: Data scan failed (device_class={class} candidate={candidate} operation={})",
+        operation.label()
+    )
+}
+
+/// Class labels describe Linux block-node name families, not verified hardware.
+fn block_device_class(name: &str) -> &'static str {
+    if has_alphanumeric_suffix(name, "vd") {
+        "virtio_block"
+    } else if has_alphanumeric_suffix(name, "xvd") {
+        "xen_block"
+    } else if has_alphanumeric_suffix(name, "sd") {
+        "scsi_block"
+    } else if let Some(suffix) = name.strip_prefix("sr") {
+        if !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+            "optical_block"
+        } else {
+            "other_block"
+        }
+    } else if has_alphanumeric_suffix(name, "nvme") {
+        "nvme_block"
+    } else if has_alphanumeric_suffix(name, "mmcblk") {
+        "mmc_block"
+    } else if has_alphanumeric_suffix(name, "loop") {
+        "loop_block"
+    } else {
+        "other_block"
+    }
+}
+
+fn has_alphanumeric_suffix(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}
+
+fn safe_diagnostic_candidate(name: &str) -> bool {
+    name.len() <= 32
+        && !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'!' | b'_' | b'-'))
+}
+
 /// Gate the ext4 UUID read using Linux block `size` (512-byte sectors).
 /// `read_ext4_uuid` reads the superblock range, so a short device is skipped.
 pub(super) fn probe_ext4_candidate<T, E>(
@@ -98,8 +169,9 @@ pub(super) fn verify_mount_identity(
 #[cfg(test)]
 mod tests {
     use super::{
-        probe_ext4_candidate, require_single_uuid_match, verify_mount_identity,
-        CandidateCountFailure, DataScanFailure, MountIdentityFailure, MountIdentityObservation,
+        device_node_failure_diagnostic, probe_ext4_candidate, require_single_uuid_match,
+        verify_mount_identity, CandidateCountFailure, DataScanFailure, DeviceNodeOperation,
+        MountIdentityFailure, MountIdentityObservation,
     };
 
     #[test]
@@ -171,6 +243,46 @@ mod tests {
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'));
             assert!(labels[index + 1..].iter().all(|other| other != label));
         }
+    }
+
+    #[test]
+    fn device_node_diagnostics_classify_known_candidates_and_failed_operations() {
+        assert_eq!(
+            device_node_failure_diagnostic("vda", DeviceNodeOperation::NodeMetadata),
+            "nagi-init: Data scan failed (device_class=virtio_block candidate=vda operation=node_metadata)"
+        );
+        assert_eq!(
+            device_node_failure_diagnostic("vdb", DeviceNodeOperation::Open),
+            "nagi-init: Data scan failed (device_class=virtio_block candidate=vdb operation=open)"
+        );
+        assert_eq!(
+            device_node_failure_diagnostic("sr0", DeviceNodeOperation::FdMetadata),
+            "nagi-init: Data scan failed (device_class=optical_block candidate=sr0 operation=fd_metadata)"
+        );
+        assert_eq!(
+            device_node_failure_diagnostic("sda", DeviceNodeOperation::Open),
+            "nagi-init: Data scan failed (device_class=scsi_block candidate=sda operation=open)"
+        );
+        assert_eq!(
+            device_node_failure_diagnostic("nvme0n1", DeviceNodeOperation::Open),
+            "nagi-init: Data scan failed (device_class=nvme_block candidate=nvme0n1 operation=open)"
+        );
+    }
+
+    #[test]
+    fn device_node_diagnostics_omit_unbounded_or_path_like_names() {
+        let path_like = device_node_failure_diagnostic("../../secret", DeviceNodeOperation::Open);
+        assert_eq!(
+            path_like,
+            "nagi-init: Data scan failed (device_class=other_block candidate=omitted operation=open)"
+        );
+        assert!(!path_like.contains("secret"));
+        assert!(!path_like.contains("/"));
+
+        let long_name = "a".repeat(33);
+        let long = device_node_failure_diagnostic(&long_name, DeviceNodeOperation::FdMetadata);
+        assert!(long.ends_with("candidate=omitted operation=fd_metadata)"));
+        assert!(long.len() < 128);
     }
 
     #[test]

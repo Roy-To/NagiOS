@@ -221,6 +221,7 @@ impl DataMountFailure {
 
 struct SelectedBlockDevice {
     file: File,
+    name: String,
     device_number: u64,
     major: u32,
     minor: u32,
@@ -449,15 +450,14 @@ fn find_device_by_uuid(expected_uuid: &str) -> Result<SelectedBlockDevice, DataM
         let candidate = mount_validation::probe_ext4_candidate(size_512b_sectors, || {
             let device_path = Path::new(DEVICE_NODE_ROOT).join(&name);
             match fs::symlink_metadata(&device_path) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Err(DataMountFailure::DataScan(
-                        mount_validation::DataScanFailure::DeviceNodeUnavailable,
-                    ))
-                }
                 Err(_) => {
+                    report_device_node_failure(
+                        &name,
+                        mount_validation::DeviceNodeOperation::NodeMetadata,
+                    );
                     return Err(DataMountFailure::DataScan(
                         mount_validation::DataScanFailure::DeviceNodeUnavailable,
-                    ))
+                    ));
                 }
                 Ok(metadata)
                     if metadata.file_type().is_symlink()
@@ -509,6 +509,7 @@ fn open_block_device(
 ) -> Result<SelectedBlockDevice, DataMountFailure> {
     let device_path = Path::new(DEVICE_NODE_ROOT).join(name);
     let before = fs::symlink_metadata(&device_path).map_err(|_| {
+        report_device_node_failure(name, mount_validation::DeviceNodeOperation::NodeMetadata);
         DataMountFailure::DataScan(mount_validation::DataScanFailure::DeviceNodeUnavailable)
     })?;
     if before.file_type().is_symlink() || !before.file_type().is_block_device() {
@@ -519,9 +520,11 @@ fn open_block_device(
         .custom_flags(O_CLOEXEC | O_NOFOLLOW)
         .open(&device_path)
         .map_err(|_| {
+            report_device_node_failure(name, mount_validation::DeviceNodeOperation::Open);
             DataMountFailure::DataScan(mount_validation::DataScanFailure::DeviceNodeUnavailable)
         })?;
     let metadata = file.metadata().map_err(|_| {
+        report_device_node_failure(name, mount_validation::DeviceNodeOperation::FdMetadata);
         DataMountFailure::DataScan(mount_validation::DataScanFailure::DeviceNodeUnavailable)
     })?;
     if !metadata.file_type().is_block_device() || metadata.rdev() == 0 {
@@ -537,6 +540,7 @@ fn open_block_device(
     }
     Ok(SelectedBlockDevice {
         file,
+        name: name.to_owned(),
         device_number: metadata.rdev(),
         major,
         minor,
@@ -545,6 +549,10 @@ fn open_block_device(
 
 fn read_ext4_uuid(device: &SelectedBlockDevice) -> Result<String, DataMountFailure> {
     let metadata = device.file.metadata().map_err(|_| {
+        report_device_node_failure(
+            &device.name,
+            mount_validation::DeviceNodeOperation::FdMetadata,
+        );
         DataMountFailure::DataScan(mount_validation::DataScanFailure::DeviceNodeUnavailable)
     })?;
     if !metadata.file_type().is_block_device() || metadata.rdev() != device.device_number {
@@ -710,4 +718,9 @@ fn format_uuid(bytes: &[u8]) -> String {
 
 pub(in crate::linux_init) fn report_failure(reason: &'static str) {
     super::super::log_pid1_stderr(format_args!("nagi-init: Data mount stopped ({reason})"));
+}
+
+fn report_device_node_failure(name: &str, operation: mount_validation::DeviceNodeOperation) {
+    let diagnostic = mount_validation::device_node_failure_diagnostic(name, operation);
+    super::super::log_pid1_stderr(format_args!("{diagnostic}"));
 }
