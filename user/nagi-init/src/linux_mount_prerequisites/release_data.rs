@@ -441,42 +441,44 @@ fn find_device_by_uuid(expected_uuid: &str) -> Result<SelectedBlockDevice, DataM
             continue;
         }
         let sysfs_path = sysfs_root.join(&name);
-        let size = fs::read_to_string(sysfs_path.join("size")).map_err(|_| {
-            DataMountFailure::DataScan(mount_validation::DataScanFailure::SysfsEntryUnreadable)
-        })?;
-        let size_512b_sectors = size.trim().parse::<u64>().map_err(|_| {
-            DataMountFailure::DataScan(mount_validation::DataScanFailure::SysfsEntryUnreadable)
-        })?;
-        let candidate = mount_validation::probe_ext4_candidate(size_512b_sectors, || {
-            let device_path = Path::new(DEVICE_NODE_ROOT).join(&name);
-            match fs::symlink_metadata(&device_path) {
-                Err(_) => {
-                    report_device_node_failure(
-                        &name,
-                        mount_validation::DeviceNodeOperation::NodeMetadata,
-                    );
-                    return Err(DataMountFailure::DataScan(
-                        mount_validation::DataScanFailure::DeviceNodeUnavailable,
-                    ));
+        let candidate = mount_validation::probe_data_block_candidate(&name, || {
+            let size = fs::read_to_string(sysfs_path.join("size")).map_err(|_| {
+                DataMountFailure::DataScan(mount_validation::DataScanFailure::SysfsEntryUnreadable)
+            })?;
+            let size_512b_sectors = size.trim().parse::<u64>().map_err(|_| {
+                DataMountFailure::DataScan(mount_validation::DataScanFailure::SysfsEntryUnreadable)
+            })?;
+            mount_validation::probe_ext4_candidate(size_512b_sectors, || {
+                let device_path = Path::new(DEVICE_NODE_ROOT).join(&name);
+                match fs::symlink_metadata(&device_path) {
+                    Err(_) => {
+                        report_device_node_failure(
+                            &name,
+                            mount_validation::DeviceNodeOperation::NodeMetadata,
+                        );
+                        return Err(DataMountFailure::DataScan(
+                            mount_validation::DataScanFailure::DeviceNodeUnavailable,
+                        ));
+                    }
+                    Ok(metadata)
+                        if metadata.file_type().is_symlink()
+                            || !metadata.file_type().is_block_device() =>
+                    {
+                        return Err(DataMountFailure::DeviceChanged)
+                    }
+                    Ok(_) => {}
                 }
-                Ok(metadata)
-                    if metadata.file_type().is_symlink()
-                        || !metadata.file_type().is_block_device() =>
-                {
-                    return Err(DataMountFailure::DeviceChanged)
+                let device = open_block_device(&name, &sysfs_path)?;
+                if seen_device_numbers.contains(&device.device_number) {
+                    return Ok(None);
                 }
-                Ok(_) => {}
-            }
-            let device = open_block_device(&name, &sysfs_path)?;
-            if seen_device_numbers.contains(&device.device_number) {
-                return Ok(None);
-            }
-            seen_device_numbers.push(device.device_number);
-            match read_ext4_uuid(&device) {
-                Ok(uuid) => Ok(Some((device, uuid))),
-                Err(DataMountFailure::NotExt4) => Ok(None),
-                Err(error) => Err(error),
-            }
+                seen_device_numbers.push(device.device_number);
+                match read_ext4_uuid(&device) {
+                    Ok(uuid) => Ok(Some((device, uuid))),
+                    Err(DataMountFailure::NotExt4) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })
         })?;
         if let Some((device, uuid)) = candidate {
             saw_ext4_candidate = true;
