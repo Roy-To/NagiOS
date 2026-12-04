@@ -245,8 +245,8 @@ impl Framebuffer {
         // damage work. Its same-offset pan commits the current plane with no
         // inherited damage clips, so Bochs copies the full frame to VRAM
         // before the synchronous atomic commit returns. FBIOPAN_DISPLAY is
-        // not a generic fbdev flush; keep this limited to the pinned Bochs
-        // fbdev device used by the initial registration screen.
+        // not a generic fbdev flush; keep this limited to the pre-session
+        // owner/login console. The bounded C1 session-frame path is separate.
         unsafe {
             if ioctl(self.device.as_raw_fd(), FBIOGET_VSCREENINFO, &mut variable) < 0 {
                 return Err(io::Error::last_os_error());
