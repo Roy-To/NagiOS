@@ -189,7 +189,8 @@ jobs:
           for selector in \
             linux_init::linux_owner_registration_console::tests::registration_clears_input_after_syn_dropped_and_accepts_fresh_submission \
             linux_init::linux_owner_registration_console::tests::registration_language_diagnostic_reports_a_failed_draw \
-            linux_init::linux_owner_registration_console::registration_fbdev_observation::tests::registration_fbdev_rgb_digest_matches_panned_bgr_pixels
+            linux_init::linux_owner_registration_console::registration_fbdev_observation::tests::registration_fbdev_rgb_digest_matches_panned_bgr_pixels \
+            linux_init::linux_owner_registration_console::registration_drm_observation::tests::registration_drm_counters_reject_partial_and_backward_samples
           do
             registration_output=$(RUSTFLAGS='--cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer' \
               cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \

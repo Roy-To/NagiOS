@@ -21,6 +21,9 @@ use std::sync::{
 mod fbdev_blank_state;
 use fbdev_blank_state::{transition_display_blank_state, unblank_after_frame};
 #[cfg(any(test, nagi_release_build))]
+#[path = "registration_drm_observation.rs"]
+mod registration_drm_observation;
+#[cfg(any(test, nagi_release_build))]
 #[path = "registration_fbdev_observation.rs"]
 mod registration_fbdev_observation;
 #[cfg(linux_task24_initial_login_runtime)]
@@ -770,15 +773,25 @@ impl BootOwnerConsole {
     pub(super) fn run_registration<SaveAccount, E>(
         &mut self,
         mut screen: LinuxOwnerRegistration<SaveAccount>,
-        mut next_key: impl FnMut(&mut Self) -> io::Result<InputEvent>,
+        mut next_key: impl FnMut(&mut Self, &mut dyn FnMut()) -> io::Result<InputEvent>,
         mut report_stage: impl FnMut(&'static str),
     ) -> Result<(), RegistrationConsoleError<E>>
     where
         SaveAccount: FnOnce(AccountRecord) -> Result<(), E>,
     {
         use RegistrationConsoleError::*;
+        #[cfg(nagi_release_build)]
+        let mut drm = Some(registration_drm_observation::RegistrationDrmObservation::start());
+        #[cfg(nagi_release_build)]
+        if let Some(drm) = &drm {
+            drm.report(0);
+        }
         self.present_frame(|painter| screen.render(painter), Some("initial"))
             .map_err(Io)?;
+        #[cfg(nagi_release_build)]
+        if let Some(drm) = &drm {
+            drm.report(1);
+        }
         #[cfg(linux_task24_owner_co_location)]
         if let Ok(connection) = self.consent_connection() {
             use super::pid1_live_peer_supplier::ConsentSource;
@@ -795,7 +808,22 @@ impl BootOwnerConsole {
         let mut reported_navigation = false;
         let mut reported_confirmation = false;
         loop {
-            let event = match next_key(self) {
+            let input = next_key(self, &mut || {
+                #[cfg(nagi_release_build)]
+                if drm.as_ref().is_some_and(|probe| probe.poll()) {
+                    drm = None;
+                }
+            });
+            #[cfg(nagi_release_build)]
+            if language_chosen {
+                // No more observation once registration returns its next
+                // press or error to this loop. Key releases do not enter
+                // credentials and do not stop the settling sample.
+                if !matches!(&input, Ok(event) if event.value == 0) {
+                    drm = None;
+                }
+            }
+            let event = match input {
                 Ok(event) => event,
                 Err(error)
                     if error
@@ -834,12 +862,21 @@ impl BootOwnerConsole {
                     if just_chosen {
                         language_chosen = true;
                         report_stage("NAGI_LINUX_OWNER_LANGUAGE_CONFIRMED");
+                        #[cfg(nagi_release_build)]
+                        if let Some(drm) = &drm {
+                            drm.report(2);
+                        }
                     }
                     let presented = self.present_frame(
                         |painter| screen.render(painter),
                         just_chosen.then_some("confirmed"),
                     );
                     if just_chosen {
+                        #[cfg(nagi_release_build)]
+                        if let Some(drm) = &mut drm {
+                            drm.report(3);
+                            drm.confirmed();
+                        }
                         report_stage(if presented.is_ok() {
                             "NAGI_LINUX_OWNER_LANGUAGE_FRAME_PRESENTED"
                         } else {
@@ -1286,7 +1323,7 @@ mod tests {
         console
             .run_registration(
                 screen,
-                |console| {
+                |console, _| {
                     // The previous read reported loss. The registration loop must
                     // redraw before reading the boundary and any further keys.
                     if console.discard_until_sync_report {
@@ -1326,7 +1363,7 @@ mod tests {
         let mut keys = [down, down, enter].into_iter();
         let result = console.run_registration(
             screen,
-            |console| {
+            |console, _| {
                 let code = keys
                     .next()
                     .expect("registration should stop after the failed redraw");

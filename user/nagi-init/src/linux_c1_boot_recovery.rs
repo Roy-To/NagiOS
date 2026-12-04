@@ -401,11 +401,14 @@ impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
         console
             .run_registration(
                 screen,
-                |console| {
+                |console, observe_idle| {
                     #[cfg(all(linux_task24_owner_co_location, linux_task24_initial_login_runtime))]
                     {
                         crate::linux_init::wait_for_task24_input(
-                            |slice| console.next_key_timeout(slice),
+                            |slice| {
+                                observe_idle();
+                                console.next_key_timeout(slice)
+                            },
                             || boot.poll_task24_required_identity_exit(),
                         )?
                         .ok_or_else(|| {
@@ -416,7 +419,10 @@ impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
                         linux_task24_owner_co_location,
                         linux_task24_initial_login_runtime
                     )))]
-                    console.next_key()
+                    {
+                        let _ = observe_idle;
+                        console.next_key()
+                    }
                 },
                 |stage| {
                     if cfg!(nagi_release_build) {
