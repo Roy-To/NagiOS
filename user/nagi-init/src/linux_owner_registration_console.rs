@@ -1305,6 +1305,7 @@ mod tests {
                 width,
                 height,
                 swap_red_blue: false,
+                bochs_drm_fbdev: false,
                 display_blanked: Some(false),
                 clear_next_row: 0,
             },
