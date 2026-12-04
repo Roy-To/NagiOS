@@ -341,7 +341,7 @@ fn launch(
         observer.set_write_timeout(Some(Duration::from_secs(1)))?;
         Ok(observer)
     }) {
-        Ok(observer) => observer,
+        Ok(observer) => Arc::new(observer),
         Err(_) => {
             let _ = children.reap_application_surface_for_release(&owner, revoke_login_record);
             return Err(BackendError::TransportFailure.into());
@@ -480,6 +480,7 @@ fn launch(
     let (input_tx, inputs) = mpsc::sync_channel(16);
     let frames = Arc::new(worker::LatestFrame::new());
     let worker_frames = Arc::clone(&frames);
+    let worker_observer = Arc::clone(&observer);
     let (returned, returned_rx) = mpsc::sync_channel(1);
     let worker = match worker::start_with_input(server, |start| {
         std::thread::Builder::new()
@@ -488,7 +489,7 @@ fn launch(
                 if let Ok(server) = start.recv() {
                     let _ = returned.send(surface_worker(
                         server,
-                        observer,
+                        worker_observer,
                         &worker_session,
                         inputs,
                         &worker_frames,
@@ -544,6 +545,13 @@ fn launch(
     let mut displayed_frame = None;
     let mut worker_return = None;
     let mut key_input = worker::AppKeyInput::default();
+    let mut surface_live = || {
+        application_surface_is_live(
+            frames.is_terminal(),
+            application_child_state(&reaper),
+            &observer,
+        )
+    };
     // Only a definitively live pidfd permits continued presentation/input.
     // Exited and Unknown both close this path; the exact reaper remains the
     // authority for child retirement.
@@ -569,7 +577,7 @@ fn launch(
                 frames.mark_terminal();
                 break;
             }
-            if present_frame(console, desktop, &frame).is_err() {
+            if present_frame(console, desktop, &frame, &mut surface_live).is_err() {
                 break;
             }
             if application_child_state(&reaper) != ApplicationChildState::Live
@@ -612,7 +620,7 @@ fn launch(
                         frames.mark_terminal();
                         break;
                     }
-                    if present_frame(console, desktop, frame).is_err() {
+                    if present_frame(console, desktop, frame, &mut surface_live).is_err() {
                         break;
                     }
                     if application_child_state(&reaper) != ApplicationChildState::Live
@@ -732,6 +740,33 @@ fn application_child_state(reaper: &SurfaceReaper) -> ApplicationChildState {
         Ok(fd) => application_child_state_from_poll(poll_fd_is_quiet(fd)),
         Err(_) => ApplicationChildState::Unknown,
     }
+}
+
+fn application_surface_is_live(
+    terminal: bool,
+    child: ApplicationChildState,
+    observer: &UnixStream,
+) -> bool {
+    if child != ApplicationChildState::Live || terminal {
+        return false;
+    }
+
+    // Only observe peer shutdown. An unread frame must not count as a closed
+    // channel. POLLHUP, POLLERR and POLLNVAL are reported without requesting them.
+    pidfd_liveness::poll_fd_is_quiet_with(|| {
+        let mut descriptor = libc::pollfd {
+            fd: observer.as_raw_fd(),
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        // The shared observer keeps the descriptor live during this zero-timeout poll.
+        let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(result == 0 && descriptor.revents == 0)
+    })
+    .unwrap_or(false)
 }
 
 fn escape_closes_application(app: AppId, code: u16, value: i32) -> bool {
@@ -898,7 +933,7 @@ fn retire_surface(
 
 fn surface_worker(
     mut server: SurfaceServer,
-    observer: UnixStream,
+    observer: Arc<UnixStream>,
     session: &nagi_identity_session::SessionLeaseRevalidationHandle,
     input: Receiver<worker::AppKey>,
     frames: &worker::LatestFrame<SurfaceFrame>,
@@ -1022,6 +1057,7 @@ fn present_frame(
     console: &mut BootOwnerConsole,
     desktop: &C2DesktopSession,
     frame: &SurfaceFrame,
+    surface_live: &mut impl FnMut() -> bool,
 ) -> Result<(), BackendError> {
     let width = usize::from(frame.width);
     console.prepare_session_frame(|painter| {
@@ -1042,7 +1078,17 @@ fn present_frame(
             );
         }
     });
-    commit_session_frame(console, desktop)
+    // Check the same child and socket after composition and C1 admission,
+    // immediately before the physical commit.
+    desktop
+        .with_live_session_effect(|_| {
+            commit_prepared_desktop_frame(surface_live, || {
+                console
+                    .commit_session_frame()
+                    .map_err(|_| BackendError::Unavailable)
+            })
+        })
+        .map_err(|_| BackendError::Revoked)?
 }
 
 fn painter_pixel_from_rgba(pixel: [u8; 4]) -> u32 {
@@ -1068,6 +1114,49 @@ mod tests {
         });
         assert!(matches!(result, Err(BackendError::Revoked)));
         assert!(!committed.get());
+    }
+
+    #[test]
+    fn app_surface_lost_before_frame_commit_does_not_publish() {
+        use super::{application_surface_is_live, ApplicationChildState};
+        use std::io::Write;
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+
+        let (observer, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(b"pending frame").unwrap();
+        let committed = Cell::new(0);
+        let commit = || {
+            committed.set(committed.get() + 1);
+            Ok(())
+        };
+        let try_commit = |child, terminal| {
+            commit_prepared_desktop_frame(
+                &mut || application_surface_is_live(terminal, child, &observer),
+                commit,
+            )
+        };
+
+        assert!(try_commit(ApplicationChildState::Live, false).is_ok());
+        assert!(matches!(
+            try_commit(ApplicationChildState::Exited, false),
+            Err(BackendError::Revoked)
+        ));
+        assert!(matches!(
+            try_commit(ApplicationChildState::Unknown, false),
+            Err(BackendError::Revoked)
+        ));
+        assert!(matches!(
+            try_commit(ApplicationChildState::Live, true),
+            Err(BackendError::Revoked)
+        ));
+        // A half-closed peer may still have buffered bytes on the socket.
+        peer.shutdown(Shutdown::Write).unwrap();
+        assert!(matches!(
+            try_commit(ApplicationChildState::Live, false),
+            Err(BackendError::Revoked)
+        ));
+        assert_eq!(committed.get(), 1);
     }
 
     #[test]
