@@ -20,6 +20,9 @@ use std::sync::{
 #[path = "task24_fbdev_blank_state.rs"]
 mod fbdev_blank_state;
 use fbdev_blank_state::{transition_display_blank_state, unblank_after_frame};
+#[cfg(any(test, nagi_release_build))]
+#[path = "registration_fbdev_observation.rs"]
+mod registration_fbdev_observation;
 #[cfg(linux_task24_initial_login_runtime)]
 use std::{os::unix::net::UnixStream, time::Instant};
 
@@ -56,7 +59,7 @@ struct Bitfield {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct FbVariable {
     xres: u32,
     yres: u32,
@@ -77,7 +80,7 @@ struct FbVariable {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct FbFixed {
     id: [u8; 16],
     memory_start: u64,
@@ -94,6 +97,24 @@ struct FbFixed {
     accelerator: u32,
     capabilities: u16,
     reserved: [u16; 2],
+}
+
+fn framebuffer_mode(device: &File) -> io::Result<(FbVariable, FbFixed)> {
+    let mut variable = FbVariable::default();
+    let mut fixed = FbFixed::default();
+    // x86-64 fbdev ABI. Both pointers reference writable buffers of the
+    // complete kernel struct size.
+    const {
+        assert!(size_of::<FbVariable>() == 160 && size_of::<FbFixed>() == 80);
+    }
+    unsafe {
+        if ioctl(device.as_raw_fd(), FBIOGET_VSCREENINFO, &mut variable) < 0
+            || ioctl(device.as_raw_fd(), FBIOGET_FSCREENINFO, &mut fixed) < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok((variable, fixed))
 }
 
 struct Framebuffer {
@@ -128,20 +149,7 @@ impl Framebuffer {
                 "untrusted framebuffer",
             ));
         }
-        let mut variable = FbVariable::default();
-        let mut fixed = FbFixed::default();
-        // x86-64 fbdev ABI. Both pointers reference writable buffers of the
-        // complete kernel struct size.
-        const {
-            assert!(size_of::<FbVariable>() == 160 && size_of::<FbFixed>() == 80);
-        }
-        unsafe {
-            if ioctl(device.as_raw_fd(), FBIOGET_VSCREENINFO, &mut variable) < 0
-                || ioctl(device.as_raw_fd(), FBIOGET_FSCREENINFO, &mut fixed) < 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-        }
+        let (variable, fixed) = framebuffer_mode(&device)?;
         let channel = |offset| Bitfield {
             offset,
             length: 8,
@@ -569,10 +577,28 @@ impl BootOwnerConsole {
         &mut self,
         render: impl FnOnce(&mut crate::ui::Painter<'_>),
     ) -> io::Result<()> {
+        self.present_frame(render, None)
+    }
+
+    fn present_frame(
+        &mut self,
+        render: impl FnOnce(&mut crate::ui::Painter<'_>),
+        observation: Option<&'static str>,
+    ) -> io::Result<()> {
+        #[cfg(not(nagi_release_build))]
+        let _ = observation;
         self.frame_presented.store(false, Ordering::Release);
         render(&mut crate::ui::Painter::new(&mut self.pixels));
+        #[cfg(nagi_release_build)]
+        if let Some(phase) = observation {
+            registration_fbdev_observation::before_present(&self.framebuffer, &self.pixels, phase);
+        }
         self.framebuffer.present(&self.pixels)?;
         self.frame_presented.store(true, Ordering::Release);
+        #[cfg(nagi_release_build)]
+        if let Some(phase) = observation {
+            registration_fbdev_observation::after_present(&self.framebuffer, phase);
+        }
         Ok(())
     }
 
@@ -751,7 +777,8 @@ impl BootOwnerConsole {
         SaveAccount: FnOnce(AccountRecord) -> Result<(), E>,
     {
         use RegistrationConsoleError::*;
-        self.present(|painter| screen.render(painter)).map_err(Io)?;
+        self.present_frame(|painter| screen.render(painter), Some("initial"))
+            .map_err(Io)?;
         #[cfg(linux_task24_owner_co_location)]
         if let Ok(connection) = self.consent_connection() {
             use super::pid1_live_peer_supplier::ConsentSource;
@@ -808,7 +835,10 @@ impl BootOwnerConsole {
                         language_chosen = true;
                         report_stage("NAGI_LINUX_OWNER_LANGUAGE_CONFIRMED");
                     }
-                    let presented = self.present(|painter| screen.render(painter));
+                    let presented = self.present_frame(
+                        |painter| screen.render(painter),
+                        just_chosen.then_some("confirmed"),
+                    );
                     if just_chosen {
                         report_stage(if presented.is_ok() {
                             "NAGI_LINUX_OWNER_LANGUAGE_FRAME_PRESENTED"
