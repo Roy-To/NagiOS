@@ -473,6 +473,18 @@ jobs:
             "$recovery_test" "$prior_terminal_test" | tee "$RUNNER_TEMP/release-identity-regressions.log"
           grep -Fx "test $recovery_test ... ok" "$RUNNER_TEMP/release-identity-regressions.log"
           grep -Fx "test $prior_terminal_test ... ok" "$RUNNER_TEMP/release-identity-regressions.log"
+      - name: Test release Desktop child and channel recheck before commit
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/task24-identity-listener-release-target
+          RUSTFLAGS: --cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime
+        run: |
+          selector=linux_init::linux_release_desktop::tests::app_surface_lost_before_frame_commit_does_not_publish
+          output=$(cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --release --target x86_64-unknown-linux-gnu --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session \
+            --bin nagi-init -- --exact "$selector")
+          printf '%s\n' "$output"
+          grep -Fx "test $selector ... ok" <<< "$output"
       - name: Test release Data package index bootstrap
         run: |
           cargo +nightly-2025-08-01 test --locked --manifest-path user/nagi-init-package-provider/Cargo.toml \
