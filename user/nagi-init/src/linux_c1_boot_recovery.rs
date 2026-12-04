@@ -399,21 +399,31 @@ impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
         )
         .map_err(|error| io::Error::other(format!("{error:?}")))?;
         console
-            .run_registration(screen, |console| {
-                #[cfg(all(linux_task24_owner_co_location, linux_task24_initial_login_runtime))]
-                {
-                    crate::linux_init::wait_for_task24_input(
-                        |slice| console.next_key_timeout(slice),
-                        || boot.poll_task24_required_identity_exit(),
-                    )?
-                    .ok_or_else(|| io::Error::other("required Identity exited during registration"))
-                }
-                #[cfg(not(all(
-                    linux_task24_owner_co_location,
-                    linux_task24_initial_login_runtime
-                )))]
-                console.next_key()
-            })
+            .run_registration(
+                screen,
+                |console| {
+                    #[cfg(all(linux_task24_owner_co_location, linux_task24_initial_login_runtime))]
+                    {
+                        crate::linux_init::wait_for_task24_input(
+                            |slice| console.next_key_timeout(slice),
+                            || boot.poll_task24_required_identity_exit(),
+                        )?
+                        .ok_or_else(|| {
+                            io::Error::other("required Identity exited during registration")
+                        })
+                    }
+                    #[cfg(not(all(
+                        linux_task24_owner_co_location,
+                        linux_task24_initial_login_runtime
+                    )))]
+                    console.next_key()
+                },
+                |stage| {
+                    if cfg!(nagi_release_build) {
+                        super::super::log_pid1_stderr(format_args!("{stage}"));
+                    }
+                },
+            )
             .map_err(|error| {
                 use super::super::linux_owner_registration_console::RegistrationConsoleError;
                 use crate::login_screen::LinuxRegistrationError;

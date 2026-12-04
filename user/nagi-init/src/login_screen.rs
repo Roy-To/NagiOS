@@ -780,6 +780,11 @@ where
         self.reenter_input = true;
     }
 
+    #[cfg(not(linux_dev_preview_smoke))]
+    pub(crate) fn language_selection_pending(&self) -> bool {
+        self.screen.language.is_some()
+    }
+
     pub(crate) fn handle_event(&mut self, event: InputEvent) -> LinuxRegistrationOutcome<E> {
         if self.save.is_none() {
             return LinuxRegistrationOutcome::Ignored;
