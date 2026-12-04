@@ -1,7 +1,7 @@
 # DEC-124 — Nagi System Skills：OS機能のAI向け操作知識
 
 **状態:** CONFIRMED（System Skillsの採用方向）／PROVISIONAL（具体構成・技術・UI・版・時期）  
-**最終合意日:** 2026-11-24  
+**最終合意日:** 2026-12-04\
 **適用候補:** Public Action／Settings／Manifestを利用するNagi OSのAI統合体験  
 **関連:** [DEC-001](DEC-001-agent-autonomy-actions.md)、[DEC-002](DEC-002-cloud-ai-data-sharing.md)、[DEC-020](DEC-020-ai-os-interaction-path.md)、[DEC-027](DEC-027-public-action-and-scoped-gui-fallback.md)、[DEC-043](DEC-043-nagi-userland-independent-os.md)、[DEC-123](DEC-123-kernel-unification-and-linux-0.1.md)、[0.3 Roadmap](roadmaps/Nagi_OS_0.3_Architecture_Roadmap_Revised.md)
 
@@ -37,8 +37,15 @@ NagiがOS固有の機能・設定・操作の意味を理解し、自然言語�
 - 0.3以降：Personal AgentがSystem Skillsを利用する方向と整合する。既存のActivation／Acceptance条件を維持。
 - 本DECは実装開始・完成・検証成功の宣言ではない。
 
+## Omarchyを参考にした通常設定との連携（2026-12-04）
+
+**CONFIRMED:** [OmarchyのOS固有Skill](https://omarchy.org/manual/ai/#the-omarchy-skill)を、利用可能な機能の案内と通常のSettingsをつなぐ参考とする。AIが利用する操作知識と実行時の認可は独立させる。通常GUIとAIの依頼は、同じ公開Settings契約や型付きPublic Action、現行のPermission／Policyに従う。
+
+**PROVISIONAL:** 「文字を大きくして」のような依頼を正規の設定項目へ対応付け、対象と変更結果を提示し、後でSettingsで確認できる導線を候補とする。Skillの形式、公開契約との照合方式、UI、技術、性能、提供版は未確定。
+
 ## 決定履歴
 
 | 日付 | 内容 |
 |---|---|
 | 2026-11-24 | ユーザーがOmarchyを参考にSystem Skills、AI稼働状況パネル、Workspace手動モード切替の3案を進めると明示確認。System Skillsの高水準採用方向をCONFIRMED、詳細をPROVISIONALとした。 |
+| 2026-12-04 | OmarchyのSkillを参考に、自然言語の依頼と通常Settingsの操作を既存公開契約でつなぐ方向を具体化。 |

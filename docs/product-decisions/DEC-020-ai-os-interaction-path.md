@@ -4,7 +4,7 @@
 
 
 **状態:** CONFIRMED（設計原則・既定方式）／PROVISIONAL（実装詳細・性能値・適用バージョン）  
-**最終合意日:** 2026-11-25（5/12 Model Runtimeの適応型モデル構成Bを追加）\
+**最終合意日:** 2026-12-04（Linux推論性能比較の参照方針を追加）\
 **対象:** Nagi OSとAIの情報受け渡し・OS操作経路・推論資源管理。実装バージョンと採用時期は確定しない\
 **関連:** [DEC-001](DEC-001-agent-autonomy-actions.md)、[DEC-002](DEC-002-cloud-ai-data-sharing.md)、[DEC-003](DEC-003-memory-classification.md)、[DEC-004](DEC-004-memory-learning-forgetting.md)、[DEC-008](DEC-008-proactive-behavior.md)、[DEC-009](DEC-009-nagi-first-home-desktop.md)、[DEC-010](DEC-010-intent-first-adaptive-ui.md)、[DEC-011](DEC-011-task-approval-progress-ui.md)、[DEC-013](DEC-013-lightweight-memory-engine-benchmark.md)、[DEC-017](DEC-017-third-party-developer-ecosystem.md)、[DEC-018](DEC-018-builder-isolated-edit-conditional-apply.md)、[DEC-027](DEC-027-public-action-and-scoped-gui-fallback.md)、[0.3改訂ロードマップ](roadmaps/Nagi_OS_0.3_Architecture_Roadmap_Revised.md)、[0.2 Platform Foundation仕様](https://github.com/Roy-To/NagiOS/blob/main/docs/Nagi_OS_0.2_Codex_Implementation_Spec.md)、[純正ソフトウェア実装仕様](https://github.com/Roy-To/NagiOS/blob/main/docs/NAGI_FIRST_PARTY_SOFTWARE_IMPLEMENTATION_SPEC.md)、[Decision / Generative AI architecture](../architecture/decision-and-generative-ai-architecture.md)、[ADR-0018](../decisions/0018-decision-and-generative-model-architecture.md)
 
@@ -186,6 +186,19 @@ Nagiの設計上の問題意識は、PC内部の状態やアプリの操作を�
 
 [DEC-061](DEC-061-first-party-pdf-reader-editor.md)により、PDFの通常閲覧・編集はAIに依存しない。表抽出・要約・文書比較・引用等のAI支援は承認済み目的・Scopeと元資料の権限・機密分類内で、正規Public APIによる取得・Revision確認・Action検証を通す。Cloud送信はDEC-002に従い、前景の基本体験を維持する。 具体的な連携契約・適用版はPROVISIONAL。
 
+## llm.asmを参考にしたLinux推論性能比較（2026-12-04）
+
+**CONFIRMED:** 8GB RAM級で日常操作とローカルAIの実用的な共存を目指す先行評価に、[llm.asmのLinux版](https://github.com/alesha-pro/llm.asm/blob/2e5203d79786854dc5388ff23b22050958cd31f4/01-qwen3-inference/README.md)と[専用OS版](https://github.com/alesha-pro/llm.asm/blob/2e5203d79786854dc5388ff23b22050958cd31f4/02-baremetal-os/README.md)を比較資料として用いる。Nagiは[DEC-043](DEC-043-nagi-userland-independent-os.md)のLinuxカーネル＋Nagi専用ユーザーランド方針に従う。前景優先、既存の標準モデル契約・モデル固定、0.3完成前の先行評価と既存Release／Activation／Acceptance Gateを維持する。
+
+メモリ評価にはモデル重み、KVキャッシュ、作業領域も含める。[紹介記事](https://pc.watch.impress.co.jp/docs/news/2159364.html)の24KBは記事時点のOS側バイナリの規模を指す。上流の特定x86-64環境での報告値は比較資料として扱い、Nagiの実測は別途行う。
+
+**PROVISIONAL — 評価案:**
+
+- CPU・スレッド数、モデル・量子化、入力・文脈長、ウォーム／コールド条件を可能な限りそろえ、差分と再現条件を記録する。推論エンジンも異なる比較は、OS差と実装差を区別して解釈する。
+- Linux上のメモリ配置・Huge Pages、CPU affinity、並列処理、キャッシュ管理を比較候補にする。CPUアーキテクチャごとに適用性を確認する。
+- モデル読込みと最初の応答までの時間、生成速度、日本語Taskの正しさとAction選択、OS・GUI・アプリ・重み・KVキャッシュ等のメモリ内訳を確認する。推論中の文字入力、ウィンドウ操作、保存の応答性も測る。
+- Host-only、Linux Nagiイメージ／QEMU、実機の結果を分けて記録する。モデル、backend、対象端末、評価手法・数値閾値、採用方式、提供版は未確定。
+
 ## 決定履歴
 
 | 日付 | 内容 |
@@ -206,6 +219,7 @@ Nagiの設計上の問題意識は、PC内部の状態やアプリの操作を�
 | 2026-11-04 | 自然言語による意図理解と、権限確認済みContextによるOS状態取得を区別し、座標クリックを基本経路にしない点を明確化。 |
 | 2026-11-12 | DEC-042により独自カーネル選択の前提だけを限定置換。Linux採用方針は確定、製品・安全境界は維持、実装詳細と切替時期は未確定。旧本文・履歴は保持。 |
 | 2026-11-16 | DEC-061の純正PDF Reader / Editor方針への参照を追加。既存の公開API・AI非必須・権限境界と整合させ、実装版・既存Gateは変更しない。 |
+| 2026-12-04 | llm.asmをLinux上の推論性能比較に参照。8GB級の前景応答・AI Task品質と併せて評価する方向を確認。 |
 
 ## 2026-11-16 — Nagi PowerによるOS全体の管理
 
