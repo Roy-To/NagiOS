@@ -36,6 +36,7 @@ pub(super) mod task24_input;
 const O_NOFOLLOW: i32 = 0x20000;
 const FBIOGET_VSCREENINFO: u64 = 0x4600;
 const FBIOGET_FSCREENINFO: u64 = 0x4602;
+const FBIOPAN_DISPLAY: u64 = 0x4606;
 const FBIOBLANK: u64 = 0x4611;
 const EVIOCGRAB: u64 = 0x40044590;
 
@@ -126,6 +127,7 @@ struct Framebuffer {
     width: usize,
     height: usize,
     swap_red_blue: bool,
+    bochs_drm_fbdev: bool,
     // `None` means fbdev's initial hardware blank state has not been queried
     // or changed by this owner yet.
     display_blanked: Option<bool>,
@@ -153,6 +155,7 @@ impl Framebuffer {
             ));
         }
         let (variable, fixed) = framebuffer_mode(&device)?;
+        let bochs_drm_fbdev = fixed.id.starts_with(b"bochs-drmdrmfb\0");
         let channel = |offset| Bitfield {
             offset,
             length: 8,
@@ -192,6 +195,7 @@ impl Framebuffer {
             width: variable.xres as usize,
             height: variable.yres as usize,
             swap_red_blue,
+            bochs_drm_fbdev,
             display_blanked: None,
             clear_next_row: 0,
         })
@@ -223,6 +227,45 @@ impl Framebuffer {
         if let Err(error) = self.device.flush() {
             let _ = self.set_display_blanked(true);
             return Err(error);
+        }
+        if let Err(error) = self.sync_bochs_scanout() {
+            let _ = self.set_display_blanked(true);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn sync_bochs_scanout(&self) -> io::Result<()> {
+        if !self.bochs_drm_fbdev {
+            return Ok(());
+        }
+
+        let mut variable = FbVariable::default();
+        // Bochs DRM fbdev writes update a shmem shadow buffer and schedule
+        // damage work. Its same-offset pan commits the current plane with no
+        // inherited damage clips, so Bochs copies the full frame to VRAM
+        // before the synchronous atomic commit returns. FBIOPAN_DISPLAY is
+        // not a generic fbdev flush; keep this limited to the pre-session
+        // owner/login console. The bounded C1 session-frame path is separate.
+        unsafe {
+            if ioctl(self.device.as_raw_fd(), FBIOGET_VSCREENINFO, &mut variable) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        if variable.xres as usize != self.width
+            || variable.yres as usize != self.height
+            || variable.xoffset != 0
+            || variable.yoffset != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unsupported Bochs fbdev pan state",
+            ));
+        }
+        unsafe {
+            if ioctl(self.device.as_raw_fd(), FBIOPAN_DISPLAY, &mut variable) < 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
         Ok(())
     }
@@ -1262,6 +1305,7 @@ mod tests {
                 width,
                 height,
                 swap_red_blue: false,
+                bochs_drm_fbdev: false,
                 display_blanked: Some(false),
                 clear_next_row: 0,
             },
