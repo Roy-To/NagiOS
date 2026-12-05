@@ -10533,6 +10533,19 @@ impl InitBackend for UnconnectedBackend {
                             runtime.verify_continuing_admission()?;
                             Ok::<_, linux_c3_boot_launch::linux_c1_boot_recovery::BootIdentityRecoveryError>(runtime)
                         })();
+                        #[cfg(all(
+                            linux_boot_owner_registration,
+                            linux_task24_owner_co_location,
+                            feature = "desktop-login"
+                        ))]
+                        let identity_handshakes = _login_run.as_ref().map(|run| {
+                            // The checked broker stream belongs to the exact
+                            // boot Identity, which stays live past READY.
+                            pid1_live_peer_supplier::Pid1CompletedServiceHandshakeOwner::new(
+                                run.run_owner.run(),
+                                &run.instances,
+                            )
+                        });
                         let mut login_finished = false;
                         match recovery {
                             Ok(runtime) => {
@@ -10581,6 +10594,9 @@ impl InitBackend for UnconnectedBackend {
                                         runtime,
                                         &login,
                                         run,
+                                        identity_handshakes
+                                            .as_ref()
+                                            .ok_or(BackendError::Unavailable)?,
                                         pending_identity
                                             .as_ref()
                                             .ok_or(BackendError::Unavailable)?,
@@ -10605,13 +10621,36 @@ impl InitBackend for UnconnectedBackend {
                                 );
                             }
                         }
-                        authenticated.retire().map_err(|error| {
+                        let retirement = authenticated.retire().map_err(|error| {
                             pid1_log!(
                                 "nagi-init: release Identity retirement unavailable ({error})"
                             );
                             BackendError::Unavailable
-                        })?;
+                        });
+                        #[cfg(all(
+                            linux_boot_owner_registration,
+                            linux_task24_owner_co_location,
+                            feature = "desktop-login"
+                        ))]
+                        if let (Err(error), Some(handshakes)) =
+                            (&retirement, identity_handshakes.as_ref())
+                        {
+                            pid1_log!("nagi-init: startup failed ({error:?}); no service is ready");
+                            // The quarantined child may still be alive. Keep its
+                            // broker connection in the existing fail-closed wait.
+                            wait_in_pid1(move || {
+                                let _retained = handshakes;
+                                wait_for_pid1_os_event();
+                            });
+                        }
+                        retirement?;
 
+                        #[cfg(all(
+                            linux_boot_owner_registration,
+                            linux_task24_owner_co_location,
+                            feature = "desktop-login"
+                        ))]
+                        drop(identity_handshakes);
                         if login_finished {
                             pid1_log!("nagi-init: release Login Session finished");
                             wait_in_pid1(wait_for_pid1_os_event);

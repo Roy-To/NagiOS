@@ -489,10 +489,10 @@ mod identity_ready {
     use super::AuthenticatedBootService;
     use crate::linux_init::{
         linux_task24_endpoint_launch::{
-            identity_listener::PendingIdentityListener, BootLoginIssuer, BootLoginRun,
-            BootLoginSupervisor,
+            identity_listener::PendingIdentityListener, BootIdentityHandshakes, BootLoginIssuer,
+            BootLoginRun, BootLoginSupervisor,
         },
-        pid1_live_peer_supplier::{PeerDenial, Pid1CompletedServiceHandshakeOwner, SessionLease},
+        pid1_live_peer_supplier::{PeerDenial, SessionLease},
     };
     use std::io;
     use std::time::{Duration, Instant};
@@ -505,6 +505,7 @@ mod identity_ready {
             authority: &BootLoginIssuer<'_>,
             attached: SessionLease,
             run: &BootLoginRun,
+            handshakes: &BootIdentityHandshakes<'_>,
             listener: &PendingIdentityListener,
             publish_ready: impl FnOnce() -> Result<(), PeerDenial>,
         ) -> Result<(), PeerDenial> {
@@ -514,7 +515,6 @@ mod identity_ready {
                 .ok_or(PeerDenial::RequiredServiceMissing)?;
             let instance = run.run_owner.run();
             let boundary = run.run_owner.readiness_boundary();
-            let handshakes = Pid1CompletedServiceHandshakeOwner::new(instance, &run.instances);
             listener.with_ready_owner(|launch_lease, spawn_proof, supervisor_record| {
                 let control = self
                     .proof
@@ -531,7 +531,7 @@ mod identity_ready {
                                 instance,
                                 &self.proof,
                                 &run.directory,
-                                &handshakes,
+                                handshakes,
                                 &BootLoginSupervisor,
                                 boundary,
                                 plan,
@@ -633,10 +633,16 @@ mod task24 {
             listener: &crate::linux_init::linux_task24_endpoint_launch::identity_listener::PendingIdentityListener,
             publish_ready: impl FnOnce() -> Result<(), PeerDenial>,
         ) -> Result<(), PeerDenial> {
+            let handshakes =
+                crate::linux_init::linux_task24_endpoint_launch::BootIdentityHandshakes::new(
+                    run.run_owner.run(),
+                    &run.instances,
+                );
             self.boot.complete_and_publish_identity_ready(
                 &self.identity,
                 attached,
                 run,
+                &handshakes,
                 listener,
                 publish_ready,
             )

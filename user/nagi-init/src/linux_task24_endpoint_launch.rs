@@ -485,6 +485,16 @@ pub(super) type LoginLease = Task24EndpointLaunchLease<LaunchRecord>;
 pub(super) type LoginLifecycle =
     ProcessLifecycle<LinuxProcessOs, ServiceId, LaunchRecord, LoginLease>;
 
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    feature = "system-service-readiness"
+))]
+pub(super) type BootIdentityHandshakes<'a> =
+    pid1_live_peer_supplier::Pid1CompletedServiceHandshakeOwner<
+        'a,
+        PidfdProcessInstanceAuthority<LinuxPidfdKernel>,
+    >;
+
 pub(super) struct BootLoginRun {
     pub(super) directory: Pid1LivePeerDirectory<LaunchRecord>,
     pub(super) run_owner: Pid1RunOwnerLease,
@@ -881,6 +891,7 @@ pub(super) type BootLoginIssuer<'boot> = C1InitialLoginAuthority<
     linux_task24_initial_login_runtime,
     linux_boot_owner_registration
 ))]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_release_login(
     boot: &AuthenticatedBootService<'_>,
     mut recovered: super::linux_c3_boot_launch::linux_c1_boot_recovery::SelectedBootIdentityRuntime<
@@ -889,6 +900,7 @@ pub(super) fn run_release_login(
     >,
     package: &VerifiedLoginChild<'_>,
     run: &BootLoginRun,
+    identity_handshakes: &BootIdentityHandshakes<'_>,
     identity_listener: &identity_listener::PendingIdentityListener,
     blobs: &dyn InstalledPackageBlobStore,
     storage: &mut crate::profile_volume_notes_owner::AppStorageOwners,
@@ -999,6 +1011,7 @@ pub(super) fn run_release_login(
                             &authority,
                             attached.lease,
                             run,
+                            identity_handshakes,
                             identity_listener,
                             || {
                                 // The Identity handshake can outlive Login. Check the
