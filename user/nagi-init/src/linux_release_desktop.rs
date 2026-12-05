@@ -1045,7 +1045,7 @@ fn render_desktop_if_login_live(
     if !login_live() {
         return Err(release_login_revoked("before_commit", "login_child"));
     }
-    commit_session_frame(console, desktop)?;
+    commit_session_frame(console, desktop, login_live)?;
     if !login_live() {
         clear_surface_view(console).map_err(|_| BackendError::Unavailable)?;
         return Err(release_login_revoked("after_commit", "login_child"));
@@ -1066,11 +1066,47 @@ fn commit_prepared_desktop_frame(
 fn commit_session_frame(
     console: &mut BootOwnerConsole,
     desktop: &C2DesktopSession,
+    owner_live: &mut impl FnMut() -> bool,
 ) -> Result<(), BackendError> {
+    if !console.uses_bochs_session_pan() {
+        return desktop
+            .with_live_session_effect(|_| {
+                commit_prepared_desktop_frame(owner_live, || {
+                    console
+                        .commit_nonbochs_session_frame()
+                        .map_err(|_| BackendError::Unavailable)
+                })
+            })
+            .map_err(|_| release_login_revoked("frame_commit", "session"))?;
+    }
+
+    // Stage the bounded frame and hide it while the exact C1 lease is held.
+    // The Bochs pan itself is synchronous and may wait, so it runs after this
+    // callback releases the lease. A second admission is required before the
+    // frame can become visible again.
     desktop
-        .with_live_session_effect(|_| console.commit_session_frame())
+        .with_live_session_effect(|_| {
+            commit_prepared_desktop_frame(owner_live, || {
+                console
+                    .prepare_bochs_session_frame()
+                    .map_err(|_| BackendError::Unavailable)
+            })
+        })
+        .map_err(|_| release_login_revoked("frame_commit", "session"))??;
+
+    console
+        .sync_bochs_session_frame()
+        .map_err(|_| BackendError::Unavailable)?;
+
+    desktop
+        .with_live_session_effect(|_| {
+            commit_prepared_desktop_frame(owner_live, || {
+                console
+                    .finish_bochs_session_frame()
+                    .map_err(|_| BackendError::Unavailable)
+            })
+        })
         .map_err(|_| release_login_revoked("frame_commit", "session"))?
-        .map_err(|_| BackendError::Unavailable)
 }
 
 fn present_frame(
@@ -1098,17 +1134,9 @@ fn present_frame(
             );
         }
     });
-    // Check the same child and socket after composition and C1 admission,
-    // immediately before the physical commit.
-    desktop
-        .with_live_session_effect(|_| {
-            commit_prepared_desktop_frame(surface_live, || {
-                console
-                    .commit_session_frame()
-                    .map_err(|_| BackendError::Unavailable)
-            })
-        })
-        .map_err(|_| BackendError::Revoked)?
+    // Check the same child and socket before staging, then recheck after the
+    // outside-lease pan before making the Bochs frame visible.
+    commit_session_frame(console, desktop, surface_live)
 }
 
 fn painter_pixel_from_rgba(pixel: [u8; 4]) -> u32 {
