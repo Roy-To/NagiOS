@@ -10621,12 +10621,29 @@ impl InitBackend for UnconnectedBackend {
                                 );
                             }
                         }
-                        authenticated.retire().map_err(|error| {
+                        let retirement = authenticated.retire().map_err(|error| {
                             pid1_log!(
                                 "nagi-init: release Identity retirement unavailable ({error})"
                             );
                             BackendError::Unavailable
-                        })?;
+                        });
+                        #[cfg(all(
+                            linux_boot_owner_registration,
+                            linux_task24_owner_co_location,
+                            feature = "desktop-login"
+                        ))]
+                        if let (Err(error), Some(handshakes)) =
+                            (&retirement, identity_handshakes.as_ref())
+                        {
+                            pid1_log!("nagi-init: startup failed ({error:?}); no service is ready");
+                            // The quarantined child may still be alive. Keep its
+                            // broker connection in the existing fail-closed wait.
+                            wait_in_pid1(move || {
+                                let _retained = handshakes;
+                                wait_for_pid1_os_event();
+                            });
+                        }
+                        retirement?;
 
                         #[cfg(all(
                             linux_boot_owner_registration,
