@@ -101,8 +101,10 @@ impl C2DesktopSession {
         &self.issued
     }
 
-    /// Admit one bounded C1-protected Desktop effect on the current thread.
-    /// Do not spawn/join a worker or call a C1 lifecycle API from `effect`.
+    /// Admit one C1-protected Desktop effect on the current thread. Frame-row
+    /// writes are deadline-bounded, but driver pan ioctls may wait synchronously
+    /// beyond that deadline while the live-session lease remains held. Do not
+    /// spawn/join a worker or call a C1 lifecycle API from `effect`.
     pub(crate) fn with_live_session_effect<T>(
         &self,
         effect: impl FnOnce(&C1IssuedInteractiveSession) -> T,
