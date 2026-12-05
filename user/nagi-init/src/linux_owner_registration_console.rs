@@ -245,8 +245,10 @@ impl Framebuffer {
         // damage work. Its same-offset pan commits the current plane with no
         // inherited damage clips, so Bochs copies the full frame to VRAM
         // before the synchronous atomic commit returns. FBIOPAN_DISPLAY is
-        // not a generic fbdev flush; keep this limited to the pre-session
-        // owner/login console. The bounded C1 session-frame path is separate.
+        // not a generic fbdev flush; keep this limited to the Bochs owner
+        // console and C1 session-frame paths. The session path performs its
+        // bounded row writes first, but this synchronous ioctl is outside the
+        // row-write deadline and remains inside the live-session effect.
         unsafe {
             if ioctl(self.device.as_raw_fd(), FBIOGET_VSCREENINFO, &mut variable) < 0 {
                 return Err(io::Error::last_os_error());
@@ -301,6 +303,10 @@ impl Framebuffer {
     fn present_session_frame(&mut self, pixels: &[u32]) -> io::Result<()> {
         self.clear_next_row = 0;
         self.write_bounded_frame(pixels)?;
+        if let Err(error) = self.sync_bochs_scanout() {
+            let _ = self.set_display_blanked(true);
+            return Err(error);
+        }
         // The full frame is committed before a previously blanked display is
         // made visible again.
         self.unblank_display()

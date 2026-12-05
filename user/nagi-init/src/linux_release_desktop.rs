@@ -82,6 +82,7 @@ pub(super) fn run(
     locale: nagi_localization::Locale,
     mut login_live: impl FnMut() -> bool,
 ) -> Result<UserLogout, BackendError> {
+    eprintln!("nagi-init: release Desktop entered");
     let desktop = authority
         .desktop_session(login_lease)
         .map_err(|_| BackendError::IdentityRejected)?;
@@ -89,6 +90,7 @@ pub(super) fn run(
     let mut children = AppLifecycle::new(LinuxProcessOs);
     let mut placement_id = 1u64;
     render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?;
+    eprintln!("nagi-init: release Desktop initial frame committed");
     loop {
         check_desktop_liveness(boot, &mut login_live, "before_input")?;
         desktop
