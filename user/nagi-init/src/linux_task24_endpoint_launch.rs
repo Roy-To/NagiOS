@@ -485,8 +485,11 @@ pub(super) type LoginLease = Task24EndpointLaunchLease<LaunchRecord>;
 pub(super) type LoginLifecycle =
     ProcessLifecycle<LinuxProcessOs, ServiceId, LaunchRecord, LoginLease>;
 
-#[cfg(nagi_release_build)]
-pub(super) type ReleaseIdentityHandshakes<'a> =
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    feature = "system-service-readiness"
+))]
+pub(super) type BootIdentityHandshakes<'a> =
     pid1_live_peer_supplier::Pid1CompletedServiceHandshakeOwner<
         'a,
         PidfdProcessInstanceAuthority<LinuxPidfdKernel>,
@@ -897,7 +900,7 @@ pub(super) fn run_release_login(
     >,
     package: &VerifiedLoginChild<'_>,
     run: &BootLoginRun,
-    identity_handshakes: &ReleaseIdentityHandshakes<'_>,
+    identity_handshakes: &BootIdentityHandshakes<'_>,
     identity_listener: &identity_listener::PendingIdentityListener,
     blobs: &dyn InstalledPackageBlobStore,
     storage: &mut crate::profile_volume_notes_owner::AppStorageOwners,

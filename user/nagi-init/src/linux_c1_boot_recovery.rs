@@ -489,8 +489,8 @@ mod identity_ready {
     use super::AuthenticatedBootService;
     use crate::linux_init::{
         linux_task24_endpoint_launch::{
-            identity_listener::PendingIdentityListener, BootLoginIssuer, BootLoginRun,
-            BootLoginSupervisor, ReleaseIdentityHandshakes,
+            identity_listener::PendingIdentityListener, BootIdentityHandshakes, BootLoginIssuer,
+            BootLoginRun, BootLoginSupervisor,
         },
         pid1_live_peer_supplier::{PeerDenial, SessionLease},
     };
@@ -505,7 +505,7 @@ mod identity_ready {
             authority: &BootLoginIssuer<'_>,
             attached: SessionLease,
             run: &BootLoginRun,
-            handshakes: &ReleaseIdentityHandshakes<'_>,
+            handshakes: &BootIdentityHandshakes<'_>,
             listener: &PendingIdentityListener,
             publish_ready: impl FnOnce() -> Result<(), PeerDenial>,
         ) -> Result<(), PeerDenial> {
@@ -633,10 +633,16 @@ mod task24 {
             listener: &crate::linux_init::linux_task24_endpoint_launch::identity_listener::PendingIdentityListener,
             publish_ready: impl FnOnce() -> Result<(), PeerDenial>,
         ) -> Result<(), PeerDenial> {
+            let handshakes =
+                crate::linux_init::linux_task24_endpoint_launch::BootIdentityHandshakes::new(
+                    run.run_owner.run(),
+                    &run.instances,
+                );
             self.boot.complete_and_publish_identity_ready(
                 &self.identity,
                 attached,
                 run,
+                &handshakes,
                 listener,
                 publish_ready,
             )
