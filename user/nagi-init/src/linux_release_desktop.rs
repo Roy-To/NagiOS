@@ -594,7 +594,8 @@ fn launch(
                 frames.mark_terminal();
                 break;
             }
-            if present_frame(console, desktop, &frame, &mut surface_live).is_err() {
+            if present_frame(console, desktop, &frame, &mut login_live, &mut surface_live).is_err()
+            {
                 break;
             }
             if application_child_state(&reaper) != ApplicationChildState::Live
@@ -637,7 +638,9 @@ fn launch(
                         frames.mark_terminal();
                         break;
                     }
-                    if present_frame(console, desktop, frame, &mut surface_live).is_err() {
+                    if present_frame(console, desktop, frame, &mut login_live, &mut surface_live)
+                        .is_err()
+                    {
                         break;
                     }
                     if application_child_state(&reaper) != ApplicationChildState::Live
@@ -1113,6 +1116,7 @@ fn present_frame(
     console: &mut BootOwnerConsole,
     desktop: &C2DesktopSession,
     frame: &SurfaceFrame,
+    login_live: &mut impl FnMut() -> bool,
     surface_live: &mut impl FnMut() -> bool,
 ) -> Result<(), BackendError> {
     let width = usize::from(frame.width);
@@ -1134,9 +1138,10 @@ fn present_frame(
             );
         }
     });
-    // Check the same child and socket before staging, then recheck after the
-    // outside-lease pan before making the Bochs frame visible.
-    commit_session_frame(console, desktop, surface_live)
+    // Both the login owner and app surface must remain live before staging and
+    // after the outside-lease pan, before the Bochs frame can become visible.
+    let mut owners_live = || login_live() && surface_live();
+    commit_session_frame(console, desktop, &mut owners_live)
 }
 
 fn painter_pixel_from_rgba(pixel: [u8; 4]) -> u32 {
