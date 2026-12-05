@@ -1040,7 +1040,10 @@ fn render_desktop_if_login_live(
         return Err(release_login_revoked("before_render", "login_child"));
     }
     console.prepare_session_frame(|painter| model.render(painter));
-    commit_prepared_desktop_frame(login_live, || commit_session_frame(console, desktop))?;
+    if !login_live() {
+        return Err(release_login_revoked("before_commit", "login_child"));
+    }
+    commit_session_frame(console, desktop)?;
     if !login_live() {
         clear_surface_view(console).map_err(|_| BackendError::Unavailable)?;
         return Err(release_login_revoked("after_commit", "login_child"));
@@ -1053,7 +1056,7 @@ fn commit_prepared_desktop_frame(
     commit: impl FnOnce() -> Result<(), BackendError>,
 ) -> Result<(), BackendError> {
     if !login_live() {
-        return Err(release_login_revoked("before_commit", "login_child"));
+        return Err(BackendError::Revoked);
     }
     commit()
 }
