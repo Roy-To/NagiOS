@@ -946,8 +946,20 @@ pub(super) fn run_release_login(
         let input = console
             .read_unlock(&mut unlock, || boot.poll_task24_required_identity_exit())
             .map_err(|_| BackendError::Unavailable)?;
-        if !matches!(boot.poll_task24_required_identity_exit(), Ok(false)) {
-            return Err(BackendError::Revoked);
+        match boot.poll_task24_required_identity_exit() {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(super::linux_release_desktop::release_login_revoked(
+                    "unlock",
+                    "identity_exited",
+                ))
+            }
+            Err(_) => {
+                return Err(super::linux_release_desktop::release_login_revoked(
+                    "unlock",
+                    "identity_monitor",
+                ))
+            }
         }
         let UnlockInputOutcome::Submitted(submission) = input else {
             // read_unlock has already erased the password and repainted the form.
@@ -974,7 +986,10 @@ pub(super) fn run_release_login(
                     let mut login_live =
                         super::task24_login_cancellation::ReleaseLoginChildLiveness::new();
                     if !login_live.observe(|| attached.child.is_current()) {
-                        return Err(BackendError::Revoked);
+                        return Err(super::linux_release_desktop::release_login_revoked(
+                            "after_session_commit",
+                            "login_child",
+                        ));
                     }
                     authority
                         .reset_login_failures()
@@ -1007,7 +1022,10 @@ pub(super) fn run_release_login(
                         })?;
                     }
                     if !login_live.observe(|| attached.child.is_current()) {
-                        return Err(BackendError::Revoked);
+                        return Err(super::linux_release_desktop::release_login_revoked(
+                            "after_identity_ready",
+                            "login_child",
+                        ));
                     }
                     super::linux_release_desktop::run(
                         &mut console,

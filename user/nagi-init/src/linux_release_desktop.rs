@@ -90,18 +90,14 @@ pub(super) fn run(
     let mut placement_id = 1u64;
     render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?;
     loop {
-        if !login_live() || !matches!(boot.poll_task24_required_identity_exit(), Ok(false)) {
-            return Err(BackendError::Revoked);
-        }
+        check_desktop_liveness(boot, &mut login_live, "before_input")?;
         desktop
             .with_live_session_effect(|_| ())
-            .map_err(|_| BackendError::Revoked)?;
+            .map_err(|_| release_login_revoked("before_input", "session"))?;
         let input = console
             .next_desktop_input(Duration::from_millis(50))
             .map_err(|_| BackendError::Unavailable)?;
-        if !login_live() || !matches!(boot.poll_task24_required_identity_exit(), Ok(false)) {
-            return Err(BackendError::Revoked);
-        }
+        check_desktop_liveness(boot, &mut login_live, "after_input")?;
         let event = match input {
             DesktopInput::Idle => continue,
             DesktopInput::SyncLost => {
@@ -114,7 +110,7 @@ pub(super) fn run(
         };
         let action = desktop
             .with_live_session_effect(|_| model.on_key(event))
-            .map_err(|_| BackendError::Revoked)?;
+            .map_err(|_| release_login_revoked("desktop_input", "session"))?;
         match action {
             ShellAction::Ignored => {}
             ShellAction::Redraw => {
@@ -153,13 +149,32 @@ pub(super) fn run(
                     }
                     _ => fence_app_cleanup(console, false, (children, ())),
                 }
-                if !login_live() || !matches!(boot.poll_task24_required_identity_exit(), Ok(false))
-                {
-                    return Err(BackendError::Revoked);
-                }
+                check_desktop_liveness(boot, &mut login_live, "after_app")?;
                 render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?;
             }
         }
+    }
+}
+
+pub(super) fn release_login_revoked(stage: &'static str, cause: &'static str) -> BackendError {
+    super::log_pid1_stderr(format_args!(
+        "nagi-init: release Login revoked stage={stage} cause={cause}"
+    ));
+    BackendError::Revoked
+}
+
+fn check_desktop_liveness(
+    boot: &AuthenticatedBootService<'_>,
+    login_live: &mut impl FnMut() -> bool,
+    stage: &'static str,
+) -> Result<(), BackendError> {
+    if !login_live() {
+        return Err(release_login_revoked(stage, "login_child"));
+    }
+    match boot.poll_task24_required_identity_exit() {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(release_login_revoked(stage, "identity_exited")),
+        Err(_) => Err(release_login_revoked(stage, "identity_monitor")),
     }
 }
 
@@ -1022,13 +1037,13 @@ fn render_desktop_if_login_live(
     login_live: &mut impl FnMut() -> bool,
 ) -> Result<(), BackendError> {
     if !login_live() {
-        return Err(BackendError::Revoked);
+        return Err(release_login_revoked("before_render", "login_child"));
     }
     console.prepare_session_frame(|painter| model.render(painter));
     commit_prepared_desktop_frame(login_live, || commit_session_frame(console, desktop))?;
     if !login_live() {
         clear_surface_view(console).map_err(|_| BackendError::Unavailable)?;
-        return Err(BackendError::Revoked);
+        return Err(release_login_revoked("after_commit", "login_child"));
     }
     Ok(())
 }
@@ -1038,7 +1053,7 @@ fn commit_prepared_desktop_frame(
     commit: impl FnOnce() -> Result<(), BackendError>,
 ) -> Result<(), BackendError> {
     if !login_live() {
-        return Err(BackendError::Revoked);
+        return Err(release_login_revoked("before_commit", "login_child"));
     }
     commit()
 }
@@ -1049,7 +1064,7 @@ fn commit_session_frame(
 ) -> Result<(), BackendError> {
     desktop
         .with_live_session_effect(|_| console.commit_session_frame())
-        .map_err(|_| BackendError::Revoked)?
+        .map_err(|_| release_login_revoked("frame_commit", "session"))?
         .map_err(|_| BackendError::Unavailable)
 }
 

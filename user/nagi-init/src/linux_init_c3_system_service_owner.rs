@@ -4039,6 +4039,19 @@ fn poll_and_record_absence_until(
             }
             _ => None,
         };
+        // Retain the exact observed exit reason even if the subsequent
+        // durable journal transition rejects retirement.
+        #[cfg(nagi_release_build)]
+        if let Some(status) = exact_exit.filter(|_| {
+            observed_launch
+                .as_ref()
+                .is_some_and(|launch| launch.scope.service_id == "nagi.identity")
+        }) {
+            super::log_pid1_stderr(format_args!(
+                "nagi-init: release Identity exit code={:?} signal={:?}",
+                status.exit_code, status.signal
+            ));
+        }
         record_current_absent_after_reap(state, deadline, observed_launch.as_ref(), exact_exit)?;
     }
     result
