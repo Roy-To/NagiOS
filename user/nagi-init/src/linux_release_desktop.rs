@@ -1090,10 +1090,10 @@ fn commit_session_frame(
         return Ok(());
     }
 
-    // Stage the bounded frame and hide it while the exact C1 lease is held.
-    // The Bochs pan itself is synchronous and may wait, so it runs after this
-    // callback releases the lease. A second admission is required before the
-    // frame can become visible again.
+    // Stage the bounded frame and request blanking while the exact C1 lease is
+    // held. The synchronous Bochs pan can itself reactivate scanout, so it
+    // must wait until the final callback has revalidated both the C1 session
+    // and the C2 owner. Keep that validation, pan, and unblank in one effect.
     console.observe_desktop_display_phase("desktop_before_bochs_write_and_blank");
     desktop
         .with_live_session_effect(|_| {
@@ -1106,14 +1106,13 @@ fn commit_session_frame(
         .map_err(|_| release_login_revoked("frame_commit", "session"))??;
     console.observe_desktop_display_phase("desktop_after_bochs_blank");
 
-    console
-        .sync_bochs_session_frame()
-        .map_err(|_| BackendError::Unavailable)?;
-    console.observe_desktop_display_phase("desktop_after_bochs_pan_before_unblank");
-
     desktop
         .with_live_session_effect(|_| {
             commit_prepared_desktop_frame(owner_live, || {
+                console
+                    .sync_bochs_session_frame()
+                    .map_err(|_| BackendError::Unavailable)?;
+                console.observe_desktop_display_phase("desktop_after_bochs_pan_before_unblank");
                 console
                     .finish_bochs_session_frame()
                     .map_err(|_| BackendError::Unavailable)
@@ -1150,8 +1149,8 @@ fn present_frame(
             );
         }
     });
-    // Both the login owner and app surface must remain live before staging and
-    // after the outside-lease pan, before the Bochs frame can become visible.
+    // Both the login owner and app surface must remain live before staging
+    // and again immediately before the Bochs pan/unblank effect.
     let mut owners_live = || login_live() && surface_live();
     commit_session_frame(console, desktop, &mut owners_live)
 }
