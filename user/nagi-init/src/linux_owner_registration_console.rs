@@ -703,7 +703,7 @@ impl BootOwnerConsole {
     }
 
     #[cfg(nagi_release_build)]
-    pub(super) fn observe_desktop_frame_before_commit(&self, phase: &'static str) {
+    pub(super) fn observe_desktop_frame_before_commit(&mut self, phase: &'static str) {
         if self.desktop_display_drm_observation.is_none() {
             return;
         }
@@ -1431,6 +1431,12 @@ mod tests {
             },
             pixels: vec![0; width * height],
             frame_presented: Arc::new(AtomicBool::new(false)),
+            #[cfg(nagi_release_build)]
+            desktop_display_drm_observation: None,
+            #[cfg(nagi_release_build)]
+            desktop_visible_before_unblank: None,
+            #[cfg(nagi_release_build)]
+            desktop_vt_before_unblank: None,
         }
     }
 
