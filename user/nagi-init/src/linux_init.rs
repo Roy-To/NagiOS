@@ -75,6 +75,8 @@ mod bounded_package_reader;
 #[cfg(all(target_os = "linux", not(linux_dev_preview_smoke)))]
 #[path = "linux_boot_package_inputs.rs"]
 mod linux_boot_package_inputs;
+#[path = "linux_c1_runtime_admission_correlation.rs"]
+mod linux_c1_runtime_admission_correlation;
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
@@ -10555,6 +10557,8 @@ impl InitBackend for UnconnectedBackend {
                                     linux_task24_owner_co_location,
                                     feature = "desktop-login"
                                 ))]
+                                // Keep fallible login setup inside this closure so every
+                                // result reaches exact Identity retirement with the broker held.
                                 let login = (|| {
                                     let run =
                                         _login_run.as_ref().ok_or(BackendError::Unavailable)?;
@@ -10632,14 +10636,12 @@ impl InitBackend for UnconnectedBackend {
                             linux_task24_owner_co_location,
                             feature = "desktop-login"
                         ))]
-                        if let (Err(error), Some(handshakes)) =
-                            (&retirement, identity_handshakes.as_ref())
-                        {
+                        if let (Err(error), Some(_)) = (&retirement, &identity_handshakes) {
                             pid1_log!("nagi-init: startup failed ({error:?}); no service is ready");
                             // The quarantined child may still be alive. Keep its
                             // broker connection in the existing fail-closed wait.
                             wait_in_pid1(move || {
-                                let _retained = handshakes;
+                                let _retained = &identity_handshakes;
                                 wait_for_pid1_os_event();
                             });
                         }

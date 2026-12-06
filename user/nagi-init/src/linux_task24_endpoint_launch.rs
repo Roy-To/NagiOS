@@ -889,7 +889,8 @@ pub(super) type BootLoginIssuer<'boot> = C1InitialLoginAuthority<
 #[cfg(all(
     nagi_release_build,
     linux_task24_initial_login_runtime,
-    linux_boot_owner_registration
+    linux_boot_owner_registration,
+    feature = "system-service-readiness"
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_release_login(
