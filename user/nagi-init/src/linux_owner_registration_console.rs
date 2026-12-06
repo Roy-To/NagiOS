@@ -1,10 +1,10 @@
 //! PID 1's development first-run display and exclusive keyboard input.
 
 use super::select_development_keyboard;
-#[cfg(test)]
-use super::task24_display_clear::{clear_frame_with_fallback, CLEAR_FRAME_RETRIES};
 #[cfg(any(test, nagi_release_build))]
-use super::task24_display_clear::{ClearFrameOutcome, ClearFrameOutput};
+use super::task24_display_clear::{
+    clear_frame_with_fallback, ClearFrameOutcome, ClearFrameOutput, CLEAR_FRAME_RETRIES,
+};
 use crate::login_screen::{LinuxOwnerRegistration, LinuxRegistrationOutcome};
 use libnagi::credential::AccountRecord;
 use libnagi::{InputEvent, SURFACE_HEIGHT, SURFACE_WIDTH};
@@ -235,7 +235,7 @@ impl Framebuffer {
         Ok(())
     }
 
-    fn sync_bochs_scanout(&self) -> io::Result<()> {
+    fn sync_bochs_scanout(&mut self) -> io::Result<()> {
         if !self.bochs_drm_fbdev {
             return Ok(());
         }
@@ -246,9 +246,10 @@ impl Framebuffer {
         // inherited damage clips, so Bochs copies the full frame to VRAM
         // before the synchronous atomic commit returns. FBIOPAN_DISPLAY is
         // not a generic fbdev flush; keep this limited to the Bochs owner
-        // console and C1 session-frame paths. Session commits blank after
-        // their bounded row writes, call this synchronous ioctl outside the
-        // C1 lease, then reacquire that lease before unblanking.
+        // console and C1 session-frame paths. A session-frame caller must
+        // first revalidate its exact C1 lease and C2 owner, then call this
+        // during that same live effect immediately before unblanking because
+        // the pan itself can reactivate scanout.
         unsafe {
             if ioctl(self.device.as_raw_fd(), FBIOGET_VSCREENINFO, &mut variable) < 0 {
                 return Err(io::Error::last_os_error());
@@ -264,6 +265,10 @@ impl Framebuffer {
                 "unsupported Bochs fbdev pan state",
             ));
         }
+        // A successful pan may reactivate scanout. The fbdev blank cache is
+        // only a record of requested ioctl transitions, so force the next
+        // blank/unblank request to reach the device.
+        self.display_blanked = None;
         unsafe {
             if ioctl(self.device.as_raw_fd(), FBIOPAN_DISPLAY, &mut variable) < 0 {
                 return Err(io::Error::last_os_error());
@@ -303,8 +308,9 @@ impl Framebuffer {
     fn prepare_bochs_session_frame(&mut self, pixels: &[u32]) -> io::Result<()> {
         self.clear_next_row = 0;
         self.write_bounded_frame(pixels)?;
-        // Keep the frame hidden before the synchronous pan runs outside the
-        // C1 lease. A late pan can update scanout, but cannot reveal pixels.
+        // Request that the staged frame stay hidden until the final live
+        // session effect has revalidated its C1 lease and C2 owner. The pan
+        // itself may reactivate scanout.
         self.set_display_blanked(true)
     }
 
@@ -404,10 +410,44 @@ impl Framebuffer {
     #[cfg(any(test, nagi_release_build))]
     fn clear_frame_with_fallback(&mut self, pixels: &[u32]) -> io::Result<ClearFrameOutcome> {
         let mut next_row = self.clear_next_row;
-        let result =
-            super::task24_display_clear::clear_frame_with_fallback(self, pixels, &mut next_row);
+        let result = if self.bochs_drm_fbdev {
+            self.clear_bochs_frame_until_scanout(pixels, &mut next_row)
+        } else {
+            clear_frame_with_fallback(self, pixels, &mut next_row)
+        };
         self.clear_next_row = next_row;
         result
+    }
+
+    #[cfg(any(test, nagi_release_build))]
+    fn clear_bochs_frame_until_scanout(
+        &mut self,
+        pixels: &[u32],
+        next_row: &mut usize,
+    ) -> io::Result<ClearFrameOutcome> {
+        // Do not trust a cached blank request after a pan or a failed device
+        // transition. Bochs cleanup succeeds only after every neutral row is
+        // written and the synchronous pan has committed that full frame.
+        self.display_blanked = None;
+        let mut last_error = self.set_display_blanked(true).err();
+        for _ in 0..CLEAR_FRAME_RETRIES {
+            match self.write_bounded_clear_frame(pixels, next_row) {
+                Ok(()) => match self.sync_bochs_scanout() {
+                    Ok(()) => {
+                        *next_row = 0;
+                        return Ok(ClearFrameOutcome::NeutralFrameWritten);
+                    }
+                    Err(error) => last_error = Some(error),
+                },
+                Err(error) => last_error = Some(error),
+            }
+
+            // Force a fresh request on each retry. Blank success alone is
+            // never treated as evidence that this expired surface is clear.
+            self.display_blanked = None;
+            let _ = self.set_display_blanked(true);
+        }
+        Err(last_error.unwrap_or_else(|| io::Error::other("Bochs neutral frame was not committed")))
     }
 
     fn write_rows(
