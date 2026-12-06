@@ -89,7 +89,10 @@ pub(super) fn run(
     let mut model = ShellModel::new(locale);
     let mut children = AppLifecycle::new(LinuxProcessOs);
     let mut placement_id = 1u64;
-    render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?;
+    console.begin_desktop_display_observation();
+    let initial_frame = render_desktop_if_login_live(console, &desktop, &model, &mut login_live);
+    console.finish_desktop_display_observation(initial_frame.is_ok());
+    initial_frame?;
     eprintln!("nagi-init: release Desktop initial frame committed");
     loop {
         check_desktop_liveness(boot, &mut login_live, "before_input")?;
@@ -1045,6 +1048,7 @@ fn render_desktop_if_login_live(
         return Err(release_login_revoked("before_render", "login_child"));
     }
     console.prepare_session_frame(|painter| model.render(painter));
+    console.observe_desktop_frame_before_commit("desktop_before_initial_frame_commit");
     if !login_live() {
         return Err(release_login_revoked("before_commit", "login_child"));
     }
@@ -1072,7 +1076,8 @@ fn commit_session_frame(
     owner_live: &mut impl FnMut() -> bool,
 ) -> Result<(), BackendError> {
     if !console.uses_bochs_session_pan() {
-        return desktop
+        console.observe_desktop_display_phase("desktop_before_nonbochs_frame_commit");
+        desktop
             .with_live_session_effect(|_| {
                 commit_prepared_desktop_frame(owner_live, || {
                     console
@@ -1080,13 +1085,16 @@ fn commit_session_frame(
                         .map_err(|_| BackendError::Unavailable)
                 })
             })
-            .map_err(|_| release_login_revoked("frame_commit", "session"))?;
+            .map_err(|_| release_login_revoked("frame_commit", "session"))??;
+        console.observe_desktop_display_phase("desktop_after_nonbochs_frame_commit");
+        return Ok(());
     }
 
     // Stage the bounded frame and hide it while the exact C1 lease is held.
     // The Bochs pan itself is synchronous and may wait, so it runs after this
     // callback releases the lease. A second admission is required before the
     // frame can become visible again.
+    console.observe_desktop_display_phase("desktop_before_bochs_write_and_blank");
     desktop
         .with_live_session_effect(|_| {
             commit_prepared_desktop_frame(owner_live, || {
@@ -1096,10 +1104,12 @@ fn commit_session_frame(
             })
         })
         .map_err(|_| release_login_revoked("frame_commit", "session"))??;
+    console.observe_desktop_display_phase("desktop_after_bochs_blank");
 
     console
         .sync_bochs_session_frame()
         .map_err(|_| BackendError::Unavailable)?;
+    console.observe_desktop_display_phase("desktop_after_bochs_pan_before_unblank");
 
     desktop
         .with_live_session_effect(|_| {
@@ -1109,7 +1119,9 @@ fn commit_session_frame(
                     .map_err(|_| BackendError::Unavailable)
             })
         })
-        .map_err(|_| release_login_revoked("frame_commit", "session"))?
+        .map_err(|_| release_login_revoked("frame_commit", "session"))??;
+    console.observe_desktop_display_phase("desktop_after_bochs_unblank");
+    Ok(())
 }
 
 fn present_frame(

@@ -132,6 +132,14 @@ impl RegistrationDrmObservation {
     }
 
     pub(super) fn report(&self, stage: u8) {
+        self.report_stage(stage);
+    }
+
+    pub(super) fn report_label(&self, stage: &'static str) {
+        self.report_stage(stage);
+    }
+
+    fn report_stage(&self, stage: impl std::fmt::Display) {
         let counts = std::array::from_fn::<_, 3, _>(|i| {
             if online_cpus() != self.cpus {
                 return None;
