@@ -343,20 +343,24 @@ impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
             receipt,
             ..
         } = self;
+        let boot_scope = boot.recovery_scope();
         let screen = crate::login_screen::selected_data_owner_registration(
             verifier,
             pre_login_locale(verifier),
             |account_name| {
                 let admission = identity
-                    .enter_system_service_runtime_admission(handoff, boot.recovery_scope())
+                    .enter_system_service_runtime_admission(handoff, boot_scope)
                     .inspect_err(|_| {
                         super::super::log_pid1_stderr(format_args!(
                             "{label} stage=c1-admission"
                         ));
                     })
                     .map_err(|_| io::Error::other("owner registration admission denied"))?;
-                let scope = admission.scope();
-                let claim = correlated_c3_claim(boot, scope, admission.operation_identity())
+                let claim = registration_c3_claim(
+                    boot_scope,
+                    admission.scope(),
+                    admission.operation_identity(),
+                )
                     .inspect_err(|_| {
                         super::super::log_pid1_stderr(format_args!(
                             "{label} stage=c1-c3-correlation"
@@ -365,7 +369,7 @@ impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
                 let (binding, current_receipt) = boot
                     .owner
                     .c3
-                    .with_durable_live_continuation_gate(scope, &boot.proof, claim, || {
+                    .with_durable_live_continuation_gate(boot_scope, &boot.proof, claim, || {
                         nagi_identity_session::provision_c1_linux_first_owner_binding_with_runtime_admission(
                             identity,
                             principal,
@@ -386,7 +390,7 @@ impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
                             error.kind()
                         ));
                     })?;
-                require_correlated_live_receipt(scope, claim, &current_receipt).inspect_err(
+                require_correlated_live_receipt(boot_scope, claim, &current_receipt).inspect_err(
                     |_| {
                         super::super::log_pid1_stderr(format_args!(
                             "{label} stage=c3-receipt"
@@ -1673,9 +1677,37 @@ fn correlated_c3_claim(
     scope: &dyn SystemServiceRecoveryAdmissionScope,
     operation: C1RecoveryOperationIdentity,
 ) -> io::Result<C1RecoveryOperationCorrelation> {
-    if !std::ptr::eq(scope, boot.recovery_scope())
-        || operation.binding_digest() != scope.binding_digest()
-    {
+    if !std::ptr::eq(scope, boot.recovery_scope()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "C1 operation does not match the boot admission",
+        ));
+    }
+    claim_for_admitted_scope(scope, operation)
+}
+
+#[cfg(all(linux_boot_owner_registration, feature = "desktop-login"))]
+fn registration_c3_claim(
+    boot_scope: &dyn SystemServiceRecoveryAdmissionScope,
+    admitted_scope: &dyn SystemServiceRecoveryAdmissionScope,
+    operation: C1RecoveryOperationIdentity,
+) -> io::Result<C1RecoveryOperationCorrelation> {
+    // A stable scope object may have different vtable metadata across codegen
+    // units. Require its address and the C1 operation's binding.
+    if !std::ptr::addr_eq(admitted_scope, boot_scope) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "C1 registration scope does not match the boot admission",
+        ));
+    }
+    claim_for_admitted_scope(boot_scope, operation)
+}
+
+fn claim_for_admitted_scope(
+    scope: &dyn SystemServiceRecoveryAdmissionScope,
+    operation: C1RecoveryOperationIdentity,
+) -> io::Result<C1RecoveryOperationCorrelation> {
+    if operation.binding_digest() != scope.binding_digest() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "C1 operation does not match the boot admission",

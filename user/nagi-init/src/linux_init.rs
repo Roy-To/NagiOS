@@ -10555,6 +10555,8 @@ impl InitBackend for UnconnectedBackend {
                                     linux_task24_owner_co_location,
                                     feature = "desktop-login"
                                 ))]
+                                // Keep fallible login setup inside this closure so every
+                                // result reaches exact Identity retirement with the broker held.
                                 let login = (|| {
                                     let run =
                                         _login_run.as_ref().ok_or(BackendError::Unavailable)?;
@@ -10632,14 +10634,12 @@ impl InitBackend for UnconnectedBackend {
                             linux_task24_owner_co_location,
                             feature = "desktop-login"
                         ))]
-                        if let (Err(error), Some(handshakes)) =
-                            (&retirement, identity_handshakes.as_ref())
-                        {
+                        if let Err(error) = &retirement {
                             pid1_log!("nagi-init: startup failed ({error:?}); no service is ready");
                             // The quarantined child may still be alive. Keep its
                             // broker connection in the existing fail-closed wait.
                             wait_in_pid1(move || {
-                                let _retained = handshakes;
+                                let _retained = &identity_handshakes;
                                 wait_for_pid1_os_event();
                             });
                         }
