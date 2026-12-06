@@ -75,6 +75,8 @@ mod bounded_package_reader;
 #[cfg(all(target_os = "linux", not(linux_dev_preview_smoke)))]
 #[path = "linux_boot_package_inputs.rs"]
 mod linux_boot_package_inputs;
+#[path = "linux_c1_runtime_admission_correlation.rs"]
+mod linux_c1_runtime_admission_correlation;
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",

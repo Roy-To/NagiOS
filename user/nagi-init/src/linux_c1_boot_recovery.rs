@@ -1,3 +1,6 @@
+use super::super::linux_c1_runtime_admission_correlation::{
+    from_scope_operation, with_c3_gate, C1RuntimeAdmissionC3Correlation,
+};
 use super::super::linux_init_c3_slot_journal::{
     C3DurableNormalExitReceipt, C3DurableSlotReceipt, C3SlotState, PriorBootClear,
     PriorBootClearedReceipt,
@@ -22,9 +25,10 @@ use nagi_identity_session::{
     c1_linux_boot_identity_service_from_store, C1LinuxBootIdentityService,
     C1PreviousBootTerminalGate, C1PreviousLaunchTerminalGate, C1RecoveryOperationIdentity,
     C1SystemServiceRecoveryEffectGate, C1SystemServiceRecoveryReceiptAdapter,
-    C1SystemServiceRuntimeHandoff, C1VerifiedBootSystemServicePrincipal, Clock,
-    GuestProfileCleaner, IdentityAuthorizer, IdentityError, IdentityEventSink, IdentityIdSource,
-    IdentityService, LinuxIdentitySnapshotStore, RecoveryEffectGateError,
+    C1SystemServiceRuntimeAdmission, C1SystemServiceRuntimeHandoff,
+    C1VerifiedBootSystemServicePrincipal, Clock, GuestProfileCleaner, IdentityAuthorizer,
+    IdentityError, IdentityEventSink, IdentityIdSource, IdentityService,
+    LinuxIdentitySnapshotStore, RecoveryEffectGateError,
 };
 #[cfg(any(
     all(linux_task24_initial_login_runtime, not(nagi_release_build)),
@@ -254,20 +258,26 @@ impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
             .identity
             .enter_system_service_runtime_admission(&self.handoff, self.boot.recovery_scope())
             .map_err(BootIdentityRecoveryError::Recovery)?;
-        let scope = admission.scope();
-        let claim = correlated_c3_claim(self.boot, scope, admission.operation_identity())
+        let correlation = c1_runtime_admission_c3_correlation(&admission)
             .map_err(BootIdentityRecoveryError::LiveEffect)?;
-        let ((), receipt) = self
-            .boot
-            .owner
-            .c3
-            .with_durable_live_continuation_gate(scope, &self.boot.proof, claim, || {
+        let ((), receipt) = with_c3_gate(
+            correlation,
+            |scope, claim, effect| {
+                self.boot.owner.c3.with_durable_live_continuation_gate(
+                    scope,
+                    &self.boot.proof,
+                    claim,
+                    effect,
+                )
+            },
+            || {
                 self.identity
                     .validate_system_service_runtime_handoff(&self.handoff)
                     .map_err(|error| io::Error::other(format!("{error:?}")))
-            })
-            .map_err(BootIdentityRecoveryError::LiveEffect)?;
-        require_correlated_live_receipt(scope, claim, &receipt)
+            },
+        )
+        .map_err(BootIdentityRecoveryError::LiveEffect)?;
+        require_correlated_live_receipt(correlation.scope, correlation.claim, &receipt)
             .map_err(BootIdentityRecoveryError::LiveEffect)?;
         self.receipt = receipt;
         drop(admission);
@@ -356,18 +366,22 @@ impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
                         ));
                     })
                     .map_err(|_| io::Error::other("owner registration admission denied"))?;
-                let admitted_scope = admission.scope();
-                let claim =
-                    registration_c3_claim(boot_scope, admitted_scope, admission.operation_identity())
-                    .inspect_err(|_| {
-                        super::super::log_pid1_stderr(format_args!(
-                            "{label} stage=c1-c3-correlation"
-                        ));
-                    })?;
-                let (binding, current_receipt) = boot
-                    .owner
-                    .c3
-                    .with_durable_live_continuation_gate(admitted_scope, &boot.proof, claim, || {
+                let correlation = c1_runtime_admission_c3_correlation(&admission).inspect_err(|_| {
+                    super::super::log_pid1_stderr(format_args!(
+                        "{label} stage=c1-c3-correlation"
+                    ));
+                })?;
+                let (binding, current_receipt) = with_c3_gate(
+                    correlation,
+                    |scope, claim, effect| {
+                        boot.owner.c3.with_durable_live_continuation_gate(
+                            scope,
+                            &boot.proof,
+                            claim,
+                            effect,
+                        )
+                    },
+                    || {
                         nagi_identity_session::provision_c1_linux_first_owner_binding_with_runtime_admission(
                             identity,
                             principal,
@@ -381,13 +395,16 @@ impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
                             ));
                         })
                         .map_err(|_| io::Error::other("C1 owner provisioning denied"))
-                    })
+                    },
+                )
                     .inspect_err(|error| {
                         super::super::log_pid1_stderr(format_args!(
                             "{label} stage=c3-continuation kind={}",
                             error.kind()
                         ));
                     })?;
+                let admitted_scope = correlation.scope;
+                let claim = correlation.claim;
                 require_correlated_live_receipt(admitted_scope, claim, &current_receipt).inspect_err(
                     |_| {
                         super::super::log_pid1_stderr(format_args!(
@@ -1248,16 +1265,22 @@ where
             .identity
             .enter_runtime_admission(self.boot.recovery_scope())
             .map_err(BootIdentityRecoveryError::Recovery)?;
-        let scope = admission.scope();
-        let claim = correlated_c3_claim(self.boot, scope, admission.operation_identity())
+        let correlation = c1_runtime_admission_c3_correlation(&admission)
             .map_err(BootIdentityRecoveryError::LiveEffect)?;
-        let (result, receipt) = self
-            .boot
-            .owner
-            .c3
-            .with_durable_live_continuation_gate(scope, &self.boot.proof, claim, effect)
-            .map_err(BootIdentityRecoveryError::LiveEffect)?;
-        require_correlated_live_receipt(scope, claim, &receipt)
+        let (result, receipt) = with_c3_gate(
+            correlation,
+            |scope, claim, effect| {
+                self.boot.owner.c3.with_durable_live_continuation_gate(
+                    scope,
+                    &self.boot.proof,
+                    claim,
+                    effect,
+                )
+            },
+            effect,
+        )
+        .map_err(BootIdentityRecoveryError::LiveEffect)?;
+        require_correlated_live_receipt(correlation.scope, correlation.claim, &receipt)
             .map_err(BootIdentityRecoveryError::LiveEffect)?;
         self.receipt = receipt;
         drop(admission);
@@ -1684,37 +1707,27 @@ fn correlated_c3_claim(
     claim_for_admitted_scope(scope, operation)
 }
 
-#[cfg(all(linux_boot_owner_registration, feature = "desktop-login"))]
-fn registration_c3_claim(
-    boot_scope: &dyn SystemServiceRecoveryAdmissionScope,
-    admitted_scope: &dyn SystemServiceRecoveryAdmissionScope,
-    operation: C1RecoveryOperationIdentity,
-) -> io::Result<C1RecoveryOperationCorrelation> {
-    // A stable scope object may have different vtable metadata across codegen
-    // units. Require its address and the C1 operation's binding.
-    if !std::ptr::addr_eq(admitted_scope, boot_scope) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "C1 registration scope does not match the boot admission",
-        ));
-    }
-    claim_for_admitted_scope(boot_scope, operation)
+fn c1_runtime_admission_c3_correlation<'admission>(
+    admission: &'admission C1SystemServiceRuntimeAdmission<'_>,
+) -> io::Result<C1RuntimeAdmissionC3Correlation<'admission>> {
+    // The non-clone C1 admission already binds the handoff to this scope.
+    // Keep both correlated values together so the C3 gate cannot be called
+    // with the admission's operation and a separately selected scope. C3
+    // still validates its own proof, durable Live row, and exact receipt.
+    let operation = admission.operation_identity();
+    from_scope_operation(
+        admission.scope(),
+        operation.operation_id(),
+        *operation.binding_digest(),
+    )
 }
 
 fn claim_for_admitted_scope(
     scope: &dyn SystemServiceRecoveryAdmissionScope,
     operation: C1RecoveryOperationIdentity,
 ) -> io::Result<C1RecoveryOperationCorrelation> {
-    if operation.binding_digest() != scope.binding_digest() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "C1 operation does not match the boot admission",
-        ));
-    }
-    Ok(C1RecoveryOperationCorrelation::new(
-        operation.operation_id(),
-        *operation.binding_digest(),
-    ))
+    from_scope_operation(scope, operation.operation_id(), *operation.binding_digest())
+        .map(|correlation| correlation.claim)
 }
 
 fn require_correlated_live_receipt(
