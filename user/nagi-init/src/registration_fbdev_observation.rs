@@ -130,7 +130,7 @@ fn current_virtual_console_state() -> (String, String) {
         return ("unavailable".into(), "unavailable".into());
     };
     let mut state = VirtualTerminalState::default();
-    if unsafe { libc::ioctl(terminal_switch.as_raw_fd(), VT_GETSTATE, &mut state) } < 0
+    if unsafe { libc::ioctl(terminal_switch.as_raw_fd(), VT_GETSTATE as _, &mut state) } < 0
         || !(1..=63).contains(&state.active)
     {
         return ("unavailable".into(), "unavailable".into());
@@ -142,11 +142,18 @@ fn current_virtual_console_state() -> (String, String) {
         return (active, "unavailable".into());
     };
     let mut mode = -1i32;
-    if unsafe { libc::ioctl(terminal.as_raw_fd(), KDGETMODE, &mut mode) } < 0 {
+    if unsafe { libc::ioctl(terminal.as_raw_fd(), KDGETMODE as _, &mut mode) } < 0 {
         return (active, "unavailable".into());
     }
     let mut after_state = VirtualTerminalState::default();
-    if unsafe { libc::ioctl(terminal_switch.as_raw_fd(), VT_GETSTATE, &mut after_state) } < 0 {
+    if unsafe {
+        libc::ioctl(
+            terminal_switch.as_raw_fd(),
+            VT_GETSTATE as _,
+            &mut after_state,
+        )
+    } < 0
+    {
         return (active, "unavailable".into());
     }
     if after_state.active != state.active {
