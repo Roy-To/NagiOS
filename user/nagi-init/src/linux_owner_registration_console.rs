@@ -599,6 +599,13 @@ pub(super) struct BootOwnerConsole {
     framebuffer: Framebuffer,
     pixels: Vec<u32>,
     frame_presented: Arc<AtomicBool>,
+    #[cfg(nagi_release_build)]
+    desktop_display_drm_observation:
+        Option<registration_drm_observation::RegistrationDrmObservation>,
+    #[cfg(nagi_release_build)]
+    desktop_visible_before_unblank: Option<String>,
+    #[cfg(nagi_release_build)]
+    desktop_vt_before_unblank: Option<(String, String)>,
 }
 
 impl BootOwnerConsole {
@@ -640,6 +647,12 @@ impl BootOwnerConsole {
             framebuffer: Framebuffer::open()?,
             pixels: vec![0; (SURFACE_WIDTH * SURFACE_HEIGHT) as usize],
             frame_presented: Arc::new(AtomicBool::new(false)),
+            #[cfg(nagi_release_build)]
+            desktop_display_drm_observation: None,
+            #[cfg(nagi_release_build)]
+            desktop_visible_before_unblank: None,
+            #[cfg(nagi_release_build)]
+            desktop_vt_before_unblank: None,
         })
     }
 
@@ -667,7 +680,7 @@ impl BootOwnerConsole {
         self.frame_presented.store(true, Ordering::Release);
         #[cfg(nagi_release_build)]
         if let Some(phase) = observation {
-            registration_fbdev_observation::after_present(&self.framebuffer, phase);
+            let _ = registration_fbdev_observation::after_present(&self.framebuffer, phase);
         }
         Ok(())
     }
@@ -678,6 +691,66 @@ impl BootOwnerConsole {
         render: impl FnOnce(&mut crate::ui::Painter<'_>),
     ) {
         render(&mut crate::ui::Painter::new(&mut self.pixels));
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(super) fn begin_desktop_display_observation(&mut self) {
+        self.desktop_display_drm_observation =
+            Some(registration_drm_observation::RegistrationDrmObservation::start());
+        self.desktop_visible_before_unblank = None;
+        self.desktop_vt_before_unblank = None;
+        self.observe_desktop_display_phase("desktop_before_initial_frame");
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(super) fn observe_desktop_frame_before_commit(&mut self, phase: &'static str) {
+        if self.desktop_display_drm_observation.is_none() {
+            return;
+        }
+        registration_fbdev_observation::before_present(&self.framebuffer, &self.pixels, phase);
+        self.observe_desktop_display_phase(phase);
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(super) fn observe_desktop_display_phase(&mut self, phase: &'static str) {
+        let Some(drm) = &self.desktop_display_drm_observation else {
+            return;
+        };
+        let visible = registration_fbdev_observation::after_present(&self.framebuffer, phase);
+        let (active_vt, vt_mode) =
+            registration_fbdev_observation::report_virtual_console_state(phase);
+        drm.report_label(phase);
+        if phase == "desktop_after_bochs_pan_before_unblank" {
+            self.desktop_visible_before_unblank = visible;
+            self.desktop_vt_before_unblank = Some((active_vt, vt_mode));
+        } else if phase == "desktop_after_bochs_unblank" {
+            let region_changed = match (&self.desktop_visible_before_unblank, &visible) {
+                (Some(before), Some(after)) if before == after => "no",
+                (Some(_), Some(_)) => "yes",
+                _ => "unavailable",
+            };
+            let (active_vt_before, vt_mode_before) = self
+                .desktop_vt_before_unblank
+                .as_ref()
+                .map(|(active, mode)| (active.as_str(), mode.as_str()))
+                .unwrap_or(("unavailable", "unavailable"));
+            super::log_pid1_stderr(format_args!(
+                "NAGI_LINUX_DESKTOP_UNBLANK_COMPARE region_hash_changed={region_changed} active_vt_before={active_vt_before} vt_mode_before={vt_mode_before} active_vt_after={active_vt} vt_mode_after={vt_mode}"
+            ));
+        }
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(super) fn finish_desktop_display_observation(&mut self, committed: bool) {
+        let phase = if committed {
+            "desktop_after_initial_frame_commit"
+        } else {
+            "desktop_initial_frame_commit_not_completed"
+        };
+        self.observe_desktop_display_phase(phase);
+        self.desktop_display_drm_observation = None;
+        self.desktop_visible_before_unblank = None;
+        self.desktop_vt_before_unblank = None;
     }
 
     #[cfg(nagi_release_build)]
@@ -1358,6 +1431,12 @@ mod tests {
             },
             pixels: vec![0; width * height],
             frame_presented: Arc::new(AtomicBool::new(false)),
+            #[cfg(nagi_release_build)]
+            desktop_display_drm_observation: None,
+            #[cfg(nagi_release_build)]
+            desktop_visible_before_unblank: None,
+            #[cfg(nagi_release_build)]
+            desktop_vt_before_unblank: None,
         }
     }
 
