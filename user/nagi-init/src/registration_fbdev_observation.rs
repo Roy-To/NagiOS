@@ -145,6 +145,16 @@ fn current_virtual_console_state() -> (String, String) {
     if unsafe { libc::ioctl(terminal.as_raw_fd(), KDGETMODE, &mut mode) } < 0 {
         return (active, "unavailable".into());
     }
+    let mut after_state = VirtualTerminalState::default();
+    if unsafe { libc::ioctl(terminal_switch.as_raw_fd(), VT_GETSTATE, &mut after_state) } < 0 {
+        return (active, "unavailable".into());
+    }
+    if after_state.active != state.active {
+        return (
+            format!("{}->{}", state.active, after_state.active),
+            "changed_during_sample".into(),
+        );
+    }
     let mode = match mode {
         0 => "text",
         1 => "graphics",
