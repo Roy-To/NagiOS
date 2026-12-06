@@ -26,6 +26,9 @@ mod registration_drm_observation;
 #[cfg(any(test, nagi_release_build))]
 #[path = "registration_fbdev_observation.rs"]
 mod registration_fbdev_observation;
+#[cfg(any(test, nagi_release_build))]
+#[path = "registration_vt_mode.rs"]
+mod registration_vt_mode;
 #[cfg(linux_task24_initial_login_runtime)]
 use std::{os::unix::net::UnixStream, time::Instant};
 
@@ -626,6 +629,10 @@ impl std::fmt::Display for KeyboardEventsLost {
 impl std::error::Error for KeyboardEventsLost {}
 
 pub(super) struct BootOwnerConsole {
+    // Drop this first so the prior VT mode is restored while the framebuffer
+    // and the other owner-console resources are still retained.
+    #[cfg(nagi_release_build)]
+    _display_vt_mode: Option<registration_vt_mode::DisplayVtModeLease>,
     #[cfg(all(
         linux_task24_owner_co_location,
         linux_task24_initial_login_runtime,
@@ -645,7 +652,7 @@ pub(super) struct BootOwnerConsole {
     #[cfg(nagi_release_build)]
     desktop_visible_before_unblank: Option<String>,
     #[cfg(nagi_release_build)]
-    desktop_vt_before_unblank: Option<(String, String)>,
+    desktop_vt_before_unblank: Option<(String, String, String)>,
 }
 
 impl BootOwnerConsole {
@@ -673,7 +680,13 @@ impl BootOwnerConsole {
                 (result == 0)
                     .then(|| crate::task24_notes_performance::monotonic_ns().unwrap_or(before))
             });
+        let framebuffer = Framebuffer::open()?;
+        let pixels = vec![0; (SURFACE_WIDTH * SURFACE_HEIGHT) as usize];
+        #[cfg(nagi_release_build)]
+        let display_vt_mode = Some(registration_vt_mode::DisplayVtModeLease::enter_graphics()?);
         Ok(Self {
+            #[cfg(nagi_release_build)]
+            _display_vt_mode: display_vt_mode,
             #[cfg(all(
                 linux_task24_owner_co_location,
                 linux_task24_initial_login_runtime,
@@ -684,8 +697,8 @@ impl BootOwnerConsole {
             keyboard_clock_ready_ns,
             keyboard,
             discard_until_sync_report: false,
-            framebuffer: Framebuffer::open()?,
-            pixels: vec![0; (SURFACE_WIDTH * SURFACE_HEIGHT) as usize],
+            framebuffer,
+            pixels,
             frame_presented: Arc::new(AtomicBool::new(false)),
             #[cfg(nagi_release_build)]
             desktop_display_drm_observation: None,
@@ -757,25 +770,25 @@ impl BootOwnerConsole {
             return;
         };
         let visible = registration_fbdev_observation::after_present(&self.framebuffer, phase);
-        let (active_vt, vt_mode) =
+        let (active_vt, vt_mode, fbcon_bind) =
             registration_fbdev_observation::report_virtual_console_state(phase);
         drm.report_label(phase);
         if phase == "desktop_after_bochs_pan_before_unblank" {
             self.desktop_visible_before_unblank = visible;
-            self.desktop_vt_before_unblank = Some((active_vt, vt_mode));
+            self.desktop_vt_before_unblank = Some((active_vt, vt_mode, fbcon_bind));
         } else if phase == "desktop_after_bochs_unblank" {
             let region_changed = match (&self.desktop_visible_before_unblank, &visible) {
                 (Some(before), Some(after)) if before == after => "no",
                 (Some(_), Some(_)) => "yes",
                 _ => "unavailable",
             };
-            let (active_vt_before, vt_mode_before) = self
+            let (active_vt_before, vt_mode_before, fbcon_bind_before) = self
                 .desktop_vt_before_unblank
                 .as_ref()
-                .map(|(active, mode)| (active.as_str(), mode.as_str()))
-                .unwrap_or(("unavailable", "unavailable"));
+                .map(|(active, mode, bind)| (active.as_str(), mode.as_str(), bind.as_str()))
+                .unwrap_or(("unavailable", "unavailable", "unavailable"));
             super::log_pid1_stderr(format_args!(
-                "NAGI_LINUX_DESKTOP_UNBLANK_COMPARE region_hash_changed={region_changed} active_vt_before={active_vt_before} vt_mode_before={vt_mode_before} active_vt_after={active_vt} vt_mode_after={vt_mode}"
+                "NAGI_LINUX_DESKTOP_UNBLANK_COMPARE region_hash_changed={region_changed} active_vt_before={active_vt_before} vt_mode_before={vt_mode_before} fbcon_bind_before={fbcon_bind_before} active_vt_after={active_vt} vt_mode_after={vt_mode} fbcon_bind_after={fbcon_bind}"
             ));
         }
     }
@@ -1449,6 +1462,8 @@ mod tests {
         let width = SURFACE_WIDTH as usize;
         let height = SURFACE_HEIGHT as usize;
         BootOwnerConsole {
+            #[cfg(nagi_release_build)]
+            _display_vt_mode: None,
             #[cfg(all(
                 linux_task24_owner_co_location,
                 linux_task24_initial_login_runtime,
