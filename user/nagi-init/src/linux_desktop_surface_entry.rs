@@ -101,8 +101,11 @@ impl C2DesktopSession {
         &self.issued
     }
 
-    /// Admit one bounded C1-protected Desktop effect on the current thread.
-    /// Do not spawn/join a worker or call a C1 lifecycle API from `effect`.
+    /// Admit one C1-protected Desktop effect on the current thread. Frame-row
+    /// writes are deadline-bounded. Bochs pan ioctls run between lease effects:
+    /// the display is blanked before pan, and the lease is reacquired before
+    /// unblanking so a revoked Session cannot expose a late frame. Do not
+    /// spawn/join a worker or call a C1 lifecycle API from `effect`.
     pub(crate) fn with_live_session_effect<T>(
         &self,
         effect: impl FnOnce(&C1IssuedInteractiveSession) -> T,

@@ -245,8 +245,10 @@ impl Framebuffer {
         // damage work. Its same-offset pan commits the current plane with no
         // inherited damage clips, so Bochs copies the full frame to VRAM
         // before the synchronous atomic commit returns. FBIOPAN_DISPLAY is
-        // not a generic fbdev flush; keep this limited to the pre-session
-        // owner/login console. The bounded C1 session-frame path is separate.
+        // not a generic fbdev flush; keep this limited to the Bochs owner
+        // console and C1 session-frame paths. Session commits blank after
+        // their bounded row writes, call this synchronous ioctl outside the
+        // C1 lease, then reacquire that lease before unblanking.
         unsafe {
             if ioctl(self.device.as_raw_fd(), FBIOGET_VSCREENINFO, &mut variable) < 0 {
                 return Err(io::Error::last_os_error());
@@ -298,11 +300,33 @@ impl Framebuffer {
     }
 
     #[cfg(nagi_release_build)]
-    fn present_session_frame(&mut self, pixels: &[u32]) -> io::Result<()> {
+    fn prepare_bochs_session_frame(&mut self, pixels: &[u32]) -> io::Result<()> {
         self.clear_next_row = 0;
         self.write_bounded_frame(pixels)?;
-        // The full frame is committed before a previously blanked display is
-        // made visible again.
+        // Keep the frame hidden before the synchronous pan runs outside the
+        // C1 lease. A late pan can update scanout, but cannot reveal pixels.
+        self.set_display_blanked(true)
+    }
+
+    #[cfg(nagi_release_build)]
+    fn sync_bochs_session_frame(&mut self) -> io::Result<()> {
+        if !self.bochs_drm_fbdev {
+            return Ok(());
+        }
+        if let Err(error) = self.sync_bochs_scanout() {
+            let _ = self.set_display_blanked(true);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[cfg(nagi_release_build)]
+    fn commit_nonbochs_session_frame(&mut self, pixels: &[u32]) -> io::Result<()> {
+        debug_assert!(!self.bochs_drm_fbdev);
+        self.clear_next_row = 0;
+        self.write_bounded_frame(pixels)?;
+        // Non-Bochs fbdev retains its existing write-then-unblank path inside
+        // the single C1 live-session effect.
         self.unblank_display()
     }
 
@@ -657,10 +681,33 @@ impl BootOwnerConsole {
     }
 
     #[cfg(nagi_release_build)]
-    pub(super) fn commit_session_frame(&mut self) -> io::Result<()> {
+    pub(super) fn uses_bochs_session_pan(&self) -> bool {
+        self.framebuffer.bochs_drm_fbdev
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(super) fn prepare_bochs_session_frame(&mut self) -> io::Result<()> {
         self.frame_presented.store(false, Ordering::Release);
-        self.framebuffer.clear_next_row = 0;
-        self.framebuffer.present_session_frame(&self.pixels)?;
+        self.framebuffer.prepare_bochs_session_frame(&self.pixels)
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(super) fn sync_bochs_session_frame(&mut self) -> io::Result<()> {
+        self.framebuffer.sync_bochs_session_frame()
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(super) fn finish_bochs_session_frame(&mut self) -> io::Result<()> {
+        self.framebuffer.unblank_display()?;
+        self.frame_presented.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(super) fn commit_nonbochs_session_frame(&mut self) -> io::Result<()> {
+        self.frame_presented.store(false, Ordering::Release);
+        self.framebuffer
+            .commit_nonbochs_session_frame(&self.pixels)?;
         self.frame_presented.store(true, Ordering::Release);
         Ok(())
     }
