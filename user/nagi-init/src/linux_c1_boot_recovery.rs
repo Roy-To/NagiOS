@@ -356,11 +356,9 @@ impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
                         ));
                     })
                     .map_err(|_| io::Error::other("owner registration admission denied"))?;
-                let claim = registration_c3_claim(
-                    boot_scope,
-                    admission.scope(),
-                    admission.operation_identity(),
-                )
+                let admitted_scope = admission.scope();
+                let claim =
+                    registration_c3_claim(boot_scope, admitted_scope, admission.operation_identity())
                     .inspect_err(|_| {
                         super::super::log_pid1_stderr(format_args!(
                             "{label} stage=c1-c3-correlation"
@@ -369,7 +367,7 @@ impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
                 let (binding, current_receipt) = boot
                     .owner
                     .c3
-                    .with_durable_live_continuation_gate(boot_scope, &boot.proof, claim, || {
+                    .with_durable_live_continuation_gate(admitted_scope, &boot.proof, claim, || {
                         nagi_identity_session::provision_c1_linux_first_owner_binding_with_runtime_admission(
                             identity,
                             principal,
@@ -390,7 +388,7 @@ impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
                             error.kind()
                         ));
                     })?;
-                require_correlated_live_receipt(boot_scope, claim, &current_receipt).inspect_err(
+                require_correlated_live_receipt(admitted_scope, claim, &current_receipt).inspect_err(
                     |_| {
                         super::super::log_pid1_stderr(format_args!(
                             "{label} stage=c3-receipt"

@@ -10634,7 +10634,7 @@ impl InitBackend for UnconnectedBackend {
                             linux_task24_owner_co_location,
                             feature = "desktop-login"
                         ))]
-                        if let Err(error) = &retirement {
+                        if let (Err(error), Some(_)) = (&retirement, &identity_handshakes) {
                             pid1_log!("nagi-init: startup failed ({error:?}); no service is ready");
                             // The quarantined child may still be alive. Keep its
                             // broker connection in the existing fail-closed wait.
