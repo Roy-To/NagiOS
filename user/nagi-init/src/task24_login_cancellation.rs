@@ -83,21 +83,118 @@ pub(super) fn wait_for_login_cleanup_until(
     mut wait_for_event: impl FnMut(std::time::Duration),
 ) -> LoginCleanupWait {
     loop {
-        if Instant::now() >= deadline {
-            return LoginCleanupWait::DeadlineExpired;
-        }
-        let state = poll_cleanup();
-        let now = Instant::now();
-        if now >= deadline {
-            return LoginCleanupWait::DeadlineExpired;
-        }
-        match state {
+        match poll_cleanup() {
             LoginCleanupPoll::Complete => return LoginCleanupWait::Complete,
             LoginCleanupPoll::Unknown => return LoginCleanupWait::Unknown,
             LoginCleanupPoll::Pending => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return LoginCleanupWait::DeadlineExpired;
+                }
                 wait_for_event(deadline.saturating_duration_since(now));
             }
         }
+    }
+}
+
+/// The foreground grace period limits the fast wait, not ownership of the
+/// isolated child. Keep polling Pending with the same owner until retirement.
+pub(super) fn wait_for_release_child_cleanup(
+    poll_cleanup: impl FnMut() -> LoginCleanupPoll,
+) -> LoginCleanupWait {
+    wait_for_release_child_cleanup_with_pending_clear(poll_cleanup, || true)
+}
+
+/// While the same child remains Pending, periodically retry the host's
+/// display-clear operation. Returning true confirms that clear and suppresses
+/// further clear attempts; it never completes or weakens child cleanup.
+pub(super) fn wait_for_release_child_cleanup_with_pending_clear(
+    poll_cleanup: impl FnMut() -> LoginCleanupPoll,
+    retry_pending_clear: impl FnMut() -> bool,
+) -> LoginCleanupWait {
+    use std::time::Duration;
+
+    let interval = Duration::from_millis(10);
+    wait_for_release_child_cleanup_with_pending_clear_and(
+        Instant::now() + Duration::from_secs(3),
+        poll_cleanup,
+        |remaining| std::thread::park_timeout(remaining.min(interval)),
+        || std::thread::park_timeout(interval),
+        retry_pending_clear,
+    )
+}
+
+fn wait_for_release_child_cleanup_with(
+    deadline: Instant,
+    poll_cleanup: impl FnMut() -> LoginCleanupPoll,
+    wait_before_deadline: impl FnMut(std::time::Duration),
+    wait_after_deadline: impl FnMut(),
+) -> LoginCleanupWait {
+    wait_for_release_child_cleanup_with_pending_clear_and(
+        deadline,
+        poll_cleanup,
+        wait_before_deadline,
+        wait_after_deadline,
+        || true,
+    )
+}
+
+fn wait_for_release_child_cleanup_with_pending_clear_and(
+    deadline: Instant,
+    mut poll_cleanup: impl FnMut() -> LoginCleanupPoll,
+    mut wait_before_deadline: impl FnMut(std::time::Duration),
+    mut wait_after_deadline: impl FnMut(),
+    mut retry_pending_clear: impl FnMut() -> bool,
+) -> LoginCleanupWait {
+    let mut clear_confirmed = false;
+    let mut poll_with_pending_clear = || {
+        let outcome = poll_cleanup();
+        if outcome == LoginCleanupPoll::Pending && !clear_confirmed {
+            clear_confirmed = retry_pending_clear();
+        }
+        outcome
+    };
+    let first = wait_for_login_cleanup_until(
+        deadline,
+        &mut poll_with_pending_clear,
+        &mut wait_before_deadline,
+    );
+    if first != LoginCleanupWait::DeadlineExpired {
+        return first;
+    }
+    loop {
+        wait_after_deadline();
+        match poll_with_pending_clear() {
+            LoginCleanupPoll::Complete => return LoginCleanupWait::Complete,
+            LoginCleanupPoll::Unknown => return LoginCleanupWait::Unknown,
+            LoginCleanupPoll::Pending => {}
+        }
+    }
+}
+
+/// Pollers can consume an exit notification during nested Desktop work.
+pub(super) struct ReleaseLoginChildLiveness(bool);
+
+impl ReleaseLoginChildLiveness {
+    pub(super) fn new() -> Self {
+        Self(true)
+    }
+
+    pub(super) fn observe(&mut self, check: impl FnOnce() -> bool) -> bool {
+        self.0 = self.0 && check();
+        self.0
+    }
+
+    pub(super) fn publish_if_live<E>(
+        &mut self,
+        check: impl FnOnce() -> bool,
+        denied: E,
+        publish: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        if !self.observe(check) {
+            return Err(denied);
+        }
+        publish()
     }
 }
 
@@ -105,8 +202,11 @@ pub(super) fn wait_for_login_cleanup_until(
 mod tests {
     use super::{
         classify_login_denial_after_cleanup, login_input_action, wait_for_login_cleanup_until,
-        LoginCleanupPoll, LoginCleanupWait, LoginInputAction, VerifiedLoginCancellation,
+        wait_for_release_child_cleanup, wait_for_release_child_cleanup_with,
+        wait_for_release_child_cleanup_with_pending_clear_and, LoginCleanupPoll, LoginCleanupWait,
+        LoginInputAction, ReleaseLoginChildLiveness, VerifiedLoginCancellation,
     };
+    use std::cell::Cell;
     use std::io::BufRead;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -118,6 +218,44 @@ mod tests {
         RequestDeadlineExpired,
         RequestOutcomeUnknown,
         Unavailable,
+    }
+
+    #[test]
+    fn release_login_child_loss_remains_visible_after_the_exit_was_consumed() {
+        let mut live = ReleaseLoginChildLiveness::new();
+        assert!(live.observe(|| true));
+        assert!(!live.observe(|| false));
+        assert!(!live.observe(|| panic!("the empty reaper must not restore liveness")));
+    }
+
+    #[test]
+    fn release_ready_is_not_published_when_login_exits_during_the_handshake() {
+        let mut live = ReleaseLoginChildLiveness::new();
+        assert!(live.observe(|| true));
+        assert_eq!(
+            live.publish_if_live(
+                || false,
+                TestDenial::Unavailable,
+                || { panic!("READY must not be published after Login exit") }
+            ),
+            Err(TestDenial::Unavailable)
+        );
+        assert!(!live.observe(|| panic!("Desktop must not restore Login liveness")));
+    }
+
+    #[test]
+    fn release_cleanup_repolls_pending_retirement() {
+        let mut passes = 0;
+        let outcome = wait_for_release_child_cleanup(|| {
+            passes += 1;
+            if passes == 1 {
+                LoginCleanupPoll::Pending
+            } else {
+                LoginCleanupPoll::Complete
+            }
+        });
+        assert_eq!(outcome, LoginCleanupWait::Complete);
+        assert_eq!(passes, 2);
     }
 
     #[test]
@@ -298,27 +436,93 @@ mod tests {
     }
 
     #[test]
-    fn unknown_or_expired_login_cleanup_stays_fail_closed() {
+    fn release_recovery_keeps_polling_the_same_owner_after_the_grace_period() {
+        let mut observations = [
+            LoginCleanupPoll::Pending,
+            LoginCleanupPoll::Pending,
+            LoginCleanupPoll::Complete,
+        ]
+        .into_iter();
+        let mut late_waits = 0;
+        let result = wait_for_release_child_cleanup_with(
+            Instant::now(),
+            || observations.next().expect("same owner must remain tracked"),
+            |_| panic!("grace already elapsed"),
+            || late_waits += 1,
+        );
+        assert_eq!(result, LoginCleanupWait::Complete);
+        assert_eq!(late_waits, 2);
+        assert_eq!(observations.next(), None);
+    }
+
+    #[test]
+    fn pending_clear_retries_until_confirmed_without_finishing_child_cleanup() {
+        let mut observations = [
+            LoginCleanupPoll::Pending,
+            LoginCleanupPoll::Pending,
+            LoginCleanupPoll::Pending,
+            LoginCleanupPoll::Complete,
+        ]
+        .into_iter();
+        let mut clear_attempts = 0;
+        let waits = Cell::new(0);
+        let result = wait_for_release_child_cleanup_with_pending_clear_and(
+            Instant::now() + Duration::from_secs(1),
+            || observations.next().expect("exact child remains tracked"),
+            |_| waits.set(waits.get() + 1),
+            || waits.set(waits.get() + 1),
+            || {
+                clear_attempts += 1;
+                clear_attempts == 2
+            },
+        );
+        assert_eq!(result, LoginCleanupWait::Complete);
+        assert_eq!(clear_attempts, 2, "retry stops only after confirmed clear");
+        assert_eq!(
+            waits.get(),
+            3,
+            "child cleanup keeps polling after display clear"
+        );
+        assert_eq!(observations.next(), None);
+    }
+
+    #[test]
+    fn completed_retirement_is_observed_at_and_after_deadline() {
+        assert_eq!(
+            wait_for_login_cleanup_until(Instant::now(), || LoginCleanupPoll::Complete, |_| {}),
+            LoginCleanupWait::Complete
+        );
+        let deadline = Instant::now() + Duration::from_millis(1);
         assert_eq!(
             wait_for_login_cleanup_until(
-                Instant::now() + Duration::from_secs(1),
+                deadline,
+                || {
+                    while Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                    LoginCleanupPoll::Complete
+                },
+                |_| panic!("a complete poll must not be followed by a wait"),
+            ),
+            LoginCleanupWait::Complete
+        );
+    }
+
+    #[test]
+    fn unknown_or_expired_pending_login_cleanup_stays_fail_closed() {
+        assert_eq!(
+            wait_for_login_cleanup_until(
+                Instant::now(),
                 || LoginCleanupPoll::Unknown,
-                |_| {},
+                |_| panic!("unknown ownership must not be polled again"),
             ),
             LoginCleanupWait::Unknown
         );
         assert_eq!(
-            wait_for_login_cleanup_until(Instant::now(), || LoginCleanupPoll::Complete, |_| {}),
-            LoginCleanupWait::DeadlineExpired
-        );
-        assert_eq!(
             wait_for_login_cleanup_until(
-                Instant::now() + Duration::from_millis(1),
-                || {
-                    std::thread::sleep(Duration::from_millis(5));
-                    LoginCleanupPoll::Complete
-                },
-                |_| panic!("must not wait after a poll crosses the deadline"),
+                Instant::now(),
+                || LoginCleanupPoll::Pending,
+                |_| panic!("bounded pending poll must stop at its deadline"),
             ),
             LoginCleanupWait::DeadlineExpired
         );

@@ -53,11 +53,35 @@ impl ActivitySink for RecordingActivity {
     }
 }
 
-struct FailingActivity;
+struct FailingActivity {
+    first_call: AtomicBool,
+    entered: Sender<()>,
+    release_first: Mutex<Receiver<()>>,
+}
 
 impl ActivitySink for FailingActivity {
     fn record(&self, _event: ActivityEvent) -> Result<(), ActivityError> {
+        if self.first_call.swap(false, Ordering::AcqRel) {
+            self.entered.send(()).unwrap();
+            let _ = self.release_first.lock().unwrap().recv();
+        }
         Err(ActivityError("activity service unavailable".to_owned()))
+    }
+}
+
+struct ActivityReleaseGuard(Option<Sender<()>>);
+
+impl ActivityReleaseGuard {
+    fn release(&mut self) {
+        if let Some(release) = self.0.take() {
+            let _ = release.send(());
+        }
+    }
+}
+
+impl Drop for ActivityReleaseGuard {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -631,12 +655,19 @@ fn app_bound_search_includes_unsaved_edits_and_stable_block_ids() {
 
 #[test]
 fn activity_failure_does_not_fail_note_persistence_or_leak_body_text() {
+    let (activity_entered_tx, activity_entered_rx) = mpsc::channel();
+    let (release_first_activity_tx, release_first_activity_rx) = mpsc::channel();
     let app = make_app(
         Arc::new(InMemoryNoteStore::new()),
-        Arc::new(FailingActivity),
+        Arc::new(FailingActivity {
+            first_call: AtomicBool::new(true),
+            entered: activity_entered_tx,
+            release_first: Mutex::new(release_first_activity_rx),
+        }),
         Duration::from_secs(30),
     );
     let session = app.create_note("private title").unwrap();
+    let mut release_first_activity = ActivityReleaseGuard(Some(release_first_activity_tx));
     session
         .append_block(Block::new(
             app.new_block_id(),
@@ -646,6 +677,21 @@ fn activity_failure_does_not_fail_note_persistence_or_leak_body_text() {
     let saved = session.flush().unwrap();
     assert_eq!(saved.revision, 1);
     assert!(!session.is_dirty());
+    // The save is published before its activity sink returns. Hold the first
+    // sink call while queuing a second save; completing that save proves the
+    // worker has recorded the first independent activity failure.
+    activity_entered_rx
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap();
+    session
+        .append_block(Block::new(
+            app.new_block_id(),
+            BlockKind::Paragraph("follow-up save".to_owned()),
+        ))
+        .unwrap();
+    release_first_activity.release();
+    let second_save = session.flush().unwrap();
+    assert_eq!(second_save.revision, 2);
     assert!(session.activity_failures() > 0);
     assert_eq!(app.activity_failures(), 0);
     let id = saved.id;
@@ -680,6 +726,14 @@ fn host_backend_roundtrips_unicode_revisions_and_keeps_old_revision() {
         "日本語と emoji 🌊"
     );
     assert_eq!(store.load(rev1.id).unwrap().unwrap().blocks[0].id, block_id);
+    let stored = fs::read_to_string(
+        sandbox
+            .path()
+            .join(format!("{:016x}", rev1.id.0))
+            .join("rev-00000000000000000001.md"),
+    )
+    .unwrap();
+    assert!(stored.starts_with("---\nnagi-notes-version: 1\n"));
 }
 
 #[test]
@@ -822,6 +876,11 @@ fn agent_actions_require_policy_and_record_agent_provenance() {
         .execute(ActionPrincipal::Agent(AppSessionId(51)), action)
         .unwrap();
     assert!(matches!(result, ActionResult::Document(document) if document.blocks.len() == 1));
+
+    // `flush` waits for persistence, while the autosave worker publishes the
+    // activity event after waking flush waiters. Closing joins that worker so
+    // this assertion observes the completed activity callback deterministically.
+    app.close_note(note.id).unwrap();
     let events = activity.0.lock().unwrap();
     assert!(events.iter().any(|event| {
         event.kind == ActivityKind::Edited

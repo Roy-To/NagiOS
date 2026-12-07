@@ -121,6 +121,10 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Build host-compatible workspace
         run: cargo build --workspace --locked
+      - name: Release Data block candidate capacity regressions
+        run: |
+          cargo test -p nagi-init --locked -- \
+            linux_init::linux_mount_prerequisites::mount_validation::tests::ext4_scan_
       - name: Prepare and verify standalone Legal before offline CLI delegation
         run: |
           cargo fmt --manifest-path tools/legal/Cargo.toml --all -- --check
@@ -132,12 +136,16 @@ jobs:
           # These exact cases require real clone3, root-owned markers, or privileged mounts.
           # The next required step runs every listed case in a diskless guest.
           mapfile -t guest_only < <(python3 -c 'import json; from pathlib import Path; print(*json.loads(Path("tools/linux-boot/live_pid1_ci_tests.json").read_text()), sep=chr(10))')
-          test "${#guest_only[@]}" -eq 26
+          test "${#guest_only[@]}" -eq 33
           host_args=(--exact)
           for test_name in "${guest_only[@]}"; do host_args+=(--skip "$test_name"); done
           CODEC_CANDIDATE_TMP=$(mktemp -d "$RUNNER_TEMP/nagi-notes-codec.XXXXXX")
           export CODEC_CANDIDATE_TMP
           cargo test --workspace --locked -- "${host_args[@]}"
+      - name: Test Notes surface adapter
+        run: |
+          cargo fmt --manifest-path user/nagi-notes/Cargo.toml -- --check
+          cargo test --manifest-path user/nagi-notes/Cargo.toml --locked
       - name: Required Linux PID1 lifecycle tests in diskless QEMU
         run: |
           mkdir -p out/logs/linux-pid1-inputs
@@ -155,12 +163,53 @@ jobs:
           runner_kernel="/boot/vmlinuz-$(uname -r)"
           sudo cat "$runner_kernel" > "$inputs/kernel"
           python3 -B tools/linux-boot/run_live_pid1_ci.py --kernel "$inputs/kernel" --test-elf "$test_elf" --init-elf "$inputs/init" --manifest tools/linux-boot/live_pid1_ci_tests.json --output-dir out/logs/linux-pid1-live --timeout-seconds 240
-      - name: Compile Linux Calendar PID 1 integration and tests
+          RUSTFLAGS='--cfg linux_dev_ws10' cargo +nightly-2025-08-01 test \
+            --manifest-path user/nagi-init-linux-tests/Cargo.toml \
+            --locked --features m10-desktop --bin nagi-init --target x86_64-unknown-linux-musl \
+            --no-run --message-format=json > "$inputs/ws10-test-build.jsonl"
+          ws10_elf=$(python3 -c 'import json,sys; xs=[r["executable"] for r in map(json.loads,sys.stdin) if r.get("reason")=="compiler-artifact" and r.get("executable") and r.get("target",{}).get("name")=="nagi-init" and r.get("profile",{}).get("test") is True]; assert len(xs)==1; print(xs[0])' < "$inputs/ws10-test-build.jsonl")
+          ws10_test='linux_init::linux_init_c3_system_service_owner::tests::ws10_stop_reaps_the_exact_owned_identity_child'
+          python3 -B tools/linux-boot/run_live_pid1_ci.py \
+            --kernel "$inputs/kernel" --test-elf "$ws10_elf" --init-elf "$inputs/init" \
+            --exact-test "$ws10_test" --output-dir out/logs/linux-pid1-ws10 --timeout-seconds 120
+      - name: Compile release Files C1 consumer and retain the debug-only guard
         run: |
           export RUSTFLAGS='--cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer --cfg linux_dev_ws10 --cfg linux_dev_notes_performance --cfg linux_dev_system_mount --cfg linux_task24_desktop_shell --cfg linux_task24_settings --cfg linux_task24_calendar_app'
           cargo +nightly-2025-08-01 fetch --manifest-path user/nagi-init/Cargo.toml --locked --target x86_64-unknown-linux-musl
-          cargo +nightly-2025-08-01 check --manifest-path user/nagi-init/Cargo.toml --locked --offline --target x86_64-unknown-linux-musl --no-default-features --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-desktop --bin nagi-init
-          cargo +nightly-2025-08-01 check --manifest-path user/nagi-init/Cargo.toml --locked --offline --target x86_64-unknown-linux-musl --no-default-features --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-desktop --bin nagi-init --tests
+          cargo +nightly-2025-08-01 fetch --manifest-path user/nagi-init/Cargo.toml --locked --target x86_64-unknown-linux-gnu
+          cargo +nightly-2025-08-01 check --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --release --target x86_64-unknown-linux-musl --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-app \
+            --bin nagi-init
+          RUSTFLAGS='--cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer' \
+            cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-app \
+            --bin nagi-init -- files_app::tests
+          for selector in \
+            linux_init::linux_owner_registration_console::tests::registration_clears_input_after_syn_dropped_and_accepts_fresh_submission \
+            linux_init::linux_owner_registration_console::tests::registration_language_diagnostic_reports_a_failed_draw \
+            linux_init::linux_owner_registration_console::registration_fbdev_observation::tests::registration_fbdev_rgb_digest_matches_panned_bgr_pixels \
+            linux_init::linux_owner_registration_console::registration_drm_observation::tests::registration_drm_counters_reject_partial_and_backward_samples
+          do
+            registration_output=$(RUSTFLAGS='--cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer' \
+              cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+              --locked --offline --no-default-features \
+              --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-app \
+              --bin nagi-init -- --exact "$selector")
+            printf '%s\n' "$registration_output"
+            grep -Fx "test $selector ... ok" <<< "$registration_output"
+          done
+          guard_log="$RUNNER_TEMP/linux-files-desktop-release-guard.log"
+          trap 'rm -f "$guard_log"' EXIT
+          if cargo +nightly-2025-08-01 check --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --release --target x86_64-unknown-linux-musl --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-desktop \
+            --bin nagi-init >"$guard_log" 2>&1; then
+            echo 'linux-files-desktop unexpectedly compiled as release'
+            exit 1
+          fi
+          grep -F 'linux-files-desktop is a development-only feature' "$guard_log"
       - name: Files host and Linux session consumer contracts
         run: |
           cargo test --manifest-path apps/nagi-files/Cargo.toml --locked
@@ -170,13 +219,110 @@ jobs:
           export CODEC_CANDIDATE_TMP
           trap 'rm -rf "$CODEC_CANDIDATE_TMP"' EXIT
           cargo test --manifest-path tools/linux-boot/notes-desktop-dev-20261116/notes-codec/Cargo.toml --locked
+      - name: Build and inspect the Linux product Files ELF
+        shell: bash
+        run: |
+          rustup target add --toolchain nightly-2025-08-01 x86_64-unknown-linux-musl
+          sysroot=$(rustc +nightly-2025-08-01 --print sysroot)
+          rust_lld="$sysroot/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+          test -x "$rust_lld"
+          target_libdir=$(rustc +nightly-2025-08-01 --print target-libdir --target x86_64-unknown-linux-musl)
+          test -f "$target_libdir/self-contained/libc.a"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$rust_lld"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C relocation-model=static -C link-self-contained=no -L native=$target_libdir/self-contained -l static=c"
+          export CARGO_PROFILE_RELEASE_OPT_LEVEL=z
+          export CARGO_PROFILE_RELEASE_PANIC=abort
+          export CARGO_PROFILE_RELEASE_LTO=true
+          export CARGO_PROFILE_RELEASE_STRIP=true
+          export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+          cargo +nightly-2025-08-01 fetch --manifest-path apps/nagi-files/Cargo.toml \
+            --locked --target x86_64-unknown-linux-musl
+          build_log="$RUNNER_TEMP/nagi-files-product-build.jsonl"
+          cargo +nightly-2025-08-01 build --manifest-path apps/nagi-files/Cargo.toml \
+            --locked --offline --release --target x86_64-unknown-linux-musl \
+            --features linux-product --bin nagi-files-linux-product \
+            --message-format=json > "$build_log"
+          product_elf=$(python3 -c 'import json,sys; xs=[r["executable"] for r in map(json.loads,sys.stdin) if r.get("reason")=="compiler-artifact" and r.get("executable") and r.get("target",{}).get("name")=="nagi-files-linux-product" and "bin" in r.get("target",{}).get("kind",[])]; assert len(xs)==1, xs; print(xs[0])' < "$build_log")
+          python3 - "$product_elf" <<'PY'
+          import struct
+          import sys
+
+          path = sys.argv[1]
+          with open(path, "rb") as artifact:
+              data = artifact.read()
+          assert len(data) >= 64, "truncated ELF header"
+          assert data[:4] == b"\x7fELF", "not an ELF file"
+          assert data[4] == 2, "not ELF64"
+          assert data[5] == 1, "not little-endian"
+          assert struct.unpack_from("<H", data, 16)[0] == 2, "not ET_EXEC"
+          assert struct.unpack_from("<H", data, 18)[0] == 62, "not EM_X86_64"
+          phoff = struct.unpack_from("<Q", data, 32)[0]
+          phentsize = struct.unpack_from("<H", data, 54)[0]
+          phnum = struct.unpack_from("<H", data, 56)[0]
+          assert phentsize >= 56, "invalid ELF64 program-header size"
+          for index in range(phnum):
+              offset = phoff + index * phentsize
+              assert offset + 4 <= len(data), "truncated program header"
+              assert struct.unpack_from("<I", data, offset)[0] != 3, "PT_INTERP is not allowed"
+          print("nagi-files-linux-product: ELF64 little-endian x86_64 ET_EXEC without PT_INTERP")
+          PY
+      - name: Compile Linux Calendar PID 1 integration and tests
+        run: |
+          export RUSTFLAGS='--cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer --cfg linux_dev_ws10 --cfg linux_dev_notes_performance --cfg linux_dev_system_mount --cfg linux_task24_desktop_shell --cfg linux_task24_settings --cfg linux_task24_calendar_app'
+          cargo +nightly-2025-08-01 fetch --manifest-path user/nagi-init/Cargo.toml --locked --target x86_64-unknown-linux-musl
+          cargo +nightly-2025-08-01 check --manifest-path user/nagi-init/Cargo.toml --locked --offline --target x86_64-unknown-linux-musl --no-default-features --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-desktop --bin nagi-init
+          cargo +nightly-2025-08-01 check --manifest-path user/nagi-init/Cargo.toml --locked --offline --target x86_64-unknown-linux-musl --no-default-features --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-desktop --bin nagi-init --tests
+          RUSTFLAGS='--cfg linux_task24_initial_login_runtime' cargo +nightly-2025-08-01 check --manifest-path user/nagi-init/Cargo.toml --locked --offline --release --target x86_64-unknown-linux-musl --no-default-features --features linux-calendar-app --bin nagi-init
+          cargo +nightly-2025-08-01 fetch --manifest-path user/nagi-init/Cargo.toml --locked --target x86_64-unknown-linux-gnu
+          cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session \
+            --bin nagi-init -- --exact linux_init::linux_c3_boot_launch::identity_package_profile_tests::c3_identity_package_binding_is_profile_scoped
+          calendar_test='calendar_session::tests::reopened_session_reads_the_saved_event_without_writing_again'
+          calendar_test_output=$(cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-calendar-app \
+            --bin nagi-init -- --exact "$calendar_test")
+          printf '%s\n' "$calendar_test_output"
+          grep -F "test $calendar_test ... ok" <<< "$calendar_test_output"
+          calendar_surface_tests=$(cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-calendar-app \
+            --bin nagi-init -- calendar_surface_console::tests)
+          printf '%s\n' "$calendar_surface_tests"
+          grep -F 'test calendar_surface_console::tests::shared_surface_client_copies_calendar_frame_and_keeps_input_polling_timed ... ok' <<< "$calendar_surface_tests"
+          grep -F 'test calendar_surface_console::tests::pointer_events_do_not_become_calendar_keyboard_input ... ok' <<< "$calendar_surface_tests"
+      - name: Settings copied-frame surface regressions
+        run: |
+          export RUSTFLAGS='--cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer'
+          cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --target x86_64-unknown-linux-musl --no-default-features \
+            --features linux-service-action-bridge,linux-settings-surface,desktop-login,system-service-readiness,production-session \
+            --bin nagi-init -- settings_store::surface::tests
+          cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --target x86_64-unknown-linux-musl --no-default-features \
+            --features linux-service-action-bridge,linux-settings-surface,desktop-login,system-service-readiness,production-session \
+            --bin nagi-init -- settings_store::panel::tests
       - name: Linux Files PID 1 and profile storage owner regressions
         run: |
           export RUSTFLAGS='--cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer --cfg linux_task24_desktop_shell --cfg linux_task24_settings --cfg linux_task24_calendar_app'
           cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
             --locked --offline --no-default-features \
             --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-desktop \
-            --bin nagi-init -- files_console::tests
+            --bin nagi-init -- files_console::tests release_system::tests
+          cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-desktop \
+            --bin nagi-init -- previous_launch_generation_tests::prior_terminal_checks_are_limited_to_dev_and_verified_release_identity
+          c3_marker_test_names=$(cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-desktop \
+            --bin nagi-init -- --list)
+          grep -Fx 'linux_init::linux_task24_c3_data_journal::tests::release_rejection_preserves_development_bootstrap_marker: test' <<<"$c3_marker_test_names"
+          cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-desktop \
+            --bin nagi-init -- --exact linux_init::linux_task24_c3_data_journal::tests::release_rejection_preserves_development_bootstrap_marker
           cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
             --locked --offline --no-default-features \
             --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-desktop \
@@ -185,9 +331,23 @@ jobs:
             --locked --offline --no-default-features \
             --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-desktop \
             --bin nagi-init -- --exact desktop_shell_model::tests::focus_cycles_and_only_key_press_activates
+          cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-desktop \
+            --bin nagi-init -- --exact profile_volume_notes_owner::c1_session_binding_tests::revalidation_binding_includes_exact_session_and_profile_scope
+          desktop_shell_test_names=$(cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-desktop \
+            --bin nagi-init -- --list)
+          grep -F 'normal_logout_runs_c1_and_storage_cleanup_before_returning' <<<"$desktop_shell_test_names"
+          grep -F 'failed_normal_logout_cleanup_never_returns_logout_success' <<<"$desktop_shell_test_names"
+          cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-desktop \
+            --bin nagi-init -- desktop_shell::tests
           owner_test_dir="$RUNNER_TEMP/nagi-profile-volume-owner-test"
           mkdir -p "$owner_test_dir"
-          trap 'rm -rf "$owner_test_dir"' EXIT
+          trap 'sudo rm -rf "$owner_test_dir"' EXIT
           owner_lock="$owner_test_dir/Cargo.lock"
           # This standalone owner crate has no committed lockfile; capture its
           # per-run resolution so the focused test uses the same locked graph.
@@ -200,9 +360,44 @@ jobs:
             --lib -- notes_object root_lock_still_serializes \
             mismatched_publication_fences snapshot_creation_uses_private_modes \
             parent_directory_sync_failure_after_publish user_files_root_scopes_normal_io_and_stops_after_end_or_revoke
+          cargo +nightly-2025-08-01 --config net.offline=false -Z unstable-options test \
+            --manifest-path crates/nagi-profile-volume-owner/Cargo.toml \
+            --lockfile-path "$owner_lock" --locked --target x86_64-unknown-linux-gnu \
+            --lib -- notes_app_process_root_is_bound_to_canonical_app_and_attachment_lifecycle
+          # Run root-owned Data provisioning with real root privileges; never
+          # count an unprivileged early-return as test coverage.
+          owner_root_test_target="$owner_test_dir/root-test-target"
+          mkdir -p "$owner_root_test_target"
+          owner_cargo_bin="$(command -v cargo)"
+          owner_cargo_path="$(dirname "$owner_cargo_bin"):$PATH"
+          sudo env \
+            HOME="$HOME" \
+            CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+            RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+            CARGO_NET_OFFLINE=true \
+            CARGO_TARGET_DIR="$owner_root_test_target" \
+            PATH="$owner_cargo_path" \
+            "$owner_cargo_bin" +nightly-2025-08-01 -Z unstable-options test \
+              --manifest-path crates/nagi-profile-volume-owner/Cargo.toml \
+              --lockfile-path "$owner_lock" --locked --offline \
+              --target x86_64-unknown-linux-gnu --lib -- \
+              --exact \
+              linux_data::tests::notes_reservation_returns_stable_private_app_process_root \
+              linux_data::tests::settings_and_calendar_roots_are_separate_and_reopen_with_exact_bindings \
+              linux_data::tests::settings_and_calendar_roots_resume_trusted_interrupted_reservations \
+              linux_data::tests::files_reservation_pins_the_original_root_identity \
+              linux_data::tests::files_reservation_migrates_legacy_device_binding_to_stable_data_identity \
+              linux_data::tests::files_root_does_not_reassign_nonempty_legacy_storage
           CARGO_NET_OFFLINE=false cargo +nightly-2025-08-01 --config net.offline=false -Z unstable-options test \
             --manifest-path crates/nagi-profile-volume-owner/Cargo.toml \
             --lockfile-path "$owner_lock" --locked --target x86_64-unknown-linux-gnu --doc
+      - name: Settings release screen host regressions
+        run: |
+          export RUSTFLAGS='--cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer'
+          cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --target x86_64-unknown-linux-musl --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session \
+            --bin nagi-init -- settings_store::view::tests
       - name: Standalone installer format, lint, and tests
         run: |
           cargo fmt --manifest-path tools/nagi-installer/Cargo.toml -- --check
@@ -213,6 +408,11 @@ jobs:
           cargo fmt --manifest-path crates/nagi-clipboard-core/Cargo.toml -- --check
           cargo clippy --manifest-path crates/nagi-clipboard-core/Cargo.toml --all-targets --locked -- -D warnings
           cargo test --manifest-path crates/nagi-clipboard-core/Cargo.toml --locked
+      - name: Standalone Desktop surface contract (C2)
+        run: |
+          cargo fmt --manifest-path crates/nagi-desktop-surface-contract/Cargo.toml -- --check
+          cargo clippy --manifest-path crates/nagi-desktop-surface-contract/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path crates/nagi-desktop-surface-contract/Cargo.toml --locked
       - name: Standalone search core (SEARCH-CORE-01)
         run: |
           cargo fmt --manifest-path crates/nagi-search-core/Cargo.toml -- --check
@@ -232,6 +432,10 @@ jobs:
             out/logs/linux-pid1-live/supervisor.log
             out/logs/linux-pid1-live/result.json
             out/logs/linux-pid1-live/failure.json
+            out/logs/linux-pid1-ws10/serial.log
+            out/logs/linux-pid1-ws10/supervisor.log
+            out/logs/linux-pid1-ws10/result.json
+            out/logs/linux-pid1-ws10/failure.json
           if-no-files-found: ignore
       - name: Verify development workstream state
         run: ./nagi dev verify
@@ -252,18 +456,74 @@ jobs:
         run: |
           rustup toolchain install nightly-2025-08-01 --profile minimal
           rustup target add --toolchain nightly-2025-08-01 x86_64-unknown-linux-musl
+      - name: Run release Identity listener and C3 boot receipt regressions
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/task24-identity-listener-release-target
+          RUSTFLAGS: --cfg linux_boot_identity_runtime --cfg linux_task24_initial_login_runtime
+        run: |
+          recovery_test=linux_init::linux_init_c3_slot_journal::tests::release_identity_recovery_stops_before_store_without_exact_live_receipt
+          prior_terminal_test=linux_init::linux_init_c3_slot_journal::tests::release_identity_previous_terminal_requires_exact_catalog_and_successor
+          cargo +nightly-2025-08-01 fetch --manifest-path user/nagi-init/Cargo.toml --locked --target x86_64-unknown-linux-gnu
+          cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --release --target x86_64-unknown-linux-gnu --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session \
+            --bin nagi-init -- --exact \
+            linux_init::linux_c3_boot_launch::identity_package_profile_tests::c3_identity_package_binding_is_profile_scoped \
+            linux_init::linux_init_c3_slot_journal::tests::c3_boot_live_receipt_rejects_missing_and_mismatched_recovery_inputs \
+            "$recovery_test" "$prior_terminal_test" | tee "$RUNNER_TEMP/release-identity-regressions.log"
+          grep -Fx "test $recovery_test ... ok" "$RUNNER_TEMP/release-identity-regressions.log"
+          grep -Fx "test $prior_terminal_test ... ok" "$RUNNER_TEMP/release-identity-regressions.log"
+      - name: Test release Desktop child and channel recheck before commit
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/task24-identity-listener-release-target
+          RUSTFLAGS: --cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime
+        run: |
+          selector=linux_init::linux_release_desktop::tests::app_surface_lost_before_frame_commit_does_not_publish
+          output=$(cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --release --target x86_64-unknown-linux-gnu --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session \
+            --bin nagi-init -- --exact "$selector")
+          printf '%s\n' "$output"
+          grep -Fx "test $selector ... ok" <<< "$output"
+      - name: Test release Data package index bootstrap
+        run: |
+          cargo +nightly-2025-08-01 test --locked --manifest-path user/nagi-init-package-provider/Cargo.toml \
+            --test package_trust release_index_bootstrap_recovers_staging_without_resetting_used_store -- --exact
       - name: Regression tests for Task24 release gate validation
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/linux-boot -p 'test_task24_release_gate.py' -v
+      - name: Test owner-side signing with disposable keys
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/linux-boot -p 'test_release_signing.py' -v
+      - name: Verify the signed System boot metadata contract
+        run: cargo +nightly-2025-08-01 test --locked --manifest-path crates/nagi-system-service-launch/Cargo.toml system_metadata
       - name: Build release PID 1 and require zero development-only entries
         run: |
           mkdir -p out/logs
-          NAGI_LINUX_BOOT_CATALOG_PUBLIC_KEY=$(mktemp "$RUNNER_TEMP/task24-catalog.XXXXXX")
-          # RFC 8032 test vector public key. The gate needs populated trust
-          # inputs, and the test digest does not authorize any real package.
-          python3 -c 'import sys; from pathlib import Path; Path(sys.argv[1]).write_bytes(bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))' "$NAGI_LINUX_BOOT_CATALOG_PUBLIC_KEY"
-          read -r NAGI_LINUX_DEV_LOGIN_PACKAGE_SHA256 _ < <(printf %s 'Task24 build-only fixture' | sha256sum)
-          export NAGI_LINUX_BOOT_CATALOG_PUBLIC_KEY NAGI_LINUX_DEV_LOGIN_PACKAGE_SHA256
+          export NAGI_LINUX_BOOT_CATALOG_PUBLIC_KEY="$PWD/release/linux-0.1/public/ed25519.raw"
           tools/linux-boot/build_task24_acceptance_elf.sh --online --release out/logs/task24-release-elf
+      - name: Test release Desktop Settings and Calendar tile routes
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/task24-identity-listener-release-target
+          RUSTFLAGS: --cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime
+        run: |
+          output=$(cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --release --target x86_64-unknown-linux-gnu --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-app,linux-calendar-app,linux-notes-app,linux-settings-surface \
+            --bin nagi-init -- desktop_shell_model::tests)
+          printf '%s\n' "$output"
+          grep -F 'test desktop_shell_model::tests::focus_cycles_and_only_key_press_activates ... ok' <<< "$output"
+          grep -F 'test desktop_shell_model::tests::focus_border_follows_the_selected_tile ... ok' <<< "$output"
+      - name: Build and verify the Linux product Identity READY executable
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/identity-ready-target"
+          services/nagi-identity-ready/build.sh
+          elf="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/nagi-identity-ready"
+          readelf --wide --program-headers "$elf" > "$RUNNER_TEMP/identity-ready-headers"
+          if grep -Eq '^[[:space:]]*(INTERP|DYNAMIC)[[:space:]]' "$RUNNER_TEMP/identity-ready-headers" ||
+             LC_ALL=C grep -aqE 'NAGI_DEV_|org\.nagi\.dev\.' "$elf"; then
+            echo "Product Identity READY must be static and exclude development markers"
+            exit 1
+          fi
       - name: Upload release gate receipt
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -295,6 +555,13 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           cargo build --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check standalone Notes package on Windows
+        shell: pwsh
+        run: |
+          cargo fetch --manifest-path user/nagi-notes/Cargo.toml --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check --manifest-path user/nagi-notes/Cargo.toml --locked --offline --all-targets
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Prepare and verify standalone Legal before offline CLI delegation
         shell: pwsh

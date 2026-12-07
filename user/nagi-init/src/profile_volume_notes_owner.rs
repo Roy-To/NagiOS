@@ -5,11 +5,14 @@
 
 use std::fs::File;
 use std::io;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
+use crate::VerifiedDataRoot;
 use nagi_linux_account_verifier::LinuxAccountVerifier;
 use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
+use sha2::{Digest, Sha256};
 
 #[cfg(linux_task24_initial_login_runtime)]
 use nagi_identity_session::{
@@ -20,7 +23,14 @@ use nagi_identity_session::{
 
 pub(crate) use nagi_profile_volume_notes_owner::{
     ProfileVolumeNotesBundle, ProfileVolumeNotesOwnerError, ProfileVolumeNotesOwnerStatus,
-    USER_FILES_APP_GID, USER_FILES_APP_UID,
+    CALENDAR_APP_GID, CALENDAR_APP_UID, NOTES_APP_GID, NOTES_APP_UID, SETTINGS_APP_GID,
+    SETTINGS_APP_UID, USER_FILES_APP_GID, USER_FILES_APP_UID,
+};
+
+#[cfg(linux_task24_initial_login_runtime)]
+use nagi_profile_volume_notes_owner::{
+    AppStorageKind, NotesObject, ProfileVolumeAppProcessRoot, ProfileVolumeNotesAppProcessRoot,
+    CALENDAR_APP_ID, SETTINGS_APP_ID,
 };
 
 /// Data root selected by the trusted volume owner. Opening a directory
@@ -44,6 +54,14 @@ impl SelectedDataRoot {
             ));
         }
         Ok(Self { directory })
+    }
+
+    pub(crate) fn as_fd(&self) -> BorrowedFd<'_> {
+        self.directory.as_fd()
+    }
+
+    pub(crate) fn sync_all(&self) -> io::Result<()> {
+        self.directory.sync_all()
     }
 
     /// Build the verifier once from the selected Data volume's protected
@@ -96,20 +114,107 @@ impl SelectedDataRoot {
 /// Development device identity from the observed block-device serial and the
 /// ext4 UUID accepted by the signed development selection. This is not a
 /// product Nagi Volume ID and grants no access.
+#[cfg(not(nagi_release_build))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DevelopmentBootVolumeIdentity {
-    device_serial: String,
-    filesystem_uuid: String,
     mount_id: u64,
+    notes_app_root_data_identity_sha256: [u8; 32],
 }
 
+#[cfg(not(nagi_release_build))]
 impl DevelopmentBootVolumeIdentity {
     pub(crate) fn new(device_serial: String, filesystem_uuid: String, mount_id: u64) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(b"nagi-notes-app-root-selected-data-v1\0");
+        hasher.update((device_serial.len() as u64).to_le_bytes());
+        hasher.update(device_serial.as_bytes());
+        hasher.update((filesystem_uuid.len() as u64).to_le_bytes());
+        hasher.update(filesystem_uuid.as_bytes());
         Self {
-            device_serial,
-            filesystem_uuid,
             mount_id,
+            notes_app_root_data_identity_sha256: hasher.finalize().into(),
         }
+    }
+
+    fn notes_app_root_data_identity_sha256(&self) -> &[u8; 32] {
+        &self.notes_app_root_data_identity_sha256
+    }
+}
+
+fn release_data_notes_root_identity_sha256(filesystem_uuid: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"nagi-notes-app-root-selected-release-data-v1\0");
+    hasher.update((filesystem_uuid.len() as u64).to_le_bytes());
+    hasher.update(filesystem_uuid.as_bytes());
+    hasher.finalize().into()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ReleaseDataMountIdentity {
+    filesystem_uuid: String,
+    device_rdev: u64,
+    device_major: u32,
+    device_minor: u32,
+    mount_id: u64,
+    accounts_path: String,
+    snapshots_path: String,
+}
+
+#[derive(Clone)]
+enum BootVolumeIdentityKind {
+    #[cfg(not(nagi_release_build))]
+    Development(DevelopmentBootVolumeIdentity),
+    ReleaseData(ReleaseDataMountIdentity),
+}
+
+/// Boot-local identity carried with the selected root FD. This is mount
+/// provenance only; it does not authorize a C1 Session or profile.
+#[derive(Clone)]
+pub(crate) struct BootVolumeIdentity {
+    pub(crate) mount_id: u64,
+    notes_app_root_data_identity_sha256: [u8; 32],
+    kind: BootVolumeIdentityKind,
+}
+
+impl BootVolumeIdentity {
+    #[cfg(not(nagi_release_build))]
+    fn from_development(identity: DevelopmentBootVolumeIdentity) -> Self {
+        let notes_app_root_data_identity_sha256 = *identity.notes_app_root_data_identity_sha256();
+        Self {
+            mount_id: identity.mount_id,
+            notes_app_root_data_identity_sha256,
+            kind: BootVolumeIdentityKind::Development(identity),
+        }
+    }
+
+    fn from_release_data(identity: ReleaseDataMountIdentity) -> Self {
+        // The verified filesystem UUID is stable across boots. Device numbers
+        // and mount IDs are checked for the live mount but must not alter the
+        // durable Notes app-root identity.
+        let notes_app_root_data_identity_sha256 =
+            release_data_notes_root_identity_sha256(&identity.filesystem_uuid);
+        Self {
+            mount_id: identity.mount_id,
+            notes_app_root_data_identity_sha256,
+            kind: BootVolumeIdentityKind::ReleaseData(identity),
+        }
+    }
+
+    fn notes_app_root_data_identity_sha256(&self) -> &[u8; 32] {
+        &self.notes_app_root_data_identity_sha256
+    }
+
+    fn release_data(&self) -> Option<&ReleaseDataMountIdentity> {
+        match &self.kind {
+            #[cfg(not(nagi_release_build))]
+            BootVolumeIdentityKind::Development(_) => None,
+            BootVolumeIdentityKind::ReleaseData(identity) => Some(identity),
+        }
+    }
+
+    #[cfg(not(nagi_release_build))]
+    fn is_development(&self) -> bool {
+        matches!(&self.kind, BootVolumeIdentityKind::Development(_))
     }
 }
 
@@ -120,17 +225,150 @@ impl DevelopmentBootVolumeIdentity {
 /// Verified attachment.
 pub(crate) struct BootVolumeInput {
     directory: File,
-    identity: DevelopmentBootVolumeIdentity,
+    identity: BootVolumeIdentity,
+}
+
+#[cfg(linux_task24_initial_login_runtime)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct C1SessionBinding<'a> {
+    session_id: &'a SessionId,
+    principal_id: &'a PrincipalId,
+    caller_context_id: &'a CallerContextId,
+    profile_id: &'a ProfileId,
+    user_id: Option<UserId>,
+    kind: SessionKind,
+}
+
+#[cfg(linux_task24_initial_login_runtime)]
+fn same_c1_session_binding(left: C1SessionBinding<'_>, right: C1SessionBinding<'_>) -> bool {
+    left == right
+}
+
+#[cfg(linux_task24_initial_login_runtime)]
+fn validate_c1_revalidation_binding(
+    caller: &C1AuthenticatedInteractiveCaller,
+    identity: &ResolvedIdentity,
+    revalidation: &nagi_identity_session::SessionLeaseRevalidationHandle,
+) -> Result<(), ProfileVolumeNotesOwnerError> {
+    if caller.principal_id() != identity.principal_id()
+        || caller.context_id() != identity.caller_context_id()
+    {
+        return Err(ProfileVolumeNotesOwnerError::CallerMismatch);
+    }
+    let identity_binding = C1SessionBinding {
+        session_id: identity.session_id(),
+        principal_id: identity.principal_id(),
+        caller_context_id: identity.caller_context_id(),
+        profile_id: identity.profile_id(),
+        user_id: identity.user_id(),
+        kind: identity.kind(),
+    };
+    let revalidation_binding = C1SessionBinding {
+        session_id: revalidation.session_id(),
+        principal_id: revalidation.principal_id(),
+        caller_context_id: revalidation.caller_context_id(),
+        profile_id: revalidation.profile_id(),
+        user_id: revalidation.user_id(),
+        kind: revalidation.kind(),
+    };
+    if !same_c1_session_binding(identity_binding, revalidation_binding)
+        || caller.principal_id() != revalidation.principal_id()
+        || caller.context_id() != revalidation.caller_context_id()
+    {
+        return Err(ProfileVolumeNotesOwnerError::CallerMismatch);
+    }
+    Ok(())
 }
 
 impl BootVolumeInput {
+    #[cfg(not(nagi_release_build))]
     pub(crate) fn from_development_data_mount(
         directory: File,
         identity: DevelopmentBootVolumeIdentity,
     ) -> Self {
         Self {
             directory,
-            identity,
+            identity: BootVolumeIdentity::from_development(identity),
+        }
+    }
+
+    pub(crate) fn from_verified_data_root(root: VerifiedDataRoot) -> Self {
+        let (
+            directory,
+            filesystem_uuid,
+            device_rdev,
+            device_major,
+            device_minor,
+            mount_id,
+            accounts_path,
+            snapshots_path,
+        ) = root.into_parts();
+        Self {
+            directory,
+            identity: BootVolumeIdentity::from_release_data(ReleaseDataMountIdentity {
+                filesystem_uuid,
+                device_rdev,
+                device_major,
+                device_minor,
+                mount_id,
+                accounts_path,
+                snapshots_path,
+            }),
+        }
+    }
+
+    pub(crate) fn verified_identity_paths(&self) -> io::Result<(&Path, &Path)> {
+        let identity = self.identity.release_data().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "verified release Data selection is unavailable",
+            )
+        })?;
+        Ok((
+            Path::new(&identity.accounts_path),
+            Path::new(&identity.snapshots_path),
+        ))
+    }
+
+    pub(crate) fn verified_filesystem_uuid(&self) -> io::Result<&str> {
+        self.identity
+            .release_data()
+            .map(|identity| identity.filesystem_uuid.as_str())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "verified release Data selection is unavailable",
+                )
+            })
+    }
+
+    /// Open C1's account verifier and snapshot directory only at paths from
+    /// the same release selection that established this root FD.
+    pub(crate) fn verified_identity_inputs(&self) -> io::Result<(File, LinuxAccountVerifier)> {
+        let (accounts, snapshots) = self.verified_identity_paths()?;
+        self.identity_inputs(accounts, snapshots)
+    }
+
+    /// Release boot always uses paths bound to the verified Data selection.
+    /// Development callers may supply their existing fixed fixture paths.
+    pub(crate) fn identity_inputs_for_boot(
+        &self,
+        accounts: &Path,
+        snapshots: &Path,
+    ) -> io::Result<(File, LinuxAccountVerifier)> {
+        let (accounts, snapshots) = self.identity_paths_for_boot(accounts, snapshots)?;
+        self.identity_inputs(accounts, snapshots)
+    }
+
+    fn identity_paths_for_boot<'a>(
+        &'a self,
+        accounts: &'a Path,
+        snapshots: &'a Path,
+    ) -> io::Result<(&'a Path, &'a Path)> {
+        if self.identity.release_data().is_some() {
+            self.verified_identity_paths()
+        } else {
+            Ok((accounts, snapshots))
         }
     }
 
@@ -148,7 +386,7 @@ impl BootVolumeInput {
         })
     }
 
-    pub(crate) fn identity_inputs(
+    fn identity_inputs(
         &self,
         accounts: &Path,
         snapshots: &Path,
@@ -177,8 +415,45 @@ impl BootVolumeInput {
 /// and descriptor ownership during each operation.
 #[cfg(linux_task24_initial_login_runtime)]
 pub(crate) struct AuthorizedNotesAttachment {
+    #[cfg(not(nagi_release_build))]
     pub(crate) bundle: ProfileVolumeNotesBundle,
+    #[cfg(nagi_release_build)]
+    bundle: ProfileVolumeNotesBundle,
+    #[cfg(not(nagi_release_build))]
     pub(crate) authorizer: NotesProfileRootAuthorizer,
+    #[cfg(nagi_release_build)]
+    authorizer: NotesProfileRootAuthorizer,
+    revalidation: std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
+}
+
+#[cfg(linux_task24_initial_login_runtime)]
+impl AuthorizedNotesAttachment {
+    pub(crate) fn notes_object_id(&self) -> nagi_model::ObjectId {
+        self.bundle.notes_object_id()
+    }
+
+    /// Retain the exact C1 Session revalidation authority for one Notes child.
+    /// The child receives only the broker channel; this guard stays in PID 1
+    /// until exact reap and is checked before each broker operation.
+    pub(crate) fn broker_session_guard(&self) -> AuthorizedAppStorageSessionGuard {
+        AuthorizedAppStorageSessionGuard {
+            revalidation: Some(std::sync::Arc::clone(&self.revalidation)),
+            #[cfg(test)]
+            allow_unbound_for_test: false,
+        }
+    }
+
+    /// Run one bounded Notes object operation under the exact C1 Session and
+    /// the Volume Manager attachment lifecycle. No FD or NotesObject escapes.
+    pub(crate) fn with_notes_object<R>(
+        &self,
+        io_budget: std::time::Duration,
+        operation: impl for<'owner> FnOnce(NotesObject<'owner>) -> R,
+    ) -> Result<R, ProfileVolumeNotesOwnerError> {
+        self.revalidation
+            .with_live_session_effect(|| self.bundle.with_notes_object(io_budget, operation))
+            .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?
+    }
 }
 
 #[cfg(linux_task24_initial_login_runtime)]
@@ -233,6 +508,13 @@ pub(crate) enum ProfileSnapshotKind {
 }
 
 #[cfg(linux_task24_initial_login_runtime)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProfileAppProcessRootKind {
+    Settings,
+    Calendar,
+}
+
+#[cfg(linux_task24_initial_login_runtime)]
 pub(crate) struct AuthorizedProfileSnapshot {
     storage: ProfileSnapshotStorage,
     revalidation: std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
@@ -240,7 +522,10 @@ pub(crate) struct AuthorizedProfileSnapshot {
 
 #[cfg(linux_task24_initial_login_runtime)]
 impl AuthorizedProfileSnapshot {
-    #[cfg(all(linux_task24_calendar_app, not(nagi_release_build)))]
+    #[cfg(any(
+        all(feature = "linux-calendar-app", linux_task24_initial_login_runtime),
+        all(linux_task24_calendar_app, not(nagi_release_build))
+    ))]
     pub(crate) fn claim_calendar_initialization(
         &self,
     ) -> Result<bool, ProfileVolumeNotesOwnerError> {
@@ -268,15 +553,34 @@ pub(crate) struct AuthorizedFilesRoot {
     revalidation: std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
 }
 
+#[cfg(linux_task24_initial_login_runtime)]
+pub(crate) struct AuthorizedNotesAppProcessRoot {
+    root: ProfileVolumeNotesAppProcessRoot,
+    revalidation: std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
+}
+
+#[cfg(linux_task24_initial_login_runtime)]
+pub(crate) struct AuthorizedProfileAppProcessRoot {
+    kind: ProfileAppProcessRootKind,
+    root: ProfileVolumeAppProcessRoot,
+    revalidation: std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
+}
+
 /// Single borrowed scope that couples one attached profile root to the exact
 /// C1 handle used when that root was issued. The provider enters the C1 effect
 /// from this value before invoking its owner-only root callback.
-#[cfg(all(linux_task24_initial_login_runtime, feature = "linux-files-desktop"))]
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    any(feature = "linux-files-desktop", feature = "linux-files-app")
+))]
 pub(crate) struct OwnerOnlyFilesRootScope<'root> {
     owner: &'root AuthorizedFilesRoot,
 }
 
-#[cfg(all(linux_task24_initial_login_runtime, feature = "linux-files-desktop"))]
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    any(feature = "linux-files-desktop", feature = "linux-files-app")
+))]
 impl nagi_profile_volume_notes_owner::FilesRootScope for OwnerOnlyFilesRootScope<'_> {
     fn with_files_root<R>(
         &self,
@@ -290,7 +594,10 @@ impl nagi_profile_volume_notes_owner::FilesRootScope for OwnerOnlyFilesRootScope
     }
 }
 
-#[cfg(all(linux_task24_initial_login_runtime, feature = "linux-files-desktop"))]
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    any(feature = "linux-files-desktop", feature = "linux-files-app")
+))]
 impl nagi_files::C1SessionBoundFilesRootScope for OwnerOnlyFilesRootScope<'_> {
     fn c1_session_revalidation_handle(
         &self,
@@ -301,7 +608,16 @@ impl nagi_files::C1SessionBoundFilesRootScope for OwnerOnlyFilesRootScope<'_> {
 
 #[cfg(linux_task24_initial_login_runtime)]
 impl AuthorizedFilesRoot {
-    #[cfg(feature = "linux-files-desktop")]
+    #[cfg(nagi_release_build)]
+    pub(crate) fn broker_session_guard(&self) -> AuthorizedFilesSessionGuard {
+        AuthorizedFilesSessionGuard(AuthorizedAppStorageSessionGuard {
+            revalidation: Some(std::sync::Arc::clone(&self.revalidation)),
+            #[cfg(test)]
+            allow_unbound_for_test: false,
+        })
+    }
+
+    #[cfg(any(feature = "linux-files-desktop", feature = "linux-files-app"))]
     pub(crate) fn owner_only_scope(&self) -> OwnerOnlyFilesRootScope<'_> {
         OwnerOnlyFilesRootScope { owner: self }
     }
@@ -326,10 +642,107 @@ impl AuthorizedFilesRoot {
         Ok(AuthorizedAppStorageRoot {
             app_id,
             directory,
-            owner: Some(self),
+            owner: Some(AuthorizedAppStorageOwner::Files(self)),
             #[cfg(test)]
             allow_unbound_session_guard_for_test: false,
         })
+    }
+}
+
+#[cfg(linux_task24_initial_login_runtime)]
+impl AuthorizedNotesAppProcessRoot {
+    /// Convert this exact session-bound Notes process root into the generic
+    /// process launch capability. The app ID is independently checked by the
+    /// profile-volume owner before a descriptor is duplicated.
+    pub(crate) fn into_process_storage(
+        self,
+        app_id: nagi_model::AppId,
+    ) -> Result<AuthorizedAppStorageRoot, ProfileVolumeNotesOwnerError> {
+        let notes_app = nagi_model::AppId::from_identifier(b"org.nagi.notes");
+        if app_id != notes_app {
+            return Err(ProfileVolumeNotesOwnerError::ForeignAttachment);
+        }
+        let directory = self
+            .revalidation
+            .with_live_session_effect(|| self.root.duplicate_directory_for_app_process(&app_id))
+            .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?
+            .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?;
+        Ok(AuthorizedAppStorageRoot {
+            app_id,
+            directory,
+            owner: Some(AuthorizedAppStorageOwner::Notes(self)),
+            #[cfg(test)]
+            allow_unbound_session_guard_for_test: false,
+        })
+    }
+}
+
+#[cfg(linux_task24_initial_login_runtime)]
+impl AuthorizedProfileAppProcessRoot {
+    /// Transfer this owner-issued Data root to the matching signed app
+    /// launch. The C1 lease and owner root remain retained through exact reap.
+    pub(crate) fn into_process_storage(
+        self,
+        app_id: nagi_model::AppId,
+    ) -> Result<AuthorizedAppStorageRoot, ProfileVolumeNotesOwnerError> {
+        let expected = match self.kind {
+            ProfileAppProcessRootKind::Settings => {
+                nagi_model::AppId::from_identifier(SETTINGS_APP_ID.as_bytes())
+            }
+            ProfileAppProcessRootKind::Calendar => {
+                nagi_model::AppId::from_identifier(CALENDAR_APP_ID.as_bytes())
+            }
+        };
+        if app_id != expected
+            || self.root.kind()
+                != match self.kind {
+                    ProfileAppProcessRootKind::Settings => {
+                        nagi_profile_volume_notes_owner::AppStorageKind::Settings
+                    }
+                    ProfileAppProcessRootKind::Calendar => {
+                        nagi_profile_volume_notes_owner::AppStorageKind::Calendar
+                    }
+                }
+        {
+            return Err(ProfileVolumeNotesOwnerError::ForeignAttachment);
+        }
+        let directory = self
+            .revalidation
+            .with_live_session_effect(|| self.root.duplicate_directory_for_app_process(&app_id))
+            .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?
+            .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?;
+        let owner = match self.kind {
+            ProfileAppProcessRootKind::Settings => AuthorizedAppStorageOwner::Settings(self),
+            ProfileAppProcessRootKind::Calendar => AuthorizedAppStorageOwner::Calendar(self),
+        };
+        Ok(AuthorizedAppStorageRoot {
+            app_id,
+            directory,
+            owner: Some(owner),
+            #[cfg(test)]
+            allow_unbound_session_guard_for_test: false,
+        })
+    }
+}
+
+#[cfg(linux_task24_initial_login_runtime)]
+enum AuthorizedAppStorageOwner {
+    Files(AuthorizedFilesRoot),
+    Notes(AuthorizedNotesAppProcessRoot),
+    Settings(AuthorizedProfileAppProcessRoot),
+    Calendar(AuthorizedProfileAppProcessRoot),
+}
+
+#[cfg(linux_task24_initial_login_runtime)]
+impl AuthorizedAppStorageOwner {
+    fn revalidation(
+        &self,
+    ) -> &std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle> {
+        match self {
+            Self::Files(owner) => &owner.revalidation,
+            Self::Notes(owner) => &owner.revalidation,
+            Self::Settings(owner) | Self::Calendar(owner) => &owner.revalidation,
+        }
     }
 }
 
@@ -340,9 +753,17 @@ pub(crate) struct AuthorizedAppStorageRoot {
     app_id: nagi_model::AppId,
     directory: std::os::fd::OwnedFd,
     #[cfg(linux_task24_initial_login_runtime)]
-    owner: Option<AuthorizedFilesRoot>,
+    owner: Option<AuthorizedAppStorageOwner>,
     #[cfg(test)]
     allow_unbound_session_guard_for_test: bool,
+}
+
+pub(crate) struct AuthorizedFilesSessionGuard(AuthorizedAppStorageSessionGuard);
+
+impl AuthorizedFilesSessionGuard {
+    pub(crate) fn as_app_session(&self) -> &AuthorizedAppStorageSessionGuard {
+        &self.0
+    }
 }
 
 #[derive(Clone)]
@@ -393,7 +814,7 @@ impl AuthorizedAppStorageRoot {
         let revalidation = self
             .owner
             .as_ref()
-            .map(|owner| std::sync::Arc::clone(&owner.revalidation));
+            .map(|owner| std::sync::Arc::clone(owner.revalidation()));
         AuthorizedAppStorageSessionGuard {
             #[cfg(linux_task24_initial_login_runtime)]
             revalidation,
@@ -421,6 +842,16 @@ pub(crate) struct AppStorageOwners {
 }
 
 impl AppStorageOwners {
+    #[cfg(nagi_release_build)]
+    pub(crate) fn verified_boot_volume(&self) -> io::Result<&BootVolumeInput> {
+        let input = self
+            .boot_volume
+            .as_ref()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        input.verified_identity_paths()?;
+        Ok(input)
+    }
+
     pub(crate) fn status(&self) -> ProfileVolumeNotesOwnerStatus {
         self.inner.notes().status()
     }
@@ -438,8 +869,10 @@ impl AppStorageOwners {
         &mut self,
         caller: &C1AuthenticatedInteractiveCaller,
         identity: &ResolvedIdentity,
+        revalidation: &std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
     ) -> Result<AuthorizedNotesAttachment, ProfileVolumeNotesOwnerError> {
-        let user = self.attach_session_profile(caller, identity)?;
+        validate_c1_revalidation_binding(caller, identity, revalidation)?;
+        let user = self.attach_session_profile(caller, identity, AppStorageKind::Notes)?;
         let bundle = self.issue_bundle()?;
         Ok(AuthorizedNotesAttachment {
             bundle,
@@ -450,6 +883,7 @@ impl AppStorageOwners {
                 profile: identity.profile_id().clone(),
                 user,
             },
+            revalidation: std::sync::Arc::clone(revalidation),
         })
     }
 
@@ -461,7 +895,12 @@ impl AppStorageOwners {
         revalidation: &std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
         kind: ProfileSnapshotKind,
     ) -> Result<AuthorizedProfileSnapshot, ProfileVolumeNotesOwnerError> {
-        self.attach_session_profile(caller, identity)?;
+        validate_c1_revalidation_binding(caller, identity, revalidation)?;
+        let app_storage_kind = match kind {
+            ProfileSnapshotKind::Settings => AppStorageKind::Settings,
+            ProfileSnapshotKind::Calendar => AppStorageKind::Calendar,
+        };
+        self.attach_session_profile(caller, identity, app_storage_kind)?;
         let storage = match kind {
             ProfileSnapshotKind::Settings => {
                 ProfileSnapshotStorage::open_settings(self.inner.settings().issue_bundle()?)
@@ -485,13 +924,15 @@ impl AppStorageOwners {
     ) -> Result<AuthorizedFilesRoot, ProfileVolumeNotesOwnerError> {
         use ProfileVolumeNotesOwnerError::Unavailable;
 
-        let user = self.attach_session_profile(caller, identity)?;
+        validate_c1_revalidation_binding(caller, identity, revalidation)?;
+        let user = self.attach_session_profile(caller, identity, AppStorageKind::UserFiles)?;
         let boot_volume = self.boot_volume.as_ref().ok_or(Unavailable)?;
         let owner = self.inner.user_files();
         if owner.status() == ProfileVolumeNotesOwnerStatus::Pending {
             owner.attach_linux_profile(
                 &boot_volume.directory,
                 boot_volume.identity.mount_id,
+                boot_volume.identity.notes_app_root_data_identity_sha256(),
                 user.to_model(),
                 identity.profile_id().as_str(),
                 identity.principal_id().as_str(),
@@ -510,11 +951,77 @@ impl AppStorageOwners {
         })
     }
 
+    /// Issue the Notes app-specific process root from the exact C1-attached
+    /// profile and retain the live Session authority through child reap.
+    #[cfg(linux_task24_initial_login_runtime)]
+    pub(crate) fn issue_notes_app_process_root_for_attached_session(
+        &mut self,
+        caller: &C1AuthenticatedInteractiveCaller,
+        identity: &ResolvedIdentity,
+        revalidation: &std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
+    ) -> Result<AuthorizedNotesAppProcessRoot, ProfileVolumeNotesOwnerError> {
+        use ProfileVolumeNotesOwnerError::Unavailable;
+
+        validate_c1_revalidation_binding(caller, identity, revalidation)?;
+        self.attach_session_profile(caller, identity, AppStorageKind::Notes)?;
+        let boot_volume = self.boot_volume.as_ref().ok_or(Unavailable)?;
+        let root = self.inner.notes().issue_notes_app_process_root()?;
+        root.validate_scope(
+            identity.principal_id().as_str(),
+            identity.profile_id().as_str(),
+            &boot_volume.directory,
+            boot_volume.identity.mount_id,
+        )?;
+        Ok(AuthorizedNotesAppProcessRoot {
+            root,
+            revalidation: std::sync::Arc::clone(revalidation),
+        })
+    }
+
+    #[cfg(linux_task24_initial_login_runtime)]
+    pub(crate) fn issue_profile_app_process_root_for_attached_session(
+        &mut self,
+        caller: &C1AuthenticatedInteractiveCaller,
+        identity: &ResolvedIdentity,
+        revalidation: &std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
+        kind: ProfileAppProcessRootKind,
+    ) -> Result<AuthorizedProfileAppProcessRoot, ProfileVolumeNotesOwnerError> {
+        use ProfileVolumeNotesOwnerError::Unavailable;
+
+        validate_c1_revalidation_binding(caller, identity, revalidation)?;
+        let app_storage_kind = match kind {
+            ProfileAppProcessRootKind::Settings => AppStorageKind::Settings,
+            ProfileAppProcessRootKind::Calendar => AppStorageKind::Calendar,
+        };
+        self.attach_session_profile(caller, identity, app_storage_kind)?;
+        let boot_volume = self.boot_volume.as_ref().ok_or(Unavailable)?;
+        let owner = match kind {
+            ProfileAppProcessRootKind::Settings => self.inner.settings(),
+            ProfileAppProcessRootKind::Calendar => self.inner.calendar(),
+        };
+        if owner.kind() != app_storage_kind {
+            return Err(ProfileVolumeNotesOwnerError::ForeignAttachment);
+        }
+        let root = owner.issue_profile_app_process_root()?;
+        root.validate_scope(
+            identity.principal_id().as_str(),
+            identity.profile_id().as_str(),
+            &boot_volume.directory,
+            boot_volume.identity.mount_id,
+        )?;
+        Ok(AuthorizedProfileAppProcessRoot {
+            kind,
+            root,
+            revalidation: std::sync::Arc::clone(revalidation),
+        })
+    }
+
     #[cfg(linux_task24_initial_login_runtime)]
     fn attach_session_profile(
         &mut self,
         caller: &C1AuthenticatedInteractiveCaller,
         identity: &ResolvedIdentity,
+        requested: AppStorageKind,
     ) -> Result<UserId, ProfileVolumeNotesOwnerError> {
         use ProfileVolumeNotesOwnerError::{CallerMismatch, Unavailable};
 
@@ -529,10 +1036,16 @@ impl AppStorageOwners {
         }
         let user = identity.user_id().ok_or(Unavailable)?;
         for owner in self.inner.owners_mut() {
+            // A release launch must not provision or depend on a sibling app's
+            // root. UserFiles is attached separately by its own caller.
+            if cfg!(nagi_release_build) && owner.kind() != requested {
+                continue;
+            }
             if owner.status() == ProfileVolumeNotesOwnerStatus::Pending {
                 owner.attach_linux_profile(
                     &boot_volume.directory,
                     boot_volume.identity.mount_id,
+                    boot_volume.identity.notes_app_root_data_identity_sha256(),
                     user.to_model(),
                     identity.profile_id().as_str(),
                     identity.principal_id().as_str(),
@@ -557,10 +1070,62 @@ impl AppStorageOwners {
         self.inner.revoke()
     }
 
+    /// Close the old Session's scoped attachments while holding the same
+    /// boot-verified Data root for the next independently authorized Session.
+    #[cfg(nagi_release_build)]
+    pub(crate) fn end_session_for_release_unlock(
+        &mut self,
+    ) -> Result<(), ProfileVolumeNotesOwnerError> {
+        self.verified_boot_volume()
+            .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?;
+        self.inner.end()?;
+        self.inner = nagi_profile_volume_notes_owner::AppStorageOwners::pending();
+        Ok(())
+    }
+
     pub(crate) fn end(&mut self) -> Result<(), ProfileVolumeNotesOwnerError> {
         let result = self.inner.end();
         self.boot_volume.take();
         result
+    }
+}
+
+#[cfg(all(test, linux_task24_initial_login_runtime))]
+mod c1_session_binding_tests {
+    use super::*;
+
+    #[test]
+    fn revalidation_binding_includes_exact_session_and_profile_scope() {
+        let session_a = SessionId::new("session_a").unwrap();
+        let session_b = SessionId::new("session_b").unwrap();
+        let principal = PrincipalId::new("service:notes").unwrap();
+        let caller_context = CallerContextId::new("caller_notes").unwrap();
+        let profile = ProfileId::new("profile_notes").unwrap();
+        let other_profile = ProfileId::new("profile_other").unwrap();
+        let user = UserId::new(7).unwrap();
+        let expected = C1SessionBinding {
+            session_id: &session_a,
+            principal_id: &principal,
+            caller_context_id: &caller_context,
+            profile_id: &profile,
+            user_id: Some(user),
+            kind: SessionKind::LocalUser,
+        };
+        assert!(same_c1_session_binding(expected, expected));
+        assert!(!same_c1_session_binding(
+            expected,
+            C1SessionBinding {
+                session_id: &session_b,
+                ..expected
+            }
+        ));
+        assert!(!same_c1_session_binding(
+            expected,
+            C1SessionBinding {
+                profile_id: &other_profile,
+                ..expected
+            }
+        ));
     }
 }
 
@@ -576,6 +1141,10 @@ pub(crate) fn pending_with_boot_volume(input: BootVolumeInput) -> AppStorageOwne
         inner: nagi_profile_volume_notes_owner::AppStorageOwners::pending(),
         boot_volume: Some(input),
     }
+}
+
+pub(crate) fn pending_with_verified_data_root(root: VerifiedDataRoot) -> AppStorageOwners {
+    pending_with_boot_volume(BootVolumeInput::from_verified_data_root(root))
 }
 
 #[cfg(test)]
@@ -631,5 +1200,77 @@ mod tests {
         fs::remove_dir(path.join("profiles")).unwrap();
         fs::remove_dir(path.join("accounts")).unwrap();
         fs::remove_dir(path).unwrap();
+    }
+
+    #[test]
+    fn verified_data_root_transfers_its_fd_and_mount_identity_into_app_owners() {
+        let path = std::env::temp_dir().join(format!(
+            "nagi-verified-data-owner-root-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).unwrap();
+        let directory = File::open(&path).unwrap();
+        let before = directory.metadata().unwrap();
+        let root = VerifiedDataRoot::test_fixture(directory).unwrap();
+        let clone = root.try_clone().unwrap();
+        assert_eq!(
+            root.filesystem_uuid(),
+            "12345678-1234-4234-8234-123456789abc"
+        );
+        assert_eq!(root.device_rdev(), 0x800);
+        assert_eq!(root.device_major_minor(), (8, 0));
+        assert_eq!(root.mount_id(), 42);
+        assert_eq!(root.accounts_path(), Path::new("accounts"));
+        assert_eq!(root.snapshots_path(), Path::new("identity/snapshots"));
+        assert_eq!(clone.mount_id(), root.mount_id());
+        assert_eq!(clone.device_rdev(), root.device_rdev());
+        let root_metadata = rustix::fs::fstat(root.as_fd()).unwrap();
+        let clone_metadata = rustix::fs::fstat(clone.as_fd()).unwrap();
+        assert_eq!(
+            (clone_metadata.st_dev, clone_metadata.st_ino),
+            (root_metadata.st_dev, root_metadata.st_ino)
+        );
+
+        let mut owners = pending_with_verified_data_root(root);
+        assert!(owners.has_boot_volume_input());
+        let boot_volume = owners.boot_volume.as_ref().unwrap();
+        let after = boot_volume.directory.metadata().unwrap();
+        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        assert_eq!(boot_volume.identity.mount_id, 42);
+        assert_eq!(
+            boot_volume.identity.notes_app_root_data_identity_sha256(),
+            &release_data_notes_root_identity_sha256("12345678-1234-4234-8234-123456789abc")
+        );
+        assert_eq!(
+            boot_volume.verified_identity_paths().unwrap(),
+            (Path::new("accounts"), Path::new("identity/snapshots"))
+        );
+        assert_eq!(
+            boot_volume
+                .identity_paths_for_boot(Path::new("untrusted-accounts"), Path::new("other"))
+                .unwrap(),
+            (Path::new("accounts"), Path::new("identity/snapshots"))
+        );
+        assert_eq!(
+            boot_volume.identity.release_data().unwrap().device_rdev,
+            0x800
+        );
+
+        owners.end().unwrap();
+        drop(owners);
+        fs::remove_dir(path).unwrap();
+    }
+
+    #[test]
+    fn release_data_notes_root_identity_is_stable_and_bound_to_filesystem_uuid() {
+        let uuid = "12345678-1234-4234-8234-123456789abc";
+        assert_eq!(
+            release_data_notes_root_identity_sha256(uuid),
+            release_data_notes_root_identity_sha256(uuid)
+        );
+        assert_ne!(
+            release_data_notes_root_identity_sha256(uuid),
+            release_data_notes_root_identity_sha256("87654321-4321-4321-8321-cba987654321")
+        );
     }
 }

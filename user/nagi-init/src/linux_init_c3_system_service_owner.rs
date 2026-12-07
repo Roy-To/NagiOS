@@ -10,6 +10,10 @@ use super::linux_init_c3_slot_journal::{
     C3DurableNormalExitReceipt, C3DurableSlotReceipt, C3SlotJournal, C3SlotJournalError,
     C3SlotJournalReadback, C3SlotReservation, C3SlotState, PriorBootClear, PriorBootClearedReceipt,
 };
+#[cfg(not(linux_dev_preview_smoke))]
+use super::linux_task24_c3_data_journal::{
+    ProductC3FirstProvisionAuthorization, ProductC3JournalOpenAuthorization,
+};
 use super::linux_x86_64_process::LinuxProcessOs;
 use super::{
     BackendError, ExecutablePayload, FdDelegationRestrictionAttestation, GateCommit,
@@ -438,10 +442,18 @@ impl LinuxC3SystemServiceSlotOwner {
     }
 
     /// Open the maintained owner against its private file-backed C3 slot
-    /// journal. Normal startup requires a committed absent row. A development
-    /// build may create genesis only when an exact first-provision marker is
-    /// present and both journal paths are absent. A live or unknown row is
-    /// never reconstructed as an in-memory child.
+    /// journal. Normal startup requires a committed absent row. Development
+    /// first-provision remains separate from the explicit product Data path.
+    /// A live or unknown row is never reconstructed as an in-memory child.
+    #[cfg(not(linux_dev_preview_smoke))]
+    pub(super) fn new_with_journal(
+        service_id: &str,
+        journal_path: impl AsRef<Path>,
+    ) -> io::Result<Self> {
+        Self::new_with_journal_authorization(service_id, journal_path.as_ref(), None, false)
+    }
+
+    #[cfg(linux_dev_preview_smoke)]
     pub(super) fn new_with_journal(
         service_id: &str,
         journal_path: impl AsRef<Path>,
@@ -457,10 +469,99 @@ impl LinuxC3SystemServiceSlotOwner {
                     return Ok((Arc::new(journal), true));
                 }
             }
+            C3SlotJournal::open(journal_path, service_id).map(|journal| (Arc::new(journal), false))
+        })();
+        let (journal, allow_genesis_only) = match opened_journal {
+            Ok(opened) => opened,
+            Err(error) => {
+                let release_fresh_reservation = fresh_registration
+                    && matches!(
+                        error,
+                        C3SlotJournalError::InvalidInput | C3SlotJournalError::RejectedBeforeWrite
+                    );
+                let error = c3_journal_io_error(error);
+                abandon_slot_owner_registration(
+                    service_id,
+                    &state,
+                    fresh_registration,
+                    release_fresh_reservation,
+                );
+                return Err(error);
+            }
+        };
+        Self::finish_open_journal_registration(
+            service_id,
+            journal,
+            allow_genesis_only,
+            state,
+            fresh_registration,
+        )
+    }
+
+    #[cfg(not(linux_dev_preview_smoke))]
+    pub(super) fn new_with_product_first_provision(
+        service_id: &str,
+        journal_path: impl AsRef<Path>,
+        authorization: &ProductC3FirstProvisionAuthorization,
+    ) -> io::Result<Self> {
+        let journal_path = journal_path.as_ref();
+        if !authorization.matches(service_id, journal_path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "product C3 bootstrap authorization is not bound to this service journal",
+            ));
+        }
+        Self::new_with_journal_authorization(service_id, journal_path, Some(authorization), false)
+    }
+
+    #[cfg(not(linux_dev_preview_smoke))]
+    pub(super) fn new_with_product_journal_open(
+        service_id: &str,
+        journal_path: impl AsRef<Path>,
+        authorization: &ProductC3JournalOpenAuthorization,
+    ) -> io::Result<Self> {
+        let journal_path = journal_path.as_ref();
+        if !authorization.matches(service_id, journal_path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "product C3 journal-open authorization is not bound to this service journal",
+            ));
+        }
+        Self::new_with_journal_authorization(service_id, journal_path, None, true)
+    }
+
+    #[cfg(not(linux_dev_preview_smoke))]
+    fn new_with_journal_authorization(
+        service_id: &str,
+        journal_path: &Path,
+        product_authorization: Option<&ProductC3FirstProvisionAuthorization>,
+        allow_product_genesis_only: bool,
+    ) -> io::Result<Self> {
+        let (state, fresh_registration) = reserve_slot_owner_registration(service_id)?;
+        let allow_genesis_only = product_authorization.is_some() || allow_product_genesis_only;
+        let opened_journal = (|| {
+            if fresh_registration {
+                if product_authorization.is_some() {
+                    let journal = C3SlotJournal::create_from_product_first_provision_marker(
+                        journal_path,
+                        service_id,
+                    )?;
+                    return Ok((Arc::new(journal), true));
+                }
+                #[cfg(not(nagi_release_build))]
+                if !allow_product_genesis_only {
+                    if let Some(journal) =
+                        C3SlotJournal::create_from_first_provision_marker(journal_path, service_id)?
+                    {
+                        return Ok((Arc::new(journal), true));
+                    }
+                }
+            }
             // A registered or previously provisioned slot is open-only. The
             // first-provision marker is considered only after this owner has
             // reserved a fresh service slot in the PID-1 registry.
-            C3SlotJournal::open(journal_path, service_id).map(|journal| (Arc::new(journal), false))
+            C3SlotJournal::open(journal_path, service_id)
+                .map(|journal| (Arc::new(journal), allow_genesis_only))
         })();
         let (journal, allow_genesis_only) = match opened_journal {
             Ok(opened) => opened,
@@ -1706,6 +1807,48 @@ impl LinuxC3SystemServiceSlotOwner {
             &self.service_id,
         )?;
         Ok(entry.launch_record.process_identity())
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(super) fn require_current_boot_live_receipt(
+        &self,
+        scope: &dyn SystemServiceRecoveryAdmissionScope,
+        proof: &SystemServiceEndpointOwnerProof,
+    ) -> io::Result<()> {
+        let snapshot = capture_scope(scope)?;
+        let state = self.lock_state()?;
+        let entry = current_launch(&state)?
+            .ok_or_else(|| permission_denied("system-service slot has no current launch"))?;
+        validate_entry_scope(
+            entry,
+            scope,
+            &snapshot,
+            scope_data_address(scope),
+            &self.service_id,
+        )?;
+        if entry.state != LaunchState::Running
+            || proof.launch_generation() != snapshot.c3_launch_generation
+            || !entry
+                .launch_record
+                .process_identity()
+                .same_instance(&proof.process_identity())
+            || !proof.is_live()?
+        {
+            return Err(permission_denied(
+                "C3 boot receipt requires the exact live child",
+            ));
+        }
+        let journal = state
+            .durable_journal
+            .as_ref()
+            .ok_or_else(|| permission_denied("C3 boot receipt requires a durable journal"))?;
+        let launch_operation = entry
+            .launch_instance_id
+            .ok_or_else(|| permission_denied("C3 boot receipt requires a durable launch ID"))?;
+        journal
+            .read_current_boot_live_receipt(&snapshot, proof.process_id(), launch_operation)
+            .map_err(c3_journal_io_error)?;
+        Ok(())
     }
 
     /// Borrow the real C3 endpoint nondelegation attestation only for the
@@ -3238,7 +3381,7 @@ fn exact_durable_receipt(
         && receipt.state() == state
 }
 
-fn c3_journal_io_error(error: C3SlotJournalError) -> io::Error {
+pub(super) fn c3_journal_io_error(error: C3SlotJournalError) -> io::Error {
     let (kind, message) = match error {
         C3SlotJournalError::InvalidInput => (
             io::ErrorKind::InvalidInput,
@@ -3896,6 +4039,19 @@ fn poll_and_record_absence_until(
             }
             _ => None,
         };
+        // Retain the exact observed exit reason even if the subsequent
+        // durable journal transition rejects retirement.
+        #[cfg(nagi_release_build)]
+        if let Some(status) = exact_exit.filter(|_| {
+            observed_launch
+                .as_ref()
+                .is_some_and(|launch| launch.scope.service_id == "nagi.identity")
+        }) {
+            super::log_pid1_stderr(format_args!(
+                "nagi-init: release Identity exit code={:?} signal={:?}",
+                status.exit_code, status.signal
+            ));
+        }
         record_current_absent_after_reap(state, deadline, observed_launch.as_ref(), exact_exit)?;
     }
     result
@@ -5968,6 +6124,170 @@ mod tests {
             "system.fixture.identity-listener-correlated-sigill",
             true,
         );
+    }
+
+    #[cfg(all(linux_dev_ws10, not(nagi_release_build)))]
+    #[test]
+    fn ws10_stop_reaps_the_exact_owned_identity_child() {
+        let service_id = "system.fixture.identity-ws10-exact-reap";
+        let journal_directory = JournalDirectory::new();
+        let journal_path = journal_directory.journal_path();
+        let owner =
+            LinuxC3SystemServiceSlotOwner::create_with_journal(service_id, &journal_path).unwrap();
+        let _shutdown = OwnerShutdownGuard(&owner);
+        let journal = owner_journal(&owner);
+        let generation = owner.reserve_launch_generation().unwrap();
+        let scope = FixtureScope::new(
+            service_id,
+            1,
+            RecoveryLifecycleTransition::Initial,
+            generation,
+        );
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let retained_state = retained_owner_state(service_id);
+        let mut pending_listener = RecordingPendingIdentityListener::new(Arc::clone(&events));
+        let image = namespace_root_probe_elf();
+        let proof = unsafe {
+            owner.launch_and_authenticate_admitted_with_identity_listener(
+                &scope,
+                &image,
+                &[],
+                true,
+                Duration::from_secs(10),
+                Duration::from_millis(20),
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+                &mut pending_listener,
+                || false,
+            )
+        }
+        .unwrap();
+        let process_identity = proof.process_identity();
+        let process_id = process_identity.process_id();
+        assert!(proof.is_live().unwrap());
+        assert!(!pending_listener.pending);
+
+        let launch_token = {
+            let state = retained_state.lock().unwrap();
+            let token = state
+                .current
+                .expect("the WS-10 fixture child remains the current launch");
+            let entry = super::find_launch(&state.launches, token)
+                .expect("the fixture child has its exact C3 launch record");
+            let bound = entry
+                .identity_listener
+                .as_ref()
+                .expect("C3 retains its listener lease until exact reap");
+            assert_eq!(entry.process_id, process_id);
+            assert_eq!(bound.activation, super::IdentityListenerActivation::Active);
+            assert_eq!(
+                bound.retirement,
+                super::IdentityListenerRetirement::NotAttempted
+            );
+            token
+        };
+
+        let claim =
+            C1RecoveryOperationCorrelation::new(NonZeroU64::new(77).unwrap(), scope.binding);
+        owner
+            .with_durable_live_effect_gate(&scope, &proof, claim, || ())
+            .unwrap();
+        match journal.readback() {
+            C3SlotJournalReadback::Committed(row) => {
+                assert_eq!(row.state(), C3SlotState::Live);
+                assert_eq!(row.c1_operation_id(), Some(claim.operation_id()));
+            }
+            C3SlotJournalReadback::Empty | C3SlotJournalReadback::Unknown => {
+                panic!("WS-10 fixture did not read back its correlated live row")
+            }
+        }
+        let live_journal = std::fs::read(&journal_path).unwrap();
+
+        owner
+            .ws10_kill_and_reap(
+                &scope,
+                &process_identity,
+                Duration::from_secs(5),
+                Duration::from_millis(10),
+            )
+            .unwrap();
+
+        assert!(!proof.is_live().unwrap());
+        let events_after_reap = events.lock().unwrap().clone();
+        assert_eq!(
+            events_after_reap
+                .iter()
+                .map(|event| event.phase)
+                .collect::<Vec<_>>(),
+            vec![
+                IdentityListenerPhase::BoundBeforeExec,
+                IdentityListenerPhase::ActivatedAfterExecAck,
+                IdentityListenerPhase::RetiredAfterReap,
+            ],
+            "the exact listener lease retires once after C3 reaps the child"
+        );
+        assert!(events_after_reap.iter().all(|event| {
+            event.process_id == process_id && event.exact_spawn && event.pidfd_live
+        }));
+        let retired = events_after_reap
+            .last()
+            .expect("the exact listener lease has one retirement event");
+        assert!(retired.launch_record_revoked);
+        {
+            let state = retained_state.lock().unwrap();
+            assert!(state.current.is_none());
+            assert_eq!(state.lifecycle.active_len(), 0);
+            assert!(super::find_launch(&state.launches, launch_token).is_none());
+        }
+
+        let terminal_receipt = match journal.readback() {
+            C3SlotJournalReadback::Committed(row) => {
+                assert_eq!(row.service_id(), service_id);
+                assert_eq!(row.catalog_generation(), 1);
+                assert_eq!(row.c3_launch_generation(), generation.get());
+                assert_eq!(row.scope_binding_digest(), &scope.binding);
+                assert_eq!(row.state(), C3SlotState::Quarantined);
+                // The quarantine row leaves the claim in the prior Live row.
+                assert_eq!(row.c1_operation_id(), None);
+                assert!(!row
+                    .launch_evidence()
+                    .is_some_and(|evidence| evidence.is_normal_exit()));
+                (row.durable_revision(), row.operation_id())
+            }
+            C3SlotJournalReadback::Empty | C3SlotJournalReadback::Unknown => {
+                panic!("WS-10 exact SIGKILL reap did not read back its quarantine row")
+            }
+        };
+        assert!(
+            owner.latest_durable_normal_exit_scope_snapshot().is_err(),
+            "a signalled WS-10 stop must not issue a normal-exit receipt"
+        );
+        let quarantined_journal = std::fs::read(&journal_path).unwrap();
+        assert!(quarantined_journal.len() > live_journal.len());
+        assert!(quarantined_journal.starts_with(&live_journal));
+        assert!(matches!(
+            journal.readback_for_fresh_owner(),
+            Err(super::C3SlotJournalError::Unknown)
+        ));
+
+        assert!(owner.poll().unwrap().is_none());
+        assert_eq!(*events.lock().unwrap(), events_after_reap);
+        assert_eq!(std::fs::read(&journal_path).unwrap(), quarantined_journal);
+        match journal.readback() {
+            C3SlotJournalReadback::Committed(row) => {
+                assert_eq!(row.state(), C3SlotState::Quarantined);
+                assert_eq!(row.c1_operation_id(), None);
+                assert_eq!(
+                    (row.durable_revision(), row.operation_id()),
+                    terminal_receipt,
+                    "repeated polling must not append another terminal row"
+                );
+            }
+            C3SlotJournalReadback::Empty | C3SlotJournalReadback::Unknown => {
+                panic!("WS-10 quarantine disappeared after a repeated poll")
+            }
+        }
+        assert!(owner.latest_durable_normal_exit_scope_snapshot().is_err());
     }
 
     fn assert_sigill_listener_retirement(service_id: &str, correlated: bool) {

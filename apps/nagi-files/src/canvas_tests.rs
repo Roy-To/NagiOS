@@ -103,3 +103,60 @@ fn draws_selected_layout_and_inspector_through_canvas() {
         .iter()
         .any(|command| matches!(command, DrawCommand::Frame(_, ColorRole::Focus))));
 }
+
+#[test]
+fn resource_hit_test_matches_drawn_row_bounds_and_ignores_adjacent_pixels() {
+    let id = ResourceId(42);
+    let entry = FileEntry {
+        id,
+        name: FileName::parse("report.txt").unwrap(),
+        location: Location::root(),
+        kind: EntryKind::File,
+        size_bytes: Some(12),
+        created_at: None,
+        modified_at: None,
+        tags: Vec::new(),
+        availability: EntryAvailability::Available,
+    };
+    let mut state = FilesViewState::new(Location::root());
+    state.entries.push(entry);
+    state.select(id, false).unwrap();
+    let layout = state.layout();
+    let bounds = FilesCanvasRect::new(0, 0, 320, 200);
+    let mut canvas = RecordingCanvas::default();
+    draw_three_pane(
+        &mut canvas,
+        bounds,
+        &layout,
+        localization::text(Locale::EnUs, "files.empty").unwrap(),
+        Locale::EnUs,
+    );
+    let row = canvas
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            DrawCommand::Fill(bounds, ColorRole::Selection) => Some(*bounds),
+            _ => None,
+        })
+        .expect("selected resource row has a visible highlight");
+
+    assert_eq!(hit_test_resource(bounds, &layout, row.x, row.y), Some(id));
+    assert_eq!(
+        hit_test_resource(
+            bounds,
+            &layout,
+            row.x + row.width - 1,
+            row.y + row.height - 1
+        ),
+        Some(id)
+    );
+    assert_eq!(hit_test_resource(bounds, &layout, row.x - 1, row.y), None);
+    assert_eq!(
+        hit_test_resource(bounds, &layout, row.x + row.width, row.y),
+        None
+    );
+    assert_eq!(
+        hit_test_resource(bounds, &layout, row.x, row.y + row.height),
+        None
+    );
+}

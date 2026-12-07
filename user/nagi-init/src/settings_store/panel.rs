@@ -23,6 +23,7 @@ pub(crate) enum SettingsStatus {
     Idle,
     SaveFailed,
     ReloadRequired,
+    LocaleSyncFailed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,6 +91,25 @@ impl SettingsPanel {
         }
     }
 
+    pub(crate) fn on_pointer_motion(&mut self, x: u16, y: u16) -> SettingsAction {
+        let Some(index) = row_at(x, y) else {
+            return SettingsAction::Ignored;
+        };
+        if self.focus == index {
+            return SettingsAction::Ignored;
+        }
+        self.focus = index;
+        SettingsAction::Redraw
+    }
+
+    pub(crate) fn on_primary_pointer_button(&mut self, x: u16, y: u16) -> SettingsAction {
+        let Some(index) = row_at(x, y) else {
+            return SettingsAction::Ignored;
+        };
+        self.focus = index;
+        self.activate(ROWS[index])
+    }
+
     fn activate(&self, row: Row) -> SettingsAction {
         let mut preferences = self.preferences;
         match row {
@@ -152,10 +172,31 @@ impl SettingsPanel {
             SettingsStatus::Idle => return,
             SettingsStatus::SaveFailed => "settings.preferences.save-failed",
             SettingsStatus::ReloadRequired => "settings.preferences.reload-required",
+            SettingsStatus::LocaleSyncFailed => "settings.preferences.locale-sync-failed",
         };
         painter.text(8, 173, label(error), pixel(ColorRole::Danger));
     }
 }
 
+fn row_at(x: u16, y: u16) -> Option<usize> {
+    const LEFT: u16 = 8;
+    const RIGHT: u16 = 312;
+    const TOP: u16 = 24;
+    const ROW_HEIGHT: u16 = 18;
+    const ROW_STEP: u16 = 20;
+
+    if !(LEFT..RIGHT).contains(&x) || y < TOP {
+        return None;
+    }
+    let offset = y - TOP;
+    let index = usize::from(offset / ROW_STEP);
+    if index >= ROWS.len() || offset % ROW_STEP >= ROW_HEIGHT {
+        None
+    } else {
+        Some(index)
+    }
+}
+
 #[cfg(test)]
+#[path = "panel/tests.rs"]
 mod tests;

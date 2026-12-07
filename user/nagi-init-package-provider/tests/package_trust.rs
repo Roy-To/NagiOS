@@ -106,7 +106,7 @@ fn signed_package(manifest: &[u8], key: &SigningKey) -> Vec<u8> {
 }
 
 fn signed_package_with_executable(manifest: &[u8], executable: &[u8], key: &SigningKey) -> Vec<u8> {
-    let mut bytes = [0; MAX_PACKAGE_BYTES];
+    let mut bytes = vec![0; MAX_PACKAGE_BYTES];
     let placeholder = [0; SIGNATURE_BYTES];
     let length = build_xapp(
         manifest,
@@ -124,7 +124,7 @@ fn signed_package_with_executable(manifest: &[u8], executable: &[u8], key: &Sign
 }
 
 fn unsigned_package(manifest: &[u8]) -> Vec<u8> {
-    let mut bytes = [0; MAX_PACKAGE_BYTES];
+    let mut bytes = vec![0; MAX_PACKAGE_BYTES];
     let length = build_xapp(
         manifest,
         b"fixture ELF bytes",
@@ -148,6 +148,25 @@ fn raw_package(manifest: &[u8]) -> Vec<u8> {
     bytes[24..24 + manifest.len()].copy_from_slice(manifest);
     bytes[24 + manifest.len()..].copy_from_slice(executable);
     bytes
+}
+
+#[test]
+fn oversized_xapp_is_rejected_before_package_signature_verification() {
+    let trusted_key = SigningKey::from_bytes(&TEST_ONLY_RFC8032_SEED)
+        .verifying_key()
+        .to_bytes();
+    let service = PackageService::new();
+    let provider = PackageSecurityProvider::new(Some(&trusted_key), &service);
+    let oversized = vec![0; MAX_PACKAGE_BYTES + 1];
+
+    assert_eq!(
+        provider.inspect(&oversized).map(|_| ()),
+        Err(PackageProviderError::InvalidPackage(
+            PackageError::Oversized
+        ))
+    );
+    let mut inventory = [None; MAX_SLOTS];
+    assert_eq!(service.list_inventory(&mut inventory), Ok(0));
 }
 
 #[test]
@@ -455,6 +474,62 @@ fn durable_digest_index_readback_binds_reconstructed_service_generation() {
     assert!(restored_owner
         .lease_for_system_service_dispatch(&snapshot)
         .is_ok());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn release_index_bootstrap_recovers_staging_without_resetting_used_store() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let signing_key = SigningKey::from_bytes(&TEST_ONLY_RFC8032_SEED);
+    let key = signing_key.verifying_key().to_bytes();
+    let bytes = signed_package(MANIFEST, &signing_key);
+    let policy = InstallPolicy {
+        developer_mode: false,
+        require_signature: true,
+    };
+    let persistence = TestPackagePersistence::new();
+    let mut index = persistence.open_adapter();
+    let mut blobs = persistence.open_adapter();
+    let staging = persistence.path.join(".package-index-bootstrap.tmp");
+    fs::write(&staging, b"interrupted").unwrap();
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o600)).unwrap();
+    index.initialize_empty_index().unwrap();
+    assert!(!staging.exists());
+
+    let mut owner = PackageServiceSessionOwner::restore_from_persistent_storage(
+        Some(&key),
+        policy,
+        &blobs,
+        &index,
+    )
+    .unwrap();
+    owner
+        .install_with_persistent_storage(&bytes, policy, &mut blobs, &mut index)
+        .unwrap();
+    let (expected_bytes, _) = durable_index_snapshot(&persistence);
+    drop((owner, blobs, index));
+
+    let reopened = persistence.open_adapter();
+    reopened.initialize_empty_index().unwrap();
+    let restored = PackageServiceSessionOwner::restore_from_persistent_storage(
+        Some(&key),
+        policy,
+        &reopened,
+        &reopened,
+    )
+    .unwrap();
+    assert_eq!(
+        restored
+            .read_installed_system_service_package(b"org.nagi.fixture", &reopened)
+            .unwrap(),
+        bytes
+    );
+    let index_path = persistence.path.join("package-digest-index.v1");
+    assert_eq!(fs::read(&index_path).unwrap(), expected_bytes);
+    fs::remove_file(&index_path).unwrap();
+    assert!(reopened.initialize_empty_index().is_err());
+    assert!(!index_path.exists());
 }
 
 #[test]

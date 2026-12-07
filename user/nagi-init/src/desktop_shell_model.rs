@@ -10,16 +10,17 @@ use nagi_ui::ThemeMode;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AppId {
     Notes,
-    #[cfg(all(linux_task24_calendar_app, not(nagi_release_build)))]
-    Calendar,
-    #[cfg(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        feature = "linux-files-desktop",
-        not(nagi_release_build)
+    // Product client features make these identities available to C3's
+    // signed-package launch adapter. Release tiles are added below only for
+    // the matching product feature.
+    #[cfg(any(
+        all(linux_task24_calendar_app, not(nagi_release_build)),
+        feature = "linux-calendar-app"
     ))]
+    Calendar,
+    #[cfg(any(nagi_release_build, feature = "linux-files-desktop"))]
     Files,
-    #[cfg(linux_task24_settings)]
+    #[cfg(any(linux_task24_settings, feature = "linux-settings-surface"))]
     Settings,
 }
 
@@ -41,30 +42,46 @@ pub(super) struct ShellModel {
     focus: ShellFocus,
     locale: Locale,
     theme: ThemeMode,
-    #[cfg(linux_task24_settings)]
+    #[cfg(all(linux_task24_settings, not(nagi_release_build)))]
     settings: bool,
 }
 
-#[cfg(linux_task24_settings)]
-#[cfg(all(linux_task24_calendar_app, not(nagi_release_build)))]
+#[cfg(any(
+    all(linux_task24_settings, not(nagi_release_build)),
+    all(nagi_release_build, feature = "linux-settings-surface")
+))]
+#[cfg(any(
+    all(linux_task24_calendar_app, not(nagi_release_build)),
+    all(nagi_release_build, feature = "linux-calendar-app")
+))]
 const SETTINGS_TILE: Rect = Rect::new(216, 24, 96, 70);
 #[cfg(all(
-    linux_task24_settings,
-    not(all(linux_task24_calendar_app, not(nagi_release_build)))
+    any(
+        all(linux_task24_settings, not(nagi_release_build)),
+        all(nagi_release_build, feature = "linux-settings-surface")
+    ),
+    not(any(
+        all(linux_task24_calendar_app, not(nagi_release_build)),
+        all(nagi_release_build, feature = "linux-calendar-app")
+    ))
 ))]
 const SETTINGS_TILE: Rect = Rect::new(8, 24, 145, 70);
-#[cfg(all(linux_task24_calendar_app, not(nagi_release_build)))]
-const CALENDAR_TILE: Rect = Rect::new(8, 24, 96, 70);
-#[cfg(all(linux_task24_calendar_app, not(nagi_release_build)))]
-const NOTES_TILE: Rect = Rect::new(112, 24, 96, 70);
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    feature = "linux-files-desktop",
-    not(nagi_release_build)
+#[cfg(any(
+    all(linux_task24_calendar_app, not(nagi_release_build)),
+    all(nagi_release_build, feature = "linux-calendar-app")
 ))]
+const CALENDAR_TILE: Rect = Rect::new(8, 24, 96, 70);
+#[cfg(any(
+    all(linux_task24_calendar_app, not(nagi_release_build)),
+    all(nagi_release_build, feature = "linux-calendar-app")
+))]
+const NOTES_TILE: Rect = Rect::new(112, 24, 96, 70);
+#[cfg(any(nagi_release_build, feature = "linux-files-desktop"))]
 const FILES_TILE: Rect = Rect::new(112, 104, 96, 70);
-#[cfg(not(all(linux_task24_calendar_app, not(nagi_release_build))))]
+#[cfg(not(any(
+    all(linux_task24_calendar_app, not(nagi_release_build)),
+    all(nagi_release_build, feature = "linux-calendar-app")
+)))]
 const NOTES_TILE: Rect = Rect::new(167, 24, 145, 70);
 const LOGOUT_BUTTON: Rect = Rect::new(244, 1, 74, 18);
 
@@ -74,7 +91,7 @@ impl ShellModel {
             focus: ShellFocus::App(AppId::Notes),
             locale,
             theme: ThemeMode::Light,
-            #[cfg(linux_task24_settings)]
+            #[cfg(all(linux_task24_settings, not(nagi_release_build)))]
             settings: false,
         }
     }
@@ -83,7 +100,7 @@ impl ShellModel {
         self.locale
     }
 
-    #[cfg(linux_task24_settings)]
+    #[cfg(all(linux_task24_settings, not(nagi_release_build)))]
     pub(super) fn apply_preferences(
         &mut self,
         preferences: crate::settings_store::preferences::Preferences,
@@ -101,16 +118,17 @@ impl ShellModel {
             INPUT_KEY_TAB | INPUT_KEY_UP | INPUT_KEY_DOWN => {
                 let order = [
                     ShellFocus::App(AppId::Notes),
-                    #[cfg(all(linux_task24_calendar_app, not(nagi_release_build)))]
-                    ShellFocus::App(AppId::Calendar),
-                    #[cfg(all(
-                        target_os = "linux",
-                        target_arch = "x86_64",
-                        feature = "linux-files-desktop",
-                        not(nagi_release_build)
+                    #[cfg(any(
+                        all(linux_task24_calendar_app, not(nagi_release_build)),
+                        all(nagi_release_build, feature = "linux-calendar-app")
                     ))]
+                    ShellFocus::App(AppId::Calendar),
+                    #[cfg(any(nagi_release_build, feature = "linux-files-desktop"))]
                     ShellFocus::App(AppId::Files),
-                    #[cfg(linux_task24_settings)]
+                    #[cfg(any(
+                        all(linux_task24_settings, not(nagi_release_build)),
+                        all(nagi_release_build, feature = "linux-settings-surface")
+                    ))]
                     ShellFocus::App(AppId::Settings),
                     ShellFocus::Logout,
                 ];
@@ -126,7 +144,7 @@ impl ShellModel {
                 let mut next = current;
                 for _ in 0..order.len() {
                     next = (next + step) % order.len();
-                    #[cfg(linux_task24_settings)]
+                    #[cfg(all(linux_task24_settings, not(nagi_release_build)))]
                     if order[next] == ShellFocus::App(AppId::Settings) && !self.settings {
                         continue;
                     }
@@ -145,7 +163,10 @@ impl ShellModel {
 
     pub(super) fn render(&self, painter: &mut Painter<'_>) {
         draw_top_bar(painter, self.theme);
-        #[cfg(all(linux_task24_calendar_app, not(nagi_release_build)))]
+        #[cfg(any(
+            all(linux_task24_calendar_app, not(nagi_release_build)),
+            all(nagi_release_build, feature = "linux-calendar-app")
+        ))]
         draw_window(
             painter,
             CALENDAR_TILE,
@@ -181,6 +202,14 @@ impl ShellModel {
             self.focus == ShellFocus::App(AppId::Files),
             self.theme,
         );
+        #[cfg(nagi_release_build)]
+        draw_window(
+            painter,
+            FILES_TILE,
+            nagi_localization::text(self.locale, "desktop.files.title").as_bytes(),
+            self.focus == ShellFocus::App(AppId::Files),
+            self.theme,
+        );
         draw_window(
             painter,
             LOGOUT_BUTTON,
@@ -188,7 +217,15 @@ impl ShellModel {
             self.focus == ShellFocus::Logout,
             self.theme,
         );
-        #[cfg(linux_task24_settings)]
+        #[cfg(all(nagi_release_build, feature = "linux-settings-surface"))]
+        draw_window(
+            painter,
+            SETTINGS_TILE,
+            nagi_localization::text(self.locale, "desktop.settings.title").as_bytes(),
+            self.focus == ShellFocus::App(AppId::Settings),
+            self.theme,
+        );
+        #[cfg(all(linux_task24_settings, not(nagi_release_build)))]
         if self.settings {
             draw_window(
                 painter,
@@ -214,6 +251,20 @@ mod tests {
         }
     }
 
+    fn visible_routes() -> Vec<(AppId, Rect)> {
+        let mut routes = vec![(AppId::Notes, NOTES_TILE)];
+        #[cfg(any(
+            all(linux_task24_calendar_app, not(nagi_release_build)),
+            all(nagi_release_build, feature = "linux-calendar-app")
+        ))]
+        routes.push((AppId::Calendar, CALENDAR_TILE));
+        #[cfg(any(nagi_release_build, feature = "linux-files-desktop"))]
+        routes.push((AppId::Files, FILES_TILE));
+        #[cfg(all(nagi_release_build, feature = "linux-settings-surface"))]
+        routes.push((AppId::Settings, SETTINGS_TILE));
+        routes
+    }
+
     #[test]
     fn focus_cycles_and_only_key_press_activates() {
         let mut model = ShellModel::new(Locale::EnUs);
@@ -223,72 +274,20 @@ mod tests {
             model.on_key(key(INPUT_KEY_ENTER, 1)),
             ShellAction::Launch(AppId::Notes)
         );
-        assert_eq!(model.on_key(key(INPUT_KEY_TAB, 1)), ShellAction::Redraw);
-        #[cfg(all(linux_task24_calendar_app, not(nagi_release_build)))]
-        assert_eq!(
-            model.on_key(key(INPUT_KEY_SPACE, 1)),
-            ShellAction::Launch(AppId::Calendar)
-        );
-        #[cfg(all(
-            target_os = "linux",
-            target_arch = "x86_64",
-            feature = "linux-files-desktop",
-            not(nagi_release_build)
-        ))]
-        {
-            #[cfg(all(linux_task24_calendar_app, not(nagi_release_build)))]
-            {
-                model.on_key(key(INPUT_KEY_TAB, 1));
-                assert_eq!(
-                    model.on_key(key(INPUT_KEY_SPACE, 1)),
-                    ShellAction::Launch(AppId::Files)
-                );
-            }
-            #[cfg(not(all(linux_task24_calendar_app, not(nagi_release_build))))]
+        let routes = visible_routes();
+        for (app, _) in routes.iter().skip(1) {
+            assert_eq!(model.on_key(key(INPUT_KEY_TAB, 1)), ShellAction::Redraw);
             assert_eq!(
                 model.on_key(key(INPUT_KEY_SPACE, 1)),
-                ShellAction::Launch(AppId::Files)
+                ShellAction::Launch(*app)
             );
         }
         assert_eq!(model.on_key(key(INPUT_KEY_TAB, 1)), ShellAction::Redraw);
         assert_eq!(model.on_key(key(INPUT_KEY_SPACE, 1)), ShellAction::Logout);
         assert_eq!(model.on_key(key(INPUT_KEY_UP, 1)), ShellAction::Redraw);
-        #[cfg(all(
-            target_os = "linux",
-            target_arch = "x86_64",
-            feature = "linux-files-desktop",
-            not(nagi_release_build)
-        ))]
         assert_eq!(
             model.on_key(key(INPUT_KEY_ENTER, 1)),
-            ShellAction::Launch(AppId::Files)
-        );
-        #[cfg(all(
-            linux_task24_calendar_app,
-            not(nagi_release_build),
-            not(all(
-                target_os = "linux",
-                target_arch = "x86_64",
-                feature = "linux-files-desktop",
-                not(nagi_release_build)
-            ))
-        ))]
-        assert_eq!(
-            model.on_key(key(INPUT_KEY_ENTER, 1)),
-            ShellAction::Launch(AppId::Calendar)
-        );
-        #[cfg(all(
-            not(all(linux_task24_calendar_app, not(nagi_release_build))),
-            not(all(
-                target_os = "linux",
-                target_arch = "x86_64",
-                feature = "linux-files-desktop",
-                not(nagi_release_build)
-            ))
-        ))]
-        assert_eq!(
-            model.on_key(key(INPUT_KEY_ENTER, 1)),
-            ShellAction::Launch(AppId::Notes)
+            ShellAction::Launch(routes.last().expect("Notes route exists").0)
         );
     }
 
@@ -297,65 +296,22 @@ mod tests {
         let mut model = ShellModel::new(Locale::EnUs);
         let mut pixels = vec![0; 320 * 200];
         let corner = |rect: Rect| (rect.y * 320 + rect.x) as usize;
+        let routes = visible_routes();
         model.render(&mut Painter::new(&mut pixels));
-        assert_eq!(pixels[corner(NOTES_TILE)], FOCUS);
+        assert_eq!(pixels[corner(routes[0].1)], FOCUS);
         assert_ne!(pixels[corner(LOGOUT_BUTTON)], FOCUS);
+        for (_, rect) in routes.iter().skip(1) {
+            model.on_key(key(INPUT_KEY_DOWN, 1));
+            model.render(&mut Painter::new(&mut pixels));
+            assert_eq!(pixels[corner(*rect)], FOCUS);
+            assert_ne!(pixels[corner(routes[0].1)], FOCUS);
+        }
         model.on_key(key(INPUT_KEY_DOWN, 1));
         model.render(&mut Painter::new(&mut pixels));
-        #[cfg(all(
-            linux_task24_calendar_app,
-            not(nagi_release_build),
-            not(all(
-                target_os = "linux",
-                target_arch = "x86_64",
-                feature = "linux-files-desktop",
-                not(nagi_release_build)
-            ))
-        ))]
-        {
-            assert_ne!(pixels[corner(NOTES_TILE)], FOCUS);
-            assert_eq!(pixels[corner(CALENDAR_TILE)], FOCUS);
-            model.on_key(key(INPUT_KEY_DOWN, 1));
-            model.render(&mut Painter::new(&mut pixels));
-            assert_eq!(pixels[corner(LOGOUT_BUTTON)], FOCUS);
-        }
-        #[cfg(all(
-            linux_task24_calendar_app,
-            target_os = "linux",
-            target_arch = "x86_64",
-            feature = "linux-files-desktop",
-            not(nagi_release_build)
-        ))]
-        {
-            assert_ne!(pixels[corner(NOTES_TILE)], FOCUS);
-            assert_eq!(pixels[corner(CALENDAR_TILE)], FOCUS);
-            model.on_key(key(INPUT_KEY_DOWN, 1));
-            model.render(&mut Painter::new(&mut pixels));
-            assert_eq!(pixels[corner(FILES_TILE)], FOCUS);
-        }
-        #[cfg(all(
-            not(all(linux_task24_calendar_app, not(nagi_release_build))),
-            target_os = "linux",
-            target_arch = "x86_64",
-            feature = "linux-files-desktop",
-            not(nagi_release_build)
-        ))]
-        {
-            assert_ne!(pixels[corner(NOTES_TILE)], FOCUS);
-            assert_eq!(pixels[corner(FILES_TILE)], FOCUS);
-        }
-        #[cfg(all(
-            not(all(linux_task24_calendar_app, not(nagi_release_build))),
-            not(all(
-                target_os = "linux",
-                target_arch = "x86_64",
-                feature = "linux-files-desktop",
-                not(nagi_release_build)
-            ))
-        ))]
-        {
-            assert_ne!(pixels[corner(NOTES_TILE)], FOCUS);
-            assert_eq!(pixels[corner(LOGOUT_BUTTON)], FOCUS);
-        }
+        assert_eq!(pixels[corner(LOGOUT_BUTTON)], FOCUS);
+        assert_ne!(
+            pixels[corner(routes.last().expect("Notes route exists").1)],
+            FOCUS
+        );
     }
 }

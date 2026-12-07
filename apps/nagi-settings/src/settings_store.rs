@@ -1,0 +1,12 @@
+#[path = "../../../user/nagi-init/src/settings_store/codec.rs"]
+pub(crate) mod codec;
+#[path = "../../../user/nagi-init/src/settings_store/panel.rs"]
+pub(crate) mod panel;
+#[path = "../../../user/nagi-init/src/settings_store/password.rs"]
+pub(crate) mod password;
+#[path = "../../../user/nagi-init/src/settings_store/preferences.rs"]
+pub(crate) mod preferences;
+#[path = "../../../user/nagi-init/src/settings_store/runtime.rs"]
+pub(crate) mod runtime;
+#[path = "../../../user/nagi-init/src/settings_store/surface.rs"]
+pub(crate) mod surface;

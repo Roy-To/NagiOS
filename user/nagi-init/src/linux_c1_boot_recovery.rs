@@ -1,31 +1,55 @@
+use super::super::linux_c1_runtime_admission_correlation::{
+    from_scope_operation, with_c3_gate, C1RuntimeAdmissionC3Correlation,
+};
 use super::super::linux_init_c3_slot_journal::{
     C3DurableNormalExitReceipt, C3DurableSlotReceipt, C3SlotState, PriorBootClear,
     PriorBootClearedReceipt,
 };
 use super::super::linux_init_c3_system_service_owner::C3DurableNormalExitTerminalReceipt;
-#[cfg(linux_task24_initial_login_runtime)]
-use super::super::{
-    linux_initial_login_c2::C1InitialLoginAuthority,
-    linux_initial_login_owner::LinuxInitialLoginOwner,
-};
+#[cfg(any(
+    all(linux_task24_initial_login_runtime, not(nagi_release_build)),
+    all(
+        nagi_release_build,
+        linux_task24_owner_co_location,
+        linux_task24_initial_login_runtime,
+        feature = "desktop-login",
+        feature = "system-service-readiness"
+    )
+))]
+use super::super::linux_initial_login_c2::C1InitialLoginAuthority;
+#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
+use super::super::linux_initial_login_owner::LinuxInitialLoginOwner;
 use super::{AuthenticatedBootService, PreviousIdentityTerminal};
 use crate::profile_volume_notes_owner::BootVolumeInput;
 use nagi_identity_session::{
     c1_linux_boot_identity_service_from_store, C1LinuxBootIdentityService,
     C1PreviousBootTerminalGate, C1PreviousLaunchTerminalGate, C1RecoveryOperationIdentity,
     C1SystemServiceRecoveryEffectGate, C1SystemServiceRecoveryReceiptAdapter,
-    C1SystemServiceRuntimeHandoff, C1VerifiedBootSystemServicePrincipal, Clock,
-    GuestProfileCleaner, IdentityAuthorizer, IdentityError, IdentityEventSink, IdentityIdSource,
-    IdentityService, LinuxIdentitySnapshotStore, RecoveryEffectGateError,
+    C1SystemServiceRuntimeAdmission, C1SystemServiceRuntimeHandoff,
+    C1VerifiedBootSystemServicePrincipal, Clock, GuestProfileCleaner, IdentityAuthorizer,
+    IdentityError, IdentityEventSink, IdentityIdSource, IdentityService,
+    LinuxIdentitySnapshotStore, RecoveryEffectGateError,
 };
-#[cfg(linux_task24_initial_login_runtime)]
+#[cfg(any(
+    all(linux_task24_initial_login_runtime, not(nagi_release_build)),
+    all(
+        nagi_release_build,
+        linux_task24_owner_co_location,
+        linux_task24_initial_login_runtime,
+        feature = "desktop-login",
+        feature = "system-service-readiness"
+    )
+))]
 use nagi_identity_session::{IdempotencyKey, UnixMillis};
 use nagi_linux_account_verifier::LinuxAccountVerifier;
 use nagi_system_service_recovery_contract::{
-    C1RecoveryOperationCorrelation, C1RecoveryReceiptClient, C3RecoverySlotGate,
-    RecoveryClientError, SystemServiceRecoveryAdmissionScope, VerifiedRecoveryBootCatalog,
+    C1RecoveryOperationCorrelation, RecoveryClientError, SystemServiceRecoveryAdmissionScope,
+    VerifiedRecoveryBootCatalog,
 };
+#[cfg(not(nagi_release_build))]
+use nagi_system_service_recovery_contract::{C1RecoveryReceiptClient, C3RecoverySlotGate};
 use std::io;
+#[cfg(not(nagi_release_build))]
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
@@ -70,8 +94,62 @@ pub(in crate::linux_init) struct SelectedBootIdentityRuntime<'boot, 'package> {
     receipt: C3DurableSlotReceipt,
 }
 
+#[cfg(all(nagi_release_build, linux_task24_initial_login_runtime))]
+fn recover_after_current_boot_live_receipt<R>(
+    require_receipt: impl FnOnce() -> io::Result<()>,
+    recover_from_verified_data: impl FnOnce() -> Result<R, BootIdentityRecoveryError>,
+) -> Result<R, BootIdentityRecoveryError> {
+    require_receipt().map_err(BootIdentityRecoveryError::LiveEffect)?;
+    recover_from_verified_data()
+}
+
+#[cfg(all(test, nagi_release_build, linux_task24_initial_login_runtime))]
+pub(in crate::linux_init) fn recover_after_current_boot_live_receipt_for_test(
+    require_receipt: impl FnOnce() -> io::Result<()>,
+    recover_from_verified_data: impl FnOnce() -> Result<(), BootIdentityRecoveryError>,
+) -> Result<(), BootIdentityRecoveryError> {
+    recover_after_current_boot_live_receipt(require_receipt, recover_from_verified_data)
+}
+
 impl<'package> AuthenticatedBootService<'package> {
+    #[cfg(all(nagi_release_build, linux_task24_initial_login_runtime))]
+    pub(in crate::linux_init) fn recover_verified_identity_data<'boot>(
+        &'boot self,
+        catalog: &VerifiedRecoveryBootCatalog,
+    ) -> Result<SelectedBootIdentityRuntime<'boot, 'package>, BootIdentityRecoveryError> {
+        recover_after_current_boot_live_receipt(
+            || {
+                self.owner
+                    .c3
+                    .require_current_boot_live_receipt(self.recovery_scope(), &self.proof)
+            },
+            || {
+                let data = self.verified_identity_data.as_ref().ok_or_else(|| {
+                    BootIdentityRecoveryError::Data(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "C3 authenticated boot did not retain its verified Identity Data root",
+                    ))
+                })?;
+                let (accounts, snapshots) = data
+                    .verified_identity_paths()
+                    .map_err(BootIdentityRecoveryError::Data)?;
+                self.recover_selected_identity_data_inner(catalog, data, snapshots, accounts)
+            },
+        )
+    }
+
+    #[cfg(not(nagi_release_build))]
     pub(in crate::linux_init) fn recover_selected_identity_data<'boot>(
+        &'boot self,
+        catalog: &VerifiedRecoveryBootCatalog,
+        data: &'boot BootVolumeInput,
+        snapshot_path: &Path,
+        account_path: &Path,
+    ) -> Result<SelectedBootIdentityRuntime<'boot, 'package>, BootIdentityRecoveryError> {
+        self.recover_selected_identity_data_inner(catalog, data, snapshot_path, account_path)
+    }
+
+    fn recover_selected_identity_data_inner<'boot>(
         &'boot self,
         catalog: &VerifiedRecoveryBootCatalog,
         data: &'boot BootVolumeInput,
@@ -80,11 +158,12 @@ impl<'package> AuthenticatedBootService<'package> {
     ) -> Result<SelectedBootIdentityRuntime<'boot, 'package>, BootIdentityRecoveryError> {
         let principal = seal_boot_service_principal(self, catalog)
             .map_err(BootIdentityRecoveryError::Principal)?;
+        let previous = previous_identity_terminal(self)?;
         let (store, mut verifier) = open_boot_identity(data, snapshot_path, account_path)
             .map_err(BootIdentityRecoveryError::Data)?;
         let (mut identity, mut event_reader) =
             c1_linux_boot_identity_service_from_store(store, &principal);
-        if let Some(previous) = previous_identity_terminal(self)? {
+        if let Some(previous) = previous {
             // C1's terminal write may report OutcomeUnknown after a durable
             // rename. Preserve this exact C3 receipt across one same-Data
             // reopen so C1 can read back and C3 can revalidate before retry.
@@ -171,7 +250,7 @@ fn pre_login_locale(verifier: &LinuxAccountVerifier) -> nagi_localization::Local
     }
 }
 
-impl SelectedBootIdentityRuntime<'_, '_> {
+impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
     pub(in crate::linux_init) fn verify_continuing_admission(
         &mut self,
     ) -> Result<(), BootIdentityRecoveryError> {
@@ -179,24 +258,77 @@ impl SelectedBootIdentityRuntime<'_, '_> {
             .identity
             .enter_system_service_runtime_admission(&self.handoff, self.boot.recovery_scope())
             .map_err(BootIdentityRecoveryError::Recovery)?;
-        let scope = admission.scope();
-        let claim = correlated_c3_claim(self.boot, scope, admission.operation_identity())
+        let correlation = c1_runtime_admission_c3_correlation(&admission)
             .map_err(BootIdentityRecoveryError::LiveEffect)?;
-        let ((), receipt) = self
-            .boot
-            .owner
-            .c3
-            .with_durable_live_continuation_gate(scope, &self.boot.proof, claim, || {
+        let ((), receipt) = with_c3_gate(
+            correlation,
+            |scope, claim, effect| {
+                self.boot.owner.c3.with_durable_live_continuation_gate(
+                    scope,
+                    &self.boot.proof,
+                    claim,
+                    effect,
+                )
+            },
+            || {
                 self.identity
                     .validate_system_service_runtime_handoff(&self.handoff)
                     .map_err(|error| io::Error::other(format!("{error:?}")))
-            })
-            .map_err(BootIdentityRecoveryError::LiveEffect)?;
-        require_correlated_live_receipt(scope, claim, &receipt)
+            },
+        )
+        .map_err(BootIdentityRecoveryError::LiveEffect)?;
+        require_correlated_live_receipt(correlation.scope, correlation.claim, &receipt)
             .map_err(BootIdentityRecoveryError::LiveEffect)?;
         self.receipt = receipt;
         drop(admission);
         Ok(())
+    }
+
+    #[cfg(all(
+        nagi_release_build,
+        linux_task24_owner_co_location,
+        linux_task24_initial_login_runtime,
+        feature = "desktop-login",
+        feature = "system-service-readiness"
+    ))]
+    pub(in crate::linux_init) fn into_initial_login_authority(
+        self,
+        request_key: IdempotencyKey,
+        expires_at: Option<UnixMillis>,
+    ) -> Result<
+        super::super::linux_task24_endpoint_launch::BootLoginIssuer<'boot>,
+        BootIdentityRecoveryError,
+    > {
+        let admission = self.boot.recovery_admission();
+        C1InitialLoginAuthority::new(
+            self.identity,
+            self.handoff,
+            admission,
+            self.verifier,
+            request_key,
+            expires_at,
+        )
+        .map_err(BootIdentityRecoveryError::Recovery)
+    }
+
+    #[cfg(all(
+        nagi_release_build,
+        linux_boot_owner_registration,
+        feature = "desktop-login"
+    ))]
+    pub(in crate::linux_init) fn release_owner_login_name(
+        &mut self,
+        console: &mut super::super::linux_owner_registration_console::BootOwnerConsole,
+    ) -> io::Result<Vec<u8>> {
+        use nagi_linux_account_verifier::OwnerAccountSaveError;
+        match self.verifier.require_unprovisioned_private_directory() {
+            Ok(()) => self.run_owner_registration(console)?,
+            Err(OwnerAccountSaveError::AlreadyExists) => {}
+            Err(error) => return Err(io::Error::other(format!("{error:?}"))),
+        }
+        self.verifier
+            .owner_login_name()
+            .map_err(|_| io::Error::other("owner account unavailable"))
     }
 
     pub(in crate::linux_init) fn system_locale(&self) -> nagi_localization::Locale {
@@ -208,6 +340,10 @@ impl SelectedBootIdentityRuntime<'_, '_> {
         &mut self,
         console: &mut super::super::linux_owner_registration_console::BootOwnerConsole,
     ) -> io::Result<()> {
+        #[cfg(nagi_release_build)]
+        let label = "nagi-init: owner registration denied";
+        #[cfg(not(nagi_release_build))]
+        let label = "NAGI_DEV_OWNER_REGISTRATION_DENIED";
         let Self {
             boot,
             verifier,
@@ -217,29 +353,35 @@ impl SelectedBootIdentityRuntime<'_, '_> {
             receipt,
             ..
         } = self;
+        let boot_scope = boot.recovery_scope();
         let screen = crate::login_screen::selected_data_owner_registration(
             verifier,
             pre_login_locale(verifier),
             |account_name| {
                 let admission = identity
-                    .enter_system_service_runtime_admission(handoff, boot.recovery_scope())
+                    .enter_system_service_runtime_admission(handoff, boot_scope)
                     .inspect_err(|_| {
                         super::super::log_pid1_stderr(format_args!(
-                            "NAGI_DEV_OWNER_REGISTRATION_DENIED stage=c1-admission"
+                            "{label} stage=c1-admission"
                         ));
                     })
                     .map_err(|_| io::Error::other("owner registration admission denied"))?;
-                let scope = admission.scope();
-                let claim = correlated_c3_claim(boot, scope, admission.operation_identity())
-                    .inspect_err(|_| {
-                        super::super::log_pid1_stderr(format_args!(
-                            "NAGI_DEV_OWNER_REGISTRATION_DENIED stage=c1-c3-correlation"
-                        ));
-                    })?;
-                let (binding, current_receipt) = boot
-                    .owner
-                    .c3
-                    .with_durable_live_continuation_gate(scope, &boot.proof, claim, || {
+                let correlation = c1_runtime_admission_c3_correlation(&admission).inspect_err(|_| {
+                    super::super::log_pid1_stderr(format_args!(
+                        "{label} stage=c1-c3-correlation"
+                    ));
+                })?;
+                let (binding, current_receipt) = with_c3_gate(
+                    correlation,
+                    |scope, claim, effect| {
+                        boot.owner.c3.with_durable_live_continuation_gate(
+                            scope,
+                            &boot.proof,
+                            claim,
+                            effect,
+                        )
+                    },
+                    || {
                         nagi_identity_session::provision_c1_linux_first_owner_binding_with_runtime_admission(
                             identity,
                             principal,
@@ -249,21 +391,24 @@ impl SelectedBootIdentityRuntime<'_, '_> {
                         .inspect_err(|error| {
                             // The C1 provisioning error is an enum with no account data.
                             super::super::log_pid1_stderr(format_args!(
-                                "NAGI_DEV_OWNER_REGISTRATION_DENIED stage=c1-provision error={error:?}"
+                                "{label} stage=c1-provision error={error:?}"
                             ));
                         })
                         .map_err(|_| io::Error::other("C1 owner provisioning denied"))
-                    })
+                    },
+                )
                     .inspect_err(|error| {
                         super::super::log_pid1_stderr(format_args!(
-                            "NAGI_DEV_OWNER_REGISTRATION_DENIED stage=c3-continuation kind={}",
+                            "{label} stage=c3-continuation kind={}",
                             error.kind()
                         ));
                     })?;
-                require_correlated_live_receipt(scope, claim, &current_receipt).inspect_err(
+                let admitted_scope = correlation.scope;
+                let claim = correlation.claim;
+                require_correlated_live_receipt(admitted_scope, claim, &current_receipt).inspect_err(
                     |_| {
                         super::super::log_pid1_stderr(format_args!(
-                            "NAGI_DEV_OWNER_REGISTRATION_DENIED stage=c3-receipt"
+                            "{label} stage=c3-receipt"
                         ));
                     },
                 )?;
@@ -273,21 +418,37 @@ impl SelectedBootIdentityRuntime<'_, '_> {
         )
         .map_err(|error| io::Error::other(format!("{error:?}")))?;
         console
-            .run_registration(screen, |console| {
-                #[cfg(all(linux_task24_owner_co_location, linux_task24_initial_login_runtime))]
-                {
-                    crate::linux_init::wait_for_task24_input(
-                        |slice| console.next_key_timeout(slice),
-                        || boot.poll_task24_required_identity_exit(),
-                    )?
-                    .ok_or_else(|| io::Error::other("required Identity exited during registration"))
-                }
-                #[cfg(not(all(
-                    linux_task24_owner_co_location,
-                    linux_task24_initial_login_runtime
-                )))]
-                console.next_key()
-            })
+            .run_registration(
+                screen,
+                |console, observe_idle| {
+                    #[cfg(all(linux_task24_owner_co_location, linux_task24_initial_login_runtime))]
+                    {
+                        crate::linux_init::wait_for_task24_input(
+                            |slice| {
+                                observe_idle();
+                                console.next_key_timeout(slice)
+                            },
+                            || boot.poll_task24_required_identity_exit(),
+                        )?
+                        .ok_or_else(|| {
+                            io::Error::other("required Identity exited during registration")
+                        })
+                    }
+                    #[cfg(not(all(
+                        linux_task24_owner_co_location,
+                        linux_task24_initial_login_runtime
+                    )))]
+                    {
+                        let _ = observe_idle;
+                        console.next_key()
+                    }
+                },
+                |stage| {
+                    if cfg!(nagi_release_build) {
+                        super::super::log_pid1_stderr(format_args!("{stage}"));
+                    }
+                },
+            )
             .map_err(|error| {
                 use super::super::linux_owner_registration_console::RegistrationConsoleError;
                 use crate::login_screen::LinuxRegistrationError;
@@ -301,9 +462,7 @@ impl SelectedBootIdentityRuntime<'_, '_> {
                         "account-store"
                     }
                 };
-                super::super::log_pid1_stderr(format_args!(
-                    "NAGI_DEV_OWNER_REGISTRATION_DENIED stage={stage}"
-                ));
+                super::super::log_pid1_stderr(format_args!("{label} stage={stage}"));
                 io::Error::other("owner registration failed")
             })
     }
@@ -311,7 +470,7 @@ impl SelectedBootIdentityRuntime<'_, '_> {
 
 #[cfg(all(linux_task24_owner_co_location, linux_task24_initial_login_runtime))]
 impl AuthenticatedBootService<'_> {
-    fn poll_task24_required_identity_exit(&self) -> io::Result<bool> {
+    pub(in crate::linux_init) fn poll_task24_required_identity_exit(&self) -> io::Result<bool> {
         let result = match self.owner.c3.poll() {
             Ok(None) => self.proof.with_live_authority_effect(|| false),
             Ok(Some(crate::linux_init::LifecycleEvent::ServiceExited {
@@ -319,6 +478,7 @@ impl AuthenticatedBootService<'_> {
                 status,
                 required: true,
             })) => {
+                #[cfg(not(nagi_release_build))]
                 crate::linux_init::log_pid1_stderr(format_args!(
                     "NAGI_DEV_TASK24_REQUIRED_IDENTITY_EXIT status={status:?} service={service}"
                 ));
@@ -330,6 +490,7 @@ impl AuthenticatedBootService<'_> {
             Err(error) => Err(error),
         };
         result.inspect_err(|_| {
+            #[cfg(not(nagi_release_build))]
             crate::linux_init::log_pid1_stderr(format_args!(
                 "NAGI_DEV_TASK24_REQUIRED_IDENTITY_MONITOR_UNAVAILABLE"
             ));
@@ -340,34 +501,132 @@ impl AuthenticatedBootService<'_> {
 #[cfg(all(
     linux_task24_owner_co_location,
     linux_task24_initial_login_runtime,
-    feature = "desktop-login"
+    feature = "desktop-login",
+    feature = "system-service-readiness"
+))]
+mod identity_ready {
+    use super::AuthenticatedBootService;
+    use crate::linux_init::{
+        linux_task24_endpoint_launch::{
+            identity_listener::PendingIdentityListener, BootIdentityHandshakes, BootLoginIssuer,
+            BootLoginRun, BootLoginSupervisor,
+        },
+        pid1_live_peer_supplier::{PeerDenial, SessionLease},
+    };
+    use std::io;
+    use std::time::{Duration, Instant};
+
+    impl AuthenticatedBootService<'_> {
+        /// Complete the exact Identity handshake before publishing PID 1 READY.
+        /// Control I/O stays outside the C1/C3 effect gates.
+        pub(in crate::linux_init) fn complete_and_publish_identity_ready(
+            &self,
+            authority: &BootLoginIssuer<'_>,
+            attached: SessionLease,
+            run: &BootLoginRun,
+            handshakes: &BootIdentityHandshakes<'_>,
+            listener: &PendingIdentityListener,
+            publish_ready: impl FnOnce() -> Result<(), PeerDenial>,
+        ) -> Result<(), PeerDenial> {
+            let plan = run
+                .identity_ready
+                .as_ref()
+                .ok_or(PeerDenial::RequiredServiceMissing)?;
+            let instance = run.run_owner.run();
+            let boundary = run.run_owner.readiness_boundary();
+            listener.with_ready_owner(|launch_lease, spawn_proof, supervisor_record| {
+                let control = self
+                    .proof
+                    .endpoint()
+                    .ok_or(PeerDenial::StalePeer)?
+                    .try_clone_to_owned()
+                    .map(std::os::unix::net::UnixStream::from)
+                    .map_err(|_| PeerDenial::Unavailable)?;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let event = std::thread::scope(|scope| {
+                    let worker = std::thread::Builder::new()
+                        .spawn_scoped(scope, || {
+                            launch_lease.complete_system_service_handshake_before_ready(
+                                instance,
+                                &self.proof,
+                                &run.directory,
+                                handshakes,
+                                &BootLoginSupervisor,
+                                boundary,
+                                plan,
+                                deadline,
+                            )
+                        })
+                        .map_err(|_| PeerDenial::Unavailable)?;
+                    let status =
+                        crate::linux_init::linux_task24_identity_ready::confirm_identity_readiness(
+                            &control,
+                            deadline,
+                            |challenge| {
+                                self.with_ready_identity_session(authority, attached, || {
+                                    self.proof
+                                        .with_live_authority_effect(|| {
+                                            plan.confirm_control_challenge(challenge)
+                                        })
+                                        .map_err(|_| PeerDenial::StalePeer)?
+                                })
+                                .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
+                            },
+                        );
+                    let event = worker
+                        .join()
+                        .map_err(|_| PeerDenial::RequestOutcomeUnknown)??;
+                    status.map_err(|_| PeerDenial::HandshakeIncomplete)?;
+                    Ok(event)
+                })?;
+                #[cfg(not(nagi_release_build))]
+                crate::linux_init::log_pid1_stderr(format_args!(
+                    "NAGI_DEV_TASK24_IDENTITY_HANDSHAKE_COMPLETED"
+                ));
+                self.with_ready_identity_session(authority, attached, || {
+                    launch_lease.with_current_system_service_ready_owner(
+                        spawn_proof,
+                        supervisor_record,
+                        &event,
+                        |_registration, _endpoint| publish_ready(),
+                    )
+                })
+            })
+        }
+
+        fn with_ready_identity_session<T>(
+            &self,
+            authority: &BootLoginIssuer<'_>,
+            attached: SessionLease,
+            consume: impl FnOnce() -> Result<T, PeerDenial>,
+        ) -> Result<T, PeerDenial> {
+            let _runtime = authority
+                .enter_runtime_admission(self.recovery_scope())
+                .map_err(|_| PeerDenial::Unavailable)?;
+            authority.with_ready_session(attached, consume)
+        }
+    }
+}
+
+#[cfg(all(
+    linux_task24_owner_co_location,
+    linux_task24_initial_login_runtime,
+    feature = "desktop-login",
+    not(nagi_release_build)
 ))]
 mod task24 {
     use super::*;
-    #[cfg(feature = "system-service-readiness")]
-    use crate::linux_init::pid1_live_peer_supplier::pidfd_process_instance::{
-        LinuxPidfdKernel, PidfdProcessInstanceAuthority,
-    };
     use crate::linux_init::task24_login_cancellation::{
         login_input_action, LoginInputAction, VerifiedLoginCancellation,
     };
     use crate::linux_init::{
         linux_owner_registration_console::UnlockInputOutcome,
         linux_task24_endpoint_launch::{
-            start_verified_login, BootInitialLoginRoute, BootLoginRun, BootLoginSupervisor,
-            EndpointOwners, LoginChildLaunch, LoginCompletion, LoginLifecycle, VerifiedLoginChild,
+            start_verified_login, BootInitialLoginRoute, BootLoginRun, EndpointOwners,
+            LoginChildLaunch, LoginCompletion, LoginLifecycle, VerifiedLoginChild,
         },
         pid1_live_peer_supplier::{PeerDenial, Pid1ReadinessAtomicBoundary, SessionLease},
     };
-    #[cfg(feature = "system-service-readiness")]
-    use crate::linux_init::{
-        linux_task24_endpoint_launch::{IdentityReadyProtocol, LoginLease},
-        pid1_live_peer_supplier::Pid1CompletedServiceHandshakeOwner,
-    };
-    #[cfg(feature = "system-service-readiness")]
-    use libnagi::launch::LaunchRecord;
-    #[cfg(feature = "system-service-readiness")]
-    use nagi_init_spawn_contract::SpawnedProcessPidfd;
     use std::time::Instant;
 
     type Runtime<'boot, 'package> = RecoveredBootIdentity<
@@ -385,117 +644,27 @@ mod task24 {
             self.boot.poll_task24_required_identity_exit()
         }
 
-        /// Read-only Identity status boundary for the already-attached
-        /// Session. The operation must perform bounded local work and must
-        /// not do transport I/O or re-enter these owners.
-        fn with_current_identity_status<T>(
-            &self,
-            attached: SessionLease,
-            read: impl FnOnce() -> Result<T, PeerDenial>,
-        ) -> Result<T, PeerDenial> {
-            self.with_current_identity_session(attached, || {
-                self.boot
-                    .proof
-                    .with_live_authority_effect(read)
-                    .map_err(|_| PeerDenial::StalePeer)?
-            })
-        }
-
-        fn with_current_identity_session<T>(
-            &self,
-            attached: SessionLease,
-            read: impl FnOnce() -> Result<T, PeerDenial>,
-        ) -> Result<T, PeerDenial> {
-            let _runtime = self
-                .identity
-                .enter_runtime_admission(self.boot.recovery_scope())
-                .map_err(|_| PeerDenial::Unavailable)?;
-            self.identity.with_ready_session(attached, read)
-        }
-
-        /// Answer the separately launched Identity process on the control
-        /// endpoint retained by its exact C3 proof. I/O stays outside the
-        /// C1/C3 effect gates and uses the handshake's absolute deadline.
-        #[cfg(feature = "system-service-readiness")]
-        pub(in crate::linux_init) fn confirm_task24_identity_readiness(
-            &self,
-            attached: SessionLease,
-            plan: &IdentityReadyProtocol,
-            deadline: Instant,
-        ) -> io::Result<()> {
-            let control = self
-                .boot
-                .proof
-                .endpoint()
-                .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?
-                .try_clone_to_owned()?;
-            let control = std::os::unix::net::UnixStream::from(control);
-            crate::linux_init::linux_task24_identity_ready::confirm_identity_readiness(
-                &control,
-                deadline,
-                |challenge| {
-                    self.with_current_identity_status(attached, || {
-                        plan.confirm_control_challenge(challenge)
-                    })
-                    .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
-                },
-            )
-        }
-
-        /// Complete the C2 request alongside the C3 control exchange, then
-        /// publish its retained evidence inside the current C1 Session gate.
         #[cfg(feature = "system-service-readiness")]
         pub(in crate::linux_init) fn complete_and_publish_task24_ready(
             &self,
             attached: SessionLease,
             run: &BootLoginRun,
-            launch_lease: &LoginLease,
-            spawn_proof: &SpawnedProcessPidfd,
-            supervisor_record: LaunchRecord,
-            handshakes: &Pid1CompletedServiceHandshakeOwner<
-                '_,
-                PidfdProcessInstanceAuthority<LinuxPidfdKernel>,
-            >,
-            deadline: Instant,
+            listener: &crate::linux_init::linux_task24_endpoint_launch::identity_listener::PendingIdentityListener,
             publish_ready: impl FnOnce() -> Result<(), PeerDenial>,
         ) -> Result<(), PeerDenial> {
-            let plan = run.identity_ready.as_ref().ok_or(PeerDenial::Unavailable)?;
-            let proof = &self.boot.proof;
-            let instance = run.run_owner.run();
-            let boundary = run.run_owner.readiness_boundary();
-            let event = std::thread::scope(|scope| {
-                let worker = std::thread::Builder::new()
-                    .spawn_scoped(scope, || {
-                        launch_lease.complete_system_service_handshake_before_ready(
-                            instance,
-                            proof,
-                            &run.directory,
-                            handshakes,
-                            &BootLoginSupervisor,
-                            boundary,
-                            plan,
-                            deadline,
-                        )
-                    })
-                    .map_err(|_| PeerDenial::Unavailable)?;
-                let control = self.confirm_task24_identity_readiness(attached, plan, deadline);
-                let event = worker
-                    .join()
-                    .map_err(|_| PeerDenial::RequestOutcomeUnknown)??;
-                control.map_err(|_| PeerDenial::HandshakeIncomplete)?;
-                Ok(event)
-            })?;
-            crate::linux_init::log_pid1_stderr(format_args!(
-                "NAGI_DEV_TASK24_IDENTITY_HANDSHAKE_COMPLETED"
-            ));
-            self.with_current_identity_session(attached, || {
-                launch_lease.with_current_system_service_ready_owner(
-                    spawn_proof,
-                    supervisor_record,
-                    &event,
-                    |_registration, _endpoint| publish_ready(),
-                )
-            })
+            let handshakes =
+                crate::linux_init::linux_task24_endpoint_launch::BootIdentityHandshakes::new(
+                    run.run_owner.run(),
+                    &run.instances,
+                );
+            self.boot.complete_and_publish_identity_ready(
+                &self.identity,
+                attached,
+                run,
+                &handshakes,
+                listener,
+                publish_ready,
+            )
         }
     }
 
@@ -724,7 +893,7 @@ mod task24 {
 
 /// Keep the authenticated C3 launch borrowed for as long as PID 1 retains
 /// the recovered C1 runtime and the corresponding live C3 receipt.
-#[cfg(linux_task24_initial_login_runtime)]
+#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
 pub(in crate::linux_init) struct RecoveredBootIdentity<'boot, 'package, I, C, A, G, E> {
     boot: &'boot AuthenticatedBootService<'package>,
     data: &'boot BootVolumeInput,
@@ -733,7 +902,7 @@ pub(in crate::linux_init) struct RecoveredBootIdentity<'boot, 'package, I, C, A,
     identity: C1InitialLoginAuthority<'boot, LinuxIdentitySnapshotStore, I, C, A, G, E>,
 }
 
-#[cfg(linux_task24_initial_login_runtime)]
+#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
 impl<I, C, A, G, E> RecoveredBootIdentity<'_, '_, I, C, A, G, E>
 where
     I: IdentityIdSource,
@@ -1096,16 +1265,22 @@ where
             .identity
             .enter_runtime_admission(self.boot.recovery_scope())
             .map_err(BootIdentityRecoveryError::Recovery)?;
-        let scope = admission.scope();
-        let claim = correlated_c3_claim(self.boot, scope, admission.operation_identity())
+        let correlation = c1_runtime_admission_c3_correlation(&admission)
             .map_err(BootIdentityRecoveryError::LiveEffect)?;
-        let (result, receipt) = self
-            .boot
-            .owner
-            .c3
-            .with_durable_live_continuation_gate(scope, &self.boot.proof, claim, effect)
-            .map_err(BootIdentityRecoveryError::LiveEffect)?;
-        require_correlated_live_receipt(scope, claim, &receipt)
+        let (result, receipt) = with_c3_gate(
+            correlation,
+            |scope, claim, effect| {
+                self.boot.owner.c3.with_durable_live_continuation_gate(
+                    scope,
+                    &self.boot.proof,
+                    claim,
+                    effect,
+                )
+            },
+            effect,
+        )
+        .map_err(BootIdentityRecoveryError::LiveEffect)?;
+        require_correlated_live_receipt(correlation.scope, correlation.claim, &receipt)
             .map_err(BootIdentityRecoveryError::LiveEffect)?;
         self.receipt = receipt;
         drop(admission);
@@ -1116,7 +1291,7 @@ where
 /// Recover the issuer and enter the first-login path while PID 1 still owns
 /// the authenticated boot service. The Task24 launcher is supplied by the
 /// existing owner and is consumed by the first-login adapter.
-#[cfg(linux_task24_initial_login_runtime)]
+#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
 pub(super) fn recover_and_start_initial_login<'boot, 'package, I, C, A, G, E, Login>(
     boot: &'boot AuthenticatedBootService<'package>,
     catalog: &VerifiedRecoveryBootCatalog,
@@ -1199,7 +1374,7 @@ where
     Ok((runtime, attached))
 }
 
-#[cfg(linux_task24_initial_login_runtime)]
+#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
 struct BootTerminalGate<'boot, 'package> {
     boot: &'boot AuthenticatedBootService<'package>,
     expected: C3DurableNormalExitReceipt,
@@ -1208,7 +1383,7 @@ struct BootTerminalGate<'boot, 'package> {
     used: bool,
 }
 
-#[cfg(linux_task24_initial_login_runtime)]
+#[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
 impl nagi_system_service_recovery_contract::C3RecoverySlotGate for BootTerminalGate<'_, '_> {
     fn with_reconciliation_gate<R>(
         &mut self,
@@ -1324,16 +1499,26 @@ impl C1PreviousBootTerminalGate for BootPreviousBootTerminalGate<'_, '_, '_> {
 fn previous_identity_terminal(
     boot: &AuthenticatedBootService<'_>,
 ) -> Result<Option<PreviousIdentityTerminal>, BootIdentityRecoveryError> {
-    let current_scope = boot.recovery_scope();
+    validate_previous_identity_terminal(
+        boot.lifecycle.previous_identity_terminal.as_ref(),
+        boot.lifecycle.slot.c3_launch_generation(),
+        boot.recovery_scope(),
+    )
+}
+
+fn validate_previous_identity_terminal(
+    previous: Option<&PreviousIdentityTerminal>,
+    reserved_generation: std::num::NonZeroU64,
+    current_scope: &dyn SystemServiceRecoveryAdmissionScope,
+) -> Result<Option<PreviousIdentityTerminal>, BootIdentityRecoveryError> {
     let current_generation = current_scope.c3_launch_generation();
-    if boot.lifecycle.slot.c3_launch_generation() != current_scope.c3_launch_generation() {
+    if reserved_generation != current_generation {
         return Err(BootIdentityRecoveryError::LiveEffect(io::Error::new(
             io::ErrorKind::InvalidData,
             "C3 current scope differs from its reserved boot generation",
         )));
     }
 
-    let previous = boot.lifecycle.previous_identity_terminal.as_ref();
     let catalog = previous.map(PreviousIdentityTerminal::service_and_catalog);
     super::validate_previous_launch_catalog(
         catalog,
@@ -1353,6 +1538,20 @@ fn previous_identity_terminal(
             PreviousIdentityTerminal::PriorBootCleared(clear) => clear.has_c1_claim(),
         })
         .cloned())
+}
+
+#[cfg(all(test, nagi_release_build, linux_task24_initial_login_runtime))]
+pub(in crate::linux_init) fn validate_previous_identity_terminal_for_test(
+    clear: Option<PriorBootClear>,
+    normal_exit: Option<C3DurableNormalExitReceipt>,
+    reserved_generation: std::num::NonZeroU64,
+    current_scope: &dyn SystemServiceRecoveryAdmissionScope,
+) -> Result<bool, BootIdentityRecoveryError> {
+    let previous = clear
+        .map(PreviousIdentityTerminal::PriorBootCleared)
+        .or_else(|| normal_exit.map(PreviousIdentityTerminal::NormalExit));
+    validate_previous_identity_terminal(previous.as_ref(), reserved_generation, current_scope)
+        .map(|receipt| receipt.is_some())
 }
 
 fn ensure_normal_exit_deadline(deadline: std::time::Instant) -> io::Result<()> {
@@ -1438,7 +1637,7 @@ where
     adapter
         .consume_previous_launch_terminal_receipt(terminal)
         .map_err(|_| PreviousLaunchReconcileAttempt::RetryAfterReopen)?;
-    #[cfg(linux_task24_initial_login_runtime)]
+    #[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
     match previous {
         PreviousIdentityTerminal::NormalExit(receipt) => log_task24_c3_normal_exit_receipt(
             "NAGI_DEV_TASK24_PREVIOUS_IDENTITY_TERMINAL_CONSUMED",
@@ -1499,18 +1698,36 @@ fn correlated_c3_claim(
     scope: &dyn SystemServiceRecoveryAdmissionScope,
     operation: C1RecoveryOperationIdentity,
 ) -> io::Result<C1RecoveryOperationCorrelation> {
-    if !std::ptr::eq(scope, boot.recovery_scope())
-        || operation.binding_digest() != scope.binding_digest()
-    {
+    if !std::ptr::eq(scope, boot.recovery_scope()) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "C1 operation does not match the boot admission",
         ));
     }
-    Ok(C1RecoveryOperationCorrelation::new(
+    claim_for_admitted_scope(scope, operation)
+}
+
+fn c1_runtime_admission_c3_correlation<'admission>(
+    admission: &'admission C1SystemServiceRuntimeAdmission<'_>,
+) -> io::Result<C1RuntimeAdmissionC3Correlation<'admission>> {
+    // The non-clone C1 admission already binds the handoff to this scope.
+    // Keep both correlated values together so the C3 gate cannot be called
+    // with the admission's operation and a separately selected scope. C3
+    // still validates its own proof, durable Live row, and exact receipt.
+    let operation = admission.operation_identity();
+    from_scope_operation(
+        admission.scope(),
         operation.operation_id(),
         *operation.binding_digest(),
-    ))
+    )
+}
+
+fn claim_for_admitted_scope(
+    scope: &dyn SystemServiceRecoveryAdmissionScope,
+    operation: C1RecoveryOperationIdentity,
+) -> io::Result<C1RecoveryOperationCorrelation> {
+    from_scope_operation(scope, operation.operation_id(), *operation.binding_digest())
+        .map(|correlation| correlation.claim)
 }
 
 fn require_correlated_live_receipt(
@@ -1571,12 +1788,12 @@ where
 
 /// Open the actual C1 snapshot store and retain the verifier on the same
 /// owner-selected Data volume. Both relative paths come from the boot owner.
-pub(super) fn open_boot_identity(
+fn open_boot_identity(
     data: &BootVolumeInput,
     snapshot_path: &Path,
     account_path: &Path,
 ) -> io::Result<(LinuxIdentitySnapshotStore, LinuxAccountVerifier)> {
-    let (directory, verifier) = data.identity_inputs(account_path, snapshot_path)?;
+    let (directory, verifier) = data.identity_inputs_for_boot(account_path, snapshot_path)?;
     let store = LinuxIdentitySnapshotStore::open(directory).map_err(|error| {
         io::Error::other(format!("identity snapshot directory rejected: {error:?}"))
     })?;

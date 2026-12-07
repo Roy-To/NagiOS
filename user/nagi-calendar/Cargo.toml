@@ -1,0 +1,43 @@
+[workspace]
+members = ["."]
+resolver = "2"
+
+[package]
+name = "nagi-calendar-product"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "nagi-calendar-product"
+path = "src/bin/product.rs"
+required-features = ["linux-product-entry"]
+
+[[bin]]
+name = "nagi-calendar-package-prep"
+path = "src/bin/package_prep.rs"
+required-features = ["package-prep"]
+
+[features]
+default = []
+linux-product-entry = []
+package-prep = ["dep:nagi-package"]
+
+[dependencies]
+nagi-calendar-core = { path = "../../crates/nagi-calendar-core" }
+
+[target.'cfg(unix)'.dependencies]
+nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-contract" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.189"
+
+[dependencies.nagi-package]
+path = "../nagi-package"
+optional = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("nagi"))'] }

@@ -1,0 +1,519 @@
+use super::{parse_id, Entry, PageCursor, Reference, Reply, Request};
+use crate::{
+    Actor, CapabilityAuthorizer, FileEntry, FileName, FilesErrorKind, FilesService,
+    FilesystemProvider, ListingDirection, Location,
+};
+use std::io;
+
+pub fn dispatch<P: FilesystemProvider, A: CapabilityAuthorizer>(
+    service: &mut FilesService<P, A>,
+    request: Request,
+) -> Reply {
+    let mut check_active = || Ok(());
+    dispatch_with_check(service, request, &mut check_active)
+}
+
+/// Dispatches one request and lets a trusted owner poll the exact child while
+/// a streaming list operation is in progress. The callback conveys no Files
+/// authority and is only consulted inside the existing Enumerate operation.
+pub fn dispatch_with_check<P: FilesystemProvider, A: CapabilityAuthorizer>(
+    service: &mut FilesService<P, A>,
+    request: Request,
+    check_active: &mut dyn FnMut() -> io::Result<()>,
+) -> Reply {
+    let mut check_files =
+        || check_active().map_err(|_| crate::FilesError::new(FilesErrorKind::ProviderUnavailable));
+    dispatch_checked(service, request, &mut check_files).unwrap_or(Reply::Rejected)
+}
+
+fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
+    service: &mut FilesService<P, A>,
+    request: Request,
+    check_active: &mut dyn FnMut() -> Result<(), crate::FilesError>,
+) -> Option<Reply> {
+    let actor = Actor::App;
+    Some(match request {
+        Request::List {
+            directory,
+            trash: false,
+            after,
+            before,
+        } => {
+            let (cursor, direction) = listing_position(after, before)?;
+            let page = service
+                .list_page_cancellable(
+                    &Location::parse(&directory).ok()?,
+                    cursor.as_ref(),
+                    direction,
+                    check_active,
+                )
+                .ok()?;
+            Reply::Listed {
+                entries: page.entries.into_iter().map(Entry::from).collect(),
+                has_previous: page.has_previous,
+                has_next: page.has_next,
+            }
+        }
+        Request::List {
+            directory,
+            trash: true,
+            after,
+            before,
+        } => {
+            if !directory.is_empty() || after.is_some() || before.is_some() {
+                return None;
+            }
+            Reply::TrashListed {
+                entries: service
+                    .list_trash()
+                    .ok()?
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            }
+        }
+        Request::Read { resource } => {
+            let source = checked_source(service, resource)?;
+            let (contents, _) = service.open_file(&source, actor).ok()?;
+            Reply::Read { contents }
+        }
+        Request::Create { parent, name } => {
+            let (entry, _) = service
+                .create_folder(
+                    &Location::parse(&parent).ok()?,
+                    &FileName::parse(&name).ok()?,
+                    actor,
+                )
+                .ok()?;
+            Reply::Changed {
+                entry: entry.into(),
+            }
+        }
+        Request::Rename { resource, name } => {
+            let source = checked_source(service, resource)?;
+            let (entry, _) = service
+                .rename(&source, &FileName::parse(&name).ok()?, actor)
+                .ok()?;
+            Reply::Changed {
+                entry: entry.into(),
+            }
+        }
+        Request::Move {
+            resource,
+            destination,
+            name,
+        } => {
+            let source = checked_source(service, resource)?;
+            let (entry, _) = service
+                .move_item(
+                    &source,
+                    &Location::parse(&destination).ok()?,
+                    &FileName::parse(&name).ok()?,
+                    actor,
+                )
+                .ok()?;
+            Reply::Changed {
+                entry: entry.into(),
+            }
+        }
+        Request::Trash { resource } => {
+            let source = checked_source(service, resource)?;
+            let (entry, _) = service.trash(&source, actor).ok()?;
+            Reply::Trashed {
+                id: entry.id.to_string(),
+            }
+        }
+        Request::Restore {
+            trash_id,
+            destination,
+            name,
+        } => {
+            let trash_id = parse_id(&trash_id)?;
+            let result = match (destination, name) {
+                (None, None) => service.restore(trash_id, actor),
+                (Some(destination), Some(name)) => service.restore_as(
+                    trash_id,
+                    &Location::parse(&destination).ok()?,
+                    &FileName::parse(&name).ok()?,
+                    actor,
+                ),
+                _ => return None,
+            };
+            match result {
+                Ok((entry, _)) => Reply::Changed {
+                    entry: entry.into(),
+                },
+                Err(error)
+                    if matches!(
+                        error.kind,
+                        FilesErrorKind::Conflict | FilesErrorKind::AlreadyExists
+                    ) =>
+                {
+                    Reply::RestoreConflict {
+                        destination: error.location.map(|location| location.as_str().to_owned()),
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+    })
+}
+
+fn listing_position(
+    after: Option<PageCursor>,
+    before: Option<PageCursor>,
+) -> Option<(Option<crate::ListingCursor>, ListingDirection)> {
+    match (after, before) {
+        (None, None) => Some((None, ListingDirection::First)),
+        (Some(cursor), None) => Some((
+            Some(cursor.into_listing_cursor().ok()?),
+            ListingDirection::After,
+        )),
+        (None, Some(cursor)) => Some((
+            Some(cursor.into_listing_cursor().ok()?),
+            ListingDirection::Before,
+        )),
+        (Some(_), Some(_)) => None,
+    }
+}
+
+fn checked_source<P: FilesystemProvider, A: CapabilityAuthorizer>(
+    service: &mut FilesService<P, A>,
+    reference: Reference,
+) -> Option<FileEntry> {
+    let location = Location::parse(&reference.location).ok()?;
+    let entry = service.metadata(&location).ok()?;
+    (entry.id == parse_id(&reference.id)? && entry.child_location() == location).then_some(entry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::owner_channel::{encode_message, MAX_REPLY};
+    use crate::{CapabilityGrant, CapabilityRight, CapabilitySet, InMemoryProvider};
+
+    fn reference(path: &str, entry: &Entry) -> Reference {
+        Reference {
+            location: path.into(),
+            id: entry.id.clone(),
+        }
+    }
+
+    #[test]
+    fn seven_operations_use_the_service_and_keep_trashed_data_recoverable() {
+        use CapabilityRight::*;
+        let mut provider = InMemoryProvider::new();
+        provider
+            .insert_file(&Location::parse("document").unwrap(), b"hello")
+            .unwrap();
+        let rights = CapabilitySet::from_grants(
+            [Enumerate, Read, Create, Rename, Move, Delete, Restore]
+                .into_iter()
+                .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let mut files = FilesService::new(provider, rights);
+        let Reply::Listed { mut entries, .. } = dispatch(
+            &mut files,
+            Request::List {
+                directory: String::new(),
+                trash: false,
+                after: None,
+                before: None,
+            },
+        ) else {
+            panic!("list")
+        };
+        let file = entries.remove(0);
+        let Reply::Read { contents } = dispatch(
+            &mut files,
+            Request::Read {
+                resource: reference("document", &file),
+            },
+        ) else {
+            panic!("read")
+        };
+        assert_eq!(contents, b"hello");
+        assert!(matches!(
+            dispatch(
+                &mut files,
+                Request::Create {
+                    parent: String::new(),
+                    name: "folder".into()
+                }
+            ),
+            Reply::Changed { .. }
+        ));
+        let Reply::Changed { entry: renamed } = dispatch(
+            &mut files,
+            Request::Rename {
+                resource: reference("document", &file),
+                name: "renamed".into(),
+            },
+        ) else {
+            panic!("rename")
+        };
+        let Reply::Changed { entry: moved } = dispatch(
+            &mut files,
+            Request::Move {
+                resource: reference("renamed", &renamed),
+                destination: "folder".into(),
+                name: "renamed".into(),
+            },
+        ) else {
+            panic!("move")
+        };
+        let Reply::Trashed { id } = dispatch(
+            &mut files,
+            Request::Trash {
+                resource: reference("folder/renamed", &moved),
+            },
+        ) else {
+            panic!("trash")
+        };
+        let Reply::TrashListed { entries } = dispatch(
+            &mut files,
+            Request::List {
+                directory: String::new(),
+                trash: true,
+                after: None,
+                before: None,
+            },
+        ) else {
+            panic!("list trash")
+        };
+        assert_eq!(entries[0].id, id);
+        let Reply::Changed { entry: restored } = dispatch(
+            &mut files,
+            Request::Restore {
+                trash_id: id,
+                destination: None,
+                name: None,
+            },
+        ) else {
+            panic!("restore")
+        };
+        let Reply::Read { contents } = dispatch(
+            &mut files,
+            Request::Read {
+                resource: reference("folder/renamed", &restored),
+            },
+        ) else {
+            panic!("read after restore")
+        };
+        assert_eq!(contents, b"hello");
+    }
+
+    #[test]
+    fn restore_conflict_is_typed_and_the_existing_restore_as_path_preserves_both_files() {
+        use std::fs;
+        use std::path::PathBuf;
+        use CapabilityRight::*;
+
+        struct TestDirectory(PathBuf);
+        impl Drop for TestDirectory {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "nagi-files-restore-as-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let root = TestDirectory(root);
+        fs::create_dir(root.0.join("archive")).unwrap();
+        fs::write(root.0.join("archive/report.txt"), b"trashed contents").unwrap();
+        let mut provider = crate::SandboxProvider::new(&root.0).unwrap();
+        let trashed = provider
+            .trash(&Location::parse("archive/report.txt").unwrap())
+            .unwrap();
+        fs::remove_dir(root.0.join("archive")).unwrap();
+        fs::write(root.0.join("report.txt"), b"new contents").unwrap();
+        let rights = CapabilitySet::from_grants(
+            [Enumerate, Read, Restore]
+                .into_iter()
+                .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let mut files = FilesService::new(provider, rights);
+        let id = trashed.id.to_string();
+
+        assert!(matches!(
+            dispatch(
+                &mut files,
+                Request::Restore {
+                    trash_id: id.clone(),
+                    destination: None,
+                    name: None,
+                }
+            ),
+            Reply::RestoreConflict { destination: Some(destination) }
+                if destination == "report.txt"
+        ));
+
+        let Reply::Changed { entry: _restored } = dispatch(
+            &mut files,
+            Request::Restore {
+                trash_id: id,
+                destination: Some(String::new()),
+                name: Some("report-restored.txt".into()),
+            },
+        ) else {
+            panic!("restore as")
+        };
+        assert_eq!(
+            fs::read(root.0.join("report.txt")).unwrap(),
+            b"new contents"
+        );
+        assert_eq!(
+            fs::read(root.0.join("report-restored.txt")).unwrap(),
+            b"trashed contents"
+        );
+    }
+
+    #[test]
+    fn list_channel_returns_bounded_pages_with_a_reusable_position() {
+        use CapabilityRight::Enumerate;
+
+        let mut provider = InMemoryProvider::new();
+        for index in 0..130 {
+            provider
+                .insert_file(&Location::parse(&format!("item-{index:03}")).unwrap(), b"x")
+                .unwrap();
+        }
+        let rights =
+            CapabilitySet::from_grants([CapabilityGrant::allow(Location::root(), Enumerate)]);
+        let mut files = FilesService::new(provider, rights);
+
+        let first_reply = dispatch(
+            &mut files,
+            Request::List {
+                directory: String::new(),
+                trash: false,
+                after: None,
+                before: None,
+            },
+        );
+        assert!(encode_message(&first_reply, MAX_REPLY).is_ok());
+        let Reply::Listed {
+            entries: first,
+            has_previous: first_previous,
+            has_next: first_next,
+        } = first_reply
+        else {
+            panic!("first page")
+        };
+        assert_eq!(first.len(), crate::DIRECTORY_PAGE_SIZE);
+        assert!(!first_previous);
+        assert!(first_next);
+        let cursor = PageCursor {
+            folder: false,
+            name: first.last().unwrap().name.clone(),
+        };
+        let Reply::Listed {
+            entries: second,
+            has_previous,
+            has_next,
+        } = dispatch(
+            &mut files,
+            Request::List {
+                directory: String::new(),
+                trash: false,
+                after: Some(cursor),
+                before: None,
+            },
+        )
+        else {
+            panic!("second page")
+        };
+        assert_eq!(second.len(), crate::DIRECTORY_PAGE_SIZE);
+        assert!(has_previous);
+        assert!(has_next);
+        assert!(first.last().unwrap().name < second.first().unwrap().name);
+    }
+
+    #[test]
+    fn listing_channel_rechecks_owner_cancellation_before_returning_the_page() {
+        use CapabilityRight::Enumerate;
+
+        let mut provider = InMemoryProvider::new();
+        provider
+            .insert_file(&Location::parse("item").unwrap(), b"x")
+            .unwrap();
+        let rights =
+            CapabilitySet::from_grants([CapabilityGrant::allow(Location::root(), Enumerate)]);
+        let mut files = FilesService::new(provider, rights);
+        let mut checks = 0;
+        let mut check_active = || {
+            checks += 1;
+            if checks == 2 {
+                Err(io::ErrorKind::BrokenPipe.into())
+            } else {
+                Ok(())
+            }
+        };
+
+        assert!(matches!(
+            dispatch_with_check(
+                &mut files,
+                Request::List {
+                    directory: String::new(),
+                    trash: false,
+                    after: None,
+                    before: None,
+                },
+                &mut check_active,
+            ),
+            Reply::Rejected
+        ));
+        assert_eq!(checks, 2);
+    }
+
+    #[test]
+    fn checks_authorization_location_and_resource_identity() {
+        let mut provider = InMemoryProvider::new();
+        let file = provider
+            .insert_file(&Location::parse("document").unwrap(), b"protected")
+            .unwrap();
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Read,
+        )]);
+        let mut files = FilesService::new(provider, rights);
+        let entry = Entry::from(file);
+        for request in [
+            Request::List {
+                directory: String::new(),
+                trash: false,
+                after: None,
+                before: None,
+            },
+            Request::Trash {
+                resource: reference("document", &entry),
+            },
+            Request::Read {
+                resource: reference("../document", &entry),
+            },
+            Request::Read {
+                resource: Reference {
+                    location: "document".into(),
+                    id: crate::ResourceId(999).to_string(),
+                },
+            },
+        ] {
+            assert!(matches!(dispatch(&mut files, request), Reply::Rejected));
+        }
+        assert!(matches!(
+            dispatch(
+                &mut files,
+                Request::Read {
+                    resource: reference("document", &entry)
+                }
+            ),
+            Reply::Read { .. }
+        ));
+    }
+}

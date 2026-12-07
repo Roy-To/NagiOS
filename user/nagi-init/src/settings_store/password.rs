@@ -1,22 +1,15 @@
 //! Password entry for the Linux Settings panel.
 
+pub(crate) use super::runtime::PasswordResult;
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "m10-desktop"))]
 use crate::ui::{Painter, Rect};
 use libnagi::{InputEvent, INPUT_EVENT_KEY, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB};
 use nagi_account_credential::{MAX_PASSWORD_BYTES, MIN_PASSWORD_BYTES};
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "m10-desktop"))]
 use nagi_localization::{text, Locale};
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "m10-desktop"))]
 use nagi_ui::{color, ColorRole, ThemeMode};
 use zeroize::{Zeroize, Zeroizing};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PasswordResult {
-    Changed,
-    WrongCurrent,
-    Wait,
-    Same,
-    Invalid,
-    Unavailable,
-    OutcomeUnknown,
-}
 
 pub(crate) struct PasswordPanel {
     secret: Zeroizing<[[u8; MAX_PASSWORD_BYTES]; 3]>,
@@ -128,6 +121,7 @@ impl PasswordPanel {
         self.status = Some(status);
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "m10-desktop"))]
     pub(crate) fn render(&self, painter: &mut Painter<'_>, locale: Locale, theme: ThemeMode) {
         let pixel = |role| color(theme, role).to_pixel();
         painter.fill(Rect::new(0, 0, 320, 200), pixel(ColorRole::Canvas));

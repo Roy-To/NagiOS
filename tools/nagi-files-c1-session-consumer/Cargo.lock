@@ -278,14 +278,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagi-desktop-surface-contract"
+version = "0.1.0"
+dependencies = [
+ "nagi-nipc-v1-stream",
+ "nagi-sdk",
+]
+
+[[package]]
 name = "nagi-files"
 version = "0.1.0"
 dependencies = [
  "cap-std",
+ "nagi-abi",
+ "nagi-desktop-surface-contract",
+ "nagi-files-inherited-fd",
  "nagi-identity-session",
  "nagi-profile-volume-notes-owner",
  "nagi-ui",
  "rustix",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -295,6 +308,14 @@ dependencies = [
  "nagi-files",
  "nagi-identity-session",
  "nagi-profile-volume-notes-owner",
+]
+
+[[package]]
+name = "nagi-files-inherited-fd"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustix",
 ]
 
 [[package]]
@@ -333,6 +354,13 @@ name = "nagi-model"
 version = "0.1.0"
 
 [[package]]
+name = "nagi-nipc-v1-stream"
+version = "0.1.0"
+dependencies = [
+ "nagi-sdk",
+]
+
+[[package]]
 name = "nagi-package"
 version = "0.1.0"
 dependencies = [
@@ -362,6 +390,13 @@ dependencies = [
  "nagi-persistence-contract",
  "nagi-service-contract",
  "rustix",
+]
+
+[[package]]
+name = "nagi-sdk"
+version = "0.1.0"
+dependencies = [
+ "nagi-model",
 ]
 
 [[package]]

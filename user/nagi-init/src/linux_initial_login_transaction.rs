@@ -119,6 +119,24 @@ impl<S: IdentitySnapshotStore, I, C, A, G, E> InitialLoginState<S, I, C, A, G, E
             .map_err(|_| PeerDenial::Unavailable)
     }
 
+    #[cfg(nagi_release_build)]
+    pub(super) fn attached_session(
+        &self,
+        lease: SessionLease,
+    ) -> Result<
+        (
+            Arc<C1IssuedInteractiveSession>,
+            Arc<SessionLeaseRevalidationHandle>,
+        ),
+        PeerDenial,
+    > {
+        let revalidation = self.retained_revalidation(lease)?;
+        let InitialSessionOutcome::Attached { issued, .. } = &self.outcome else {
+            return Err(PeerDenial::SessionUnavailable);
+        };
+        Ok((Arc::clone(issued), revalidation))
+    }
+
     pub(super) fn retained_revalidation(
         &self,
         lease: SessionLease,
@@ -142,6 +160,31 @@ where
     G: GuestProfileCleaner,
     E: IdentityEventSink,
 {
+    #[cfg(nagi_release_build)]
+    pub(super) fn rearm_after_release_logout(
+        &mut self,
+        lease: SessionLease,
+    ) -> Result<(), PeerDenial> {
+        use nagi_identity_session::{SessionEndReason, SessionLifecycle};
+
+        let (issued, _) = self.attached_session(lease)?;
+        if !self.identity.snapshot().sessions.iter().any(|session| {
+            &session.session_id == issued.session_id()
+                && matches!(
+                    session.lifecycle,
+                    SessionLifecycle::Ended {
+                        reason: SessionEndReason::UserLogout,
+                        ..
+                    }
+                )
+        }) {
+            return Err(PeerDenial::SessionMismatch);
+        }
+        self.outcome = InitialSessionOutcome::Unattached;
+        self.lease = None;
+        Ok(())
+    }
+
     pub(super) fn request_notes_attachment(
         &mut self,
         lease: SessionLease,
@@ -155,9 +198,29 @@ where
         ),
         crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
     > {
-        self.with_attached_profile_session(lease, admission, |issued, identity, _| {
-            let attachment = notes.issue_for_attached_session(issued.caller(), &identity)?;
+        self.with_attached_profile_session(lease, admission, |issued, identity, revalidation| {
+            let attachment =
+                notes.issue_for_attached_session(issued.caller(), &identity, revalidation)?;
             Ok((attachment, identity, Arc::clone(issued)))
+        })
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(super) fn request_notes_process_root(
+        &mut self,
+        lease: SessionLease,
+        owners: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+        admission: &C1SystemServiceRuntimeAdmission<'_>,
+    ) -> Result<
+        crate::profile_volume_notes_owner::AuthorizedNotesAppProcessRoot,
+        crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
+    > {
+        self.with_attached_profile_session(lease, admission, |issued, identity, revalidation| {
+            owners.issue_notes_app_process_root_for_attached_session(
+                issued.caller(),
+                &identity,
+                revalidation,
+            )
         })
     }
 
@@ -173,6 +236,26 @@ where
     > {
         self.with_attached_profile_session(lease, admission, |issued, identity, revalidation| {
             owners.issue_snapshot_for_attached_session(
+                issued.caller(),
+                &identity,
+                revalidation,
+                kind,
+            )
+        })
+    }
+
+    pub(super) fn request_profile_app_process_root(
+        &mut self,
+        lease: SessionLease,
+        owners: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+        kind: crate::profile_volume_notes_owner::ProfileAppProcessRootKind,
+        admission: &C1SystemServiceRuntimeAdmission<'_>,
+    ) -> Result<
+        crate::profile_volume_notes_owner::AuthorizedProfileAppProcessRoot,
+        crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
+    > {
+        self.with_attached_profile_session(lease, admission, |issued, identity, revalidation| {
+            owners.issue_profile_app_process_root_for_attached_session(
                 issued.caller(),
                 &identity,
                 revalidation,
@@ -259,7 +342,10 @@ where
                 request_key,
             )
             .map_err(|error| deny_initial_session("commit", error))?;
+        #[cfg(not(nagi_release_build))]
         super::super::log_pid1_stderr(format_args!("NAGI_DEV_TASK24_C1_SESSION_COMMITTED"));
+        #[cfg(nagi_release_build)]
+        super::super::log_pid1_stderr(format_args!("nagi-init: release Login session committed"));
         let caller = issued.caller();
         if !caller.matches_kernel_connection(self.peer, self.stream) {
             return Err(PeerDenial::StalePeer);
@@ -356,9 +442,14 @@ where
                         request.account_name().as_bytes(),
                         request.secret().as_bytes(),
                     )
-                    .inspect_err(|error| {
+                    .inspect_err(|_error| {
+                        #[cfg(not(nagi_release_build))]
                         super::super::log_pid1_stderr(format_args!(
-                            "NAGI_DEV_TASK24_ACCOUNT_AUTHENTICATION_DENIED ({error:?})"
+                            "NAGI_DEV_TASK24_ACCOUNT_AUTHENTICATION_DENIED ({_error:?})"
+                        ));
+                        #[cfg(nagi_release_build)]
+                        super::super::log_pid1_stderr(format_args!(
+                            "nagi-init: release Login authentication denied"
                         ));
                     })
             },
@@ -369,13 +460,21 @@ where
             LoginAttemptError::Throttled => PeerDenial::AccountThrottled,
             LoginAttemptError::Verification(error) => account_denial(error),
             LoginAttemptError::PersistenceUnavailable => {
+                #[cfg(not(nagi_release_build))]
                 super::super::log_pid1_stderr(format_args!(
                     "NAGI_DEV_TASK24_LOGIN_THROTTLE_PERSISTENCE_FAILED"
+                ));
+                #[cfg(nagi_release_build)]
+                super::super::log_pid1_stderr(format_args!(
+                    "nagi-init: release Login throttle persistence unavailable"
                 ));
                 PeerDenial::Unavailable
             }
         })?;
+    #[cfg(not(nagi_release_build))]
     super::super::log_pid1_stderr(format_args!("NAGI_DEV_TASK24_ACCOUNT_AUTHENTICATED"));
+    #[cfg(nagi_release_build)]
+    super::super::log_pid1_stderr(format_args!("nagi-init: release Login authenticated"));
     let pending = stage_initial_interactive_session_from_c2_owner_checked_peer(
         &owner.identity,
         verifier,
@@ -430,20 +529,27 @@ mod tests {
     }
 }
 
-fn deny_initial_session(stage: &str, error: C1InitialInteractiveSessionError) -> PeerDenial {
-    use C1InitialInteractiveSessionError::*;
-    let reason = match error {
-        Account(_) => "account-binding".to_owned(),
-        Peer(_) => "peer".to_owned(),
-        ConnectionProofMismatch => "connection-proof-mismatch".to_owned(),
-        IdentityIssuerMismatch => "issuer-mismatch".to_owned(),
-        InvalidIdentityMapping => "invalid-identity-mapping".to_owned(),
-        InvalidTransactionState => "invalid-transaction-state".to_owned(),
-        Identity(ref error) => format!("{error:?}"),
-        Interactive(ref error) => format!("{error:?}"),
-    };
+fn deny_initial_session(stage: &str, _error: C1InitialInteractiveSessionError) -> PeerDenial {
+    #[cfg(not(nagi_release_build))]
+    {
+        use C1InitialInteractiveSessionError::*;
+        let reason = match _error {
+            Account(_) => "account-binding".to_owned(),
+            Peer(_) => "peer".to_owned(),
+            ConnectionProofMismatch => "connection-proof-mismatch".to_owned(),
+            IdentityIssuerMismatch => "issuer-mismatch".to_owned(),
+            InvalidIdentityMapping => "invalid-identity-mapping".to_owned(),
+            InvalidTransactionState => "invalid-transaction-state".to_owned(),
+            Identity(ref error) => format!("{error:?}"),
+            Interactive(ref error) => format!("{error:?}"),
+        };
+        super::super::log_pid1_stderr(format_args!(
+            "NAGI_DEV_TASK24_C1_INITIAL_SESSION_DENIED stage={stage} reason={reason}"
+        ));
+    }
+    #[cfg(nagi_release_build)]
     super::super::log_pid1_stderr(format_args!(
-        "NAGI_DEV_TASK24_C1_INITIAL_SESSION_DENIED stage={stage} reason={reason}"
+        "nagi-init: release Login session rejected stage={stage}"
     ));
     PeerDenial::Unavailable
 }

@@ -374,6 +374,15 @@ impl C1IssuedInteractiveSession {
         &self.session_id
     }
 
+    /// Confirm that a detached lease handle belongs to this exact C1 issuer
+    /// and Session. Session IDs alone are not globally unique across issuers.
+    pub fn matches_revalidation_handle(
+        &self,
+        revalidation: &crate::SessionLeaseRevalidationHandle,
+    ) -> bool {
+        exact_session_binding_matches(&self.session_id, &self.issuer, revalidation)
+    }
+
     /// Revoke a Session committed outside RuntimeActive if C2 rejects it
     /// before final attachment. Under RuntimeActive, use the owning pending
     /// transaction's `abort_before_c2_attachment_with_runtime_admission`.
@@ -597,6 +606,80 @@ impl C1IssuedInteractiveSession {
             ));
         }
         Ok(resolved)
+    }
+}
+
+fn exact_session_binding_matches(
+    session_id: &SessionId,
+    issuer: &crate::service::IdentityIssuerBinding,
+    revalidation: &crate::SessionLeaseRevalidationHandle,
+) -> bool {
+    session_id == revalidation.session_id() && revalidation.belongs_to_issuer(issuer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{TestAuthorizer, TestCaller, TestCleaner, TestClock, TestIds};
+    use crate::{
+        IdempotencyKey, IdentityService, InMemorySnapshotStore, LocalUserMetadata,
+        NoopIdentityEventSink, ProfileMetadata,
+    };
+
+    #[test]
+    fn issued_session_matches_only_its_exact_issuer_lease() {
+        let issue = || {
+            let caller = TestCaller::new("exact-binding");
+            let mut identity = IdentityService::new(
+                InMemorySnapshotStore::default(),
+                TestIds::default(),
+                TestClock::at(100),
+                TestAuthorizer::default(),
+                TestCleaner::default(),
+                NoopIdentityEventSink,
+            );
+            identity.recover(&caller).unwrap();
+            let (user_id, profile_id) = identity
+                .create_local_user(
+                    &caller,
+                    LocalUserMetadata::new("C2 binding test").unwrap(),
+                    ProfileMetadata::new("Home", Some("en-US".into())).unwrap(),
+                )
+                .unwrap();
+            let session_id = identity
+                .login_local(
+                    &caller,
+                    user_id,
+                    profile_id,
+                    Some(UnixMillis::new(1_000)),
+                    IdempotencyKey::new("exact-binding-login").unwrap(),
+                )
+                .unwrap();
+            let context = identity.interactive_session(&caller).unwrap();
+            let revalidation = context.revalidation_handle().unwrap();
+            let issuer = identity.issuer_binding();
+            (identity, session_id, issuer, revalidation)
+        };
+
+        let (_first_identity, first_session, first_issuer, first_handle) = issue();
+        let (_second_identity, second_session, second_issuer, second_handle) = issue();
+
+        assert_eq!(first_session, second_session);
+        assert!(exact_session_binding_matches(
+            &first_session,
+            &first_issuer,
+            &first_handle
+        ));
+        assert!(exact_session_binding_matches(
+            &second_session,
+            &second_issuer,
+            &second_handle
+        ));
+        assert!(!exact_session_binding_matches(
+            &first_session,
+            &first_issuer,
+            &second_handle
+        ));
     }
 }
 

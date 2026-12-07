@@ -158,25 +158,59 @@ mod action_ipc;
 mod boot;
 #[cfg(all(
     target_os = "linux",
-    linux_task24_calendar_app,
-    not(nagi_release_build)
+    feature = "linux-calendar-app",
+    linux_task24_initial_login_runtime
 ))]
-mod calendar_editor_model;
+mod calendar_app;
 #[cfg(all(
     target_os = "linux",
-    linux_task24_calendar_app,
-    not(nagi_release_build)
+    any(
+        all(feature = "linux-calendar-app", linux_task24_initial_login_runtime),
+        all(linux_task24_calendar_app, not(nagi_release_build))
+    )
+))]
+mod calendar_console;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        all(feature = "linux-calendar-app", linux_task24_initial_login_runtime),
+        all(linux_task24_calendar_app, not(nagi_release_build))
+    )
+))]
+mod calendar_editor;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        all(feature = "linux-calendar-app", linux_task24_initial_login_runtime),
+        all(linux_task24_calendar_app, not(nagi_release_build))
+    )
+))]
+mod calendar_keys;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        all(feature = "linux-calendar-app", linux_task24_initial_login_runtime),
+        all(linux_task24_calendar_app, not(nagi_release_build))
+    )
 ))]
 mod calendar_profile_scope;
 #[cfg(any(
     all(
         target_os = "linux",
-        linux_task24_calendar_app,
-        not(nagi_release_build)
+        any(
+            all(feature = "linux-calendar-app", linux_task24_initial_login_runtime),
+            all(linux_task24_calendar_app, not(nagi_release_build))
+        )
     ),
     all(test, target_os = "macos")
 ))]
 mod calendar_session;
+#[cfg(all(
+    target_os = "linux",
+    feature = "linux-calendar-app",
+    linux_task24_initial_login_runtime
+))]
+mod calendar_surface_console;
 #[cfg(any(
     all(target_os = "nagi", feature = "consent-dialog"),
     all(
@@ -206,17 +240,24 @@ mod desktop_shell_model;
 mod font;
 #[cfg(all(
     target_os = "linux",
-    linux_task24_calendar_app,
-    not(nagi_release_build)
+    target_arch = "x86_64",
+    any(
+        all(feature = "linux-files-desktop", not(nagi_release_build)),
+        all(feature = "linux-files-app", linux_task24_initial_login_runtime)
+    )
 ))]
-mod linux_task24_calendar_keys;
+mod linux_task24_files_keys;
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
-    feature = "linux-files-desktop",
-    not(nagi_release_build)
+    any(
+        all(feature = "linux-calendar-app", linux_task24_initial_login_runtime),
+        all(feature = "linux-files-app", linux_task24_initial_login_runtime),
+        all(linux_task24_calendar_app, not(nagi_release_build)),
+        all(feature = "linux-files-desktop", not(nagi_release_build))
+    )
 ))]
-mod linux_task24_files_keys;
+mod ui_console;
 
 #[cfg(all(target_os = "nagi", feature = "isolated-process-acceptance"))]
 mod isolated_process;
@@ -1782,7 +1823,18 @@ pub mod c3_system_service_recovery;
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 mod linux_init;
 
-#[cfg(all(test, target_os = "linux", linux_task24_owner_co_location))]
+#[cfg(target_os = "linux")]
+pub(crate) use linux_init::VerifiedDataRoot;
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    linux_task24_owner_co_location,
+    feature = "desktop-login",
+    not(linux_dev_preview_smoke),
+    any(linux_task24_initial_login_runtime, nagi_release_build)
+))]
 pub(crate) use linux_init::pid1_live_peer_supplier as supplier_root;
 
 #[cfg(target_os = "linux")]
