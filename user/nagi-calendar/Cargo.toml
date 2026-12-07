@@ -23,13 +23,17 @@ required-features = ["package-prep"]
 
 [features]
 default = ["linux-product-entry"]
-linux-product-entry = ["dep:nagi-desktop-surface-contract"]
+linux-product-entry = [
+    "dep:nagi-desktop-surface-contract",
+    "dep:nagi-localization",
+    "dep:nagi-ui",
+]
 package-prep = ["dep:nagi-package"]
 
 [dependencies]
 nagi-calendar-core = { path = "../../crates/nagi-calendar-core" }
-nagi-localization = { path = "../nagi-localization" }
-nagi-ui = { path = "../nagi-ui" }
+nagi-localization = { path = "../nagi-localization", optional = true }
+nagi-ui = { path = "../nagi-ui", optional = true }
 nagi-persistence-contract = { path = "../../crates/nagi-persistence-contract" }
 
 [target.'cfg(unix)'.dependencies]

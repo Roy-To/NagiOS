@@ -375,7 +375,9 @@ dependencies = [
  "libc",
  "nagi-calendar-core",
  "nagi-desktop-surface-contract",
+ "nagi-localization",
  "nagi-persistence-contract",
+ "nagi-ui",
 ]
 
 [[package]]
