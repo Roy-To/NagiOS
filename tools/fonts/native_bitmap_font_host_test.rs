@@ -104,6 +104,21 @@ mod small_app_ascii_tests {
     }
 
     #[test]
+    fn asymmetric_ascii_glyphs_are_rasterized_top_to_bottom() {
+        let l = app_rows(b'L');
+        assert_eq!(l[0], 0);
+        assert!(l[7].count_ones() > l[1].count_ones());
+
+        let t = app_rows(b'T');
+        assert_eq!(t[0], 0);
+        assert!(t[1].count_ones() > t[7].count_ones());
+
+        let underscore = app_rows(b'_');
+        assert_eq!(underscore[0], 0);
+        assert_ne!(underscore[8], 0);
+    }
+
+    #[test]
     fn files_pane_titles_are_larger_and_fit_the_320px_surface_clip() {
         for title in TITLES {
             let (pixels, cursor_x, clipped_pixels) = draw_small_app_title(title);

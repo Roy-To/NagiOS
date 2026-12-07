@@ -142,9 +142,9 @@ for scalar in printableASCII {
     let array = bitmap.map { String(format: "0x%02x", $0) }.joined(separator: ", ")
     generated += String(format: "    (0x%02x, [%@]),\n", scalar, array)
 }
-generated += "];\n\n// Small app surface cells: 7x9 rows, MSB-first, 7px advance.\n// This additive table leaves the existing Desktop/Settings 6x7 fallback unchanged.\npub(super) const APP_SMALL_ASCII_GLYPHS_7X9: &[(u8, [u16; 9])] = &[\n"
+generated += "];\n\n// Small app surface cells: 7x9 top-to-bottom rows, MSB-first, 7px advance.\n// This additive table leaves the existing Desktop/Settings 6x7 fallback unchanged.\npub(super) const APP_SMALL_ASCII_GLYPHS_7X9: &[(u8, [u16; 9])] = &[\n"
 for scalar in printableASCII {
-    let bitmap = bitmap(
+    let raster = bitmap(
         for: scalar,
         font: appSmallLatinFont,
         width: 7,
@@ -154,7 +154,7 @@ for scalar in printableASCII {
         threshold: 192
     )
     let character = UInt8(scalar)
-    let rowValues = bitmap.map { String(format: "0x%03x", $0) }.joined(separator: ", ")
+    let rowValues = raster.reversed().map { String(format: "0x%03x", $0) }.joined(separator: ", ")
     let comment = scalar == 0x20 ? "SPACE" : String(UnicodeScalar(scalar)!)
     generated += String(
         format: "    (\n        0x%02x,\n        [\n            %@,\n        ],\n    ), // %@\n",
