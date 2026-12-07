@@ -25,8 +25,10 @@ guard CTFontManagerRegisterFontsForURL(fontURL as CFURL, .process, nil) else {
 }
 let latinFont = CTFontCreateWithName("Noto Sans JP" as CFString, 7, nil)
 let japaneseFont = CTFontCreateWithName("Noto Sans JP" as CFString, 9, nil)
+let appSmallLatinFont = CTFontCreateWithName("Noto Sans JP" as CFString, 9, nil)
 guard String(CTFontCopyPostScriptName(latinFont)) == "NotoSansJP-Regular",
-      String(CTFontCopyPostScriptName(japaneseFont)) == "NotoSansJP-Regular" else {
+      String(CTFontCopyPostScriptName(japaneseFont)) == "NotoSansJP-Regular",
+      String(CTFontCopyPostScriptName(appSmallLatinFont)) == "NotoSansJP-Regular" else {
     fatalError("CoreText did not load the pinned Noto Sans JP Regular face")
 }
 
@@ -71,7 +73,15 @@ let japaneseScalars = Set(textValues.flatMap { $0.unicodeScalars.map(\.value) }
     .filter { $0 > 0x7f })
 let printableASCII = Array(UInt32(0x20)...UInt32(0x7e))
 
-func bitmap(for scalar: UInt32, font: CTFont, width: Int, height: Int) -> [UInt16] {
+func bitmap(
+    for scalar: UInt32,
+    font: CTFont,
+    width: Int,
+    height: Int,
+    horizontalScale: CGFloat = 1,
+    baselineOffset: Int = 0,
+    threshold: UInt8 = 160
+) -> [UInt16] {
     guard let unicode = UnicodeScalar(scalar), scalar <= 0xffff else {
         fatalError(String(format: "unsupported non-BMP UI scalar U+%04X", scalar))
     }
@@ -101,8 +111,8 @@ func bitmap(for scalar: UInt32, font: CTFont, width: Int, height: Int) -> [UInt1
         context.setFillColor(gray: 1, alpha: 1)
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
         context.setFillColor(gray: 0, alpha: 1)
-        context.translateBy(x: 0, y: CGFloat(height))
-        context.scaleBy(x: 1, y: -1)
+        context.translateBy(x: 0, y: CGFloat(height - baselineOffset))
+        context.scaleBy(x: horizontalScale, y: -1)
         let attributes: [NSAttributedString.Key: Any] = [
             NSAttributedString.Key(kCTFontAttributeName as String): font,
         ]
@@ -114,7 +124,7 @@ func bitmap(for scalar: UInt32, font: CTFont, width: Int, height: Int) -> [UInt1
 
     return (0..<height).map { y in
         (0..<width).reduce(UInt16(0)) { row, x in
-            pixels[y * width + x] < 160 ? row | (UInt16(1) << (width - 1 - x)) : row
+            pixels[y * width + x] < threshold ? row | (UInt16(1) << (width - 1 - x)) : row
         }
     }
 }
@@ -131,6 +141,27 @@ for scalar in printableASCII {
     let bitmap = bitmap(for: scalar, font: latinFont, width: 6, height: 7)
     let array = bitmap.map { String(format: "0x%02x", $0) }.joined(separator: ", ")
     generated += String(format: "    (0x%02x, [%@]),\n", scalar, array)
+}
+generated += "];\n\n// Small app surface cells: 7x9 rows, MSB-first, 7px advance.\n// This additive table leaves the existing Desktop/Settings 6x7 fallback unchanged.\npub(super) const APP_SMALL_ASCII_GLYPHS_7X9: &[(u8, [u16; 9])] = &[\n"
+for scalar in printableASCII {
+    let bitmap = bitmap(
+        for: scalar,
+        font: appSmallLatinFont,
+        width: 7,
+        height: 9,
+        horizontalScale: 0.8,
+        baselineOffset: 1,
+        threshold: 192
+    )
+    let character = UInt8(scalar)
+    let rowValues = bitmap.map { String(format: "0x%03x", $0) }.joined(separator: ", ")
+    let comment = scalar == 0x20 ? "SPACE" : String(UnicodeScalar(scalar)!)
+    generated += String(
+        format: "    (0x%02x, [%@]), // %@\n",
+        character,
+        rowValues,
+        comment
+    )
 }
 generated += "];\n\npub(super) const JAPANESE_GLYPHS: &[(u32, [u16; 9])] = &[\n"
 for scalar in japaneseScalars.sorted() {
