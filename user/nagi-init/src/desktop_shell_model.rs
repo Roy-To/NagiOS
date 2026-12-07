@@ -162,7 +162,7 @@ impl ShellModel {
     }
 
     pub(super) fn render(&self, painter: &mut Painter<'_>) {
-        draw_top_bar(painter, self.theme);
+        draw_top_bar(painter, self.theme, self.locale);
         #[cfg(any(
             all(linux_task24_calendar_app, not(nagi_release_build)),
             all(nagi_release_build, feature = "linux-calendar-app")
@@ -195,7 +195,7 @@ impl ShellModel {
                     Locale::EnUs => nagi_files::localization::Locale::EnUs,
                     Locale::JaJp => nagi_files::localization::Locale::JaJp,
                 },
-                "files.title",
+                "desktop.files.title",
             )
             .unwrap_or("Files")
             .as_bytes(),
