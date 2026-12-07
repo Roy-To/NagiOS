@@ -501,6 +501,18 @@ jobs:
           mkdir -p out/logs
           export NAGI_LINUX_BOOT_CATALOG_PUBLIC_KEY="$PWD/release/linux-0.1/public/ed25519.raw"
           tools/linux-boot/build_task24_acceptance_elf.sh --online --release out/logs/task24-release-elf
+      - name: Test release Desktop Settings and Calendar tile routes
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/task24-identity-listener-release-target
+          RUSTFLAGS: --cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime
+        run: |
+          output=$(cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --release --target x86_64-unknown-linux-gnu --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-app,linux-calendar-app,linux-notes-app,linux-settings-surface \
+            --bin nagi-init -- desktop_shell_model::tests)
+          printf '%s\n' "$output"
+          grep -F 'test desktop_shell_model::tests::focus_cycles_and_only_key_press_activates ... ok' <<< "$output"
+          grep -F 'test desktop_shell_model::tests::focus_border_follows_the_selected_tile ... ok' <<< "$output"
       - name: Build and verify the Linux product Identity READY executable
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/identity-ready-target"
