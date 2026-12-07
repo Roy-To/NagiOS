@@ -1,4 +1,4 @@
-# Nagi OS 0.1 Developer Preview — 公開範囲B（草案）
+# Minagi 0.1 Developer Preview — 公開範囲B（草案）
 
 > 公開ドキュメントの草案です。正式な受入記録でも、ダウンロード可能な
 > イメージが完成したという告知でもありません。配布物名とqcow2のファイル名は
@@ -6,8 +6,9 @@
 
 ## 対象範囲
 
-0.1の公開範囲Bは、Nagiのデスクトップと標準アプリのNotes、Files、Settings、
-Calendarです。NagiはLinuxカーネル上で動くNagi独自のユーザーランドで、
+0.1の公開範囲Bは、Minagiのデスクトップと標準アプリのMinagi Notes、
+Minagi Files、Minagi Settings、Minagi Calendarです。MinagiはLinuxカーネル上で
+動くNagi独自のユーザーランドで、
 汎用Linuxディストリビューションを土台にしません。この範囲の決定は、
 アプリの全動作やリリース受入が完了したことを意味しません。
 [ロードマップ](../../ROADMAP.md)と
@@ -82,7 +83,7 @@ rollback防止、起動全体の保証は、[DEC-087](../product-decisions/DEC-0
 - アプリ名は選択された範囲を表し、計画された全ワークフローや連携の完成を保証
   しません。各動作を利用する前に、リリース固有の受入記録を確認してください。
 - Albert/Servoブラウザー、ローカルAI、音声、意味検索、A/B起動と復旧は0.1の範囲外です。
-- Nagiは実験段階のソフトウェアであり、本番環境向けのセキュリティ保証を提供しません。
+- Minagiは実験段階のソフトウェアであり、本番環境向けのセキュリティ保証を提供しません。
   [セキュリティポリシー](../../SECURITY.md)を参照してください。
 - 最終qcow2と、イメージ固有の依存関係・カーネル・firmwareの通知情報は、この草案には
   ありません。[THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)と
@@ -103,7 +104,7 @@ rollback防止、起動全体の保証は、[DEC-087](../product-decisions/DEC-0
 
 ## ライセンス
 
-Nagiソースのライセンスは[LICENSE_SCOPE.md](../../LICENSE_SCOPE.md)に定めた範囲に
+Minagiソースのライセンスは[LICENSE_SCOPE.md](../../LICENSE_SCOPE.md)に定めた範囲に
 限られます。第三者のコンポーネントやアセットには各々の条件が適用されます。
 現行の通知ファイルはソース準備の記録であり、完全な部品表やコンパイル済みイメージの
 再配布許可を示すものではありません。

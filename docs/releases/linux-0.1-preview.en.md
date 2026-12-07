@@ -1,4 +1,4 @@
-# Nagi OS 0.1 Developer Preview — scope B (draft)
+# Minagi 0.1 Developer Preview — scope B (draft)
 
 > Public documentation draft. This is not a release acceptance record or a
 > claim that a downloadable image is ready. The release artifact name and
@@ -6,8 +6,9 @@
 
 ## Scope
 
-The confirmed 0.1 public scope is **B**: the Nagi desktop and the first-party
-apps Notes, Files, Settings, and Calendar. Nagi is a Nagi-owned userland running
+The confirmed 0.1 public scope is **B**: the Minagi desktop and first-party
+apps Minagi Notes, Minagi Files, Minagi Settings, and Minagi Calendar. Minagi
+is a Nagi-owned userland running
 on the Linux kernel; it is not based on a general-purpose Linux distribution.
 Choosing this scope does not mean every app behavior or release acceptance has
 passed. See the [roadmap](../../ROADMAP.md) and
@@ -95,7 +96,7 @@ integration and guest acceptance. No final product boot is claimed here.
   record before relying on a behavior.
 - Albert/Servo browsing, local AI, voice, semantic search, and A/B boot and
   recovery are outside this 0.1 scope.
-- Nagi is experimental software and does not provide production security
+- Minagi is experimental software and does not provide production security
   guarantees. Read the [security policy](../../SECURITY.md).
 - The final qcow2 and its image-specific dependency, kernel, and firmware
   notices are not available in this draft. See
@@ -118,7 +119,7 @@ tab, under **Advisories → Report a vulnerability**, as described in
 
 ## Licensing
 
-The Nagi source license applies only to the source scope in
+The Minagi source license applies only to the source scope in
 [`LICENSE_SCOPE.md`](../../LICENSE_SCOPE.md). Third-party components and assets
 retain their own terms. The current notice file is a source-preparation record,
 not a complete bill of materials or permission to redistribute a compiled

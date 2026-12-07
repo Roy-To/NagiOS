@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-Nagi OS fetches, vendors, or builds against third-party components. This file
+Minagi fetches, vendors, or builds against third-party components. This file
 is a release-preparation inventory, not a replacement for the license and
 notice files distributed by each upstream project. The authoritative Nagi
 source pins and patch boundaries are recorded in
@@ -64,7 +64,7 @@ as missing license metadata rather than assigned an unverified value.
 records the model repository's MIT declaration at immutable revision
 `5359861c739e955e79d9a303bcbc70fb988958b1`. Model
 bytes are not fetched by `./nagi fetch`, stored in the source checkout, or
-included in a Nagi image by this metadata-only step. The Model Store uses the
+included in a Minagi image by this metadata-only step. The Model Store uses the
 opaque artifact ID in the lock; it must verify the size and SHA-256 before a
 STT backend can load the bytes. Keep model licensing distinct from the
 whisper.cpp source license and review both before redistribution.
@@ -146,7 +146,7 @@ must continue to be reviewed together when the dependency graph changes.
 `cargo metadata --locked --format-version 1` and reports that all 673 external
 packages in the current Cargo graph declare a license expression (41 distinct
 expressions). This graph includes dev and target-specific packages and is not a
-bill of materials for the Nagi image. The command uses Cargo's locked graph and does not change
+bill of materials for the Minagi image. The command uses Cargo's locked graph and does not change
 `Cargo.lock`; it may contact the configured registry if a package is not cached.
 This checks publisher-supplied package metadata only. It does not inspect
 license text, validate the declarations, enumerate all bundled native source,
@@ -154,7 +154,7 @@ or establish binary redistribution permission.
 
 ## Bundled system fonts
 
-`third_party/fonts.lock` pins the fonts compiled into the Servo-enabled Nagi
+`third_party/fonts.lock` pins the fonts compiled into the Servo-enabled Minagi
 init image and published read-only under `/system/fonts/` (ADR 0055).
 `./nagi fetch` downloads them into the ignored `out/cache/fonts/` cache and
 rejects any file whose size or SHA-256 differs from the lock. The OFL license
@@ -196,7 +196,7 @@ the embedded bitmap glyph provenance follow-up are documented in the
 
 This public-snapshot preparation covers the tracked source tree, its exact
 source and patch metadata, and the Nagi-owned integration boundaries. It does
-not claim that a compiled Nagi image or installer is ready for redistribution.
+not claim that a compiled Minagi image or installer is ready for redistribution.
 Generated Servo, Mesa, Surfman, Rust std, and related sources are fetched at
 build time from the pins recorded in `third_party/sources.lock` and are not
 silently treated as part of this tracked snapshot.
@@ -208,8 +208,9 @@ native-source, and asset follow-ups above.
 
 ## Linux 0.1 scope B image inventory (draft; not release clearance)
 
-The confirmed publication scope is the desktop plus Notes, Files, Settings, and
-Calendar. This section records the image-specific evidence available in the
+The confirmed publication scope is the Minagi desktop plus Minagi Notes,
+Minagi Files, Minagi Settings, and Minagi Calendar. This section records the
+image-specific evidence available in the
 repository snapshot used for the L12 draft. It is not a bill of materials for a
 compiled image. The tracked tree at that base contains no fixed release qcow2
 or `SHA256SUMS`; no release-specific source tag or build manifest is tied to a
@@ -234,3 +235,7 @@ The MPL-2.0 source grant is defined by [`LICENSE_SCOPE.md`](LICENSE_SCOPE.md);
 it does not relicense Linux, firmware, or other third-party components. This
 notice grants no additional rights and does not certify a complete image for
 redistribution.
+
+The license for Minagi itself has not been selected. Nothing in this file
+grants a license for Minagi or permission to redistribute a third-party
+component beyond its own applicable terms.

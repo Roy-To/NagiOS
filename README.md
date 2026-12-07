@@ -1,22 +1,22 @@
-# Nagi OS
+# Minagi
 
 **NAGI — Native Agentic General Interface**
 
 [English](README.md) · [日本語](README.ja.md)
 
-> **Experimental Developer Preview.** Nagi is a Nagi-owned userland on the
+> **Experimental Developer Preview.** Minagi is a Nagi-owned userland on the
 > Linux kernel, under active development. The 0.1 target is the QEMU x86-64
 > reference machine; this repository does not claim a finished, general-purpose
 > OS or physical-PC support.
 
-The maintainer's original Nagi OS source within the documented scope is licensed
+The maintainer's original Minagi source within the documented scope is licensed
 under **MPL-2.0**. Existing package licenses and third-party/model terms remain
 separate. Some glyph/media provenance and complete-image redistribution checks
 remain unresolved. See [Licensing](#licensing) and [LICENSE_SCOPE.md](LICENSE_SCOPE.md).
 
 ## Project Overview
 
-Nagi OS is a Nagi-owned userland running on the Linux kernel. Nagi does not use
+Minagi is a Nagi-owned userland running on the Linux kernel. Minagi does not use
 an existing Linux distribution as its base: PID 1, system services, the desktop
 and first-party apps are Nagi's own. The 0.1 Developer Preview targets the QEMU
 x86-64 reference machine.
@@ -39,7 +39,7 @@ is the source of truth for acceptance results and known limits.
 
 ## Vision
 
-Nagi is guided by:
+Minagi is guided by:
 
 > **Safe by default. Powerful by choice.**
 >
@@ -57,11 +57,11 @@ feature or provider has completed offline acceptance.
 Opening external web pages in Albert still requires a network connection.
 
 English and Japanese are equal first-class user-language commitments. The
-planned Nagi OS 0.3 Personal Agent builds on these boundaries with user-owned,
+planned Minagi 0.3 Personal Agent builds on these boundaries with user-owned,
 model-independent profile and memory concepts. That agent experience is a
 future architecture, not a completed 0.1 feature.
 
-## Why Nagi OS?
+## Why Minagi?
 
 - **An operating system built as an operating system:** Nagi's own PID 1,
   service supervisor, identity, storage boundaries, desktop and apps run on the
@@ -79,23 +79,23 @@ future architecture, not a completed 0.1 feature.
 
 | Area | Current evidence | Scope and limits |
 | --- | --- | --- |
-| Nagi PID 1 on Linux | [PR #163](https://github.com/Roy-To/NagiOS/pull/163) passed development-image acceptance on QEMU: signed boot inputs, service lifecycle and recovery after abnormal exit, and an aggregate READY signal. | Development image only. Release builds of PID 1 do not yet include the login, Data and Notes paths. There is no verified boot chain yet. |
+| Minagi PID 1 on Linux | [PR #163](https://github.com/Roy-To/NagiOS/pull/163) passed development-image acceptance on QEMU: signed boot inputs, service lifecycle and recovery after abnormal exit, and an aggregate READY signal. | Development image only. Release builds of PID 1 do not yet include the login, Data and Notes paths. There is no verified boot chain yet. |
 | Identity and sessions | Owner registration, login with rejection of a wrong password, logout, owner-path revocation, and recovery after the Identity service is killed passed on the same image. | Revocation by a different authority is not implemented. |
 | Notes and persistent Data | Notes saved, reopened after reboot, and matched byte-for-byte on a writable Data disk; the System disk rejected writes. | Notes is the only first-party app on the Linux image so far. |
 | Responsiveness | Median key-to-present latency of about 41–43 ms on an 8 GiB / 4 vCPU TCG guest (target: 50 ms, DEC-116). | Measured on a debug-profile PID 1. |
 | English and Japanese | Both are first-class user languages. | The Linux desktop, Settings and full translation are future 0.1 milestones. |
-| Personal Agent | Nagi 0.3 architecture work describes profile, model-independent memory, learning, and capability-aware agent execution. | This is a forward roadmap, not a 0.1 implementation claim. |
+| Personal Agent | Minagi 0.3 architecture work describes profile, model-independent memory, learning, and capability-aware agent execution. | This is a forward roadmap, not a 0.1 implementation claim. |
 
 ## Architecture
 
 ~~~text
 Linux kernel
     ↓
-Nagi PID 1 (nagi-init) — signed boot catalog, service supervisor, recovery
+Minagi PID 1 (nagi-init) — signed boot catalog, service supervisor, recovery
     ↓
-Nagi system services — Identity, storage ownership, IPC
+Minagi system services — Identity, storage ownership, IPC
     ↓
-Nagi desktop and first-party apps
+Minagi desktop and first-party apps
 ~~~
 
 PID 1 verifies the signed boot catalog and service packages, starts system
@@ -115,8 +115,9 @@ development-image acceptance on QEMU. The remaining 0.1 work is listed in
 [ROADMAP.md](ROADMAP.md) (L7–L12: desktop basics, Files, Settings, Calendar,
 release hardening, and release artifacts).
 
-The confirmed public scope is B: the desktop plus Notes, Files, Settings, and
-Calendar. Automatic idle lock is not implemented. See the
+The confirmed public scope is B: the Minagi desktop plus Minagi Notes,
+Minagi Files, Minagi Settings, and Minagi Calendar. Automatic idle lock is not
+implemented. See the
 [English scope B preview draft](docs/releases/linux-0.1-preview.en.md) and
 [Japanese draft](docs/releases/linux-0.1-preview.ja.md); release acceptance is
 tracked separately from these drafts.
@@ -125,7 +126,7 @@ The earlier custom-kernel milestones M0–M30 are historical records. Their
 results are kept in [docs/implementation_status.md](docs/implementation_status.md)
 and do not describe the Linux line.
 
-Nagi makes no production security guarantees; see [SECURITY.md](SECURITY.md).
+Minagi makes no production security guarantees; see [SECURITY.md](SECURITY.md).
 
 ## Screenshots
 
@@ -135,7 +136,7 @@ caption.
 
 | M10 — Native desktop | M18 — Albert / Servo |
 | --- | --- |
-| ![M10 QEMU desktop with Calculator, Notes, Files, and Terminal panels](docs/assets/screenshots/nagi-m10-qemu-desktop.png) | ![M18 Albert browser showing an HTTPS page inside Nagi](docs/assets/screenshots/nagi-m18-qemu-browser.png) |
+| ![M10 QEMU desktop with Calculator, Notes, Files, and Terminal panels](docs/assets/screenshots/nagi-m10-qemu-desktop.png) | ![M18 Albert browser showing an HTTPS page inside Minagi](docs/assets/screenshots/nagi-m18-qemu-browser.png) |
 | Fixed desktop acceptance panels; not a completed app suite. | Captured 2026-10-01, before M18's full interactive CI closure on 2026-10-07. The still shows a rendered page, not all browser interactions. |
 
 ### M29 — Japanese Settings
@@ -151,16 +152,17 @@ recording based on reverified guest behavior.
 
 ## Roadmap
 
-- **Nagi OS 0.1 — Developer Preview (Linux):** a narrow first release on the
-  Linux kernel: boot, login, desktop basics, Notes, Files, Settings and Calendar,
+- **Minagi 0.1 — Developer Preview (Linux):** a narrow first release on the
+  Linux kernel: boot, login, desktop basics, Minagi Notes, Minagi Files, Minagi
+  Settings and Minagi Calendar,
   and verified release artifacts. L0–L6 have passed; L7–L12 remain.
-- **Nagi OS 0.2 — Platform Foundation:** browser, local AI, voice, semantic
+- **Minagi 0.2 — Platform Foundation:** browser, local AI, voice, semantic
   search, and A/B boot and recovery, among others. Activation requires the
   Linux 0.1 Developer Preview to be published (DEC-123).
-- **Nagi OS 0.3 — Agentic System:** a forward architecture for a Personal Agent
+- **Minagi 0.3 — Agentic System:** a forward architecture for a Personal Agent
   with user-owned profile and memory, model portability, capability-aware
   actions, and Wayback-backed undo.
-- **Nagi OS 1.0:** the long-term target for formal public OSS release. No
+- **Minagi 1.0:** the long-term target for formal public OSS release. No
   release date is promised.
 
 See [ROADMAP.md](ROADMAP.md) and the
@@ -169,7 +171,7 @@ and 0.5–1.0 roadmaps and the long-term vision.
 
 ## Getting Started
 
-Nagi 0.1 targets QEMU x86-64 with four virtual CPUs and 8 GiB of RAM. Use the
+Minagi 0.1 targets QEMU x86-64 with four virtual CPUs and 8 GiB of RAM. Use the
 pinned Rust toolchain and the host dependencies listed by the repository.
 Physical PC support is not a 0.1 completion requirement.
 
@@ -218,7 +220,7 @@ Community guidance: [Code of Conduct](CODE_OF_CONDUCT.md) ·
 [Accessibility](ACCESSIBILITY.md) · [Contributing](CONTRIBUTING.md) ·
 [Security](SECURITY.md) · [License](LICENSE).
 
-This documentation prepares Nagi for OSS publication and a Codex for Open Source
+This documentation prepares Minagi for OSS publication and a Codex for Open Source
 application. The [application preparation notes](docs/oss/codex-application-preparation.md)
 describe the project, proposed use of support, and outstanding maintainer checks.
 They are preparation material, not an application submission or acceptance claim.
@@ -228,7 +230,7 @@ contribution instructions before submitting code.
 
 ## Licensing
 
-The maintainer's original Nagi OS source identified in
+The maintainer's original Minagi source identified in
 [LICENSE_SCOPE.md](LICENSE_SCOPE.md) is licensed under **[MPL-2.0](LICENSE)**.
 This is a scoped source grant, not a claim that every repository file, image,
 model or dependency is covered by MPL or cleared for redistribution.
@@ -243,7 +245,7 @@ Known holds include `user/nagi-init/src/font.rs` (embedded glyph provenance),
 media and artifact-specific notices. They are not silently included in the new
 grant. The [scope review](docs/oss/mpl-2.0-scope-review.md) describes the reviewed
 evidence and its limits. Complete-image/source-bundle redistribution review and
-Nagi 0.1 release acceptance remain separate work.
+Minagi 0.1 release acceptance remain separate work.
 
 [Third-party notices](THIRD_PARTY_NOTICES.md) and the
 [historical Apache-2.0 audit](docs/oss/apache-2.0-readiness.md) retain their

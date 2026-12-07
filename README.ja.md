@@ -1,21 +1,21 @@
-# Nagi OS
+# Minagi
 
 **NAGI — Native Agentic General Interface**
 
 [English](README.md) · [日本語](README.ja.md)
 
-> **実験的な Developer Preview です。** Nagi は Linux カーネル上で動く
+> **実験的な Developer Preview です。** Minagi は Linux カーネル上で動く
 > Nagi 独自のユーザーランドとして開発中です。0.1 の対象は QEMU x86-64
 > 参照マシンであり、完成した汎用 OS や物理 PC 対応を示すものではありません。
 
-所有者が権利を持つ Nagi 独自 OS ソースのうち、明示された範囲を
+所有者が権利を持つ Minagi 独自 OS ソースのうち、明示された範囲を
 **MPL-2.0** で提供します。既存パッケージ・外部ソフトウェア・モデルの
 ライセンスは維持します。字形・画像等の出自や OS イメージ全体の再配布確認は
 未完了です。[ライセンス](#ライセンス)と[適用範囲](LICENSE_SCOPE.md)を参照してください。
 
 ## プロジェクト概要
 
-Nagi OS は、Linux カーネルの上で動く Nagi 独自のユーザーランドです。
+Minagi は、Linux カーネルの上で動く Nagi 独自のユーザーランドです。
 既存の Linux ディストリビューションは土台にしません。PID 1、システム
 サービス、デスクトップ、標準アプリは Nagi のものです。0.1 Developer
 Preview の対象は QEMU x86-64 参照マシンです。
@@ -50,12 +50,12 @@ Local-first / Offline-first は設計の中心です。基本操作をクラウ�
 受け入れを完了したという意味ではありません。
 Albert で外部 Web ページを開くにはネットワーク接続が必要です。
 
-英語と日本語は対等な第一級のユーザー言語です。Nagi OS 0.3 の Personal
+英語と日本語は対等な第一級のユーザー言語です。Minagi 0.3 の Personal
 Agent 構想では、ユーザー所有の Profile やモデル非依存の Memory へこの
 設計を広げます。これは将来のアーキテクチャであり、0.1 の完成機能では
 ありません。
 
-## なぜ Nagi OS か
+## なぜ Minagi か
 
 - **OS を OS として作る:** Nagi 独自の PID 1、サービス管理、Identity、
   ストレージの境界、デスクトップとアプリが、汎用ディストリビューション
@@ -73,23 +73,23 @@ Agent 構想では、ユーザー所有の Profile やモデル非依存の Memo
 
 | 分野 | 現在の証拠 | 範囲と制限 |
 | --- | --- | --- |
-| Linux 上の Nagi PID 1 | [PR #163](https://github.com/Roy-To/NagiOS/pull/163) で、QEMU の開発イメージの受け入れに合格。署名付きの起動入力、サービスのライフサイクルと異常終了後の復旧、集約 READY。 | 開発イメージのみ。製品ビルドの PID 1 には、まだログイン・Data・Notes の経路がありません。起動の連鎖の検証もまだありません。 |
+| Linux 上の Minagi PID 1 | [PR #163](https://github.com/Roy-To/NagiOS/pull/163) で、QEMU の開発イメージの受け入れに合格。署名付きの起動入力、サービスのライフサイクルと異常終了後の復旧、集約 READY。 | 開発イメージのみ。製品ビルドの PID 1 には、まだログイン・Data・Notes の経路がありません。起動の連鎖の検証もまだありません。 |
 | Identity とセッション | 所有者の登録、誤ったパスワードの拒否を含むログイン、ログアウト、所有者経路での失効、Identity サービス強制終了後の復旧が、同じイメージで合格。 | 別の権限主体による失効は未実装です。 |
 | Notes と永続 Data | 書き込み可能な Data ディスクに Notes を保存し、再起動後に開き直して内容がバイト単位で一致。System ディスクへの書き込みは拒否。 | Linux イメージの標準アプリは、今のところ Notes だけです。 |
 | 応答性 | 8 GiB / 4 vCPU の TCG ゲストで、キー入力から表示までの中央値は約 41〜43 ms（目標 50 ms、DEC-116）。 | debug ビルドの PID 1 での測定です。 |
 | 英語と日本語 | どちらも第一級のユーザー言語です。 | Linux のデスクトップ、Settings、全体の翻訳は今後の 0.1 マイルストーンです。 |
-| Personal Agent | Nagi 0.3 のアーキテクチャで、Profile、モデル非依存の Memory、学習、Capability を考慮した Agent 実行を記述しています。 | 将来のロードマップであり、0.1 の実装ではありません。 |
+| Personal Agent | Minagi 0.3 のアーキテクチャで、Profile、モデル非依存の Memory、学習、Capability を考慮した Agent 実行を記述しています。 | 将来のロードマップであり、0.1 の実装ではありません。 |
 
 ## アーキテクチャ
 
 ~~~text
 Linux カーネル
     ↓
-Nagi PID 1（nagi-init）— 署名付き boot catalog、サービス管理、復旧
+Minagi PID 1（nagi-init）— 署名付き boot catalog、サービス管理、復旧
     ↓
-Nagi システムサービス — Identity、ストレージの所有、IPC
+Minagi システムサービス — Identity、ストレージの所有、IPC
     ↓
-Nagi デスクトップと標準アプリ
+Minagi デスクトップと標準アプリ
 ~~~
 
 PID 1 は署名付きの boot catalog とサービスのパッケージを検証し、システム
@@ -109,8 +109,9 @@ L0〜L6 は QEMU の開発イメージで受け入れに合格しています。
 [ROADMAP.md](ROADMAP.md) の L7〜L12（デスクトップの基本、Files、Settings、
 Calendar、製品ビルドの固め、配布物）です。
 
-公開範囲BはデスクトップとNotes・Files・Settings・Calendarです。一定時間後の
-自動ロック（idle lock）は未実装です。[日本語の範囲B草案](docs/releases/linux-0.1-preview.ja.md)
+公開範囲BはMinagiのデスクトップと、Minagi Notes・Minagi Files・Minagi Settings・
+Minagi Calendarです。一定時間後の自動ロック（idle lock）は未実装です。
+[日本語の範囲B草案](docs/releases/linux-0.1-preview.ja.md)
 と[英語草案](docs/releases/linux-0.1-preview.en.md)を参照してください。草案は
 リリース受入の完了を示しません。
 
@@ -118,7 +119,7 @@ Calendar、製品ビルドの固め、配布物）です。
 [docs/implementation_status.md](docs/implementation_status.md) に残しており、
 Linux 版の状態を示すものではありません。
 
-Nagi は製品としてのセキュリティを保証しません。[SECURITY.md](SECURITY.md)
+Minagi は製品としてのセキュリティを保証しません。[SECURITY.md](SECURITY.md)
 を参照してください。
 
 ## スクリーンショット
@@ -128,7 +129,7 @@ Nagi は製品としてのセキュリティを保証しません。[SECURITY.md
 
 | M10 — ネイティブデスクトップ | M18 — Albert / Servo |
 | --- | --- |
-| ![Calculator、Notes、Files、Terminal を表示する M10 QEMU デスクトップ](docs/assets/screenshots/nagi-m10-qemu-desktop.png) | ![Nagi 内の Albert ブラウザーで HTTPS ページを表示した M18 画面](docs/assets/screenshots/nagi-m18-qemu-browser.png) |
+| ![Calculator、Notes、Files、Terminal を表示する M10 QEMU デスクトップ](docs/assets/screenshots/nagi-m10-qemu-desktop.png) | ![Minagi 内の Albert ブラウザーで HTTPS ページを表示した M18 画面](docs/assets/screenshots/nagi-m18-qemu-browser.png) |
 | 固定パネルの受け入れ画面で、完成したアプリ群ではありません。 | 2026-10-01 撮影。2026-10-07 の M18 全操作 CI 受け入れより前の画像です。ページ描画の静止画で、全ブラウザー操作を示すものではありません。 |
 
 ### M29 — 日本語 Settings
@@ -144,17 +145,18 @@ Nagi は製品としてのセキュリティを保証しません。[SECURITY.md
 
 ## ロードマップ
 
-- **Nagi OS 0.1 — Developer Preview（Linux 版）:** Linux カーネル上で、
+- **Minagi 0.1 — Developer Preview（Linux 版）:** Linux カーネル上で、
   範囲を絞った最初のリリースです。起動、ログイン、デスクトップの基本、
-  Notes・Files・Settings・Calendar、検証済みの配布物。L0〜L6 は合格し、
+  Minagi Notes・Minagi Files・Minagi Settings・Minagi Calendar、検証済みの
+  配布物。L0〜L6 は合格し、
   L7〜L12 が残っています。
-- **Nagi OS 0.2 — Platform Foundation:** ブラウザー、ローカル AI、音声、
+- **Minagi 0.2 — Platform Foundation:** ブラウザー、ローカル AI、音声、
   意味検索、A/B 起動と復旧などです。開始の条件は Linux 版 0.1 Developer
   Preview の公開です（DEC-123）。
-- **Nagi OS 0.3 — Agentic System:** ユーザー所有の Profile / Memory、
+- **Minagi 0.3 — Agentic System:** ユーザー所有の Profile / Memory、
   モデル移行性、Capability を考慮した操作、Wayback による Undo を備える
   Personal Agent の将来アーキテクチャです。
-- **Nagi OS 1.0:** 正式な公開 OSS リリースの長期目標です。日程は未定です。
+- **Minagi 1.0:** 正式な公開 OSS リリースの長期目標です。日程は未定です。
 
 [ROADMAP.md](ROADMAP.md) と、改訂済みの 0.3・0.4+・0.5–1.0 ロードマップ
 および長期ビジョンをまとめた[製品決定](docs/product-decisions/README.md)を
@@ -162,7 +164,7 @@ Nagi は製品としてのセキュリティを保証しません。[SECURITY.md
 
 ## はじめ方
 
-Nagi 0.1 の対象は QEMU x86-64、仮想 CPU 4 基、RAM 8 GiB です。pinned Rust
+Minagi 0.1 の対象は QEMU x86-64、仮想 CPU 4 基、RAM 8 GiB です。pinned Rust
 toolchain とリポジトリに記載されたホスト依存関係を使ってください。物理 PC
 対応は 0.1 の完了要件ではありません。
 
@@ -215,7 +217,7 @@ workstream を先に確認してください。受け入れ証拠は source revi
 
 ## ライセンス
 
-所有者が権利を持つ Nagi 独自 OS ソースのうち、[LICENSE_SCOPE.md](LICENSE_SCOPE.md)
+所有者が権利を持つ Minagi 独自 OS ソースのうち、[LICENSE_SCOPE.md](LICENSE_SCOPE.md)
 に記載した対象を **[MPL-2.0](LICENSE)** で提供します。単なる採用候補ではなく、
 対象ソースへの利用許諾です。ただし、リポジトリ内の全ファイルや OS イメージ全体が
 MPL 対象・再配布確認済みという意味ではありません。
