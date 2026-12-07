@@ -6,7 +6,6 @@ use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 
 const WIDTH: u32 = SURFACE_WIDTH;
@@ -102,80 +101,8 @@ fn open_readback(writer: &File) -> io::Result<File> {
     Ok(reader)
 }
 
-fn open_virtual_console(path: &str) -> io::Result<File> {
-    let console = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY | libc::O_NONBLOCK)
-        .open(path)?;
-    let metadata = console.metadata()?;
-    if !metadata.file_type().is_char_device() || metadata.uid() != 0 {
-        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-    }
-    Ok(console)
-}
-
-fn current_virtual_console_state() -> (String, String) {
-    const VT_GETSTATE: libc::c_ulong = 0x5603;
-    const KDGETMODE: libc::c_ulong = 0x4b3b;
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct VirtualTerminalState {
-        active: u16,
-        _signal: u16,
-        _state: u16,
-    }
-
-    let Ok(terminal_switch) = open_virtual_console("/dev/tty0") else {
-        return ("unavailable".into(), "unavailable".into());
-    };
-    let mut state = VirtualTerminalState::default();
-    if unsafe { libc::ioctl(terminal_switch.as_raw_fd(), VT_GETSTATE as _, &mut state) } < 0
-        || !(1..=63).contains(&state.active)
-    {
-        return ("unavailable".into(), "unavailable".into());
-    }
-
-    let active = state.active.to_string();
-    let path = format!("/dev/tty{}", state.active);
-    let Ok(terminal) = open_virtual_console(&path) else {
-        return (active, "unavailable".into());
-    };
-    let mut mode = -1i32;
-    if unsafe { libc::ioctl(terminal.as_raw_fd(), KDGETMODE as _, &mut mode) } < 0 {
-        return (active, "unavailable".into());
-    }
-    let mut after_state = VirtualTerminalState::default();
-    if unsafe {
-        libc::ioctl(
-            terminal_switch.as_raw_fd(),
-            VT_GETSTATE as _,
-            &mut after_state,
-        )
-    } < 0
-    {
-        return (active, "unavailable".into());
-    }
-    if after_state.active != state.active {
-        return (
-            format!("{}->{}", state.active, after_state.active),
-            "changed_during_sample".into(),
-        );
-    }
-    let mode = match mode {
-        0 => "text",
-        1 => "graphics",
-        _ => "unknown",
-    };
-    (active, mode.into())
-}
-
-pub(super) fn report_virtual_console_state(phase: &'static str) -> (String, String) {
-    let (active_vt, mode) = current_virtual_console_state();
-    super::super::log_pid1_stderr(format_args!(
-        "NAGI_LINUX_DESKTOP_TTY phase={phase} active_vt={active_vt} mode={mode}"
-    ));
-    (active_vt, mode)
+pub(super) fn report_virtual_console_state(phase: &'static str) -> (String, String, String) {
+    super::registration_vt_mode::report_virtual_console_state(phase)
 }
 
 pub(super) fn before_present(framebuffer: &Framebuffer, pixels: &[u32], phase: &'static str) {
