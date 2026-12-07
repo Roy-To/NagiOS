@@ -22,6 +22,8 @@ use nagi_desktop_surface_contract::{
     SurfaceInputKind,
 };
 use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 
 pub(crate) const SETTINGS_SURFACE_WIDTH: usize = SURFACE_WIDTH as usize;
 pub(crate) const SETTINGS_SURFACE_HEIGHT: usize = SURFACE_HEIGHT as usize;
@@ -190,7 +192,14 @@ impl<'a, P: PreferencesPersistence, S: Read + Write> SettingsSurfaceClient<'a, P
         stream: S,
         config: SurfaceClientConfig,
     ) -> Result<Self, SettingsSurfaceAdapterError> {
-        let mut client = SurfaceClient::new(stream, config);
+        let client = SurfaceClient::new(stream, config);
+        Self::connect_with_client(runtime, client)
+    }
+
+    fn connect_with_client(
+        runtime: SettingsRuntime<'a, P>,
+        mut client: SurfaceClient<S>,
+    ) -> Result<Self, SettingsSurfaceAdapterError> {
         let ready = client.initialize()?;
         if ready.max_width < SETTINGS_SURFACE_WIDTH as u16
             || ready.max_height < SETTINGS_SURFACE_HEIGHT as u16
@@ -229,6 +238,21 @@ impl<'a, P: PreferencesPersistence, S: Read + Write> SettingsSurfaceClient<'a, P
     }
 }
 
+#[cfg(unix)]
+impl<'a, P: PreferencesPersistence> SettingsSurfaceClient<'a, P, UnixStream> {
+    /// Bootstrap the product Settings app from its C3-inherited Desktop stream.
+    /// The Desktop-assigned correlation ID is retained by the C2 client for
+    /// the first frame and all following surface messages.
+    pub(crate) fn connect_from_inherited(
+        runtime: SettingsRuntime<'a, P>,
+        stream: UnixStream,
+        app_identifier: &[u8],
+    ) -> Result<Self, SettingsSurfaceAdapterError> {
+        let (client, _ready) = SurfaceClient::from_inherited_stream(stream, app_identifier)?;
+        Self::connect_with_client(runtime, client)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +275,8 @@ mod tests {
         AppId,
     };
     use nagi_ui::ThemeMode;
+    #[cfg(unix)]
+    use std::os::unix::net::UnixStream;
     use std::{cell::RefCell, io, io::Cursor, rc::Rc};
 
     struct TestSurfaceStream {
@@ -393,6 +419,51 @@ mod tests {
         state: Rc<RefCell<Persisted>>,
     ) -> impl FnMut() -> Result<TestStore, PreferencesError> {
         move || Ok(TestStore(state.clone()))
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn initial_frame_uses_desktop_assigned_correlation_id() {
+        let (app_id, desktop_id, _, _) = route_ids();
+        let ready = SurfaceReady {
+            surface_id: 9,
+            surface_generation: 4,
+            max_width: MAX_SURFACE_WIDTH,
+            max_height: MAX_SURFACE_HEIGHT,
+        };
+        let assigned_correlation_id = ready.correlation_id();
+        let mut incoming = Vec::new();
+        append_ready(
+            &mut incoming,
+            app_id,
+            desktop_id,
+            assigned_correlation_id,
+            ready,
+        );
+        let (mut desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        desktop_stream.write_all(&incoming).unwrap();
+
+        let persisted = Rc::new(RefCell::new(Persisted::default()));
+        let mut open = open_store(persisted);
+        let mut mirror = |_| Ok(());
+        let mut change = |_: &[u8], _: &[u8]| PasswordResult::Unavailable;
+        let runtime = SettingsRuntime {
+            pre_login_locale: Locale::EnUs,
+            open: &mut open,
+            mirror_locale: &mut mirror,
+            change_password: &mut change,
+        };
+        let mut surface = SettingsSurfaceClient::connect_from_inherited(
+            runtime,
+            app_stream,
+            b"org.nagi.settings",
+        )
+        .unwrap();
+        surface.present_frame().unwrap();
+
+        let first_frame = read_frame(&mut desktop_stream).unwrap().unwrap();
+        let first_frame = IpcEnvelope::decode(&first_frame).unwrap();
+        assert_eq!(first_frame.correlation_id, assigned_correlation_id);
     }
 
     thread_local! {

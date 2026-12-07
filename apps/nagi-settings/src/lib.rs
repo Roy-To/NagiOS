@@ -11,9 +11,9 @@ mod ui;
 
 use std::{io, os::fd::RawFd, os::unix::net::UnixStream};
 
-use nagi_desktop_surface_contract::{SurfaceClientConfig, DESKTOP_SURFACE_APP_ID};
+use nagi_desktop_surface_contract::DESKTOP_SURFACE_APP_ID;
 use nagi_localization::Locale;
-use nagi_sdk::{app_contract::CorrelationId, AppId};
+use nagi_sdk::AppId;
 
 use settings_store::{
     preferences::PreferencesError,
@@ -22,7 +22,8 @@ use settings_store::{
 };
 
 /// Fixed product identity signed into `org.nagi.settings.manifest`.
-pub const PRODUCT_SETTINGS_APP_ID: AppId = AppId::from_identifier(b"org.nagi.settings");
+const PRODUCT_SETTINGS_APP_IDENTIFIER: &[u8] = b"org.nagi.settings";
+pub const PRODUCT_SETTINGS_APP_ID: AppId = AppId::from_identifier(PRODUCT_SETTINGS_APP_IDENTIFIER);
 
 /// The ordinary Desktop's routed identity. The C2 server still validates the
 /// channel owner; this value is routing metadata and grants no authority.
@@ -71,18 +72,19 @@ pub fn run_product() -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn run_with_settings_runtime<S, T>(stream: T, runtime: SettingsRuntime<'_, S>) -> Result<(), String>
+fn run_with_settings_runtime<S>(
+    stream: UnixStream,
+    runtime: SettingsRuntime<'_, S>,
+) -> Result<(), String>
 where
     S: PreferencesPersistence,
-    T: io::Read + io::Write,
 {
-    let config = SurfaceClientConfig {
-        app_id: PRODUCT_SETTINGS_APP_ID,
-        desktop_id: PRODUCT_DESKTOP_APP_ID,
-        correlation_id: CorrelationId([0; 16]),
-    };
-    let mut surface = SettingsSurfaceClient::connect(runtime, stream, config)
-        .map_err(|error| format!("Settings surface setup failed: {error:?}"))?;
+    let mut surface = SettingsSurfaceClient::connect_from_inherited(
+        runtime,
+        stream,
+        PRODUCT_SETTINGS_APP_IDENTIFIER,
+    )
+    .map_err(|error| format!("Settings surface setup failed: {error:?}"))?;
     surface
         .present_frame()
         .map_err(|error| format!("Settings frame failed: {error:?}"))?;
