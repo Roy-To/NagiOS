@@ -7,6 +7,8 @@ use crate::{FilesCanvas, FilesCanvasRect, FilesRgba8Canvas};
 const DEFAULT_WIDTH: u16 = 640;
 const DEFAULT_HEIGHT: u16 = 480;
 
+// The shared generated module contains glyph sets that this consumer does not use.
+#[allow(dead_code)]
 #[path = "../../../user/nagi-init/src/font_japanese_generated.rs"]
 mod generated_font;
 
@@ -184,14 +186,15 @@ struct Glyph {
 fn glyph(character: char) -> Glyph {
     if character.is_ascii() {
         let byte = character as u8;
-        if let Ok(index) =
-            generated_font::ASCII_FALLBACK_GLYPHS.binary_search_by_key(&byte, |(value, _)| *value)
+        if let Ok(index) = generated_font::APP_SMALL_ASCII_GLYPHS_7X9
+            .binary_search_by_key(&byte, |(value, _)| *value)
         {
-            let bitmap = generated_font::ASCII_FALLBACK_GLYPHS[index].1;
+            let bitmap = generated_font::APP_SMALL_ASCII_GLYPHS_7X9[index].1;
             return Glyph {
-                rows: std::array::from_fn(|row| bitmap.get(row).copied().unwrap_or(0).into()),
-                width: 6,
-                height: 7,
+                // The shared table stores row 0 at the top; preserve that order.
+                rows: bitmap,
+                width: 7,
+                height: 9,
                 advance: 7,
             };
         }
