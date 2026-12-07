@@ -24,9 +24,15 @@ product runtime starts with `UnavailableProductCalendarStore`; all event reads
 and writes return `ProductStoreUnavailable`. It never falls back to host files
 or an in-memory store.
 
-The product binary currently stops after C2 surface initialization because the
-normal product renderer/input consumer and C1 provider are not connected. It
-emits no placeholder frame. No `libnagi` functions are called.
+When the C1 provider is absent, the product binary presents Calendar's
+existing localized load-failure message as a first C2 surface frame. Since the
+current `SurfaceReady` contract does not carry the selected locale, the
+fallback shows both supported translations. It remains visible until Escape
+or the surface stream reaches EOF. Production Desktop peer-close-on-revoke
+delivery is not established by this fallback. It is display-only: it does not
+read the unavailable store or claim that the agenda is empty. The normal
+agenda/edit loop and the C1 Session-bound provider are still not connected, so
+persistence remains unavailable. No `libnagi` functions are called.
 
 ## Build and package material
 

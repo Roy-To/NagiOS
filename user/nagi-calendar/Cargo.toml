@@ -28,6 +28,8 @@ package-prep = ["dep:nagi-package"]
 
 [dependencies]
 nagi-calendar-core = { path = "../../crates/nagi-calendar-core" }
+nagi-localization = { path = "../nagi-localization" }
+nagi-ui = { path = "../nagi-ui" }
 nagi-persistence-contract = { path = "../../crates/nagi-persistence-contract" }
 
 [target.'cfg(unix)'.dependencies]
