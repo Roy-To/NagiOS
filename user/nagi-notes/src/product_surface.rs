@@ -501,6 +501,16 @@ fn glyph(character: char) -> Glyph {
 fn lookup_glyph(character: char) -> Option<Glyph> {
     if character.is_ascii() {
         let byte = character as u8;
+        if let Ok(index) = generated_font::APP_SMALL_ASCII_GLYPHS_7X9
+            .binary_search_by_key(&byte, |(value, _)| *value)
+        {
+            return Some(Glyph {
+                rows: generated_font::APP_SMALL_ASCII_GLYPHS_7X9[index].1,
+                width: 7,
+                height: 9,
+                advance: 7,
+            });
+        }
         if let Ok(index) =
             generated_font::ASCII_FALLBACK_GLYPHS.binary_search_by_key(&byte, |(value, _)| *value)
         {
@@ -647,6 +657,23 @@ mod tests {
             view.apply_input(key(INPUT_KEY_ESCAPE, true)),
             ProductInputOutcome::Close
         );
+    }
+
+    #[test]
+    fn product_ascii_glyphs_use_shared_app_small_font() {
+        for character in "Nagi Notes".chars() {
+            let byte = character as u8;
+            let index = super::generated_font::APP_SMALL_ASCII_GLYPHS_7X9
+                .binary_search_by_key(&byte, |(value, _)| *value)
+                .expect("Notes product title glyph is in the shared app table");
+            let actual = lookup_glyph(character).expect("ASCII title glyph is available");
+
+            assert_eq!(
+                actual.rows,
+                super::generated_font::APP_SMALL_ASCII_GLYPHS_7X9[index].1
+            );
+            assert_eq!((actual.width, actual.height, actual.advance), (7, 9, 7));
+        }
     }
 
     #[test]
