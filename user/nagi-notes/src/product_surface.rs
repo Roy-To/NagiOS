@@ -292,11 +292,12 @@ impl NotesProductCanvas {
                 1,
                 rgba(color(LIGHT_THEME, ColorRole::Warning)),
             );
-            self.draw_text(
+            self.draw_wrapped_text(
                 line_x,
                 first_y + 20,
                 view.localizer.text(detail),
-                1,
+                (card_width - 32).max(0),
+                2,
                 rgba(color(LIGHT_THEME, ColorRole::TextSecondary)),
             );
             if let Some(note) = view.selected_document.as_ref() {
@@ -535,8 +536,8 @@ fn surface_error(error: NotesSurfaceError) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::{
-        glyph, lookup_glyph, NotesProductCanvas, NotesProductView, ProductInputOutcome,
-        ProductStorageState,
+        glyph, lookup_glyph, rgba, NotesProductCanvas, NotesProductView, ProductInputOutcome,
+        ProductStorageState, LIGHT_THEME,
     };
     use crate::{
         surface::PRODUCT_NOTES_APP_ID, Block, BlockKind, InMemoryNoteStore, Locale, NoteDocument,
@@ -547,6 +548,7 @@ mod tests {
         InputSecurityMode, SurfaceClientConfig, SurfaceInputEvent, SurfaceInputKind,
         SurfaceOwnerBinding, SurfaceReady, SurfaceServer,
     };
+    use nagi_ui::{color, ColorRole};
     use std::{
         os::unix::net::UnixStream,
         sync::{
@@ -644,6 +646,41 @@ mod tests {
         assert_eq!(
             view.apply_input(key(INPUT_KEY_ESCAPE, true)),
             ProductInputOutcome::Close
+        );
+    }
+
+    #[test]
+    fn product_initial_empty_detail_wraps_inside_card_bounds() {
+        let view = NotesProductView::with_store(Locale::EnUs, Arc::new(InMemoryNoteStore::new()));
+        let mut canvas = NotesProductCanvas::for_assignment(320, 200).unwrap();
+        canvas.render(&view);
+
+        let margin =
+            (i32::from(canvas.width).min(i32::from(canvas.height)) / 16).clamp(8, 24) as usize;
+        let card_right = usize::from(canvas.width) - margin;
+        let detail_y = margin + 36 + 20 + 20;
+        let background = rgba(color(LIGHT_THEME, ColorRole::Canvas));
+        for y in detail_y..detail_y + 28 {
+            for x in card_right..usize::from(canvas.width) {
+                let offset = (y * usize::from(canvas.width) + x) * 4;
+                assert_eq!(
+                    &canvas.pixels[offset..offset + 4],
+                    &background,
+                    "initial storage detail escaped its card at ({x}, {y})"
+                );
+            }
+        }
+
+        let detail_color = rgba(color(LIGHT_THEME, ColorRole::TextSecondary));
+        let second_line_has_text = (detail_y + 14..detail_y + 23).any(|y| {
+            (margin + 16..card_right - 16).any(|x| {
+                let offset = (y * usize::from(canvas.width) + x) * 4;
+                canvas.pixels[offset..offset + 4] == detail_color
+            })
+        });
+        assert!(
+            second_line_has_text,
+            "long initial detail did not wrap to a second line"
         );
     }
 
