@@ -157,7 +157,7 @@ for scalar in printableASCII {
     let rowValues = bitmap.map { String(format: "0x%03x", $0) }.joined(separator: ", ")
     let comment = scalar == 0x20 ? "SPACE" : String(UnicodeScalar(scalar)!)
     generated += String(
-        format: "    (0x%02x, [%@]), // %@\n",
+        format: "    (\n        0x%02x,\n        [\n            %@,\n        ],\n    ), // %@\n",
         character,
         rowValues,
         comment
