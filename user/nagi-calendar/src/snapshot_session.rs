@@ -109,17 +109,20 @@ impl<I: CalendarSnapshotScope> CalendarSnapshotProvider for LegacySnapshotProvid
 
     fn create_initial(&mut self, bytes: &[u8]) -> ConditionalWriteOutcome<SnapshotProviderError> {
         match self.scope.claim_initialization() {
-            Ok(true) => self
-                .with_storage(|object, storage| {
-                    Ok(storage.compare_and_replace(object, None, bytes).map_error())
-                })
-                .unwrap_or(ConditionalWriteOutcome::NotApplied {
-                    error: SnapshotProviderError::Unavailable,
-                }),
+            Ok(true) => match self.with_storage(|object, storage| {
+                Ok(storage.compare_and_replace(object, None, bytes).map_error())
+            }) {
+                Ok(outcome) => outcome,
+                // The initialization marker is durable independently of the
+                // subsequent storage operation. Once claimed, a failed scope
+                // lookup cannot prove that the first write did not apply.
+                Err(error) => ConditionalWriteOutcome::OutcomeUnknown { error },
+            },
             Ok(false) => ConditionalWriteOutcome::NotApplied {
                 error: SnapshotProviderError::InitializationAlreadyClaimed,
             },
-            Err(_) => ConditionalWriteOutcome::NotApplied {
+            // A failed claim may have persisted its marker before returning.
+            Err(_) => ConditionalWriteOutcome::OutcomeUnknown {
                 error: SnapshotProviderError::Unavailable,
             },
         }

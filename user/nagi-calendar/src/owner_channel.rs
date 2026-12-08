@@ -12,8 +12,8 @@ use std::os::unix::net::UnixStream;
 
 /// Maximum complete request or reply frame, including its four-byte length.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-/// Bound the opaque snapshot before JSON encoding or decoding.
-pub const MAX_SNAPSHOT_BYTES: usize = 4_000_000;
+/// C1's current profile snapshot storage accepts at most one MiB.
+pub const MAX_SNAPSHOT_BYTES: usize = 1_048_576;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -62,17 +62,42 @@ pub enum CalendarOwnerWriteOutcome {
 /// C3. It issues exactly one request per method call and never resends writes.
 pub struct CalendarOwnerClient {
     stream: UnixStream,
+    poisoned: bool,
 }
 
 impl CalendarOwnerClient {
     pub fn new(stream: UnixStream) -> Self {
-        Self { stream }
+        Self {
+            stream,
+            poisoned: false,
+        }
     }
 
     fn read_call(&mut self) -> io::Result<CalendarOwnerReply> {
         let frame = encode_frame(&CalendarOwnerRequest::Read)?;
-        self.stream.write_all(&frame)?;
-        read_frame(&mut self.stream)
+        self.exchange(&frame)
+    }
+
+    fn exchange(&mut self, frame: &[u8]) -> io::Result<CalendarOwnerReply> {
+        if self.poisoned {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "Calendar owner channel is unusable after a transport error",
+            ));
+        }
+        match self
+            .stream
+            .write_all(frame)
+            .and_then(|()| read_frame(&mut self.stream))
+        {
+            Ok(reply) => Ok(reply),
+            Err(error) => {
+                // A partial request, EOF, or malformed/partial reply leaves
+                // stream framing uncertain. Do not reuse this connection.
+                self.poisoned = true;
+                Err(error)
+            }
+        }
     }
 
     fn write_call(
@@ -84,6 +109,11 @@ impl CalendarOwnerClient {
                 error: SnapshotProviderError::Unavailable,
             };
         }
+        if self.poisoned {
+            return ConditionalWriteOutcome::OutcomeUnknown {
+                error: SnapshotProviderError::Unavailable,
+            };
+        }
         let frame = match encode_frame(&request) {
             Ok(frame) => frame,
             Err(_) => {
@@ -92,19 +122,21 @@ impl CalendarOwnerClient {
                 }
             }
         };
-        if self.stream.write_all(&frame).is_err() {
-            return ConditionalWriteOutcome::OutcomeUnknown {
-                error: SnapshotProviderError::Unavailable,
-            };
-        }
-        match read_frame(&mut self.stream) {
-            Ok(CalendarOwnerReply::WriteOutcome { outcome }) => outcome.into_provider_outcome(),
+        match self.exchange(&frame) {
+            Ok(CalendarOwnerReply::WriteOutcome { outcome })
+                if valid_wire_write_outcome(&outcome) =>
+            {
+                outcome.into_provider_outcome()
+            }
             // The owner may have completed the operation before the reply was
             // lost or malformed. Treat it as uncertain and require a later
             // explicit Read; never repeat the request here.
-            _ => ConditionalWriteOutcome::OutcomeUnknown {
-                error: SnapshotProviderError::Unavailable,
-            },
+            _ => {
+                self.poisoned = true;
+                ConditionalWriteOutcome::OutcomeUnknown {
+                    error: SnapshotProviderError::Unavailable,
+                }
+            }
         }
     }
 }
@@ -115,11 +147,21 @@ impl CalendarSnapshotProvider for CalendarOwnerClient {
             .read_call()
             .map_err(|_| SnapshotProviderError::Unavailable)?
         {
-            CalendarOwnerReply::Snapshot { snapshot } => snapshot
-                .map(WireSnapshot::into_snapshot)
-                .transpose()
-                .map_err(|_| SnapshotProviderError::Unavailable),
-            _ => Err(SnapshotProviderError::Unavailable),
+            CalendarOwnerReply::Snapshot { snapshot } => {
+                let decoded = snapshot.map(WireSnapshot::into_snapshot).transpose();
+                match decoded {
+                    Ok(snapshot) => Ok(snapshot),
+                    Err(_) => {
+                        self.poisoned = true;
+                        Err(SnapshotProviderError::Unavailable)
+                    }
+                }
+            }
+            CalendarOwnerReply::ReadUnavailable => Err(SnapshotProviderError::Unavailable),
+            _ => {
+                self.poisoned = true;
+                Err(SnapshotProviderError::Unavailable)
+            }
         }
     }
 
@@ -240,6 +282,21 @@ fn validate_request(request: &CalendarOwnerRequest) -> io::Result<()> {
             }
         }
         _ => Err(invalid_frame()),
+    }
+}
+
+fn valid_wire_write_outcome(outcome: &CalendarOwnerWriteOutcome) -> bool {
+    match outcome {
+        CalendarOwnerWriteOutcome::Applied { revision } => Revision::new(*revision).is_some(),
+        CalendarOwnerWriteOutcome::Conflict {
+            current_revision: Some(revision),
+        } => Revision::new(*revision).is_some(),
+        CalendarOwnerWriteOutcome::Conflict {
+            current_revision: None,
+        }
+        | CalendarOwnerWriteOutcome::AlreadyInitialized
+        | CalendarOwnerWriteOutcome::NotApplied
+        | CalendarOwnerWriteOutcome::OutcomeUnknown => true,
     }
 }
 
@@ -584,6 +641,64 @@ mod tests {
             ConditionalWriteOutcome::OutcomeUnknown { .. }
         ));
         owner_thread.join().unwrap();
+    }
+
+    #[test]
+    fn partial_reply_poisoning_prevents_reusing_the_owner_connection() {
+        use std::net::Shutdown;
+        use std::time::Duration;
+
+        let (client_stream, mut owner_stream) = UnixStream::pair().unwrap();
+        let owner_thread = thread::spawn(move || {
+            let request = read_request(&mut owner_stream).unwrap();
+            assert!(matches!(
+                request,
+                CalendarOwnerRequest::CreateInitial { .. }
+            ));
+            owner_stream.write_all(&[0, 0]).unwrap();
+            owner_stream.shutdown(Shutdown::Write).unwrap();
+            owner_stream
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            let mut next_request = [0; 4];
+            assert_eq!(
+                owner_stream
+                    .read_exact(&mut next_request)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::WouldBlock
+            );
+        });
+
+        let mut client = CalendarOwnerClient::new(client_stream);
+        assert!(matches!(
+            client.create_initial(b"maybe applied"),
+            ConditionalWriteOutcome::OutcomeUnknown { .. }
+        ));
+        assert_eq!(
+            client.read_snapshot(),
+            Err(SnapshotProviderError::Unavailable)
+        );
+        owner_thread.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_initial_snapshot_is_rejected_before_provider_dispatch() {
+        let mut provider = MemoryProvider::default();
+        let reply = dispatch_request(
+            &mut provider,
+            CalendarOwnerRequest::CreateInitial {
+                bytes: vec![0; MAX_SNAPSHOT_BYTES + 1],
+            },
+        );
+        assert!(matches!(
+            reply,
+            CalendarOwnerReply::WriteOutcome {
+                outcome: CalendarOwnerWriteOutcome::NotApplied
+            }
+        ));
+        assert_eq!(provider.writes, 0);
+        assert!(!provider.initialized);
     }
 
     #[test]

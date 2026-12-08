@@ -10,6 +10,8 @@ struct MemoryObject {
     writes: usize,
     claimed: bool,
     ended: bool,
+    fail_claim_after_mark: bool,
+    fail_storage: bool,
     mode: WriteMode,
 }
 
@@ -22,6 +24,8 @@ impl Default for MemoryObject {
             writes: 0,
             claimed: false,
             ended: false,
+            fail_claim_after_mark: false,
+            fail_storage: false,
             mode: WriteMode::Apply,
         }
     }
@@ -82,6 +86,10 @@ impl CalendarSnapshotScope for &mut MemoryObject {
         if self.ended {
             return Err(());
         }
+        if self.fail_claim_after_mark {
+            self.claimed = true;
+            return Err(());
+        }
         Ok(!std::mem::replace(&mut self.claimed, true))
     }
 
@@ -90,6 +98,9 @@ impl CalendarSnapshotScope for &mut MemoryObject {
         operation: impl FnOnce(ObjectId, &mut dyn SnapshotStorage<Error = ()>) -> R,
     ) -> Result<R, ()> {
         if self.ended {
+            return Err(());
+        }
+        if self.fail_storage {
             return Err(());
         }
         Ok(operation(self.object, *self))
@@ -291,6 +302,33 @@ fn revoked_scope_denies_open_without_claiming_or_writing() {
     ));
     assert!(!io.claimed);
     assert_eq!(io.writes, 0);
+}
+
+#[test]
+fn uncertain_initialization_claim_or_post_claim_scope_failure_is_outcome_unknown() {
+    let mut claim_failure = MemoryObject {
+        fail_claim_after_mark: true,
+        ..MemoryObject::default()
+    };
+    let result = LegacySnapshotProvider::new(&mut claim_failure).create_initial(b"initial");
+    assert!(matches!(
+        result,
+        ConditionalWriteOutcome::OutcomeUnknown { .. }
+    ));
+    assert!(claim_failure.claimed);
+    assert_eq!(claim_failure.writes, 0);
+
+    let mut scope_failure = MemoryObject {
+        fail_storage: true,
+        ..MemoryObject::default()
+    };
+    let result = LegacySnapshotProvider::new(&mut scope_failure).create_initial(b"initial");
+    assert!(matches!(
+        result,
+        ConditionalWriteOutcome::OutcomeUnknown { .. }
+    ));
+    assert!(scope_failure.claimed);
+    assert_eq!(scope_failure.writes, 0);
 }
 
 #[test]
