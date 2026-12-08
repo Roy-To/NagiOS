@@ -48,18 +48,24 @@ pub(crate) trait C3DesktopApplicationPidfd {
     fn process_id(&self) -> u32;
 }
 
+mod c3_handoff_sealed {
+    pub trait OwnerChannel {}
+    pub trait Handoff {}
+}
+
 /// App-owner endpoint supplied only by C3's same-child, one-shot handoff.
-/// C2 validates its AppId against the launch identity before exposing it to
-/// the PID 1 owner worker.
-pub(super) trait C3DesktopApplicationOwnerChannel {
+/// The private supertrait prevents sibling modules from manufacturing a
+/// channel adapter for an arbitrary stream.
+pub(super) trait C3DesktopApplicationOwnerChannel: c3_handoff_sealed::OwnerChannel {
     fn app_id(&self) -> AppId;
     fn into_stream(self) -> UnixStream;
 }
 
 /// Consuming view of C3's private exact-child handoff. This is the only C2
 /// entry that can admit an app-owner channel; there is deliberately no raw
-/// UnixStream overload for storage endpoints.
-pub(super) trait C3DesktopApplicationHandoff: Sized {
+/// UnixStream overload for storage endpoints. Its private supertrait keeps
+/// concrete adapters inside this module, bound to C3's exact handoff type.
+pub(super) trait C3DesktopApplicationHandoff: c3_handoff_sealed::Handoff + Sized {
     type Owner: C3DesktopApplicationIdentity;
     type Pidfd: C3DesktopApplicationPidfd;
     type OwnerChannel: C3DesktopApplicationOwnerChannel;
@@ -188,6 +194,22 @@ impl C2DesktopSession {
         Owner: C3DesktopApplicationIdentity,
         Pidfd: C3DesktopApplicationPidfd,
     {
+        self.attach_application_surface_inner(owner, pidfd, stream, max_width, max_height, false)
+    }
+
+    fn attach_application_surface_inner<Owner, Pidfd>(
+        &self,
+        owner: Owner,
+        pidfd: Pidfd,
+        stream: UnixStream,
+        max_width: u16,
+        max_height: u16,
+        retain_observer: bool,
+    ) -> Result<C2DesktopApplicationSurface<Owner, Pidfd>, C2DesktopAttachFailure<Owner, Pidfd>>
+    where
+        Owner: C3DesktopApplicationIdentity,
+        Pidfd: C3DesktopApplicationPidfd,
+    {
         let assignment = match self.assignments.issue(max_width, max_height) {
             Ok(assignment) => assignment,
             Err(error) => {
@@ -255,6 +277,12 @@ impl C2DesktopSession {
             }
         };
 
+        let observer = if retain_observer {
+            Some(backup_stream)
+        } else {
+            drop(backup_stream);
+            None
+        };
         Ok(C2DesktopApplicationSurface {
             issued: Arc::clone(&self.issued),
             revalidation: Arc::clone(&self.revalidation),
@@ -262,7 +290,7 @@ impl C2DesktopSession {
             pidfd,
             binding,
             server,
-            observer: Some(backup_stream),
+            observer,
             application_owner_channel: None,
             application_owner_channel_control: None,
             application_channel_close: C2DesktopApplicationChannelCloseState::NotPresent,
@@ -326,7 +354,14 @@ impl C2DesktopSession {
             None => None,
         };
 
-        match self.attach_application_surface(owner, pidfd, surface_stream, max_width, max_height) {
+        match self.attach_application_surface_inner(
+            owner,
+            pidfd,
+            surface_stream,
+            max_width,
+            max_height,
+            true,
+        ) {
             Ok(mut surface) => {
                 surface.application_channel_close = if owner_channel.is_some() {
                     C2DesktopApplicationChannelCloseState::Open
