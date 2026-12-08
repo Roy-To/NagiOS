@@ -2,9 +2,9 @@
 //!
 //! Until C1 supplies the Session-bound Calendar snapshot provider, showing an
 //! empty agenda would imply that no saved events exist. Reuse Calendar's
-//! existing localized load-failure copy instead. The locale is not part of the
-//! current SurfaceReady contract, so this small first screen shows both
-//! supported translations.
+//! existing localized load-failure copy instead. The selected locale
+//! arrives through the existing trusted Desktop launch arguments; it is not
+//! part of the SurfaceReady wire contract.
 
 use nagi_desktop_surface_contract::SurfaceReady;
 use nagi_localization::{text, Locale};
@@ -22,7 +22,7 @@ pub(super) struct InitialFrame {
     pub rgba8: Vec<u8>,
 }
 
-pub(super) fn unavailable(ready: SurfaceReady) -> InitialFrame {
+pub(super) fn unavailable(ready: SurfaceReady, locale: Locale) -> InitialFrame {
     let width = ready.max_width.min(DEFAULT_WIDTH);
     let height = ready.max_height.min(DEFAULT_HEIGHT);
     let mut canvas = Canvas::new(width, height);
@@ -62,14 +62,8 @@ pub(super) fn unavailable(ready: SurfaceReady) -> InitialFrame {
     );
     canvas.text(
         text_x,
-        card_y + 39,
-        text(Locale::EnUs, "calendar.load_failed"),
-        rgba(ColorRole::TextPrimary),
-    );
-    canvas.text(
-        text_x,
-        card_y + 60,
-        text(Locale::JaJp, "calendar.load_failed"),
+        card_y + 48,
+        text(locale, "calendar.load_failed"),
         rgba(ColorRole::TextPrimary),
     );
 
@@ -188,4 +182,26 @@ fn glyph(character: char) -> Glyph {
 fn rgba(role: ColorRole) -> [u8; 4] {
     let color = color(ThemeMode::Light, role);
     [color.red, color.green, color.blue, color.alpha]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unavailable;
+    use nagi_desktop_surface_contract::SurfaceReady;
+    use nagi_localization::Locale;
+
+    #[test]
+    fn unavailable_frame_uses_the_selected_system_locale() {
+        let ready = SurfaceReady {
+            surface_id: 19,
+            surface_generation: 7,
+            max_width: 800,
+            max_height: 600,
+        };
+        let english = unavailable(ready, Locale::EnUs);
+        let japanese = unavailable(ready, Locale::JaJp);
+
+        assert_eq!((english.width, english.height), (320, 200));
+        assert_ne!(english.rgba8, japanese.rgba8);
+    }
 }

@@ -18,6 +18,8 @@ use nagi_desktop_surface_contract::{
     SurfaceInputReceiver, SurfaceReady,
 };
 #[cfg(unix)]
+use nagi_localization::Locale;
+#[cfg(unix)]
 use std::io;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -189,14 +191,14 @@ impl CalendarProductRuntime {
     /// Draw the established localized load-failure screen while C1 has not
     /// supplied the Session-bound Calendar snapshot provider. This is a
     /// display-only path and never queries the unavailable store.
-    pub fn present_unavailable_screen(&mut self) -> io::Result<u64> {
+    pub fn present_unavailable_screen(&mut self, locale: Locale) -> io::Result<u64> {
         if self.c1_provider_connected {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Calendar agenda renderer requires the C1 snapshot provider",
             ));
         }
-        let frame = crate::initial_screen::unavailable(self.ready);
+        let frame = crate::initial_screen::unavailable(self.ready, locale);
         self.ports
             .frame_writer
             .present_frame(frame.width, frame.height, &frame.rgba8)

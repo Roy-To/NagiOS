@@ -126,6 +126,7 @@ fn unavailable_product_store_fails_closed_before_any_calendar_state_is_claimed()
 #[test]
 fn inherited_desktop_surface_is_server_assigned_and_keeps_store_unavailable() {
     use nagi_desktop_surface_contract::{SurfaceClientConfig, SurfaceOwnerBinding, SurfaceServer};
+    use nagi_localization::Locale;
 
     let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
     let ready = nagi_desktop_surface_contract::SurfaceReady {
@@ -152,7 +153,7 @@ fn inherited_desktop_surface_is_server_assigned_and_keeps_store_unavailable() {
         while server.receive_frame().unwrap() != Some(true) {}
         server.presented_frame().unwrap().clone()
     });
-    assert_eq!(runtime.present_unavailable_screen().unwrap(), 1);
+    assert_eq!(runtime.present_unavailable_screen(Locale::JaJp).unwrap(), 1);
     let frame = server_worker.join().unwrap();
     assert_eq!((frame.width, frame.height), (320, 200));
     assert_eq!(frame.pixels.len(), 320 * 200 * 4);
