@@ -1343,14 +1343,13 @@ mod tests {
     #[test]
     fn notes_snapshot_storage_migrates_legacy_bytes_and_keeps_the_reserved_object() {
         use std::fs::{self, File};
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
         let path = std::env::temp_dir().join(format!(
             "nagi-notes-snapshot-migration-{}",
             std::process::id()
         ));
-        fs::create_dir(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         let object_id = ObjectId(0x4e4f_5445);
         let legacy_bytes = b"NAGI-PROFILE-NOTES\0\x01existing-index";
         let object_path = path.join(format!("{:016x}", object_id.0));

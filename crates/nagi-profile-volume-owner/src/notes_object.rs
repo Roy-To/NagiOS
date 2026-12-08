@@ -555,9 +555,11 @@ mod tests {
         symlink("other", directory.0.join(object_name(id))).unwrap();
         let mut object = NotesObject::new(&fd, id, false, Duration::from_secs(3));
         assert_eq!(object.read(), Err(NotesObjectError::Denied));
+        // The Linux snapshot provider rejects unsafe paths before publishing,
+        // and intentionally reports its lower-level open failure as unavailable.
         assert_eq!(
             object.write(b"must not replace"),
-            Err(NotesObjectError::Denied)
+            Err(NotesObjectError::Unavailable)
         );
         assert_eq!(fs::read(directory.0.join("other")).unwrap(), b"other bytes");
         assert_eq!(
