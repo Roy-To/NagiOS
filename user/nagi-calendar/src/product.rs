@@ -727,7 +727,7 @@ fn calendar_key(code: u16) -> Option<CalendarKey> {
 
 #[cfg(target_os = "linux")]
 fn calendar_login_character(code: u16) -> Option<CalendarKey> {
-    calendar_login_character_from_byte(libnagi::login::key_char(code))
+    calendar_alphanumeric_character_from_byte(libnagi::keyboard::key_alphanumeric(code))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -736,9 +736,9 @@ fn calendar_login_character(_code: u16) -> Option<CalendarKey> {
 }
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
-fn calendar_login_character_from_byte(byte: Option<u8>) -> Option<CalendarKey> {
+fn calendar_alphanumeric_character_from_byte(byte: Option<u8>) -> Option<CalendarKey> {
     let byte = byte?;
-    byte.is_ascii_alphanumeric()
+    (byte.is_ascii_lowercase() || byte.is_ascii_digit())
         .then(|| CalendarKey::Text(char::from(byte)))
 }
 
@@ -789,21 +789,21 @@ mod detail_key_tests {
 }
 
 #[cfg(all(test, unix))]
-mod login_key_filter_tests {
-    use super::{calendar_login_character_from_byte, CalendarKey};
+mod shared_alphanumeric_key_tests {
+    use super::{calendar_alphanumeric_character_from_byte, CalendarKey};
 
     #[test]
-    fn shared_login_map_results_are_filtered_to_ascii_alphanumerics() {
+    fn shared_alphanumeric_map_results_are_filtered_to_lowercase_ascii() {
         assert_eq!(
-            calendar_login_character_from_byte(Some(b'a')),
+            calendar_alphanumeric_character_from_byte(Some(b'a')),
             Some(CalendarKey::Text('a'))
         );
         assert_eq!(
-            calendar_login_character_from_byte(Some(b'7')),
+            calendar_alphanumeric_character_from_byte(Some(b'7')),
             Some(CalendarKey::Text('7'))
         );
-        for byte in [None, Some(b'-'), Some(b' '), Some(0xE3)] {
-            assert_eq!(calendar_login_character_from_byte(byte), None);
+        for byte in [None, Some(b'A'), Some(b'-'), Some(b' '), Some(0xE3)] {
+            assert_eq!(calendar_alphanumeric_character_from_byte(byte), None);
         }
     }
 }
