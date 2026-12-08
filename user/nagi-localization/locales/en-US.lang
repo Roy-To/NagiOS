@@ -113,6 +113,7 @@ calendar.clock_unavailable=[clock unavailable]
 calendar.today=[today]
 calendar.empty=(no events)
 calendar.delete_hint=Delete? y/Enter confirm, Esc cancel
+calendar.detail_hint=Esc back, d delete
 calendar.agenda_hint=< > day  t today  n new  Enter edit  d del
 calendar.edit_hint=Tab next  Enter save  Esc cancel
 calendar.field.title=Title

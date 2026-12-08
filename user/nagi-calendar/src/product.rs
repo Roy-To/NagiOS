@@ -414,6 +414,7 @@ impl CalendarProductRuntime {
         let mut selected_event: Option<EventId> = None;
         let mut detail_event_id: Option<EventId> = None;
         let mut detail: Option<Event> = None;
+        let mut confirm_delete = false;
         let (frame_writer, input_receiver, cancel) = (
             &mut self.ports.frame_writer,
             &mut self.ports.input_receiver,
@@ -436,8 +437,18 @@ impl CalendarProductRuntime {
                 let mut events = events;
                 let mut last_frame: Option<crate::initial_screen::InitialFrame> = None;
                 loop {
+                    if detail_event_id.is_none() {
+                        confirm_delete = false;
+                    }
                     let frame = if let Some(event) = detail.as_ref() {
-                        crate::initial_screen::event_detail(ready, locale, event, day, &policy)
+                        crate::initial_screen::event_detail(
+                            ready,
+                            locale,
+                            event,
+                            day,
+                            &policy,
+                            confirm_delete,
+                        )
                     } else {
                         let rows = day_view::list_day(&events, day, &policy, 1_000)
                             .map_err(calendar_ui_error)?;
@@ -511,19 +522,33 @@ impl CalendarProductRuntime {
                         continue;
                     };
 
-                    if code == 1 {
-                        if detail_event_id.take().is_some() {
-                            detail = None;
-                            continue;
-                        }
-                        return Ok(());
-                    }
                     if detail_event_id.is_some() {
-                        if code == 28 || code == 96 {
-                            detail_event_id = None;
-                            detail = None;
+                        match detail_key_action(code, confirm_delete) {
+                            DetailKeyAction::CancelDelete => confirm_delete = false,
+                            DetailKeyAction::PromptDelete => confirm_delete = true,
+                            DetailKeyAction::ConfirmDelete => {
+                                let event = detail.as_ref().ok_or_else(unavailable_store_error)?;
+                                store
+                                    .delete(&event.id, event.revision)
+                                    .map_err(|_| unavailable_store_error())?;
+                                detail_event_id = None;
+                                detail = None;
+                                confirm_delete = false;
+                                selected_event = None;
+                                events = store
+                                    .list(&calendar_id, 1_000)
+                                    .map_err(|_| unavailable_store_error())?;
+                            }
+                            DetailKeyAction::Back => {
+                                detail_event_id = None;
+                                detail = None;
+                            }
+                            DetailKeyAction::Ignore => {}
                         }
                         continue;
+                    }
+                    if code == 1 {
+                        return Ok(());
                     }
                     match code {
                         105 => day = day.add_days(-1).map_err(calendar_ui_error)?,
@@ -572,6 +597,52 @@ impl CalendarProductRuntime {
     #[cfg(test)]
     pub(crate) fn event_store(&mut self) -> &mut dyn EventStore {
         &mut self.store
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetailKeyAction {
+    Ignore,
+    Back,
+    PromptDelete,
+    CancelDelete,
+    ConfirmDelete,
+}
+
+fn detail_key_action(code: u16, confirming_delete: bool) -> DetailKeyAction {
+    if code == 1 {
+        return if confirming_delete {
+            DetailKeyAction::CancelDelete
+        } else {
+            DetailKeyAction::Back
+        };
+    }
+    if confirming_delete {
+        return if code == 21 || code == 28 || code == 96 {
+            DetailKeyAction::ConfirmDelete
+        } else {
+            DetailKeyAction::Ignore
+        };
+    }
+    match code {
+        32 => DetailKeyAction::PromptDelete,
+        28 | 96 => DetailKeyAction::Back,
+        _ => DetailKeyAction::Ignore,
+    }
+}
+
+#[cfg(test)]
+mod detail_key_tests {
+    use super::{detail_key_action, DetailKeyAction};
+
+    #[test]
+    fn deleting_from_detail_requires_a_separate_confirmation() {
+        assert_eq!(detail_key_action(32, false), DetailKeyAction::PromptDelete);
+        assert_eq!(detail_key_action(21, false), DetailKeyAction::Ignore);
+        assert_eq!(detail_key_action(1, true), DetailKeyAction::CancelDelete);
+        assert_eq!(detail_key_action(21, true), DetailKeyAction::ConfirmDelete);
+        assert_eq!(detail_key_action(28, true), DetailKeyAction::ConfirmDelete);
+        assert_eq!(detail_key_action(28, false), DetailKeyAction::Back);
     }
 }
 

@@ -155,6 +155,7 @@ pub(super) fn event_detail(
     event: &Event,
     day: Date,
     policy: &DisplayPolicy,
+    confirm_delete: bool,
 ) -> InitialFrame {
     let width = ready.max_width.min(DEFAULT_WIDTH);
     let height = ready.max_height.min(DEFAULT_HEIGHT);
@@ -195,6 +196,17 @@ pub(super) fn event_detail(
             rgba(ColorRole::TextSecondary),
         );
     }
+    let hint = if confirm_delete {
+        "calendar.delete_hint"
+    } else {
+        "calendar.detail_hint"
+    };
+    canvas.text(
+        8,
+        i32::from(height.saturating_sub(18)),
+        text(locale, hint),
+        rgba(ColorRole::TextSecondary),
+    );
     InitialFrame {
         width,
         height,
