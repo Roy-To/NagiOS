@@ -25,14 +25,15 @@ and writes return `ProductStoreUnavailable`. It never falls back to host files
 or an in-memory store.
 
 When the C1 provider is absent, the product binary presents Calendar's
-existing localized load-failure message as a first C2 surface frame. Since the
-current `SurfaceReady` contract does not carry the selected locale, the
-fallback shows both supported translations. It remains visible until Escape
-or the surface stream reaches EOF. Production Desktop peer-close-on-revoke
-delivery is not established by this fallback. It is display-only: it does not
-read the unavailable store or claim that the agenda is empty. The normal
-agenda/edit loop and the C1 Session-bound provider are still not connected, so
-persistence remains unavailable. No `libnagi` functions are called.
+existing localized load-failure message as a first C2 surface frame. The
+normal PID 1 launch passes the selected locale with the existing
+`--locale en-US|ja-JP` argument used by Files; the C2 `SurfaceReady` wire
+contract remains unchanged. The frame remains visible until Escape or the
+surface stream reaches EOF. Production Desktop peer-close-on-revoke delivery
+is not established by this fallback. It is display-only: it does not read the
+unavailable store or claim that the agenda is empty. The normal agenda/edit
+loop and the C1 Session-bound provider are still not connected, so persistence
+remains unavailable. No `libnagi` functions are called.
 
 ## Build and package material
 

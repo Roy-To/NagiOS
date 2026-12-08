@@ -8513,6 +8513,12 @@ fn backend_error_for_package_session_owner(error: PackageServiceSessionOwnerErro
     }
 }
 
+fn app_receives_system_locale_argument(app_id: &AppId) -> bool {
+    app_id == &AppId::from_identifier(b"org.nagi.files")
+        || app_id == &AppId::from_identifier(b"org.nagi.notes")
+        || app_id == &AppId::from_identifier(b"org.nagi.calendar")
+}
+
 /// Spawn a package through the existing Supervisor registry. The caller must
 /// authenticate this exact package bytes using the production trust input and
 /// confirmed installation inventory before calling. `PackageInspection` can
@@ -8598,11 +8604,9 @@ where
             BackendError::IdentityRejected
         })?;
 
-    let surface_locale_arguments = ["--locale", locale.code()];
-    let arguments = if app_id == AppId::from_identifier(b"org.nagi.files")
-        || app_id == AppId::from_identifier(b"org.nagi.notes")
-    {
-        surface_locale_arguments.as_slice()
+    let locale_arguments = ["--locale", locale.code()];
+    let arguments = if app_receives_system_locale_argument(&app_id) {
+        locale_arguments.as_slice()
     } else {
         &[]
     };
@@ -14443,6 +14447,19 @@ mod service_action_bridge_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_locale_aware_surface_apps_receive_system_locale_argument() {
+        let files = AppId::from_identifier(b"org.nagi.files");
+        let calendar = AppId::from_identifier(b"org.nagi.calendar");
+        let notes = AppId::from_identifier(b"org.nagi.notes");
+        let identity = AppId::from_identifier(b"org.nagi.identity");
+
+        assert!(app_receives_system_locale_argument(&files));
+        assert!(app_receives_system_locale_argument(&calendar));
+        assert!(app_receives_system_locale_argument(&notes));
+        assert!(!app_receives_system_locale_argument(&identity));
+    }
 
     #[test]
     fn product_and_development_notes_use_distinct_process_identities() {
