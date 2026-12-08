@@ -80,6 +80,63 @@ pub(super) trait C3DesktopApplicationHandoff: c3_handoff_sealed::Handoff + Sized
     );
 }
 
+/// Seal the bridge to C3's one-shot value. Its producer validates the live
+/// child's pid, launch record, generation, surface policy, and transfer state.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "desktop-login",
+    not(linux_dev_preview_smoke)
+))]
+impl c3_handoff_sealed::OwnerChannel for super::C3ApplicationOwnerChannelHandoff {}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "desktop-login",
+    not(linux_dev_preview_smoke)
+))]
+impl C3DesktopApplicationOwnerChannel for super::C3ApplicationOwnerChannelHandoff {
+    fn app_id(&self) -> AppId {
+        super::C3ApplicationOwnerChannelHandoff::app_id(self)
+    }
+
+    fn into_stream(self) -> UnixStream {
+        super::C3ApplicationOwnerChannelHandoff::into_stream(self)
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "desktop-login",
+    not(linux_dev_preview_smoke)
+))]
+impl c3_handoff_sealed::Handoff for super::C3ApplicationSurfaceHandoff<super::LaunchRecord> {}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "desktop-login",
+    not(linux_dev_preview_smoke)
+))]
+impl C3DesktopApplicationHandoff for super::C3ApplicationSurfaceHandoff<super::LaunchRecord> {
+    type Owner = super::C3ApplicationProcessIdentity<super::LaunchRecord>;
+    type Pidfd = nagi_init_spawn_contract::SpawnedProcessPidfd;
+    type OwnerChannel = super::C3ApplicationOwnerChannelHandoff;
+
+    fn into_c2_parts(
+        self,
+    ) -> (
+        Self::Owner,
+        Self::Pidfd,
+        UnixStream,
+        Option<Self::OwnerChannel>,
+    ) {
+        super::C3ApplicationSurfaceHandoff::into_parts_with_owner_channel(self)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum C2DesktopApplicationChannelCloseState {
     NotPresent,
