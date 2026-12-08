@@ -4,14 +4,9 @@ fn main() {
     // to the connected Desktop stream for org.nagi.calendar.
     let result = unsafe {
         nagi_calendar_product::product::run_from_inherited_fd3(|runtime| {
-            let ready = runtime.surface_ready();
-            Err::<(), _>(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                format!(
-                    "Calendar surface {} generation {} is ready, but the C1 Session-bound Calendar provider and product UI renderer are not connected",
-                    ready.surface_id, ready.surface_generation
-                ),
-            ))
+            let mut runtime = runtime;
+            runtime.present_unavailable_screen()?;
+            runtime.wait_until_closed()
         })
     };
     if let Err(error) = result {

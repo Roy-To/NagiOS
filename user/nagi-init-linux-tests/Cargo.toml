@@ -65,6 +65,7 @@ zeroize = { version = "=1.9.0", features = ["alloc"] }
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 nagi-account-credential = { path = "../../crates/nagi-account-credential" }
 nagi-calendar-core = { path = "../../crates/nagi-calendar-core" }
+nagi-calendar-product = { path = "../nagi-calendar", default-features = false }
 nagi-persistence-contract = { path = "../../crates/nagi-persistence-contract" }
 serde_json = "1"
 

@@ -278,11 +278,9 @@ jobs:
             --locked --offline --no-default-features \
             --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session \
             --bin nagi-init -- --exact linux_init::linux_c3_boot_launch::identity_package_profile_tests::c3_identity_package_binding_is_profile_scoped
-          calendar_test='calendar_session::tests::reopened_session_reads_the_saved_event_without_writing_again'
-          calendar_test_output=$(cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
-            --locked --offline --no-default-features \
-            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-calendar-app \
-            --bin nagi-init -- --exact "$calendar_test")
+          calendar_test='snapshot_session::tests::reopened_session_reads_the_saved_event_without_writing_again'
+          calendar_test_output=$(cargo +nightly-2025-08-01 test --manifest-path user/nagi-calendar/Cargo.toml \
+            --locked --offline --no-default-features --lib -- --exact "$calendar_test")
           printf '%s\n' "$calendar_test_output"
           grep -F "test $calendar_test ... ok" <<< "$calendar_test_output"
           calendar_surface_tests=$(cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \

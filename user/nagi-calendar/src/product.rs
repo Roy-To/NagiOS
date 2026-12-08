@@ -17,7 +17,7 @@ use nagi_desktop_surface_contract::{
     SurfaceClient, SurfaceClientError, SurfaceFrameWriter, SurfaceInputCancel,
     SurfaceInputReceiver, SurfaceReady,
 };
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::io;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -186,6 +186,51 @@ impl CalendarProductRuntime {
         self.c1_provider_connected
     }
 
+    /// Draw the established localized load-failure screen while C1 has not
+    /// supplied the Session-bound Calendar snapshot provider. This is a
+    /// display-only path and never queries the unavailable store.
+    pub fn present_unavailable_screen(&mut self) -> io::Result<u64> {
+        if self.c1_provider_connected {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Calendar agenda renderer requires the C1 snapshot provider",
+            ));
+        }
+        let frame = crate::initial_screen::unavailable(self.ready);
+        self.ports
+            .frame_writer
+            .present_frame(frame.width, frame.height, &frame.rgba8)
+            .map_err(surface_bootstrap_error)
+    }
+
+    /// Keep the initial screen alive until the focused user presses Escape or
+    /// the Desktop closes the assigned surface channel.
+    pub fn wait_until_closed(&mut self) -> io::Result<()> {
+        loop {
+            match self
+                .ports
+                .input_receiver
+                .receive_input_event()
+                .map_err(surface_bootstrap_error)?
+            {
+                Some(event)
+                    if matches!(
+                        event.kind,
+                        nagi_desktop_surface_contract::SurfaceInputKind::Key {
+                            code: 1,
+                            pressed: true
+                        }
+                    ) =>
+                {
+                    self.ports.cancel.cancel()?;
+                    return Ok(());
+                }
+                Some(_) => {}
+                None => return Ok(()),
+            }
+        }
+    }
+
     /// Install the owner-composed C1 provider before passing the store to the
     /// Calendar UI. Every provider operation is invoked inside its live C1
     /// Session effect guard.
@@ -327,7 +372,7 @@ unsafe fn take_inherited_surface_fd3() -> io::Result<UnixStream> {
     Ok(UnixStream::from(owned))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn surface_bootstrap_error(error: SurfaceClientError) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,

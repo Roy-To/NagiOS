@@ -1,0 +1,191 @@
+//! Product-side fallback frame for the normal Calendar surface.
+//!
+//! Until C1 supplies the Session-bound Calendar snapshot provider, showing an
+//! empty agenda would imply that no saved events exist. Reuse Calendar's
+//! existing localized load-failure copy instead. The locale is not part of the
+//! current SurfaceReady contract, so this small first screen shows both
+//! supported translations.
+
+use nagi_desktop_surface_contract::SurfaceReady;
+use nagi_localization::{text, Locale};
+use nagi_ui::{color, ColorRole, ThemeMode};
+
+#[path = "../../nagi-init/src/font_japanese_generated.rs"]
+mod generated_font;
+
+const DEFAULT_WIDTH: u16 = 320;
+const DEFAULT_HEIGHT: u16 = 200;
+
+pub(super) struct InitialFrame {
+    pub width: u16,
+    pub height: u16,
+    pub rgba8: Vec<u8>,
+}
+
+pub(super) fn unavailable(ready: SurfaceReady) -> InitialFrame {
+    let width = ready.max_width.min(DEFAULT_WIDTH);
+    let height = ready.max_height.min(DEFAULT_HEIGHT);
+    let mut canvas = Canvas::new(width, height);
+    canvas.fill(
+        0,
+        0,
+        i32::from(width),
+        i32::from(height),
+        rgba(ColorRole::Canvas),
+    );
+
+    let card_x = 8;
+    let card_width = i32::from(width).saturating_sub(16).max(0);
+    let card_height = 104.min(i32::from(height).saturating_sub(16).max(0));
+    let card_y = (i32::from(height) - card_height) / 2;
+    canvas.fill(
+        card_x,
+        card_y,
+        card_width,
+        card_height,
+        rgba(ColorRole::Surface),
+    );
+    canvas.frame(
+        card_x,
+        card_y,
+        card_width,
+        card_height,
+        rgba(ColorRole::Border),
+    );
+
+    let text_x = card_x + 10;
+    canvas.text(
+        text_x,
+        card_y + 17,
+        "Calendar",
+        rgba(ColorRole::TextPrimary),
+    );
+    canvas.text(
+        text_x,
+        card_y + 39,
+        text(Locale::EnUs, "calendar.load_failed"),
+        rgba(ColorRole::TextPrimary),
+    );
+    canvas.text(
+        text_x,
+        card_y + 60,
+        text(Locale::JaJp, "calendar.load_failed"),
+        rgba(ColorRole::TextPrimary),
+    );
+
+    InitialFrame {
+        width,
+        height,
+        rgba8: canvas.rgba8,
+    }
+}
+
+struct Canvas {
+    width: u16,
+    height: u16,
+    rgba8: Vec<u8>,
+}
+
+impl Canvas {
+    fn new(width: u16, height: u16) -> Self {
+        Self {
+            width,
+            height,
+            rgba8: vec![0; usize::from(width) * usize::from(height) * 4],
+        }
+    }
+
+    fn pixel(&mut self, x: i32, y: i32, rgba: [u8; 4]) {
+        if x < 0 || y < 0 || x >= i32::from(self.width) || y >= i32::from(self.height) {
+            return;
+        }
+        let offset = (y as usize * usize::from(self.width) + x as usize) * 4;
+        self.rgba8[offset..offset + 4].copy_from_slice(&rgba);
+    }
+
+    fn fill(&mut self, x: i32, y: i32, width: i32, height: i32, rgba: [u8; 4]) {
+        for row in y.max(0)..y.saturating_add(height).min(i32::from(self.height)) {
+            for column in x.max(0)..x.saturating_add(width).min(i32::from(self.width)) {
+                self.pixel(column, row, rgba);
+            }
+        }
+    }
+
+    fn frame(&mut self, x: i32, y: i32, width: i32, height: i32, rgba: [u8; 4]) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        self.fill(x, y, width, 1, rgba);
+        self.fill(x, y + height - 1, width, 1, rgba);
+        self.fill(x, y, 1, height, rgba);
+        self.fill(x + width - 1, y, 1, height, rgba);
+    }
+
+    fn text(&mut self, mut x: i32, y: i32, value: &str, color: [u8; 4]) {
+        for character in value.chars() {
+            if x >= i32::from(self.width) {
+                break;
+            }
+            let glyph = glyph(character);
+            for (row, bits) in glyph
+                .rows
+                .iter()
+                .enumerate()
+                .take(usize::from(glyph.height))
+            {
+                for column in 0..glyph.width {
+                    if bits & (1_u16 << (glyph.width - 1 - column)) != 0 {
+                        self.pixel(x + i32::from(column), y + row as i32, color);
+                    }
+                }
+            }
+            x += i32::from(glyph.advance);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Glyph {
+    rows: [u16; 9],
+    width: u16,
+    height: u16,
+    advance: u16,
+}
+
+fn glyph(character: char) -> Glyph {
+    if character.is_ascii() {
+        let byte = character as u8;
+        if let Ok(index) =
+            generated_font::ASCII_FALLBACK_GLYPHS.binary_search_by_key(&byte, |(value, _)| *value)
+        {
+            let bitmap = generated_font::ASCII_FALLBACK_GLYPHS[index].1;
+            return Glyph {
+                rows: std::array::from_fn(|row| bitmap.get(row).copied().unwrap_or(0).into()),
+                width: 6,
+                height: 7,
+                advance: 7,
+            };
+        }
+    } else if let Ok(index) = generated_font::JAPANESE_GLYPHS
+        .binary_search_by_key(&(character as u32), |(value, _)| *value)
+    {
+        return Glyph {
+            rows: generated_font::JAPANESE_GLYPHS[index].1,
+            width: 9,
+            height: 9,
+            advance: 10,
+        };
+    }
+
+    Glyph {
+        rows: [0x1f, 0x11, 0x15, 0x11, 0x15, 0x11, 0x1f, 0, 0],
+        width: 5,
+        height: 7,
+        advance: 7,
+    }
+}
+
+fn rgba(role: ColorRole) -> [u8; 4] {
+    let color = color(ThemeMode::Light, role);
+    [color.red, color.green, color.blue, color.alpha]
+}

@@ -143,7 +143,17 @@ fn inherited_desktop_surface_is_server_assigned_and_keeps_store_unavailable() {
     let mut server = SurfaceServer::new(desktop_stream, owner, config, ready).unwrap();
     server.initialize().unwrap();
 
-    let runtime = CalendarProductRuntime::from_inherited_stream(app_stream).unwrap();
+    let mut runtime = CalendarProductRuntime::from_inherited_stream(app_stream).unwrap();
     assert_eq!(runtime.surface_ready(), ready);
     assert!(!runtime.has_c1_provider());
+
+    let server_worker = std::thread::spawn(move || {
+        let mut server = server;
+        while server.receive_frame().unwrap() != Some(true) {}
+        server.presented_frame().unwrap().clone()
+    });
+    assert_eq!(runtime.present_unavailable_screen().unwrap(), 1);
+    let frame = server_worker.join().unwrap();
+    assert_eq!((frame.width, frame.height), (320, 200));
+    assert_eq!(frame.pixels.len(), 320 * 200 * 4);
 }

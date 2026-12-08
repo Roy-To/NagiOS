@@ -497,6 +497,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagi-calendar-product"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nagi-calendar-core",
+ "nagi-persistence-contract",
+]
+
+[[package]]
 name = "nagi-capability"
 version = "0.2.0"
 dependencies = [
@@ -604,6 +613,7 @@ dependencies = [
  "nagi-audio",
  "nagi-calendar-core",
  "nagi-calendar-input-adapter",
+ "nagi-calendar-product",
  "nagi-clipboard",
  "nagi-data-boot-selection",
  "nagi-history",

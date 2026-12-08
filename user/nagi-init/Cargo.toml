@@ -29,6 +29,7 @@ linux-notes-app = ["desktop-login", "dep:nagi-notes"]
 linux-calendar-app = [
     "desktop-login",
     "dep:nagi-desktop-surface-contract",
+    "nagi-calendar-product/linux-product-entry",
 ]
 system-service-readiness = []
 production-session = []
@@ -117,6 +118,7 @@ nagi-notes = { path = "../../user/nagi-notes", optional = true }
 nagi-abi = { path = "../../crates/nagi-abi" }
 nagi-account-credential = { path = "../../crates/nagi-account-credential" }
 nagi-calendar-core = { path = "../../crates/nagi-calendar-core" }
+nagi-calendar-product = { path = "../nagi-calendar", default-features = false }
 nagi-calendar-input-adapter = { path = "../../crates/nagi-calendar-input-adapter" }
 nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-contract", optional = true }
 nagi-persistence-contract = { path = "../../crates/nagi-persistence-contract" }
@@ -149,6 +151,7 @@ nagi-init-spawn-contract = { path = "../../crates/nagi-init-spawn-contract", fea
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 nagi-account-credential = { path = "../../crates/nagi-account-credential" }
 nagi-calendar-core = { path = "../../crates/nagi-calendar-core" }
+nagi-calendar-product = { path = "../nagi-calendar", default-features = false }
 nagi-persistence-contract = { path = "../../crates/nagi-persistence-contract" }
 serde_json = "1"
 zeroize = { version = "=1.9.0", features = ["alloc"] }
