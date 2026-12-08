@@ -190,15 +190,7 @@ impl ShellModel {
         draw_window(
             painter,
             FILES_TILE,
-            nagi_files::localization::text(
-                match self.locale {
-                    Locale::EnUs => nagi_files::localization::Locale::EnUs,
-                    Locale::JaJp => nagi_files::localization::Locale::JaJp,
-                },
-                "desktop.files.title",
-            )
-            .unwrap_or("Files")
-            .as_bytes(),
+            nagi_localization::text(self.locale, "desktop.files.title").as_bytes(),
             self.focus == ShellFocus::App(AppId::Files),
             self.theme,
         );
