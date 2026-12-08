@@ -459,11 +459,24 @@ mod tests {
             b"org.nagi.settings",
         )
         .unwrap();
+        let desktop_receiver = std::thread::spawn(move || {
+            let mut first_correlation_id = None;
+            loop {
+                let wire = read_frame(&mut desktop_stream).unwrap().unwrap();
+                let envelope = IpcEnvelope::decode(&wire).unwrap();
+                if let Some(expected) = first_correlation_id {
+                    assert_eq!(envelope.correlation_id, expected);
+                } else {
+                    first_correlation_id = Some(envelope.correlation_id);
+                }
+                let message = decode_frame_message(&envelope).unwrap();
+                if matches!(&message, SurfaceFrameMessage::Commit(_)) {
+                    break first_correlation_id.unwrap();
+                }
+            }
+        });
         surface.present_frame().unwrap();
-
-        let first_frame = read_frame(&mut desktop_stream).unwrap().unwrap();
-        let first_frame = IpcEnvelope::decode(&first_frame).unwrap();
-        assert_eq!(first_frame.correlation_id, assigned_correlation_id);
+        assert_eq!(desktop_receiver.join().unwrap(), assigned_correlation_id);
     }
 
     thread_local! {
