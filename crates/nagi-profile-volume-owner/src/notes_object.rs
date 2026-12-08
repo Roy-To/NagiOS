@@ -1,20 +1,24 @@
 //! Filesystem operations on one owner-reserved Notes index.
 
 use nagi_model::ObjectId;
-use rustix::fs::{
-    fstat, fsync, linkat, openat, renameat, statat, unlinkat, AtFlags, FileType, Mode, OFlags,
-};
-use rustix::io::Errno;
+use nagi_persistence_contract::{ConditionalWriteOutcome, SnapshotStorage};
+use rustix::fs::{fstat, fsync, linkat, openat, statat, AtFlags, FileType, Mode, OFlags};
+#[cfg(test)]
+use rustix::fs::{renameat, unlinkat};
+use rustix::io::{fcntl_dupfd_cloexec, Errno};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::marker::PhantomData;
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-const MAX_PROFILE_OBJECT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PROFILE_OBJECT_BYTES: usize = super::snapshot::MAX_NOTES_SNAPSHOT_BYTES;
+#[cfg(test)]
 const MAX_TEMP_NAME_ATTEMPTS: usize = 32;
+#[cfg(test)]
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,7 +58,27 @@ impl<'owner> NotesObject<'owner> {
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), NotesObjectError> {
-        self.write_object_inner(bytes, make_deadline(self.io_budget)?, sync_directory)
+        let deadline = make_deadline(self.io_budget)?;
+        if bytes.len() > MAX_PROFILE_OBJECT_BYTES {
+            return Err(NotesObjectError::Unavailable);
+        }
+        check_deadline(deadline)?;
+        let mut provider = open_snapshot_provider(self.directory)?;
+        let current = provider.read(self.object_id).map_err(map_snapshot_error)?;
+        let expected = current.as_ref().map(|snapshot| snapshot.revision);
+        check_deadline(deadline)?;
+        match provider.compare_and_replace(self.object_id, expected, bytes) {
+            ConditionalWriteOutcome::Applied { .. } => {
+                if check_deadline(deadline).is_err() {
+                    Err(NotesObjectError::Unavailable)
+                } else {
+                    Ok(())
+                }
+            }
+            ConditionalWriteOutcome::Conflict { .. }
+            | ConditionalWriteOutcome::NotApplied { .. } => Err(NotesObjectError::Unavailable),
+            ConditionalWriteOutcome::OutcomeUnknown { .. } => Err(NotesObjectError::Unavailable),
+        }
     }
 
     pub fn confirm_directory_sync(&self) -> Result<(), NotesObjectError> {
@@ -99,7 +123,8 @@ impl<'owner> NotesObject<'owner> {
         if !FileType::from_raw_mode(metadata.st_mode).is_file() {
             return Err(NotesObjectError::Denied);
         }
-        if metadata.st_size < 0 || metadata.st_size as u64 > MAX_PROFILE_OBJECT_BYTES as u64 {
+        if metadata.st_size < 0 || metadata.st_size as u64 > (MAX_PROFILE_OBJECT_BYTES as u64 + 24)
+        {
             return Err(NotesObjectError::Unavailable);
         }
 
@@ -131,9 +156,10 @@ impl<'owner> NotesObject<'owner> {
         if bytes.len() != expected_size {
             return Err(NotesObjectError::Unavailable);
         }
-        Ok(bytes)
+        super::snapshot::decode_notes_record(bytes).map_err(map_snapshot_error)
     }
 
+    #[cfg(test)]
     fn write_object_inner(
         &self,
         data: &[u8],
@@ -190,6 +216,46 @@ impl<'owner> NotesObject<'owner> {
     }
 }
 
+fn open_snapshot_provider(
+    directory: &OwnedFd,
+) -> Result<super::snapshot::DirectoryFdSnapshotStorage, NotesObjectError> {
+    let duplicate = fcntl_dupfd_cloexec(directory, 0).map_err(map_errno)?;
+    super::snapshot::DirectoryFdSnapshotStorage::new_notes_compatible(File::from(duplicate))
+        .map_err(map_snapshot_error)
+}
+
+fn create_initial_snapshot(
+    directory: &OwnedFd,
+    object: ObjectId,
+    bytes: &[u8],
+    deadline: Instant,
+) -> Result<(), NotesObjectError> {
+    check_deadline(deadline)?;
+    let mut provider = open_snapshot_provider(directory)?;
+    check_deadline(deadline)?;
+    match provider.compare_and_replace(object, None, bytes) {
+        ConditionalWriteOutcome::Applied { .. }
+        | ConditionalWriteOutcome::Conflict {
+            current_revision: Some(_),
+        } => check_deadline(deadline),
+        ConditionalWriteOutcome::Conflict {
+            current_revision: None,
+        }
+        | ConditionalWriteOutcome::NotApplied { .. } => Err(NotesObjectError::Unavailable),
+        ConditionalWriteOutcome::OutcomeUnknown { .. } => Err(NotesObjectError::Unavailable),
+    }
+}
+
+fn map_snapshot_error(error: super::snapshot::SnapshotStorageError) -> NotesObjectError {
+    match error {
+        super::snapshot::SnapshotStorageError::InvalidRoot => NotesObjectError::Denied,
+        super::snapshot::SnapshotStorageError::InvalidSnapshot
+        | super::snapshot::SnapshotStorageError::SnapshotTooLarge
+        | super::snapshot::SnapshotStorageError::Unavailable
+        | super::snapshot::SnapshotStorageError::RevisionExhausted => NotesObjectError::Unavailable,
+    }
+}
+
 fn sync_directory(directory: &OwnedFd, deadline: Instant) -> Result<(), NotesObjectError> {
     check_deadline(deadline)?;
     fsync(directory).map_err(|_| NotesObjectError::Unavailable)?;
@@ -214,7 +280,7 @@ fn initialize_notes_index(
         match statat(directory, &name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(_) => {}
             Err(Errno::NOENT) if allow_initial_index => {
-                publish_new(directory, &name, empty_index, deadline)?;
+                create_initial_snapshot(directory, object, empty_index, deadline)?;
             }
             Err(error) => return Err(map_errno(error)),
         }
@@ -326,6 +392,7 @@ fn map_errno(error: Errno) -> NotesObjectError {
     }
 }
 
+#[cfg(test)]
 fn ensure_regular_destination(
     directory: &OwnedFd,
     name: &str,
@@ -342,6 +409,7 @@ fn ensure_regular_destination(
     }
 }
 
+#[cfg(test)]
 fn create_temp_file(
     directory: &OwnedFd,
     deadline: Instant,
@@ -423,6 +491,30 @@ mod tests {
             })
             .unwrap();
         assert_eq!(reopened.read().unwrap(), b"persisted");
+    }
+
+    #[test]
+    fn legacy_raw_notes_index_reads_and_replaces_through_revisioned_envelope() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = TestDirectory::new();
+        let id = ObjectId(0xfeed);
+        let budget = Duration::from_secs(3);
+        let legacy = b"NAGI-PROFILE-NOTES\0\x01legacy-index";
+        let path = directory.0.join(object_name(id));
+        fs::write(&path, legacy).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let fd = directory.open();
+        let mut object = NotesObject::new(&fd, id, false, budget);
+        assert_eq!(object.read().unwrap(), legacy);
+        object.write(b"updated-index").unwrap();
+        assert_eq!(object.read().unwrap(), b"updated-index");
+        assert!(fs::read(&path).unwrap().starts_with(b"NAGSNP01"));
+
+        let reopened_fd = directory.open();
+        let reopened = NotesObject::new(&reopened_fd, id, false, budget);
+        assert_eq!(reopened.read().unwrap(), b"updated-index");
     }
 
     #[test]

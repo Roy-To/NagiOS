@@ -423,6 +423,7 @@ pub(crate) struct AuthorizedNotesAttachment {
     pub(crate) authorizer: NotesProfileRootAuthorizer,
     #[cfg(nagi_release_build)]
     authorizer: NotesProfileRootAuthorizer,
+    snapshot_storage: std::sync::Mutex<ProfileSnapshotStorage>,
     revalidation: std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
 }
 
@@ -452,6 +453,28 @@ impl AuthorizedNotesAttachment {
     ) -> Result<R, ProfileVolumeNotesOwnerError> {
         self.revalidation
             .with_live_session_effect(|| self.bundle.with_notes_object(io_budget, operation))
+            .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?
+    }
+
+    /// Run one read or conditional replacement on the single owner-reserved
+    /// Notes ObjectId. The fixed-object SnapshotStorage view supports only
+    /// read and compare-and-replace; each request enters this exact C1 Session
+    /// effect and the matching Volume Manager attachment lifecycle.
+    pub(crate) fn with_notes_snapshot_storage<R>(
+        &self,
+        operation: impl FnOnce(
+            nagi_model::ObjectId,
+            &mut dyn SnapshotStorage<Error = SingleObjectSnapshotStorageError<SnapshotStorageError>>,
+        ) -> R,
+    ) -> Result<R, ProfileVolumeNotesOwnerError> {
+        self.revalidation
+            .with_live_session_effect(|| {
+                let mut storage = self
+                    .snapshot_storage
+                    .lock()
+                    .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?;
+                storage.with_active_snapshot(operation)
+            })
             .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?
     }
 }
@@ -874,6 +897,7 @@ impl AppStorageOwners {
         validate_c1_revalidation_binding(caller, identity, revalidation)?;
         let user = self.attach_session_profile(caller, identity, AppStorageKind::Notes)?;
         let bundle = self.issue_bundle()?;
+        let snapshot_storage = ProfileSnapshotStorage::open_notes(self.issue_bundle()?)?;
         Ok(AuthorizedNotesAttachment {
             bundle,
             authorizer: NotesProfileRootAuthorizer {
@@ -883,6 +907,7 @@ impl AppStorageOwners {
                 profile: identity.profile_id().clone(),
                 user,
             },
+            snapshot_storage: std::sync::Mutex::new(snapshot_storage),
             revalidation: std::sync::Arc::clone(revalidation),
         })
     }
