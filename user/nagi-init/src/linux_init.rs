@@ -8513,10 +8513,14 @@ fn backend_error_for_package_session_owner(error: PackageServiceSessionOwnerErro
     }
 }
 
-fn app_receives_system_locale_argument(app_id: &AppId) -> bool {
-    app_id == &AppId::from_identifier(b"org.nagi.files")
-        || app_id == &AppId::from_identifier(b"org.nagi.notes")
-        || app_id == &AppId::from_identifier(b"org.nagi.calendar")
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_arch = "x86_64", feature = "m10-desktop")
+))]
+fn app_receives_system_locale_argument(app_id: &nagi_model::AppId) -> bool {
+    app_id == &nagi_model::AppId::from_identifier(b"org.nagi.files")
+        || app_id == &nagi_model::AppId::from_identifier(b"org.nagi.notes")
+        || app_id == &nagi_model::AppId::from_identifier(b"org.nagi.calendar")
 }
 
 /// Spawn a package through the existing Supervisor registry. The caller must
@@ -14447,6 +14451,7 @@ mod service_action_bridge_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nagi_model::AppId;
 
     #[test]
     fn normal_locale_aware_surface_apps_receive_system_locale_argument() {
