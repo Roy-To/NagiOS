@@ -7,13 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nagi_calendar_product::owner_channel::{
-    self as wire, CalendarOwnerReply, CalendarOwnerRequest, CalendarOwnerWriteOutcome,
-};
+use nagi_calendar_product::owner_channel as wire;
 use nagi_calendar_product::snapshot_session::LegacySnapshotProvider;
 use nagi_identity_session::SessionLeaseRevalidationHandle;
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
-use nagi_service_contract::MAX_SERVICE_PAYLOAD_BYTES;
 
 use crate::profile_volume_notes_owner::AuthorizedProfileSnapshot;
 
@@ -72,18 +69,7 @@ fn serve(
         if Instant::now() >= io.deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        let reply = match &request {
-            CalendarOwnerRequest::CreateInitial { bytes }
-            | CalendarOwnerRequest::Replace { bytes, .. }
-                if bytes.len() > MAX_SERVICE_PAYLOAD_BYTES =>
-            {
-                // Reject before CreateInitial can consume the durable claim.
-                CalendarOwnerReply::WriteOutcome {
-                    outcome: CalendarOwnerWriteOutcome::NotApplied,
-                }
-            }
-            _ => wire::dispatch_request(&mut *provider, request),
-        };
+        let reply = wire::dispatch_request(&mut *provider, request);
         drop(provider);
 
         // A lost Session or child after dispatch leaves the client with an
