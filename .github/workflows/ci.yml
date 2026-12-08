@@ -522,10 +522,11 @@ jobs:
           printf '%s\n' "$output"
           grep -F 'initial_frame_uses_desktop_assigned_correlation_id ... ok' <<< "$output"
       - name: Build release Linux Settings product executable
-        run: cargo +nightly-2025-08-01 build \
-          --manifest-path apps/nagi-settings/Cargo.toml --locked --release \
-          --target x86_64-unknown-linux-musl \
-          --features linux-settings-product --bin nagi-settings
+        run: |
+          cargo +nightly-2025-08-01 build \
+            --manifest-path apps/nagi-settings/Cargo.toml --locked --release \
+            --target x86_64-unknown-linux-musl \
+            --features linux-settings-product --bin nagi-settings
       - name: Build and verify the Linux product Identity READY executable
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/identity-ready-target"
