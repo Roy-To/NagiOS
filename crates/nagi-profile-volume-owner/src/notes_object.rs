@@ -443,7 +443,7 @@ fn create_temp_file(
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, PermissionsExt};
     use std::path::PathBuf;
 
     struct TestDirectory(PathBuf);
@@ -454,6 +454,11 @@ mod tests {
             let path =
                 std::env::temp_dir().join(format!("nagi-notes-object-{}-{id}", std::process::id()));
             fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
             Self(path)
         }
 
@@ -495,8 +500,6 @@ mod tests {
 
     #[test]
     fn legacy_raw_notes_index_reads_and_replaces_through_revisioned_envelope() {
-        use std::os::unix::fs::PermissionsExt;
-
         let directory = TestDirectory::new();
         let id = ObjectId(0xfeed);
         let budget = Duration::from_secs(3);
