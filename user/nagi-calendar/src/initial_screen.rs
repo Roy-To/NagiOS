@@ -6,9 +6,14 @@
 //! arrives through the existing trusted Desktop launch arguments; it is not
 //! part of the SurfaceReady wire contract.
 
+use nagi_calendar_canvas_adapter::{render_agenda, AgendaCanvas, AgendaCanvasRect};
+use nagi_calendar_core::agenda::AgendaViewModel;
+use nagi_calendar_core::day_view::DisplayPolicy;
+use nagi_calendar_core::model::{Event, EventId, Schedule};
+use nagi_calendar_core::time::{Date, DAY, SECOND};
 use nagi_desktop_surface_contract::SurfaceReady;
 use nagi_localization::{text, Locale};
-use nagi_ui::{color, ColorRole, ThemeMode};
+use nagi_ui::{color, Color, ColorRole, ThemeMode, TypeRole};
 
 #[path = "../../nagi-init/src/font_japanese_generated.rs"]
 mod generated_font;
@@ -71,6 +76,168 @@ pub(super) fn unavailable(ready: SurfaceReady, locale: Locale) -> InitialFrame {
         width,
         height,
         rgba8: canvas.rgba8,
+    }
+}
+
+pub(super) fn agenda(
+    ready: SurfaceReady,
+    locale: Locale,
+    day: Date,
+    clock_missing: bool,
+    rows: &[Event],
+    selected_event: Option<&EventId>,
+    policy: &DisplayPolicy,
+) -> InitialFrame {
+    let width = ready.max_width.min(DEFAULT_WIDTH);
+    let height = ready.max_height.min(DEFAULT_HEIGHT);
+    let mut canvas = Canvas::new(width, height);
+    canvas.fill(
+        0,
+        0,
+        i32::from(width),
+        i32::from(height),
+        rgba(ColorRole::Canvas),
+    );
+    canvas.text(
+        8,
+        8,
+        &format!(
+            "{} {:04}-{:02}-{:02}",
+            text(locale, "calendar.title"),
+            day.year(),
+            day.month(),
+            day.day()
+        ),
+        rgba(ColorRole::TextPrimary),
+    );
+    if clock_missing {
+        canvas.text(
+            8,
+            21,
+            text(locale, "calendar.clock_unavailable"),
+            rgba(ColorRole::TextSecondary),
+        );
+    }
+
+    if rows.is_empty() {
+        canvas.text(
+            12,
+            48,
+            text(locale, "calendar.empty"),
+            rgba(ColorRole::TextSecondary),
+        );
+    } else {
+        let mut agenda = AgendaViewModel::new(rows);
+        if let Some(event_id) = selected_event {
+            agenda.select_event(event_id);
+        }
+        let bounds = AgendaCanvasRect::new(
+            8,
+            32,
+            i32::from(width).saturating_sub(16),
+            i32::from(height).saturating_sub(40),
+        );
+        render_agenda(&mut canvas, bounds, &agenda, ThemeMode::Light, |schedule| {
+            schedule_label(schedule, day, policy, locale)
+        });
+    }
+
+    InitialFrame {
+        width,
+        height,
+        rgba8: canvas.rgba8,
+    }
+}
+
+pub(super) fn event_detail(
+    ready: SurfaceReady,
+    locale: Locale,
+    event: &Event,
+    day: Date,
+    policy: &DisplayPolicy,
+) -> InitialFrame {
+    let width = ready.max_width.min(DEFAULT_WIDTH);
+    let height = ready.max_height.min(DEFAULT_HEIGHT);
+    let mut canvas = Canvas::new(width, height);
+    canvas.fill(
+        0,
+        0,
+        i32::from(width),
+        i32::from(height),
+        rgba(ColorRole::Canvas),
+    );
+    canvas.text(
+        8,
+        8,
+        text(locale, "calendar.title"),
+        rgba(ColorRole::TextPrimary),
+    );
+    canvas.text(12, 34, &event.draft.title, rgba(ColorRole::TextPrimary));
+    canvas.text(
+        12,
+        58,
+        &schedule_label(&event.draft.schedule, day, policy, locale),
+        rgba(ColorRole::TextSecondary),
+    );
+    if !event.draft.location.is_empty() {
+        canvas.text(
+            12,
+            82,
+            &event.draft.location,
+            rgba(ColorRole::TextSecondary),
+        );
+    }
+    if !event.draft.description.is_empty() {
+        canvas.text(
+            12,
+            106,
+            &event.draft.description,
+            rgba(ColorRole::TextSecondary),
+        );
+    }
+    InitialFrame {
+        width,
+        height,
+        rgba8: canvas.rgba8,
+    }
+}
+
+fn schedule_label(
+    schedule: &Schedule,
+    selected_day: Date,
+    policy: &DisplayPolicy,
+    locale: Locale,
+) -> String {
+    if matches!(schedule, Schedule::AllDay { .. }) {
+        return text(locale, "calendar.all_day").to_owned();
+    }
+    let Ok(interval) = policy.display_interval(schedule) else {
+        return "—".to_owned();
+    };
+    let (Ok(start), Ok(end)) = (
+        policy.local_time(interval.start()),
+        policy.local_time(interval.end()),
+    ) else {
+        return "—".to_owned();
+    };
+    format!(
+        "{}–{}",
+        local_time_label(start, selected_day),
+        local_time_label(end, selected_day)
+    )
+}
+
+fn local_time_label(value: nagi_calendar_core::time::LocalDateTime, selected_day: Date) -> String {
+    let minute_of_day = value.naive_micros().rem_euclid(DAY) / (60 * SECOND);
+    let clock = format!("{:02}:{:02}", minute_of_day / 60, minute_of_day % 60);
+    if value.date() == selected_day {
+        clock
+    } else {
+        format!(
+            "{:02}-{:02} {clock}",
+            value.date().month(),
+            value.date().day()
+        )
     }
 }
 
@@ -138,6 +305,33 @@ impl Canvas {
     }
 }
 
+impl AgendaCanvas for Canvas {
+    fn fill_rect(&mut self, rect: AgendaCanvasRect, color: Color) {
+        self.fill(rect.x, rect.y, rect.width, rect.height, rgba_color(color));
+    }
+
+    fn frame_rect(&mut self, rect: AgendaCanvasRect, color: Color) {
+        self.frame(rect.x, rect.y, rect.width, rect.height, rgba_color(color));
+    }
+
+    fn text(&mut self, rect: AgendaCanvasRect, value: &str, color: Color, _role: TypeRole) {
+        if rect.width <= 0 || rect.height <= 0 {
+            return;
+        }
+        let mut clipped = String::new();
+        let mut used_width = 0i32;
+        for character in value.chars() {
+            let advance = i32::from(glyph(character).advance);
+            if used_width.saturating_add(advance) > rect.width {
+                break;
+            }
+            clipped.push(character);
+            used_width += advance;
+        }
+        Canvas::text(self, rect.x, rect.y, &clipped, rgba_color(color));
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Glyph {
     rows: [u16; 9],
@@ -181,6 +375,10 @@ fn glyph(character: char) -> Glyph {
 
 fn rgba(role: ColorRole) -> [u8; 4] {
     let color = color(ThemeMode::Light, role);
+    rgba_color(color)
+}
+
+fn rgba_color(color: Color) -> [u8; 4] {
     [color.red, color.green, color.blue, color.alpha]
 }
 

@@ -128,6 +128,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "nagi-calendar-canvas-adapter"
+version = "0.1.0"
+dependencies = [
+ "nagi-calendar-core",
+ "nagi-ui",
+]
+
+[[package]]
 name = "nagi-calendar-core"
 version = "0.2.0"
 dependencies = [
@@ -135,11 +143,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagi-calendar-input-adapter"
+version = "0.1.0"
+dependencies = [
+ "nagi-calendar-core",
+ "nagi-ui",
+]
+
+[[package]]
 name = "nagi-calendar-product"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "nagi-calendar-canvas-adapter",
  "nagi-calendar-core",
+ "nagi-calendar-input-adapter",
  "nagi-desktop-surface-contract",
  "nagi-localization",
  "nagi-package",

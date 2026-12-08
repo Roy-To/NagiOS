@@ -411,6 +411,7 @@ fn write_outcome_to_wire(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::product::CalendarProductRuntime;
     use crate::snapshot_session::CalendarSnapshotScope;
     use crate::snapshot_session::{CalendarEdit, CalendarSession};
     use nagi_calendar_core::model::{EventDraft, Interval, Schedule};
@@ -424,6 +425,7 @@ mod tests {
     struct MemoryProvider {
         snapshot: Option<Snapshot>,
         initialized: bool,
+        reads: usize,
         writes: usize,
         unknown: bool,
         unknown_replace_once: bool,
@@ -431,6 +433,7 @@ mod tests {
 
     impl CalendarSnapshotProvider for MemoryProvider {
         fn read_snapshot(&mut self) -> Result<Option<Snapshot>, SnapshotProviderError> {
+            self.reads += 1;
             Ok(self.snapshot.clone())
         }
 
@@ -561,6 +564,63 @@ mod tests {
         assert_eq!(snapshot.events.len(), 1);
         assert_eq!(snapshot.events[0].id.as_str(), "event_1");
         assert_eq!(saved.revision.get(), 2);
+    }
+
+    #[test]
+    fn product_runtime_installs_the_same_child_owner_channel_before_store_use() {
+        use nagi_desktop_surface_contract::{
+            SurfaceClientConfig, SurfaceOwnerBinding, SurfaceReady, SurfaceServer,
+        };
+
+        let (app_surface, desktop_surface) = UnixStream::pair().unwrap();
+        let ready = SurfaceReady {
+            surface_id: 31,
+            surface_generation: 9,
+            max_width: 800,
+            max_height: 600,
+        };
+        let owner = SurfaceOwnerBinding::new("calendar-session", 44, 5, 31, 9).unwrap();
+        let config = SurfaceClientConfig {
+            app_id: nagi_calendar_core::AppId::from_identifier(b"org.nagi.calendar"),
+            desktop_id: nagi_calendar_core::AppId::from_identifier(b"org.nagi.desktop"),
+            correlation_id: ready.correlation_id(),
+        };
+        let mut surface_server = SurfaceServer::new(desktop_surface, owner, config, ready).unwrap();
+        surface_server.initialize().unwrap();
+
+        let (owner_client_stream, mut owner_stream) = UnixStream::pair().unwrap();
+        let owner_thread = thread::spawn(move || {
+            let mut provider = MemoryProvider::default();
+            for _ in 0..4 {
+                let request = read_request(&mut owner_stream).unwrap();
+                let reply = dispatch_request(&mut provider, request);
+                write_reply(&mut owner_stream, &reply).unwrap();
+            }
+            provider
+        });
+
+        let mut runtime = CalendarProductRuntime::from_inherited_stream(app_surface).unwrap();
+        assert_eq!(runtime.surface_ready(), ready);
+        runtime
+            .install_owner_channel(CalendarOwnerClient::new(owner_client_stream))
+            .unwrap();
+        assert!(runtime.has_c1_provider());
+        runtime.refresh_session().unwrap();
+        assert!(runtime
+            .event_store()
+            .list(
+                &nagi_calendar_core::model::CalendarId::new("cal_1").unwrap(),
+                10
+            )
+            .unwrap()
+            .is_empty());
+
+        let provider = owner_thread.join().unwrap();
+        assert_eq!(provider.reads, 3);
+        assert_eq!(provider.writes, 1);
+        assert!(provider.initialized);
+        drop(runtime);
+        drop(surface_server);
     }
 
     #[test]
