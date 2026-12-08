@@ -561,6 +561,9 @@ impl CalendarProductRuntime {
                     }
                 }
             })();
+            // A full queue can block the input thread in send even after
+            // its surface socket is shut down.
+            drop(input_events);
             let _ = cancel.cancel();
             result
         })
