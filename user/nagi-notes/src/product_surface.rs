@@ -89,6 +89,7 @@ enum ProductInputOutcome {
 enum ProductStorageState {
     Unavailable,
     Empty,
+    NewDraft,
     Ready,
 }
 
@@ -99,6 +100,7 @@ struct NotesProductView {
     selected_index: usize,
     selected_document: Option<NoteDocument>,
     storage_state: ProductStorageState,
+    new_note_draft: bool,
     title_draft: Option<String>,
     body_draft: Option<(ObjectId, String)>,
     save_rejected: bool,
@@ -113,6 +115,7 @@ impl NotesProductView {
             selected_index: 0,
             selected_document: None,
             storage_state: ProductStorageState::Unavailable,
+            new_note_draft: false,
             title_draft: None,
             body_draft: None,
             save_rejected: false,
@@ -128,6 +131,7 @@ impl NotesProductView {
 
     fn reload_notes(&mut self) {
         self.selected_document = None;
+        self.new_note_draft = false;
         self.title_draft = None;
         self.body_draft = None;
         self.save_rejected = false;
@@ -155,6 +159,7 @@ impl NotesProductView {
 
     fn load_selected_revision(&mut self) {
         self.selected_document = None;
+        self.new_note_draft = false;
         self.body_draft = None;
         let Some(summary) = self.notes.get(self.selected_index).cloned() else {
             self.storage_state = ProductStorageState::Empty;
@@ -211,6 +216,9 @@ impl NotesProductView {
             INPUT_KEY_DOWN => self.move_selection(1),
             INPUT_KEY_TAB => self.begin_body_edit(),
             INPUT_KEY_ENTER => {
+                if self.storage_state == ProductStorageState::Empty && self.store.is_some() {
+                    return self.begin_new_note();
+                }
                 if self.storage_state == ProductStorageState::Ready
                     && self.selected_document.is_some()
                     && self.store.is_some()
@@ -231,6 +239,11 @@ impl NotesProductView {
         match code {
             INPUT_KEY_ESCAPE => {
                 self.title_draft = None;
+                if self.new_note_draft {
+                    self.selected_document = None;
+                    self.storage_state = ProductStorageState::Empty;
+                    self.new_note_draft = false;
+                }
                 self.save_rejected = false;
                 ProductInputOutcome::Refresh
             }
@@ -266,7 +279,10 @@ impl NotesProductView {
     }
 
     fn begin_body_edit(&mut self) -> ProductInputOutcome {
-        if self.storage_state != ProductStorageState::Ready || self.store.is_none() {
+        if self.storage_state != ProductStorageState::Ready {
+            return ProductInputOutcome::Unchanged;
+        }
+        if self.store.is_none() {
             self.save_rejected = true;
             return ProductInputOutcome::SaveRejected;
         }
@@ -281,6 +297,38 @@ impl NotesProductView {
             return ProductInputOutcome::Unchanged;
         };
         self.body_draft = Some((block_id, text));
+        self.save_rejected = false;
+        ProductInputOutcome::Refresh
+    }
+
+    fn begin_new_note(&mut self) -> ProductInputOutcome {
+        if self.storage_state != ProductStorageState::Empty || self.store.is_none() {
+            return ProductInputOutcome::Unchanged;
+        }
+        let Some(note_id) = next_product_object_id() else {
+            self.save_rejected = true;
+            return ProductInputOutcome::SaveRejected;
+        };
+        let Some(block_id) = next_product_object_id() else {
+            self.save_rejected = true;
+            return ProductInputOutcome::SaveRejected;
+        };
+        if note_id.0 == 0 || block_id.0 == 0 || note_id == block_id {
+            self.save_rejected = true;
+            return ProductInputOutcome::SaveRejected;
+        }
+
+        let mut note = NoteDocument::new(note_id, "", SystemClock.now());
+        note.blocks.push(crate::Block::new(
+            block_id,
+            BlockKind::Paragraph(String::new()),
+        ));
+        self.selected_document = Some(note);
+        self.selected_index = 0;
+        self.storage_state = ProductStorageState::NewDraft;
+        self.new_note_draft = true;
+        self.title_draft = Some(String::new());
+        self.body_draft = None;
         self.save_rejected = false;
         ProductInputOutcome::Refresh
     }
@@ -397,6 +445,10 @@ impl NotesProductView {
         current: &NoteDocument,
         mut candidate: NoteDocument,
     ) -> Option<()> {
+        let is_listed = self.notes.iter().any(|summary| summary.id == current.id);
+        if !is_listed && !(self.new_note_draft && current.revision == 0) {
+            return None;
+        }
         let next_revision = current.revision.checked_add(1)?;
         let now = SystemClock.now();
         candidate.updated_at.0 = now.0.max(candidate.updated_at.0);
@@ -420,6 +472,20 @@ impl NotesProductView {
             summary.title = saved.title.clone();
             summary.updated_at = saved.updated_at;
             summary.revision = saved.revision;
+        } else {
+            if !self.new_note_draft || current.revision != 0 {
+                return None;
+            }
+            self.notes.push(NoteSummary {
+                id: saved.id,
+                title: saved.title.clone(),
+                updated_at: saved.updated_at,
+                revision: saved.revision,
+                workspace_id: saved.workspace_id,
+                workspace_ids: saved.workspace_ids.clone(),
+                tags: saved.tags.clone(),
+                deleted: saved.deleted,
+            });
         }
         self.notes.sort_by(|left, right| {
             right
@@ -433,6 +499,8 @@ impl NotesProductView {
             .position(|summary| summary.id == saved.id)
             .unwrap_or(self.selected_index);
         self.selected_document = Some(saved);
+        self.new_note_draft = false;
+        self.storage_state = ProductStorageState::Ready;
         Some(())
     }
 
@@ -540,6 +608,9 @@ impl NotesProductCanvas {
                     ("product.storage_notice", "product.storage_detail")
                 }
                 ProductStorageState::Empty => ("product.empty_notice", "product.empty_detail"),
+                ProductStorageState::NewDraft => {
+                    ("product.editing_notice", "product.editing_detail")
+                }
                 ProductStorageState::Ready
                     if view.title_draft.is_some() || view.body_draft.is_some() =>
                 {
@@ -576,13 +647,17 @@ impl NotesProductCanvas {
                     1,
                     rgba(color(LIGHT_THEME, ColorRole::TextPrimary)),
                 );
-                let position = format!(
-                    "{} {}/{} r{}",
-                    view.localizer.text("product.note_position"),
-                    view.selected_index + 1,
-                    view.notes.len(),
-                    note.revision
-                );
+                let position = if view.new_note_draft {
+                    view.localizer.text("product.new_note_position").to_owned()
+                } else {
+                    format!(
+                        "{} {}/{} r{}",
+                        view.localizer.text("product.note_position"),
+                        view.selected_index + 1,
+                        view.notes.len(),
+                        note.revision
+                    )
+                };
                 self.draw_text(
                     line_x,
                     first_y + 62,
@@ -618,6 +693,8 @@ impl NotesProductCanvas {
                 view.localizer
                     .text(if view.title_draft.is_some() || view.body_draft.is_some() {
                         "product.editing_hint"
+                    } else if view.storage_state == ProductStorageState::Empty {
+                        "product.empty_hint"
                     } else {
                         "product.selection_hint"
                     }),
@@ -775,6 +852,45 @@ fn displayed_body(note: &NoteDocument, draft: Option<&(ObjectId, String)>) -> St
         }
     }
     preview.search_text()
+}
+
+#[cfg(all(not(test), target_os = "linux", feature = "linux-product"))]
+fn next_product_object_id() -> Option<ObjectId> {
+    let mut bytes = [0_u8; 8];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        // SAFETY: the buffer is writable for `bytes.len() - filled` bytes and
+        // the syscall receives that exact remaining length.
+        let result = unsafe {
+            libc::getrandom(bytes[filled..].as_mut_ptr().cast(), bytes.len() - filled, 0)
+        };
+        if result < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        if result == 0 {
+            return None;
+        }
+        filled += result as usize;
+    }
+    let value = u64::from_ne_bytes(bytes);
+    (value != 0).then_some(ObjectId(value))
+}
+
+#[cfg(test)]
+fn next_product_object_id() -> Option<ObjectId> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    Some(ObjectId(
+        0x4e41_4749_0000_0000 | NEXT_ID.fetch_add(1, Ordering::Relaxed),
+    ))
+}
+
+#[cfg(all(not(test), not(all(target_os = "linux", feature = "linux-product"))))]
+fn next_product_object_id() -> Option<ObjectId> {
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -1068,7 +1184,9 @@ mod tests {
             "保存先は未接続です",
             "ノートは保存できません",
             "保存済みノートはありません",
-            "新規ノート作成なし",
+            "Enter: 新規ノート作成  a-z 0-9",
+            "Enter: 新規ノート",
+            "新規ノート編集中",
             "保存済みノート",
             "Enter: タイトル編集  Tab: 本文編集",
             "タイトル編集中",
@@ -1079,7 +1197,7 @@ mod tests {
             "本文編集中",
             "Enter: 保存 Backspace: 削除 Esc: 取消",
             "Esc: キャンセル",
-            "保存未確認 入力保持",
+            "保存未確認 入力は画面に保持",
             "Esc: 閉じる",
         ] {
             let missing = text
@@ -1283,6 +1401,79 @@ mod tests {
         let persisted = store.inner.load(initial.id).unwrap().unwrap();
         assert_eq!(persisted.revision, initial.revision + 1);
         assert_eq!(persisted.search_text(), "existing bodya");
+    }
+
+    #[test]
+    fn product_creates_a_note_then_saves_alphanumeric_title_and_body() {
+        let store = Arc::new(CountingNoteStore {
+            inner: InMemoryNoteStore::new(),
+            commits: AtomicUsize::new(0),
+            revision_reads: Mutex::new(Vec::new()),
+            fail_list: false,
+            failed_revision_reads: Mutex::new(Vec::new()),
+            wrong_revision_responses: Mutex::new(Vec::new()),
+        });
+        let store_trait: Arc<dyn NoteStore> = store.clone();
+        let mut view = NotesProductView::with_store(Locale::EnUs, store_trait);
+        assert_eq!(view.storage_state, ProductStorageState::Empty);
+
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_ENTER, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(view.storage_state, ProductStorageState::NewDraft);
+        assert!(view.notes.is_empty());
+        assert_eq!(view.title_draft.as_deref(), Some(""));
+        assert_eq!(
+            view.apply_input(key(30, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_ESCAPE, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(view.storage_state, ProductStorageState::Empty);
+        assert!(view.notes.is_empty());
+        assert_eq!(store.commits.load(Ordering::SeqCst), 0);
+
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_ENTER, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(
+            view.apply_input(key(30, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_ENTER, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(view.storage_state, ProductStorageState::Ready);
+        assert_eq!(store.commits.load(Ordering::SeqCst), 1);
+        assert_eq!(view.notes.len(), 1);
+        let saved = view.selected_document.as_ref().unwrap();
+        let saved_id = saved.id;
+        assert_eq!(saved.title, "a");
+        assert_eq!(saved.revision, 1);
+        assert_eq!(saved.search_text(), "");
+
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_TAB, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(
+            view.apply_input(key(31, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_ENTER, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(store.commits.load(Ordering::SeqCst), 2);
+        let saved = store.inner.load(saved_id).unwrap().unwrap();
+        assert_eq!(saved.title, "a");
+        assert_eq!(saved.search_text(), "s");
+        assert_eq!(saved.revision, 2);
     }
 
     #[test]
