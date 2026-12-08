@@ -144,13 +144,25 @@ impl NotesActionPolicy for SelectivePolicy {
 struct FailingOnceStore {
     inner: InMemoryNoteStore,
     failures: AtomicUsize,
+    commit_attempts: AtomicUsize,
+    fail_after_apply: bool,
 }
 
 impl FailingOnceStore {
     fn new() -> Self {
+        Self::with_failure_mode(false)
+    }
+
+    fn after_apply_once() -> Self {
+        Self::with_failure_mode(true)
+    }
+
+    fn with_failure_mode(fail_after_apply: bool) -> Self {
         Self {
             inner: InMemoryNoteStore::new(),
             failures: AtomicUsize::new(1),
+            commit_attempts: AtomicUsize::new(0),
+            fail_after_apply,
         }
     }
 }
@@ -177,16 +189,22 @@ impl NoteStore for FailingOnceStore {
         note: &NoteDocument,
         expected_revision: u64,
     ) -> Result<NoteDocument, StoreError> {
-        if self
+        self.commit_attempts.fetch_add(1, Ordering::SeqCst);
+        let should_fail = self
             .failures
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
                 remaining.checked_sub(1)
             })
-            .is_ok()
-        {
+            .is_ok();
+        if should_fail && !self.fail_after_apply {
             return Err(StoreError::Io("injected one-time write failure".to_owned()));
         }
-        self.inner.commit(note, expected_revision)
+        let saved = self.inner.commit(note, expected_revision)?;
+        if should_fail {
+            // The effect applied, but the caller cannot know whether it did.
+            return Err(StoreError::Io("write outcome unknown".to_owned()));
+        }
+        Ok(saved)
     }
 }
 
@@ -350,6 +368,44 @@ fn failed_save_keeps_dirty_content_and_retry_persists_it() {
     assert_eq!(saved.revision, 1);
     assert!(!session.is_dirty());
     assert_eq!(saved.title, "retry me");
+}
+
+#[test]
+fn unknown_commit_result_keeps_draft_dirty_without_automatic_retry() {
+    let store = Arc::new(FailingOnceStore::after_apply_once());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let session = app.create_note("unknown commit result").unwrap();
+    let id = session.note().id;
+
+    assert!(session.flush().is_err());
+    assert!(session.is_dirty());
+    assert!(matches!(
+        session.status(),
+        nagi_notes::SaveStatus::Failed(error)
+            if error.source == StoreError::Io("write outcome unknown".to_owned())
+    ));
+    assert_eq!(session.note().title, "unknown commit result");
+    assert_eq!(session.note().revision, 0);
+
+    let applied = store
+        .load(id)
+        .unwrap()
+        .expect("commit applied before reply loss");
+    assert_eq!(applied.revision, 1);
+    assert_eq!(applied.title, "unknown commit result");
+    assert_eq!(store.commit_attempts.load(Ordering::SeqCst), 1);
+
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(store.commit_attempts.load(Ordering::SeqCst), 1);
+    assert!(session.is_dirty());
+    assert!(matches!(
+        session.status(),
+        nagi_notes::SaveStatus::Failed(_)
+    ));
 }
 
 #[test]
