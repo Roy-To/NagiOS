@@ -79,7 +79,7 @@ future architecture, not a completed 0.1 feature.
 
 | Area | Current evidence | Scope and limits |
 | --- | --- | --- |
-| Minagi PID 1 on Linux | [PR #163](https://github.com/Roy-To/NagiOS/pull/163) passed development-image acceptance on QEMU: signed boot inputs, service lifecycle and recovery after abnormal exit, and an aggregate READY signal. | Development image only. Release builds of PID 1 do not yet include the login, Data and Notes paths. There is no verified boot chain yet. |
+| Minagi PID 1 on Linux | Historical record: [PR #163](https://github.com/Roy-To/NagiOS/pull/163) passed development-image acceptance on QEMU at the time, covering signed boot inputs, service lifecycle and recovery after abnormal exit, and an aggregate READY signal. | This result is specific to the development image and does not establish acceptance of the current release image. |
 | Identity and sessions | Owner registration, login with rejection of a wrong password, logout, owner-path revocation, and recovery after the Identity service is killed passed on the same image. | Revocation by a different authority is not implemented. |
 | Notes and persistent Data | Notes saved, reopened after reboot, and matched byte-for-byte on a writable Data disk; the System disk rejected writes. | Notes is the only first-party app on the Linux image so far. |
 | Responsiveness | Median key-to-present latency of about 41–43 ms on an 8 GiB / 4 vCPU TCG guest (target: 50 ms, DEC-116). | Measured on a debug-profile PID 1. |

@@ -235,7 +235,3 @@ The MPL-2.0 source grant is defined by [`LICENSE_SCOPE.md`](LICENSE_SCOPE.md);
 it does not relicense Linux, firmware, or other third-party components. This
 notice grants no additional rights and does not certify a complete image for
 redistribution.
-
-The license for Minagi itself has not been selected. Nothing in this file
-grants a license for Minagi or permission to redistribute a third-party
-component beyond its own applicable terms.
