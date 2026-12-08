@@ -266,7 +266,7 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 | DEC-106 | [Device Manager：内部責務分離と統合UI](DEC-106-device-manager-local-remote-unified-ui.md) | CONFIRMED（方式B：周辺機器・Nagi端末管理の内部責務分離、Settings／Devices UI統合、Linux機器基盤の活用）／PROVISIONAL（stack・機器・実装版） | 2026-11-16 |
 | DEC-107 | [Network Devices：Ethernet／Wi-Fiを基本、Bluetoothを段階対応](DEC-107-network-devices-ethernet-wifi-bluetooth-staged.md) | CONFIRMED（方式B：Ethernet・Wi-Fiを基本機能、Bluetooth段階対応）／PROVISIONAL（chipset・無線stack・適用版） | 2026-11-16 |
 | DEC-108 | [Display／GPU：Nagi独自Shell＋OSS描画基盤](DEC-108-display-gpu-nagi-shell-oss-graphics.md) | CONFIRMED（B改良案：Nagi独自のHome／Desktop・Workspace・端末適応UI、Linux／OSS描画基盤の活用、DEC-127のVello採用方針、Wayland／Smithay条件付き採用・独立した操作体系）／PROVISIONAL（具体protocol・依存・その他基盤・対象機器・版・受入） | 2026-11-25 |
-| DEC-109 | [Input System：Linux入力基盤＋共通Nagi Input Service](DEC-109-input-system-cross-device-linux-foundation.md) | CONFIRMED（方式B、通常入力方針、Calendar 0.1の英数字入力とLogin共通対応）／PROVISIONAL（一般stack・IME／focus契約・機器・版・受入） | 2026-12-08 |
+| DEC-109 | [Input System：Linux入力基盤＋共通Nagi Input Service](DEC-109-input-system-cross-device-linux-foundation.md) | CONFIRMED（方式B、通常入力方針、Calendar・Notes 0.1の英数字入力とLogin共通対応）／PROVISIONAL（一般stack・IME／focus契約・機器・版・受入） | 2026-12-08 |
 | DEC-110 | [Audio System：OSS音声基盤＋Nagi Audio Serviceと計測に基づく部分最適化](DEC-110-audio-system-oss-nagi-service-measured-optimization.md) | CONFIRMED（条件付きB：Linux／OSS音声基盤再利用、Nagi独自管理、低遅延・省メモリ・省電力の実機測定・不足箇所の個別対応、ALSA／PipeWire採用・交換可能な音声AI・Nagi Voice優先評価方針）／PROVISIONAL（具体構成・個別モデル・機器・測定値・版・受入） | 2026-11-25 |
 | DEC-111 | [50項目のImplementation Readiness棚卸しと条件付き判断](DEC-111-implementation-readiness-triage.md) | CONFIRMED（実装を妨げる未決判断だけ必要時に先行する運用）／REVIEW NOTE・PROVISIONAL（23／5／8／14の一次分類・順序） | 2026-11-17 |
 | DEC-112 | [Linux開発イメージのIdentityサービスとREADY](DEC-112-development-identity-service-readiness.md) | CONFIRMED（Task24開発イメージで独立必須Identityと実READY、Data／NotesはPID 1内、独立Dataは別レーンで並行）／PROVISIONAL（製品全体の構成・接続仕様の詳細） | 2026-11-19 |
@@ -662,3 +662,7 @@ DEC-050の索引・概要を更新し、[実設定と検証の運用記録](../d
 [DEC-108](DEC-108-display-gpu-nagi-shell-oss-graphics.md)・[DEC-109](DEC-109-input-system-cross-device-linux-foundation.md)追補: Linux 0.1のDesktop／アプリ間表示は型付きNIPC v1のサイズ制限付きframe copy、通常入力はC1 Session・C3 process generation・surface generationに結び付くフォーカス中surfaceへの配送とする。秘密入力は既存C1経路に留める。Wayland／Smithayのsurface/input transportはLinux 0.2。個別payload・実装・runtime接続・Release／guest受入は別途検証し、決定だけで合格とはしない。
 
 [DEC-109](DEC-109-input-system-cross-device-linux-foundation.md)追補（2026-12-08）: Calendar 0.1の新規作成・編集入力を英数字に限定し、既存Login共通キー対応を使う。Unicode／IME入力は0.2で扱い、一般の入力wireや認可境界は変更しない。
+
+## 2026-12-08 — Notes 0.1 英数字入力
+
+[DEC-109](DEC-109-input-system-cross-device-linux-foundation.md)追補: Notes Linux 0.1の通常入力は共有Login物理キー対応表からASCII小文字 `a-z` と数字 `0-9` を受け取り、IME・Unicode文字入力は扱わない。物理キーevent wire、C1 Session、C3 child/storage channel、認可境界は変更しない。製品ゲストでの受入は別途検証する。

@@ -4,17 +4,24 @@
 
 use std::{io, os::unix::net::UnixStream, sync::Arc};
 
+#[cfg(not(target_os = "linux"))]
+use self::product_key_alphanumeric as key_alphanumeric;
+#[cfg(target_os = "linux")]
+use libnagi::{keyboard::key_alphanumeric, login::INPUT_KEY_BACKSPACE};
+#[cfg(not(target_os = "linux"))]
+const INPUT_KEY_BACKSPACE: u16 = 14;
 use nagi_abi::{INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_UP};
 use nagi_desktop_surface_contract::{SurfaceInputEvent, SurfaceInputKind, MAX_FRAME_BYTES};
 use nagi_ui::{color, ColorRole, ThemeMode, TypeRole};
 
 use crate::{
     surface::{NotesRgbaFrame, NotesSurfaceAdapter, NotesSurfaceError},
-    Locale, Localizer, NoteDocument, NoteStore, NoteSummary,
+    Clock, Locale, Localizer, NoteDocument, NoteStore, NoteSummary, SystemClock,
 };
 
 const DEFAULT_WIDTH: u16 = 640;
 const DEFAULT_HEIGHT: u16 = 480;
+const MAX_TITLE_INPUT_BYTES: usize = 128;
 const LIGHT_THEME: ThemeMode = ThemeMode::Light;
 
 /// Runs the product-only Notes surface over the C3-inherited Desktop channel.
@@ -90,6 +97,7 @@ struct NotesProductView {
     selected_index: usize,
     selected_document: Option<NoteDocument>,
     storage_state: ProductStorageState,
+    title_draft: Option<String>,
     save_rejected: bool,
 }
 
@@ -102,6 +110,7 @@ impl NotesProductView {
             selected_index: 0,
             selected_document: None,
             storage_state: ProductStorageState::Unavailable,
+            title_draft: None,
             save_rejected: false,
         }
     }
@@ -158,7 +167,10 @@ impl NotesProductView {
     }
 
     fn move_selection(&mut self, direction: isize) -> ProductInputOutcome {
-        if self.storage_state != ProductStorageState::Ready || self.notes.len() < 2 {
+        if self.title_draft.is_some()
+            || self.storage_state != ProductStorageState::Ready
+            || self.notes.len() < 2
+        {
             return ProductInputOutcome::Unchanged;
         }
         let count = self.notes.len();
@@ -173,25 +185,136 @@ impl NotesProductView {
     }
 
     fn apply_input(&mut self, event: SurfaceInputEvent) -> ProductInputOutcome {
-        let SurfaceInputKind::Key {
-            code,
-            pressed: true,
-        } = event.kind
-        else {
+        let SurfaceInputKind::Key { code, pressed } = event.kind else {
             return ProductInputOutcome::Unchanged;
         };
+        if !pressed {
+            return ProductInputOutcome::Unchanged;
+        }
+        if self.title_draft.is_some() {
+            return self.apply_title_input(code);
+        }
         match code {
             INPUT_KEY_ESCAPE => ProductInputOutcome::Close,
             INPUT_KEY_UP => self.move_selection(-1),
             INPUT_KEY_DOWN => self.move_selection(1),
             INPUT_KEY_ENTER => {
-                // Text/IME input is not part of the current Surface contract,
-                // so this read-only product view cannot produce a save candidate.
-                self.save_rejected = true;
-                ProductInputOutcome::SaveRejected
+                if self.storage_state == ProductStorageState::Ready
+                    && self.selected_document.is_some()
+                    && self.store.is_some()
+                {
+                    self.title_draft = Some(String::new());
+                    self.save_rejected = false;
+                    ProductInputOutcome::Refresh
+                } else {
+                    self.save_rejected = true;
+                    ProductInputOutcome::SaveRejected
+                }
             }
             _ => ProductInputOutcome::Unchanged,
         }
+    }
+
+    fn apply_title_input(&mut self, code: u16) -> ProductInputOutcome {
+        match code {
+            INPUT_KEY_ESCAPE => {
+                self.title_draft = None;
+                self.save_rejected = false;
+                ProductInputOutcome::Refresh
+            }
+            INPUT_KEY_ENTER => self.commit_title_draft(),
+            INPUT_KEY_BACKSPACE => {
+                let changed = self
+                    .title_draft
+                    .as_mut()
+                    .is_some_and(|draft| draft.pop().is_some());
+                if changed {
+                    self.save_rejected = false;
+                    ProductInputOutcome::Refresh
+                } else {
+                    ProductInputOutcome::Unchanged
+                }
+            }
+            _ => {
+                let Some(character) = key_alphanumeric(code) else {
+                    return ProductInputOutcome::Unchanged;
+                };
+                let Some(draft) = self.title_draft.as_mut() else {
+                    return ProductInputOutcome::Unchanged;
+                };
+                if draft.len() >= MAX_TITLE_INPUT_BYTES {
+                    self.save_rejected = true;
+                    return ProductInputOutcome::SaveRejected;
+                }
+                draft.push(character as char);
+                self.save_rejected = false;
+                ProductInputOutcome::Refresh
+            }
+        }
+    }
+
+    fn commit_title_draft(&mut self) -> ProductInputOutcome {
+        let Some(title) = self.title_draft.clone() else {
+            return ProductInputOutcome::Unchanged;
+        };
+        let Some(current) = self.selected_document.clone() else {
+            self.save_rejected = true;
+            return ProductInputOutcome::SaveRejected;
+        };
+        let Some(store) = self.store.clone() else {
+            self.save_rejected = true;
+            return ProductInputOutcome::SaveRejected;
+        };
+        if title.is_empty() {
+            self.save_rejected = true;
+            return ProductInputOutcome::SaveRejected;
+        }
+        let Some(next_revision) = current.revision.checked_add(1) else {
+            self.save_rejected = true;
+            return ProductInputOutcome::SaveRejected;
+        };
+
+        let mut candidate = current.clone();
+        candidate.title = title;
+        let now = SystemClock.now();
+        candidate.updated_at.0 = now.0.max(candidate.updated_at.0);
+        let mut expected_readback = candidate.clone();
+        expected_readback.revision = next_revision;
+
+        let saved = match store.commit(&candidate, current.revision) {
+            Ok(saved) if saved == expected_readback => saved,
+            Ok(_) | Err(_) => match store.load(candidate.id) {
+                Ok(Some(readback)) if readback == expected_readback => readback,
+                _ => {
+                    // A failed commit response may follow a durable write.
+                    // Read the same ObjectId once; retain the draft if the
+                    // exact next revision cannot be confirmed.
+                    self.save_rejected = true;
+                    return ProductInputOutcome::SaveRejected;
+                }
+            },
+        };
+
+        if let Some(summary) = self.notes.iter_mut().find(|summary| summary.id == saved.id) {
+            summary.title = saved.title.clone();
+            summary.updated_at = saved.updated_at;
+            summary.revision = saved.revision;
+        }
+        self.notes.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| left.id.0.cmp(&right.id.0))
+        });
+        self.selected_index = self
+            .notes
+            .iter()
+            .position(|summary| summary.id == saved.id)
+            .unwrap_or(self.selected_index);
+        self.selected_document = Some(saved);
+        self.title_draft = None;
+        self.save_rejected = false;
+        ProductInputOutcome::Refresh
     }
 
     fn render_and_present(
@@ -209,6 +332,23 @@ impl NotesProductView {
             .map(|_| ())
             .map_err(surface_error)
     }
+}
+
+#[cfg(all(not(target_os = "linux"), test))]
+fn product_key_alphanumeric(code: u16) -> Option<u8> {
+    // The host surface fixture uses a small physical-key sample. Linux
+    // production consumes libnagi's shared Login map directly.
+    match code {
+        30 => Some(b'a'),
+        31 => Some(b's'),
+        2 => Some(b'1'),
+        _ => None,
+    }
+}
+
+#[cfg(all(not(target_os = "linux"), not(test)))]
+fn product_key_alphanumeric(_code: u16) -> Option<u8> {
+    None
 }
 
 struct NotesProductCanvas {
@@ -281,6 +421,9 @@ impl NotesProductCanvas {
                     ("product.storage_notice", "product.storage_detail")
                 }
                 ProductStorageState::Empty => ("product.empty_notice", "product.empty_detail"),
+                ProductStorageState::Ready if view.title_draft.is_some() => {
+                    ("product.editing_notice", "product.editing_detail")
+                }
                 ProductStorageState::Ready => {
                     ("product.read_only_notice", "product.read_only_detail")
                 }
@@ -304,7 +447,7 @@ impl NotesProductCanvas {
                 self.draw_text(
                     line_x,
                     first_y + 42,
-                    &note.title,
+                    view.title_draft.as_deref().unwrap_or(&note.title),
                     1,
                     rgba(color(LIGHT_THEME, ColorRole::TextPrimary)),
                 );
@@ -347,21 +490,33 @@ impl NotesProductCanvas {
             self.draw_text(
                 line_x,
                 footer_y,
-                view.localizer.text("product.selection_hint"),
+                view.localizer.text(if view.title_draft.is_some() {
+                    "product.editing_hint"
+                } else {
+                    "product.selection_hint"
+                }),
                 1,
                 rgba(color(LIGHT_THEME, ColorRole::TextDisabled)),
             );
             self.draw_text(
                 line_x,
                 footer_y + 16,
-                view.localizer.text("product.save_hint"),
+                view.localizer.text(if view.title_draft.is_some() {
+                    "product.editing_save_hint"
+                } else {
+                    "product.save_hint"
+                }),
                 1,
                 rgba(color(LIGHT_THEME, ColorRole::TextSecondary)),
             );
             self.draw_text(
                 line_x,
                 footer_y + 32,
-                view.localizer.text("product.close_hint"),
+                view.localizer.text(if view.title_draft.is_some() {
+                    "product.cancel_hint"
+                } else {
+                    "product.close_hint"
+                }),
                 1,
                 rgba(color(LIGHT_THEME, ColorRole::TextSecondary)),
             );
@@ -660,6 +815,14 @@ mod tests {
     }
 
     #[test]
+    fn product_key_mapping_accepts_ascii_alphanumeric_only() {
+        assert_eq!(super::key_alphanumeric(30), Some(b'a'));
+        assert_eq!(super::key_alphanumeric(2), Some(b'1'));
+        assert_eq!(super::key_alphanumeric(12), None);
+        assert_eq!(super::key_alphanumeric(42), None);
+    }
+
+    #[test]
     fn product_ascii_glyphs_use_shared_app_small_font() {
         for character in "Nagi Notes".chars() {
             let byte = character as u8;
@@ -726,18 +889,26 @@ mod tests {
             "保存先は未接続です",
             "ノートは保存できません",
             "保存済みノートはありません",
-            "テキスト入力が利用可能になると作成できます",
-            "保存済みノートの表示",
-            "Surfaceではテキスト編集できません",
-            "Up/Down: ノートを選択",
-            "保存を拒否しました テキスト編集は利用できません",
+            "新規ノート作成なし",
+            "保存済みノート",
+            "Enter: 選択中タイトル編集",
+            "タイトル編集中",
+            "入力 a-z 0-9",
+            "Up/Down: ノート選択",
+            "入力 a-z 0-9",
+            "Enter: タイトル編集",
+            "Enter: 保存 Backspace: 削除",
+            "Esc: キャンセル",
+            "保存未確認 入力保持",
             "Esc: 閉じる",
         ] {
+            let missing = text
+                .chars()
+                .filter(|character| !character.is_ascii())
+                .find(|character| lookup_glyph(*character).is_none());
             assert!(
-                text.chars()
-                    .filter(|character| !character.is_ascii())
-                    .all(|character| lookup_glyph(character).is_some()),
-                "missing Japanese glyph in {text}"
+                missing.is_none(),
+                "missing Japanese glyph {missing:?} in {text}"
             );
         }
         assert!(canvas
@@ -747,7 +918,7 @@ mod tests {
     }
 
     #[test]
-    fn product_reads_selected_exact_revision_and_never_commits_without_text_input() {
+    fn product_reads_selected_exact_revision_and_cancels_uncommitted_title_edit() {
         let seed = InMemoryNoteStore::new();
         let first = NoteDocument::new(ObjectId(0x10), "Older title", Timestamp(1));
         let first = seed.commit(&first, 0).unwrap();
@@ -807,8 +978,19 @@ mod tests {
 
         assert_eq!(
             view.apply_input(key(INPUT_KEY_ENTER, true)),
-            ProductInputOutcome::SaveRejected
+            ProductInputOutcome::Refresh
         );
+        assert_eq!(view.title_draft.as_deref(), Some(""));
+        assert_eq!(
+            view.apply_input(key(30, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(view.title_draft.as_deref(), Some("a"));
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_ESCAPE, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert!(view.title_draft.is_none());
         assert_eq!(store.commits.load(Ordering::SeqCst), 0);
     }
 
@@ -963,7 +1145,19 @@ mod tests {
     }
 
     #[test]
-    fn product_session_presents_on_assigned_surface_rejects_save_and_closes() {
+    fn product_session_edits_and_saves_selected_title_on_assigned_surface() {
+        let seed = InMemoryNoteStore::new();
+        let initial = NoteDocument::new(ObjectId(0x90), "Old title", Timestamp(1));
+        let initial = seed.commit(&initial, 0).unwrap();
+        let store = Arc::new(CountingNoteStore {
+            inner: seed,
+            commits: AtomicUsize::new(0),
+            revision_reads: Mutex::new(Vec::new()),
+            fail_list: false,
+            failed_revision_reads: Mutex::new(Vec::new()),
+            wrong_revision_responses: Mutex::new(Vec::new()),
+        });
+
         let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
         let assignment = SurfaceReady {
             surface_id: 3,
@@ -988,9 +1182,17 @@ mod tests {
         server.initialize().unwrap();
         server.focus(1).unwrap();
 
-        let client =
-            thread::spawn(move || super::run_product_surface_session(app_stream, Locale::JaJp));
+        let client_store: Arc<dyn NoteStore> = store.clone();
+        let client = thread::spawn(move || {
+            super::run_product_surface_session_with_store(
+                app_stream,
+                Locale::JaJp,
+                Some(client_store),
+            )
+        });
         let initial_frame = next_committed_frame(&mut server);
+
+        // Enter starts a draft. Letters are not committed until Enter saves.
         assert!(server
             .dispatch_input(
                 InputSecurityMode::Ordinary,
@@ -1000,8 +1202,34 @@ mod tests {
                 },
             )
             .unwrap());
-        let rejected_save_frame = next_committed_frame(&mut server);
-        assert_ne!(rejected_save_frame, initial_frame);
+        let editing_frame = next_committed_frame(&mut server);
+        assert_ne!(editing_frame, initial_frame);
+        assert_eq!(store.commits.load(Ordering::SeqCst), 0);
+        for (code, pressed) in [(30, true), (31, true)] {
+            assert!(server
+                .dispatch_input(
+                    InputSecurityMode::Ordinary,
+                    SurfaceInputKind::Key { code, pressed },
+                )
+                .unwrap());
+            let _ = next_committed_frame(&mut server);
+        }
+        assert!(server
+            .dispatch_input(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::Key {
+                    code: INPUT_KEY_ENTER,
+                    pressed: true,
+                },
+            )
+            .unwrap());
+        let saved_frame = next_committed_frame(&mut server);
+        assert_ne!(saved_frame, editing_frame);
+        assert_eq!(store.commits.load(Ordering::SeqCst), 1);
+        let saved = store.inner.load(initial.id).unwrap().unwrap();
+        assert_eq!(saved.title, "as");
+        assert_eq!(saved.revision, initial.revision + 1);
+
         assert!(server
             .dispatch_input(
                 InputSecurityMode::Ordinary,
