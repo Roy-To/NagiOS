@@ -53,6 +53,7 @@ nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-cont
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "=0.2.189"
+libnagi = { path = "../libnagi" }
 
 [dependencies.nagi-package]
 path = "../nagi-package"

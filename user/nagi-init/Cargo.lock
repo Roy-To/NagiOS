@@ -381,6 +381,7 @@ name = "nagi-calendar-product"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "libnagi",
  "nagi-calendar-canvas-adapter",
  "nagi-calendar-core",
  "nagi-calendar-input-adapter",

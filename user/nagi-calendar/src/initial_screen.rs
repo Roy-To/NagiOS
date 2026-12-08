@@ -11,6 +11,7 @@ use nagi_calendar_core::agenda::AgendaViewModel;
 use nagi_calendar_core::day_view::DisplayPolicy;
 use nagi_calendar_core::model::{Event, EventId, Schedule};
 use nagi_calendar_core::time::{Date, DAY, SECOND};
+use nagi_calendar_input_adapter::CalendarEditor;
 use nagi_desktop_surface_contract::SurfaceReady;
 use nagi_localization::{text, Locale};
 use nagi_ui::{color, Color, ColorRole, ThemeMode, TypeRole};
@@ -135,13 +136,102 @@ pub(super) fn agenda(
             8,
             32,
             i32::from(width).saturating_sub(16),
-            i32::from(height).saturating_sub(40),
+            i32::from(height).saturating_sub(56),
         );
         render_agenda(&mut canvas, bounds, &agenda, ThemeMode::Light, |schedule| {
             schedule_label(schedule, day, policy, locale)
         });
     }
+    canvas.text(
+        8,
+        i32::from(height.saturating_sub(14)),
+        text(locale, "calendar.agenda_hint"),
+        rgba(ColorRole::TextSecondary),
+    );
 
+    InitialFrame {
+        width,
+        height,
+        rgba8: canvas.rgba8,
+    }
+}
+
+pub(super) fn event_editor(
+    ready: SurfaceReady,
+    locale: Locale,
+    editor: &CalendarEditor,
+    creating: bool,
+    invalid: bool,
+) -> InitialFrame {
+    let width = ready.max_width.min(DEFAULT_WIDTH);
+    let height = ready.max_height.min(DEFAULT_HEIGHT);
+    let mut canvas = Canvas::new(width, height);
+    canvas.fill(
+        0,
+        0,
+        i32::from(width),
+        i32::from(height),
+        rgba(ColorRole::Canvas),
+    );
+    let title = if creating {
+        "calendar.create_title"
+    } else {
+        "calendar.edit_title"
+    };
+    canvas.text(8, 8, text(locale, title), rgba(ColorRole::TextPrimary));
+
+    let labels = [
+        "calendar.field.title",
+        "calendar.field.start_date",
+        "calendar.field.start_time",
+        "calendar.field.end_date",
+        "calendar.field.end_time",
+    ];
+    for index in 0..editor.field_count() {
+        let y = 38 + index as i32 * 23;
+        if editor.focused() == index {
+            canvas.fill(
+                8,
+                y - 6,
+                i32::from(width).saturating_sub(16),
+                18,
+                rgba(ColorRole::Surface),
+            );
+            canvas.frame(
+                8,
+                y - 6,
+                i32::from(width).saturating_sub(16),
+                18,
+                rgba(ColorRole::Border),
+            );
+        }
+        canvas.text(
+            12,
+            y,
+            text(locale, labels[index]),
+            rgba(ColorRole::TextSecondary),
+        );
+        canvas.text(
+            142,
+            y,
+            &editor.fields()[index],
+            rgba(ColorRole::TextPrimary),
+        );
+    }
+    if invalid {
+        canvas.text(
+            12,
+            i32::from(height.saturating_sub(34)),
+            text(locale, "calendar.invalid_edit"),
+            rgba(ColorRole::TextSecondary),
+        );
+    }
+    canvas.text(
+        8,
+        i32::from(height.saturating_sub(14)),
+        text(locale, "calendar.edit_hint"),
+        rgba(ColorRole::TextSecondary),
+    );
     InitialFrame {
         width,
         height,

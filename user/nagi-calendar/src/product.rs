@@ -22,7 +22,9 @@ use nagi_calendar_core::{
 #[cfg(unix)]
 use nagi_calendar_core::agenda::AgendaViewModel;
 #[cfg(unix)]
-use nagi_calendar_input_adapter::{AgendaKeyboardAction, AgendaKeyboardAdapter};
+use nagi_calendar_input_adapter::{
+    AgendaKeyboardAction, AgendaKeyboardAdapter, CalendarEditor, CalendarKey, EditorAction,
+};
 #[cfg(unix)]
 use nagi_desktop_surface_contract::{
     SurfaceClient, SurfaceClientError, SurfaceFrameWriter, SurfaceInputCancel, SurfaceInputKind,
@@ -414,6 +416,8 @@ impl CalendarProductRuntime {
         let mut selected_event: Option<EventId> = None;
         let mut detail_event_id: Option<EventId> = None;
         let mut detail: Option<Event> = None;
+        let mut editor: Option<ProductEditor> = None;
+        let mut invalid_editor = false;
         let mut confirm_delete = false;
         let (frame_writer, input_receiver, cancel) = (
             &mut self.ports.frame_writer,
@@ -440,7 +444,15 @@ impl CalendarProductRuntime {
                     if detail_event_id.is_none() {
                         confirm_delete = false;
                     }
-                    let frame = if let Some(event) = detail.as_ref() {
+                    let frame = if let Some(current_editor) = editor.as_ref() {
+                        crate::initial_screen::event_editor(
+                            ready,
+                            locale,
+                            current_editor.editor(),
+                            current_editor.is_create(),
+                            invalid_editor,
+                        )
+                    } else if let Some(event) = detail.as_ref() {
                         crate::initial_screen::event_detail(
                             ready,
                             locale,
@@ -513,6 +525,12 @@ impl CalendarProductRuntime {
                         .list(&calendar_id, 1_000)
                         .map_err(|_| unavailable_store_error())?;
                     refresh_detail(store, &mut detail_event_id, &mut detail)?;
+                    if detail_event_id.is_none()
+                        && editor.as_ref().is_some_and(ProductEditor::is_edit)
+                    {
+                        editor = None;
+                        invalid_editor = false;
+                    }
 
                     let SurfaceInputKind::Key {
                         code,
@@ -522,7 +540,50 @@ impl CalendarProductRuntime {
                         continue;
                     };
 
+                    if let Some(mut current_editor) = editor.take() {
+                        let Some(key) = calendar_key(code) else {
+                            editor = Some(current_editor);
+                            continue;
+                        };
+                        match current_editor.editor_mut().handle(key) {
+                            EditorAction::Continue => {
+                                editor = Some(current_editor);
+                                invalid_editor = false;
+                            }
+                            EditorAction::Cancel => invalid_editor = false,
+                            EditorAction::Submit => match current_editor.editor().draft() {
+                                Err(_) => {
+                                    editor = Some(current_editor);
+                                    invalid_editor = true;
+                                }
+                                Ok(draft) => {
+                                    let saved = current_editor
+                                        .save(store, draft)
+                                        .map_err(|_| unavailable_store_error())?;
+                                    selected_event = Some(saved.id.clone());
+                                    detail_event_id = Some(saved.id.clone());
+                                    detail = Some(saved);
+                                    confirm_delete = false;
+                                    invalid_editor = false;
+                                    events = store
+                                        .list(&calendar_id, 1_000)
+                                        .map_err(|_| unavailable_store_error())?;
+                                }
+                            },
+                        }
+                        continue;
+                    }
+
                     if detail_event_id.is_some() {
+                        if !confirm_delete && calendar_key(code) == Some(CalendarKey::Text('e')) {
+                            let event = detail.as_ref().ok_or_else(unavailable_store_error)?;
+                            editor = Some(ProductEditor::Edit {
+                                editor: CalendarEditor::edit(event.draft.clone()),
+                                original: event.clone(),
+                            });
+                            invalid_editor = false;
+                            continue;
+                        }
                         match detail_key_action(code, confirm_delete) {
                             DetailKeyAction::CancelDelete => confirm_delete = false,
                             DetailKeyAction::PromptDelete => confirm_delete = true,
@@ -549,6 +610,14 @@ impl CalendarProductRuntime {
                     }
                     if code == 1 {
                         return Ok(());
+                    }
+                    if calendar_key(code) == Some(CalendarKey::Text('n')) {
+                        editor = Some(ProductEditor::Create(
+                            CalendarEditor::new(calendar_id.clone(), day)
+                                .map_err(calendar_ui_error)?,
+                        ));
+                        invalid_editor = false;
+                        continue;
                     }
                     match code {
                         105 => day = day.add_days(-1).map_err(calendar_ui_error)?,
@@ -600,6 +669,79 @@ impl CalendarProductRuntime {
     }
 }
 
+#[cfg(unix)]
+enum ProductEditor {
+    Create(CalendarEditor),
+    Edit {
+        editor: CalendarEditor,
+        original: Event,
+    },
+}
+
+#[cfg(unix)]
+impl ProductEditor {
+    fn editor(&self) -> &CalendarEditor {
+        match self {
+            Self::Create(editor) | Self::Edit { editor, .. } => editor,
+        }
+    }
+
+    fn editor_mut(&mut self) -> &mut CalendarEditor {
+        match self {
+            Self::Create(editor) | Self::Edit { editor, .. } => editor,
+        }
+    }
+
+    fn is_create(&self) -> bool {
+        matches!(self, Self::Create(_))
+    }
+
+    fn is_edit(&self) -> bool {
+        matches!(self, Self::Edit { .. })
+    }
+
+    fn save(self, store: &mut dyn EventStore, draft: EventDraft) -> Result<Event> {
+        match self {
+            Self::Create(_) => store.create(draft),
+            Self::Edit { original, .. } => store.update(&original.id, original.revision, draft),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn calendar_key(code: u16) -> Option<CalendarKey> {
+    use CalendarKey::Navigation;
+    Some(match code {
+        1 => Navigation(KeyCode::Escape),
+        14 => CalendarKey::Backspace,
+        15 => Navigation(KeyCode::Tab),
+        28 | 96 => Navigation(KeyCode::Enter),
+        103 => Navigation(KeyCode::ArrowUp),
+        105 => Navigation(KeyCode::ArrowLeft),
+        106 => Navigation(KeyCode::ArrowRight),
+        108 => Navigation(KeyCode::ArrowDown),
+        111 => CalendarKey::Delete,
+        _ => return calendar_login_character(code),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn calendar_login_character(code: u16) -> Option<CalendarKey> {
+    calendar_login_character_from_byte(libnagi::login::key_char(code))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn calendar_login_character(_code: u16) -> Option<CalendarKey> {
+    None
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn calendar_login_character_from_byte(byte: Option<u8>) -> Option<CalendarKey> {
+    let byte = byte?;
+    byte.is_ascii_alphanumeric()
+        .then(|| CalendarKey::Text(char::from(byte)))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DetailKeyAction {
     Ignore,
@@ -643,6 +785,95 @@ mod detail_key_tests {
         assert_eq!(detail_key_action(21, true), DetailKeyAction::ConfirmDelete);
         assert_eq!(detail_key_action(28, true), DetailKeyAction::ConfirmDelete);
         assert_eq!(detail_key_action(28, false), DetailKeyAction::Back);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod login_key_filter_tests {
+    use super::{calendar_login_character_from_byte, CalendarKey};
+
+    #[test]
+    fn shared_login_map_results_are_filtered_to_ascii_alphanumerics() {
+        assert_eq!(
+            calendar_login_character_from_byte(Some(b'a')),
+            Some(CalendarKey::Text('a'))
+        );
+        assert_eq!(
+            calendar_login_character_from_byte(Some(b'7')),
+            Some(CalendarKey::Text('7'))
+        );
+        for byte in [None, Some(b'-'), Some(b' '), Some(0xE3)] {
+            assert_eq!(calendar_login_character_from_byte(byte), None);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod editor_flow_tests {
+    use super::ProductEditor;
+    use nagi_calendar_core::model::{EventDraft, Interval, Schedule};
+    use nagi_calendar_core::store::{EventStore, InMemoryStore, SequentialIds};
+    use nagi_calendar_core::time::{Date, FixedClock, Instant};
+    use nagi_calendar_input_adapter::{CalendarEditor, CalendarKey};
+
+    fn store() -> InMemoryStore<FixedClock, SequentialIds> {
+        InMemoryStore::new(FixedClock(1_000_000), SequentialIds::new(), 8).unwrap()
+    }
+
+    #[test]
+    fn product_editor_create_then_edit_keeps_event_id_and_advances_revision() {
+        let mut store = store();
+        let calendar = store.create_calendar("Calendar editor test", None).unwrap();
+        let mut create = ProductEditor::Create(
+            CalendarEditor::new(calendar.id.clone(), Date::new(2026, 12, 8).unwrap()).unwrap(),
+        );
+        create.editor_mut().handle(CalendarKey::Text('A'));
+        create.editor_mut().handle(CalendarKey::Text('1'));
+        let create_draft = create.editor().draft().unwrap();
+        let created = create.save(&mut store, create_draft).unwrap();
+        assert_eq!(created.draft.title, "A1");
+        assert_eq!(created.revision.get(), 1);
+
+        let mut edit = ProductEditor::Edit {
+            editor: CalendarEditor::edit(created.draft.clone()),
+            original: created.clone(),
+        };
+        edit.editor_mut().handle(CalendarKey::Text('B'));
+        let edit_draft = edit.editor().draft().unwrap();
+        let updated = edit.save(&mut store, edit_draft).unwrap();
+        assert_eq!(updated.id, created.id);
+        assert_eq!(updated.revision.get(), created.revision.get() + 1);
+        assert_eq!(updated.draft.title, "A1B");
+    }
+
+    #[test]
+    fn product_editor_update_uses_the_revision_captured_when_detail_opened() {
+        let mut store = store();
+        let calendar = store.create_calendar("Calendar editor test", None).unwrap();
+        let schedule = Schedule::Instant(Interval::new(Instant(10), Instant(20)).unwrap());
+        let original = store
+            .create(EventDraft::new(calendar.id, "Before", schedule))
+            .unwrap();
+        let mut stale_edit = ProductEditor::Edit {
+            editor: CalendarEditor::edit(original.draft.clone()),
+            original: original.clone(),
+        };
+        stale_edit.editor_mut().handle(CalendarKey::Text('S'));
+
+        let mut concurrent_draft = original.draft.clone();
+        concurrent_draft.title = "Concurrent".to_owned();
+        store
+            .update(&original.id, original.revision, concurrent_draft)
+            .unwrap();
+
+        let stale_draft = stale_edit.editor().draft().unwrap();
+        assert!(matches!(
+            stale_edit.save(&mut store, stale_draft),
+            Err(nagi_calendar_core::Error::RevisionConflict)
+        ));
+        let current = store.get(&original.id).unwrap();
+        assert_eq!(current.draft.title, "Concurrent");
+        assert_eq!(current.revision.get(), original.revision.get() + 1);
     }
 }
 

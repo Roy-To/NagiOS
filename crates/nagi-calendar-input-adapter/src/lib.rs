@@ -10,6 +10,9 @@ use nagi_calendar_core::store::EventStore;
 use nagi_calendar_core::Result;
 use nagi_ui::interaction::KeyCode;
 
+mod editor;
+pub use editor::{CalendarEditor, CalendarKey, EditorAction};
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AgendaKeyboardAction {
     SelectionChanged(EventId),
