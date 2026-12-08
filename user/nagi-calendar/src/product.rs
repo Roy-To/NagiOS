@@ -6,6 +6,8 @@
 //! to the same live Session and its owner-issued Calendar root. Until it is
 //! supplied, [`UnavailableProductCalendarStore`] rejects all reads and writes.
 
+use crate::snapshot_session::CalendarSession;
+use nagi_calendar_core::time::RealtimeSource;
 use nagi_calendar_core::{
     model::{CalendarId, Event, EventDraft, EventId, EventRevision},
     store::EventStore,
@@ -245,6 +247,28 @@ impl CalendarProductRuntime {
             return Err(Error::ProductStoreUnavailable);
         }
         self.store = Box::new(SessionBoundCalendarStore::new(provider));
+        self.c1_provider_connected = true;
+        Ok(())
+    }
+
+    /// Install the dedicated C3-to-PID1 Calendar owner channel. The caller
+    /// must receive this stream from the same child launch that supplied fd 3;
+    /// the channel itself carries no caller-selected storage identity.
+    #[cfg(unix)]
+    pub fn install_owner_channel<C>(
+        &mut self,
+        provider: crate::owner_channel::CalendarOwnerClient,
+        clock: C,
+    ) -> Result<()>
+    where
+        C: RealtimeSource + 'static,
+    {
+        if self.c1_provider_connected {
+            return Err(Error::ProductStoreUnavailable);
+        }
+        let session = CalendarSession::open_with_provider(provider, clock)
+            .map_err(|_| Error::ProductStoreUnavailable)?;
+        self.store = Box::new(session);
         self.c1_provider_connected = true;
         Ok(())
     }

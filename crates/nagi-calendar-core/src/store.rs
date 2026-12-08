@@ -117,6 +117,17 @@ impl<C: RealtimeSource, I: IdSource> InMemoryStore<C, I> {
         self.used_events = next.used_events;
         Ok(())
     }
+    /// Restore a readback snapshot and replace the ID source after validating
+    /// the complete candidate state.
+    pub fn restore_snapshot_with_ids(&mut self, snapshot: StoreSnapshot, ids: I) -> Result<()> {
+        let next = snapshot.validate(self.capacity)?;
+        self.ids = ids;
+        self.calendars = next.calendars;
+        self.events = next.events;
+        self.used_calendars = next.used_calendars;
+        self.used_events = next.used_events;
+        Ok(())
+    }
     pub fn create_calendar(
         &mut self,
         name: impl Into<String>,

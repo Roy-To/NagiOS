@@ -35,6 +35,8 @@ nagi-calendar-core = { path = "../../crates/nagi-calendar-core" }
 nagi-localization = { path = "../nagi-localization", optional = true }
 nagi-ui = { path = "../nagi-ui", optional = true }
 nagi-persistence-contract = { path = "../../crates/nagi-persistence-contract" }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.151"
 
 [target.'cfg(unix)'.dependencies]
 nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-contract", optional = true }

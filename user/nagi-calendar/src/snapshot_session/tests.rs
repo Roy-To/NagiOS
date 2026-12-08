@@ -31,6 +31,7 @@ enum WriteMode {
     Apply,
     KeepOld,
     Unverified,
+    UnverifiedOnce,
     Conflict,
 }
 
@@ -56,10 +57,13 @@ impl SnapshotStorage for MemoryObject {
         }
         match self.mode {
             WriteMode::KeepOld => ConditionalWriteOutcome::NotApplied { error: () },
-            WriteMode::Unverified | WriteMode::Apply => {
+            WriteMode::Unverified | WriteMode::UnverifiedOnce | WriteMode::Apply => {
                 let revision = Revision::new(current_revision.map_or(1, |r| r.get() + 1)).unwrap();
                 self.saved = Some(Snapshot::new(revision, bytes.to_vec()));
-                if matches!(self.mode, WriteMode::Unverified) {
+                if matches!(self.mode, WriteMode::Unverified | WriteMode::UnverifiedOnce) {
+                    if matches!(self.mode, WriteMode::UnverifiedOnce) {
+                        self.mode = WriteMode::Apply;
+                    }
                     ConditionalWriteOutcome::OutcomeUnknown { error: () }
                 } else {
                     ConditionalWriteOutcome::Applied { revision }
@@ -206,6 +210,30 @@ fn known_failure_rolls_back_and_unverified_readback_fences_further_writes() {
         assert!(session.events().unwrap().is_empty());
         assert_eq!(session.commit(edit()), Err(SaveRejected::StateUnknown));
     }
+    assert_eq!(io.writes, 3);
+}
+
+#[test]
+fn explicit_reload_reconciles_unknown_write_without_replaying_it() {
+    let mut io = MemoryObject::default();
+    CalendarSession::open(&mut io, FixedClock(1000)).unwrap();
+    io.mode = WriteMode::UnverifiedOnce;
+    let mut session = CalendarSession::open(&mut io, FixedClock(1000)).unwrap();
+    let edit = CalendarEdit::Create(draft(session.calendar_id()));
+
+    assert_eq!(session.commit(edit), Err(SaveRejected::StateUnknown));
+    assert!(session.events().unwrap().is_empty());
+
+    session.reload().unwrap();
+
+    let events = session.events().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id.as_str(), "event_1");
+    let next = session
+        .commit(CalendarEdit::Create(draft(session.calendar_id())))
+        .unwrap();
+    assert_eq!(next.id.as_str(), "event_2");
+    drop(session);
     assert_eq!(io.writes, 3);
 }
 

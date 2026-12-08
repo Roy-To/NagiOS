@@ -378,6 +378,8 @@ dependencies = [
  "nagi-localization",
  "nagi-persistence-contract",
  "nagi-ui",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
