@@ -443,7 +443,7 @@ fn create_temp_file(
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
     use std::path::PathBuf;
 
     struct TestDirectory(PathBuf);
@@ -453,8 +453,7 @@ mod tests {
             let id = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let path =
                 std::env::temp_dir().join(format!("nagi-notes-object-{}-{id}", std::process::id()));
-            fs::create_dir(&path).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
             assert_eq!(
                 fs::metadata(&path).unwrap().permissions().mode() & 0o777,
                 0o700
