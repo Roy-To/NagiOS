@@ -104,6 +104,7 @@ impl Localizer {
             "product.read_only_notice",
             "product.read_only_detail",
             "product.note_position",
+            "product.editing_body_notice",
             "product.selection_hint",
             "product.save_rejected",
             "product.save_hint",
