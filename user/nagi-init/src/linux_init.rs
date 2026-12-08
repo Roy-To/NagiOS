@@ -2022,12 +2022,19 @@ impl ProcessFilesystemPolicy {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use linux_x86_64_process::{
-    SealedC3ApplicationExactReapReceipt as C3ApplicationExactReapReceipt,
     SealedC3ApplicationOwnerChannelHandoff as C3ApplicationOwnerChannelHandoff,
     SealedC3ApplicationProcessIdentity as C3ApplicationProcessIdentity,
     SealedC3ApplicationSurfaceHandoff as C3ApplicationSurfaceHandoff,
     SealedC3ApplicationSurfaceResources as C3ApplicationSurfaceResources,
 };
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "desktop-login",
+    not(linux_dev_preview_smoke)
+))]
+use linux_x86_64_process::SealedC3ApplicationExactReapReceipt as C3ApplicationExactReapReceipt;
 
 #[cfg(all(
     target_os = "linux",
