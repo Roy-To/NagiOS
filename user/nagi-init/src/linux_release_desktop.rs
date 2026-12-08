@@ -45,6 +45,10 @@ mod files_owner;
 #[path = "linux_release_notes_owner.rs"]
 mod notes_owner;
 
+#[cfg(feature = "linux-calendar-app")]
+#[path = "linux_release_calendar_owner.rs"]
+mod calendar_owner;
+
 #[path = "linux_release_desktop_worker.rs"]
 mod worker;
 
@@ -57,6 +61,11 @@ type AppFilesBroker = ();
 type AppNotesBroker = Option<notes_owner::NotesBroker>;
 #[cfg(not(feature = "linux-notes-app"))]
 type AppNotesBroker = ();
+
+#[cfg(feature = "linux-calendar-app")]
+type AppCalendarBroker = Option<calendar_owner::CalendarBroker>;
+#[cfg(not(feature = "linux-calendar-app"))]
+type AppCalendarBroker = ();
 
 type AppLifecycle = ProcessLifecycle<LinuxProcessOs, ServiceId, LaunchRecord>;
 
@@ -234,6 +243,8 @@ fn launch(
     let mut files_owner_channel = None;
     #[cfg(feature = "linux-notes-app")]
     let mut notes_attachment = None;
+    #[cfg(feature = "linux-calendar-app")]
+    let mut calendar_snapshot = None;
     let filesystem_policy = match app {
         AppId::Files => {
             #[cfg(feature = "linux-files-app")]
@@ -307,6 +318,21 @@ fn launch(
                 )
                 .and_then(|root| root.into_process_storage(app_id))
                 .map_err(|_| BackendError::IdentityRejected)?;
+            #[cfg(feature = "linux-calendar-app")]
+            {
+                calendar_snapshot = Some(
+                    authority
+                        .request_profile_snapshot(
+                            login_lease,
+                            storage,
+                            crate::profile_volume_notes_owner::ProfileSnapshotKind::Calendar,
+                        )
+                        .map_err(|_| BackendError::IdentityRejected)?,
+                );
+                super::ProcessFilesystemPolicy::brokered_calendar_with_owner_channel(root)
+                    .map_err(|_| BackendError::TransportFailure)?
+            }
+            #[cfg(not(feature = "linux-calendar-app"))]
             super::ProcessFilesystemPolicy::Application(root)
         }
         #[allow(unreachable_patterns)]
@@ -421,6 +447,14 @@ fn launch(
         },
         None => None,
     };
+    #[cfg(feature = "linux-calendar-app")]
+    let calendar_broker_input = match calendar_snapshot {
+        Some(snapshot) => match surface.c3_pidfd().duplicate_for_authority() {
+            Ok(child) => Some((snapshot, child)),
+            Err(_) => return Err(abort_surface_setup(console, children, surface)),
+        },
+        None => None,
+    };
     if surface.initialize().is_err() {
         return Err(abort_surface_setup(console, children, surface));
     }
@@ -429,7 +463,12 @@ fn launch(
             Ok(parts) => parts,
             Err((surface, _)) => return Err(abort_surface_setup(console, children, surface)),
         };
-    let expects_owner_channel = cfg!(feature = "linux-notes-app") && app == AppId::Notes;
+    let expects_owner_channel = match app {
+        AppId::Notes => cfg!(feature = "linux-notes-app"),
+        #[cfg(feature = "linux-calendar-app")]
+        AppId::Calendar => true,
+        _ => false,
+    };
     if owner_channel.is_some() != expects_owner_channel {
         let mut display_cleared = clear_surface_view(console).is_ok();
         retire_before_worker(
@@ -472,6 +511,52 @@ fn launch(
     };
     #[cfg(not(feature = "linux-files-app"))]
     let files_broker = ();
+    #[cfg(feature = "linux-calendar-app")]
+    let (calendar_broker, owner_channel) = match calendar_broker_input {
+        Some((snapshot, child)) => {
+            let Some(channel) = owner_channel else {
+                let mut display_cleared = clear_surface_view(console).is_ok();
+                retire_before_worker(
+                    console,
+                    &mut display_cleared,
+                    children,
+                    reaper,
+                    server,
+                    (snapshot, child),
+                );
+                if !display_cleared && clear_surface_view(console).is_err() {
+                    return Err(AppLaunchError::DisplayUnavailable);
+                }
+                return Err(BackendError::IdentityRejected.into());
+            };
+            match calendar_owner::start(
+                snapshot,
+                Arc::clone(&worker_session),
+                channel.into_stream(),
+                child,
+            ) {
+                Ok(broker) => (Some(broker), None),
+                Err(owner) => {
+                    let mut display_cleared = clear_surface_view(console).is_ok();
+                    retire_before_worker(
+                        console,
+                        &mut display_cleared,
+                        children,
+                        reaper,
+                        server,
+                        owner,
+                    );
+                    if !display_cleared && clear_surface_view(console).is_err() {
+                        return Err(AppLaunchError::DisplayUnavailable);
+                    }
+                    return Err(BackendError::TransportFailure.into());
+                }
+            }
+        }
+        None => (None, owner_channel),
+    };
+    #[cfg(not(feature = "linux-calendar-app"))]
+    let calendar_broker = ();
     #[cfg(feature = "linux-notes-app")]
     let notes_broker = match notes_broker_input.zip(owner_channel) {
         Some(((attachment, session, child), channel)) => {
@@ -520,7 +605,6 @@ fn launch(
     }) {
         Ok(worker) => worker,
         Err((server, worker)) => {
-            let mut display_cleared = clear_surface_view(console).is_ok();
             #[cfg(feature = "linux-files-app")]
             if let Some(broker) = &files_broker {
                 broker.stop();
@@ -529,18 +613,37 @@ fn launch(
             if let Some(broker) = &notes_broker {
                 broker.stop();
             }
+            #[cfg(feature = "linux-calendar-app")]
+            if let Some(broker) = &calendar_broker {
+                broker.stop();
+            }
+            let mut display_cleared = clear_surface_view(console).is_ok();
             if worker.is_some_and(|worker| worker.join().is_err()) {
                 fence_app_cleanup(
                     console,
                     display_cleared,
-                    (children, reaper, server, files_broker, notes_broker),
+                    (
+                        children,
+                        reaper,
+                        server,
+                        files_broker,
+                        notes_broker,
+                        calendar_broker,
+                    ),
                 );
             }
             if reaper.cancel_pending_io().is_err() {
                 fence_app_cleanup(
                     console,
                     display_cleared,
-                    (children, reaper, server, files_broker, notes_broker),
+                    (
+                        children,
+                        reaper,
+                        server,
+                        files_broker,
+                        notes_broker,
+                        calendar_broker,
+                    ),
                 );
             }
             let retired = retire_app(
@@ -551,6 +654,7 @@ fn launch(
                 server,
                 files_broker,
                 notes_broker,
+                calendar_broker,
             );
             if !display_cleared {
                 display_cleared = clear_surface_view(console).is_ok();
@@ -675,6 +779,10 @@ fn launch(
     if let Some(broker) = &notes_broker {
         broker.stop();
     }
+    #[cfg(feature = "linux-calendar-app")]
+    if let Some(broker) = &calendar_broker {
+        broker.stop();
+    }
     let cancelled = reaper.cancel_pending_io().is_ok();
     let mut display_cleared = clear_surface_view(console).is_ok();
     let (server, outcome) = match worker_return.map(Ok).unwrap_or_else(|| {
@@ -697,14 +805,28 @@ fn launch(
         Err(_) => fence_app_cleanup(
             console,
             display_cleared,
-            (children, reaper, worker, files_broker, notes_broker),
+            (
+                children,
+                reaper,
+                worker,
+                files_broker,
+                notes_broker,
+                calendar_broker,
+            ),
         ),
     };
     if worker.join().is_err() || (!cancelled && reaper.cancel_pending_io().is_err()) {
         fence_app_cleanup(
             console,
             display_cleared,
-            (children, reaper, server, files_broker, notes_broker),
+            (
+                children,
+                reaper,
+                server,
+                files_broker,
+                notes_broker,
+                calendar_broker,
+            ),
         );
     }
     let retired = retire_app(
@@ -715,6 +837,7 @@ fn launch(
         server,
         files_broker,
         notes_broker,
+        calendar_broker,
     );
     if !display_cleared {
         display_cleared = clear_surface_view(console).is_ok();
@@ -882,11 +1005,14 @@ fn retire_app(
     mut server: SurfaceServer,
     files_broker: AppFilesBroker,
     notes_broker: AppNotesBroker,
+    calendar_broker: AppCalendarBroker,
 ) -> Result<(), BackendError> {
     #[cfg(feature = "linux-files-app")]
     let mut files_broker = files_broker;
     #[cfg(feature = "linux-notes-app")]
     let mut notes_broker = notes_broker;
+    #[cfg(feature = "linux-calendar-app")]
+    let mut calendar_broker = calendar_broker;
     let result = (|| {
         // C3 polling and the owner worker drain share one retry cadence.
         let retry_clear = std::cell::RefCell::new(pending_display_clear(console, display_cleared));
@@ -901,6 +1027,21 @@ fn retire_app(
             }
         };
         // Each launch has at most one app-specific owner channel.
+        #[cfg(feature = "linux-calendar-app")]
+        if let Some(broker) = calendar_broker.as_mut() {
+            return broker.reap_and_wait(
+                reap,
+                Duration::from_secs(2),
+                || {
+                    super::log_pid1_stderr(format_args!(
+                        "nagi-init: release Calendar worker still draining after exact child reap"
+                    ))
+                },
+                || {
+                    retry_clear.borrow_mut()();
+                },
+            );
+        }
         #[cfg(feature = "linux-notes-app")]
         if let Some(broker) = notes_broker.as_mut() {
             return broker.reap_and_wait(
@@ -945,7 +1086,14 @@ fn retire_app(
         _ => fence_app_cleanup(
             console,
             *display_cleared,
-            (children, reaper, server, files_broker, notes_broker),
+            (
+                children,
+                reaper,
+                server,
+                files_broker,
+                notes_broker,
+                calendar_broker,
+            ),
         ),
     }
 }

@@ -3,7 +3,9 @@
 
 use crate::calendar_editor::{CalendarEditor, EditorAction};
 use crate::calendar_keys::{CalendarKey, CalendarKeys};
-use crate::calendar_session::{CalendarEdit, CalendarSession, CalendarSnapshotScope, SaveRejected};
+use crate::calendar_session::{
+    CalendarEdit, CalendarSession, CalendarSnapshotProvider, SaveRejected,
+};
 use crate::ui::{Painter, Rect};
 use crate::ui_console::NagiConsole;
 use nagi_calendar_core::agenda::AgendaViewModel;
@@ -50,7 +52,7 @@ enum Screen {
     ConfirmDelete(Event),
 }
 
-pub(crate) fn run<C: NagiConsole, I: CalendarSnapshotScope, T: RealtimeSource>(
+pub(crate) fn run<C: NagiConsole, I: CalendarSnapshotProvider, T: RealtimeSource>(
     console: &mut C,
     session: &mut CalendarSession<I, T>,
     clock: &dyn RealtimeSource,
