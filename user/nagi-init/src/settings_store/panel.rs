@@ -142,7 +142,7 @@ impl SettingsPanel {
         painter.text(
             8,
             6,
-            label("desktop.settings.title"),
+            label("settings.app.title"),
             pixel(ColorRole::TextPrimary),
         );
 
