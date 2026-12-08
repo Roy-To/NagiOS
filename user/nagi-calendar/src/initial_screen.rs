@@ -445,6 +445,17 @@ struct Glyph {
 fn glyph(character: char) -> Glyph {
     if character.is_ascii() {
         let byte = character as u8;
+        // Use the shared app-size Latin glyphs before the smaller generic fallback.
+        if let Ok(index) = generated_font::APP_SMALL_ASCII_GLYPHS_7X9
+            .binary_search_by_key(&byte, |(value, _)| *value)
+        {
+            return Glyph {
+                rows: generated_font::APP_SMALL_ASCII_GLYPHS_7X9[index].1,
+                width: 7,
+                height: 9,
+                advance: 7,
+            };
+        }
         if let Ok(index) =
             generated_font::ASCII_FALLBACK_GLYPHS.binary_search_by_key(&byte, |(value, _)| *value)
         {
