@@ -275,15 +275,9 @@ fn launch(
             session
                 .with_live_session_effect(|| ())
                 .map_err(|_| BackendError::Revoked)?;
-            let (channel, child_endpoint) =
-                UnixStream::pair().map_err(|_| BackendError::TransportFailure)?;
-            notes_attachment = Some((Arc::clone(&attachment), session.clone()));
-            super::ProcessFilesystemPolicy::brokered_notes_with_owner_channel(
-                child_endpoint,
-                channel,
-                session,
-                attachment,
-            )
+            notes_attachment = Some((Arc::clone(&attachment), session));
+            super::ProcessFilesystemPolicy::brokered_notes_with_owner_channel(attachment)
+                .map_err(|_| BackendError::TransportFailure)?
         }
         #[cfg(not(feature = "linux-notes-app"))]
         AppId::Notes => {
