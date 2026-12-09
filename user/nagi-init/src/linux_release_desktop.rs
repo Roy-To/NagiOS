@@ -918,6 +918,14 @@ fn escape_closes_application(app: AppId, code: u16, value: i32) -> bool {
     if app == AppId::Files {
         return false;
     }
+    #[cfg(feature = "linux-notes-app")]
+    if app == AppId::Notes {
+        return false;
+    }
+    #[cfg(feature = "linux-calendar-app")]
+    if app == AppId::Calendar {
+        return false;
+    }
     let _ = app;
     true
 }
@@ -1427,11 +1435,16 @@ mod tests {
     }
 
     #[test]
-    fn files_escape_is_forwarded_while_other_apps_keep_close_shortcut() {
+    fn escape_reaches_app_surfaces_that_handle_their_own_close() {
         let escape = libnagi::INPUT_KEY_ESCAPE;
         assert!(!escape_closes_application(AppId::Notes, escape, 0));
         assert!(!escape_closes_application(AppId::Notes, escape, 2));
-        assert!(escape_closes_application(AppId::Notes, escape, 1));
+        assert_eq!(
+            escape_closes_application(AppId::Notes, escape, 1),
+            !cfg!(feature = "linux-notes-app")
+        );
+        #[cfg(feature = "linux-calendar-app")]
+        assert!(!escape_closes_application(AppId::Calendar, escape, 1));
         #[cfg(any(nagi_release_build, feature = "linux-files-desktop"))]
         assert!(!escape_closes_application(AppId::Files, escape, 1));
     }
