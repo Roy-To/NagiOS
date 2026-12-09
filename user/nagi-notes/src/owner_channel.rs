@@ -173,7 +173,9 @@ impl NoteStore for OwnerChannelNoteStore {
             expected_revision,
             document: encode_stored(&transfer),
         })? {
-            Reply::Committed { document } => decode_document(document),
+            Reply::Committed { document } => {
+                decode_document(document).map_err(|_| StoreError::OutcomeUnknown)
+            }
             Reply::Rejected { error } => Err(error.into()),
             _ => Err(StoreError::Corrupt(
                 "Notes owner returned the wrong reply for commit".to_owned(),

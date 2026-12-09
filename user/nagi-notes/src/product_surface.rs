@@ -104,6 +104,7 @@ struct NotesProductView {
     title_draft: Option<String>,
     body_draft: Option<(ObjectId, String)>,
     save_rejected: bool,
+    write_outcome_unknown: bool,
 }
 
 impl NotesProductView {
@@ -119,6 +120,7 @@ impl NotesProductView {
             title_draft: None,
             body_draft: None,
             save_rejected: false,
+            write_outcome_unknown: false,
         }
     }
 
@@ -445,6 +447,10 @@ impl NotesProductView {
         current: &NoteDocument,
         mut candidate: NoteDocument,
     ) -> Option<()> {
+        if self.write_outcome_unknown {
+            // Reopen the app to read from a new owner connection before writing again.
+            return None;
+        }
         let is_listed = self.notes.iter().any(|summary| summary.id == current.id);
         if !is_listed && !(self.new_note_draft && current.revision == 0) {
             return None;
@@ -457,7 +463,10 @@ impl NotesProductView {
 
         let saved = match store.commit(&candidate, current.revision) {
             Ok(saved) if saved == expected_readback => saved,
-            Err(crate::StoreError::OutcomeUnknown) => return None,
+            Err(crate::StoreError::OutcomeUnknown) => {
+                self.write_outcome_unknown = true;
+                return None;
+            }
             Ok(_) | Err(_) => match store.load(candidate.id) {
                 Ok(Some(readback)) if readback == expected_readback => readback,
                 _ => {
@@ -1049,8 +1058,8 @@ mod tests {
             self.inner.list(include_deleted)
         }
 
-        fn load(&self, _id: ObjectId) -> Result<Option<NoteDocument>, StoreError> {
-            Err(StoreError::Unavailable)
+        fn load(&self, id: ObjectId) -> Result<Option<NoteDocument>, StoreError> {
+            self.inner.load(id)
         }
 
         fn load_revision(
@@ -1068,7 +1077,7 @@ mod tests {
         ) -> Result<NoteDocument, StoreError> {
             self.commits.fetch_add(1, Ordering::SeqCst);
             self.inner.commit(note, expected_revision)?;
-            Err(StoreError::Unavailable)
+            Err(StoreError::OutcomeUnknown)
         }
     }
 
@@ -1396,6 +1405,11 @@ mod tests {
             view.body_draft.as_ref().map(|(_, text)| text.as_str()),
             Some("existing bodya")
         );
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_ENTER, true)),
+            ProductInputOutcome::SaveRejected
+        );
+        assert_eq!(store.commits.load(Ordering::SeqCst), 1);
         assert!(view.save_rejected);
         assert_eq!(view.selected_document.as_ref(), Some(&initial));
 
