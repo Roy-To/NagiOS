@@ -138,7 +138,7 @@ impl<I: CalendarSnapshotScope> CalendarSnapshotProvider for LegacySnapshotProvid
                 .compare_and_replace(object, Some(expected_revision), bytes)
                 .map_error())
         })
-        .unwrap_or(ConditionalWriteOutcome::NotApplied {
+        .unwrap_or(ConditionalWriteOutcome::OutcomeUnknown {
             error: SnapshotProviderError::Unavailable,
         })
     }
@@ -326,6 +326,7 @@ impl<I: CalendarSnapshotProvider, C: RealtimeSource> CalendarSession<I, C> {
     /// Explicitly reread after an uncertain write or revision conflict. This
     /// never retries a mutation or reclaims initialization.
     pub fn reload(&mut self) -> Result<(), LoadRejected> {
+        self.write_blocked = true;
         let saved = self
             .io
             .read_snapshot()
