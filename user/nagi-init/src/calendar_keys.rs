@@ -1,15 +1,8 @@
 //! Translate Linux evdev input into Calendar form and Agenda actions.
 
 use nagi_abi::{InputEvent, INPUT_EVENT_KEY};
+pub(crate) use nagi_calendar_input_adapter::CalendarKey;
 use nagi_ui::interaction::KeyCode;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CalendarKey {
-    Navigation(KeyCode),
-    Backspace,
-    Delete,
-    Text(char),
-}
 
 #[derive(Default)]
 pub(crate) struct CalendarKeys;

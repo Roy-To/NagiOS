@@ -10,6 +10,8 @@ struct MemoryObject {
     writes: usize,
     claimed: bool,
     ended: bool,
+    fail_claim_after_mark: bool,
+    fail_storage: bool,
     mode: WriteMode,
 }
 
@@ -22,6 +24,8 @@ impl Default for MemoryObject {
             writes: 0,
             claimed: false,
             ended: false,
+            fail_claim_after_mark: false,
+            fail_storage: false,
             mode: WriteMode::Apply,
         }
     }
@@ -31,6 +35,7 @@ enum WriteMode {
     Apply,
     KeepOld,
     Unverified,
+    UnverifiedOnce,
     Conflict,
 }
 
@@ -56,10 +61,13 @@ impl SnapshotStorage for MemoryObject {
         }
         match self.mode {
             WriteMode::KeepOld => ConditionalWriteOutcome::NotApplied { error: () },
-            WriteMode::Unverified | WriteMode::Apply => {
+            WriteMode::Unverified | WriteMode::UnverifiedOnce | WriteMode::Apply => {
                 let revision = Revision::new(current_revision.map_or(1, |r| r.get() + 1)).unwrap();
                 self.saved = Some(Snapshot::new(revision, bytes.to_vec()));
-                if matches!(self.mode, WriteMode::Unverified) {
+                if matches!(self.mode, WriteMode::Unverified | WriteMode::UnverifiedOnce) {
+                    if matches!(self.mode, WriteMode::UnverifiedOnce) {
+                        self.mode = WriteMode::Apply;
+                    }
                     ConditionalWriteOutcome::OutcomeUnknown { error: () }
                 } else {
                     ConditionalWriteOutcome::Applied { revision }
@@ -78,6 +86,10 @@ impl CalendarSnapshotScope for &mut MemoryObject {
         if self.ended {
             return Err(());
         }
+        if self.fail_claim_after_mark {
+            self.claimed = true;
+            return Err(());
+        }
         Ok(!std::mem::replace(&mut self.claimed, true))
     }
 
@@ -86,6 +98,9 @@ impl CalendarSnapshotScope for &mut MemoryObject {
         operation: impl FnOnce(ObjectId, &mut dyn SnapshotStorage<Error = ()>) -> R,
     ) -> Result<R, ()> {
         if self.ended {
+            return Err(());
+        }
+        if self.fail_storage {
             return Err(());
         }
         Ok(operation(self.object, *self))
@@ -210,6 +225,30 @@ fn known_failure_rolls_back_and_unverified_readback_fences_further_writes() {
 }
 
 #[test]
+fn explicit_reload_reconciles_unknown_write_without_replaying_it() {
+    let mut io = MemoryObject::default();
+    CalendarSession::open(&mut io, FixedClock(1000)).unwrap();
+    io.mode = WriteMode::UnverifiedOnce;
+    let mut session = CalendarSession::open(&mut io, FixedClock(1000)).unwrap();
+    let edit = CalendarEdit::Create(draft(session.calendar_id()));
+
+    assert_eq!(session.commit(edit), Err(SaveRejected::StateUnknown));
+    assert!(session.events().unwrap().is_empty());
+
+    session.reload().unwrap();
+
+    let events = session.events().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id.as_str(), "event_1");
+    let next = session
+        .commit(CalendarEdit::Create(draft(session.calendar_id())))
+        .unwrap();
+    assert_eq!(next.id.as_str(), "event_2");
+    drop(session);
+    assert_eq!(io.writes, 3);
+}
+
+#[test]
 fn storage_conflict_rolls_back_and_fences_the_open_session() {
     let mut io = MemoryObject::default();
     CalendarSession::open(&mut io, FixedClock(1000)).unwrap();
@@ -263,6 +302,33 @@ fn revoked_scope_denies_open_without_claiming_or_writing() {
     ));
     assert!(!io.claimed);
     assert_eq!(io.writes, 0);
+}
+
+#[test]
+fn uncertain_initialization_claim_or_post_claim_scope_failure_is_outcome_unknown() {
+    let mut claim_failure = MemoryObject {
+        fail_claim_after_mark: true,
+        ..MemoryObject::default()
+    };
+    let result = LegacySnapshotProvider::new(&mut claim_failure).create_initial(b"initial");
+    assert!(matches!(
+        result,
+        ConditionalWriteOutcome::OutcomeUnknown { .. }
+    ));
+    assert!(claim_failure.claimed);
+    assert_eq!(claim_failure.writes, 0);
+
+    let mut scope_failure = MemoryObject {
+        fail_storage: true,
+        ..MemoryObject::default()
+    };
+    let result = LegacySnapshotProvider::new(&mut scope_failure).create_initial(b"initial");
+    assert!(matches!(
+        result,
+        ConditionalWriteOutcome::OutcomeUnknown { .. }
+    ));
+    assert!(scope_failure.claimed);
+    assert_eq!(scope_failure.writes, 0);
 }
 
 #[test]

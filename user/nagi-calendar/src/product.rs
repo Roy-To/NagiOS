@@ -1,28 +1,45 @@
 //! Calendar's normal C3 product-process entry and persistence boundary.
 //!
-//! C3 supplies the connected AF_UNIX stream on descriptor 3. C2 assigns the
-//! surface route on that stream. Neither the route nor physical input events
-//! convey C1 Session authority. A C1 provider must bind every store operation
-//! to the same live Session and its owner-issued Calendar root. Until it is
-//! supplied, [`UnavailableProductCalendarStore`] rejects all reads and writes.
+//! C3 supplies the connected Desktop AF_UNIX stream on descriptor 3 and the
+//! Calendar owner stream on descriptor 4. C2 assigns the surface route on fd
+//! 3; the owner channel on fd 4 carries the existing Calendar snapshot calls.
+//! Neither surface routing nor physical input conveys C1 Session authority.
+//! The PID 1 peer binds every owner-channel request to the same live Session
+//! and its owner-issued Calendar root. The UI periodically rereads the
+//! snapshot to expire its in-memory view when that Session is no longer live.
+//! Until the owner channel is installed, [`UnavailableProductCalendarStore`]
+//! rejects all reads and writes.
 
+use crate::snapshot_session::CalendarSession;
+use nagi_calendar_core::time::RealtimeSource;
 use nagi_calendar_core::{
+    day_view::{self, DisplayPolicy},
     model::{CalendarId, Event, EventDraft, EventId, EventRevision},
     store::EventStore,
     Error, Result,
 };
 
 #[cfg(unix)]
+use nagi_calendar_core::agenda::AgendaViewModel;
+#[cfg(unix)]
+use nagi_calendar_input_adapter::{
+    AgendaKeyboardAction, AgendaKeyboardAdapter, CalendarEditor, CalendarKey, EditorAction,
+};
+#[cfg(unix)]
 use nagi_desktop_surface_contract::{
-    SurfaceClient, SurfaceClientError, SurfaceFrameWriter, SurfaceInputCancel,
+    SurfaceClient, SurfaceClientError, SurfaceFrameWriter, SurfaceInputCancel, SurfaceInputKind,
     SurfaceInputReceiver, SurfaceReady,
 };
 #[cfg(unix)]
 use nagi_localization::Locale;
 #[cfg(unix)]
+use nagi_ui::interaction::KeyCode;
+#[cfg(unix)]
 use std::io;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PRODUCT_CALENDAR_IDENTIFIER: &[u8] = b"org.nagi.calendar";
 
@@ -30,6 +47,20 @@ const PRODUCT_CALENDAR_IDENTIFIER: &[u8] = b"org.nagi.calendar";
 /// is no longer live or could not be resolved.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct C1SessionUnavailable;
+
+#[cfg(unix)]
+struct ProductRealtimeClock;
+
+#[cfg(unix)]
+impl RealtimeSource for ProductRealtimeClock {
+    fn realtime_ns(&self) -> Result<u64> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::ClockUnavailable)?
+            .as_nanos();
+        u64::try_from(nanos).map_err(|_| Error::Overflow)
+    }
+}
 
 /// Integration contract for a provider built from C1's attached Session and
 /// its dedicated Calendar root. The callback must run inside the live-session
@@ -105,6 +136,18 @@ impl<P: C1SessionBoundCalendarProvider> EventStore for SessionBoundCalendarStore
     }
 }
 
+#[cfg(unix)]
+trait SessionBoundEventStore: EventStore {
+    fn revalidate_session(&mut self) -> Result<()>;
+}
+
+#[cfg(unix)]
+impl<P: C1SessionBoundCalendarProvider> SessionBoundEventStore for SessionBoundCalendarStore<P> {
+    fn revalidate_session(&mut self) -> Result<()> {
+        self.with_live_store(|_| Ok(()))
+    }
+}
+
 /// Product-safe default when the C1 Calendar root/provider has not been
 /// supplied. It never falls back to an in-memory or host-filesystem store.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -142,6 +185,80 @@ impl EventStore for UnavailableProductCalendarStore {
 }
 
 #[cfg(unix)]
+enum ProductCalendarStore {
+    Unavailable,
+    SessionBound(Box<dyn SessionBoundEventStore>),
+    Owner(CalendarSession<crate::owner_channel::CalendarOwnerClient, ProductRealtimeClock>),
+}
+
+#[cfg(unix)]
+impl ProductCalendarStore {
+    fn revalidate_session(&mut self) -> Result<()> {
+        match self {
+            Self::Unavailable => Err(Error::ProductStoreUnavailable),
+            Self::SessionBound(store) => store.revalidate_session(),
+            Self::Owner(session) => session.reload().map_err(|_| Error::ProductStoreUnavailable),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl EventStore for ProductCalendarStore {
+    fn create(&mut self, draft: EventDraft) -> Result<Event> {
+        match self {
+            Self::Unavailable => UnavailableProductCalendarStore.create(draft),
+            Self::SessionBound(store) => store.create(draft),
+            Self::Owner(session) => session.create(draft),
+        }
+    }
+
+    fn get(&self, id: &EventId) -> Result<Event> {
+        match self {
+            Self::Unavailable => UnavailableProductCalendarStore.get(id),
+            Self::SessionBound(store) => store.get(id),
+            Self::Owner(session) => session.get(id),
+        }
+    }
+
+    fn list(&self, calendar: &CalendarId, limit: usize) -> Result<Vec<Event>> {
+        match self {
+            Self::Unavailable => UnavailableProductCalendarStore.list(calendar, limit),
+            Self::SessionBound(store) => store.list(calendar, limit),
+            Self::Owner(session) => session.list(calendar, limit),
+        }
+    }
+
+    fn search(&self, calendar: &CalendarId, text: &str, limit: usize) -> Result<Vec<Event>> {
+        match self {
+            Self::Unavailable => UnavailableProductCalendarStore.search(calendar, text, limit),
+            Self::SessionBound(store) => store.search(calendar, text, limit),
+            Self::Owner(session) => session.search(calendar, text, limit),
+        }
+    }
+
+    fn update(
+        &mut self,
+        id: &EventId,
+        expected: EventRevision,
+        draft: EventDraft,
+    ) -> Result<Event> {
+        match self {
+            Self::Unavailable => UnavailableProductCalendarStore.update(id, expected, draft),
+            Self::SessionBound(store) => store.update(id, expected, draft),
+            Self::Owner(session) => session.update(id, expected, draft),
+        }
+    }
+
+    fn delete(&mut self, id: &EventId, expected: EventRevision) -> Result<Event> {
+        match self {
+            Self::Unavailable => UnavailableProductCalendarStore.delete(id, expected),
+            Self::SessionBound(store) => store.delete(id, expected),
+            Self::Owner(session) => session.delete(id, expected),
+        }
+    }
+}
+
+#[cfg(unix)]
 pub struct CalendarProductSurfacePorts {
     pub frame_writer: SurfaceFrameWriter,
     pub input_receiver: SurfaceInputReceiver,
@@ -154,8 +271,9 @@ pub struct CalendarProductSurfacePorts {
 pub struct CalendarProductRuntime {
     ready: SurfaceReady,
     ports: CalendarProductSurfacePorts,
-    store: Box<dyn EventStore>,
+    store: ProductCalendarStore,
     c1_provider_connected: bool,
+    calendar_id: Option<CalendarId>,
 }
 
 #[cfg(unix)]
@@ -175,8 +293,9 @@ impl CalendarProductRuntime {
                 input_receiver,
                 cancel,
             },
-            store: Box::new(UnavailableProductCalendarStore),
+            store: ProductCalendarStore::Unavailable,
             c1_provider_connected: false,
+            calendar_id: None,
         })
     }
 
@@ -244,63 +363,582 @@ impl CalendarProductRuntime {
         if self.c1_provider_connected {
             return Err(Error::ProductStoreUnavailable);
         }
-        self.store = Box::new(SessionBoundCalendarStore::new(provider));
+        self.store =
+            ProductCalendarStore::SessionBound(Box::new(SessionBoundCalendarStore::new(provider)));
         self.c1_provider_connected = true;
         Ok(())
     }
 
-    pub fn event_store(&mut self) -> &mut dyn EventStore {
-        self.store.as_mut()
+    /// Install the dedicated C3-to-PID1 Calendar owner channel. The caller
+    /// must receive this stream from the same child launch that supplied fd 3;
+    /// the channel itself carries no caller-selected storage identity.
+    #[cfg(unix)]
+    pub fn install_owner_channel(
+        &mut self,
+        provider: crate::owner_channel::CalendarOwnerClient,
+    ) -> Result<()> {
+        if self.c1_provider_connected {
+            return Err(Error::ProductStoreUnavailable);
+        }
+        let session = CalendarSession::open_with_provider(provider, ProductRealtimeClock)
+            .map_err(|_| Error::ProductStoreUnavailable)?;
+        self.calendar_id = Some(session.calendar_id().clone());
+        self.store = ProductCalendarStore::Owner(session);
+        self.c1_provider_connected = true;
+        Ok(())
     }
 
-    pub fn into_parts(
-        self,
-    ) -> (
-        SurfaceReady,
-        CalendarProductSurfacePorts,
-        Box<dyn EventStore>,
-    ) {
-        (self.ready, self.ports, self.store)
+    /// Reread through the same owner endpoint; failure closes the product UI.
+    pub(crate) fn refresh_session(&mut self) -> Result<()> {
+        self.store.revalidate_session()
+    }
+
+    /// Render the normal read-only Agenda from the owner-loaded Calendar
+    /// session. Dates and cross-midnight membership use the approved fixed
+    /// +09:00 Calendar projection; event selection remains keyed by EventId.
+    /// The blocking Desktop input reader runs separately while this loop
+    /// revalidates the same owner Session and snapshot every 100 ms.
+    pub fn run_agenda(&mut self, locale: Locale) -> io::Result<()> {
+        let Some(calendar_id) = self.calendar_id.clone() else {
+            self.present_unavailable_screen(locale)?;
+            return self.wait_until_closed();
+        };
+        let policy = DisplayPolicy::tokyo().map_err(calendar_ui_error)?;
+        self.refresh_session()
+            .map_err(|_| unavailable_store_error())?;
+        let events = self
+            .store
+            .list(&calendar_id, 1_000)
+            .map_err(|_| unavailable_store_error())?;
+        let (mut day, clock_missing) = policy
+            .initial_date(&ProductRealtimeClock, None, &events)
+            .map_err(calendar_ui_error)?;
+        let mut selected_event: Option<EventId> = None;
+        let mut detail_event_id: Option<EventId> = None;
+        let mut detail: Option<Event> = None;
+        let mut editor: Option<ProductEditor> = None;
+        let mut invalid_editor = false;
+        let mut confirm_delete = false;
+        let (frame_writer, input_receiver, cancel) = (
+            &mut self.ports.frame_writer,
+            &mut self.ports.input_receiver,
+            &self.ports.cancel,
+        );
+        let store = &mut self.store;
+        let ready = self.ready;
+        let (input_sender, input_events) = std::sync::mpsc::sync_channel(32);
+
+        std::thread::scope(|scope| {
+            scope.spawn(move || loop {
+                let result = input_receiver.receive_input_event();
+                let terminal = !matches!(result, Ok(Some(_)));
+                if input_sender.send(result).is_err() || terminal {
+                    break;
+                }
+            });
+
+            let result = (|| {
+                let mut events = events;
+                let mut last_frame: Option<crate::initial_screen::InitialFrame> = None;
+                loop {
+                    if detail_event_id.is_none() {
+                        confirm_delete = false;
+                    }
+                    let frame = if let Some(current_editor) = editor.as_ref() {
+                        crate::initial_screen::event_editor(
+                            ready,
+                            locale,
+                            current_editor.editor(),
+                            current_editor.is_create(),
+                            invalid_editor,
+                        )
+                    } else if let Some(event) = detail.as_ref() {
+                        crate::initial_screen::event_detail(
+                            ready,
+                            locale,
+                            event,
+                            day,
+                            &policy,
+                            confirm_delete,
+                        )
+                    } else {
+                        let rows = day_view::list_day(&events, day, &policy, 1_000)
+                            .map_err(calendar_ui_error)?;
+                        if !selected_event
+                            .as_ref()
+                            .is_some_and(|id| rows.iter().any(|event| &event.id == id))
+                        {
+                            selected_event = rows.first().map(|event| event.id.clone());
+                        }
+                        crate::initial_screen::agenda(
+                            ready,
+                            locale,
+                            day,
+                            clock_missing,
+                            &rows,
+                            selected_event.as_ref(),
+                            &policy,
+                        )
+                    };
+                    let frame_changed = last_frame.as_ref().is_none_or(|previous| {
+                        previous.width != frame.width
+                            || previous.height != frame.height
+                            || previous.rgba8 != frame.rgba8
+                    });
+                    if frame_changed {
+                        frame_writer
+                            .present_frame(frame.width, frame.height, &frame.rgba8)
+                            .map_err(surface_bootstrap_error)?;
+                        last_frame = Some(frame);
+                    }
+
+                    let input = match input_events.recv_timeout(Duration::from_millis(100)) {
+                        Ok(Ok(Some(input))) => input,
+                        Ok(Ok(None)) => return Ok(()),
+                        Ok(Err(error)) => return Err(surface_bootstrap_error(error)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            store
+                                .revalidate_session()
+                                .map_err(|_| unavailable_store_error())?;
+                            events = store
+                                .list(&calendar_id, 1_000)
+                                .map_err(|_| unavailable_store_error())?;
+                            refresh_detail(store, &mut detail_event_id, &mut detail)?;
+                            continue;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "Calendar input reader stopped",
+                            ));
+                        }
+                    };
+
+                    // The last periodic check can be almost 100 ms old when
+                    // input arrives. Revalidate immediately before acting on
+                    // the event so a closed Session cannot authorize a stale
+                    // EventId lookup from cached state.
+                    store
+                        .revalidate_session()
+                        .map_err(|_| unavailable_store_error())?;
+                    events = store
+                        .list(&calendar_id, 1_000)
+                        .map_err(|_| unavailable_store_error())?;
+                    refresh_detail(store, &mut detail_event_id, &mut detail)?;
+                    if detail_event_id.is_none()
+                        && editor.as_ref().is_some_and(ProductEditor::is_edit)
+                    {
+                        editor = None;
+                        invalid_editor = false;
+                    }
+
+                    let SurfaceInputKind::Key {
+                        code,
+                        pressed: true,
+                    } = input.kind
+                    else {
+                        continue;
+                    };
+
+                    if let Some(mut current_editor) = editor.take() {
+                        let Some(key) = calendar_key(code) else {
+                            editor = Some(current_editor);
+                            continue;
+                        };
+                        match current_editor.editor_mut().handle(key) {
+                            EditorAction::Continue => {
+                                editor = Some(current_editor);
+                                invalid_editor = false;
+                            }
+                            EditorAction::Cancel => invalid_editor = false,
+                            EditorAction::Submit => match current_editor.editor().draft() {
+                                Err(_) => {
+                                    editor = Some(current_editor);
+                                    invalid_editor = true;
+                                }
+                                Ok(draft) => {
+                                    let saved = current_editor
+                                        .save(store, draft)
+                                        .map_err(|_| unavailable_store_error())?;
+                                    selected_event = Some(saved.id.clone());
+                                    detail_event_id = Some(saved.id.clone());
+                                    detail = Some(saved);
+                                    confirm_delete = false;
+                                    invalid_editor = false;
+                                    events = store
+                                        .list(&calendar_id, 1_000)
+                                        .map_err(|_| unavailable_store_error())?;
+                                }
+                            },
+                        }
+                        continue;
+                    }
+
+                    if detail_event_id.is_some() {
+                        if !confirm_delete && calendar_key(code) == Some(CalendarKey::Text('e')) {
+                            let event = detail.as_ref().ok_or_else(unavailable_store_error)?;
+                            editor = Some(ProductEditor::Edit {
+                                editor: CalendarEditor::edit(event.draft.clone()),
+                                original: event.clone(),
+                            });
+                            invalid_editor = false;
+                            continue;
+                        }
+                        match detail_key_action(code, confirm_delete) {
+                            DetailKeyAction::CancelDelete => confirm_delete = false,
+                            DetailKeyAction::PromptDelete => confirm_delete = true,
+                            DetailKeyAction::ConfirmDelete => {
+                                let event = detail.as_ref().ok_or_else(unavailable_store_error)?;
+                                store
+                                    .delete(&event.id, event.revision)
+                                    .map_err(|_| unavailable_store_error())?;
+                                detail_event_id = None;
+                                detail = None;
+                                confirm_delete = false;
+                                selected_event = None;
+                                events = store
+                                    .list(&calendar_id, 1_000)
+                                    .map_err(|_| unavailable_store_error())?;
+                            }
+                            DetailKeyAction::Back => {
+                                detail_event_id = None;
+                                detail = None;
+                            }
+                            DetailKeyAction::Ignore => {}
+                        }
+                        continue;
+                    }
+                    if code == 1 {
+                        return Ok(());
+                    }
+                    if calendar_key(code) == Some(CalendarKey::Text('n')) {
+                        editor = Some(ProductEditor::Create(
+                            CalendarEditor::new(calendar_id.clone(), day)
+                                .map_err(calendar_ui_error)?,
+                        ));
+                        invalid_editor = false;
+                        continue;
+                    }
+                    match code {
+                        105 => day = day.add_days(-1).map_err(calendar_ui_error)?,
+                        106 => day = day.add_days(1).map_err(calendar_ui_error)?,
+                        103 | 108 | 28 | 96 => {
+                            let rows = day_view::list_day(&events, day, &policy, 1_000)
+                                .map_err(calendar_ui_error)?;
+                            let mut agenda = AgendaViewModel::new(&rows);
+                            if let Some(event_id) = selected_event.as_ref() {
+                                agenda.select_event(event_id);
+                            }
+                            let keyboard = AgendaKeyboardAdapter::new(&mut agenda);
+                            let key = match code {
+                                103 => KeyCode::ArrowUp,
+                                108 => KeyCode::ArrowDown,
+                                _ => KeyCode::Enter,
+                            };
+                            match keyboard.handle_key(key, &mut agenda) {
+                                Some(AgendaKeyboardAction::SelectionChanged(event_id)) => {
+                                    selected_event = Some(event_id);
+                                }
+                                Some(AgendaKeyboardAction::Open(event_id)) => {
+                                    detail = Some(
+                                        store
+                                            .get(&event_id)
+                                            .map_err(|_| unavailable_store_error())?,
+                                    );
+                                    detail_event_id = Some(event_id.clone());
+                                    selected_event = Some(event_id);
+                                }
+                                None => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            })();
+            // A full queue can block the input thread in send even after
+            // its surface socket is shut down.
+            drop(input_events);
+            let _ = cancel.cancel();
+            result
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn event_store(&mut self) -> &mut dyn EventStore {
+        &mut self.store
     }
 }
 
-/// Transfer C3's exclusive inherited descriptor 3 to the Calendar runtime.
+#[cfg(unix)]
+enum ProductEditor {
+    Create(CalendarEditor),
+    Edit {
+        editor: CalendarEditor,
+        original: Event,
+    },
+}
+
+#[cfg(unix)]
+impl ProductEditor {
+    fn editor(&self) -> &CalendarEditor {
+        match self {
+            Self::Create(editor) | Self::Edit { editor, .. } => editor,
+        }
+    }
+
+    fn editor_mut(&mut self) -> &mut CalendarEditor {
+        match self {
+            Self::Create(editor) | Self::Edit { editor, .. } => editor,
+        }
+    }
+
+    fn is_create(&self) -> bool {
+        matches!(self, Self::Create(_))
+    }
+
+    fn is_edit(&self) -> bool {
+        matches!(self, Self::Edit { .. })
+    }
+
+    fn save(self, store: &mut dyn EventStore, draft: EventDraft) -> Result<Event> {
+        match self {
+            Self::Create(_) => store.create(draft),
+            Self::Edit { original, .. } => store.update(&original.id, original.revision, draft),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn calendar_key(code: u16) -> Option<CalendarKey> {
+    use CalendarKey::Navigation;
+    Some(match code {
+        1 => Navigation(KeyCode::Escape),
+        14 => CalendarKey::Backspace,
+        15 => Navigation(KeyCode::Tab),
+        28 | 96 => Navigation(KeyCode::Enter),
+        57 => CalendarKey::Space,
+        103 => Navigation(KeyCode::ArrowUp),
+        105 => Navigation(KeyCode::ArrowLeft),
+        106 => Navigation(KeyCode::ArrowRight),
+        108 => Navigation(KeyCode::ArrowDown),
+        111 => CalendarKey::Delete,
+        _ => return calendar_login_character(code),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn calendar_login_character(code: u16) -> Option<CalendarKey> {
+    calendar_alphanumeric_character_from_byte(libnagi::keyboard::key_alphanumeric(code))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn calendar_login_character(_code: u16) -> Option<CalendarKey> {
+    None
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn calendar_alphanumeric_character_from_byte(byte: Option<u8>) -> Option<CalendarKey> {
+    let byte = byte?;
+    (byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        .then(|| CalendarKey::Text(char::from(byte)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetailKeyAction {
+    Ignore,
+    Back,
+    PromptDelete,
+    CancelDelete,
+    ConfirmDelete,
+}
+
+fn detail_key_action(code: u16, confirming_delete: bool) -> DetailKeyAction {
+    if code == 1 {
+        return if confirming_delete {
+            DetailKeyAction::CancelDelete
+        } else {
+            DetailKeyAction::Back
+        };
+    }
+    if confirming_delete {
+        return if code == 21 || code == 28 || code == 96 {
+            DetailKeyAction::ConfirmDelete
+        } else {
+            DetailKeyAction::Ignore
+        };
+    }
+    match code {
+        32 => DetailKeyAction::PromptDelete,
+        28 | 96 => DetailKeyAction::Back,
+        _ => DetailKeyAction::Ignore,
+    }
+}
+
+#[cfg(test)]
+mod detail_key_tests {
+    use super::{detail_key_action, DetailKeyAction};
+
+    #[test]
+    fn deleting_from_detail_requires_a_separate_confirmation() {
+        assert_eq!(detail_key_action(32, false), DetailKeyAction::PromptDelete);
+        assert_eq!(detail_key_action(21, false), DetailKeyAction::Ignore);
+        assert_eq!(detail_key_action(1, true), DetailKeyAction::CancelDelete);
+        assert_eq!(detail_key_action(21, true), DetailKeyAction::ConfirmDelete);
+        assert_eq!(detail_key_action(28, true), DetailKeyAction::ConfirmDelete);
+        assert_eq!(detail_key_action(28, false), DetailKeyAction::Back);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shared_alphanumeric_key_tests {
+    use super::{calendar_alphanumeric_character_from_byte, CalendarKey};
+
+    #[test]
+    fn shared_alphanumeric_map_results_are_filtered_to_lowercase_ascii() {
+        assert_eq!(
+            calendar_alphanumeric_character_from_byte(Some(b'a')),
+            Some(CalendarKey::Text('a'))
+        );
+        assert_eq!(
+            calendar_alphanumeric_character_from_byte(Some(b'7')),
+            Some(CalendarKey::Text('7'))
+        );
+        for byte in [None, Some(b'A'), Some(b'-'), Some(b' '), Some(0xE3)] {
+            assert_eq!(calendar_alphanumeric_character_from_byte(byte), None);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod editor_flow_tests {
+    use super::{calendar_key, ProductEditor};
+    use nagi_calendar_core::model::{EventDraft, Interval, Schedule};
+    use nagi_calendar_core::store::{EventStore, InMemoryStore, SequentialIds};
+    use nagi_calendar_core::time::{Date, FixedClock, Instant};
+    use nagi_calendar_input_adapter::{CalendarEditor, CalendarKey};
+
+    fn store() -> InMemoryStore<FixedClock, SequentialIds> {
+        InMemoryStore::new(FixedClock(1_000_000), SequentialIds::new(), 8).unwrap()
+    }
+
+    #[test]
+    fn product_editor_create_then_edit_keeps_event_id_and_advances_revision() {
+        let mut store = store();
+        let calendar = store.create_calendar("Calendar editor test", None).unwrap();
+        let mut create = ProductEditor::Create(
+            CalendarEditor::new(calendar.id.clone(), Date::new(2026, 12, 8).unwrap()).unwrap(),
+        );
+        create.editor_mut().handle(CalendarKey::Text('A'));
+        assert_eq!(calendar_key(57), Some(CalendarKey::Space));
+        create.editor_mut().handle(calendar_key(57).unwrap());
+        create.editor_mut().handle(CalendarKey::Text('1'));
+        let create_draft = create.editor().draft().unwrap();
+        let created = create.save(&mut store, create_draft).unwrap();
+        assert_eq!(created.draft.title, "A 1");
+        assert_eq!(created.revision.get(), 1);
+
+        let mut edit = ProductEditor::Edit {
+            editor: CalendarEditor::edit(created.draft.clone()),
+            original: created.clone(),
+        };
+        edit.editor_mut().handle(CalendarKey::Text('B'));
+        let edit_draft = edit.editor().draft().unwrap();
+        let updated = edit.save(&mut store, edit_draft).unwrap();
+        assert_eq!(updated.id, created.id);
+        assert_eq!(updated.revision.get(), created.revision.get() + 1);
+        assert_eq!(updated.draft.title, "A 1B");
+    }
+
+    #[test]
+    fn product_editor_update_uses_the_revision_captured_when_detail_opened() {
+        let mut store = store();
+        let calendar = store.create_calendar("Calendar editor test", None).unwrap();
+        let schedule = Schedule::Instant(Interval::new(Instant(10), Instant(20)).unwrap());
+        let original = store
+            .create(EventDraft::new(calendar.id, "Before", schedule))
+            .unwrap();
+        let mut stale_edit = ProductEditor::Edit {
+            editor: CalendarEditor::edit(original.draft.clone()),
+            original: original.clone(),
+        };
+        stale_edit.editor_mut().handle(CalendarKey::Text('S'));
+
+        let mut concurrent_draft = original.draft.clone();
+        concurrent_draft.title = "Concurrent".to_owned();
+        store
+            .update(&original.id, original.revision, concurrent_draft)
+            .unwrap();
+
+        let stale_draft = stale_edit.editor().draft().unwrap();
+        assert!(matches!(
+            stale_edit.save(&mut store, stale_draft),
+            Err(nagi_calendar_core::Error::RevisionConflict)
+        ));
+        let current = store.get(&original.id).unwrap();
+        assert_eq!(current.draft.title, "Concurrent");
+        assert_eq!(current.revision.get(), original.revision.get() + 1);
+    }
+}
+
+/// Transfer C3's exclusive inherited Desktop stream and Calendar owner stream
+/// to the product runtime.
 ///
 /// # Safety
 /// The caller must be the product process's initial entry path, must call this
-/// exactly once before creating any other owner for descriptor 3, and must
-/// satisfy C3's contract that descriptor 3 is the connected Desktop surface
-/// stream assigned to `org.nagi.calendar`.
+/// exactly once before creating any other owner for descriptors 3 and 4, and
+/// must satisfy C3's contract that descriptor 3 is this app's connected
+/// Desktop stream and descriptor 4 is its exclusive Calendar owner stream.
 #[cfg(target_os = "linux")]
-pub unsafe fn run_from_inherited_fd3<R>(
-    start_ui: impl FnOnce(CalendarProductRuntime) -> io::Result<R>,
+pub unsafe fn run_from_inherited_fds<R>(
+    start_ui: impl FnOnce(
+        CalendarProductRuntime,
+        crate::owner_channel::CalendarOwnerClient,
+    ) -> io::Result<R>,
 ) -> io::Result<R> {
-    // SAFETY: this function's caller must uphold the exclusive C3 fd-3
-    // ownership contract documented above.
-    let stream = unsafe { take_inherited_surface_fd3() }?;
-    let runtime =
-        CalendarProductRuntime::from_inherited_stream(stream).map_err(surface_bootstrap_error)?;
-    start_ui(runtime)
+    // Take the owner endpoint first so a missing FD 4 fails before C2 surface
+    // initialization begins. Both descriptors are issued for this exact C3
+    // child; the owner server independently revalidates its child/session.
+    let owner_stream = unsafe { take_inherited_owner_fd4() }?;
+    let surface_stream = unsafe { take_inherited_surface_fd3() }?;
+    let runtime = CalendarProductRuntime::from_inherited_stream(surface_stream)
+        .map_err(surface_bootstrap_error)?;
+    start_ui(
+        runtime,
+        crate::owner_channel::CalendarOwnerClient::new(owner_stream),
+    )
 }
 
 #[cfg(target_os = "linux")]
 unsafe fn take_inherited_surface_fd3() -> io::Result<UnixStream> {
+    // SAFETY: the caller is the exclusive initial C3 product entry.
+    unsafe { take_inherited_unix_stream(3, "fd 3") }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn take_inherited_owner_fd4() -> io::Result<UnixStream> {
+    // SAFETY: the caller is the exclusive initial C3 product entry.
+    unsafe { take_inherited_unix_stream(4, "fd 4") }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn take_inherited_unix_stream(
+    inherited_fd: libc::c_int,
+    descriptor_name: &str,
+) -> io::Result<UnixStream> {
     use std::{
         mem::{size_of, zeroed},
         os::fd::{AsRawFd, FromRawFd, OwnedFd},
         ptr,
     };
 
-    const INHERITED_SURFACE_FD: libc::c_int = 3;
-
     // SAFETY: F_GETFD only reads descriptor metadata. Ownership itself is the
     // C3 guarantee required by the public unsafe entrypoint.
-    let descriptor_flags = unsafe { libc::fcntl(INHERITED_SURFACE_FD, libc::F_GETFD) };
+    let descriptor_flags = unsafe { libc::fcntl(inherited_fd, libc::F_GETFD) };
     if descriptor_flags < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: the caller promises exclusive ownership of C3's inherited fd 3.
-    let owned = unsafe { OwnedFd::from_raw_fd(INHERITED_SURFACE_FD) };
+    // SAFETY: the caller promises exclusive ownership of this C3-inherited fd.
+    let owned = unsafe { OwnedFd::from_raw_fd(inherited_fd) };
     let raw_fd = owned.as_raw_fd();
 
     let mut socket_type: libc::c_int = 0;
@@ -321,7 +959,7 @@ unsafe fn take_inherited_surface_fd3() -> io::Result<UnixStream> {
     if socket_type != libc::SOCK_STREAM {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "inherited fd 3 is not a stream socket",
+            format!("inherited {descriptor_name} is not a stream socket"),
         ));
     }
 
@@ -342,7 +980,7 @@ unsafe fn take_inherited_surface_fd3() -> io::Result<UnixStream> {
     if libc::c_int::from(address.ss_family) != libc::AF_UNIX {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "inherited fd 3 is not an AF_UNIX socket",
+            format!("inherited {descriptor_name} is not an AF_UNIX socket"),
         ));
     }
 
@@ -363,7 +1001,7 @@ unsafe fn take_inherited_surface_fd3() -> io::Result<UnixStream> {
     if libc::c_int::from(peer_address.ss_family) != libc::AF_UNIX {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "inherited fd 3 is not connected to an AF_UNIX peer",
+            format!("inherited {descriptor_name} is not connected to an AF_UNIX peer"),
         ));
     }
 
@@ -372,6 +1010,43 @@ unsafe fn take_inherited_surface_fd3() -> io::Result<UnixStream> {
         return Err(io::Error::last_os_error());
     }
     Ok(UnixStream::from(owned))
+}
+
+#[cfg(unix)]
+fn calendar_ui_error(error: nagi_calendar_core::Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Calendar UI model: {error:?}"),
+    )
+}
+
+#[cfg(unix)]
+fn unavailable_store_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "Calendar owner store is unavailable",
+    )
+}
+
+#[cfg(unix)]
+fn refresh_detail(
+    store: &ProductCalendarStore,
+    detail_event_id: &mut Option<EventId>,
+    detail: &mut Option<Event>,
+) -> io::Result<()> {
+    let Some(event_id) = detail_event_id.as_ref() else {
+        *detail = None;
+        return Ok(());
+    };
+    match store.get(event_id) {
+        Ok(event) => *detail = Some(event),
+        Err(Error::NotFound) => {
+            *detail_event_id = None;
+            *detail = None;
+        }
+        Err(_) => return Err(unavailable_store_error()),
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

@@ -47,6 +47,7 @@ PCのキーボード・マウス、タブレット／スマートフォンのタ
 | 2026-11-16 | ユーザーがFoundation #20の方式Bを承認。Linux入力基盤を活用し、キーボード・マウス・タッチを共通Nagi Input Serviceで扱う。PC・Tablet・Mobileの適応設計とDEC-060のIME方針を継承。具体stack・IME契約・対象機器・性能・提供版・受入は未確定。 |
 | 2026-11-25 | DEC-108の条件付き採用と、通常入力・意図解釈・認可された操作の分離を反映。新規入力技術と具体実装は未確定。 |
 | 2026-11-29 | Linux 0.1の通常GUI入力をフォーカス中のsurface向け型付きNIPCにし、秘密入力をC1経路に留める決定を追記。 |
+| 2026-12-08 | Notes Linux 0.1の通常入力をASCII英数字に限定し、既存Surface物理キーイベントとLogin共通対応表を使う決定を追記。 |
 
 ## 2026-11-29 — Linux 0.1のfocus-routed input
 
@@ -55,3 +56,17 @@ PCのキーボード・マウス、タブレット／スマートフォンのタ
 秘密入力・パスワードは既存のC1 secure input経路に留め、アプリ向けsurface eventには含めない。入力デバイスの取得をLinux基盤から選択的に再利用する方針、Nagi Input Service、意味的な操作と画面座標の分離、通常操作のAI非依存は維持する。
 
 Wayland／Smithayのsurface/input transportはLinux 0.2の対象とする。具体的なNIPC payload、上限、device／seat／focusの実装、失効caller、Linux Release／guest受入は本決定だけでは確定・合格しない。
+
+## 2026-12-08 — Calendar 0.1の入力範囲
+
+**CONFIRMED（Calendar 0.1）:** Calendarの新規予定と編集は英数字入力に限定する。Calendarは既存のfocus-routed Surface物理キーとLogin共通の文字対応表を使用し、予定ごとのキー対応表やText／IME wireは追加しない。日付・時刻の入力は既存フォームの数字入力を使う。通常のUnicode／IME入力はCalendar 0.1の要件に含めず、0.2で扱う。既存予定に保存済みの文字は、利用者が編集するまで保持する。
+
+この決定はCalendar 0.1の入力範囲だけを定める。一般のkeyboard layout、Text Input／IME producer・composition、focus／seat契約を確定せず、入力認可、秘密入力のC1経路、DEC-060の保護境界も変更しない。
+
+| 日付 | 内容 |
+|---|---|
+| 2026-12-08 | Calendar 0.1の新規作成・編集を英数字入力に限定し、既存Login共通キー対応を使う。通常のUnicode／IME入力は0.2で扱う。 |
+
+## 2026-12-08 — Notes 0.1の英数字入力
+
+**CONFIRMED（Notes Linux 0.1）:** Notes製品の通常テキスト入力はASCII小文字英字（a-z）と数字（0-9）に限定し、既存のfocus中Surfaceの物理キーイベントとLogin共通のUS-layoutキー対応表を使う。Surface wire、権限、Session、C3 child/storage channelは変更しない。IME、Unicode文字入力、Notes以外のアプリの入力範囲はこの決定では変更しない。

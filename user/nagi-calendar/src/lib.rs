@@ -7,6 +7,8 @@
 
 #[cfg(all(feature = "linux-product-entry", unix))]
 mod initial_screen;
+#[cfg(all(feature = "linux-product-entry", unix))]
+pub mod owner_channel;
 #[cfg(feature = "linux-product-entry")]
 pub mod product;
 pub mod snapshot_session;

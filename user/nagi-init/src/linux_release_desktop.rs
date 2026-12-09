@@ -1,7 +1,10 @@
 //! Product Desktop launch uses the C1 session, installed package and C3 child.
 
 use super::linux_c3_boot_launch::AuthenticatedBootService;
-use super::linux_desktop_surface_entry::{C2DesktopSession, C2DesktopSurfaceReaper};
+use super::linux_desktop_surface_entry::{
+    C2DesktopApplicationChannelCloseState, C2DesktopApplicationSurface, C2DesktopRetireError,
+    C2DesktopSession, C2DesktopSurfaceReaper,
+};
 use super::linux_owner_registration_console::{BootOwnerConsole, DesktopInput};
 use super::linux_task24_endpoint_launch::{revoke_login_record, BootLoginIssuer};
 use super::linux_x86_64_process::LinuxProcessOs;
@@ -42,6 +45,10 @@ mod files_owner;
 #[path = "linux_release_notes_owner.rs"]
 mod notes_owner;
 
+#[cfg(feature = "linux-calendar-app")]
+#[path = "linux_release_calendar_owner.rs"]
+mod calendar_owner;
+
 #[path = "linux_release_desktop_worker.rs"]
 mod worker;
 
@@ -54,6 +61,11 @@ type AppFilesBroker = ();
 type AppNotesBroker = Option<notes_owner::NotesBroker>;
 #[cfg(not(feature = "linux-notes-app"))]
 type AppNotesBroker = ();
+
+#[cfg(feature = "linux-calendar-app")]
+type AppCalendarBroker = Option<calendar_owner::CalendarBroker>;
+#[cfg(not(feature = "linux-calendar-app"))]
+type AppCalendarBroker = ();
 
 type AppLifecycle = ProcessLifecycle<LinuxProcessOs, ServiceId, LaunchRecord>;
 
@@ -230,7 +242,9 @@ fn launch(
     #[cfg(feature = "linux-files-app")]
     let mut files_owner_channel = None;
     #[cfg(feature = "linux-notes-app")]
-    let mut notes_owner_channel = None;
+    let mut notes_attachment = None;
+    #[cfg(feature = "linux-calendar-app")]
+    let mut calendar_snapshot = None;
     let filesystem_policy = match app {
         AppId::Files => {
             #[cfg(feature = "linux-files-app")]
@@ -261,14 +275,9 @@ fn launch(
             session
                 .with_live_session_effect(|| ())
                 .map_err(|_| BackendError::Revoked)?;
-            let (channel, child_endpoint) =
-                UnixStream::pair().map_err(|_| BackendError::TransportFailure)?;
-            notes_owner_channel = Some((Arc::clone(&attachment), session.clone(), channel));
-            super::ProcessFilesystemPolicy::BrokeredNotes {
-                child_endpoint,
-                session,
-                attachment,
-            }
+            notes_attachment = Some((Arc::clone(&attachment), session));
+            super::ProcessFilesystemPolicy::brokered_notes_with_owner_channel(attachment)
+                .map_err(|_| BackendError::TransportFailure)?
         }
         #[cfg(not(feature = "linux-notes-app"))]
         AppId::Notes => {
@@ -303,6 +312,21 @@ fn launch(
                 )
                 .and_then(|root| root.into_process_storage(app_id))
                 .map_err(|_| BackendError::IdentityRejected)?;
+            #[cfg(feature = "linux-calendar-app")]
+            {
+                calendar_snapshot = Some(
+                    authority
+                        .request_profile_snapshot(
+                            login_lease,
+                            storage,
+                            crate::profile_volume_notes_owner::ProfileSnapshotKind::Calendar,
+                        )
+                        .map_err(|_| BackendError::IdentityRejected)?,
+                );
+                super::ProcessFilesystemPolicy::brokered_calendar_with_owner_channel(root)
+                    .map_err(|_| BackendError::TransportFailure)?
+            }
+            #[cfg(not(feature = "linux-calendar-app"))]
             super::ProcessFilesystemPolicy::Application(root)
         }
         #[allow(unreachable_patterns)]
@@ -337,8 +361,8 @@ fn launch(
         Duration::from_millis(10),
         || !login_live(),
     );
-    let (owner, pidfd, stream) = match handoff {
-        Ok(handoff) => handoff.into_parts(),
+    let handoff = match handoff {
+        Ok(handoff) => handoff,
         Err(error) => {
             use super::task24_login_cancellation::{
                 wait_for_release_child_cleanup, LoginCleanupPoll,
@@ -356,93 +380,103 @@ fn launch(
             return Err(error.into());
         }
     };
-    let observer = match stream.try_clone().and_then(|observer| {
+    let mut surface = match desktop.attach_c3_application_handoff(
+        handoff,
+        libnagi::SURFACE_WIDTH as u16,
+        libnagi::SURFACE_HEIGHT as u16,
+    ) {
+        Ok(surface) => surface,
+        Err(mut failure) => {
+            if failure.application_channel_close_state()
+                == C2DesktopApplicationChannelCloseState::Unknown
+            {
+                failure.retry_application_channel_close();
+            }
+            let mut display_cleared = clear_surface_view(console).is_ok();
+            let reaped = children.reap_application_surface_for_release_with_pending_clear(
+                failure.c3_owner(),
+                revoke_login_record,
+                pending_display_clear(console, &mut display_cleared),
+            );
+            if reaped.is_err() {
+                fence_app_cleanup(console, display_cleared, (children, failure));
+            }
+            if failure.application_channel_close_state()
+                == C2DesktopApplicationChannelCloseState::Unknown
+                && failure.retry_application_channel_close()
+                    == C2DesktopApplicationChannelCloseState::Unknown
+            {
+                fence_app_cleanup(console, display_cleared, (children, failure));
+            }
+            if !display_cleared && clear_surface_view(console).is_err() {
+                return Err(AppLaunchError::DisplayUnavailable);
+            }
+            return Err(BackendError::IdentityRejected.into());
+        }
+    };
+    let observer = match surface.take_surface_observer().and_then(|observer| {
         observer.set_read_timeout(Some(Duration::from_secs(1)))?;
         observer.set_write_timeout(Some(Duration::from_secs(1)))?;
         Ok(observer)
     }) {
         Ok(observer) => Arc::new(observer),
-        Err(_) => {
-            let _ = children.reap_application_surface_for_release(&owner, revoke_login_record);
-            return Err(BackendError::TransportFailure.into());
-        }
+        Err(_) => return Err(abort_surface_setup(console, children, surface)),
     };
     #[cfg(feature = "linux-files-app")]
     let files_broker_input = match files_owner_channel {
-        Some((root, channel)) => match pidfd.duplicate_for_authority() {
+        Some((root, channel)) => match surface.c3_pidfd().duplicate_for_authority() {
             Ok(child) => Some((root, channel, child)),
             Err(_) => {
-                let _ = children.reap_application_surface_for_release(&owner, revoke_login_record);
-                return Err(BackendError::TransportFailure.into());
+                drop(channel);
+                return Err(abort_surface_setup(console, children, surface));
             }
         },
         None => None,
     };
     #[cfg(feature = "linux-notes-app")]
-    let notes_broker_input = match notes_owner_channel {
-        Some((attachment, session, channel)) => match pidfd.duplicate_for_authority() {
-            Ok(child) => Some((attachment, session, channel, child)),
-            Err(_) => {
-                let _ = children.reap_application_surface_for_release(&owner, revoke_login_record);
-                return Err(BackendError::TransportFailure.into());
-            }
+    let notes_broker_input = match notes_attachment {
+        Some((attachment, session)) => match surface.c3_pidfd().duplicate_for_authority() {
+            Ok(child) => Some((attachment, session, child)),
+            Err(_) => return Err(abort_surface_setup(console, children, surface)),
         },
         None => None,
     };
-    let mut surface = match desktop.attach_application_surface(
-        owner,
-        pidfd,
-        stream,
-        libnagi::SURFACE_WIDTH as u16,
-        libnagi::SURFACE_HEIGHT as u16,
-    ) {
-        Ok(surface) => surface,
-        Err(failure) => {
-            let _ =
-                children.reap_application_surface_for_release(&failure.owner, revoke_login_record);
-            return Err(BackendError::IdentityRejected.into());
-        }
+    #[cfg(feature = "linux-calendar-app")]
+    let calendar_broker_input = match calendar_snapshot {
+        Some(snapshot) => match surface.c3_pidfd().duplicate_for_authority() {
+            Ok(child) => Some((snapshot, child)),
+            Err(_) => return Err(abort_surface_setup(console, children, surface)),
+        },
+        None => None,
     };
-    let initialized = surface.initialize().is_ok();
-    let (server, mut reaper) = match surface.into_io_worker_parts() {
-        Ok(parts) => parts,
-        Err((mut surface, _)) => {
-            let mut display_cleared = clear_surface_view(console).is_ok();
-            if surface
-                .retire_before_worker(
-                    |owner, revoke| {
-                        revoke_and_reap(
-                            children,
-                            owner,
-                            revoke,
-                            pending_display_clear(console, &mut display_cleared),
-                        )
-                    },
-                    |_| BackendError::TransportFailure,
-                )
-                .is_err()
-            {
-                fence_app_cleanup(console, display_cleared, (children, surface));
-            }
-            if !display_cleared {
-                display_cleared = clear_surface_view(console).is_ok();
-            }
-            if !display_cleared {
-                return Err(AppLaunchError::DisplayUnavailable);
-            }
-            return Err(BackendError::TransportFailure.into());
-        }
+    if surface.initialize().is_err() {
+        return Err(abort_surface_setup(console, children, surface));
+    }
+    let (server, owner_channel, mut reaper) =
+        match surface.into_io_worker_parts_with_owner_channel() {
+            Ok(parts) => parts,
+            Err((surface, _)) => return Err(abort_surface_setup(console, children, surface)),
+        };
+    let expects_owner_channel = match app {
+        AppId::Notes => cfg!(feature = "linux-notes-app"),
+        #[cfg(feature = "linux-calendar-app")]
+        AppId::Calendar => true,
+        _ => false,
     };
-    if !initialized {
+    if owner_channel.is_some() != expects_owner_channel {
         let mut display_cleared = clear_surface_view(console).is_ok();
-        retire_before_worker(console, &mut display_cleared, children, reaper, server, ());
-        if !display_cleared {
-            display_cleared = clear_surface_view(console).is_ok();
-        }
-        if !display_cleared {
+        retire_before_worker(
+            console,
+            &mut display_cleared,
+            children,
+            reaper,
+            server,
+            owner_channel,
+        );
+        if !display_cleared && clear_surface_view(console).is_err() {
             return Err(AppLaunchError::DisplayUnavailable);
         }
-        return Err(BackendError::TransportFailure.into());
+        return Err(BackendError::IdentityRejected.into());
     }
     #[cfg(feature = "linux-files-app")]
     let files_broker = match files_broker_input {
@@ -471,10 +505,56 @@ fn launch(
     };
     #[cfg(not(feature = "linux-files-app"))]
     let files_broker = ();
+    #[cfg(feature = "linux-calendar-app")]
+    let (calendar_broker, owner_channel) = match calendar_broker_input {
+        Some((snapshot, child)) => {
+            let Some(channel) = owner_channel else {
+                let mut display_cleared = clear_surface_view(console).is_ok();
+                retire_before_worker(
+                    console,
+                    &mut display_cleared,
+                    children,
+                    reaper,
+                    server,
+                    (snapshot, child),
+                );
+                if !display_cleared && clear_surface_view(console).is_err() {
+                    return Err(AppLaunchError::DisplayUnavailable);
+                }
+                return Err(BackendError::IdentityRejected.into());
+            };
+            match calendar_owner::start(
+                snapshot,
+                Arc::clone(&worker_session),
+                channel.into_stream(),
+                child,
+            ) {
+                Ok(broker) => (Some(broker), None),
+                Err(owner) => {
+                    let mut display_cleared = clear_surface_view(console).is_ok();
+                    retire_before_worker(
+                        console,
+                        &mut display_cleared,
+                        children,
+                        reaper,
+                        server,
+                        owner,
+                    );
+                    if !display_cleared && clear_surface_view(console).is_err() {
+                        return Err(AppLaunchError::DisplayUnavailable);
+                    }
+                    return Err(BackendError::TransportFailure.into());
+                }
+            }
+        }
+        None => (None, owner_channel),
+    };
+    #[cfg(not(feature = "linux-calendar-app"))]
+    let calendar_broker = ();
     #[cfg(feature = "linux-notes-app")]
-    let notes_broker = match notes_broker_input {
-        Some((attachment, session, channel, child)) => {
-            match notes_owner::start(attachment, session, channel, child) {
+    let notes_broker = match notes_broker_input.zip(owner_channel) {
+        Some(((attachment, session, child), channel)) => {
+            match notes_owner::start(attachment, session, channel.into_stream(), child) {
                 Ok(broker) => Some(broker),
                 Err(owner) => {
                     let mut display_cleared = clear_surface_view(console).is_ok();
@@ -519,7 +599,6 @@ fn launch(
     }) {
         Ok(worker) => worker,
         Err((server, worker)) => {
-            let mut display_cleared = clear_surface_view(console).is_ok();
             #[cfg(feature = "linux-files-app")]
             if let Some(broker) = &files_broker {
                 broker.stop();
@@ -528,18 +607,37 @@ fn launch(
             if let Some(broker) = &notes_broker {
                 broker.stop();
             }
+            #[cfg(feature = "linux-calendar-app")]
+            if let Some(broker) = &calendar_broker {
+                broker.stop();
+            }
+            let mut display_cleared = clear_surface_view(console).is_ok();
             if worker.is_some_and(|worker| worker.join().is_err()) {
                 fence_app_cleanup(
                     console,
                     display_cleared,
-                    (children, reaper, server, files_broker, notes_broker),
+                    (
+                        children,
+                        reaper,
+                        server,
+                        files_broker,
+                        notes_broker,
+                        calendar_broker,
+                    ),
                 );
             }
             if reaper.cancel_pending_io().is_err() {
                 fence_app_cleanup(
                     console,
                     display_cleared,
-                    (children, reaper, server, files_broker, notes_broker),
+                    (
+                        children,
+                        reaper,
+                        server,
+                        files_broker,
+                        notes_broker,
+                        calendar_broker,
+                    ),
                 );
             }
             let retired = retire_app(
@@ -550,6 +648,7 @@ fn launch(
                 server,
                 files_broker,
                 notes_broker,
+                calendar_broker,
             );
             if !display_cleared {
                 display_cleared = clear_surface_view(console).is_ok();
@@ -674,6 +773,10 @@ fn launch(
     if let Some(broker) = &notes_broker {
         broker.stop();
     }
+    #[cfg(feature = "linux-calendar-app")]
+    if let Some(broker) = &calendar_broker {
+        broker.stop();
+    }
     let cancelled = reaper.cancel_pending_io().is_ok();
     let mut display_cleared = clear_surface_view(console).is_ok();
     let (server, outcome) = match worker_return.map(Ok).unwrap_or_else(|| {
@@ -696,14 +799,28 @@ fn launch(
         Err(_) => fence_app_cleanup(
             console,
             display_cleared,
-            (children, reaper, worker, files_broker, notes_broker),
+            (
+                children,
+                reaper,
+                worker,
+                files_broker,
+                notes_broker,
+                calendar_broker,
+            ),
         ),
     };
     if worker.join().is_err() || (!cancelled && reaper.cancel_pending_io().is_err()) {
         fence_app_cleanup(
             console,
             display_cleared,
-            (children, reaper, server, files_broker, notes_broker),
+            (
+                children,
+                reaper,
+                server,
+                files_broker,
+                notes_broker,
+                calendar_broker,
+            ),
         );
     }
     let retired = retire_app(
@@ -714,6 +831,7 @@ fn launch(
         server,
         files_broker,
         notes_broker,
+        calendar_broker,
     );
     if !display_cleared {
         display_cleared = clear_surface_view(console).is_ok();
@@ -800,8 +918,54 @@ fn escape_closes_application(app: AppId, code: u16, value: i32) -> bool {
     if app == AppId::Files {
         return false;
     }
+    #[cfg(feature = "linux-notes-app")]
+    if app == AppId::Notes {
+        return false;
+    }
+    #[cfg(feature = "linux-calendar-app")]
+    if app == AppId::Calendar {
+        return false;
+    }
     let _ = app;
     true
+}
+
+fn abort_surface_setup(
+    console: &mut BootOwnerConsole,
+    children: &mut AppLifecycle,
+    mut surface: C2DesktopApplicationSurface<
+        C3ApplicationProcessIdentity<LaunchRecord>,
+        SpawnedProcessPidfd,
+    >,
+) -> AppLaunchError {
+    let mut display_cleared = clear_surface_view(console).is_ok();
+    let result = surface.retire_before_worker(
+        |owner, revoke| {
+            revoke_and_reap(
+                children,
+                owner,
+                revoke,
+                pending_display_clear(console, &mut display_cleared),
+            )
+        },
+        |_| BackendError::TransportFailure,
+    );
+    let cleanup_confirmed = match result {
+        Ok(()) => true,
+        Err(C2DesktopRetireError::ApplicationChannelCloseUnconfirmed) => {
+            surface.retry_application_channel_close()
+                == C2DesktopApplicationChannelCloseState::Confirmed
+        }
+        Err(_) => false,
+    };
+    if !cleanup_confirmed {
+        fence_app_cleanup(console, display_cleared, (children, surface));
+    }
+    if !display_cleared && clear_surface_view(console).is_err() {
+        AppLaunchError::DisplayUnavailable
+    } else {
+        BackendError::TransportFailure.into()
+    }
 }
 
 fn retire_before_worker(
@@ -812,15 +976,21 @@ fn retire_before_worker(
     mut server: SurfaceServer,
     retained: impl Sized,
 ) {
-    if reaper.cancel_pending_io().is_err()
-        || retire_surface(
+    let cleanup_confirmed = reaper.cancel_pending_io().is_ok()
+        && match retire_surface(
             children,
             &mut reaper,
             &mut server,
             pending_display_clear(console, display_cleared),
-        )
-        .is_err()
-    {
+        ) {
+            Ok(()) => true,
+            Err(C2DesktopRetireError::ApplicationChannelCloseUnconfirmed) => {
+                reaper.retry_application_channel_close()
+                    == C2DesktopApplicationChannelCloseState::Confirmed
+            }
+            Err(_) => false,
+        };
+    if !cleanup_confirmed {
         fence_app_cleanup(
             console,
             *display_cleared,
@@ -837,20 +1007,43 @@ fn retire_app(
     mut server: SurfaceServer,
     files_broker: AppFilesBroker,
     notes_broker: AppNotesBroker,
+    calendar_broker: AppCalendarBroker,
 ) -> Result<(), BackendError> {
     #[cfg(feature = "linux-files-app")]
     let mut files_broker = files_broker;
     #[cfg(feature = "linux-notes-app")]
     let mut notes_broker = notes_broker;
+    #[cfg(feature = "linux-calendar-app")]
+    let mut calendar_broker = calendar_broker;
     let result = (|| {
         // C3 polling and the owner worker drain share one retry cadence.
         let retry_clear = std::cell::RefCell::new(pending_display_clear(console, display_cleared));
         let mut reap = || {
-            retire_surface(children, &mut reaper, &mut server, || {
+            match retire_surface(children, &mut reaper, &mut server, || {
                 retry_clear.borrow_mut()()
-            })
+            }) {
+                // C3 reap and Surface retirement are already confirmed. Let
+                // the owner worker drain before retrying only the channel.
+                Ok(()) | Err(C2DesktopRetireError::ApplicationChannelCloseUnconfirmed) => Ok(()),
+                Err(error) => Err(error),
+            }
         };
         // Each launch has at most one app-specific owner channel.
+        #[cfg(feature = "linux-calendar-app")]
+        if let Some(broker) = calendar_broker.as_mut() {
+            return broker.reap_and_wait(
+                reap,
+                Duration::from_secs(2),
+                || {
+                    super::log_pid1_stderr(format_args!(
+                        "nagi-init: release Calendar worker still draining after exact child reap"
+                    ))
+                },
+                || {
+                    retry_clear.borrow_mut()();
+                },
+            );
+        }
         #[cfg(feature = "linux-notes-app")]
         if let Some(broker) = notes_broker.as_mut() {
             return broker.reap_and_wait(
@@ -884,13 +1077,25 @@ fn retire_app(
         reap().map(|()| true)
     })();
 
+    let close_unconfirmed = result.is_ok()
+        && reaper.application_channel_close_state()
+            == C2DesktopApplicationChannelCloseState::Unknown
+        && reaper.retry_application_channel_close()
+            == C2DesktopApplicationChannelCloseState::Unknown;
     match result {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(BackendError::TransportFailure),
-        Err(_) => fence_app_cleanup(
+        Ok(true) if !close_unconfirmed => Ok(()),
+        Ok(false) if !close_unconfirmed => Err(BackendError::TransportFailure),
+        _ => fence_app_cleanup(
             console,
             *display_cleared,
-            (children, reaper, server, files_broker, notes_broker),
+            (
+                children,
+                reaper,
+                server,
+                files_broker,
+                notes_broker,
+                calendar_broker,
+            ),
         ),
     }
 }
@@ -944,14 +1149,12 @@ fn retire_surface(
     reaper: &mut SurfaceReaper,
     server: &mut SurfaceServer,
     retry_clear: impl FnMut() -> bool,
-) -> Result<(), BackendError> {
-    reaper
-        .retire_after_worker(
-            server,
-            |owner, revoke| revoke_and_reap(children, owner, revoke, retry_clear),
-            |_| BackendError::TransportFailure,
-        )
-        .map_err(|_| BackendError::TransportFailure)
+) -> Result<(), C2DesktopRetireError<BackendError>> {
+    reaper.retire_after_worker(
+        server,
+        |owner, revoke| revoke_and_reap(children, owner, revoke, retry_clear),
+        |_| BackendError::TransportFailure,
+    )
 }
 
 fn surface_worker(
@@ -1232,11 +1435,16 @@ mod tests {
     }
 
     #[test]
-    fn files_escape_is_forwarded_while_other_apps_keep_close_shortcut() {
+    fn escape_reaches_app_surfaces_that_handle_their_own_close() {
         let escape = libnagi::INPUT_KEY_ESCAPE;
         assert!(!escape_closes_application(AppId::Notes, escape, 0));
         assert!(!escape_closes_application(AppId::Notes, escape, 2));
-        assert!(escape_closes_application(AppId::Notes, escape, 1));
+        assert_eq!(
+            escape_closes_application(AppId::Notes, escape, 1),
+            !cfg!(feature = "linux-notes-app")
+        );
+        #[cfg(feature = "linux-calendar-app")]
+        assert!(!escape_closes_application(AppId::Calendar, escape, 1));
         #[cfg(any(nagi_release_build, feature = "linux-files-desktop"))]
         assert!(!escape_closes_application(AppId::Files, escape, 1));
     }

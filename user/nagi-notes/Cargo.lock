@@ -126,6 +126,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "getrandom"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "r-efi",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -136,6 +147,16 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libnagi"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "nagi-abi",
+ "nagi-account-credential",
+ "nagi-model",
+]
 
 [[package]]
 name = "linux-raw-sys"
@@ -152,6 +173,13 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "nagi-abi"
 version = "0.1.0"
+
+[[package]]
+name = "nagi-account-credential"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
 
 [[package]]
 name = "nagi-desktop-surface-contract"
@@ -177,6 +205,7 @@ name = "nagi-notes"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "libnagi",
  "nagi-abi",
  "nagi-desktop-surface-contract",
  "nagi-model",
@@ -225,6 +254,12 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
+
+[[package]]
+name = "r-efi"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rustc_version"

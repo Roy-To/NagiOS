@@ -354,6 +354,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagi-calendar-canvas-adapter"
+version = "0.1.0"
+dependencies = [
+ "nagi-calendar-core",
+ "nagi-ui",
+]
+
+[[package]]
 name = "nagi-calendar-core"
 version = "0.2.0"
 dependencies = [
@@ -373,11 +381,16 @@ name = "nagi-calendar-product"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "libnagi",
+ "nagi-calendar-canvas-adapter",
  "nagi-calendar-core",
+ "nagi-calendar-input-adapter",
  "nagi-desktop-surface-contract",
  "nagi-localization",
  "nagi-persistence-contract",
  "nagi-ui",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -610,6 +623,7 @@ dependencies = [
 name = "nagi-notes"
 version = "0.1.0"
 dependencies = [
+ "libnagi",
  "nagi-abi",
  "nagi-desktop-surface-contract",
  "nagi-model",

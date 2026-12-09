@@ -33,6 +33,14 @@ pub trait NotesObjectAccess: Send + Sync {
         &self,
         operation: impl FnOnce(&mut dyn NotesObjectIo) -> Result<R, StoreError>,
     ) -> Result<R, StoreError>;
+
+    fn initialize_notes_object(
+        &self,
+        empty_index: &[u8],
+        validate: &mut dyn FnMut(&[u8]) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        self.with_notes_object(|object| object.initialize(empty_index, validate))
+    }
 }
 
 /// Durable NoteStore backed by the single ObjectId reserved by the profile
@@ -59,10 +67,9 @@ impl<P: NotesObjectAccess> ProfileNotesObjectStore<P> {
             .gate
             .lock()
             .map_err(|_| StoreError::Io("profile Notes store lock poisoned".to_owned()))?;
-        self.provider.with_notes_object(|object| {
-            let mut validate = |bytes: &[u8]| ProfileNotesIndex::decode(bytes).map(|_| ());
-            object.initialize(&empty_profile_notes_object(), &mut validate)
-        })
+        let mut validate = |bytes: &[u8]| ProfileNotesIndex::decode(bytes).map(|_| ());
+        self.provider
+            .initialize_notes_object(&empty_profile_notes_object(), &mut validate)
     }
 
     fn with_index<R>(

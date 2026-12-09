@@ -32,6 +32,143 @@ pub trait CalendarSnapshotScope {
     ) -> Result<R, Self::ScopeError>;
 }
 
+/// Child-safe snapshot provider contract. It deliberately has no object ID,
+/// path, profile, or authorization selector; the owner fixes those values
+/// behind the connected provider.
+pub trait CalendarSnapshotProvider {
+    fn read_snapshot(&mut self) -> Result<Option<Snapshot>, SnapshotProviderError>;
+
+    fn create_initial(&mut self, bytes: &[u8]) -> ConditionalWriteOutcome<SnapshotProviderError>;
+
+    fn replace(
+        &mut self,
+        expected_revision: Revision,
+        bytes: &[u8],
+    ) -> ConditionalWriteOutcome<SnapshotProviderError>;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotProviderError {
+    Unavailable,
+    InitializationAlreadyClaimed,
+}
+
+/// Adapter for the existing PID 1 scope API. The object key stays inside the
+/// owner-side implementation and is checked for stability across operations.
+pub struct LegacySnapshotProvider<I> {
+    scope: I,
+    object: Option<ObjectId>,
+}
+
+impl<I> LegacySnapshotProvider<I> {
+    pub(crate) fn new(scope: I) -> Self {
+        Self {
+            scope,
+            object: None,
+        }
+    }
+
+    fn with_storage<R>(
+        &mut self,
+        operation: impl FnOnce(
+            ObjectId,
+            &mut dyn SnapshotStorage<Error = I::StorageError>,
+        ) -> Result<R, SnapshotProviderError>,
+    ) -> Result<R, SnapshotProviderError>
+    where
+        I: CalendarSnapshotScope,
+    {
+        let expected = self.object;
+        let mut observed = None;
+        let result = self
+            .scope
+            .with_storage(|object, storage| {
+                observed = Some(object);
+                if expected.is_some_and(|expected| expected != object) {
+                    return Err(SnapshotProviderError::Unavailable);
+                }
+                operation(object, storage)
+            })
+            .map_err(|_| SnapshotProviderError::Unavailable)?;
+        let object = observed.ok_or(SnapshotProviderError::Unavailable)?;
+        if expected.is_none() {
+            self.object = Some(object);
+        }
+        result
+    }
+}
+
+impl<I: CalendarSnapshotScope> CalendarSnapshotProvider for LegacySnapshotProvider<I> {
+    fn read_snapshot(&mut self) -> Result<Option<Snapshot>, SnapshotProviderError> {
+        self.with_storage(|object, storage| {
+            storage
+                .read(object)
+                .map_err(|_| SnapshotProviderError::Unavailable)
+        })
+    }
+
+    fn create_initial(&mut self, bytes: &[u8]) -> ConditionalWriteOutcome<SnapshotProviderError> {
+        match self.scope.claim_initialization() {
+            Ok(true) => match self.with_storage(|object, storage| {
+                Ok(storage.compare_and_replace(object, None, bytes).map_error())
+            }) {
+                Ok(outcome) => outcome,
+                // The initialization marker is durable independently of the
+                // subsequent storage operation. Once claimed, a failed scope
+                // lookup cannot prove that the first write did not apply.
+                Err(error) => ConditionalWriteOutcome::OutcomeUnknown { error },
+            },
+            Ok(false) => ConditionalWriteOutcome::NotApplied {
+                error: SnapshotProviderError::InitializationAlreadyClaimed,
+            },
+            // A failed claim may have persisted its marker before returning.
+            Err(_) => ConditionalWriteOutcome::OutcomeUnknown {
+                error: SnapshotProviderError::Unavailable,
+            },
+        }
+    }
+
+    fn replace(
+        &mut self,
+        expected_revision: Revision,
+        bytes: &[u8],
+    ) -> ConditionalWriteOutcome<SnapshotProviderError> {
+        self.with_storage(|object, storage| {
+            Ok(storage
+                .compare_and_replace(object, Some(expected_revision), bytes)
+                .map_error())
+        })
+        .unwrap_or(ConditionalWriteOutcome::NotApplied {
+            error: SnapshotProviderError::Unavailable,
+        })
+    }
+}
+
+trait MapWriteError {
+    fn map_error(self) -> ConditionalWriteOutcome<SnapshotProviderError>;
+}
+
+impl<E> MapWriteError for ConditionalWriteOutcome<E> {
+    fn map_error(self) -> ConditionalWriteOutcome<SnapshotProviderError> {
+        match self {
+            ConditionalWriteOutcome::Applied { revision } => {
+                ConditionalWriteOutcome::Applied { revision }
+            }
+            ConditionalWriteOutcome::Conflict { current_revision } => {
+                ConditionalWriteOutcome::Conflict { current_revision }
+            }
+            ConditionalWriteOutcome::NotApplied { .. } => ConditionalWriteOutcome::NotApplied {
+                error: SnapshotProviderError::Unavailable,
+            },
+            ConditionalWriteOutcome::OutcomeUnknown { .. } => {
+                ConditionalWriteOutcome::OutcomeUnknown {
+                    error: SnapshotProviderError::Unavailable,
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum LoadRejected {
     Io,
@@ -44,6 +181,7 @@ pub enum LoadRejected {
 pub enum SaveRejected {
     Invalid(Error),
     NotApplied,
+    InitializationAlreadyClaimed,
     Conflict,
     StateUnknown,
 }
@@ -54,24 +192,22 @@ pub enum CalendarEdit {
     Delete(EventId, EventRevision),
 }
 
-pub struct CalendarSession<I, C: RealtimeSource> {
+pub struct CalendarSession<I: CalendarSnapshotProvider, C: RealtimeSource> {
     io: I,
     adapter: LocalAdapter<InMemoryStore<C, SequentialIds>>,
     calendar: CalendarId,
-    object: ObjectId,
     revision: Revision,
     write_blocked: bool,
 }
 
-impl<I: CalendarSnapshotScope, C: RealtimeSource> CalendarSession<I, C> {
-    /// Missing data may only be initialized after an exclusive owner claim.
-    pub fn open(mut io: I, clock: C) -> Result<Self, LoadRejected> {
-        let mut read = || {
-            io.with_storage(|object, storage| storage.read(object).map(|saved| (object, saved)))
-                .map_err(|_| LoadRejected::Io)?
-                .map_err(|_| LoadRejected::Io)
-        };
-        let (object, saved) = read().or_else(|_| read())?;
+impl<I: CalendarSnapshotProvider, C: RealtimeSource> CalendarSession<I, C> {
+    /// Open over a fixed provider. An absent object is created only through
+    /// the provider's single initial-create operation.
+    pub fn open_with_provider(mut io: I, clock: C) -> Result<Self, LoadRejected> {
+        let saved = io
+            .read_snapshot()
+            .or_else(|_| io.read_snapshot())
+            .map_err(|_| LoadRejected::Io)?;
         let (store, revision) = match saved {
             Some(saved) => {
                 let snapshot =
@@ -91,14 +227,13 @@ impl<I: CalendarSnapshotScope, C: RealtimeSource> CalendarSession<I, C> {
                     .create_calendar("Calendar", None)
                     .map_err(LoadRejected::Invalid)?;
                 let bytes = store.snapshot().to_bytes().map_err(LoadRejected::Invalid)?;
-                if !io
-                    .claim_initialization()
-                    .map_err(|_| LoadRejected::UnverifiedInitialization)?
-                {
-                    return Err(LoadRejected::Missing);
-                }
-                let revision = write_verified(&mut io, object, None, &bytes)
-                    .map_err(|_| LoadRejected::UnverifiedInitialization)?;
+                let revision = match write_verified(&mut io, None, &bytes) {
+                    Ok(revision) => revision,
+                    Err(SaveRejected::InitializationAlreadyClaimed) => {
+                        return Err(LoadRejected::Missing)
+                    }
+                    Err(_) => return Err(LoadRejected::UnverifiedInitialization),
+                };
                 (store, revision)
             }
         };
@@ -113,7 +248,6 @@ impl<I: CalendarSnapshotScope, C: RealtimeSource> CalendarSession<I, C> {
             io,
             adapter: LocalAdapter { store },
             calendar,
-            object,
             revision,
             write_blocked: false,
         })
@@ -176,7 +310,7 @@ impl<I: CalendarSnapshotScope, C: RealtimeSource> CalendarSession<I, C> {
             .snapshot()
             .to_bytes()
             .map_err(SaveRejected::Invalid)?;
-        match write_verified(&mut self.io, self.object, Some(self.revision), &next) {
+        match write_verified(&mut self.io, Some(self.revision), &next) {
             Ok(revision) => {
                 self.revision = revision;
                 Ok(())
@@ -188,39 +322,132 @@ impl<I: CalendarSnapshotScope, C: RealtimeSource> CalendarSession<I, C> {
             }
         }
     }
+
+    /// Explicitly reread after an uncertain write or revision conflict. This
+    /// never retries a mutation or reclaims initialization.
+    pub fn reload(&mut self) -> Result<(), LoadRejected> {
+        let saved = self
+            .io
+            .read_snapshot()
+            .map_err(|_| LoadRejected::Io)?
+            .ok_or(LoadRejected::Missing)?;
+        let snapshot = StoreSnapshot::from_bytes(&saved.bytes).map_err(LoadRejected::Invalid)?;
+        let calendar = snapshot
+            .calendars
+            .first()
+            .map(|calendar| calendar.id.clone())
+            .ok_or(LoadRejected::Invalid(Error::InvalidSnapshot))?;
+        if calendar != self.calendar {
+            self.write_blocked = true;
+            return Err(LoadRejected::Invalid(Error::InvalidSnapshot));
+        }
+        let ids = SequentialIds::after_snapshot(&snapshot);
+        self.adapter
+            .store
+            .restore_snapshot_with_ids(snapshot, ids)
+            .map_err(LoadRejected::Invalid)?;
+        self.revision = saved.revision;
+        self.write_blocked = false;
+        Ok(())
+    }
+}
+
+impl<I: CalendarSnapshotScope, C: RealtimeSource> CalendarSession<LegacySnapshotProvider<I>, C> {
+    /// Compatibility entry for the existing owner-side C1 scope.
+    pub fn open(io: I, clock: C) -> Result<Self, LoadRejected> {
+        Self::open_with_provider(LegacySnapshotProvider::new(io), clock)
+    }
 }
 
 fn write_verified(
-    io: &mut impl CalendarSnapshotScope,
-    object: ObjectId,
+    io: &mut impl CalendarSnapshotProvider,
     expected: Option<Revision>,
     bytes: &[u8],
 ) -> Result<Revision, SaveRejected> {
-    io.with_storage(|issued, storage| {
-        if issued != object {
-            return Err(SaveRejected::StateUnknown);
-        }
-        match storage.compare_and_replace(issued, expected, bytes) {
-            ConditionalWriteOutcome::Applied { revision } => match storage.read(issued) {
-                Ok(Some(Snapshot {
-                    revision: observed,
-                    bytes: readback,
-                })) if Some(revision) != expected && observed == revision && readback == bytes => {
-                    Ok(revision)
-                }
-                _ => Err(SaveRejected::StateUnknown),
-            },
-            ConditionalWriteOutcome::Conflict { .. } => Err(SaveRejected::Conflict),
-            ConditionalWriteOutcome::NotApplied { .. } => Err(SaveRejected::NotApplied),
-            ConditionalWriteOutcome::OutcomeUnknown { .. } => {
-                // Observe within this effect, but a read cannot establish that an
-                // uncertain publication survived a failed durability operation.
-                let _ = storage.read(issued);
-                Err(SaveRejected::StateUnknown)
+    let outcome = match expected {
+        Some(expected) => io.replace(expected, bytes),
+        None => io.create_initial(bytes),
+    };
+    match outcome {
+        ConditionalWriteOutcome::Applied { revision } => match io.read_snapshot() {
+            Ok(Some(Snapshot {
+                revision: observed,
+                bytes: readback,
+            })) if Some(revision) != expected && observed == revision && readback == bytes => {
+                Ok(revision)
             }
+            _ => Err(SaveRejected::StateUnknown),
+        },
+        ConditionalWriteOutcome::Conflict { .. } => Err(SaveRejected::Conflict),
+        ConditionalWriteOutcome::NotApplied { error }
+            if expected.is_none()
+                && error == SnapshotProviderError::InitializationAlreadyClaimed =>
+        {
+            Err(SaveRejected::InitializationAlreadyClaimed)
         }
-    })
-    .unwrap_or(Err(SaveRejected::StateUnknown))
+        ConditionalWriteOutcome::NotApplied { .. } => Err(SaveRejected::NotApplied),
+        ConditionalWriteOutcome::OutcomeUnknown { .. } => {
+            // Reconcile only by reading; a read cannot establish that an
+            // uncertain publication has durable backing.
+            let _ = io.read_snapshot();
+            Err(SaveRejected::StateUnknown)
+        }
+    }
+}
+
+impl<I: CalendarSnapshotProvider, C: RealtimeSource> nagi_calendar_core::store::EventStore
+    for CalendarSession<I, C>
+{
+    fn create(&mut self, draft: EventDraft) -> nagi_calendar_core::Result<Event> {
+        self.commit(CalendarEdit::Create(draft))
+            .map_err(save_rejected_to_calendar_error)
+    }
+
+    fn get(&self, id: &EventId) -> nagi_calendar_core::Result<Event> {
+        self.adapter.get_event(id)
+    }
+
+    fn list(&self, calendar: &CalendarId, limit: usize) -> nagi_calendar_core::Result<Vec<Event>> {
+        self.adapter.list(calendar, limit)
+    }
+
+    fn search(
+        &self,
+        calendar: &CalendarId,
+        text: &str,
+        limit: usize,
+    ) -> nagi_calendar_core::Result<Vec<Event>> {
+        self.adapter.search(calendar, text, limit)
+    }
+
+    fn update(
+        &mut self,
+        id: &EventId,
+        expected: EventRevision,
+        draft: EventDraft,
+    ) -> nagi_calendar_core::Result<Event> {
+        self.commit(CalendarEdit::Update(id.clone(), expected, draft))
+            .map_err(save_rejected_to_calendar_error)
+    }
+
+    fn delete(
+        &mut self,
+        id: &EventId,
+        expected: EventRevision,
+    ) -> nagi_calendar_core::Result<Event> {
+        self.commit(CalendarEdit::Delete(id.clone(), expected))
+            .map_err(save_rejected_to_calendar_error)
+    }
+}
+
+fn save_rejected_to_calendar_error(error: SaveRejected) -> Error {
+    match error {
+        SaveRejected::Invalid(error) => error,
+        SaveRejected::Conflict => Error::RevisionConflict,
+        SaveRejected::NotApplied
+        | SaveRejected::InitializationAlreadyClaimed
+        | SaveRejected::StateUnknown => Error::ProductStoreUnavailable,
+    }
 }
 
 #[cfg(test)]

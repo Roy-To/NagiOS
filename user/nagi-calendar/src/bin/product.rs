@@ -8,11 +8,13 @@ fn main() {
         std::process::exit(1);
     };
 
-    // SAFETY: this is the initial process entry and C3 assigns exclusive fd 3
-    // to the connected Desktop stream for org.nagi.calendar.
+    // SAFETY: this is the initial product entry. C3 assigns fd 3 to the
+    // Desktop surface and fd 4 to this Calendar child's owner endpoint.
     let result = unsafe {
-        nagi_calendar_product::product::run_from_inherited_fd3(|runtime| {
-            let mut runtime = runtime;
+        nagi_calendar_product::product::run_from_inherited_fds(|mut runtime, owner_channel| {
+            if runtime.install_owner_channel(owner_channel).is_ok() {
+                return runtime.run_agenda(locale);
+            }
             runtime.present_unavailable_screen(locale)?;
             runtime.wait_until_closed()
         })
