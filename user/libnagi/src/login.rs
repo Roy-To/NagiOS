@@ -14,6 +14,7 @@
 use crate::credential::{
     valid_name, MAX_ACCOUNT_NAME_BYTES, MAX_PASSWORD_BYTES, MIN_PASSWORD_BYTES,
 };
+pub use crate::keyboard::key_char;
 use crate::{INPUT_KEY_ENTER, INPUT_KEY_TAB};
 
 pub const INPUT_KEY_BACKSPACE: u16 = 14;
@@ -90,53 +91,6 @@ impl<const N: usize> Text<N> {
 
     fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.length]
-    }
-}
-
-/// US-layout scancode to character for the login fields.
-pub const fn key_char(code: u16) -> Option<u8> {
-    const LETTERS: [(u16, u8); 26] = [
-        (16, b'q'),
-        (17, b'w'),
-        (18, b'e'),
-        (19, b'r'),
-        (20, b't'),
-        (21, b'y'),
-        (22, b'u'),
-        (23, b'i'),
-        (24, b'o'),
-        (25, b'p'),
-        (30, b'a'),
-        (31, b's'),
-        (32, b'd'),
-        (33, b'f'),
-        (34, b'g'),
-        (35, b'h'),
-        (36, b'j'),
-        (37, b'k'),
-        (38, b'l'),
-        (44, b'z'),
-        (45, b'x'),
-        (46, b'c'),
-        (47, b'v'),
-        (48, b'b'),
-        (49, b'n'),
-        (50, b'm'),
-    ];
-    match code {
-        2..=10 => Some(b'1' + (code - 2) as u8),
-        11 => Some(b'0'),
-        12 => Some(b'-'),
-        _ => {
-            let mut index = 0;
-            while index < LETTERS.len() {
-                if LETTERS[index].0 == code {
-                    return Some(LETTERS[index].1);
-                }
-                index += 1;
-            }
-            None
-        }
     }
 }
 
@@ -684,6 +638,9 @@ mod tests {
         assert_eq!(key_char(11), Some(b'0'));
         assert_eq!(key_char(12), Some(b'-'));
         assert_eq!(key_char(57), None);
+        assert_eq!(crate::keyboard::key_alphanumeric(A), Some(b'a'));
+        assert_eq!(crate::keyboard::key_alphanumeric(ONE), Some(b'1'));
+        assert_eq!(crate::keyboard::key_alphanumeric(12), None);
     }
 
     #[test]

@@ -1663,11 +1663,12 @@ trait ProcessOs {
         ))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn take_application_surface_resources(
         &mut self,
         _child: &mut ProcessHandle<Running, Self::Raw>,
-    ) -> std::io::Result<ProcessEndpointResources> {
+        _expected_process_id: u32,
+    ) -> std::io::Result<C3ApplicationSurfaceResources> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "process owner does not expose an application surface channel",
@@ -1934,25 +1935,20 @@ enum ProcessFilesystemPolicy {
     /// its caller to this same-spawn pair.
     #[cfg(all(
         target_os = "linux",
+        target_arch = "x86_64",
         feature = "linux-notes-app",
         linux_task24_initial_login_runtime
     ))]
-    BrokeredNotesWithOwnerChannel {
-        channel: C3ApplicationOwnerChannelPair,
-        session: crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard,
-        attachment: std::sync::Arc<crate::profile_volume_notes_owner::AuthorizedNotesAttachment>,
-    },
+    BrokeredNotesWithOwnerChannel(C3ApplicationNotesChannelPolicy),
     /// Calendar keeps its C1-authorized app root and receives a separate
     /// per-child FD4 channel. FD3 remains reserved for the Desktop surface.
     #[cfg(all(
         target_os = "linux",
+        target_arch = "x86_64",
         feature = "linux-calendar-app",
         linux_task24_initial_login_runtime
     ))]
-    BrokeredCalendarWithOwnerChannel {
-        storage: crate::profile_volume_notes_owner::AuthorizedAppStorageRoot,
-        channel: C3ApplicationOwnerChannelPair,
-    },
+    BrokeredCalendarWithOwnerChannel(C3ApplicationCalendarChannelPolicy),
 }
 
 impl ProcessFilesystemPolicy {
@@ -1963,16 +1959,18 @@ impl ProcessFilesystemPolicy {
             Self::BrokeredNotes { .. } => true,
             #[cfg(all(
                 target_os = "linux",
+                target_arch = "x86_64",
                 feature = "linux-notes-app",
                 linux_task24_initial_login_runtime
             ))]
-            Self::BrokeredNotesWithOwnerChannel { .. } => true,
+            Self::BrokeredNotesWithOwnerChannel(_) => true,
             #[cfg(all(
                 target_os = "linux",
+                target_arch = "x86_64",
                 feature = "linux-calendar-app",
                 linux_task24_initial_login_runtime
             ))]
-            Self::BrokeredCalendarWithOwnerChannel { .. } => true,
+            Self::BrokeredCalendarWithOwnerChannel(_) => true,
             Self::Inherited | Self::PrivateTmpfs => false,
         }
     }
@@ -1984,178 +1982,103 @@ impl ProcessFilesystemPolicy {
             Self::Application(storage) => Some(storage),
             #[cfg(all(
                 target_os = "linux",
+                target_arch = "x86_64",
                 feature = "linux-calendar-app",
                 linux_task24_initial_login_runtime
             ))]
-            Self::BrokeredCalendarWithOwnerChannel { storage, .. } => Some(storage),
+            Self::BrokeredCalendarWithOwnerChannel(policy) => Some(policy.storage()),
             _ => None,
         }
     }
 
     #[cfg(all(
         target_os = "linux",
+        target_arch = "x86_64",
         feature = "linux-notes-app",
         linux_task24_initial_login_runtime
     ))]
     fn brokered_notes_with_owner_channel(
-        child_endpoint: std::os::unix::net::UnixStream,
-        owner_endpoint: std::os::unix::net::UnixStream,
-        session: crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard,
         attachment: std::sync::Arc<crate::profile_volume_notes_owner::AuthorizedNotesAttachment>,
-    ) -> Self {
-        Self::BrokeredNotesWithOwnerChannel {
-            channel: C3ApplicationOwnerChannelPair::new(
-                C3ApplicationOwnerChannelKind::Notes,
-                child_endpoint,
-                owner_endpoint,
-            ),
-            session,
-            attachment,
-        }
+    ) -> std::io::Result<Self> {
+        Ok(Self::BrokeredNotesWithOwnerChannel(
+            C3ApplicationNotesChannelPolicy::new(attachment)?,
+        ))
     }
 
     #[cfg(all(
         target_os = "linux",
+        target_arch = "x86_64",
         feature = "linux-calendar-app",
         linux_task24_initial_login_runtime
     ))]
     fn brokered_calendar_with_owner_channel(
         storage: crate::profile_volume_notes_owner::AuthorizedAppStorageRoot,
-        child_endpoint: std::os::unix::net::UnixStream,
-        owner_endpoint: std::os::unix::net::UnixStream,
-    ) -> Self {
-        Self::BrokeredCalendarWithOwnerChannel {
-            storage,
-            channel: C3ApplicationOwnerChannelPair::new(
-                C3ApplicationOwnerChannelKind::Calendar,
-                child_endpoint,
-                owner_endpoint,
-            ),
-        }
+    ) -> std::io::Result<Self> {
+        Ok(Self::BrokeredCalendarWithOwnerChannel(
+            C3ApplicationCalendarChannelPolicy::new(storage)?,
+        ))
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use linux_x86_64_process::{
+    SealedC3ApplicationOwnerChannelHandoff as C3ApplicationOwnerChannelHandoff,
+    SealedC3ApplicationProcessIdentity as C3ApplicationProcessIdentity,
+    SealedC3ApplicationSurfaceHandoff as C3ApplicationSurfaceHandoff,
+    SealedC3ApplicationSurfaceResources as C3ApplicationSurfaceResources,
+};
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "desktop-login",
+    not(linux_dev_preview_smoke)
+))]
+use linux_x86_64_process::SealedC3ApplicationExactReapReceipt as C3ApplicationExactReapReceipt;
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "linux-notes-app",
+    linux_task24_initial_login_runtime
+))]
+use linux_x86_64_process::SealedC3ApplicationNotesChannelPolicy as C3ApplicationNotesChannelPolicy;
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "linux-calendar-app",
+    linux_task24_initial_login_runtime
+))]
+use linux_x86_64_process::SealedC3ApplicationCalendarChannelPolicy as C3ApplicationCalendarChannelPolicy;
 
 #[cfg(target_os = "linux")]
 struct ProcessEndpointResources {
     pidfd: nagi_init_spawn_contract::SpawnedProcessPidfd,
     endpoint: std::os::fd::OwnedFd,
-    owner_channel: Option<C3ApplicationOwnerChannelHandoff>,
 }
 
-/// The only app owner channels that C3 may transfer through the C2 handoff.
-/// This closed kind maps to the signed package ID and cannot be caller-chosen.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum C3ApplicationOwnerChannelKind {
-    Notes,
-    Calendar,
-}
-
-#[cfg(target_os = "linux")]
-impl C3ApplicationOwnerChannelKind {
-    const fn app_id(self) -> nagi_model::AppId {
-        match self {
-            Self::Notes => nagi_model::AppId::from_identifier(b"org.nagi.notes"),
-            Self::Calendar => nagi_model::AppId::from_identifier(b"org.nagi.calendar"),
-        }
-    }
-}
-
-/// Non-Clone same-spawn FD4 socket pair. The child endpoint is inherited as
-/// fd 4; the owner endpoint stays in LinuxChildRaw until exact handoff or reap.
-#[cfg(target_os = "linux")]
-struct C3ApplicationOwnerChannelPair {
-    kind: C3ApplicationOwnerChannelKind,
-    child_endpoint: std::os::unix::net::UnixStream,
-    owner_endpoint: std::os::unix::net::UnixStream,
-}
-
-#[cfg(target_os = "linux")]
-impl C3ApplicationOwnerChannelPair {
-    fn new(
-        kind: C3ApplicationOwnerChannelKind,
-        child_endpoint: std::os::unix::net::UnixStream,
-        owner_endpoint: std::os::unix::net::UnixStream,
-    ) -> Self {
-        Self {
-            kind,
-            child_endpoint,
-            owner_endpoint,
-        }
-    }
-
-    fn app_id(&self) -> nagi_model::AppId {
-        self.kind.app_id()
-    }
-
-    fn into_parts(
-        self,
-    ) -> (
-        std::os::unix::net::UnixStream,
-        C3ApplicationOwnerChannelHandoff,
-    ) {
-        (
-            self.child_endpoint,
-            C3ApplicationOwnerChannelHandoff {
-                kind: self.kind,
-                endpoint: self.owner_endpoint,
-            },
-        )
-    }
-
-    fn into_owner_handoff(self) -> C3ApplicationOwnerChannelHandoff {
-        let (_child_endpoint, owner_channel) = self.into_parts();
-        owner_channel
-    }
-}
-
-/// C3-minted owner endpoint for the exact app launch. It is intentionally
-/// non-Clone and exposes only its fixed AppId and one-shot stream transfer.
-#[cfg(target_os = "linux")]
-struct C3ApplicationOwnerChannelHandoff {
-    kind: C3ApplicationOwnerChannelKind,
-    endpoint: std::os::unix::net::UnixStream,
-}
-
-#[cfg(target_os = "linux")]
-impl C3ApplicationOwnerChannelHandoff {
-    fn app_id(&self) -> nagi_model::AppId {
-        self.kind.app_id()
-    }
-
-    fn into_stream(self) -> std::os::unix::net::UnixStream {
-        self.endpoint
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod c3_application_owner_channel_tests {
-    use super::{C3ApplicationOwnerChannelKind, C3ApplicationOwnerChannelPair};
     use std::io::{Read, Write};
 
     #[test]
     fn typed_owner_channel_keeps_the_same_spawn_pair_and_fixed_app_id() {
-        for (kind, identifier) in [
-            (
-                C3ApplicationOwnerChannelKind::Notes,
-                b"org.nagi.notes".as_slice(),
-            ),
-            (
-                C3ApplicationOwnerChannelKind::Calendar,
-                b"org.nagi.calendar".as_slice(),
-            ),
+        for (calendar, identifier) in [
+            (false, b"org.nagi.notes".as_slice()),
+            (true, b"org.nagi.calendar".as_slice()),
         ] {
-            let (child, owner) =
-                std::os::unix::net::UnixStream::pair().expect("the socket pair should be created");
-            let pair = C3ApplicationOwnerChannelPair::new(kind, child, owner);
-            let (mut child_endpoint, owner_channel) = pair.into_parts();
+            let (mut child_endpoint, mut owner_endpoint, app_id) =
+                super::linux_x86_64_process::test_owner_channel_parts(calendar);
             assert_eq!(
-                owner_channel.app_id(),
+                app_id,
                 nagi_model::AppId::from_identifier(identifier),
                 "the closed C3 kind must determine the app ID"
             );
+            use std::os::fd::AsRawFd;
+            assert!(child_endpoint.as_raw_fd() >= 64);
+            assert!(owner_endpoint.as_raw_fd() >= 64);
 
-            let mut owner_endpoint = owner_channel.into_stream();
             owner_endpoint
                 .write_all(b"c3-owner-channel-pair")
                 .expect("the typed owner endpoint should address its paired child");
@@ -2169,7 +2092,6 @@ mod c3_application_owner_channel_tests {
 
     #[test]
     fn typed_surface_handoff_keeps_owner_channel_with_exact_child_identity() {
-        use super::{C3ApplicationProcessIdentity, C3ApplicationSurfaceHandoff};
         use std::io::{Read, Write};
         use std::num::NonZeroU64;
         use std::sync::{atomic::AtomicBool, Arc};
@@ -2177,29 +2099,18 @@ mod c3_application_owner_channel_tests {
         let process_id = std::process::id();
         let pidfd = nagi_init_spawn_contract::test_pidfd_for_existing_process(process_id)
             .expect("the Linux fixture process should have an exact pidfd");
-        let owner = C3ApplicationProcessIdentity {
-            process_id,
-            process_generation: NonZeroU64::new(7).unwrap(),
-            launch_record: 41u64,
-            exact_reap_signal: Arc::new(AtomicBool::new(false)),
-        };
-        let (child_endpoint, parent_endpoint) =
-            std::os::unix::net::UnixStream::pair().expect("the FD4 pair should be created");
-        let pair = C3ApplicationOwnerChannelPair::new(
-            C3ApplicationOwnerChannelKind::Calendar,
-            child_endpoint,
-            parent_endpoint,
-        );
-        let (mut child_endpoint, owner_channel) = pair.into_parts();
         let (surface_stream, mut surface_peer) =
             std::os::unix::net::UnixStream::pair().expect("the FD3 pair should be created");
 
-        let handoff = C3ApplicationSurfaceHandoff {
-            owner,
+        let (handoff, mut child_endpoint) = super::linux_x86_64_process::test_surface_handoff(
+            process_id,
+            NonZeroU64::new(7).unwrap(),
+            41u64,
+            Arc::new(AtomicBool::new(false)),
             pidfd,
-            stream: surface_stream,
-            owner_channel: Some(owner_channel),
-        };
+            surface_stream,
+            true,
+        );
         let (returned_owner, returned_pidfd, mut returned_surface, owner_channel) =
             handoff.into_parts_with_owner_channel();
         assert_eq!(returned_owner.process_id(), process_id);
@@ -2286,53 +2197,8 @@ mod c3_application_owner_channel_tests {
     }
 }
 
+#[cfg(target_os = "linux")]
 type C3ApplicationSurfaceReapSignal = std::sync::Arc<std::sync::atomic::AtomicBool>;
-
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct C3ApplicationExactReapReceipt<LaunchRecord> {
-    process_id: u32,
-    process_generation: NonZeroU64,
-    launch_record: LaunchRecord,
-}
-
-#[cfg(target_os = "linux")]
-struct C3ApplicationProcessIdentity<LaunchRecord> {
-    process_id: u32,
-    process_generation: NonZeroU64,
-    launch_record: LaunchRecord,
-    exact_reap_signal: C3ApplicationSurfaceReapSignal,
-}
-
-#[cfg(target_os = "linux")]
-impl<LaunchRecord> C3ApplicationProcessIdentity<LaunchRecord> {
-    fn process_id(&self) -> u32 {
-        self.process_id
-    }
-
-    fn process_generation(&self) -> NonZeroU64 {
-        self.process_generation
-    }
-
-    fn launch_record(&self) -> &LaunchRecord {
-        &self.launch_record
-    }
-
-    /// Return a typed proof only after C3 has reaped this exact child, revoked
-    /// its retained launch record, and completed any attached lease retirement.
-    fn exact_reap_receipt(&self) -> Option<C3ApplicationExactReapReceipt<LaunchRecord>>
-    where
-        LaunchRecord: Copy,
-    {
-        self.exact_reap_signal
-            .load(std::sync::atomic::Ordering::Acquire)
-            .then_some(C3ApplicationExactReapReceipt {
-                process_id: self.process_id,
-                process_generation: self.process_generation,
-                launch_record: self.launch_record,
-            })
-    }
-}
 
 #[cfg(all(
     target_os = "linux",
@@ -2347,19 +2213,19 @@ impl linux_desktop_surface_entry::C3DesktopApplicationIdentity
     type ExactReapReceipt = C3ApplicationExactReapReceipt<LaunchRecord>;
 
     fn process_id(&self) -> u32 {
-        self.process_id
+        linux_x86_64_process::SealedC3ApplicationProcessIdentity::process_id(self)
     }
 
     fn process_generation(&self) -> NonZeroU64 {
-        self.process_generation
+        linux_x86_64_process::SealedC3ApplicationProcessIdentity::process_generation(self)
     }
 
     fn app_id(&self) -> nagi_sdk::AppId {
-        self.launch_record.app_id
+        linux_x86_64_process::SealedC3ApplicationProcessIdentity::launch_record(self).app_id
     }
 
     fn launch_record(&self) -> &LaunchRecord {
-        &self.launch_record
+        linux_x86_64_process::SealedC3ApplicationProcessIdentity::launch_record(self)
     }
 }
 
@@ -2373,55 +2239,15 @@ impl linux_desktop_surface_entry::C3DesktopExactReapReceipt<LaunchRecord>
     for C3ApplicationExactReapReceipt<LaunchRecord>
 {
     fn process_id(&self) -> u32 {
-        self.process_id
+        linux_x86_64_process::SealedC3ApplicationExactReapReceipt::process_id(self)
     }
 
     fn process_generation(&self) -> NonZeroU64 {
-        self.process_generation
+        linux_x86_64_process::SealedC3ApplicationExactReapReceipt::process_generation(self)
     }
 
     fn launch_record(&self) -> &LaunchRecord {
-        &self.launch_record
-    }
-}
-
-/// C3-owned half of a Desktop/app surface lease. The numeric generation is a
-/// correlation field; C3 retains exact process/revoke/reap authority in the
-/// lifecycle owner. C1 Session identity and Desktop surface IDs are supplied
-/// and validated by Desktop, never inferred here.
-#[cfg(target_os = "linux")]
-struct C3ApplicationSurfaceHandoff<LaunchRecord> {
-    owner: C3ApplicationProcessIdentity<LaunchRecord>,
-    pidfd: nagi_init_spawn_contract::SpawnedProcessPidfd,
-    stream: std::os::unix::net::UnixStream,
-    owner_channel: Option<C3ApplicationOwnerChannelHandoff>,
-}
-
-#[cfg(target_os = "linux")]
-impl<LaunchRecord> C3ApplicationSurfaceHandoff<LaunchRecord> {
-    fn into_parts(
-        self,
-    ) -> (
-        C3ApplicationProcessIdentity<LaunchRecord>,
-        nagi_init_spawn_contract::SpawnedProcessPidfd,
-        std::os::unix::net::UnixStream,
-    ) {
-        assert!(
-            self.owner_channel.is_none(),
-            "FD4 owner channel must be consumed through the typed C2 handoff"
-        );
-        (self.owner, self.pidfd, self.stream)
-    }
-
-    fn into_parts_with_owner_channel(
-        self,
-    ) -> (
-        C3ApplicationProcessIdentity<LaunchRecord>,
-        nagi_init_spawn_contract::SpawnedProcessPidfd,
-        std::os::unix::net::UnixStream,
-        Option<C3ApplicationOwnerChannelHandoff>,
-    ) {
-        (self.owner, self.pidfd, self.stream, self.owner_channel)
+        linux_x86_64_process::SealedC3ApplicationExactReapReceipt::launch_record(self)
     }
 }
 
@@ -3122,7 +2948,7 @@ where
         self.os.take_handoff_resources(&mut entry.child)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn take_live_application_surface_handoff(
         &mut self,
         process_id: u32,
@@ -3163,26 +2989,16 @@ where
         }
         let resources = self
             .os
-            .take_application_surface_resources(&mut entry.child)?;
-        if resources.pidfd.process_id() != process_id {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "surface channel pidfd does not match the exact live child",
-            ));
-        }
+            .take_application_surface_resources(&mut entry.child, process_id)?;
         let exact_reap_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handoff = resources.into_handoff(
+            process_id,
+            expected_generation,
+            expected_record,
+            std::sync::Arc::clone(&exact_reap_signal),
+        );
         entry.application_surface_reap_signal = Some(std::sync::Arc::clone(&exact_reap_signal));
-        Ok(C3ApplicationSurfaceHandoff {
-            owner: C3ApplicationProcessIdentity {
-                process_id,
-                process_generation: expected_generation,
-                launch_record: expected_record,
-                exact_reap_signal,
-            },
-            pidfd: resources.pidfd,
-            stream: std::os::unix::net::UnixStream::from(resources.endpoint),
-            owner_channel: resources.owner_channel,
-        })
+        Ok(handoff)
     }
 
     #[cfg(target_os = "linux")]
@@ -3690,7 +3506,7 @@ where
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 impl<Os, ServiceId, LaunchRecord> ProcessLifecycle<Os, ServiceId, LaunchRecord, ()>
 where
     Os: ProcessOs,
@@ -3801,9 +3617,7 @@ where
                     entry
                         .application_surface_reap_signal
                         .as_ref()
-                        .is_some_and(|signal| {
-                            std::sync::Arc::ptr_eq(signal, &owner.exact_reap_signal)
-                        })
+                        .is_some_and(|signal| owner.is_same_reap_signal(signal))
                 });
                 if !still_owned {
                     return LoginCleanupPoll::Unknown;
@@ -3815,9 +3629,7 @@ where
                     entry
                         .application_surface_reap_signal
                         .as_ref()
-                        .is_some_and(|signal| {
-                            std::sync::Arc::ptr_eq(signal, &owner.exact_reap_signal)
-                        })
+                        .is_some_and(|signal| owner.is_same_reap_signal(signal))
                 }) {
                     LoginCleanupPoll::Pending
                 } else {
@@ -3840,15 +3652,15 @@ where
         revoke: impl FnMut(u32, &LaunchRecord) -> Result<(), BackendError>,
     ) -> Result<(), BackendError> {
         let matches = self.children.iter().any(|entry| {
-            entry.process_id == owner.process_id
-                && entry.process_generation == owner.process_generation
-                && entry.record == owner.launch_record
+            entry.process_id == owner.process_id()
+                && entry.process_generation == owner.process_generation()
+                && entry.record == *owner.launch_record()
                 && entry.endpoint_policy == ProcessEndpointPolicy::ApplicationSurfaceChannel
         });
         if !matches {
             return Err(BackendError::Revoked);
         }
-        self.terminate_exact(owner.process_id, owner.launch_record, revoke)
+        self.terminate_exact(owner.process_id(), *owner.launch_record(), revoke)
     }
 }
 
@@ -4067,6 +3879,367 @@ mod linux_x86_64_process {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd as StdOwnedFd};
     use std::ptr;
+
+    /// C3-only socket pair for an app's FD 4 owner channel. Construction
+    /// creates both connected endpoints together and stages them above stdio.
+    struct SealedC3ApplicationOwnerChannelPair {
+        kind: SealedC3ApplicationOwnerChannelKind,
+        child_endpoint: std::os::unix::net::UnixStream,
+        owner_endpoint: std::os::unix::net::UnixStream,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum SealedC3ApplicationOwnerChannelKind {
+        Notes,
+        Calendar,
+    }
+
+    impl SealedC3ApplicationOwnerChannelKind {
+        const fn app_id(self) -> nagi_model::AppId {
+            match self {
+                Self::Notes => nagi_model::AppId::from_identifier(b"org.nagi.notes"),
+                Self::Calendar => nagi_model::AppId::from_identifier(b"org.nagi.calendar"),
+            }
+        }
+    }
+
+    impl SealedC3ApplicationOwnerChannelPair {
+        fn new(kind: SealedC3ApplicationOwnerChannelKind) -> io::Result<Self> {
+            let (child_endpoint, owner_endpoint) = std::os::unix::net::UnixStream::pair()?;
+            Ok(Self {
+                kind,
+                child_endpoint: stage_owner_channel_endpoint(child_endpoint)?,
+                owner_endpoint: stage_owner_channel_endpoint(owner_endpoint)?,
+            })
+        }
+
+        pub(super) fn app_id(&self) -> nagi_model::AppId {
+            self.kind.app_id()
+        }
+
+        fn into_owner_handoff(self) -> SealedC3ApplicationOwnerChannelHandoff {
+            SealedC3ApplicationOwnerChannelHandoff {
+                kind: self.kind,
+                endpoint: self.owner_endpoint,
+            }
+        }
+
+        #[cfg(test)]
+        fn into_test_parts(
+            self,
+        ) -> (
+            std::os::unix::net::UnixStream,
+            SealedC3ApplicationOwnerChannelHandoff,
+        ) {
+            let Self {
+                kind,
+                child_endpoint,
+                owner_endpoint,
+            } = self;
+            (
+                child_endpoint,
+                SealedC3ApplicationOwnerChannelHandoff {
+                    kind,
+                    endpoint: owner_endpoint,
+                },
+            )
+        }
+    }
+
+    fn stage_owner_channel_endpoint(
+        stream: std::os::unix::net::UnixStream,
+    ) -> io::Result<std::os::unix::net::UnixStream> {
+        let staged_fd = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
+        if staged_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let staged = unsafe { StdOwnedFd::from_raw_fd(staged_fd) };
+        drop(stream);
+        Ok(std::os::unix::net::UnixStream::from(staged))
+    }
+
+    /// The C1 Notes capability and its FD4 pair are minted as one value.
+    /// The Session guard is always derived from this same attachment.
+    #[cfg(all(feature = "linux-notes-app", linux_task24_initial_login_runtime))]
+    pub(super) struct SealedC3ApplicationNotesChannelPolicy {
+        attachment: std::sync::Arc<crate::profile_volume_notes_owner::AuthorizedNotesAttachment>,
+        channel: SealedC3ApplicationOwnerChannelPair,
+    }
+
+    #[cfg(all(feature = "linux-notes-app", linux_task24_initial_login_runtime))]
+    impl SealedC3ApplicationNotesChannelPolicy {
+        pub(super) fn new(
+            attachment: std::sync::Arc<
+                crate::profile_volume_notes_owner::AuthorizedNotesAttachment,
+            >,
+        ) -> io::Result<Self> {
+            Ok(Self {
+                attachment,
+                channel: SealedC3ApplicationOwnerChannelPair::new(
+                    SealedC3ApplicationOwnerChannelKind::Notes,
+                )?,
+            })
+        }
+
+        pub(super) fn app_id(&self) -> nagi_model::AppId {
+            self.channel.app_id()
+        }
+
+        pub(super) fn session_guard(
+            &self,
+        ) -> crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard {
+            self.attachment.broker_session_guard()
+        }
+    }
+
+    /// Calendar's exact C1 app root and its FD4 pair remain one opaque C3
+    /// policy value through prepare and same-child ownership transfer.
+    #[cfg(all(feature = "linux-calendar-app", linux_task24_initial_login_runtime))]
+    pub(super) struct SealedC3ApplicationCalendarChannelPolicy {
+        storage: crate::profile_volume_notes_owner::AuthorizedAppStorageRoot,
+        channel: SealedC3ApplicationOwnerChannelPair,
+    }
+
+    #[cfg(all(feature = "linux-calendar-app", linux_task24_initial_login_runtime))]
+    impl SealedC3ApplicationCalendarChannelPolicy {
+        pub(super) fn new(
+            storage: crate::profile_volume_notes_owner::AuthorizedAppStorageRoot,
+        ) -> io::Result<Self> {
+            Ok(Self {
+                storage,
+                channel: SealedC3ApplicationOwnerChannelPair::new(
+                    SealedC3ApplicationOwnerChannelKind::Calendar,
+                )?,
+            })
+        }
+
+        pub(super) fn storage(
+            &self,
+        ) -> &crate::profile_volume_notes_owner::AuthorizedAppStorageRoot {
+            &self.storage
+        }
+
+        pub(super) fn app_id(&self) -> nagi_model::AppId {
+            self.channel.app_id()
+        }
+    }
+
+    /// Opaque C3-minted FD 4 endpoint. Only this module can construct one;
+    /// C2 receives it by consuming the exact live-child handoff.
+    pub(super) struct SealedC3ApplicationOwnerChannelHandoff {
+        kind: SealedC3ApplicationOwnerChannelKind,
+        endpoint: std::os::unix::net::UnixStream,
+    }
+
+    impl SealedC3ApplicationOwnerChannelHandoff {
+        pub(super) fn app_id(&self) -> nagi_model::AppId {
+            self.kind.app_id()
+        }
+
+        pub(super) fn into_stream(self) -> std::os::unix::net::UnixStream {
+            self.endpoint
+        }
+    }
+
+    pub(super) type SealedC3ApplicationSurfaceReapSignal =
+        std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) struct SealedC3ApplicationExactReapReceipt<LaunchRecord> {
+        process_id: u32,
+        process_generation: NonZeroU64,
+        launch_record: LaunchRecord,
+    }
+
+    impl<LaunchRecord> SealedC3ApplicationExactReapReceipt<LaunchRecord> {
+        pub(super) fn process_id(&self) -> u32 {
+            self.process_id
+        }
+
+        pub(super) fn process_generation(&self) -> NonZeroU64 {
+            self.process_generation
+        }
+
+        pub(super) fn launch_record(&self) -> &LaunchRecord {
+            &self.launch_record
+        }
+    }
+
+    pub(super) struct SealedC3ApplicationProcessIdentity<LaunchRecord> {
+        process_id: u32,
+        process_generation: NonZeroU64,
+        launch_record: LaunchRecord,
+        exact_reap_signal: SealedC3ApplicationSurfaceReapSignal,
+    }
+
+    impl<LaunchRecord> SealedC3ApplicationProcessIdentity<LaunchRecord> {
+        pub(super) fn process_id(&self) -> u32 {
+            self.process_id
+        }
+
+        pub(super) fn process_generation(&self) -> NonZeroU64 {
+            self.process_generation
+        }
+
+        pub(super) fn launch_record(&self) -> &LaunchRecord {
+            &self.launch_record
+        }
+
+        pub(super) fn is_same_reap_signal(
+            &self,
+            signal: &SealedC3ApplicationSurfaceReapSignal,
+        ) -> bool {
+            std::sync::Arc::ptr_eq(&self.exact_reap_signal, signal)
+        }
+
+        pub(super) fn exact_reap_receipt(
+            &self,
+        ) -> Option<SealedC3ApplicationExactReapReceipt<LaunchRecord>>
+        where
+            LaunchRecord: Copy,
+        {
+            self.exact_reap_signal
+                .load(std::sync::atomic::Ordering::Acquire)
+                .then_some(SealedC3ApplicationExactReapReceipt {
+                    process_id: self.process_id,
+                    process_generation: self.process_generation,
+                    launch_record: self.launch_record,
+                })
+        }
+
+        #[cfg(test)]
+        pub(super) fn for_test(
+            process_id: u32,
+            process_generation: NonZeroU64,
+            launch_record: LaunchRecord,
+            exact_reap_signal: SealedC3ApplicationSurfaceReapSignal,
+        ) -> Self {
+            Self {
+                process_id,
+                process_generation,
+                launch_record,
+                exact_reap_signal,
+            }
+        }
+    }
+
+    pub(super) struct SealedC3ApplicationSurfaceHandoff<LaunchRecord> {
+        owner: SealedC3ApplicationProcessIdentity<LaunchRecord>,
+        pidfd: SpawnedProcessPidfd,
+        stream: std::os::unix::net::UnixStream,
+        owner_channel: Option<SealedC3ApplicationOwnerChannelHandoff>,
+    }
+
+    impl<LaunchRecord> SealedC3ApplicationSurfaceHandoff<LaunchRecord> {
+        pub(super) fn into_parts(
+            self,
+        ) -> (
+            SealedC3ApplicationProcessIdentity<LaunchRecord>,
+            SpawnedProcessPidfd,
+            std::os::unix::net::UnixStream,
+        ) {
+            assert!(
+                self.owner_channel.is_none(),
+                "FD4 owner channel must be consumed through the typed C2 handoff"
+            );
+            (self.owner, self.pidfd, self.stream)
+        }
+
+        pub(super) fn into_parts_with_owner_channel(
+            self,
+        ) -> (
+            SealedC3ApplicationProcessIdentity<LaunchRecord>,
+            SpawnedProcessPidfd,
+            std::os::unix::net::UnixStream,
+            Option<SealedC3ApplicationOwnerChannelHandoff>,
+        ) {
+            (self.owner, self.pidfd, self.stream, self.owner_channel)
+        }
+    }
+
+    /// Only the Linux C3 ProcessOs can produce these resources from its
+    /// private running-child state. They are required to mint the opaque
+    /// C3 application handoff after the lifecycle table's exact selector pass.
+    pub(super) struct SealedC3ApplicationSurfaceResources {
+        pidfd: SpawnedProcessPidfd,
+        endpoint: StdOwnedFd,
+        owner_channel: Option<SealedC3ApplicationOwnerChannelHandoff>,
+    }
+
+    impl SealedC3ApplicationSurfaceResources {
+        pub(super) fn into_handoff<LaunchRecord>(
+            self,
+            process_id: u32,
+            process_generation: NonZeroU64,
+            launch_record: LaunchRecord,
+            exact_reap_signal: SealedC3ApplicationSurfaceReapSignal,
+        ) -> SealedC3ApplicationSurfaceHandoff<LaunchRecord> {
+            SealedC3ApplicationSurfaceHandoff {
+                owner: SealedC3ApplicationProcessIdentity {
+                    process_id,
+                    process_generation,
+                    launch_record,
+                    exact_reap_signal,
+                },
+                pidfd: self.pidfd,
+                stream: std::os::unix::net::UnixStream::from(self.endpoint),
+                owner_channel: self.owner_channel,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_owner_channel_parts(
+        calendar: bool,
+    ) -> (
+        std::os::unix::net::UnixStream,
+        std::os::unix::net::UnixStream,
+        nagi_model::AppId,
+    ) {
+        let pair = if calendar {
+            SealedC3ApplicationOwnerChannelPair::new(SealedC3ApplicationOwnerChannelKind::Calendar)
+        } else {
+            SealedC3ApplicationOwnerChannelPair::new(SealedC3ApplicationOwnerChannelKind::Notes)
+        }
+        .expect("the C3 test socket pair should be created");
+        let app_id = pair.app_id();
+        let (child_endpoint, owner_handoff) = pair.into_test_parts();
+        (child_endpoint, owner_handoff.into_stream(), app_id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_surface_handoff<LaunchRecord>(
+        process_id: u32,
+        process_generation: NonZeroU64,
+        launch_record: LaunchRecord,
+        exact_reap_signal: SealedC3ApplicationSurfaceReapSignal,
+        pidfd: SpawnedProcessPidfd,
+        stream: std::os::unix::net::UnixStream,
+        calendar: bool,
+    ) -> (
+        SealedC3ApplicationSurfaceHandoff<LaunchRecord>,
+        std::os::unix::net::UnixStream,
+    ) {
+        let pair = if calendar {
+            SealedC3ApplicationOwnerChannelPair::new(SealedC3ApplicationOwnerChannelKind::Calendar)
+        } else {
+            SealedC3ApplicationOwnerChannelPair::new(SealedC3ApplicationOwnerChannelKind::Notes)
+        }
+        .expect("the C3 test socket pair should be created");
+        let (child_endpoint, owner_channel) = pair.into_test_parts();
+        let handoff = SealedC3ApplicationSurfaceHandoff {
+            owner: SealedC3ApplicationProcessIdentity {
+                process_id,
+                process_generation,
+                launch_record,
+                exact_reap_signal,
+            },
+            pidfd,
+            stream,
+            owner_channel: Some(owner_channel),
+        };
+        (handoff, child_endpoint)
+    }
 
     const NR_READ: usize = 0;
     const NR_WRITE: usize = 1;
@@ -8215,41 +8388,40 @@ mod linux_x86_64_process {
                 }
                 #[cfg(all(
                     target_os = "linux",
+                    target_arch = "x86_64",
                     feature = "linux-notes-app",
                     linux_task24_initial_login_runtime
                 ))]
-                ProcessFilesystemPolicy::BrokeredNotesWithOwnerChannel {
-                    channel,
-                    session,
-                    attachment: _,
-                } => {
+                ProcessFilesystemPolicy::BrokeredNotesWithOwnerChannel(policy) => {
                     use std::os::fd::AsRawFd;
-                    if channel.app_id() != nagi_model::AppId::from_identifier(b"org.nagi.notes")
+                    let session = policy.session_guard();
+                    if policy.app_id() != nagi_model::AppId::from_identifier(b"org.nagi.notes")
                         || execution_identity != LinuxExecutionIdentity::APP_NOTES
                         || endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel
                         || session.with_live_session_effect(|| ()).is_err()
                     {
                         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
                     }
-                    channel.child_endpoint.as_raw_fd()
+                    policy.channel.child_endpoint.as_raw_fd()
                 }
                 #[cfg(all(
                     target_os = "linux",
+                    target_arch = "x86_64",
                     feature = "linux-calendar-app",
                     linux_task24_initial_login_runtime
                 ))]
-                ProcessFilesystemPolicy::BrokeredCalendarWithOwnerChannel { storage, channel } => {
+                ProcessFilesystemPolicy::BrokeredCalendarWithOwnerChannel(policy) => {
                     use std::os::fd::AsRawFd;
-                    if channel.app_id() != nagi_model::AppId::from_identifier(b"org.nagi.calendar")
-                        || storage.app_id() != channel.app_id()
-                        || LinuxExecutionIdentity::for_application(storage.app_id())
+                    if policy.app_id() != nagi_model::AppId::from_identifier(b"org.nagi.calendar")
+                        || policy.storage.app_id() != policy.app_id()
+                        || LinuxExecutionIdentity::for_application(policy.storage.app_id())
                             != Some(execution_identity)
                         || endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel
-                        || storage.session_is_live().is_err()
+                        || policy.storage.session_is_live().is_err()
                     {
                         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
                     }
-                    channel.child_endpoint.as_raw_fd()
+                    policy.channel.child_endpoint.as_raw_fd()
                 }
                 _ => -1,
             };
@@ -8477,29 +8649,26 @@ mod linux_x86_64_process {
                         }
                         #[cfg(all(
                             target_os = "linux",
+                            target_arch = "x86_64",
                             feature = "linux-notes-app",
                             linux_task24_initial_login_runtime
                         ))]
-                        ProcessFilesystemPolicy::BrokeredNotesWithOwnerChannel {
-                            channel,
-                            session,
-                            attachment,
-                        } => {
-                            child.notes_broker_session = Some(session);
-                            child.notes_broker_attachment = Some(attachment);
-                            child.application_owner_channel = Some(channel.into_owner_handoff());
+                        ProcessFilesystemPolicy::BrokeredNotesWithOwnerChannel(policy) => {
+                            child.notes_broker_session = Some(policy.session_guard());
+                            child.notes_broker_attachment = Some(policy.attachment);
+                            child.application_owner_channel =
+                                Some(policy.channel.into_owner_handoff());
                         }
                         #[cfg(all(
                             target_os = "linux",
+                            target_arch = "x86_64",
                             feature = "linux-calendar-app",
                             linux_task24_initial_login_runtime
                         ))]
-                        ProcessFilesystemPolicy::BrokeredCalendarWithOwnerChannel {
-                            storage,
-                            channel,
-                        } => {
-                            child.app_storage = Some(storage);
-                            child.application_owner_channel = Some(channel.into_owner_handoff());
+                        ProcessFilesystemPolicy::BrokeredCalendarWithOwnerChannel(policy) => {
+                            child.app_storage = Some(policy.storage);
+                            child.application_owner_channel =
+                                Some(policy.channel.into_owner_handoff());
                         }
                         _ => {}
                     }
@@ -8556,17 +8725,14 @@ mod linux_x86_64_process {
                 .endpoint
                 .take()
                 .ok_or_else(|| io::Error::other("launch endpoint transfer raced"))?;
-            Ok(ProcessEndpointResources {
-                pidfd,
-                endpoint,
-                owner_channel: None,
-            })
+            Ok(ProcessEndpointResources { pidfd, endpoint })
         }
 
         fn take_application_surface_resources(
             &mut self,
             child: &mut ProcessHandle<Running, Self::Raw>,
-        ) -> io::Result<ProcessEndpointResources> {
+            expected_process_id: u32,
+        ) -> io::Result<C3ApplicationSurfaceResources> {
             if child.raw.endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -8585,12 +8751,19 @@ mod linux_x86_64_process {
                 .as_ref()
                 .ok_or_else(|| io::Error::other("launch lost its clone3 pidfd"))?
                 .duplicate_for_authority()?;
+            if pidfd.process_id() != expected_process_id || child.process_id != expected_process_id
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "surface channel pidfd does not match the exact live child",
+                ));
+            }
             let endpoint = child
                 .raw
                 .endpoint
                 .take()
                 .ok_or_else(|| io::Error::other("app surface channel transfer raced"))?;
-            Ok(ProcessEndpointResources {
+            Ok(C3ApplicationSurfaceResources {
                 pidfd,
                 endpoint,
                 owner_channel: child.raw.application_owner_channel.take(),
@@ -9006,29 +9179,29 @@ where
         }
         #[cfg(all(
             target_os = "linux",
+            target_arch = "x86_64",
             feature = "linux-notes-app",
             linux_task24_initial_login_runtime
         ))]
-        ProcessFilesystemPolicy::BrokeredNotesWithOwnerChannel {
-            channel, session, ..
-        } => {
-            if channel.app_id() != AppId::from_identifier(b"org.nagi.notes") {
+        ProcessFilesystemPolicy::BrokeredNotesWithOwnerChannel(policy) => {
+            if policy.app_id() != AppId::from_identifier(b"org.nagi.notes") {
                 return Err(BackendError::IdentityRejected);
             }
-            (channel.app_id(), session.clone())
+            (policy.app_id(), policy.session_guard())
         }
         #[cfg(all(
             target_os = "linux",
+            target_arch = "x86_64",
             feature = "linux-calendar-app",
             linux_task24_initial_login_runtime
         ))]
-        ProcessFilesystemPolicy::BrokeredCalendarWithOwnerChannel { storage, channel } => {
-            if channel.app_id() != AppId::from_identifier(b"org.nagi.calendar")
-                || storage.app_id() != channel.app_id()
+        ProcessFilesystemPolicy::BrokeredCalendarWithOwnerChannel(policy) => {
+            if policy.app_id() != AppId::from_identifier(b"org.nagi.calendar")
+                || policy.storage().app_id() != policy.app_id()
             {
                 return Err(BackendError::IdentityRejected);
             }
-            (storage.app_id(), storage.session_guard())
+            (policy.storage().app_id(), policy.storage().session_guard())
         }
         _ => return Err(BackendError::IdentityRejected),
     };
@@ -12751,18 +12924,18 @@ mod process_lifecycle_tests {
         entry.endpoint_policy = ProcessEndpointPolicy::ApplicationSurfaceChannel;
         let exact_reap_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         entry.application_surface_reap_signal = Some(exact_reap_signal.clone());
-        let owner = C3ApplicationProcessIdentity {
-            process_id: 42,
-            process_generation: entry.process_generation,
-            launch_record: 42,
+        let owner = linux_x86_64_process::SealedC3ApplicationProcessIdentity::for_test(
+            42,
+            entry.process_generation,
+            42,
+            exact_reap_signal.clone(),
+        );
+        let wrong_owner = linux_x86_64_process::SealedC3ApplicationProcessIdentity::for_test(
+            owner.process_id(),
+            owner.process_generation().checked_add(1).unwrap(),
+            *owner.launch_record(),
             exact_reap_signal,
-        };
-        let wrong_owner = C3ApplicationProcessIdentity {
-            process_id: owner.process_id,
-            process_generation: owner.process_generation.checked_add(1).unwrap(),
-            launch_record: owner.launch_record,
-            exact_reap_signal: owner.exact_reap_signal.clone(),
-        };
+        );
         assert_eq!(
             table.reap_application_surface_for_release_with_pending_clear(
                 &wrong_owner,
@@ -12820,12 +12993,12 @@ mod process_lifecycle_tests {
         entry.endpoint_policy = ProcessEndpointPolicy::ApplicationSurfaceChannel;
         let exact_reap_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         entry.application_surface_reap_signal = Some(exact_reap_signal.clone());
-        let owner = C3ApplicationProcessIdentity {
-            process_id: 43,
-            process_generation: entry.process_generation,
-            launch_record: 43,
+        let owner = linux_x86_64_process::SealedC3ApplicationProcessIdentity::for_test(
+            43,
+            entry.process_generation,
+            43,
             exact_reap_signal,
-        };
+        );
 
         let mut clear_attempts = 0;
         let receipt = table
@@ -14596,15 +14769,15 @@ mod linux_process_resource_tests {
                 required: true,
             }
         ));
+        let reap_receipt = owner
+            .exact_reap_receipt()
+            .expect("the exact owner receipt follows completed cleanup");
+        assert_eq!(reap_receipt.process_id(), process_id);
         assert_eq!(
-            owner.exact_reap_receipt(),
-            Some(C3ApplicationExactReapReceipt {
-                process_id,
-                process_generation: owner.process_generation(),
-                launch_record: TEST_RECORD,
-            }),
-            "C3 publishes the exact owner receipt only after its reaper completes cleanup",
+            reap_receipt.process_generation(),
+            owner.process_generation()
         );
+        assert_eq!(reap_receipt.launch_record(), &TEST_RECORD);
         assert_eq!(
             table.terminate_exact_application_surface(&owner, no_revoke),
             Err(BackendError::Revoked),
