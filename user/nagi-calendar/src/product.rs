@@ -716,6 +716,7 @@ fn calendar_key(code: u16) -> Option<CalendarKey> {
         14 => CalendarKey::Backspace,
         15 => Navigation(KeyCode::Tab),
         28 | 96 => Navigation(KeyCode::Enter),
+        57 => CalendarKey::Space,
         103 => Navigation(KeyCode::ArrowUp),
         105 => Navigation(KeyCode::ArrowLeft),
         106 => Navigation(KeyCode::ArrowRight),
@@ -810,7 +811,7 @@ mod shared_alphanumeric_key_tests {
 
 #[cfg(all(test, unix))]
 mod editor_flow_tests {
-    use super::ProductEditor;
+    use super::{calendar_key, ProductEditor};
     use nagi_calendar_core::model::{EventDraft, Interval, Schedule};
     use nagi_calendar_core::store::{EventStore, InMemoryStore, SequentialIds};
     use nagi_calendar_core::time::{Date, FixedClock, Instant};
@@ -828,10 +829,12 @@ mod editor_flow_tests {
             CalendarEditor::new(calendar.id.clone(), Date::new(2026, 12, 8).unwrap()).unwrap(),
         );
         create.editor_mut().handle(CalendarKey::Text('A'));
+        assert_eq!(calendar_key(57), Some(CalendarKey::Space));
+        create.editor_mut().handle(calendar_key(57).unwrap());
         create.editor_mut().handle(CalendarKey::Text('1'));
         let create_draft = create.editor().draft().unwrap();
         let created = create.save(&mut store, create_draft).unwrap();
-        assert_eq!(created.draft.title, "A1");
+        assert_eq!(created.draft.title, "A 1");
         assert_eq!(created.revision.get(), 1);
 
         let mut edit = ProductEditor::Edit {
@@ -843,7 +846,7 @@ mod editor_flow_tests {
         let updated = edit.save(&mut store, edit_draft).unwrap();
         assert_eq!(updated.id, created.id);
         assert_eq!(updated.revision.get(), created.revision.get() + 1);
-        assert_eq!(updated.draft.title, "A1B");
+        assert_eq!(updated.draft.title, "A 1B");
     }
 
     #[test]

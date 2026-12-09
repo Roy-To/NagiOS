@@ -10,6 +10,7 @@ pub enum CalendarKey {
     Navigation(KeyCode),
     Backspace,
     Delete,
+    Space,
     Text(char),
 }
 
@@ -87,7 +88,7 @@ impl CalendarEditor {
     }
 
     pub fn handle(&mut self, key: CalendarKey) -> EditorAction {
-        use CalendarKey::{Backspace, Navigation, Text};
+        use CalendarKey::{Backspace, Navigation, Space, Text};
         let count = self.field_count();
         match key {
             Navigation(KeyCode::Escape) => return EditorAction::Cancel,
@@ -98,6 +99,11 @@ impl CalendarEditor {
             Navigation(KeyCode::ArrowUp) => self.focused = (self.focused + count - 1) % count,
             Backspace => {
                 self.fields[self.focused].pop();
+            }
+            Space => {
+                if self.focused == 0 && self.fields[0].chars().count() < 64 {
+                    self.fields[0].push(' ');
+                }
             }
             Text(ch) => {
                 let field = &mut self.fields[self.focused];
