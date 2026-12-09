@@ -2144,6 +2144,61 @@ mod c3_application_owner_channel_tests {
     }
 
     #[test]
+    fn surface_only_parts_returns_typed_error_and_retains_fd4_and_exact_owner() {
+        use std::io::{Read, Write};
+        use std::num::NonZeroU64;
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        let process_id = std::process::id();
+        let pidfd = nagi_init_spawn_contract::test_pidfd_for_existing_process(process_id)
+            .expect("the Linux fixture process should have an exact pidfd");
+        let (surface_stream, mut surface_peer) =
+            std::os::unix::net::UnixStream::pair().expect("the FD3 pair should be created");
+        let (handoff, mut child_endpoint) = super::linux_x86_64_process::test_surface_handoff(
+            process_id,
+            NonZeroU64::new(19).unwrap(),
+            73u64,
+            Arc::new(AtomicBool::new(false)),
+            pidfd,
+            surface_stream,
+            true,
+        );
+
+        let (owner, pidfd, mut surface, owner_channel) = match handoff.into_parts() {
+            Ok(_) => panic!("the surface-only consumer must reject an FD4-bearing handoff"),
+            Err(error) => error.into_parts(),
+        };
+        assert_eq!(owner.process_id(), process_id);
+        assert_eq!(owner.process_generation().get(), 19);
+        assert_eq!(owner.launch_record(), &73u64);
+        assert_eq!(owner.exact_reap_receipt(), None);
+        assert_eq!(pidfd.process_id(), process_id);
+
+        surface
+            .write_all(b"fd3-retained")
+            .expect("the typed error must retain FD3");
+        let mut surface_bytes = [0; 12];
+        surface_peer
+            .read_exact(&mut surface_bytes)
+            .expect("FD3 remains paired with its peer after conversion fails");
+        assert_eq!(&surface_bytes, b"fd3-retained");
+
+        assert_eq!(
+            owner_channel.app_id(),
+            nagi_model::AppId::from_identifier(b"org.nagi.calendar")
+        );
+        let mut owner_endpoint = owner_channel.into_stream();
+        owner_endpoint
+            .write_all(b"fd4-retained")
+            .expect("the typed error must retain FD4");
+        let mut owner_bytes = [0; 12];
+        child_endpoint
+            .read_exact(&mut owner_bytes)
+            .expect("FD4 remains paired with the exact child endpoint");
+        assert_eq!(&owner_bytes, b"fd4-retained");
+    }
+
+    #[test]
     fn owner_channel_fd4_delegation_handles_same_and_different_source_numbers() {
         use std::os::fd::{AsRawFd, FromRawFd};
 
@@ -4131,18 +4186,27 @@ mod linux_x86_64_process {
     }
 
     impl<LaunchRecord> SealedC3ApplicationSurfaceHandoff<LaunchRecord> {
+        /// Splits a surface-only handoff. An FD4-bearing value returns its
+        /// owner and all channels in a typed error for explicit close/reap.
         pub(super) fn into_parts(
             self,
-        ) -> (
-            SealedC3ApplicationProcessIdentity<LaunchRecord>,
-            SpawnedProcessPidfd,
-            std::os::unix::net::UnixStream,
-        ) {
-            assert!(
-                self.owner_channel.is_none(),
-                "FD4 owner channel must be consumed through the typed C2 handoff"
-            );
-            (self.owner, self.pidfd, self.stream)
+        ) -> Result<
+            (
+                SealedC3ApplicationProcessIdentity<LaunchRecord>,
+                SpawnedProcessPidfd,
+                std::os::unix::net::UnixStream,
+            ),
+            SealedC3ApplicationSurfaceHandoffError<LaunchRecord>,
+        > {
+            match self.owner_channel {
+                Some(owner_channel) => Err(SealedC3ApplicationSurfaceHandoffError {
+                    owner: self.owner,
+                    pidfd: self.pidfd,
+                    stream: self.stream,
+                    owner_channel,
+                }),
+                None => Ok((self.owner, self.pidfd, self.stream)),
+            }
         }
 
         pub(super) fn into_parts_with_owner_channel(
@@ -4152,6 +4216,32 @@ mod linux_x86_64_process {
             SpawnedProcessPidfd,
             std::os::unix::net::UnixStream,
             Option<SealedC3ApplicationOwnerChannelHandoff>,
+        ) {
+            (self.owner, self.pidfd, self.stream, self.owner_channel)
+        }
+    }
+
+    /// The legacy surface-only consumer received an FD4-bearing handoff.
+    /// Keep every descriptor and the exact owner attached so its caller can
+    /// close both channels and complete the registered child's exact reap.
+    #[must_use = "the owner and FD4 channel must be handled before exact child reap"]
+    pub(super) struct SealedC3ApplicationSurfaceHandoffError<LaunchRecord> {
+        owner: SealedC3ApplicationProcessIdentity<LaunchRecord>,
+        pidfd: SpawnedProcessPidfd,
+        stream: std::os::unix::net::UnixStream,
+        owner_channel: SealedC3ApplicationOwnerChannelHandoff,
+    }
+
+    impl<LaunchRecord> SealedC3ApplicationSurfaceHandoffError<LaunchRecord> {
+        /// Recover every resource so the caller can close FD4/FD3 and still
+        /// pass the exact C3 owner through the existing reap path.
+        pub(super) fn into_parts(
+            self,
+        ) -> (
+            SealedC3ApplicationProcessIdentity<LaunchRecord>,
+            SpawnedProcessPidfd,
+            std::os::unix::net::UnixStream,
+            SealedC3ApplicationOwnerChannelHandoff,
         ) {
             (self.owner, self.pidfd, self.stream, self.owner_channel)
         }
@@ -14735,7 +14825,10 @@ mod linux_process_resource_tests {
             )
             .expect("spawn app and transfer its C3-owned surface channel");
 
-        let (owner, pidfd, mut surface_channel) = handoff.into_parts();
+        let (owner, pidfd, mut surface_channel) = match handoff.into_parts() {
+            Ok(parts) => parts,
+            Err(_) => panic!("the legacy isolation probe has no FD4 owner channel"),
+        };
         let process_id = owner.process_id();
         assert_eq!(owner.process_generation().get(), 1);
         assert_eq!(owner.launch_record(), &TEST_RECORD);
