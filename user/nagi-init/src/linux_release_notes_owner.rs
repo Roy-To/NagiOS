@@ -243,7 +243,7 @@ fn write_frame(
                         return Err(revoked());
                     }
                     child_is_live_until(child, Some(deadline))?;
-                    (&*channel).write(&frame[sent..end])
+                    write_reply_chunk(channel, &frame[sent..end])
                 })
                 .map_err(|_| revoked())?
         });
@@ -255,6 +255,12 @@ fn write_frame(
         }
     }
     Ok(())
+}
+
+fn write_reply_chunk(channel: &UnixStream, bytes: &[u8]) -> io::Result<usize> {
+    // The peer may half-close while Session revalidation is doing storage I/O.
+    peer_is_open(channel)?;
+    (&*channel).write(bytes)
 }
 
 fn child_is_live(child: &SpawnedProcessPidfd) -> io::Result<()> {
@@ -416,10 +422,26 @@ mod tests {
         let (owner, mut child) = UnixStream::pair().unwrap();
         child.write_all(b"buffered Notes request").unwrap();
         peer_is_open(&owner).unwrap();
+        assert_eq!(write_reply_chunk(&owner, b"live reply").unwrap(), 10);
+        let mut reply = [0; 10];
+        child.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"live reply");
+
+        // The peer was open at the earlier readiness check and remains
+        // able to receive bytes after closing its own write direction.
         child.shutdown(Shutdown::Write).unwrap();
         assert_eq!(
             peer_is_open(&owner).unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            write_reply_chunk(&owner, b"late reply").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        child.set_nonblocking(true).unwrap();
+        assert_eq!(
+            child.read(&mut reply).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
         );
     }
 }

@@ -351,6 +351,7 @@ mod tests {
         bytes: Option<Vec<u8>>,
         writes: usize,
         syncs: usize,
+        replay_sync_unknown: bool,
         allow_initial_index: bool,
     }
 
@@ -403,6 +404,9 @@ mod tests {
 
         fn confirm_directory_sync(&mut self) -> Result<(), StoreError> {
             self.0.syncs += 1;
+            if self.0.replay_sync_unknown {
+                return Err(StoreError::OutcomeUnknown);
+            }
             Ok(())
         }
 
@@ -464,6 +468,23 @@ mod tests {
         );
         assert_eq!(store.list(false).unwrap().len(), 1);
         assert_eq!(access.counts().0, 5);
+    }
+
+    #[test]
+    fn profile_store_returns_a_new_durable_write_but_requires_confirmation_for_replay() {
+        let access = FakeAccess::new(true);
+        access.state.lock().unwrap().replay_sync_unknown = true;
+        let store = ProfileNotesObjectStore::new(access.clone());
+        store.ensure_initialized().unwrap();
+        let input = note();
+
+        let saved = store.commit(&input, 0).unwrap();
+        assert_eq!(saved.revision, 1);
+        assert_eq!(access.counts(), (2, 2, 0));
+
+        assert_eq!(store.commit(&input, 0), Err(StoreError::OutcomeUnknown));
+        assert_eq!(access.counts(), (3, 2, 1));
+        assert_eq!(store.load(saved.id).unwrap(), Some(saved));
     }
 
     #[test]
