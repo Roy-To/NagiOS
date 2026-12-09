@@ -501,8 +501,11 @@ name = "nagi-calendar-product"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "libnagi",
  "nagi-calendar-core",
  "nagi-persistence-contract",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
