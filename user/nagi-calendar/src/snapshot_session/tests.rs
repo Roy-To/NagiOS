@@ -12,6 +12,7 @@ struct MemoryObject {
     ended: bool,
     fail_claim_after_mark: bool,
     fail_storage: bool,
+    fail_after_storage: bool,
     mode: WriteMode,
 }
 
@@ -26,6 +27,7 @@ impl Default for MemoryObject {
             ended: false,
             fail_claim_after_mark: false,
             fail_storage: false,
+            fail_after_storage: false,
             mode: WriteMode::Apply,
         }
     }
@@ -103,7 +105,12 @@ impl CalendarSnapshotScope for &mut MemoryObject {
         if self.fail_storage {
             return Err(());
         }
-        Ok(operation(self.object, *self))
+        let result = operation(self.object, *self);
+        if self.fail_after_storage {
+            Err(())
+        } else {
+            Ok(result)
+        }
     }
 }
 
@@ -249,6 +256,33 @@ fn explicit_reload_reconciles_unknown_write_without_replaying_it() {
 }
 
 #[test]
+fn failed_reload_blocks_writes_until_a_full_snapshot_restore_succeeds() {
+    let mut io = MemoryObject::default();
+    CalendarSession::open(&mut io, FixedClock(1000)).unwrap();
+    let mut session = CalendarSession::open(&mut io, FixedClock(1000)).unwrap();
+    let writes_before_reload = session.io.scope.writes;
+    let calendar = session.calendar_id().clone();
+
+    session.io.scope.fail_storage = true;
+    assert_eq!(session.reload(), Err(LoadRejected::Io));
+    session.io.scope.fail_storage = false;
+
+    assert_eq!(
+        session.commit(CalendarEdit::Create(draft(&calendar))),
+        Err(SaveRejected::StateUnknown)
+    );
+    assert_eq!(session.io.scope.writes, writes_before_reload);
+
+    session.reload().unwrap();
+    let created = session
+        .commit(CalendarEdit::Create(draft(&calendar)))
+        .unwrap();
+
+    assert_eq!(created.id.as_str(), "event_1");
+    assert_eq!(session.io.scope.writes, writes_before_reload + 1);
+}
+
+#[test]
 fn storage_conflict_rolls_back_and_fences_the_open_session() {
     let mut io = MemoryObject::default();
     CalendarSession::open(&mut io, FixedClock(1000)).unwrap();
@@ -329,6 +363,26 @@ fn uncertain_initialization_claim_or_post_claim_scope_failure_is_outcome_unknown
     ));
     assert!(scope_failure.claimed);
     assert_eq!(scope_failure.writes, 0);
+}
+
+#[test]
+fn replace_reports_unknown_when_scope_fails_after_storage_applied() {
+    let mut io = MemoryObject::default();
+    let mut provider = LegacySnapshotProvider::new(&mut io);
+    assert!(matches!(
+        provider.create_initial(b"initial"),
+        ConditionalWriteOutcome::Applied { revision } if revision.get() == 1
+    ));
+
+    provider.scope.fail_after_storage = true;
+    let outcome = provider.replace(Revision::new(1).unwrap(), b"updated");
+
+    assert!(matches!(
+        outcome,
+        ConditionalWriteOutcome::OutcomeUnknown { .. }
+    ));
+    assert_eq!(provider.scope.saved.as_ref().unwrap().bytes, b"updated");
+    assert_eq!(provider.scope.writes, 2);
 }
 
 #[test]
