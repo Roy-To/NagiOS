@@ -511,6 +511,22 @@ jobs:
           printf '%s\n' "$output"
           grep -F 'test desktop_shell_model::tests::focus_cycles_and_only_key_press_activates ... ok' <<< "$output"
           grep -F 'test desktop_shell_model::tests::focus_border_follows_the_selected_tile ... ok' <<< "$output"
+      - name: Test release Notes and Calendar owner channels stop on child half-close
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/task24-identity-listener-release-target
+          RUSTFLAGS: --cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime
+        run: |
+          for selector in \
+            linux_init::linux_release_desktop::notes_owner::tests::half_closed_notes_peer_cannot_dispatch_buffered_requests \
+            linux_init::linux_release_desktop::calendar_owner::tests::a_half_closed_child_cannot_dispatch_buffered_owner_requests
+          do
+            output=$(cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+              --locked --offline --release --target x86_64-unknown-linux-gnu --no-default-features \
+              --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-app,linux-calendar-app,linux-notes-app,linux-settings-surface \
+              --bin nagi-init -- --exact "$selector")
+            printf '%s\n' "$output"
+            grep -Fx "test $selector ... ok" <<< "$output"
+          done
       - name: Test Settings surface uses the Desktop-assigned correlation route
         run: |
           output=$(cargo +nightly-2025-08-01 test \
