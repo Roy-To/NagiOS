@@ -484,6 +484,25 @@ mod tests {
     }
 
     #[test]
+    fn lost_commit_reply_is_unknown_and_closes_the_connection() {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let owner = thread::spawn(move || {
+            assert!(matches!(
+                read_request(&mut peer).unwrap(),
+                Request::Commit { .. }
+            ));
+            // A reply of the wrong shape must never satisfy another request.
+            write_reply(&mut peer, &Reply::Listed { notes: Vec::new() }).unwrap();
+            assert_eq!(peer.read(&mut [0_u8; 1]).unwrap(), 0);
+        });
+        let store = OwnerChannelNoteStore::new(client).unwrap();
+        let note = NoteDocument::new(ObjectId(1), "Draft".to_owned(), Timestamp(1));
+        assert_eq!(store.commit(&note, 0), Err(StoreError::OutcomeUnknown));
+        assert_eq!(store.load(note.id), Err(StoreError::Unavailable));
+        owner.join().unwrap();
+    }
+
+    #[test]
     fn owner_channel_reports_closed_peer_without_falling_back_to_host_storage() {
         let (client, peer) = UnixStream::pair().unwrap();
         drop(peer);

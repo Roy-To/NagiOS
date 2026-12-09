@@ -405,3 +405,21 @@ impl Read for RequestReader<'_> {
 fn revoked() -> io::Error {
     io::Error::from(io::ErrorKind::PermissionDenied)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Shutdown;
+
+    #[test]
+    fn half_closed_notes_peer_cannot_dispatch_buffered_requests() {
+        let (owner, mut child) = UnixStream::pair().unwrap();
+        child.write_all(b"buffered Notes request").unwrap();
+        peer_is_open(&owner).unwrap();
+        child.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(
+            peer_is_open(&owner).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+}
