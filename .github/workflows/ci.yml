@@ -511,14 +511,16 @@ jobs:
           printf '%s\n' "$output"
           grep -F 'test desktop_shell_model::tests::focus_cycles_and_only_key_press_activates ... ok' <<< "$output"
           grep -F 'test desktop_shell_model::tests::focus_border_follows_the_selected_tile ... ok' <<< "$output"
-      - name: Test release Notes and Calendar owner channels stop on child half-close
+      - name: Test release app owner handoff, channel shutdown, and Escape routing
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/task24-identity-listener-release-target
           RUSTFLAGS: --cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime
         run: |
           for selector in \
             linux_init::linux_release_desktop::notes_owner::tests::half_closed_notes_peer_cannot_dispatch_buffered_requests \
-            linux_init::linux_release_desktop::calendar_owner::tests::a_half_closed_child_cannot_dispatch_buffered_owner_requests
+            linux_init::linux_release_desktop::calendar_owner::tests::a_half_closed_child_cannot_dispatch_buffered_owner_requests \
+            linux_init::c3_application_owner_channel_tests::surface_only_parts_returns_typed_error_and_retains_fd4_and_exact_owner \
+            linux_init::linux_release_desktop::tests::escape_reaches_app_surfaces_that_handle_their_own_close
           do
             output=$(cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
               --locked --offline --release --target x86_64-unknown-linux-gnu --no-default-features \
