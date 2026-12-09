@@ -66,19 +66,22 @@ pub struct WireSummary {
 pub enum WireStoreError {
     Unavailable,
     RevisionConflict { expected: u64, actual: u64 },
+    SnapshotConflict { current_revision: Option<u64> },
+    SnapshotNotApplied,
+    OutcomeUnknown,
     RevisionOverflow,
     InvalidDocument,
 }
 
 /// Client-side NoteStore for an inherited, one-child owner channel.
 pub struct OwnerChannelNoteStore {
-    stream: Mutex<UnixStream>,
+    stream: Mutex<Option<UnixStream>>,
 }
 
 impl OwnerChannelNoteStore {
     pub fn new(stream: UnixStream) -> io::Result<Self> {
         Ok(Self {
-            stream: Mutex::new(stream),
+            stream: Mutex::new(Some(stream)),
         })
     }
 
@@ -87,8 +90,30 @@ impl OwnerChannelNoteStore {
             .stream
             .lock()
             .map_err(|_| StoreError::Io("Notes owner channel lock poisoned".to_owned()))?;
-        write_message(&mut *stream, &request, MAX_REQUEST).map_err(map_transport_error)?;
-        read_message(&mut *stream, MAX_REPLY).map_err(map_transport_error)
+        let frame = encode_message(&request, MAX_REQUEST).map_err(map_transport_error)?;
+        let channel = stream.as_mut().ok_or(StoreError::Unavailable)?;
+        let reply = channel
+            .write_all(&frame)
+            .and_then(|()| read_message::<Reply>(channel, MAX_REPLY))
+            .and_then(|reply| match (&request, &reply) {
+                (_, Reply::Rejected { .. })
+                | (Request::List { .. }, Reply::Listed { .. })
+                | (Request::Load { .. } | Request::LoadRevision { .. }, Reply::Loaded { .. })
+                | (Request::Commit { .. }, Reply::Committed { .. }) => Ok(reply),
+                _ => Err(invalid_frame()),
+            });
+        match reply {
+            Ok(reply) => Ok(reply),
+            Err(error) => {
+                // A partial transfer leaves reply framing unusable.
+                *stream = None;
+                if matches!(request, Request::Commit { .. }) {
+                    Err(StoreError::OutcomeUnknown)
+                } else {
+                    Err(map_transport_error(error))
+                }
+            }
+        }
     }
 }
 
@@ -298,6 +323,10 @@ fn write_message<T: Serialize>(
     message: &T,
     maximum: usize,
 ) -> io::Result<()> {
+    writer.write_all(&encode_message(message, maximum)?)
+}
+
+fn encode_message<T: Serialize>(message: &T, maximum: usize) -> io::Result<Vec<u8>> {
     let mut counter = CountingWriter::default();
     serde_json::to_writer(&mut counter, message).map_err(|_| invalid_frame())?;
     let frame_length = counter.bytes.checked_add(4).ok_or_else(invalid_frame)?;
@@ -310,7 +339,7 @@ fn write_message<T: Serialize>(
         .map_err(|_| invalid_frame())?;
     frame.extend_from_slice(&(counter.bytes as u32).to_be_bytes());
     serde_json::to_writer(&mut frame, message).map_err(|_| invalid_frame())?;
-    writer.write_all(&frame)
+    Ok(frame)
 }
 
 #[derive(Default)]
@@ -347,6 +376,11 @@ fn rejected(error: StoreError) -> Reply {
             StoreError::RevisionConflict { expected, actual } => {
                 WireStoreError::RevisionConflict { expected, actual }
             }
+            StoreError::SnapshotConflict { current_revision } => {
+                WireStoreError::SnapshotConflict { current_revision }
+            }
+            StoreError::SnapshotNotApplied => WireStoreError::SnapshotNotApplied,
+            StoreError::OutcomeUnknown => WireStoreError::OutcomeUnknown,
             StoreError::RevisionOverflow => WireStoreError::RevisionOverflow,
             StoreError::InvalidDocument(_) => WireStoreError::InvalidDocument,
             StoreError::SessionGateRejected
@@ -376,6 +410,11 @@ impl From<WireStoreError> for StoreError {
             WireStoreError::RevisionConflict { expected, actual } => {
                 Self::RevisionConflict { expected, actual }
             }
+            WireStoreError::SnapshotConflict { current_revision } => {
+                Self::SnapshotConflict { current_revision }
+            }
+            WireStoreError::SnapshotNotApplied => Self::SnapshotNotApplied,
+            WireStoreError::OutcomeUnknown => Self::OutcomeUnknown,
             WireStoreError::RevisionOverflow => Self::RevisionOverflow,
             WireStoreError::InvalidDocument => Self::InvalidDocument("owner rejected document"),
         }

@@ -26,6 +26,9 @@ pub use profile_object::{
 pub enum StoreError {
     Io(String),
     Unavailable,
+    SnapshotConflict { current_revision: Option<u64> },
+    SnapshotNotApplied,
+    OutcomeUnknown,
     Corrupt(String),
     RevisionConflict { expected: u64, actual: u64 },
     RevisionOverflow,
@@ -39,6 +42,12 @@ impl fmt::Display for StoreError {
         match self {
             Self::Io(message) => write!(f, "storage I/O failed: {message}"),
             Self::Unavailable => f.write_str("Notes storage is unavailable"),
+            Self::SnapshotConflict { current_revision } => match current_revision {
+                Some(revision) => write!(f, "Notes snapshot changed to revision {revision}"),
+                None => f.write_str("Notes snapshot is no longer present"),
+            },
+            Self::SnapshotNotApplied => f.write_str("Notes snapshot replacement was not applied"),
+            Self::OutcomeUnknown => f.write_str("Notes snapshot replacement outcome is unknown"),
             Self::Corrupt(message) => write!(f, "stored note is invalid: {message}"),
             Self::RevisionConflict { expected, actual } => {
                 write!(f, "revision conflict: expected {expected}, found {actual}")

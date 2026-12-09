@@ -8,8 +8,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
+use nagi_model::ObjectId;
 use nagi_notes::owner_channel as wire;
 use nagi_notes::{NotesObjectAccess, NotesObjectIo, ProfileNotesObjectStore, StoreError};
+use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, SnapshotStorage};
+use nagi_profile_volume_notes_owner::{SingleObjectSnapshotStorageError, SnapshotStorageError};
 
 use crate::profile_volume_notes_owner::{
     AuthorizedAppStorageSessionGuard, AuthorizedNotesAttachment,
@@ -31,7 +34,14 @@ struct C1NotesObjectAccess {
     attachment: Arc<AuthorizedNotesAttachment>,
 }
 
-struct C1NotesObjectIo<'owner>(nagi_profile_volume_notes_owner::NotesObject<'owner>);
+type NotesSnapshotStorage<'a> =
+    dyn SnapshotStorage<Error = SingleObjectSnapshotStorageError<SnapshotStorageError>> + 'a;
+
+struct C1NotesObjectIo<'a> {
+    key: ObjectId,
+    storage: &'a mut NotesSnapshotStorage<'a>,
+    read_revision: Option<Revision>,
+}
 
 impl NotesObjectAccess for C1NotesObjectAccess {
     fn with_notes_object<R>(
@@ -39,39 +49,90 @@ impl NotesObjectAccess for C1NotesObjectAccess {
         operation: impl FnOnce(&mut dyn NotesObjectIo) -> Result<R, StoreError>,
     ) -> Result<R, StoreError> {
         self.attachment
-            .with_notes_object(NOTES_OBJECT_BUDGET, |object| {
-                operation(&mut C1NotesObjectIo(object))
+            .with_notes_snapshot_storage(|key, storage| {
+                operation(&mut C1NotesObjectIo {
+                    key,
+                    storage,
+                    read_revision: None,
+                })
             })
             .map_err(|_| StoreError::SessionGateRejected)?
+    }
+
+    fn initialize_notes_object(
+        &self,
+        empty_index: &[u8],
+        validate: &mut dyn FnMut(&[u8]) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        self.attachment
+            .with_notes_object(NOTES_OBJECT_BUDGET, |mut object| {
+                object.initialize(empty_index, |bytes| {
+                    validate(bytes)
+                        .map_err(|_| nagi_profile_volume_notes_owner::NotesObjectError::Unavailable)
+                })
+            })
+            .map_err(|_| StoreError::SessionGateRejected)?
+            .map_err(|_| StoreError::Unavailable)
     }
 }
 
 impl NotesObjectIo for C1NotesObjectIo<'_> {
     fn read(&mut self) -> Result<Vec<u8>, StoreError> {
-        self.0.read().map_err(|_| StoreError::Unavailable)
+        let snapshot = self
+            .storage
+            .read(self.key)
+            .map_err(|_| StoreError::Unavailable)?
+            .ok_or(StoreError::Unavailable)?;
+        self.read_revision = Some(snapshot.revision);
+        Ok(snapshot.bytes)
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
-        self.0.write(bytes).map_err(|_| StoreError::Unavailable)
+        let expected = self
+            .read_revision
+            .take()
+            .ok_or(StoreError::SnapshotNotApplied)?;
+        match self
+            .storage
+            .compare_and_replace(self.key, Some(expected), bytes)
+        {
+            ConditionalWriteOutcome::Applied { revision } => {
+                if self
+                    .storage
+                    .read(self.key)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|snapshot| {
+                        snapshot.revision == revision && snapshot.bytes == bytes
+                    })
+                {
+                    Ok(())
+                } else {
+                    Err(StoreError::OutcomeUnknown)
+                }
+            }
+            ConditionalWriteOutcome::Conflict { current_revision } => {
+                Err(StoreError::SnapshotConflict {
+                    current_revision: current_revision.map(Revision::get),
+                })
+            }
+            ConditionalWriteOutcome::NotApplied { .. } => Err(StoreError::SnapshotNotApplied),
+            ConditionalWriteOutcome::OutcomeUnknown { .. } => Err(StoreError::OutcomeUnknown),
+        }
     }
 
     fn confirm_directory_sync(&mut self) -> Result<(), StoreError> {
-        self.0
-            .confirm_directory_sync()
-            .map_err(|_| StoreError::Unavailable)
+        // The scoped snapshot API cannot certify a previous ambiguous write.
+        Err(StoreError::OutcomeUnknown)
     }
 
     fn initialize(
         &mut self,
-        empty_index: &[u8],
-        validate: &mut dyn FnMut(&[u8]) -> Result<(), StoreError>,
+        _empty_index: &[u8],
+        _validate: &mut dyn FnMut(&[u8]) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
-        self.0
-            .initialize(empty_index, |bytes| {
-                validate(bytes)
-                    .map_err(|_| nagi_profile_volume_notes_owner::NotesObjectError::Unavailable)
-            })
-            .map_err(|_| StoreError::Unavailable)
+        // First creation goes through the C1 marker and initialization policy.
+        Err(StoreError::SnapshotNotApplied)
     }
 }
 
@@ -96,7 +157,7 @@ fn serve(
     child: &SpawnedProcessPidfd,
     stopped: &AtomicBool,
 ) -> io::Result<()> {
-    let check_child = || revalidate_request_owner(owner, child, stopped);
+    let check_child = || revalidate_request_owner(owner, channel, child, stopped);
     let mut initialized = false;
     loop {
         check_child()?;
@@ -119,7 +180,7 @@ fn serve(
         let reply = wire::dispatch_after_owner_revalidation(
             request,
             &mut initialized,
-            || revalidate_request_owner(owner, child, stopped),
+            || revalidate_request_owner(owner, channel, child, stopped),
             || owner.store.ensure_initialized(),
             |request| wire::dispatch(&owner.store, request),
         )?;
@@ -130,6 +191,7 @@ fn serve(
 
 fn revalidate_request_owner(
     owner: &NotesOwner,
+    channel: &UnixStream,
     child: &SpawnedProcessPidfd,
     stopped: &AtomicBool,
 ) -> io::Result<()> {
@@ -143,7 +205,8 @@ fn revalidate_request_owner(
                 if stopped.load(Ordering::Acquire) {
                     return Err(revoked());
                 }
-                child_is_live(child)
+                child_is_live(child)?;
+                peer_is_open(channel)
             })
             .map_err(|_| revoked())?
     })
@@ -221,6 +284,24 @@ fn child_is_live_until(child: &SpawnedProcessPidfd, deadline: Option<Instant>) -
     }
 }
 
+const CHANNEL_STOP_EVENTS: i16 = libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+
+fn peer_is_open(channel: &UnixStream) -> io::Result<()> {
+    let mut fd = libc::pollfd {
+        fd: channel.as_raw_fd(),
+        events: libc::POLLRDHUP,
+        revents: 0,
+    };
+    // SAFETY: poll borrows one writable slot and the socket stays open.
+    if unsafe { libc::poll(&mut fd, 1, 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if fd.revents & CHANNEL_STOP_EVENTS != 0 {
+        return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+    }
+    Ok(())
+}
+
 fn wait_socket(
     channel: &UnixStream,
     child: &SpawnedProcessPidfd,
@@ -237,7 +318,7 @@ fn wait_socket(
     let mut descriptors = [
         libc::pollfd {
             fd: channel.as_raw_fd(),
-            events: event,
+            events: event | libc::POLLRDHUP,
             revents: 0,
         },
         libc::pollfd {
@@ -270,7 +351,7 @@ fn wait_socket(
     if descriptors[1].revents != 0 {
         return Err(revoked());
     }
-    if descriptors[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+    if descriptors[0].revents & CHANNEL_STOP_EVENTS != 0 {
         return Err(io::Error::from(io::ErrorKind::BrokenPipe));
     }
     Ok(descriptors[0].revents & event != 0)

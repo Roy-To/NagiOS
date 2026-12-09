@@ -457,6 +457,7 @@ impl NotesProductView {
 
         let saved = match store.commit(&candidate, current.revision) {
             Ok(saved) if saved == expected_readback => saved,
+            Err(crate::StoreError::OutcomeUnknown) => return None,
             Ok(_) | Err(_) => match store.load(candidate.id) {
                 Ok(Some(readback)) if readback == expected_readback => readback,
                 _ => {
