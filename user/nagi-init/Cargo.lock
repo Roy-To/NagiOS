@@ -623,6 +623,7 @@ dependencies = [
 name = "nagi-notes"
 version = "0.1.0"
 dependencies = [
+ "libnagi",
  "nagi-abi",
  "nagi-desktop-surface-contract",
  "nagi-model",
