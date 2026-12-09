@@ -47,6 +47,7 @@ pub const USER_FILES_APP_UID: u32 = 65_532;
 pub const USER_FILES_APP_GID: u32 = 65_532;
 
 /// Linux identity assigned to the isolated Notes application process.
+pub const NOTES_APP_ID: &str = "org.nagi.notes";
 pub const NOTES_APP_UID: u32 = 65_531;
 pub const NOTES_APP_GID: u32 = 65_531;
 
@@ -730,7 +731,7 @@ impl ProfileVolumeNotesAppProcessRoot {
         &self,
         app_id: &nagi_model::AppId,
     ) -> Result<OwnedFd, ProfileVolumeNotesOwnerError> {
-        let notes_app = nagi_model::AppId::from_identifier(b"org.nagi.notes");
+        let notes_app = nagi_model::AppId::from_identifier(NOTES_APP_ID.as_bytes());
         if app_id != &notes_app {
             return Err(ProfileVolumeNotesOwnerError::ForeignAttachment);
         }
@@ -952,6 +953,21 @@ pub struct ProfileSnapshotStorage {
 }
 
 impl ProfileSnapshotStorage {
+    /// Open the Notes object with backward-compatible raw-index reads. The
+    /// same owner-reserved ObjectId is preserved; conditional replacements
+    /// migrate its bytes into the revisioned snapshot envelope.
+    pub fn open_notes(
+        bundle: ProfileVolumeNotesBundle,
+    ) -> Result<Self, ProfileVolumeNotesOwnerError> {
+        bundle.validate_kind(AppStorageKind::Notes)?;
+        let provider = bundle
+            .with_duplicated_object_directory(|directory| {
+                snapshot::DirectoryFdSnapshotStorage::new_notes_compatible(directory.into())
+            })?
+            .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?;
+        Ok(Self { bundle, provider })
+    }
+
     pub fn open_settings(
         bundle: ProfileVolumeNotesBundle,
     ) -> Result<Self, ProfileVolumeNotesOwnerError> {
@@ -1060,6 +1076,8 @@ mod tests {
 
     #[test]
     fn settings_and_calendar_process_identities_match_c3_assignment() {
+        assert_eq!(NOTES_APP_ID, "org.nagi.notes");
+        assert_eq!((NOTES_APP_UID, NOTES_APP_GID), (65_531, 65_531));
         assert_eq!(SETTINGS_APP_ID, "org.nagi.settings");
         assert_eq!((SETTINGS_APP_UID, SETTINGS_APP_GID), (65_530, 65_530));
         assert_eq!(CALENDAR_APP_ID, "org.nagi.calendar");
@@ -1319,6 +1337,93 @@ mod tests {
         drop(reopened);
         drop(settings);
         drop(notes);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn notes_snapshot_storage_migrates_legacy_bytes_and_keeps_the_reserved_object() {
+        use std::fs::{self, File};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let path = std::env::temp_dir().join(format!(
+            "nagi-notes-snapshot-migration-{}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let object_id = ObjectId(0x4e4f_5445);
+        let legacy_bytes = b"NAGI-PROFILE-NOTES\0\x01existing-index";
+        let object_path = path.join(format!("{:016x}", object_id.0));
+        fs::write(&object_path, legacy_bytes).unwrap();
+        fs::set_permissions(&object_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut owner = ProfileVolumeAppOwner::verified_fixture_for(
+            AppStorageKind::Notes,
+            "principal_notes_owner_test",
+            "profile_notes_owner_test",
+            File::open(&path).unwrap().into(),
+            object_id,
+        );
+        let mut storage = ProfileSnapshotStorage::open_notes(
+            issue_fixture(&owner, "profile_notes_owner_test").unwrap(),
+        )
+        .unwrap();
+        let first = storage
+            .with_active_snapshot(|key, provider| {
+                assert_eq!(key, object_id);
+                assert!(matches!(
+                    provider.read(ObjectId(object_id.0 + 1)),
+                    Err(SingleObjectSnapshotStorageError::ObjectIdMismatch)
+                ));
+                provider.read(key).unwrap().unwrap()
+            })
+            .unwrap();
+        assert_eq!(first.revision.get(), 1);
+        assert_eq!(first.bytes, legacy_bytes);
+
+        let stale = storage
+            .with_active_snapshot(|key, provider| {
+                assert_eq!(
+                    provider.compare_and_replace(key, None, b"must conflict"),
+                    ConditionalWriteOutcome::Conflict {
+                        current_revision: Some(first.revision)
+                    }
+                );
+                assert_eq!(
+                    provider.compare_and_replace(key, Some(first.revision), b"updated-index"),
+                    ConditionalWriteOutcome::Applied {
+                        revision: Revision::new(2).unwrap()
+                    }
+                );
+                provider.compare_and_replace(key, Some(first.revision), b"stale")
+            })
+            .unwrap();
+        assert_eq!(
+            stale,
+            ConditionalWriteOutcome::Conflict {
+                current_revision: Some(Revision::new(2).unwrap())
+            }
+        );
+        drop(storage);
+
+        let mut reopened = ProfileSnapshotStorage::open_notes(
+            issue_fixture(&owner, "profile_notes_owner_test").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.with_active_snapshot(|key, provider| provider.read(key)),
+            Ok(Ok(Some(Snapshot::new(
+                Revision::new(2).unwrap(),
+                b"updated-index".to_vec()
+            ))))
+        );
+        owner.revoke().unwrap();
+        assert_eq!(
+            reopened.with_active_snapshot(|_, _| -> () { panic!("revoked Notes snapshot used") }),
+            Err(ProfileVolumeNotesOwnerError::Revoked)
+        );
+
+        drop(reopened);
+        drop(owner);
         fs::remove_dir_all(path).unwrap();
     }
 
