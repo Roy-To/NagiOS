@@ -179,7 +179,7 @@ fn v3_stored_roundtrips_an_empty_paragraph_with_its_block_id() {
 }
 
 #[test]
-fn existing_v3_paragraph_line_endings_remain_readable() {
+fn checked_v3_paragraph_line_endings_remain_readable() {
     for text in [
         "paragraph ending in newline\n",
         "paragraph ending in carriage return\r",
