@@ -174,6 +174,54 @@ fn sheets_h06_cycles_and_recovery() {
     );
 }
 #[test]
+fn deleting_a_cyclic_sheet_does_not_rebind_to_its_same_named_replacement() {
+    let (mut w, a, b) = fixture();
+    let cycle = key(a, "A1");
+    let deleted = key(b, "A1");
+    let downstream = key(a, "B1");
+    let independent = key(a, "C1");
+
+    let event = w
+        .set_values(vec![
+            (cycle, CellInput::Formula("='日本語 集計'!A1".into())),
+            (deleted, CellInput::Formula("=Sheet1!A1".into())),
+            (downstream, CellInput::Formula("=A1+1".into())),
+            (independent, CellInput::Formula("=40+2".into())),
+        ])
+        .unwrap();
+    assert_eq!(
+        event.recalculation.circular,
+        vec![cycle, downstream, deleted]
+    );
+
+    let invalid_reference = CellValue::Error(CellError::InvalidReference);
+    let event = w.delete_sheet(b).unwrap();
+    assert!(event.recalculation.circular.is_empty());
+    assert_eq!(event.recalculation.evaluated, vec![cycle, downstream]);
+    assert_eq!(w.get_cell(cycle).unwrap(), &invalid_reference);
+    assert_eq!(w.get_cell(downstream).unwrap(), &invalid_reference);
+
+    let replacement = w.create_sheet(ObjectId(103), "日本語 集計").unwrap();
+    assert_ne!(replacement, b);
+    let replacement_key = key(replacement, "A1");
+    let event = w.set_value(replacement_key, CellValue::Number(9.)).unwrap();
+    assert!(event.recalculation.evaluated.is_empty());
+
+    let loaded = Workbook::load(w.snapshot()).unwrap();
+    for book in [&w, &loaded] {
+        assert_eq!(book.sheet_by_name("日本語 集計"), Some(replacement));
+        assert_eq!(book.get_cell(deleted), Err(CellError::InvalidReference));
+        assert_eq!(book.dependencies(cycle).collect::<Vec<_>>(), vec![deleted]);
+        assert_eq!(book.get_cell(cycle).unwrap(), &invalid_reference);
+        assert_eq!(book.get_cell(downstream).unwrap(), &invalid_reference);
+        assert_eq!(book.get_cell(independent).unwrap(), &CellValue::Number(42.));
+        assert_eq!(
+            book.get_cell(replacement_key).unwrap(),
+            &CellValue::Number(9.)
+        );
+    }
+}
+#[test]
 fn sheets_h07_errors_and_atomicity() {
     let (mut w, a, b) = fixture();
     assert_eq!(
