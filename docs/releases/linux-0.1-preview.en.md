@@ -89,6 +89,13 @@ integration and guest acceptance. No final product boot is claimed here.
 ## Known limitations
 
 - Automatic idle lock is not implemented in 0.1.
+- 0.1 app text entry is limited to English letters and numbers; existing fields
+  may also accept spaces. Japanese IME input is not available and is planned
+  alongside Wayland-style text-input support in 0.2.
+- The 9bab2b47 development run has serial PASS records for WS-10 steps 6–8
+  (session revocation, Identity abnormal stop, and recovery read), but these
+  cases have not been accepted on the release image. Development-run serial
+  results do not establish release acceptance.
 - The 0.1 target is the QEMU x86-64 reference machine. Physical-PC support and
   compatibility with other virtual machines are not claimed.
 - The app names define the selected scope, not a promise that every planned
