@@ -36,6 +36,15 @@ def main() -> None:
     if not validator.is_valid(repeated_hyphens):
         raise SystemExit("FAIL schema rejects internal hyphens accepted by the SDK identity contract")
 
+    for version in ("1.2.3", "1.2.3-rc.1+build.07"):
+        version_document = copy.deepcopy(documents[0])
+        version_document["version"] = version
+        if not validator.is_valid(version_document):
+            raise SystemExit(f"FAIL schema rejects valid version {version!r}")
+        version_document["version"] += "\n"
+        if validator.is_valid(version_document):
+            raise SystemExit(f"FAIL schema accepts version with terminal LF: {version!r}")
+
     invalid_documents = []
     for app_id in ("com.-nagi.app", "com.nagi-.app", "com..app", "com.nagi.app\n"):
         invalid_id = copy.deepcopy(documents[0])
