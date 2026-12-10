@@ -129,6 +129,22 @@ fn stored_decode_rejects_missing_or_duplicate_block_ids_even_with_valid_integrit
         decode_stored(&duplicate, &HostObjectIdSource::new()),
         Err(MarkdownError::InvalidFrontMatter)
     ));
+
+    let mut marker_text = NoteDocument::new(
+        ObjectId(0x2234),
+        "marker-looking paragraph".to_owned(),
+        Timestamp(2),
+    );
+    marker_text.revision = 1;
+    marker_text.blocks.push(Block::new(
+        ObjectId(0x2235),
+        BlockKind::Paragraph("paragraph text\n<!--nagi:block-id=000000000000beef-->\n".to_owned()),
+    ));
+    assert_eq!(
+        decode_stored(&encode_stored(&marker_text), &HostObjectIdSource::new()),
+        Err(MarkdownError::InvalidFrontMatter),
+        "marker-like user text must not be reinterpreted as a stored block"
+    );
 }
 
 #[test]

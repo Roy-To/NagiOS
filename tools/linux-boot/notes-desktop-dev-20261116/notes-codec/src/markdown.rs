@@ -207,6 +207,12 @@ fn validate_stored_block_ids(body: &str, note: &mut NoteDocument) -> Result<(), 
     }
     drop(parsed_blocks);
     note.blocks = restored;
+
+    let retained = crate::retained_markdown::encode_stored(note);
+    let (_, canonical_body) = split_front_matter(&retained)?;
+    if canonical_body != body {
+        return Err(MarkdownError::InvalidFrontMatter);
+    }
     Ok(())
 }
 

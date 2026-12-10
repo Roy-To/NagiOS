@@ -413,6 +413,12 @@ fn validate_stored_block_ids(body: &str, note: &mut NoteDocument) -> Result<(), 
     }
     drop(parsed_blocks);
     note.blocks = restored;
+
+    let canonical = encode_stored_v1(note);
+    let (_, canonical_body) = split_front_matter(&canonical)?;
+    if canonical_body != body {
+        return Err(MarkdownError::InvalidFrontMatter);
+    }
     Ok(())
 }
 
@@ -1089,7 +1095,7 @@ mod stored_integrity_tests {
     }
 
     #[test]
-    fn v3_rejects_missing_or_duplicate_block_ids_even_with_recomputed_digests() {
+    fn v3_rejects_missing_duplicate_and_embedded_block_ids_even_with_recomputed_digests() {
         let mut note = fixture();
         note.blocks.push(Block::new(
             ObjectId(0x1236),
@@ -1111,6 +1117,26 @@ mod stored_integrity_tests {
         assert_eq!(
             decode_stored(&duplicate, &HostObjectIdSource::new()),
             Err(MarkdownError::InvalidFrontMatter)
+        );
+
+        let mut marker_text = NoteDocument::new(
+            ObjectId(0x2234),
+            "marker-looking paragraph".to_owned(),
+            Timestamp(2),
+        );
+        marker_text.revision = 1;
+        marker_text.blocks.push(Block::new(
+            ObjectId(0x2235),
+            BlockKind::Paragraph(
+                "paragraph text\n<!--nagi:block-id=000000000000beef-->\n".to_owned(),
+            ),
+        ));
+        let marker_line_as_text = encode_stored(&marker_text);
+        let marker_line_decode = decode_stored(&marker_line_as_text, &HostObjectIdSource::new());
+        assert_eq!(
+            marker_line_decode,
+            Err(MarkdownError::InvalidFrontMatter),
+            "marker-like user text must not become a synthetic empty block"
         );
     }
 }
