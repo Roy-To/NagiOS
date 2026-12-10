@@ -519,6 +519,7 @@ jobs:
         run: |
           for selector in \
             linux_init::linux_release_desktop::notes_owner::tests::half_closed_notes_peer_cannot_dispatch_buffered_requests \
+            linux_init::linux_release_desktop::notes_owner::tests::notes_commit_distinguishes_dispatch_and_reply_outcomes \
             linux_init::linux_release_desktop::calendar_owner::tests::a_half_closed_child_cannot_dispatch_buffered_owner_requests \
             linux_init::c3_application_owner_channel_tests::surface_only_parts_returns_typed_error_and_retains_fd4_and_exact_owner \
             linux_init::linux_release_desktop::tests::escape_reaches_app_surfaces_that_handle_their_own_close

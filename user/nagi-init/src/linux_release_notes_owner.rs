@@ -177,16 +177,34 @@ fn serve(
             deadline: request_deadline,
         })?;
 
-        let reply = wire::dispatch_after_owner_revalidation(
+        dispatch_and_reply(
             request,
             &mut initialized,
             || revalidate_request_owner(owner, channel, child, stopped),
             || owner.store.ensure_initialized(),
             |request| wire::dispatch(&owner.store, request),
+            |frame| write_frame(owner, channel, child, stopped, frame),
         )?;
-        let frame = wire::encode_reply_frame_or_unavailable(&reply)?;
-        write_frame(owner, channel, child, stopped, &frame)?;
     }
+}
+
+fn dispatch_and_reply(
+    request: wire::Request,
+    initialized: &mut bool,
+    revalidate: impl FnMut() -> io::Result<()>,
+    initialize: impl FnOnce() -> Result<(), StoreError>,
+    dispatch: impl FnOnce(wire::Request) -> wire::Reply,
+    write_frame: impl FnOnce(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let reply = wire::dispatch_after_owner_revalidation(
+        request,
+        initialized,
+        revalidate,
+        initialize,
+        dispatch,
+    )?;
+    let frame = wire::encode_reply_frame_or_unavailable(&reply)?;
+    write_frame(&frame)
 }
 
 fn revalidate_request_owner(
@@ -415,7 +433,96 @@ fn revoked() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nagi_notes::{InMemoryNoteStore, NoteDocument, NoteStore, Timestamp};
     use std::net::Shutdown;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ReplyBoundary {
+        BeforeDispatch,
+        AfterDispatch,
+        Open,
+    }
+
+    fn check_first_commit_reply_boundary(boundary: ReplyBoundary) {
+        let (mut owner, child) = UnixStream::pair().unwrap();
+        owner.set_read_timeout(Some(TRANSFER_BUDGET)).unwrap();
+        child.set_read_timeout(Some(TRANSFER_BUDGET)).unwrap();
+        let child_control = child.try_clone().unwrap();
+        let note_id = ObjectId(12);
+        let client = std::thread::spawn(move || {
+            let client = wire::OwnerChannelNoteStore::new(child).unwrap();
+            let note = NoteDocument::new(note_id, "Synthetic note".to_owned(), Timestamp(1));
+            client.commit(&note, 0)
+        });
+        let request = wire::read_request(&mut owner).unwrap();
+        assert!(matches!(
+            request,
+            wire::Request::Commit {
+                expected_revision: 0,
+                ..
+            }
+        ));
+        let store = InMemoryNoteStore::new();
+
+        if boundary == ReplyBoundary::BeforeDispatch {
+            child_control.shutdown(Shutdown::Write).unwrap();
+        }
+        let mut initialized = true; // The worker has already handled the initial List.
+        let mut dispatches = 0;
+        let mut reply_attempts = 0;
+        let result = dispatch_and_reply(
+            request,
+            &mut initialized,
+            || peer_is_open(&owner),
+            || panic!("the initialized worker must not reinitialize"),
+            |request| {
+                dispatches += 1;
+                let reply = wire::dispatch(&store, request);
+                assert!(matches!(reply, wire::Reply::Committed { .. }));
+                if boundary == ReplyBoundary::AfterDispatch {
+                    child_control.shutdown(Shutdown::Write).unwrap();
+                }
+                reply
+            },
+            |frame| {
+                reply_attempts += 1;
+                assert_eq!(write_reply_chunk(&owner, frame)?, frame.len());
+                Ok(())
+            },
+        );
+        drop(owner);
+
+        let persisted = store.load_revision(note_id, 1).unwrap();
+        let response = client.join().unwrap();
+        match boundary {
+            ReplyBoundary::BeforeDispatch => {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+                assert_eq!((dispatches, reply_attempts), (0, 0));
+                assert_eq!(persisted, None);
+                assert_eq!(response, Err(StoreError::OutcomeUnknown));
+            }
+            ReplyBoundary::AfterDispatch => {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+                assert_eq!((dispatches, reply_attempts), (1, 1));
+                assert_eq!(persisted.unwrap().title, "Synthetic note");
+                assert_eq!(response, Err(StoreError::OutcomeUnknown));
+            }
+            ReplyBoundary::Open => {
+                result.unwrap();
+                assert_eq!((dispatches, reply_attempts), (1, 1));
+                let committed = response.unwrap();
+                assert_eq!(committed.revision, 1);
+                assert_eq!(persisted, Some(committed));
+            }
+        }
+    }
+
+    #[test]
+    fn notes_commit_distinguishes_dispatch_and_reply_outcomes() {
+        check_first_commit_reply_boundary(ReplyBoundary::BeforeDispatch);
+        check_first_commit_reply_boundary(ReplyBoundary::AfterDispatch);
+        check_first_commit_reply_boundary(ReplyBoundary::Open);
+    }
 
     #[test]
     fn half_closed_notes_peer_cannot_dispatch_buffered_requests() {
