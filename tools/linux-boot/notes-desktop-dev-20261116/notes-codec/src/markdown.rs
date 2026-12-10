@@ -279,12 +279,12 @@ fn stored_body_matches_reencoded_or_legacy(
     blocks: &[Block],
     restored_paragraph_suffixes: &[bool],
 ) -> bool {
-    // Preserve only unambiguous paragraph line endings accepted by the prior
-    // checked writer; this is not a promise to accept every byte sequence the
-    // earlier permissive v3 reader could parse. `parse_blocks` drops trailing
-    // breaks and normalizes CRLF, so restore a checked-writer segment only when
-    // it differs by extra LF bytes. A missing LF is not accepted: that could
-    // mistake a marker-like paragraph line for a serialized block.
+    // Preserve only paragraph line endings this decoder restores when the
+    // segment matches the checked V3 form. This does not promise compatibility
+    // with every byte sequence accepted by the earlier permissive V3 reader.
+    // `parse_blocks` drops trailing breaks and normalizes CRLF, so restore a
+    // segment only when it differs by extra LF bytes. A missing LF is not
+    // accepted: that could mistake a marker-like paragraph line for a block.
     let normalize_crlf = |value: &str| value.replace("\r\n", "\n");
     let canonical_body = normalize_crlf(canonical_body);
     let body = normalize_crlf(body);
