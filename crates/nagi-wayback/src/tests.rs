@@ -534,6 +534,98 @@ fn snapshot_parent_dependencies_are_resolved_in_base_before_child_order() {
 }
 
 #[test]
+fn shared_snapshot_must_predate_each_action() {
+    struct CountingSnapshots {
+        store: InMemorySnapshotStore,
+        reads: Cell<usize>,
+    }
+
+    impl SnapshotStore for CountingSnapshots {
+        fn get_manifest(&self, id: &SnapshotId) -> Result<Option<SnapshotManifest>, StoreError> {
+            self.reads.set(self.reads.get() + 1);
+            self.store.get_manifest(id)
+        }
+    }
+
+    for (snapshot_between_actions, parent_between_actions) in
+        [(false, false), (true, false), (false, true)]
+    {
+        let mut ledger = ledger();
+        let transaction_id = ledger
+            .start_transaction(transaction("shared-snapshot-tx", 1))
+            .unwrap();
+        let before_actions = ledger.current_boundary().unwrap();
+        let snapshot_id = SnapshotId::new("shared-snapshot").unwrap();
+        let action = |id, timestamp_ms| {
+            let mut draft = entry(
+                id,
+                timestamp_ms,
+                Some(transaction_id.as_str()),
+                Reversibility::SnapshotRequired {
+                    snapshot_id: Some(snapshot_id.clone()),
+                },
+            );
+            draft.snapshot_refs.push(snapshot_id.clone());
+            draft
+        };
+        let earlier = ledger.append_entry(action("earlier-action", 2)).unwrap();
+        let between_actions = ledger.current_boundary().unwrap();
+        ledger.append_entry(action("later-action", 3)).unwrap();
+        ledger.commit_transaction(&transaction_id, 4).unwrap();
+
+        let mut snapshots = InMemorySnapshotStore::default();
+        let mut manifest = snapshot(
+            snapshot_id.as_str(),
+            scope_for_note(),
+            if snapshot_between_actions {
+                between_actions.clone()
+            } else {
+                before_actions
+            },
+        );
+        let mut expected_steps = Vec::new();
+        let mut expected_snapshots = Vec::new();
+        let mut too_late = snapshot_between_actions.then(|| snapshot_id.clone());
+        if parent_between_actions {
+            let parent = snapshot("parent-snapshot", scope_for_note(), between_actions);
+            manifest.parent_snapshot = Some(parent.id.clone());
+            expected_steps.push(RestoreStep::SnapshotRestore {
+                snapshot_id: parent.id.clone(),
+                scope: parent.scope.clone(),
+            });
+            expected_snapshots.push(parent.id.clone());
+            too_late = Some(parent.id.clone());
+            snapshots.insert(parent).unwrap();
+        }
+        expected_steps.push(RestoreStep::SnapshotRestore {
+            snapshot_id: snapshot_id.clone(),
+            scope: scope_for_note(),
+        });
+        expected_snapshots.push(snapshot_id);
+        snapshots.insert(manifest).unwrap();
+        let snapshots = CountingSnapshots {
+            store: snapshots,
+            reads: Cell::new(0),
+        };
+        let plan = ledger
+            .plan_transaction_restore(&transaction_id, &snapshots, Some("state-v1"))
+            .unwrap();
+        let expected_blockers: Vec<_> = too_late
+            .map(|snapshot_id| PlanBlocker::SnapshotNotBeforeAction {
+                snapshot_id,
+                entry_id: earlier.id,
+            })
+            .into_iter()
+            .collect();
+        assert_eq!(plan.blockers, expected_blockers);
+        assert_eq!(plan.executable, expected_blockers.is_empty());
+        assert_eq!(plan.required_snapshots, expected_snapshots);
+        assert_eq!(plan.steps, expected_steps);
+        assert_eq!(snapshots.reads.get(), expected_snapshots.len());
+    }
+}
+
+#[test]
 fn missing_or_cyclic_snapshot_dependencies_are_non_executable() {
     let mut ledger = ledger();
     let transaction_id = ledger

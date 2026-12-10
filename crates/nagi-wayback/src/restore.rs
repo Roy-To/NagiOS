@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -169,10 +169,34 @@ struct SnapshotExpectation<'a> {
     entry_id: Option<&'a EntryId>,
 }
 
+#[derive(Clone)]
+struct SnapshotBoundary {
+    id: SnapshotId,
+    sequence: u64,
+}
+
+impl SnapshotBoundary {
+    fn check_before_action(&self, expectation: SnapshotExpectation<'_>) -> Result<(), PlanBlocker> {
+        if let (Some(sequence), Some(entry_id)) =
+            (expectation.before_sequence, expectation.entry_id)
+        {
+            if self.sequence >= sequence {
+                return Err(PlanBlocker::SnapshotNotBeforeAction {
+                    snapshot_id: self.id.clone(),
+                    entry_id: entry_id.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct SnapshotDependencyState {
     required: BTreeSet<SnapshotId>,
-    resolved: BTreeSet<SnapshotId>,
+    // The latest boundary includes ancestors, so a reused chain can be
+    // checked against an earlier action without reading any manifests again.
+    resolved: BTreeMap<SnapshotId, SnapshotBoundary>,
     resolving: BTreeSet<SnapshotId>,
     resolved_scopes: BTreeSet<ScopeReference>,
 }
@@ -183,9 +207,10 @@ fn resolve_snapshot_inner<S: SnapshotStore>(
     expectation: SnapshotExpectation<'_>,
     steps: &mut Vec<RestoreStep>,
     dependencies: &mut SnapshotDependencyState,
-) -> Result<(), PlanBlocker> {
-    if dependencies.resolved.contains(snapshot_id) {
-        return Ok(());
+) -> Result<SnapshotBoundary, PlanBlocker> {
+    if let Some(boundary) = dependencies.resolved.get(snapshot_id) {
+        boundary.check_before_action(expectation)?;
+        return Ok(boundary.clone());
     }
     if !dependencies.resolving.insert(snapshot_id.clone()) {
         return Err(PlanBlocker::SnapshotDependencyCycle {
@@ -227,18 +252,13 @@ fn resolve_snapshot_inner<S: SnapshotStore>(
                 });
             }
         }
-        if let (Some(boundary), Some(entry_id)) =
-            (expectation.before_sequence, expectation.entry_id)
-        {
-            if manifest.source_ledger_boundary.sequence >= boundary {
-                return Err(PlanBlocker::SnapshotNotBeforeAction {
-                    snapshot_id: snapshot_id.clone(),
-                    entry_id: entry_id.clone(),
-                });
-            }
-        }
+        let mut boundary = SnapshotBoundary {
+            id: snapshot_id.clone(),
+            sequence: manifest.source_ledger_boundary.sequence,
+        };
+        boundary.check_before_action(expectation)?;
         if let Some(parent_snapshot) = &manifest.parent_snapshot {
-            resolve_snapshot_inner(
+            let parent_boundary = resolve_snapshot_inner(
                 snapshot_store,
                 parent_snapshot,
                 SnapshotExpectation {
@@ -248,6 +268,9 @@ fn resolve_snapshot_inner<S: SnapshotStore>(
                 steps,
                 dependencies,
             )?;
+            if parent_boundary.sequence > boundary.sequence {
+                boundary = parent_boundary;
+            }
         }
         let step = RestoreStep::SnapshotRestore {
             snapshot_id: snapshot_id.clone(),
@@ -257,11 +280,13 @@ fn resolve_snapshot_inner<S: SnapshotStore>(
             steps.push(step);
         }
         dependencies.resolved_scopes.insert(manifest.scope);
-        Ok(())
+        Ok(boundary)
     })();
     dependencies.resolving.remove(snapshot_id);
-    if result.is_ok() {
-        dependencies.resolved.insert(snapshot_id.clone());
+    if let Ok(boundary) = &result {
+        dependencies
+            .resolved
+            .insert(snapshot_id.clone(), boundary.clone());
     }
     result
 }
