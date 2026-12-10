@@ -132,6 +132,37 @@ fn stored_decode_rejects_missing_or_duplicate_block_ids_even_with_valid_integrit
 }
 
 #[test]
+fn v3_stored_roundtrips_an_empty_paragraph_with_its_block_id() {
+    let mut note = NoteDocument::new(ObjectId(0x1234), "title only".to_owned(), Timestamp(1));
+    note.revision = 1;
+    note.blocks.push(Block::new(
+        ObjectId(0x1235),
+        BlockKind::Paragraph(String::new()),
+    ));
+
+    let encoded = encode_stored(&note);
+    assert!(encoded.contains("<!--nagi:block-id=0000000000001235-->\n"));
+    assert_eq!(
+        decode_stored(&encoded, &HostObjectIdSource::new()),
+        Ok(note.clone())
+    );
+    assert_eq!(crate::markdown::encode_stored_checked(&note), Ok(encoded));
+
+    let mut followed_by_body = note.clone();
+    followed_by_body.blocks.push(Block::new(
+        ObjectId(0x1236),
+        BlockKind::Paragraph("following body".to_owned()),
+    ));
+    assert_eq!(
+        decode_stored(
+            &encode_stored(&followed_by_body),
+            &HostObjectIdSource::new()
+        ),
+        Ok(followed_by_body)
+    );
+}
+
+#[test]
 fn legacy_v1_v2_markers_keep_the_retained_reader_behavior() {
     let mut note = fixture();
     note.blocks.push(Block::new(

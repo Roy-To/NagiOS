@@ -147,8 +147,8 @@ pub(crate) fn decode_stored(
         "3" => {
             verify_document_digest(metadata, body, fields.get(DOCUMENT_DIGEST).copied())?;
             verify_body_integrity(body, &fields)?;
-            let note = decode_stored_v1(&as_v1(metadata, body), ids)?;
-            validate_stored_block_ids(body, &note)?;
+            let mut note = decode_stored_v1(&as_v1(metadata, body), ids)?;
+            validate_stored_block_ids(body, &mut note)?;
             Ok(note)
         }
         _ => Err(MarkdownError::UnsupportedVersion),
@@ -346,39 +346,79 @@ fn as_v1(metadata: &str, body: &str) -> String {
     format!("---\n{fields}\n---\n{body}")
 }
 
-fn validate_stored_block_ids(body: &str, note: &NoteDocument) -> Result<(), MarkdownError> {
-    let mut marker_ids = Vec::new();
-    for line in body.lines() {
-        let line = line.trim();
-        if !line.starts_with("<!--nagi:block-id=") {
-            continue;
+fn validate_stored_block_ids(body: &str, note: &mut NoteDocument) -> Result<(), MarkdownError> {
+    let mut markers = Vec::new();
+    let mut pending: Option<(u64, usize)> = None;
+    let mut offset = 0;
+    for line in body.split_inclusive('\n') {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        let trimmed = content.trim();
+        if trimmed.starts_with("<!--nagi:block-id=") {
+            if let Some((id, content_start)) = pending.take() {
+                markers.push(StoredBlockMarker {
+                    id,
+                    has_empty_paragraph_payload: matches!(
+                        &body[content_start..offset],
+                        "\n\n" | "\r\n\r\n"
+                    ),
+                });
+            }
+
+            let marker = trimmed
+                .strip_prefix("<!--nagi:block-id=")
+                .and_then(|marker| marker.strip_suffix("-->"))
+                .ok_or(MarkdownError::InvalidFrontMatter)?;
+            let id = marker
+                .split(';')
+                .next()
+                .ok_or(MarkdownError::InvalidFrontMatter)?;
+            if id.len() != 16 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(MarkdownError::InvalidFrontMatter);
+            }
+            let id = u64::from_str_radix(id, 16).map_err(|_| MarkdownError::InvalidFrontMatter)?;
+            pending = Some((id, offset + line.len()));
         }
-        let marker = line
-            .strip_prefix("<!--nagi:block-id=")
-            .and_then(|marker| marker.strip_suffix("-->"))
-            .ok_or(MarkdownError::InvalidFrontMatter)?;
-        let id = marker
-            .split(';')
-            .next()
-            .ok_or(MarkdownError::InvalidFrontMatter)?;
-        if id.len() != 16 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        offset += line.len();
+    }
+    if let Some((id, content_start)) = pending {
+        markers.push(StoredBlockMarker {
+            id,
+            has_empty_paragraph_payload: matches!(&body[content_start..], "\n" | "\r\n"),
+        });
+    }
+
+    let mut seen = HashSet::with_capacity(markers.len());
+    let mut parsed_blocks = note.blocks.drain(..).peekable();
+    let mut restored = Vec::with_capacity(markers.len());
+    for marker in markers {
+        if !seen.insert(marker.id) {
             return Err(MarkdownError::InvalidFrontMatter);
         }
-        marker_ids
-            .push(u64::from_str_radix(id, 16).map_err(|_| MarkdownError::InvalidFrontMatter)?);
+        match parsed_blocks.peek() {
+            Some(block) if block.id.0 == marker.id => {
+                restored.push(parsed_blocks.next().expect("peeked block"));
+            }
+            // The retained parser skips blank lines. Restore only the exact
+            // empty payload emitted for a stored block; other ID mismatches
+            // still fail closed.
+            _ if marker.has_empty_paragraph_payload => restored.push(Block::new(
+                ObjectId(marker.id),
+                BlockKind::Paragraph(String::new()),
+            )),
+            _ => return Err(MarkdownError::InvalidFrontMatter),
+        }
     }
-    let mut unique = marker_ids.clone();
-    unique.sort_unstable();
-    unique.dedup();
-    let block_ids = note
-        .blocks
-        .iter()
-        .map(|block| block.id.0)
-        .collect::<Vec<_>>();
-    if unique.len() != marker_ids.len() || marker_ids != block_ids {
+    if parsed_blocks.next().is_some() {
         return Err(MarkdownError::InvalidFrontMatter);
     }
+    drop(parsed_blocks);
+    note.blocks = restored;
     Ok(())
+}
+
+struct StoredBlockMarker {
+    id: u64,
+    has_empty_paragraph_payload: bool,
 }
 
 fn hex(bytes: &[u8]) -> String {

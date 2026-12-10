@@ -1196,6 +1196,49 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn root_note_store_roundtrips_first_commit_with_empty_paragraph_after_reopen() {
+        let binding = binding(
+            "principal_notes_a",
+            "caller_notes_a",
+            "profile_notes_a",
+            "principal_notes_a",
+            "caller_notes_a",
+            "profile_notes_a",
+            ObjectId(0xfeed_0001),
+        )
+        .unwrap();
+        let (input, _) = memory_input(binding.clone());
+        let store = ProfileRootNotesStore::new(input);
+        let mut note = NoteDocument::new(ObjectId(0x2345), "title only", Timestamp(10));
+        note.blocks.push(Block::new(
+            ObjectId(0x2346),
+            BlockKind::Paragraph(String::new()),
+        ));
+
+        let mut expected = note.clone();
+        expected.revision = 1;
+        assert_eq!(store.commit(&note, 0), Ok(expected.clone()));
+
+        let objects = store.input.lock().unwrap().objects.clone();
+        let reopened = ProfileRootNotesStore::new(MemoryInput {
+            binding,
+            objects,
+            effect_calls: Arc::new(AtomicUsize::new(0)),
+        });
+        assert_eq!(reopened.load(note.id), Ok(Some(expected.clone())));
+        assert_eq!(
+            reopened.load_revision(note.id, 1),
+            Ok(Some(expected.clone()))
+        );
+        let listed = reopened.list(false).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, note.id);
+        assert_eq!(listed[0].title, "title only");
+        assert_eq!(listed[0].revision, 1);
+        assert!(!listed[0].deleted);
+    }
+
+    #[test]
     fn root_note_store_rejects_another_profile_binding_before_effect() {
         let binding_a = binding(
             "principal_notes_a",
