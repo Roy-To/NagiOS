@@ -1448,6 +1448,33 @@ fn h09_ordered_item_leading_whitespace_warns_before_structural_loss() {
 }
 
 #[test]
+fn h09_markdown_list_item_line_breaks_warn_before_structural_loss() {
+    for ordered in [false, true] {
+        for line_break in ["\n", "\r", "\r\n"] {
+            let mut e = engine();
+            insert(
+                &mut e,
+                3,
+                BlockKind::List {
+                    ordered,
+                    items: vec![format!("日本語{line_break}🌊"), "next".into()],
+                },
+            );
+            let output = export(Format::Markdown, e.document(), Limits::default()).unwrap();
+            let reopened = import_text(Format::Markdown, &output.text);
+            assert_ne!(kinds(&reopened.document), kinds(e.document()));
+            assert!(
+                output.warnings.iter().any(|warning| {
+                    warning.kind == WarningKind::StructuralLoss
+                        && warning.object == Some(ObjectId(3))
+                }),
+                "ordered={ordered}, line break={line_break:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn h08_representable_list_items_do_not_gain_structural_loss_warnings() {
     for (ordered, item) in [
         (true, "a"),
