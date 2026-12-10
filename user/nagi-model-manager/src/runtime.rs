@@ -631,6 +631,9 @@ impl<B: ModelBackend> GenerativeProvider for LoadedSession<'_, B> {
                 .validate_json(response.text.as_bytes())
                 .map_err(|_| RuntimeError::InvalidBackendResponse)?;
         }
+        if cancellation.is_cancelled() {
+            return Err(RuntimeError::Cancelled);
+        }
         Ok(ModelResponse {
             request_id: request.request_id,
             model_id: self.model_id.clone(),
@@ -664,6 +667,10 @@ impl<B: ModelBackend> GenerativeProvider for LoadedSession<'_, B> {
             || usage.input_tokens > self.max_input_tokens
         {
             return Err(RuntimeError::InvalidBackendResponse);
+        }
+        // Chunks already delivered remain visible, but cancellation wins before completion.
+        if cancellation.is_cancelled() {
+            return Err(RuntimeError::Cancelled);
         }
         Ok(ModelStreamResponse {
             request_id: request.request_id,
@@ -1299,13 +1306,13 @@ mod tests {
         }
     }
 
-    struct CancelAfterChecks(Cell<u32>);
+    struct CancelAfterChecks(Cell<u32>, u32);
 
     impl CancellationToken for CancelAfterChecks {
         fn is_cancelled(&self) -> bool {
             let checks = self.0.get();
             self.0.set(checks + 1);
-            checks >= 2
+            checks >= self.1
         }
     }
 
@@ -1373,10 +1380,46 @@ mod tests {
         let mut session = runtime.load(&model, &mut artifact, "x86_64").unwrap();
         let mut chunks = CollectChunks::default();
         assert_eq!(
-            session.generate_stream(&request, &CancelAfterChecks(Cell::new(0)), &mut chunks),
+            session.generate_stream(&request, &CancelAfterChecks(Cell::new(0), 2), &mut chunks),
             Err(RuntimeError::Cancelled)
         );
         assert_eq!(chunks.0, "fake:");
+    }
+
+    #[test]
+    fn late_cancellation_never_completes_a_backend_success() {
+        let model = manifest();
+        let mut runtime = ModelRuntime::new(FakeModelBackend::for_manifest(&model));
+        let mut artifact = MemoryArtifactReader::for_manifest(&model, vec![1]);
+        let capability = CapabilityId::new("text.generate").unwrap();
+        let request = ModelRequest {
+            request_id: 17,
+            caller: None,
+            capability: &capability,
+            system_prompt: None,
+            input: "hello",
+            input_tokens: Some(1),
+            max_output_tokens: 64,
+            options: GenerationOptions::default(),
+            timeout_millis: Some(1000),
+            structured_output: None,
+        };
+        let mut session = runtime.load(&model, &mut artifact, "x86_64").unwrap();
+
+        // Request validation and the backend both see an active invocation.
+        let buffered_result = session.generate(&request, &CancelAfterChecks(Cell::new(0), 2));
+        let mut chunks = CollectChunks::default();
+        // The fixture backend checks once before each of its four chunks.
+        let stream_result =
+            session.generate_stream(&request, &CancelAfterChecks(Cell::new(0), 5), &mut chunks);
+        assert_eq!(chunks.0, format!("fake:{}:hello", model.model_id.as_str()));
+        assert_eq!(
+            (buffered_result, stream_result),
+            (Err(RuntimeError::Cancelled), Err(RuntimeError::Cancelled))
+        );
+
+        session.unload().unwrap();
+        assert_eq!(runtime.resource_report().loaded_model_sessions, 0);
     }
 
     #[test]
