@@ -383,10 +383,7 @@ where
         if request.actions.len() > self.quota.max_actions_per_notification {
             return Err(ValidationError::TooManyActions.into());
         }
-        let profile = self
-            .adapters
-            .profile_scope(caller)
-            .map_err(|_| NotificationError::ProfileUnavailable)?;
+        let profile = self.resolve_profile(caller)?;
         self.ensure_writable(&profile)?;
         let source = match self.adapters.authenticate_source(caller, &request.source) {
             Ok(source) => source,
@@ -705,10 +702,7 @@ where
         if query.limit == 0 || query.limit > self.quota.max_query_results {
             return Err(ValidationError::InvalidQueryLimit.into());
         }
-        let profile = self
-            .adapters
-            .profile_scope(caller)
-            .map_err(|_| NotificationError::ProfileUnavailable)?;
+        let profile = self.resolve_profile(caller)?;
         let decision = self
             .adapters
             .authorize(caller, &profile, None, NotificationOperation::List);
@@ -847,10 +841,7 @@ where
         &mut self,
         caller: &A::Caller,
     ) -> Result<CleanupOutcome, NotificationError> {
-        let profile = self
-            .adapters
-            .profile_scope(caller)
-            .map_err(|_| NotificationError::ProfileUnavailable)?;
+        let profile = self.resolve_profile(caller)?;
         self.ensure_writable(&profile)?;
         if !self
             .adapters
@@ -903,10 +894,7 @@ where
         caller: &A::Caller,
         id: NotificationId,
     ) -> Result<NotificationSummary, NotificationError> {
-        let profile = self
-            .adapters
-            .profile_scope(caller)
-            .map_err(|_| NotificationError::ProfileUnavailable)?;
+        let profile = self.resolve_profile(caller)?;
         let snapshot = self.load_snapshot(&profile)?;
         let record = snapshot
             .records()
@@ -948,10 +936,7 @@ where
         id: NotificationId,
         locale: &LocaleContext,
     ) -> Result<NotificationUiView, NotificationError> {
-        let profile = self
-            .adapters
-            .profile_scope(caller)
-            .map_err(|_| NotificationError::ProfileUnavailable)?;
+        let profile = self.resolve_profile(caller)?;
         let snapshot = self.load_snapshot(&profile)?;
         let record = snapshot
             .records()
@@ -1053,10 +1038,7 @@ where
         id: NotificationId,
         action_id: &ActionId,
     ) -> Result<ActionResolution, NotificationError> {
-        let profile = self
-            .adapters
-            .profile_scope(caller)
-            .map_err(|_| NotificationError::ProfileUnavailable)?;
+        let profile = self.resolve_profile(caller)?;
         let snapshot = self.load_snapshot(&profile)?;
         let record = snapshot
             .records()
@@ -1154,10 +1136,7 @@ where
     where
         F: FnMut(&mut NotificationRecord<A::Source>) -> MutationOutcome,
     {
-        let profile = self
-            .adapters
-            .profile_scope(caller)
-            .map_err(|_| NotificationError::ProfileUnavailable)?;
+        let profile = self.resolve_profile(caller)?;
         self.ensure_writable(&profile)?;
         let mut snapshot = self.load_snapshot(&profile)?;
         let index = snapshot
@@ -1206,6 +1185,12 @@ where
         };
         self.emit(&profile, Some(id), Some(&source), code, reason, 1);
         Ok(outcome)
+    }
+
+    fn resolve_profile(&mut self, caller: &A::Caller) -> Result<A::Profile, NotificationError> {
+        self.adapters
+            .profile_scope(caller)
+            .map_err(|_| NotificationError::ProfileUnavailable)
     }
 
     fn validate_content(&mut self, content: &NotificationContent) -> Result<(), NotificationError> {
