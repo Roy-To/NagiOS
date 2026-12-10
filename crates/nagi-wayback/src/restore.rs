@@ -163,7 +163,7 @@ fn add_scope(scopes: &mut BTreeSet<ScopeReference>, scope: ScopeReference) {
 
 #[derive(Clone, Copy)]
 struct SnapshotExpectation<'a> {
-    scope: Option<&'a ScopeReference>,
+    scopes: &'a [ScopeReference],
     compatibility: Option<&'a str>,
     before_sequence: Option<u64>,
     entry_id: Option<&'a EntryId>,
@@ -213,12 +213,10 @@ fn resolve_snapshot_inner<S: SnapshotStore>(
                 reason: error.to_string(),
             });
         }
-        if let Some(expected_scope) = expectation.scope {
-            if &manifest.scope != expected_scope {
-                return Err(PlanBlocker::SnapshotScopeMismatch {
-                    snapshot_id: snapshot_id.clone(),
-                });
-            }
+        if !expectation.scopes.contains(&manifest.scope) {
+            return Err(PlanBlocker::SnapshotScopeMismatch {
+                snapshot_id: snapshot_id.clone(),
+            });
         }
         if let Some(expected) = expectation.compatibility {
             if manifest.compatibility_version != expected {
@@ -243,7 +241,10 @@ fn resolve_snapshot_inner<S: SnapshotStore>(
             resolve_snapshot_inner(
                 snapshot_store,
                 parent_snapshot,
-                expectation,
+                SnapshotExpectation {
+                    scopes: std::slice::from_ref(&manifest.scope),
+                    ..expectation
+                },
                 steps,
                 dependencies,
             )?;
@@ -353,7 +354,7 @@ impl<S: LedgerStore> ActivityLedger<S> {
                             snapshots,
                             snapshot_id,
                             SnapshotExpectation {
-                                scope: Some(&scope),
+                                scopes: std::slice::from_ref(&scope),
                                 compatibility: expected_compatibility,
                                 before_sequence: Some(entry.integrity.sequence),
                                 entry_id: Some(&entry.id),
@@ -413,43 +414,11 @@ impl<S: LedgerStore> ActivityLedger<S> {
             add_scope(&mut affected_scopes, scope.clone());
         }
         for snapshot_id in &point.snapshot_ids {
-            let snapshot_scope = snapshots
-                .get_manifest(snapshot_id)
-                .ok()
-                .flatten()
-                .map(|manifest| manifest.scope);
-            let expected_scope = snapshot_scope
-                .as_ref()
-                .filter(|scope| point.scopes.contains(scope));
-            if expected_scope.is_none() {
-                // resolve_snapshot reports a missing manifest or a scope mismatch below.
-                if snapshot_scope.is_some() {
-                    blockers.push(PlanBlocker::SnapshotScopeMismatch {
-                        snapshot_id: snapshot_id.clone(),
-                    });
-                    snapshot_dependencies.required.insert(snapshot_id.clone());
-                    continue;
-                }
-                resolve_snapshot(
-                    snapshots,
-                    snapshot_id,
-                    SnapshotExpectation {
-                        scope: None,
-                        compatibility: Some(expected),
-                        before_sequence: None,
-                        entry_id: None,
-                    },
-                    &mut steps,
-                    &mut blockers,
-                    &mut snapshot_dependencies,
-                );
-                continue;
-            }
             resolve_snapshot(
                 snapshots,
                 snapshot_id,
                 SnapshotExpectation {
-                    scope: expected_scope,
+                    scopes: &point.scopes,
                     compatibility: Some(expected),
                     before_sequence: None,
                     entry_id: None,

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use crate::*;
@@ -648,6 +649,68 @@ fn restore_point_rejects_missing_scopes_and_unmatched_ledger_boundary() {
         record_hash: None,
     };
     assert!(ledger.record_restore_point(invalid).is_ok());
+}
+
+#[test]
+fn restore_point_preview_preserves_snapshot_backend_failure_until_retry() {
+    struct RecoveringSnapshotStore {
+        manifest: SnapshotManifest,
+        calls: Cell<usize>,
+    }
+
+    impl SnapshotStore for RecoveringSnapshotStore {
+        fn get_manifest(&self, id: &SnapshotId) -> Result<Option<SnapshotManifest>, StoreError> {
+            assert_eq!(id, &self.manifest.id);
+            self.calls.set(self.calls.get() + 1);
+            if self.calls.get() == 1 {
+                return Err(StoreError::CheckpointMismatch);
+            }
+            Ok(Some(self.manifest.clone()))
+        }
+    }
+
+    let mut ledger = ledger();
+    let boundary = ledger.current_boundary().unwrap();
+    let scope = scope_for_note();
+    let manifest = snapshot("snap-recovering", scope.clone(), boundary.clone());
+    let snapshot_id = manifest.id.clone();
+    let snapshots = RecoveringSnapshotStore {
+        manifest,
+        calls: Cell::new(0),
+    };
+    let point_id = RestorePointId::new("recovering-point").unwrap();
+    ledger
+        .record_restore_point(RestorePointDraft {
+            schema_version: SCHEMA_VERSION,
+            id: point_id.clone(),
+            timestamp_ms: 10,
+            label: HumanSummary::Public("Before edits".into()),
+            snapshot_ids: vec![snapshot_id.clone()],
+            ledger_boundary: boundary,
+            scopes: vec![scope],
+            compatibility_version: "state-v1".into(),
+            source_transaction: None,
+        })
+        .unwrap();
+
+    let first = ledger
+        .plan_restore_point(&point_id, &snapshots, None)
+        .unwrap();
+    assert!(!first.executable);
+    assert!(first.steps.is_empty());
+    assert_eq!(first.required_snapshots, vec![snapshot_id.clone()]);
+    assert!(first
+        .blockers
+        .contains(&PlanBlocker::SnapshotBackendUnavailable { snapshot_id }));
+    assert_eq!(snapshots.calls.get(), 1);
+
+    let retry = ledger
+        .plan_restore_point(&point_id, &snapshots, None)
+        .unwrap();
+    assert!(retry.executable);
+    assert!(retry.blockers.is_empty());
+    assert_eq!(retry.steps.len(), 1);
+    assert_eq!(snapshots.calls.get(), 2);
 }
 
 #[test]
