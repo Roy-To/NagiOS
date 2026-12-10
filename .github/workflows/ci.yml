@@ -114,6 +114,7 @@ jobs:
           python3 -m unittest discover -s tools/linux-boot/notes-desktop-dev-20261116 -p 'test_persistence_acceptance_runner.py' -v
           python3 -m unittest discover -s tools/linux-boot/notes-desktop-dev-20261116 -p 'test_qmp_socket_path.py' -v
           python3 -m unittest discover -s tools/linux-boot -p 'test_run_qemu_child.py' -v
+          python3 -m unittest discover -s tools/linux-boot -p 'test_live_serial.py' -v
           python3 -m unittest discover -s tools/linux-boot -p 'test_run_dev_image.py' -v
           python3 -m unittest discover -s tools/linux-boot -p 'test_calendar_l10_acceptance.py' -v
           python3 -m unittest discover -s tools/linux-boot -p 'test_task24_rfb_automatic.py' -v
