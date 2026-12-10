@@ -188,6 +188,7 @@ fn validate_stored_block_ids(body: &str, note: &mut NoteDocument) -> Result<(), 
     let mut seen = HashSet::with_capacity(markers.len());
     let mut parsed_blocks = note.blocks.drain(..).peekable();
     let mut restored = Vec::with_capacity(markers.len());
+    let mut restored_paragraph_suffixes = Vec::with_capacity(markers.len());
     for marker in markers {
         if !seen.insert(marker.id) {
             return Err(MarkdownError::InvalidFrontMatter);
@@ -195,16 +196,29 @@ fn validate_stored_block_ids(body: &str, note: &mut NoteDocument) -> Result<(), 
         match parsed_blocks.peek() {
             Some(block) if block.id.0 == marker.id => {
                 let mut block = parsed_blocks.next().expect("peeked block");
-                restore_legacy_paragraph_suffix(&mut block, body, &marker);
+                restored_paragraph_suffixes
+                    .push(restore_legacy_paragraph_suffix(&mut block, body, &marker));
                 restored.push(block);
             }
             // The retained parser skips blank lines. Restore only the exact
             // empty payload emitted for a stored block; other ID mismatches
             // still fail closed.
-            _ if marker.has_empty_paragraph_payload => restored.push(Block::new(
-                ObjectId(marker.id),
-                BlockKind::Paragraph(String::new()),
-            )),
+            _ if marker.has_empty_paragraph_payload => {
+                if matches!(
+                    restored.last().map(|block| &block.kind),
+                    Some(BlockKind::Paragraph(text)) if text.ends_with('\n') || text.ends_with('\r')
+                ) {
+                    // V3 has no escape for a marker-looking user line after a paragraph line
+                    // ending. It is byte-identical to this empty-block layout, so reject it
+                    // rather than silently choosing one interpretation.
+                    return Err(MarkdownError::InvalidFrontMatter);
+                }
+                restored_paragraph_suffixes.push(false);
+                restored.push(Block::new(
+                    ObjectId(marker.id),
+                    BlockKind::Paragraph(String::new()),
+                ));
+            }
             _ => return Err(MarkdownError::InvalidFrontMatter),
         }
     }
@@ -216,36 +230,55 @@ fn validate_stored_block_ids(body: &str, note: &mut NoteDocument) -> Result<(), 
 
     let retained = crate::retained_markdown::encode_stored(note);
     let (_, canonical_body) = split_front_matter(&retained)?;
-    if !stored_body_matches_reencoded_or_legacy(canonical_body, body) {
+    if !stored_body_matches_reencoded_or_legacy(
+        canonical_body,
+        body,
+        &note.blocks,
+        &restored_paragraph_suffixes,
+    ) {
         return Err(MarkdownError::InvalidFrontMatter);
     }
     Ok(())
 }
 
-fn restore_legacy_paragraph_suffix(block: &mut Block, body: &str, marker: &StoredBlockMarker) {
+fn restore_legacy_paragraph_suffix(
+    block: &mut Block,
+    body: &str,
+    marker: &StoredBlockMarker,
+) -> bool {
     let BlockKind::Paragraph(text) = &mut block.kind else {
-        return;
+        return false;
     };
     let mut payload = &body[marker.content_start..marker.end];
     if marker.end < body.len() {
         let Some(without_separator) = payload.strip_suffix("\n\n") else {
-            return;
+            return false;
         };
         payload = without_separator;
     } else {
         let Some(without_final_newline) = payload.strip_suffix('\n') else {
-            return;
+            return false;
         };
         payload = without_final_newline;
     }
     let content_end = payload.trim_end_matches(['\r', '\n']).len();
     let content = &payload[..content_end];
     if content.replace("\r\n", "\n") == *text {
-        text.push_str(&payload[content_end..]);
+        let suffix = &payload[content_end..];
+        if !suffix.is_empty() {
+            text.push_str(suffix);
+            return true;
+        }
     }
+    false
 }
 
-fn stored_body_matches_reencoded_or_legacy(canonical_body: &str, body: &str) -> bool {
+fn stored_body_matches_reencoded_or_legacy(
+    canonical_body: &str,
+    body: &str,
+    blocks: &[Block],
+    restored_paragraph_suffixes: &[bool],
+) -> bool {
     // The previous v3 writer allowed paragraph text to end in line breaks.
     // `parse_blocks` drops those trailing breaks and normalizes CRLF, so keep
     // already stored v3 documents readable when a marker-delimited segment is
@@ -255,17 +288,27 @@ fn stored_body_matches_reencoded_or_legacy(canonical_body: &str, body: &str) -> 
     let normalize_crlf = |value: &str| value.replace("\r\n", "\n");
     let canonical_body = normalize_crlf(canonical_body);
     let body = normalize_crlf(body);
+    if blocks.is_empty() {
+        // A note with no blocks still has the retained writer's final newline,
+        // but it has no marker-delimited block segments to align with blocks.
+        return body == canonical_body;
+    }
     let canonical_segments = stored_body_segments(&canonical_body);
     let segments = stored_body_segments(&body);
     canonical_segments.len() == segments.len()
+        && canonical_segments.len() == blocks.len()
+        && blocks.len() == restored_paragraph_suffixes.len()
         && canonical_segments
             .iter()
             .zip(segments.iter())
-            .all(|(canonical, stored)| {
+            .enumerate()
+            .all(|(index, (canonical, stored))| {
                 stored == canonical
-                    || stored
-                        .strip_prefix(canonical)
-                        .is_some_and(|extra| !extra.is_empty() && extra.bytes().all(|b| b == b'\n'))
+                    || (restored_paragraph_suffixes[index]
+                        && matches!(&blocks[index].kind, BlockKind::Paragraph(_))
+                        && stored.strip_prefix(canonical).is_some_and(|extra| {
+                            !extra.is_empty() && extra.bytes().all(|b| b == b'\n')
+                        }))
             })
 }
 

@@ -206,6 +206,56 @@ fn existing_v3_paragraph_line_endings_remain_readable() {
 }
 
 #[test]
+fn stored_decode_rejects_ambiguous_marker_text_and_unrestored_heading_suffixes() {
+    let mut literal_marker = NoteDocument::new(ObjectId(0x2234), "ambiguous marker", Timestamp(2));
+    literal_marker.revision = 1;
+    literal_marker.blocks.push(Block::new(
+        ObjectId(0x2235),
+        BlockKind::Paragraph(
+            "paragraph text\n\n\n<!--nagi:block-id=000000000000beef-->\n".to_owned(),
+        ),
+    ));
+
+    let mut structural_blocks =
+        NoteDocument::new(ObjectId(0x2234), "ambiguous marker", Timestamp(2));
+    structural_blocks.revision = 1;
+    structural_blocks.blocks = vec![
+        Block::new(
+            ObjectId(0x2235),
+            BlockKind::Paragraph("paragraph text\n".to_owned()),
+        ),
+        Block::new(ObjectId(0xbeef), BlockKind::Paragraph(String::new())),
+    ];
+
+    let literal_bytes = encode_stored(&literal_marker);
+    assert_eq!(literal_bytes, encode_stored(&structural_blocks));
+    assert_eq!(
+        decode_stored(&literal_bytes, &HostObjectIdSource::new()),
+        Err(MarkdownError::InvalidFrontMatter),
+        "v3 cannot distinguish literal marker text from this empty-block layout"
+    );
+    assert!(crate::markdown::encode_stored_checked(&literal_marker).is_err());
+    assert!(crate::markdown::encode_stored_checked(&structural_blocks).is_err());
+
+    let mut heading = NoteDocument::new(ObjectId(0x2236), "heading suffix", Timestamp(3));
+    heading.revision = 1;
+    heading.blocks.push(Block::new(
+        ObjectId(0x2237),
+        BlockKind::Heading {
+            level: 1,
+            text: "Heading\n".to_owned(),
+        },
+    ));
+    let heading_bytes = encode_stored(&heading);
+    assert_eq!(
+        decode_stored(&heading_bytes, &HostObjectIdSource::new()),
+        Err(MarkdownError::InvalidFrontMatter),
+        "legacy fallback must not accept suffixes that were not restored"
+    );
+    assert!(crate::markdown::encode_stored_checked(&heading).is_err());
+}
+
+#[test]
 fn legacy_v1_v2_markers_keep_the_retained_reader_behavior() {
     let mut note = fixture();
     note.blocks.push(Block::new(

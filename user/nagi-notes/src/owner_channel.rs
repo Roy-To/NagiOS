@@ -509,6 +509,16 @@ mod tests {
                 "stored Markdown cannot reproduce this Notes document"
             ))
         );
+        marker_text.blocks[0].kind = BlockKind::Paragraph(
+            "paragraph text\n\n\n<!--nagi:block-id=000000000000beef-->\n".to_owned(),
+        );
+        assert_eq!(
+            client_store.commit(&marker_text, 0),
+            Err(StoreError::InvalidDocument(
+                "stored Markdown cannot reproduce this Notes document"
+            )),
+            "ambiguous marker text must be rejected before OwnerChannel dispatch"
+        );
         drop(client_store);
         server_thread.join().unwrap();
     }
