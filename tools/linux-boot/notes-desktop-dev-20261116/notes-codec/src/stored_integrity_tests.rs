@@ -179,6 +179,33 @@ fn v3_stored_roundtrips_an_empty_paragraph_with_its_block_id() {
 }
 
 #[test]
+fn existing_v3_paragraph_line_endings_remain_readable() {
+    for text in [
+        "paragraph ending in newline\n",
+        "paragraph ending in carriage return\r",
+    ] {
+        for with_following_block in [false, true] {
+            let mut note = fixture();
+            note.blocks = vec![Block::new(
+                ObjectId(0x1235),
+                BlockKind::Paragraph(text.to_owned()),
+            )];
+            if with_following_block {
+                note.blocks.push(Block::new(
+                    ObjectId(0x1236),
+                    BlockKind::Paragraph("following".to_owned()),
+                ));
+            }
+            let stored = encode_stored(&note);
+            let decoded = decode_stored(&stored, &HostObjectIdSource::new())
+                .unwrap_or_else(|error| panic!("legacy v3 body was rejected: {text:?}: {error}"));
+            assert_eq!(decoded, note);
+            assert!(crate::markdown::encode_stored_checked(&note).is_ok());
+        }
+    }
+}
+
+#[test]
 fn legacy_v1_v2_markers_keep_the_retained_reader_behavior() {
     let mut note = fixture();
     note.blocks.push(Block::new(

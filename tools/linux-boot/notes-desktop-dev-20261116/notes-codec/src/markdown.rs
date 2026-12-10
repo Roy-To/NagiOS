@@ -155,6 +155,8 @@ fn validate_stored_block_ids(body: &str, note: &mut NoteDocument) -> Result<(), 
                         &body[content_start..offset],
                         "\n\n" | "\r\n\r\n"
                     ),
+                    content_start,
+                    end: offset,
                 });
             }
 
@@ -178,6 +180,8 @@ fn validate_stored_block_ids(body: &str, note: &mut NoteDocument) -> Result<(), 
         markers.push(StoredBlockMarker {
             id,
             has_empty_paragraph_payload: matches!(&body[content_start..], "\n" | "\r\n"),
+            content_start,
+            end: body.len(),
         });
     }
 
@@ -190,7 +194,9 @@ fn validate_stored_block_ids(body: &str, note: &mut NoteDocument) -> Result<(), 
         }
         match parsed_blocks.peek() {
             Some(block) if block.id.0 == marker.id => {
-                restored.push(parsed_blocks.next().expect("peeked block"));
+                let mut block = parsed_blocks.next().expect("peeked block");
+                restore_legacy_paragraph_suffix(&mut block, body, &marker);
+                restored.push(block);
             }
             // The retained parser skips blank lines. Restore only the exact
             // empty payload emitted for a stored block; other ID mismatches
@@ -210,15 +216,91 @@ fn validate_stored_block_ids(body: &str, note: &mut NoteDocument) -> Result<(), 
 
     let retained = crate::retained_markdown::encode_stored(note);
     let (_, canonical_body) = split_front_matter(&retained)?;
-    if canonical_body != body {
+    if !stored_body_matches_reencoded_or_legacy(canonical_body, body) {
         return Err(MarkdownError::InvalidFrontMatter);
     }
     Ok(())
 }
 
+fn restore_legacy_paragraph_suffix(block: &mut Block, body: &str, marker: &StoredBlockMarker) {
+    let BlockKind::Paragraph(text) = &mut block.kind else {
+        return;
+    };
+    let mut payload = &body[marker.content_start..marker.end];
+    if marker.end < body.len() {
+        let Some(without_separator) = payload.strip_suffix("\n\n") else {
+            return;
+        };
+        payload = without_separator;
+    } else {
+        let Some(without_final_newline) = payload.strip_suffix('\n') else {
+            return;
+        };
+        payload = without_final_newline;
+    }
+    let content_end = payload.trim_end_matches(['\r', '\n']).len();
+    let content = &payload[..content_end];
+    if content.replace("\r\n", "\n") == *text {
+        text.push_str(&payload[content_end..]);
+    }
+}
+
+fn stored_body_matches_reencoded_or_legacy(canonical_body: &str, body: &str) -> bool {
+    // The previous v3 writer allowed paragraph text to end in line breaks.
+    // `parse_blocks` drops those trailing breaks and normalizes CRLF, so keep
+    // already stored v3 documents readable when a marker-delimited segment is
+    // otherwise identical and only has extra trailing LF bytes. A missing LF
+    // is not accepted: a marker-like line inside paragraph text would then be
+    // mistaken for a block without the serializer's blank-line separator.
+    let normalize_crlf = |value: &str| value.replace("\r\n", "\n");
+    let canonical_body = normalize_crlf(canonical_body);
+    let body = normalize_crlf(body);
+    let canonical_segments = stored_body_segments(&canonical_body);
+    let segments = stored_body_segments(&body);
+    canonical_segments.len() == segments.len()
+        && canonical_segments
+            .iter()
+            .zip(segments.iter())
+            .all(|(canonical, stored)| {
+                stored == canonical
+                    || stored
+                        .strip_prefix(canonical)
+                        .is_some_and(|extra| !extra.is_empty() && extra.bytes().all(|b| b == b'\n'))
+            })
+}
+
+fn stored_body_segments(body: &str) -> Vec<&str> {
+    let mut starts = Vec::new();
+    let mut offset = 0;
+    for line in body.split_inclusive('\n') {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        if content.trim().starts_with("<!--nagi:block-id=") {
+            starts.push(offset);
+        }
+        offset += line.len();
+    }
+    if starts.first().copied() != Some(0) {
+        starts.insert(0, 0);
+    }
+    starts
+        .iter()
+        .copied()
+        .zip(
+            starts
+                .iter()
+                .copied()
+                .skip(1)
+                .chain(std::iter::once(body.len())),
+        )
+        .map(|(start, end)| &body[start..end])
+        .collect()
+}
+
 struct StoredBlockMarker {
     id: u64,
     has_empty_paragraph_payload: bool,
+    content_start: usize,
+    end: usize,
 }
 
 fn hex(bytes: &[u8]) -> String {
