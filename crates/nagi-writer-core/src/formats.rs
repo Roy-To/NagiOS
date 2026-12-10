@@ -314,10 +314,11 @@ pub fn export(format: Format, document: &Document, limits: Limits) -> Result<Exp
                 warnings.push(warn(WarningKind::StructuralLoss, None, Some(b.id)));
             }
             previous_ordered_markdown_block = current_ordered_markdown_block;
-            if b.kind
+            let warns_for_line_endings = b
+                .kind
                 .text()
-                .is_some_and(|t| t.contains('\r') || t.starts_with('\n') || t.ends_with('\n'))
-            {
+                .is_some_and(|t| t.contains('\r') || t.starts_with('\n') || t.ends_with('\n'));
+            if warns_for_line_endings {
                 warnings.push(warn(WarningKind::StructuralLoss, None, Some(b.id)));
             }
             let text = match (&b.kind, format) {
@@ -370,6 +371,9 @@ pub fn export(format: Format, document: &Document, limits: Limits) -> Result<Exp
                 (BlockKind::Code { language, text }, Format::Markdown)
                     if !language.contains(['\n', '\r', '`']) =>
                 {
+                    if !warns_for_line_endings && language.trim() != language {
+                        warnings.push(warn(WarningKind::StructuralLoss, None, Some(b.id)));
+                    }
                     let max_run = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
                     let f = "`".repeat(3.max(max_run + 1));
                     format!("{f}{language}\n{text}\n{f}")

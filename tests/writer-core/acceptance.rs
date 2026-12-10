@@ -616,6 +616,47 @@ fn h09_unclosed_fence_keeps_all_content_and_warns() {
     );
 }
 #[test]
+fn h09_markdown_code_language_trimming_warns_before_structural_loss() {
+    for (language, text, expected_text, expected_warnings) in [
+        (" rust ", "日本語🌊", "日本語🌊", 1),
+        ("\u{3000}rust\u{a0}", "日本語🌊", "日本語🌊", 1),
+        ("rust", "日本語🌊", "日本語🌊", 0),
+        (" rust ", "日本語\r🌊", "日本語\n🌊", 1),
+    ] {
+        let mut e = engine();
+        insert(
+            &mut e,
+            3,
+            BlockKind::Code {
+                language: language.into(),
+                text: text.into(),
+            },
+        );
+        let output = export(Format::Markdown, e.document(), Limits::default()).unwrap();
+        assert_eq!(output.text, format!("```{language}\n{text}\n```"));
+        let reopened = import_text(Format::Markdown, &output.text);
+        assert_eq!(
+            kinds(&reopened.document),
+            vec![BlockKind::Code {
+                language: "rust".into(),
+                text: expected_text.into(),
+            }]
+        );
+        assert_eq!(
+            output
+                .warnings
+                .iter()
+                .filter(|warning| {
+                    warning.kind == WarningKind::StructuralLoss
+                        && warning.object == Some(ObjectId(3))
+                })
+                .count(),
+            expected_warnings,
+            "export warning for language {language:?}"
+        );
+    }
+}
+#[test]
 fn h09_export_table_and_reference_reports_loss_before_write() {
     let mut e = engine();
     insert(
