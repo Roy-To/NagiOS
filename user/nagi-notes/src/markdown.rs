@@ -1207,6 +1207,14 @@ mod stored_integrity_tests {
         format!("---\n{base_metadata}\ndocument-sha256: {document_hash}\n---\n{body}")
     }
 
+    fn with_crlf_body(stored: &str) -> String {
+        let (metadata, body) = split_front_matter(stored).unwrap();
+        refresh_v3_integrity(&format!(
+            "---\n{metadata}\n---\n{}",
+            body.replace('\n', "\r\n")
+        ))
+    }
+
     #[test]
     fn new_stored_notes_use_v3_and_detect_metadata_or_body_corruption() {
         let note = fixture();
@@ -1289,10 +1297,7 @@ mod stored_integrity_tests {
                 ));
             }
 
-            let encoded = encode_stored(&note);
-            let (metadata, body) = split_front_matter(&encoded).unwrap();
-            let crlf_body = body.replace('\n', "\r\n");
-            let crlf_document = refresh_v3_integrity(&format!("---\n{metadata}\n---\n{crlf_body}"));
+            let crlf_document = with_crlf_body(&encode_stored(&note));
             assert_eq!(
                 decode_stored(&crlf_document, &HostObjectIdSource::new()),
                 Ok(note),
@@ -1324,13 +1329,23 @@ mod stored_integrity_tests {
             Block::new(ObjectId(0xbeef), BlockKind::Paragraph(String::new())),
         ];
 
-        let stored = encode_stored(&literal_marker);
-        assert_eq!(stored, encode_stored(&structural_blocks));
-        assert_eq!(
-            decode_stored(&stored, &HostObjectIdSource::new()),
-            Err(MarkdownError::InvalidFrontMatter),
-            "V3 cannot distinguish a literal marker after a blank line from an empty block"
-        );
+        let literal_lf = encode_stored(&literal_marker);
+        let structural_lf = encode_stored(&structural_blocks);
+        for (line_ending, stored, structural) in [
+            ("LF", literal_lf.clone(), structural_lf.clone()),
+            (
+                "CRLF",
+                with_crlf_body(&literal_lf),
+                with_crlf_body(&structural_lf),
+            ),
+        ] {
+            assert_eq!(stored, structural, "line ending: {line_ending}");
+            assert_eq!(
+                decode_stored(&stored, &HostObjectIdSource::new()),
+                Err(MarkdownError::InvalidFrontMatter),
+                "V3 cannot distinguish a literal marker after a blank line from an empty block ({line_ending})"
+            );
+        }
         assert!(encode_stored_checked(&literal_marker).is_err());
         assert!(encode_stored_checked(&structural_blocks).is_err());
     }

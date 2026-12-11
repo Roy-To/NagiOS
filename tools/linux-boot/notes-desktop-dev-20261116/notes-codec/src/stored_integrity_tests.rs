@@ -270,13 +270,23 @@ fn stored_decode_rejects_marker_like_line_after_blank_line_boundary() {
         Block::new(ObjectId(0xbeef), BlockKind::Paragraph(String::new())),
     ];
 
-    let stored = encode_stored(&literal_marker);
-    assert_eq!(stored, encode_stored(&structural_blocks));
-    assert_eq!(
-        decode_stored(&stored, &HostObjectIdSource::new()),
-        Err(MarkdownError::InvalidFrontMatter),
-        "V3 cannot distinguish a literal marker after a blank line from an empty block"
-    );
+    let literal_lf = encode_stored(&literal_marker);
+    let structural_lf = encode_stored(&structural_blocks);
+    for (line_ending, stored, structural) in [
+        ("LF", literal_lf.clone(), structural_lf.clone()),
+        (
+            "CRLF",
+            with_crlf_body(&literal_lf),
+            with_crlf_body(&structural_lf),
+        ),
+    ] {
+        assert_eq!(stored, structural, "line ending: {line_ending}");
+        assert_eq!(
+            decode_stored(&stored, &HostObjectIdSource::new()),
+            Err(MarkdownError::InvalidFrontMatter),
+            "V3 cannot distinguish a literal marker after a blank line from an empty block ({line_ending})"
+        );
+    }
     assert!(crate::markdown::encode_stored_checked(&literal_marker).is_err());
     assert!(crate::markdown::encode_stored_checked(&structural_blocks).is_err());
 }
