@@ -577,6 +577,31 @@ fn h08_bilingual_markdown_subset_roundtrips() {
     assert_eq!(kinds(&reopened.document), kinds(&imported.document));
 }
 #[test]
+fn h08_markdown_quote_preserves_empty_line_and_literal_block_markers() {
+    let mut e = engine();
+    insert(
+        &mut e,
+        3,
+        BlockKind::Quote("引用\n\n# literal heading\n- literal item".into()),
+    );
+    paragraph(&mut e, 4, "following paragraph");
+
+    let output = export(Format::Markdown, e.document(), Limits::default()).unwrap();
+    assert!(output
+        .warnings
+        .iter()
+        .all(|warning| warning.kind == WarningKind::NativeMetadata));
+    let reopened = import_text(Format::Markdown, &output.text);
+    assert!(reopened.warnings.is_empty());
+    assert_eq!(kinds(&reopened.document), kinds(e.document()));
+    assert_eq!(
+        export(Format::Markdown, &reopened.document, Limits::default())
+            .unwrap()
+            .text,
+        output.text
+    );
+}
+#[test]
 fn h08_plaintext_is_literal_and_normalizes_newlines() {
     let input = "# literal\r\n日本語\r\n\r\n<script> *text*";
     let doc = import_text(Format::PlainText, input);
