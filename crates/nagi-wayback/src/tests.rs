@@ -547,9 +547,20 @@ fn shared_snapshot_must_predate_each_action() {
         }
     }
 
-    for (snapshot_between_actions, parent_between_actions) in
-        [(false, false), (true, false), (false, true)]
-    {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LateBoundary {
+        None,
+        Snapshot,
+        Parent,
+        Grandparent,
+    }
+
+    for late_boundary in [
+        LateBoundary::None,
+        LateBoundary::Snapshot,
+        LateBoundary::Parent,
+        LateBoundary::Grandparent,
+    ] {
         let mut ledger = ledger();
         let transaction_id = ledger
             .start_transaction(transaction("shared-snapshot-tx", 1))
@@ -577,24 +588,48 @@ fn shared_snapshot_must_predate_each_action() {
         let mut manifest = snapshot(
             snapshot_id.as_str(),
             scope_for_note(),
-            if snapshot_between_actions {
+            if late_boundary == LateBoundary::Snapshot {
                 between_actions.clone()
             } else {
-                before_actions
+                before_actions.clone()
             },
         );
         let mut expected_steps = Vec::new();
         let mut expected_snapshots = Vec::new();
-        let mut too_late = snapshot_between_actions.then(|| snapshot_id.clone());
-        if parent_between_actions {
-            let parent = snapshot("parent-snapshot", scope_for_note(), between_actions);
+        let mut too_late = (late_boundary == LateBoundary::Snapshot).then(|| snapshot_id.clone());
+        if matches!(
+            late_boundary,
+            LateBoundary::Parent | LateBoundary::Grandparent
+        ) {
+            let mut parent = snapshot(
+                "parent-snapshot",
+                scope_for_note(),
+                if late_boundary == LateBoundary::Parent {
+                    between_actions.clone()
+                } else {
+                    before_actions
+                },
+            );
+            if late_boundary == LateBoundary::Grandparent {
+                let grandparent =
+                    snapshot("grandparent-snapshot", scope_for_note(), between_actions);
+                parent.parent_snapshot = Some(grandparent.id.clone());
+                expected_steps.push(RestoreStep::SnapshotRestore {
+                    snapshot_id: grandparent.id.clone(),
+                    scope: grandparent.scope.clone(),
+                });
+                expected_snapshots.push(grandparent.id.clone());
+                too_late = Some(grandparent.id.clone());
+                snapshots.insert(grandparent).unwrap();
+            } else {
+                too_late = Some(parent.id.clone());
+            }
             manifest.parent_snapshot = Some(parent.id.clone());
             expected_steps.push(RestoreStep::SnapshotRestore {
                 snapshot_id: parent.id.clone(),
                 scope: parent.scope.clone(),
             });
             expected_snapshots.push(parent.id.clone());
-            too_late = Some(parent.id.clone());
             snapshots.insert(parent).unwrap();
         }
         expected_steps.push(RestoreStep::SnapshotRestore {
