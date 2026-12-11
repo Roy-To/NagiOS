@@ -222,6 +222,39 @@ fn deleting_a_cyclic_sheet_does_not_rebind_to_its_same_named_replacement() {
     }
 }
 #[test]
+fn deleting_a_sheet_leaves_downstream_cells_blocked_by_a_surviving_cycle() {
+    let (mut w, a, b) = fixture();
+    let broken_cycle = key(a, "A1");
+    let removed = key(b, "A1");
+    let surviving_cycle = key(a, "B1");
+    let downstream = key(a, "C1");
+
+    w.set_values(vec![
+        (broken_cycle, CellInput::Formula("='日本語 集計'!A1".into())),
+        (removed, CellInput::Formula("=Sheet1!A1".into())),
+        (surviving_cycle, CellInput::Formula("=B1".into())),
+        (downstream, CellInput::Formula("=IF(TRUE,A1,B1)".into())),
+    ])
+    .unwrap();
+
+    let event = w.delete_sheet(b).unwrap();
+    assert_eq!(
+        event.recalculation.evaluated,
+        vec![broken_cycle, downstream]
+    );
+    assert_eq!(event.recalculation.circular, vec![downstream]);
+    let circular = CellValue::Error(CellError::CircularReference);
+    assert_eq!(w.get_cell(surviving_cycle).unwrap(), &circular);
+    assert_eq!(w.get_cell(downstream).unwrap(), &circular);
+
+    let invalid_reference = CellValue::Error(CellError::InvalidReference);
+    assert_eq!(w.get_cell(broken_cycle).unwrap(), &invalid_reference);
+    let event = w.set_value(surviving_cycle, CellValue::Number(2.)).unwrap();
+    assert_eq!(event.recalculation.evaluated, vec![downstream]);
+    assert!(event.recalculation.circular.is_empty());
+    assert_eq!(w.get_cell(downstream).unwrap(), &invalid_reference);
+}
+#[test]
 fn sheets_h07_errors_and_atomicity() {
     let (mut w, a, b) = fixture();
     assert_eq!(
