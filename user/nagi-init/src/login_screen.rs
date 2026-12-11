@@ -978,10 +978,34 @@ mod linux_registration_tests {
             screen.handle_event(key(libnagi::INPUT_KEY_ENTER)),
             LinuxRegistrationOutcome::Redraw
         ));
+        for code in [
+            30,
+            libnagi::INPUT_KEY_TAB,
+            30,
+            30,
+            30,
+            30,
+            libnagi::INPUT_KEY_TAB,
+            30,
+            30,
+            30,
+            48,
+        ] {
+            assert!(matches!(
+                screen.handle_event(key(code)),
+                LinuxRegistrationOutcome::Redraw
+            ));
+        }
         assert!(matches!(
             screen.handle_event(key(libnagi::INPUT_KEY_ENTER)),
-            LinuxRegistrationOutcome::CredentialUnavailable
+            LinuxRegistrationOutcome::Redraw
         ));
+        assert_eq!(
+            screen.screen.form.problem(),
+            Some(LoginProblem::PasswordMismatch)
+        );
+        assert_eq!(screen.screen.form.length(LoginField::Password), 0);
+        assert_eq!(screen.screen.form.length(LoginField::Confirm), 0);
         assert_eq!(saves.get(), 0);
         assert_eq!(screen.locale, Locale::JaJp);
     }
