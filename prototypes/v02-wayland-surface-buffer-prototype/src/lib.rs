@@ -19,7 +19,7 @@ use smithay::reexports::wayland_server::protocol::{
     wl_buffer::WlBuffer, wl_shm::Format as ShmFormat, wl_surface::WlSurface,
 };
 #[cfg(feature = "smithay-integration")]
-use smithay::wayland::compositor::with_states;
+use smithay::wayland::compositor::{with_states, BufferAssignment, SurfaceAttributes};
 #[cfg(feature = "smithay-integration")]
 use smithay::wayland::shm::{with_buffer_contents, BufferData};
 
@@ -146,6 +146,56 @@ impl SurfaceBufferSlot {
         self.commit_rgba(authenticated_owner, frame_id, width, height, &pixels)
     }
 
+    /// Apply the current buffer assignment from a committed WlSurface.
+    ///
+    /// Call this from a Smithay post-commit hook, after `SurfaceAttributes`
+    /// becomes current and before the normal `CompositorHandler::commit` runs.
+    /// The normal handler must still call Smithay's
+    /// `on_commit_buffer_handler` first. This method copies bytes only; it does
+    /// not send `wl_buffer.release` or retain the WlBuffer. Smithay remains the
+    /// release owner through its renderer buffer state.
+    #[cfg(feature = "smithay-integration")]
+    pub fn commit_wl_surface_state(
+        &mut self,
+        surface: &WlSurface,
+        authenticated_owner: &SurfaceOwnerBinding,
+    ) -> Result<SurfaceCommitOutcome, SurfaceBufferError> {
+        self.ensure_active()?;
+        if authenticated_owner != &self.owner {
+            return Err(SurfaceBufferError::UnauthorizedOwner);
+        }
+
+        enum CurrentBufferAssignment {
+            Unchanged,
+            Removed,
+            New(WlBuffer),
+        }
+
+        let assignment = with_states(surface, |states| {
+            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+            match attributes.current().buffer.as_ref() {
+                None => CurrentBufferAssignment::Unchanged,
+                Some(BufferAssignment::Removed) => CurrentBufferAssignment::Removed,
+                Some(BufferAssignment::NewBuffer(buffer)) => {
+                    CurrentBufferAssignment::New(buffer.clone())
+                }
+            }
+        });
+
+        match assignment {
+            CurrentBufferAssignment::Unchanged => Ok(SurfaceCommitOutcome::Unchanged),
+            CurrentBufferAssignment::Removed => {
+                self.front = None;
+                self.back = None;
+                Ok(SurfaceCommitOutcome::Detached)
+            }
+            CurrentBufferAssignment::New(buffer) => {
+                self.commit_wl_shm_buffer(authenticated_owner, &buffer)?;
+                Ok(SurfaceCommitOutcome::Imported)
+            }
+        }
+    }
+
     /// Hide both buffers and keep them quarantined until the exact retained C3
     /// owner has been reaped and confirmed by the caller.
     pub fn revoke(&mut self) -> Result<(), SurfaceBufferError> {
@@ -216,6 +266,15 @@ pub enum SurfaceBufferError {
     InvalidShmBuffer,
     #[cfg(feature = "smithay-integration")]
     FrameSequenceExhausted,
+}
+
+/// Result of applying the current Smithay surface buffer assignment.
+#[cfg(feature = "smithay-integration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceCommitOutcome {
+    Unchanged,
+    Detached,
+    Imported,
 }
 
 /// Copy a bounded, already-managed wl_shm buffer while Smithay keeps the pool
