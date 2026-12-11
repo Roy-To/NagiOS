@@ -369,14 +369,25 @@ pub fn export(format: Format, document: &Document, limits: Limits) -> Result<Exp
                     .collect::<Vec<_>>()
                     .join("\n"),
                 (BlockKind::Code { language, text }, Format::Markdown)
-                    if !language.contains(['\n', '\r', '`']) =>
+                    if !language.contains(['\n', '\r']) =>
                 {
                     if !warns_for_line_endings && language.trim() != language {
                         warnings.push(warn(WarningKind::StructuralLoss, None, Some(b.id)));
                     }
-                    let max_run = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-                    let f = "`".repeat(3.max(max_run + 1));
-                    format!("{f}{language}\n{text}\n{f}")
+                    // Backtick fences cannot carry a backtick in the info string.
+                    // A separator keeps an initial tilde in the tag out of the delimiter.
+                    let (delimiter, separator) = if language.contains('`') {
+                        ('~', " ")
+                    } else {
+                        ('`', "")
+                    };
+                    let max_run = text
+                        .split(|c| c != delimiter)
+                        .map(str::len)
+                        .max()
+                        .unwrap_or(0);
+                    let fence = delimiter.to_string().repeat(3.max(max_run + 1));
+                    format!("{fence}{separator}{language}\n{text}\n{fence}")
                 }
                 (BlockKind::Table(table), _) => {
                     warnings.push(warn(WarningKind::UnsupportedBlock, None, Some(b.id)));

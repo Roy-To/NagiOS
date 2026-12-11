@@ -883,6 +883,28 @@ fn h08_fenced_code_and_literal_punctuation_roundtrip() {
 }
 
 #[test]
+fn h08_fenced_code_language_with_backticks_roundtrips() {
+    let mut e = engine();
+    insert(
+        &mut e,
+        3,
+        BlockKind::Code {
+            language: "~lang`tag".into(),
+            text: "~~~~\n`日本語`".into(),
+        },
+    );
+    let output = export(Format::Markdown, e.document(), Limits::default()).unwrap();
+    assert_eq!(output.text, "~~~~~ ~lang`tag\n~~~~\n`日本語`\n~~~~~");
+    assert!(output
+        .warnings
+        .iter()
+        .all(|warning| warning.object.is_none()));
+    let reopened = import_text(Format::Markdown, &output.text);
+    assert!(reopened.warnings.is_empty());
+    assert_eq!(kinds(&reopened.document), kinds(e.document()));
+}
+
+#[test]
 fn h10_allocator_collisions_and_object_operation_limits_are_explicit() {
     assert!(matches!(
         import(
