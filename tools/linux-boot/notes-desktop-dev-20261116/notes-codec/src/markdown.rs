@@ -142,13 +142,13 @@ fn as_retained_v2(metadata: &str, body: &str) -> String {
 
 fn validate_stored_block_ids(body: &str, note: &mut NoteDocument) -> Result<(), MarkdownError> {
     let mut markers = Vec::new();
-    let mut pending: Option<(u64, usize)> = None;
+    let mut pending: Option<(u64, usize, bool)> = None;
     let mut offset = 0;
     for line in body.split_inclusive('\n') {
         let content = line.strip_suffix('\n').unwrap_or(line);
         let trimmed = content.trim();
         if trimmed.starts_with("<!--nagi:block-id=") {
-            if let Some((id, content_start)) = pending.take() {
+            if let Some((id, content_start, crlf_marker_line)) = pending.take() {
                 markers.push(StoredBlockMarker {
                     id,
                     has_empty_paragraph_payload: matches!(
@@ -157,6 +157,7 @@ fn validate_stored_block_ids(body: &str, note: &mut NoteDocument) -> Result<(), 
                     ),
                     content_start,
                     end: offset,
+                    crlf_marker_line,
                 });
             }
 
@@ -172,16 +173,17 @@ fn validate_stored_block_ids(body: &str, note: &mut NoteDocument) -> Result<(), 
                 return Err(MarkdownError::InvalidFrontMatter);
             }
             let id = u64::from_str_radix(id, 16).map_err(|_| MarkdownError::InvalidFrontMatter)?;
-            pending = Some((id, offset + line.len()));
+            pending = Some((id, offset + line.len(), line.ends_with("\r\n")));
         }
         offset += line.len();
     }
-    if let Some((id, content_start)) = pending {
+    if let Some((id, content_start, crlf_marker_line)) = pending {
         markers.push(StoredBlockMarker {
             id,
             has_empty_paragraph_payload: matches!(&body[content_start..], "\n" | "\r\n"),
             content_start,
             end: body.len(),
+            crlf_marker_line,
         });
     }
 
@@ -189,6 +191,7 @@ fn validate_stored_block_ids(body: &str, note: &mut NoteDocument) -> Result<(), 
     let mut parsed_blocks = note.blocks.drain(..).peekable();
     let mut restored = Vec::with_capacity(markers.len());
     let mut restored_paragraph_suffixes = Vec::with_capacity(markers.len());
+    let mut previous_raw_segment_ends_in_blank_line = false;
     for marker in markers {
         if !seen.insert(marker.id) {
             return Err(MarkdownError::InvalidFrontMatter);
@@ -204,12 +207,15 @@ fn validate_stored_block_ids(body: &str, note: &mut NoteDocument) -> Result<(), 
             // empty payload emitted for a stored block; other ID mismatches
             // still fail closed.
             _ if marker.has_empty_paragraph_payload => {
-                if matches!(
-                    restored.last().map(|block| &block.kind),
-                    Some(BlockKind::Paragraph(text)) if text.ends_with('\n') || text.ends_with('\r')
-                ) {
-                    // V3 has no escape for a marker-looking user line after a paragraph line
-                    // ending. It is byte-identical to this empty-block layout, so reject it
+                if previous_raw_segment_ends_in_blank_line
+                    || matches!(
+                        restored.last().map(|block| &block.kind),
+                        Some(BlockKind::Paragraph(text))
+                            if text.ends_with('\n') || text.ends_with('\r')
+                    )
+                {
+                    // V3 has no escape for a marker-looking user line after a blank-line
+                    // boundary. It is byte-identical to this empty-block layout, so reject
                     // rather than silently choosing one interpretation.
                     return Err(MarkdownError::InvalidFrontMatter);
                 }
@@ -221,6 +227,8 @@ fn validate_stored_block_ids(body: &str, note: &mut NoteDocument) -> Result<(), 
             }
             _ => return Err(MarkdownError::InvalidFrontMatter),
         }
+        previous_raw_segment_ends_in_blank_line =
+            ends_with_blank_line(&body[marker.content_start..marker.end]);
     }
     if parsed_blocks.next().is_some() {
         return Err(MarkdownError::InvalidFrontMatter);
@@ -249,7 +257,14 @@ fn restore_legacy_paragraph_suffix(
     let BlockKind::Paragraph(text) = &mut block.kind else {
         return false;
     };
-    let mut payload = &body[marker.content_start..marker.end];
+    // `parse_blocks` already treats CRLF as LF. When the marker itself uses
+    // CRLF, normalize this segment before recognizing separators; LF marker
+    // lines preserve an intentional trailing CR in paragraph text.
+    let original_payload = &body[marker.content_start..marker.end];
+    let normalized_payload = marker
+        .crlf_marker_line
+        .then(|| original_payload.replace("\r\n", "\n"));
+    let mut payload = normalized_payload.as_deref().unwrap_or(original_payload);
     if marker.end < body.len() {
         let Some(without_separator) = payload.strip_suffix("\n\n") else {
             return false;
@@ -271,6 +286,16 @@ fn restore_legacy_paragraph_suffix(
         }
     }
     false
+}
+
+fn ends_with_blank_line(value: &str) -> bool {
+    fn strip_line_ending(value: &str) -> Option<&str> {
+        value
+            .strip_suffix("\r\n")
+            .or_else(|| value.strip_suffix('\n'))
+    }
+
+    strip_line_ending(value).is_some_and(|value| strip_line_ending(value).is_some())
 }
 
 fn stored_body_matches_reencoded_or_legacy(
@@ -344,6 +369,7 @@ struct StoredBlockMarker {
     has_empty_paragraph_payload: bool,
     content_start: usize,
     end: usize,
+    crlf_marker_line: bool,
 }
 
 fn hex(bytes: &[u8]) -> String {
