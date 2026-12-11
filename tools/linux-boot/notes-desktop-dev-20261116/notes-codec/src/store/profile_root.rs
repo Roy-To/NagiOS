@@ -1073,6 +1073,7 @@ pub(super) mod tests {
         binding: ProfileRootNotesBinding,
         objects: HashMap<ObjectId, Vec<u8>>,
         effect_calls: Arc<AtomicUsize>,
+        writes: Arc<AtomicUsize>,
     }
 
     impl ProfileRootNotesEffectProvider for MemoryInput {
@@ -1083,6 +1084,7 @@ pub(super) mod tests {
             self.effect_calls.fetch_add(1, Ordering::SeqCst);
             let mut io = MemoryIo {
                 objects: &mut self.objects,
+                writes: &self.writes,
             };
             effect(&mut io)
         }
@@ -1096,6 +1098,7 @@ pub(super) mod tests {
 
     struct MemoryIo<'a> {
         objects: &'a mut HashMap<ObjectId, Vec<u8>>,
+        writes: &'a AtomicUsize,
     }
 
     impl ProfileRootNotesObjectIo for MemoryIo<'_> {
@@ -1108,6 +1111,7 @@ pub(super) mod tests {
 
         fn write_object(&mut self, object_id: ObjectId, bytes: &[u8]) -> Result<(), StoreError> {
             self.objects.insert(object_id, bytes.to_vec());
+            self.writes.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
     }
@@ -1122,6 +1126,7 @@ pub(super) mod tests {
                 binding,
                 objects,
                 effect_calls: Arc::clone(&effect_calls),
+                writes: Arc::new(AtomicUsize::new(0)),
             },
             effect_calls,
         )
@@ -1224,6 +1229,7 @@ pub(super) mod tests {
             binding,
             objects,
             effect_calls: Arc::new(AtomicUsize::new(0)),
+            writes: Arc::new(AtomicUsize::new(0)),
         });
         assert_eq!(reopened.load(note.id), Ok(Some(expected.clone())));
         assert_eq!(
@@ -1236,6 +1242,126 @@ pub(super) mod tests {
         assert_eq!(listed[0].title, "title only");
         assert_eq!(listed[0].revision, 1);
         assert!(!listed[0].deleted);
+    }
+
+    #[test]
+    fn root_note_store_rejects_unreadable_updates_before_write_and_preserves_saved_revision() {
+        let binding = binding(
+            "principal_notes_a",
+            "caller_notes_a",
+            "profile_notes_a",
+            "principal_notes_a",
+            "caller_notes_a",
+            "profile_notes_a",
+            ObjectId(0xfeed_0001),
+        )
+        .unwrap();
+        let (input, _) = memory_input(binding.clone());
+        let store = ProfileRootNotesStore::new(input);
+        let mut initial = NoteDocument::new(ObjectId(0x2345), "stored title", Timestamp(10));
+        initial.blocks.push(Block::new(
+            ObjectId(0x2346),
+            BlockKind::Paragraph("initial readable body".to_owned()),
+        ));
+        let saved = store.commit(&initial, 0).unwrap();
+        let saved_bytes = store
+            .input
+            .lock()
+            .unwrap()
+            .objects
+            .get(&binding.notes_object_id())
+            .cloned()
+            .unwrap();
+        let writes = Arc::clone(&store.input.lock().unwrap().writes);
+        let writes_before = writes.load(Ordering::SeqCst);
+
+        let mut empty_after_body = saved.clone();
+        empty_after_body.blocks = vec![
+            Block::new(
+                ObjectId(0x2346),
+                BlockKind::Paragraph("body paragraph".to_owned()),
+            ),
+            Block::new(ObjectId(0x2347), BlockKind::Paragraph(String::new())),
+        ];
+        let mut marker_after_blank_line = saved.clone();
+        marker_after_blank_line.blocks = vec![Block::new(
+            ObjectId(0x2346),
+            BlockKind::Paragraph(
+                "body paragraph\n\n<!--nagi:block-id=000000000000beef-->\n".to_owned(),
+            ),
+        )];
+        let mut crlf_marker_after_blank_line = saved.clone();
+        crlf_marker_after_blank_line.blocks = vec![Block::new(
+            ObjectId(0x2346),
+            BlockKind::Paragraph(
+                "body paragraph\r\n\r\n<!--nagi:block-id=000000000000beef-->\r\n".to_owned(),
+            ),
+        )];
+
+        for (case, candidate) in [
+            ("empty paragraph after body", &empty_after_body),
+            (
+                "marker-like body after blank line",
+                &marker_after_blank_line,
+            ),
+            (
+                "CRLF marker-like body after blank line",
+                &crlf_marker_after_blank_line,
+            ),
+        ] {
+            assert_eq!(
+                store.commit(candidate, saved.revision),
+                Err(StoreError::InvalidDocument(
+                    "stored Markdown cannot reproduce this Notes document"
+                )),
+                "{case} must be a clear rejection, not a successful or unknown write"
+            );
+            assert_eq!(
+                store
+                    .input
+                    .lock()
+                    .unwrap()
+                    .objects
+                    .get(&binding.notes_object_id())
+                    .map(Vec::as_slice),
+                Some(saved_bytes.as_slice()),
+                "{case} must preserve the existing profile object"
+            );
+            assert_eq!(
+                writes.load(Ordering::SeqCst),
+                writes_before,
+                "{case} must not write"
+            );
+            assert_eq!(
+                store.load_revision(saved.id, saved.revision),
+                Ok(Some(saved.clone())),
+                "{case} must leave the prior revision readable"
+            );
+        }
+
+        let mut readable_update = saved.clone();
+        readable_update.blocks = vec![Block::new(
+            ObjectId(0x2346),
+            BlockKind::Paragraph("a normal readable update".to_owned()),
+        )];
+        let mut expected = readable_update.clone();
+        expected.revision = saved.revision + 1;
+        assert_eq!(
+            store.commit(&readable_update, saved.revision),
+            Ok(expected.clone())
+        );
+        let objects = store.input.lock().unwrap().objects.clone();
+        let reopened = ProfileRootNotesStore::new(MemoryInput {
+            binding,
+            objects,
+            effect_calls: Arc::new(AtomicUsize::new(0)),
+            writes: Arc::new(AtomicUsize::new(0)),
+        });
+        assert_eq!(
+            reopened.load_revision(saved.id, saved.revision),
+            Ok(Some(saved))
+        );
+        assert_eq!(reopened.load(initial.id), Ok(Some(expected)));
     }
 
     #[test]
@@ -1355,8 +1481,10 @@ pub(super) mod tests {
             ObjectId(0xfeed_0001),
             [empty_profile_root_notes_object(), vec![1]].concat(),
         );
+        let writes = AtomicUsize::new(0);
         let mut io = MemoryIo {
             objects: &mut objects,
+            writes: &writes,
         };
         assert!(matches!(
             ProfileNotesIndex::read(&mut io, ObjectId(0xfeed_0001)),
