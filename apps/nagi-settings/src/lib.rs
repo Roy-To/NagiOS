@@ -314,7 +314,7 @@ mod tests {
             }
         };
         let runtime = SettingsRuntime {
-            pre_login_locale: Locale::EnUs,
+            pre_login_locale: product_locale_from_args(std::iter::empty()).unwrap(),
             open: &mut open,
             mirror_locale: &mut mirror_locale,
             change_password: &mut change_password,
@@ -345,6 +345,45 @@ mod tests {
         assert_eq!(writes.get(), 0);
         assert_eq!(locale_mirrors.get(), 0);
         assert_eq!(password_calls.get(), 0);
+    }
+
+    #[test]
+    fn canonical_product_locale_is_displayed_when_owner_read_is_unavailable() {
+        use std::ffi::OsString;
+
+        let reads = Rc::new(Cell::new(0));
+        let writes = Rc::new(Cell::new(0));
+        let mut open = {
+            let reads = Rc::clone(&reads);
+            let writes = Rc::clone(&writes);
+            move || {
+                Ok(RejectedProvider {
+                    reads: Rc::clone(&reads),
+                    writes: Rc::clone(&writes),
+                })
+            }
+        };
+        let mut mirror_locale = |_locale| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "C1 unavailable",
+            ))
+        };
+        let mut change_password = |_current: &[u8], _next: &[u8]| PasswordResult::Unavailable;
+        let locale =
+            product_locale_from_args([OsString::from("--locale"), OsString::from("ja-JP")])
+                .unwrap();
+        let runtime = SettingsRuntime {
+            pre_login_locale: locale,
+            open: &mut open,
+            mirror_locale: &mut mirror_locale,
+            change_password: &mut change_password,
+        };
+
+        let surface = SettingsSurface::open(runtime);
+        assert_eq!(surface.preferences().locale, Locale::JaJp);
+        assert_eq!(reads.get(), 1);
+        assert_eq!(writes.get(), 0);
     }
 
     #[test]
