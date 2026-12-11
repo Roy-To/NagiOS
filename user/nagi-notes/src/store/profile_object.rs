@@ -471,6 +471,88 @@ mod tests {
     }
 
     #[test]
+    fn profile_store_rejects_unreadable_updates_before_write_and_preserves_saved_revision() {
+        let access = FakeAccess::new(true);
+        let store = ProfileNotesObjectStore::new(access.clone());
+        store.ensure_initialized().unwrap();
+        let saved = store.commit(&note(), 0).unwrap();
+        let saved_bytes = access.state.lock().unwrap().bytes.clone().unwrap();
+        let writes_before = access.counts().1;
+
+        let mut empty_after_body = saved.clone();
+        empty_after_body.blocks = vec![
+            Block::new(
+                ObjectId(0x1235),
+                BlockKind::Paragraph("body paragraph".to_owned()),
+            ),
+            Block::new(ObjectId(0x1236), BlockKind::Paragraph(String::new())),
+        ];
+        let mut marker_after_blank_line = saved.clone();
+        marker_after_blank_line.blocks = vec![Block::new(
+            ObjectId(0x1235),
+            BlockKind::Paragraph(
+                "body paragraph\n\n<!--nagi:block-id=000000000000beef-->\n".to_owned(),
+            ),
+        )];
+        let mut crlf_marker_after_blank_line = saved.clone();
+        crlf_marker_after_blank_line.blocks = vec![Block::new(
+            ObjectId(0x1235),
+            BlockKind::Paragraph(
+                "body paragraph\r\n\r\n<!--nagi:block-id=000000000000beef-->\r\n".to_owned(),
+            ),
+        )];
+
+        for (case, candidate) in [
+            ("empty paragraph after body", &empty_after_body),
+            (
+                "marker-like body after blank line",
+                &marker_after_blank_line,
+            ),
+            (
+                "CRLF marker-like body after blank line",
+                &crlf_marker_after_blank_line,
+            ),
+        ] {
+            assert_eq!(
+                store.commit(candidate, saved.revision),
+                Err(StoreError::InvalidDocument(
+                    "stored Markdown cannot reproduce this Notes document"
+                )),
+                "{case} must be a clear rejection, not a successful or unknown write"
+            );
+            assert_eq!(
+                access.state.lock().unwrap().bytes.as_deref(),
+                Some(saved_bytes.as_slice()),
+                "{case} must preserve the existing profile object"
+            );
+            assert_eq!(access.counts().1, writes_before, "{case} must not write");
+            assert_eq!(
+                store.load_revision(saved.id, saved.revision),
+                Ok(Some(saved.clone())),
+                "{case} must leave the prior revision readable"
+            );
+        }
+
+        let mut readable_update = saved.clone();
+        readable_update.blocks = vec![Block::new(
+            ObjectId(0x1235),
+            BlockKind::Paragraph("a normal readable update".to_owned()),
+        )];
+        let mut expected = readable_update.clone();
+        expected.revision = saved.revision + 1;
+        assert_eq!(
+            store.commit(&readable_update, saved.revision),
+            Ok(expected.clone())
+        );
+        assert_eq!(store.load(saved.id), Ok(Some(expected.clone())));
+        let reopened = ProfileNotesObjectStore::new(access);
+        assert_eq!(
+            reopened.load_revision(saved.id, expected.revision),
+            Ok(Some(expected))
+        );
+    }
+
+    #[test]
     fn profile_store_returns_a_new_durable_write_but_requires_confirmation_for_replay() {
         let access = FakeAccess::new(true);
         access.state.lock().unwrap().replay_sync_unknown = true;

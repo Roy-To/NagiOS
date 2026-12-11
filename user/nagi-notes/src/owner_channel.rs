@@ -445,16 +445,18 @@ mod tests {
     use crate::domain::{Block, BlockKind};
     use crate::{InMemoryNoteStore, NoteDocument};
     use std::cell::RefCell;
+    use std::sync::Arc;
     use std::thread;
 
     #[test]
     fn owner_channel_roundtrips_list_load_revision_and_commit() {
         let (client, mut server) = UnixStream::pair().unwrap();
-        let server_store = InMemoryNoteStore::new();
+        let server_store = Arc::new(InMemoryNoteStore::new());
+        let server_store_for_thread = Arc::clone(&server_store);
         let server_thread = thread::spawn(move || {
             for _ in 0..4 {
                 let request = read_request(&mut server).unwrap();
-                let reply = dispatch(&server_store, request);
+                let reply = dispatch(server_store_for_thread.as_ref(), request);
                 write_reply(&mut server, &reply).unwrap();
             }
             let mut unexpected = [0_u8; 1];
@@ -490,6 +492,27 @@ mod tests {
                 tags: saved.tags.clone(),
                 deleted: saved.deleted,
             }]
+        );
+
+        let mut empty_after_body = saved.clone();
+        empty_after_body.blocks = vec![
+            Block::new(
+                ObjectId(0x2402),
+                BlockKind::Paragraph("body paragraph".to_owned()),
+            ),
+            Block::new(ObjectId(0x2403), BlockKind::Paragraph(String::new())),
+        ];
+        assert_eq!(
+            client_store.commit(&empty_after_body, saved.revision),
+            Err(StoreError::InvalidDocument(
+                "stored Markdown cannot reproduce this Notes document"
+            )),
+            "the product client must reject the unreadable update before sending it"
+        );
+        assert_eq!(
+            server_store.load(saved.id).unwrap(),
+            Some(saved.clone()),
+            "a rejected update must leave the owner document untouched"
         );
 
         let mut marker_text = NoteDocument::new(
