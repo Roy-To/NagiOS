@@ -1360,6 +1360,55 @@ mod tests {
     }
 
     #[test]
+    fn closed_stream_consumer_stops_delivery_and_dropping_session_unloads_once() {
+        #[derive(Default)]
+        struct CloseAfterFirstChunk {
+            accepted: String,
+            attempts: usize,
+        }
+
+        impl TextChunkSink for CloseAfterFirstChunk {
+            fn push_chunk(&mut self, chunk: &str) -> Result<(), StreamConsumerError> {
+                self.attempts += 1;
+                if self.attempts > 1 {
+                    return Err(StreamConsumerError::Closed);
+                }
+                self.accepted.push_str(chunk);
+                Ok(())
+            }
+        }
+
+        let model = manifest();
+        let mut runtime = ModelRuntime::new(FakeModelBackend::for_manifest(&model));
+        let mut artifact = MemoryArtifactReader::for_manifest(&model, vec![1]);
+        let capability = CapabilityId::new("text.generate").unwrap();
+        let request = ModelRequest {
+            request_id: 14,
+            caller: None,
+            capability: &capability,
+            system_prompt: None,
+            input: "hello",
+            input_tokens: Some(1),
+            max_output_tokens: 64,
+            options: GenerationOptions::default(),
+            timeout_millis: None,
+            structured_output: None,
+        };
+        let mut session = runtime.load(&model, &mut artifact, "x86_64").unwrap();
+        let mut sink = CloseAfterFirstChunk::default();
+        assert_eq!(
+            session.generate_stream(&request, &NeverCancel, &mut sink),
+            Err(RuntimeError::StreamConsumer(StreamConsumerError::Closed))
+        );
+        assert_eq!(sink.accepted, "fake:");
+        assert_eq!(sink.attempts, 2);
+
+        drop(session);
+        assert_eq!(runtime.backend().stream_count, 1);
+        assert_eq!(runtime.backend().unload_count, 1);
+    }
+
+    #[test]
     fn cancellation_during_streaming_returns_cancelled_after_emitted_chunks() {
         let model = manifest();
         let mut runtime = ModelRuntime::new(FakeModelBackend::for_manifest(&model));
