@@ -690,6 +690,31 @@ fn callback_harness_with_config(
     mpsc::Receiver<CallbackHandle>,
     Arc<ManualClock>,
 ) {
+    callback_harness_with_authority(
+        store,
+        recovery,
+        verified_checkpoint,
+        request,
+        Arc::new(FakeAuthority),
+        None,
+    )
+}
+
+fn callback_harness_with_authority(
+    store: Arc<dyn JobStore>,
+    recovery: RecoveryPolicy,
+    verified_checkpoint: Option<CheckpointRef>,
+    request: JobRequest,
+    authority: Arc<dyn JobAuthorization>,
+    profile: Option<OwnerProfileRef>,
+) -> (
+    Arc<Scheduler>,
+    Arc<BoundedJobEventRecorder>,
+    CallerRef,
+    JobId,
+    mpsc::Receiver<CallbackHandle>,
+    Arc<ManualClock>,
+) {
     let events = Arc::new(BoundedJobEventRecorder::new(64));
     let providers = Arc::new(JobProviderRegistry::new());
     let (tx, rx) = mpsc::channel();
@@ -705,7 +730,7 @@ fn callback_harness_with_config(
         Scheduler::new(
             store,
             clock.clone(),
-            Arc::new(FakeAuthority),
+            authority,
             events.clone(),
             providers,
             SchedulerConfig::default(),
@@ -713,7 +738,7 @@ fn callback_harness_with_config(
         .unwrap(),
     );
     let caller =
-        CallerRef::from_authenticated_adapter(PrincipalRef::new("fake.owner").unwrap(), None);
+        CallerRef::from_authenticated_adapter(PrincipalRef::new("fake.owner").unwrap(), profile);
     let id = scheduler
         .enqueue(&caller, request)
         .unwrap()
@@ -1249,6 +1274,112 @@ fn cancellation_pause_resume_and_recovery_retry_reload_after_cas_conflicts() {
     let old_result = old.join().unwrap();
     assert_eq!(retried.unwrap().state(), &JobState::Queued);
     assert!(old_result.is_ok());
+}
+
+struct CurrentProfileAuthority {
+    current_profile: Mutex<OwnerProfileRef>,
+}
+
+impl JobAuthorization for CurrentProfileAuthority {
+    fn owner_for(&self, caller: &CallerRef) -> Result<JobOwner, AuthorizationError> {
+        Ok(JobOwner::from_authenticated_adapter(
+            caller.principal().clone(),
+            caller.profile().cloned(),
+        ))
+    }
+
+    fn authorize_user(
+        &self,
+        caller: &CallerRef,
+        owner: &JobOwner,
+        action: JobAction,
+        id: Option<&JobId>,
+    ) -> Result<(), AuthorizationError> {
+        FakeAuthority.authorize_user(caller, owner, action, id)?;
+        let current_profile = self.current_profile.lock().unwrap();
+        if caller.profile() != Some(&current_profile) || owner.profile() != Some(&current_profile) {
+            return Err(AuthorizationError::denied());
+        }
+        Ok(())
+    }
+
+    fn authorize_priority(
+        &self,
+        caller: &CallerRef,
+        owner: &JobOwner,
+        handler: &HandlerRef,
+        priority: JobPriority,
+    ) -> Result<(), AuthorizationError> {
+        FakeAuthority.authorize_priority(caller, owner, handler, priority)
+    }
+
+    fn authorize_handler(
+        &self,
+        owner: &JobOwner,
+        handler: &HandlerRef,
+    ) -> Result<(), AuthorizationError> {
+        FakeAuthority.authorize_handler(owner, handler)
+    }
+}
+
+#[test]
+fn recovery_retry_rechecks_current_profile_after_cas_conflict() {
+    let profile = OwnerProfileRef::new("fake.original-profile").unwrap();
+    let authority = Arc::new(CurrentProfileAuthority {
+        current_profile: Mutex::new(profile.clone()),
+    });
+    let (store, gate_entered, gate_release) = ControlledStore::new();
+    let (scheduler, events, caller, id, started, _) = callback_harness_with_authority(
+        store.clone(),
+        RecoveryPolicy::NonIdempotent,
+        None,
+        retryable_request(),
+        authority.clone(),
+        Some(profile),
+    );
+    let active = {
+        let scheduler = scheduler.clone();
+        thread::spawn(move || scheduler.dispatch_one())
+    };
+    let handle = started
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    scheduler.recover_startup().unwrap();
+    let before = store.get(&id).unwrap().unwrap();
+    assert_eq!(
+        before.state(),
+        &JobState::RecoveryRequired(JobFailureCode::Permanent)
+    );
+    let events_before = events.snapshot();
+
+    store.arm_conflict();
+    store.arm_gate();
+    let retry = {
+        let scheduler = scheduler.clone();
+        let id = id.clone();
+        thread::spawn(move || scheduler.retry_recovery(&caller, &id))
+    };
+    gate_entered
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    *authority.current_profile.lock().unwrap() =
+        OwnerProfileRef::new("fake.current-profile").unwrap();
+    gate_release.send(()).unwrap();
+
+    let retried = retry.join().unwrap();
+    handle.command.send(CallbackCommand::Finish).unwrap();
+    assert!(active.join().unwrap().is_ok());
+    assert_eq!(
+        retried,
+        Err(SchedulerError::Authorization(AuthorizationError::denied()))
+    );
+    let after = store.get(&id).unwrap().unwrap();
+    assert_eq!(after.revision(), before.revision() + 1);
+    assert_eq!(after.state(), before.state());
+    assert_eq!(after.attempt_count(), before.attempt_count());
+    assert_eq!(events.snapshot(), events_before);
+    assert_eq!(scheduler.dispatch_one().unwrap(), DispatchResult::Idle);
+    assert!(matches!(started.try_recv(), Err(mpsc::TryRecvError::Empty)));
 }
 
 #[test]
