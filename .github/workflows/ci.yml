@@ -188,6 +188,10 @@ jobs:
             --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-app \
             --bin nagi-init -- files_app::tests
           for selector in \
+            login_screen::linux_registration_tests::selected_locale_reaches_registration_save_only_after_valid_submit \
+            login_screen::linux_registration_tests::selected_locale_is_not_submitted_for_an_invalid_account \
+            login_screen::linux_registration_tests::c1_c3_binding_precedes_locale_and_account_publication \
+            login_screen::linux_registration_tests::c1_provision_failure_skips_locale_and_account_publication \
             linux_init::linux_owner_registration_console::tests::registration_clears_input_after_syn_dropped_and_accepts_fresh_submission \
             linux_init::linux_owner_registration_console::tests::registration_language_diagnostic_reports_a_failed_draw \
             linux_init::linux_owner_registration_console::registration_fbdev_observation::tests::registration_fbdev_rgb_digest_matches_panned_bgr_pixels \
@@ -211,6 +215,11 @@ jobs:
             exit 1
           fi
           grep -F 'linux-files-desktop is a development-only feature' "$guard_log"
+      - name: C1 account verifier and first-owner locale persistence regressions
+        run: |
+          cargo +nightly-2025-08-01 test \
+            --manifest-path user/nagi-linux-account-verifier/Cargo.toml \
+            --locked --offline
       - name: Files host and Linux session consumer contracts
         run: |
           cargo test --manifest-path apps/nagi-files/Cargo.toml --locked
