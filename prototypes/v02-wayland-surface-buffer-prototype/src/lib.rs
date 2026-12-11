@@ -19,7 +19,9 @@ use smithay::reexports::wayland_server::protocol::{
     wl_buffer::WlBuffer, wl_shm::Format as ShmFormat, wl_surface::WlSurface,
 };
 #[cfg(feature = "smithay-integration")]
-use smithay::wayland::compositor::{with_states, BufferAssignment, SurfaceAttributes};
+use smithay::wayland::compositor::{
+    add_post_commit_hook, with_states, BufferAssignment, HookId, SurfaceAttributes,
+};
 #[cfg(feature = "smithay-integration")]
 use smithay::wayland::shm::{with_buffer_contents, BufferData};
 
@@ -259,6 +261,8 @@ pub enum SurfaceBufferError {
     SurfaceAssignmentMismatch,
     StatePoisoned,
     #[cfg(feature = "smithay-integration")]
+    SurfaceSlotNotAttached,
+    #[cfg(feature = "smithay-integration")]
     ShmBufferUnavailable,
     #[cfg(feature = "smithay-integration")]
     UnsupportedShmFormat,
@@ -275,6 +279,51 @@ pub enum SurfaceCommitOutcome {
     Unchanged,
     Detached,
     Imported,
+}
+
+/// Register this slot with Smithay's post-commit phase for one WlSurface.
+///
+/// The surface must already have a slot from [`attach_to_wl_surface`], and
+/// `D` must be the compositor state type used to create Smithay's
+/// `CompositorState`. Keep the returned hook ID and remove it with
+/// `remove_post_commit_hook` when revoking the surface. The normal compositor
+/// commit callback must still call Smithay's `on_commit_buffer_handler` first;
+/// that handler remains the owner of `wl_buffer.release`.
+#[cfg(feature = "smithay-integration")]
+pub fn register_wl_surface_commit_hook<D, F>(
+    surface: &WlSurface,
+    authenticated_owner: SurfaceOwnerBinding,
+    on_commit: F,
+) -> Result<HookId, SurfaceBufferError>
+where
+    D: 'static,
+    F: Fn(Result<SurfaceCommitOutcome, SurfaceBufferError>) + Send + Sync + 'static,
+{
+    let slot = with_states(surface, |states| {
+        states
+            .data_map
+            .get::<Arc<Mutex<SurfaceBufferSlot>>>()
+            .cloned()
+    })
+    .ok_or(SurfaceBufferError::SurfaceSlotNotAttached)?;
+    {
+        let slot = slot.lock().map_err(|_| SurfaceBufferError::StatePoisoned)?;
+        slot.ensure_active()?;
+        if slot.owner != authenticated_owner {
+            return Err(SurfaceBufferError::UnauthorizedOwner);
+        }
+    }
+
+    Ok(add_post_commit_hook::<D, _>(
+        surface,
+        move |_state, _display, surface| {
+            let result = slot
+                .lock()
+                .map_err(|_| SurfaceBufferError::StatePoisoned)
+                .and_then(|mut slot| slot.commit_wl_surface_state(surface, &authenticated_owner));
+            on_commit(result);
+        },
+    ))
 }
 
 /// Copy a bounded, already-managed wl_shm buffer while Smithay keeps the pool
