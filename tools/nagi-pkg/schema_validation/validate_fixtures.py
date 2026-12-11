@@ -41,9 +41,13 @@ def main() -> None:
         version_document["version"] = version
         if not validator.is_valid(version_document):
             raise SystemExit(f"FAIL schema rejects valid version {version!r}")
-        version_document["version"] += "\n"
-        if validator.is_valid(version_document):
-            raise SystemExit(f"FAIL schema accepts version with terminal LF: {version!r}")
+        for line_ending in ("\n", "\r", "\r\n", "\u0085", "\u2028", "\u2029"):
+            version_document["version"] = version + line_ending
+            errors = list(validator.iter_errors(version_document))
+            if not errors or any(tuple(error.path) != ("version",) for error in errors):
+                raise SystemExit(
+                    f"FAIL schema did not reject a line ending at version: {version + line_ending!r}"
+                )
 
     invalid_documents = []
     for app_id in ("com.-nagi.app", "com.nagi-.app", "com..app", "com.nagi.app\n"):
