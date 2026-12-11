@@ -217,7 +217,24 @@ jobs:
           grep -F 'linux-files-desktop is a development-only feature' "$guard_log"
       - name: C1 account verifier and first-owner locale persistence regressions
         run: |
-          cargo +nightly-2025-08-01 test \
+          # These tests exercise first-owner publication against the same
+          # root-owned account directory required by the boot-owner API.
+          # Keep the production UID check intact; use an isolated root target
+          # so sudo does not leave root-owned build artifacts in the checkout.
+          account_verifier_test_dir="$RUNNER_TEMP/nagi-account-verifier-root-test"
+          mkdir -p "$account_verifier_test_dir"
+          trap 'sudo rm -rf "$account_verifier_test_dir"' EXIT
+          account_verifier_target="$account_verifier_test_dir/target"
+          account_verifier_cargo="$(command -v cargo)"
+          account_verifier_path="$(dirname "$account_verifier_cargo"):$PATH"
+          sudo env \
+            HOME="$HOME" \
+            CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+            RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+            CARGO_NET_OFFLINE=true \
+            CARGO_TARGET_DIR="$account_verifier_target" \
+            PATH="$account_verifier_path" \
+            "$account_verifier_cargo" +nightly-2025-08-01 test \
             --manifest-path user/nagi-linux-account-verifier/Cargo.toml \
             --locked --offline
       - name: Files host and Linux session consumer contracts
