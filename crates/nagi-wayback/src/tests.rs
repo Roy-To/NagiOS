@@ -534,6 +534,78 @@ fn snapshot_parent_dependencies_are_resolved_in_base_before_child_order() {
 }
 
 #[test]
+fn snapshot_parent_must_match_the_child_document_scope() {
+    let mut ledger = ledger();
+    let transaction_id = ledger
+        .start_transaction(transaction("parent-scope-tx", 1))
+        .unwrap();
+    let boundary = ledger.current_boundary().unwrap();
+    let scope = scope_for_note();
+    let parent = snapshot("scope-parent", scope.clone(), boundary.clone());
+    let child = SnapshotManifest {
+        parent_snapshot: Some(parent.id.clone()),
+        ..snapshot("scope-child", scope, boundary)
+    };
+    let mut draft = entry(
+        "parent-scope-entry",
+        2,
+        Some("parent-scope-tx"),
+        Reversibility::SnapshotRequired {
+            snapshot_id: Some(child.id.clone()),
+        },
+    );
+    draft.snapshot_refs.push(child.id.clone());
+    ledger.append_entry(draft).unwrap();
+    ledger.commit_transaction(&transaction_id, 3).unwrap();
+
+    let wrong_parent = SnapshotManifest {
+        scope: ScopeReference {
+            external_id: "other-note".into(),
+            ..parent.scope.clone()
+        },
+        ..parent.clone()
+    };
+    let snapshots = SnapshotMap(BTreeMap::from([
+        (parent.id.clone(), wrong_parent),
+        (child.id.clone(), child.clone()),
+    ]));
+    let rejected = ledger
+        .plan_transaction_restore(&transaction_id, &snapshots, Some("state-v1"))
+        .unwrap();
+    assert!(!rejected.executable);
+    assert!(rejected.steps.is_empty());
+    assert_eq!(
+        rejected.blockers,
+        vec![PlanBlocker::SnapshotScopeMismatch {
+            snapshot_id: parent.id.clone(),
+        }]
+    );
+
+    let snapshots = SnapshotMap(BTreeMap::from([
+        (parent.id.clone(), parent.clone()),
+        (child.id.clone(), child.clone()),
+    ]));
+    let accepted = ledger
+        .plan_transaction_restore(&transaction_id, &snapshots, Some("state-v1"))
+        .unwrap();
+    assert!(accepted.executable);
+    assert!(accepted.blockers.is_empty());
+    assert_eq!(
+        accepted.steps,
+        vec![
+            RestoreStep::SnapshotRestore {
+                snapshot_id: parent.id,
+                scope: parent.scope,
+            },
+            RestoreStep::SnapshotRestore {
+                snapshot_id: child.id,
+                scope: child.scope,
+            },
+        ]
+    );
+}
+
+#[test]
 fn shared_snapshot_must_predate_each_action() {
     struct CountingSnapshots {
         store: InMemorySnapshotStore,
