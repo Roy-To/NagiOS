@@ -713,6 +713,7 @@ pub(crate) enum LinuxRegistrationOutcome<E> {
 pub(crate) enum LinuxRegistrationError<E> {
     Identity(E),
     Save(nagi_linux_account_verifier::OwnerAccountSaveError),
+    RegistrationSave(nagi_linux_account_verifier::OwnerRegistrationSaveError),
 }
 
 /// Use the account verifier retained by PID 1 from the selected Data volume.
@@ -726,28 +727,52 @@ pub(crate) fn selected_data_owner_registration<'owner, E>(
         + 'owner,
 ) -> Result<
     LinuxOwnerRegistration<
-        impl FnOnce(AccountRecord) -> Result<(), LinuxRegistrationError<E>> + 'owner,
+        impl FnOnce(AccountRecord, Locale) -> Result<(), LinuxRegistrationError<E>> + 'owner,
     >,
     LinuxRegistrationError<E>,
 > {
     verifier
         .require_unprovisioned_private_directory()
         .map_err(LinuxRegistrationError::Save)?;
-    Ok(LinuxOwnerRegistration::new(locale, move |record| {
-        verifier
-            .require_unprovisioned_private_directory()
-            .map_err(LinuxRegistrationError::Save)?;
-        let binding = provision(record.name()).map_err(LinuxRegistrationError::Identity)?;
-        verifier
-            .publish_first_owner(binding, record)
-            .map_err(LinuxRegistrationError::Save)
-    }))
+    Ok(LinuxOwnerRegistration::new(
+        locale,
+        move |record, selected_locale| {
+            verifier
+                .require_unprovisioned_private_directory()
+                .map_err(LinuxRegistrationError::Save)?;
+            finish_owner_registration(
+                record,
+                selected_locale,
+                provision,
+                |binding, record, locale| {
+                    verifier
+                        .publish_first_owner_with_locale(binding, record, locale.code())
+                        .map_err(LinuxRegistrationError::RegistrationSave)
+                },
+            )
+        },
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn finish_owner_registration<E>(
+    record: AccountRecord,
+    locale: Locale,
+    provision: impl FnOnce(&[u8]) -> Result<nagi_linux_account_verifier::OwnerAccountBinding, E>,
+    publish: impl FnOnce(
+        nagi_linux_account_verifier::OwnerAccountBinding,
+        AccountRecord,
+        Locale,
+    ) -> Result<(), LinuxRegistrationError<E>>,
+) -> Result<(), LinuxRegistrationError<E>> {
+    let binding = provision(record.name()).map_err(LinuxRegistrationError::Identity)?;
+    publish(binding, record, locale)
 }
 
 #[cfg(target_os = "linux")]
 impl<Save, E> LinuxOwnerRegistration<Save>
 where
-    Save: FnOnce(AccountRecord) -> Result<(), E>,
+    Save: FnOnce(AccountRecord, Locale) -> Result<(), E>,
 {
     pub(crate) fn new(locale: Locale, save: Save) -> Self {
         let mut screen = LoginScreen::new(LoginStart::Create);
@@ -812,7 +837,7 @@ where
                     .save
                     .take()
                     .expect("the input path requires a save owner");
-                LinuxRegistrationOutcome::Submitted(save(record))
+                LinuxRegistrationOutcome::Submitted(save(record, self.locale))
             }
         }
     }
@@ -831,11 +856,13 @@ mod linux_registration_tests {
 
     #[test]
     fn submits_a_derived_record_once_and_clears_password_fields() {
-        let mut screen = LinuxOwnerRegistration::new(Locale::EnUs, |record: AccountRecord| {
-            assert_eq!(record.name(), b"a");
-            assert!(record.credential.verify(b"aaaa"));
-            Err(())
-        });
+        let mut screen =
+            LinuxOwnerRegistration::new(Locale::EnUs, |record: AccountRecord, locale| {
+                assert_eq!(record.name(), b"a");
+                assert!(record.credential.verify(b"aaaa"));
+                assert_eq!(locale, Locale::EnUs);
+                Err(())
+            });
         let key = |code| InputEvent {
             event_type: libnagi::INPUT_EVENT_KEY,
             code,
@@ -873,6 +900,150 @@ mod linux_registration_tests {
             screen.handle_event(key(libnagi::INPUT_KEY_ENTER)),
             LinuxRegistrationOutcome::Ignored
         ));
+    }
+
+    #[test]
+    fn selected_locale_reaches_registration_save_only_after_valid_submit() {
+        use std::cell::Cell;
+
+        let saved_locale = Cell::new(None);
+        let mut screen =
+            LinuxOwnerRegistration::new(Locale::EnUs, |record: AccountRecord, locale| {
+                assert_eq!(record.name(), b"a");
+                assert!(record.credential.verify(b"aaaa"));
+                saved_locale.set(Some(locale));
+                Ok::<_, ()>(())
+            });
+        let key = |code| InputEvent {
+            event_type: libnagi::INPUT_EVENT_KEY,
+            code,
+            value: 1,
+        };
+
+        assert!(matches!(
+            screen.handle_event(key(libnagi::INPUT_KEY_DOWN)),
+            LinuxRegistrationOutcome::Redraw
+        ));
+        assert!(matches!(
+            screen.handle_event(key(libnagi::INPUT_KEY_ENTER)),
+            LinuxRegistrationOutcome::Redraw
+        ));
+        assert_eq!(saved_locale.get(), None);
+        for code in [
+            30,
+            libnagi::INPUT_KEY_TAB,
+            30,
+            30,
+            30,
+            30,
+            libnagi::INPUT_KEY_TAB,
+            30,
+            30,
+            30,
+            30,
+        ] {
+            assert!(matches!(
+                screen.handle_event(key(code)),
+                LinuxRegistrationOutcome::Redraw
+            ));
+        }
+        assert!(matches!(
+            screen.handle_event(key(libnagi::INPUT_KEY_ENTER)),
+            LinuxRegistrationOutcome::Submitted(Ok(()))
+        ));
+        assert_eq!(saved_locale.get(), Some(Locale::JaJp));
+    }
+
+    #[test]
+    fn selected_locale_is_not_submitted_for_an_invalid_account() {
+        use std::cell::Cell;
+
+        let saves = Cell::new(0);
+        let mut screen =
+            LinuxOwnerRegistration::new(Locale::EnUs, |_: AccountRecord, _: Locale| {
+                saves.set(saves.get() + 1);
+                Ok::<_, ()>(())
+            });
+        let key = |code| InputEvent {
+            event_type: libnagi::INPUT_EVENT_KEY,
+            code,
+            value: 1,
+        };
+
+        assert!(matches!(
+            screen.handle_event(key(libnagi::INPUT_KEY_DOWN)),
+            LinuxRegistrationOutcome::Redraw
+        ));
+        assert!(matches!(
+            screen.handle_event(key(libnagi::INPUT_KEY_ENTER)),
+            LinuxRegistrationOutcome::Redraw
+        ));
+        assert!(matches!(
+            screen.handle_event(key(libnagi::INPUT_KEY_ENTER)),
+            LinuxRegistrationOutcome::CredentialUnavailable
+        ));
+        assert_eq!(saves.get(), 0);
+        assert_eq!(screen.locale, Locale::JaJp);
+    }
+
+    #[test]
+    fn c1_c3_binding_precedes_locale_and_account_publication() {
+        use std::cell::RefCell;
+
+        let events = RefCell::new(Vec::new());
+        let credential =
+            Credential::derive(b"aaaa", [0x41; SALT_BYTES], DEFAULT_ITERATIONS).unwrap();
+        let record = AccountRecord::new(b"a", credential).unwrap();
+        let binding = || nagi_linux_account_verifier::OwnerAccountBinding {
+            account_id: std::num::NonZeroU64::new(11).unwrap(),
+            user_id: std::num::NonZeroU64::new(29).unwrap(),
+            profile_id: "profile_owner".into(),
+            principal_id: serde_json::from_str(r#""user:canonical-owner""#).unwrap(),
+        };
+        finish_owner_registration(
+            record,
+            Locale::JaJp,
+            |_| {
+                events.borrow_mut().push("c1-c3-binding-receipt");
+                Ok::<_, ()>(binding())
+            },
+            |_, _, locale| {
+                assert_eq!(locale, Locale::JaJp);
+                events.borrow_mut().push("locale-store");
+                events.borrow_mut().push("account-publish");
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            events.into_inner(),
+            ["c1-c3-binding-receipt", "locale-store", "account-publish"]
+        );
+    }
+
+    #[test]
+    fn c1_provision_failure_skips_locale_and_account_publication() {
+        use std::cell::Cell;
+
+        let credential =
+            Credential::derive(b"aaaa", [0x42; SALT_BYTES], DEFAULT_ITERATIONS).unwrap();
+        let record = AccountRecord::new(b"a", credential).unwrap();
+        let saved = Cell::new(false);
+
+        assert!(matches!(
+            finish_owner_registration(
+                record,
+                Locale::JaJp,
+                |_| Err::<nagi_linux_account_verifier::OwnerAccountBinding, _>("provision"),
+                |_, _, _| {
+                    saved.set(true);
+                    Ok(())
+                },
+            ),
+            Err(LinuxRegistrationError::Identity("provision"))
+        ));
+        assert!(!saved.get());
     }
 }
 
