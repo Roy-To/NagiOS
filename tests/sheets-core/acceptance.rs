@@ -330,6 +330,40 @@ fn sheets_h08_replacement_removes_edges() {
     );
 }
 #[test]
+fn batch_retargets_cross_sheet_range_before_recalculating_dependents() {
+    let (mut w, calculation, source) = fixture();
+    let total = key(calculation, "A1");
+    let downstream = key(calculation, "B1");
+    let retired_input = key(source, "A1");
+    let active_input = key(source, "C2");
+
+    w.set_value(retired_input, CellValue::Number(2.)).unwrap();
+    w.set_formula(total, "=SUM('日本語 集計'!A1:A2)").unwrap();
+    w.set_formula(downstream, "=A1*2").unwrap();
+    assert_eq!(w.get_cell(downstream), Ok(&CellValue::Number(4.)));
+
+    let edit = w
+        .set_values(vec![
+            (
+                total,
+                CellInput::Formula("=SUM('日本語 集計'!C1:C2)".into()),
+            ),
+            (active_input, CellInput::Value(CellValue::Number(5.))),
+        ])
+        .unwrap();
+    assert_eq!(edit.recalculation.evaluated, vec![total, downstream]);
+    assert_eq!(w.get_cell(downstream), Ok(&CellValue::Number(10.)));
+
+    let retired_edit = w.set_value(retired_input, CellValue::Number(9.)).unwrap();
+    assert!(retired_edit.recalculation.evaluated.is_empty());
+    assert_eq!(w.get_cell(downstream), Ok(&CellValue::Number(10.)));
+
+    let active_edit = w.set_value(active_input, CellValue::Empty).unwrap();
+    assert_eq!(active_edit.recalculation.evaluated, vec![total, downstream]);
+    assert_eq!(w.get_cell(downstream), Ok(&CellValue::Number(0.)));
+}
+
+#[test]
 fn sheets_h09_unicode_and_canonical_names() {
     let (mut w, a, b) = fixture();
     w.set_value(key(b, "A1"), CellValue::Text("日本語😀".into()))
