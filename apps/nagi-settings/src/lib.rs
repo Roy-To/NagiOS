@@ -49,7 +49,34 @@ impl PreferencesPersistence for UnavailableSettingsProvider {
 /// the visible panel is read/write unavailable: no path, raw FD, environment
 /// value, development Session, or libnagi Session is used as a fallback.
 #[cfg(unix)]
+pub fn product_locale_from_args(
+    arguments: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<Locale, String> {
+    use std::ffi::OsStr;
+
+    let mut arguments = arguments.into_iter();
+    let Some(option) = arguments.next() else {
+        // Preserve the current first-party default when no C3 locale is wired.
+        return Ok(Locale::EnUs);
+    };
+    if option.as_os_str() != OsStr::new("--locale") {
+        return Err("unexpected Settings product argument".into());
+    }
+    let value = arguments
+        .next()
+        .ok_or_else(|| "--locale requires en-US or ja-JP".to_string())?;
+    if arguments.next().is_some() {
+        return Err("unexpected Settings product argument".into());
+    }
+    let value = value
+        .to_str()
+        .ok_or_else(|| "--locale requires en-US or ja-JP".to_string())?;
+    Locale::parse(value).ok_or_else(|| "--locale requires en-US or ja-JP".into())
+}
+
+#[cfg(unix)]
 pub fn run_product() -> Result<(), String> {
+    let locale = product_locale_from_args(std::env::args_os().skip(1))?;
     let stream = take_inherited_surface_stream(3).map_err(|error| error.to_string())?;
     let mut open = || Ok(UnavailableSettingsProvider);
     let mut mirror_locale = |_locale| {
@@ -59,11 +86,10 @@ pub fn run_product() -> Result<(), String> {
         ))
     };
     let mut change_password = |_current: &[u8], _next: &[u8]| PasswordResult::Unavailable;
-    // En-US is only the established Settings UI fallback after an unavailable
-    // owner read. The panel exposes ReloadRequired and never treats it as a
-    // saved choice or writes it to system-locale.v1.
+    // C3's canonical --locale is display input only. Without it, preserve the
+    // established En-US fallback; neither value creates a Settings write path.
     let runtime = SettingsRuntime {
-        pre_login_locale: Locale::EnUs,
+        pre_login_locale: locale,
         open: &mut open,
         mirror_locale: &mut mirror_locale,
         change_password: &mut change_password,
@@ -180,8 +206,8 @@ mod tests {
     use nagi_persistence_contract::Revision;
 
     use super::{
-        validate_connected_unix_stream, DESKTOP_SURFACE_APP_ID, PRODUCT_DESKTOP_APP_ID,
-        PRODUCT_SETTINGS_APP_ID,
+        product_locale_from_args, validate_connected_unix_stream, DESKTOP_SURFACE_APP_ID,
+        PRODUCT_DESKTOP_APP_ID, PRODUCT_SETTINGS_APP_ID,
     };
 
     struct RejectedProvider {
@@ -212,6 +238,42 @@ mod tests {
         assert_eq!(manifest.grants().count(), 0);
         assert_eq!(PRODUCT_SETTINGS_APP_ID.0, manifest.app_id().0);
         assert_eq!(PRODUCT_DESKTOP_APP_ID, DESKTOP_SURFACE_APP_ID);
+    }
+
+    #[test]
+    fn product_locale_argument_accepts_only_canonical_system_locales() {
+        use std::ffi::OsString;
+
+        for (arguments, expected) in [
+            (&[][..], Ok(Locale::EnUs)),
+            (&["--locale", "en-US"][..], Ok(Locale::EnUs)),
+            (&["--locale", "ja-JP"][..], Ok(Locale::JaJp)),
+            (&["--locale"][..], Err("--locale requires en-US or ja-JP")),
+            (
+                &["--locale", "ja"][..],
+                Err("--locale requires en-US or ja-JP"),
+            ),
+            (
+                &["--locale", "fr-FR"][..],
+                Err("--locale requires en-US or ja-JP"),
+            ),
+            (
+                &["--locale", "ja-JP", "extra"][..],
+                Err("unexpected Settings product argument"),
+            ),
+            (
+                &["--unknown"][..],
+                Err("unexpected Settings product argument"),
+            ),
+        ] {
+            let result = product_locale_from_args(arguments.iter().copied().map(OsString::from));
+            match expected {
+                Ok(locale) => assert_eq!(result, Ok(locale)),
+                Err(message) => {
+                    assert_eq!(result.as_ref().err().map(String::as_str), Some(message))
+                }
+            }
+        }
     }
 
     #[test]
