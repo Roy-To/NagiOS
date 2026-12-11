@@ -6,7 +6,7 @@
 
 use crate::domain::{NoteDocument, NoteSummary, Timestamp};
 use crate::identity::HostObjectIdSource;
-use crate::markdown::{decode_stored, encode_stored};
+use crate::markdown::{decode_stored, encode_stored, encode_stored_checked};
 use crate::{NoteStore, StoreError};
 use nagi_model::{ObjectId, WorkspaceId};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -169,9 +169,10 @@ impl NoteStore for OwnerChannelNoteStore {
             // before passing it to the NoteStore commit contract.
             transfer.revision = 1;
         }
+        let document = encode_stored_checked(&transfer).map_err(StoreError::InvalidDocument)?;
         match self.round_trip(Request::Commit {
             expected_revision,
-            document: encode_stored(&transfer),
+            document,
         })? {
             Reply::Committed { document } => {
                 decode_document(document).map_err(|_| StoreError::OutcomeUnknown)
@@ -441,6 +442,7 @@ impl From<NoteSummary> for WireSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::{Block, BlockKind};
     use crate::{InMemoryNoteStore, NoteDocument};
     use std::cell::RefCell;
     use std::thread;
@@ -455,14 +457,21 @@ mod tests {
                 let reply = dispatch(&server_store, request);
                 write_reply(&mut server, &reply).unwrap();
             }
+            let mut unexpected = [0_u8; 1];
+            assert_eq!(server.read(&mut unexpected).unwrap(), 0);
         });
 
         let client_store = OwnerChannelNoteStore::new(client).unwrap();
-        let input = NoteDocument::new(ObjectId(0x2401), "owner channel".to_owned(), Timestamp(9));
-        let mut transfer = input.clone();
-        transfer.revision = 1;
-        assert!(decode_document(encode_stored(&transfer)).is_ok());
+        let mut input =
+            NoteDocument::new(ObjectId(0x2401), "owner channel".to_owned(), Timestamp(9));
+        input.blocks.push(Block::new(
+            ObjectId(0x2402),
+            BlockKind::Paragraph(String::new()),
+        ));
         let saved = client_store.commit(&input, 0).unwrap();
+        let mut expected = input.clone();
+        expected.revision = 1;
+        assert_eq!(saved, expected);
         assert_eq!(saved.revision, 1);
         assert_eq!(client_store.load(saved.id).unwrap(), Some(saved.clone()));
         assert_eq!(
@@ -482,6 +491,35 @@ mod tests {
                 deleted: saved.deleted,
             }]
         );
+
+        let mut marker_text = NoteDocument::new(
+            ObjectId(0x2411),
+            "marker-looking paragraph".to_owned(),
+            Timestamp(10),
+        );
+        marker_text.blocks.push(Block::new(
+            ObjectId(0x2412),
+            BlockKind::Paragraph(
+                "paragraph text\n<!--nagi:block-id=000000000000beef-->\n".to_owned(),
+            ),
+        ));
+        assert_eq!(
+            client_store.commit(&marker_text, 0),
+            Err(StoreError::InvalidDocument(
+                "stored Markdown cannot reproduce this Notes document"
+            ))
+        );
+        marker_text.blocks[0].kind = BlockKind::Paragraph(
+            "paragraph text\n\n\n<!--nagi:block-id=000000000000beef-->\n".to_owned(),
+        );
+        assert_eq!(
+            client_store.commit(&marker_text, 0),
+            Err(StoreError::InvalidDocument(
+                "stored Markdown cannot reproduce this Notes document"
+            )),
+            "ambiguous marker text must be rejected before OwnerChannel dispatch"
+        );
+        drop(client_store);
         server_thread.join().unwrap();
     }
 

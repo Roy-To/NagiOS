@@ -129,6 +129,130 @@ fn stored_decode_rejects_missing_or_duplicate_block_ids_even_with_valid_integrit
         decode_stored(&duplicate, &HostObjectIdSource::new()),
         Err(MarkdownError::InvalidFrontMatter)
     ));
+
+    let mut marker_text = NoteDocument::new(
+        ObjectId(0x2234),
+        "marker-looking paragraph".to_owned(),
+        Timestamp(2),
+    );
+    marker_text.revision = 1;
+    marker_text.blocks.push(Block::new(
+        ObjectId(0x2235),
+        BlockKind::Paragraph("paragraph text\n<!--nagi:block-id=000000000000beef-->\n".to_owned()),
+    ));
+    assert_eq!(
+        decode_stored(&encode_stored(&marker_text), &HostObjectIdSource::new()),
+        Err(MarkdownError::InvalidFrontMatter),
+        "marker-like user text must not be reinterpreted as a stored block"
+    );
+}
+
+#[test]
+fn v3_stored_roundtrips_an_empty_paragraph_with_its_block_id() {
+    let mut note = NoteDocument::new(ObjectId(0x1234), "title only".to_owned(), Timestamp(1));
+    note.revision = 1;
+    note.blocks.push(Block::new(
+        ObjectId(0x1235),
+        BlockKind::Paragraph(String::new()),
+    ));
+
+    let encoded = encode_stored(&note);
+    assert!(encoded.contains("<!--nagi:block-id=0000000000001235-->\n"));
+    assert_eq!(
+        decode_stored(&encoded, &HostObjectIdSource::new()),
+        Ok(note.clone())
+    );
+    assert_eq!(crate::markdown::encode_stored_checked(&note), Ok(encoded));
+
+    let mut followed_by_body = note.clone();
+    followed_by_body.blocks.push(Block::new(
+        ObjectId(0x1236),
+        BlockKind::Paragraph("following body".to_owned()),
+    ));
+    assert_eq!(
+        decode_stored(
+            &encode_stored(&followed_by_body),
+            &HostObjectIdSource::new()
+        ),
+        Ok(followed_by_body)
+    );
+}
+
+#[test]
+fn checked_v3_paragraph_line_endings_remain_readable() {
+    for text in [
+        "paragraph ending in newline\n",
+        "paragraph ending in carriage return\r",
+    ] {
+        for with_following_block in [false, true] {
+            let mut note = fixture();
+            note.blocks = vec![Block::new(
+                ObjectId(0x1235),
+                BlockKind::Paragraph(text.to_owned()),
+            )];
+            if with_following_block {
+                note.blocks.push(Block::new(
+                    ObjectId(0x1236),
+                    BlockKind::Paragraph("following".to_owned()),
+                ));
+            }
+            let stored = encode_stored(&note);
+            let decoded = decode_stored(&stored, &HostObjectIdSource::new())
+                .unwrap_or_else(|error| panic!("legacy v3 body was rejected: {text:?}: {error}"));
+            assert_eq!(decoded, note);
+            assert!(crate::markdown::encode_stored_checked(&note).is_ok());
+        }
+    }
+}
+
+#[test]
+fn stored_decode_rejects_ambiguous_marker_text_and_unrestored_heading_suffixes() {
+    let mut literal_marker = NoteDocument::new(ObjectId(0x2234), "ambiguous marker", Timestamp(2));
+    literal_marker.revision = 1;
+    literal_marker.blocks.push(Block::new(
+        ObjectId(0x2235),
+        BlockKind::Paragraph(
+            "paragraph text\n\n\n<!--nagi:block-id=000000000000beef-->\n".to_owned(),
+        ),
+    ));
+
+    let mut structural_blocks =
+        NoteDocument::new(ObjectId(0x2234), "ambiguous marker", Timestamp(2));
+    structural_blocks.revision = 1;
+    structural_blocks.blocks = vec![
+        Block::new(
+            ObjectId(0x2235),
+            BlockKind::Paragraph("paragraph text\n".to_owned()),
+        ),
+        Block::new(ObjectId(0xbeef), BlockKind::Paragraph(String::new())),
+    ];
+
+    let literal_bytes = encode_stored(&literal_marker);
+    assert_eq!(literal_bytes, encode_stored(&structural_blocks));
+    assert_eq!(
+        decode_stored(&literal_bytes, &HostObjectIdSource::new()),
+        Err(MarkdownError::InvalidFrontMatter),
+        "v3 cannot distinguish literal marker text from this empty-block layout"
+    );
+    assert!(crate::markdown::encode_stored_checked(&literal_marker).is_err());
+    assert!(crate::markdown::encode_stored_checked(&structural_blocks).is_err());
+
+    let mut heading = NoteDocument::new(ObjectId(0x2236), "heading suffix", Timestamp(3));
+    heading.revision = 1;
+    heading.blocks.push(Block::new(
+        ObjectId(0x2237),
+        BlockKind::Heading {
+            level: 1,
+            text: "Heading\n".to_owned(),
+        },
+    ));
+    let heading_bytes = encode_stored(&heading);
+    assert_eq!(
+        decode_stored(&heading_bytes, &HostObjectIdSource::new()),
+        Err(MarkdownError::InvalidFrontMatter),
+        "legacy fallback must not accept suffixes that were not restored"
+    );
+    assert!(crate::markdown::encode_stored_checked(&heading).is_err());
 }
 
 #[test]
