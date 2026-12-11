@@ -303,6 +303,7 @@ jobs:
             --features linux-service-action-bridge,linux-settings-surface,desktop-login,system-service-readiness,production-session \
             --bin nagi-init -- settings_store::panel::tests
       - name: Linux Files PID 1 and profile storage owner regressions
+        shell: bash
         run: |
           export RUSTFLAGS='--cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer --cfg linux_task24_desktop_shell --cfg linux_task24_settings --cfg linux_task24_calendar_app'
           cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
@@ -369,6 +370,16 @@ jobs:
           mkdir -p "$owner_root_test_target"
           owner_cargo_bin="$(command -v cargo)"
           owner_cargo_path="$(dirname "$owner_cargo_bin"):$PATH"
+          owner_root_tests=(
+            linux_data::tests::notes_reservation_returns_stable_private_app_process_root
+            linux_data::tests::settings_and_calendar_roots_are_separate_and_reopen_with_exact_bindings
+            linux_data::tests::settings_and_calendar_roots_resume_trusted_interrupted_reservations
+            linux_data::tests::files_reservation_pins_the_original_root_identity
+            linux_data::tests::files_reservation_migrates_legacy_device_binding_to_stable_data_identity
+            linux_data::tests::files_root_does_not_reassign_nonempty_legacy_storage
+          )
+          owner_root_log="$owner_test_dir/root-test.log"
+          owner_root_failed=0
           sudo env \
             HOME="$HOME" \
             CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
@@ -380,13 +391,21 @@ jobs:
               --manifest-path crates/nagi-profile-volume-owner/Cargo.toml \
               --lockfile-path "$owner_lock" --locked --offline \
               --target x86_64-unknown-linux-gnu --lib -- \
-              --exact \
-              linux_data::tests::notes_reservation_returns_stable_private_app_process_root \
-              linux_data::tests::settings_and_calendar_roots_are_separate_and_reopen_with_exact_bindings \
-              linux_data::tests::settings_and_calendar_roots_resume_trusted_interrupted_reservations \
-              linux_data::tests::files_reservation_pins_the_original_root_identity \
-              linux_data::tests::files_reservation_migrates_legacy_device_binding_to_stable_data_identity \
-              linux_data::tests::files_root_does_not_reassign_nonempty_legacy_storage
+              --exact "${owner_root_tests[@]}" | tee "$owner_root_log" || owner_root_failed=1
+          printf '### Root-owned profile storage regressions\n\n' >> "$GITHUB_STEP_SUMMARY"
+          for selector in "${owner_root_tests[@]}"; do
+            if [[ $(grep -Fxc "test $selector ... ok" "$owner_root_log") == 1 ]]; then
+              result=passed
+            else
+              result='expected exactly one success'
+              printf '::error::Root-owned test %s: %s\n' "$selector" "$result"
+              owner_root_failed=1
+            fi
+            printf -- '- `%s`: %s\n' "$selector" "$result" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          if (( owner_root_failed )); then
+            exit 1
+          fi
           CARGO_NET_OFFLINE=false cargo +nightly-2025-08-01 --config net.offline=false -Z unstable-options test \
             --manifest-path crates/nagi-profile-volume-owner/Cargo.toml \
             --lockfile-path "$owner_lock" --locked --target x86_64-unknown-linux-gnu --doc
