@@ -9,12 +9,15 @@ Revocation hides both buffers; only an exact owner match releases them.
 
 This does not change the Linux 0.1 typed NIPC frame-copy path. The prototype
 does not reuse the NIPC frame wire for the 0.2 Wayland path, create Wayland
-globals, allocate wl_buffer resources, import shared-memory or DMA-BUF buffers,
-render, or connect a product Desktop caller. It models the per-WlSurface state
-that a Smithay compositor integration would attach after an authenticated
-surface commit. It does not establish guest/runtime acceptance, real C1/C3
-composition, buffer reuse performance, or a total memory budget across many
-surfaces.
+globals, allocate wl_buffer resources, handle surface commit/release events,
+render, or connect a product Desktop caller. With `smithay-integration`, its
+host-only adapter can copy an already-committed ARGB8888/XRGB8888 wl_shm buffer
+into the owner-bound RGBA8 slot after checking the assignment, dimensions,
+stride, offset, and pool bounds. Other SHM formats are rejected; ARGB alpha is
+preserved and XRGB is imported as opaque. The caller still owns Wayland buffer
+release and the compositor lifecycle. It does not establish browser
+connectivity, guest/runtime acceptance, real C1/C3 composition, buffer reuse
+performance, or a total memory budget across many surfaces.
 
 The candidate Smithay dependency is pinned to 0.7.0. The API and backend
 selection remain provisional. Do not interpret these host tests as 0.2 feature

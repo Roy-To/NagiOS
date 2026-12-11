@@ -15,9 +15,13 @@ use nagi_desktop_surface_contract::{
     MAX_SURFACE_WIDTH,
 };
 #[cfg(feature = "smithay-integration")]
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::protocol::{
+    wl_buffer::WlBuffer, wl_shm::Format as ShmFormat, wl_surface::WlSurface,
+};
 #[cfg(feature = "smithay-integration")]
 use smithay::wayland::compositor::with_states;
+#[cfg(feature = "smithay-integration")]
+use smithay::wayland::shm::{with_buffer_contents, BufferData};
 
 /// A committed CPU RGBA8 snapshot for one C2 surface generation.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -115,6 +119,33 @@ impl SurfaceBufferSlot {
         Ok(())
     }
 
+    /// Import an already-committed mandatory Wayland SHM format into this
+    /// owner's CPU snapshot slot. The caller remains responsible for handling
+    /// the Wayland buffer release event before allowing the client to reuse it.
+    #[cfg(feature = "smithay-integration")]
+    pub fn commit_wl_shm_buffer(
+        &mut self,
+        authenticated_owner: &SurfaceOwnerBinding,
+        buffer: &WlBuffer,
+    ) -> Result<(), SurfaceBufferError> {
+        self.ensure_active()?;
+        if authenticated_owner != &self.owner {
+            return Err(SurfaceBufferError::UnauthorizedOwner);
+        }
+        let frame_id = self
+            .last_frame_id
+            .checked_add(1)
+            .ok_or(SurfaceBufferError::FrameSequenceExhausted)?;
+        let max_width = self.max_width;
+        let max_height = self.max_height;
+        let (width, height, pixels) = with_buffer_contents(buffer, |ptr, len, data| {
+            copy_wl_shm_rgba(ptr, len, data, max_width, max_height)
+        })
+        .map_err(|_| SurfaceBufferError::ShmBufferUnavailable)??;
+
+        self.commit_rgba(authenticated_owner, frame_id, width, height, &pixels)
+    }
+
     /// Hide both buffers and keep them quarantined until the exact retained C3
     /// owner has been reaped and confirmed by the caller.
     pub fn revoke(&mut self) -> Result<(), SurfaceBufferError> {
@@ -177,6 +208,82 @@ pub enum SurfaceBufferError {
     ReapDoesNotMatchOwner,
     SurfaceAssignmentMismatch,
     StatePoisoned,
+    #[cfg(feature = "smithay-integration")]
+    ShmBufferUnavailable,
+    #[cfg(feature = "smithay-integration")]
+    UnsupportedShmFormat,
+    #[cfg(feature = "smithay-integration")]
+    InvalidShmBuffer,
+    #[cfg(feature = "smithay-integration")]
+    FrameSequenceExhausted,
+}
+
+/// Copy a bounded, already-managed wl_shm buffer while Smithay keeps the pool
+/// mapping alive. Do not create a slice from `ptr`: the shared memory can be
+/// changed by the client while this callback runs.
+#[cfg(feature = "smithay-integration")]
+fn copy_wl_shm_rgba(
+    ptr: *const u8,
+    pool_len: usize,
+    data: BufferData,
+    max_width: u16,
+    max_height: u16,
+) -> Result<(u16, u16, Vec<u8>), SurfaceBufferError> {
+    let width = u16::try_from(data.width).map_err(|_| SurfaceBufferError::InvalidShmBuffer)?;
+    let height = u16::try_from(data.height).map_err(|_| SurfaceBufferError::InvalidShmBuffer)?;
+    validate_dimensions(width, height, max_width, max_height)?;
+    if !matches!(data.format, ShmFormat::Argb8888 | ShmFormat::Xrgb8888) {
+        return Err(SurfaceBufferError::UnsupportedShmFormat);
+    }
+
+    let row_bytes = usize::from(width)
+        .checked_mul(4)
+        .ok_or(SurfaceBufferError::InvalidShmBuffer)?;
+    let stride = usize::try_from(data.stride).map_err(|_| SurfaceBufferError::InvalidShmBuffer)?;
+    let offset = usize::try_from(data.offset).map_err(|_| SurfaceBufferError::InvalidShmBuffer)?;
+    if stride < row_bytes {
+        return Err(SurfaceBufferError::InvalidShmBuffer);
+    }
+    let final_row_start = usize::from(height - 1)
+        .checked_mul(stride)
+        .and_then(|row_offset| offset.checked_add(row_offset))
+        .ok_or(SurfaceBufferError::InvalidShmBuffer)?;
+    let required_pool_len = final_row_start
+        .checked_add(row_bytes)
+        .ok_or(SurfaceBufferError::InvalidShmBuffer)?;
+    if required_pool_len > pool_len || required_pool_len > isize::MAX as usize || ptr.is_null() {
+        return Err(SurfaceBufferError::InvalidShmBuffer);
+    }
+
+    let mut pixels = vec![0; expected_rgba_bytes(width, height)?];
+    for y in 0..usize::from(height) {
+        let source_row = offset + y * stride;
+        let target_row = y * usize::from(width) * 4;
+        for x in 0..usize::from(width) {
+            let source = source_row + x * 4;
+            // Reading each byte avoids constructing a shared reference to
+            // client-owned memory and supports either native-endian byte order.
+            let value = u32::from_ne_bytes(unsafe {
+                [
+                    ptr.add(source).read(),
+                    ptr.add(source + 1).read(),
+                    ptr.add(source + 2).read(),
+                    ptr.add(source + 3).read(),
+                ]
+            });
+            let target = target_row + x * 4;
+            pixels[target] = (value >> 16) as u8;
+            pixels[target + 1] = (value >> 8) as u8;
+            pixels[target + 2] = value as u8;
+            pixels[target + 3] = match data.format {
+                ShmFormat::Argb8888 => (value >> 24) as u8,
+                ShmFormat::Xrgb8888 => u8::MAX,
+                _ => unreachable!("format checked before reading SHM contents"),
+            };
+        }
+    }
+
+    Ok((width, height, pixels))
 }
 
 /// Attach one buffer slot to Smithay's data map for this WlSurface.
