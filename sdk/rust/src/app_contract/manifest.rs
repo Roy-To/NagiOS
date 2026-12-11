@@ -385,6 +385,33 @@ mod tests {
     }
 
     #[test]
+    fn background_service_ids_are_unique_independent_of_metadata() {
+        let mut candidate = manifest(&[EN_US]);
+        let indexer = candidate.background_services[0];
+        let refresh = BackgroundServiceDeclaration {
+            id: "notes.refresh",
+            entrypoint: "bin/refresh.napp",
+            activation: "on-demand",
+        };
+        let distinct_services = [indexer, refresh];
+        candidate.background_services = &distinct_services;
+        assert_eq!(candidate.validate(), Ok(()));
+
+        let duplicate_services = [
+            indexer,
+            BackgroundServiceDeclaration {
+                id: indexer.id,
+                ..refresh
+            },
+        ];
+        candidate.background_services = &duplicate_services;
+        assert_eq!(
+            candidate.validate().unwrap_err().code,
+            ErrorCode::InvalidManifest
+        );
+    }
+
+    #[test]
     fn semantic_validation_rejects_duplicate_declaration_ids() {
         let mut invalid = manifest(&[EN_US]);
         let intents = [
