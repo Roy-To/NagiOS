@@ -140,6 +140,12 @@ jobs:
           test "${#guest_only[@]}" -eq 33
           host_args=(--exact)
           for test_name in "${guest_only[@]}"; do host_args+=(--skip "$test_name"); done
+          # The dedicated root verifier step below runs these exact cases.
+          host_args+=(
+            --skip tests::first_owner_registration_saves_locale_before_account_and_reopens_it
+            --skip tests::first_owner_registration_locale_failure_prevents_account_publication
+            --skip tests::first_owner_publication_failure_retains_the_saved_locale
+          )
           CODEC_CANDIDATE_TMP=$(mktemp -d "$RUNNER_TEMP/nagi-notes-codec.XXXXXX")
           export CODEC_CANDIDATE_TMP
           cargo test --workspace --locked -- "${host_args[@]}"
