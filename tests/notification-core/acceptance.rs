@@ -1783,6 +1783,67 @@ fn diagnostics_events_are_rate_limited_to_a_bounded_window() {
 }
 
 #[test]
+fn failed_rate_limit_notice_is_retried_once_after_sink_recovery() {
+    let (mut service, _, clock, store, diagnostics) = make_service(StoreQuota::default());
+    // An invalid source produces one diagnostic per call without storing a notification.
+    let invalid = request(
+        "invalid",
+        public_text("title"),
+        public_text("body"),
+        Priority::Normal,
+        None,
+        None,
+        Vec::new(),
+    );
+    let reject = |service: &mut TestService| {
+        assert_eq!(
+            service.publish(&caller("A"), invalid.clone()),
+            Err(NotificationError::SourceRejected)
+        );
+    };
+    for _ in 0..MAX_DIAGNOSTIC_EVENTS_PER_WINDOW + 3 {
+        reject(&mut service);
+    }
+    assert_eq!(
+        diagnostics.events.borrow().len(),
+        MAX_DIAGNOSTIC_EVENTS_PER_WINDOW as usize
+    );
+    diagnostics.events.borrow_mut().clear();
+
+    clock.set(100 + DIAGNOSTIC_WINDOW_MILLIS);
+    diagnostics.fail.set(true);
+    reject(&mut service);
+    assert_eq!(service.diagnostics_failures(), 2);
+    diagnostics.fail.set(false);
+    reject(&mut service);
+    reject(&mut service);
+
+    let events = diagnostics.events.borrow();
+    let reports: Vec<_> = events
+        .iter()
+        .map(|event| (event.code, event.count))
+        .collect();
+    assert_eq!(
+        reports,
+        [
+            (NotificationEventCode::DiagnosticsSinkFailure, 1),
+            (NotificationEventCode::DiagnosticsRateLimited, 3),
+            (NotificationEventCode::PublishRejected, 1),
+            (NotificationEventCode::PublishRejected, 1),
+        ]
+    );
+    assert_eq!(
+        events[1].profile_correlation,
+        SafeProfileCorrelation::new([0; 16])
+    );
+    assert_eq!(
+        events[1].reason,
+        Some(NotificationReasonCode::CapacityExceeded)
+    );
+    assert_eq!(store.commit_attempts.get(), 0);
+}
+
+#[test]
 fn generated_id_collision_preserves_snapshot_and_emits_no_publish_success() {
     struct RepeatedId;
     impl NotificationIdGenerator for RepeatedId {
