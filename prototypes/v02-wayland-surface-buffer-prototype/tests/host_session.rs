@@ -209,6 +209,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
         }
     }
 }
+
+#[path = "host_session/pointer_scroll.rs"]
+mod pointer_scroll;
+
 delegate_noop!(App: ignore wl_compositor::WlCompositor);
 delegate_noop!(App: ignore wl_surface::WlSurface);
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for App {
