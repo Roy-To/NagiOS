@@ -981,6 +981,51 @@ fn h11_activity_projection_contains_only_identity_and_categories() {
     assert_eq!(projection.document, e.document().id);
     assert!(!format!("{projection:?}").contains("secret document text"));
 }
+
+#[test]
+fn h11_activity_keeps_comment_targets_but_is_independent_of_private_payloads() {
+    let block = ObjectId(3);
+    let thread = ObjectId(4);
+    let project = |payload: &str| {
+        let mut e = engine();
+        let mut origin = provenance();
+        origin.source = format!("source {payload}");
+        let edits = [
+            Operation::InsertBlock {
+                section: ObjectId(2),
+                index: 0,
+                block: Block::new(block, BlockKind::Paragraph(format!("text {payload}"))),
+            },
+            Operation::AddComment {
+                id: thread,
+                object: block,
+                message: message(&format!("comment {payload}")),
+            },
+            Operation::Reply {
+                comment: thread,
+                message: message(&format!("reply {payload}")),
+            },
+            Operation::SetMetadata(Metadata {
+                title: format!("title {payload}"),
+                ..Metadata::default()
+            }),
+        ];
+        let changes = e.apply(e.document().revision, &edits, origin).unwrap();
+        activity_record(changes)
+    };
+    let record = project("短文");
+    assert_eq!(record, project("a different and longer private message"));
+    assert_eq!(
+        record.changes,
+        [
+            (ChangeKind::Add, Some(block)),
+            (ChangeKind::Comment, Some(block)),
+            (ChangeKind::Comment, Some(thread)),
+            (ChangeKind::Metadata, None),
+        ]
+    );
+}
+
 #[test]
 fn h03_sections_move_with_children_and_invalid_positions_leave_snapshot_intact() {
     let mut e = engine();
