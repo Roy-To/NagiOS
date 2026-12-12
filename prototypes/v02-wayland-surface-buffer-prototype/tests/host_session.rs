@@ -6,12 +6,13 @@ use nagi_v02_wayland_surface_buffer_prototype::{
 use smithay::{
     backend::input::KeyState,
     backend::renderer::utils::on_commit_buffer_handler,
-    delegate_compositor, delegate_seat, delegate_shm, delegate_xdg_shell,
+    delegate_compositor, delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell,
     input::{
         keyboard::{FilterResult, KeyboardHandle, Keycode, XkbConfig},
         pointer::{MotionEvent, PointerHandle},
         SeatHandler, SeatState,
     },
+    output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::wayland_server::{
         backend::ClientData,
         protocol::{wl_seat, wl_surface::WlSurface},
@@ -21,6 +22,7 @@ use smithay::{
     wayland::{
         buffer::BufferHandler,
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
+        output::OutputHandler,
         shell::xdg::{
             Configure, PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler,
             XdgShellState,
@@ -35,8 +37,8 @@ use std::{io::Write, os::fd::AsFd, os::unix::net::UnixStream, sync::mpsc, sync::
 use wayland_client::{
     delegate_noop,
     protocol::{
-        wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat as client_seat,
-        wl_shm, wl_shm_pool, wl_surface,
+        wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry,
+        wl_seat as client_seat, wl_shm, wl_shm_pool, wl_surface,
     },
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
 };
@@ -129,6 +131,8 @@ impl SeatHandler for Host {
         &mut self.seats
     }
 }
+impl OutputHandler for Host {}
+delegate_output!(Host);
 delegate_seat!(Host);
 delegate_compositor!(Host);
 delegate_xdg_shell!(Host);
@@ -154,6 +158,7 @@ struct App {
     compositor: Option<wl_compositor::WlCompositor>,
     shell: Option<xdg_wm_base::XdgWmBase>,
     windows: Vec<WindowEvents>,
+    output_events: Vec<wl_output::Event>,
     keyboard_focus: Option<wl_surface::WlSurface>,
     pointer_focus: Option<wl_surface::WlSurface>,
     keys: Vec<(u32, wl_keyboard::KeyState)>,
@@ -169,10 +174,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
         q: &QueueHandle<Self>,
     ) {
         if let wl_registry::Event::Global {
-            name, interface, ..
+            name,
+            interface,
+            version,
+            ..
         } = event
         {
             match interface.as_str() {
+                "wl_output" if version >= 2 => {
+                    let _: wl_output::WlOutput = registry.bind(name, 2, q, ());
+                }
                 "wl_shm" => app.shm = Some(registry.bind(name, 1, q, ())),
                 "wl_seat" => {
                     let _: client_seat::WlSeat = registry.bind(name, 5, q, ());
@@ -242,6 +253,23 @@ impl Dispatch<xdg_toplevel::XdgToplevel, usize> for App {
     }
 }
 
+impl Dispatch<wl_output::WlOutput, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(
+            event,
+            wl_output::Event::Scale { .. } | wl_output::Event::Done
+        ) {
+            app.output_events.push(event);
+        }
+    }
+}
 impl Dispatch<client_seat::WlSeat, ()> for App {
     fn event(
         _: &mut Self,
@@ -547,6 +575,44 @@ impl Session {
         assert_eq!(self.app.windows[index].releases, [buffer.id()]);
         buffer.destroy();
         self.exchange();
+    }
+}
+
+#[test]
+fn output_reports_initial_and_changed_scale_before_done() {
+    let mut session = connect();
+    let output = Output::new(
+        "synthetic-1".into(),
+        PhysicalProperties {
+            size: (480, 270).into(),
+            subpixel: Subpixel::Unknown,
+            make: "synthetic".into(),
+            model: "host".into(),
+        },
+    );
+    let mode = Mode {
+        size: (1920, 1080).into(),
+        refresh: 60_000,
+    };
+    output.change_current_state(Some(mode), None, Some(Scale::Integer(1)), None);
+    output.set_preferred(mode);
+    output.create_global::<Host>(&session.display.handle());
+    session.exchange(); // Discover the global and queue the v2 bind.
+    let mut check_scale = |expected: i32| {
+        session.exchange();
+        let events = std::mem::take(&mut session.app.output_events);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [wl_output::Event::Scale { factor }, wl_output::Event::Done] if *factor == expected
+            ),
+            "expected scale {expected} followed by done, got {events:?}"
+        );
+    };
+    check_scale(1);
+    for factor in [2, 1] {
+        output.change_current_state(None, None, Some(Scale::Integer(factor)), None);
+        check_scale(factor);
     }
 }
 
