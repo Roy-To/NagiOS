@@ -802,6 +802,64 @@ fn expiry_uses_injected_clock_and_excludes_and_cleans_at_the_boundary() {
 }
 
 #[test]
+fn expiry_cleanup_drains_bounded_batches_without_removing_live_records() {
+    let quota = StoreQuota {
+        max_notifications_per_profile: MAX_CLEANUP_BATCH + 2,
+        ..StoreQuota::default()
+    };
+    let (mut service, _, clock, store, _) = make_service(quota);
+    let caller = caller("A");
+    let mut publish_at = |expiry| {
+        publish(
+            &mut service,
+            "A",
+            request(
+                "app.notes",
+                public_text("title"),
+                public_text("body"),
+                Priority::Normal,
+                Some(Timestamp(expiry)),
+                None,
+                Vec::new(),
+            ),
+        )
+    };
+    let live = publish_at(111);
+    let expired: BTreeSet<_> = (0..=MAX_CLEANUP_BATCH).map(|_| publish_at(110)).collect();
+    clock.set(110);
+    let initial = store.snapshot("A").unwrap();
+
+    let first = service.cleanup_expired(&caller).unwrap().expired;
+    assert_eq!(first.len(), MAX_CLEANUP_BATCH);
+    let first: BTreeSet<_> = first.into_iter().collect();
+    assert_eq!(first.len(), MAX_CLEANUP_BATCH);
+    assert!(first.is_subset(&expired));
+    let remaining: Vec<_> = expired.difference(&first).copied().collect();
+
+    let halfway = store.snapshot("A").unwrap();
+    assert_eq!(halfway.generation(), initial.generation() + 1);
+    assert_eq!(
+        halfway
+            .records()
+            .iter()
+            .map(|record| record.id())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([live, remaining[0]])
+    );
+
+    assert_eq!(service.cleanup_expired(&caller).unwrap().expired, remaining);
+    let drained = store.snapshot("A").unwrap();
+    assert_eq!(drained.generation(), halfway.generation() + 1);
+    assert_eq!(drained.records().len(), 1);
+    assert_eq!(drained.records()[0].id(), live);
+
+    let attempts = store.commit_attempts.get();
+    assert!(service.cleanup_expired(&caller).unwrap().expired.is_empty());
+    assert_eq!(store.commit_attempts.get(), attempts);
+    assert_eq!(store.snapshot("A").unwrap(), drained);
+}
+
+#[test]
 fn publish_evicts_expired_items_before_considering_read_or_unread_capacity() {
     let quota = StoreQuota {
         max_notifications_per_profile: 1,
