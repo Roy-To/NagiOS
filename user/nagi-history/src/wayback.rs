@@ -2769,6 +2769,16 @@ pub mod sandbox {
             ids: &[ObjectId],
             current: &[CurrentObjectRevision],
         ) -> RestorePlan {
+            try_build_plan(checkpoint, activity, mode, ids, current).unwrap()
+        }
+
+        fn try_build_plan(
+            checkpoint: &CheckpointRecord,
+            activity: &mut ActivityLedger,
+            mode: RestoreMode,
+            ids: &[ObjectId],
+            current: &[CurrentObjectRevision],
+        ) -> Result<RestorePlan, RestoreError> {
             prepare_restore_plan(
                 RestorePlanRequest {
                     id: RestorePlanId(5),
@@ -2786,7 +2796,57 @@ pub mod sandbox {
                 },
                 activity,
             )
-            .unwrap()
+        }
+
+        #[test]
+        fn restore_selection_limits_reject_invalid_plans_without_recording_a_preview() {
+            let ids: [ObjectId; MAX_RESTORE_ITEMS + 1] =
+                core::array::from_fn(|i| ObjectId(i as u64 + 1));
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            let mut store = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let captured = &ids[..MAX_RESTORE_ITEMS];
+            for &id in captured {
+                sandbox
+                    .register_object(id, RevisionId(1), b"saved")
+                    .unwrap();
+            }
+            let id = add_checkpoint(&mut sandbox, &mut store, &mut activity, captured, false, 1);
+            let checkpoint = store.get(id).unwrap();
+            let missing = ids[MAX_RESTORE_ITEMS];
+            for (mode, limit) in [
+                (RestoreMode::InPlace, MAX_RESTORE_ITEMS),
+                (RestoreMode::AsCopy, crate::activity::MAX_ACTIVITY_OBJECTS),
+            ] {
+                let before = activity.len();
+                for (selection, error) in [
+                    (&ids[..0], RestoreError::EmptySelection),
+                    (
+                        &[ids[0], ids[1], ids[0]][..],
+                        RestoreError::DuplicatePlanObject,
+                    ),
+                    (&[ids[0], missing][..], RestoreError::ObjectNotInCheckpoint),
+                    (&ids[..=limit], RestoreError::TooManyItems),
+                ] {
+                    assert_eq!(
+                        try_build_plan(checkpoint, &mut activity, mode, selection, &[]),
+                        Err(error),
+                        "{mode:?} {selection:?}"
+                    );
+                    assert_eq!(activity.len(), before);
+                }
+
+                let plan = build_plan(checkpoint, &mut activity, mode, &ids[..limit], &[]);
+                assert_eq!(activity.len(), before + 1);
+                assert_eq!(plan.item_count(), limit);
+                assert!(plan
+                    .items()
+                    .map(RestoreItem::object_id)
+                    .eq(ids[..limit].iter().copied()));
+                let event = activity.get(plan.plan_event_id()).unwrap();
+                assert_eq!(event.action(), ActionKind::RestorePlanned);
+                assert_eq!(event.checkpoint_before(), Some(id));
+            }
         }
 
         #[test]
