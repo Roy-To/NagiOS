@@ -824,6 +824,30 @@ mod tests {
 
     #[test]
     fn owner_channel_rejects_oversized_request_and_reply_headers_before_body_read() {
+        let request = Request::List {
+            include_deleted: false,
+        };
+        let frame = encode_message(&request, MAX_REQUEST).unwrap();
+        assert!(matches!(
+            read_request(&mut frame.as_slice()).unwrap(),
+            Request::List {
+                include_deleted: false
+            }
+        ));
+        for end in 0..frame.len() {
+            assert_eq!(
+                read_request(&mut &frame[..end]).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof,
+                "prefix length {end}"
+            );
+        }
+        let wrong_type = serde_json::json!({"operation": "list", "include_deleted": "false"});
+        let frame = encode_message(&wrong_type, MAX_REQUEST).unwrap();
+        assert_eq!(
+            read_request(&mut frame.as_slice()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
         let request_header = ((MAX_REQUEST - 3) as u32).to_be_bytes();
         let mut request_header = &request_header[..];
         assert_eq!(
