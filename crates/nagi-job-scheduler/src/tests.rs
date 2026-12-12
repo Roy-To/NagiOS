@@ -1165,6 +1165,49 @@ fn idempotency_deduplication_is_atomic_and_scoped() {
 }
 
 #[test]
+fn deduplication_isolates_profiles_providers_handlers_and_versions() {
+    let harness = harness(SchedulerConfig::default());
+    let principal = PrincipalRef::new("user.alice").unwrap();
+    let mut requests = Vec::new();
+    // Change one part of the scope at a time, keeping the principal fixed.
+    for (profile, provider, name, version, key) in [
+        (Some("work"), "local", "index", 1, "request-a"),
+        (Some("home"), "local", "index", 1, "request-a"),
+        (None, "local", "index", 1, "request-a"),
+        (Some("work"), "other", "index", 1, "request-a"),
+        (Some("work"), "local", "sync", 1, "request-a"),
+        (Some("work"), "local", "index", 2, "request-a"),
+        (Some("work"), "local", "index", 1, "request-b"),
+    ] {
+        let owner = CallerRef::from_authenticated_adapter(
+            principal.clone(),
+            profile.map(|value| OwnerProfileRef::new(value).unwrap()),
+        );
+        let handler = HandlerRef::new(
+            OpaqueRef::new(provider).unwrap(),
+            OpaqueRef::new(name).unwrap(),
+            version,
+        )
+        .unwrap();
+        let request =
+            JobRequest::new(handler).with_idempotency_key(IdempotencyKey::new(key).unwrap());
+        let first = harness.scheduler.enqueue(&owner, request.clone()).unwrap();
+        assert!(!first.deduplicated, "unexpected match for {request:?}");
+        assert_eq!(first.record.owner().profile(), owner.profile());
+        assert_eq!(first.record.handler(), request.handler());
+        requests.push((owner, request, first.record));
+    }
+
+    // Replay only after all scopes coexist, so overwriting a mapping is observable.
+    for (owner, request, original) in &requests {
+        let replay = harness.scheduler.enqueue(owner, request.clone()).unwrap();
+        assert!(replay.deduplicated);
+        assert_eq!(&replay.record, original);
+    }
+    assert_eq!(harness.store.list().unwrap().len(), requests.len());
+}
+
+#[test]
 fn reconstructed_scheduler_allocates_a_new_job_id_from_existing_records() {
     let harness = harness(SchedulerConfig::default());
     let alice = caller("user.alice");
