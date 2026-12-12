@@ -445,41 +445,54 @@ fn h07_comments_reply_resolve_and_deleted_anchor_preservation() {
 fn h06_track_changes_preview_accept_reject_and_stale_review() {
     let mut e = engine();
     paragraph(&mut e, 3, "a");
-    let operation = Operation::ReplaceText {
-        object: ObjectId(3),
-        range: 0..1,
-        text: "提案".into(),
-    };
+    let operations = vec![
+        Operation::ReplaceText {
+            object: ObjectId(3),
+            range: 0..1,
+            text: "提案".into(),
+        },
+        Operation::ApplyStyle {
+            object: ObjectId(3),
+            style: "Quote".into(),
+        },
+    ];
     edit(
         &mut e,
         Operation::Suggest {
             id: ObjectId(4),
-            operations: vec![operation.clone()],
+            operations: operations.clone(),
         },
     );
     assert_eq!(
         e.document().block(ObjectId(3)).unwrap().kind.text(),
         Some("a")
     );
-    assert_eq!(
-        e.preview_suggestion(ObjectId(4))
-            .unwrap()
-            .block(ObjectId(3))
-            .unwrap()
-            .kind
-            .text(),
-        Some("提案")
-    );
-    edit(
-        &mut e,
-        Operation::Accept {
-            change: ObjectId(4),
-        },
-    );
-    assert_eq!(
-        e.document().block(ObjectId(3)).unwrap().kind.text(),
-        Some("提案")
-    );
+    let preview = e.preview_suggestion(ObjectId(4)).unwrap();
+    let full = e
+        .preview(e.document().revision, &operations, &provenance())
+        .unwrap();
+    assert_eq!(preview, full.document);
+    let proposed = preview.block(ObjectId(3)).unwrap();
+    assert_eq!(proposed.kind.text(), Some("提案"));
+    assert_eq!(proposed.style, "Quote");
+    let edits = full.changes.unwrap().changes;
+    assert_eq!(edits.len(), 2);
+    assert_eq!(edits[0].operation, operations[0]);
+    assert_eq!(edits[1].operation, operations[1]);
+    let accepted = &e
+        .apply(
+            e.document().revision,
+            &[Operation::Accept {
+                change: ObjectId(4),
+            }],
+            provenance(),
+        )
+        .unwrap()
+        .changes;
+    assert_eq!(accepted.len(), 3);
+    assert_eq!(accepted[..2], edits);
+    assert_eq!(accepted[2].kind, ChangeKind::Review);
+    assert_eq!(e.document().block(ObjectId(3)), Some(proposed));
     assert_eq!(
         e.document().tracked_changes[0].status,
         ReviewStatus::Accepted
