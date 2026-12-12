@@ -6,12 +6,15 @@ use smithay::{
         data_device::{
             ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
         },
-        SelectionHandler,
+        SelectionHandler, SelectionTarget,
     },
 };
 use std::{
     io::{Read, Write},
-    os::{fd::AsFd, unix::net::UnixStream},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
 };
 use wayland_client::{
     delegate_noop, event_created_child,
@@ -22,8 +25,24 @@ use wayland_client::{
 const MIME: &str = "text/plain;charset=utf-8";
 const TEXT: &str = "synthetic · 合成\n";
 
+#[path = "clipboard/compositor.rs"]
+mod compositor;
+
 impl SelectionHandler for Host {
-    type SelectionUserData = ();
+    type SelectionUserData = String;
+
+    fn send_selection(
+        &mut self,
+        target: SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+        _: smithay::input::Seat<Self>,
+        text: &Self::SelectionUserData,
+    ) {
+        assert_eq!(target, SelectionTarget::Clipboard);
+        assert_eq!(mime_type, MIME);
+        UnixStream::from(fd).write_all(text.as_bytes()).unwrap();
+    }
 }
 impl ClientDndGrabHandler for Host {}
 impl ServerDndGrabHandler for Host {}
