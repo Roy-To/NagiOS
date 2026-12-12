@@ -804,6 +804,35 @@ mod tests {
     }
 
     #[test]
+    fn not_propagates_validation_exhaustion_instead_of_accepting_the_value() {
+        let schema = StructuredOutputSchema::parse_json(
+            br#"{"type":"array","items":{"type":"array","items":{"not":{"const":1}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            schema.validate_json(b"[[1]]"),
+            Err(StructuredOutputError::OutputRejected)
+        );
+
+        // One root, 15 rows and two checks per scalar (not and const).
+        let mut rows = vec![vec![0; 136]; 15];
+        let checks = 1 + rows.iter().map(|row| 1 + 2 * row.len()).sum::<usize>();
+        assert_eq!(checks, super::MAX_OUTPUT_NODES);
+        assert_eq!(
+            schema.validate_json(&serde_json::to_vec(&rows).unwrap()),
+            Ok(())
+        );
+
+        // The extra row shifts the last const check past the limit. The JSON
+        // tree itself still has only 2,057 nodes, well within the input bound.
+        rows.insert(0, vec![]);
+        assert_eq!(
+            schema.validate_json(&serde_json::to_vec(&rows).unwrap()),
+            Err(StructuredOutputError::ComplexityLimit)
+        );
+    }
+
+    #[test]
     fn pattern_schemas_reject_non_string_type_unions() {
         assert_eq!(
             StructuredOutputSchema::parse_json(
