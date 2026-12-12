@@ -157,15 +157,16 @@ struct WindowEvents {
 }
 
 #[derive(Debug, PartialEq)]
-enum KeyboardFocus {
-    Enter(u32, wl_surface::WlSurface),
+enum KeyboardEvent {
+    Enter(u32, wl_surface::WlSurface, Vec<u8>),
     Leave(u32, wl_surface::WlSurface),
+    Key(u32, u32, wl_keyboard::KeyState),
 }
 
 #[derive(Default)]
 struct App {
     clipboard: clipboard::Clipboard,
-    focus_events: Vec<KeyboardFocus>,
+    keyboard_events: Vec<KeyboardEvent>,
     shm: Option<wl_shm::WlShm>,
     compositor: Option<wl_compositor::WlCompositor>,
     shell: Option<xdg_wm_base::XdgWmBase>,
@@ -173,7 +174,6 @@ struct App {
     output_events: Vec<(ObjectId, wl_output::Event)>,
     keyboard_focus: Option<wl_surface::WlSurface>,
     pointer_focus: Option<wl_surface::WlSurface>,
-    keys: Vec<(u32, wl_keyboard::KeyState)>,
     motion: Option<(f64, f64)>,
 }
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
@@ -315,19 +315,28 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
     ) {
         match event {
             wl_keyboard::Event::Enter {
-                serial, surface, ..
+                serial,
+                surface,
+                keys,
             } => {
-                app.focus_events
-                    .push(KeyboardFocus::Enter(serial, surface.clone()));
+                app.keyboard_events
+                    .push(KeyboardEvent::Enter(serial, surface.clone(), keys));
                 assert!(app.keyboard_focus.replace(surface).is_none());
             }
             wl_keyboard::Event::Leave { serial, surface } => {
                 assert_eq!(app.keyboard_focus.take().as_ref(), Some(&surface));
-                app.focus_events.push(KeyboardFocus::Leave(serial, surface));
+                app.keyboard_events
+                    .push(KeyboardEvent::Leave(serial, surface));
             }
-            wl_keyboard::Event::Key { key, state, .. } => {
+            wl_keyboard::Event::Key {
+                serial, key, state, ..
+            } => {
                 assert!(app.keyboard_focus.is_some());
-                app.keys.push((key, state.into_result().unwrap()));
+                app.keyboard_events.push(KeyboardEvent::Key(
+                    serial,
+                    key,
+                    state.into_result().unwrap(),
+                ));
             }
             _ => {}
         }
@@ -539,6 +548,18 @@ impl Session {
         buffer
     }
 
+    fn key(&mut self, key: u32, state: KeyState, serial: u32) {
+        // Smithay takes XKB codes and sends evdev codes over wl_keyboard.
+        self.keyboard.input(
+            &mut self.host,
+            Keycode::new(key + 8),
+            state,
+            serial.into(),
+            serial,
+            |_, _, _| FilterResult::<()>::Forward,
+        );
+    }
+
     fn focus(&mut self, window: Option<&Window>, serial: u32) {
         let target = window.map(|w| w.target.clone());
         let location = if window.is_some() {
@@ -685,17 +706,8 @@ fn host_window_lifecycle() {
     session
         .keyboard
         .set_focus(&mut session.host, Some(target.clone()), 1.into());
-    // Smithay takes XKB codes and sends evdev codes over wl_keyboard.
-    for (serial, state) in [(2u32, KeyState::Pressed), (3, KeyState::Released)] {
-        session.keyboard.input(
-            &mut session.host,
-            Keycode::new(30 + 8),
-            state,
-            serial.into(),
-            serial,
-            |_, _, _| FilterResult::<()>::Forward,
-        );
-    }
+    session.key(30, KeyState::Pressed, 2);
+    session.key(30, KeyState::Released, 3);
     for (serial, x) in [(4u32, 0.5), (5, 1.5)] {
         session.pointer.motion(
             &mut session.host,
@@ -711,10 +723,11 @@ fn host_window_lifecycle() {
     session.exchange();
     session.assert_focus(Some(&window));
     assert_eq!(
-        session.app.keys,
+        session.app.keyboard_events,
         [
-            (30, wl_keyboard::KeyState::Pressed),
-            (30, wl_keyboard::KeyState::Released)
+            KeyboardEvent::Enter(1, window.surface.clone(), vec![]),
+            KeyboardEvent::Key(2, 30, wl_keyboard::KeyState::Pressed),
+            KeyboardEvent::Key(3, 30, wl_keyboard::KeyState::Released)
         ]
     );
     assert_eq!(session.app.motion, Some((1.5, 0.5)));
@@ -838,7 +851,7 @@ fn two_windows_switch_focus_and_close_independently() {
 
 #[test]
 fn keyboard_focus_moves_without_moving_the_pointer() {
-    use KeyboardFocus::{Enter, Leave};
+    use KeyboardEvent::{Enter, Leave};
 
     let mut session = connect();
     let first = session.open();
@@ -867,13 +880,13 @@ fn keyboard_focus_moves_without_moving_the_pointer() {
         assert_eq!(session.app.pointer_focus.as_ref(), Some(&first.surface));
     }
     assert_eq!(
-        session.app.focus_events,
+        session.app.keyboard_events,
         [
-            Enter(1, first.surface.clone()),
+            Enter(1, first.surface.clone(), vec![]),
             Leave(3, first.surface.clone()),
-            Enter(3, second.surface.clone()),
+            Enter(3, second.surface.clone(), vec![]),
             Leave(5, second.surface.clone()),
-            Enter(5, first.surface.clone()),
+            Enter(5, first.surface.clone(), vec![]),
             Leave(6, first.surface.clone()),
         ]
     );
@@ -881,6 +894,46 @@ fn keyboard_focus_moves_without_moving_the_pointer() {
     session.close_and_detach(&first);
     session.destroy(first, a);
     session.close_and_detach(&second);
+    session.destroy(second, b);
+}
+
+#[test]
+fn keyboard_focus_transfers_held_keys_on_enter_without_replaying_the_press() {
+    use KeyboardEvent::{Enter, Key, Leave};
+
+    let mut session = connect();
+    let first = session.open();
+    let a = session.map(&first);
+    let second = session.open();
+    let b = session.map(&second);
+
+    session.focus(Some(&first), 1);
+    session.key(30, KeyState::Pressed, 3);
+    session.focus(Some(&second), 4);
+    session.key(30, KeyState::Released, 6);
+    session.focus(Some(&first), 7);
+    session.focus(None, 9);
+    // No surface should receive keys after the last leave.
+    session.key(30, KeyState::Pressed, 11);
+    session.key(30, KeyState::Released, 12);
+    session.exchange();
+
+    // Key events have no surface argument. Their position relative to
+    // leave/enter determines which surface receives each transition.
+    assert_eq!(
+        session.app.keyboard_events,
+        [
+            Enter(1, first.surface.clone(), vec![]),
+            Key(3, 30, wl_keyboard::KeyState::Pressed),
+            Leave(4, first.surface.clone()),
+            Enter(4, second.surface.clone(), 30u32.to_ne_bytes().to_vec()),
+            Key(6, 30, wl_keyboard::KeyState::Released),
+            Leave(7, second.surface.clone()),
+            Enter(7, first.surface.clone(), vec![]),
+            Leave(9, first.surface.clone()),
+        ]
+    );
+    session.destroy(first, a);
     session.destroy(second, b);
 }
 
