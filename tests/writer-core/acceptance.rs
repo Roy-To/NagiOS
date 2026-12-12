@@ -1126,6 +1126,87 @@ fn h09_plaintext_whitespace_structure_loss_is_reported() {
     assert_eq!(plain.text, "first\n\nsecond");
 }
 #[test]
+fn h10_near_limit_split_is_atomic_and_can_be_reversed_after_reopen() {
+    let prefix = "日🌊".repeat(74_880);
+    let suffix = "A日本".repeat(74_880);
+    let text = format!("{prefix}{suffix}");
+    let original_id = ObjectId(3);
+    let split_id = ObjectId(4);
+    let mut e = engine();
+    paragraph(&mut e, original_id.0, &text);
+    let original = e.document().clone();
+    let history_len = e.history().len();
+
+    let trim = Operation::ReplaceText {
+        object: original_id,
+        range: prefix.len()..text.len(),
+        text: String::new(),
+    };
+    let insert_suffix = |text| Operation::InsertBlock {
+        section: ObjectId(2),
+        index: 1,
+        block: Block::new(split_id, BlockKind::Paragraph(text)),
+    };
+    let oversized = format!("{suffix}{}", "x".repeat(512));
+    assert_eq!(
+        e.apply(
+            original.revision,
+            &[trim.clone(), insert_suffix(oversized)],
+            provenance(),
+        ),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(e.document(), &original);
+    assert_eq!(e.history().len(), history_len);
+
+    let change = e
+        .apply(
+            original.revision,
+            &[trim, insert_suffix(suffix.clone())],
+            provenance(),
+        )
+        .unwrap();
+    assert_eq!(change.from, original.revision);
+    assert_eq!(change.to, RevisionId(original.revision.0 + 1));
+    assert_eq!(change.changes.len(), 2);
+    assert_eq!(e.history().len(), history_len + 1);
+    assert_eq!(e.history()[history_len - 1].document, original);
+
+    let split = e.document().clone();
+    let blocks = &split.sections[0].blocks;
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].id, original_id);
+    assert_eq!(blocks[0].kind.text(), Some(prefix.as_str()));
+    assert_eq!(blocks[1].id, split_id);
+    assert_eq!(blocks[1].kind.text(), Some(suffix.as_str()));
+    let mut reopened = Engine::open(split.clone(), Limits::default()).unwrap();
+    assert_eq!(reopened.document(), &split);
+    reopened
+        .apply(
+            split.revision,
+            &[
+                Operation::DeleteObject { object: split_id },
+                Operation::ReplaceText {
+                    object: original_id,
+                    range: prefix.len()..prefix.len(),
+                    text: suffix,
+                },
+            ],
+            provenance(),
+        )
+        .unwrap();
+    assert_eq!(
+        reopened.document().revision,
+        RevisionId(split.revision.0 + 1)
+    );
+    assert_eq!(
+        reopened.document().sections[0].blocks,
+        original.sections[0].blocks
+    );
+    assert_eq!(reopened.history()[0].document, split);
+}
+
+#[test]
 fn h10_every_utf8_boundary_is_checked_against_scalar_positions() {
     let text = "日A🌊e\u{301}";
     for start in 0..=text.len() + 1 {
