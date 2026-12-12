@@ -2398,42 +2398,36 @@ fn dependency_result(record: &JobRecord, records: &HashMap<JobId, JobRecord>) ->
 }
 
 fn has_dependency_cycle(records: &[JobRecord]) -> bool {
-    let ids = records
-        .iter()
-        .map(|record| record.id().clone())
-        .collect::<std::collections::HashSet<_>>();
-    if ids.len() != records.len() {
-        return true;
-    }
-    let mut remaining = HashMap::<JobId, usize>::new();
-    let mut dependents = HashMap::<JobId, Vec<JobId>>::new();
-    for record in records {
-        let prerequisites = record
-            .dependencies()
-            .iter()
-            .filter(|dependency| ids.contains(dependency.prerequisite()))
-            .collect::<Vec<_>>();
-        remaining.insert(record.id().clone(), prerequisites.len());
-        for dependency in prerequisites {
-            dependents
-                .entry(dependency.prerequisite().clone())
-                .or_default()
-                .push(record.id().clone());
+    let mut indices = HashMap::with_capacity(records.len());
+    for (index, record) in records.iter().enumerate() {
+        if indices.insert(record.id(), index).is_some() {
+            return true;
         }
     }
-    let mut ready = std::collections::VecDeque::from_iter(
-        remaining
-            .iter()
-            .filter_map(|(id, count)| (*count == 0).then_some(id.clone())),
-    );
+
+    let mut remaining = vec![0usize; records.len()];
+    let mut dependents = vec![Vec::new(); records.len()];
+    let mut ready = VecDeque::new();
+    for (index, record) in records.iter().enumerate() {
+        for dependency in record.dependencies() {
+            // Only edges within this snapshot can form a cycle.
+            if let Some(&prerequisite) = indices.get(dependency.prerequisite()) {
+                remaining[index] += 1;
+                dependents[prerequisite].push(index);
+            }
+        }
+        if remaining[index] == 0 {
+            ready.push_back(index);
+        }
+    }
+
     let mut removed = 0usize;
     while let Some(prerequisite) = ready.pop_front() {
         removed += 1;
-        for dependent in dependents.get(&prerequisite).into_iter().flatten() {
-            let count = remaining.get_mut(dependent).expect("known dependent node");
-            *count -= 1;
-            if *count == 0 {
-                ready.push_back(dependent.clone());
+        for &dependent in &dependents[prerequisite] {
+            remaining[dependent] -= 1;
+            if remaining[dependent] == 0 {
+                ready.push_back(dependent);
             }
         }
     }
