@@ -883,3 +883,39 @@ fn same_client_reopens_after_destroying_its_last_window() {
         session.assert_focus(None);
     }
 }
+
+#[test]
+fn rejected_import_hooks_leave_the_registration_available_to_the_owner() {
+    let mut session = connect();
+    let window = session.open();
+    let target = &window.target;
+    let owner = SurfaceOwnerBinding::new("session-host-fixture", 41, 7, 3, 5).unwrap();
+    let stale = SurfaceOwnerBinding::new("session-host-fixture", 41, 6, 3, 5).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let register = |binding| {
+        let tx = tx.clone();
+        register_wl_surface_commit_hook::<Host, _>(target, binding, move |result| {
+            tx.send(result).unwrap();
+        })
+    };
+
+    assert!(matches!(
+        register(owner.clone()),
+        Err(SurfaceBufferError::SurfaceSlotNotAttached)
+    ));
+    let slot = attach_to_wl_surface(target, owner.clone(), 2, 2).unwrap();
+    assert!(matches!(
+        register(stale),
+        Err(SurfaceBufferError::UnauthorizedOwner)
+    ));
+
+    let hook = register(owner).unwrap();
+    let buffer = session.map(&window);
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [Ok(SurfaceCommitOutcome::Imported)]
+    );
+    assert_eq!(slot.lock().unwrap().front_buffer().unwrap().frame_id, 1);
+    remove_post_commit_hook(target, hook);
+    session.destroy(window, buffer);
+}
