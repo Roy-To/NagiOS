@@ -1886,6 +1886,47 @@ fn failed_expiry_cleanup_retries_atomically_and_emits_success_once() {
 }
 
 #[test]
+fn cleanup_batches_expired_ids_without_dropping_live_records() {
+    let quota = StoreQuota {
+        max_notifications_per_profile: MAX_CLEANUP_BATCH + 2,
+        ..StoreQuota::default()
+    };
+    let (mut service, _, clock, store, _) = make_service(quota);
+    let mut publish_until = |deadline| {
+        let note = request(
+            "app.notes",
+            public_text("title"),
+            public_text("body"),
+            Priority::Normal,
+            Some(Timestamp(deadline)),
+            None,
+            Vec::new(),
+        );
+        publish(&mut service, "A", note)
+    };
+    // The live record must not consume a slot in the first cleanup batch.
+    let mut expired = vec![publish_until(110)];
+    let live = publish_until(111);
+    expired.extend((0..MAX_CLEANUP_BATCH).map(|_| publish_until(110)));
+    let attempts = store.commit_attempts.get();
+    clock.set(110);
+
+    let caller = caller("A");
+    let (first, rest) = expired.split_at(MAX_CLEANUP_BATCH);
+    assert_eq!(service.cleanup_expired(&caller).unwrap().expired, first);
+    let pending = store.snapshot("A").unwrap();
+    let ids: Vec<_> = pending.records().iter().map(|record| record.id()).collect();
+    assert_eq!(ids, [live, rest[0]]);
+
+    assert_eq!(service.cleanup_expired(&caller).unwrap().expired, rest);
+    assert!(service.cleanup_expired(&caller).unwrap().expired.is_empty());
+    assert_eq!(store.commit_attempts.get(), attempts + 2);
+    let final_snapshot = store.snapshot("A").unwrap();
+    assert_eq!(final_snapshot.records().len(), 1);
+    assert_eq!(final_snapshot.records()[0].id(), live);
+}
+
+#[test]
 fn dismissed_record_retries_do_not_commit_emit_or_reactivate_actions() {
     let (mut service, shared, _, store, diagnostics) = make_service(StoreQuota::default());
     let action_id = ActionId::new("notes.open").unwrap();
