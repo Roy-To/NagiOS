@@ -861,6 +861,14 @@ fn profiles_are_isolated_for_query_update_and_action() {
     );
     assert!(query_active(&mut service, "profile.b").is_empty());
     assert_eq!(
+        service.ui_view(&caller("profile.b"), id, &locale()),
+        Err(NotificationError::NotFound)
+    );
+    assert_eq!(
+        service.export(&caller("profile.b"), id),
+        Err(NotificationError::NotFound)
+    );
+    assert_eq!(
         service.dismiss(&caller("profile.b"), id),
         Err(NotificationError::NotFound)
     );
@@ -1234,7 +1242,18 @@ fn denied_capability_fails_closed_for_publish_list_read_and_dismiss() {
         .denied
         .push(NotificationOperation::Read);
     assert!(query_active(&mut service, "A").is_empty());
+    assert_eq!(
+        service.ui_view(&caller("A"), id, &locale()),
+        Err(NotificationError::PermissionDenied)
+    );
+    shared.0.borrow_mut().denied = vec![NotificationOperation::Export];
+    assert_eq!(service.ui_view(&caller("A"), id, &locale()).unwrap().id, id);
+    assert_eq!(
+        service.export(&caller("A"), id),
+        Err(NotificationError::PermissionDenied)
+    );
     shared.0.borrow_mut().denied.clear();
+    assert_eq!(service.export(&caller("A"), id).unwrap().id, id);
     shared
         .0
         .borrow_mut()
