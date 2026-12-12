@@ -595,6 +595,57 @@ impl Session {
 }
 
 #[test]
+fn padded_shm_rows_respect_offset_and_the_advertised_alpha_format() {
+    let mut session = connect();
+    for (format, alpha) in [
+        (wl_shm::Format::Argb8888, [0x40, 0x80, 0xc0, 0xff]),
+        (wl_shm::Format::Xrgb8888, [0xff; 4]),
+    ] {
+        let window = session.open();
+        let owner = SurfaceOwnerBinding::new("session-host-fixture", 41, 7, 3, 5).unwrap();
+        let slot = attach_to_wl_surface(&window.target, owner.clone(), 2, 2).unwrap();
+        let hook = register_wl_surface_commit_hook::<Host, _>(&window.target, owner, |result| {
+            assert_eq!(result.unwrap(), SurfaceCommitOutcome::Imported);
+        })
+        .unwrap();
+
+        // One prefix word and one padding word per row, all outside the image.
+        let words = [
+            0xdeadbeefu32,
+            0x40112233,
+            0x80445566,
+            0xdeadbeef,
+            0xc0778899,
+            0xffaabbcc,
+            0xdeadbeef,
+        ];
+        let mut file = tempfile::tempfile().unwrap();
+        let bytes = words.map(u32::to_ne_bytes);
+        file.write_all(bytes.as_flattened()).unwrap();
+        let q = session.queue.handle();
+        let shm = session.app.shm.as_ref().unwrap();
+        let pool = shm.create_pool(file.as_fd(), bytes.as_flattened().len() as i32, &q, ());
+        let buffer = pool.create_buffer(4, 2, 2, 12, format, &q, window.index);
+        pool.destroy();
+        window.surface.attach(Some(&buffer), 0, 0);
+        window.surface.damage(0, 0, 2, 2);
+        window.surface.commit();
+        session.exchange();
+
+        assert_eq!(
+            &*slot.lock().unwrap().front_buffer().unwrap().pixels,
+            &[
+                0x11, 0x22, 0x33, alpha[0], 0x44, 0x55, 0x66, alpha[1], 0x77, 0x88, 0x99, alpha[2],
+                0xaa, 0xbb, 0xcc, alpha[3],
+            ],
+            "{format:?}"
+        );
+        remove_post_commit_hook(&window.target, hook);
+        session.destroy(window, buffer);
+    }
+}
+
+#[test]
 fn output_reports_initial_and_changed_scale_before_done() {
     let mut session = connect();
     let output = Output::new(
