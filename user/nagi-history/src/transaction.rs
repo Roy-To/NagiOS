@@ -333,9 +333,23 @@ pub mod sandbox {
         #[test]
         fn undo_success_applies_inverse_and_records_causal_transaction_activity() {
             let mut activity = ActivityLedger::new();
-            let source = reversible_event(&mut activity, 2);
-            let plan = plan_undo(activity.get(source).unwrap(), UndoPlanId(1)).unwrap();
             let mut sandbox = InMemoryUndoSandbox::new();
+            let (source, result) = apply_undo(&mut activity, &mut sandbox, UndoPlanId(1));
+            assert_eq!(sandbox.current_revision(ObjectId(7)), Some(RevisionId(1)));
+            let event = activity.get(result.event_id()).unwrap();
+            assert_eq!(event.action(), ActionKind::UndoApplied);
+            assert_eq!(event.causal_parent(), Some(CausalParent(source)));
+            assert_eq!(event.transaction_id(), Some(TransactionId(9)));
+            assert_eq!(event.correlation_id(), Some(CorrelationId(10)));
+        }
+
+        fn apply_undo(
+            activity: &mut ActivityLedger,
+            sandbox: &mut InMemoryUndoSandbox,
+            id: UndoPlanId,
+        ) -> (EventId, UndoOutcome) {
+            let source = reversible_event(activity, 2);
+            let plan = plan_undo(activity.get(source).unwrap(), id).unwrap();
             sandbox.insert(ObjectId(7), RevisionId(2)).unwrap();
             let result = execute_undo(
                 plan.confirm(true).unwrap(),
@@ -343,17 +357,12 @@ pub mod sandbox {
                 DIRECT,
                 time(2),
                 &Allow,
-                &mut sandbox,
-                &mut activity,
+                sandbox,
+                activity,
             )
             .unwrap();
             assert_eq!(result.result(), EventResult::Succeeded);
-            assert_eq!(sandbox.current_revision(ObjectId(7)), Some(RevisionId(1)));
-            let event = activity.get(result.event_id()).unwrap();
-            assert_eq!(event.action(), ActionKind::UndoApplied);
-            assert_eq!(event.causal_parent(), Some(CausalParent(source)));
-            assert_eq!(event.transaction_id(), Some(TransactionId(9)));
-            assert_eq!(event.correlation_id(), Some(CorrelationId(10)));
+            (source, result)
         }
 
         #[test]
@@ -437,26 +446,20 @@ pub mod sandbox {
         #[test]
         fn undo_query_can_find_original_and_inverse_in_one_transaction() {
             let mut activity = ActivityLedger::new();
-            let source = reversible_event(&mut activity, 2);
-            let plan = plan_undo(activity.get(source).unwrap(), UndoPlanId(6)).unwrap();
+            // A different transaction shares the same correlation ID and timestamp.
+            activity
+                .append(
+                    ActivityDraft::new(time(1), USER, CONTEXT, ActionKind::ObjectChanged)
+                        .with_transaction(TransactionId(8))
+                        .with_correlation(CorrelationId(10)),
+                )
+                .unwrap();
             let mut sandbox = InMemoryUndoSandbox::new();
-            sandbox.insert(ObjectId(7), RevisionId(2)).unwrap();
-            execute_undo(
-                plan.confirm(true).unwrap(),
-                USER,
-                DIRECT,
-                time(2),
-                &Allow,
-                &mut sandbox,
-                &mut activity,
-            )
-            .unwrap();
-            assert_eq!(
-                activity
-                    .query(ActivityQuery::default().transaction(TransactionId(9)))
-                    .count(),
-                2
-            );
+            let (source, result) = apply_undo(&mut activity, &mut sandbox, UndoPlanId(6));
+            assert!(activity
+                .query(ActivityQuery::default().transaction(TransactionId(9)))
+                .map(ActivityEvent::id)
+                .eq([source, result.event_id()]));
         }
     }
 }
