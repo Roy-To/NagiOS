@@ -508,23 +508,40 @@ fn parser_malformed_corpus_on_small_stack() {
     std::thread::Builder::new()
         .stack_size(512 * 1024)
         .spawn(|| {
-            for f in [
-                "",
-                "=",
-                "=1+",
-                "=SUM(,)",
-                "=A1:",
-                "='broken!A1",
-                "=\"unclosed",
-                "=1..2",
-                "=XFE1",
-                "=A1048577",
-                "=A1:B0",
-                "=SUM(A2:A1)",
-                "=IF(TRUE,1,2))",
+            use CellError::{InvalidReference, InvalidSyntax, NameError, NumericError};
+
+            let (mut w, sheet, _) = fixture();
+            let [input, formula] = ["A1", "B1"].map(|a| key(sheet, a));
+            w.set_value(input, CellValue::Number(2.)).unwrap();
+            w.set_formula(formula, "=A1+1").unwrap();
+            let original = w.cell(formula).unwrap().input().clone();
+            for (f, error) in [
+                ("", InvalidSyntax),
+                ("=", InvalidSyntax),
+                ("=1+", InvalidSyntax),
+                ("=SUM(,)", InvalidSyntax),
+                ("=A1:", InvalidReference),
+                ("='broken!A1", InvalidSyntax),
+                ("=\"unclosed", InvalidSyntax),
+                ("=1..2", InvalidSyntax),
+                ("=XFE1", InvalidReference),
+                ("=A1048577", InvalidReference),
+                ("=A1:B0", InvalidReference),
+                ("=SUM(A2:A1)", InvalidReference),
+                ("=IF(TRUE,1,2))", InvalidSyntax),
+                ("=1e309", NumericError),
+                ("=UNKNOWN(A1)", NameError),
             ] {
-                assert!(parse_formula(f).is_err(), "{f}");
+                assert_eq!(parse_formula(f).unwrap_err(), error, "{f:?}");
+                assert_eq!(w.set_formula(formula, f), Err(error), "{f:?}");
+                assert_eq!(w.cell(formula).unwrap().input(), &original, "{f:?}");
+                assert_eq!(w.get_cell(formula), Ok(&CellValue::Number(3.)), "{f:?}");
+                assert!(w.dependencies(formula).eq([input]), "{f:?}");
             }
+            let edit = w.set_value(input, CellValue::Number(4.)).unwrap();
+            assert_eq!(edit.recalculation.evaluated, [formula]);
+            assert_eq!(w.get_cell(formula), Ok(&CellValue::Number(5.)));
+
             let alphabet = [
                 '=', '(', ')', ',', '日', '"', '\'', '$', 'A', '0', '+', ':', '!', '\0',
             ];
