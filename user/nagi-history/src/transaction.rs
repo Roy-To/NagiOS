@@ -458,5 +458,67 @@ pub mod sandbox {
                 2
             );
         }
+
+        #[test]
+        fn undo_requires_one_distinct_target_and_never_uses_a_source_as_the_target() {
+            let descriptor = UndoDescriptor::new(
+                crate::activity::InverseKind::RestoreObjectRevision,
+                RevisionId(2),
+                RevisionId(1),
+            );
+            let source = ObjectId(3);
+            let target = ObjectId(7);
+            for reversibility in [
+                Reversibility::Reversible(descriptor),
+                Reversibility::ConditionallyReversible(descriptor),
+            ] {
+                let mut activity = ActivityLedger::new();
+                let draft = ActivityDraft::new(time(1), USER, CONTEXT, ActionKind::ObjectChanged)
+                    .with_result(EventResult::Succeeded)
+                    .with_reversibility(reversibility)
+                    .with_source(source)
+                    .unwrap();
+                let single = draft.with_target(target).unwrap();
+                let multiple = single.with_target(ObjectId(8)).unwrap();
+                for invalid in [draft, multiple] {
+                    let event = activity.append(invalid).unwrap();
+                    assert_eq!(
+                        plan_undo(activity.get(event).unwrap(), UndoPlanId(event.get())),
+                        Err(UndoError::RequiresSingleObject)
+                    );
+                }
+
+                // Repeating the same target still describes one object. Give the
+                // source the same revision so a wrong target would also pass preflight.
+                let event = activity
+                    .append(single.with_target(target).unwrap())
+                    .unwrap();
+                let plan =
+                    plan_undo(activity.get(event).unwrap(), UndoPlanId(event.get())).unwrap();
+                assert_eq!(plan.object(), target);
+                let mut sandbox = InMemoryUndoSandbox::new();
+                for object in [source, target] {
+                    sandbox.insert(object, RevisionId(2)).unwrap();
+                }
+                let outcome = execute_undo(
+                    plan.confirm(true).unwrap(),
+                    USER,
+                    DIRECT,
+                    time(2),
+                    &Allow,
+                    &mut sandbox,
+                    &mut activity,
+                )
+                .unwrap();
+                assert_eq!(outcome.result(), EventResult::Succeeded);
+                assert_eq!(sandbox.current_revision(source), Some(RevisionId(2)));
+                assert_eq!(sandbox.current_revision(target), Some(RevisionId(1)));
+                assert!(activity
+                    .get(outcome.event_id())
+                    .unwrap()
+                    .targets()
+                    .eq([target]));
+            }
+        }
     }
 }
