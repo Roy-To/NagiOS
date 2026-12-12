@@ -2790,6 +2790,83 @@ pub mod sandbox {
         }
 
         #[test]
+        fn invalid_checkpoint_drafts_never_publish_a_record_or_creation_event() {
+            use CheckpointScope::{Document, Transaction, Workspace};
+
+            let mut store = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let first = CheckpointId::new(1).unwrap();
+            let draft = |scope, actor, context, reference| {
+                CheckpointDraft::new(
+                    time(1),
+                    actor,
+                    context,
+                    scope,
+                    CheckpointOrigin::User,
+                    CheckpointReason::UserRequested,
+                    SnapshotBackendRef(reference),
+                )
+            };
+            let object = CheckpointObject::new(ObjectId(7), RevisionId(2));
+            let empty = draft(Document, USER, CONTEXT, 1);
+            let valid = empty.with_object(object).unwrap();
+            let no_workspace = ActivityContext {
+                workspace_id: None,
+                ..CONTEXT
+            };
+            for (bad, error) in [
+                (empty, CheckpointError::EmptyCheckpoint),
+                (
+                    valid
+                        .with_object(CheckpointObject::new(ObjectId(8), RevisionId(1)))
+                        .unwrap(),
+                    CheckpointError::InvalidScopeObjects,
+                ),
+                (
+                    draft(Document, USER, CONTEXT, 0)
+                        .with_object(object)
+                        .unwrap(),
+                    CheckpointError::InvalidBackendReference,
+                ),
+                (
+                    draft(Workspace, USER, no_workspace, 1)
+                        .with_object(object)
+                        .unwrap(),
+                    CheckpointError::MissingWorkspace,
+                ),
+                (
+                    draft(Transaction, USER, CONTEXT, 1)
+                        .with_object(object)
+                        .unwrap(),
+                    CheckpointError::MissingTransaction,
+                ),
+                (
+                    draft(Document, AGENT, CONTEXT, 1)
+                        .with_object(object)
+                        .unwrap(),
+                    CheckpointError::MissingDelegationProvenance,
+                ),
+            ] {
+                assert_eq!(bad.into_record(first), Err(error));
+                assert_eq!(bad.creation_activity(first), Err(error));
+                assert_eq!(store.create(bad, &mut activity), Err(error));
+                assert!(store.is_empty());
+                assert!(activity.is_empty());
+            }
+            // Rejected drafts must not consume either store's first ID.
+            let (id, event) = store.create(valid, &mut activity).unwrap();
+            assert_eq!(id, first);
+            assert_eq!(event, EventId::new(1).unwrap());
+            assert_eq!(store.get(id), Some(&valid.into_record(id).unwrap()));
+            let expected = valid
+                .creation_activity(id)
+                .unwrap()
+                .into_event(event)
+                .unwrap();
+            assert_eq!(activity.get(event), Some(&expected));
+        }
+
+        #[test]
         fn checkpoint_record_references_backend_state_and_queries_by_workspace_time_and_object() {
             let mut sandbox = InMemoryRestoreSandbox::new();
             sandbox
