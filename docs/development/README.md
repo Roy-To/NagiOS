@@ -19,6 +19,12 @@ ignored pinned third-party source directories required by the root Cargo
 workspace. The 0.2 workflow and release-line gate are defined in
 [`docs/0.2/DEVELOPMENT_ARCHITECTURE.md`](../0.2/DEVELOPMENT_ARCHITECTURE.md).
 
+## Rust audit, 2026-12-12
+
+- [Clippy warnings and suppressed lints by package](clippy-2026-12-12.md)
+- [Unsafe blocks and safety comments by source location](unsafe-2026-12-12.md)
+- [Cargo dependencies, licenses and update dates](crate-dependencies-2026-12-12.md)
+
 ## Conversation history
 
 - [Entire private history operation and verification (Japanese)](entire-private-history.md): dedicated private checkpoint storage, repository-scoped Actions disablement, upload boundaries, tested agents, and remaining validation.
