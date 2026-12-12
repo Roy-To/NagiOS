@@ -779,6 +779,56 @@ mod tests {
     }
 
     #[test]
+    fn checksummed_chunk_gap_blocks_reload_until_the_snapshot_is_repaired() {
+        let mut backend = MemoryBackend::default();
+        let mut index = open_index(backend.clone());
+        let id = ObjectId(1);
+        index
+            .replace_object(
+                id,
+                &[
+                    indexed(id, 0, 0, 4, vec![1.0, 0.0], SPACE_A),
+                    indexed(id, 1, 4, 8, vec![0.0, 1.0], SPACE_A),
+                ],
+            )
+            .unwrap();
+        let saved = backend.load_snapshot().unwrap().unwrap();
+        let query = Embedding::try_from_values_in_space(vec![0.0, 1.0], SPACE_A).unwrap();
+        let expected = index.search(&query, &[id], 1).unwrap();
+        assert_eq!(expected[0].start_byte, 4);
+
+        // Re-encode so the checksum is valid despite the missing byte between chunks.
+        let mut broken = index.state.clone();
+        broken.objects.get_mut(&id).unwrap()[1].start_byte = 5;
+        let bytes = encode_snapshot(&broken).unwrap();
+        backend.write_snapshot(&bytes).unwrap();
+        assert_eq!(
+            PersistentVectorIndex::open(backend.clone()).err(),
+            Some(PersistentVectorIndexError::CorruptSnapshot)
+        );
+        assert_eq!(
+            index.reload(),
+            Err(PersistentVectorIndexError::CorruptSnapshot)
+        );
+        assert!(index.requires_reload());
+        assert_eq!(index.search(&query, &[id], 1).unwrap(), expected);
+        assert_eq!(
+            index.remove_object(id),
+            Err(VectorIndexError::RecoveryRequired)
+        );
+        assert_eq!(backend.load_snapshot().unwrap(), Some(bytes));
+
+        backend.write_snapshot(&saved).unwrap();
+        index.reload().unwrap();
+        assert!(!index.requires_reload());
+        index.remove_object(id).unwrap();
+        assert!(open_index(backend)
+            .search(&query, &[id], 1)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn failed_snapshot_write_keeps_previous_in_memory_and_durable_state() {
         let backend = MemoryBackend::default();
         let mut index = open_index(backend.clone());
