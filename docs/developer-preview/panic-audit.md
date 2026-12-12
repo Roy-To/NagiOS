@@ -1,7 +1,7 @@
 # Linux 版 0.1 の 4 アプリで panic し得る式
 
 2026-12-12、`main` の [b40b391f](https://github.com/Roy-To/NagiOS/tree/b40b391f6364a228cc636f525345deff0e642a2b) を静的に点検した。
-外部の入出力エラーで停止し得るのは、特に **Settings のパッケージ作成時の 6 件の `expect`**。
+**Settings のパッケージ作成ツールにある 6 件の `expect`** は入出力エラーで停止し得る。
 アプリの通常操作で再現する panic は今回の点検では特定していない。
 
 | 対象 | `unwrap()` | `expect(…)` | 添字・範囲 | 計 |
@@ -9,8 +9,8 @@
 | Notes | 0 | 9 | 50 | 59 |
 | Calendar（作成ツールを含む） | 0 | 0 | 7 | 7 |
 | Settings（直接取り込む共通コードと作成ツールを含む） | 3 | 6 | 34 | 43 |
-| Files（プレビュー・smoke を含む） | 0 | 12 | 41 | 53 |
-| 合計 | 3 | 27 | 132 | 162 |
+| Files（プレビュー・smoke を含む） | 0 | 12 | 43 | 55 |
+| 合計 | 3 | 27 | 134 | 164 |
 
 ## 読み方
 
@@ -85,7 +85,7 @@ UTF-8 の文字境界以外で panic し得る。表の件数は候補の式数�
 
 ## Files
 
-[Files のソース](../../apps/nagi-files/src/) からの相対パス。末尾の例のみ [examples](../../apps/nagi-files/examples/) 配下。
+[Files のソース](../../apps/nagi-files/src/) からの相対パス。描画例は [examples](../../apps/nagi-files/examples/) 配下と、そこから読み込む [開発用フォント](../../tools/linux-boot/notes-desktop-dev-20261116/desktop/src/font.rs) が対象。
 
 | ファイル | 行 | 種別 | 前提・検査 |
 |---|---|---|---|
@@ -110,3 +110,4 @@ UTF-8 の文字境界以外で panic し得る。表の件数は候補の式数�
 | `main.rs` | 265 | 添字 | プレビューでコピー元の番号を `parse_index` で検査する。 |
 | `bin/linux_guest_smoke.rs` | 95, 96, 387, 392 | 添字 | smoke 用。一覧またはごみ箱が 1 件であることを確認後、先頭を読む。 |
 | `examples/pixel-preview/src/main.rs` | 60, 81, 145 | 添字×2・expect | 描画例。画面サイズと字形の高さ、描画先の座標検査に依存。固定の例示名が有効と仮定する。 |
+| `tools/linux-boot/notes-desktop-dev-20261116/desktop/src/font.rs` | 322, 352 | 添字 | 描画例から直接取り込む処理。字形の描画と読み出しは 7 要素の配列を 0〜6 行目の範囲で参照する。 |

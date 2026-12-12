@@ -25,11 +25,11 @@
 | 対象 | 利用時の制限 | 根拠 |
 |---|---|---|
 | Desktop | ランチャーでは Tab または上下キーで選び、Enter またはスペースで決定します。アプリを閉じてから次のアプリを開く流れです。選べるアプリはビルド構成に依存します。 | [選択操作](../../user/nagi-init/src/desktop_shell_model.rs)・[起動ループ](../../user/nagi-init/src/linux_release_desktop.rs) |
-| Notes | 一覧で Enter から新規作成を始められるのは保存先が空のときです。既存ノートを選んで Enter を押すとタイトル編集になります。Tab で本文を編集できるのは最初の段落だけです。 | [一覧・編集処理](../../user/nagi-notes/src/product_surface.rs) |
+| Notes | Enter で新規作成を始められるのは、削除済みを除いた一覧が空のときです。既存ノートを選んで Enter を押すとタイトル編集になります。Tab で本文を編集できるのは最初の段落だけです。 | [一覧・編集処理](../../user/nagi-notes/src/product_surface.rs) |
 | Notes と Files | 保存したノートは Notes 専用領域にあり、Files の一覧には現れません。 | [Files の既知の制限](../../apps/nagi-files/README.md#known-limitations-for-the-linux-01-files-ui) |
 | Calendar | 日時を編集できるのは、東京時間（`Asia/Tokyo`）で繰り返しがなく、開始と終了が分単位の予定です。それ以外の予定は編集欄が件名だけになります。 | [CalendarEditor の編集条件](../../crates/nagi-calendar-input-adapter/src/editor.rs) |
 | Settings | 単独プロセス版では設定の読み込み・保存、表示言語の反映、パスワード変更の接続が未完了です。読み込みに失敗したときの英語表示は保存済みの選択を示しません。PID 1 内で動く版とは接続先が異なります。 | [製品用の起動処理](../../apps/nagi-settings/src/lib.rs)・[実装範囲](../../apps/nagi-settings/README.md) |
-| Files | ファイルの読み取り上限は 1 MiB です。画面用のテキストプレビューは先頭 7 行、各行 100 文字までで、制御文字を除きます。ファイル全体の表示や本文の編集はできません。 | [上限](../../apps/nagi-files/src/model.rs)・[読み取り処理](../../apps/nagi-files/src/service.rs)・[画面用プレビュー](../../apps/nagi-files/src/surface_owner_view.rs) |
+| Files | ファイルの読み取り上限は 1 MiB です。画面用のテキストプレビューは先頭 7 行、各行 100 文字までで、制御文字を除きます。プレビューの続きを表示したり、本文を編集したりする機能はありません。 | [上限](../../apps/nagi-files/src/model.rs)・[読み取り処理](../../apps/nagi-files/src/service.rs)・[画面用プレビュー](../../apps/nagi-files/src/surface_owner_view.rs) |
 
 ## 対象環境と機能範囲
 
