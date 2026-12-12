@@ -9227,6 +9227,7 @@ fn app_receives_system_locale_argument(app_id: &nagi_model::AppId) -> bool {
     app_id == &nagi_model::AppId::from_identifier(b"org.nagi.files")
         || app_id == &nagi_model::AppId::from_identifier(b"org.nagi.notes")
         || app_id == &nagi_model::AppId::from_identifier(b"org.nagi.calendar")
+        || app_id == &nagi_model::AppId::from_identifier(b"org.nagi.settings")
 }
 
 /// Spawn a package through the existing Supervisor registry. The caller must
@@ -15193,12 +15194,16 @@ mod tests {
         let files = AppId::from_identifier(b"org.nagi.files");
         let calendar = AppId::from_identifier(b"org.nagi.calendar");
         let notes = AppId::from_identifier(b"org.nagi.notes");
+        let settings = AppId::from_identifier(b"org.nagi.settings");
+        let other_settings = AppId::from_identifier(b"com.nagi.settings");
         let identity = AppId::from_identifier(b"org.nagi.identity");
 
         assert!(app_receives_system_locale_argument(&files));
         assert!(app_receives_system_locale_argument(&calendar));
         assert!(app_receives_system_locale_argument(&notes));
+        assert!(app_receives_system_locale_argument(&settings));
         assert!(!app_receives_system_locale_argument(&identity));
+        assert!(!app_receives_system_locale_argument(&other_settings));
     }
 
     #[test]
