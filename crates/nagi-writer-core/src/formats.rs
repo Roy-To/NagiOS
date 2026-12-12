@@ -91,6 +91,16 @@ fn unescape(text: &str) -> String {
     }
     result
 }
+// Headings, quotes and list items preserve the entire source fragment when
+// it includes unsupported syntax, including any escapes alongside it.
+fn import_inline(text: &str, line: usize, warnings: &mut Vec<UnsupportedWarning>) -> String {
+    if unsupported(text) {
+        warnings.push(warn(WarningKind::UnsupportedSyntax, Some(line), None));
+        text.into()
+    } else {
+        unescape(text)
+    }
+}
 fn escape(text: &str) -> String {
     let mut result = String::new();
     for c in text.chars() {
@@ -163,16 +173,9 @@ pub fn import(
                 i += 1;
             }
         } else if let Some((level, text)) = heading(line) {
-            if unsupported(text) {
-                warnings.push(warn(WarningKind::UnsupportedSyntax, Some(start + 1), None));
-            }
             kind = BlockKind::Heading {
                 level,
-                text: if unsupported(text) {
-                    text.into()
-                } else {
-                    unescape(text)
-                },
+                text: import_inline(text, start + 1, &mut warnings),
             };
             i += 1;
         } else if let Some(run) = ordered_lists::scan(&lines, i, limits.max_objects)? {
@@ -192,42 +195,20 @@ pub fn import(
                 if run.separated_by_blank_line {
                     warnings.push(warn(WarningKind::StructuralLoss, None, None));
                 }
-                let mut items = vec![];
-                for item in run.items {
-                    if unsupported(item.text) {
-                        warnings.push(warn(WarningKind::UnsupportedSyntax, Some(item.line), None));
-                        items.push(item.text.into());
-                    } else {
-                        items.push(unescape(item.text));
-                    }
-                }
                 kind = BlockKind::List {
                     ordered: true,
-                    items,
+                    items: run
+                        .items
+                        .into_iter()
+                        .map(|item| import_inline(item.text, item.line, &mut warnings))
+                        .collect(),
                 };
             }
         } else if unordered_item(line).is_some() {
-            let mut raw = vec![];
-            while i < lines.len() {
-                if let Some(text) = unordered_item(lines[i]) {
-                    raw.push(text);
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
             let mut items = vec![];
-            for (offset, text) in raw.into_iter().enumerate() {
-                if unsupported(text) {
-                    warnings.push(warn(
-                        WarningKind::UnsupportedSyntax,
-                        Some(start + offset + 1),
-                        None,
-                    ));
-                    items.push(text.into());
-                } else {
-                    items.push(unescape(text));
-                }
+            while let Some(text) = lines.get(i).and_then(|line| unordered_item(line)) {
+                items.push(import_inline(text, i + 1, &mut warnings));
+                i += 1;
             }
             kind = BlockKind::List {
                 ordered: false,
@@ -237,12 +218,7 @@ pub fn import(
             let mut content = vec![];
             while i < lines.len() && (lines[i].starts_with("> ") || lines[i] == ">") {
                 let t = lines[i].strip_prefix("> ").unwrap_or_default();
-                if unsupported(t) {
-                    warnings.push(warn(WarningKind::UnsupportedSyntax, Some(i + 1), None));
-                    content.push(t.into());
-                } else {
-                    content.push(unescape(t));
-                }
+                content.push(import_inline(t, i + 1, &mut warnings));
                 i += 1;
             }
             kind = BlockKind::Quote(content.join("\n"));
