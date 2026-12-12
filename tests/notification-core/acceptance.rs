@@ -1929,8 +1929,7 @@ fn dismissed_record_retries_do_not_commit_emit_or_reactivate_actions() {
     assert!(query_active(&mut service, "A").is_empty());
 }
 
-#[test]
-fn defer_at_expiry_never_becomes_visible_or_resolves_an_action() {
+fn assert_deferred_visibility(expires_at: u64, timeline: &[(u64, bool)]) {
     let (mut service, shared, clock, store, _) = make_service(StoreQuota::default());
     shared.0.borrow_mut().policy = Ok(PolicyDecision::DeferUntil(Timestamp(110)));
     let id = publish(
@@ -1941,26 +1940,54 @@ fn defer_at_expiry_never_becomes_visible_or_resolves_an_action() {
             public_text("title"),
             public_text("body"),
             Priority::Normal,
-            Some(Timestamp(110)),
+            Some(Timestamp(expires_at)),
             None,
             vec![action("notes.open")],
         ),
     );
-    for now in [109, 110, 111] {
+    let action_id = ActionId::new("notes.open").unwrap();
+    let mut expected_calls = 0;
+    for &(now, visible) in timeline {
         clock.set(now);
-        assert!(query_active(&mut service, "A").is_empty());
+        let active = query_active(&mut service, "A");
+        let view = service.ui_view(&caller("A"), id, &locale());
+        let resolution = service.activate_action(&caller("A"), id, &action_id);
+        if visible {
+            assert_eq!(active.len(), 1, "time {now}");
+            assert_eq!(active[0].id, id);
+            assert_eq!(view.unwrap().id, id);
+            assert_eq!(
+                resolution,
+                Ok(ActionResolution {
+                    notification_id: id,
+                    action_id: action_id.clone(),
+                    availability: ActionAvailability::Available,
+                })
+            );
+            expected_calls += 1;
+        } else {
+            assert!(active.is_empty(), "time {now}");
+            assert_eq!(view, Err(NotificationError::Expired));
+            assert_eq!(resolution, Err(NotificationError::Expired));
+        }
         assert_eq!(
-            service.ui_view(&caller("A"), id, &locale()),
-            Err(NotificationError::Expired)
-        );
-        assert_eq!(
-            service.activate_action(&caller("A"), id, &ActionId::new("notes.open").unwrap()),
-            Err(NotificationError::Expired)
+            shared.0.borrow().action_provider_calls,
+            expected_calls,
+            "time {now}"
         );
     }
-    assert_eq!(shared.0.borrow().action_provider_calls, 0);
     assert_eq!(store.snapshot("A").unwrap().records().len(), 1);
     assert_eq!(service.cleanup_expired(&caller("A")).unwrap().expired, [id]);
+}
+
+#[test]
+fn defer_at_expiry_never_becomes_visible_or_resolves_an_action() {
+    assert_deferred_visibility(110, &[(109, false), (110, false), (111, false)]);
+}
+
+#[test]
+fn deferred_notification_is_visible_and_actionable_only_from_release_until_expiry() {
+    assert_deferred_visibility(120, &[(109, false), (110, true), (119, true), (120, false)]);
 }
 
 #[test]
