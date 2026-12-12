@@ -64,6 +64,8 @@ mod pending;
 #[derive(Default)]
 struct Peer(CompositorClientState);
 impl ClientData for Peer {}
+#[path = "host_session/keyboard_resync.rs"]
+mod keyboard_resync;
 
 #[path = "host_session/window_geometry.rs"]
 mod window_geometry;
