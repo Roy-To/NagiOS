@@ -106,6 +106,7 @@ fn memory_service() -> FilesService<InMemoryProvider, CapabilitySet> {
     FilesService::new(InMemoryProvider::new(), full_capabilities())
 }
 
+#[derive(Default)]
 struct ScopedProbeProvider {
     inner: InMemoryProvider,
     scopes: Arc<AtomicU64>,
@@ -146,6 +147,17 @@ impl FilesystemProvider for ScopedProbeProvider {
     ) -> Result<Vec<u8>, crate::FilesError> {
         self.primitive_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.read_file(location, max_bytes)
+    }
+
+    fn write_file(
+        &mut self,
+        location: &Location,
+        contents: &[u8],
+    ) -> Result<crate::FileEntry, crate::FilesError> {
+        self.primitive_calls.fetch_add(1, Ordering::Relaxed);
+        // Model a failed fsync after new bytes have become visible.
+        self.inner.write_file(location, contents)?;
+        Err(crate::FilesError::new(FilesErrorKind::PartialFailure).at(location.clone()))
     }
 
     fn create_folder(
@@ -639,6 +651,39 @@ fn activity_and_wayback_hooks_receive_transaction_and_truthful_reversibility() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].transaction_id, result.transaction_id);
     assert_eq!(requests[0].reversibility, Reversibility::Reversible);
+}
+
+#[test]
+fn failed_rename_and_uncertain_write_do_not_record_success() {
+    let mut provider = ScopedProbeProvider::default();
+    let source = Location::parse("source.txt").unwrap();
+    let occupied = Location::parse("occupied.txt").unwrap();
+    let entry = provider.inner.insert_file(&source, b"old").unwrap();
+    let other = provider.inner.insert_file(&occupied, b"other").unwrap();
+    let activity = ActivityRecorder::default();
+    let records = activity.0.clone();
+    let mut service = FilesService::new(provider, full_capabilities()).with_activity_sink(activity);
+
+    let rename = service
+        .rename(&entry, &other.name, Actor::User)
+        .unwrap_err();
+    assert_eq!(rename.kind, FilesErrorKind::Conflict);
+    let visible = &service.provider().inner;
+    assert_eq!(visible.read_file(&source, 32).unwrap(), b"old");
+    assert_eq!(visible.read_file(&occupied, 32).unwrap(), b"other");
+
+    let write = service.write_file(&entry, b"new", Actor::User).unwrap_err();
+    assert_eq!(write.kind, FilesErrorKind::PartialFailure);
+    assert_eq!(
+        service.provider().inner.read_file(&source, 32).unwrap(),
+        b"new"
+    );
+    let events = records.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].action_id, "files.rename");
+    assert_eq!(events[0].result, ActivityOutcome::Failed(rename.kind));
+    assert_eq!(events[1].action_id, "files.write");
+    assert_eq!(events[1].result, ActivityOutcome::Failed(write.kind));
 }
 
 #[test]
