@@ -290,6 +290,21 @@ pub fn import(
     }
     Ok(ImportResult { document, warnings })
 }
+// Structured Markdown lines with unsupported spacing are imported literally,
+// so any backslashes added by escape() on that same line become visible.
+fn spacing_retains_escapes(kind: &BlockKind) -> bool {
+    let loses_text = |text: &str| {
+        (text.starts_with([' ', '\t']) || text.ends_with("  "))
+            && text.bytes().any(|b| b.is_ascii_punctuation())
+    };
+    match kind {
+        BlockKind::Heading { text, .. } => loses_text(text),
+        BlockKind::Quote(text) => text.split('\n').any(loses_text),
+        BlockKind::List { items, .. } => items.iter().any(|item| loses_text(item)),
+        _ => false,
+    }
+}
+
 /// Returns warnings with output before any caller writes a file. Native IDs,
 /// styles, comments and review metadata require a native provider snapshot.
 pub fn export(format: Format, document: &Document, limits: Limits) -> Result<ExportResult, Error> {
@@ -308,6 +323,7 @@ pub fn export(format: Format, document: &Document, limits: Limits) -> Result<Exp
             previous_ordered_markdown_block = false;
         }
         for b in &s.blocks {
+            let previous_warnings = warnings.len();
             let current_ordered_markdown_block = format == Format::Markdown
                 && matches!(&b.kind, BlockKind::List { ordered: true, .. });
             if current_ordered_markdown_block && previous_ordered_markdown_block {
@@ -429,6 +445,12 @@ pub fn export(format: Format, document: &Document, limits: Limits) -> Result<Exp
                     }
                 }
             };
+            if format == Format::Markdown
+                && warnings.len() == previous_warnings
+                && spacing_retains_escapes(&b.kind)
+            {
+                warnings.push(warn(WarningKind::StructuralLoss, None, Some(b.id)));
+            }
             parts.push(text);
         }
     }
