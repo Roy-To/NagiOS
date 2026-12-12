@@ -18,10 +18,21 @@ fn step_result(run_ref: &ApprovalRunRef, step_id: &StepId, outcome: StepOutcome)
 
 #[test]
 fn run_summary_requires_this_approval_run_and_exact_unique_registered_step_order() {
-    let run_ref = approval_run_ref("approval/run-1");
-    let other_run_ref = approval_run_ref("approval/run-2");
-    let first = step_id("step/1");
-    let second = step_id("step/2");
+    check_run_identity(
+        ["approval/run-1", "approval/run-2"],
+        ["step/1", "step/2", "unregistered"],
+    );
+
+    // Core IDs may exceed the scheduler limit. Even the case of the final byte matters.
+    let prefix = "x".repeat(MAX_IDENTIFIER_BYTES - 1);
+    let [run, other, first, second, unknown] =
+        ["R", "r", "S", "s", "U"].map(|end| format!("{prefix}{end}"));
+    check_run_identity([&run, &other], [&first, &second, &unknown]);
+}
+
+fn check_run_identity(runs: [&str; 2], steps: [&str; 3]) {
+    let [run_ref, other_run_ref] = runs.map(approval_run_ref);
+    let [first, second, unregistered] = steps.map(step_id);
     let expected = vec![first.clone(), second.clone()];
     let success = vec![
         step_result(&run_ref, &first, StepOutcome::Succeeded),
@@ -49,7 +60,7 @@ fn run_summary_requires_this_approval_run_and_exact_unique_registered_step_order
             &expected,
             &[
                 step_result(&run_ref, &first, StepOutcome::Succeeded),
-                step_result(&run_ref, &step_id("unregistered"), StepOutcome::Succeeded),
+                step_result(&run_ref, &unregistered, StepOutcome::Succeeded),
             ]
         ),
         Err(SummaryError::UnregisteredStep { index: 1 })
