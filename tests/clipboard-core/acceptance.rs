@@ -370,6 +370,46 @@ fn invalid_content_and_metadata_are_rejected_without_state_change() {
 }
 
 #[test]
+fn format_limit_is_per_item_and_a_late_violation_preserves_the_entire_copy() {
+    let limits = ClipboardLimits {
+        max_representations_per_item: 2,
+        ..ClipboardLimits::DEFAULT
+    };
+    let mut clipboard = InMemoryClipboard::new(allow_all, limits).unwrap();
+    let item = |text: &str| {
+        ClipboardItem::new(vec![
+            Representation::plain_text(text),
+            Representation::new(media("text/html"), Payload::Text(format!("<b>{text}</b>")))
+                .unwrap(),
+        ])
+    };
+    let original = ClipboardContent::new(vec![item("one"), item("two")]);
+    let generation = clipboard
+        .write(&notes(), WriteRequest::replace(original))
+        .unwrap();
+    let before = clipboard.formats(&files(), V1).unwrap();
+    assert_eq!(before.items.len(), 2);
+    assert!(before.items.iter().all(|item| item.formats.len() == 2));
+
+    // Only the second item exceeds the limit. The first must not be committed either.
+    let replacement = ClipboardContent::new(vec![item("new"), rich_item()]);
+    assert_eq!(
+        clipboard.write(&notes(), WriteRequest::replace(replacement)),
+        Err(ClipboardError::Invalid(
+            ContentError::TooManyRepresentations { item: 1 }
+        ))
+    );
+    assert_eq!(clipboard.formats(&files(), V1), Ok(before));
+    for (index, expected) in ["one", "two"].into_iter().enumerate() {
+        let request = ReadRequest::new(index, media("text/plain")).at_generation(generation);
+        assert_eq!(
+            text_of(&clipboard.read(&files(), request).unwrap()),
+            expected
+        );
+    }
+}
+
+#[test]
 fn payload_bounds_reject_oversized_content_without_truncation() {
     let limits = ClipboardLimits {
         max_representation_bytes: 16,
