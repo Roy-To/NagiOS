@@ -30,7 +30,30 @@ def main() -> None:
     if list(validator.iter_errors(optional_services)):
         raise SystemExit("FAIL schema requires optional background service metadata")
 
+    repeated_hyphens = copy.deepcopy(documents[0])
+    repeated_hyphens["id"] = "com.nagi.sdk--fixture.activity"
+    repeated_hyphens["publisherId"] = "com.nagi--sdk"
+    if not validator.is_valid(repeated_hyphens):
+        raise SystemExit("FAIL schema rejects internal hyphens accepted by the SDK identity contract")
+
+    for version in ("1.2.3", "1.2.3-rc.1+build.07"):
+        version_document = copy.deepcopy(documents[0])
+        version_document["version"] = version
+        if not validator.is_valid(version_document):
+            raise SystemExit(f"FAIL schema rejects valid version {version!r}")
+        for line_ending in ("\n", "\r", "\r\n", "\u0085", "\u2028", "\u2029"):
+            version_document["version"] = version + line_ending
+            errors = list(validator.iter_errors(version_document))
+            if not errors or any(tuple(error.path) != ("version",) for error in errors):
+                raise SystemExit(
+                    f"FAIL schema did not reject a line ending at version: {version + line_ending!r}"
+                )
+
     invalid_documents = []
+    for app_id in ("com.-nagi.app", "com.nagi-.app", "com..app", "com.nagi.app\n"):
+        invalid_id = copy.deepcopy(documents[0])
+        invalid_id["id"] = app_id
+        invalid_documents.append(invalid_id)
     unsafe_entrypoint = copy.deepcopy(documents[0])
     unsafe_entrypoint["entrypoint"]["target"] = "../outside.napp"
     invalid_documents.append(unsafe_entrypoint)
