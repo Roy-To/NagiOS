@@ -191,6 +191,39 @@ fn references_follow_identity_and_deletion_requires_atomic_repair() {
         Error::DuplicateId(ObjectId(20)),
     );
 }
+
+#[test]
+fn references_require_the_right_kind_and_allow_forward_targets() {
+    let mut p = populated();
+    for id in [1, 2, 3] {
+        let mut link = object(11);
+        link.target = Some(ObjectId(id));
+        unchanged(&mut p, &[Edit::SetObject(link)], Error::InvalidReference);
+    }
+    for id in [1, 2, 10, 11, 20, 21] {
+        unchanged(
+            &mut p,
+            &[Edit::SetLayout {
+                slide: ObjectId(20),
+                layout: ObjectId(id),
+            }],
+            Error::InvalidReference,
+        );
+    }
+
+    // Both targets are declared later in the presentation.
+    let limits = Limits::default();
+    for id in [20, 21] {
+        let mut link = object(11);
+        link.target = Some(ObjectId(id));
+        apply(&mut p, &[Edit::SetObject(link)]).unwrap();
+        let bytes = native::encode(&p, limits).unwrap();
+        let reopened = native::decode(&bytes, limits).unwrap();
+        assert_eq!(reopened.slides()[0].objects[0].target, Some(ObjectId(id)));
+        assert_eq!(reopened, p);
+    }
+}
+
 #[test]
 fn object_delete_and_add_are_transactional_and_ids_never_reused() {
     let mut p = populated();
