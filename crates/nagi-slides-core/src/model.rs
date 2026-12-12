@@ -242,19 +242,25 @@ impl Presentation {
         for id in &self.issued {
             valid_id(*id)?;
         }
-        let mut live = BTreeSet::new();
-        let mut insert = |id| -> Result<()> {
+        // Index each live ID once for uniqueness, layout and navigation checks.
+        enum LiveKind {
+            Metadata,
+            Layout,
+            Navigable,
+        }
+        let mut live = BTreeMap::new();
+        let insert = |live: &mut BTreeMap<ObjectId, LiveKind>, id, kind| -> Result<()> {
             valid_id(id)?;
             if !self.issued.contains(&id) {
                 return Err(Error::InvalidReference);
             }
-            if !live.insert(id) {
+            if live.insert(id, kind).is_some() {
                 return Err(Error::DuplicateId(id));
             }
             Ok(())
         };
-        insert(self.id)?;
-        insert(self.theme.id)?;
+        insert(&mut live, self.id, LiveKind::Metadata)?;
+        insert(&mut live, self.theme.id, LiveKind::Metadata)?;
         text(&self.title, limits)?;
         self.theme.slide_size.validate()?;
         if self.theme.fonts.is_empty()
@@ -278,20 +284,20 @@ impl Presentation {
             }
         }
         for layout in &self.layouts {
-            insert(layout.id)?;
+            insert(&mut live, layout.id, LiveKind::Layout)?;
             text(&layout.name, limits)?;
         }
         for slide in &self.slides {
-            insert(slide.id)?;
+            insert(&mut live, slide.id, LiveKind::Navigable)?;
             text(&slide.notes, limits)?;
-            if !self.layouts.iter().any(|l| l.id == slide.layout) {
+            if !matches!(live.get(&slide.layout), Some(LiveKind::Layout)) {
                 return Err(Error::InvalidReference);
             }
             if slide.objects.len() > limits.max_objects_per_slide {
                 return Err(Error::LimitExceeded);
             }
             for object in &slide.objects {
-                insert(object.id)?;
+                insert(&mut live, object.id, LiveKind::Navigable)?;
                 object.geometry.validate()?;
                 match &object.content {
                     Content::Text(t) | Content::Shape(t) => text(t, limits)?,
@@ -320,18 +326,14 @@ impl Presentation {
                 }
             }
         }
-        let navigable: BTreeSet<_> = self
-            .slides
-            .iter()
-            .flat_map(|s| std::iter::once(s.id).chain(s.objects.iter().map(|o| o.id)))
-            .collect();
+        // Targets may refer to objects declared on later slides.
         for target in self
             .slides
             .iter()
             .flat_map(|s| &s.objects)
             .filter_map(|o| o.target)
         {
-            if !navigable.contains(&target) {
+            if !matches!(live.get(&target), Some(LiveKind::Navigable)) {
                 return Err(Error::InvalidReference);
             }
         }
