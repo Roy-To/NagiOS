@@ -752,6 +752,22 @@ mod tests {
     }
 
     #[test]
+    fn escaped_duplicate_keys_are_rejected_inside_arrays_before_schema_validation() {
+        assert_eq!(
+            StructuredOutputSchema::parse_json(
+                br#"{"type":"array","items":{"type":"integer","t\u0079pe":"string"}}"#
+            ),
+            Err(StructuredOutputError::MalformedSchema)
+        );
+        let schema = StructuredOutputSchema::parse_json(br#"{"type":"array"}"#).unwrap();
+        assert_eq!(
+            schema.validate_json(br#"[{"id":1,"\u0069d":2}]"#),
+            Err(StructuredOutputError::MalformedOutput)
+        );
+        assert_eq!(schema.validate_json(br#"[{"id":1},{"\u0069d":2}]"#), Ok(()));
+    }
+
+    #[test]
     fn output_and_containers_are_bounded_before_acceptance() {
         let schema = StructuredOutputSchema::parse_json(
             br#"{"type":"array","maxItems":1,"items":{"type":"string"}}"#,
