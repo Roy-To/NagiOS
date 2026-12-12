@@ -30,9 +30,20 @@ Run `cargo test --locked --features host-session` in this directory on a Unix
 host with libxkbcommon and XKB data for the US layout. If needed, set
 `XKB_CONFIG_ROOT` to the XKB data directory.
 
-The test connects one Wayland client to Smithay over a private socket pair.
-It checks the initial xdg_toplevel size and configure acknowledgement, a
-2×2 ARGB8888 SHM commit through the existing owner-bound hook, keyboard
-press/release and pointer motion on that window, focus loss, close, detach,
-buffer release and destruction. The owner, key and pointer events are
-synthetic. No external display, input device or product authority is used.
+The tests connect a synthetic Wayland client to Smithay over a private socket
+pair. They cover xdg-shell configure acknowledgements, resizing, independent
+toplevels, keyboard focus changes, pointer motion and output scale updates.
+SHM checks cover the owner-bound pixel copy, duplicate hook rejection, buffer
+identity on replacement and release on detach or surface destruction.
+
+### Clipboard scope
+
+The fixture binds the seat and `wl_data_device_manager` independently, then
+creates a data device once both globals are available. Smithay routes the
+selection to the client with keyboard focus. The test checks that a selection
+submitted before focus is absent, requests a single UTF-8 text offer via a
+private file descriptor and checks cancellation when the selection is cleared.
+Only the synthetic client supplies and receives the bytes. There is no bridge
+to a system clipboard, real input devices, product authorization or storage.
+This single-client test does not establish isolation between clients or
+profiles.

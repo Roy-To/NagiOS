@@ -1,4 +1,7 @@
 //! A single synthetic client, with no display socket or physical devices.
+#[path = "host_session/clipboard.rs"]
+mod clipboard;
+
 use nagi_desktop_surface_contract::SurfaceOwnerBinding;
 use nagi_v02_wayland_surface_buffer_prototype::{
     attach_to_wl_surface, register_wl_surface_commit_hook, SurfaceBufferError, SurfaceCommitOutcome,
@@ -10,19 +13,20 @@ use smithay::{
     input::{
         keyboard::{FilterResult, KeyboardHandle, Keycode, XkbConfig},
         pointer::{MotionEvent, PointerHandle},
-        SeatHandler, SeatState,
+        Seat, SeatHandler, SeatState,
     },
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::wayland_server::{
         backend::ClientData,
         protocol::{wl_seat, wl_surface::WlSurface},
-        Client, Display, Resource,
+        Client, Display, DisplayHandle, Resource,
     },
     utils::Serial,
     wayland::{
         buffer::BufferHandler,
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
         output::OutputHandler,
+        selection::data_device::{set_data_device_focus, DataDeviceState},
         shell::xdg::{
             Configure, PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler,
             XdgShellState,
@@ -49,6 +53,8 @@ struct Peer(CompositorClientState);
 impl ClientData for Peer {}
 
 struct Host {
+    display: DisplayHandle,
+    data_device: DataDeviceState,
     shm: ShmState,
     seats: SeatState<Self>,
     compositor: CompositorState,
@@ -130,6 +136,10 @@ impl SeatHandler for Host {
     fn seat_state(&mut self) -> &mut SeatState<Self> {
         &mut self.seats
     }
+
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        set_data_device_focus(&self.display, seat, focused.and_then(Resource::client));
+    }
 }
 impl OutputHandler for Host {}
 delegate_output!(Host);
@@ -153,6 +163,7 @@ enum KeyboardFocus {
 
 #[derive(Default)]
 struct App {
+    clipboard: clipboard::Clipboard,
     focus_events: Vec<KeyboardFocus>,
     shm: Option<wl_shm::WlShm>,
     compositor: Option<wl_compositor::WlCompositor>,
@@ -186,7 +197,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                 }
                 "wl_shm" => app.shm = Some(registry.bind(name, 1, q, ())),
                 "wl_seat" => {
-                    let _: client_seat::WlSeat = registry.bind(name, 5, q, ());
+                    app.clipboard.seat = Some(registry.bind(name, 5, q, ()));
+                }
+                "wl_data_device_manager" if version >= 2 => {
+                    app.clipboard.manager = Some(registry.bind(name, 2, q, ()));
                 }
                 "wl_compositor" => app.compositor = Some(registry.bind(name, 1, q, ())),
                 "xdg_wm_base" => app.shell = Some(registry.bind(name, 1, q, ())),
@@ -388,6 +402,8 @@ fn connect() -> Session {
     let display = Display::<Host>::new().unwrap();
     let mut dh = display.handle();
     let mut host = Host {
+        display: dh.clone(),
+        data_device: DataDeviceState::new::<Host>(&dh),
         shm: ShmState::new::<Host>(&dh, []),
         seats: SeatState::new(),
         compositor: CompositorState::new::<Host>(&dh),
