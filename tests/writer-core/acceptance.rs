@@ -1,5 +1,8 @@
 use nagi_history::activity::{ActorId, ActorKind};
 use nagi_writer_core::{adapters::*, formats::*, *};
+
+mod paragraph_styles;
+
 fn actor() -> Actor {
     Actor::new(ActorId(10), ActorKind::User)
 }
