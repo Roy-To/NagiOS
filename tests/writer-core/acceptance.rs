@@ -218,6 +218,49 @@ fn h03_duplicates_tombstones_and_parent_cycles_are_rejected_atomically() {
     );
 }
 #[test]
+fn h03_native_reopen_preserves_deleted_and_surviving_object_identity() {
+    let mut e = engine();
+    let deleted = ObjectId(3);
+    let surviving = ObjectId(4);
+    paragraph(&mut e, 3, "retired");
+    paragraph(&mut e, 4, "日本語");
+    edit(&mut e, Operation::DeleteObject { object: deleted });
+
+    let snapshot = e.document().clone();
+    let mut reopened = Engine::open(snapshot.clone(), Limits::default()).unwrap();
+    assert_eq!(
+        reopened.apply(
+            snapshot.revision,
+            &[Operation::InsertBlock {
+                section: ObjectId(2),
+                index: 0,
+                block: Block::new(deleted, BlockKind::Paragraph("replacement".into())),
+            }],
+            provenance()
+        ),
+        Err(Error::DuplicateId(deleted))
+    );
+    assert_eq!(reopened.document(), &snapshot);
+
+    edit(
+        &mut reopened,
+        Operation::ReplaceText {
+            object: surviving,
+            range: 0..'日'.len_utf8(),
+            text: "英".into(),
+        },
+    );
+    let document = reopened.document();
+    assert_eq!(document.id, snapshot.id);
+    assert_ne!(document.revision, snapshot.revision);
+    assert!(document.block(deleted).is_none());
+    assert_eq!(
+        document.block(surviving).unwrap().kind.text(),
+        Some("英本語")
+    );
+}
+
+#[test]
 fn h04_styles_inherit_and_outline_follows_structural_order() {
     let mut e = engine();
     insert(
