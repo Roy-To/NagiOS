@@ -94,6 +94,78 @@ fn saves_and_reopens_the_issued_settings_object() {
 }
 
 #[test]
+fn every_preference_pair_round_trips_across_snapshot_replacements() {
+    let choices = [Locale::EnUs, Locale::JaJp]
+        .map(|locale| {
+            [ThemeMode::Light, ThemeMode::Dark].map(|theme| Preferences { locale, theme })
+        })
+        .concat();
+    for &first in &choices {
+        for &next in &choices {
+            let mut store = SettingsStore::new(IssuedSettingsScope::default());
+            assert_eq!(store.reload(), Ok(ReadPreferences::Missing));
+            for (index, preferences) in [first, next].into_iter().enumerate() {
+                let revision = Revision::new(index as u64 + 1).unwrap();
+                assert_eq!(store.save(preferences), Ok(revision));
+                let saved = store.scope.storage.snapshot.clone().unwrap();
+                assert_eq!(saved.revision, revision);
+
+                // Discard the last observation so readback must use the issued snapshot.
+                store = SettingsStore::new(store.scope);
+                assert_eq!(
+                    store.reload(),
+                    Ok(ReadPreferences::Restored {
+                        preferences,
+                        invalid_locale: false,
+                        invalid_theme: false,
+                    })
+                );
+                assert_eq!(store.scope.storage.snapshot, Some(saved));
+                assert_eq!(store.scope.storage.writes, index + 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn truncated_and_single_bit_corruptions_reject_reload_and_block_replacement() {
+    let (revision, bytes) = encode_replacement(None, Locale::JaJp, ThemeMode::Dark).unwrap();
+    let revision = Revision::new(revision.get()).unwrap();
+    let check = |damaged: Vec<u8>| {
+        let snapshot = Snapshot::new(revision, damaged);
+        let mut scope = IssuedSettingsScope::default();
+        scope.storage.snapshot = Some(snapshot.clone());
+        let mut store = SettingsStore::new(scope);
+        // A revision bit flip can preserve the payload checksum but not the owner revision.
+        let result = store.reload();
+        assert!(
+            matches!(
+                result,
+                Err(
+                    PreferencesError::Invalid(DecodeError::Corrupt | DecodeError::PayloadTooLarge)
+                        | PreferencesError::RevisionMismatch
+                )
+            ),
+            "unexpected reload {result:?} for {snapshot:?}"
+        );
+        assert_eq!(
+            store.save(DARK_JAPANESE),
+            Err(PreferencesError::ReloadRequired)
+        );
+        assert_eq!(store.scope.storage.writes, 0);
+        assert_eq!(store.scope.storage.snapshot, Some(snapshot));
+    };
+    for offset in 0..bytes.len() {
+        check(bytes[..offset].to_vec());
+        for bit in 0..8 {
+            let mut damaged = bytes.clone();
+            damaged[offset] ^= 1 << bit;
+            check(damaged);
+        }
+    }
+}
+
+#[test]
 fn settings_store_uses_only_the_owner_issued_scope_for_snapshot_io() {
     let mut settings = SettingsStore::new(IssuedSettingsScope::default());
 
