@@ -411,12 +411,19 @@ fn theme_token_counts_accept_exact_limits_and_reject_one_more() {
             Error::LimitExceeded,
         );
     }
-    for (count, first_key) in [(64u32, "body"), (256, "accent")] {
+    for (count, first_key, value) in [
+        (64u32, "body", wire_text("Noto Sans")),
+        (256, "accent", 0u32.to_le_bytes().to_vec()),
+    ] {
         let header = [count.to_le_bytes().to_vec(), wire_text(first_key)].concat();
         let at = find_unique(&bytes, &header);
         rejects_mutant(
             &bytes,
-            |b| b[at..at + 4].copy_from_slice(&(count + 1).to_le_bytes()),
+            |b| {
+                // Add a complete, correctly sorted entry so later fields stay aligned.
+                b[at..at + 4].copy_from_slice(&(count + 1).to_le_bytes());
+                b.splice(at + 4..at + 4, [wire_text("a"), value].concat());
+            },
             Error::LimitExceeded,
         );
     }
