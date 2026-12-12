@@ -365,28 +365,26 @@ impl Document {
             .collect()
     }
     pub fn effective_style(&self, name: &str) -> Result<Formatting, Error> {
-        let mut chain = vec![];
-        let mut next = Some(name);
-        let mut seen = BTreeSet::new();
-        while let Some(n) = next {
-            if !seen.insert(n) {
+        let mut style = self.styles.get(name).ok_or(Error::InvalidStyle)?;
+        let mut result = style.formatting.clone();
+        let mut checkpoint = name;
+        let mut depth = 0usize;
+        // Check the entire ancestry even when every field is already set.
+        while let Some(parent) = style.parent.as_deref() {
+            // Brent's cycle detection: compare with one fixed ancestor for
+            // progressively longer spans (1, 1, 2, 4, ...), without a set.
+            if parent == checkpoint {
                 return Err(Error::StyleCycle);
             }
-            let s = self.styles.get(n).ok_or(Error::InvalidStyle)?;
-            chain.push(&s.formatting);
-            next = s.parent.as_deref();
-        }
-        let mut result = Formatting::default();
-        for f in chain.into_iter().rev() {
-            if f.bold.is_some() {
-                result.bold = f.bold;
+            depth += 1;
+            if depth.is_power_of_two() {
+                checkpoint = parent;
             }
-            if f.italic.is_some() {
-                result.italic = f.italic;
-            }
-            if f.size_points.is_some() {
-                result.size_points = f.size_points;
-            }
+            style = self.styles.get(parent).ok_or(Error::InvalidStyle)?;
+            // The closest explicit setting wins, including Some(false).
+            result.bold = result.bold.or(style.formatting.bold);
+            result.italic = result.italic.or(style.formatting.italic);
+            result.size_points = result.size_points.or(style.formatting.size_points);
         }
         Ok(result)
     }
