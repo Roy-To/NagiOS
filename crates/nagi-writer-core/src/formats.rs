@@ -56,9 +56,7 @@ fn heading(line: &str) -> Option<(u8, &str)> {
         None
     }
 }
-fn unsupported(line: &str) -> bool {
-    // Subset is block-only; inline styling/links, HTML, images, tables,
-    // indented/nested blocks, setext headings and thematic breaks are literal.
+fn has_inline_markup(line: &str) -> bool {
     let mut escaped = false;
     for c in line.chars() {
         if escaped {
@@ -73,11 +71,17 @@ fn unsupported(line: &str) -> bool {
             return true;
         }
     }
+    false
+}
+fn unsupported_layout(line: &str) -> bool {
     line.starts_with(' ')
         || line.starts_with('\t')
         || matches!(line, "---" | "===" | "***")
         || line.ends_with("  ")
         || line.ends_with('\\')
+}
+fn unsupported(line: &str) -> bool {
+    has_inline_markup(line) || unsupported_layout(line)
 }
 fn unescape(text: &str) -> String {
     let mut result = String::new();
@@ -261,14 +265,21 @@ pub fn import(
             }
             let mut content = vec![];
             for (offset, t) in lines[start..i].iter().enumerate() {
-                if unsupported(t) {
+                // Preserve the entire line when it contains literal markup.
+                // A layout warning alone still allows Writer's escapes to decode.
+                let literal = has_inline_markup(t);
+                if literal || unsupported_layout(t) {
                     warnings.push(warn(
                         WarningKind::UnsupportedSyntax,
                         Some(start + offset + 1),
                         None,
                     ));
                 }
-                content.push(unescape(t));
+                content.push(if literal {
+                    (*t).to_owned()
+                } else {
+                    unescape(t)
+                });
             }
             kind = BlockKind::Paragraph(content.join("\n"));
         }
