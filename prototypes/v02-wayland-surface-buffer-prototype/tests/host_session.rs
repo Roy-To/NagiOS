@@ -524,12 +524,17 @@ impl Session {
     }
 
     fn destroy(&mut self, window: Window, buffer: wl_buffer::WlBuffer) {
-        buffer.destroy();
+        let index = window.index;
         window.toplevel.destroy();
         window.role.destroy();
         window.surface.destroy();
         self.exchange();
         assert_eq!(self.host.destroyed.take(), Some(window.target));
+        // Keep the client buffer alive until release, including direct destruction
+        // without a NULL attachment. A prior detach must not release it twice.
+        assert_eq!(self.app.windows[index].releases, 1);
+        buffer.destroy();
+        self.exchange();
     }
 }
 
@@ -727,14 +732,18 @@ fn keyboard_focus_moves_without_moving_the_pointer() {
 #[test]
 fn same_client_reopens_after_destroying_its_last_window() {
     let mut session = connect();
-    for serial in [1, 5] {
+    for (serial, detach) in [(1, true), (5, true), (9, false)] {
         let window = session.open();
         let buffer = session.map(&window);
         assert_eq!(session.host.shell.toplevel_surfaces().len(), 1);
         session.assert_focus(None);
         session.focus(Some(&window), serial);
         session.focus(None, serial + 2);
-        session.close_and_detach(&window);
+        if detach {
+            session.close_and_detach(&window);
+        } else {
+            assert_eq!(session.app.windows[window.index].releases, 0);
+        }
         session.destroy(window, buffer);
         assert!(session.host.shell.toplevel_surfaces().is_empty());
         session.assert_focus(None);
