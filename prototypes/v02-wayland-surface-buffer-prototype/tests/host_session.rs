@@ -292,6 +292,8 @@ struct App {
     pending_configures: std::collections::HashMap<usize, PendingConfigure>,
     compositor: Option<wl_compositor::WlCompositor>,
     shell: Option<xdg_wm_base::XdgWmBase>,
+    keyboard_device: Option<wl_keyboard::WlKeyboard>,
+    pointer_device: Option<wl_pointer::WlPointer>,
     windows: Vec<WindowEvents>,
     output_events: Vec<(ObjectId, wl_output::Event)>,
     keyboard_focus: Option<wl_surface::WlSurface>,
@@ -588,7 +590,7 @@ mod output_reconnect;
 
 impl Dispatch<client_seat::WlSeat, ()> for App {
     fn event(
-        _: &mut Self,
+        app: &mut Self,
         seat: &client_seat::WlSeat,
         event: client_seat::Event,
         _: &(),
@@ -597,11 +599,18 @@ impl Dispatch<client_seat::WlSeat, ()> for App {
     ) {
         if let client_seat::Event::Capabilities { capabilities } = event {
             let caps = capabilities.into_result().unwrap();
-            assert!(
-                caps.contains(client_seat::Capability::Keyboard | client_seat::Capability::Pointer)
-            );
-            seat.get_keyboard(q, ());
-            seat.get_pointer(q, ());
+            // The synthetic seat starts with both devices and keeps its pointer.
+            assert!(caps.contains(client_seat::Capability::Pointer));
+            if app.pointer_device.is_none() {
+                assert!(caps.contains(client_seat::Capability::Keyboard));
+                app.pointer_device = Some(seat.get_pointer(q, ()));
+            }
+            if caps.contains(client_seat::Capability::Keyboard) {
+                app.keyboard_device
+                    .get_or_insert_with(|| seat.get_keyboard(q, ()));
+            } else if let Some(keyboard) = app.keyboard_device.take() {
+                keyboard.release();
+            }
         }
     }
 }
@@ -768,6 +777,18 @@ struct Session {
     pointer: PointerHandle<Host>,
 }
 
+fn add_keyboard(seat: &mut Seat<Host>) -> KeyboardHandle<Host> {
+    seat.add_keyboard(
+        XkbConfig {
+            layout: "us",
+            ..Default::default()
+        },
+        200,
+        25,
+    )
+    .unwrap()
+}
+
 fn connect() -> Session {
     let (server, client) = UnixStream::pair().unwrap();
     let display = Display::<Host>::new().unwrap();
@@ -785,16 +806,7 @@ fn connect() -> Session {
         destroyed: None,
     };
     let mut seat = host.seats.new_wl_seat(&dh, "synthetic");
-    let keyboard = seat
-        .add_keyboard(
-            XkbConfig {
-                layout: "us",
-                ..Default::default()
-            },
-            200,
-            25,
-        )
-        .unwrap();
+    let keyboard = add_keyboard(&mut seat);
     let pointer = seat.add_pointer();
     let _peer = dh.insert_client(server, Arc::new(Peer::default())).unwrap();
     let connection = Connection::from_socket(client).unwrap();
@@ -812,6 +824,38 @@ fn connect() -> Session {
     };
     session.exchange();
     session
+}
+
+#[test]
+fn keyboard_reconnect_preserves_the_pointer_and_restores_focus_delivery() {
+    let mut session = connect();
+    let window = session.open();
+    let buffer = session.map(&window);
+    let seat_id = session.app.clipboard.seat.as_ref().unwrap().id();
+    let client = window.target.client().unwrap();
+    let resource = client
+        .object_from_protocol_id::<wl_seat::WlSeat>(&session.host.display, seat_id.protocol_id())
+        .unwrap();
+    let mut seat = Seat::<Host>::from_resource(&resource).unwrap();
+
+    session.focus(Some(&window), 1);
+    session.focus(None, 3);
+    let original = session.app.keyboard_device.clone().unwrap();
+    let pointer = session.app.pointer_device.clone().unwrap();
+    seat.remove_keyboard();
+    session.exchange();
+    assert!(session.app.keyboard_device.is_none());
+    assert!(!original.is_alive());
+    assert_eq!(session.app.pointer_device.as_ref(), Some(&pointer));
+
+    session.keyboard = add_keyboard(&mut seat);
+    session.exchange();
+    session.exchange(); // Bind the replacement keyboard before moving focus.
+    assert_ne!(session.app.keyboard_device.as_ref().unwrap(), &original);
+    assert_eq!(session.app.pointer_device.as_ref(), Some(&pointer));
+    session.focus(Some(&window), 5);
+    session.focus(None, 7);
+    session.destroy(window, buffer);
 }
 
 impl Session {
