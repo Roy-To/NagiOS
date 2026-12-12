@@ -733,6 +733,57 @@ fn shared_snapshot_must_predate_each_action() {
 }
 
 #[test]
+fn sibling_snapshots_share_one_parent_step_in_transaction_preview() {
+    let mut ledger = ledger();
+    let transaction_id = ledger
+        .start_transaction(transaction("sibling-snapshots-tx", 1))
+        .unwrap();
+    let boundary = ledger.current_boundary().unwrap();
+    let scope = scope_for_note();
+    let parent = snapshot("z-base", scope.clone(), boundary.clone());
+    let earlier = SnapshotManifest {
+        parent_snapshot: Some(parent.id.clone()),
+        ..snapshot("a-first", scope.clone(), boundary.clone())
+    };
+    let later = SnapshotManifest {
+        parent_snapshot: Some(parent.id.clone()),
+        ..snapshot("b-second", scope.clone(), boundary)
+    };
+    for (entry_id, timestamp, manifest) in
+        [("first-action", 2, &earlier), ("second-action", 3, &later)]
+    {
+        let mut draft = entry(
+            entry_id,
+            timestamp,
+            Some(transaction_id.as_str()),
+            Reversibility::SnapshotRequired {
+                snapshot_id: Some(manifest.id.clone()),
+            },
+        );
+        draft.snapshot_refs.push(manifest.id.clone());
+        ledger.append_entry(draft).unwrap();
+    }
+    ledger.commit_transaction(&transaction_id, 4).unwrap();
+
+    let required = vec![earlier.id.clone(), later.id.clone(), parent.id.clone()];
+    let expected = [&parent, &later, &earlier].map(|manifest| RestoreStep::SnapshotRestore {
+        snapshot_id: manifest.id.clone(),
+        scope: scope.clone(),
+    });
+    let mut snapshots = InMemorySnapshotStore::default();
+    for manifest in [parent, earlier, later] {
+        snapshots.insert(manifest).unwrap();
+    }
+    let plan = ledger
+        .plan_transaction_restore(&transaction_id, &snapshots, Some("state-v1"))
+        .unwrap();
+    assert!(plan.executable);
+    assert!(plan.blockers.is_empty());
+    assert_eq!(plan.required_snapshots, required);
+    assert_eq!(plan.steps, expected);
+}
+
+#[test]
 fn missing_or_cyclic_snapshot_dependencies_are_non_executable() {
     let mut ledger = ledger();
     let transaction_id = ledger
