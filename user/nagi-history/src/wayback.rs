@@ -2688,6 +2688,71 @@ pub mod sandbox {
             }
         }
 
+        #[test]
+        fn last_snapshot_slot_allows_one_restore_but_blocks_an_unguarded_rollback() {
+            let object = ObjectId(7);
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            let mut store = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            sandbox
+                .register_object(object, RevisionId(1), b"saved")
+                .unwrap();
+            let saved =
+                add_checkpoint(&mut sandbox, &mut store, &mut activity, &[object], false, 1);
+            // Leave room for one more capture without filling the store or Activity.
+            for _ in 1..MAX_SANDBOX_SNAPSHOTS - 1 {
+                sandbox
+                    .capture(
+                        CheckpointScope::Workspace,
+                        &[CheckpointObject::new(object, RevisionId(1))],
+                    )
+                    .unwrap();
+            }
+            sandbox
+                .update_object(object, RevisionId(2), b"live")
+                .unwrap();
+            let mut restore = |id, revision, seconds| {
+                let plan = build_plan(
+                    store.get(id).unwrap(),
+                    &mut activity,
+                    RestoreMode::InPlace,
+                    &[object],
+                    &[CurrentObjectRevision::new(object, revision)],
+                );
+                assert!(store.can_create());
+                assert!(activity.remaining_capacity() >= 2);
+                let before = activity.len();
+                let outcome = execute_restore(
+                    plan.confirm(USER, true).unwrap(),
+                    time(seconds),
+                    &AllowRestore,
+                    &mut store,
+                    &mut sandbox,
+                    &mut activity,
+                )
+                .unwrap();
+                (outcome, activity.len() - before)
+            };
+            let (first, recorded) = restore(saved, RevisionId(2), 13);
+            assert_eq!(first.result(), EventResult::Succeeded);
+            assert_eq!(recorded, 2);
+            let recovery = first.recovery_checkpoint().unwrap();
+
+            let (blocked, recorded) = restore(recovery, RevisionId(1), 14);
+            assert!(blocked.backend_executed());
+            assert_eq!(blocked.result(), EventResult::Failed(FailureCode::Capacity));
+            assert_eq!(blocked.recovery_checkpoint(), None);
+            assert_eq!(recorded, 1);
+            assert_eq!(store.len(), 2);
+            assert_eq!(sandbox.current_revision(object), Some(RevisionId(1)));
+            assert_eq!(sandbox.object_bytes(object), Some(b"saved".as_slice()));
+            let event = activity.get(blocked.event_id()).unwrap();
+            assert_eq!(event.action(), ActionKind::RestoreFailed);
+            assert_eq!(event.result(), blocked.result());
+            assert_eq!(event.checkpoint_before(), None);
+            assert_eq!(event.checkpoint_after(), None);
+        }
+
         struct AllowCheckpointPin;
 
         impl CheckpointMutationPolicy for AllowCheckpointPin {
