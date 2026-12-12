@@ -1556,6 +1556,46 @@ fn h08_escaped_list_markers_are_text_not_lists() {
     assert_eq!(text, "- 9\\. inside item\n- \\- dash");
 }
 #[test]
+fn h10_oversized_unordered_lists_fail_before_requesting_a_block_id() {
+    let limits = Limits {
+        max_objects: 9,
+        ..Limits::default()
+    };
+    for marker in ["- ", "+ ", "* "] {
+        let read = |count, calls: &mut u64| {
+            import(
+                Format::Markdown,
+                &vec![marker; count].join("\n"),
+                DocumentId(ObjectId(1)),
+                || {
+                    *calls += 1;
+                    Ok(ObjectId(*calls + 1))
+                },
+                limits,
+                provenance(),
+            )
+        };
+        let mut calls = 0;
+        let exact = read(limits.max_objects, &mut calls).unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(
+            kinds(&exact.document),
+            vec![BlockKind::List {
+                ordered: false,
+                items: vec![String::new(); limits.max_objects],
+            }]
+        );
+
+        let mut calls = 0;
+        assert_eq!(
+            read(limits.max_objects + 1, &mut calls),
+            Err(Error::LimitExceeded)
+        );
+        assert_eq!(calls, 1, "only the section needs an ID");
+    }
+}
+
+#[test]
 fn h10_japanese_ordered_items_keep_numbers() {
     let (doc, text, _) = md_roundtrip("1. 日本語\n2. 項目🌊");
     assert!(doc.warnings.is_empty());
