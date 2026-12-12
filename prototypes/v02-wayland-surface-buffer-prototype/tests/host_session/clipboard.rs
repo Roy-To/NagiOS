@@ -42,6 +42,7 @@ pub(super) struct Clipboard {
     selections: Vec<Option<wl_data_offer::WlDataOffer>>,
     formats: Vec<String>,
     sent: Vec<wl_data_source::WlDataSource>,
+    aborted: Vec<wl_data_source::WlDataSource>,
     cancelled: Vec<wl_data_source::WlDataSource>,
 }
 
@@ -90,6 +91,56 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for App {
     }
 }
 
+#[test]
+fn closing_one_paste_reader_does_not_cancel_the_next_transfer() {
+    let mut session = connect();
+    let window = session.open();
+    let buffer = session.map(&window);
+    let q = session.queue.handle();
+    let clipboard = &session.app.clipboard;
+    let manager = clipboard.manager.as_ref().unwrap();
+    let device = manager.get_data_device(clipboard.seat.as_ref().unwrap(), &q, ());
+    let source = manager.create_data_source(&q, ());
+    source.offer(MIME.into());
+    session.exchange();
+    session.focus(Some(&window), 1);
+    device.set_selection(Some(&source), 1);
+    session.exchange();
+    let offer = session.app.clipboard.selections[1].clone().unwrap();
+
+    // Queue two requests for the same offer. The first reader has gone away
+    // by the time the source sees either send event.
+    let (abandoned, writer) = UnixStream::pair().unwrap();
+    offer.receive(MIME.into(), writer.as_fd());
+    drop((abandoned, writer));
+    let (mut reader, writer) = UnixStream::pair().unwrap();
+    offer.receive(MIME.into(), writer.as_fd());
+    drop(writer);
+    session.exchange();
+
+    reader.set_nonblocking(true).unwrap();
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, TEXT.as_bytes());
+    let clipboard = &session.app.clipboard;
+    assert_eq!(clipboard.aborted, std::slice::from_ref(&source));
+    assert_eq!(clipboard.sent, std::slice::from_ref(&source));
+    assert!(clipboard.cancelled.is_empty());
+    assert_eq!(clipboard.selections, [None, Some(offer.clone())]);
+
+    device.set_selection(None, 1);
+    session.exchange();
+    assert_eq!(
+        session.app.clipboard.cancelled,
+        std::slice::from_ref(&source)
+    );
+    offer.destroy();
+    source.destroy();
+    device.release();
+    session.focus(None, 3);
+    session.destroy(window, buffer);
+}
+
 impl Dispatch<wl_data_source::WlDataSource, ()> for App {
     fn event(
         app: &mut Self,
@@ -102,8 +153,13 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for App {
         match event {
             wl_data_source::Event::Send { mime_type, fd } => {
                 assert_eq!(mime_type, MIME);
-                UnixStream::from(fd).write_all(TEXT.as_bytes()).unwrap();
-                app.clipboard.sent.push(source.clone());
+                match UnixStream::from(fd).write_all(TEXT.as_bytes()) {
+                    Ok(()) => app.clipboard.sent.push(source.clone()),
+                    Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                        app.clipboard.aborted.push(source.clone());
+                    }
+                    Err(error) => panic!("clipboard write failed: {error}"),
+                }
             }
             wl_data_source::Event::Cancelled => app.clipboard.cancelled.push(source.clone()),
             _ => {}
