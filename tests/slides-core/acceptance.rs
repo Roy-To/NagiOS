@@ -316,6 +316,38 @@ fn valid_negative_geometry_is_logical_and_roundtrips() {
     );
 }
 #[test]
+fn native_preserves_overlapping_shapes_and_tied_z_order() {
+    let mut p = presentation();
+    let shape = |id, z_order, name: &str| {
+        let mut o = object(id);
+        o.content = Content::Shape(name.into());
+        o.geometry.z_order = z_order;
+        o
+    };
+    // All four shapes overlap. Equal layers use stored order, so 14 must precede 13.
+    let shapes = vec![
+        shape(14, 0, "rectangle"),
+        shape(11, i32::MAX, "ellipse"),
+        shape(12, i32::MIN, "triangle"),
+        shape(13, 0, "diamond"),
+    ];
+    apply(
+        &mut p,
+        &[Edit::AddSlide {
+            index: 0,
+            slide: slide(10, shapes.clone()),
+        }],
+    )
+    .unwrap();
+
+    let limits = Limits::default();
+    let bytes = native::encode(&p, limits).unwrap();
+    let reopened = native::decode(&bytes, limits).unwrap();
+    assert_eq!(reopened.slides()[0].objects, shapes);
+    assert_eq!(native::encode(&reopened, limits).unwrap(), bytes);
+}
+
+#[test]
 fn malformed_ids_indices_and_duplicate_mapping_leave_state_unchanged() {
     let mut p = populated();
     for id in [0, u64::MAX] {
