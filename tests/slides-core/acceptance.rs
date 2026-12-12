@@ -321,8 +321,8 @@ fn valid_negative_geometry_is_logical_and_roundtrips() {
         p
     );
 }
-#[test]
-fn native_roundtrip_preserves_overlapping_shape_z_order_and_ties() {
+
+fn overlapping_shapes() -> Presentation {
     // All shapes overlap. Stored order differs from both ID and z order.
     let shapes = vec![
         shape(14, "ellipse", 0),
@@ -339,7 +339,12 @@ fn native_roundtrip_preserves_overlapping_shape_z_order_and_ties() {
         }],
     )
     .unwrap();
+    p
+}
 
+#[test]
+fn native_roundtrip_preserves_overlapping_shape_z_order_and_ties() {
+    let p = overlapping_shapes();
     let limits = Limits::default();
     let bytes = native::encode(&p, limits).unwrap();
     let reopened = native::decode(&bytes, limits).unwrap();
@@ -354,6 +359,37 @@ fn native_roundtrip_preserves_overlapping_shape_z_order_and_ties() {
         [13, 14, 11, 12]
     );
 }
+
+#[test]
+fn duplicate_after_reopen_maps_new_ids_in_stored_shape_order() {
+    let limits = Limits::default();
+    let bytes = native::encode(&overlapping_shapes(), limits).unwrap();
+    let mut reopened = native::decode(&bytes, limits).unwrap();
+    apply(
+        &mut reopened,
+        &[
+            // Lower the triangle into the tie between the ellipse and rectangle.
+            Edit::SetObject(shape(12, "triangle", 0)),
+            Edit::DuplicateSlide {
+                slide: ObjectId(10),
+                index: 1,
+                id: ObjectId(20),
+                object_ids: vec![ObjectId(23), ObjectId(21), ObjectId(24), ObjectId(22)],
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        reopened.slides()[1].objects,
+        [
+            shape(23, "ellipse", 0),
+            shape(21, "triangle", 0),
+            shape(24, "rectangle", 0),
+            shape(22, "diamond", i32::MIN),
+        ]
+    );
+}
+
 #[test]
 fn malformed_ids_indices_and_duplicate_mapping_leave_state_unchanged() {
     let mut p = populated();
@@ -1349,6 +1385,46 @@ fn duplicate_delete_cycles(count: usize) -> Vec<Edit> {
             ]
         })
         .collect()
+}
+
+#[test]
+fn copy_budget_counts_edited_slide_and_explicit_text_to_the_byte() {
+    const COPIES: usize = 8;
+    let mut p = populated();
+    let before = p.clone();
+    let notes = "更新".repeat(12);
+    let mut batch = vec![Edit::SetNotes {
+        slide: ObjectId(10),
+        notes: notes.clone(),
+    }];
+    let mut edited = p.clone();
+    apply(&mut edited, &batch).unwrap();
+
+    // Deletion retains issued IDs, so the difference measures only the edited slide.
+    let edited_bytes = native::encode(&edited, Limits::default()).unwrap().len();
+    let mut without = edited.clone();
+    apply(&mut without, &[Edit::DeleteSlide(ObjectId(10))]).unwrap();
+    let slide_bytes = edited_bytes - native::encode(&without, Limits::default()).unwrap().len();
+    let exact = notes.len() + COPIES * slide_bytes;
+    // Even the largest intermediate snapshot fits one byte below this budget.
+    assert!(edited_bytes + COPIES * 16 + slide_bytes < exact);
+
+    batch.extend(duplicate_delete_cycles(COPIES));
+    let limits = |max_bytes| Limits {
+        max_bytes,
+        max_text_bytes: 128,
+        ..Limits::default()
+    };
+    assert_eq!(
+        p.apply(p.revision(), &batch, limits(exact - 1)),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(p, before);
+    assert_eq!(
+        p.apply(p.revision(), &batch, limits(exact)),
+        Ok(RevisionId(3))
+    );
+    assert_eq!(p.slides(), edited.slides());
 }
 
 #[test]
