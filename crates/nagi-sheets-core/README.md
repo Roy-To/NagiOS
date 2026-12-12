@@ -70,6 +70,24 @@ callers must inspect that result before claiming formula success. Successful
 mutation emits an in-memory ChangeEvent with changed addresses and recalculated
 addresses. No asynchronous notification delivery or external logging is implied.
 
+`CellError::formula_token()` gives the short host display marker for a stored
+calculation error or a rejected formula. `code()` and `Display` keep the
+diagnostic identifier. Duplicate identities, duplicate names and unsupported
+snapshot versions have no formula marker. These markers do not change formula
+syntax or imply GUI or file format support.
+
+| Diagnostic | Marker | Example |
+| --- | --- | --- |
+| DIV_BY_ZERO | `#DIV/0!` | `=1/0` |
+| INVALID_REFERENCE | `#REF!` | Reference to a deleted sheet |
+| VALUE_ERROR | `#VALUE!` | `="x"+1` |
+| NAME_ERROR | `#NAME?` | `=UNKNOWN(1)` (rejected) |
+| NOT_AVAILABLE | `#N/A` | `=IFS(FALSE,1)` |
+| CIRCULAR_REFERENCE | `#CIRC!` | `=A1` in A1 |
+| INVALID_SYNTAX | `#ERROR!` | `=SUM(` (rejected) |
+| LIMIT_EXCEEDED | `#LIMIT!` | `=LEFT("x",65537)` |
+| NUMERIC_ERROR | `#NUM!` | `=1e308*10` |
+
 Updates replace outgoing edges and walk only transitive reverse dependencies.
 Evaluation is iterative across cells, in deterministic topological order (CellKey
 breaks ties). The event enumerates each actually evaluated/invalidated formula
