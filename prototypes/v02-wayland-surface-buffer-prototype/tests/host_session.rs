@@ -59,11 +59,20 @@ struct Host {
     seats: SeatState<Self>,
     compositor: CompositorState,
     shell: XdgShellState,
+    // The common single-window exchange only needs the last ACK. Keep
+    // preceding ACKs from the same dispatch when other windows respond too.
+    earlier_acks: Vec<(WlSurface, Serial)>,
     ack: Option<(WlSurface, Serial)>,
     destroyed: Option<WlSurface>,
 }
 
 impl Host {
+    fn take_acks(&mut self) -> Vec<(WlSurface, Serial)> {
+        let mut acks = std::mem::take(&mut self.earlier_acks);
+        acks.extend(self.ack.take());
+        acks
+    }
+
     fn window(&self, surface: &WlSurface) -> &ToplevelSurface {
         self.shell
             .toplevel_surfaces()
@@ -111,7 +120,16 @@ impl XdgShellHandler for Host {
         let Configure::Toplevel(config) = config else {
             panic!("expected a toplevel configure")
         };
-        assert!(self.ack.replace((surface, config.serial)).is_none());
+        assert!(
+            self.earlier_acks
+                .iter()
+                .chain(&self.ack)
+                .all(|(target, _)| target != &surface),
+            "duplicate ACK for one surface in the same dispatch"
+        );
+        if let Some(previous) = self.ack.replace((surface, config.serial)) {
+            self.earlier_acks.push(previous);
+        }
     }
     fn toplevel_destroyed(&mut self, window: ToplevelSurface) {
         assert!(self
@@ -129,6 +147,64 @@ impl XdgShellHandler for Host {
         unreachable!()
     }
 }
+
+#[test]
+fn two_windows_acknowledge_resizes_together_and_commit_independently() {
+    let mut session = connect();
+    let first = session.open();
+    let a = session.map(&first);
+    let second = session.open();
+    let b = session.map(&second);
+    let left = session.host.window(&first.target).clone();
+    let right = session.host.window(&second.target).clone();
+    let left_size = (3, 2);
+    let right_size = (2, 4);
+    left.with_pending_state(|state| state.size = Some(left_size.into()));
+    let left_serial = left.send_configure();
+    right.with_pending_state(|state| state.size = Some(right_size.into()));
+    let right_serial = right.send_configure();
+    session.exchange();
+    assert!(session.host.ack.is_none());
+    assert_eq!(
+        session.app.windows[first.index].acked.take(),
+        Some((left_serial, left_size))
+    );
+    assert_eq!(
+        session.app.windows[second.index].acked.take(),
+        Some((right_serial, right_size))
+    );
+
+    session.exchange();
+    // Different windows may return their ACKs in either order.
+    let acks = session.host.take_acks();
+    assert_eq!(acks.len(), 2);
+    assert!(acks.contains(&(first.target.clone(), left_serial)));
+    assert!(acks.contains(&(second.target.clone(), right_serial)));
+    assert_eq!(left.current_state().size, Some((2, 2).into()));
+    assert_eq!(right.current_state().size, Some((2, 2).into()));
+    assert!(session.app.windows[first.index].releases.is_empty());
+    assert!(session.app.windows[second.index].releases.is_empty());
+
+    // Commit the second resize first. The first window must keep its old size and buffer.
+    let next_b = session.map_size(&second, right_size);
+    assert_eq!(session.app.windows[second.index].releases, [b.id()]);
+    assert_eq!(right.current_state().size, Some(right_size.into()));
+    assert_eq!(left.current_state().size, Some((2, 2).into()));
+    assert!(session.app.windows[first.index].releases.is_empty());
+    let next_a = session.map_size(&first, left_size);
+    assert_eq!(left.current_state().size, Some(left_size.into()));
+    assert_eq!(right.current_state().size, Some(right_size.into()));
+    for (window, old) in [(&first, a), (&second, b)] {
+        assert_eq!(
+            std::mem::take(&mut session.app.windows[window.index].releases),
+            [old.id()]
+        );
+        old.destroy();
+    }
+    session.destroy(first, next_a);
+    session.destroy(second, next_b);
+}
+
 impl SeatHandler for Host {
     type KeyboardFocus = WlSurface;
     type PointerFocus = WlSurface;
@@ -408,6 +484,7 @@ fn connect() -> Session {
         seats: SeatState::new(),
         compositor: CompositorState::new::<Host>(&dh),
         shell: XdgShellState::new::<Host>(&dh),
+        earlier_acks: Vec::new(),
         ack: None,
         destroyed: None,
     };
@@ -442,6 +519,10 @@ fn connect() -> Session {
 
 impl Session {
     fn exchange(&mut self) {
+        assert!(
+            self.host.earlier_acks.is_empty() && self.host.ack.is_none(),
+            "unconsumed configure ACKs"
+        );
         self.connection.flush().unwrap();
         self.display.dispatch_clients(&mut self.host).unwrap();
         self.display.flush_clients().unwrap();
