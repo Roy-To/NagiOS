@@ -10,6 +10,15 @@ impl SheetId {
     pub const fn object_id(self) -> ObjectId {
         ObjectId(self.0)
     }
+
+    // CellKey sorts by sheet first. Inclusive endpoints also cover u64::MAX.
+    fn cell_range(self) -> std::ops::RangeInclusive<CellKey> {
+        CellKey::new(self, CellAddress::new(1, 1).expect("minimum address"))
+            ..=CellKey::new(
+                self,
+                CellAddress::new(MAX_ROWS, MAX_COLUMNS).expect("maximum address"),
+            )
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CellKey {
@@ -381,12 +390,12 @@ impl Workbook {
     pub fn delete_sheet(&mut self, id: SheetId) -> Result<ChangeEvent, CellError> {
         let sheet = self.sheets.remove(&id).ok_or(CellError::InvalidReference)?;
         self.names.remove(&sheet.name);
+        // An empty address can still have dependents on surviving sheets.
         let keys: Vec<_> = self
             .cells
-            .keys()
-            .chain(self.dependents.keys())
-            .filter(|k| k.sheet == id)
-            .copied()
+            .range(id.cell_range())
+            .map(|(&key, _)| key)
+            .chain(self.dependents.range(id.cell_range()).map(|(&key, _)| key))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -468,14 +477,7 @@ impl Workbook {
                 .map(|sheet| {
                     let cells = self
                         .cells
-                        .range(
-                            CellKey::new(sheet.id, CellAddress::new(1, 1).expect("minimum address"))
-                                ..=CellKey::new(
-                                    sheet.id,
-                                    CellAddress::new(MAX_ROWS, MAX_COLUMNS)
-                                        .expect("maximum address"),
-                                ),
-                        )
+                        .range(sheet.id.cell_range())
                         .map(|(k, c)| {
                             let input = match &c.input {
                                 CellInput::Value(v) => SnapshotInput::Value(v.clone()),
@@ -636,6 +638,98 @@ mod tests {
 
     fn key(sheet: SheetId, row: u32, column: u32) -> CellKey {
         CellKey::new(sheet, CellAddress::new(row, column).unwrap())
+    }
+
+    #[test]
+    fn delete_sheet_covers_populated_and_referenced_addresses_only_once() {
+        let mut book = Workbook::new(ObjectId(1));
+        let left = book.create_sheet(ObjectId(u64::MAX - 2), "Left").unwrap();
+        let target = book.create_sheet(ObjectId(u64::MAX - 1), "Data").unwrap();
+        let right = book.create_sheet(ObjectId(u64::MAX), "Right").unwrap();
+        let first = key(target, 1, 1);
+        let last = key(target, MAX_ROWS, MAX_COLUMNS);
+        let local = key(target, 2, 1);
+        let input = key(left, 1, 1);
+        let neighbor = key(right, MAX_ROWS, MAX_COLUMNS);
+        book.set_value(input, CellValue::Number(2.)).unwrap();
+        book.set_formula(neighbor, "=Left!A1+1").unwrap();
+        book.set_value(first, CellValue::Number(4.)).unwrap();
+        book.set_formula(local, "=Left!A1").unwrap();
+        let from_first = key(left, 1, 2);
+        let from_empty = key(right, 1, 1);
+        book.set_formula(from_first, "=Data!A1").unwrap();
+        book.set_formula(from_empty, "=Data!XFD1048576").unwrap();
+        assert!(book.cell(last).is_none());
+
+        let event = book.delete_sheet(target).unwrap();
+        assert_eq!(event.changed, [first, local, last]);
+        assert_eq!(event.recalculation.evaluated, [from_first, from_empty]);
+        assert_eq!(
+            event.recalculation.errors,
+            [
+                (from_first, CellError::InvalidReference),
+                (from_empty, CellError::InvalidReference),
+            ]
+        );
+        assert_eq!(book.populated_cell_count(), 4);
+        assert_eq!(book.dependency_edge_count(), 3);
+        let event = book.set_value(input, CellValue::Number(6.)).unwrap();
+        assert_eq!(event.recalculation.evaluated, [neighbor]);
+        assert_eq!(book.get_cell(neighbor).unwrap(), &CellValue::Number(7.));
+
+        let mut restored = Workbook::load(book.snapshot()).unwrap();
+        assert_same_workbook(&restored, &book);
+        let event = restored.delete_sheet(right).unwrap();
+        assert_eq!(event.changed, [from_empty, neighbor]);
+        assert!(event.recalculation.evaluated.is_empty());
+    }
+
+    #[test]
+    #[ignore = "release host measurement without a timing threshold"]
+    fn measure_delete_sheet_with_unrelated_cells() {
+        use std::time::Instant;
+        for rows in [10, 50_000] {
+            let mut book = Workbook::new(ObjectId(1));
+            let other = book.create_sheet(ObjectId(2), "Other").unwrap();
+            let inputs = (1..=rows)
+                .map(|row| (key(other, row, 1), CellInput::Value(CellValue::Number(1.))))
+                .collect();
+            book.set_values(inputs).unwrap();
+            let sum = key(other, 1, 2);
+            book.set_formula(sum, &format!("=SUM(A1:A{rows})")).unwrap();
+            let dependent = key(other, 1, 3);
+            let mut samples = Vec::new();
+            for i in 0..34 {
+                let target = book.create_sheet(ObjectId(3 + i), "Data").unwrap();
+                book.set_value(key(target, 1, 1), CellValue::Number(2.))
+                    .unwrap();
+                let setup = book
+                    .set_formula(dependent, "=Data!A1+Data!XFD1048576")
+                    .unwrap();
+                assert!(setup.is_successful());
+                let start = Instant::now();
+                let event = book.delete_sheet(target).unwrap();
+                let elapsed = start.elapsed();
+                assert_eq!(event.changed.len(), 2);
+                assert_eq!(event.recalculation.evaluated, [dependent]);
+                assert_eq!(
+                    event.recalculation.errors,
+                    [(dependent, CellError::InvalidReference)]
+                );
+                if i >= 3 {
+                    samples.push(elapsed);
+                }
+            }
+            assert_eq!(
+                book.get_cell(sum).unwrap(),
+                &CellValue::Number(f64::from(rows))
+            );
+            samples.sort_unstable();
+            println!(
+                "unrelated rows={rows}, median {:?}",
+                samples[samples.len() / 2]
+            );
+        }
     }
 
     fn full_graph() -> (Workbook, SheetId) {
