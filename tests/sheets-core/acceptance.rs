@@ -494,6 +494,54 @@ fn snapshot_roundtrip_rename_cycles_and_validation() {
     );
 }
 #[test]
+fn snapshot_keeps_range_bindings_distinct_after_sheet_name_reuse() {
+    let (mut book, calculation, original) = fixture();
+    let original_total = key(calculation, "A1");
+    let replacement_total = key(calculation, "B1");
+    let formula = "=SUM('日本語 集計'!A1:A2)";
+
+    book.set_value(key(original, "A1"), CellValue::Number(2.))
+        .unwrap();
+    book.set_formula(original_total, formula).unwrap();
+    book.rename_sheet(original, "改名").unwrap();
+
+    let replacement = book.create_sheet(ObjectId(103), "日本語 集計").unwrap();
+    book.set_value(key(replacement, "A1"), CellValue::Number(7.))
+        .unwrap();
+    book.set_formula(replacement_total, formula).unwrap();
+
+    let mut loaded = Workbook::load(book.snapshot()).unwrap();
+    assert_eq!(loaded.get_cell(original_total), Ok(&CellValue::Number(2.)));
+    assert_eq!(
+        loaded.get_cell(replacement_total),
+        Ok(&CellValue::Number(7.))
+    );
+
+    let original_edit = loaded
+        .set_value(key(original, "A2"), CellValue::Number(3.))
+        .unwrap();
+    assert_eq!(original_edit.recalculation.evaluated, vec![original_total]);
+    assert_eq!(loaded.get_cell(original_total), Ok(&CellValue::Number(5.)));
+    assert_eq!(
+        loaded.get_cell(replacement_total),
+        Ok(&CellValue::Number(7.))
+    );
+
+    let replacement_edit = loaded
+        .set_value(key(replacement, "A2"), CellValue::Number(11.))
+        .unwrap();
+    assert_eq!(
+        replacement_edit.recalculation.evaluated,
+        vec![replacement_total]
+    );
+    assert_eq!(loaded.get_cell(original_total), Ok(&CellValue::Number(5.)));
+    assert_eq!(
+        loaded.get_cell(replacement_total),
+        Ok(&CellValue::Number(18.))
+    );
+}
+
+#[test]
 fn batch_topology_diamond_and_error_recovery() {
     let (mut w, a, _) = fixture();
     let e = w
