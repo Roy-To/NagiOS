@@ -720,6 +720,79 @@ fn h10_limits_and_corrupt_native_inputs_are_rejected() {
     assert!(Document::new(DocumentId(ObjectId(1)), RevisionId(u64::MAX), String::new()).is_err());
 }
 #[test]
+fn h10_stored_review_tables_obey_shape_and_cell_limits_on_reopen() {
+    let mut e = engine();
+    let original = Table::new(vec![vec!["a".into()]]).unwrap();
+    insert(&mut e, 3, BlockKind::Table(original));
+    let proposed = Table::new(vec![vec!["b".into(), "c".into()]]).unwrap();
+    let operations = |table: Table| {
+        [
+            Operation::ReplaceTable {
+                object: ObjectId(3),
+                table: table.clone(),
+            },
+            Operation::InsertBlock {
+                section: ObjectId(2),
+                index: 1,
+                block: Block::new(ObjectId(5), BlockKind::Table(table)),
+            },
+        ]
+    };
+    edit(
+        &mut e,
+        Operation::Suggest {
+            id: ObjectId(4),
+            operations: operations(proposed).into(),
+        },
+    );
+    let limits = Limits {
+        max_table_cells: 2,
+        ..Limits::default()
+    };
+    let snapshot = e.document();
+    assert!(Engine::open(snapshot.clone(), limits).is_ok());
+
+    let empty_rows = Table {
+        rows: vec![vec![], vec![]],
+    };
+    let ragged = Table {
+        rows: vec![vec!["a".into()], vec![]],
+    };
+    let oversized = Table::new(vec![vec![String::new(); 3]]).unwrap();
+    for (bad, expected) in [
+        (empty_rows, Error::InvalidStructure),
+        (ragged, Error::InvalidStructure),
+        (oversized, Error::LimitExceeded),
+    ] {
+        for (index, operation) in operations(bad).into_iter().enumerate() {
+            let mut corrupt = snapshot.clone();
+            corrupt.tracked_changes[0].operations[index] = operation;
+            assert_eq!(
+                Engine::open(corrupt, limits).err(),
+                Some(expected.clone()),
+                "operation {index}"
+            );
+        }
+    }
+
+    // An accepted review remains readable after its target and section are gone.
+    edit(
+        &mut e,
+        Operation::Accept {
+            change: ObjectId(4),
+        },
+    );
+    edit(
+        &mut e,
+        Operation::DeleteObject {
+            object: ObjectId(2),
+        },
+    );
+    let reopened = Engine::open(e.document().clone(), limits).unwrap();
+    assert_eq!(reopened.document(), e.document());
+}
+
+#[test]
 fn h02_table_operations_are_transactional_and_stable() {
     let mut e = engine();
     let mut t = Table::new(vec![vec!["a".into(), "b".into()]]).unwrap();
