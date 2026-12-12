@@ -103,6 +103,22 @@ pub enum BlockKind {
     },
 }
 impl BlockKind {
+    fn validate_content(&self, limits: Limits) -> Result<(), Error> {
+        match self {
+            Self::Heading { level, .. } if !(1..=6).contains(level) => Err(Error::InvalidStructure),
+            Self::Table(table) => table.validate(limits.max_table_cells),
+            Self::List { items, .. } if items.len() > limits.max_objects => {
+                Err(Error::LimitExceeded)
+            }
+            Self::Citation(r)
+            | Self::LinkedReference(r)
+            | Self::Figure {
+                source: Some(r), ..
+            } => validate_reference(r),
+            _ => Ok(()),
+        }
+    }
+
     pub fn text(&self) -> Option<&str> {
         match self {
             Self::Paragraph(t)
@@ -442,22 +458,7 @@ impl Document {
                 check(b.id)?;
                 self.effective_style(&b.style)?;
                 bytes = bytes.saturating_add(b.style.len());
-                match &b.kind {
-                    BlockKind::Heading { level, .. } if !(1..=6).contains(level) => {
-                        return Err(Error::InvalidStructure)
-                    }
-                    BlockKind::Table(t) => t.validate(limits.max_table_cells)?,
-                    BlockKind::List { items, .. } if items.len() > limits.max_objects => {
-                        return Err(Error::LimitExceeded)
-                    }
-                    BlockKind::Citation(r) | BlockKind::LinkedReference(r) => {
-                        validate_reference(r)?
-                    }
-                    BlockKind::Figure {
-                        source: Some(r), ..
-                    } => validate_reference(r)?,
-                    _ => (),
-                }
+                b.kind.validate_content(limits)?;
                 bytes = bytes.saturating_add(block_bytes(&b.kind));
             }
         }
@@ -488,6 +489,13 @@ impl Document {
             }
             bytes = bytes.saturating_add(t.provenance.source.len());
             for op in &t.operations {
+                if let crate::Operation::InsertBlock { section, block, .. } = op {
+                    // A rejected insertion need never have issued this ID,
+                    // and the destination may have been deleted since then.
+                    valid_id(*section)?;
+                    valid_id(block.id)?;
+                    block.kind.validate_content(limits)?;
+                }
                 bytes = bytes.saturating_add(op.payload_bytes());
             }
         }
