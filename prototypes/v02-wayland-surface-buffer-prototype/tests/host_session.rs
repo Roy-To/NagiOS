@@ -284,6 +284,10 @@ impl Dispatch<wl_output::WlOutput, ()> for App {
         }
     }
 }
+
+#[path = "host_session/output_reconnect.rs"]
+mod output_reconnect;
+
 impl Dispatch<client_seat::WlSeat, ()> for App {
     fn event(
         _: &mut Self,
