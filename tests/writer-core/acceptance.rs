@@ -931,6 +931,42 @@ fn h10_large_bounded_input_and_empty_structural_elements() {
     );
 }
 #[test]
+fn h09_plaintext_export_warns_when_paragraph_boundaries_cannot_roundtrip() {
+    for (text, reopened_count) in [
+        ("", 0),
+        ("甲\n\n乙", 2),
+        ("\n\n先頭", 1),
+        ("末尾\n\n", 1),
+        ("甲\r\n\n乙", 2),
+    ] {
+        let mut e = engine();
+        paragraph(&mut e, 3, text);
+        let out = export(Format::PlainText, e.document(), Limits::default()).unwrap();
+        assert_eq!(out.text, text);
+        let losses: Vec<_> = out
+            .warnings
+            .iter()
+            .filter(|w| w.kind == WarningKind::StructuralLoss)
+            .map(|w| w.object)
+            .collect();
+        assert_eq!(losses, [Some(ObjectId(3))], "{text:?}");
+        let reopened = import_text(Format::PlainText, &out.text);
+        assert_eq!(kinds(&reopened.document).len(), reopened_count);
+    }
+
+    let mut e = engine();
+    paragraph(&mut e, 3, "甲\n乙");
+    paragraph(&mut e, 4, "a\n \n\t\nb");
+    let out = export(Format::PlainText, e.document(), Limits::default()).unwrap();
+    assert!(!out
+        .warnings
+        .iter()
+        .any(|w| w.kind == WarningKind::StructuralLoss));
+    let reopened = import_text(Format::PlainText, &out.text);
+    assert_eq!(kinds(&reopened.document), kinds(e.document()));
+}
+
+#[test]
 fn h09_plaintext_whitespace_structure_loss_is_reported() {
     let imported = import_text(Format::PlainText, "\nfirst\n\n\nsecond\n");
     assert_eq!(imported.warnings[0].kind, WarningKind::StructuralLoss);
