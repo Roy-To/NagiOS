@@ -486,6 +486,37 @@ mod tests {
     }
 
     #[test]
+    fn modality_and_resource_ids_enforce_the_same_bounds_in_json_and_constructors() {
+        let mut valid: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        let boundary = "9a._-".repeat(25) + "end";
+        assert_eq!(boundary.len(), 128);
+        let modality = ModalityId::new(boundary.as_str()).unwrap();
+        let resource = ResourceClassId::new(boundary.as_str()).unwrap();
+        valid["modalities"][0] = boundary.as_str().into();
+        valid["resource_class"] = boundary.as_str().into();
+        let parsed = ModelManifest::parse_json(&serde_json::to_vec(&valid).unwrap()).unwrap();
+        assert_eq!(parsed.modalities, [modality]);
+        assert_eq!(parsed.modalities[0].as_str(), boundary);
+        assert_eq!(parsed.resource_class, Some(resource));
+
+        let too_long = boundary + "x";
+        for invalid in ["", ".text", "Text", "text/image", "音声", &too_long] {
+            let error = ManifestError::InvalidIdentifier;
+            assert_eq!(ModalityId::new(invalid), Err(error));
+            assert_eq!(ResourceClassId::new(invalid), Err(error));
+            for pointer in ["/modalities/0", "/resource_class"] {
+                let mut changed = valid.clone();
+                *changed.pointer_mut(pointer).unwrap() = invalid.into();
+                assert_eq!(
+                    ModelManifest::parse_json(&serde_json::to_vec(&changed).unwrap()),
+                    Err(error),
+                    "{pointer} = {invalid:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn rejects_invalid_bounds_and_integrity() {
         let low_recommended = VALID.replace(
             "\"recommended_ram_bytes\": 4294967296",
