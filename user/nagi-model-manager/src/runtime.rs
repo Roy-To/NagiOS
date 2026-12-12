@@ -1085,6 +1085,7 @@ mod tests {
         inner: MemoryArtifactReader,
         largest_request: usize,
         max_return_bytes: usize,
+        stall_once_at: Option<u64>,
     }
 
     impl ModelArtifactReader for ShortReadArtifact {
@@ -1106,9 +1107,40 @@ mod tests {
             destination: &mut [u8],
         ) -> Result<usize, ArtifactReadError> {
             self.largest_request = self.largest_request.max(destination.len());
+            if self.stall_once_at == Some(offset) {
+                self.stall_once_at = None;
+                return Ok(0);
+            }
             let bounded_len = destination.len().min(self.max_return_bytes);
             self.inner.read_at(offset, &mut destination[..bounded_len])
         }
+    }
+
+    #[test]
+    fn zero_read_mid_verification_aborts_load_and_allows_a_clean_retry() {
+        let bytes = vec![1, 2, 3, 4, 5];
+        let mut model = manifest();
+        model.artifact.size_bytes = Some(bytes.len() as u64);
+        model.artifact.integrity.as_mut().unwrap().digest = format!("{:x}", Sha256::digest(&bytes));
+        let mut artifact = ShortReadArtifact {
+            inner: MemoryArtifactReader::for_manifest(&model, bytes),
+            largest_request: 0,
+            max_return_bytes: 2,
+            stall_once_at: Some(2),
+        };
+        let mut runtime = ModelRuntime::new(FakeModelBackend::for_manifest(&model));
+
+        assert_eq!(
+            runtime.load(&model, &mut artifact, "x86_64").err(),
+            Some(RuntimeError::ArtifactUnavailable)
+        );
+        assert_eq!(artifact.stall_once_at, None);
+        assert_eq!(runtime.backend().load_count, 0);
+
+        let session = runtime.load(&model, &mut artifact, "x86_64").unwrap();
+        session.unload().unwrap();
+        assert_eq!(runtime.backend().load_count, 1);
+        assert_eq!(runtime.backend().unload_count, 1);
     }
 
     #[test]
@@ -1122,6 +1154,7 @@ mod tests {
             inner,
             largest_request: 0,
             max_return_bytes: 257,
+            stall_once_at: None,
         };
         let mut runtime = ModelRuntime::new(FakeModelBackend::for_manifest(&model));
 
