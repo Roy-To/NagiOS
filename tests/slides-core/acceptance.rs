@@ -736,6 +736,47 @@ fn duplicate_delete_cycles(count: usize) -> Vec<Edit> {
 }
 
 #[test]
+fn slide_and_shape_additions_must_fit_before_same_batch_deletion() {
+    let base = populated();
+    for (add, delete) in [
+        (
+            Edit::AddSlide {
+                index: 2,
+                slide: slide(30, vec![shape(32, "ellipse", 0), shape(31, "triangle", 0)]),
+            },
+            Edit::DeleteSlide(ObjectId(30)),
+        ),
+        (
+            Edit::AddObject {
+                slide: ObjectId(10),
+                index: 0,
+                object: shape(12, "ellipse", 3),
+            },
+            Edit::DeleteObject(ObjectId(12)),
+        ),
+    ] {
+        let mut peak = base.clone();
+        apply(&mut peak, std::slice::from_ref(&add)).unwrap();
+        let exact = native::encode(&peak, Limits::default()).unwrap().len();
+
+        let batch = [add, delete];
+        let mut p = base.clone();
+        assert_eq!(
+            p.apply(p.revision(), &batch, byte_limits(exact - 1)),
+            Err(Error::LimitExceeded)
+        );
+        assert_eq!(p, base);
+        assert_eq!(
+            p.apply(p.revision(), &batch, byte_limits(exact)),
+            Ok(RevisionId(3))
+        );
+        assert_eq!(p.slides(), base.slides());
+        // The final state alone would pass even at the rejected limit.
+        native::encode(&p, byte_limits(exact - 1)).unwrap();
+    }
+}
+
+#[test]
 fn duplicate_cannot_exceed_intermediate_bytes_even_if_deleted_in_same_batch() {
     let mut p = populated();
     let before = p.clone();
