@@ -1,0 +1,33 @@
+use super::*;
+
+#[test]
+fn repeated_close_requests_allow_redrawing_until_the_client_detaches() {
+    let mut session = connect();
+    let window = session.open();
+    let buffer = session.map(&window);
+    session.focus(Some(&window), 1);
+
+    // A client may defer the close while asking the user to save changes.
+    for _ in 0..2 {
+        session.host.window(&window.target).send_close();
+        session.exchange();
+        let events = &session.app.windows[window.index];
+        assert!(events.closed);
+        assert!(events.releases.is_empty());
+        assert!(session.host.destroyed.is_none());
+        session.assert_focus(Some(&window));
+    }
+
+    let prompt = session.map_pixels(&window, (2, 2), [0xff123456; 4]);
+    assert_eq!(
+        std::mem::take(&mut session.app.windows[window.index].releases),
+        [buffer.id()]
+    );
+    buffer.destroy();
+    session.assert_focus(Some(&window));
+
+    session.focus(None, 3);
+    session.close_and_detach(&window);
+    session.destroy(window, prompt);
+    assert!(session.host.shell.toplevel_surfaces().is_empty());
+}
