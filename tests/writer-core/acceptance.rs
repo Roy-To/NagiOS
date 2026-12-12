@@ -969,6 +969,62 @@ fn h10_every_utf8_boundary_is_checked_against_scalar_positions() {
     }
 }
 #[test]
+fn h11_accepted_edits_keep_proposer_but_record_the_reviewer_in_activity() {
+    let mut e = engine();
+    paragraph(&mut e, 3, "draft");
+    let object = ObjectId(3);
+    let change = ObjectId(4);
+    let proposer = Provenance {
+        actor: Actor::new(ActorId(23), ActorKind::User),
+        source: "suggestion".into(),
+        time: 100,
+    };
+    let edits = vec![
+        Operation::ReplaceText {
+            object,
+            range: 0..5,
+            text: "校正済み".into(),
+        },
+        Operation::ApplyStyle {
+            object,
+            style: "Caption".into(),
+        },
+    ];
+    let suggestion = Operation::Suggest {
+        id: change,
+        operations: edits.clone(),
+    };
+    e.apply(e.document().revision, &[suggestion], proposer.clone())
+        .unwrap();
+
+    let from = e.document().revision;
+    let reviewer = provenance();
+    let accepted = e
+        .apply(from, &[Operation::Accept { change }], reviewer.clone())
+        .unwrap();
+    assert_eq!(accepted.provenance, reviewer);
+    assert_eq!(
+        activity_record(accepted),
+        ActivityRecord {
+            document: DocumentId(ObjectId(1)),
+            from,
+            to: RevisionId(from.0 + 1),
+            actor: reviewer.actor,
+            time: reviewer.time,
+            changes: vec![
+                (ChangeKind::Text, Some(object)),
+                (ChangeKind::Format, Some(object)),
+                (ChangeKind::Review, Some(change)),
+            ],
+        }
+    );
+    let tracked = &e.document().tracked_changes[0];
+    assert_eq!(tracked.status, ReviewStatus::Accepted);
+    assert_eq!(tracked.provenance, proposer);
+    assert_eq!(tracked.operations, edits);
+}
+
+#[test]
 fn h11_activity_projection_contains_only_identity_and_categories() {
     let mut e = engine();
     paragraph(&mut e, 3, "secret document text");
