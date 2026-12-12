@@ -1977,8 +1977,9 @@ mod tests {
                 .generate(5, &1, &generation(&cap, 20), &NeverCancel)
                 .unwrap();
 
-            // Keep the live authority current so only the replay checks can reject these.
-            for (epoch, request_id) in [(5, 21), (6, 20), (6, 19)] {
+            // Let the authority accept each supplied epoch, including a rollback.
+            // The service must still enforce both monotonic counters.
+            for (epoch, request_id) in [(4, 21), (5, 21), (6, 20), (6, 19)] {
                 state.epoch.set(epoch);
                 assert_eq!(
                     service.generate(epoch, &1, &generation(&cap, request_id), &NeverCancel),
