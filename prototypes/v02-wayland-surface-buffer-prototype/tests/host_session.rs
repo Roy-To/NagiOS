@@ -174,6 +174,8 @@ struct App {
     pointer_focus: Option<wl_surface::WlSurface>,
     keys: Vec<(u32, wl_keyboard::KeyState)>,
     motion: Option<(f64, f64)>,
+    outputs: Vec<wl_output::WlOutput>,
+    surface_outputs: Vec<SurfaceOutput>,
 }
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
     fn event(
@@ -193,7 +195,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
         {
             match interface.as_str() {
                 "wl_output" if version >= 2 => {
-                    let _: wl_output::WlOutput = registry.bind(name, 2, q, ());
+                    app.outputs.push(registry.bind(name, 2, q, ()));
                 }
                 "wl_shm" => app.shm = Some(registry.bind(name, 1, q, ())),
                 "wl_seat" => {
@@ -210,7 +212,30 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
     }
 }
 delegate_noop!(App: ignore wl_compositor::WlCompositor);
-delegate_noop!(App: ignore wl_surface::WlSurface);
+
+#[derive(Debug, PartialEq)]
+enum SurfaceOutput {
+    Enter(wl_surface::WlSurface, wl_output::WlOutput),
+    Leave(wl_surface::WlSurface, wl_output::WlOutput),
+}
+
+impl Dispatch<wl_surface::WlSurface, ()> for App {
+    fn event(
+        app: &mut Self,
+        surface: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        app.surface_outputs.push(match event {
+            wl_surface::Event::Enter { output } => SurfaceOutput::Enter(surface.clone(), output),
+            wl_surface::Event::Leave { output } => SurfaceOutput::Leave(surface.clone(), output),
+            _ => return,
+        });
+    }
+}
+
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for App {
     fn event(
         _: &mut Self,
@@ -748,6 +773,68 @@ fn one_import_per_commit_until_the_hook_is_removed() {
     assert!(slot.lock().unwrap().front_buffer().is_none());
     remove_post_commit_hook(target, replacement);
     session.destroy(window, second);
+}
+
+#[test]
+fn late_output_bind_reports_only_current_surface_membership() {
+    use SurfaceOutput::{Enter, Leave};
+
+    let mut session = connect();
+    let first = session.open();
+    let a = session.map(&first);
+    let second = session.open();
+    let b = session.map(&second);
+    let output = Output::new(
+        "hotplug".into(),
+        PhysicalProperties {
+            size: (300, 200).into(),
+            subpixel: Subpixel::Unknown,
+            make: "synthetic".into(),
+            model: "host".into(),
+        },
+    );
+    let mode = Mode {
+        size: (1200, 800).into(),
+        refresh: 60_000,
+    };
+    output.change_current_state(Some(mode), None, Some(Scale::Integer(2)), None);
+    output.set_preferred(mode);
+    output.create_global::<Host>(&session.display.handle());
+
+    // The second window leaves before the client binds this output.
+    output.enter(&first.target);
+    output.enter(&second.target);
+    output.leave(&second.target);
+    session.exchange();
+    assert!(session.app.surface_outputs.is_empty());
+    let [bound] = session.app.outputs.as_slice() else {
+        panic!("expected one output");
+    };
+    let bound = bound.clone();
+    session.exchange();
+    assert_eq!(
+        session.app.surface_outputs,
+        [Enter(first.surface.clone(), bound.clone())]
+    );
+
+    // Repeat each update to check that only membership changes are sent.
+    for _ in 0..2 {
+        output.leave(&first.target);
+        output.enter(&second.target);
+    }
+    output.leave(&second.target);
+    session.exchange();
+    assert_eq!(
+        session.app.surface_outputs,
+        [
+            Enter(first.surface.clone(), bound.clone()),
+            Leave(first.surface.clone(), bound.clone()),
+            Enter(second.surface.clone(), bound.clone()),
+            Leave(second.surface.clone(), bound),
+        ]
+    );
+    session.destroy(first, a);
+    session.destroy(second, b);
 }
 
 #[test]
