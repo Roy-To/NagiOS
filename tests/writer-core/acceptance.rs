@@ -938,6 +938,58 @@ fn h09_plaintext_whitespace_structure_loss_is_reported() {
     assert_eq!(plain.text, "first\n\nsecond");
 }
 #[test]
+fn h10_export_counts_separators_around_empty_parts_and_escaped_section_titles() {
+    let mut e = engine();
+    for format in [Format::Markdown, Format::PlainText] {
+        let out = export(format, e.document(), Limits::default()).unwrap();
+        assert!(out.text.is_empty());
+    }
+    paragraph(&mut e, 3, "");
+    paragraph(&mut e, 4, "");
+    let title = "*".repeat(256);
+    edit(
+        &mut e,
+        Operation::InsertSection {
+            id: ObjectId(5),
+            index: 1,
+            title: title.clone(),
+        },
+    );
+    for (index, text) in ["", "末", ""].into_iter().enumerate() {
+        edit(
+            &mut e,
+            Operation::InsertBlock {
+                section: ObjectId(5),
+                index,
+                block: Block::new(
+                    ObjectId(6 + index as u64),
+                    BlockKind::Paragraph(text.into()),
+                ),
+            },
+        );
+    }
+    let doc = e.document();
+    let plain = export(Format::PlainText, doc, Limits::default()).unwrap();
+    assert_eq!(plain.text, ["", "", &title, "", "末", ""].join("\n\n"));
+    let expected = ["", "", &r"\*".repeat(256), "", "末", ""].join("\n\n");
+    let mut limits = Limits {
+        max_bytes: expected.len(),
+        ..Limits::default()
+    };
+    assert_eq!(
+        export(Format::Markdown, doc, limits).unwrap().text,
+        expected
+    );
+    // The last part is empty: its separator alone exceeds this budget.
+    limits.max_bytes -= 1;
+    doc.validate(limits).unwrap();
+    assert_eq!(
+        export(Format::Markdown, doc, limits),
+        Err(Error::LimitExceeded)
+    );
+}
+
+#[test]
 fn h10_every_utf8_boundary_is_checked_against_scalar_positions() {
     let text = "日A🌊e\u{301}";
     for start in 0..=text.len() + 1 {
