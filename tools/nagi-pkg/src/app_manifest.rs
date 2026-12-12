@@ -485,7 +485,7 @@ mod tests {
     fn complete_manifest() -> Value {
         let mut document = fixture("notes.json");
         document["resources"] = fixture("files.json")["resources"].take();
-        document["icon"] = json!("appres://icons/example.svg");
+        document["icon"] = json!("appres://.icon.svg");
         document
     }
 
@@ -560,6 +560,16 @@ mod tests {
             "/supportedLocales",
             json!(["en-US"]),
             "supportedLocales must include ja-JP when displayName.ja-JP is present",
+        );
+        check(
+            "/supportedLocales",
+            json!(["en-US", "JA-jp"]),
+            "supportedLocales[1] must be a valid locale tag",
+        );
+        check(
+            "/supportedLocales",
+            json!(["EN-us", "ja-JP"]),
+            "supportedLocales[0] must be a valid locale tag",
         );
         check(
             "/supportedLocales",
@@ -657,6 +667,10 @@ mod tests {
             "resources[0].id must be a valid symbol",
         );
         for uri in [
+            "appres://.",
+            "appres://..",
+            "appres://./icon.svg",
+            "appres://../icon.svg",
             "appres://icons/../private.svg",
             "appres://icons/a b.svg",
             "appres://icons/a\u{0000}b.svg",
@@ -779,6 +793,13 @@ mod tests {
     #[test]
     fn size_limit_is_a_bounded_manifest_contract() {
         assert_eq!(MAX_APP_MANIFEST_BYTES, 1_048_576);
+        let path = temporary_path("exact.json");
+        let mut bytes = serde_json::to_vec(&fixture("notes.json")).unwrap();
+        bytes.resize(MAX_APP_MANIFEST_BYTES as usize, b' ');
+        fs::write(&path, bytes).unwrap();
+        let manifest = load_manifest(&path);
+        fs::remove_file(path).unwrap();
+        assert_eq!(manifest.unwrap().identifier, "com.nagi.sdk-fixture.notes");
     }
 
     #[test]

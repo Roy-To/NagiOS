@@ -41,8 +41,10 @@ python3 -m venv /tmp/nagi-app-sdk-schema
 /tmp/nagi-app-sdk-schema/bin/python tools/nagi-pkg/schema_validation/validate_fixtures.py
 ```
 
-The four examples are SDK-owned fixtures only. They do not copy or alter Albert,
-Files, Notes, Search, or Activity app source.
+The schema check covers four SDK-owned fixtures and the standalone
+[Hello Nagi sample](../../../samples/hello-nagi/manifest.json). The fixtures
+contain metadata only. See the [host build steps](../../README.md#build-and-package-the-sample)
+to stage and validate the sample with its portable payload.
 
 ## Manifest v1
 

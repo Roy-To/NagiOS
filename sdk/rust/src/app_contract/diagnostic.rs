@@ -56,6 +56,8 @@ impl From<ManifestDiagnostic> for AppError {
     }
 }
 
+impl core::error::Error for ManifestDiagnostic {}
+
 impl fmt::Display for ManifestDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use ManifestDiagnostic::*;

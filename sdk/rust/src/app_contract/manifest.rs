@@ -69,8 +69,15 @@ impl AppManifestContract<'_> {
             return Err(UnsupportedSchema);
         }
         self.identity.validate_detailed()?;
+        // A mistyped tag can also make a required locale appear to be missing.
+        // Report its index without moving other locale checks ahead of SDK compatibility.
+        let invalid_tag = self
+            .supported_locales
+            .iter()
+            .position(|locale| !valid_locale_tag(locale))
+            .map(InvalidLocale);
         if !self.supported_locales.contains(&EN_US) {
-            return Err(MissingFallbackLocale);
+            return Err(invalid_tag.unwrap_or(MissingFallbackLocale));
         }
         if self.display_name.en_us.trim().is_empty() {
             return Err(BlankEnglishName);
@@ -80,7 +87,7 @@ impl AppManifestContract<'_> {
                 return Err(BlankJapaneseName);
             }
             if !self.supported_locales.contains(&JA_JP) {
-                return Err(MissingJapaneseLocale);
+                return Err(invalid_tag.unwrap_or(MissingJapaneseLocale));
             }
         }
         if self.icon.is_some_and(|uri| !valid_resource_uri(uri)) {
@@ -104,10 +111,10 @@ impl AppManifestContract<'_> {
         {
             return Err(IncompatibleSdk(self.sdk_contract_version));
         }
+        if let Some(error) = invalid_tag {
+            return Err(error);
+        }
         for (index, locale) in self.supported_locales.iter().enumerate() {
-            if !valid_locale_tag(locale) {
-                return Err(InvalidLocale(index));
-            }
             if self.supported_locales[..index].contains(locale) {
                 return Err(DuplicateLocale(index));
             }
@@ -218,17 +225,9 @@ fn valid_package_relative_target(value: &str) -> bool {
 }
 
 fn valid_resource_uri(value: &str) -> bool {
-    let Some(path) = value.strip_prefix("appres://") else {
-        return false;
-    };
-    !path.is_empty()
-        && !path.starts_with('/')
-        && path
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/'))
-        && path
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
+    value
+        .strip_prefix("appres://")
+        .is_some_and(valid_package_relative_target)
 }
 
 fn valid_symbol(value: &str) -> bool {
