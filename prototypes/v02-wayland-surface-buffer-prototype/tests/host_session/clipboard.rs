@@ -40,6 +40,7 @@ pub(super) struct Clipboard {
     pub(super) seat: Option<wl_seat::WlSeat>,
     pending: Option<wl_data_offer::WlDataOffer>,
     selections: Vec<Option<wl_data_offer::WlDataOffer>>,
+    selection_devices: Vec<wl_data_device::WlDataDevice>,
     formats: Vec<String>,
     sent: Vec<wl_data_source::WlDataSource>,
     cancelled: Vec<wl_data_source::WlDataSource>,
@@ -54,7 +55,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
 
     fn event(
         app: &mut Self,
-        _: &wl_data_device::WlDataDevice,
+        device: &wl_data_device::WlDataDevice,
         event: wl_data_device::Event,
         _: &(),
         _: &Connection,
@@ -68,10 +69,90 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
             wl_data_device::Event::Selection { id } => {
                 assert_eq!(id, clipboard.pending.take());
                 clipboard.selections.push(id);
+                clipboard.selection_devices.push(device.clone());
             }
             _ => unreachable!("no drag-and-drop in this session"),
         }
     }
+}
+
+#[test]
+fn releasing_the_publishing_device_keeps_the_seat_selection_for_another_device() {
+    use smithay::reexports::wayland_server::{protocol::wl_data_device::WlDataDevice, Resource};
+    use wayland_client::Proxy;
+
+    let mut session = connect();
+    let window = session.open();
+    let buffer = session.map(&window);
+    let q = session.queue.handle();
+    let clipboard = &session.app.clipboard;
+    let manager = clipboard.manager.as_ref().unwrap();
+    let seat = clipboard.seat.as_ref().unwrap();
+    let publisher = manager.get_data_device(seat, &q, ());
+    let recipient = manager.get_data_device(seat, &q, ());
+    let source = manager.create_data_source(&q, ());
+    source.offer(MIME.into());
+    session.exchange();
+    session.focus(Some(&window), 1);
+    assert_eq!(session.app.clipboard.selections, [None, None]);
+
+    publisher.set_selection(Some(&source), 1);
+    session.exchange();
+    let clipboard = &session.app.clipboard;
+    assert_eq!(clipboard.formats, [MIME, MIME]);
+    assert_eq!(clipboard.selections.len(), 4);
+    // Match by recipient, regardless of the order of the two announcements.
+    let offer_for = |device: &wl_data_device::WlDataDevice| {
+        clipboard
+            .selection_devices
+            .iter()
+            .zip(&clipboard.selections)
+            .find_map(|(target, offer)| offer.as_ref().filter(|_| target == device))
+            .unwrap()
+            .clone()
+    };
+    let retired = offer_for(&publisher);
+    let offer = offer_for(&recipient);
+    assert_ne!(retired, offer);
+    let server_device = window
+        .target
+        .client()
+        .unwrap()
+        .object_from_protocol_id::<WlDataDevice>(
+            &session.host.display,
+            publisher.id().protocol_id(),
+        )
+        .unwrap();
+    retired.destroy();
+    publisher.release();
+    session.exchange();
+    assert!(!publisher.is_alive() && !server_device.is_alive());
+    assert!(source.is_alive() && recipient.is_alive());
+    assert!(session.app.clipboard.cancelled.is_empty());
+    assert_eq!(session.app.clipboard.selections.len(), 4);
+
+    let (reader, writer) = UnixStream::pair().unwrap();
+    offer.receive(MIME.into(), writer.as_fd());
+    drop(writer);
+    session.exchange();
+    reader.set_nonblocking(true).unwrap();
+    assert_eq!(std::io::read_to_string(reader).unwrap(), TEXT);
+    assert_eq!(session.app.clipboard.sent, std::slice::from_ref(&source));
+
+    recipient.set_selection(None, 1);
+    session.exchange();
+    let clipboard = &session.app.clipboard;
+    assert_eq!(clipboard.cancelled, std::slice::from_ref(&source));
+    assert_eq!(&clipboard.selections[4..], &[None]);
+    assert_eq!(
+        &clipboard.selection_devices[4..],
+        std::slice::from_ref(&recipient)
+    );
+    offer.destroy();
+    source.destroy();
+    recipient.release();
+    session.focus(None, 3);
+    session.destroy(window, buffer);
 }
 
 impl Dispatch<wl_data_offer::WlDataOffer, ()> for App {
