@@ -378,6 +378,61 @@ impl Dispatch<wl_buffer::WlBuffer, usize> for App {
     }
 }
 
+#[test]
+fn revoked_slot_rejects_queued_commits_without_delaying_buffer_release() {
+    let mut session = connect();
+    let window = session.open();
+    let owner = SurfaceOwnerBinding::new("session-host-fixture", 41, 7, 3, 5).unwrap();
+    let slot = attach_to_wl_surface(&window.target, owner.clone(), 2, 2).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let hook =
+        register_wl_surface_commit_hook::<Host, _>(&window.target, owner.clone(), move |result| {
+            tx.send(result).unwrap();
+        })
+        .unwrap();
+
+    let first = session.map(&window);
+    assert_eq!(rx.try_recv().unwrap(), Ok(SurfaceCommitOutcome::Imported));
+    let pixels = Arc::downgrade(&slot.lock().unwrap().front_buffer().unwrap().pixels);
+
+    // Put a damage-only commit on the wire before revocation. Deliberately
+    // keep the hook installed to exercise a callback that runs too late.
+    window.surface.damage(0, 0, 1, 1);
+    window.surface.commit();
+    session.connection.flush().unwrap();
+    slot.lock().unwrap().revoke().unwrap();
+    session.exchange();
+    assert_eq!(rx.try_recv().unwrap(), Err(SurfaceBufferError::Revoked));
+    assert!(session.app.windows[window.index].releases.is_empty());
+
+    // Smithay still replaces the actual wl_buffer even when the import fails.
+    let second = session.map_pixels(&window, (2, 2), [0xff123456; 4]);
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [Err(SurfaceBufferError::Revoked)]
+    );
+    {
+        let slot = slot.lock().unwrap();
+        assert!(slot.front_buffer().is_none());
+        assert!(slot.back_buffer().is_none());
+    }
+    assert_eq!(
+        std::mem::take(&mut session.app.windows[window.index].releases),
+        [first.id()]
+    );
+    first.destroy();
+    remove_post_commit_hook(&window.target, hook);
+    assert!(matches!(
+        register_wl_surface_commit_hook::<Host, _>(&window.target, owner.clone(), |_| {}),
+        Err(SurfaceBufferError::Revoked)
+    ));
+    session.destroy(window, second);
+
+    assert!(pixels.upgrade().is_some());
+    slot.lock().unwrap().confirm_exact_reap(&owner).unwrap();
+    assert!(pixels.upgrade().is_none());
+}
+
 struct Window {
     index: usize,
     initial_serial: Serial,
