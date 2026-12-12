@@ -27,8 +27,9 @@ activation or 0.1 acceptance.
 ## Host session
 
 Run `cargo test --locked --features host-session` in this directory on a Unix
-host with libxkbcommon and XKB data for the US layout. If needed, set
-`XKB_CONFIG_ROOT` to the XKB data directory.
+host with libxkbcommon and XKB data for the US layout and its Dvorak variant.
+The keymap test switches between `us` and `us(dvorak)` on the synthetic seat.
+If needed, set `XKB_CONFIG_ROOT` to the XKB data directory.
 
 The tests connect a synthetic Wayland client to Smithay over a private socket
 pair. They cover xdg-shell configure acknowledgements, resizing, independent
