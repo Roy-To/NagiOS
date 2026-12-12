@@ -345,19 +345,26 @@ fn fixture() -> (
     Authority,
     crate::CapabilityId,
 ) {
+    // Only the input template is shared. Each case can mutate its own bytes and manifest.
+    static INPUT: std::sync::LazyLock<(Vec<u8>, ModelManifest)> = std::sync::LazyLock::new(|| {
+        let bytes: Vec<u8> = (0..(crate::SEALED_CHUNK_BYTES * 2 + 13))
+            .map(|n| (n % 241) as u8)
+            .collect();
+        let mut manifest =
+            ModelManifest::parse_json(include_bytes!("../tests/fixtures/granite-4.2-3b.json"))
+                .unwrap();
+        manifest.artifact.size_bytes = Some(bytes.len() as u64);
+        manifest.artifact.integrity.as_mut().unwrap().digest =
+            format!("{:x}", sha2::Sha256::digest(&bytes));
+        (bytes, manifest)
+    });
+    let (bytes, m) = INPUT.clone();
     let state = Rc::new(State::default());
     state.epoch.set(1);
     state.terms.set(true);
     state.identity.set(17);
     state.revision.set(1);
-    *state.bytes.borrow_mut() = (0..(crate::SEALED_CHUNK_BYTES * 2 + 13))
-        .map(|n| (n % 241) as u8)
-        .collect();
-    let mut m =
-        ModelManifest::parse_json(include_bytes!("../tests/fixtures/granite-4.2-3b.json")).unwrap();
-    m.artifact.size_bytes = Some(state.bytes.borrow().len() as u64);
-    m.artifact.integrity.as_mut().unwrap().digest =
-        format!("{:x}", sha2::Sha256::digest(&*state.bytes.borrow()));
+    *state.bytes.borrow_mut() = bytes;
     let backend = Backend {
         inner: FakeModelBackend::for_manifest(&m),
         zero_failure: Rc::new(Cell::new(false)),
@@ -551,7 +558,10 @@ fn typed_service_constructor_dispatches_proof_and_default_constructor_keeps_full
 #[cfg(feature = "private-installed-acceptance-diagnostics")]
 mod observer_tests {
     use super::*;
-    std::thread_local! {static ACTION:RefCell<Option<(Rc<State>,PrivateInstalledStage,usize)>>=RefCell::new(None);}
+    std::thread_local! {
+        static ACTION: RefCell<Option<(Rc<State>, PrivateInstalledStage, usize)>> =
+            const { RefCell::new(None) };
+    }
     fn observe(stage: PrivateInstalledStage) {
         ACTION.with(|a| {
             let action = a.borrow().clone();
