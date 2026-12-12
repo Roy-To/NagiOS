@@ -979,14 +979,10 @@ fn deadline_reached_after_effect_keeps_unknown_outcome_in_recovery() {
     let reference = handler_ref("deadline-outcome-unknown");
     let handler = register(
         &harness,
-        TestHandler {
-            reference: reference.clone(),
-            mode: HandlerMode::OutcomeUnknownAfterDeadline(harness.clock.clone()),
-            recovery: RecoveryPolicy::NonIdempotent,
-            supports_pause: false,
-            checkpoint_valid: AtomicBool::new(false),
-            calls: AtomicUsize::new(0),
-        },
+        TestHandler::new(
+            reference.clone(),
+            HandlerMode::OutcomeUnknownAfterDeadline(harness.clock.clone()),
+        ),
     );
     let retry = RetryPolicy::new(
         3,
@@ -2614,14 +2610,10 @@ fn diagnostic_sink_panic_during_progress_does_not_fail_provider_outcome() {
     let progress_results = Arc::new(Mutex::new(Vec::new()));
     let provider = register(
         &harness,
-        TestHandler {
-            reference: handler.clone(),
-            mode: HandlerMode::ReportProgress(progress_results.clone()),
-            recovery: RecoveryPolicy::NonIdempotent,
-            supports_pause: false,
-            checkpoint_valid: AtomicBool::new(false),
-            calls: AtomicUsize::new(0),
-        },
+        TestHandler::new(
+            handler.clone(),
+            HandlerMode::ReportProgress(progress_results.clone()),
+        ),
     );
     let queued = enqueue(&harness, &caller, &handler);
 
@@ -2667,14 +2659,10 @@ fn progress_diagnostic_waits_behind_started_in_the_shared_fifo() {
     let progress_results = Arc::new(Mutex::new(Vec::new()));
     let provider = register(
         &harness,
-        TestHandler {
-            reference: handler.clone(),
-            mode: HandlerMode::ReportProgress(progress_results.clone()),
-            recovery: RecoveryPolicy::NonIdempotent,
-            supports_pause: false,
-            checkpoint_valid: AtomicBool::new(false),
-            calls: AtomicUsize::new(0),
-        },
+        TestHandler::new(
+            handler.clone(),
+            HandlerMode::ReportProgress(progress_results.clone()),
+        ),
     );
     let scheduler = harness.scheduler.clone();
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -2800,14 +2788,10 @@ fn progress_is_rate_limited_bounded_and_redacted_by_construction() {
     let caller = caller("user.alice");
     let handler = handler_ref("progress");
     let results = Arc::new(Mutex::new(Vec::new()));
-    let provider = TestHandler {
-        reference: handler.clone(),
-        mode: HandlerMode::ReportProgress(results.clone()),
-        recovery: RecoveryPolicy::NonIdempotent,
-        supports_pause: false,
-        checkpoint_valid: AtomicBool::new(false),
-        calls: AtomicUsize::new(0),
-    };
+    let provider = TestHandler::new(
+        handler.clone(),
+        HandlerMode::ReportProgress(results.clone()),
+    );
     register(&harness, provider);
     let job = enqueue(&harness, &caller, &handler);
     let DispatchResult::Completed(completed) = harness.scheduler.dispatch_one().unwrap() else {
@@ -4287,14 +4271,10 @@ mod fallible_clock_contracts {
         let events = Arc::new(BoundedJobEventRecorder::new(32));
         let providers = Arc::new(JobProviderRegistry::new());
         let started = Arc::new(Barrier::new(2));
-        let handler = Arc::new(TestHandler {
-            reference: handler_ref("unknown-stop-commit-failure"),
-            mode: HandlerMode::OutcomeUnknownAfterStop(started.clone()),
-            recovery: RecoveryPolicy::NonIdempotent,
-            supports_pause: false,
-            checkpoint_valid: AtomicBool::new(false),
-            calls: AtomicUsize::new(0),
-        });
+        let handler = Arc::new(TestHandler::new(
+            handler_ref("unknown-stop-commit-failure"),
+            HandlerMode::OutcomeUnknownAfterStop(started.clone()),
+        ));
         providers.register(handler.clone()).unwrap();
         let scheduler = Scheduler::new(
             store.clone(),
