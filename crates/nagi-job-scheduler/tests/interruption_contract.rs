@@ -1335,7 +1335,7 @@ fn recovery_retry_rechecks_current_profile_after_cas_conflict() {
         None,
         retryable_request(),
         authority.clone(),
-        Some(profile),
+        Some(profile.clone()),
     );
     let active = {
         let scheduler = scheduler.clone();
@@ -1357,6 +1357,7 @@ fn recovery_retry_rechecks_current_profile_after_cas_conflict() {
     let retry = {
         let scheduler = scheduler.clone();
         let id = id.clone();
+        let caller = caller.clone();
         thread::spawn(move || scheduler.retry_recovery(&caller, &id))
     };
     gate_entered
@@ -1379,6 +1380,29 @@ fn recovery_retry_rechecks_current_profile_after_cas_conflict() {
     assert_eq!(after.attempt_count(), before.attempt_count());
     assert_eq!(events.snapshot(), events_before);
     assert_eq!(scheduler.dispatch_one().unwrap(), DispatchResult::Idle);
+    assert!(matches!(started.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    *authority.current_profile.lock().unwrap() = profile;
+    let queued = scheduler.retry_recovery(&caller, &id).unwrap();
+    assert_eq!(queued.id(), &id);
+    assert_eq!(queued.state(), &JobState::Queued);
+    assert_eq!(queued.revision(), after.revision() + 1);
+    assert_eq!(queued.attempt_count(), before.attempt_count());
+
+    let events_after_retry = events.snapshot();
+    assert_eq!(&events_after_retry[..events_before.len()], &events_before);
+    let [transition] = &events_after_retry[events_before.len()..] else {
+        panic!("explicit retry must emit exactly one new event");
+    };
+    assert_eq!(transition.code(), JobEventCode::StateTransition);
+    assert_eq!(transition.job_id(), Some(&id));
+
+    assert_eq!(
+        scheduler.retry_recovery(&caller, &id),
+        Err(SchedulerError::InvalidTransition)
+    );
+    assert_eq!(store.get(&id).unwrap(), Some(queued));
+    assert_eq!(events.snapshot(), events_after_retry);
     assert!(matches!(started.try_recv(), Err(mpsc::TryRecvError::Empty)));
 }
 
