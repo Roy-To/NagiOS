@@ -510,6 +510,79 @@ fn unregistering_a_provider_propagates_removal() {
 }
 
 #[test]
+fn unregister_retries_only_remaining_objects_after_partial_index_failure() {
+    use nagi_search_core::nagi_search::SnapshotBackend;
+
+    struct FailSecondWrite {
+        inner: MemorySnapshotBackend,
+        attempts: usize,
+    }
+
+    impl SnapshotBackend for FailSecondWrite {
+        fn load_snapshot(&mut self) -> Result<Option<Vec<u8>>, BackendError> {
+            self.inner.load_snapshot()
+        }
+
+        fn write_snapshot(&mut self, bytes: &[u8]) -> Result<(), BackendError> {
+            self.attempts += 1;
+            if self.attempts == 2 {
+                return Err(BackendError::Io);
+            }
+            self.inner.write_snapshot(bytes)
+        }
+    }
+
+    let mut fx = Fixture::new();
+    for (provider, id) in [(FILES, 10), (FILES, 11), (NOTES, 20)] {
+        fx.core
+            .upsert(provider, rev(1), record(id, "Plan"))
+            .unwrap();
+    }
+    let metadata_writes = fx.metadata.writes();
+    let ledger_writes = fx.ledger.writes();
+    let mut core = SearchCore::open(
+        FailSecondWrite {
+            inner: fx.metadata.clone(),
+            attempts: 0,
+        },
+        fx.ledger.clone(),
+        fx.policy.clone(),
+        fx.authority.clone(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        core.unregister_provider(FILES, 100),
+        Err(SearchCoreError::Index(MetadataStoreError::Backend(
+            BackendError::Io
+        )))
+    );
+    assert!(core.ledger_dirty());
+    assert_eq!(fx.metadata.writes(), metadata_writes + 1);
+    assert_eq!(fx.ledger.writes(), ledger_writes);
+    let remaining = core
+        .search(caller(), &ScopedQuery::only(text("plan"), [FILES]))
+        .unwrap();
+    assert_eq!(remaining.objects.len(), 1);
+
+    assert_eq!(core.unregister_provider(FILES, 200), Ok(1));
+    assert!(!core.ledger_dirty());
+    assert_eq!(fx.metadata.writes(), metadata_writes + 2);
+    assert_eq!(fx.ledger.writes(), ledger_writes + 1);
+    let mut reopened = fx.reopen().unwrap();
+    assert_eq!(reopened.registered_providers().collect::<Vec<_>>(), [NOTES]);
+    // Restore the scope so a missing tombstone cannot hide behind unregistration.
+    reopened.register_provider(FILES).unwrap();
+    for id in [10, 11] {
+        assert_eq!(
+            reopened.upsert(FILES, rev(1), record(id, "Plan")),
+            Err(SearchCoreError::RevisionConflict)
+        );
+    }
+    assert_eq!(ids(&search(&reopened, text("plan"))), [20]);
+}
+
+#[test]
 fn result_count_is_bounded() {
     let mut fx = Fixture::new();
     for id in 1..=5 {
