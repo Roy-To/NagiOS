@@ -791,6 +791,41 @@ fn unauthorized_documents_do_not_leak_through_results_counts_or_rationale() {
 }
 
 #[test]
+fn updated_source_visibility_remains_effective_after_reopen() {
+    let mut fx = Fixture::new();
+    let object = ObjectId(20);
+    let mut note = record(20, "Project notes");
+    fx.core
+        .upsert(FILES, rev(1), record(10, "Project files"))
+        .unwrap();
+    fx.core.upsert(NOTES, rev(1), note.clone()).unwrap();
+    assert_eq!(ids(&search(&fx.core, text("notes"))), vec![20]);
+    assert!(fx
+        .core
+        .get(caller(), &ProviderScope::All, object)
+        .unwrap()
+        .is_some());
+
+    note.visibility = VisibilityScope::SourceApplication;
+    fx.core.upsert(NOTES, rev(2), note).unwrap();
+
+    let reopened = fx.reopen().unwrap();
+    let source = AccessContext::for_application(NOTES, AppSessionId(2));
+    for core in [&fx.core, &reopened] {
+        assert_eq!(ids(&search(core, text("project"))), vec![10]);
+        assert_eq!(
+            core.get(caller(), &ProviderScope::All, object).unwrap(),
+            None
+        );
+        let own = core
+            .get(source, &ProviderScope::All, object)
+            .unwrap()
+            .expect("source application retains access");
+        assert_eq!((own.provider, own.revision), (NOTES, rev(2)));
+    }
+}
+
+#[test]
 fn out_of_scope_providers_do_not_leak() {
     let mut fx = Fixture::new();
     fx.core
