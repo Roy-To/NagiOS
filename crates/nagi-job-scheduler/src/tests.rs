@@ -489,10 +489,31 @@ fn records_are_versioned_validated_and_metadata_only() {
 
 #[test]
 fn retries_use_bounded_virtual_backoff_and_stop_at_attempt_limit() {
+    check_retry_exhaustion(
+        RetryTerminalAction::Failed,
+        JobState::Failed(JobFailureCode::Permanent),
+        JobEventCode::HandlerFailed,
+    );
+}
+
+#[test]
+fn retry_exhaustion_requires_recovery_and_preserves_the_failure_after_restart() {
+    check_retry_exhaustion(
+        RetryTerminalAction::RecoveryRequired,
+        JobState::RecoveryRequired(JobFailureCode::Transient),
+        JobEventCode::RecoveryRequired,
+    );
+}
+
+fn check_retry_exhaustion(
+    action: RetryTerminalAction,
+    expected_state: JobState,
+    expected_event: JobEventCode,
+) {
     let harness = harness(SchedulerConfig::default());
     let caller = caller("user.alice");
     let handler = handler_ref("retry");
-    register(
+    let provider = register(
         &harness,
         TestHandler::scripted(
             handler.clone(),
@@ -509,7 +530,7 @@ fn retries_use_bounded_virtual_backoff_and_stop_at_attempt_limit() {
         DurationMillis(250),
         2_000,
         [JobFailureCode::Transient],
-        RetryTerminalAction::Failed,
+        action,
     )
     .unwrap();
     assert_eq!(retry.delay_after(1), DurationMillis(100));
@@ -537,20 +558,65 @@ fn retries_use_bounded_virtual_backoff_and_stop_at_attempt_limit() {
         harness.scheduler.dispatch_one().unwrap(),
         DispatchResult::Idle
     );
-    harness.clock.advance(DurationMillis(100));
+    harness.clock.advance(DurationMillis(99));
+    assert_eq!(
+        harness.scheduler.dispatch_one().unwrap(),
+        DispatchResult::Idle
+    );
+    assert_eq!(provider.call_count(), 1);
+    harness.clock.advance(DurationMillis(1));
     let second = harness.scheduler.dispatch_one().unwrap();
     let DispatchResult::Completed(second_record) = second else {
         panic!("retry should execute after virtual backoff")
     };
-    assert_eq!(
-        second_record.state(),
-        &JobState::Failed(JobFailureCode::Permanent)
-    );
+    assert_eq!(second_record.id(), result.record.id());
+    assert_eq!(second_record.state(), &expected_state);
     assert_eq!(second_record.attempt_count(), 2);
     assert_eq!(
         harness.scheduler.dispatch_one().unwrap(),
         DispatchResult::Idle
     );
+    let events = harness.events.snapshot();
+    let outcomes = events
+        .iter()
+        .filter(|event| event.job_id() == Some(second_record.id()))
+        .filter(|event| {
+            matches!(
+                event.code(),
+                JobEventCode::RetryScheduled
+                    | JobEventCode::HandlerFailed
+                    | JobEventCode::RecoveryRequired
+            )
+        })
+        .map(|event| (event.code(), event.attempt()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        outcomes,
+        [
+            (JobEventCode::RetryScheduled, Some(1)),
+            (expected_event, Some(2))
+        ]
+    );
+
+    // A third handler call would succeed if restart silently retried the job.
+    harness.clock.advance(DurationMillis(1_000));
+    let restarted = Scheduler::new(
+        harness.store.clone(),
+        harness.clock.clone(),
+        harness.authority.clone(),
+        harness.events.clone(),
+        harness.providers.clone(),
+        SchedulerConfig::default(),
+    )
+    .unwrap();
+    assert!(restarted.recover_startup().unwrap().is_empty());
+    assert_eq!(restarted.dispatch_one().unwrap(), DispatchResult::Idle);
+    assert_eq!(
+        restarted.inspect(&caller, second_record.id()).unwrap(),
+        *second_record
+    );
+    assert_eq!(provider.call_count(), 2);
+    assert_eq!(harness.events.snapshot(), events);
 }
 
 #[test]
