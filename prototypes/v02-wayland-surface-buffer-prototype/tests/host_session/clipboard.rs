@@ -139,6 +139,16 @@ fn focused_client_round_trips_a_text_selection_and_clears_it() {
     assert_eq!(clipboard.selections.len(), 2);
     let offer = clipboard.selections[1].clone().unwrap();
     assert!(clipboard.sent.is_empty());
+    // An unadvertised format must close the descriptor without contacting
+    // the source. The same offer must still support its advertised text.
+    let (mut rejected, writer) = UnixStream::pair().unwrap();
+    offer.receive("image/png".into(), writer.as_fd());
+    drop(writer);
+    session.exchange();
+    rejected.set_nonblocking(true).unwrap();
+    assert_eq!(rejected.read(&mut [0; 1]).unwrap(), 0);
+    assert!(session.app.clipboard.sent.is_empty());
+    assert!(session.app.clipboard.cancelled.is_empty());
 
     let (mut reader, writer) = UnixStream::pair().unwrap();
     offer.receive(MIME.into(), writer.as_fd());
