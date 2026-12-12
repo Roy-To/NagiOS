@@ -20,6 +20,9 @@ nagi-files-inherited-fd = { path = "inherited-fd" }
 nagi-identity-session = { path = "../../crates/nagi-identity-session", default-features = false }
 nagi-profile-volume-notes-owner = { path = "../../crates/nagi-profile-volume-owner" }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+nagi-model = { path = "../../crates/nagi-model" }
+
 [workspace]
 
 [lib]

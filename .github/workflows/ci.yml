@@ -220,6 +220,25 @@ jobs:
           export CODEC_CANDIDATE_TMP
           trap 'rm -rf "$CODEC_CANDIDATE_TMP"' EXIT
           cargo test --manifest-path tools/linux-boot/notes-desktop-dev-20261116/notes-codec/Cargo.toml --locked
+      - name: Test read-only Files trash listing in the Linux owner scope
+        shell: bash
+        run: |
+          files_owner_test_dir=$(mktemp -d "$RUNNER_TEMP/nagi-files-owner.XXXXXX")
+          trap 'sudo rm -rf "$files_owner_test_dir"' EXIT
+          files_owner_cargo=$(command -v cargo)
+          selector=sandbox::owner_scoped::tests::owner_scoped_list_trash_recovers_orphans_and_skips_dangling_index_without_persisted_changes
+          sudo env \
+            HOME="$HOME" \
+            CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+            RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+            PATH="$(dirname "$files_owner_cargo"):$PATH" \
+            TMPDIR="$files_owner_test_dir" \
+            CARGO_TARGET_DIR="$files_owner_test_dir/target" \
+            "$files_owner_cargo" +nightly-2025-08-01 test \
+              --manifest-path apps/nagi-files/Cargo.toml --locked --offline \
+              --target x86_64-unknown-linux-gnu --lib -- --exact "$selector" --ignored \
+            | tee "$files_owner_test_dir/test.log"
+          test "$(grep -Fxc "test $selector ... ok" "$files_owner_test_dir/test.log")" -eq 1
       - name: Build and inspect the Linux product Files ELF
         shell: bash
         run: |

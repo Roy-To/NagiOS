@@ -1200,3 +1200,275 @@ fn load_trash_orphans(
     }
     Ok(items)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nagi_model::UserId;
+    use nagi_profile_volume_notes_owner::{
+        AppStorageKind, FilesRootEntry, FilesRootMetadata, ProfileVolumeAppOwner,
+        ProfileVolumeNotesOwnerStatus, USER_FILES_APP_GID, USER_FILES_APP_UID,
+    };
+    use rustix::fs::{fchown, statx, AtFlags, Gid, StatxFlags, Uid};
+    use std::fs::{self, DirBuilder, File};
+    use std::io;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const PROFILE: &str = "profile_files_owner_trash";
+    const PRINCIPAL: &str = "principal_files_owner_trash";
+
+    struct TestDataRoot(PathBuf);
+
+    impl TestDataRoot {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock is after the Unix epoch")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "nagi-files-owner-trash-{}-{nonce}",
+                std::process::id()
+            ));
+            DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .expect("create private Linux Data fixture");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDataRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    struct FileSnapshot {
+        name: String,
+        metadata: FilesRootMetadata,
+        bytes: Vec<u8>,
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    struct TrashTreeSnapshot {
+        internal_directory: FilesRootMetadata,
+        trash_directory: FilesRootMetadata,
+        internal_listing: Vec<FilesRootEntry>,
+        trash_listing: Vec<FilesRootEntry>,
+        index: Vec<u8>,
+        trash_files: Vec<FileSnapshot>,
+    }
+
+    fn read_file(root: &FilesRootView<'_>, path: &Path) -> io::Result<Vec<u8>> {
+        root.with_open_file(path, OFlags::RDONLY, Mode::empty(), |file| {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+    }
+
+    fn trash_tree_snapshot(root: &FilesRootView<'_>) -> io::Result<TrashTreeSnapshot> {
+        let internal_directory = root.metadata(Path::new(INTERNAL_DIR))?;
+        let trash_directory = root.metadata(&internal_path(TRASH_DIR))?;
+        let mut internal_listing = root.list(Path::new(INTERNAL_DIR))?;
+        internal_listing.sort_by(|left, right| left.name.cmp(&right.name));
+        let mut trash_listing = root.list(&internal_path(TRASH_DIR))?;
+        trash_listing.sort_by(|left, right| left.name.cmp(&right.name));
+
+        let index = read_file(root, &internal_path(INDEX_FILE))?;
+        let mut trash_files = trash_listing
+            .iter()
+            .map(|entry| {
+                let path = internal_path(&format!("{TRASH_DIR}/{}", entry.name));
+                Ok(FileSnapshot {
+                    name: entry.name.clone(),
+                    metadata: entry.metadata,
+                    bytes: read_file(root, &path)?,
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        trash_files.sort_by(|left, right| left.name.cmp(&right.name));
+
+        Ok(TrashTreeSnapshot {
+            internal_directory,
+            trash_directory,
+            internal_listing,
+            trash_listing,
+            index,
+            trash_files,
+        })
+    }
+
+    fn set_fixture_owner(path: &std::path::Path, mode: u32) {
+        let descriptor = File::open(path).expect("open Files fixture entry for ownership");
+        fchown(
+            &descriptor,
+            Some(Uid::from_raw(USER_FILES_APP_UID)),
+            Some(Gid::from_raw(USER_FILES_APP_GID)),
+        )
+        .expect("set Files fixture UID/GID");
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .expect("set private Files fixture mode");
+    }
+
+    #[test]
+    #[ignore = "requires root to verify the fixture mount ID and Files UID/GID"]
+    fn owner_scoped_list_trash_recovers_orphans_and_skips_dangling_index_without_persisted_changes()
+    {
+        let data_directory = TestDataRoot::new();
+        let data = File::open(&data_directory.0).expect("open Linux Data fixture");
+        assert_eq!(
+            data.metadata().unwrap().uid(),
+            0,
+            "run this fixture as root"
+        );
+        assert_eq!(data.metadata().unwrap().mode() & 0o777, 0o700);
+        let mount_id = statx(&data, c"", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+            .expect("read the real Data fixture mount ID")
+            .stx_mnt_id;
+
+        let mut owner = ProfileVolumeAppOwner::pending_for(AppStorageKind::UserFiles);
+        owner
+            .attach_linux_profile(&data, mount_id, &[0x73; 32], UserId(73), PROFILE, PRINCIPAL)
+            .expect("reserve the Files root through the C1 profile-volume owner");
+        assert_eq!(owner.status(), ProfileVolumeNotesOwnerStatus::Verified);
+        let files_root = owner
+            .issue_files_root()
+            .expect("issue owner-scoped Files root");
+        files_root
+            .validate_scope(PRINCIPAL, PROFILE, &data, mount_id)
+            .expect("retain principal, profile, and actual mount binding");
+
+        let root_metadata = files_root
+            .with_active_root(|root| {
+                root.with_open_dir(Path::new("."), |directory| directory.metadata())
+            })
+            .expect("enter the active Files owner scope")
+            .expect("inspect the scoped Files root");
+        assert_eq!(root_metadata.uid, USER_FILES_APP_UID);
+        assert_eq!(root_metadata.gid, USER_FILES_APP_GID);
+        assert_eq!(root_metadata.mode & 0o777, 0o700);
+
+        let indexed_name = "1700000000-1";
+        let orphan_name = "1700000000-2";
+        let dangling_name = "1700000000-3";
+        let indexed_bytes = b"indexed trash payload";
+        let orphan_bytes = b"orphan trash payload";
+        let dangling_id = ResourceId(0xdead_beef);
+
+        let (indexed_id, orphan_id) = files_root
+            .with_active_root(|root| -> io::Result<_> {
+                root.create_directory(Path::new(INTERNAL_DIR))?;
+                root.create_directory(&internal_path(TRASH_DIR))?;
+                let indexed_metadata = root.create_file_new(
+                    &internal_path(&format!("{TRASH_DIR}/{indexed_name}")),
+                    indexed_bytes,
+                )?;
+                let orphan_metadata = root.create_file_new(
+                    &internal_path(&format!("{TRASH_DIR}/{orphan_name}")),
+                    orphan_bytes,
+                )?;
+                let indexed_id = resource_id(indexed_metadata);
+                let orphan_id = resource_id(orphan_metadata);
+                let index = format!(
+                    "{}\t1700000000\tf\t{}\t{}\t{}\n{}\t1700000001\tf\t-\t{}\t{}\n",
+                    indexed_id,
+                    indexed_metadata.size_bytes,
+                    hex_encode(b"indexed.txt"),
+                    hex_encode(indexed_name.as_bytes()),
+                    dangling_id,
+                    hex_encode(b"dangling.txt"),
+                    hex_encode(dangling_name.as_bytes()),
+                );
+                root.create_file_new(&internal_path(INDEX_FILE), index.as_bytes())?;
+                Ok((indexed_id, orphan_id))
+            })
+            .expect("enter the active Files owner scope")
+            .expect("prepare indexed, orphan, and dangling trash records");
+
+        // Test setup runs as boot owner. Make the internal tree match the
+        // Files process identity before exercising the read-only operation.
+        let files_path = data_directory
+            .0
+            .join("profile-files-v1")
+            .join(PROFILE)
+            .join("root");
+        set_fixture_owner(&files_path.join(INTERNAL_DIR), 0o700);
+        set_fixture_owner(&files_path.join(INTERNAL_DIR).join(TRASH_DIR), 0o700);
+        set_fixture_owner(&files_path.join(INTERNAL_DIR).join(INDEX_FILE), 0o600);
+        set_fixture_owner(
+            &files_path
+                .join(INTERNAL_DIR)
+                .join(TRASH_DIR)
+                .join(indexed_name),
+            0o600,
+        );
+        set_fixture_owner(
+            &files_path
+                .join(INTERNAL_DIR)
+                .join(TRASH_DIR)
+                .join(orphan_name),
+            0o600,
+        );
+        let before = files_root
+            .with_active_root(|root| trash_tree_snapshot(&root))
+            .expect("enter the active Files owner scope")
+            .expect("snapshot Files-UID fixture before listing");
+        assert_eq!(before.internal_directory.uid, USER_FILES_APP_UID);
+        assert_eq!(before.internal_directory.gid, USER_FILES_APP_GID);
+        assert_eq!(before.trash_directory.uid, USER_FILES_APP_UID);
+        assert_eq!(before.trash_directory.gid, USER_FILES_APP_GID);
+        assert!(before
+            .internal_listing
+            .iter()
+            .all(|entry| entry.metadata.uid == USER_FILES_APP_UID
+                && entry.metadata.gid == USER_FILES_APP_GID));
+        assert!(before
+            .trash_listing
+            .iter()
+            .all(|entry| entry.metadata.uid == USER_FILES_APP_UID
+                && entry.metadata.gid == USER_FILES_APP_GID));
+
+        let recovery_reported = Cell::new(false);
+        let listed = files_root
+            .with_active_root(|root| {
+                let provider = OwnerScopedView::new(root, &recovery_reported);
+                provider.list_trash()
+            })
+            .expect("enter the active Files owner scope")
+            .expect("read the owner-scoped trash list");
+        assert_eq!(listed.len(), 2);
+        let indexed = listed.iter().find(|entry| entry.id == indexed_id).unwrap();
+        assert_eq!(
+            indexed.original_location,
+            Location::parse("indexed.txt").unwrap()
+        );
+        assert_eq!(indexed.kind, EntryKind::File);
+        assert_eq!(indexed.size_bytes, Some(indexed_bytes.len() as u64));
+        let orphan = listed.iter().find(|entry| entry.id == orphan_id).unwrap();
+        assert_eq!(
+            orphan.original_location,
+            Location::parse(orphan_name).unwrap()
+        );
+        assert_eq!(orphan.kind, EntryKind::File);
+        assert_eq!(orphan.size_bytes, Some(orphan_bytes.len() as u64));
+        assert!(listed.iter().all(|entry| entry.id != dangling_id));
+
+        let after = files_root
+            .with_active_root(|root| trash_tree_snapshot(&root))
+            .expect("enter the active Files owner scope")
+            .expect("read back persisted trash tree");
+        assert_eq!(
+            after, before,
+            "listing trash must not write or rewrite storage"
+        );
+
+        drop(files_root);
+        drop(owner);
+        drop(data);
+        drop(data_directory);
+    }
+}
