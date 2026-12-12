@@ -1031,6 +1031,71 @@ fn ai_relation_provenance_survives_storage_and_match_rationale() {
 }
 
 #[test]
+fn relation_search_keeps_only_the_requested_direction_and_its_provenance() {
+    let mut service = service();
+    for id in 1..=3 {
+        service.upsert_record(public_record(id, "object")).unwrap();
+    }
+    let mut link = |source, target, kind, provenance| {
+        service
+            .add_relation(Relation {
+                source: ObjectId(source),
+                target: ObjectId(target),
+                kind,
+                provenance,
+            })
+            .unwrap();
+        SearchMatch::Relation { kind, provenance }
+    };
+    let user = link(1, 2, RelationKind::References, RelationProvenance::User);
+    let suggestion = link(
+        2,
+        1,
+        RelationKind::RelatedTo,
+        RelationProvenance::AiSuggestion,
+    );
+    let app = link(
+        3,
+        1,
+        RelationKind::References,
+        RelationProvenance::Application,
+    );
+
+    let search = |relation_direction| {
+        service
+            .search(
+                access(),
+                &SearchQuery {
+                    related_to: Some(ObjectId(1)),
+                    relation_direction,
+                    sort: SearchSort::ObjectIdAscending,
+                    ..SearchQuery::default()
+                },
+            )
+            .unwrap()
+    };
+    let outgoing = search(RelationDirection::Outgoing);
+    assert_eq!(result_ids(&outgoing), [ObjectId(2)]);
+    assert_eq!(outgoing.objects[0].rationale, core::slice::from_ref(&user));
+
+    let incoming = search(RelationDirection::Incoming);
+    assert_eq!(result_ids(&incoming), [ObjectId(2), ObjectId(3)]);
+    assert_eq!(
+        incoming.objects[0].rationale,
+        core::slice::from_ref(&suggestion)
+    );
+    assert_eq!(incoming.objects[1].rationale, core::slice::from_ref(&app));
+
+    let either = search(RelationDirection::Either);
+    assert_eq!(result_ids(&either), [ObjectId(2), ObjectId(3)]);
+    let reasons = &either.objects[0].rationale;
+    assert_eq!(reasons.len(), 2);
+    assert!(reasons.contains(&user));
+    assert!(reasons.contains(&suggestion));
+    assert_eq!(either.objects[1].rationale, [app]);
+}
+
+#[test]
 fn deny_all_filter_is_safe_and_query_bounds_are_validated() {
     let mut service = SearchService::open(MemoryBackend::default(), DenyAllVisibility).unwrap();
     service
