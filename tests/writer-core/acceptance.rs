@@ -1598,3 +1598,61 @@ fn h09_import_export_import_never_drops_an_ordered_number() {
         assert!(!kinds(&doc.document).is_empty());
     }
 }
+
+#[test]
+fn h10_import_checks_document_and_initial_capacity_before_requesting_ids() {
+    let id = DocumentId(ObjectId(1));
+    let initial = Document::new(id, RevisionId(1), String::new()).unwrap();
+    let required = initial.styles.len().max(3);
+    let limits = Limits {
+        max_objects: required,
+        ..Limits::default()
+    };
+    for format in [Format::PlainText, Format::Markdown] {
+        for (document, capacity, expected) in [
+            (DocumentId(ObjectId(0)), required, Error::InvalidId),
+            (DocumentId(ObjectId(u64::MAX)), required, Error::InvalidId),
+            (id, 1, Error::LimitExceeded),
+            (id, required - 1, Error::LimitExceeded),
+        ] {
+            let mut calls = 0;
+            let result = import(
+                format,
+                "本文",
+                document,
+                || {
+                    calls += 1;
+                    Err(Error::Unavailable)
+                },
+                Limits {
+                    max_objects: capacity,
+                    ..limits
+                },
+                provenance(),
+            );
+            assert_eq!(calls, 0);
+            assert_eq!(result, Err(expected));
+        }
+        // A valid document still propagates allocation failures immediately.
+        for fail_on in [1, 2] {
+            let mut calls = 0;
+            let result = import(
+                format,
+                "本文",
+                id,
+                || {
+                    calls += 1;
+                    if calls == fail_on {
+                        Err(Error::Unavailable)
+                    } else {
+                        Ok(ObjectId(calls + 1))
+                    }
+                },
+                limits,
+                provenance(),
+            );
+            assert_eq!(result, Err(Error::Unavailable));
+            assert_eq!(calls, fail_on);
+        }
+    }
+}
