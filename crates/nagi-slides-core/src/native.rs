@@ -5,8 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAGIC: &[u8; 8] = b"NAGISLD\0";
 pub const VERSION: u16 = 1;
 
-struct Writer {
-    bytes: Option<Vec<u8>>,
+enum Output<'a> {
+    Count,
+    Encode(&'a mut Vec<u8>),
+    Compare(&'a [u8]),
+}
+struct Writer<'a> {
+    output: Output<'a>,
     len: usize,
     bound: usize,
 }
@@ -17,7 +22,7 @@ macro_rules! write_scalar {
         }
     };
 }
-impl Writer {
+impl Writer<'_> {
     fn put(&mut self, bytes: &[u8]) -> Result<()> {
         let len = self
             .len
@@ -26,8 +31,14 @@ impl Writer {
         if len > self.bound {
             return Err(Error::LimitExceeded);
         }
-        if let Some(output) = &mut self.bytes {
-            output.extend_from_slice(bytes);
+        match &mut self.output {
+            Output::Count => (),
+            Output::Encode(output) => output.extend_from_slice(bytes),
+            Output::Compare(input) => {
+                if input.get(self.len..len) != Some(bytes) {
+                    return Err(Error::MalformedNative);
+                }
+            }
         }
         self.len = len;
         Ok(())
@@ -158,18 +169,19 @@ fn write_presentation(w: &mut Writer, p: &Presentation) -> Result<()> {
     Ok(())
 }
 pub(crate) fn encode_validated(p: &Presentation, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
     let mut w = Writer {
-        bytes: Some(vec![]),
+        output: Output::Encode(&mut bytes),
         len: 0,
         bound: max_bytes,
     };
     write_presentation(&mut w, p)?;
-    w.bytes.ok_or(Error::MalformedNative)
+    Ok(bytes)
 }
 /// Exact native size through the same writer, without a byte buffer or cloning.
 fn measure(bound: usize, write: impl FnOnce(&mut Writer) -> Result<()>) -> Result<usize> {
     let mut w = Writer {
-        bytes: None,
+        output: Output::Count,
         len: 0,
         bound,
     };
@@ -421,7 +433,14 @@ pub fn decode(bytes: &[u8], limits: Limits) -> Result<Presentation> {
         issued,
     };
     p.validate(limits)?;
-    if encode_validated(&p, limits.max_bytes)? != bytes {
+    // Check canonical bytes after model validation without buffering a second copy.
+    let mut verifier = Writer {
+        output: Output::Compare(bytes),
+        len: 0,
+        bound: limits.max_bytes,
+    };
+    write_presentation(&mut verifier, &p)?;
+    if verifier.len != bytes.len() {
         return Err(Error::MalformedNative);
     }
     Ok(p)
