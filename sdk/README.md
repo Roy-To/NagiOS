@@ -38,15 +38,31 @@ presentation IDs; they do not make an IPC call or grant authority.
 
 ## Build and package the sample
 
-From the repository root, the current CI-verified sample artifact flow is:
+[Hello Nagi](../samples/hello-nagi/manifest.json) is a standalone Cargo
+workspace. It depends only on the Rust SDK. Its [app manifest v1](rust/docs/APP_SDK_CONTRACT.md#manifest-v1)
+requests SDK 1.0, declares English and Japanese display names, and requests
+no capabilities. The portable entrypoint is a NAPP payload.
+
+From the repository root, build the sample and stage both files on the host.
+The first build needs the repository toolchain. Offline packaging also
+requires the locked dependencies of `nagi-pkg` in the Cargo cache.
 
 ```sh
 cargo build --manifest-path samples/hello-nagi/Cargo.toml --offline --locked
 cargo run --manifest-path samples/hello-nagi/Cargo.toml --bin hello-nagi-package \
-  --offline --locked -- out/artifacts/hello-nagi.napp
+  --offline --locked -- --stage out/artifacts/hello-nagi
 cargo run --manifest-path tools/nagi-pkg/Cargo.toml --offline --locked -- \
-  build-hello out/artifacts/hello-nagi.napp out/artifacts/hello-nagi.xapp
+  manifest validate out/artifacts/hello-nagi/manifest.json
+cargo run --manifest-path tools/nagi-pkg/Cargo.toml --offline --locked -- \
+  build-hello out/artifacts/hello-nagi/hello.napp out/artifacts/hello-nagi.xapp
 ```
+
+`--stage` writes the embedded JSON and the payload to the specified directory.
+Passing a single output filename still writes only the NAPP. See the
+[manifest diagnostics](rust/docs/MANIFEST_DIAGNOSTICS.md) for validation
+errors and fixes. The validator checks metadata only. The M16 `build-hello`
+command packages the NAPP using its existing key/value metadata. The JSON
+stays alongside the payload and is outside the XAPP signature boundary.
 
 The package tool also exposes `build-signed-hello` and `info`; its signing key
 is a fixed host-side test key and is not a production signing workflow. The

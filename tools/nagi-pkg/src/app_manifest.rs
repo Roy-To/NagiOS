@@ -438,6 +438,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hello_nagi_v1_matches_the_m16_package_and_requests_no_authority() {
+        use nagi_package::PackageManifest;
+        use nagi_sdk::app_contract::{AppOrigin, SDK_CONTRACT_VERSION};
+        use nagi_sdk::{HELLO_APP_ID, HELLO_MANIFEST};
+
+        let document: Value =
+            serde_json::from_str(include_str!("../../../samples/hello-nagi/manifest.json"))
+                .unwrap();
+        let app = validate_manifest_document(&document).unwrap();
+        let legacy = PackageManifest::parse(HELLO_MANIFEST).unwrap();
+        assert_eq!(app.sdk_contract_version, SDK_CONTRACT_VERSION);
+        assert_eq!(app.origin, AppOrigin::ThirdParty);
+        assert_eq!(app.identifier.as_bytes(), legacy.id());
+        assert_eq!(app.app_id, HELLO_APP_ID);
+        assert_eq!(app.app_id, legacy.app_id());
+        assert_eq!(app.version.as_bytes(), legacy.version());
+        assert_eq!(
+            document["displayName"]["en-US"]
+                .as_str()
+                .unwrap()
+                .as_bytes(),
+            legacy.name()
+        );
+        assert_eq!(document["supportedLocales"], json!(["en-US", "ja-JP"]));
+        assert_eq!(document["entrypoint"]["kind"], "portable");
+        assert_eq!(
+            document["entrypoint"]["target"]
+                .as_str()
+                .unwrap()
+                .as_bytes(),
+            legacy.entry()
+        );
+        assert_eq!(document["requestedCapabilities"], json!([]));
+        assert_eq!(legacy.grants().count(), 0);
+    }
+
     fn assert_diagnostic(document: &Value, message: &str) {
         assert_eq!(
             validate_manifest_document(document).unwrap_err(),
