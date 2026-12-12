@@ -630,6 +630,47 @@ fn malformed_and_oversized_records_are_rejected_without_side_effects() {
 }
 
 #[test]
+fn provider_capacity_rejection_preserves_registration_and_freed_slots_are_reusable() {
+    let mut fx = Fixture::new();
+    let mut expected = BTreeSet::from([FILES, NOTES]);
+    for id in 1..=MAX_PROVIDERS - expected.len() {
+        let provider = AppId(id as u64);
+        fx.authority.allowed.borrow_mut().insert(provider);
+        fx.core.register_provider(provider).unwrap();
+        expected.insert(provider);
+    }
+    assert_eq!(fx.core.registered_providers().count(), MAX_PROVIDERS);
+    let writes = fx.ledger.writes();
+
+    // ALBERT is authorized but has not yet registered.
+    assert_eq!(
+        fx.core.register_provider(ALBERT),
+        Err(SearchCoreError::ProviderCapacity)
+    );
+    assert!(!fx.core.ledger_dirty());
+    assert_eq!(fx.ledger.writes(), writes);
+    assert_eq!(
+        fx.core.registered_providers().collect::<BTreeSet<_>>(),
+        expected
+    );
+
+    let mut reopened = fx.reopen().unwrap();
+    assert_eq!(
+        reopened.registered_providers().collect::<BTreeSet<_>>(),
+        expected
+    );
+    reopened.unregister_provider(FILES, 1_000).unwrap();
+    reopened.register_provider(ALBERT).unwrap();
+    expected.remove(&FILES);
+    expected.insert(ALBERT);
+    let replaced = fx.reopen().unwrap();
+    assert_eq!(
+        replaced.registered_providers().collect::<BTreeSet<_>>(),
+        expected
+    );
+}
+
+#[test]
 fn invalid_provider_scopes_are_rejected() {
     let fx = Fixture::new();
     assert_eq!(
