@@ -3114,6 +3114,8 @@ pub mod sandbox {
 
         #[test]
         fn pinned_checkpoints_survive_bounded_retention() {
+            use crate::activity::{AuthorityRef, IntentId};
+
             let mut store = CheckpointStore::new();
             let mut activity = ActivityLedger::new();
             let make_draft = |id: u64, seconds: i64| {
@@ -3137,11 +3139,56 @@ pub mod sandbox {
                     &mut activity,
                 )
                 .unwrap();
-            for index in 1..=MAX_CHECKPOINTS {
+            let mut create = |id, seconds| {
                 store
-                    .create(make_draft(index as u64 + 1, index as i64), &mut activity)
-                    .unwrap();
+                    .create(make_draft(id, seconds), &mut activity)
+                    .unwrap()
+                    .0
+            };
+            let oldest = create(2, 1);
+            let newer = create(3, 3);
+            let tied = create(4, 2);
+            for id in 5..=MAX_CHECKPOINTS as u64 {
+                create(id, id as i64);
             }
+            // Reuse the earliest unpinned slot with the same timestamp as a later
+            // slot. The next eviction must use the smaller ID, not slot order.
+            let replacement = create(MAX_CHECKPOINTS as u64 + 1, 2);
+            assert!(store.get(oldest).is_none());
+            assert!(store.get(tied).is_some());
+            assert_eq!(store.len(), MAX_CHECKPOINTS);
+
+            let next = make_draft(replacement.0 + 1, 100);
+            let invalid = next.with_provenance(Provenance::Delegated {
+                requested_by: USER,
+                originating_intent: IntentId(1),
+                delegated_authority: AuthorityRef(0),
+            });
+            let before = activity.len();
+            assert!(activity.can_append());
+            assert_eq!(
+                store.create(invalid, &mut activity),
+                Err(CheckpointError::Activity(
+                    ActivityError::InvalidAuthorityReference
+                ))
+            );
+            assert_eq!(activity.len(), before);
+            assert_eq!(store.len(), MAX_CHECKPOINTS);
+            for id in 3..=replacement.0 {
+                assert_eq!(
+                    store.get(CheckpointId(id)).unwrap().backend_ref(),
+                    SnapshotBackendRef(id)
+                );
+            }
+
+            let (id, event) = store.create(next, &mut activity).unwrap();
+            assert_eq!(id, CheckpointId(replacement.0 + 1));
+            assert_eq!(activity.len(), before + 1);
+            assert_eq!(activity.get(event).unwrap().checkpoint_after(), Some(id));
+            assert_eq!(store.get(id), Some(&next.into_record(id).unwrap()));
+            assert!(store.get(tied).is_none());
+            assert!(store.get(newer).is_some());
+            assert!(store.get(replacement).is_some());
             assert_eq!(store.len(), MAX_CHECKPOINTS);
             assert!(store.get(pinned).unwrap().is_pinned());
             assert_eq!(
