@@ -3476,6 +3476,97 @@ pub mod sandbox {
         }
 
         #[test]
+        fn late_edit_to_last_item_prevents_the_entire_in_place_restore() {
+            struct ConcurrentEdit<'a>(&'a mut InMemoryRestoreSandbox);
+            impl RestoreBackend for ConcurrentEdit<'_> {
+                fn kind(&self) -> RestoreBackendKind {
+                    self.0.kind()
+                }
+
+                fn capture_before_restore(
+                    &mut self,
+                    plan: &RestorePlan,
+                ) -> Result<SnapshotBackendRef, FailureCode> {
+                    self.0.capture_before_restore(plan)
+                }
+
+                fn execute(&mut self, plan: &RestorePlan) -> RestoreBackendResult {
+                    // The recovery checkpoint is already recorded, but no item has been written.
+                    let last = plan.items().last().unwrap().object_id();
+                    self.0
+                        .update_object(last, RevisionId(3), b"concurrent edit")
+                        .unwrap();
+                    self.0.execute(plan)
+                }
+            }
+
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            let mut checkpoints = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let ids = [ObjectId(4), ObjectId(9)];
+            for id in ids {
+                sandbox
+                    .register_object(id, RevisionId(1), b"saved")
+                    .unwrap();
+            }
+            let checkpoint = add_checkpoint(
+                &mut sandbox,
+                &mut checkpoints,
+                &mut activity,
+                &ids,
+                false,
+                1,
+            );
+            for id in ids {
+                sandbox
+                    .update_object(id, RevisionId(2), b"current")
+                    .unwrap();
+            }
+            let plan = build_plan(
+                checkpoints.get(checkpoint).unwrap(),
+                &mut activity,
+                RestoreMode::InPlace,
+                &ids,
+                &ids.map(|id| CurrentObjectRevision::new(id, RevisionId(2))),
+            );
+            let preview = plan.plan_event_id();
+            let outcome = execute_restore(
+                plan.confirm(USER, true).unwrap(),
+                time(13),
+                &AllowRestore,
+                &mut checkpoints,
+                &mut ConcurrentEdit(&mut sandbox),
+                &mut activity,
+            )
+            .unwrap();
+
+            assert_eq!(
+                outcome.result(),
+                EventResult::Failed(FailureCode::StaleState)
+            );
+            assert_eq!(sandbox.current_revision(ids[0]), Some(RevisionId(2)));
+            assert_eq!(sandbox.object_bytes(ids[0]), Some(b"current".as_slice()));
+            assert_eq!(sandbox.current_revision(ids[1]), Some(RevisionId(3)));
+            assert_eq!(
+                sandbox.object_bytes(ids[1]),
+                Some(b"concurrent edit".as_slice())
+            );
+            let recovery = checkpoints
+                .get(outcome.recovery_checkpoint().unwrap())
+                .unwrap();
+            for id in ids {
+                assert_eq!(recovery.object(id).unwrap().revision_id(), RevisionId(2));
+            }
+            let event = activity.get(outcome.event_id()).unwrap();
+            assert_eq!(event.action(), ActionKind::RestoreFailed);
+            assert_eq!(event.result(), outcome.result());
+            assert_eq!(event.causal_parent(), Some(CausalParent(preview)));
+            assert_eq!(event.checkpoint_before(), Some(recovery.id()));
+            assert_eq!(event.checkpoint_after(), None);
+            assert!(event.targets().eq(ids));
+        }
+
+        #[test]
         fn sandbox_supports_restore_as_copy_and_reports_partial_failure() {
             let mut sandbox = InMemoryRestoreSandbox::new();
             for id in [ObjectId(20), ObjectId(21)] {
