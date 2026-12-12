@@ -440,6 +440,9 @@ fn provider_authority_fails_closed_and_revocation_applies_immediately() {
     fx.core
         .upsert(FILES, rev(1), record(10, "Before revoke"))
         .unwrap();
+    fx.core
+        .upsert(NOTES, rev(1), record(20, "Other provider"))
+        .unwrap();
     fx.authority.revoke(FILES);
     assert_eq!(
         fx.core.upsert(FILES, rev(2), record(10, "After revoke")),
@@ -450,6 +453,22 @@ fn provider_authority_fails_closed_and_revocation_applies_immediately() {
         Err(SearchCoreError::ProviderNotAuthorized)
     );
     assert_eq!(fx.core.revision(FILES, ObjectId(10)), Some(rev(1)));
+
+    // Revocation blocks provider writes, but must not block administrative cleanup.
+    assert_eq!(fx.core.unregister_provider(FILES, 2_000), Ok(1));
+    let mut reopened = fx.reopen().unwrap();
+    assert_eq!(reopened.registered_providers().collect::<Vec<_>>(), [NOTES]);
+    assert_eq!(ids(&search(&reopened, SearchQuery::default())), [20]);
+    assert_eq!(
+        reopened
+            .get(caller(), &ProviderScope::All, ObjectId(10))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        reopened.register_provider(FILES),
+        Err(SearchCoreError::ProviderNotAuthorized)
+    );
 }
 
 #[test]
