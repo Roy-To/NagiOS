@@ -2727,6 +2727,53 @@ fn progress_is_rate_limited_bounded_and_redacted_by_construction() {
 }
 
 #[test]
+fn store_rejects_identity_changes_at_the_current_revision() {
+    let harness = harness(SchedulerConfig::default());
+    let saved = enqueue(&harness, &caller("user.alice"), &handler_ref("index")).record;
+    let id = saved.id();
+    let owner = saved.owner();
+    let handler = saved.handler();
+    let other_owner =
+        JobOwner::from_authenticated_adapter(PrincipalRef::new("user.bob").unwrap(), None);
+    let other_profile = JobOwner::from_authenticated_adapter(
+        owner.principal().clone(),
+        Some(OwnerProfileRef::new("alternate").unwrap()),
+    );
+    let update = |candidate| {
+        harness
+            .store
+            .compare_and_swap(id, saved.revision(), candidate)
+    };
+
+    for (candidate_id, candidate_owner, candidate_handler) in [
+        (&JobId::new("other-job").unwrap(), owner, handler),
+        (id, &other_owner, handler),
+        (id, &other_profile, handler),
+        (id, owner, &handler_ref("export")),
+    ] {
+        let mut candidate = JobRecord::new(
+            candidate_id.clone(),
+            candidate_owner.clone(),
+            JobRequest::new(candidate_handler.clone()),
+            saved.created_at(),
+        );
+        candidate.set_enqueue_sequence(saved.enqueue_sequence());
+        candidate.set_revision(saved.revision());
+        assert_eq!(update(candidate), Err(JobStoreError::Conflict));
+        assert_eq!(harness.store.list().unwrap(), std::slice::from_ref(&saved));
+    }
+
+    let mut paused = saved.clone();
+    paused
+        .set_state(JobState::Paused, TimestampMillis(1))
+        .unwrap();
+    let updated = update(paused).unwrap();
+    assert_eq!(updated.revision(), saved.revision() + 1);
+    assert_eq!(updated.state(), &JobState::Paused);
+    assert_eq!(harness.store.list().unwrap(), [updated]);
+}
+
+#[test]
 fn store_interruption_and_corruption_fail_closed_without_partial_insert() {
     let harness = harness(SchedulerConfig::default());
     let caller = caller("user.alice");
