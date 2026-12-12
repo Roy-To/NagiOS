@@ -1600,6 +1600,92 @@ fn notes_autosave_and_screen_revalidation_share_storage_admission() {
 }
 
 #[test]
+fn settings_object_is_isolated_between_two_live_profiles_of_one_user() {
+    let (mut service, _) = new_service(SharedStore::default(), TestCleaner::default());
+    let home = TestCaller::new("settings-home");
+    let work = TestCaller::new("settings-work");
+    recover(&mut service, &home);
+    let (user, home_profile) = service
+        .create_local_user(&home, metadata("User").0, metadata("Home").1)
+        .unwrap();
+    let work_profile = service
+        .create_profile(&home, user, metadata("Work").1)
+        .unwrap();
+    for (caller, profile, key) in [
+        (&home, &home_profile, "home-login"),
+        (&work, &work_profile, "work-login"),
+    ] {
+        service
+            .login_local(
+                caller,
+                user,
+                profile.clone(),
+                None,
+                nagi_identity_session::IdempotencyKey::new(key).unwrap(),
+            )
+            .unwrap();
+    }
+    let home_session = service.interactive_session(&home).unwrap();
+    let work_session = service.interactive_session(&work).unwrap();
+    let home_access = IdentityAccessContext::new(home_session.identity().unwrap(), &home);
+    let work_access = IdentityAccessContext::new(work_session.identity().unwrap(), &work);
+    let mut roots = UserStorageRootAdapter::new(MemoryProfileStorage::default());
+    let mut policy = AllowProfileRoot;
+    let home_root = roots
+        .resolve_root(&home_access, &home_profile, &mut policy)
+        .unwrap();
+    let work_root = roots
+        .resolve_root(&work_access, &work_profile, &mut policy)
+        .unwrap();
+
+    // Same synthetic setting and object ID, with no session expiry or policy denial.
+    let setting = ObjectId(9);
+    let profiles = [
+        (
+            &home_access,
+            &home_profile,
+            &home_root,
+            &work_root,
+            b"alerts=on".as_slice(),
+        ),
+        (
+            &work_access,
+            &work_profile,
+            &work_root,
+            &home_root,
+            b"alerts=off".as_slice(),
+        ),
+    ];
+    for (access, profile, own, _, value) in profiles {
+        roots
+            .with_live_root_effect(access, own, profile, &mut policy, |io| {
+                io.write_object(setting, value)
+            })
+            .unwrap();
+    }
+    for (access, profile, _, foreign, _) in profiles {
+        assert_eq!(
+            roots.with_live_root_effect(
+                access,
+                foreign,
+                profile,
+                &mut policy,
+                |_| -> Result<(), _> { panic!("foreign Settings root reached the write callback") }
+            ),
+            Err(StorageRootFailure::CrossProfile)
+        );
+    }
+    for (access, profile, own, _, value) in profiles {
+        let stored = roots
+            .with_live_root_effect(access, own, profile, &mut policy, |io| {
+                io.read_object(setting)
+            })
+            .unwrap();
+        assert_eq!(stored, value);
+    }
+}
+
+#[test]
 fn storage_handle_is_profile_and_session_scoped_and_stale_use_is_denied() {
     let store = SharedStore::default();
     let (mut service, _) = new_service(store, TestCleaner::default());
