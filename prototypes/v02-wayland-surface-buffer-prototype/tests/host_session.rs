@@ -792,6 +792,36 @@ fn mapped_window_acknowledges_resize_before_committing_the_new_size() {
 }
 
 #[test]
+fn surface_reattachment_preserves_the_original_assignment_and_frame() {
+    let mut session = connect();
+    let window = session.open();
+    let target = &window.target;
+    let owner = SurfaceOwnerBinding::new("session-host-fixture", 41, 7, 3, 5).unwrap();
+    let slot = attach_to_wl_surface(target, owner.clone(), 2, 2).unwrap();
+    let hook = register_wl_surface_commit_hook::<Host, _>(target, owner.clone(), |_| {}).unwrap();
+    let buffer = session.map(&window);
+    let original = slot.lock().unwrap().front_buffer().unwrap().clone();
+
+    let next_generation = SurfaceOwnerBinding::new("session-host-fixture", 41, 7, 3, 6).unwrap();
+    for (binding, width, height) in [
+        (next_generation, 2, 2),
+        (owner.clone(), 3, 2),
+        (owner.clone(), 2, 3),
+    ] {
+        assert!(matches!(
+            attach_to_wl_surface(target, binding, width, height),
+            Err(SurfaceBufferError::SurfaceAssignmentMismatch)
+        ));
+    }
+
+    let same = attach_to_wl_surface(target, owner, 2, 2).unwrap();
+    assert!(Arc::ptr_eq(&slot, &same));
+    assert_eq!(same.lock().unwrap().front_buffer(), Some(&original));
+    remove_post_commit_hook(target, hook);
+    session.destroy(window, buffer);
+}
+
+#[test]
 fn two_windows_switch_focus_and_close_independently() {
     let mut session = connect();
     let first = session.open();
