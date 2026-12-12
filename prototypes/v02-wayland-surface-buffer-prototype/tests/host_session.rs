@@ -1,4 +1,6 @@
 //! A single synthetic client, with no display socket or physical devices.
+#[path = "host_session/captured_keys.rs"]
+mod captured_keys;
 #[path = "host_session/clipboard.rs"]
 mod clipboard;
 
