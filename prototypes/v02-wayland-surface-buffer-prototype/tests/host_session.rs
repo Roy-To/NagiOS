@@ -816,6 +816,47 @@ fn two_windows_switch_focus_and_close_independently() {
 }
 
 #[test]
+fn a_released_shm_buffer_can_be_reattached_after_its_pool_is_destroyed() {
+    let mut session = connect();
+    let window = session.open();
+    let target = &window.target;
+    let owner = SurfaceOwnerBinding::new("session-host-fixture", 41, 7, 3, 5).unwrap();
+    let slot = attach_to_wl_surface(target, owner.clone(), 2, 2).unwrap();
+    let hook = register_wl_surface_commit_hook::<Host, _>(target, owner, |result| {
+        assert_eq!(result.unwrap(), SurfaceCommitOutcome::Imported);
+    })
+    .unwrap();
+
+    // map_pixels destroys each pool after creating its buffer.
+    let first = session.map(&window);
+    let original = slot.lock().unwrap().front_buffer().unwrap().clone();
+    let second = session.map_pixels(&window, (2, 2), [0xff123456; 4]);
+    assert_eq!(session.app.windows[window.index].releases, [first.id()]);
+
+    // Reuse the same client object only after its release.
+    window.surface.attach(Some(&first), 0, 0);
+    window.surface.damage(0, 0, 2, 2);
+    window.surface.commit();
+    session.exchange();
+    let releases = &mut session.app.windows[window.index].releases;
+    assert_eq!(*releases, [first.id(), second.id()]);
+    releases.clear();
+    second.destroy();
+    {
+        let slot = slot.lock().unwrap();
+        let front = slot.front_buffer().unwrap();
+        let back = slot.back_buffer().unwrap();
+        assert_eq!((front.frame_id, back.frame_id), (3, 2));
+        assert_eq!(front.pixels, original.pixels);
+        assert_eq!(&*back.pixels, &[0x12, 0x34, 0x56, 255].repeat(4));
+    }
+
+    remove_post_commit_hook(target, hook);
+    // The second use of the first buffer also requires exactly one release.
+    session.destroy(window, first);
+}
+
+#[test]
 fn keyboard_focus_moves_without_moving_the_pointer() {
     use KeyboardFocus::{Enter, Leave};
 
