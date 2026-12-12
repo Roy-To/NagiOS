@@ -55,6 +55,38 @@ checks guest package install, list/info, launch, atomic update, and removal.
 That single sample acceptance is not a general installer or a claim that all
 SDK capabilities in the primary specification exist.
 
+## Build Hello Nagi from a separate Cargo project
+
+Start at the Nagi checkout root with the repository's pinned Rust toolchain.
+Set `NAGI_HOST_PROJECTS` to an existing absolute directory outside the checkout.
+The SDK is a local path dependency of the new project.
+
+```sh
+(
+  export RUSTUP_TOOLCHAIN=nightly-2025-08-01
+  nagi="$(pwd -P)"
+  sample="$(mktemp -d "${NAGI_HOST_PROJECTS:?Choose a directory outside the checkout}/hello-nagi.XXXXXX")"
+  cargo init --lib --name hello-nagi --edition 2021 --vcs none "$sample"
+  cp -R "$nagi/samples/hello-nagi/src/." "$sample/src/"
+  cp "$nagi/samples/hello-nagi/manifest-v1.json" "$sample/manifest-v1.json"
+
+  cd "$sample"
+  cargo add --offline --path "$nagi/sdk/rust"
+  cargo build --locked --offline
+  cargo run --locked --offline --bin hello-nagi-package -- bin/hello-nagi.napp
+  cargo run --locked --offline \
+    --manifest-path "$nagi/tools/nagi-pkg/Cargo.toml" -- \
+    manifest validate manifest-v1.json
+)
+```
+
+The last step uses the real manifest CLI and should report `sdk=1.0`.
+The [sample manifest](../samples/hello-nagi/manifest-v1.json) describes the
+portable artifact generated at `bin/hello-nagi.napp`. Manifest validation
+checks metadata. It does not check the artifact's bytes, build an XAPP, or
+install or launch an app. Cargo's cache must already have the package CLI's
+locked dependencies for the offline run.
+
 ## Not yet provided by this SDK surface
 
 The current public files do not define general file-handle, IPC, network,
