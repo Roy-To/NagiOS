@@ -442,6 +442,57 @@ fn h07_comments_reply_resolve_and_deleted_anchor_preservation() {
         .is_err());
 }
 #[test]
+fn h07_reopen_preserves_deleted_anchors_but_rejects_comment_and_review_ids() {
+    let mut e = engine();
+    paragraph(&mut e, 3, "body");
+    for (id, object) in [(4, 2), (5, 3)] {
+        edit(
+            &mut e,
+            Operation::AddComment {
+                id: ObjectId(id),
+                object: ObjectId(object),
+                message: message("確認"),
+            },
+        );
+    }
+    edit(
+        &mut e,
+        Operation::Suggest {
+            id: ObjectId(6),
+            operations: vec![Operation::ApplyStyle {
+                object: ObjectId(3),
+                style: "Caption".into(),
+            }],
+        },
+    );
+    edit(
+        &mut e,
+        Operation::DeleteObject {
+            object: ObjectId(2),
+        },
+    );
+    let snapshot = e.document();
+    let limits = Limits::default();
+    let reopened = Engine::open(snapshot.clone(), limits).unwrap();
+    assert_eq!(reopened.document().comments, snapshot.comments);
+    assert_eq!(snapshot.comments[0].object, ObjectId(2));
+    assert_eq!(snapshot.comments[1].object, ObjectId(3));
+
+    // These IDs were issued, but none was a section or block.
+    for target in [4, 5, 6] {
+        let mut malformed = snapshot.clone();
+        malformed.comments[0].object = ObjectId(target);
+        assert!(
+            matches!(
+                Engine::open(malformed, limits),
+                Err(Error::InvalidStructure)
+            ),
+            "accepted invalid anchor {target}"
+        );
+    }
+}
+
+#[test]
 fn h06_track_changes_preview_accept_reject_and_stale_review() {
     let mut e = engine();
     paragraph(&mut e, 3, "a");
