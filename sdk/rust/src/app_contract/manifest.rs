@@ -267,6 +267,25 @@ mod tests {
     }
 
     #[test]
+    fn japanese_display_name_and_supported_locale_must_agree() {
+        let mut english_only = manifest(&[EN_US]);
+        assert_eq!(english_only.validate(), Ok(()));
+        english_only.display_name.ja_jp = Some("Notes in Japanese");
+        assert_eq!(
+            english_only.validate().unwrap_err().code,
+            ErrorCode::InvalidManifest
+        );
+
+        let mut bilingual = manifest(&[JA_JP, EN_US]);
+        assert_eq!(bilingual.validate(), Ok(()));
+        bilingual.display_name.ja_jp = None;
+        assert_eq!(
+            bilingual.validate().unwrap_err().code,
+            ErrorCode::InvalidManifest
+        );
+    }
+
+    #[test]
     fn manifest_contract_rejects_non_canonical_capability_ids() {
         for id in [
             "files",
