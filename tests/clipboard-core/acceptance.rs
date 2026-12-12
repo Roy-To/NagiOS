@@ -718,28 +718,45 @@ fn restricted_representation_is_neither_listed_nor_readable() {
         ClipboardLimits::DEFAULT,
     )
     .unwrap();
+    let image_only = ClipboardItem::new(vec![Representation::new(
+        media("image/png"),
+        Payload::Binary(vec![1]),
+    )
+    .unwrap()]);
     clipboard
         .write(
             &notes(),
-            WriteRequest::replace(ClipboardContent::new(vec![rich_item()])),
+            WriteRequest::replace(ClipboardContent::new(vec![image_only, rich_item()])),
         )
         .unwrap();
     let reader_offer = clipboard.formats(&files(), V1).unwrap();
-    let listed: Vec<_> = reader_offer.items[0]
+    // Hiding every format of item 0 must not renumber item 1.
+    assert_eq!(reader_offer.items.len(), 2);
+    assert!(reader_offer.items[0].formats.is_empty());
+    let listed: Vec<_> = reader_offer.items[1]
         .formats
         .iter()
         .map(|format| format.media_type.as_str())
         .collect();
     assert_eq!(listed, vec!["text/html", "text/plain"]);
+    let read = |item, format: &str| {
+        ReadRequest::new(item, media(format)).at_generation(reader_offer.generation)
+    };
+    for item in [0, 1] {
+        assert_eq!(
+            clipboard.read(&files(), read(item, "image/png")),
+            Err(ClipboardError::Denied)
+        );
+    }
     assert_eq!(
-        clipboard.read(&files(), ReadRequest::new(0, media("image/png"))),
-        Err(ClipboardError::Denied)
+        clipboard.read(&files(), read(0, "text/plain")),
+        Err(ClipboardError::FormatNotAvailable)
     );
-    assert!(clipboard
-        .read(&files(), ReadRequest::new(0, media("text/plain")))
-        .is_ok());
+    let text = clipboard.read(&files(), read(1, "text/plain")).unwrap();
+    assert_eq!(text_of(&text), "hi");
+    assert!(clipboard.read(&notes(), read(0, "image/png")).is_ok());
     assert_eq!(
-        clipboard.formats(&notes(), V1).unwrap().items[0]
+        clipboard.formats(&notes(), V1).unwrap().items[1]
             .formats
             .len(),
         3
