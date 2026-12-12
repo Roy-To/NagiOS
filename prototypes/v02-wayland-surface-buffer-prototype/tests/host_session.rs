@@ -28,8 +28,8 @@ use smithay::{
         output::OutputHandler,
         selection::data_device::{set_data_device_focus, DataDeviceState},
         shell::xdg::{
-            Configure, PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler,
-            XdgShellState,
+            Configure, PopupSurface, PositionerState, ShellClient, ToplevelSurface,
+            XdgShellHandler, XdgShellState,
         },
     },
     wayland::{
@@ -60,6 +60,7 @@ struct Host {
     compositor: CompositorState,
     shell: XdgShellState,
     ack: Option<(WlSurface, Serial)>,
+    pong: Option<ShellClient>,
     destroyed: Option<WlSurface>,
 }
 
@@ -105,6 +106,9 @@ impl CompositorHandler for Host {
 impl XdgShellHandler for Host {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.shell
+    }
+    fn client_pong(&mut self, client: ShellClient) {
+        assert!(self.pong.replace(client).is_none());
     }
     fn new_toplevel(&mut self, _: ToplevelSurface) {}
     fn ack_configure(&mut self, surface: WlSurface, config: Configure) {
@@ -225,6 +229,39 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for App {
         }
     }
 }
+
+#[test]
+fn xdg_ping_requires_the_matching_pong_before_another_ping() {
+    use smithay::wayland::shell::PingError;
+
+    let mut session = connect();
+    let window = session.open();
+    let buffer = session.map(&window);
+    let client = session.host.window(&window.target).client();
+
+    let mut previous = None;
+    for serial in [41_u32, 42] {
+        client.send_ping(serial.into()).unwrap();
+        if let Some(stale) = previous {
+            // Replay the first reply before the client sees the second ping.
+            session.app.shell.as_ref().unwrap().pong(stale);
+        }
+        session.exchange();
+        // Dispatch queued the real pong on the client, but it has not been
+        // flushed to the server yet. A stale reply must not clear the ping.
+        assert!(session.host.pong.is_none());
+        assert!(matches!(
+            client.send_ping(43.into()),
+            Err(PingError::PingAlreadyPending(pending)) if pending == serial.into()
+        ));
+
+        session.exchange();
+        assert_eq!(session.host.pong.take().as_ref(), Some(&client));
+        previous = Some(serial);
+    }
+    session.destroy(window, buffer);
+}
+
 impl Dispatch<xdg_surface::XdgSurface, usize> for App {
     fn event(
         app: &mut Self,
@@ -409,6 +446,7 @@ fn connect() -> Session {
         compositor: CompositorState::new::<Host>(&dh),
         shell: XdgShellState::new::<Host>(&dh),
         ack: None,
+        pong: None,
         destroyed: None,
     };
     let mut seat = host.seats.new_wl_seat(&dh, "synthetic");
