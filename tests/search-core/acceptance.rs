@@ -251,6 +251,53 @@ fn remove_hides_object_from_search_and_lookup() {
 }
 
 #[test]
+fn search_returns_exactly_the_survivors_of_every_removal_subset() {
+    let documents = [
+        (10, FILES),
+        (20, NOTES),
+        (30, FILES),
+        (40, NOTES),
+        (50, FILES),
+    ];
+    let query = || SearchQuery {
+        sort: SearchSort::ObjectIdAscending,
+        ..text("report")
+    };
+
+    // Each bit selects one document for removal, including none and all.
+    for mask in 0..(1 << documents.len()) {
+        let mut fx = Fixture::new();
+        let mut live = Vec::new();
+        for (id, provider) in documents {
+            fx.core
+                .upsert(provider, rev(1), record(id, &format!("Report {id}")))
+                .unwrap();
+            live.push(id);
+        }
+        assert_eq!(ids(&search(&fx.core, query())), live);
+
+        for (bit, (id, provider)) in documents.into_iter().enumerate() {
+            if mask & (1 << bit) == 0 {
+                continue;
+            }
+            assert_eq!(
+                fx.core.remove(provider, ObjectId(id), rev(2), 5_000),
+                Ok(RemoveOutcome::Removed)
+            );
+            live.retain(|&other| other != id);
+            assert_eq!(
+                ids(&search(&fx.core, query())),
+                live,
+                "mask {mask}, id {id}"
+            );
+        }
+
+        let reopened = fx.reopen().unwrap();
+        assert_eq!(ids(&search(&reopened, query())), live, "reopen mask {mask}");
+    }
+}
+
+#[test]
 fn stale_duplicate_and_conflicting_revisions_are_rejected() {
     let mut fx = Fixture::new();
     fx.core
