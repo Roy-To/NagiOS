@@ -431,6 +431,31 @@ fn formula_errors_are_reported_as_unsuccessful_events() {
     assert!(event.is_successful());
 }
 #[test]
+fn mixed_arithmetic_and_comparison_precedence_survives_recalculation() {
+    let (mut w, sheet, _) = fixture();
+    let left = key(sheet, "A1");
+    let right = key(sheet, "B1");
+    let result = key(sheet, "C1");
+    w.set_value(left, CellValue::Number(1.)).unwrap();
+    w.set_value(right, CellValue::Number(11.)).unwrap();
+    w.set_formula(result, "=IF(A1+2*3>=B1-4,24/3/2,24/(3/2))")
+        .unwrap();
+
+    // Start exactly at 7 >= 7. Division groups to the left unless overridden.
+    assert_eq!(w.get_cell(result), Ok(&CellValue::Number(4.)));
+    let error = CellValue::Error(CellError::NotAvailable);
+    for (input, value, expected) in [
+        (right, CellValue::Number(12.), CellValue::Number(16.)),
+        (left, CellValue::Number(3.), CellValue::Number(4.)),
+        (right, error.clone(), error),
+        (right, CellValue::Number(14.), CellValue::Number(16.)),
+    ] {
+        let event = w.set_value(input, value).unwrap();
+        assert_eq!(event.recalculation.evaluated, vec![result]);
+        assert_eq!(w.get_cell(result), Ok(&expected));
+    }
+}
+#[test]
 fn graph_limits_are_atomic_and_ranges_include_empty_cells() {
     let (mut w, a, _) = fixture();
     w.set_formula(key(a, "B1"), "=SUM(A1:A100000)").unwrap();
