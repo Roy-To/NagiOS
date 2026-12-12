@@ -46,6 +46,7 @@ pub fn error_message(locale: Locale, error: &FilesError) -> String {
         FilesErrorKind::NotDirectory => "files.error.not_directory",
         FilesErrorKind::FileTooLarge => "files.error.preview_too_large",
         FilesErrorKind::InvalidLocation => "files.error.invalid_location",
+        FilesErrorKind::PartialFailure => "files.error.partial_failure",
         _ => "files.error.invalid_location",
     };
     text(locale, key)

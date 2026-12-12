@@ -20,6 +20,7 @@ pub(super) struct OwnerView {
     trash: Vec<TrashEntry>,
     preview: Vec<String>,
     rejected: bool,
+    reconciliation_required: bool,
     restore_conflict: bool,
     has_previous_page: bool,
     has_next_page: bool,
@@ -33,6 +34,7 @@ impl OwnerView {
             trash: Vec::new(),
             preview: Vec::new(),
             rejected: false,
+            reconciliation_required: false,
             restore_conflict: false,
             has_previous_page: false,
             has_next_page: false,
@@ -98,6 +100,10 @@ impl OwnerView {
     fn request(&mut self, request: Request) -> io::Result<Reply> {
         match exchange(&mut self.channel, &request)? {
             Reply::Rejected => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            Reply::ReconciliationRequired => {
+                self.reconciliation_required = true;
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            }
             reply => Ok(reply),
         }
     }
@@ -107,6 +113,9 @@ impl OwnerView {
         app: &mut FilesApp,
         input: SurfaceInputEvent,
     ) -> io::Result<InputDisposition> {
+        if self.reconciliation_required {
+            return Ok(reconciliation_input_disposition(&input.kind));
+        }
         if let SurfaceInputKind::Key {
             code,
             pressed: true,
@@ -179,6 +188,9 @@ impl OwnerView {
         self.rejected = false;
         self.restore_conflict = false;
         if let Err(error) = self.apply(app, action) {
+            if self.reconciliation_required {
+                return Ok(InputDisposition::StateChanged);
+            }
             if error.kind() != io::ErrorKind::PermissionDenied {
                 return Err(error);
             }
@@ -333,7 +345,20 @@ impl OwnerView {
         height: i32,
         locale: Locale,
     ) {
-        let (caption, lines) = if let Some((name, invalid)) = self.keys.name_input() {
+        let message = |key| {
+            crate::localization::text(locale, key)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let (caption, lines) = if self.reconciliation_required {
+            (
+                "files.error.partial_failure",
+                vec![
+                    message("files.error.partial_close"),
+                    message("files.error.partial_check"),
+                ],
+            )
+        } else if let Some((name, invalid)) = self.keys.name_input() {
             let caption = if invalid {
                 "files.error.invalid_name"
             } else if self.restore_conflict {
@@ -394,6 +419,16 @@ impl OwnerView {
     }
 }
 
+fn reconciliation_input_disposition(kind: &SurfaceInputKind) -> InputDisposition {
+    match kind {
+        SurfaceInputKind::Key {
+            code,
+            pressed: true,
+        } if *code == crate::key_input::ESC => InputDisposition::Close,
+        _ => InputDisposition::Unchanged,
+    }
+}
+
 fn unexpected() -> io::Error {
     io::Error::from(io::ErrorKind::InvalidData)
 }
@@ -419,6 +454,46 @@ mod tests {
                 pressed: true,
             },
         }
+    }
+
+    #[test]
+    fn reconciliation_reply_is_not_permission_denied_and_locks_operations_until_close() {
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let request = read_message::<Request>(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(request, Request::Trash { .. }));
+            owner
+                .write_all(&encode_message(&Reply::ReconciliationRequired, MAX_REPLY).unwrap())
+                .unwrap();
+        });
+
+        let mut view = OwnerView::new(client);
+        let error = view
+            .request(Request::Trash {
+                resource: Reference {
+                    location: "document.txt".into(),
+                    id: "00000000000000000000000000000001".into(),
+                },
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(view.reconciliation_required);
+        assert!(!view.rejected);
+
+        assert_eq!(
+            view.on_input(&mut FilesApp::new(Location::root()), key_input(111))
+                .unwrap(),
+            InputDisposition::Unchanged
+        );
+        assert_eq!(
+            view.on_input(
+                &mut FilesApp::new(Location::root()),
+                key_input(crate::key_input::ESC)
+            )
+            .unwrap(),
+            InputDisposition::Close
+        );
+        server.join().unwrap();
     }
 
     #[test]

@@ -110,6 +110,19 @@ struct ScopedProbeProvider {
     inner: InMemoryProvider,
     scopes: Arc<AtomicU64>,
     primitive_calls: Arc<AtomicU64>,
+    fail_after: Option<FailAfterApplying>,
+    applied_mutations: Arc<AtomicU64>,
+    mutation_calls: Arc<AtomicU64>,
+}
+
+// Inject a failure after the in-memory rename has applied, matching an index
+// persistence error at the provider boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FailAfterApplying {
+    Rename,
+    Move,
+    Trash,
+    Restore,
 }
 
 impl FilesystemProvider for ScopedProbeProvider {
@@ -163,7 +176,13 @@ impl FilesystemProvider for ScopedProbeProvider {
         name: &FileName,
     ) -> Result<crate::FileEntry, crate::FilesError> {
         self.primitive_calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.rename(source, name)
+        self.mutation_calls.fetch_add(1, Ordering::Relaxed);
+        let entry = self.inner.rename(source, name)?;
+        self.applied_mutations.fetch_add(1, Ordering::Relaxed);
+        if self.fail_after == Some(FailAfterApplying::Rename) {
+            return Err(crate::FilesError::new(crate::FilesErrorKind::ProviderFailure));
+        }
+        Ok(entry)
     }
 
     fn copy(
@@ -184,12 +203,26 @@ impl FilesystemProvider for ScopedProbeProvider {
         name: &FileName,
     ) -> Result<crate::FileEntry, crate::FilesError> {
         self.primitive_calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.move_item(source, destination, name)
+        self.mutation_calls.fetch_add(1, Ordering::Relaxed);
+        let entry = self.inner.move_item(source, destination, name)?;
+        self.applied_mutations.fetch_add(1, Ordering::Relaxed);
+        if self.fail_after == Some(FailAfterApplying::Move) {
+            return Err(crate::FilesError::new(crate::FilesErrorKind::ProviderFailure));
+        }
+        Ok(entry)
     }
 
     fn trash(&mut self, source: &Location) -> Result<crate::TrashEntry, crate::FilesError> {
         self.primitive_calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.trash(source)
+        self.mutation_calls.fetch_add(1, Ordering::Relaxed);
+        let entry = self.inner.trash(source)?;
+        self.applied_mutations.fetch_add(1, Ordering::Relaxed);
+        if self.fail_after == Some(FailAfterApplying::Trash) {
+            return Err(crate::FilesError::new(
+                crate::FilesErrorKind::PartialFailure,
+            ));
+        }
+        Ok(entry)
     }
 
     fn list_trash(&self) -> Result<Vec<crate::TrashEntry>, crate::FilesError> {
@@ -199,7 +232,15 @@ impl FilesystemProvider for ScopedProbeProvider {
 
     fn restore(&mut self, id: crate::ResourceId) -> Result<crate::FileEntry, crate::FilesError> {
         self.primitive_calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.restore(id)
+        self.mutation_calls.fetch_add(1, Ordering::Relaxed);
+        let entry = self.inner.restore(id)?;
+        self.applied_mutations.fetch_add(1, Ordering::Relaxed);
+        if self.fail_after == Some(FailAfterApplying::Restore) {
+            return Err(crate::FilesError::new(
+                crate::FilesErrorKind::PartialFailure,
+            ));
+        }
+        Ok(entry)
     }
 
     fn permanently_delete(&mut self, id: crate::ResourceId) -> Result<(), crate::FilesError> {
@@ -219,6 +260,9 @@ fn one_service_operation_uses_one_scope_for_multiple_provider_calls() {
         inner,
         scopes: Arc::clone(&scopes),
         primitive_calls: Arc::clone(&primitive_calls),
+        fail_after: None,
+        applied_mutations: Arc::new(AtomicU64::new(0)),
+        mutation_calls: Arc::new(AtomicU64::new(0)),
     };
     let mut service = FilesService::new(provider, full_capabilities());
 
@@ -234,6 +278,165 @@ fn one_service_operation_uses_one_scope_for_multiple_provider_calls() {
 
     assert_eq!(scopes.load(Ordering::Relaxed), 1);
     assert_eq!(primitive_calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn owner_channel_reports_trash_partial_failure_without_rejecting_or_retrying() {
+    let mut inner = InMemoryProvider::new();
+    let location = Location::parse("document.txt").unwrap();
+    let entry = inner.insert_file(&location, b"kept").unwrap();
+    let applied_mutations = Arc::new(AtomicU64::new(0));
+    let mutation_calls = Arc::new(AtomicU64::new(0));
+    let provider = ScopedProbeProvider {
+        inner,
+        scopes: Arc::new(AtomicU64::new(0)),
+        primitive_calls: Arc::new(AtomicU64::new(0)),
+        fail_after: Some(FailAfterApplying::Trash),
+        applied_mutations: Arc::clone(&applied_mutations),
+        mutation_calls: Arc::clone(&mutation_calls),
+    };
+    let mut service = FilesService::new(provider, full_capabilities());
+
+    let reply = crate::owner_channel::dispatch(
+        &mut service,
+        crate::owner_channel::Request::Trash {
+            resource: crate::owner_channel::Reference {
+                location: location.as_str().into(),
+                id: entry.id.to_string(),
+            },
+        },
+    );
+
+    assert!(matches!(
+        &reply,
+        crate::owner_channel::Reply::ReconciliationRequired
+    ));
+    assert_eq!(applied_mutations.load(Ordering::Relaxed), 1);
+    assert_eq!(mutation_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        serde_json::to_string(&reply).unwrap(),
+        r#"{"result":"reconciliation_required"}"#
+    );
+}
+
+#[test]
+fn owner_channel_reports_rename_provider_failure_after_apply_for_reconciliation() {
+    let mut inner = InMemoryProvider::new();
+    let location = Location::parse("document.txt").unwrap();
+    let entry = inner.insert_file(&location, b"kept").unwrap();
+    let applied_mutations = Arc::new(AtomicU64::new(0));
+    let mutation_calls = Arc::new(AtomicU64::new(0));
+    let provider = ScopedProbeProvider {
+        inner,
+        scopes: Arc::new(AtomicU64::new(0)),
+        primitive_calls: Arc::new(AtomicU64::new(0)),
+        fail_after: Some(FailAfterApplying::Rename),
+        applied_mutations: Arc::clone(&applied_mutations),
+        mutation_calls: Arc::clone(&mutation_calls),
+    };
+    let mut service = FilesService::new(provider, full_capabilities());
+
+    let reply = crate::owner_channel::dispatch(
+        &mut service,
+        crate::owner_channel::Request::Rename {
+            resource: crate::owner_channel::Reference {
+                location: location.as_str().into(),
+                id: entry.id.to_string(),
+            },
+            name: "renamed.txt".into(),
+        },
+    );
+
+    assert!(matches!(
+        &reply,
+        crate::owner_channel::Reply::ReconciliationRequired
+    ));
+    assert_eq!(applied_mutations.load(Ordering::Relaxed), 1);
+    assert_eq!(mutation_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        serde_json::to_string(&reply).unwrap(),
+        r#"{"result":"reconciliation_required"}"#
+    );
+}
+
+#[test]
+fn owner_channel_reports_move_provider_failure_after_apply_for_reconciliation() {
+    let mut inner = InMemoryProvider::new();
+    let location = Location::parse("document.txt").unwrap();
+    let entry = inner.insert_file(&location, b"kept").unwrap();
+    let applied_mutations = Arc::new(AtomicU64::new(0));
+    let mutation_calls = Arc::new(AtomicU64::new(0));
+    let provider = ScopedProbeProvider {
+        inner,
+        scopes: Arc::new(AtomicU64::new(0)),
+        primitive_calls: Arc::new(AtomicU64::new(0)),
+        fail_after: Some(FailAfterApplying::Move),
+        applied_mutations: Arc::clone(&applied_mutations),
+        mutation_calls: Arc::clone(&mutation_calls),
+    };
+    let mut service = FilesService::new(provider, full_capabilities());
+
+    let reply = crate::owner_channel::dispatch(
+        &mut service,
+        crate::owner_channel::Request::Move {
+            resource: crate::owner_channel::Reference {
+                location: location.as_str().into(),
+                id: entry.id.to_string(),
+            },
+            destination: String::new(),
+            name: "moved.txt".into(),
+        },
+    );
+
+    assert!(matches!(
+        &reply,
+        crate::owner_channel::Reply::ReconciliationRequired
+    ));
+    assert_eq!(applied_mutations.load(Ordering::Relaxed), 1);
+    assert_eq!(mutation_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        serde_json::to_string(&reply).unwrap(),
+        r#"{"result":"reconciliation_required"}"#
+    );
+}
+
+#[test]
+fn owner_channel_reports_restore_partial_failure_without_rejecting_or_retrying() {
+    let mut inner = InMemoryProvider::new();
+    let location = Location::parse("document.txt").unwrap();
+    inner.insert_file(&location, b"kept").unwrap();
+    let trashed = FilesystemProvider::trash(&mut inner, &location).unwrap();
+    let applied_mutations = Arc::new(AtomicU64::new(0));
+    let mutation_calls = Arc::new(AtomicU64::new(0));
+    let provider = ScopedProbeProvider {
+        inner,
+        scopes: Arc::new(AtomicU64::new(0)),
+        primitive_calls: Arc::new(AtomicU64::new(0)),
+        fail_after: Some(FailAfterApplying::Restore),
+        applied_mutations: Arc::clone(&applied_mutations),
+        mutation_calls: Arc::clone(&mutation_calls),
+    };
+    let mut service = FilesService::new(provider, full_capabilities());
+
+    let reply = crate::owner_channel::dispatch(
+        &mut service,
+        crate::owner_channel::Request::Restore {
+            trash_id: trashed.id.to_string(),
+            destination: None,
+            name: None,
+        },
+    );
+
+    assert!(matches!(
+        &reply,
+        crate::owner_channel::Reply::ReconciliationRequired
+    ));
+    assert_eq!(applied_mutations.load(Ordering::Relaxed), 1);
+    assert_eq!(mutation_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        serde_json::to_string(&reply).unwrap(),
+        r#"{"result":"reconciliation_required"}"#
+    );
 }
 
 fn assert_opened_resource(operation: &crate::OperationResult, resource_id: crate::ResourceId) {
@@ -4779,6 +4982,9 @@ fn localization_resources_include_navigation_error_selection_and_conflict_string
         "files.loading",
         "files.selection.count",
         "files.error.permission",
+        "files.error.partial_failure",
+        "files.error.partial_close",
+        "files.error.partial_check",
         "files.error.conflict",
         "files.confirm.permanent_delete",
     ] {
