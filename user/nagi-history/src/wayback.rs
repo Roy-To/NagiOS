@@ -3407,6 +3407,101 @@ pub mod sandbox {
         }
 
         #[test]
+        fn interrupted_in_place_restore_recovers_the_pre_attempt_workspace() {
+            let objects = [ObjectId(10), ObjectId(11)];
+            let archived = [b"archived first".as_slice(), b"archived second".as_slice()];
+            let pre_attempt = [b"current first".as_slice(), b"current second".as_slice()];
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            for (id, bytes) in objects.into_iter().zip(archived) {
+                sandbox.register_object(id, RevisionId(1), bytes).unwrap();
+            }
+            let mut checkpoints = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let target = add_checkpoint(
+                &mut sandbox,
+                &mut checkpoints,
+                &mut activity,
+                &objects,
+                false,
+                10,
+            );
+            for (id, bytes) in objects.into_iter().zip(pre_attempt) {
+                sandbox.update_object(id, RevisionId(2), bytes).unwrap();
+            }
+
+            let plan = build_plan(
+                checkpoints.get(target).unwrap(),
+                &mut activity,
+                RestoreMode::InPlace,
+                &objects,
+                &objects.map(|id| CurrentObjectRevision::new(id, RevisionId(2))),
+            );
+            sandbox.fail_after(Some(1));
+            let interrupted = execute_restore(
+                plan.confirm(USER, true).unwrap(),
+                time(13),
+                &AllowRestore,
+                &mut checkpoints,
+                &mut sandbox,
+                &mut activity,
+            )
+            .unwrap();
+            assert_eq!(
+                interrupted.result(),
+                EventResult::Partial {
+                    succeeded: 1,
+                    failed: 1,
+                }
+            );
+            assert_eq!(sandbox.object_bytes(objects[0]), Some(archived[0]));
+            assert_eq!(sandbox.object_bytes(objects[1]), Some(pre_attempt[1]));
+            let recovery_id = interrupted.recovery_checkpoint().unwrap();
+            let failure = activity.get(interrupted.event_id()).unwrap();
+            assert_eq!(failure.action(), ActionKind::RestoreFailed);
+            assert_eq!(failure.checkpoint_before(), Some(recovery_id));
+            assert_eq!(failure.checkpoint_after(), None);
+
+            let recovery = checkpoints.get(recovery_id).unwrap();
+            for id in objects {
+                assert_eq!(recovery.object(id).unwrap().revision_id(), RevisionId(2));
+            }
+            let current = [
+                CurrentObjectRevision::new(objects[0], RevisionId(1)),
+                CurrentObjectRevision::new(objects[1], RevisionId(2)),
+            ];
+            let recovery_plan = build_plan(
+                recovery,
+                &mut activity,
+                RestoreMode::InPlace,
+                &objects,
+                &current,
+            );
+            let recovery_plan_event = recovery_plan.plan_event_id();
+            sandbox.fail_after(None);
+            let resumed = execute_restore(
+                recovery_plan.confirm(USER, true).unwrap(),
+                time(14),
+                &AllowRestore,
+                &mut checkpoints,
+                &mut sandbox,
+                &mut activity,
+            )
+            .unwrap();
+            assert_eq!(resumed.result(), EventResult::Succeeded);
+            for (id, bytes) in objects.into_iter().zip(pre_attempt) {
+                assert_eq!(sandbox.current_revision(id), Some(RevisionId(2)));
+                assert_eq!(sandbox.object_bytes(id), Some(bytes));
+            }
+            let restored = activity.get(resumed.event_id()).unwrap();
+            assert_eq!(restored.action(), ActionKind::RestoreApplied);
+            assert_eq!(restored.checkpoint_after(), Some(recovery_id));
+            assert_eq!(
+                restored.causal_parent(),
+                Some(CausalParent(recovery_plan_event))
+            );
+        }
+
+        #[test]
         fn stale_state_and_permission_denial_do_not_claim_restore_success() {
             let mut sandbox = InMemoryRestoreSandbox::new();
             sandbox
