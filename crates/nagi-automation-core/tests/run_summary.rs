@@ -239,17 +239,20 @@ fn recovery_required_precedence_covers_every_pair_of_step_outcomes() {
         ],
     ];
 
+    let summarize_pair = |first_outcome, second_outcome| {
+        summarize_run(
+            &run_ref,
+            &expected,
+            &[
+                step_result(&run_ref, &first, first_outcome),
+                step_result(&run_ref, &second, second_outcome),
+            ],
+        )
+    };
     for (first_index, first_outcome) in outcomes.iter().copied().enumerate() {
         for (second_index, second_outcome) in outcomes.iter().copied().enumerate() {
             assert_eq!(
-                summarize_run(
-                    &run_ref,
-                    &expected,
-                    &[
-                        step_result(&run_ref, &first, first_outcome),
-                        step_result(&run_ref, &second, second_outcome),
-                    ]
-                ),
+                summarize_pair(first_outcome, second_outcome),
                 Ok(expected_status[first_index][second_index]),
                 "outcomes={first_outcome:?}+{second_outcome:?}"
             );
@@ -258,14 +261,7 @@ fn recovery_required_precedence_covers_every_pair_of_step_outcomes() {
 
     // Preserve the explicit contract: skipped work is not a successful step.
     assert_eq!(
-        summarize_run(
-            &run_ref,
-            &expected,
-            &[
-                step_result(&run_ref, &first, StepOutcome::Succeeded),
-                step_result(&run_ref, &second, StepOutcome::Skipped),
-            ]
-        ),
+        summarize_pair(StepOutcome::Succeeded, StepOutcome::Skipped),
         Ok(RunStatus::Partial)
     );
 }
