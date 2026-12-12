@@ -356,6 +356,55 @@ fn host_restart_persists_relations_workspace_membership_and_metadata_fields() {
 }
 
 #[test]
+fn workspace_reload_requires_strictly_ordered_members_before_resuming_writes() {
+    let mut backend = MemoryBackend::default();
+    let mut service = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    let saved = public_workspace(5, "confirmed");
+    let id = saved.workspace_id;
+    service.upsert_workspace(saved.clone()).unwrap();
+
+    let session = |n| WorkspaceSession {
+        app_id: AppId(7),
+        session_id: AppSessionId(n),
+    };
+    let ordered = [1, 2, 3];
+    let snapshot = |objects: [u64; 3], sessions: [u64; 3]| {
+        let mut state = StoreState::default();
+        for n in ordered {
+            state.records.insert(ObjectId(n), public_record(n, "file"));
+        }
+        let mut workspace = public_workspace(5, "updated");
+        workspace.objects = objects.map(ObjectId).to_vec();
+        workspace.sessions = sessions.map(session).to_vec();
+        state.workspaces.insert(id, workspace);
+        codec::encode(&state).unwrap()
+    };
+
+    // Keep the checksum valid and the first pair ordered in every case.
+    for bad in [[1, 2, 2], [1, 3, 2]] {
+        for (objects, sessions) in [(bad, ordered), (ordered, bad)] {
+            backend
+                .write_snapshot(&snapshot(objects, sessions))
+                .unwrap();
+            assert_eq!(service.reload(), Err(MetadataStoreError::CorruptSnapshot));
+            assert_eq!(service.get_workspace(access(), id).as_ref(), Some(&saved));
+            assert_eq!(
+                service.link_session(id, session(2)),
+                Err(MetadataStoreError::Backend(BackendError::RecoveryRequired))
+            );
+        }
+    }
+
+    backend.write_snapshot(&snapshot(ordered, ordered)).unwrap();
+    service.reload().unwrap();
+    let restored = service.get_workspace(access(), id).unwrap();
+    assert_eq!(restored.objects, ordered.map(ObjectId));
+    assert_eq!(restored.sessions, ordered.map(session));
+    assert_eq!(service.link_session(id, session(2)), Ok(false));
+    assert_eq!(service.remove_workspace_object(id, ObjectId(2)), Ok(true));
+}
+
+#[test]
 fn snapshot_version_checksum_truncation_and_unknown_version_fail_closed() {
     let mut state = StoreState::default();
     state
