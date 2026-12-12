@@ -1401,6 +1401,83 @@ fn m19_acceptance_indexes_filters_restarts_and_researches_stable_objects() {
 }
 
 #[test]
+fn semantic_search_validates_only_visible_matches_before_grouping_by_object() {
+    use crate::semantic::{MAX_SEMANTIC_CHUNKS_PER_OBJECT, MAX_SEMANTIC_SOURCE_BYTES};
+
+    let mut service = service();
+    service.upsert_record(public_record(1, "Visible")).unwrap();
+    let mut hidden = public_record(2, "Hidden");
+    hidden.visibility = VisibilityScope::Private;
+    service.upsert_record(hidden).unwrap();
+    let search = |entries, limit| {
+        let index = FixtureVectorIndex {
+            entries,
+            ignore_allowlist: true,
+            ..FixtureVectorIndex::default()
+        };
+        service.semantic_search(access(), "query", &FixedEmbeddingProvider, &index, limit)
+    };
+    let valid = VectorMatch {
+        object_id: ObjectId(1),
+        chunk_ordinal: MAX_SEMANTIC_CHUNKS_PER_OBJECT as u16 - 1,
+        start_byte: MAX_SEMANTIC_SOURCE_BYTES as u32 - 1,
+        end_byte: MAX_SEMANTIC_SOURCE_BYTES as u32,
+        similarity: 1.0,
+    };
+    let expected = search(vec![valid], 1).unwrap();
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0].record.object_id, valid.object_id);
+
+    // Two visible matches exceed the limit even if they would collapse to one hit.
+    assert_eq!(
+        search(vec![valid, valid], 1),
+        Err(SemanticError::InvalidIndexResult)
+    );
+    for invalid in [
+        VectorMatch {
+            similarity: f32::NAN,
+            ..valid
+        },
+        VectorMatch {
+            similarity: 1.1,
+            ..valid
+        },
+        VectorMatch {
+            similarity: -1.1,
+            ..valid
+        },
+        VectorMatch {
+            chunk_ordinal: valid.chunk_ordinal + 1,
+            ..valid
+        },
+        VectorMatch {
+            start_byte: valid.end_byte,
+            ..valid
+        },
+        VectorMatch {
+            end_byte: valid.end_byte + 1,
+            ..valid
+        },
+    ] {
+        // Allow two results so only the malformed field can reject this response.
+        assert_eq!(
+            search(vec![valid, invalid], 2),
+            Err(SemanticError::InvalidIndexResult),
+            "{invalid:?}"
+        );
+        let private = VectorMatch {
+            object_id: ObjectId(2),
+            ..invalid
+        };
+        assert_eq!(
+            search(vec![valid, private], 1).unwrap(),
+            expected,
+            "{invalid:?}"
+        );
+    }
+}
+
+#[test]
 fn semantic_search_passes_only_visible_ids_and_filters_untrusted_index_results() {
     let visible_id = ObjectId(0x2401);
     let hidden_id = ObjectId(0x2402);
