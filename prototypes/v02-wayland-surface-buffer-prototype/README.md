@@ -7,10 +7,8 @@ C2 SurfaceOwnerBinding, enforces the C2 surface dimensions and increasing frame
 IDs, and follows the C2 Active -> RevokedAwaitingExactReap -> Retired lifecycle.
 Revocation hides both buffers; only an exact owner match releases them.
 
-This does not change the Linux 0.1 typed NIPC frame-copy path. The prototype
-does not reuse the NIPC frame wire for the 0.2 Wayland path, create Wayland
-globals, install a product commit hook, render, or connect a product Desktop
-caller. With `smithay-integration`, its host-only adapter reads the current
+This does not change the Linux 0.1 typed NIPC frame-copy path. Only the
+host fixture creates Wayland globals. With `smithay-integration`, the adapter reads the current
 buffer assignment from a committed `WlSurface`, then copies an
 ARGB8888/XRGB8888 wl_shm buffer into the owner-bound RGBA8 slot after checking
 the assignment, dimensions, stride, offset, and pool bounds. Other SHM formats
@@ -25,3 +23,16 @@ performance, or a total memory budget across many surfaces.
 The candidate Smithay dependency is pinned to 0.7.0. The API and backend
 selection remain provisional. Do not interpret these host tests as 0.2 feature
 activation or 0.1 acceptance.
+
+## Host session
+
+Run `cargo test --locked --features host-session` in this directory on a Unix
+host with libxkbcommon and XKB data for the US layout. If needed, set
+`XKB_CONFIG_ROOT` to the XKB data directory.
+
+The test connects one Wayland client to Smithay over a private socket pair.
+It checks the initial xdg_toplevel size and configure acknowledgement, a
+2×2 ARGB8888 SHM commit through the existing owner-bound hook, keyboard
+press/release and pointer motion on that window, focus loss, close, detach,
+buffer release and destruction. The owner, key and pointer events are
+synthetic. No external display, input device or product authority is used.

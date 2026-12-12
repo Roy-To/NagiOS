@@ -1,8 +1,12 @@
 //! A single synthetic client, with no display socket or physical devices.
+use nagi_desktop_surface_contract::SurfaceOwnerBinding;
+use nagi_v02_wayland_surface_buffer_prototype::{
+    attach_to_wl_surface, register_wl_surface_commit_hook, SurfaceCommitOutcome,
+};
 use smithay::{
     backend::input::KeyState,
     backend::renderer::utils::on_commit_buffer_handler,
-    delegate_compositor, delegate_seat, delegate_xdg_shell,
+    delegate_compositor, delegate_seat, delegate_shm, delegate_xdg_shell,
     input::{
         keyboard::{FilterResult, Keycode, XkbConfig},
         pointer::MotionEvent,
@@ -22,12 +26,17 @@ use smithay::{
             XdgShellState,
         },
     },
+    wayland::{
+        compositor::remove_post_commit_hook,
+        shm::{ShmHandler, ShmState},
+    },
 };
-use std::{os::unix::net::UnixStream, sync::Arc};
+use std::{io::Write, os::fd::AsFd, os::unix::net::UnixStream, sync::mpsc, sync::Arc};
 use wayland_client::{
     delegate_noop,
     protocol::{
-        wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat as client_seat, wl_surface,
+        wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat as client_seat,
+        wl_shm, wl_shm_pool, wl_surface,
     },
     Connection, Dispatch, QueueHandle,
 };
@@ -38,6 +47,7 @@ struct Peer(CompositorClientState);
 impl ClientData for Peer {}
 
 struct Host {
+    shm: ShmState,
     seats: SeatState<Self>,
     compositor: CompositorState,
     shell: XdgShellState,
@@ -45,6 +55,12 @@ struct Host {
     configured: bool,
 }
 
+impl ShmHandler for Host {
+    fn shm_state(&self) -> &ShmState {
+        &self.shm
+    }
+}
+delegate_shm!(Host);
 impl BufferHandler for Host {
     fn buffer_destroyed(
         &mut self,
@@ -109,6 +125,8 @@ delegate_compositor!(Host);
 delegate_xdg_shell!(Host);
 #[derive(Default)]
 struct App {
+    shm: Option<wl_shm::WlShm>,
+    releases: usize,
     compositor: Option<wl_compositor::WlCompositor>,
     shell: Option<xdg_wm_base::XdgWmBase>,
     size: Option<(i32, i32)>,
@@ -133,6 +151,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
         } = event
         {
             match interface.as_str() {
+                "wl_shm" => app.shm = Some(registry.bind(name, 1, q, ())),
                 "wl_seat" => {
                     let _: client_seat::WlSeat = registry.bind(name, 5, q, ());
                 }
@@ -258,12 +277,29 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
     }
 }
 
+delegate_noop!(App: ignore wl_shm::WlShm);
+delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
+impl Dispatch<wl_buffer::WlBuffer, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            app.releases += 1;
+        }
+    }
+}
 #[test]
 fn host_window_lifecycle() {
     let (server, client) = UnixStream::pair().unwrap();
     let mut display = Display::<Host>::new().unwrap();
     let mut dh = display.handle();
     let mut host = Host {
+        shm: ShmState::new::<Host>(&dh, []),
         seats: SeatState::new(),
         compositor: CompositorState::new::<Host>(&dh),
         shell: XdgShellState::new::<Host>(&dh),
@@ -317,6 +353,44 @@ fn host_window_lifecycle() {
     exchange(&mut host, &mut app);
     assert!(host.configured && !app.closed);
     let target = host.window.as_ref().unwrap().wl_surface().clone();
+    let owner = SurfaceOwnerBinding::new("session-host-fixture", 41, 7, 3, 5).unwrap();
+    let slot = attach_to_wl_surface(&target, owner.clone(), 2, 2).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let hook = register_wl_surface_commit_hook::<Host, _>(&target, owner, move |result| {
+        tx.send(result).unwrap()
+    })
+    .unwrap();
+    let mut file = tempfile::tempfile().unwrap();
+    for pixel in [0xff112233u32, 0xff445566, 0xff778899, 0xffaabbcc] {
+        file.write_all(&pixel.to_ne_bytes()).unwrap();
+    }
+    let pool = app
+        .shm
+        .as_ref()
+        .unwrap()
+        .create_pool(file.as_fd(), 16, &q, ());
+    let buffer = pool.create_buffer(0, 2, 2, 8, wl_shm::Format::Argb8888, &q, ());
+    pool.destroy();
+    surface.attach(Some(&buffer), 0, 0);
+    surface.damage(0, 0, 2, 2);
+    surface.commit();
+    exchange(&mut host, &mut app);
+    assert_eq!(
+        rx.try_recv().unwrap().unwrap(),
+        SurfaceCommitOutcome::Imported
+    );
+    {
+        let slot = slot.lock().unwrap();
+        let frame = slot.front_buffer().unwrap();
+        assert_eq!((frame.width, frame.height, frame.frame_id), (2, 2, 1));
+        assert_eq!(
+            &*frame.pixels,
+            &[
+                0x11, 0x22, 0x33, 255, 0x44, 0x55, 0x66, 255, 0x77, 0x88, 0x99, 255, 0xaa, 0xbb,
+                0xcc, 255
+            ]
+        );
+    }
     keyboard.set_focus(&mut host, Some(target.clone()), 1.into());
     // Smithay takes XKB codes and sends evdev codes over wl_keyboard.
     for (serial, state) in [(2u32, KeyState::Pressed), (3, KeyState::Released)] {
@@ -368,6 +442,18 @@ fn host_window_lifecycle() {
     host.window.as_ref().unwrap().send_close();
     exchange(&mut host, &mut app);
     assert!(app.closed);
+    surface.attach(None, 0, 0);
+    surface.commit();
+    exchange(&mut host, &mut app);
+    assert_eq!(
+        rx.try_recv().unwrap().unwrap(),
+        SurfaceCommitOutcome::Detached
+    );
+    assert!(slot.lock().unwrap().front_buffer().is_none());
+    assert_eq!(app.releases, 1);
+    remove_post_commit_hook(&target, hook);
+    slot.lock().unwrap().revoke().unwrap();
+    buffer.destroy();
     window.destroy();
     role.destroy();
     surface.destroy();
