@@ -1886,11 +1886,18 @@ pub fn execute_restore<C: CheckpointWriteStore>(
                 })
         }
     };
-    let result = if refs_valid {
-        backend_result.event_result(plan.item_count)
+    let backend_result = if refs_valid
+        && backend_result
+            .succeeded
+            .saturating_add(backend_result.failed)
+            == plan.item_count
+    {
+        backend_result
     } else {
-        EventResult::Failed(FailureCode::BackendFailure)
+        // Do not record or return copy IDs from an inconsistent backend report.
+        RestoreBackendResult::failed(plan.item_count, FailureCode::BackendFailure)
     };
+    let result = backend_result.event_result(plan.item_count);
     let action = if result == EventResult::Succeeded {
         ActionKind::RestoreApplied
     } else {
@@ -3565,6 +3572,79 @@ pub mod sandbox {
             );
             let partial_event = activity.get(partial.event_id()).unwrap();
             assert_eq!(partial_event.targets().next(), Some(partial_copy));
+        }
+
+        #[test]
+        fn invalid_copy_reports_do_not_publish_unverified_object_ids() {
+            struct ReportOnlyBackend(RestoreBackendResult);
+
+            impl RestoreBackend for ReportOnlyBackend {
+                fn kind(&self) -> RestoreBackendKind {
+                    RestoreBackendKind::HostInMemorySandbox
+                }
+
+                fn capture_before_restore(
+                    &mut self,
+                    _plan: &RestorePlan,
+                ) -> Result<SnapshotBackendRef, FailureCode> {
+                    unreachable!("restore-as-copy does not capture an in-place checkpoint")
+                }
+
+                fn execute(&mut self, _plan: &RestorePlan) -> RestoreBackendResult {
+                    self.0
+                }
+            }
+
+            let sources = [ObjectId(20), ObjectId(21)];
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            for source in sources {
+                sandbox
+                    .register_object(source, RevisionId(1), b"snapshot")
+                    .unwrap();
+            }
+            let mut checkpoints = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let id = add_checkpoint(
+                &mut sandbox,
+                &mut checkpoints,
+                &mut activity,
+                &sources,
+                false,
+                1,
+            );
+
+            for copies in [
+                &[ObjectId(90), ObjectId(90)][..],
+                &[ObjectId(20), ObjectId(90)][..],
+                &[ObjectId(90)][..],
+            ] {
+                let plan = build_plan(
+                    checkpoints.get(id).unwrap(),
+                    &mut activity,
+                    RestoreMode::AsCopy,
+                    &sources,
+                    &[],
+                );
+                let outcome = execute_restore(
+                    plan.confirm(USER, true).unwrap(),
+                    time(3),
+                    &AllowRestore,
+                    &mut checkpoints,
+                    &mut ReportOnlyBackend(RestoreBackendResult::completed_copies(copies).unwrap()),
+                    &mut activity,
+                )
+                .unwrap();
+
+                assert_eq!(
+                    outcome.result(),
+                    EventResult::Failed(FailureCode::BackendFailure)
+                );
+                assert_eq!(outcome.created_objects().count(), 0);
+                let event = activity.get(outcome.event_id()).unwrap();
+                assert_eq!(event.action(), ActionKind::RestoreFailed);
+                assert!(event.sources().eq(sources));
+                assert_eq!(event.targets().count(), 0);
+            }
         }
 
         #[test]
