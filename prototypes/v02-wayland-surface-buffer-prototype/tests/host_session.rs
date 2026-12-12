@@ -1,8 +1,13 @@
 //! A single synthetic client, with no display socket or physical devices.
 use smithay::{
+    backend::input::KeyState,
     backend::renderer::utils::on_commit_buffer_handler,
     delegate_compositor, delegate_seat, delegate_xdg_shell,
-    input::{SeatHandler, SeatState},
+    input::{
+        keyboard::{FilterResult, Keycode, XkbConfig},
+        pointer::MotionEvent,
+        SeatHandler, SeatState,
+    },
     reexports::wayland_server::{
         backend::ClientData,
         protocol::{wl_seat, wl_surface::WlSurface},
@@ -21,7 +26,9 @@ use smithay::{
 use std::{os::unix::net::UnixStream, sync::Arc};
 use wayland_client::{
     delegate_noop,
-    protocol::{wl_compositor, wl_registry, wl_surface},
+    protocol::{
+        wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat as client_seat, wl_surface,
+    },
     Connection, Dispatch, QueueHandle,
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
@@ -107,6 +114,10 @@ struct App {
     size: Option<(i32, i32)>,
     acked: bool,
     closed: bool,
+    keyboard_focus: Option<wl_surface::WlSurface>,
+    pointer_focus: Option<wl_surface::WlSurface>,
+    keys: Vec<(u32, wl_keyboard::KeyState)>,
+    motion: Option<(f64, f64)>,
 }
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
     fn event(
@@ -122,6 +133,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
         } = event
         {
             match interface.as_str() {
+                "wl_seat" => {
+                    let _: client_seat::WlSeat = registry.bind(name, 5, q, ());
+                }
                 "wl_compositor" => app.compositor = Some(registry.bind(name, 1, q, ())),
                 "xdg_wm_base" => app.shell = Some(registry.bind(name, 1, q, ())),
                 _ => {}
@@ -180,6 +194,70 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
     }
 }
 
+impl Dispatch<client_seat::WlSeat, ()> for App {
+    fn event(
+        _: &mut Self,
+        seat: &client_seat::WlSeat,
+        event: client_seat::Event,
+        _: &(),
+        _: &Connection,
+        q: &QueueHandle<Self>,
+    ) {
+        if let client_seat::Event::Capabilities { capabilities } = event {
+            let caps = capabilities.into_result().unwrap();
+            assert!(
+                caps.contains(client_seat::Capability::Keyboard | client_seat::Capability::Pointer)
+            );
+            seat.get_keyboard(q, ());
+            seat.get_pointer(q, ());
+        }
+    }
+}
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Enter { surface, .. } => app.keyboard_focus = Some(surface),
+            wl_keyboard::Event::Leave { .. } => app.keyboard_focus = None,
+            wl_keyboard::Event::Key { key, state, .. } => {
+                assert!(app.keyboard_focus.is_some());
+                app.keys.push((key, state.into_result().unwrap()));
+            }
+            _ => {}
+        }
+    }
+}
+impl Dispatch<wl_pointer::WlPointer, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter { surface, .. } => app.pointer_focus = Some(surface),
+            wl_pointer::Event::Leave { .. } => app.pointer_focus = None,
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                assert!(app.pointer_focus.is_some());
+                app.motion = Some((surface_x, surface_y));
+            }
+            _ => {}
+        }
+    }
+}
+
 #[test]
 fn host_window_lifecycle() {
     let (server, client) = UnixStream::pair().unwrap();
@@ -192,6 +270,18 @@ fn host_window_lifecycle() {
         window: None,
         configured: false,
     };
+    let mut seat = host.seats.new_wl_seat(&dh, "synthetic");
+    let keyboard = seat
+        .add_keyboard(
+            XkbConfig {
+                layout: "us",
+                ..Default::default()
+            },
+            200,
+            25,
+        )
+        .unwrap();
+    let pointer = seat.add_pointer();
     let _peer = dh.insert_client(server, Arc::new(Peer::default())).unwrap();
     let connection = Connection::from_socket(client).unwrap();
     let mut queue = connection.new_event_queue::<App>();
@@ -226,6 +316,55 @@ fn host_window_lifecycle() {
     assert!(app.acked && !host.configured);
     exchange(&mut host, &mut app);
     assert!(host.configured && !app.closed);
+    let target = host.window.as_ref().unwrap().wl_surface().clone();
+    keyboard.set_focus(&mut host, Some(target.clone()), 1.into());
+    // Smithay takes XKB codes and sends evdev codes over wl_keyboard.
+    for (serial, state) in [(2u32, KeyState::Pressed), (3, KeyState::Released)] {
+        keyboard.input(
+            &mut host,
+            Keycode::new(30 + 8),
+            state,
+            serial.into(),
+            serial,
+            |_, _, _| FilterResult::<()>::Forward,
+        );
+    }
+    for (serial, x) in [(4u32, 0.5), (5, 1.5)] {
+        pointer.motion(
+            &mut host,
+            Some((target.clone(), (0., 0.).into())),
+            &MotionEvent {
+                location: (x, 0.5).into(),
+                serial: serial.into(),
+                time: serial,
+            },
+        );
+        pointer.frame(&mut host);
+    }
+    exchange(&mut host, &mut app);
+    assert_eq!(app.keyboard_focus.as_ref(), Some(&surface));
+    assert_eq!(
+        app.keys,
+        [
+            (30, wl_keyboard::KeyState::Pressed),
+            (30, wl_keyboard::KeyState::Released)
+        ]
+    );
+    assert_eq!(app.pointer_focus.as_ref(), Some(&surface));
+    assert_eq!(app.motion, Some((1.5, 0.5)));
+    keyboard.set_focus(&mut host, None, 6.into());
+    pointer.motion(
+        &mut host,
+        None,
+        &MotionEvent {
+            location: (3., 3.).into(),
+            serial: 7.into(),
+            time: 7,
+        },
+    );
+    pointer.frame(&mut host);
+    exchange(&mut host, &mut app);
+    assert!(app.keyboard_focus.is_none() && app.pointer_focus.is_none());
     host.window.as_ref().unwrap().send_close();
     exchange(&mut host, &mut app);
     assert!(app.closed);
