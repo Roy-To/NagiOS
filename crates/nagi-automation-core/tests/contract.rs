@@ -226,12 +226,18 @@ fn each_structured_trigger_is_described_without_scheduling() {
 }
 struct MetadataBoundary(ActionInfo);
 impl ActionBoundary<String, Vec<u64>> for MetadataBoundary {
-    fn inspect(&self, _: &String, _: &Vec<u64>) -> Result<ActionInfo, BoundaryError> {
-        Ok(self.0.clone())
+    fn inspect(&self, action: &String, scope: &Vec<u64>) -> Result<ActionInfo, BoundaryError> {
+        if action == "injected" {
+            Ok(self.0.clone())
+        } else {
+            boundary().inspect(action, scope)
+        }
     }
 }
 #[test]
 fn malformed_or_oversized_injected_metadata_is_rejected() {
+    let mut d = draft();
+    d.actions[0] = "injected".into();
     let valid = boundary()
         .inspect(&"notes.create".into(), &vec![7])
         .unwrap();
@@ -253,14 +259,50 @@ fn malformed_or_oversized_injected_metadata_is_rejected() {
     cases.push(info);
     for info in cases {
         assert_eq!(
-            preview(&draft(), &MetadataBoundary(info)).unwrap_err(),
+            preview(&d, &MetadataBoundary(info)).unwrap_err(),
             ValidationError::InvalidMetadata { index: 0 }
         );
     }
     let mut info = valid;
     info.permissions = vec!["notes.write".into(); MAX_PERMISSIONS];
     info.resources = vec![7; MAX_RESOURCES];
-    assert!(preview(&draft(), &MetadataBoundary(info)).is_ok());
+    assert!(preview(&d, &MetadataBoundary(info)).is_ok());
+}
+
+#[test]
+fn last_permission_is_validated_before_confirmation_or_a_later_action() {
+    let mut d = draft();
+    d.actions.push("injected".into());
+    let mut info = ActionInfo {
+        action_id: "x".repeat(MAX_IDENTIFIER_BYTES),
+        effects: Effects::External,
+        permissions: vec!["notes.write".into(); MAX_PERMISSIONS],
+        resources: vec![7; MAX_RESOURCES],
+        scope_restricted: true,
+    };
+    let last = MAX_PERMISSIONS - 1;
+    info.permissions[last] = "p".repeat(MAX_IDENTIFIER_BYTES);
+    let mut b = MetadataBoundary(info);
+    let report = preview(&d, &b).unwrap();
+    assert_eq!(report.actions[1], b.0);
+    assert!(report.confirmation_required);
+    assert_eq!(request_run_once(&d, &b), Ok(Admission::PendingConfirmation));
+
+    // Each error must identify the injected action, even with a valid prefix.
+    d.actions.push("unknown".into());
+    b.0.scope_restricted = false;
+    let scope = ValidationError::ScopeRestrictionRequired { index: 1 };
+    assert_eq!(request_run_once(&d, &b), Err(scope));
+    for invalid in [
+        String::new(),
+        "notes write".into(),
+        "p".repeat(MAX_IDENTIFIER_BYTES + 1),
+    ] {
+        b.0.permissions[last] = invalid;
+        let error = ValidationError::InvalidMetadata { index: 1 };
+        assert_eq!(preview(&d, &b).unwrap_err(), error);
+        assert_eq!(request_run_once(&d, &b), Err(error));
+    }
 }
 #[test]
 fn later_unknown_action_cannot_produce_partial_preview() {
