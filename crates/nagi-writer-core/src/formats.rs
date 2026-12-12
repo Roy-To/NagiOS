@@ -92,14 +92,17 @@ fn unescape(text: &str) -> String {
     result
 }
 fn escape(text: &str) -> String {
-    let mut result = String::new();
+    let mut result = String::with_capacity(text.len());
+    escape_into(&mut result, text);
+    result
+}
+fn escape_into(result: &mut String, text: &str) {
     for c in text.chars() {
         if c.is_ascii_punctuation() {
             result.push('\\');
         }
         result.push(c);
     }
-    result
 }
 /// IDs come from an injected platform allocator. Fresh text imports create a
 /// fresh document; text formats do not carry stable native identity/history.
@@ -344,29 +347,36 @@ pub fn export(format: Format, document: &Document, limits: Limits) -> Result<Exp
                     {
                         warnings.push(warn(WarningKind::StructuralLoss, None, Some(b.id)));
                     }
-                    items
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| {
-                            let marker = if *ordered {
-                                format!("{}.", i + 1)
-                            } else {
-                                "-".into()
-                            };
-                            if *ordered && s.is_empty() {
-                                marker
-                            } else {
-                                format!("{marker} {}", escape(s))
+                    use std::fmt::Write as _;
+                    let mut output = String::new();
+                    for (i, item) in items.iter().enumerate() {
+                        if i != 0 {
+                            output.push('\n');
+                        }
+                        if *ordered {
+                            write!(output, "{}.", i + 1).expect("writing to a String");
+                            if item.is_empty() {
+                                continue;
                             }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                            output.push(' ');
+                        } else {
+                            output.push_str("- ");
+                        }
+                        escape_into(&mut output, item);
+                    }
+                    output
                 }
-                (BlockKind::Quote(t), Format::Markdown) => t
-                    .split('\n')
-                    .map(|l| format!("> {}", escape(l)))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+                (BlockKind::Quote(t), Format::Markdown) => {
+                    let mut output = String::with_capacity(t.len());
+                    for (i, line) in t.split('\n').enumerate() {
+                        if i != 0 {
+                            output.push('\n');
+                        }
+                        output.push_str("> ");
+                        escape_into(&mut output, line);
+                    }
+                    output
+                }
                 (BlockKind::Code { language, text }, Format::Markdown)
                     if !language.contains(['\n', '\r', '`']) =>
                 {
