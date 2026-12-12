@@ -357,6 +357,101 @@ pub mod sandbox {
         }
 
         #[test]
+        fn automation_mid_run_failure_limits_undo_to_reversible_successes_in_this_transaction() {
+            let mut activity = ActivityLedger::new();
+            let mut sandbox = InMemoryUndoSandbox::new();
+            let automation = Actor::new(ActorId(8), ActorKind::Automation);
+            let run = TransactionId(21);
+            let reversible = Reversibility::Reversible(UndoDescriptor::new(
+                crate::activity::InverseKind::RestoreObjectRevision,
+                RevisionId(2),
+                RevisionId(1),
+            ));
+            // The same automation also completed an unrelated transaction.
+            // No Activity was emitted for the skipped tail.
+            let edit = ObjectId(1);
+            let published = ObjectId(2);
+            let failed = ObjectId(3);
+            let skipped = ObjectId(4);
+            let unrelated = ObjectId(5);
+            for object in [edit, published, failed, skipped, unrelated] {
+                sandbox.insert(object, RevisionId(2)).unwrap();
+            }
+            let mut record = |seconds, transaction, object, result, reversibility| {
+                activity
+                    .append(
+                        ActivityDraft::new(
+                            time(seconds),
+                            automation,
+                            CONTEXT,
+                            ActionKind::ObjectChanged,
+                        )
+                        .with_transaction(transaction)
+                        .with_target(object)
+                        .unwrap()
+                        .with_result(result)
+                        .with_reversibility(reversibility),
+                    )
+                    .unwrap()
+            };
+            let source = record(1, run, edit, EventResult::Succeeded, reversible);
+            record(
+                2,
+                TransactionId(22),
+                unrelated,
+                EventResult::Succeeded,
+                reversible,
+            );
+            record(
+                3,
+                run,
+                published,
+                EventResult::Succeeded,
+                Reversibility::Irreversible,
+            );
+            record(
+                4,
+                run,
+                failed,
+                EventResult::Failed(FailureCode::BackendFailure),
+                reversible,
+            );
+
+            // A run failure grants no blanket undo. Plan from the recorded
+            // actions and explicitly confirm the eligible inverse.
+            let mut plans = activity
+                .query(ActivityQuery::default().transaction(run))
+                .map(|event| plan_undo(event, UndoPlanId(event.id().get())));
+            let plan = plans.next().unwrap().unwrap();
+            assert_eq!(plan.source_event(), source);
+            assert_eq!(plan.object(), edit);
+            assert_eq!(plans.next(), Some(Err(UndoError::NotReversible)));
+            assert_eq!(
+                plans.next(),
+                Some(Err(UndoError::SourceActionDidNotSucceed))
+            );
+            assert_eq!(plans.next(), None);
+            let outcome = execute_undo(
+                plan.confirm(true).unwrap(),
+                USER,
+                DIRECT,
+                time(5),
+                &Allow,
+                &mut sandbox,
+                &mut activity,
+            )
+            .unwrap();
+            assert_eq!(outcome.result(), EventResult::Succeeded);
+            assert_eq!(sandbox.current_revision(edit), Some(RevisionId(1)));
+            for untouched in [published, failed, skipped, unrelated] {
+                assert_eq!(sandbox.current_revision(untouched), Some(RevisionId(2)));
+            }
+            let inverse = activity.get(outcome.event_id()).unwrap();
+            assert_eq!(inverse.transaction_id(), Some(run));
+            assert_eq!(inverse.causal_parent(), Some(CausalParent(source)));
+        }
+
+        #[test]
         fn undo_stale_state_fails_without_mutation_and_is_recorded_as_failure() {
             let mut activity = ActivityLedger::new();
             let source = reversible_event(&mut activity, 2);
