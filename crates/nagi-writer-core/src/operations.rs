@@ -136,6 +136,10 @@ pub struct Revision {
 /// has no effects. Saving/reopening history is the injected provider's duty.
 pub struct Engine {
     revisions: Vec<Revision>,
+    // Indices of original table transactions in the append-only history.
+    // Entries at and after the cursor are available for redo.
+    table_edits: Vec<usize>,
+    table_cursor: usize,
     limits: Limits,
 }
 impl Engine {
@@ -149,6 +153,8 @@ impl Engine {
                 document,
                 changes: None,
             }],
+            table_edits: Vec::new(),
+            table_cursor: 0,
             limits,
         })
     }
@@ -223,14 +229,108 @@ impl Engine {
         provenance: Provenance,
     ) -> Result<&ChangeSet, Error> {
         let revision = self.preview(expected, operations, &provenance)?;
+        if operations
+            .iter()
+            .all(|op| matches!(op, Operation::ReplaceTable { .. }))
+        {
+            self.table_edits.truncate(self.table_cursor);
+            self.table_edits.push(self.revisions.len());
+        } else {
+            self.table_edits.clear();
+        }
+        self.table_cursor = self.table_edits.len();
+        Ok(self.commit_revision(revision))
+    }
+
+    /// Reverse the last table-only transaction in this session as a new revision.
+    /// A committed non-table operation ends the undo window.
+    pub fn undo_table_edit(
+        &mut self,
+        expected: RevisionId,
+        provenance: Provenance,
+    ) -> Result<&ChangeSet, Error> {
+        self.replay_table_edit(expected, provenance, true)
+    }
+
+    /// Reapply an undone table transaction. A new edit discards pending redos.
+    pub fn redo_table_edit(
+        &mut self,
+        expected: RevisionId,
+        provenance: Provenance,
+    ) -> Result<&ChangeSet, Error> {
+        self.replay_table_edit(expected, provenance, false)
+    }
+
+    fn replay_table_edit(
+        &mut self,
+        expected: RevisionId,
+        provenance: Provenance,
+        undo: bool,
+    ) -> Result<&ChangeSet, Error> {
+        let actual = self.document().revision;
+        if expected != actual {
+            return Err(Error::Conflict { expected, actual });
+        }
+        let cursor = if undo {
+            self.table_cursor.checked_sub(1).ok_or(Error::Unavailable)?
+        } else {
+            self.table_cursor
+        };
+        let &index = self.table_edits.get(cursor).ok_or(Error::Unavailable)?;
+        let edit = self.revisions[index].changes.as_ref().expect("table edit");
+        let operations: Vec<_> = if undo {
+            // Restore each table once. Shrink before growing because preview
+            // checks the document byte limit after each operation in a batch.
+            let before = &self.revisions[index - 1].document;
+            let mut seen = std::collections::BTreeSet::new();
+            let mut shrinking = Vec::new();
+            let mut growing = Vec::new();
+            for change in edit.changes.iter().rev() {
+                let Operation::ReplaceTable {
+                    object,
+                    table: after,
+                } = &change.operation
+                else {
+                    return Err(Error::InvalidStructure);
+                };
+                if !seen.insert(*object) {
+                    continue;
+                }
+                let block = before.block(*object).ok_or(Error::MissingObject(*object))?;
+                let BlockKind::Table(table) = &block.kind else {
+                    return Err(Error::InvalidStructure);
+                };
+                let inverse = Operation::ReplaceTable {
+                    object: *object,
+                    table: table.clone(),
+                };
+                if table_bytes(table) <= table_bytes(after) {
+                    shrinking.push(inverse);
+                } else {
+                    growing.push(inverse);
+                }
+            }
+            shrinking.extend(growing);
+            shrinking
+        } else {
+            edit.changes
+                .iter()
+                .map(|change| change.operation.clone())
+                .collect()
+        };
+        let revision = self.preview(expected, &operations, &provenance)?;
+        self.table_cursor = if undo { cursor } else { cursor + 1 };
+        Ok(self.commit_revision(revision))
+    }
+
+    fn commit_revision(&mut self, revision: Revision) -> &ChangeSet {
         self.revisions.push(revision);
-        Ok(self
-            .revisions
+        self.revisions
             .last()
             .expect("committed revision")
             .changes
             .as_ref()
-            .expect("edit changes"))
+            .expect("edit changes")
     }
     pub fn preview_suggestion(&self, change: ObjectId) -> Result<Document, Error> {
         let t = self

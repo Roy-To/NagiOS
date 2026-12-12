@@ -43,6 +43,9 @@ fn fence(line: &str) -> Option<(char, usize, &str)> {
     let count = line.chars().take_while(|ch| *ch == c).count();
     (count >= 3).then(|| (c, count, &line[count..]))
 }
+fn opening_fence(line: &str) -> Option<(char, usize, &str)> {
+    fence(line).filter(|(delimiter, _, info)| *delimiter != '`' || !info.contains('`'))
+}
 fn unordered_item(line: &str) -> Option<&str> {
     line.strip_prefix("- ")
         .or_else(|| line.strip_prefix("* "))
@@ -56,9 +59,7 @@ fn heading(line: &str) -> Option<(u8, &str)> {
         None
     }
 }
-fn unsupported(line: &str) -> bool {
-    // Subset is block-only; inline styling/links, HTML, images, tables,
-    // indented/nested blocks, setext headings and thematic breaks are literal.
+fn contains_unescaped(line: &str, markers: &str) -> bool {
     let mut escaped = false;
     for c in line.chars() {
         if escaped {
@@ -69,11 +70,17 @@ fn unsupported(line: &str) -> bool {
             escaped = true;
             continue;
         }
-        if matches!(c, '[' | ']' | '<' | '>' | '|' | '*' | '_' | '`') {
+        if markers.contains(c) {
             return true;
         }
     }
-    line.starts_with(' ')
+    false
+}
+fn unsupported(line: &str) -> bool {
+    // Subset is block-only; inline styling/links, HTML, images, tables,
+    // indented/nested blocks, setext headings and thematic breaks are literal.
+    contains_unescaped(line, "[]<>|*_`")
+        || line.starts_with(' ')
         || line.starts_with('\t')
         || matches!(line, "---" | "===" | "***")
         || line.ends_with("  ")
@@ -142,7 +149,7 @@ pub fn import(
                 i += 1;
             }
             kind = BlockKind::Paragraph(lines[start..i].join("\n"));
-        } else if let Some((c, n, language)) = fence(line) {
+        } else if let Some((c, n, language)) = opening_fence(line) {
             i += 1;
             let content = i;
             while i < lines.len()
@@ -251,7 +258,7 @@ pub fn import(
             while i < lines.len()
                 && !lines[i].is_empty()
                 && heading(lines[i]).is_none()
-                && fence(lines[i]).is_none()
+                && opening_fence(lines[i]).is_none()
                 && unordered_item(lines[i]).is_none()
                 && !ordered_lists::starts_marker(lines[i])
                 && !lines[i].starts_with("> ")
@@ -268,7 +275,13 @@ pub fn import(
                         None,
                     ));
                 }
-                content.push(unescape(t));
+                // Keep cell escapes visible on literal table lines. An exported
+                // paragraph has all of its pipes escaped and still unescapes.
+                content.push(if contains_unescaped(t, "|") {
+                    (*t).into()
+                } else {
+                    unescape(t)
+                });
             }
             kind = BlockKind::Paragraph(content.join("\n"));
         }
@@ -314,10 +327,11 @@ pub fn export(format: Format, document: &Document, limits: Limits) -> Result<Exp
                 warnings.push(warn(WarningKind::StructuralLoss, None, Some(b.id)));
             }
             previous_ordered_markdown_block = current_ordered_markdown_block;
-            if b.kind
+            let warns_for_line_endings = b
+                .kind
                 .text()
-                .is_some_and(|t| t.contains('\r') || t.starts_with('\n') || t.ends_with('\n'))
-            {
+                .is_some_and(|t| t.contains('\r') || t.starts_with('\n') || t.ends_with('\n'));
+            if warns_for_line_endings {
                 warnings.push(warn(WarningKind::StructuralLoss, None, Some(b.id)));
             }
             let text = match (&b.kind, format) {
@@ -338,9 +352,9 @@ pub fn export(format: Format, document: &Document, limits: Limits) -> Result<Exp
                     // The conservative ordered importer preserves noncanonical marker
                     // spacing literally, so leading item whitespace loses list structure.
                     if items.is_empty()
-                        || items
-                            .iter()
-                            .any(|s| s.contains('\n') || (*ordered && s.starts_with([' ', '\t'])))
+                        || items.iter().any(|s| {
+                            s.contains(['\r', '\n']) || (*ordered && s.starts_with([' ', '\t']))
+                        })
                     {
                         warnings.push(warn(WarningKind::StructuralLoss, None, Some(b.id)));
                     }
@@ -368,11 +382,25 @@ pub fn export(format: Format, document: &Document, limits: Limits) -> Result<Exp
                     .collect::<Vec<_>>()
                     .join("\n"),
                 (BlockKind::Code { language, text }, Format::Markdown)
-                    if !language.contains(['\n', '\r', '`']) =>
+                    if !language.contains(['\n', '\r']) =>
                 {
-                    let max_run = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-                    let f = "`".repeat(3.max(max_run + 1));
-                    format!("{f}{language}\n{text}\n{f}")
+                    if !warns_for_line_endings && language.trim() != language {
+                        warnings.push(warn(WarningKind::StructuralLoss, None, Some(b.id)));
+                    }
+                    // Backtick fences cannot carry a backtick in the info string.
+                    // A separator keeps an initial tilde in the tag out of the delimiter.
+                    let (delimiter, separator) = if language.contains('`') {
+                        ('~', " ")
+                    } else {
+                        ('`', "")
+                    };
+                    let max_run = text
+                        .split(|c| c != delimiter)
+                        .map(str::len)
+                        .max()
+                        .unwrap_or(0);
+                    let fence = delimiter.to_string().repeat(3.max(max_run + 1));
+                    format!("{fence}{separator}{language}\n{text}\n{fence}")
                 }
                 (BlockKind::Table(table), _) => {
                     warnings.push(warn(WarningKind::UnsupportedBlock, None, Some(b.id)));
