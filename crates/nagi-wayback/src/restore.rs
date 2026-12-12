@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -163,16 +163,40 @@ fn add_scope(scopes: &mut BTreeSet<ScopeReference>, scope: ScopeReference) {
 
 #[derive(Clone, Copy)]
 struct SnapshotExpectation<'a> {
-    scope: Option<&'a ScopeReference>,
+    scopes: &'a [ScopeReference],
     compatibility: Option<&'a str>,
     before_sequence: Option<u64>,
     entry_id: Option<&'a EntryId>,
 }
 
+#[derive(Clone)]
+struct SnapshotBoundary {
+    id: SnapshotId,
+    sequence: u64,
+}
+
+impl SnapshotBoundary {
+    fn check_before_action(&self, expectation: SnapshotExpectation<'_>) -> Result<(), PlanBlocker> {
+        if let (Some(sequence), Some(entry_id)) =
+            (expectation.before_sequence, expectation.entry_id)
+        {
+            if self.sequence >= sequence {
+                return Err(PlanBlocker::SnapshotNotBeforeAction {
+                    snapshot_id: self.id.clone(),
+                    entry_id: entry_id.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct SnapshotDependencyState {
     required: BTreeSet<SnapshotId>,
-    resolved: BTreeSet<SnapshotId>,
+    // The latest boundary includes ancestors, so a reused chain can be
+    // checked against an earlier action without reading any manifests again.
+    resolved: BTreeMap<SnapshotId, SnapshotBoundary>,
     resolving: BTreeSet<SnapshotId>,
     resolved_scopes: BTreeSet<ScopeReference>,
 }
@@ -183,9 +207,10 @@ fn resolve_snapshot_inner<S: SnapshotStore>(
     expectation: SnapshotExpectation<'_>,
     steps: &mut Vec<RestoreStep>,
     dependencies: &mut SnapshotDependencyState,
-) -> Result<(), PlanBlocker> {
-    if dependencies.resolved.contains(snapshot_id) {
-        return Ok(());
+) -> Result<SnapshotBoundary, PlanBlocker> {
+    if let Some(boundary) = dependencies.resolved.get(snapshot_id) {
+        boundary.check_before_action(expectation)?;
+        return Ok(boundary.clone());
     }
     if !dependencies.resolving.insert(snapshot_id.clone()) {
         return Err(PlanBlocker::SnapshotDependencyCycle {
@@ -213,12 +238,10 @@ fn resolve_snapshot_inner<S: SnapshotStore>(
                 reason: error.to_string(),
             });
         }
-        if let Some(expected_scope) = expectation.scope {
-            if &manifest.scope != expected_scope {
-                return Err(PlanBlocker::SnapshotScopeMismatch {
-                    snapshot_id: snapshot_id.clone(),
-                });
-            }
+        if !expectation.scopes.contains(&manifest.scope) {
+            return Err(PlanBlocker::SnapshotScopeMismatch {
+                snapshot_id: snapshot_id.clone(),
+            });
         }
         if let Some(expected) = expectation.compatibility {
             if manifest.compatibility_version != expected {
@@ -229,24 +252,25 @@ fn resolve_snapshot_inner<S: SnapshotStore>(
                 });
             }
         }
-        if let (Some(boundary), Some(entry_id)) =
-            (expectation.before_sequence, expectation.entry_id)
-        {
-            if manifest.source_ledger_boundary.sequence >= boundary {
-                return Err(PlanBlocker::SnapshotNotBeforeAction {
-                    snapshot_id: snapshot_id.clone(),
-                    entry_id: entry_id.clone(),
-                });
-            }
-        }
+        let mut boundary = SnapshotBoundary {
+            id: snapshot_id.clone(),
+            sequence: manifest.source_ledger_boundary.sequence,
+        };
+        boundary.check_before_action(expectation)?;
         if let Some(parent_snapshot) = &manifest.parent_snapshot {
-            resolve_snapshot_inner(
+            let parent_boundary = resolve_snapshot_inner(
                 snapshot_store,
                 parent_snapshot,
-                expectation,
+                SnapshotExpectation {
+                    scopes: std::slice::from_ref(&manifest.scope),
+                    ..expectation
+                },
                 steps,
                 dependencies,
             )?;
+            if parent_boundary.sequence > boundary.sequence {
+                boundary = parent_boundary;
+            }
         }
         let step = RestoreStep::SnapshotRestore {
             snapshot_id: snapshot_id.clone(),
@@ -256,11 +280,13 @@ fn resolve_snapshot_inner<S: SnapshotStore>(
             steps.push(step);
         }
         dependencies.resolved_scopes.insert(manifest.scope);
-        Ok(())
+        Ok(boundary)
     })();
     dependencies.resolving.remove(snapshot_id);
-    if result.is_ok() {
-        dependencies.resolved.insert(snapshot_id.clone());
+    if let Ok(boundary) = &result {
+        dependencies
+            .resolved
+            .insert(snapshot_id.clone(), boundary.clone());
     }
     result
 }
@@ -353,7 +379,7 @@ impl<S: LedgerStore> ActivityLedger<S> {
                             snapshots,
                             snapshot_id,
                             SnapshotExpectation {
-                                scope: Some(&scope),
+                                scopes: std::slice::from_ref(&scope),
                                 compatibility: expected_compatibility,
                                 before_sequence: Some(entry.integrity.sequence),
                                 entry_id: Some(&entry.id),
@@ -413,43 +439,11 @@ impl<S: LedgerStore> ActivityLedger<S> {
             add_scope(&mut affected_scopes, scope.clone());
         }
         for snapshot_id in &point.snapshot_ids {
-            let snapshot_scope = snapshots
-                .get_manifest(snapshot_id)
-                .ok()
-                .flatten()
-                .map(|manifest| manifest.scope);
-            let expected_scope = snapshot_scope
-                .as_ref()
-                .filter(|scope| point.scopes.contains(scope));
-            if expected_scope.is_none() {
-                // resolve_snapshot reports a missing manifest or a scope mismatch below.
-                if snapshot_scope.is_some() {
-                    blockers.push(PlanBlocker::SnapshotScopeMismatch {
-                        snapshot_id: snapshot_id.clone(),
-                    });
-                    snapshot_dependencies.required.insert(snapshot_id.clone());
-                    continue;
-                }
-                resolve_snapshot(
-                    snapshots,
-                    snapshot_id,
-                    SnapshotExpectation {
-                        scope: None,
-                        compatibility: Some(expected),
-                        before_sequence: None,
-                        entry_id: None,
-                    },
-                    &mut steps,
-                    &mut blockers,
-                    &mut snapshot_dependencies,
-                );
-                continue;
-            }
             resolve_snapshot(
                 snapshots,
                 snapshot_id,
                 SnapshotExpectation {
-                    scope: expected_scope,
+                    scopes: &point.scopes,
                     compatibility: Some(expected),
                     before_sequence: None,
                     entry_id: None,
