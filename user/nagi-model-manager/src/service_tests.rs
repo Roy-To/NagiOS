@@ -430,6 +430,60 @@ fn deadline_and_cancellation_after_inference_discard_output_and_unload() {
 }
 
 #[test]
+fn cancellation_at_the_inference_deadline_discards_output_and_unloads_once() {
+    let timeout = 10;
+    let mut service = fixture_backend(vec![1], |backend| {
+        backend.advance_on_infer = timeout;
+        backend.cancel_on_infer = true;
+    });
+    let deadline = service.clock.now_millis().unwrap() + timeout;
+    let signal = service.backend().cancelled.clone();
+    let cap = capability();
+    let request = ModelRequest {
+        timeout_millis: Some(timeout),
+        ..request(&cap)
+    };
+
+    // Both signals become visible at the same post-inference check.
+    assert_eq!(
+        service.generate(&request, signal.as_ref()),
+        Err(RuntimeError::Cancelled.into())
+    );
+    assert_eq!(service.clock.now_millis(), Some(deadline));
+    assert_eq!(service.backend().fake.infer_count, 1);
+    assert_eq!(service.backend().unloads.get(), 1);
+    assert_eq!(service.resource_report().loaded_model_sessions, 0);
+    assert_eq!(service.state(), LifecycleState::Failed);
+}
+
+#[test]
+fn request_control_preserves_the_first_stop_reason_after_backend_polling() {
+    for (cancel_at_deadline, expected) in [
+        (true, RuntimeError::Cancelled),
+        (false, RuntimeError::Timeout),
+    ] {
+        let clock = TestClock {
+            millis: Rc::new(Cell::new(10)),
+            step: 0,
+            available: true,
+        };
+        let signal = Cell::new(cancel_at_deadline);
+        let control = RequestControl {
+            cancellation: &signal,
+            clock: &clock,
+            deadline: 10,
+            stopped: Cell::new(None),
+        };
+
+        // The backend sees a boolean. The service must recover the original
+        // reason even if the cancellation signal changes before it checks.
+        assert!(control.is_cancelled());
+        signal.set(!cancel_at_deadline);
+        assert_eq!(control.check(), Err(expected));
+    }
+}
+
+#[test]
 fn inference_failure_releases_context_and_retry_loads_a_fresh_session() {
     let mut service = service();
     service
