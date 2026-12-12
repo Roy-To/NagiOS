@@ -3314,6 +3314,145 @@ pub mod sandbox {
         }
 
         #[test]
+        fn restore_preview_matches_execution_for_every_nonempty_selection() {
+            let ids = [ObjectId(7), ObjectId(42), ObjectId(3), ObjectId(19)];
+            for mode in [RestoreMode::InPlace, RestoreMode::AsCopy] {
+                for mask in 1..(1 << ids.len()) {
+                    // Select in reverse capture order to expose positional lookups.
+                    let selected: std::vec::Vec<_> = (0..ids.len())
+                        .rev()
+                        .filter(|i| mask & (1 << i) != 0)
+                        .map(|i| ids[i])
+                        .collect();
+                    check_restore_preview(ids, mode, &selected);
+                }
+            }
+        }
+
+        fn check_restore_preview(ids: [ObjectId; 4], mode: RestoreMode, selected: &[ObjectId]) {
+            let saved: [&[u8]; 4] = [b"", b"saved", b"\0\xff", "凪".as_bytes()];
+            let live: [&[u8]; 4] = [b"one", b"two", b"three", b"four"];
+            let objects = ids.map(|id| CheckpointObject::new(id, RevisionId(100 + id.0)));
+            let current = ids.map(|id| CurrentObjectRevision::new(id, RevisionId(200 + id.0)));
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            let mut checkpoints = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            for (i, id) in ids.iter().copied().enumerate() {
+                sandbox
+                    .register_object(id, objects[i].revision_id(), saved[i])
+                    .unwrap();
+            }
+            let snapshot = sandbox
+                .capture(CheckpointScope::Workspace, &objects)
+                .unwrap();
+            let mut draft = CheckpointDraft::new(
+                time(1),
+                USER,
+                CONTEXT,
+                CheckpointScope::Workspace,
+                CheckpointOrigin::User,
+                CheckpointReason::UserRequested,
+                snapshot,
+            );
+            for (i, id) in ids.iter().copied().enumerate() {
+                draft = draft.with_object(objects[i]).unwrap();
+                sandbox
+                    .update_object(id, current[i].revision_id, live[i])
+                    .unwrap();
+            }
+            let checkpoint = checkpoints.create(draft, &mut activity).unwrap().0;
+            let plan = build_plan(
+                checkpoints.get(checkpoint).unwrap(),
+                &mut activity,
+                mode,
+                selected,
+                &current,
+            );
+            let mut buffer = [0; 1024];
+            let len = render_restore_plan(
+                &plan,
+                UserLocale::EnUs,
+                RestoreBackendAvailability::HostInMemorySandbox,
+                &mut buffer,
+            )
+            .unwrap();
+            let preview = core::str::from_utf8(&buffer[..len]).unwrap();
+            let count = std::format!("Affected objects: {}", selected.len());
+            assert!(preview.lines().any(|line| line == count));
+            for (i, id) in ids.iter().copied().enumerate() {
+                assert_eq!(sandbox.current_revision(id), Some(current[i].revision_id));
+                assert_eq!(sandbox.object_bytes(id), Some(live[i]));
+            }
+            let items: std::vec::Vec<_> = plan.items().collect();
+            assert_eq!(items.len(), selected.len());
+            let mut rows = preview.lines().filter(|line| line.contains('#'));
+            for (item, &id) in items.iter().zip(selected) {
+                let i = ids.iter().position(|&object| object == id).unwrap();
+                assert_eq!(item.object_id(), id);
+                assert_eq!(item.current_revision(), Some(current[i].revision_id));
+                assert_eq!(item.target_revision(), objects[i].revision_id());
+                let row = match mode {
+                    RestoreMode::InPlace => std::format!(
+                        "Object #{}: current revision {} -> checkpoint revision {}",
+                        id.0,
+                        current[i].revision_id.0,
+                        objects[i].revision_id().0
+                    ),
+                    RestoreMode::AsCopy => std::format!(
+                        "Copy of object #{} from checkpoint revision {}",
+                        id.0,
+                        objects[i].revision_id().0
+                    ),
+                };
+                assert_eq!(rows.next(), Some(row.as_str()));
+            }
+            assert_eq!(rows.next(), None);
+
+            let outcome = execute_restore(
+                plan.confirm(USER, true).unwrap(),
+                time(13),
+                &AllowRestore,
+                &mut checkpoints,
+                &mut sandbox,
+                &mut activity,
+            )
+            .unwrap();
+            assert_eq!(
+                outcome.result(),
+                EventResult::Succeeded,
+                "{mode:?} {selected:?}"
+            );
+            assert_eq!(
+                outcome.recovery_checkpoint().is_some(),
+                mode == RestoreMode::InPlace
+            );
+            let mut copies = outcome.created_objects();
+            for item in items {
+                let i = ids.iter().position(|&id| id == item.object_id()).unwrap();
+                let destination = match mode {
+                    RestoreMode::InPlace => item.object_id(),
+                    RestoreMode::AsCopy => copies.next().unwrap(),
+                };
+                assert_eq!(
+                    sandbox.current_revision(destination),
+                    Some(item.target_revision())
+                );
+                assert_eq!(sandbox.object_bytes(destination), Some(saved[i]));
+            }
+            assert_eq!(copies.next(), None);
+            assert_eq!(
+                sandbox.object_count(),
+                ids.len() + outcome.created_objects().count()
+            );
+            for (i, id) in ids.iter().copied().enumerate() {
+                if mode == RestoreMode::AsCopy || !selected.contains(&id) {
+                    assert_eq!(sandbox.current_revision(id), Some(current[i].revision_id));
+                    assert_eq!(sandbox.object_bytes(id), Some(live[i]));
+                }
+            }
+        }
+
+        #[test]
         fn mock_restore_success_updates_state_and_records_restore_activity() {
             let mut sandbox = InMemoryRestoreSandbox::new();
             sandbox
