@@ -3053,6 +3053,52 @@ pub mod sandbox {
                 ),
             )
             .unwrap();
+            let child = |parent, index| {
+                RevisionDraft::new(
+                    ObjectId(10),
+                    Some(parent),
+                    time(index as i64),
+                    USER,
+                    CONTEXT,
+                    SnapshotBackendRef(index),
+                )
+            };
+            let mut parent = stored;
+            for index in 2..MAX_REVISIONS as u64 {
+                parent = store.append_revision(child(parent, index)).unwrap();
+            }
+
+            // A missing parent, including a reference to the pending ID itself,
+            // must not consume the last slot or advance the ID sequence.
+            let next = parent.0 + 1;
+            for missing in [RevisionId(0), RevisionId(next), RevisionId(u64::MAX)] {
+                assert_eq!(
+                    store.append_revision(child(missing, next)),
+                    Err(RevisionError::MissingParent)
+                );
+                assert_eq!(store.len(), MAX_REVISIONS - 1);
+                assert!(store.can_append_revision());
+                assert!(store.get(RevisionId(next)).is_none());
+            }
+
+            let last = store.append_revision(child(parent, next)).unwrap();
+            assert_eq!(last, RevisionId(next));
+            assert_eq!(store.len(), MAX_REVISIONS);
+            assert!(!store.can_append_revision());
+            assert_eq!(
+                store.append_revision(child(last, next + 1)),
+                Err(RevisionError::Capacity)
+            );
+            // Every link back to the original revision must still be readable.
+            let mut cursor = last;
+            for index in (stored.0 + 1..=last.0).rev() {
+                let record = store.get(cursor).unwrap();
+                assert_eq!(record.backend_ref(), SnapshotBackendRef(index));
+                cursor = record.parent().unwrap();
+                assert_eq!(cursor, RevisionId(index - 1));
+            }
+            assert_eq!(cursor, stored);
+            assert_eq!(store.get(stored).unwrap().parent(), None);
             assert_eq!(store.get(stored).unwrap().object_id(), ObjectId(10));
         }
 
