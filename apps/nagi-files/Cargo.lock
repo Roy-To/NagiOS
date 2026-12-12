@@ -270,6 +270,7 @@ dependencies = [
  "nagi-desktop-surface-contract",
  "nagi-files-inherited-fd",
  "nagi-identity-session",
+ "nagi-model",
  "nagi-nipc-v1-stream",
  "nagi-profile-volume-notes-owner",
  "nagi-sdk",
