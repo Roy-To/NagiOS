@@ -1239,6 +1239,38 @@ fn producer_key_restores_its_object_id_after_tombstone_and_reopen() {
 }
 
 #[test]
+fn object_id_exhaustion_survives_deletion_and_reopen_without_blocking_updates() {
+    let backend = MemoryBackend::default();
+    let mut service = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    let existing = ObjectId(u64::MAX - 1);
+    service
+        .upsert_record(public_record(existing.0, "Draft"))
+        .unwrap();
+    let last = service.next_object_id().unwrap();
+    assert_eq!(last, ObjectId(u64::MAX));
+    service
+        .upsert_record(public_record(last.0, "Last"))
+        .unwrap();
+    assert_eq!(service.next_object_id(), None);
+
+    assert!(service.remove_record(last, 10).unwrap());
+    assert_eq!(service.next_object_id(), None);
+    drop(service);
+
+    let mut service = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    assert_eq!(service.get_object(access(), last), None);
+    assert_eq!(service.next_object_id(), None);
+    let updated = public_record(existing.0, "Final");
+    service.upsert_record(updated.clone()).unwrap();
+    drop(service);
+
+    let service = SearchService::open(backend, FixtureVisibility::default()).unwrap();
+    assert_eq!(service.get_object(access(), existing), Some(updated));
+    assert_eq!(service.get_object(access(), last), None);
+    assert_eq!(service.next_object_id(), None);
+}
+
+#[test]
 fn m19_acceptance_indexes_filters_restarts_and_researches_stable_objects() {
     let path = host_test_path();
     let file_id = ObjectId(0x1901);
