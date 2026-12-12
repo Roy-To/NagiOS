@@ -27,6 +27,9 @@ impl SelectionHandler for Host {
 }
 impl ClientDndGrabHandler for Host {}
 impl ServerDndGrabHandler for Host {}
+#[path = "clipboard/owner_disconnect.rs"]
+mod owner_disconnect;
+
 impl DataDeviceHandler for Host {
     fn data_device_state(&self) -> &DataDeviceState {
         &self.data_device

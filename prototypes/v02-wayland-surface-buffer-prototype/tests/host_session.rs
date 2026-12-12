@@ -393,6 +393,7 @@ struct Session {
     display: Display<Host>,
     connection: Connection,
     queue: EventQueue<App>,
+    seat: Seat<Host>,
     keyboard: KeyboardHandle<Host>,
     pointer: PointerHandle<Host>,
 }
@@ -433,6 +434,7 @@ fn connect() -> Session {
         display,
         connection,
         queue,
+        seat,
         keyboard,
         pointer,
     };
