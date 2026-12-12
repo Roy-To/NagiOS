@@ -212,6 +212,53 @@ fn sheets_h07_errors_and_atomicity() {
     );
     assert_eq!(CellError::DivByZero.code(), "DIV_BY_ZERO");
 }
+
+#[test]
+fn concat_byte_limit_distinguishes_rejected_input_from_recalculation_errors() {
+    let (mut w, sheet, _) = fixture();
+    let [a, b, result] = ["A1", "B1", "C1"].map(|addr| key(sheet, addr));
+    let full = "😀".repeat(MAX_TEXT_BYTES / '😀'.len_utf8());
+    assert_eq!(full.len(), MAX_TEXT_BYTES);
+    let original = CellValue::Text(full.clone());
+    w.set_value(a, original.clone()).unwrap();
+    w.set_formula(result, "=CONCAT(A1:B1)").unwrap();
+    assert_eq!(w.get_cell(result), Ok(&original));
+
+    // An oversized literal must not replace the source or disturb its dependents.
+    assert_eq!(
+        w.set_value(a, CellValue::Text(format!("{full}x"))),
+        Err(CellError::LimitExceeded)
+    );
+    assert_eq!(w.get_cell(a), Ok(&original));
+    assert_eq!(w.get_cell(result), Ok(&original));
+    assert!(w.dependencies(result).eq([a, b]));
+
+    // Both inputs are legal separately. Their combined byte count is one over.
+    let suffix = CellValue::Text("x".into());
+    let overflow = w.set_value(b, suffix.clone()).unwrap();
+    assert_eq!(w.get_cell(b), Ok(&suffix));
+    assert_eq!(overflow.recalculation.evaluated, [result]);
+    assert_eq!(
+        overflow.recalculation.errors,
+        [(result, CellError::LimitExceeded)]
+    );
+    assert_eq!(
+        w.get_cell(result),
+        Ok(&CellValue::Error(CellError::LimitExceeded))
+    );
+
+    // Return to exactly the limit with two nonempty range members.
+    let mut prefix = full;
+    prefix.pop();
+    prefix.push_str("abc");
+    let recovered = w.set_value(a, CellValue::Text(prefix.clone())).unwrap();
+    assert_eq!(recovered.recalculation.evaluated, [result]);
+    assert!(recovered.recalculation.errors.is_empty());
+    prefix.push('x');
+    assert_eq!(prefix.len(), MAX_TEXT_BYTES);
+    assert_eq!(w.get_cell(result), Ok(&CellValue::Text(prefix)));
+}
+
 #[test]
 fn sheets_h08_replacement_removes_edges() {
     let (mut w, a, _) = fixture();
