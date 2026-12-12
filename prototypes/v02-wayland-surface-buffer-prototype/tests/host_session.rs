@@ -6,6 +6,7 @@ use nagi_desktop_surface_contract::SurfaceOwnerBinding;
 use nagi_v02_wayland_surface_buffer_prototype::{
     attach_to_wl_surface, register_wl_surface_commit_hook, SurfaceBufferError, SurfaceCommitOutcome,
 };
+use smithay::input::pointer::CursorImageStatus;
 use smithay::{
     backend::input::KeyState,
     backend::renderer::utils::on_commit_buffer_handler,
@@ -55,6 +56,7 @@ impl ClientData for Peer {}
 struct Host {
     display: DisplayHandle,
     data_device: DataDeviceState,
+    cursor: Option<CursorImageStatus>,
     shm: ShmState,
     seats: SeatState<Self>,
     compositor: CompositorState,
@@ -65,11 +67,14 @@ struct Host {
 
 impl Host {
     fn window(&self, surface: &WlSurface) -> &ToplevelSurface {
+        self.find_window(surface).expect("expected a toplevel")
+    }
+
+    fn find_window(&self, surface: &WlSurface) -> Option<&ToplevelSurface> {
         self.shell
             .toplevel_surfaces()
             .iter()
             .find(|window| window.wl_surface() == surface)
-            .unwrap()
     }
 }
 
@@ -95,13 +100,21 @@ impl CompositorHandler for Host {
     }
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
-        let window = self.window(surface);
+        // All surfaces need buffer handling, but only toplevels receive
+        // the initial window configure.
+        let Some(window) = self.find_window(surface) else {
+            return;
+        };
         if !window.is_initial_configure_sent() {
             window.with_pending_state(|state| state.size = Some((2, 2).into()));
             window.send_configure();
         }
     }
 }
+
+#[path = "host_session/cursor.rs"]
+mod cursor;
+
 impl XdgShellHandler for Host {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.shell
@@ -135,6 +148,10 @@ impl SeatHandler for Host {
     type TouchFocus = WlSurface;
     fn seat_state(&mut self) -> &mut SeatState<Self> {
         &mut self.seats
+    }
+
+    fn cursor_image(&mut self, _: &Seat<Self>, image: CursorImageStatus) {
+        self.cursor = Some(image);
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
@@ -404,6 +421,7 @@ fn connect() -> Session {
     let mut host = Host {
         display: dh.clone(),
         data_device: DataDeviceState::new::<Host>(&dh),
+        cursor: None,
         shm: ShmState::new::<Host>(&dh, []),
         seats: SeatState::new(),
         compositor: CompositorState::new::<Host>(&dh),
