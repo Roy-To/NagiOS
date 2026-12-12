@@ -144,6 +144,51 @@ fn structural_summary_errors_precede_recovery_required_outcomes() {
 }
 
 #[test]
+fn repeated_failures_keep_their_cause_only_when_all_non_skipped_failures_agree() {
+    use StepOutcome::{Cancelled, Pending, RecoveryRequired, Skipped, Succeeded, TimedOut};
+
+    let run = approval_run_ref("approval/mixed");
+    let steps = ["a", "b", "c", "d", "e"].map(step_id);
+    for (cause, other, status) in [
+        (Cancelled, TimedOut, RunStatus::Cancelled),
+        (TimedOut, Cancelled, RunStatus::TimedOut),
+    ] {
+        // A repeated cause after the other failure must not erase the disagreement.
+        for (mut outcomes, expected) in [
+            ([cause, Skipped, cause, Skipped, cause], status),
+            ([cause, Skipped, other, Skipped, cause], RunStatus::Failed),
+            (
+                [cause, Succeeded, other, Skipped, cause],
+                RunStatus::Partial,
+            ),
+            (
+                [cause, Succeeded, other, Pending, cause],
+                RunStatus::Pending,
+            ),
+            (
+                [cause, RecoveryRequired, other, Pending, cause],
+                RunStatus::RecoveryRequired,
+            ),
+        ] {
+            // Move the outcomes without changing the registered order of step IDs.
+            for _ in 0..steps.len() {
+                let results: Vec<_> = steps
+                    .iter()
+                    .zip(outcomes)
+                    .map(|(step, outcome)| step_result(&run, step, outcome))
+                    .collect();
+                assert_eq!(
+                    summarize_run(&run, &steps, &results),
+                    Ok(expected),
+                    "{outcomes:?}"
+                );
+                outcomes.rotate_left(1);
+            }
+        }
+    }
+}
+
+#[test]
 fn recovery_required_precedence_covers_every_pair_of_step_outcomes() {
     let run_ref = approval_run_ref("approval/run-3");
     let first = step_id("step/1");
