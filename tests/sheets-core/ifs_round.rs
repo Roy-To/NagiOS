@@ -331,15 +331,16 @@ fn roundup_rounddown_extremes_never_produce_nonfinite() {
         "9.999999999999999e307",
     ];
     for x in inputs {
+        // Only the result cell changes, so the comparison value is independent of d and fname.
+        let CellValue::Number(src) = eval(&mut w, a, &format!("=+{x}")) else {
+            panic!("{x}")
+        };
         for d in [-308, -307, -200, -16, -1, 0, 1, 15, 16, 17, 200, 307, 308] {
             for fname in ["ROUNDUP", "ROUNDDOWN"] {
                 let f = format!("={fname}({x},{d})");
                 let v = eval(&mut w, a, &f);
                 assert_finite_or_error(&v, &f);
                 if let CellValue::Number(r) = v {
-                    let CellValue::Number(src) = eval(&mut w, a, &format!("=+{x}")) else {
-                        panic!("{x}")
-                    };
                     if fname == "ROUNDUP" {
                         assert!(r.abs() >= src.abs(), "{f}: {r} vs {src}");
                     } else {
