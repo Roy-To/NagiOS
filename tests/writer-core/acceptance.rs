@@ -1199,6 +1199,62 @@ fn h09_ordered_list_non_one_start_is_kept_literally_not_renumbered() {
     }
 }
 #[test]
+fn ordered_item_limit_applies_only_after_the_entire_run_is_classified() {
+    let limits = Limits {
+        max_objects: 9,
+        ..Limits::default()
+    };
+    let read = |text: &str| {
+        let mut calls = 0;
+        let result = import(
+            Format::Markdown,
+            text,
+            DocumentId(ObjectId(100)),
+            || {
+                calls += 1;
+                Ok(ObjectId(calls))
+            },
+            limits,
+            provenance(),
+        );
+        (result, calls)
+    };
+
+    let exact = (1..=limits.max_objects)
+        .map(|i| format!("{i}. 行{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (doc, calls) = read(&exact);
+    let doc = doc.unwrap();
+    assert_eq!(calls, 2); // One section and one list.
+    assert!(doc.warnings.is_empty());
+    assert_eq!(
+        kinds(&doc.document),
+        [BlockKind::List {
+            ordered: true,
+            items: (1..=limits.max_objects).map(|i| format!("行{i}")).collect(),
+        }]
+    );
+
+    let over = format!("{exact}\n10. 行10");
+    assert_eq!(read(&over), (Err(Error::LimitExceeded), 1));
+
+    // A late numbering gap turns the whole run into one literal paragraph.
+    // Returning as soon as the tenth marker is seen would lose this fallback.
+    let gap = format!("{over}\n12. 行12");
+    let (literal, calls) = read(&gap);
+    let literal = literal.unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(warned_lines(&literal), (1..=11).collect::<Vec<_>>());
+    assert_eq!(kinds(&literal.document), [BlockKind::Paragraph(gap)]);
+    let output = export(Format::Markdown, &literal.document, limits).unwrap();
+    let (reopened, _) = read(&output.text);
+    let reopened = reopened.unwrap();
+    assert!(reopened.warnings.is_empty());
+    assert_eq!(kinds(&reopened.document), kinds(&literal.document));
+}
+
+#[test]
 fn h09_ordered_list_gaps_and_resumed_numbering_are_not_lost() {
     let (doc, text, _) = md_roundtrip(
         "1. a
