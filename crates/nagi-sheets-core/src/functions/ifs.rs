@@ -13,24 +13,10 @@ where
     }
 
     for pair in pairs {
-        let matched = matches_condition(scalar(pair[0])?)?;
-        if matched {
+        if super::boolean(scalar(pair[0])?)? {
             return scalar(pair[1]);
         }
     }
 
     Err(CellError::NotAvailable)
-}
-
-fn matches_condition(value: CellValue) -> Result<bool, CellError> {
-    match value {
-        CellValue::Empty => Ok(false),
-        CellValue::Boolean(value) => Ok(value),
-        CellValue::Number(value) => Ok(value != 0.0),
-        CellValue::Error(error) => Err(error),
-        CellValue::Text(_)
-        | CellValue::Date(_)
-        | CellValue::DateTime(_)
-        | CellValue::Duration(_) => Err(CellError::ValueError),
-    }
 }

@@ -1,3 +1,4 @@
+use crate::functions::boolean;
 use crate::*;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -37,15 +38,6 @@ fn number(v: CellValue) -> Result<f64, CellError> {
         CellValue::Number(n) => Ok(n),
         CellValue::Empty => Ok(0.0),
         CellValue::Boolean(b) => Ok(if b { 1.0 } else { 0.0 }),
-        CellValue::Error(e) => Err(e),
-        _ => Err(CellError::ValueError),
-    }
-}
-fn boolean(v: CellValue) -> Result<bool, CellError> {
-    match v {
-        CellValue::Boolean(b) => Ok(b),
-        CellValue::Empty => Ok(false),
-        CellValue::Number(n) => Ok(n != 0.0),
         CellValue::Error(e) => Err(e),
         _ => Err(CellError::ValueError),
     }
