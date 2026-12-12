@@ -602,3 +602,20 @@ fn two_windows_switch_focus_and_close_independently() {
     session.destroy(second, second_buffer);
     assert!(session.host.shell.toplevel_surfaces().is_empty());
 }
+
+#[test]
+fn same_client_reopens_after_destroying_its_last_window() {
+    let mut session = connect();
+    for serial in [1, 5] {
+        let window = session.open();
+        let buffer = session.map(&window);
+        assert_eq!(session.host.shell.toplevel_surfaces().len(), 1);
+        session.assert_focus(None);
+        session.focus(Some(&window), serial);
+        session.focus(None, serial + 2);
+        session.close_and_detach(&window);
+        session.destroy(window, buffer);
+        assert!(session.host.shell.toplevel_surfaces().is_empty());
+        session.assert_focus(None);
+    }
+}
