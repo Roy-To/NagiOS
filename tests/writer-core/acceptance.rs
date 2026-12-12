@@ -174,6 +174,32 @@ fn h03_ids_stay_stable_across_changes_and_native_reopen() {
     assert_eq!(snapshot.id, DocumentId(ObjectId(1)));
 }
 #[test]
+fn h03_native_validation_distinguishes_sparse_duplicates_from_unissued_ids() {
+    let mut e = engine();
+    let high = u64::MAX - 1;
+    paragraph(&mut e, high, "first");
+    paragraph(&mut e, 10, "second");
+    paragraph(&mut e, 7, "deleted");
+    edit(
+        &mut e,
+        Operation::DeleteObject {
+            object: ObjectId(7),
+        },
+    );
+    let mut doc = e.document().clone();
+    let limits = Limits::default();
+    assert_eq!(doc.validate(limits), Ok(()));
+    assert!(doc.issued_ids.contains(&7));
+
+    for id in [1, 2, high] {
+        doc.sections[0].blocks[1].id = ObjectId(id);
+        assert_eq!(doc.validate(limits), Err(Error::DuplicateId(ObjectId(id))));
+    }
+    doc.sections[0].blocks[1].id = ObjectId(42);
+    assert_eq!(doc.validate(limits), Err(Error::InvalidId));
+}
+
+#[test]
 fn h03_duplicates_tombstones_and_parent_cycles_are_rejected_atomically() {
     let mut e = engine();
     paragraph(&mut e, 3, "a");
