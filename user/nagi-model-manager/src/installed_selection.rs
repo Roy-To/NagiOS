@@ -1864,6 +1864,38 @@ mod tests {
             assert_eq!(service.backend().live.get(), 0);
         }
         #[test]
+        fn explicit_unload_retries_cleanup_without_lifting_quarantine() {
+            let (mut service, _, cap, id) = setup();
+            selected(&mut service, &cap, &id);
+            service.backend().fail_unload.set(true);
+            assert_eq!(
+                service.unload(),
+                Err(InstalledSelectionError::Runtime(RuntimeError::UnloadFailed))
+            );
+            assert!(service.is_quarantined());
+            assert_eq!(service.model_id(), None);
+            assert_eq!(service.resource_report().loaded_model_sessions, 1);
+            assert_eq!(service.backend().live.get(), 1);
+
+            service.backend().fail_unload.set(false);
+            service.unload().unwrap();
+            service.unload().unwrap();
+            assert_eq!(service.backend().inner.unload_count, 1);
+            assert_eq!(service.backend().live.get(), 0);
+            assert_eq!(service.resource_report().loaded_model_sessions, 0);
+            assert!(service.is_quarantined());
+            assert_eq!(
+                service.select(
+                    InstalledSelectionMode::Manual(&id),
+                    &request(&cap),
+                    &1,
+                    &NeverCancel,
+                ),
+                Err(InstalledSelectionError::Quarantined)
+            );
+            assert_eq!(service.backend().inner.load_count, 1);
+        }
+        #[test]
         fn failure_cleanup_quarantines_retained_owner_no_new_load_or_fallback() {
             let (mut service, state, cap, id) = setup();
             selected(&mut service, &cap, &id);

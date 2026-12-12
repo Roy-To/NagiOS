@@ -235,6 +235,40 @@ fn host_test_path() -> PathBuf {
 }
 
 #[test]
+fn metadata_location_limit_counts_utf8_bytes_and_preserves_the_last_valid_record() {
+    use crate::model::{ModelError, MAX_LOCATION_BYTES};
+
+    let backend = MemoryBackend::default();
+    let mut search = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    let mut record = public_record(1, "Document");
+    let mut location = "a".repeat(MAX_LOCATION_BYTES - '界'.len_utf8());
+    location.push('界');
+    assert_eq!(location.len(), MAX_LOCATION_BYTES);
+    record.location = Some(location);
+    assert_eq!(record.validate(), Ok(()));
+    search.upsert_record(record.clone()).unwrap();
+
+    let mut oversized = record.clone();
+    oversized.location.as_mut().unwrap().push('x');
+    assert_eq!(oversized.validate(), Err(ModelError::LocationTooLong));
+    assert_eq!(
+        search.upsert_record(oversized),
+        Err(MetadataStoreError::InvalidRecord(
+            ModelError::LocationTooLong
+        ))
+    );
+    assert_eq!(
+        search.get_object_ref(access(), record.object_id),
+        Some(&record)
+    );
+    let reopened = SearchService::open(backend, FixtureVisibility::default()).unwrap();
+    assert_eq!(
+        reopened.get_object(access(), record.object_id),
+        Some(record)
+    );
+}
+
+#[test]
 fn existing_stable_object_id_survives_rename_and_file_store_restart() {
     assert_eq!(CURRENT_STORE_VERSION, 1);
     let path = host_test_path();
