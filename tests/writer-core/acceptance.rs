@@ -1151,6 +1151,43 @@ fn h10_review_and_batch_budgets_include_empty_table_cells_before_preview() {
     );
     assert_eq!(e.document(), &before);
 }
+#[test]
+fn h10_proposal_shape_and_total_payload_are_checked_before_the_trial() {
+    let original = engine().document().clone();
+    let limits = Limits {
+        max_bytes: 256,
+        max_operations: 2,
+        ..Limits::default()
+    };
+    let mut e = Engine::open(original.clone(), limits).unwrap();
+    let text = |bytes| Operation::ReplaceText {
+        object: ObjectId(99),
+        range: 0..0,
+        text: "x".repeat(bytes),
+    };
+    // The occupied ID detects whether the trial was reached. Its first
+    // operation also targets a missing block, so it must never be replayed.
+    let id = original.sections[0].id;
+    for (operations, error) in [
+        (vec![], Error::InvalidReview),
+        (vec![text(1); 3], Error::InvalidReview),
+        (
+            vec![text(257), Operation::Reject { change: id }],
+            Error::InvalidReview,
+        ),
+        (vec![text(128), text(129)], Error::LimitExceeded),
+        (vec![text(128), text(128)], Error::DuplicateId(id)),
+    ] {
+        let proposal = Operation::Suggest { id, operations };
+        assert_eq!(
+            e.apply(original.revision, &[proposal], provenance()),
+            Err(error)
+        );
+        assert_eq!(e.document(), &original);
+        assert_eq!(e.history().len(), 1);
+    }
+}
+
 fn md_roundtrip(input: &str) -> (ImportResult, String, ImportResult) {
     let imported = import_text(Format::Markdown, input);
     let output = export(Format::Markdown, &imported.document, Limits::default()).unwrap();
