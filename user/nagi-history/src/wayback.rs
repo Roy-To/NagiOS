@@ -2964,6 +2964,82 @@ pub mod sandbox {
         }
 
         #[test]
+        fn inconsistent_snapshot_tail_prevents_restoring_even_the_matching_first_item() {
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            let mut store = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let ids = [ObjectId(4), ObjectId(5)];
+            for id in ids {
+                sandbox
+                    .register_object(id, RevisionId(1), b"saved")
+                    .unwrap();
+            }
+            let saved = ids.map(|id| CheckpointObject::new(id, RevisionId(1)));
+            let scope = CheckpointScope::Workspace;
+            let incomplete = sandbox.capture(scope, &saved[..1]).unwrap();
+            let earlier = sandbox.capture(scope, &saved).unwrap();
+            for id in ids {
+                sandbox.update_object(id, RevisionId(3), b"live").unwrap();
+            }
+
+            // Both records promise revision 2 for the last item. One snapshot
+            // omits it, the other has the right object at the wrong revision.
+            for (reference, failure) in [
+                (incomplete, FailureCode::MissingObject),
+                (earlier, FailureCode::Validation),
+            ] {
+                let draft = CheckpointDraft::new(
+                    time(1),
+                    USER,
+                    CONTEXT,
+                    scope,
+                    CheckpointOrigin::User,
+                    CheckpointReason::UserRequested,
+                    reference,
+                )
+                .with_object(saved[0])
+                .unwrap()
+                .with_object(CheckpointObject::new(ids[1], RevisionId(2)))
+                .unwrap();
+                let (id, _) = store.create(draft, &mut activity).unwrap();
+                for mode in [RestoreMode::AsCopy, RestoreMode::InPlace] {
+                    let plan = build_plan(
+                        store.get(id).unwrap(),
+                        &mut activity,
+                        mode,
+                        &ids,
+                        &ids.map(|id| CurrentObjectRevision::new(id, RevisionId(3))),
+                    );
+                    let outcome = execute_restore(
+                        plan.confirm(USER, true).unwrap(),
+                        time(13),
+                        &AllowRestore,
+                        &mut store,
+                        &mut sandbox,
+                        &mut activity,
+                    )
+                    .unwrap();
+                    assert_eq!(outcome.result(), EventResult::Failed(failure), "{mode:?}");
+                    assert_eq!(outcome.created_objects().next(), None);
+                    assert_eq!(sandbox.object_count(), ids.len());
+                    for object in ids {
+                        assert_eq!(sandbox.current_revision(object), Some(RevisionId(3)));
+                        assert_eq!(sandbox.object_bytes(object), Some(b"live".as_slice()));
+                    }
+                    let event = activity.get(outcome.event_id()).unwrap();
+                    assert_eq!(event.action(), ActionKind::RestoreFailed);
+                    assert_eq!(event.result(), outcome.result());
+                    assert_eq!(event.checkpoint_after(), None);
+                    assert_eq!(event.checkpoint_before(), outcome.recovery_checkpoint());
+                    assert_eq!(
+                        outcome.recovery_checkpoint().is_some(),
+                        mode == RestoreMode::InPlace
+                    );
+                }
+            }
+        }
+
+        #[test]
         fn revision_index_preserves_parent_identity_and_queries_semantic_versions() {
             let mut revisions = RevisionStore::new();
             let first = revisions
