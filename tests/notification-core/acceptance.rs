@@ -1337,6 +1337,53 @@ fn version_zero_snapshot_migrates_atomically_and_unknown_version_fails_closed() 
 }
 
 #[test]
+fn failed_migration_commit_preserves_the_old_snapshot_and_isolates_recovery() {
+    let quota = StoreQuota::default();
+    let original = snapshot_fixture(2, SnapshotGrouping::Shared, 0);
+    let mut store = TestStore::new(quota);
+    for profile in ["A", "B"] {
+        store
+            .inner
+            .inject_snapshot(profile.into(), original.clone());
+    }
+    let (mut service, _, _, control, diagnostics) =
+        service_with(quota, PolicyFailureMode::Reject, store);
+    control.fail_next_commit.set(true);
+
+    assert_eq!(
+        query_snapshot(&mut service),
+        Err(NotificationError::PersistenceUnavailable)
+    );
+    assert_eq!(
+        query_snapshot(&mut service),
+        Err(NotificationError::RecoveryReadOnly)
+    );
+    assert_eq!(control.commit_attempts.get(), 1);
+    assert_eq!(control.snapshot("A").as_ref(), Some(&original));
+    {
+        let events = diagnostics.events.borrow();
+        assert!(events
+            .iter()
+            .any(|event| event.code == NotificationEventCode::StoreFailure
+                && event.reason == Some(NotificationReasonCode::PersistenceUnavailable)));
+        assert!(!events
+            .iter()
+            .any(|event| event.code == NotificationEventCode::MigrationApplied));
+    }
+
+    // The same legacy data can still migrate in a different profile.
+    assert_eq!(
+        query_active(&mut service, "B").len(),
+        original.records().len()
+    );
+    let migrated = control.snapshot("B").unwrap();
+    assert_eq!(migrated.schema_version(), NOTIFICATION_STORE_SCHEMA_VERSION);
+    assert_eq!(migrated.generation(), original.generation() + 1);
+    assert_eq!(migrated.records(), original.records());
+    assert_eq!(control.snapshot("A"), Some(original));
+}
+
+#[test]
 fn generation_exhaustion_never_reuses_a_revision_or_changes_the_snapshot() {
     let quota = StoreQuota::default();
     let mut store = TestStore::new(quota);
