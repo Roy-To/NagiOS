@@ -461,6 +461,12 @@ impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
                     RegistrationConsoleError::Save(LinuxRegistrationError::Save(_)) => {
                         "account-store"
                     }
+                    RegistrationConsoleError::Save(LinuxRegistrationError::RegistrationSave(
+                        nagi_linux_account_verifier::OwnerRegistrationSaveError::Locale(_),
+                    )) => "locale-store",
+                    RegistrationConsoleError::Save(LinuxRegistrationError::RegistrationSave(
+                        nagi_linux_account_verifier::OwnerRegistrationSaveError::Account(_),
+                    )) => "account-store",
                 };
                 super::super::log_pid1_stderr(format_args!("{label} stage={stage}"));
                 io::Error::other("owner registration failed")
