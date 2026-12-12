@@ -468,6 +468,27 @@ fn semantic_top_k_denial_returns_capacity_without_leaks_and_retries() {
             .unwrap();
     }
     let query = Embedding::try_from_values_in_space(vec![1.0, 0.0], space).unwrap();
+    let check_denials = |permitted: &[ObjectId], limit: usize, expected: &[VectorMatch]| {
+        for persistent in [false, true] {
+            // Fail the allowlist scratch allocation, then the output reservation.
+            for ordinal in 1..=2 {
+                let (result, meter, baseline) = measured(ordinal, persistent, || {
+                    index.search(&query, permitted, limit)
+                });
+                assert_eq!(
+                    result,
+                    Err(VectorIndexError::Capacity),
+                    "permitted={}, limit={limit}, ordinal={ordinal}, persistent={persistent}",
+                    permitted.len()
+                );
+                assert_eq!(meter.calls, ordinal);
+                assert_eq!(meter.denials, 1);
+                drop(result);
+                assert_eq!(live(), baseline);
+                assert_eq!(index.search(&query, permitted, limit).unwrap(), expected);
+            }
+        }
+    };
     let permitted: Vec<_> = (1..=128)
         .rev()
         .map(ObjectId)
@@ -482,19 +503,7 @@ fn semantic_top_k_denial_returns_capacity_without_leaks_and_retries() {
         assert_eq!(result.as_ref().unwrap().capacity(), limit);
         drop(result);
         assert_eq!(live(), baseline);
-        for persistent in [false, true] {
-            for ordinal in 1..=2 {
-                let (result, meter, baseline) = measured(ordinal, persistent, || {
-                    index.search(&query, &permitted, limit)
-                });
-                assert_eq!(result, Err(VectorIndexError::Capacity));
-                assert_eq!(meter.calls, ordinal);
-                assert_eq!(meter.denials, 1);
-                drop(result);
-                assert_eq!(live(), baseline);
-                assert_eq!(index.search(&query, &permitted, limit).unwrap(), expected);
-            }
-        }
+        check_denials(&permitted, limit, &expected);
         // Refuse all requests after scratch/output reservation: heap operations
         // and the final in-place sort must not allocate.
         let (result, meter, baseline) =
@@ -513,22 +522,7 @@ fn semantic_top_k_denial_returns_capacity_without_leaks_and_retries() {
         1,
         "deduplication bounds the output reservation"
     );
-    for persistent in [false, true] {
-        for ordinal in 1..=2 {
-            let (result, meter, baseline) = measured(ordinal, persistent, || {
-                index.search(&query, &large, MAX_SEMANTIC_RESULTS)
-            });
-            assert_eq!(result, Err(VectorIndexError::Capacity));
-            assert_eq!(meter.calls, ordinal);
-            assert_eq!(meter.denials, 1);
-            drop(result);
-            assert_eq!(live(), baseline);
-            assert_eq!(
-                index.search(&query, &large, MAX_SEMANTIC_RESULTS).unwrap(),
-                expected
-            );
-        }
-    }
+    check_denials(&large, MAX_SEMANTIC_RESULTS, &expected);
 
     let (result, meter, baseline) = measured(1, true, || index.search(&query, &[], 1));
     assert_eq!(result, Ok(vec![]));
