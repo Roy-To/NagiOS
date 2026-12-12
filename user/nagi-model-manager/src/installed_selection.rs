@@ -1969,6 +1969,36 @@ mod tests {
             assert_eq!(service.backend().live.get(), 1);
         }
         #[test]
+        fn epoch_and_request_id_replays_preserve_the_next_valid_pair() {
+            let (mut service, state, cap, id) = setup();
+            selected(&mut service, &cap, &id);
+            state.epoch.set(5);
+            service
+                .generate(5, &1, &generation(&cap, 20), &NeverCancel)
+                .unwrap();
+
+            // Keep the live authority current so only the replay checks can reject these.
+            for (epoch, request_id) in [(5, 21), (6, 20), (6, 19)] {
+                state.epoch.set(epoch);
+                assert_eq!(
+                    service.generate(epoch, &1, &generation(&cap, request_id), &NeverCancel),
+                    Err(InstalledSelectionError::Owner(ReceiptError::Stale))
+                );
+                assert_eq!(service.backend().inner.infer_count, 1);
+                assert_eq!(service.backend().inner.unload_count, 0);
+                assert_eq!(service.model_id(), Some(&id));
+            }
+
+            // Epoch 6 and request 21 each appeared in a rejected pair.
+            state.epoch.set(6);
+            let response = service
+                .generate(6, &1, &generation(&cap, 21), &NeverCancel)
+                .unwrap();
+            assert_eq!(response.request_id, 21);
+            assert_eq!(service.backend().inner.load_count, 1);
+            assert_eq!(service.backend().inner.infer_count, 2);
+        }
+        #[test]
         fn replay_and_explicit_lock_sync_cannot_publish_or_reuse_after_retirement() {
             let (mut service, state, cap, id) = setup();
             selected(&mut service, &cap, &id);
