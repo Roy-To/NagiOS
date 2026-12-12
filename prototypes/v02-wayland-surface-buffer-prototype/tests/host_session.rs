@@ -79,6 +79,10 @@ impl ShmHandler for Host {
     }
 }
 delegate_shm!(Host);
+
+#[path = "host_session/early_buffer_destroy.rs"]
+mod early_buffer_destroy;
+
 impl BufferHandler for Host {
     fn buffer_destroyed(
         &mut self,
