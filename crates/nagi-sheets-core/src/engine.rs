@@ -229,21 +229,24 @@ impl Formula {
                         s.split_whitespace().collect::<Vec<_>>().join(" "),
                     ));
                 }
-                let chars: Vec<char> = s.chars().collect();
                 let n = count(self.scalar(args[1], book)?)?;
-                let (start, len) = match f {
-                    Left => (0, n),
-                    Right => (chars.len().saturating_sub(n), n),
+                let result = match f {
+                    Left => s.chars().take(n).collect(),
+                    Right => {
+                        // End of the scalar just before the requested suffix.
+                        let start = s
+                            .char_indices()
+                            .nth_back(n)
+                            .map_or(0, |(i, c)| i + c.len_utf8());
+                        s[start..].to_owned()
+                    }
                     _ => {
-                        if n == 0 {
-                            return Err(CellError::ValueError);
-                        }
-                        (n - 1, count(self.scalar(args[2], book)?)?)
+                        let start = n.checked_sub(1).ok_or(CellError::ValueError)?;
+                        let len = count(self.scalar(args[2], book)?)?;
+                        s.chars().skip(start).take(len).collect()
                     }
                 };
-                Ok(CellValue::Text(
-                    chars.iter().skip(start).take(len).collect(),
-                ))
+                Ok(CellValue::Text(result))
             }
             Concat => {
                 let mut s = String::new();
