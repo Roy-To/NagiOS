@@ -147,6 +147,15 @@ delegate_seat!(Host);
 delegate_compositor!(Host);
 delegate_xdg_shell!(Host);
 
+#[derive(Debug, PartialEq)]
+enum PointerEvent {
+    Enter(u32, wl_surface::WlSurface, f64, f64),
+    Leave(u32, wl_surface::WlSurface),
+    Motion(f64, f64),
+    Button(u32, u32, wl_pointer::ButtonState),
+    Frame,
+}
+
 #[derive(Default)]
 struct WindowEvents {
     pending_size: Option<(i32, i32)>,
@@ -163,6 +172,7 @@ enum KeyboardFocus {
 
 #[derive(Default)]
 struct App {
+    pointer_events: Vec<PointerEvent>,
     clipboard: clipboard::Clipboard,
     focus_events: Vec<KeyboardFocus>,
     shm: Option<wl_shm::WlShm>,
@@ -341,12 +351,19 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        match event {
-            wl_pointer::Event::Enter { surface, .. } => {
-                assert!(app.pointer_focus.replace(surface).is_none());
+        let event = match event {
+            wl_pointer::Event::Enter {
+                serial,
+                surface,
+                surface_x,
+                surface_y,
+            } => {
+                assert!(app.pointer_focus.replace(surface.clone()).is_none());
+                PointerEvent::Enter(serial, surface, surface_x, surface_y)
             }
-            wl_pointer::Event::Leave { surface, .. } => {
-                assert_eq!(app.pointer_focus.take(), Some(surface));
+            wl_pointer::Event::Leave { serial, surface } => {
+                assert_eq!(app.pointer_focus.take().as_ref(), Some(&surface));
+                PointerEvent::Leave(serial, surface)
             }
             wl_pointer::Event::Motion {
                 surface_x,
@@ -355,10 +372,103 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
             } => {
                 assert!(app.pointer_focus.is_some());
                 app.motion = Some((surface_x, surface_y));
+                PointerEvent::Motion(surface_x, surface_y)
             }
-            _ => {}
-        }
+            wl_pointer::Event::Button {
+                serial,
+                button,
+                state,
+                ..
+            } => {
+                assert!(app.pointer_focus.is_some());
+                PointerEvent::Button(serial, button, state.into_result().unwrap())
+            }
+            wl_pointer::Event::Frame => PointerEvent::Frame,
+            _ => return,
+        };
+        app.pointer_events.push(event);
     }
+}
+
+#[test]
+fn pointer_grab_keeps_the_original_surface_until_the_last_button_is_released() {
+    use smithay::{backend::input::ButtonState, input::pointer::ButtonEvent};
+    use wl_pointer::ButtonState::{Pressed, Released};
+    use PointerEvent::{Button, Enter, Frame, Leave, Motion};
+
+    const LEFT: u32 = 0x110;
+    const RIGHT: u32 = 0x111;
+    let mut session = connect();
+    let first = session.open();
+    let a = session.map(&first);
+    let second = session.open();
+    let b = session.map(&second);
+    session.focus(Some(&first), 1);
+
+    let button = |session: &mut Session, serial: u32, button, state| {
+        session.pointer.button(
+            &mut session.host,
+            &ButtonEvent {
+                serial: serial.into(),
+                time: serial,
+                button,
+                state,
+            },
+        );
+        session.pointer.frame(&mut session.host);
+    };
+    let over_second = |session: &mut Session, serial: u32| {
+        session.pointer.motion(
+            &mut session.host,
+            Some((second.target.clone(), (2., 0.).into())),
+            &MotionEvent {
+                location: (2.5, 0.5).into(),
+                serial: serial.into(),
+                time: serial,
+            },
+        );
+        session.pointer.frame(&mut session.host);
+    };
+
+    button(&mut session, 3, LEFT, ButtonState::Pressed);
+    button(&mut session, 4, RIGHT, ButtonState::Pressed);
+    button(&mut session, 5, LEFT, ButtonState::Released);
+    over_second(&mut session, 6);
+    session.exchange();
+    assert!(session.pointer.has_grab(3.into()));
+    session.assert_focus(Some(&first));
+
+    button(&mut session, 7, RIGHT, ButtonState::Released);
+    assert!(!session.pointer.is_grabbed());
+    // The next motion uses the second surface's origin. Keyboard focus stays put.
+    over_second(&mut session, 8);
+    session.exchange();
+    assert_eq!(session.app.keyboard_focus.as_ref(), Some(&first.surface));
+    assert_eq!(session.app.pointer_focus.as_ref(), Some(&second.surface));
+    assert_eq!(
+        session.app.pointer_events,
+        [
+            Enter(2, first.surface.clone(), 0.5, 0.5),
+            Frame,
+            Button(3, LEFT, Pressed),
+            Frame,
+            Button(4, RIGHT, Pressed),
+            Frame,
+            Button(5, LEFT, Released),
+            Frame,
+            Motion(2.5, 0.5),
+            Frame,
+            Button(7, RIGHT, Released),
+            Frame,
+            Leave(8, first.surface.clone()),
+            Frame,
+            Enter(8, second.surface.clone(), 0.5, 0.5),
+            Frame,
+        ]
+    );
+    session.focus(None, 9);
+    session.destroy(first, a);
+    session.destroy(second, b);
 }
 
 delegate_noop!(App: ignore wl_shm::WlShm);
