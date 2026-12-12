@@ -314,16 +314,16 @@ fn schedule_label(
         return text(locale, "calendar.all_day").to_owned();
     }
     let Ok(interval) = policy.display_interval(schedule) else {
-        return "—".to_owned();
+        return "-".to_owned();
     };
     let (Ok(start), Ok(end)) = (
         policy.local_time(interval.start()),
         policy.local_time(interval.end()),
     ) else {
-        return "—".to_owned();
+        return "-".to_owned();
     };
     format!(
-        "{}–{}",
+        "{}-{}",
         local_time_label(start, selected_day),
         local_time_label(end, selected_day)
     )
