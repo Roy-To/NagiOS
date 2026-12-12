@@ -35,6 +35,76 @@ fn ifs_canonical_names_resolve_case_insensitively() {
 }
 
 #[test]
+fn logical_functions_share_condition_types_and_recover() {
+    use CellValue::*;
+    let (mut book, sheet, _) = fixture();
+    let formulas = [
+        ("B1", "=IF(A1,TRUE,FALSE)"),
+        ("C1", "=IFS(A1,TRUE,TRUE,FALSE)"),
+        ("D1", "=AND(A1,TRUE)"),
+        ("E1", "=OR(A1,FALSE)"),
+        ("F1", "=NOT(A1)"),
+    ];
+    for (address, formula) in formulas {
+        book.set_formula(key(sheet, address), formula).unwrap();
+    }
+    let outputs = formulas.map(|(address, _)| key(sheet, address));
+    for (input, expected) in [
+        (Boolean(true), Boolean(true)),
+        (Boolean(false), Boolean(false)),
+        (Empty, Boolean(false)),
+        (Number(-0.), Boolean(false)),
+        (Number(-0.5), Boolean(true)),
+        (Text(String::new()), Error(CellError::ValueError)),
+        (Text("TRUE".into()), Error(CellError::ValueError)),
+        (Text("1".into()), Error(CellError::ValueError)),
+        (Date(1), Error(CellError::ValueError)),
+        (DateTime(1), Error(CellError::ValueError)),
+        (Duration(1), Error(CellError::ValueError)),
+        (
+            Error(CellError::NotAvailable),
+            Error(CellError::NotAvailable),
+        ),
+        (Number(1.), Boolean(true)),
+    ] {
+        let event = book.set_value(key(sheet, "A1"), input.clone()).unwrap();
+        assert_eq!(event.recalculation.evaluated, outputs, "{input:?}");
+        assert_eq!(event.is_successful(), !matches!(expected, Error(_)));
+        for (address, formula) in &formulas[..4] {
+            assert_eq!(
+                value(&book, sheet, address),
+                expected,
+                "{formula} with {input:?}"
+            );
+        }
+        let negated = match expected {
+            Boolean(v) => Boolean(!v),
+            error => error,
+        };
+        assert_eq!(value(&book, sheet, "F1"), negated, "NOT with {input:?}");
+    }
+}
+
+#[test]
+fn logical_ranges_stop_before_errors_only_when_decided() {
+    let (mut book, sheet, _) = fixture();
+    book.set_formula(key(sheet, "A2"), "=1/0").unwrap();
+    book.set_formula(key(sheet, "B1"), "=AND(A1:A2)").unwrap();
+    book.set_formula(key(sheet, "C1"), "=OR(A1:A2)").unwrap();
+    for (first, decided, failing) in [(false, "B1", "C1"), (true, "C1", "B1")] {
+        let event = book
+            .set_value(key(sheet, "A1"), CellValue::Boolean(first))
+            .unwrap();
+        assert_eq!(value(&book, sheet, decided), CellValue::Boolean(first));
+        assert_eq!(value(&book, sheet, failing), err(CellError::DivByZero));
+        assert_eq!(
+            event.recalculation.errors,
+            [(key(sheet, failing), CellError::DivByZero)]
+        );
+    }
+}
+
+#[test]
 fn ifs_selects_first_true_pair() {
     let (mut w, a, _) = fixture();
     w.set_value(key(a, "A1"), num(75.)).unwrap();
