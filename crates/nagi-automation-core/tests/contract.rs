@@ -3,12 +3,16 @@ use std::cell::Cell;
 
 struct Boundary {
     calls: Cell<usize>,
+    failure: Option<BoundaryError>,
     effect: Effects,
     restricted: bool,
 }
 impl ActionBoundary<String, Vec<u64>> for Boundary {
     fn inspect(&self, action: &String, scope: &Vec<u64>) -> Result<ActionInfo, BoundaryError> {
         self.calls.set(self.calls.get() + 1);
+        if let Some(reason) = self.failure {
+            return Err(reason);
+        }
         if action != "notes.create" {
             return Err(BoundaryError::UnknownAction);
         }
@@ -27,6 +31,7 @@ impl ActionBoundary<String, Vec<u64>> for Boundary {
 fn boundary() -> Boundary {
     Boundary {
         calls: Cell::new(0),
+        failure: None,
         effect: Effects::Local,
         restricted: true,
     }
@@ -93,6 +98,34 @@ fn disabled_request_short_circuits_and_preview_is_read_only() {
     assert_eq!(p.actions[0].resources, [7]);
     assert_eq!(b.calls.get(), 1);
     // The only injected API is inspect; no execution hook exists.
+}
+#[test]
+fn run_once_reinspects_the_same_draft_after_a_successful_preview() {
+    let d = draft();
+    let mut b = boundary();
+    let report = preview(&d, &b).unwrap();
+    assert!(!report.confirmation_required);
+    assert_eq!(b.calls.get(), 1);
+
+    for reason in [BoundaryError::Denied, BoundaryError::Unavailable] {
+        b.failure = Some(reason);
+        let before = b.calls.get();
+        assert_eq!(
+            request_run_once(report.draft, &b),
+            Err(ValidationError::Action { index: 0, reason })
+        );
+        assert_eq!(b.calls.get(), before + 1);
+    }
+
+    // Recovery can expose different effects even when the draft did not change.
+    b.failure = None;
+    b.effect = Effects::External;
+    assert_eq!(
+        request_run_once(report.draft, &b),
+        Ok(Admission::PendingConfirmation)
+    );
+    assert_eq!(b.calls.get(), 4);
+    assert_eq!(report.actions[0].effects, Effects::Local);
 }
 #[test]
 fn risky_effects_never_become_ready_and_require_restricted_scope() {
