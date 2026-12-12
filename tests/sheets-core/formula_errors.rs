@@ -1,5 +1,5 @@
-use super::{fixture, key};
-use nagi_sheets_core::{CellError, CellValue, MAX_TEXT_BYTES};
+use super::{eval, fixture, key, value};
+use nagi_sheets_core::{CellError, CellValue, Workbook, MAX_TEXT_BYTES};
 
 #[test]
 fn formula_tokens_preserve_diagnostic_identifiers() {
@@ -83,4 +83,108 @@ fn rejected_formulas_report_tokens_without_replacing_the_cell() {
     book.set_value(key(sheet, "A1"), CellValue::Number(2.))
         .unwrap();
     assert_eq!(book.get_cell(cell).unwrap(), &CellValue::Number(3.));
+}
+
+#[test]
+fn aggregates_apply_the_same_error_policy_to_expressions_and_cells() {
+    let (mut book, sheet, _) = fixture();
+    book.set_formula(key(sheet, "A1"), "=1/0").unwrap();
+    book.set_value(key(sheet, "A2"), CellValue::Number(42.))
+        .unwrap();
+    for (function, expected) in [
+        ("COUNT", CellValue::Number(1.)),
+        ("COUNTA", CellValue::Number(2.)),
+        ("SUM", CellValue::Error(CellError::DivByZero)),
+        ("AVERAGE", CellValue::Error(CellError::DivByZero)),
+        ("MIN", CellValue::Error(CellError::DivByZero)),
+        ("MAX", CellValue::Error(CellError::DivByZero)),
+    ] {
+        for args in ["A1:A2", "A1,A2", "1/0,42", "A1+1,42"] {
+            let formula = format!("={function}({args})");
+            assert_eq!(eval(&mut book, sheet, &formula), expected, "{formula}");
+        }
+    }
+    let args = r#"IFS(FALSE,1),"x"+1,1e308*10,42"#;
+    for (function, count) in [("COUNT", 1.), ("COUNTA", 4.)] {
+        let formula = format!("={function}({args})");
+        assert_eq!(
+            eval(&mut book, sheet, &formula),
+            CellValue::Number(count),
+            "{formula}"
+        );
+    }
+}
+
+#[test]
+fn counts_do_not_hide_deleted_sheet_bindings() {
+    let (mut book, sheet, source) = fixture();
+    for (address, formula) in [
+        ("A1", "=COUNT('日本語 集計'!A1)"),
+        ("B1", "=COUNTA('日本語 集計'!A1:A2)"),
+    ] {
+        assert!(book
+            .set_formula(key(sheet, address), formula)
+            .unwrap()
+            .is_successful());
+    }
+    let event = book.delete_sheet(source).unwrap();
+    assert_eq!(
+        event.recalculation.errors,
+        [
+            (key(sheet, "A1"), CellError::InvalidReference),
+            (key(sheet, "B1"), CellError::InvalidReference),
+        ]
+    );
+}
+
+#[test]
+fn range_errors_and_iferror_recover_after_snapshot_reload() {
+    let (mut book, sheet, _) = fixture();
+    book.set_value(key(sheet, "A1"), CellValue::Number(1.))
+        .unwrap();
+    for (address, formula) in [
+        ("B1", "=6/A1"),
+        ("C1", "=SUM(A1:B1)"),
+        ("D1", "=COUNT(A1:B1)"),
+        ("E1", "=COUNTA(A1:B1)"),
+        ("F1", "=IFERROR(C1,-1)"),
+        ("G1", "=99"),
+    ] {
+        let event = book.set_formula(key(sheet, address), formula).unwrap();
+        assert!(event.is_successful(), "{formula}");
+    }
+    let event = book
+        .set_value(key(sheet, "A1"), CellValue::Number(0.))
+        .unwrap();
+    let affected = ["B1", "C1", "D1", "E1", "F1"].map(|address| key(sheet, address));
+    assert_eq!(event.recalculation.evaluated, affected);
+    assert_eq!(
+        event.recalculation.errors,
+        [
+            (key(sheet, "B1"), CellError::DivByZero),
+            (key(sheet, "C1"), CellError::DivByZero),
+        ]
+    );
+
+    let mut restored = Workbook::load(book.snapshot()).unwrap();
+    for (cell, expected) in [
+        ("B1", CellValue::Error(CellError::DivByZero)),
+        ("C1", CellValue::Error(CellError::DivByZero)),
+        ("D1", CellValue::Number(1.)),
+        ("E1", CellValue::Number(2.)),
+        ("F1", CellValue::Number(-1.)),
+    ] {
+        assert_eq!(value(&restored, sheet, cell), expected, "{cell}");
+    }
+    let event = restored
+        .set_value(key(sheet, "A1"), CellValue::Number(2.))
+        .unwrap();
+    assert!(event.is_successful());
+    assert_eq!(event.recalculation.evaluated, affected);
+    for (key, expected) in affected.into_iter().zip([3., 5., 2., 2., 5.]) {
+        assert_eq!(
+            restored.get_cell(key).unwrap(),
+            &CellValue::Number(expected)
+        );
+    }
 }

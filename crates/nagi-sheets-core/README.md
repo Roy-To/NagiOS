@@ -55,12 +55,17 @@ numbers by nonzero; text does not convert. Text comparisons are exact Unicode
 scalar ordering; numeric comparisons use arithmetic conversion. Aggregates
 SUM/AVERAGE/MIN/MAX/COUNT accept numbers and ignore other non-error types, even
 for scalar arguments. COUNTA counts all non-Empty values, including empty text
-and errors. COUNT ignores errors; other numeric aggregates propagate errors.
+and errors. COUNT ignores errors. Other numeric aggregates propagate errors.
+These rules cover inline calculations and stored values. If evaluation of an
+argument raises INVALID_REFERENCE (for example, a deleted sheet binding), the
+aggregate propagates it. An error read directly from an existing cell or range
+follows the ordinary counting rules.
 Empty SUM/MIN/MAX ranges yield zero; AVERAGE without numbers yields DIV_BY_ZERO.
 All functions require at least one argument; IF requires three, NOT/LEN/TRIM one,
-ROUND/IFERROR/LEFT/RIGHT two and MID three.
+ROUND/ROUNDUP/ROUNDDOWN/IFERROR/LEFT/RIGHT two and MID three. IFS takes one
+or more condition/value pairs and returns NOT_AVAILABLE if none match.
 
-IF, IFERROR, AND and OR evaluate only necessary branches/arguments. Dependency
+IF, IFS, IFERROR, AND and OR evaluate only necessary branches/arguments. Dependency
 edges nevertheless include all syntactic references. Cycle detection is
 conservative: even a reference in an inactive IF branch can create a circular
 formula. Kahn's algorithm assigns CIRCULAR_REFERENCE to cycle members and all
