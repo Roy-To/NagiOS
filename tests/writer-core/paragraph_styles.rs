@@ -6,6 +6,10 @@ use super::*;
 struct SnapshotStore(Option<Document>);
 
 impl SnapshotStore {
+    fn reopen(&self, id: DocumentId) -> Engine {
+        Engine::open(self.open(id, actor()).unwrap(), Limits::default()).unwrap()
+    }
+
     fn current(&self, id: DocumentId, caller: Actor) -> Result<&Document, Error> {
         if caller != actor() {
             return Err(Error::PermissionDenied);
@@ -78,8 +82,7 @@ fn h04_paragraph_styles_survive_native_save_and_reopen() {
     );
     let saved = writer.document();
     store.save(base, saved, actor()).unwrap();
-    let mut reopened =
-        Engine::open(store.open(saved.id, actor()).unwrap(), Limits::default()).unwrap();
+    let mut reopened = store.reopen(saved.id);
     let doc = reopened.document();
     assert_eq!(doc, saved);
     assert_eq!(doc.styles["要点"], style);
@@ -114,6 +117,53 @@ fn h04_paragraph_styles_survive_native_save_and_reopen() {
         }
     );
     assert_eq!(store.open(saved.id, actor()).unwrap(), *saved);
+}
+
+#[test]
+fn h06_reopened_style_suggestion_stays_pending_until_accepted() {
+    let mut writer = engine();
+    paragraph(&mut writer, 3, "原稿 Draft");
+    let mut store = SnapshotStore::default();
+    store.create(writer.document(), actor()).unwrap();
+    let base = writer.document().revision;
+    let change = ObjectId(4);
+    let object = ObjectId(3);
+    edit(
+        &mut writer,
+        Operation::Suggest {
+            id: change,
+            operations: vec![Operation::ApplyStyle {
+                object,
+                style: "Caption".into(),
+            }],
+        },
+    );
+    let pending = writer.document();
+    store.save(base, pending, actor()).unwrap();
+    let mut reopened = store.reopen(pending.id);
+    let preview = reopened.preview_suggestion(change).unwrap();
+    assert_eq!(preview.block(object).unwrap().style, "Caption");
+    assert_eq!(reopened.document().block(object).unwrap().style, "Body");
+    assert_eq!(
+        reopened.document().tracked_changes[0].status,
+        ReviewStatus::Pending
+    );
+    assert_eq!(reopened.history().len(), 1);
+
+    edit(&mut reopened, Operation::Accept { change });
+    store
+        .save(pending.revision, reopened.document(), actor())
+        .unwrap();
+    let accepted = store.reopen(pending.id);
+    assert_eq!(accepted.document().block(object), preview.block(object));
+    assert_eq!(
+        accepted.document().tracked_changes[0].status,
+        ReviewStatus::Accepted
+    );
+    assert_eq!(
+        accepted.preview_suggestion(change),
+        Err(Error::InvalidReview)
+    );
 }
 
 fn quote_styled_paragraph() -> Document {
