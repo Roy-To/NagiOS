@@ -80,6 +80,9 @@ mod source_destroy;
 
 delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
 
+#[path = "clipboard/formats.rs"]
+mod formats;
+
 impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
     event_created_child!(App, wl_data_device::WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
