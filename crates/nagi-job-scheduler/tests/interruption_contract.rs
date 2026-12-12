@@ -742,6 +742,7 @@ fn callback_harness() -> (
 struct ControlledStore {
     inner: InMemoryJobStore,
     conflicts_remaining: AtomicUsize,
+    fail_next_save: AtomicBool,
     gate_next: AtomicBool,
     gate_entered: mpsc::Sender<()>,
     gate_release: Mutex<mpsc::Receiver<()>>,
@@ -755,6 +756,7 @@ impl ControlledStore {
             Arc::new(Self {
                 inner: InMemoryJobStore::new(),
                 conflicts_remaining: AtomicUsize::new(0),
+                fail_next_save: AtomicBool::new(false),
                 gate_next: AtomicBool::new(false),
                 gate_entered: entered,
                 gate_release: Mutex::new(release_rx),
@@ -770,6 +772,10 @@ impl ControlledStore {
 
     fn arm_conflicts(&self, count: usize) {
         self.conflicts_remaining.store(count, Ordering::SeqCst);
+    }
+
+    fn fail_next_save(&self) {
+        self.fail_next_save.store(true, Ordering::SeqCst);
     }
 
     fn arm_gate(&self) {
@@ -807,6 +813,9 @@ impl JobStore for ControlledStore {
         if self.gate_next.swap(false, Ordering::SeqCst) {
             self.gate_entered.send(()).unwrap();
             self.gate_release.lock().unwrap().recv().unwrap();
+        }
+        if self.fail_next_save.swap(false, Ordering::SeqCst) {
+            return Err(JobStoreError::Unavailable);
         }
         if self
             .conflicts_remaining
@@ -1240,6 +1249,58 @@ fn cancellation_pause_resume_and_recovery_retry_reload_after_cas_conflicts() {
     let old_result = old.join().unwrap();
     assert_eq!(retried.unwrap().state(), &JobState::Queued);
     assert!(old_result.is_ok());
+}
+
+#[test]
+fn recovery_retry_emits_its_transition_only_after_the_store_accepts_it() {
+    let (store, _, _) = ControlledStore::new();
+    let (scheduler, events, caller, id, started, _) = callback_harness_with_config(
+        store.clone(),
+        RecoveryPolicy::NonIdempotent,
+        None,
+        retryable_request(),
+    );
+    let worker = {
+        let scheduler = scheduler.clone();
+        thread::spawn(move || scheduler.dispatch_one())
+    };
+    let attempt = started.recv().unwrap();
+    scheduler.recover_startup().unwrap();
+    attempt.command.send(CallbackCommand::Finish).unwrap();
+    worker.join().unwrap().unwrap();
+    let pending = scheduler.inspect(&caller, &id).unwrap();
+    assert_eq!(
+        pending.state(),
+        &JobState::RecoveryRequired(JobFailureCode::Permanent)
+    );
+    let before_events = events.snapshot();
+
+    store.fail_next_save();
+    assert_eq!(
+        scheduler.retry_recovery(&caller, &id),
+        Err(SchedulerError::Store(JobStoreError::Unavailable))
+    );
+    assert_eq!(scheduler.inspect(&caller, &id).unwrap(), pending);
+    assert_eq!(events.snapshot(), before_events);
+    assert!(matches!(started.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    let queued = scheduler.retry_recovery(&caller, &id).unwrap();
+    assert_eq!(queued.id(), &id);
+    assert_eq!(queued.state(), &JobState::Queued);
+    assert_eq!(queued.revision(), pending.revision() + 1);
+    assert_eq!(queued.attempt_count(), pending.attempt_count());
+    assert_eq!(scheduler.inspect(&caller, &id).unwrap(), queued);
+    let after_events = events.snapshot();
+    assert_eq!(
+        &after_events[..before_events.len()],
+        before_events.as_slice()
+    );
+    assert_eq!(after_events.len(), before_events.len() + 1);
+    assert_eq!(
+        after_events.last().unwrap().code(),
+        JobEventCode::StateTransition
+    );
+    assert!(matches!(started.try_recv(), Err(mpsc::TryRecvError::Empty)));
 }
 
 #[test]
