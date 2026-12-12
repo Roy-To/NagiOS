@@ -7,9 +7,16 @@ publish = false
 [features]
 default = []
 smithay-integration = ["dep:smithay"]
+host-session = ["smithay-integration", "dep:wayland-client", "dep:wayland-protocols"]
 
 [dependencies]
+wayland-client = { version = "=0.31.15", optional = true }
+wayland-protocols = { version = "=0.32.13", features = ["client"], optional = true }
 nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-contract" }
 smithay = { version = "=0.7.0", default-features = false, features = ["wayland_frontend"], optional = true }
 
 [workspace]
+
+[[test]]
+name = "host_session"
+required-features = ["host-session"]
