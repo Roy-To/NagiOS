@@ -2,6 +2,9 @@
 #[path = "host_session/clipboard.rs"]
 mod clipboard;
 
+#[path = "host_session/frame.rs"]
+mod frame;
+
 use nagi_desktop_surface_contract::SurfaceOwnerBinding;
 use nagi_v02_wayland_surface_buffer_prototype::{
     attach_to_wl_surface, register_wl_surface_commit_hook, SurfaceBufferError, SurfaceCommitOutcome,
