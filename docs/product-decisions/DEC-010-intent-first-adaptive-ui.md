@@ -1,7 +1,7 @@
 # DEC-010 — Intent-first UIと作業別レイアウト提案
 
 **状態:** CONFIRMED（既存Intent-first／Workspace自動配置と手動保護、PX-01／02の方針、Workspace表示モードのユーザー手動切替）／PROVISIONAL（モード・UI・Scope・適用技術・性能・提供版）  
-**最終合意日:** 2026-11-24（Workspace手動表示モード切替の高水準方向を追加）  
+**最終合意日:** 2026-12-04\
 **対象:** Nagiの将来のUI/UX方針。実装バージョン・採用時期は本決定では確定しない  
 **関連:** DEC-001、DEC-004、DEC-006、DEC-008、DEC-009、[0.3改訂ロードマップ](roadmaps/Nagi_OS_0.3_Architecture_Roadmap_Revised.md)、[0.4+ロードマップ](roadmaps/Nagi_OS_0.4+_Multi-Agent_Organization_Roadmap.md)
 
@@ -123,6 +123,12 @@ Bのユーザー主導・予測可能性を維持し、現在の許可されたT
 - **0.3:** Personal Agentが正規のPublic ActionとPermissionを使う将来構想として整理する。具体的なUI実装は別途ゲートとImplementation Specで判断する。
 - **0.4+:** 追加Agentが存在する場合もユーザー向けの一貫した窓口はNagiとする。Agent Teamを本決定だけで有効化しない。
 
+## Omarchyを参考にしたWorkspace操作の具体化（2026-12-04）
+
+**CONFIRMED:** [Omarchy 4.5のWorkspace操作](https://omarchy.jp/news/2026/11/omarchy-4-5/)を、ユーザー自身が表示を選び、現在のモードを確認できるNagiの通常GUIを具体化する参考とする。既存のIntent-first、自動配置の範囲、手動配置・固定ウィンドウの保護を適用し、AIが利用できない状態でも切替操作を行える方向を維持する。
+
+**PROVISIONAL:** タイル／スクロール／フローティング等のモード候補、Workspace単位の選択・保存、現在モードの表示、切替・復元・複数画面の操作。GUI、技術、性能、提供版は未確定で、実装ではDEC-043／108／127のNagi独自ユーザーランド・Shell方針に従う。
+
 ## 決定履歴
 
 | 日付 | 内容 |
@@ -135,6 +141,7 @@ Bのユーザー主導・予測可能性を維持し、現在の許可されたT
 | 2026-11-15 | PC・タブレット・モバイルへの展開を基本製品目標とし、端末に応じたUI設計を確認。PC-firstを維持し、対応機器・提供時期は未確定。 |
 | 2026-11-17 | PX-01の統合Home B＋将来の高度適応Home Cという高水準の製品方針をDEC-009に追加。本DECのIntent-first、新規Workspace自動配置と既存Workspace／手動配置保護、AI不在時の通常GUI等を維持し、画面詳細・技術・提供版はPROVISIONAL。 |
 | 2026-11-17 | PX-02でB（選択／却下／固定／調整できるユーザー主導の適応UI）を基本、将来C（許可された作業文脈や好みを踏まえる高度な個人適応UI）へ発展する高水準方針をCONFIRMED。新規Workspace自動配置・複数画面活用、既存の手動・固定配置、DEC-008の静かな提案、通常GUIを維持。詳細UI・順序・適応条件・学習技術・性能・版はPROVISIONAL。 |
+| 2026-12-04 | Omarchy 4.5をWorkspace手動切替と通常GUIの具体化に参照する方針を確認。詳細はPROVISIONAL。 |
 
 ## Foundation #28の後続決定（2026-11-16）
 

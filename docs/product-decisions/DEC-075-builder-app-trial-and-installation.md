@@ -3,7 +3,7 @@
 > **2026-11-15 公開移管:** [DEC-050](DEC-050-public-specification-repository.md)により、この文書は非公開リポジトリから公開リポジトリ `Roy-To/NagiOS` へ移した。本文中の「Privateに保存する」「Publicへ転載しない」「非公開の開発範囲」などの記述は移管前のもので、DEC-050が優先する。
 
 **状態:** CONFIRMED（方式C：安全な環境で試用し、採用判断後に別途承認を経て正式導入）／PROVISIONAL（試用・検証・Package導入の実装方式、具体的な適用版）
-**最終合意日:** 2026-11-05
+**最終合意日:** 2026-12-04
 **適用候補:** Nagi OS 0.4+ の`builder`による新規アプリ作成・導入ライフサイクル（版別実装時期は未確定）
 **関連:** [DEC-001](DEC-001-agent-autonomy-actions.md)、[DEC-011](DEC-011-task-approval-progress-ui.md)、[DEC-015](DEC-015-builder-role-review.md)、[DEC-016](DEC-016-builder-autonomy-risk-based-completion.md)、[DEC-017](DEC-017-third-party-developer-ecosystem.md)、[DEC-018](DEC-018-builder-isolated-edit-conditional-apply.md)、[DEC-026](DEC-026-ai-change-verification-and-recovery.md)、[DEC-035](DEC-035-builder-created-app-maintenance-updates.md)、[0.4+ Roadmap](roadmaps/Nagi_OS_0.4+_Multi-Agent_Organization_Roadmap.md), [DEC-041（アンインストール・関連データ削除）](DEC-041-builder-app-uninstall-and-data-deletion.md)
 
@@ -44,11 +44,16 @@
 - **DEC-035:** 正式導入済みアプリの保守・更新を定める。本DECは未導入アプリの試用・初回導入を定める。
 - **DEC-026:** リスク別の一般的な検証・保護方針に対し、本DECの明示的な採用判断と正式導入への別途承認を維持する。
 
+## 隔離試用結果と修復の接続（2026-12-04）
+
+[DEC-071](DEC-071-nagi-native-app-creation-experience.md)のZero-App OS参照方針に基づき、**PROVISIONAL**として、失敗や未検証事項を修正候補に戻し、承認済みScope内で再検証する流れを検討する。安全に対応できる試用環境、OSの認可、機能・証拠・要求権限の説明、ユーザー採用判断と正規Package検証・正式導入への別承認には方式Cを適用する。
+
 ## 決定履歴
 
 | 日付 | 内容 |
 |---|---|
 | 2026-11-05 | ユーザーが方式Cを確定。安全に対応できる環境で試用し、Nagiが機能・検証証拠・要求権限を説明する。採用判断後に限り、正規Package検証、OS Permission／Policy確認と正式導入への別途承認を経てインストール・永続登録する。実装方式・適用版・0.4 Gateは未確定／維持。 |
+| 2026-12-04 | Zero-App OSを参考にした隔離試用の結果と修復の接続をDEC-071の検討案として参照。方式Cを維持。 |
 
 ## 番号整理履歴（2026-11-16）
 
