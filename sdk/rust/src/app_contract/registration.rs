@@ -16,11 +16,16 @@ impl<'slots, 'identity> AppRegistry<'slots, 'identity> {
         Self { slots, len: 0 }
     }
 
+    // Registration only appends. The prefix up to len holds every live identity.
+    fn entries(&self) -> impl Iterator<Item = &AppIdentity<'identity>> {
+        self.slots[..self.len].iter().flatten()
+    }
+
     /// Register a validated identity. A numeric AppId collision between two
     /// different canonical identifiers is rejected rather than shadowed.
     pub fn register(&mut self, identity: AppIdentity<'identity>) -> Result<(), AppError> {
         identity.validate()?;
-        for existing in self.slots.iter().flatten() {
+        for existing in self.entries() {
             if let Some(code) = registration_conflict(
                 existing.app_id(),
                 existing.identifier(),
@@ -32,8 +37,7 @@ impl<'slots, 'identity> AppRegistry<'slots, 'identity> {
         }
         let slot = self
             .slots
-            .iter_mut()
-            .find(|slot| slot.is_none())
+            .get_mut(self.len)
             .ok_or(AppError::new(ErrorCode::RegistrationCapacityExceeded))?;
         *slot = Some(identity);
         self.len += 1;
@@ -41,9 +45,7 @@ impl<'slots, 'identity> AppRegistry<'slots, 'identity> {
     }
 
     pub fn lookup(&self, app_id: AppId) -> Option<AppIdentity<'identity>> {
-        self.slots
-            .iter()
-            .flatten()
+        self.entries()
             .find(|identity| identity.app_id() == app_id)
             .copied()
     }
@@ -102,6 +104,49 @@ mod tests {
                 ErrorCode::RegistrationCapacityExceeded
             ))
         );
+    }
+
+    #[test]
+    fn empty_storage_rejects_registration_without_growing() {
+        let app =
+            AppIdentity::new("org.example.tool", "1.0.0", AppOrigin::ThirdParty, None).unwrap();
+        let mut registry = AppRegistry::new(&mut []);
+        assert_eq!(
+            registry.register(app).unwrap_err().code,
+            ErrorCode::RegistrationCapacityExceeded
+        );
+        assert!(registry.is_empty());
+        assert_eq!(registry.lookup(app.app_id()), None);
+    }
+
+    #[test]
+    fn reusing_storage_and_rejecting_inserts_preserves_the_live_prefix() {
+        let identity =
+            |id, version| AppIdentity::new(id, version, AppOrigin::ThirdParty, None).unwrap();
+        let first = identity("org.example.one", "1.0.0");
+        let second = identity("org.example.two", "1.0.0");
+        let updated = identity("org.example.two", "2.0.0");
+        let third = identity("org.example.three", "1.0.0");
+        let mut storage = [Some(third); 2];
+        let mut registry = AppRegistry::new(&mut storage);
+        assert_eq!(registry.lookup(third.app_id()), None);
+
+        registry.register(first).unwrap();
+        assert_eq!(registry.lookup(second.app_id()), None);
+        registry.register(second).unwrap();
+        assert_eq!(
+            registry.register(updated).unwrap_err().code,
+            ErrorCode::AppAlreadyRegistered
+        );
+        assert_eq!(
+            registry.register(third).unwrap_err().code,
+            ErrorCode::RegistrationCapacityExceeded
+        );
+        assert_eq!(registry.len(), 2);
+        assert_eq!(registry.lookup(first.app_id()), Some(first));
+        assert_eq!(registry.lookup(second.app_id()), Some(second));
+        assert_eq!(registry.lookup(third.app_id()), None);
+        assert_eq!(storage, [Some(first), Some(second)]);
     }
 
     #[test]
