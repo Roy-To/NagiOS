@@ -6,6 +6,8 @@
 
 ## 先に確認する資料
 
+- [Linux 版 0.1 の既知の制限（案）](known-limitations.md)
+- [4 アプリの panic 候補と保護条件](panic-audit.md)
 - [リポジトリの作業規約](../../AGENTS.md)
 - [実装仕様](../Nagi_OS_0.1_Codex_Implementation_Spec.md)
 - [現在の実装状態と受け入れ証拠](../implementation_status.md)
