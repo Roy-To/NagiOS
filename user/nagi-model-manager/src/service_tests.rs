@@ -370,6 +370,17 @@ fn pre_cancelled_request_does_not_load_and_hashing_can_be_cancelled() {
         service.generate(&request(&cap), &Cell::new(true)),
         Err(RuntimeError::Cancelled.into())
     );
+    // The service checks cancellation before deadline expiry at admission.
+    assert_eq!(
+        service.generate(
+            &ModelRequest {
+                timeout_millis: Some(0),
+                ..request(&cap)
+            },
+            &Cell::new(true)
+        ),
+        Err(RuntimeError::Cancelled.into())
+    );
     assert_eq!(service.artifacts.opens.get(), 0);
     struct CancelDuringRead(Cell<usize>);
     impl CancellationToken for CancelDuringRead {
