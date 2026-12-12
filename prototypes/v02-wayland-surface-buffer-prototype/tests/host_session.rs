@@ -63,6 +63,9 @@ struct Host {
     destroyed: Option<WlSurface>,
 }
 
+#[path = "host_session/rotated_damage.rs"]
+mod rotated_damage;
+
 impl Host {
     fn window(&self, surface: &WlSurface) -> &ToplevelSurface {
         self.shell
