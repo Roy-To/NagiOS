@@ -414,6 +414,10 @@ struct App {
     outputs: Vec<wl_output::WlOutput>,
     surface_outputs: Vec<SurfaceOutput>,
 }
+
+#[path = "host_session/focus_teardown.rs"]
+mod focus_teardown;
+
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
     fn event(
         app: &mut Self,
@@ -1433,12 +1437,43 @@ impl Session {
         assert_eq!(self.app.windows[window.index].releases.len(), 1);
     }
 
+    fn retire_window_focus(&mut self, window: &Window) {
+        use smithay::utils::SERIAL_COUNTER;
+
+        // A destroyed wl_surface cannot receive leave. Retire its proxy
+        // locally and clear only the matching seat targets on the server.
+        if self.app.keyboard_focus.as_ref() == Some(&window.surface) {
+            self.app.keyboard_focus = None;
+        }
+        if self.app.pointer_focus.as_ref() == Some(&window.surface) {
+            self.app.pointer_focus = None;
+        }
+        if self.keyboard.current_focus().as_ref() == Some(&window.target) {
+            self.keyboard
+                .set_focus(&mut self.host, None, SERIAL_COUNTER.next_serial());
+            // Smithay 0.7 does not call focus_changed on the last leave.
+            set_data_device_focus(&self.host.display, &self.seat, None);
+        }
+        if self.pointer.current_focus().as_ref() == Some(&window.target) {
+            self.pointer.motion(
+                &mut self.host,
+                None,
+                &MotionEvent {
+                    location: self.pointer.current_location(),
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: 0,
+                },
+            );
+        }
+    }
+
     fn destroy(&mut self, window: Window, buffer: wl_buffer::WlBuffer) {
         let index = window.index;
         window.toplevel.destroy();
         window.role.destroy();
         window.surface.destroy();
         self.exchange();
+        self.retire_window_focus(&window);
         assert_eq!(self.host.destroyed.take(), Some(window.target));
         assert!(self.host.earlier_destroyed.is_empty());
         // Keep the client buffer alive until release, including direct destruction
