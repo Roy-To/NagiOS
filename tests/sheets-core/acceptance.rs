@@ -529,8 +529,10 @@ fn parser_malformed_corpus_on_small_stack() {
                 '=', '(', ')', ',', '日', '"', '\'', '$', 'A', '0', '+', ':', '!', '\0',
             ];
             let mut seed = 7u32;
+            let mut f = String::from("=");
             for _ in 0..2000 {
-                let mut f = String::from("=");
+                // Keep the formula prefix and reuse the allocation across inputs.
+                f.truncate(1);
                 for _ in 0..60 {
                     seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                     f.push(alphabet[(seed as usize) % alphabet.len()]);
