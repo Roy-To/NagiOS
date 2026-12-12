@@ -146,11 +146,14 @@ delegate_output!(Host);
 delegate_seat!(Host);
 delegate_compositor!(Host);
 delegate_xdg_shell!(Host);
+#[path = "host_session/deferred_close.rs"]
+mod deferred_close;
 
 #[derive(Default)]
 struct WindowEvents {
     pending_size: Option<(i32, i32)>,
     acked: Option<(Serial, (i32, i32))>,
+    // A pending xdg_toplevel.close request. The surface may still be mapped.
     closed: bool,
     releases: Vec<wayland_client::backend::ObjectId>,
 }
@@ -259,7 +262,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, usize> for App {
                     .is_none());
             }
             xdg_toplevel::Event::Close => {
-                assert!(!app.windows[index].closed);
+                // A second request while the first is pending is harmless.
                 app.windows[index].closed = true;
             }
             _ => {}
@@ -569,10 +572,11 @@ impl Session {
 
     fn close_and_detach(&mut self, window: &Window) {
         assert!(self.app.windows[window.index].releases.is_empty());
-        assert!(!self.app.windows[window.index].closed);
-        self.host.window(&window.target).send_close();
-        self.exchange();
-        assert!(self.app.windows[window.index].closed);
+        if !self.app.windows[window.index].closed {
+            self.host.window(&window.target).send_close();
+            self.exchange();
+            assert!(self.app.windows[window.index].closed);
+        }
         window.surface.attach(None, 0, 0);
         window.surface.commit();
         self.exchange();
