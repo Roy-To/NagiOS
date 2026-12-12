@@ -327,38 +327,48 @@ fn invalid_title_requests_allocate_nothing_and_never_return_partial_data() {
     assert_eq!(meter.calls, 0);
     assert_eq!(live(), baseline);
 }
-#[test]
-fn every_actual_title_output_allocation_returns_error_cleans_up_and_retries() {
-    let service = fixture();
-    let ids = [2, 1, 2];
-    let expected = original_titles(&service, ACCESS, WorkspaceId(10), &ids);
-    let (result, meter, baseline) = measured(0, false, || {
-        service.try_workspace_file_titles(ACCESS, WorkspaceId(10), &ids)
-    });
+
+fn check_allocation_retries<T, E>(run: impl Fn() -> Result<T, E>, expected: T, error: E) -> usize
+where
+    T: core::fmt::Debug + PartialEq,
+    E: core::fmt::Debug + PartialEq,
+{
+    let (result, meter, baseline) = measured(0, false, &run);
     assert_eq!(result.as_ref().unwrap(), &expected);
-    assert_eq!(
-        meter.calls, 4,
-        "only output Vec and three title strings may allocate"
-    );
+    assert!(meter.calls > 0);
     drop(result);
     assert_eq!(live(), baseline);
     for persistent in [false, true] {
         for ordinal in 1..=meter.calls {
-            let (result, failed, baseline) = measured(ordinal, persistent, || {
-                service.try_workspace_file_titles(ACCESS, WorkspaceId(10), &ids)
-            });
-            assert_eq!(result, Err(MetadataStoreError::Backend(BackendError::Io)));
+            let (result, failed, baseline) = measured(ordinal, persistent, &run);
+            assert_eq!(
+                result.as_ref().unwrap_err(),
+                &error,
+                "ordinal={ordinal}, persistent={persistent}"
+            );
             assert!(failed.denials > 0);
             drop(result);
             assert_eq!(live(), baseline);
-            assert_eq!(
-                service
-                    .try_workspace_file_titles(ACCESS, WorkspaceId(10), &ids)
-                    .unwrap(),
-                expected
-            );
+            assert_eq!(run().unwrap(), expected);
+            assert_eq!(live(), baseline);
         }
     }
+    meter.calls
+}
+
+#[test]
+fn every_actual_title_output_allocation_returns_error_cleans_up_and_retries() {
+    let service = fixture();
+    let ids = [2, 1, 2];
+    let calls = check_allocation_retries(
+        || service.try_workspace_file_titles(ACCESS, WorkspaceId(10), &ids),
+        original_titles(&service, ACCESS, WorkspaceId(10), &ids),
+        MetadataStoreError::Backend(BackendError::Io),
+    );
+    assert_eq!(
+        calls, 4,
+        "only output Vec and three title strings may allocate"
+    );
 }
 
 #[test]
@@ -390,32 +400,17 @@ fn scalar_stale_scan_matches_legacy_including_tombstones_and_order() {
 fn every_stale_stage_allocation_returns_error_and_drops_partial_scalars() {
     let service = fixture();
     let present = alloc::collections::BTreeSet::new();
-    let (result, meter, baseline) = measured(0, false, || {
-        service.try_stale_producer_records("producer", AppId(7), AppSessionId(8), &present)
-    });
-    assert_eq!(result.as_ref().unwrap().len(), 6);
-    assert!(meter.calls > 0);
-    let calls = meter.calls;
-    drop(result);
-    assert_eq!(live(), baseline);
-    for persistent in [false, true] {
-        for ordinal in 1..=calls {
-            let (result, meter, baseline) = measured(ordinal, persistent, || {
-                service.try_stale_producer_records("producer", AppId(7), AppSessionId(8), &present)
-            });
-            assert_eq!(result, Err(ProducerScanError::Allocation));
-            assert!(meter.denials > 0);
-            drop(result);
-            assert_eq!(live(), baseline);
-            assert_eq!(
-                service
-                    .try_stale_producer_records("producer", AppId(7), AppSessionId(8), &present)
-                    .unwrap()
-                    .len(),
-                6
-            );
-        }
-    }
+    let expected: Vec<_> = service
+        .producer_records("producer", AppId(7), AppSessionId(8))
+        .into_iter()
+        .map(|record| (record.object_id, record.modified_at))
+        .collect();
+    assert_eq!(expected.len(), 6);
+    let calls = check_allocation_retries(
+        || service.try_stale_producer_records("producer", AppId(7), AppSessionId(8), &present),
+        expected,
+        ProducerScanError::Allocation,
+    );
     std::println!("production stale stage: {calls} allocation positions x 2 denial modes");
 }
 #[test]
