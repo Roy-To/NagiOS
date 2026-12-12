@@ -429,6 +429,7 @@ impl NotesProductView {
             return ProductInputOutcome::SaveRejected;
         };
         *text = body;
+        trim_trailing_empty_paragraph_placeholders(&mut candidate);
         if self
             .finish_revisioned_edit(&store, &current, candidate)
             .is_none()
@@ -968,6 +969,24 @@ fn surface_error(error: NotesSurfaceError) -> io::Error {
     io::Error::other(format!("Notes product surface failed: {error:?}"))
 }
 
+fn trim_trailing_empty_paragraph_placeholders(note: &mut NoteDocument) {
+    while note.blocks.len() > 1 {
+        let last_is_empty_paragraph = note.blocks.last().is_some_and(
+            |block| matches!(&block.kind, BlockKind::Paragraph(text) if text.is_empty()),
+        );
+        if !last_is_empty_paragraph {
+            break;
+        }
+        let has_body_before_last = note.blocks[..note.blocks.len() - 1]
+            .iter()
+            .any(|block| matches!(&block.kind, BlockKind::Paragraph(text) if !text.is_empty()));
+        if !has_body_before_last {
+            break;
+        }
+        note.blocks.pop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1078,6 +1097,39 @@ mod tests {
             self.commits.fetch_add(1, Ordering::SeqCst);
             self.inner.commit(note, expected_revision)?;
             Err(StoreError::OutcomeUnknown)
+        }
+    }
+
+    struct CheckedEncodingNoteStore {
+        inner: InMemoryNoteStore,
+        commits: AtomicUsize,
+    }
+
+    impl NoteStore for CheckedEncodingNoteStore {
+        fn list(&self, include_deleted: bool) -> Result<Vec<crate::NoteSummary>, StoreError> {
+            self.inner.list(include_deleted)
+        }
+
+        fn load(&self, id: ObjectId) -> Result<Option<NoteDocument>, StoreError> {
+            self.inner.load(id)
+        }
+
+        fn load_revision(
+            &self,
+            id: ObjectId,
+            revision: u64,
+        ) -> Result<Option<NoteDocument>, StoreError> {
+            self.inner.load_revision(id, revision)
+        }
+
+        fn commit(
+            &self,
+            note: &NoteDocument,
+            expected_revision: u64,
+        ) -> Result<NoteDocument, StoreError> {
+            self.commits.fetch_add(1, Ordering::SeqCst);
+            crate::markdown::encode_stored_checked(note).map_err(StoreError::InvalidDocument)?;
+            self.inner.commit(note, expected_revision)
         }
     }
 
@@ -1419,6 +1471,57 @@ mod tests {
     }
 
     #[test]
+    fn product_body_save_removes_trailing_empty_paragraph_placeholder() {
+        let seed = InMemoryNoteStore::new();
+        let mut initial = NoteDocument::new(ObjectId(0x27), "Saved title", Timestamp(1));
+        initial.blocks = vec![
+            Block::new(
+                ObjectId(0x127),
+                BlockKind::Paragraph("existing body".to_owned()),
+            ),
+            Block::new(ObjectId(0x128), BlockKind::Paragraph(String::new())),
+        ];
+        let initial = seed.commit(&initial, 0).unwrap();
+        assert!(crate::markdown::encode_stored_checked(&initial).is_err());
+
+        let store = Arc::new(CheckedEncodingNoteStore {
+            inner: seed,
+            commits: AtomicUsize::new(0),
+        });
+        let store_trait: Arc<dyn NoteStore> = store.clone();
+        let mut view = NotesProductView::with_store(Locale::EnUs, store_trait);
+
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_TAB, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(
+            view.apply_input(key(30, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_ENTER, true)),
+            ProductInputOutcome::Refresh,
+            "a normal body save should discard the trailing empty editor paragraph"
+        );
+
+        assert_eq!(store.commits.load(Ordering::SeqCst), 1);
+        let saved = store.inner.load(initial.id).unwrap().unwrap();
+        assert_eq!(saved.revision, initial.revision + 1);
+        assert_eq!(saved.blocks.len(), 1);
+        assert_eq!(saved.blocks[0].id, ObjectId(0x127));
+        assert_eq!(
+            saved.blocks[0].kind,
+            BlockKind::Paragraph("existing bodya".to_owned())
+        );
+        let encoded = crate::markdown::encode_stored_checked(&saved).unwrap();
+        assert_eq!(
+            crate::markdown::decode_stored(&encoded, &crate::HostObjectIdSource::new()).unwrap(),
+            saved
+        );
+    }
+
+    #[test]
     fn product_creates_a_note_then_saves_alphanumeric_title_and_body() {
         let store = Arc::new(CountingNoteStore {
             inner: InMemoryNoteStore::new(),
@@ -1471,6 +1574,8 @@ mod tests {
         assert_eq!(saved.title, "a");
         assert_eq!(saved.revision, 1);
         assert_eq!(saved.search_text(), "");
+        assert_eq!(saved.blocks.len(), 1);
+        assert_eq!(saved.blocks[0].kind, BlockKind::Paragraph(String::new()));
 
         assert_eq!(
             view.apply_input(key(INPUT_KEY_TAB, true)),
