@@ -675,6 +675,37 @@ fn h09_unsupported_markdown_is_preserved_with_line_warnings() {
     );
 }
 #[test]
+fn h09_unsupported_table_keeps_escaped_cell_delimiters_visible() {
+    let table = "| column | another |\n| --- | --- |\n| 日本語\\|escaped | \\*literal |";
+    let input = format!("{table}\n\nLiteral \\| punctuation");
+    let imported = import_text(Format::Markdown, &input);
+    assert_eq!(
+        kinds(&imported.document),
+        vec![
+            BlockKind::Paragraph(table.into()),
+            BlockKind::Paragraph("Literal | punctuation".into()),
+        ]
+    );
+    assert_eq!(
+        imported
+            .warnings
+            .iter()
+            .map(|warning| (warning.kind.clone(), warning.line))
+            .collect::<Vec<_>>(),
+        vec![
+            (WarningKind::UnsupportedSyntax, Some(1)),
+            (WarningKind::UnsupportedSyntax, Some(2)),
+            (WarningKind::UnsupportedSyntax, Some(3)),
+        ]
+    );
+
+    let exported = export(Format::Markdown, &imported.document, Limits::default()).unwrap();
+    let reopened = import_text(Format::Markdown, &exported.text);
+    assert!(reopened.warnings.is_empty());
+    assert_eq!(kinds(&reopened.document), kinds(&imported.document));
+}
+
+#[test]
 fn h09_unclosed_fence_keeps_all_content_and_warns() {
     let doc = import_text(Format::Markdown, "```rust\n秘密\nlast");
     assert_eq!(doc.warnings[0].kind, WarningKind::UnclosedFence);

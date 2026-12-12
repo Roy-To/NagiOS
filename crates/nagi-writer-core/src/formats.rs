@@ -59,9 +59,7 @@ fn heading(line: &str) -> Option<(u8, &str)> {
         None
     }
 }
-fn unsupported(line: &str) -> bool {
-    // Subset is block-only; inline styling/links, HTML, images, tables,
-    // indented/nested blocks, setext headings and thematic breaks are literal.
+fn contains_unescaped(line: &str, markers: &str) -> bool {
     let mut escaped = false;
     for c in line.chars() {
         if escaped {
@@ -72,11 +70,17 @@ fn unsupported(line: &str) -> bool {
             escaped = true;
             continue;
         }
-        if matches!(c, '[' | ']' | '<' | '>' | '|' | '*' | '_' | '`') {
+        if markers.contains(c) {
             return true;
         }
     }
-    line.starts_with(' ')
+    false
+}
+fn unsupported(line: &str) -> bool {
+    // Subset is block-only; inline styling/links, HTML, images, tables,
+    // indented/nested blocks, setext headings and thematic breaks are literal.
+    contains_unescaped(line, "[]<>|*_`")
+        || line.starts_with(' ')
         || line.starts_with('\t')
         || matches!(line, "---" | "===" | "***")
         || line.ends_with("  ")
@@ -271,7 +275,13 @@ pub fn import(
                         None,
                     ));
                 }
-                content.push(unescape(t));
+                // Keep cell escapes visible on literal table lines. An exported
+                // paragraph has all of its pipes escaped and still unescapes.
+                content.push(if contains_unescaped(t, "|") {
+                    (*t).into()
+                } else {
+                    unescape(t)
+                });
             }
             kind = BlockKind::Paragraph(content.join("\n"));
         }
