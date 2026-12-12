@@ -167,10 +167,17 @@ fn focused_client_round_trips_a_text_selection_and_clears_it() {
 
     device.set_selection(Some(&source), 2);
     session.exchange();
+    assert_eq!(session.app.clipboard.selections.len(), 2);
+    let offer = session.app.clipboard.selections[1].clone().unwrap();
+
+    // The receiving client stays the same across this surface transition.
+    let other = session.open();
+    let other_buffer = session.map(&other);
+    session.focus(Some(&other), 4);
     let clipboard = &session.app.clipboard;
+    assert_eq!(clipboard.selections, [None, Some(offer.clone())]);
+    assert!(clipboard.cancelled.is_empty());
     assert_eq!(clipboard.formats, [MIME]);
-    assert_eq!(clipboard.selections.len(), 2);
-    let offer = clipboard.selections[1].clone().unwrap();
     assert!(clipboard.sent.is_empty());
     // An unadvertised format must close the descriptor without contacting
     // the source. The same offer must still support its advertised text.
@@ -187,7 +194,7 @@ fn focused_client_round_trips_a_text_selection_and_clears_it() {
     assert_eq!(session.app.clipboard.sent, std::slice::from_ref(&source));
     assert!(session.app.clipboard.cancelled.is_empty());
 
-    device.set_selection(None, 2);
+    device.set_selection(None, 4);
     session.exchange();
     assert_eq!(
         session.app.clipboard.cancelled,
@@ -200,7 +207,8 @@ fn focused_client_round_trips_a_text_selection_and_clears_it() {
     offer.destroy();
     source.destroy();
     device.release();
-    session.focus(None, 4);
+    session.focus(None, 6);
+    session.destroy(other, other_buffer);
     session.close_and_detach(&window);
     session.destroy(window, buffer);
 }
