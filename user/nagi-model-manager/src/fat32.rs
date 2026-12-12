@@ -448,6 +448,15 @@ mod tests {
         reads: Rc<Cell<usize>>,
     }
 
+    fn count_reads(inner: MemoryPartition) -> (CountingPartition, Rc<Cell<usize>>) {
+        let reads = Rc::new(Cell::new(0));
+        let partition = CountingPartition {
+            inner,
+            reads: reads.clone(),
+        };
+        (partition, reads)
+    }
+
     impl ModelStoreSectorReader for MemoryPartition {
         fn read_sector(
             &mut self,
@@ -480,6 +489,14 @@ mod tests {
     }
 
     fn fixture_partition(artifact_id: &ArtifactId, content: &[u8]) -> MemoryPartition {
+        fixture_with_tail_cluster(artifact_id, content, 4)
+    }
+
+    fn fixture_with_tail_cluster(
+        artifact_id: &ArtifactId,
+        content: &[u8],
+        tail_cluster: u32,
+    ) -> MemoryPartition {
         let mut disk = vec![0u8; TEST_SECTORS * FAT32_SECTOR_SIZE];
         disk[0] = 0xeb;
         disk[1] = 0x58;
@@ -495,7 +512,11 @@ mod tests {
         disk[510..512].copy_from_slice(&[0x55, 0xaa]);
 
         let fat_start = FAT32_SECTOR_SIZE;
-        for (cluster, next) in [(2u32, 0x0fff_ffffu32), (3, 4), (4, 0x0fff_ffff)] {
+        for (cluster, next) in [
+            (2u32, 0x0fff_ffffu32),
+            (3, tail_cluster),
+            (tail_cluster, 0x0fff_ffff),
+        ] {
             let start = fat_start + cluster as usize * 4;
             disk[start..start + 4].copy_from_slice(&next.to_le_bytes());
         }
@@ -512,12 +533,11 @@ mod tests {
 
         let first_data_sector = 2;
         let cluster_3_start = (first_data_sector + (3 - 2)) * FAT32_SECTOR_SIZE;
-        let cluster_4_start = (first_data_sector + (4 - 2)) * FAT32_SECTOR_SIZE;
+        let tail_start = (first_data_sector + (tail_cluster as usize - 2)) * FAT32_SECTOR_SIZE;
         let split = content.len().min(FAT32_SECTOR_SIZE);
         disk[cluster_3_start..cluster_3_start + split].copy_from_slice(&content[..split]);
         if content.len() > split {
-            disk[cluster_4_start..cluster_4_start + content.len() - split]
-                .copy_from_slice(&content[split..]);
+            disk[tail_start..tail_start + content.len() - split].copy_from_slice(&content[split..]);
         }
         MemoryPartition(disk)
     }
@@ -538,11 +558,26 @@ mod tests {
 
     #[test]
     fn reads_sequential_and_random_ranges_across_fragmented_clusters() {
+        // Cluster 4 stays zeroed. Only following the FAT link from 3 to 7
+        // reaches the second part of the artifact.
+        check_cluster_reads(7);
+    }
+
+    #[test]
+    fn reads_sequential_and_random_ranges_across_contiguous_clusters() {
+        check_cluster_reads(4);
+    }
+
+    fn check_cluster_reads(tail_cluster: u32) {
         let artifact_id = ArtifactId::new("fixture.split").unwrap();
         let content = (0..800)
-            .map(|index| (index / 512 + 1) as u8)
+            .map(|index| (index % 251 + 1) as u8)
             .collect::<Vec<_>>();
-        let reader = fixture_partition(&artifact_id, &content);
+        let (reader, reads) = count_reads(fixture_with_tail_cluster(
+            &artifact_id,
+            &content,
+            tail_cluster,
+        ));
         let mut artifact = Fat32ArtifactReader::open(reader, TEST_SECTORS as u64, artifact_id)
             .expect("open model artifact");
 
@@ -550,14 +585,21 @@ mod tests {
         let mut sequential = vec![0u8; 800];
         assert_eq!(artifact.read_at(0, &mut sequential), Ok(800));
         assert_eq!(sequential, content);
+        let before_rewind = reads.get();
         let mut random = [0u8; 32];
         assert_eq!(artifact.read_at(500, &mut random), Ok(random.len()));
         assert_eq!(&random, &content[500..532]);
+        // A rewind can reuse the cached FAT sector. Only the two data sectors are needed.
+        assert!(reads.get() - before_rewind <= 2);
+        let before_empty_reads = reads.get();
+        assert_eq!(artifact.read_at(500, &mut []), Ok(0));
         assert_eq!(artifact.read_at(800, &mut random), Ok(0));
         assert_eq!(
             artifact.read_at(801, &mut random),
             Err(ArtifactReadError::OutOfRange)
         );
+        assert_eq!(reads.get(), before_empty_reads);
+        assert_eq!(&random, &content[500..532]);
         assert!(artifact.verified_integrity().is_none());
     }
 
@@ -598,11 +640,7 @@ mod tests {
             digest: format!("{:x}", Sha256::digest(content)),
         });
 
-        let reads = Rc::new(Cell::new(0));
-        let reader = CountingPartition {
-            inner: fixture_partition(&artifact_id, content),
-            reads: reads.clone(),
-        };
+        let (reader, reads) = count_reads(fixture_partition(&artifact_id, content));
         let mut artifact =
             Fat32ArtifactReader::open(reader, TEST_SECTORS as u64, artifact_id.clone()).unwrap();
         assert!(artifact.verified_integrity().is_none());
@@ -621,11 +659,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .digest = "0".repeat(64);
-        let reads = Rc::new(Cell::new(0));
-        let reader = CountingPartition {
-            inner: fixture_partition(&artifact_id, content),
-            reads: reads.clone(),
-        };
+        let (reader, reads) = count_reads(fixture_partition(&artifact_id, content));
         let mut artifact =
             Fat32ArtifactReader::open(reader, TEST_SECTORS as u64, artifact_id).unwrap();
         let reads_before_load = reads.get();
