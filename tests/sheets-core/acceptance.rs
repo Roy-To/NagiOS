@@ -272,12 +272,40 @@ fn sheets_h09_unicode_and_canonical_names() {
     ] {
         assert_eq!(eval(&mut w, a, f), v);
     }
-    let f = parse_formula("=sum(1,2)").unwrap();
-    assert!(matches!(
-        f.nodes().last(),
-        Some(Expr::Call(FunctionId::Sum, _))
-    ));
-    assert_eq!(FunctionId::Sum.canonical_name(), "SUM");
+    // IFS, ROUNDUP and ROUNDDOWN have their own name checks in ifs_round.
+    for (call, expected) in [
+        ("sum(1,2)", FunctionId::Sum),
+        ("average(1,2)", FunctionId::Average),
+        ("min(1,2)", FunctionId::Min),
+        ("max(1,2)", FunctionId::Max),
+        ("count(A1:A2)", FunctionId::Count),
+        ("countA(A1:A2)", FunctionId::CountA),
+        ("if(TRUE,1,2)", FunctionId::If),
+        ("and(TRUE,FALSE)", FunctionId::And),
+        ("or(TRUE,FALSE)", FunctionId::Or),
+        ("not(FALSE)", FunctionId::Not),
+        ("round(1.5,0)", FunctionId::Round),
+        ("ifError(1/0,2)", FunctionId::IfError),
+        ("left(A1,2)", FunctionId::Left),
+        ("right(A1,2)", FunctionId::Right),
+        ("mid(A1,2,1)", FunctionId::Mid),
+        ("len(A1)", FunctionId::Len),
+        ("trim(A1)", FunctionId::Trim),
+        ("concat(A1,A2)", FunctionId::Concat),
+    ] {
+        let name = call.split_once('(').unwrap().0;
+        assert_eq!(expected.canonical_name(), name.to_ascii_uppercase());
+        assert_eq!(FunctionId::resolve(expected.canonical_name()), Ok(expected));
+        let parsed = parse_formula(&format!("={call}")).unwrap();
+        assert!(
+            matches!(
+                parsed.nodes().last(),
+                Some(Expr::Call(id, _)) if *id == expected
+            ),
+            "{call}"
+        );
+        assert_eq!(parsed.root(), parsed.nodes().len() - 1, "{call}");
+    }
     assert_eq!(parse_formula("=合計(1,2)"), Err(CellError::NameError));
 }
 #[test]
