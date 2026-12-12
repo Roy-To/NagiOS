@@ -470,6 +470,51 @@ fn blank_oversized_and_out_of_token_bound_responses_are_never_presented() {
 }
 
 #[test]
+fn structured_requests_keep_a_session_on_missing_schema_but_retire_it_on_bad_output() {
+    let mut service = fixture_backend(vec![1], |backend| {
+        backend.fake.response_text = Some("true".into());
+    });
+    let cap = CapabilityId::new(crate::STRUCTURED_GENERATION_CAPABILITY_ID).unwrap();
+    let boolean = crate::StructuredOutputSchema::parse_json(br#"{"type":"boolean"}"#).unwrap();
+    let integer = crate::StructuredOutputSchema::parse_json(br#"{"type":"integer"}"#).unwrap();
+    let mut query = request(&cap);
+    query.structured_output = Some(&boolean);
+    assert_eq!(service.generate(&query, &NeverCancel).unwrap().text, "true");
+
+    query.request_id = 2;
+    query.structured_output = None;
+    assert_eq!(
+        service.generate(&query, &NeverCancel),
+        Err(RuntimeError::InvalidRequest.into())
+    );
+    assert_eq!(service.state(), LifecycleState::Ready);
+    assert_eq!(service.backend().fake.infer_count, 1);
+    assert_eq!(service.backend().unloads.get(), 0);
+
+    // The same backend response now violates this request's schema.
+    query.request_id = 3;
+    query.structured_output = Some(&integer);
+    assert_eq!(
+        service.generate(&query, &NeverCancel),
+        Err(RuntimeError::InvalidBackendResponse.into())
+    );
+    assert_eq!(service.backend().fake.infer_count, 2);
+    assert_eq!(service.state(), LifecycleState::Failed);
+    assert_eq!(service.resource_report().loaded_model_sessions, 0);
+    assert_eq!(service.backend().unloads.get(), 1);
+
+    query.request_id = 4;
+    query.structured_output = Some(&boolean);
+    let response = service.generate(&query, &NeverCancel).unwrap();
+    assert_eq!(response.request_id, 4);
+    assert_eq!(response.text, "true");
+    assert_eq!(service.artifacts.opens.get(), 2);
+    assert_eq!(service.backend().fake.load_count, 2);
+    assert_eq!(service.backend().fake.infer_count, 3);
+    assert_eq!(service.state(), LifecycleState::Ready);
+}
+
+#[test]
 fn load_failure_leaves_no_resident_session() {
     let mut service = fixture_backend(vec![1], |backend| {
         backend.fake.load_error = Some(RuntimeError::LoadFailed)
