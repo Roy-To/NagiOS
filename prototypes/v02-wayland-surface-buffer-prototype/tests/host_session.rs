@@ -511,10 +511,12 @@ impl Session {
     ) -> wl_buffer::WlBuffer {
         let q = self.queue.handle();
         let surface = &window.surface;
-        let mut file = tempfile::tempfile().unwrap();
+        let mut writer = std::io::BufWriter::new(tempfile::tempfile().unwrap());
         for pixel in pixels.into_iter().cycle().take((width * height) as usize) {
-            file.write_all(&pixel.to_ne_bytes()).unwrap();
+            writer.write_all(&pixel.to_ne_bytes()).unwrap();
         }
+        // Flush the complete frame before sharing the file with the compositor.
+        let file = writer.into_inner().unwrap();
         let pool =
             self.app
                 .shm
