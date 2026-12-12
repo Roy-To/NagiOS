@@ -403,6 +403,7 @@ struct Session {
     display: Display<Host>,
     connection: Connection,
     queue: EventQueue<App>,
+    seat: Seat<Host>,
     keyboard: KeyboardHandle<Host>,
     pointer: PointerHandle<Host>,
 }
@@ -443,6 +444,7 @@ fn connect() -> Session {
         display,
         connection,
         queue,
+        seat,
         keyboard,
         pointer,
     };
@@ -560,18 +562,29 @@ impl Session {
         );
     }
 
+    fn set_keyboard_focus(&mut self, window: Option<&Window>, serial: u32) {
+        self.keyboard.set_focus(
+            &mut self.host,
+            window.map(|w| w.target.clone()),
+            serial.into(),
+        );
+        // Smithay 0.7 skips SeatHandler::focus_changed on the last leave.
+        // Reset the recipient so refocusing the same client sends a new offer.
+        if !self.keyboard.is_focused() {
+            set_data_device_focus(&self.host.display, &self.seat, None);
+        }
+    }
+
     fn focus(&mut self, window: Option<&Window>, serial: u32) {
-        let target = window.map(|w| w.target.clone());
+        self.set_keyboard_focus(window, serial);
         let location = if window.is_some() {
             (0.5, 0.5)
         } else {
             (3., 3.)
         };
-        self.keyboard
-            .set_focus(&mut self.host, target.clone(), serial.into());
         self.pointer.motion(
             &mut self.host,
-            target.map(|surface| (surface, (0., 0.).into())),
+            window.map(|w| (w.target.clone(), (0., 0.).into())),
             &MotionEvent {
                 location: location.into(),
                 serial: (serial + 1).into(),
@@ -703,9 +716,7 @@ fn host_window_lifecycle() {
             ]
         );
     }
-    session
-        .keyboard
-        .set_focus(&mut session.host, Some(target.clone()), 1.into());
+    session.set_keyboard_focus(Some(&window), 1);
     session.key(30, KeyState::Pressed, 2);
     session.key(30, KeyState::Released, 3);
     for (serial, x) in [(4u32, 0.5), (5, 1.5)] {
@@ -867,11 +878,7 @@ fn keyboard_focus_moves_without_moving_the_pointer() {
         (5, Some(&first)),
         (6, None),
     ] {
-        session.keyboard.set_focus(
-            &mut session.host,
-            next.map(|w| w.target.clone()),
-            serial.into(),
-        );
+        session.set_keyboard_focus(next, serial);
         session.exchange();
         assert_eq!(
             session.app.keyboard_focus.as_ref(),
