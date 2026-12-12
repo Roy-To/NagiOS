@@ -589,6 +589,64 @@ fn h08_plaintext_is_literal_and_normalizes_newlines() {
     );
 }
 #[test]
+fn h04_deep_headings_keep_structural_levels_when_restyled_and_moved() {
+    let doc = import_text(Format::Markdown, "前文\n\n#### 四\n\n##### 五\n\n###### 六").document;
+    let section = &doc.sections[0];
+    let [intro, four, five, six] = section.blocks.as_slice() else {
+        panic!("expected one paragraph and three headings");
+    };
+    // The visual fallback for levels 4–6 must not flatten their outline.
+    for heading in [four, five, six] {
+        assert_eq!(heading.style, "Heading3");
+    }
+    let original = section.id;
+    let target = ObjectId(doc.issued_ids.last().unwrap() + 1);
+    let entry = |id, section, level, text: &str| OutlineItem {
+        id,
+        section,
+        level,
+        text: text.into(),
+    };
+    let expected = vec![
+        entry(six.id, target, 6, "第六"),
+        entry(four.id, original, 4, "四"),
+        entry(five.id, original, 5, "五"),
+    ];
+    let ops = [
+        Operation::ApplyStyle {
+            object: intro.id,
+            style: "Heading1".into(),
+        },
+        Operation::ApplyStyle {
+            object: six.id,
+            style: "Body".into(),
+        },
+        Operation::ReplaceText {
+            object: six.id,
+            range: 0..0,
+            text: "第".into(),
+        },
+        Operation::InsertSection {
+            id: target,
+            index: 0,
+            title: "冒頭".into(),
+        },
+        Operation::MoveObject {
+            object: six.id,
+            section: Some(target),
+            index: 0,
+        },
+    ];
+    let mut e = Engine::open(doc, Limits::default()).unwrap();
+    e.apply(e.document().revision, &ops, provenance()).unwrap();
+    let reopened = Engine::open(e.document().clone(), Limits::default()).unwrap();
+    let sections = &reopened.document().sections;
+    assert_eq!(sections[0].blocks[0].style, "Body");
+    assert_eq!(sections[1].blocks[0].style, "Heading1");
+    assert_eq!(reopened.document().outline(), expected);
+}
+
+#[test]
 fn h09_unsupported_markdown_is_preserved_with_line_warnings() {
     let input =
         "![image](https://invalid)\n\n<table>秘密</table>\n\n|a|b|\n|-|-|\n\n**bold** [link](x)";
