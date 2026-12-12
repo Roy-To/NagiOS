@@ -65,6 +65,13 @@ pub(crate) struct SettingsSession<'a, S: PreferencesPersistence> {
 
 impl<'a, S: PreferencesPersistence> SettingsSession<'a, S> {
     pub(crate) fn open(runtime: SettingsRuntime<'a, S>) -> Self {
+        Self::open_with_unavailable_locale(runtime, Locale::EnUs)
+    }
+
+    pub(super) fn open_with_unavailable_locale(
+        runtime: SettingsRuntime<'a, S>,
+        unavailable_locale: Locale,
+    ) -> Self {
         let preferences = Preferences {
             locale: runtime.pre_login_locale,
             theme: ThemeMode::Light,
@@ -78,8 +85,11 @@ impl<'a, S: PreferencesPersistence> SettingsSession<'a, S> {
         match settings.reload_source(false) {
             Ok(ReadPreferences::Restored { .. }) => {}
             Ok(ReadPreferences::Missing) => {}
-            Err(_) => {
-                settings.preferences.locale = Locale::EnUs;
+            Err(error) => {
+                settings.preferences.locale = match error {
+                    PreferencesError::Unavailable => unavailable_locale,
+                    _ => Locale::EnUs,
+                };
                 settings.status = SettingsStatus::ReloadRequired;
             }
         }
