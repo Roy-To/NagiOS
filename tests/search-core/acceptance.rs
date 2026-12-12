@@ -220,12 +220,23 @@ fn identical_replay_is_idempotent_and_does_not_rewrite() {
 fn newer_revision_replaces_content_incrementally() {
     let mut fx = Fixture::new();
     fx.core.upsert(FILES, rev(1), record(10, "Draft")).unwrap();
+    fx.core
+        .upsert(NOTES, rev(4), record(20, "Draft notes"))
+        .unwrap();
     fx.core.upsert(FILES, rev(2), record(10, "Final")).unwrap();
-    assert!(ids(&search(&fx.core, text("draft"))).is_empty());
-    let response = search(&fx.core, text("final"));
-    assert_eq!(ids(&response), vec![10]);
-    assert_eq!(response.objects[0].revision, rev(2));
-    assert_eq!(fx.core.revision(FILES, ObjectId(10)), Some(rev(2)));
+
+    let reopened = fx.reopen().unwrap();
+    for core in [&fx.core, &reopened] {
+        let draft = search(core, text("draft"));
+        assert_eq!(ids(&draft), vec![20]);
+        assert_eq!(draft.objects[0].revision, rev(4));
+        assert_eq!(draft.objects[0].provider, NOTES);
+        let final_version = search(core, text("final"));
+        assert_eq!(ids(&final_version), vec![10]);
+        assert_eq!(final_version.objects[0].revision, rev(2));
+        assert_eq!(final_version.objects[0].provider, FILES);
+        assert_eq!(core.revision(FILES, ObjectId(10)), Some(rev(2)));
+    }
 }
 
 #[test]
