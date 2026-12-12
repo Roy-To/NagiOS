@@ -1448,6 +1448,66 @@ fn h09_ordered_item_leading_whitespace_warns_before_structural_loss() {
 }
 
 #[test]
+fn h09_markdown_warns_when_spacing_keeps_escaped_punctuation_literal() {
+    for kind in [
+        BlockKind::Heading {
+            level: 2,
+            text: " *".into(),
+        },
+        BlockKind::Quote("通常\n\t[引用]".into()),
+        BlockKind::List {
+            ordered: false,
+            items: vec![" #".into()],
+        },
+        BlockKind::List {
+            ordered: true,
+            items: vec!["文末.  ".into()],
+        },
+    ] {
+        let mut e = engine();
+        insert(&mut e, 3, kind);
+        let out = export(Format::Markdown, e.document(), Limits::default()).unwrap();
+        let read = import_text(Format::Markdown, &out.text);
+        assert_ne!(kinds(&read.document), kinds(e.document()));
+        assert_eq!(out.warnings[0].kind, WarningKind::NativeMetadata);
+        assert_eq!(
+            &out.warnings[1..],
+            &[UnsupportedWarning {
+                kind: WarningKind::StructuralLoss,
+                line: None,
+                object: Some(ObjectId(3)),
+            }],
+            "{:?}",
+            out.text
+        );
+    }
+
+    // Whitespace and punctuation on different lines or items do not interact.
+    for kind in [
+        BlockKind::Heading {
+            level: 2,
+            text: " 本文".into(),
+        },
+        BlockKind::Quote(" 通常\n*".into()),
+        BlockKind::List {
+            ordered: false,
+            items: vec![" 本文".into(), "#".into()],
+        },
+        BlockKind::List {
+            ordered: true,
+            items: vec!["本文  ".into(), ".".into()],
+        },
+    ] {
+        let mut e = engine();
+        insert(&mut e, 3, kind);
+        let out = export(Format::Markdown, e.document(), Limits::default()).unwrap();
+        let read = import_text(Format::Markdown, &out.text);
+        assert_eq!(kinds(&read.document), kinds(e.document()));
+        assert_eq!(out.warnings.len(), 1);
+    }
+}
+
+#[test]
 fn h08_representable_list_items_do_not_gain_structural_loss_warnings() {
     for (ordered, item) in [
         (true, "a"),
