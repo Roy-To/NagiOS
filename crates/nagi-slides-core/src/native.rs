@@ -350,13 +350,13 @@ pub fn decode(bytes: &[u8], limits: Limits) -> Result<Presentation> {
         height: r.i64()?,
     };
     let mut fonts = BTreeMap::new();
-    for _ in 0..r.count(64)? {
+    for _ in 0..r.count(Theme::MAX_FONTS)? {
         if fonts.insert(r.text()?, r.text()?).is_some() {
             return Err(Error::MalformedNative);
         }
     }
     let mut colors = BTreeMap::new();
-    for _ in 0..r.count(256)? {
+    for _ in 0..r.count(Theme::MAX_COLORS)? {
         if colors.insert(r.text()?, r.u32()?).is_some() {
             return Err(Error::MalformedNative);
         }
