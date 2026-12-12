@@ -80,6 +80,13 @@ fn compositor_reads_then_replaces_and_clears_a_client_selection() {
         Err(SelectionRequestError::ServerSideSelection)
     ));
 
+    // Abandon the first read before the compositor handles it. The same
+    // server-side offer must still service the next request.
+    let (abandoned, writer) = UnixStream::pair().unwrap();
+    offer.receive(MIME.into(), writer.as_fd());
+    drop((abandoned, writer));
+    session.exchange();
+
     let (reader, writer) = UnixStream::pair().unwrap();
     offer.receive(MIME.into(), writer.as_fd());
     drop(writer);

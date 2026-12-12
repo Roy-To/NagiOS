@@ -41,7 +41,10 @@ impl SelectionHandler for Host {
     ) {
         assert_eq!(target, SelectionTarget::Clipboard);
         assert_eq!(mime_type, MIME);
-        UnixStream::from(fd).write_all(text.as_bytes()).unwrap();
+        if let Err(error) = UnixStream::from(fd).write_all(text.as_bytes()) {
+            // The recipient can stop reading without clearing the selection.
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+        }
     }
 }
 impl ClientDndGrabHandler for Host {}
