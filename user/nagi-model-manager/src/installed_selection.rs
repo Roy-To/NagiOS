@@ -1074,6 +1074,7 @@ mod tests {
     }
     struct Backend {
         inner: FakeModelBackend,
+        active_invocations: Cell<u32>,
         fail_load: Rc<Cell<bool>>,
         fail_unload: Rc<Cell<bool>>,
         peak: u32,
@@ -1088,7 +1089,10 @@ mod tests {
             self.inner.health()
         }
         fn resource_report(&self) -> RuntimeResourceReport {
-            self.inner.resource_report()
+            RuntimeResourceReport {
+                active_invocations: self.active_invocations.get(),
+                ..self.inner.resource_report()
+            }
         }
         fn load(
             &mut self,
@@ -1158,6 +1162,7 @@ mod tests {
         b.model_id = ModelId::new("synthetic.second").unwrap();
         let backend = Backend {
             inner: FakeModelBackend::for_manifest(&a),
+            active_invocations: Cell::new(0),
             fail_load: Rc::new(Cell::new(false)),
             fail_unload: Rc::new(Cell::new(false)),
             peak: 0,
@@ -1222,6 +1227,49 @@ mod tests {
         assert_eq!(s.backend().peak, 1);
         assert_eq!(s.backend().live.get(), 1);
         assert_eq!(s.backend().inner.unload_count, 1);
+    }
+    #[test]
+    fn active_invocation_or_one_byte_ram_shortfall_blocks_switch_before_retirement() {
+        let (mut s, mut m, a, cap) = fixture();
+        let old = m.manifests[0].model_id.clone();
+        let new = m.manifests[1].model_id.clone();
+        let minimum = m.manifests[1].resources.minimum_ram_bytes;
+        pick(&mut s, &mut m, &a, &cap, &old).unwrap();
+        let mut r = request(&cap);
+        for (active, ram) in [(1, minimum), (0, minimum - 1)] {
+            s.backend().active_invocations.set(active);
+            r.resources.available_ram_bytes = ram;
+            assert_eq!(
+                s.select(
+                    InstalledSelectionMode::Manual(&new),
+                    &r,
+                    &a,
+                    &1,
+                    &NeverCancel,
+                    &mut m
+                ),
+                Err(InstalledSelectionError::AdmissionRejected)
+            );
+            assert_eq!(s.model_id(), Some(&old));
+            assert_eq!(s.backend().inner.load_count, 1);
+            assert_eq!(s.backend().inner.unload_count, 0);
+            assert_eq!(s.backend().live.get(), 1);
+        }
+        r.resources.available_ram_bytes = minimum;
+        assert_eq!(
+            s.select(
+                InstalledSelectionMode::Manual(&new),
+                &r,
+                &a,
+                &1,
+                &NeverCancel,
+                &mut m
+            ),
+            Ok(new)
+        );
+        assert_eq!(s.backend().inner.unload_count, 1);
+        assert_eq!(s.backend().inner.load_count, 2);
+        assert_eq!(s.backend().peak, 1);
     }
     #[test]
     fn invalid_bytes_and_resource_admission_keep_old_resident() {
@@ -1729,6 +1777,7 @@ mod tests {
         fn setup_with_models(models: Models) -> (Service, Rc<State>) {
             let backend = Backend {
                 inner: FakeModelBackend::for_manifest(&models.manifests[0]),
+                active_invocations: Cell::new(0),
                 fail_load: Rc::new(Cell::new(false)),
                 fail_unload: Rc::new(Cell::new(false)),
                 peak: 0,
