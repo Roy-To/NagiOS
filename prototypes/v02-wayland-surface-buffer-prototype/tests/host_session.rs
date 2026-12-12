@@ -73,6 +73,9 @@ impl Host {
     }
 }
 
+#[path = "host_session/pool_growth.rs"]
+mod pool_growth;
+
 impl ShmHandler for Host {
     fn shm_state(&self) -> &ShmState {
         &self.shm
