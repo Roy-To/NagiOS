@@ -11,7 +11,7 @@ use smithay::{
     backend::renderer::utils::on_commit_buffer_handler,
     delegate_compositor, delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell,
     input::{
-        keyboard::{FilterResult, KeyboardHandle, Keycode, XkbConfig},
+        keyboard::{FilterResult, KeyboardHandle, Keycode, SerializedMods, XkbConfig},
         pointer::{MotionEvent, PointerHandle},
         Seat, SeatHandler, SeatState,
     },
@@ -171,6 +171,7 @@ struct App {
     windows: Vec<WindowEvents>,
     output_events: Vec<wl_output::Event>,
     keyboard_focus: Option<wl_surface::WlSurface>,
+    modifiers: Vec<(u32, wl_surface::WlSurface, SerializedMods)>,
     pointer_focus: Option<wl_surface::WlSurface>,
     keys: Vec<(u32, wl_keyboard::KeyState)>,
     motion: Option<(f64, f64)>,
@@ -313,6 +314,25 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
         _: &QueueHandle<Self>,
     ) {
         match event {
+            wl_keyboard::Event::Modifiers {
+                serial,
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+            } => {
+                let surface = app.keyboard_focus.clone().expect("modifiers before enter");
+                app.modifiers.push((
+                    serial,
+                    surface,
+                    SerializedMods {
+                        depressed: mods_depressed,
+                        latched: mods_latched,
+                        locked: mods_locked,
+                        layout_effective: group,
+                    },
+                ));
+            }
             wl_keyboard::Event::Enter {
                 serial, surface, ..
             } => {
@@ -332,6 +352,54 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
         }
     }
 }
+
+#[test]
+fn shift_modifiers_follow_keyboard_focus_and_clear_on_release() {
+    let mut session = connect();
+    let first = session.open();
+    let a = session.map(&first);
+    let second = session.open();
+    let b = session.map(&second);
+
+    let shift = |session: &mut Session, state, serial: u32| {
+        session.keyboard.input(
+            &mut session.host,
+            Keycode::new(42 + 8), // Left Shift, evdev to XKB.
+            state,
+            serial.into(),
+            serial,
+            |_, _, _| FilterResult::<()>::Forward,
+        );
+        session.keyboard.modifier_state()
+    };
+
+    session.focus(Some(&first), 1);
+    let held = shift(&mut session, KeyState::Pressed, 3);
+    assert!(held.shift);
+    assert_ne!(held.serialized.depressed, 0);
+    session.focus(Some(&second), 4);
+    let released = shift(&mut session, KeyState::Released, 6);
+    assert!(!released.shift);
+    let clear = SerializedMods::default();
+    assert_eq!(released.serialized, clear);
+    session.focus(Some(&first), 7);
+    session.focus(None, 9);
+
+    // The recipient is the surface focused when each modifiers event arrives.
+    assert_eq!(
+        session.app.modifiers,
+        [
+            (1, first.surface.clone(), clear),
+            (3, first.surface.clone(), held.serialized),
+            (4, second.surface.clone(), held.serialized),
+            (6, second.surface.clone(), clear),
+            (7, first.surface.clone(), clear),
+        ]
+    );
+    session.destroy(first, a);
+    session.destroy(second, b);
+}
+
 impl Dispatch<wl_pointer::WlPointer, ()> for App {
     fn event(
         app: &mut Self,
