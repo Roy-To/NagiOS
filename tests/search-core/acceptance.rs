@@ -229,6 +229,54 @@ fn newer_revision_replaces_content_incrementally() {
 }
 
 #[test]
+fn rename_with_unpersisted_revision_does_not_displace_a_committed_hit_after_reopen() {
+    let mut fx = Fixture::new();
+    let mut original = record(10, "Draft report");
+    original.location = Some("vfs://files/draft-report".into());
+    let mut renamed = record(10, "Report");
+    renamed.location = Some("vfs://archive/report".into());
+
+    fx.core.upsert(FILES, rev(1), original).unwrap();
+    fx.core
+        .upsert(NOTES, rev(1), record(20, "Report notes"))
+        .unwrap();
+    fx.ledger.set_fail_writes(true);
+    assert_eq!(
+        fx.core.upsert(FILES, rev(2), renamed.clone()),
+        Err(SearchCoreError::LedgerPersist(BackendError::Io))
+    );
+
+    let mut reopened = fx.reopen().unwrap();
+    let query = SearchQuery {
+        limit: 1,
+        ..text("report")
+    };
+    assert_eq!(ids(&search(&reopened, query.clone())), vec![20]);
+    assert_eq!(
+        reopened
+            .get(caller(), &ProviderScope::All, ObjectId(10))
+            .unwrap(),
+        None
+    );
+
+    fx.ledger.set_fail_writes(false);
+    assert_eq!(
+        reopened.upsert(FILES, rev(2), renamed).unwrap(),
+        IngestOutcome::Applied
+    );
+    let reopened = fx.reopen().unwrap();
+    let response = search(&reopened, query);
+    assert_eq!(ids(&response), vec![10]);
+    let hit = &response.objects[0];
+    assert_eq!((hit.provider, hit.revision), (FILES, rev(2)));
+    assert_eq!(
+        hit.hit.record.location.as_deref(),
+        Some("vfs://archive/report")
+    );
+    assert!(ids(&search(&reopened, text("draft"))).is_empty());
+}
+
+#[test]
 fn remove_hides_object_from_search_and_lookup() {
     let mut fx = Fixture::new();
     fx.core.upsert(FILES, rev(1), record(10, "Budget")).unwrap();
