@@ -478,6 +478,64 @@ fn sheets_h10_sparse_100k_and_long_chain() {
     w.set_value(key(a, "A1"), CellValue::Number(1.)).unwrap();
     assert_eq!(value(&w, a, "A10000"), CellValue::Number(10_000.));
 }
+
+#[test]
+fn a_large_workbook_recalculates_only_the_changed_rows_and_shared_total() {
+    let (mut w, inputs, summary) = fixture();
+    let rows = 4_096;
+    let mut cells = Vec::new();
+    for row in 1..=rows {
+        let column_a = CellAddress::new(row, 1).unwrap();
+        let column_b = CellAddress::new(row, 2).unwrap();
+        cells.extend([
+            (
+                CellKey::new(inputs, column_a),
+                CellInput::Value(CellValue::Number(f64::from(row))),
+            ),
+            (
+                CellKey::new(summary, column_a),
+                CellInput::Formula(format!("=Sheet1!A{row}*2")),
+            ),
+            (
+                CellKey::new(summary, column_b),
+                CellInput::Formula(format!("=A{row}+1")),
+            ),
+        ]);
+    }
+    let total = key(summary, "C1");
+    cells.push((total, CellInput::Formula(format!("=SUM(B1:B{rows})"))));
+    w.set_values(cells).unwrap();
+    assert_eq!(w.populated_cell_count(), 12_289);
+    let CellValue::Number(before) = value(&w, summary, "C1") else {
+        panic!("expected a numerical total");
+    };
+
+    let event = w
+        .set_values(vec![
+            (key(inputs, "A2"), CellInput::Value(CellValue::Number(12.))),
+            (
+                key(inputs, "A4096"),
+                CellInput::Value(CellValue::Number(4_093.)),
+            ),
+        ])
+        .unwrap();
+    let mut evaluated = event.recalculation.evaluated;
+    evaluated.sort_unstable();
+    let mut expected = [
+        key(summary, "A2"),
+        key(summary, "B2"),
+        key(summary, "A4096"),
+        key(summary, "B4096"),
+        total,
+    ];
+    expected.sort_unstable();
+    assert_eq!(evaluated, expected);
+    assert_eq!(value(&w, summary, "B2"), CellValue::Number(25.));
+    assert_eq!(value(&w, summary, "B4096"), CellValue::Number(8_187.));
+    assert_eq!(value(&w, summary, "B3"), CellValue::Number(7.));
+    assert_eq!(value(&w, summary, "C1"), CellValue::Number(before + 14.));
+}
+
 #[test]
 fn untrusted_formula_and_range_bounds() {
     for f in [
