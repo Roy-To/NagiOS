@@ -1,11 +1,11 @@
-# Nagi OS Roadmap
+# Minagi Roadmap
 
 This roadmap describes target scope, not a release schedule or a claim that a
 feature is present. Acceptance results are recorded in
 [`docs/implementation_status.md`](docs/implementation_status.md) and the owning
 workstream documents.
 
-Nagi OS is a Nagi-owned userland running on the Linux kernel
+Minagi is a Nagi-owned userland running on the Linux kernel
 ([DEC-123](docs/product-decisions/DEC-123-kernel-unification-and-linux-0.1.md)).
 Development of the earlier custom kernel has ended. Its milestone records
 M0–M30 are kept as history and are not used as acceptance evidence for the
@@ -20,7 +20,7 @@ configuration. The milestone boundaries and names below are provisional (DEC-123
 
 | Milestone | Intended outcome | Status |
 | --- | --- | --- |
-| L0–L6 | Linux x86-64 QEMU boot, Nagi PID 1 and service lifecycle, Identity and sessions, Notes save/restart/read, read-only System and writable Data, measured input latency. | Development-image acceptance passed in [PR #163](https://github.com/Roy-To/NagiOS/pull/163). |
+| L0–L6 | Linux x86-64 QEMU boot, Minagi PID 1 and service lifecycle, Identity and sessions, Notes save/restart/read, read-only System and writable Data, measured input latency. | Development-image acceptance passed in [PR #163](https://github.com/Roy-To/NagiOS/pull/163). |
 | L7 | Desktop basics: a shell after login, launching and switching apps. | Not started |
 | L8 | Files. | Not started |
 | L9 | Settings, including English and Japanese. | Not started |
@@ -31,6 +31,13 @@ configuration. The milestone boundaries and names below are provisional (DEC-123
 The 0.1 scope is intentionally narrow. A `PARTIAL` result or a host-only test
 does not satisfy guest acceptance. Performance targets follow
 [DEC-116](docs/product-decisions/DEC-116-performance-targets-and-minimum-requirements.md).
+
+The confirmed public scope is B: the Minagi desktop and first-party apps
+Minagi Notes, Minagi Files, Minagi Settings, and Minagi Calendar. Automatic
+idle lock is not implemented in 0.1. The
+[English](docs/releases/linux-0.1-preview.en.md) and
+[Japanese](docs/releases/linux-0.1-preview.ja.md) scope B guides are drafts; they
+do not indicate that L7–L12 acceptance or a release image is complete.
 
 ## Later versions
 
