@@ -116,6 +116,82 @@ fn risky_effects_never_become_ready_and_require_restricted_scope() {
     }
 }
 #[test]
+fn repeated_action_ids_preserve_each_opaque_payload_and_scope_check() {
+    // Adapter-owned inputs need no Clone, Debug, or equality implementation.
+    struct Export<'a> {
+        object: u64,
+        format: &'a str,
+    }
+    struct Scope<'a>(&'a [u64]);
+    struct Registry;
+    impl ActionBoundary<Export<'_>, Scope<'_>> for Registry {
+        fn inspect(
+            &self,
+            action: &Export<'_>,
+            scope: &Scope<'_>,
+        ) -> Result<ActionInfo, BoundaryError> {
+            if action.format != "text" {
+                return Err(BoundaryError::InvalidInput);
+            }
+            if !scope.0.contains(&action.object) {
+                return Err(BoundaryError::Denied);
+            }
+            Ok(ActionInfo {
+                action_id: "document.export".into(),
+                effects: Effects::External,
+                permissions: vec!["document.read".into()],
+                resources: vec![action.object],
+                scope_restricted: true,
+            })
+        }
+    }
+
+    let allowed = [7, 9];
+    let format = String::from("text");
+    let export = |object| Export {
+        object,
+        format: &format,
+    };
+    let mut d = Draft {
+        enabled: true,
+        trigger: Trigger::Manual,
+        conditions: vec![],
+        actions: vec![export(9), export(7)],
+        scope: Scope(&allowed),
+        error_policy: draft().error_policy,
+    };
+    let report = preview(&d, &Registry).unwrap();
+    assert!(std::ptr::eq(report.draft, &d));
+    assert!(report.confirmation_required);
+    assert_eq!(report.actions.len(), 2);
+    for (action, object) in report.actions.iter().zip([9, 7]) {
+        assert_eq!(action.action_id, "document.export");
+        assert_eq!(action.resources, [object]);
+    }
+    assert_eq!(
+        request_run_once(&d, &Registry),
+        Ok(Admission::PendingConfirmation)
+    );
+
+    // A valid first invocation never authorizes another payload with the same ID.
+    for (second, reason) in [
+        (
+            Export {
+                format: "",
+                ..export(7)
+            },
+            BoundaryError::InvalidInput,
+        ),
+        (export(11), BoundaryError::Denied),
+    ] {
+        d.actions[1] = second;
+        let error = ValidationError::Action { index: 1, reason };
+        assert_eq!(preview(&d, &Registry).err(), Some(error));
+        assert_eq!(request_run_once(&d, &Registry), Err(error));
+    }
+}
+
+#[test]
 fn multi_action_preview_preserves_order_and_complete_draft() {
     let mut d = draft();
     d.actions.push("notes.create".into());
