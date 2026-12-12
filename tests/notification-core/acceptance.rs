@@ -903,10 +903,16 @@ fn action_resolution_revalidates_source_and_permission_without_executing_payload
             Priority::Normal,
             None,
             None,
-            vec![action("notes.open")],
+            vec![action("notes.archive"), action("notes.open")],
         ),
     );
     let action_id = ActionId::new("notes.open").unwrap();
+
+    assert_eq!(
+        service.activate_action(&caller("A"), id, &ActionId::new("notes.missing").unwrap()),
+        Err(NotificationError::ActionUnavailable)
+    );
+    assert_eq!(shared.0.borrow().action_provider_calls, 0);
 
     shared
         .0
@@ -935,11 +941,12 @@ fn action_resolution_revalidates_source_and_permission_without_executing_payload
     );
     shared.0.borrow_mut().action_available = ActionAvailability::Available;
     assert_eq!(
-        service
-            .activate_action(&caller("A"), id, &action_id)
-            .unwrap()
-            .availability,
-        ActionAvailability::Available
+        service.activate_action(&caller("A"), id, &action_id),
+        Ok(ActionResolution {
+            notification_id: id,
+            action_id,
+            availability: ActionAvailability::Available,
+        })
     );
     assert_eq!(shared.0.borrow().action_provider_calls, 2);
 }

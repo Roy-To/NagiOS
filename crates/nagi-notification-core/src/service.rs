@@ -1066,18 +1066,17 @@ where
         if !record.visible_at(self.clock.now()) || record.lifecycle != LifecycleState::Active {
             return Err(NotificationError::Expired);
         }
-        let source = record.source.clone();
+        let source = &record.source;
         let action = record
             .actions
             .iter()
             .find(|action| action.id() == action_id)
-            .cloned()
             .ok_or(NotificationError::ActionUnavailable)?;
-        if self.adapters.revalidate_source(caller, &source).is_err() {
+        if self.adapters.revalidate_source(caller, source).is_err() {
             self.emit(
                 &profile,
                 Some(id),
-                Some(&source),
+                Some(source),
                 NotificationEventCode::SourceUnavailable,
                 Some(NotificationReasonCode::SourceRejected),
                 1,
@@ -1089,7 +1088,7 @@ where
             .authorize(
                 caller,
                 &profile,
-                Some(&source),
+                Some(source),
                 NotificationOperation::ResolveAction,
             )
             .allowed
@@ -1097,7 +1096,7 @@ where
             self.emit(
                 &profile,
                 Some(id),
-                Some(&source),
+                Some(source),
                 NotificationEventCode::ActionDenied,
                 Some(NotificationReasonCode::PermissionDenied),
                 1,
@@ -1106,12 +1105,12 @@ where
         }
         let availability = self
             .adapters
-            .resolve_action_descriptor(&source, &action)
+            .resolve_action_descriptor(source, action)
             .map_err(|_| {
                 self.emit(
                     &profile,
                     Some(id),
-                    Some(&source),
+                    Some(source),
                     NotificationEventCode::ActionDenied,
                     Some(NotificationReasonCode::ActionUnavailable),
                     1,
@@ -1122,7 +1121,7 @@ where
             self.emit(
                 &profile,
                 Some(id),
-                Some(&source),
+                Some(source),
                 NotificationEventCode::ActionDenied,
                 Some(NotificationReasonCode::ActionUnavailable),
                 1,
@@ -1132,7 +1131,7 @@ where
         self.emit(
             &profile,
             Some(id),
-            Some(&source),
+            Some(source),
             NotificationEventCode::ActionAllowed,
             None,
             1,
