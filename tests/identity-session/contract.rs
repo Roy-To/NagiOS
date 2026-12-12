@@ -97,19 +97,25 @@ impl nagi_identity_session::caller_proof_seal::Provisioning for ProvisioningOnly
 #[derive(Clone, Default)]
 struct SharedStore(Arc<Mutex<StoreState>>);
 
+#[derive(Clone, Copy, PartialEq)]
+enum CommitFault {
+    BeforeRename,
+    DirectorySync,
+}
+
 #[derive(Default)]
 struct StoreState {
     current: Option<StoredSnapshot>,
     last_good: Option<StoredSnapshot>,
     high_water_version: Option<SnapshotVersion>,
-    fail_next_commit: bool,
+    next_commit_fault: Option<CommitFault>,
     fail_reads: bool,
     read_barrier: Option<Arc<std::sync::Barrier>>,
 }
 
 impl SharedStore {
     fn fail_next_commit(&self) {
-        self.0.lock().unwrap().fail_next_commit = true;
+        self.0.lock().unwrap().next_commit_fault = Some(CommitFault::BeforeRename);
     }
 
     fn corrupt_current(&self, bytes: Vec<u8>) {
@@ -216,8 +222,8 @@ impl IdentitySnapshotStore for SharedStore {
         }
         IdentitySnapshot::from_json(bytes).map_err(|_| SnapshotStoreError::Unavailable)?;
         let mut state = self.0.lock().unwrap();
-        if state.fail_next_commit {
-            state.fail_next_commit = false;
+        let fault = state.next_commit_fault.take();
+        if fault == Some(CommitFault::BeforeRename) {
             return Err(SnapshotStoreError::Unavailable);
         }
         if state.high_water_version != expected_version {
@@ -240,6 +246,10 @@ impl IdentitySnapshotStore for SharedStore {
             version: next_version,
         });
         state.high_water_version = Some(next_version);
+        // A renamed snapshot can already be visible when directory fsync fails.
+        if fault == Some(CommitFault::DirectorySync) {
+            return Err(SnapshotStoreError::Unavailable);
+        }
         Ok(next_version)
     }
 }
@@ -2336,6 +2346,55 @@ fn duplicate_concurrent_login_returns_one_current_session_and_end_is_idempotent(
             .unwrap(),
         EndSessionResult::AlreadyEnded
     );
+}
+
+#[test]
+fn failed_snapshot_publication_never_announces_a_committed_user() {
+    use nagi_identity_session::{IdentityEvent, IdentityEventKind, IdentityEventSink};
+
+    #[derive(Clone, Default)]
+    struct Events(Arc<Mutex<Vec<IdentityEventKind>>>);
+
+    impl IdentityEventSink for Events {
+        fn emit(&mut self, event: &IdentityEvent) -> bool {
+            self.0.lock().unwrap().push(event.kind);
+            true
+        }
+    }
+
+    for fault in [CommitFault::BeforeRename, CommitFault::DirectorySync] {
+        let store = SharedStore::default();
+        let events = Events::default();
+        let caller = TestCaller::new("snapshot-publication");
+        let mut service = IdentityService::new(
+            store.clone(),
+            TestIds::default(),
+            TestClock(Arc::new(AtomicU64::new(100))),
+            TestAuthorizer::default(),
+            TestCleaner::default(),
+            events.clone(),
+        );
+        service.recover(&caller).unwrap();
+        let previous = store.current_version().unwrap();
+        events.0.lock().unwrap().clear();
+        store.0.lock().unwrap().next_commit_fault = Some(fault);
+
+        assert_eq!(
+            service.create_local_user(&caller, metadata("User").0, metadata("Home").1),
+            Err(IdentityError::StoreUnavailable)
+        );
+        assert!(service.snapshot().users.is_empty());
+        assert_eq!(
+            *events.0.lock().unwrap(),
+            [IdentityEventKind::PersistenceCommitFailed]
+        );
+
+        let visible = store.load_current().unwrap().unwrap();
+        let snapshot = IdentitySnapshot::from_json(&visible.bytes).unwrap();
+        let published = fault == CommitFault::DirectorySync;
+        assert_eq!(snapshot.users.len(), usize::from(published));
+        assert_eq!(visible.version.get(), previous.get() + u64::from(published));
+    }
 }
 
 #[test]
