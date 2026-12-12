@@ -755,6 +755,76 @@ fn h02_table_operations_are_transactional_and_stable() {
     assert_eq!(e.document(), &before);
 }
 #[test]
+fn h06_only_the_current_style_proposal_can_define_and_format_a_paragraph() {
+    let mut e = engine();
+    let object = ObjectId(3);
+    paragraph(&mut e, object.0, "本文");
+    let old = ObjectId(4);
+    let current = ObjectId(5);
+    for (id, name, parent) in [(old, "旧案", "Title"), (current, "新案", "Quote")] {
+        edit(
+            &mut e,
+            Operation::Suggest {
+                id,
+                operations: vec![
+                    Operation::DefineStyle {
+                        name: name.into(),
+                        style: Style {
+                            parent: Some(parent.into()),
+                            formatting: Formatting::default(),
+                        },
+                    },
+                    Operation::ApplyStyle {
+                        object,
+                        style: name.into(),
+                    },
+                ],
+            },
+        );
+    }
+
+    let pending = e.document();
+    let mut reopened = Engine::open(pending.clone(), Limits::default()).unwrap();
+    let conflict = Error::Conflict {
+        expected: pending.tracked_changes[0].base,
+        actual: pending.revision,
+    };
+    assert_eq!(reopened.preview_suggestion(old), Err(conflict.clone()));
+    assert_eq!(
+        reopened.apply(
+            pending.revision,
+            &[Operation::Accept { change: old }],
+            provenance()
+        ),
+        Err(conflict)
+    );
+    let preview = reopened.preview_suggestion(current).unwrap();
+    assert_eq!(reopened.document(), pending);
+    assert_eq!(reopened.history().len(), 1);
+    assert_eq!(pending.block(object).unwrap().style, "Body");
+    assert!(!pending.styles.contains_key("旧案"));
+    assert!(!pending.styles.contains_key("新案"));
+
+    edit(&mut reopened, Operation::Accept { change: current });
+    edit(&mut reopened, Operation::Reject { change: old });
+    let finished = Engine::open(reopened.document().clone(), Limits::default()).unwrap();
+    let doc = finished.document();
+    assert_eq!(doc.tracked_changes[0].status, ReviewStatus::Rejected);
+    assert_eq!(doc.tracked_changes[1].status, ReviewStatus::Accepted);
+    assert_eq!(doc.block(object), preview.block(object));
+    assert_eq!(doc.block(object).unwrap().style, "新案");
+    assert_eq!(doc.styles, preview.styles);
+    assert_eq!(doc.effective_style("旧案"), Err(Error::InvalidStyle));
+    assert_eq!(
+        doc.effective_style("新案").unwrap(),
+        Formatting {
+            italic: Some(true),
+            ..Formatting::default()
+        }
+    );
+}
+
+#[test]
 fn h11_absent_adapters_never_claim_persistence_activity_or_restore() {
     let mut e = engine();
     paragraph(&mut e, 3, "a");
