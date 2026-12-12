@@ -567,6 +567,14 @@ impl Session {
         assert_eq!(self.app.pointer_focus.as_ref(), surface);
     }
 
+    fn retire_replaced_buffer(&mut self, window: &Window, old: wl_buffer::WlBuffer) {
+        let releases = &mut self.app.windows[window.index].releases;
+        assert_eq!(releases.as_slice(), [old.id()]);
+        // Retain capacity for the next replacement or detach.
+        releases.clear();
+        old.destroy();
+    }
+
     fn close_and_detach(&mut self, window: &Window) {
         assert!(self.app.windows[window.index].releases.is_empty());
         assert!(!self.app.windows[window.index].closed);
@@ -736,11 +744,7 @@ fn one_import_per_commit_until_the_hook_is_removed() {
         duplicate,
         Err(SurfaceBufferError::CommitHookAlreadyRegistered)
     ));
-    assert_eq!(
-        std::mem::take(&mut session.app.windows[window.index].releases),
-        [first.id()]
-    );
-    first.destroy();
+    session.retire_replaced_buffer(&window, first);
     remove_post_commit_hook(target, hook);
 
     let replacement = register().unwrap();
@@ -777,12 +781,7 @@ fn mapped_window_acknowledges_resize_before_committing_the_new_size() {
 
         let next = session.map_size(&window, size);
         assert_eq!(toplevel.current_state().size, Some(size.into()));
-        // Consume this release before checking the next replacement or detach.
-        assert_eq!(
-            std::mem::take(&mut session.app.windows[window.index].releases),
-            [buffer.id()]
-        );
-        buffer.destroy();
+        session.retire_replaced_buffer(&window, buffer);
         buffer = next;
         previous = size;
         last_serial = serial;
