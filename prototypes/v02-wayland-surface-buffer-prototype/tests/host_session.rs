@@ -362,6 +362,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
 }
 
 delegate_noop!(App: ignore wl_shm::WlShm);
+
+#[path = "host_session/shm_formats.rs"]
+mod shm_formats;
+
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
 impl Dispatch<wl_buffer::WlBuffer, usize> for App {
     fn event(
