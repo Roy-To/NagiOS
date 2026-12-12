@@ -18,6 +18,13 @@ The generated Rust and C bindings come from
 including `sdk/rust/src/generated.rs` and the C header/source, should be
 updated through the IDL generator rather than edited by hand.
 
+Run `python3 sdk/tests/check_application.py` from the repository root to
+regenerate the three binding files in a temporary directory, compare them
+byte for byte, and exercise the public C and Rust APIs on the host. The
+check uses Cargo and a C11 compiler (`CC`, default `cc`). It checks session
+and surface IDs across all three presentation classes and verifies that
+the C API leaves outputs untouched when it rejects an argument.
+
 Example from the sample:
 
 ```rust
