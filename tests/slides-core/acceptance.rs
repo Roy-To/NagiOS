@@ -995,15 +995,75 @@ fn native_rejects_unknown_enum_and_presence_tags() {
         Error::MalformedNative,
     );
     let rich = native::encode(&rich(), Limits::default()).unwrap();
-    rejects_mutant(
-        &rich,
-        |b| {
-            let source = [vec![1], le(&[1001, 5])].concat();
-            let at = find_unique(b, &source);
-            b[at + 17] = 6;
-        },
-        Error::MalformedNative,
-    );
+    let kind = source_header(&rich).end;
+    rejects_mutant(&rich, |b| b[kind] = 6, Error::MalformedNative);
+}
+
+// Resource ID, optional object ID (present), and baseline revision from reference().
+fn source_header(bytes: &[u8]) -> std::ops::Range<usize> {
+    let header = [le(&[11]), vec![1], le(&[1001, 5])].concat();
+    let start = find_unique(bytes, &header);
+    start..start + header.len()
+}
+
+#[test]
+fn native_source_kinds_use_the_v1_tags() {
+    let limits = Limits::default();
+    let bytes = native::encode(&rich(), limits).unwrap();
+    let at = source_header(&bytes).end;
+    assert_eq!(bytes[at], 0);
+    for (tag, kind) in [
+        (0, SourceKind::SheetsChart),
+        (1, SourceKind::SheetsTable),
+        (2, SourceKind::Writer),
+        (3, SourceKind::Notes),
+        (4, SourceKind::Albert),
+        (5, SourceKind::Other),
+    ] {
+        let mut input = bytes.clone();
+        input[at] = tag;
+        let reopened = native::decode(&input, limits).unwrap();
+        assert_eq!(
+            reopened.slides()[0].objects[0].source,
+            Some(SourceReference {
+                kind,
+                ..reference()
+            })
+        );
+        assert_eq!(native::encode(&reopened, limits).unwrap(), input);
+    }
+}
+
+#[test]
+fn native_source_rejects_invalid_metadata() {
+    let bytes = native::encode(&rich(), Limits::default()).unwrap();
+    let resource = source_header(&bytes).start;
+    let object = resource + 8 + 1;
+    let revision = object + 8;
+    for invalid in [0, u64::MAX] {
+        for (at, error) in [
+            (resource, Error::InvalidId),
+            (object, Error::InvalidId),
+            (revision, Error::InvalidRevision),
+        ] {
+            rejects_mutant(
+                &bytes,
+                |b| b[at..at + 8].copy_from_slice(&invalid.to_le_bytes()),
+                error,
+            );
+        }
+    }
+    let locator = find_unique(&bytes, &wire_text("sheet:売上!A1"));
+    for at in [object - 1, locator - 1] {
+        rejects_mutant(&bytes, |b| b[at] = 2, Error::MalformedNative);
+    }
+    // Replace ASCII so the strings remain valid UTF-8 but contain a NUL.
+    for at in [
+        find_unique(&bytes, b"Sales"),
+        find_unique(&bytes, b"sheet:"),
+    ] {
+        rejects_mutant(&bytes, |b| b[at] = 0, Error::InvalidText);
+    }
 }
 
 #[test]
