@@ -1723,6 +1723,10 @@ mod tests {
         fn setup() -> (Service, Rc<State>, CapabilityId, ModelId) {
             let (_unused, models, _a, cap) = fixture();
             let id = models.manifests[0].model_id.clone();
+            let (service, state) = setup_with_models(models);
+            (service, state, cap, id)
+        }
+        fn setup_with_models(models: Models) -> (Service, Rc<State>) {
             let backend = Backend {
                 inner: FakeModelBackend::for_manifest(&models.manifests[0]),
                 fail_load: Rc::new(Cell::new(false)),
@@ -1771,7 +1775,7 @@ mod tests {
                 },
             )
             .unwrap();
-            (service, state, cap, id)
+            (service, state)
         }
         fn selected(service: &mut Service, cap: &CapabilityId, id: &ModelId) {
             service
@@ -1814,6 +1818,60 @@ mod tests {
             assert_eq!(service.backend().inner.infer_count, 2);
             assert_eq!(service.backend().peak, 1);
             assert_eq!(service.backend().live.get(), 1);
+        }
+        #[test]
+        fn a_request_between_failed_and_successful_provider_replacement_has_no_resident() {
+            let (_unused, mut models, _authority, cap) = fixture();
+            let old = models.manifests[0].model_id.clone();
+            let old_provider = models.manifests[0].provider.provider_id.clone();
+            let new = models.manifests[1].model_id.clone();
+            let new_provider = crate::ProviderId::new("synthetic.replacement").unwrap();
+            models.manifests[1].provider.provider_id = new_provider.clone();
+            let (mut service, state) = setup_with_models(models);
+            selected(&mut service, &cap, &old);
+            let old_response = service
+                .generate(1, &1, &generation(&cap, 1), &NeverCancel)
+                .unwrap();
+            assert_eq!(old_response.model_id, old);
+            assert_eq!(old_response.provider_id, old_provider);
+
+            service.backend().fail_load.set(true);
+            assert_eq!(
+                service.select(
+                    InstalledSelectionMode::Manual(&new),
+                    &request(&cap),
+                    &1,
+                    &NeverCancel
+                ),
+                Err(InstalledSelectionError::Runtime(RuntimeError::LoadFailed))
+            );
+            assert!(service.model_id().is_none());
+            assert_eq!(service.backend().live.get(), 0);
+            assert_eq!(service.backend().inner.unload_count, 1);
+            state.epoch.set(2);
+            assert_eq!(
+                service
+                    .generate(2, &1, &generation(&cap, 2), &NeverCancel)
+                    .err(),
+                Some(InstalledSelectionError::Unavailable)
+            );
+            assert_eq!(service.backend().inner.load_count, 1);
+            assert_eq!(service.backend().inner.infer_count, 1);
+
+            selected(&mut service, &cap, &new);
+            state.epoch.set(3);
+            let new_response = service
+                .generate(3, &1, &generation(&cap, 3), &NeverCancel)
+                .unwrap();
+            assert_eq!(new_response.model_id, new);
+            assert_eq!(new_response.provider_id, new_provider);
+            assert_eq!(service.backend().inner.load_count, 2);
+            assert_eq!(service.backend().inner.infer_count, 2);
+            assert_eq!(service.backend().peak, 1);
+            assert_eq!(service.backend().live.get(), 1);
+            service.unload().unwrap();
+            assert_eq!(service.backend().live.get(), 0);
+            assert_eq!(service.backend().inner.unload_count, 2);
         }
         #[test]
         fn old_epoch_receipt_and_live_session_fail_without_inference() {
