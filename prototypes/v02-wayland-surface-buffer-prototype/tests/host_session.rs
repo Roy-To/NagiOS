@@ -48,6 +48,9 @@ use wayland_client::{
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
+#[path = "host_session/pending.rs"]
+mod pending;
+
 #[derive(Default)]
 struct Peer(CompositorClientState);
 impl ClientData for Peer {}
@@ -506,6 +509,18 @@ impl Session {
     fn map_pixels(
         &mut self,
         window: &Window,
+        size: (i32, i32),
+        pixels: [u32; 4],
+    ) -> wl_buffer::WlBuffer {
+        let buffer = self.attach_pixels(window, size, pixels);
+        window.surface.commit();
+        self.exchange();
+        buffer
+    }
+
+    fn attach_pixels(
+        &self,
+        window: &Window,
         (width, height): (i32, i32),
         pixels: [u32; 4],
     ) -> wl_buffer::WlBuffer {
@@ -533,8 +548,6 @@ impl Session {
         pool.destroy();
         surface.attach(Some(&buffer), 0, 0);
         surface.damage(0, 0, width, height);
-        surface.commit();
-        self.exchange();
         buffer
     }
 
