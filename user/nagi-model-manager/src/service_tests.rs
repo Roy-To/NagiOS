@@ -396,6 +396,43 @@ fn pre_cancelled_request_does_not_load_and_hashing_can_be_cancelled() {
 }
 
 #[test]
+fn pre_cancelled_request_preserves_the_ready_resident_session() {
+    let mut service = service();
+    let cap = capability();
+    let first = service.generate(&request(&cap), &NeverCancel).unwrap();
+    assert_eq!(first.request_id, 1);
+
+    let cancelled_request = ModelRequest {
+        request_id: 2,
+        input: "cancelled before inference",
+        ..request(&cap)
+    };
+    assert_eq!(
+        service.generate(&cancelled_request, &Cell::new(true)),
+        Err(RuntimeError::Cancelled.into())
+    );
+    assert_eq!(service.state(), LifecycleState::Ready);
+    assert_eq!(service.artifacts.opens.get(), 1);
+    assert_eq!(service.backend().fake.load_count, 1);
+    assert_eq!(service.backend().fake.infer_count, 1);
+    assert_eq!(service.backend().fake.unload_count, 0);
+    assert_eq!(service.resource_report().loaded_model_sessions, 1);
+
+    let next = ModelRequest {
+        request_id: 3,
+        input: "next independent request",
+        ..request(&cap)
+    };
+    let response = service.generate(&next, &NeverCancel).unwrap();
+    assert_eq!(response.request_id, 3);
+    assert!(response.text.ends_with("next independent request"));
+    assert_eq!(service.artifacts.opens.get(), 1);
+    assert_eq!(service.backend().fake.load_count, 1);
+    assert_eq!(service.backend().fake.infer_count, 2);
+    assert_eq!(service.backend().fake.unload_count, 0);
+}
+
+#[test]
 fn deadline_covers_hashing_and_does_not_use_a_host_clock() {
     let cap = capability();
     let mut service = fixture(vec![1; 20000]);
