@@ -125,6 +125,7 @@ struct FixtureVectorIndex {
     dimensions: Option<usize>,
     permitted_seen: RefCell<Vec<ObjectId>>,
     ignore_allowlist: bool,
+    before_return: Option<alloc::boxed::Box<dyn Fn()>>,
 }
 
 impl VectorIndex for FixtureVectorIndex {
@@ -193,6 +194,9 @@ impl VectorIndex for FixtureVectorIndex {
         });
         if !self.ignore_allowlist {
             matches.truncate(limit);
+        }
+        if let Some(before_return) = &self.before_return {
+            before_return();
         }
         Ok(matches)
     }
@@ -1468,4 +1472,59 @@ fn semantic_search_passes_only_visible_ids_and_filters_untrusted_index_results()
         service.semantic_search(access(), "  ", &provider, &index, 10),
         Err(SemanticError::EmptyText)
     );
+}
+
+#[test]
+fn semantic_search_rechecks_visibility_after_the_index_ranks_matches() {
+    use alloc::{boxed::Box, rc::Rc};
+    use core::cell::Cell;
+
+    struct Visibility(Rc<Cell<Option<ObjectId>>>);
+    impl VisibilityFilter for Visibility {
+        fn can_read_object(&self, _: AccessContext, record: &MetadataRecord) -> bool {
+            self.0.get() != Some(record.object_id)
+        }
+        fn can_read_workspace(&self, _: AccessContext, _: &Workspace) -> bool {
+            false
+        }
+    }
+
+    let denied = Rc::new(Cell::new(None));
+    let mut service =
+        SearchService::open(MemoryBackend::default(), Visibility(denied.clone())).unwrap();
+    let first = public_record(1, "top match");
+    let second = public_record(2, "other match");
+    service.upsert_record(first.clone()).unwrap();
+    service.upsert_record(second.clone()).unwrap();
+    let candidate = |object_id, similarity| VectorMatch {
+        object_id,
+        chunk_ordinal: 0,
+        start_byte: 0,
+        end_byte: 4,
+        similarity,
+    };
+    let revoked = first.object_id;
+    let policy = denied.clone();
+    let mut index = FixtureVectorIndex {
+        entries: vec![candidate(revoked, 0.99), candidate(second.object_id, 0.75)],
+        before_return: Some(Box::new(move || policy.set(Some(revoked)))),
+        ..FixtureVectorIndex::default()
+    };
+    let search = |index: &FixtureVectorIndex| {
+        service
+            .semantic_search(access(), "match", &FixedEmbeddingProvider, index, 2)
+            .unwrap()
+    };
+    let hits = search(&index);
+    assert_eq!(*index.permitted_seen.borrow(), [revoked, second.object_id]);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].record, second);
+    assert_eq!(hits[0].similarity, 0.75);
+
+    index.before_return = None;
+    denied.set(None);
+    let restored = search(&index);
+    assert_eq!(restored.len(), 2);
+    assert_eq!(restored[0].record, first);
+    assert_eq!(restored[1].record, second);
 }
