@@ -1,5 +1,5 @@
 use crate::{Actor, ObjectId, RevisionId};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Temporary document-role adapter over canonical ObjectId, matching Notes'
 /// logical identity. A future platform DocumentId migration preserves the u64.
@@ -409,7 +409,13 @@ impl Document {
         for id in &self.issued_ids {
             valid_id(ObjectId(*id))?;
         }
-        let mut ids = BTreeSet::new();
+        // Reserve for live IDs, not for deleted objects in issued_ids.
+        let live = 1
+            + self.sections.len()
+            + self.sections.iter().map(|s| s.blocks.len()).sum::<usize>()
+            + self.comments.len()
+            + self.tracked_changes.len();
+        let mut ids = HashSet::with_capacity(live.min(self.issued_ids.len()));
         let mut bytes = self
             .metadata
             .title
