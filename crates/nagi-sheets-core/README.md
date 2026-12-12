@@ -11,6 +11,20 @@ cargo clippy --manifest-path crates/nagi-sheets-core/Cargo.toml --all-targets --
 cargo run --manifest-path crates/nagi-sheets-core/Cargo.toml --example measure --release --locked --offline
 ```
 
+### Measuring 10,000 recalculated formulas
+
+Append `-- --recalc-only` to the release example command to skip sparse insertion.
+Both cases update A1 and recalculate A2:A10001. Each formula adds one to the
+previous row in `chain` or to A1 in `fanout`. The input is an extra cell.
+After three warmups, the example reports the median and nearest-rank p95 of
+31 different input updates. The timer covers `set_value` through delivery of
+the change event. Construction, parsing and result checks are outside it.
+Each update checks success, exact evaluation order and the final value. An
+unrelated B1 edit must evaluate zero formulas. Timings are host observations
+and have no pass threshold.
+
+### Workbook and calculation rules
+
 Workbook and sheet ObjectIds are caller-supplied identities, never paths or
 permissions. Sheet names are exact, case-sensitive UTF-8 display names. SheetId
 is opaque; the workbook checks uniqueness and retains deleted IDs. There are at
