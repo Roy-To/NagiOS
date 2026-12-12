@@ -20,6 +20,42 @@ fn eval(w: &mut Workbook, s: SheetId, formula: &str) -> CellValue {
     value(w, s, "Z100")
 }
 #[test]
+fn escaped_quotes_keep_reference_like_text_out_of_the_dependency_graph() {
+    let (mut w, sheet, _) = fixture();
+    let input = key(sheet, "C1");
+    let output = key(sheet, "B1");
+    // Both the quoted cell and the range would introduce a cycle if bound.
+    let formula = r#"=CONCAT("表 ""B1"",A1:B2=",C1)"#;
+    w.set_value(input, CellValue::Number(7.)).unwrap();
+    w.set_formula(output, formula).unwrap();
+    assert_eq!(
+        value(&w, sheet, "B1"),
+        CellValue::Text("表 \"B1\",A1:B2=7".into())
+    );
+
+    let mut loaded = Workbook::load(w.snapshot()).unwrap();
+    // A doubled quote at the end of the text cannot close the string.
+    assert_eq!(
+        loaded.set_formula(output, r#"=CONCAT("A1"",B1)"#),
+        Err(CellError::InvalidSyntax)
+    );
+    assert_eq!(
+        loaded.cell(output).unwrap().input(),
+        &CellInput::Formula(formula.into())
+    );
+    assert!(loaded.dependencies(output).eq([input]));
+    let unrelated = loaded
+        .set_value(key(sheet, "A1"), CellValue::Number(9.))
+        .unwrap();
+    assert!(unrelated.recalculation.evaluated.is_empty());
+    let changed = loaded.set_value(input, CellValue::Number(8.)).unwrap();
+    assert_eq!(changed.recalculation.evaluated, vec![output]);
+    assert_eq!(
+        value(&loaded, sheet, "B1"),
+        CellValue::Text("表 \"B1\",A1:B2=8".into())
+    );
+}
+#[test]
 fn sheets_h01_identity_and_rename() {
     let (mut w, a, b) = fixture();
     w.set_value(key(a, "A1"), CellValue::Number(1.)).unwrap();
