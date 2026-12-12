@@ -326,6 +326,45 @@ fn low_resource_budget_unloads_and_prevents_reload_until_resources_recover() {
 }
 
 #[test]
+fn storage_budget_admits_a_request_at_the_exact_manifest_minimum() {
+    let mut service = service();
+    let cap = capability();
+    let minimum = service.model.manifest().resources.minimum_storage_bytes;
+    let exact_budget = ResourceBudget {
+        available_storage_bytes: minimum,
+        ..budget()
+    };
+    let below_minimum = ResourceBudget {
+        available_storage_bytes: minimum.checked_sub(1).unwrap(),
+        ..exact_budget
+    };
+
+    service.set_resource_budget(below_minimum).unwrap();
+    assert_eq!(
+        service.generate(&request(&cap), &NeverCancel),
+        Err(ModelServiceError::ResourceLimit)
+    );
+    assert_eq!(service.artifacts.opens.get(), 0);
+    assert_eq!(service.backend().fake.load_count, 0);
+    assert_eq!(service.backend().fake.infer_count, 0);
+
+    service.set_resource_budget(exact_budget).unwrap();
+    service.generate(&request(&cap), &NeverCancel).unwrap();
+    assert_eq!(service.resource_report().loaded_model_sessions, 1);
+
+    service.set_resource_budget(below_minimum).unwrap();
+    assert_eq!(service.resource_report().loaded_model_sessions, 0);
+    assert_eq!(
+        service.generate(&request(&cap), &NeverCancel),
+        Err(ModelServiceError::ResourceLimit)
+    );
+    assert_eq!(service.artifacts.opens.get(), 1);
+    assert_eq!(service.backend().fake.load_count, 1);
+    assert_eq!(service.backend().fake.infer_count, 1);
+    assert_eq!(service.backend().fake.unload_count, 1);
+}
+
+#[test]
 fn invalid_input_and_limits_are_rejected_before_artifact_io() {
     let mut service = service();
     let cap = capability();
