@@ -45,6 +45,9 @@ pub(super) struct Clipboard {
     cancelled: Vec<wl_data_source::WlDataSource>,
 }
 
+#[path = "clipboard/source_destroy.rs"]
+mod source_destroy;
+
 delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
 
 impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
