@@ -135,8 +135,8 @@ delegate_xdg_shell!(Host);
 
 #[derive(Default)]
 struct WindowEvents {
-    size: Option<(i32, i32)>,
-    acked: Option<Serial>,
+    pending_size: Option<(i32, i32)>,
+    acked: Option<(Serial, (i32, i32))>,
     closed: bool,
     releases: usize,
 }
@@ -204,9 +204,9 @@ impl Dispatch<xdg_surface::XdgSurface, usize> for App {
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
             let events = &mut app.windows[index];
-            assert_eq!(events.size, Some((2, 2)));
+            let size = events.pending_size.take().expect("missing toplevel size");
             surface.ack_configure(serial);
-            assert!(events.acked.replace(serial.into()).is_none());
+            assert!(events.acked.replace((serial.into(), size)).is_none());
         }
     }
 }
@@ -221,7 +221,10 @@ impl Dispatch<xdg_toplevel::XdgToplevel, usize> for App {
     ) {
         match event {
             xdg_toplevel::Event::Configure { width, height, .. } => {
-                assert!(app.windows[index].size.replace((width, height)).is_none());
+                assert!(app.windows[index]
+                    .pending_size
+                    .replace((width, height))
+                    .is_none());
             }
             xdg_toplevel::Event::Close => {
                 assert!(!app.windows[index].closed);
@@ -323,6 +326,7 @@ impl Dispatch<wl_buffer::WlBuffer, usize> for App {
 
 struct Window {
     index: usize,
+    initial_serial: Serial,
     surface: wl_surface::WlSurface,
     role: xdg_surface::XdgSurface,
     toplevel: xdg_toplevel::XdgToplevel,
@@ -412,7 +416,8 @@ impl Session {
         let toplevel = role.get_toplevel(&q, index);
         surface.commit();
         self.exchange();
-        let serial = self.app.windows[index].acked.unwrap();
+        let (serial, size) = self.app.windows[index].acked.take().unwrap();
+        assert_eq!(size, (2, 2));
         assert!(self.host.ack.is_none());
         self.exchange();
         let (target, ack) = self.host.ack.take().unwrap();
@@ -422,6 +427,7 @@ impl Session {
         assert!(!self.app.windows[index].closed);
         Window {
             index,
+            initial_serial: serial,
             surface,
             role,
             toplevel,
@@ -430,22 +436,35 @@ impl Session {
     }
 
     fn map(&mut self, window: &Window) -> wl_buffer::WlBuffer {
+        self.map_size(window, (2, 2))
+    }
+
+    fn map_size(&mut self, window: &Window, (width, height): (i32, i32)) -> wl_buffer::WlBuffer {
         let q = self.queue.handle();
         let surface = &window.surface;
         let mut file = tempfile::tempfile().unwrap();
-        for pixel in [0xff112233u32, 0xff445566, 0xff778899, 0xffaabbcc] {
+        let pixels = [0xff112233u32, 0xff445566, 0xff778899, 0xffaabbcc];
+        for pixel in pixels.into_iter().cycle().take((width * height) as usize) {
             file.write_all(&pixel.to_ne_bytes()).unwrap();
         }
-        let pool = self
-            .app
-            .shm
-            .as_ref()
-            .unwrap()
-            .create_pool(file.as_fd(), 16, &q, ());
-        let buffer = pool.create_buffer(0, 2, 2, 8, wl_shm::Format::Argb8888, &q, window.index);
+        let pool =
+            self.app
+                .shm
+                .as_ref()
+                .unwrap()
+                .create_pool(file.as_fd(), width * height * 4, &q, ());
+        let buffer = pool.create_buffer(
+            0,
+            width,
+            height,
+            width * 4,
+            wl_shm::Format::Argb8888,
+            &q,
+            window.index,
+        );
         pool.destroy();
         surface.attach(Some(&buffer), 0, 0);
-        surface.damage(0, 0, 2, 2);
+        surface.damage(0, 0, width, height);
         surface.commit();
         self.exchange();
         buffer
@@ -481,6 +500,7 @@ impl Session {
     }
 
     fn close_and_detach(&mut self, window: &Window) {
+        assert_eq!(self.app.windows[window.index].releases, 0);
         assert!(!self.app.windows[window.index].closed);
         self.host.window(&window.target).send_close();
         self.exchange();
@@ -577,6 +597,47 @@ fn host_window_lifecycle() {
     slot.lock().unwrap().revoke().unwrap();
     session.destroy(window, buffer);
     assert!(session.host.shell.toplevel_surfaces().is_empty());
+}
+
+#[test]
+fn mapped_window_acknowledges_resize_before_committing_the_new_size() {
+    let mut session = connect();
+    let window = session.open();
+    let mut buffer = session.map(&window);
+    let mut previous = (2, 2);
+    let mut last_serial = window.initial_serial;
+    for size in [(3, 2), (2, 2)] {
+        let toplevel = session.host.window(&window.target).clone();
+        assert_eq!(toplevel.current_state().size, Some(previous.into()));
+        toplevel.with_pending_state(|state| state.size = Some(size.into()));
+        let serial = toplevel.send_configure();
+        assert_ne!(serial, last_serial);
+        session.exchange();
+        let events = &mut session.app.windows[window.index];
+        assert_eq!(events.acked.take(), Some((serial, size)));
+        assert_eq!(events.releases, 0);
+        assert!(session.host.ack.is_none());
+        session.exchange();
+        assert_eq!(
+            session.host.ack.take(),
+            Some((window.target.clone(), serial))
+        );
+        assert_eq!(toplevel.current_state().size, Some(previous.into()));
+
+        let next = session.map_size(&window, size);
+        assert_eq!(toplevel.current_state().size, Some(size.into()));
+        // Consume this release before checking the next replacement or detach.
+        assert_eq!(
+            std::mem::take(&mut session.app.windows[window.index].releases),
+            1
+        );
+        buffer.destroy();
+        buffer = next;
+        previous = size;
+        last_serial = serial;
+    }
+    session.close_and_detach(&window);
+    session.destroy(window, buffer);
 }
 
 #[test]
