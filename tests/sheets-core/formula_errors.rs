@@ -1,5 +1,5 @@
 use super::{eval, fixture, key, value};
-use nagi_sheets_core::{CellError, CellValue, Workbook, MAX_TEXT_BYTES};
+use nagi_sheets_core::{CellError, CellInput, CellValue, Workbook, MAX_TEXT_BYTES};
 
 #[test]
 fn formula_tokens_preserve_diagnostic_identifiers() {
@@ -187,4 +187,52 @@ fn range_errors_and_iferror_recover_after_snapshot_reload() {
             &CellValue::Number(expected)
         );
     }
+}
+
+#[test]
+fn ten_thousand_dependents_report_only_unhandled_errors_then_recover() {
+    let (mut book, sheet, _) = fixture();
+    let divisor = key(sheet, "A1");
+    book.set_value(divisor, CellValue::Number(1.)).unwrap();
+    // This independent error must never appear in the divisor's change events.
+    book.set_formula(key(sheet, "D1"), "=1/0").unwrap();
+    let mut formulas = Vec::new();
+    let mut affected = Vec::new();
+    let mut errors = Vec::new();
+    for row in 1..=5_000 {
+        let raw = key(sheet, &format!("B{row}"));
+        let handled = key(sheet, &format!("C{row}"));
+        formulas.push((raw, CellInput::Formula(format!("={row}/$A$1"))));
+        formulas.push((handled, CellInput::Formula(format!("=IFERROR(B{row},-1)"))));
+        affected.extend([raw, handled]);
+        errors.push((raw, CellError::DivByZero));
+    }
+    assert!(book.set_values(formulas).unwrap().is_successful());
+
+    let failed = book.set_value(divisor, CellValue::Number(0.)).unwrap();
+    assert_eq!(failed.recalculation.evaluated, affected);
+    assert_eq!(failed.recalculation.errors, errors);
+    for pair in affected.chunks_exact(2) {
+        assert_eq!(
+            book.get_cell(pair[0]).unwrap(),
+            &CellValue::Error(CellError::DivByZero)
+        );
+        assert_eq!(book.get_cell(pair[1]).unwrap(), &CellValue::Number(-1.));
+    }
+
+    let repaired = book.set_value(divisor, CellValue::Number(2.)).unwrap();
+    assert!(repaired.is_successful());
+    assert_eq!(repaired.recalculation.evaluated, affected);
+    for cell in affected {
+        let expected = f64::from(cell.address.row()) / 2.;
+        assert_eq!(
+            book.get_cell(cell).unwrap(),
+            &CellValue::Number(expected),
+            "{cell:?}"
+        );
+    }
+    assert_eq!(
+        value(&book, sheet, "D1"),
+        CellValue::Error(CellError::DivByZero)
+    );
 }
