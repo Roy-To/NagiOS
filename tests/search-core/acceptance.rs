@@ -863,6 +863,52 @@ fn corrupt_ledger_snapshots_are_rejected() {
 }
 
 #[test]
+fn full_ledger_rejects_new_ids_but_allows_owned_tombstone_revival() {
+    use nagi_search_core::MAX_LEDGER_ENTRIES;
+
+    let fx = Fixture::new();
+    // Fill all but one slot in a single v1 snapshot. Persisting the entire
+    // ledger after each individual insertion would make setup quadratic.
+    let mut bytes = fx.ledger.snapshot().unwrap();
+    bytes.truncate(bytes.len() - 4 - 8); // Drop the empty entry count and checksum.
+    let limit = MAX_LEDGER_ENTRIES as u64;
+    bytes.extend_from_slice(&((limit - 1) as u32).to_le_bytes());
+    for id in 1..limit {
+        bytes.extend_from_slice(&id.to_le_bytes());
+        bytes.extend_from_slice(&FILES.0.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes()); // Revision
+        bytes.push(1); // Removed
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // Unused tombstone fingerprint
+    }
+    bytes.extend_from_slice(&fnv1a(&bytes).to_le_bytes());
+    fx.ledger.set_snapshot(Some(bytes));
+
+    let mut core = fx.reopen().unwrap();
+    assert_eq!(
+        core.upsert(NOTES, rev(1), record(limit, "Last slot")),
+        Ok(IngestOutcome::Applied)
+    );
+    let metadata_writes = fx.metadata.writes();
+    let ledger_writes = fx.ledger.writes();
+    assert_eq!(
+        core.upsert(NOTES, rev(1), record(limit + 1, "Overflow")),
+        Err(SearchCoreError::LedgerCapacity)
+    );
+    assert!(!core.ledger_dirty());
+    assert_eq!(fx.metadata.writes(), metadata_writes);
+    assert_eq!(fx.ledger.writes(), ledger_writes);
+
+    assert_eq!(
+        core.upsert(FILES, rev(2), record(1, "Revived")),
+        Ok(IngestOutcome::Applied)
+    );
+    let reopened = fx.reopen().unwrap();
+    assert_eq!(reopened.revision(NOTES, ObjectId(limit + 1)), None);
+    assert_eq!(ids(&search(&reopened, text("last"))), [limit]);
+    assert_eq!(ids(&search(&reopened, text("revived"))), [1]);
+}
+
+#[test]
 fn ledger_persist_failure_is_reported_truthfully_and_recoverable() {
     let mut fx = Fixture::new();
     fx.ledger.set_fail_writes(true);
