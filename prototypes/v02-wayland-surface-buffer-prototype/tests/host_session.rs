@@ -938,6 +938,58 @@ fn keyboard_focus_transfers_held_keys_on_enter_without_replaying_the_press() {
 }
 
 #[test]
+fn destroying_surface_releases_only_the_current_buffer_after_replacement() {
+    let mut session = connect();
+    let window = session.open();
+    let owner = SurfaceOwnerBinding::new("session-host-fixture", 41, 7, 3, 5).unwrap();
+    let slot = attach_to_wl_surface(&window.target, owner.clone(), 2, 2).unwrap();
+    let hook =
+        register_wl_surface_commit_hook::<Host, _>(&window.target, owner.clone(), |result| {
+            assert_eq!(result.unwrap(), SurfaceCommitOutcome::Imported);
+        })
+        .unwrap();
+
+    // Keep both client objects alive so a duplicate release remains observable.
+    let old = session.map(&window);
+    assert!(session.app.windows[window.index].releases.is_empty());
+    let current = session.map_pixels(&window, (2, 2), [0xff123456; 4]);
+    assert_eq!(session.app.windows[window.index].releases, [old.id()]);
+    let snapshots = {
+        let slot = slot.lock().unwrap();
+        [
+            Arc::downgrade(&slot.front_buffer().unwrap().pixels),
+            Arc::downgrade(&slot.back_buffer().unwrap().pixels),
+        ]
+    };
+
+    // Neither revocation nor retiring the xdg role destroys the wl_surface.
+    remove_post_commit_hook(&window.target, hook);
+    slot.lock().unwrap().revoke().unwrap();
+    window.toplevel.destroy();
+    window.role.destroy();
+    session.exchange();
+    assert_eq!(session.host.destroyed.take().as_ref(), Some(&window.target));
+    assert!(window.target.is_alive());
+    assert_eq!(session.app.windows[window.index].releases, [old.id()]);
+
+    window.surface.destroy(); // No NULL attach or intervening commit.
+    session.exchange();
+    assert!(!window.target.is_alive());
+    assert_eq!(
+        session.app.windows[window.index].releases,
+        [old.id(), current.id()]
+    );
+
+    // The copied frames have a separate lifetime from the Wayland buffers.
+    assert!(snapshots.iter().all(|pixels| pixels.upgrade().is_some()));
+    slot.lock().unwrap().confirm_exact_reap(&owner).unwrap();
+    assert!(snapshots.iter().all(|pixels| pixels.upgrade().is_none()));
+    old.destroy();
+    current.destroy();
+    session.exchange();
+}
+
+#[test]
 fn same_client_reopens_after_destroying_its_last_window() {
     let mut session = connect();
     for (serial, detach) in [(1, true), (5, true), (9, false)] {
