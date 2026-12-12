@@ -161,6 +161,7 @@ impl Formula {
     fn call(&self, f: FunctionId, args: &[usize], book: &Workbook) -> Result<CellValue, CellError> {
         use FunctionId::*;
         let valid = match f {
+            Today | Now => args.is_empty(),
             If => args.len() == 3,
             IfError | Round | RoundUp | RoundDown | Left | Right => args.len() == 2,
             Ifs => true,
@@ -182,6 +183,10 @@ impl Formula {
                 Err(_) => self.scalar(args[1], book),
             },
             Not => Ok(CellValue::Boolean(!boolean(self.scalar(args[0], book)?)?)),
+            Now => Ok(CellValue::DateTime(book.clock_millis()?)),
+            Today => i32::try_from(functions::dates::utc_day(book.clock_millis()?))
+                .map(CellValue::Date)
+                .map_err(|_| CellError::NumericError),
             Date => functions::dates::date(
                 self.scalar(args[0], book)?,
                 self.scalar(args[1], book)?,

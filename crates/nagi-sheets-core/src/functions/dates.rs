@@ -3,6 +3,10 @@ use crate::{CellError, CellValue};
 const MILLIS_PER_DAY: i64 = 86_400_000;
 const DAYS_TO_UNIX_EPOCH: i64 = 719_162;
 
+pub(crate) fn utc_day(millis: i64) -> i64 {
+    millis.div_euclid(MILLIS_PER_DAY)
+}
+
 fn month_lengths(year: i64) -> [i64; 12] {
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     [
@@ -51,7 +55,7 @@ pub(crate) fn date(
 pub(crate) fn parts(value: CellValue) -> Result<(i64, i64, i64), CellError> {
     let unix_days = match value {
         CellValue::Date(days) => i64::from(days),
-        CellValue::DateTime(millis) => millis.div_euclid(MILLIS_PER_DAY),
+        CellValue::DateTime(millis) => utc_day(millis),
         _ => return Err(CellError::ValueError),
     };
 

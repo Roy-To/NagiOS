@@ -77,6 +77,9 @@ pub struct Workbook {
     dependents: BTreeMap<CellKey, BTreeSet<CellKey>>,
     edge_count: usize,
     cycle_blocked: BTreeSet<CellKey>,
+    clock_millis: Option<i64>,
+    now_cells: BTreeSet<CellKey>,
+    today_cells: BTreeSet<CellKey>,
 }
 impl ChangeEvent {
     /// False when a committed formula produced an error; never claims formula success.
@@ -97,7 +100,27 @@ impl Workbook {
             dependents: BTreeMap::new(),
             edge_count: 0,
             cycle_blocked: BTreeSet::new(),
+            clock_millis: None,
+            now_cells: BTreeSet::new(),
+            today_cells: BTreeSet::new(),
         }
+    }
+    /// Sample the caller's UTC clock once, in Unix milliseconds. None clears
+    /// the sample. New and restored workbooks start without a clock sample.
+    pub fn refresh_clock(&mut self, clock: impl FnOnce() -> Option<i64>) -> Recalculation {
+        let next = clock();
+        if next == self.clock_millis {
+            return Recalculation::default();
+        }
+        let mut roots: Vec<_> = self.now_cells.iter().copied().collect();
+        if next.map(functions::dates::utc_day) != self.clock_millis.map(functions::dates::utc_day) {
+            roots.extend(self.today_cells.iter().copied());
+        }
+        self.clock_millis = next;
+        self.recalculate(&roots)
+    }
+    pub(crate) fn clock_millis(&self) -> Result<i64, CellError> {
+        self.clock_millis.ok_or(CellError::NotAvailable)
     }
     pub const fn id(&self) -> ObjectId {
         self.id
@@ -223,7 +246,25 @@ impl Workbook {
         }
         Ok((Formula { ast, bindings }, refs))
     }
+    fn insert_cell(&mut self, key: CellKey, cell: Cell) {
+        if let Some(formula) = &cell.formula {
+            for node in &formula.ast.nodes {
+                match node {
+                    Expr::Call(FunctionId::Now, _) => {
+                        self.now_cells.insert(key);
+                    }
+                    Expr::Call(FunctionId::Today, _) => {
+                        self.today_cells.insert(key);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.cells.insert(key, cell);
+    }
     fn remove_edges(&mut self, key: CellKey) {
+        self.now_cells.remove(&key);
+        self.today_cells.remove(&key);
         if let Some(refs) = self.dependencies.remove(&key) {
             self.edge_count -= refs.len();
             for r in refs {
@@ -304,7 +345,7 @@ impl Workbook {
             if empty {
                 self.cells.remove(&key);
             } else {
-                self.cells.insert(key, cell);
+                self.insert_cell(key, cell);
             }
             if !refs.is_empty() {
                 for r in &refs {
@@ -615,7 +656,7 @@ impl Workbook {
                     return Err(CellError::LimitExceeded);
                 }
                 if input != CellInput::Value(CellValue::Empty) {
-                    book.cells.insert(
+                    book.insert_cell(
                         key,
                         Cell {
                             input,
