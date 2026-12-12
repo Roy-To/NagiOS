@@ -737,6 +737,33 @@ mod tests {
     }
 
     #[test]
+    fn mixed_integer_bounds_are_inclusive_and_preserve_unit_precision() {
+        // Both out-of-range neighbors are still representable JSON integers.
+        // In f64 each bound and its neighbor would compare equal.
+        let low = i128::from(i64::MIN) + 1;
+        let high = i128::from(i64::MAX) + 1;
+        let parse_range = |min, max| {
+            let json = format!(r#"{{"type":"integer","minimum":{min},"maximum":{max}}}"#);
+            StructuredOutputSchema::parse_json(json.as_bytes())
+        };
+        let schema = parse_range(low, high).unwrap();
+        for value in [low, 0, high] {
+            assert_eq!(schema.validate_json(format!("{value}").as_bytes()), Ok(()));
+        }
+        for value in [low - 1, high + 1] {
+            assert_eq!(
+                schema.validate_json(format!("{value}").as_bytes()),
+                Err(StructuredOutputError::OutputRejected),
+                "accepted {value}"
+            );
+        }
+        assert_eq!(
+            parse_range(high, low),
+            Err(StructuredOutputError::InvalidSchema)
+        );
+    }
+
+    #[test]
     fn rejects_duplicate_keys_in_schema_and_generated_json() {
         assert_eq!(
             StructuredOutputSchema::parse_json(br#"{"type":"object","type":"string"}"#),
