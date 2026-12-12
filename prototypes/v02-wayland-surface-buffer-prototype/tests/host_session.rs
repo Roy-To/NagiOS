@@ -202,7 +202,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                 "wl_data_device_manager" if version >= 2 => {
                     app.clipboard.manager = Some(registry.bind(name, 2, q, ()));
                 }
-                "wl_compositor" => app.compositor = Some(registry.bind(name, 1, q, ())),
+                "wl_compositor" => {
+                    app.compositor = Some(registry.bind(name, version.min(3), q, ()))
+                }
                 "xdg_wm_base" => app.shell = Some(registry.bind(name, 1, q, ())),
                 _ => {}
             }
@@ -265,6 +267,59 @@ impl Dispatch<xdg_toplevel::XdgToplevel, usize> for App {
             _ => {}
         }
     }
+}
+
+#[test]
+fn buffer_scale_changes_preserve_logical_size_and_import_physical_pixels() {
+    use smithay::backend::renderer::utils::with_renderer_surface_state;
+
+    let mut session = connect();
+    let window = session.open();
+    assert!(window.surface.version() >= 3);
+    let owner = SurfaceOwnerBinding::new("session-host-fixture", 41, 7, 3, 5).unwrap();
+    let slot = attach_to_wl_surface(&window.target, owner.clone(), 4, 4).unwrap();
+    let hook = register_wl_surface_commit_hook::<Host, _>(&window.target, owner, |result| {
+        assert_eq!(result.unwrap(), SurfaceCommitOutcome::Imported);
+    })
+    .unwrap();
+
+    let geometry = || {
+        with_renderer_surface_state(&window.target, |state| {
+            (state.buffer_scale(), state.surface_size().unwrap())
+        })
+        .unwrap()
+    };
+    let mut buffer = session.map(&window);
+    let logical = (2, 2).into();
+    let mut previous = 1;
+    for (scale, side, frame_id) in [(2, 4, 2), (1, 2, 3)] {
+        // The new scale is pending until the new buffer is committed.
+        window.surface.set_buffer_scale(scale);
+        session.exchange();
+        assert_eq!(geometry(), (previous, logical));
+        assert!(session.app.windows[window.index].releases.is_empty());
+
+        let next = session.map_size(&window, (side, side));
+        assert_eq!(geometry(), (scale, logical));
+        {
+            let slot = slot.lock().unwrap();
+            let frame = slot.front_buffer().unwrap();
+            assert_eq!(frame.frame_id, frame_id);
+            assert_eq!(
+                (i32::from(frame.width), i32::from(frame.height)),
+                (side, side)
+            );
+            assert_eq!(frame.pixels.len(), (side * side * 4) as usize);
+        }
+        let releases = &mut session.app.windows[window.index].releases;
+        assert_eq!(*releases, [buffer.id()]);
+        releases.clear();
+        buffer.destroy();
+        buffer = next;
+        previous = scale;
+    }
+    remove_post_commit_hook(&window.target, hook);
+    session.destroy(window, buffer);
 }
 
 impl Dispatch<wl_output::WlOutput, ()> for App {
