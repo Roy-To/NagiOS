@@ -1837,6 +1837,68 @@ fn generated_id_collision_preserves_snapshot_and_emits_no_publish_success() {
 }
 
 #[test]
+fn failed_publish_preserves_eviction_candidate_until_retry_commits() {
+    let quota = StoreQuota {
+        max_notifications_per_profile: 2,
+        max_query_results: 2,
+        ..StoreQuota::default()
+    };
+    let (mut service, _, _, store, diagnostics) = make_service(quota);
+    let note = |title: &str| {
+        request(
+            "app.notes",
+            public_text(title),
+            public_text("body"),
+            Priority::Normal,
+            None,
+            None,
+            Vec::new(),
+        )
+    };
+    let read = publish(&mut service, "A", note("read"));
+    let unread = publish(&mut service, "A", note("unread"));
+    let caller = caller("A");
+    service.mark_read(&caller, read).unwrap();
+    let before = store.snapshot("A").unwrap();
+    diagnostics.events.borrow_mut().clear();
+    let events_for = |code| {
+        diagnostics
+            .events
+            .borrow()
+            .iter()
+            .filter(|event| event.code == code)
+            .map(|event| (event.notification_id, event.count))
+            .collect::<Vec<_>>()
+    };
+
+    store.fail_next_commit.set(true);
+    assert_eq!(
+        service.publish(&caller, note("new")),
+        Err(NotificationError::PersistenceUnavailable)
+    );
+    assert_eq!(store.snapshot("A").unwrap(), before);
+    assert!(events_for(NotificationEventCode::Evicted).is_empty());
+    assert!(events_for(NotificationEventCode::Published).is_empty());
+
+    let retry = service.publish(&caller, note("new")).unwrap();
+    assert_eq!(retry.evicted, [read]);
+    let committed = store.snapshot("A").unwrap();
+    assert_eq!(committed.generation(), before.generation() + 1);
+    let ids: Vec<_> = committed
+        .records()
+        .iter()
+        .map(|record| record.id())
+        .collect();
+    assert_eq!(ids, [unread, retry.id]);
+    for code in [
+        NotificationEventCode::Evicted,
+        NotificationEventCode::Published,
+    ] {
+        assert_eq!(events_for(code), [(Some(retry.id), 1)]);
+    }
+}
+
+#[test]
 fn failed_expiry_cleanup_retries_atomically_and_emits_success_once() {
     let (mut service, _, clock, store, diagnostics) = make_service(StoreQuota::default());
     let id = publish(
