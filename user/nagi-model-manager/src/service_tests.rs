@@ -43,6 +43,8 @@ struct ProbeBackend {
     fake: FakeModelBackend,
     next_error: Cell<Option<RuntimeError>>,
     elapsed: Rc<Cell<u64>>,
+    advance_on_load: u64,
+    cancel_on_load: bool,
     advance_on_infer: u64,
     cancelled: Rc<Cell<bool>>,
     cancel_on_infer: bool,
@@ -64,7 +66,13 @@ impl ModelBackend for ProbeBackend {
         manifest: &ModelManifest,
         artifact: &mut dyn ModelArtifactReader,
     ) -> Result<Self::Session, RuntimeError> {
-        self.fake.load(manifest, artifact)
+        let session = self.fake.load(manifest, artifact)?;
+        self.elapsed
+            .set(self.elapsed.get() + core::mem::take(&mut self.advance_on_load));
+        if core::mem::take(&mut self.cancel_on_load) {
+            self.cancelled.set(true);
+        }
+        Ok(session)
     }
     fn infer(
         &mut self,
@@ -131,6 +139,8 @@ fn fixture_backend(bytes: Vec<u8>, configure: impl FnOnce(&mut ProbeBackend)) ->
         fake: FakeModelBackend::for_manifest(&manifest),
         next_error: Cell::new(None),
         elapsed: millis.clone(),
+        advance_on_load: 0,
+        cancel_on_load: false,
         advance_on_infer: 0,
         cancelled: Rc::new(Cell::new(false)),
         cancel_on_infer: false,
@@ -316,6 +326,45 @@ fn low_resource_budget_unloads_and_prevents_reload_until_resources_recover() {
 }
 
 #[test]
+fn storage_budget_admits_a_request_at_the_exact_manifest_minimum() {
+    let mut service = service();
+    let cap = capability();
+    let minimum = service.model.manifest().resources.minimum_storage_bytes;
+    let exact_budget = ResourceBudget {
+        available_storage_bytes: minimum,
+        ..budget()
+    };
+    let below_minimum = ResourceBudget {
+        available_storage_bytes: minimum.checked_sub(1).unwrap(),
+        ..exact_budget
+    };
+
+    service.set_resource_budget(below_minimum).unwrap();
+    assert_eq!(
+        service.generate(&request(&cap), &NeverCancel),
+        Err(ModelServiceError::ResourceLimit)
+    );
+    assert_eq!(service.artifacts.opens.get(), 0);
+    assert_eq!(service.backend().fake.load_count, 0);
+    assert_eq!(service.backend().fake.infer_count, 0);
+
+    service.set_resource_budget(exact_budget).unwrap();
+    service.generate(&request(&cap), &NeverCancel).unwrap();
+    assert_eq!(service.resource_report().loaded_model_sessions, 1);
+
+    service.set_resource_budget(below_minimum).unwrap();
+    assert_eq!(service.resource_report().loaded_model_sessions, 0);
+    assert_eq!(
+        service.generate(&request(&cap), &NeverCancel),
+        Err(ModelServiceError::ResourceLimit)
+    );
+    assert_eq!(service.artifacts.opens.get(), 1);
+    assert_eq!(service.backend().fake.load_count, 1);
+    assert_eq!(service.backend().fake.infer_count, 1);
+    assert_eq!(service.backend().fake.unload_count, 1);
+}
+
+#[test]
 fn invalid_input_and_limits_are_rejected_before_artifact_io() {
     let mut service = service();
     let cap = capability();
@@ -386,6 +435,43 @@ fn pre_cancelled_request_does_not_load_and_hashing_can_be_cancelled() {
 }
 
 #[test]
+fn pre_cancelled_request_preserves_the_ready_resident_session() {
+    let mut service = service();
+    let cap = capability();
+    let first = service.generate(&request(&cap), &NeverCancel).unwrap();
+    assert_eq!(first.request_id, 1);
+
+    let cancelled_request = ModelRequest {
+        request_id: 2,
+        input: "cancelled before inference",
+        ..request(&cap)
+    };
+    assert_eq!(
+        service.generate(&cancelled_request, &Cell::new(true)),
+        Err(RuntimeError::Cancelled.into())
+    );
+    assert_eq!(service.state(), LifecycleState::Ready);
+    assert_eq!(service.artifacts.opens.get(), 1);
+    assert_eq!(service.backend().fake.load_count, 1);
+    assert_eq!(service.backend().fake.infer_count, 1);
+    assert_eq!(service.backend().fake.unload_count, 0);
+    assert_eq!(service.resource_report().loaded_model_sessions, 1);
+
+    let next = ModelRequest {
+        request_id: 3,
+        input: "next independent request",
+        ..request(&cap)
+    };
+    let response = service.generate(&next, &NeverCancel).unwrap();
+    assert_eq!(response.request_id, 3);
+    assert!(response.text.ends_with("next independent request"));
+    assert_eq!(service.artifacts.opens.get(), 1);
+    assert_eq!(service.backend().fake.load_count, 1);
+    assert_eq!(service.backend().fake.infer_count, 2);
+    assert_eq!(service.backend().fake.unload_count, 0);
+}
+
+#[test]
 fn deadline_covers_hashing_and_does_not_use_a_host_clock() {
     let cap = capability();
     let mut service = fixture(vec![1; 20000]);
@@ -408,6 +494,43 @@ fn deadline_covers_hashing_and_does_not_use_a_host_clock() {
         Err(RuntimeError::Timeout.into())
     );
     assert_eq!(service.backend().fake.load_count, 0);
+}
+
+#[test]
+fn deadline_and_cancellation_after_load_unload_before_inference() {
+    let cap = capability();
+    for (advance_on_load, cancel_on_load, expected) in [
+        (1000, false, RuntimeError::Timeout),
+        (0, true, RuntimeError::Cancelled),
+    ] {
+        let mut service = fixture_backend(vec![1], |backend| {
+            backend.advance_on_load = advance_on_load;
+            backend.cancel_on_load = cancel_on_load;
+        });
+        let signal = service.backend().cancelled.clone();
+        assert_eq!(
+            service.generate(&request(&cap), signal.as_ref()),
+            Err(expected.into())
+        );
+        assert_eq!(service.state(), LifecycleState::Failed);
+        assert_eq!(service.artifacts.opens.get(), 1);
+        assert_eq!(service.backend().fake.load_count, 1);
+        assert_eq!(service.backend().fake.infer_count, 0);
+        assert_eq!(service.backend().fake.unload_count, 1);
+        assert_eq!(service.resource_report().loaded_model_sessions, 0);
+
+        let next_request = ModelRequest {
+            request_id: 2,
+            ..request(&cap)
+        };
+        service.generate(&next_request, &NeverCancel).unwrap();
+        assert_eq!(service.state(), LifecycleState::Ready);
+        assert_eq!(service.artifacts.opens.get(), 2);
+        assert_eq!(service.backend().fake.load_count, 2);
+        assert_eq!(service.backend().fake.infer_count, 1);
+        assert_eq!(service.backend().fake.unload_count, 1);
+        assert_eq!(service.resource_report().loaded_model_sessions, 1);
+    }
 }
 
 #[test]

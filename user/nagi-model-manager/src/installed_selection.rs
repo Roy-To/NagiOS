@@ -1074,6 +1074,7 @@ mod tests {
     }
     struct Backend {
         inner: FakeModelBackend,
+        active_invocations: Cell<u32>,
         fail_load: Rc<Cell<bool>>,
         fail_unload: Rc<Cell<bool>>,
         peak: u32,
@@ -1088,7 +1089,10 @@ mod tests {
             self.inner.health()
         }
         fn resource_report(&self) -> RuntimeResourceReport {
-            self.inner.resource_report()
+            RuntimeResourceReport {
+                active_invocations: self.active_invocations.get(),
+                ..self.inner.resource_report()
+            }
         }
         fn load(
             &mut self,
@@ -1158,6 +1162,7 @@ mod tests {
         b.model_id = ModelId::new("synthetic.second").unwrap();
         let backend = Backend {
             inner: FakeModelBackend::for_manifest(&a),
+            active_invocations: Cell::new(0),
             fail_load: Rc::new(Cell::new(false)),
             fail_unload: Rc::new(Cell::new(false)),
             peak: 0,
@@ -1222,6 +1227,49 @@ mod tests {
         assert_eq!(s.backend().peak, 1);
         assert_eq!(s.backend().live.get(), 1);
         assert_eq!(s.backend().inner.unload_count, 1);
+    }
+    #[test]
+    fn active_invocation_or_one_byte_ram_shortfall_blocks_switch_before_retirement() {
+        let (mut s, mut m, a, cap) = fixture();
+        let old = m.manifests[0].model_id.clone();
+        let new = m.manifests[1].model_id.clone();
+        let minimum = m.manifests[1].resources.minimum_ram_bytes;
+        pick(&mut s, &mut m, &a, &cap, &old).unwrap();
+        let mut r = request(&cap);
+        for (active, ram) in [(1, minimum), (0, minimum - 1)] {
+            s.backend().active_invocations.set(active);
+            r.resources.available_ram_bytes = ram;
+            assert_eq!(
+                s.select(
+                    InstalledSelectionMode::Manual(&new),
+                    &r,
+                    &a,
+                    &1,
+                    &NeverCancel,
+                    &mut m
+                ),
+                Err(InstalledSelectionError::AdmissionRejected)
+            );
+            assert_eq!(s.model_id(), Some(&old));
+            assert_eq!(s.backend().inner.load_count, 1);
+            assert_eq!(s.backend().inner.unload_count, 0);
+            assert_eq!(s.backend().live.get(), 1);
+        }
+        r.resources.available_ram_bytes = minimum;
+        assert_eq!(
+            s.select(
+                InstalledSelectionMode::Manual(&new),
+                &r,
+                &a,
+                &1,
+                &NeverCancel,
+                &mut m
+            ),
+            Ok(new)
+        );
+        assert_eq!(s.backend().inner.unload_count, 1);
+        assert_eq!(s.backend().inner.load_count, 2);
+        assert_eq!(s.backend().peak, 1);
     }
     #[test]
     fn invalid_bytes_and_resource_admission_keep_old_resident() {
@@ -1723,8 +1771,13 @@ mod tests {
         fn setup() -> (Service, Rc<State>, CapabilityId, ModelId) {
             let (_unused, models, _a, cap) = fixture();
             let id = models.manifests[0].model_id.clone();
+            let (service, state) = setup_with_models(models);
+            (service, state, cap, id)
+        }
+        fn setup_with_models(models: Models) -> (Service, Rc<State>) {
             let backend = Backend {
                 inner: FakeModelBackend::for_manifest(&models.manifests[0]),
+                active_invocations: Cell::new(0),
                 fail_load: Rc::new(Cell::new(false)),
                 fail_unload: Rc::new(Cell::new(false)),
                 peak: 0,
@@ -1771,7 +1824,7 @@ mod tests {
                 },
             )
             .unwrap();
-            (service, state, cap, id)
+            (service, state)
         }
         fn selected(service: &mut Service, cap: &CapabilityId, id: &ModelId) {
             service
@@ -1814,6 +1867,92 @@ mod tests {
             assert_eq!(service.backend().inner.infer_count, 2);
             assert_eq!(service.backend().peak, 1);
             assert_eq!(service.backend().live.get(), 1);
+        }
+        #[test]
+        fn a_request_between_failed_and_successful_provider_replacement_has_no_resident() {
+            let (_unused, mut models, _authority, cap) = fixture();
+            let old = models.manifests[0].model_id.clone();
+            let old_provider = models.manifests[0].provider.provider_id.clone();
+            let new = models.manifests[1].model_id.clone();
+            let new_provider = crate::ProviderId::new("synthetic.replacement").unwrap();
+            models.manifests[1].provider.provider_id = new_provider.clone();
+            let (mut service, state) = setup_with_models(models);
+            selected(&mut service, &cap, &old);
+            let old_response = service
+                .generate(1, &1, &generation(&cap, 1), &NeverCancel)
+                .unwrap();
+            assert_eq!(old_response.model_id, old);
+            assert_eq!(old_response.provider_id, old_provider);
+
+            service.backend().fail_load.set(true);
+            assert_eq!(
+                service.select(
+                    InstalledSelectionMode::Manual(&new),
+                    &request(&cap),
+                    &1,
+                    &NeverCancel
+                ),
+                Err(InstalledSelectionError::Runtime(RuntimeError::LoadFailed))
+            );
+            assert!(service.model_id().is_none());
+            assert_eq!(service.backend().live.get(), 0);
+            assert_eq!(service.backend().inner.unload_count, 1);
+            state.epoch.set(2);
+            assert_eq!(
+                service
+                    .generate(2, &1, &generation(&cap, 2), &NeverCancel)
+                    .err(),
+                Some(InstalledSelectionError::Unavailable)
+            );
+            assert_eq!(service.backend().inner.load_count, 1);
+            assert_eq!(service.backend().inner.infer_count, 1);
+
+            selected(&mut service, &cap, &new);
+            state.epoch.set(3);
+            let new_response = service
+                .generate(3, &1, &generation(&cap, 3), &NeverCancel)
+                .unwrap();
+            assert_eq!(new_response.model_id, new);
+            assert_eq!(new_response.provider_id, new_provider);
+            assert_eq!(service.backend().inner.load_count, 2);
+            assert_eq!(service.backend().inner.infer_count, 2);
+            assert_eq!(service.backend().peak, 1);
+            assert_eq!(service.backend().live.get(), 1);
+            service.unload().unwrap();
+            assert_eq!(service.backend().live.get(), 0);
+            assert_eq!(service.backend().inner.unload_count, 2);
+        }
+        #[test]
+        fn a_warm_model_rejects_foreign_locked_and_external_requests() {
+            use nagi_model::AppId;
+
+            // Claiming the assistant's app ID does not make a request OS-owned.
+            for (live, locked, caller) in [
+                (2, false, None),
+                (1, true, None),
+                (1, false, Some(AppId::from_identifier(b"org.nagi.bar"))),
+                (1, false, Some(AppId::from_identifier(b"org.nagi.albert"))),
+            ] {
+                let (mut service, state, cap, id) = setup();
+                selected(&mut service, &cap, &id);
+                service
+                    .generate(1, &1, &generation(&cap, 1), &NeverCancel)
+                    .unwrap();
+
+                state.epoch.set(2);
+                state.locked.set(locked);
+                let mut request = generation(&cap, 2);
+                request.caller = caller;
+                assert_eq!(
+                    service.generate(2, &live, &request, &NeverCancel).err(),
+                    Some(InstalledSelectionError::Owner(ReceiptError::Denied)),
+                    "live={live}, locked={locked}, caller={caller:?}"
+                );
+                assert_eq!(service.backend().inner.infer_count, 1);
+                assert_eq!(service.backend().inner.unload_count, 1);
+                assert_eq!(service.backend().live.get(), 0);
+                assert!(service.model_id().is_none());
+            }
         }
         #[test]
         fn old_epoch_receipt_and_live_session_fail_without_inference() {
