@@ -301,6 +301,40 @@ fn delayed_older_upsert_cannot_resurrect_removed_object() {
 }
 
 #[test]
+fn widening_visibility_alone_requires_a_new_revision() {
+    let mut fx = Fixture::new();
+    let public = record(10, "Plan");
+    let mut private = public.clone();
+    private.visibility = VisibilityScope::Private;
+    fx.core.upsert(FILES, rev(1), private.clone()).unwrap();
+    let metadata_writes = fx.metadata.writes();
+    let ledger_writes = fx.ledger.writes();
+
+    assert_eq!(
+        fx.core.upsert(FILES, rev(1), public.clone()),
+        Err(SearchCoreError::RevisionConflict)
+    );
+    assert_eq!(fx.metadata.writes(), metadata_writes);
+    assert_eq!(fx.ledger.writes(), ledger_writes);
+    assert!(search(&fx.core, text("plan")).objects.is_empty());
+
+    let mut reopened = fx.reopen().unwrap();
+    assert_eq!(
+        reopened.get(caller(), &ProviderScope::All, ObjectId(10)),
+        Ok(None)
+    );
+    assert_eq!(
+        reopened.upsert(FILES, rev(1), private),
+        Ok(IngestOutcome::Unchanged)
+    );
+    assert_eq!(
+        reopened.upsert(FILES, rev(2), public),
+        Ok(IngestOutcome::Applied)
+    );
+    assert_eq!(ids(&search(&reopened, text("plan"))), [10]);
+}
+
+#[test]
 fn multiple_providers_are_searched_and_scoped() {
     let mut fx = Fixture::new();
     fx.core
