@@ -58,19 +58,22 @@ fn kinds(doc: &Document) -> Vec<BlockKind> {
         .collect()
 }
 fn import_text(format: Format, text: &str) -> ImportResult {
+    import_with_limits(format, text, Limits::default()).unwrap()
+}
+fn import_with_limits(format: Format, text: &str, limits: Limits) -> Result<ImportResult, Error> {
+    // Allocate the document first, then its section and blocks from the same sequence.
     let mut id = 1;
     import(
         format,
         text,
-        DocumentId(ObjectId(100)),
+        DocumentId(ObjectId(id)),
         || {
             id += 1;
             Ok(ObjectId(id))
         },
-        Limits::default(),
+        limits,
         provenance(),
     )
-    .unwrap()
 }
 #[test]
 fn h01_create_insert_move_delete_and_read_without_ai() {
@@ -842,6 +845,19 @@ fn h08_fenced_code_and_literal_punctuation_roundtrip() {
 }
 
 #[test]
+fn h10_import_fixture_keeps_document_and_paragraph_ids_distinct() {
+    let text = vec!["段落 Paragraph"; 100].join("\n\n");
+    for format in [Format::PlainText, Format::Markdown] {
+        let imported = import_text(format, &text);
+        assert!(imported.warnings.is_empty());
+        let doc = imported.document;
+        assert_eq!(doc.sections[0].blocks.len(), 100);
+        assert_eq!(doc.issued_ids.len(), 102);
+        assert!(doc.sections[0].blocks.iter().all(|b| b.id != doc.id.0));
+    }
+}
+
+#[test]
 fn h10_allocator_collisions_and_object_operation_limits_are_explicit() {
     assert!(matches!(
         import(
@@ -858,19 +874,8 @@ fn h10_allocator_collisions_and_object_operation_limits_are_explicit() {
         max_objects: 3,
         ..Limits::default()
     };
-    let mut id = 1;
     assert_eq!(
-        import(
-            Format::Markdown,
-            "a\n\nb",
-            DocumentId(ObjectId(100)),
-            || {
-                id += 1;
-                Ok(ObjectId(id))
-            },
-            limits,
-            provenance()
-        ),
+        import_with_limits(Format::Markdown, "a\n\nb", limits),
         Err(Error::LimitExceeded)
     );
     let mut e = engine();
