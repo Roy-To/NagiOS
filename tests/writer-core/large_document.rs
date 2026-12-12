@@ -29,6 +29,36 @@ fn large_document() -> Document {
     imported.document
 }
 
+#[test]
+fn h10_full_id_budget_allows_edits_and_rolls_back_oversized_batches() {
+    let original = large_document();
+    assert_eq!(original.issued_ids.len(), limits().max_objects);
+    let mut writer = Engine::open(original.clone(), limits()).unwrap();
+    let section = &original.sections[0];
+    let last = section.blocks.last().unwrap().id;
+    let style = Operation::ApplyStyle {
+        object: last,
+        style: "Quote".into(),
+    };
+    let insert = Operation::InsertBlock {
+        section: section.id,
+        index: PARAGRAPHS,
+        block: Block::new(ObjectId(last.0 + 1), BlockKind::Paragraph("extra".into())),
+    };
+    assert_eq!(
+        writer.apply(original.revision, &[style.clone(), insert], provenance()),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(writer.history().len(), 1);
+    assert!(writer.document() == &original);
+
+    // A change to an existing paragraph needs no extra identity.
+    edit(&mut writer, style);
+    assert_eq!(writer.document().block(last).unwrap().style, "Quote");
+    assert!(writer.document().issued_ids == original.issued_ids);
+    assert!(writer.history()[0].document == original);
+}
+
 fn measure(doc: &Document, index: usize, op: &Operation, expected: &Block) -> Duration {
     // Start every sample with the same single revision. Only time apply.
     let mut writer = Engine::open(doc.clone(), limits()).unwrap();

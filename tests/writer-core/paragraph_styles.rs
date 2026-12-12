@@ -115,3 +115,57 @@ fn h04_paragraph_styles_survive_native_save_and_reopen() {
     );
     assert_eq!(store.open(saved.id, actor()).unwrap(), *saved);
 }
+
+fn quote_styled_paragraph() -> Document {
+    let mut writer = engine();
+    paragraph(&mut writer, 3, "引用 Quotation");
+    edit(
+        &mut writer,
+        Operation::ApplyStyle {
+            object: ObjectId(3),
+            style: "Quote".into(),
+        },
+    );
+    writer.document().clone()
+}
+
+#[test]
+fn h10_native_reopen_rejects_broken_paragraph_styles() {
+    let original = quote_styled_paragraph();
+    let mut missing = original.clone();
+    missing.styles.remove("Quote");
+    assert!(matches!(
+        Engine::open(missing, Limits::default()),
+        Err(Error::InvalidStyle)
+    ));
+
+    let mut orphan = original.clone();
+    orphan.styles.get_mut("Quote").unwrap().parent = Some("Missing".into());
+    assert!(matches!(
+        Engine::open(orphan, Limits::default()),
+        Err(Error::InvalidStyle)
+    ));
+
+    let mut cycle = original;
+    cycle.styles.get_mut("Body").unwrap().parent = Some("Quote".into());
+    assert!(matches!(
+        Engine::open(cycle, Limits::default()),
+        Err(Error::StyleCycle)
+    ));
+}
+
+#[test]
+fn h09_text_export_warns_about_styles_without_turning_paragraphs_into_quotes() {
+    let doc = quote_styled_paragraph();
+    for format in [Format::Markdown, Format::PlainText] {
+        let output = export(format, &doc, Limits::default()).unwrap();
+        assert!(output
+            .warnings
+            .iter()
+            .any(|w| w.kind == WarningKind::NativeMetadata));
+        let imported = import_text(format, &output.text);
+        assert!(imported.warnings.is_empty());
+        assert_eq!(kinds(&imported.document), kinds(&doc));
+        assert_eq!(imported.document.sections[0].blocks[0].style, "Body");
+    }
+}
