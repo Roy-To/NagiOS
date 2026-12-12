@@ -741,6 +741,39 @@ fn metadata_filters_are_conjunctive_and_report_the_reason() {
 }
 
 #[test]
+fn signed_timestamp_extremes_remain_distinct_from_missing_after_reopen() {
+    let backend = MemoryBackend::default();
+    let mut service = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    for (id, time) in [
+        (1, None),
+        (2, Some(i64::MIN)),
+        (3, Some(i64::MAX)),
+        (4, Some(0)),
+    ] {
+        let mut record = public_record(id, "timestamp");
+        record.modified_at = time;
+        service.upsert_record(record).unwrap();
+    }
+    drop(service);
+    let service = SearchService::open(backend, FixtureVisibility::default()).unwrap();
+    let mut query = SearchQuery {
+        sort: SearchSort::ModifiedNewest,
+        ..SearchQuery::default()
+    };
+    assert_eq!(
+        result_ids(&service.search(access(), &query).unwrap()),
+        [ObjectId(3), ObjectId(4), ObjectId(2), ObjectId(1)]
+    );
+    for (time, id) in [(i64::MIN, 2), (0, 4), (i64::MAX, 3)] {
+        query.modified = Some(SearchTimeRange::new(Some(time), Some(time)));
+        assert_eq!(
+            result_ids(&service.search(access(), &query).unwrap()),
+            [ObjectId(id)]
+        );
+    }
+}
+
+#[test]
 fn time_ranges_are_inclusive_and_missing_times_do_not_match() {
     let mut service = service();
     let mut boundary = public_record(1, "created boundary");
