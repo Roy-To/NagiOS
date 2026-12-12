@@ -202,6 +202,36 @@ fn insert_then_query_returns_hit_with_provenance() {
 }
 
 #[test]
+fn title_substrings_match_hiragana_katakana_and_fullwidth_alphanumerics() {
+    let mut fx = Fixture::new();
+    // Each miss skips a character inside the same title.
+    let cases = [
+        (10, "夏のひまわり畑", "まわ", "まり"),
+        (20, "旅のアルバム整理", "ルバ", "ルム"),
+        (30, "機材ＡＢＣ１２３一覧", "ｂｃ１２", "ｂｃ１３"),
+    ];
+    for (id, title, _, _) in cases {
+        fx.core.upsert(FILES, rev(1), record(id, title)).unwrap();
+    }
+
+    for (id, _, needle, miss) in cases {
+        let response = search(&fx.core, text(needle));
+        assert_eq!(ids(&response), [id], "query {needle}");
+        assert!(
+            response.objects[0]
+                .hit
+                .rationale
+                .contains(&SearchMatch::TitleSubstring),
+            "query {needle}"
+        );
+        assert!(
+            search(&fx.core, text(miss)).objects.is_empty(),
+            "query {miss}"
+        );
+    }
+}
+
+#[test]
 fn identical_replay_is_idempotent_and_does_not_rewrite() {
     let mut fx = Fixture::new();
     fx.core.upsert(FILES, rev(3), record(10, "Plan")).unwrap();
