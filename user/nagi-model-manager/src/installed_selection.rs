@@ -1904,6 +1904,34 @@ mod tests {
             }
         }
         #[test]
+        fn combined_utf8_input_limit_rejects_before_consuming_the_request() {
+            let (mut service, _, cap, id) = setup();
+            selected(&mut service, &cap, &id);
+            let prompt = "あ".repeat(84);
+            let mut request = generation(&cap, 1);
+            request.system_prompt = Some(&prompt);
+            request.input = "海ab";
+            assert_eq!(prompt.len() + request.input.len(), 257);
+            assert_eq!(
+                service.generate(1, &1, &request, &NeverCancel),
+                Err(InstalledSelectionError::AdmissionRejected)
+            );
+            assert_eq!(service.backend().inner.infer_count, 0);
+            assert_eq!(service.backend().inner.unload_count, 0);
+
+            // Reuse the same epoch and request ID at the exact byte limit.
+            request.input = "海a";
+            assert_eq!(prompt.len() + request.input.len(), 256);
+            let response = service.generate(1, &1, &request, &NeverCancel).unwrap();
+            assert_eq!(response.request_id, request.request_id);
+            assert_eq!(response.model_id, id);
+            let backend = &service.backend().inner;
+            assert_eq!(backend.last_system_prompt.as_deref(), request.system_prompt);
+            assert_eq!(backend.load_count, 1);
+            assert_eq!(backend.infer_count, 1);
+            assert_eq!(backend.unload_count, 0);
+        }
+        #[test]
         fn monotonic_deadline_and_unavailable_clock_never_fake_success() {
             let (mut service, state, cap, id) = setup();
             selected(&mut service, &cap, &id);
