@@ -47,6 +47,8 @@ use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+#[path = "host_session/resize_in_flight.rs"]
+mod resize_in_flight;
 
 #[derive(Default)]
 struct Peer(CompositorClientState);
