@@ -3153,18 +3153,57 @@ pub mod sandbox {
         }
 
         #[test]
-        fn pin_and_unpin_are_authorized_and_recorded_as_activity() {
-            struct AllowPin;
-            impl CheckpointMutationPolicy for AllowPin {
-                fn can_change_pin(
-                    &self,
-                    _actor: Actor,
-                    _checkpoint: &CheckpointRecord,
-                    _pinned: bool,
-                ) -> bool {
-                    true
-                }
+        fn pin_and_unpin_roll_back_if_the_ledger_rejects_the_event() {
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            let mut store = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let object = ObjectId(6);
+            sandbox
+                .register_object(object, RevisionId(1), b"state")
+                .unwrap();
+            let id = add_checkpoint(&mut sandbox, &mut store, &mut activity, &[object], false, 1);
+
+            for (pinned, action) in [
+                (true, ActionKind::CheckpointPinned),
+                (false, ActionKind::CheckpointUnpinned),
+            ] {
+                let before = *store.get(id).unwrap();
+                assert_ne!(before.is_pinned(), pinned);
+                let count = activity.len();
+                assert!(activity.can_append());
+                // The pin policy allows the request, but the Activity ledger
+                // rejects a direct agent event lacking delegation provenance.
+                let invalid = CheckpointPinRequest {
+                    actor: AGENT,
+                    ..pin_request(id, pinned, 2)
+                };
+                assert_eq!(
+                    store.set_pinned(invalid, &AllowCheckpointPin, &mut activity),
+                    Err(CheckpointError::Activity(
+                        ActivityError::MissingDelegationProvenance
+                    ))
+                );
+                assert_eq!(store.get(id), Some(&before));
+                assert_eq!(activity.len(), count);
+
+                let retry = store
+                    .set_pinned(
+                        pin_request(id, pinned, 3),
+                        &AllowCheckpointPin,
+                        &mut activity,
+                    )
+                    .unwrap();
+                let CheckpointPinChange::Changed(event) = retry else {
+                    panic!("a rejected change must remain retryable");
+                };
+                assert_eq!(activity.len(), count + 1);
+                assert_eq!(activity.get(event).unwrap().action(), action);
+                assert_eq!(store.get(id).unwrap().is_pinned(), pinned);
             }
+        }
+
+        #[test]
+        fn pin_and_unpin_are_authorized_and_recorded_as_activity() {
             struct DenyPin;
             impl CheckpointMutationPolicy for DenyPin {
                 fn can_change_pin(
@@ -3192,7 +3231,7 @@ pub mod sandbox {
                 1,
             );
             let pinned = store
-                .set_pinned(pin_request(id, true, 2), &AllowPin, &mut activity)
+                .set_pinned(pin_request(id, true, 2), &AllowCheckpointPin, &mut activity)
                 .unwrap();
             let CheckpointPinChange::Changed(pin_event) = pinned else {
                 panic!("pin must change an unpinned checkpoint");
@@ -3203,11 +3242,15 @@ pub mod sandbox {
                 ActionKind::CheckpointPinned
             );
             assert_eq!(
-                store.set_pinned(pin_request(id, true, 3), &AllowPin, &mut activity,),
+                store.set_pinned(pin_request(id, true, 3), &AllowCheckpointPin, &mut activity,),
                 Ok(CheckpointPinChange::Unchanged)
             );
             let unpinned = store
-                .set_pinned(pin_request(id, false, 4), &AllowPin, &mut activity)
+                .set_pinned(
+                    pin_request(id, false, 4),
+                    &AllowCheckpointPin,
+                    &mut activity,
+                )
                 .unwrap();
             let CheckpointPinChange::Changed(unpin_event) = unpinned else {
                 panic!("unpin must change the pinned checkpoint");
@@ -3243,7 +3286,7 @@ pub mod sandbox {
                     .unwrap();
             }
             assert_eq!(
-                store.set_pinned(pin_request(id, true, 7), &AllowPin, &mut activity,),
+                store.set_pinned(pin_request(id, true, 7), &AllowCheckpointPin, &mut activity,),
                 Err(CheckpointError::Capacity)
             );
             assert!(!store.get(id).unwrap().is_pinned());
