@@ -867,6 +867,37 @@ fn unsupported_contract_version_is_rejected_for_every_operation() {
     );
 }
 
+#[test]
+fn origin_label_limit_counts_utf8_bytes_on_encode_and_decode() {
+    let limits = ClipboardLimits::DEFAULT;
+    let with_label = |label: &str| {
+        ClipboardContent::plain_text("sample").with_claimed_origin(ClaimedOrigin {
+            label: Some(label.into()),
+            ..ClaimedOrigin::default()
+        })
+    };
+    let exact = format!("{}凪", "x".repeat(MAX_ORIGIN_LABEL_BYTES - "凪".len()));
+    let content = with_label(&exact);
+    let mut encoded = encode_content(&content, &limits).unwrap();
+    assert_eq!(decode_content(&encoded, &limits), Ok(content));
+
+    let over = format!("{exact}x");
+    assert!(over.chars().count() < MAX_ORIGIN_LABEL_BYTES);
+    assert_eq!(
+        encode_content(&with_label(&over), &limits),
+        Err(ContentError::InvalidOriginLabel)
+    );
+
+    // With only the label flag set, its u32 length follows the 8-byte v1 header.
+    // Keep the rest of the envelope intact so only the label exceeds its bound.
+    encoded[8..12].copy_from_slice(&(over.len() as u32).to_le_bytes());
+    encoded.insert(12 + exact.len(), b'x');
+    assert_eq!(
+        decode_content(&encoded, &limits),
+        Err(DecodeError::BoundExceeded)
+    );
+}
+
 fn sample_content() -> ClipboardContent {
     ClipboardContent::new(vec![
         rich_item(),
