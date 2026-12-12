@@ -50,12 +50,11 @@ fn insert(e: &mut Engine, id: u64, kind: BlockKind) {
 fn paragraph(e: &mut Engine, id: u64, text: &str) {
     insert(e, id, BlockKind::Paragraph(text.into()));
 }
+fn iter_kinds(doc: &Document) -> impl Iterator<Item = &BlockKind> {
+    doc.sections.iter().flat_map(|s| &s.blocks).map(|b| &b.kind)
+}
 fn kinds(doc: &Document) -> Vec<BlockKind> {
-    doc.sections
-        .iter()
-        .flat_map(|s| &s.blocks)
-        .map(|b| b.kind.clone())
-        .collect()
+    iter_kinds(doc).cloned().collect()
 }
 fn import_text(format: Format, text: &str) -> ImportResult {
     let mut id = 1;
@@ -1155,11 +1154,12 @@ fn md_roundtrip(input: &str) -> (ImportResult, String, ImportResult) {
     let imported = import_text(Format::Markdown, input);
     let output = export(Format::Markdown, &imported.document, Limits::default()).unwrap();
     let reopened = import_text(Format::Markdown, &output.text);
-    assert_eq!(
+    assert!(
+        iter_kinds(&reopened.document).eq(iter_kinds(&imported.document)),
+        "import->export->import changed structure for {input:?} via {:?}\nreopened: {:?}\nimported: {:?}",
+        output.text,
         kinds(&reopened.document),
-        kinds(&imported.document),
-        "import->export->import changed structure for {input:?} via {:?}",
-        output.text
+        kinds(&imported.document)
     );
     assert!(reopened.warnings.is_empty(), "{:?}", reopened.warnings);
     (imported, output.text, reopened)
@@ -1219,7 +1219,7 @@ fn h09_ordered_list_gaps_and_resumed_numbering_are_not_lost() {
 
     // CommonMark keeps same-type items together across blank lines. The flat
     // model retains the items but cannot retain loose-list presentation.
-    let (doc, text, reopened) = md_roundtrip(
+    let (doc, text, _) = md_roundtrip(
         "1. a
 
 2. b
@@ -1246,7 +1246,6 @@ fn h09_ordered_list_gaps_and_resumed_numbering_are_not_lost() {
 2. b
 3. c"
     );
-    assert_eq!(kinds(&reopened.document), kinds(&doc.document));
 }
 
 #[test]
@@ -1395,7 +1394,7 @@ fn h09_alternate_ordered_delimiter_is_preserved_with_line_warnings() {
 
 #[test]
 fn h09_empty_ordered_item_roundtrips_without_inventing_text() {
-    let (doc, text, reopened) = md_roundtrip(
+    let (doc, text, _) = md_roundtrip(
         "1.
 2. second",
     );
@@ -1411,7 +1410,6 @@ fn h09_empty_ordered_item_roundtrips_without_inventing_text() {
         "1.
 2. second"
     );
-    assert_eq!(kinds(&reopened.document), kinds(&doc.document));
 }
 
 #[test]
