@@ -417,6 +417,61 @@ fn sheet_identity_cannot_be_recycled_even_after_snapshot() {
     assert_eq!(value(&loaded, a, "A1"), CellValue::Empty);
 }
 #[test]
+fn reusing_a_sheet_name_keeps_old_and_new_formula_bindings_distinct() {
+    let (mut w, summary, original) = fixture();
+    let old = key(summary, "A1");
+    let new = key(summary, "B1");
+    let formula = "=SUM('日本語 集計'!A1:A2)";
+    w.set_value(key(original, "A1"), CellValue::Number(5.))
+        .unwrap();
+    w.set_formula(old, formula).unwrap();
+    assert_eq!(w.get_cell(old), Ok(&CellValue::Number(5.)));
+    let deletion = w.delete_sheet(original).unwrap();
+    assert_eq!(
+        deletion.recalculation.errors,
+        [(old, CellError::InvalidReference)]
+    );
+
+    // Identical source text now resolves to a different sheet identity.
+    let replacement = w.create_sheet(ObjectId(103), "日本語 集計").unwrap();
+    w.set_formula(new, formula).unwrap();
+    for amount in [7., 11.] {
+        let update = w
+            .set_value(key(replacement, "A2"), CellValue::Number(amount))
+            .unwrap();
+        assert_eq!(update.recalculation.evaluated, [new]);
+        assert!(update.is_successful());
+        for (cell, source) in [(old, original), (new, replacement)] {
+            assert_eq!(
+                w.dependencies(cell).collect::<Vec<_>>(),
+                [key(source, "A1"), key(source, "A2")]
+            );
+        }
+        assert_eq!(
+            w.get_cell(old),
+            Ok(&CellValue::Error(CellError::InvalidReference))
+        );
+        assert_eq!(w.get_cell(new), Ok(&CellValue::Number(amount)));
+        w = Workbook::load(w.snapshot()).unwrap();
+        assert_eq!(
+            w.get_cell(old),
+            Ok(&CellValue::Error(CellError::InvalidReference))
+        );
+        assert_eq!(w.get_cell(new), Ok(&CellValue::Number(amount)));
+    }
+
+    // Explicitly re-entering the old formula is what changes its binding.
+    w.set_formula(old, formula).unwrap();
+    let update = w
+        .set_value(key(replacement, "A1"), CellValue::Number(3.))
+        .unwrap();
+    assert_eq!(update.recalculation.evaluated, [old, new]);
+    for cell in [old, new] {
+        assert_eq!(w.get_cell(cell), Ok(&CellValue::Number(14.)));
+    }
+}
+
+#[test]
 fn formula_errors_are_reported_as_unsuccessful_events() {
     let (mut w, a, _) = fixture();
     let event = w.set_formula(key(a, "A1"), "=1/0").unwrap();
