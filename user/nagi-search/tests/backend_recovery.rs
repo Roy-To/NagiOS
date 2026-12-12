@@ -355,6 +355,52 @@ fn semantic_store_and_direct_backend_block_uncertain_commits() {
 }
 
 #[test]
+fn power_loss_after_uncertain_commit_recovers_only_the_last_durable_generation() {
+    fn restart(files: &Files) -> GuestSnapshotBackend<Files> {
+        // Discard volatile writes without giving the old backend a recovery flush.
+        let mut disk = files.0.lock().unwrap();
+        disk.visible = disk.durable;
+        GuestSnapshotBackend::new(files.clone())
+    }
+
+    let second = vec![2; GUEST_FILE_BYTES + 1];
+    let third = vec![3; 2 * GUEST_FILE_BYTES + 1];
+    for (fault, expected) in [
+        (Fault::ManifestAfter, &second),
+        (Fault::FlushBefore(2), &second),
+        (Fault::FlushAfter(2), &third),
+    ] {
+        let files = Files::new();
+        let mut backend = GuestSnapshotBackend::new(files.clone());
+        backend.write_snapshot(b"first").unwrap();
+        backend.write_snapshot(&second).unwrap();
+        files.arm(fault);
+        assert_eq!(
+            backend.write_snapshot(&third),
+            Err(BackendError::RecoveryRequired),
+            "{fault:?}"
+        );
+        drop(backend);
+
+        let mut recovered = restart(&files);
+        let effects = files.effects();
+        assert_eq!(
+            recovered.load_snapshot().unwrap().as_ref(),
+            Some(expected),
+            "{fault:?}"
+        );
+        assert_eq!(files.effects(), effects);
+        recovered.write_snapshot(b"after restart").unwrap();
+        drop(recovered);
+        assert_eq!(
+            restart(&files).load_snapshot().unwrap(),
+            Some(b"after restart".to_vec()),
+            "{fault:?}"
+        );
+    }
+}
+
+#[test]
 fn pre_manifest_flush_failure_is_retryable_without_publication() {
     let files = Files::new();
     let mut service =
