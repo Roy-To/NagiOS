@@ -2863,6 +2863,85 @@ pub mod sandbox {
         }
 
         #[test]
+        fn rejected_recovery_event_stops_restore_after_capture_but_before_writes() {
+            struct RejectFirstAppend<'a> {
+                ledger: &'a mut ActivityLedger,
+                attempts: usize,
+            }
+
+            impl ActivitySink for RejectFirstAppend<'_> {
+                fn can_append(&self) -> bool {
+                    self.ledger.can_append()
+                }
+
+                fn can_append_events(&self, count: usize) -> bool {
+                    self.ledger.can_append_events(count)
+                }
+
+                fn append(&mut self, draft: ActivityDraft) -> Result<EventId, ActivityError> {
+                    self.attempts += 1;
+                    if self.attempts == 1 {
+                        return Err(ActivityError::Capacity);
+                    }
+                    self.ledger.append(draft)
+                }
+            }
+
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            let mut store = CheckpointStore::new();
+            let mut ledger = ActivityLedger::new();
+            let object = ObjectId(7);
+            sandbox
+                .register_object(object, RevisionId(1), b"saved")
+                .unwrap();
+            let id = add_checkpoint(&mut sandbox, &mut store, &mut ledger, &[object], false, 1);
+            sandbox
+                .update_object(object, RevisionId(2), b"live")
+                .unwrap();
+            let original = *store.get(id).unwrap();
+            let plan = build_plan(
+                &original,
+                &mut ledger,
+                RestoreMode::InPlace,
+                &[object],
+                &[CurrentObjectRevision::new(object, RevisionId(2))],
+            );
+            let parent = plan.plan_event_id();
+            let before = ledger.len();
+            let next_snapshot = sandbox.next_snapshot;
+            // Preflight admits both events. Only the recovery event loses its slot.
+            let mut sink = RejectFirstAppend {
+                ledger: &mut ledger,
+                attempts: 0,
+            };
+            let outcome = execute_restore(
+                plan.confirm(USER, true).unwrap(),
+                time(13),
+                &AllowRestore,
+                &mut store,
+                &mut sandbox,
+                &mut sink,
+            )
+            .unwrap();
+            assert_eq!(sink.attempts, 2);
+            assert!(outcome.backend_executed());
+            assert_eq!(sandbox.next_snapshot, next_snapshot + 1);
+            assert_eq!(outcome.result(), EventResult::Failed(FailureCode::Capacity));
+            assert_eq!(outcome.recovery_checkpoint(), None);
+            assert_eq!(store.len(), 1);
+            assert_eq!(store.get(id), Some(&original));
+            assert_eq!(sandbox.current_revision(object), Some(RevisionId(2)));
+            assert_eq!(sandbox.object_bytes(object), Some(b"live".as_slice()));
+            assert_eq!(ledger.len(), before + 1);
+            let event = ledger.get(outcome.event_id()).unwrap();
+            assert_eq!(event.action(), ActionKind::RestoreFailed);
+            assert_eq!(event.result(), outcome.result());
+            assert_eq!(event.causal_parent(), Some(CausalParent(parent)));
+            assert_eq!(event.checkpoint_before(), None);
+            assert_eq!(event.checkpoint_after(), None);
+        }
+
+        #[test]
         fn opening_a_checkpoint_version_requires_visibility_and_object_authority() {
             struct Visible;
             impl CheckpointAccessPolicy for Visible {
