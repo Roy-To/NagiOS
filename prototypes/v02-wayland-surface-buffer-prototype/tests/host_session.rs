@@ -138,7 +138,7 @@ struct WindowEvents {
     pending_size: Option<(i32, i32)>,
     acked: Option<(Serial, (i32, i32))>,
     closed: bool,
-    releases: usize,
+    releases: Vec<wayland_client::backend::ObjectId>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -324,14 +324,14 @@ delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
 impl Dispatch<wl_buffer::WlBuffer, usize> for App {
     fn event(
         app: &mut Self,
-        _: &wl_buffer::WlBuffer,
+        buffer: &wl_buffer::WlBuffer,
         event: wl_buffer::Event,
         &index: &usize,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_buffer::Event::Release = event {
-            app.windows[index].releases += 1;
+            app.windows[index].releases.push(buffer.id());
         }
     }
 }
@@ -524,7 +524,7 @@ impl Session {
     }
 
     fn close_and_detach(&mut self, window: &Window) {
-        assert_eq!(self.app.windows[window.index].releases, 0);
+        assert!(self.app.windows[window.index].releases.is_empty());
         assert!(!self.app.windows[window.index].closed);
         self.host.window(&window.target).send_close();
         self.exchange();
@@ -532,7 +532,7 @@ impl Session {
         window.surface.attach(None, 0, 0);
         window.surface.commit();
         self.exchange();
-        assert_eq!(self.app.windows[window.index].releases, 1);
+        assert_eq!(self.app.windows[window.index].releases.len(), 1);
     }
 
     fn destroy(&mut self, window: Window, buffer: wl_buffer::WlBuffer) {
@@ -544,7 +544,7 @@ impl Session {
         assert_eq!(self.host.destroyed.take(), Some(window.target));
         // Keep the client buffer alive until release, including direct destruction
         // without a NULL attachment. A prior detach must not release it twice.
-        assert_eq!(self.app.windows[index].releases, 1);
+        assert_eq!(self.app.windows[index].releases, [buffer.id()]);
         buffer.destroy();
         self.exchange();
     }
@@ -656,7 +656,7 @@ fn one_import_per_commit_until_the_hook_is_removed() {
     ));
     assert_eq!(
         std::mem::take(&mut session.app.windows[window.index].releases),
-        1
+        [first.id()]
     );
     first.destroy();
     remove_post_commit_hook(target, hook);
@@ -684,7 +684,7 @@ fn mapped_window_acknowledges_resize_before_committing_the_new_size() {
         session.exchange();
         let events = &mut session.app.windows[window.index];
         assert_eq!(events.acked.take(), Some((serial, size)));
-        assert_eq!(events.releases, 0);
+        assert!(events.releases.is_empty());
         assert!(session.host.ack.is_none());
         session.exchange();
         assert_eq!(
@@ -698,7 +698,7 @@ fn mapped_window_acknowledges_resize_before_committing_the_new_size() {
         // Consume this release before checking the next replacement or detach.
         assert_eq!(
             std::mem::take(&mut session.app.windows[window.index].releases),
-            1
+            [buffer.id()]
         );
         buffer.destroy();
         buffer = next;
@@ -724,7 +724,7 @@ fn two_windows_switch_focus_and_close_independently() {
     session.destroy(first, first_buffer);
     assert_eq!(session.host.shell.toplevel_surfaces().len(), 1);
     assert!(!session.app.windows[second.index].closed);
-    assert_eq!(session.app.windows[second.index].releases, 0);
+    assert!(session.app.windows[second.index].releases.is_empty());
     session.assert_focus(Some(&second));
 
     session.focus(None, 5);
@@ -794,7 +794,7 @@ fn same_client_reopens_after_destroying_its_last_window() {
         if detach {
             session.close_and_detach(&window);
         } else {
-            assert_eq!(session.app.windows[window.index].releases, 0);
+            assert!(session.app.windows[window.index].releases.is_empty());
         }
         session.destroy(window, buffer);
         assert!(session.host.shell.toplevel_surfaces().is_empty());
