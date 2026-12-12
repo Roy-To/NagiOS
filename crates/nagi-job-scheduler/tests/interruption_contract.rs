@@ -596,6 +596,7 @@ enum CallbackCommand {
     Progress,
     Checkpoint,
     Finish,
+    FinishCancelled(mpsc::Sender<bool>),
     FinishPaused,
     FinishTransient,
     ObservePause,
@@ -655,6 +656,10 @@ impl JobHandler for CallbackProvider {
                     .send(context.publish_checkpoint(CheckpointRef::new("old.checkpoint").unwrap()))
                     .unwrap(),
                 CallbackCommand::Finish => return HandlerOutcome::Succeeded,
+                CallbackCommand::FinishCancelled(observed) => {
+                    observed.send(context.is_cancelled()).unwrap();
+                    return HandlerOutcome::Cancelled;
+                }
                 CallbackCommand::FinishPaused => return HandlerOutcome::Paused(None),
                 CallbackCommand::FinishTransient => {
                     return HandlerOutcome::Failed(JobFailureCode::Transient)
@@ -836,120 +841,51 @@ impl JobStore for ControlledStore {
     }
 }
 
-struct TokenAwareRecoveryProvider {
-    started: mpsc::Sender<CancellationToken>,
-    cancellation_observed: mpsc::Sender<()>,
-    allow_return: Mutex<mpsc::Receiver<()>>,
-}
-
-impl JobHandler for TokenAwareRecoveryProvider {
-    fn handler_ref(&self) -> HandlerRef {
-        reference()
-    }
-
-    fn recovery_policy(&self, _: &JobRecord) -> RecoveryPolicy {
-        RecoveryPolicy::Idempotent
-    }
-
-    fn execute(&self, context: &mut HandlerContext) -> HandlerOutcome {
-        let token = context.cancellation_token();
-        self.started.send(token.clone()).unwrap();
-        while !token.is_cancelled() {
-            thread::yield_now();
-        }
-        self.cancellation_observed.send(()).unwrap();
-        self.allow_return.lock().unwrap().recv().unwrap();
-        HandlerOutcome::Cancelled
-    }
-}
-
-fn token_aware_recovery_harness(
-    store: Arc<ControlledStore>,
-) -> (
-    Arc<Scheduler>,
-    CallerRef,
-    JobId,
-    mpsc::Receiver<CancellationToken>,
-    mpsc::Receiver<()>,
-    mpsc::Sender<()>,
-) {
-    let events = Arc::new(BoundedJobEventRecorder::new(64));
-    let providers = Arc::new(JobProviderRegistry::new());
-    let (started_tx, started) = mpsc::channel();
-    let (observed_tx, cancellation_observed) = mpsc::channel();
-    let (allow_return, allow_return_rx) = mpsc::channel();
-    providers
-        .register(Arc::new(TokenAwareRecoveryProvider {
-            started: started_tx,
-            cancellation_observed: observed_tx,
-            allow_return: Mutex::new(allow_return_rx),
-        }))
-        .unwrap();
-    let scheduler = Arc::new(
-        Scheduler::new(
-            store,
-            Arc::new(ManualClock::default()),
-            Arc::new(FakeAuthority),
-            events,
-            providers,
-            SchedulerConfig::default(),
-        )
-        .unwrap(),
-    );
-    let caller =
-        CallerRef::from_authenticated_adapter(PrincipalRef::new("fake.owner").unwrap(), None);
-    let id = scheduler
-        .enqueue(&caller, JobRequest::new(reference()))
-        .unwrap()
-        .record
-        .id()
-        .clone();
-    (
-        scheduler,
-        caller,
-        id,
-        started,
-        cancellation_observed,
-        allow_return,
-    )
-}
-
 #[test]
 fn recovery_persists_requeue_before_signaling_the_old_attempt() {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
     let (store, gate_entered, gate_release) = ControlledStore::new();
-    let (scheduler, _, id, started, cancellation_observed, allow_return) =
-        token_aware_recovery_harness(store.clone());
-    let mut worker = Some({
+    let (scheduler, _, _, id, started, _) = callback_harness_with_config(
+        store.clone(),
+        RecoveryPolicy::Idempotent,
+        None,
+        JobRequest::new(reference()),
+    );
+    let worker = {
         let scheduler = scheduler.clone();
         thread::spawn(move || scheduler.dispatch_one())
-    });
-    let token = started.recv().unwrap();
+    };
+    let handle = started.recv_timeout(WAIT).unwrap();
 
     store.arm_gate();
-    let recovery = {
-        let scheduler = scheduler.clone();
-        thread::spawn(move || scheduler.recover_startup())
-    };
-    gate_entered.recv().unwrap();
-
-    // Under the old signal-before-CAS order, the token is already set while
-    // recovery is blocked inside CAS, so let the old attempt settle first.
-    let signaled_before_commit = token.reason().is_some();
+    let recovery = thread::spawn(move || scheduler.recover_startup());
+    gate_entered.recv_timeout(WAIT).unwrap();
+    let signaled_before_commit = handle.token.reason().is_some();
     let state_while_recovery_cas_is_blocked = store.get(&id).unwrap().unwrap().state().clone();
-    let mut worker_result = None;
-    if signaled_before_commit {
-        cancellation_observed.recv().unwrap();
-        allow_return.clone().send(()).unwrap();
-        worker_result = Some(worker.take().unwrap().join().unwrap());
-    }
 
-    gate_release.send(()).unwrap();
-    let recovered = recovery.join().unwrap().unwrap();
-    if !signaled_before_commit {
-        cancellation_observed.recv().unwrap();
-        allow_return.send(()).unwrap();
-        worker_result = Some(worker.take().unwrap().join().unwrap());
-    }
+    let finish_attempt = || {
+        let (tx, observed) = mpsc::channel();
+        handle
+            .command
+            .send(CallbackCommand::FinishCancelled(tx))
+            .unwrap();
+        assert!(
+            observed.recv_timeout(WAIT).unwrap(),
+            "handler missed cancellation"
+        );
+        worker.join().unwrap()
+    };
+    let finish_recovery = || {
+        gate_release.send(()).unwrap();
+        recovery.join().unwrap().unwrap()
+    };
+    // Reproduce the old completion race if recovery signals before persisting.
+    let (recovered, worker_result) = if signaled_before_commit {
+        let result = finish_attempt();
+        (finish_recovery(), result)
+    } else {
+        (finish_recovery(), finish_attempt())
+    };
 
     let current = store.get(&id).unwrap().unwrap();
     assert!(
@@ -961,11 +897,12 @@ fn recovery_persists_requeue_before_signaling_the_old_attempt() {
         JobState::Running,
         "the gate must hold the recovery CAS before it can signal the old token"
     );
+    assert_eq!(handle.token.reason(), Some(CancellationReason::Requested));
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].state(), &JobState::Queued);
     assert_eq!(current.state(), &JobState::Queued);
     assert!(matches!(
-        worker_result.unwrap(),
+        worker_result,
         Ok(DispatchResult::Superseded { attempt: 1, .. })
     ));
 }
@@ -1568,47 +1505,12 @@ fn progress_read_recovery_race_cannot_consume_replacement_rate_budget() {
         entered: entered_tx,
         release: Mutex::new(release_rx),
     });
-    let events = Arc::new(BoundedJobEventRecorder::new(64));
-    let providers = Arc::new(JobProviderRegistry::new());
-    let (started_tx, started) = mpsc::channel();
-    providers
-        .register(Arc::new(CallbackProvider {
-            started: started_tx,
-            recovery: RecoveryPolicy::Idempotent,
-            verified_checkpoint: None,
-        }))
-        .unwrap();
-    let s = Arc::new(
-        Scheduler::new(
-            store.clone(),
-            Arc::new(ManualClock::default()),
-            Arc::new(FakeAuthority),
-            events.clone(),
-            providers,
-            SchedulerConfig::default(),
-        )
-        .unwrap(),
+    let (s, events, caller, id, started, _) = callback_harness_with_config(
+        store.clone(),
+        RecoveryPolicy::Idempotent,
+        None,
+        retryable_request(),
     );
-    let caller =
-        CallerRef::from_authenticated_adapter(PrincipalRef::new("fake.owner").unwrap(), None);
-    let retry = RetryPolicy::new(
-        3,
-        DurationMillis(10),
-        DurationMillis(20),
-        2000,
-        [JobFailureCode::Transient],
-        RetryTerminalAction::Failed,
-    )
-    .unwrap();
-    let id = s
-        .enqueue(
-            &caller,
-            JobRequest::new(reference()).with_retry_policy(retry),
-        )
-        .unwrap()
-        .record
-        .id()
-        .clone();
     let old = {
         let s = s.clone();
         thread::spawn(move || s.dispatch_one())
