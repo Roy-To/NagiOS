@@ -551,6 +551,41 @@ fn stale_generation_is_rejected_for_write_clear_and_read() {
     assert_eq!(clipboard.generation(&notes(), V1), Ok(second));
 }
 
+#[test]
+fn cleared_clipboard_rejects_stale_requests_even_when_empty_again() {
+    let mut clipboard = open_clipboard();
+    let read_at = |generation| ReadRequest::new(0, media("text/plain")).at_generation(generation);
+    let clear_at = |generation| ClearRequest {
+        expected_generation: Some(generation),
+        ..ClearRequest::unconditional()
+    };
+    let write_at = |generation| WriteRequest {
+        expected_generation: Some(generation),
+        ..WriteRequest::replace(ClipboardContent::plain_text("copy"))
+    };
+
+    let initial = clipboard.generation(&notes(), V1).unwrap();
+    let copied = clipboard.write(&notes(), write_at(initial)).unwrap();
+    let cleared = clipboard.clear(&notes(), clear_at(copied)).unwrap();
+
+    // The two empty states have different generations.
+    for stale in [initial, copied] {
+        let error = ClipboardError::StaleGeneration { current: cleared };
+        assert_eq!(clipboard.read(&notes(), read_at(stale)), Err(error));
+        assert_eq!(clipboard.clear(&notes(), clear_at(stale)), Err(error));
+        assert_eq!(clipboard.write(&notes(), write_at(stale)), Err(error));
+    }
+    assert_eq!(
+        clipboard.read(&notes(), read_at(cleared)),
+        Err(ClipboardError::Empty)
+    );
+    assert_eq!(clipboard.clear(&notes(), clear_at(cleared)), Ok(cleared));
+    assert_eq!(
+        clipboard.write(&notes(), write_at(cleared)),
+        Ok(ClipboardGeneration::new(3))
+    );
+}
+
 type Log = Rc<RefCell<Vec<String>>>;
 
 /// Policy keyed only on the trusted caller and operation, as a future
