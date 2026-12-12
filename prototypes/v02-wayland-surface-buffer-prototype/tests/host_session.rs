@@ -711,6 +711,42 @@ fn host_window_lifecycle() {
 }
 
 #[test]
+fn damage_only_commit_keeps_the_snapshot_and_the_attached_buffer() {
+    let mut session = connect();
+    let window = session.open();
+    let owner = SurfaceOwnerBinding::new("session-host-fixture", 41, 7, 3, 5).unwrap();
+    let slot = attach_to_wl_surface(&window.target, owner.clone(), 2, 2).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let hook = register_wl_surface_commit_hook::<Host, _>(&window.target, owner, move |result| {
+        tx.send(result.unwrap()).unwrap();
+    })
+    .unwrap();
+    let buffer = session.map(&window);
+    assert_eq!(rx.try_recv().unwrap(), SurfaceCommitOutcome::Imported);
+    let original = slot.lock().unwrap().front_buffer().unwrap().clone();
+
+    // Damage alone leaves the existing attachment in place.
+    window.surface.damage(0, 0, 1, 1);
+    window.surface.commit();
+    session.exchange();
+    assert_eq!(rx.try_recv().unwrap(), SurfaceCommitOutcome::Unchanged);
+    assert!(session.app.windows[window.index].releases.is_empty());
+    {
+        let slot = slot.lock().unwrap();
+        let frame = slot.front_buffer().unwrap();
+        assert_eq!(frame.frame_id, original.frame_id);
+        assert!(Arc::ptr_eq(&frame.pixels, &original.pixels));
+        assert!(slot.back_buffer().is_none());
+    }
+
+    session.close_and_detach(&window);
+    assert_eq!(rx.try_recv().unwrap(), SurfaceCommitOutcome::Detached);
+    assert!(slot.lock().unwrap().front_buffer().is_none());
+    remove_post_commit_hook(&window.target, hook);
+    session.destroy(window, buffer);
+}
+
+#[test]
 fn one_import_per_commit_until_the_hook_is_removed() {
     let mut session = connect();
     let window = session.open();
