@@ -539,6 +539,26 @@ fn hostile_native_lengths_and_invalid_utf8_rejected() {
         Err(Error::MalformedNative)
     );
 }
+
+#[test]
+fn native_order_check_follows_validation_but_duplicates_fail_during_parsing() {
+    let bytes = native::encode(&populated(), Limits::default()).unwrap();
+    let ids = find_unique(&bytes, &le(&[10, 11]));
+    for (pair, error) in [
+        ([11, 10], Error::InvalidRevision),
+        ([10, 10], Error::MalformedNative),
+    ] {
+        rejects_mutant(
+            &bytes,
+            |b| {
+                b[18..26].fill(0); // Invalid presentation revision.
+                b[ids..ids + 16].copy_from_slice(&le(&pair));
+            },
+            error,
+        );
+    }
+}
+
 #[test]
 fn invalid_native_revision_and_revision_overflow_are_rejected() {
     let bytes = native::encode(&populated(), Limits::default()).unwrap();
