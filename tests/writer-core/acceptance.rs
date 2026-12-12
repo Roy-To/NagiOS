@@ -683,6 +683,59 @@ fn h10_unicode_byte_boundaries_and_overflow_ranges_do_not_panic() {
     );
 }
 #[test]
+fn h10_style_assignment_counts_utf8_bytes_at_the_document_limit() {
+    let mut doc = import_text(Format::PlainText, "本文").document;
+    doc.styles.retain(|name, _| name == "Body");
+    doc.styles.insert(
+        "強調".into(),
+        Style {
+            parent: Some("Body".into()),
+            formatting: Formatting {
+                bold: Some(true),
+                ..Default::default()
+            },
+        },
+    );
+    // Two style names, the parent name, and one paragraph's style and text.
+    let exact = doc.metadata.language.len()
+        + "Body".len()
+        + "強調".len()
+        + "Body".len()
+        + "強調".len()
+        + "本文".len();
+    let object = doc.sections[0].blocks[0].id;
+    let apply_style = Operation::ApplyStyle {
+        object,
+        style: "強調".into(),
+    };
+    let open = |max_bytes| {
+        Engine::open(
+            doc.clone(),
+            Limits {
+                max_bytes,
+                ..Limits::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut short = open(exact - 1);
+    assert_eq!(
+        short.apply(
+            doc.revision,
+            std::slice::from_ref(&apply_style),
+            provenance()
+        ),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(short.document(), &doc);
+    assert_eq!(short.history().len(), 1);
+
+    let mut fits = open(exact);
+    edit(&mut fits, apply_style);
+    assert_eq!(fits.document().block(object).unwrap().style, "強調");
+}
+
+#[test]
 fn h10_limits_and_corrupt_native_inputs_are_rejected() {
     let e = engine();
     let mut doc = e.document().clone();
