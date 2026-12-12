@@ -370,6 +370,17 @@ fn pre_cancelled_request_does_not_load_and_hashing_can_be_cancelled() {
         service.generate(&request(&cap), &Cell::new(true)),
         Err(RuntimeError::Cancelled.into())
     );
+    // The service checks cancellation before deadline expiry at admission.
+    assert_eq!(
+        service.generate(
+            &ModelRequest {
+                timeout_millis: Some(0),
+                ..request(&cap)
+            },
+            &Cell::new(true)
+        ),
+        Err(RuntimeError::Cancelled.into())
+    );
     assert_eq!(service.artifacts.opens.get(), 0);
     struct CancelDuringRead(Cell<usize>);
     impl CancellationToken for CancelDuringRead {
@@ -427,6 +438,65 @@ fn deadline_and_cancellation_after_inference_discard_output_and_unload() {
         Err(RuntimeError::Cancelled.into())
     );
     assert_eq!(cancelled.resource_report().loaded_model_sessions, 0);
+}
+
+#[test]
+fn cancellation_at_the_inference_deadline_discards_output_and_unloads_once() {
+    let timeout = 10;
+    let cap = capability();
+    let request = ModelRequest {
+        timeout_millis: Some(timeout),
+        ..request(&cap)
+    };
+
+    // Only the cancellation signal varies at the same post-inference deadline.
+    for (cancel, expected) in [
+        (false, RuntimeError::Timeout),
+        (true, RuntimeError::Cancelled),
+    ] {
+        let mut service = fixture_backend(vec![1], |backend| {
+            backend.advance_on_infer = timeout;
+            backend.cancel_on_infer = cancel;
+        });
+        let deadline = service.clock.now_millis().unwrap() + timeout;
+        let signal = service.backend().cancelled.clone();
+        assert_eq!(
+            service.generate(&request, signal.as_ref()),
+            Err(expected.into())
+        );
+        assert_eq!(service.clock.now_millis(), Some(deadline));
+        assert_eq!(service.backend().fake.infer_count, 1);
+        assert_eq!(service.backend().unloads.get(), 1);
+        assert_eq!(service.resource_report().loaded_model_sessions, 0);
+        assert_eq!(service.state(), LifecycleState::Failed);
+    }
+}
+
+#[test]
+fn request_control_preserves_the_first_stop_reason_after_backend_polling() {
+    for (cancel_at_deadline, expected) in [
+        (true, RuntimeError::Cancelled),
+        (false, RuntimeError::Timeout),
+    ] {
+        let clock = TestClock {
+            millis: Rc::new(Cell::new(10)),
+            step: 0,
+            available: true,
+        };
+        let signal = Cell::new(cancel_at_deadline);
+        let control = RequestControl {
+            cancellation: &signal,
+            clock: &clock,
+            deadline: 10,
+            stopped: Cell::new(None),
+        };
+
+        // The backend sees a boolean. The service must recover the original
+        // reason even if the cancellation signal changes before it checks.
+        assert!(control.is_cancelled());
+        signal.set(!cancel_at_deadline);
+        assert_eq!(control.check(), Err(expected));
+    }
 }
 
 #[test]

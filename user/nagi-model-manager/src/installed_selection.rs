@@ -1553,6 +1553,11 @@ mod tests {
             InstalledModelService, LiveRequestAuthority, ModelServiceClock, ModelServiceLimits,
             TrustedResidentModels,
         };
+        #[derive(Clone, Copy)]
+        enum ResponseRace {
+            EpochChange,
+            Deadline { at: u64, cancel: bool },
+        }
         struct State {
             authority_checks: Cell<u64>,
             rotate_at: Cell<u64>,
@@ -1562,7 +1567,7 @@ mod tests {
             cancel: Cell<bool>,
             stale_receipt: Cell<bool>,
             policy: Cell<bool>,
-            response_race: Cell<bool>,
+            response_race: Cell<Option<ResponseRace>>,
             final_admit_revoke: Cell<bool>,
             final_admit_receipt: Cell<bool>,
             revoke_next_admit: Cell<bool>,
@@ -1681,8 +1686,15 @@ mod tests {
                 if self.state.final_admit_revoke.get() {
                     self.state.revoke_next_admit.set(true);
                 }
-                if self.state.response_race.get() {
-                    self.state.epoch.set(self.state.epoch.get() + 1);
+                match self.state.response_race.get() {
+                    Some(ResponseRace::EpochChange) => {
+                        self.state.epoch.set(self.state.epoch.get() + 1)
+                    }
+                    Some(ResponseRace::Deadline { at, cancel }) => {
+                        self.state.clock_jump_to.set(at);
+                        self.state.cancel.set(cancel);
+                    }
+                    None => {}
                 }
                 Ok(())
             }
@@ -1739,7 +1751,7 @@ mod tests {
                 cancel: Cell::new(false),
                 stale_receipt: Cell::new(false),
                 policy: Cell::new(false),
-                response_race: Cell::new(false),
+                response_race: Cell::new(None),
                 final_admit_revoke: Cell::new(false),
                 final_admit_receipt: Cell::new(false),
                 revoke_next_admit: Cell::new(false),
@@ -1853,7 +1865,7 @@ mod tests {
         fn response_admission_epoch_race_never_exposes_output() {
             let (mut service, state, cap, id) = setup();
             selected(&mut service, &cap, &id);
-            state.response_race.set(true);
+            state.response_race.set(Some(ResponseRace::EpochChange));
             assert_eq!(
                 service
                     .generate(1, &1, &generation(&cap, 1), &NeverCancel)
@@ -1864,11 +1876,41 @@ mod tests {
             assert_eq!(service.backend().live.get(), 0);
         }
         #[test]
+        fn cancellation_at_response_deadline_discards_the_installed_model_result_once() {
+            for (cancel, expected) in [
+                (
+                    false,
+                    InstalledSelectionError::Runtime(RuntimeError::Timeout),
+                ),
+                (
+                    true,
+                    InstalledSelectionError::Owner(ReceiptError::Cancelled),
+                ),
+            ] {
+                let (mut service, state, cap, id) = setup();
+                selected(&mut service, &cap, &id);
+                let request = generation(&cap, 1);
+                // The clock starts at zero and stands still until response admission.
+                state.response_race.set(Some(ResponseRace::Deadline {
+                    at: request.timeout_millis.unwrap(),
+                    cancel,
+                }));
+                assert_eq!(
+                    service.generate(1, &1, &request, &Cancel(state)),
+                    Err(expected)
+                );
+                assert_eq!(service.backend().inner.infer_count, 1);
+                assert_eq!(service.backend().inner.unload_count, 1);
+                assert_eq!(service.backend().live.get(), 0);
+                assert!(service.model_id().is_none());
+            }
+        }
+        #[test]
         fn failure_cleanup_quarantines_retained_owner_no_new_load_or_fallback() {
             let (mut service, state, cap, id) = setup();
             selected(&mut service, &cap, &id);
             service.backend().fail_unload.set(true);
-            state.response_race.set(true);
+            state.response_race.set(Some(ResponseRace::EpochChange));
             assert!(service
                 .generate(1, &1, &generation(&cap, 1), &NeverCancel)
                 .is_err());

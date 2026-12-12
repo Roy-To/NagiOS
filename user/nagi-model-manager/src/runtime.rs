@@ -1161,6 +1161,21 @@ mod tests {
             session.generate(&request, &NeverCancel),
             Err(RuntimeError::Timeout)
         );
+        // Direct session validation rejects a zero budget before polling
+        // cancellation, for both complete and streaming requests.
+        let cancelled = StaticCancellation(true);
+        let mut chunks = CollectChunks::default();
+        assert_eq!(
+            session.generate(&request, &cancelled),
+            Err(RuntimeError::Timeout)
+        );
+        assert_eq!(
+            session.generate_stream(&request, &cancelled, &mut chunks),
+            Err(RuntimeError::Timeout)
+        );
+        assert!(chunks.0.is_empty());
+        assert_eq!(session.backend.infer_count, 0);
+        assert_eq!(session.backend.stream_count, 0);
         request.timeout_millis = Some(10);
         request.input_tokens = Some(model.context.max_input_tokens + 1);
         assert_eq!(
