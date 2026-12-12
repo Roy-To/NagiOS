@@ -636,6 +636,49 @@ fn localized_title_and_body_use_shared_message_ids_and_selected_locale_adapter()
 }
 
 #[test]
+fn query_applies_source_group_and_read_state_before_the_limit() {
+    let (mut service, _, _, _, _) = make_service(StoreQuota::default());
+    let mut send = |source: &str, group: &str, priority| {
+        publish(
+            &mut service,
+            "A",
+            request(
+                source,
+                public_text("title"),
+                public_text("body"),
+                priority,
+                None,
+                Some(GroupingKey::new(group).unwrap()),
+                Vec::new(),
+            ),
+        )
+    };
+    // Each urgent notification misses exactly one filter and would otherwise rank first.
+    send("app.mail", "thread.b", Priority::Urgent);
+    send("app.notes", "thread.a", Priority::Urgent);
+    let read = send("app.notes", "thread.b", Priority::Urgent);
+    let low = send("app.notes", "thread.b", Priority::Low);
+    let normal = send("app.notes", "thread.b", Priority::Normal);
+
+    let caller = caller("A");
+    service.mark_read(&caller, read).unwrap();
+    let query = NotificationQuery {
+        source: Some("app.notes".into()),
+        grouping_key: Some(GroupingKey::new("thread.b").unwrap()),
+        read_state: Some(ReadState::Unread),
+        limit: 1,
+        ..NotificationQuery::default()
+    };
+    for expected in [normal, low] {
+        let results = service.query(&caller, query.clone()).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, expected);
+        service.mark_read(&caller, expected).unwrap();
+    }
+    assert!(service.query(&caller, query).unwrap().is_empty());
+}
+
+#[test]
 fn query_order_is_deterministic_by_group_then_priority_then_time_and_id() {
     let (mut service, _, clock, _, _) = make_service(StoreQuota::default());
     let z_group = GroupingKey::new("thread.z").unwrap();
