@@ -498,7 +498,12 @@ fn generation_advances_only_on_successful_mutation_and_never_wraps() {
 
 #[test]
 fn stale_generation_is_rejected_for_write_clear_and_read() {
-    let mut clipboard = open_clipboard();
+    let decision = std::cell::Cell::new(AuthorizationDecision::Allow);
+    let mut clipboard = InMemoryClipboard::new(
+        |_: &AuthorizationRequest<'_>| decision.get(),
+        ClipboardLimits::DEFAULT,
+    )
+    .unwrap();
     let first = clipboard
         .write(
             &notes(),
@@ -514,33 +519,34 @@ fn stale_generation_is_rejected_for_write_clear_and_read() {
             },
         )
         .unwrap();
-    assert_eq!(
-        clipboard.write(
-            &notes(),
-            WriteRequest {
-                expected_generation: Some(first),
-                ..WriteRequest::replace(ClipboardContent::plain_text("late"))
-            }
+    let write = WriteRequest {
+        expected_generation: Some(first),
+        ..WriteRequest::replace(ClipboardContent::plain_text("late"))
+    };
+    let clear = ClearRequest {
+        expected_generation: Some(first),
+        ..ClearRequest::unconditional()
+    };
+    let read = ReadRequest::new(0, media("text/plain")).at_generation(first);
+
+    // Only an authorized caller may learn the current generation from a stale request.
+    for (verdict, expected) in [
+        (AuthorizationDecision::Deny, ClipboardError::Denied),
+        (
+            AuthorizationDecision::Unavailable,
+            ClipboardError::AuthorizationUnavailable,
         ),
-        Err(ClipboardError::StaleGeneration { current: second })
-    );
-    assert_eq!(
-        clipboard.clear(
-            &notes(),
-            ClearRequest {
-                expected_generation: Some(first),
-                ..ClearRequest::unconditional()
-            }
+        (
+            AuthorizationDecision::Allow,
+            ClipboardError::StaleGeneration { current: second },
         ),
-        Err(ClipboardError::StaleGeneration { current: second })
-    );
-    assert_eq!(
-        clipboard.read(
-            &notes(),
-            ReadRequest::new(0, media("text/plain")).at_generation(first)
-        ),
-        Err(ClipboardError::StaleGeneration { current: second })
-    );
+    ] {
+        decision.set(verdict);
+        assert_eq!(clipboard.write(&notes(), write.clone()), Err(expected));
+        assert_eq!(clipboard.clear(&notes(), clear), Err(expected));
+        assert_eq!(clipboard.read(&notes(), read.clone()), Err(expected));
+    }
+    decision.set(AuthorizationDecision::Allow);
     let current = clipboard
         .read(
             &notes(),
