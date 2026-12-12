@@ -161,11 +161,18 @@ enum KeyboardFocus {
     Leave(u32, wl_surface::WlSurface),
 }
 
+struct PendingConfigure {
+    surface: xdg_surface::XdgSurface,
+    serial: u32,
+    size: (i32, i32),
+}
+
 #[derive(Default)]
 struct App {
     clipboard: clipboard::Clipboard,
     focus_events: Vec<KeyboardFocus>,
     shm: Option<wl_shm::WlShm>,
+    pending_configures: std::collections::HashMap<usize, PendingConfigure>,
     compositor: Option<wl_compositor::WlCompositor>,
     shell: Option<xdg_wm_base::XdgWmBase>,
     windows: Vec<WindowEvents>,
@@ -237,11 +244,73 @@ impl Dispatch<xdg_surface::XdgSurface, usize> for App {
         if let xdg_surface::Event::Configure { serial } = event {
             let events = &mut app.windows[index];
             let size = events.pending_size.take().expect("missing toplevel size");
-            surface.ack_configure(serial);
-            assert!(events.acked.replace((serial.into(), size)).is_none());
+            // A later configure for this window supersedes the earlier one
+            // in the same dispatch. Keep its serial and size together.
+            app.pending_configures.insert(
+                index,
+                PendingConfigure {
+                    surface: surface.clone(),
+                    serial,
+                    size,
+                },
+            );
         }
     }
 }
+
+#[test]
+fn resize_burst_acknowledges_only_the_last_configure_before_commit() {
+    use smithay::wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData};
+
+    let mut session = connect();
+    let window = session.open();
+    let first = session.map(&window);
+    let toplevel = session.host.window(&window.target).clone();
+    let pending = || {
+        with_states(&window.target, |states| {
+            let data = states.data_map.get::<XdgToplevelSurfaceData>().unwrap();
+            data.lock()
+                .unwrap()
+                .pending_configures()
+                .iter()
+                .map(|config| config.serial)
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // Queue two different sizes before the client dispatches either event.
+    let last_size = (4, 3);
+    let serials = [(3, 2), last_size].map(|size| {
+        toplevel.with_pending_state(|state| state.size = Some(size.into()));
+        toplevel.send_configure()
+    });
+    session.exchange();
+    assert_eq!(pending(), serials);
+    assert!(session.host.ack.is_none());
+    assert_eq!(
+        session.app.windows[window.index].acked.take(),
+        Some((serials[1], last_size))
+    );
+
+    session.exchange();
+    assert_eq!(
+        session.host.ack.take(),
+        Some((window.target.clone(), serials[1]))
+    );
+    assert!(pending().is_empty());
+    assert_eq!(toplevel.current_state().size, Some((2, 2).into()));
+    assert!(session.app.windows[window.index].releases.is_empty());
+
+    let latest = session.map_size(&window, last_size);
+    assert_eq!(toplevel.current_state().size, Some(last_size.into()));
+    assert_eq!(
+        std::mem::take(&mut session.app.windows[window.index].releases),
+        [first.id()]
+    );
+    first.destroy();
+    session.destroy(window, latest);
+}
+
 impl Dispatch<xdg_toplevel::XdgToplevel, usize> for App {
     fn event(
         app: &mut Self,
@@ -455,6 +524,14 @@ impl Session {
             }
         }
         self.queue.dispatch_pending(&mut self.app).unwrap();
+        for (index, config) in self.app.pending_configures.drain() {
+            config.surface.ack_configure(config.serial);
+            let events = &mut self.app.windows[index];
+            assert!(events
+                .acked
+                .replace((config.serial.into(), config.size))
+                .is_none());
+        }
     }
 
     fn open(&mut self) -> Window {
