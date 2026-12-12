@@ -432,28 +432,33 @@ fn deadline_and_cancellation_after_inference_discard_output_and_unload() {
 #[test]
 fn cancellation_at_the_inference_deadline_discards_output_and_unloads_once() {
     let timeout = 10;
-    let mut service = fixture_backend(vec![1], |backend| {
-        backend.advance_on_infer = timeout;
-        backend.cancel_on_infer = true;
-    });
-    let deadline = service.clock.now_millis().unwrap() + timeout;
-    let signal = service.backend().cancelled.clone();
     let cap = capability();
     let request = ModelRequest {
         timeout_millis: Some(timeout),
         ..request(&cap)
     };
 
-    // Both signals become visible at the same post-inference check.
-    assert_eq!(
-        service.generate(&request, signal.as_ref()),
-        Err(RuntimeError::Cancelled.into())
-    );
-    assert_eq!(service.clock.now_millis(), Some(deadline));
-    assert_eq!(service.backend().fake.infer_count, 1);
-    assert_eq!(service.backend().unloads.get(), 1);
-    assert_eq!(service.resource_report().loaded_model_sessions, 0);
-    assert_eq!(service.state(), LifecycleState::Failed);
+    // Only the cancellation signal varies at the same post-inference deadline.
+    for (cancel, expected) in [
+        (false, RuntimeError::Timeout),
+        (true, RuntimeError::Cancelled),
+    ] {
+        let mut service = fixture_backend(vec![1], |backend| {
+            backend.advance_on_infer = timeout;
+            backend.cancel_on_infer = cancel;
+        });
+        let deadline = service.clock.now_millis().unwrap() + timeout;
+        let signal = service.backend().cancelled.clone();
+        assert_eq!(
+            service.generate(&request, signal.as_ref()),
+            Err(expected.into())
+        );
+        assert_eq!(service.clock.now_millis(), Some(deadline));
+        assert_eq!(service.backend().fake.infer_count, 1);
+        assert_eq!(service.backend().unloads.get(), 1);
+        assert_eq!(service.resource_report().loaded_model_sessions, 0);
+        assert_eq!(service.state(), LifecycleState::Failed);
+    }
 }
 
 #[test]
