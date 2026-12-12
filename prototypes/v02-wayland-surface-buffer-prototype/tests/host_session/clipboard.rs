@@ -34,6 +34,9 @@ impl DataDeviceHandler for Host {
 }
 delegate_data_device!(Host);
 
+#[path = "clipboard/peers.rs"]
+mod peers;
+
 #[derive(Default)]
 pub(super) struct Clipboard {
     pub(super) manager: Option<wl_data_device_manager::WlDataDeviceManager>,
