@@ -895,6 +895,158 @@ fn h02_table_operations_are_transactional_and_stable() {
     assert_eq!(e.document(), &before);
 }
 #[test]
+fn h02_table_undo_redo_append_revisions_and_preserve_other_blocks() {
+    let mut e = engine();
+    paragraph(&mut e, 9, "unchanged");
+    let original = Table::new(vec![vec!["最初".into()]]).unwrap();
+    insert(&mut e, 3, BlockKind::Table(original.clone()));
+    let replace = |table: &Table| Operation::ReplaceTable {
+        object: ObjectId(3),
+        table: table.clone(),
+    };
+    let mut expanded = original.clone();
+    expanded.insert_column(1).unwrap();
+    expanded
+        .insert_row(1, vec!["一".into(), "二".into()])
+        .unwrap();
+    edit(&mut e, replace(&expanded));
+    let mut edited = expanded.clone();
+    edited.set_cell(1, 0, "改訂".into()).unwrap();
+    edited.delete_column(1).unwrap();
+    edit(&mut e, replace(&edited));
+    let history = e.history().to_vec();
+    for (undo, table) in [
+        (true, &expanded),
+        (true, &original),
+        (false, &expanded),
+        (false, &edited),
+    ] {
+        let from = e.document().revision;
+        let changes = if undo {
+            e.undo_table_edit(from, provenance())
+        } else {
+            e.redo_table_edit(from, provenance())
+        }
+        .unwrap();
+        assert_eq!(changes.from, from);
+        assert_eq!(changes.to, RevisionId(from.0 + 1));
+        assert_eq!(changes.provenance, provenance());
+        assert_eq!(changes.changes.len(), 1);
+        assert_eq!(changes.changes[0].operation, replace(table));
+        assert_eq!(
+            e.document().block(ObjectId(3)).unwrap().kind,
+            BlockKind::Table(table.clone())
+        );
+        assert_eq!(
+            e.document().block(ObjectId(9)),
+            history.last().unwrap().document.block(ObjectId(9))
+        );
+    }
+    assert_eq!(e.history().len(), history.len() + 4);
+    assert_eq!(&e.history()[..history.len()], history);
+}
+
+#[test]
+fn h02_table_history_rejects_stale_edits_and_discards_redo_only_on_commit() {
+    let mut e = engine();
+    let mut table = Table::new(vec![vec!["a".into()]]).unwrap();
+    insert(&mut e, 3, BlockKind::Table(table.clone()));
+    let replace = |table| Operation::ReplaceTable {
+        object: ObjectId(3),
+        table,
+    };
+    let base = e.document().revision;
+    assert_eq!(
+        e.undo_table_edit(base, provenance()),
+        Err(Error::Unavailable)
+    );
+    table.set_cell(0, 0, "b".into()).unwrap();
+    edit(&mut e, replace(table.clone()));
+    let edited = e.document().revision;
+    assert_eq!(
+        e.undo_table_edit(base, provenance()),
+        Err(Error::Conflict {
+            expected: base,
+            actual: edited
+        })
+    );
+    e.undo_table_edit(edited, provenance()).unwrap();
+    let undone = e.document().revision;
+    let invalid = replace(Table { rows: vec![] });
+    assert_eq!(
+        e.apply(undone, &[invalid], provenance()),
+        Err(Error::InvalidStructure)
+    );
+    assert_eq!(
+        e.redo_table_edit(edited, provenance()),
+        Err(Error::Conflict {
+            expected: edited,
+            actual: undone
+        })
+    );
+    e.redo_table_edit(undone, provenance()).unwrap();
+    e.undo_table_edit(e.document().revision, provenance())
+        .unwrap();
+    table.set_cell(0, 0, "branch".into()).unwrap();
+    edit(&mut e, replace(table));
+    assert_eq!(
+        e.redo_table_edit(e.document().revision, provenance()),
+        Err(Error::Unavailable)
+    );
+    paragraph(&mut e, 4, "separate transaction");
+    assert_eq!(
+        e.undo_table_edit(e.document().revision, provenance()),
+        Err(Error::Unavailable)
+    );
+}
+
+#[test]
+fn h02_table_batch_undo_fits_the_original_byte_budget_and_retries_atomically() {
+    let mut e = engine();
+    let table = |n| Table::new(vec![vec!["a".repeat(n)]]).unwrap();
+    let replace = |id, n| Operation::ReplaceTable {
+        object: ObjectId(id),
+        table: table(n),
+    };
+    insert(&mut e, 3, BlockKind::Table(table(400)));
+    insert(&mut e, 4, BlockKind::Table(table(1)));
+    let original = e.document().clone();
+    let limits = Limits {
+        max_bytes: 700,
+        max_revisions: 4,
+        ..Limits::default()
+    };
+    let mut e = Engine::open(original.clone(), limits).unwrap();
+    let edits = [replace(3, 1), replace(4, 400), replace(3, 2)];
+    e.apply(original.revision, &edits, provenance()).unwrap();
+    let edited = e.document().clone();
+    let mut oversized = provenance();
+    oversized.source = "a".repeat(limits.max_bytes + 1);
+    assert_eq!(
+        e.undo_table_edit(edited.revision, oversized),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(e.document(), &edited);
+    assert_eq!(
+        e.undo_table_edit(edited.revision, provenance())
+            .unwrap()
+            .changes
+            .len(),
+        2
+    );
+    assert_eq!(e.document().sections, original.sections);
+    e.redo_table_edit(e.document().revision, provenance())
+        .unwrap();
+    assert_eq!(e.document().sections, edited.sections);
+    let history = e.history().to_vec();
+    assert_eq!(
+        e.undo_table_edit(e.document().revision, provenance()),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(e.history(), history);
+}
+
+#[test]
 fn h11_absent_adapters_never_claim_persistence_activity_or_restore() {
     let mut e = engine();
     paragraph(&mut e, 3, "a");
