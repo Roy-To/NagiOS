@@ -2825,6 +2825,88 @@ pub mod sandbox {
         }
 
         #[test]
+        fn localized_wayback_output_requires_enough_bytes_for_the_entire_message() {
+            use crate::activity::RenderError;
+
+            fn check_buffer(
+                render: impl Fn(&mut [u8]) -> Result<usize, RenderError>,
+                check: impl Fn(&str),
+            ) {
+                let mut full = [0; 1024];
+                let len = render(&mut full).unwrap();
+                check(core::str::from_utf8(&full[..len]).unwrap());
+                let mut output = [0; 1024];
+                for capacity in 0..len {
+                    assert_eq!(
+                        render(&mut output[..capacity]),
+                        Err(RenderError::BufferTooSmall),
+                        "capacity {capacity} of {len}"
+                    );
+                }
+                output.fill(0);
+                assert_eq!(render(&mut output[..len]), Ok(len));
+                assert_eq!(&output[..len], &full[..len]);
+            }
+
+            let object = ObjectId(u64::MAX);
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            sandbox
+                .register_object(object, RevisionId(1), b"saved")
+                .unwrap();
+            let mut checkpoints = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let id = add_checkpoint(
+                &mut sandbox,
+                &mut checkpoints,
+                &mut activity,
+                &[object],
+                false,
+                1,
+            );
+            let record = checkpoints.get(id).unwrap();
+            for (locale, labels, missing, warning) in [
+                (
+                    UserLocale::EnUs,
+                    ["Checkpoint", "Pinned checkpoint"],
+                    "missing",
+                    "External effects are not reversed.",
+                ),
+                (
+                    UserLocale::JaJp,
+                    ["チェックポイント", "固定したチェックポイント"],
+                    "存在しません",
+                    "外部への副作用は取り消されません。",
+                ),
+            ] {
+                for pinned in [false, true] {
+                    let marker = record.with_pinned_state(pinned);
+                    check_buffer(
+                        |out| render_checkpoint_marker(&marker, locale, out),
+                        |text| assert_eq!(text, labels[usize::from(pinned)]),
+                    );
+                }
+                for mode in [RestoreMode::InPlace, RestoreMode::AsCopy] {
+                    // No current revision is known for this 20-digit object ID.
+                    let plan = build_plan(record, &mut activity, mode, &[object], &[]);
+                    for backend in [
+                        RestoreBackendAvailability::NagiTarget,
+                        RestoreBackendAvailability::HostInMemorySandbox,
+                        RestoreBackendAvailability::Unavailable,
+                    ] {
+                        check_buffer(
+                            |out| render_restore_plan(&plan, locale, backend, out),
+                            |text| {
+                                assert!(text.contains("#18446744073709551615"));
+                                assert_eq!(text.contains(missing), mode == RestoreMode::InPlace);
+                                assert!(text.ends_with(warning));
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn checkpoint_draft_materializes_existing_persisted_ids_for_adapters() {
             let draft = CheckpointDraft::new(
                 time(6),
