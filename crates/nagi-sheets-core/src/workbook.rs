@@ -76,6 +76,10 @@ pub struct Workbook {
     dependencies: BTreeMap<CellKey, BTreeSet<CellKey>>,
     dependents: BTreeMap<CellKey, BTreeSet<CellKey>>,
     edge_count: usize,
+    cycle_blocked: BTreeSet<CellKey>,
+    clock_millis: Option<i64>,
+    now_cells: BTreeSet<CellKey>,
+    today_cells: BTreeSet<CellKey>,
 }
 impl ChangeEvent {
     /// False when a committed formula produced an error; never claims formula success.
@@ -95,7 +99,28 @@ impl Workbook {
             dependencies: BTreeMap::new(),
             dependents: BTreeMap::new(),
             edge_count: 0,
+            cycle_blocked: BTreeSet::new(),
+            clock_millis: None,
+            now_cells: BTreeSet::new(),
+            today_cells: BTreeSet::new(),
         }
+    }
+    /// Sample the caller's UTC clock once, in Unix milliseconds. None clears
+    /// the sample. New and restored workbooks start without a clock sample.
+    pub fn refresh_clock(&mut self, clock: impl FnOnce() -> Option<i64>) -> Recalculation {
+        let next = clock();
+        if next == self.clock_millis {
+            return Recalculation::default();
+        }
+        let mut roots: Vec<_> = self.now_cells.iter().copied().collect();
+        if next.map(functions::dates::utc_day) != self.clock_millis.map(functions::dates::utc_day) {
+            roots.extend(self.today_cells.iter().copied());
+        }
+        self.clock_millis = next;
+        self.recalculate(&roots)
+    }
+    pub(crate) fn clock_millis(&self) -> Result<i64, CellError> {
+        self.clock_millis.ok_or(CellError::NotAvailable)
     }
     pub const fn id(&self) -> ObjectId {
         self.id
@@ -221,7 +246,25 @@ impl Workbook {
         }
         Ok((Formula { ast, bindings }, refs))
     }
+    fn insert_cell(&mut self, key: CellKey, cell: Cell) {
+        if let Some(formula) = &cell.formula {
+            for node in &formula.ast.nodes {
+                match node {
+                    Expr::Call(FunctionId::Now, _) => {
+                        self.now_cells.insert(key);
+                    }
+                    Expr::Call(FunctionId::Today, _) => {
+                        self.today_cells.insert(key);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.cells.insert(key, cell);
+    }
     fn remove_edges(&mut self, key: CellKey) {
+        self.now_cells.remove(&key);
+        self.today_cells.remove(&key);
         if let Some(refs) = self.dependencies.remove(&key) {
             self.edge_count -= refs.len();
             for r in refs {
@@ -302,7 +345,7 @@ impl Workbook {
             if empty {
                 self.cells.remove(&key);
             } else {
-                self.cells.insert(key, cell);
+                self.insert_cell(key, cell);
             }
             if !refs.is_empty() {
                 for r in &refs {
@@ -326,6 +369,9 @@ impl Workbook {
             if !affected.insert(key) {
                 continue;
             }
+            // Recompute cycle blocking for affected cells, including removals.
+            // Unaffected cells retain their previous topological result.
+            self.cycle_blocked.remove(&key);
             if let Some(refs) = self.dependents.get(&key) {
                 queue.extend(refs.iter().copied());
             }
@@ -338,7 +384,9 @@ impl Workbook {
         let mut ready = BTreeSet::new();
         for key in &formulas {
             let n = self.dependencies.get(key).map_or(0, |refs| {
-                refs.iter().filter(|r| formulas.contains(r)).count()
+                refs.iter()
+                    .filter(|r| formulas.contains(r) || self.cycle_blocked.contains(r))
+                    .count()
             });
             indegree.insert(*key, n);
             if n == 0 {
@@ -369,6 +417,7 @@ impl Workbook {
             }
             indegree.remove(&key);
         }
+        self.cycle_blocked.extend(indegree.keys().copied());
         for key in indegree.keys() {
             self.cells.get_mut(key).expect("remaining formula").value =
                 CellValue::Error(CellError::CircularReference);
@@ -607,7 +656,7 @@ impl Workbook {
                     return Err(CellError::LimitExceeded);
                 }
                 if input != CellInput::Value(CellValue::Empty) {
-                    book.cells.insert(
+                    book.insert_cell(
                         key,
                         Cell {
                             input,
@@ -674,6 +723,45 @@ mod tests {
         assert_eq!(actual.dependencies, expected.dependencies);
         assert_eq!(actual.dependents, expected.dependents);
         assert_eq!(actual.edge_count, expected.edge_count);
+        assert_eq!(actual.cycle_blocked, expected.cycle_blocked);
+    }
+
+    #[test]
+    fn incremental_edit_preserves_cycle_blocking_outside_affected_cells() {
+        let mut book = Workbook::new(ObjectId(1));
+        let sheet = book.create_sheet(ObjectId(2), "Data").unwrap();
+        let cycle = key(sheet, 1, 1);
+        let dependent = key(sheet, 1, 2);
+        let input = key(sheet, 1, 3);
+        let downstream = key(sheet, 1, 4);
+        let other_input = key(sheet, 1, 5);
+        let circular = CellValue::Error(CellError::CircularReference);
+
+        book.set_values(vec![
+            (cycle, CellInput::Formula("=A1".into())),
+            (dependent, CellInput::Formula("=IF(FALSE,A1,C1)".into())),
+            (downstream, CellInput::Formula("=IF(FALSE,B1,E1)".into())),
+        ])
+        .unwrap();
+        assert_eq!(book.get_cell(dependent), Ok(&circular));
+
+        let event = book.set_value(input, CellValue::Number(7.)).unwrap();
+        assert_eq!(event.recalculation.evaluated, vec![dependent, downstream]);
+        assert_eq!(event.recalculation.circular, vec![dependent, downstream]);
+        let event = book.set_value(other_input, CellValue::Number(9.)).unwrap();
+        assert_eq!(event.recalculation.circular, vec![downstream]);
+        let rebuilt = Workbook::load(book.snapshot()).unwrap();
+        assert_same_workbook(&book, &rebuilt);
+
+        // A literal error with the same value is not a graph cycle. Both IF
+        // formulas can recover because their error-valued branches are lazy.
+        let event = book.set_value(cycle, circular).unwrap();
+        assert!(event.recalculation.circular.is_empty());
+        assert!(event.is_successful());
+        assert_eq!(book.get_cell(dependent), Ok(&CellValue::Number(7.)));
+        assert_eq!(book.get_cell(downstream), Ok(&CellValue::Number(9.)));
+        let rebuilt = Workbook::load(book.snapshot()).unwrap();
+        assert_same_workbook(&book, &rebuilt);
     }
 
     #[test]

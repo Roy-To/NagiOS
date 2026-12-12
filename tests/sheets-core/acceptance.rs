@@ -1,6 +1,7 @@
 use nagi_sheets_core::*;
 #[path = "candidate_function_edges.rs"]
 mod candidate_function_edges;
+mod dates;
 #[path = "ifs_round.rs"]
 mod ifs_round;
 fn fixture() -> (Workbook, SheetId, SheetId) {
@@ -64,6 +65,51 @@ fn sheets_h02_typed_sparse_values() {
         Err(CellError::NumericError)
     );
 }
+#[test]
+fn year_extracts_the_utc_year_from_typed_dates() {
+    let (mut w, a, b) = fixture();
+    w.set_formula(key(a, "B1"), "=yEaR('日本語 集計'!A1)")
+        .unwrap();
+
+    for (source, expected) in [
+        (CellValue::Date(-573_066), CellValue::Number(400.)),
+        (CellValue::Date(-573_065), CellValue::Number(401.)),
+        (CellValue::Date(-25_203), CellValue::Number(1900.)),
+        (CellValue::Date(-25_202), CellValue::Number(1901.)),
+        (CellValue::Date(-365), CellValue::Number(1969.)),
+        (CellValue::Date(0), CellValue::Number(1970.)),
+        (CellValue::Date(10_956), CellValue::Number(1999.)),
+        (CellValue::Date(10_957), CellValue::Number(2000.)),
+        (CellValue::DateTime(-1), CellValue::Number(1969.)),
+        (
+            CellValue::DateTime(946_684_799_999),
+            CellValue::Number(1999.),
+        ),
+        (
+            CellValue::DateTime(946_684_800_000),
+            CellValue::Number(2000.),
+        ),
+        (
+            CellValue::Number(10_957.),
+            CellValue::Error(CellError::ValueError),
+        ),
+        (
+            CellValue::Error(CellError::NotAvailable),
+            CellValue::Error(CellError::NotAvailable),
+        ),
+    ] {
+        w.set_value(key(b, "A1"), source.clone()).unwrap();
+        assert_eq!(value(&w, a, "B1"), expected, "{source:?}");
+    }
+
+    for invalid in ["=YEAR()", "=YEAR(A1:B2)", "=YEAR(A1,A2)"] {
+        assert_eq!(
+            eval(&mut w, a, invalid),
+            CellValue::Error(CellError::ValueError)
+        );
+    }
+}
+
 #[test]
 fn sheets_h03_parser_and_arithmetic() {
     let (mut w, a, _) = fixture();
@@ -174,6 +220,87 @@ fn sheets_h06_cycles_and_recovery() {
     );
 }
 #[test]
+fn deleting_a_cyclic_sheet_does_not_rebind_to_its_same_named_replacement() {
+    let (mut w, a, b) = fixture();
+    let cycle = key(a, "A1");
+    let deleted = key(b, "A1");
+    let downstream = key(a, "B1");
+    let independent = key(a, "C1");
+
+    let event = w
+        .set_values(vec![
+            (cycle, CellInput::Formula("='日本語 集計'!A1".into())),
+            (deleted, CellInput::Formula("=Sheet1!A1".into())),
+            (downstream, CellInput::Formula("=A1+1".into())),
+            (independent, CellInput::Formula("=40+2".into())),
+        ])
+        .unwrap();
+    assert_eq!(
+        event.recalculation.circular,
+        vec![cycle, downstream, deleted]
+    );
+
+    let invalid_reference = CellValue::Error(CellError::InvalidReference);
+    let event = w.delete_sheet(b).unwrap();
+    assert!(event.recalculation.circular.is_empty());
+    assert_eq!(event.recalculation.evaluated, vec![cycle, downstream]);
+    assert_eq!(w.get_cell(cycle).unwrap(), &invalid_reference);
+    assert_eq!(w.get_cell(downstream).unwrap(), &invalid_reference);
+
+    let replacement = w.create_sheet(ObjectId(103), "日本語 集計").unwrap();
+    assert_ne!(replacement, b);
+    let replacement_key = key(replacement, "A1");
+    let event = w.set_value(replacement_key, CellValue::Number(9.)).unwrap();
+    assert!(event.recalculation.evaluated.is_empty());
+
+    let loaded = Workbook::load(w.snapshot()).unwrap();
+    for book in [&w, &loaded] {
+        assert_eq!(book.sheet_by_name("日本語 集計"), Some(replacement));
+        assert_eq!(book.get_cell(deleted), Err(CellError::InvalidReference));
+        assert_eq!(book.dependencies(cycle).collect::<Vec<_>>(), vec![deleted]);
+        assert_eq!(book.get_cell(cycle).unwrap(), &invalid_reference);
+        assert_eq!(book.get_cell(downstream).unwrap(), &invalid_reference);
+        assert_eq!(book.get_cell(independent).unwrap(), &CellValue::Number(42.));
+        assert_eq!(
+            book.get_cell(replacement_key).unwrap(),
+            &CellValue::Number(9.)
+        );
+    }
+}
+#[test]
+fn deleting_a_sheet_leaves_downstream_cells_blocked_by_a_surviving_cycle() {
+    let (mut w, a, b) = fixture();
+    let broken_cycle = key(a, "A1");
+    let removed = key(b, "A1");
+    let surviving_cycle = key(a, "B1");
+    let downstream = key(a, "C1");
+
+    w.set_values(vec![
+        (broken_cycle, CellInput::Formula("='日本語 集計'!A1".into())),
+        (removed, CellInput::Formula("=Sheet1!A1".into())),
+        (surviving_cycle, CellInput::Formula("=B1".into())),
+        (downstream, CellInput::Formula("=IF(TRUE,A1,B1)".into())),
+    ])
+    .unwrap();
+
+    let event = w.delete_sheet(b).unwrap();
+    assert_eq!(
+        event.recalculation.evaluated,
+        vec![broken_cycle, downstream]
+    );
+    assert_eq!(event.recalculation.circular, vec![downstream]);
+    let circular = CellValue::Error(CellError::CircularReference);
+    assert_eq!(w.get_cell(surviving_cycle).unwrap(), &circular);
+    assert_eq!(w.get_cell(downstream).unwrap(), &circular);
+
+    let invalid_reference = CellValue::Error(CellError::InvalidReference);
+    assert_eq!(w.get_cell(broken_cycle).unwrap(), &invalid_reference);
+    let event = w.set_value(surviving_cycle, CellValue::Number(2.)).unwrap();
+    assert_eq!(event.recalculation.evaluated, vec![downstream]);
+    assert!(event.recalculation.circular.is_empty());
+    assert_eq!(w.get_cell(downstream).unwrap(), &invalid_reference);
+}
+#[test]
 fn sheets_h07_errors_and_atomicity() {
     let (mut w, a, b) = fixture();
     assert_eq!(
@@ -249,6 +376,40 @@ fn sheets_h08_replacement_removes_edges() {
     );
 }
 #[test]
+fn batch_retargets_cross_sheet_range_before_recalculating_dependents() {
+    let (mut w, calculation, source) = fixture();
+    let total = key(calculation, "A1");
+    let downstream = key(calculation, "B1");
+    let retired_input = key(source, "A1");
+    let active_input = key(source, "C2");
+
+    w.set_value(retired_input, CellValue::Number(2.)).unwrap();
+    w.set_formula(total, "=SUM('日本語 集計'!A1:A2)").unwrap();
+    w.set_formula(downstream, "=A1*2").unwrap();
+    assert_eq!(w.get_cell(downstream), Ok(&CellValue::Number(4.)));
+
+    let edit = w
+        .set_values(vec![
+            (
+                total,
+                CellInput::Formula("=SUM('日本語 集計'!C1:C2)".into()),
+            ),
+            (active_input, CellInput::Value(CellValue::Number(5.))),
+        ])
+        .unwrap();
+    assert_eq!(edit.recalculation.evaluated, vec![total, downstream]);
+    assert_eq!(w.get_cell(downstream), Ok(&CellValue::Number(10.)));
+
+    let retired_edit = w.set_value(retired_input, CellValue::Number(9.)).unwrap();
+    assert!(retired_edit.recalculation.evaluated.is_empty());
+    assert_eq!(w.get_cell(downstream), Ok(&CellValue::Number(10.)));
+
+    let active_edit = w.set_value(active_input, CellValue::Empty).unwrap();
+    assert_eq!(active_edit.recalculation.evaluated, vec![total, downstream]);
+    assert_eq!(w.get_cell(downstream), Ok(&CellValue::Number(0.)));
+}
+
+#[test]
 fn sheets_h09_unicode_and_canonical_names() {
     let (mut w, a, b) = fixture();
     w.set_value(key(b, "A1"), CellValue::Text("日本語😀".into()))
@@ -318,6 +479,64 @@ fn sheets_h10_sparse_100k_and_long_chain() {
     w.set_value(key(a, "A1"), CellValue::Number(1.)).unwrap();
     assert_eq!(value(&w, a, "A10000"), CellValue::Number(10_000.));
 }
+
+#[test]
+fn a_large_workbook_recalculates_only_the_changed_rows_and_shared_total() {
+    let (mut w, inputs, summary) = fixture();
+    let rows = 4_096;
+    let mut cells = Vec::new();
+    for row in 1..=rows {
+        let column_a = CellAddress::new(row, 1).unwrap();
+        let column_b = CellAddress::new(row, 2).unwrap();
+        cells.extend([
+            (
+                CellKey::new(inputs, column_a),
+                CellInput::Value(CellValue::Number(f64::from(row))),
+            ),
+            (
+                CellKey::new(summary, column_a),
+                CellInput::Formula(format!("=Sheet1!A{row}*2")),
+            ),
+            (
+                CellKey::new(summary, column_b),
+                CellInput::Formula(format!("=A{row}+1")),
+            ),
+        ]);
+    }
+    let total = key(summary, "C1");
+    cells.push((total, CellInput::Formula(format!("=SUM(B1:B{rows})"))));
+    w.set_values(cells).unwrap();
+    assert_eq!(w.populated_cell_count(), 12_289);
+    let CellValue::Number(before) = value(&w, summary, "C1") else {
+        panic!("expected a numerical total");
+    };
+
+    let event = w
+        .set_values(vec![
+            (key(inputs, "A2"), CellInput::Value(CellValue::Number(12.))),
+            (
+                key(inputs, "A4096"),
+                CellInput::Value(CellValue::Number(4_093.)),
+            ),
+        ])
+        .unwrap();
+    let mut evaluated = event.recalculation.evaluated;
+    evaluated.sort_unstable();
+    let mut expected = [
+        key(summary, "A2"),
+        key(summary, "B2"),
+        key(summary, "A4096"),
+        key(summary, "B4096"),
+        total,
+    ];
+    expected.sort_unstable();
+    assert_eq!(evaluated, expected);
+    assert_eq!(value(&w, summary, "B2"), CellValue::Number(25.));
+    assert_eq!(value(&w, summary, "B4096"), CellValue::Number(8_187.));
+    assert_eq!(value(&w, summary, "B3"), CellValue::Number(7.));
+    assert_eq!(value(&w, summary, "C1"), CellValue::Number(before + 14.));
+}
+
 #[test]
 fn untrusted_formula_and_range_bounds() {
     for f in [
@@ -378,6 +597,54 @@ fn snapshot_roundtrip_rename_cycles_and_validation() {
         CellValue::Error(CellError::InvalidReference)
     );
 }
+#[test]
+fn snapshot_keeps_range_bindings_distinct_after_sheet_name_reuse() {
+    let (mut book, calculation, original) = fixture();
+    let original_total = key(calculation, "A1");
+    let replacement_total = key(calculation, "B1");
+    let formula = "=SUM('日本語 集計'!A1:A2)";
+
+    book.set_value(key(original, "A1"), CellValue::Number(2.))
+        .unwrap();
+    book.set_formula(original_total, formula).unwrap();
+    book.rename_sheet(original, "改名").unwrap();
+
+    let replacement = book.create_sheet(ObjectId(103), "日本語 集計").unwrap();
+    book.set_value(key(replacement, "A1"), CellValue::Number(7.))
+        .unwrap();
+    book.set_formula(replacement_total, formula).unwrap();
+
+    let mut loaded = Workbook::load(book.snapshot()).unwrap();
+    assert_eq!(loaded.get_cell(original_total), Ok(&CellValue::Number(2.)));
+    assert_eq!(
+        loaded.get_cell(replacement_total),
+        Ok(&CellValue::Number(7.))
+    );
+
+    let original_edit = loaded
+        .set_value(key(original, "A2"), CellValue::Number(3.))
+        .unwrap();
+    assert_eq!(original_edit.recalculation.evaluated, vec![original_total]);
+    assert_eq!(loaded.get_cell(original_total), Ok(&CellValue::Number(5.)));
+    assert_eq!(
+        loaded.get_cell(replacement_total),
+        Ok(&CellValue::Number(7.))
+    );
+
+    let replacement_edit = loaded
+        .set_value(key(replacement, "A2"), CellValue::Number(11.))
+        .unwrap();
+    assert_eq!(
+        replacement_edit.recalculation.evaluated,
+        vec![replacement_total]
+    );
+    assert_eq!(loaded.get_cell(original_total), Ok(&CellValue::Number(5.)));
+    assert_eq!(
+        loaded.get_cell(replacement_total),
+        Ok(&CellValue::Number(18.))
+    );
+}
+
 #[test]
 fn batch_topology_diamond_and_error_recovery() {
     let (mut w, a, _) = fixture();
