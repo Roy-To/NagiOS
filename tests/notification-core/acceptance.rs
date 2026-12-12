@@ -2004,28 +2004,7 @@ fn migrated_snapshots_enforce_group_quota() {
 
 fn assert_snapshot_group_quota(version: u16) {
     for groups in [1, 2] {
-        let (mut seed, _, _, seed_store, _) = make_service(StoreQuota::default());
-        for index in 0..groups {
-            publish(
-                &mut seed,
-                "A",
-                request(
-                    "app.notes",
-                    public_text("title"),
-                    public_text("body"),
-                    Priority::Normal,
-                    None,
-                    Some(GroupingKey::new(format!("group-{index}")).unwrap()),
-                    Vec::new(),
-                ),
-            );
-        }
-        let original = seed_store.snapshot("A").unwrap();
-        let snapshot = NotificationSnapshot::from_parts(
-            version,
-            original.generation(),
-            original.records().to_vec(),
-        );
+        let snapshot = snapshot_fixture(groups, SnapshotGrouping::Unique, version);
         let quota = StoreQuota {
             max_groups_per_profile: 1,
             ..StoreQuota::default()
