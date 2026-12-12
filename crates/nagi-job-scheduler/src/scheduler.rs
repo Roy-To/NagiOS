@@ -1622,9 +1622,10 @@ impl Scheduler {
             }
             return Err(SchedulerError::DependencyCycle);
         }
-        let by_id = records
+        // All dependencies in this pass see the states from the initial store snapshot.
+        let states_by_id = records
             .iter()
-            .map(|record| (record.id().clone(), record.clone()))
+            .map(|record| (record.id().clone(), record.state().clone()))
             .collect::<HashMap<_, _>>();
         let now = self.sample_time()?;
         for mut record in records {
@@ -1721,7 +1722,7 @@ impl Scheduler {
                 record = saved;
                 self.emit_for_record_deferred(now, JobEventCode::StateTransition, &record, None);
             }
-            let dep_result = dependency_result(&record, &by_id);
+            let dep_result = dependency_result(&record, &states_by_id);
             match dep_result {
                 DependencyResult::Ready
                     if matches!(record.state(), JobState::WaitingOnDependency) =>
@@ -2373,19 +2374,20 @@ fn record_timed_out(record: &JobRecord, now: TimestampMillis) -> bool {
             .is_some_and(|deadline| now >= deadline)
 }
 
-fn dependency_result(record: &JobRecord, records: &HashMap<JobId, JobRecord>) -> DependencyResult {
+fn dependency_result(
+    record: &JobRecord,
+    states_by_id: &HashMap<JobId, JobState>,
+) -> DependencyResult {
     let mut pending = false;
     let mut failed = false;
     for dependency in record.dependencies() {
-        let Some(prerequisite) = records.get(dependency.prerequisite()) else {
+        let Some(state) = states_by_id.get(dependency.prerequisite()) else {
             failed = true;
             continue;
         };
-        if !prerequisite.state().is_terminal() {
+        if !state.is_terminal() {
             pending = true;
-        } else if dependency.requires_success()
-            && !matches!(prerequisite.state(), JobState::Succeeded)
-        {
+        } else if dependency.requires_success() && !matches!(state, JobState::Succeeded) {
             failed = true;
         }
     }
