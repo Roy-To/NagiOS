@@ -2,12 +2,11 @@ use std::fs::File;
 use std::io::{Read, Take};
 use std::path::Path;
 
-use nagi_sdk::app_contract::AppStateVersion;
 use nagi_sdk::app_contract::{
-    is_valid_app_version, valid_locale_tag, AppEntrypoint, AppIdentity, AppManifestContract,
-    AppOrigin, BackgroundServiceDeclaration, CapabilityRequest, ContractVersion, DisplayName,
-    EntrypointKind, IntentDeclaration, ResourceReference, StateCompatibility,
-    APP_MANIFEST_SCHEMA_VERSION, SDK_CONTRACT_VERSION,
+    AppEntrypoint, AppIdentity, AppManifestContract, AppOrigin, AppStateVersion,
+    BackgroundServiceDeclaration, CapabilityRequest, ContractVersion, DisplayName, EntrypointKind,
+    IntentDeclaration, ManifestDiagnostic, ResourceReference, StateCompatibility,
+    APP_MANIFEST_SCHEMA_VERSION,
 };
 use nagi_sdk::AppId;
 use serde_json::{Map, Value};
@@ -25,20 +24,24 @@ pub struct ValidatedManifest {
 }
 
 pub fn load_manifest(path: &Path) -> Result<ValidatedManifest, String> {
-    let file = File::open(path).map_err(|error| format!("cannot open manifest: {error}"))?;
+    let file = File::open(path).map_err(|error| format!("manifest cannot be opened: {error}"))?;
     let mut limited: Take<File> = file.take(MAX_APP_MANIFEST_BYTES + 1);
     let mut bytes = Vec::new();
     limited
         .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read manifest: {error}"))?;
+        .map_err(|error| format!("manifest cannot be read: {error}"))?;
     if bytes.len() as u64 > MAX_APP_MANIFEST_BYTES {
         return Err(format!(
-            "manifest exceeds the {} byte limit",
-            MAX_APP_MANIFEST_BYTES
+            "manifest exceeds the {MAX_APP_MANIFEST_BYTES} byte limit"
         ));
     }
-    let document: Value = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("manifest is not valid JSON: {error}"))?;
+    let document: Value = serde_json::from_slice(&bytes).map_err(|error| {
+        format!(
+            "manifest is not valid JSON at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })?;
     validate_manifest_document(&document)
 }
 
@@ -83,59 +86,46 @@ fn validate_manifest_document(document: &Value) -> Result<ValidatedManifest, Str
 
     let schema_version = integer(root, "schemaVersion", "manifest")?;
     if schema_version != APP_MANIFEST_SCHEMA_VERSION as u64 {
-        return Err("manifest.schemaVersion is unsupported".to_owned());
+        return Err(ManifestDiagnostic::UnsupportedSchema.to_string());
     }
+    let version_path = "manifest.sdkContractVersion";
     let version_object = object(
         required(root, "sdkContractVersion", "manifest")?,
-        "sdkContractVersion",
+        version_path,
     )?;
     ensure_fields(
         version_object,
-        "sdkContractVersion",
+        version_path,
         &["major", "minor"],
         &["major", "minor"],
     )?;
     let sdk_contract_version = ContractVersion {
-        major: bounded_u16(version_object, "major", "sdkContractVersion")?,
-        minor: bounded_u16(version_object, "minor", "sdkContractVersion")?,
+        major: bounded_u16(version_object, "major", version_path)?,
+        minor: bounded_u16(version_object, "minor", version_path)?,
     };
-    if !sdk_contract_version.is_compatible_with(SDK_CONTRACT_VERSION) {
-        return Err(format!(
-            "manifest requests incompatible SDK contract {}.{}, host provides {}.{}",
-            sdk_contract_version.major,
-            sdk_contract_version.minor,
-            SDK_CONTRACT_VERSION.major,
-            SDK_CONTRACT_VERSION.minor
-        ));
-    }
 
     let identifier = string(root, "id", "manifest")?;
     let app_version = string(root, "version", "manifest")?;
-    if !is_valid_app_version(app_version) {
-        return Err("manifest.version must be a semantic version".to_owned());
-    }
     let origin = match string(root, "origin", "manifest")? {
         "first-party" => AppOrigin::FirstParty,
         "third-party" => AppOrigin::ThirdParty,
         _ => return Err("manifest.origin must be first-party or third-party".to_owned()),
     };
     let publisher_id = optional_string(root, "publisherId", "manifest")?;
-    if origin == AppOrigin::FirstParty && publisher_id.is_none() {
-        return Err("first-party manifests must declare publisherId".to_owned());
-    }
-    let identity = AppIdentity::new(identifier, app_version, origin, publisher_id)
-        .map_err(|error| format!("manifest identity is invalid: {:?}", error.code))?;
+    let identity = AppIdentity::new_detailed(identifier, app_version, origin, publisher_id)
+        .map_err(|error| error.to_string())?;
 
-    let display_object = object(required(root, "displayName", "manifest")?, "displayName")?;
+    let display_path = "manifest.displayName";
+    let display_object = object(required(root, "displayName", "manifest")?, display_path)?;
     ensure_fields(
         display_object,
-        "displayName",
+        display_path,
         &["en-US", "ja-JP"],
         &["en-US"],
     )?;
     let display_name = DisplayName {
-        en_us: string(display_object, "en-US", "displayName")?,
-        ja_jp: optional_string(display_object, "ja-JP", "displayName")?,
+        en_us: string(display_object, "en-US", display_path)?,
+        ja_jp: optional_string(display_object, "ja-JP", display_path)?,
     };
 
     let locales: Vec<&str> = array(root, "supportedLocales", "manifest")?
@@ -147,32 +137,30 @@ fn validate_manifest_document(document: &Value) -> Result<ValidatedManifest, Str
                 .ok_or_else(|| format!("manifest.supportedLocales[{index}] must be a string"))
         })
         .collect::<Result<_, _>>()?;
-    if locales.iter().any(|locale| !valid_locale_tag(locale)) {
-        return Err("manifest.supportedLocales contains an invalid locale tag".to_owned());
-    }
     let icon = optional_string(root, "icon", "manifest")?;
 
-    let entrypoint_object = object(required(root, "entrypoint", "manifest")?, "entrypoint")?;
+    let entrypoint_path = "manifest.entrypoint";
+    let entrypoint_object = object(required(root, "entrypoint", "manifest")?, entrypoint_path)?;
     ensure_fields(
         entrypoint_object,
-        "entrypoint",
+        entrypoint_path,
         &["kind", "target"],
         &["kind", "target"],
     )?;
     let entrypoint = AppEntrypoint {
-        kind: match string(entrypoint_object, "kind", "entrypoint")? {
+        kind: match string(entrypoint_object, "kind", entrypoint_path)? {
             "native" => EntrypointKind::Native,
             "portable" => EntrypointKind::Portable,
-            _ => return Err("entrypoint.kind must be native or portable".to_owned()),
+            _ => return Err("manifest.entrypoint.kind must be native or portable".to_owned()),
         },
-        target: string(entrypoint_object, "target", "entrypoint")?,
+        target: string(entrypoint_object, "target", entrypoint_path)?,
     };
 
     let resources = array(root, "resources", "manifest")?
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            let context = format!("resources[{index}]");
+            let context = format!("manifest.resources[{index}]");
             let resource = object(item, &context)?;
             ensure_fields(
                 resource,
@@ -192,7 +180,7 @@ fn validate_manifest_document(document: &Value) -> Result<ValidatedManifest, Str
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            let context = format!("intents[{index}]");
+            let context = format!("manifest.intents[{index}]");
             let intent = object(item, &context)?;
             ensure_fields(
                 intent,
@@ -213,7 +201,7 @@ fn validate_manifest_document(document: &Value) -> Result<ValidatedManifest, Str
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            let context = format!("requestedCapabilities[{index}]");
+            let context = format!("manifest.requestedCapabilities[{index}]");
             let request = object(item, &context)?;
             ensure_fields(request, &context, &["id", "purposeKey"], &["id"])?;
             Ok(CapabilityRequest {
@@ -227,7 +215,7 @@ fn validate_manifest_document(document: &Value) -> Result<ValidatedManifest, Str
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            let context = format!("backgroundServices[{index}]");
+            let context = format!("manifest.backgroundServices[{index}]");
             let service = object(item, &context)?;
             ensure_fields(
                 service,
@@ -243,34 +231,34 @@ fn validate_manifest_document(document: &Value) -> Result<ValidatedManifest, Str
         })
         .collect::<Result<Vec<_>, String>>()?;
 
+    let state_path = "manifest.stateCompatibility";
     let state_object = object(
         required(root, "stateCompatibility", "manifest")?,
-        "stateCompatibility",
+        state_path,
     )?;
     ensure_fields(
         state_object,
-        "stateCompatibility",
+        state_path,
         &["currentVersion", "minimumReadableVersion"],
         &["currentVersion", "minimumReadableVersion"],
     )?;
     let state = StateCompatibility {
-        current: AppStateVersion(bounded_u32(
-            state_object,
-            "currentVersion",
-            "stateCompatibility",
-        )?),
+        current: AppStateVersion(bounded_u32(state_object, "currentVersion", state_path)?),
         minimum_readable: AppStateVersion(bounded_u32(
             state_object,
             "minimumReadableVersion",
-            "stateCompatibility",
+            state_path,
         )?),
     };
 
     if let Some(extensions) = root.get("extensions") {
-        let extensions = object(extensions, "extensions")?;
+        let extensions = object(extensions, "manifest.extensions")?;
         for key in extensions.keys() {
             if !is_namespaced_extension(key) {
-                return Err(format!("extensions key `{key}` must be namespaced"));
+                return Err(format!(
+                    "manifest.extensions.{} must be namespaced",
+                    diagnostic_key(key)
+                ));
             }
         }
     }
@@ -290,8 +278,8 @@ fn validate_manifest_document(document: &Value) -> Result<ValidatedManifest, Str
         state,
     };
     contract
-        .validate()
-        .map_err(|error| format!("manifest contract validation failed: {:?}", error.code))?;
+        .validate_detailed()
+        .map_err(|error| error.to_string())?;
 
     Ok(ValidatedManifest {
         app_id: identity.app_id(),
@@ -309,6 +297,20 @@ fn object<'a>(value: &'a Value, context: &str) -> Result<&'a Map<String, Value>,
         .ok_or_else(|| format!("{context} must be an object"))
 }
 
+// Unknown keys come from the document. Only echo short, unambiguous path segments.
+fn diagnostic_key(key: &str) -> &str {
+    if !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        key
+    } else {
+        "<key>"
+    }
+}
+
 fn ensure_fields(
     object: &Map<String, Value>,
     context: &str,
@@ -316,12 +318,13 @@ fn ensure_fields(
     required_fields: &[&str],
 ) -> Result<(), String> {
     for key in required_fields {
-        if !object.contains_key(*key) {
-            return Err(format!("{context}.{key} is required"));
-        }
+        required(object, key, context)?;
     }
     if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
-        return Err(format!("{context}.{key} is not recognized"));
+        return Err(format!(
+            "{context}.{} is not recognized",
+            diagnostic_key(key)
+        ));
     }
     Ok(())
 }
@@ -347,14 +350,11 @@ fn optional_string<'a>(
     key: &str,
     context: &str,
 ) -> Result<Option<&'a str>, String> {
-    object
-        .get(key)
-        .map(|value| {
-            value
-                .as_str()
-                .ok_or_else(|| format!("{context}.{key} must be a string"))
-        })
-        .transpose()
+    if object.contains_key(key) {
+        string(object, key, context).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 fn integer(object: &Map<String, Value>, key: &str, context: &str) -> Result<u64, String> {
@@ -365,12 +365,12 @@ fn integer(object: &Map<String, Value>, key: &str, context: &str) -> Result<u64,
 
 fn bounded_u16(object: &Map<String, Value>, key: &str, context: &str) -> Result<u16, String> {
     u16::try_from(integer(object, key, context)?)
-        .map_err(|_| format!("{context}.{key} exceeds the u16 range"))
+        .map_err(|_| format!("{context}.{key} must be at most {}", u16::MAX))
 }
 
 fn bounded_u32(object: &Map<String, Value>, key: &str, context: &str) -> Result<u32, String> {
     u32::try_from(integer(object, key, context)?)
-        .map_err(|_| format!("{context}.{key} exceeds the u32 range"))
+        .map_err(|_| format!("{context}.{key} must be at most {}", u32::MAX))
 }
 
 fn array<'a>(
@@ -389,12 +389,10 @@ fn optional_array<'a>(
     key: &str,
     context: &str,
 ) -> Result<&'a [Value], String> {
-    match object.get(key) {
-        Some(value) => value
-            .as_array()
-            .map(Vec::as_slice)
-            .ok_or_else(|| format!("{context}.{key} must be an array")),
-        None => Ok(&[]),
+    if object.contains_key(key) {
+        array(object, key, context)
+    } else {
+        Ok(&[])
     }
 }
 
@@ -416,7 +414,7 @@ fn is_namespaced_extension(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{load_manifest, validate_manifest_document, MAX_APP_MANIFEST_BYTES};
-    use serde_json::Value;
+    use serde_json::{json, Value};
     use std::fs;
     use std::path::PathBuf;
 
@@ -440,79 +438,295 @@ mod tests {
         }
     }
 
+    fn assert_diagnostic(document: &Value, message: &str) {
+        assert_eq!(
+            validate_manifest_document(document).unwrap_err(),
+            format!("manifest.{message}")
+        );
+    }
+
+    fn complete_manifest() -> Value {
+        let mut document = fixture("notes.json");
+        document["resources"] = fixture("files.json")["resources"].take();
+        document["icon"] = json!("appres://icons/example.svg");
+        document
+    }
+
+    fn check(pointer: &str, value: Value, message: &str) {
+        let mut document = complete_manifest();
+        *document.pointer_mut(pointer).unwrap() = value;
+        assert_diagnostic(&document, message);
+    }
+
     #[test]
-    fn invalid_fields_and_compatibility_versions_are_rejected() {
-        let mut malformed = fixture("notes.json");
-        malformed["entrypoint"]["target"] = Value::String("../outside.napp".to_owned());
-        assert!(validate_manifest_document(&malformed).is_err());
+    fn identity_and_contract_versions_report_the_failed_rule() {
+        let mut document = complete_manifest();
+        validate_manifest_document(&document).unwrap();
+        document.as_object_mut().unwrap().remove("publisherId");
+        assert_diagnostic(&document, "publisherId is required for first-party apps");
+        check("/schemaVersion", json!(65537), "schemaVersion must be 1");
+        check(
+            "/sdkContractVersion/major",
+            json!(2),
+            "sdkContractVersion must be compatible with host 1.0 (requested 2.0)",
+        );
+        check(
+            "/sdkContractVersion/minor",
+            json!(1),
+            "sdkContractVersion must be compatible with host 1.0 (requested 1.1)",
+        );
+        check(
+            "/id",
+            json!("invalid"),
+            "id must be a reverse-domain identifier",
+        );
+        check(
+            "/version",
+            json!("1.0.0-01"),
+            "version must be a semantic version",
+        );
+        check(
+            "/origin",
+            json!("unknown"),
+            "origin must be first-party or third-party",
+        );
+        check(
+            "/publisherId",
+            json!("invalid"),
+            "publisherId must be a reverse-domain identifier",
+        );
+    }
 
-        let mut incompatible = fixture("notes.json");
-        incompatible["sdkContractVersion"]["major"] = Value::from(2);
-        assert!(validate_manifest_document(&incompatible).is_err());
+    #[test]
+    fn locale_errors_distinguish_blank_missing_and_duplicate_values() {
+        check(
+            "/displayName/en-US",
+            json!(" "),
+            "displayName.en-US must not be blank",
+        );
+        check(
+            "/displayName/ja-JP",
+            json!(""),
+            "displayName.ja-JP must not be blank",
+        );
+        check(
+            "/displayName",
+            json!({"en-US": "Example"}),
+            "displayName.ja-JP is required when supportedLocales includes ja-JP",
+        );
+        check(
+            "/supportedLocales",
+            json!([]),
+            "supportedLocales must include en-US",
+        );
+        check(
+            "/supportedLocales",
+            json!(["en-US"]),
+            "supportedLocales must include ja-JP when displayName.ja-JP is present",
+        );
+        check(
+            "/supportedLocales",
+            json!(["en-US", "ja-JP", "EN-us"]),
+            "supportedLocales[2] must be a valid locale tag",
+        );
+        check(
+            "/supportedLocales",
+            json!(["en-US", "ja-JP", "en-US"]),
+            "supportedLocales[2] must be unique",
+        );
+    }
 
-        let mut unknown_field = fixture("notes.json");
-        unknown_field["unscopedVendorData"] = Value::Bool(true);
-        assert!(validate_manifest_document(&unknown_field).is_err());
+    #[test]
+    fn package_paths_and_state_versions_report_the_failed_rule() {
+        check(
+            "/icon",
+            json!("icons/example.svg"),
+            "icon must be an appres:// resource URI",
+        );
+        check(
+            "/entrypoint/kind",
+            json!("other"),
+            "entrypoint.kind must be native or portable",
+        );
+        for target in [
+            "../outside.napp",
+            "bin/a b.napp",
+            "bin/日本語.napp",
+            "bin//notes.napp",
+        ] {
+            check(
+                "/entrypoint/target",
+                json!(target),
+                "entrypoint.target must be a package-relative path",
+            );
+        }
+        check(
+            "/stateCompatibility/currentVersion",
+            json!(0),
+            "stateCompatibility.currentVersion must be at least 1",
+        );
+        check(
+            "/stateCompatibility/minimumReadableVersion",
+            json!(0),
+            "stateCompatibility.minimumReadableVersion must be at least 1",
+        );
+        check(
+            "/stateCompatibility/minimumReadableVersion",
+            json!(3),
+            "stateCompatibility.minimumReadableVersion must not exceed currentVersion",
+        );
+        check(
+            "/extensions",
+            json!({"vendor": true}),
+            "extensions.vendor must be namespaced",
+        );
+    }
 
-        let mut malformed_route = fixture("files.json");
-        malformed_route["intents"][0]["routeId"] = Value::String("../hidden".to_owned());
-        assert!(validate_manifest_document(&malformed_route).is_err());
-
-        let mut malformed_resource = fixture("files.json");
-        malformed_resource["resources"][0]["uri"] =
-            Value::String("appres://icons/../private.svg".to_owned());
-        assert!(validate_manifest_document(&malformed_resource).is_err());
-
+    #[test]
+    fn declaration_errors_identify_the_item_and_member() {
+        check(
+            "/intents/0/id",
+            json!("Bad"),
+            "intents[0].id must be a valid symbol",
+        );
+        check(
+            "/intents/0/version",
+            json!(0),
+            "intents[0].version must be at least 1",
+        );
+        check(
+            "/intents/0/payloadType",
+            json!("note"),
+            "intents[0].payloadType must have the form symbol@version",
+        );
+        check(
+            "/intents/0/routeId",
+            json!("../hidden"),
+            "intents[0].routeId must be a valid symbol",
+        );
+        check(
+            "/requestedCapabilities/1/id",
+            json!("files"),
+            "requestedCapabilities[1].id must be a namespaced capability ID",
+        );
+        check(
+            "/requestedCapabilities/0/purposeKey",
+            json!("?"),
+            "requestedCapabilities[0].purposeKey must be a valid symbol",
+        );
+        check(
+            "/resources/0/id",
+            json!("Bad"),
+            "resources[0].id must be a valid symbol",
+        );
         for uri in [
+            "appres://icons/../private.svg",
             "appres://icons/a b.svg",
             "appres://icons/a\u{0000}b.svg",
             "appres://icons/日本語.svg",
             "appres://icons//notes.svg",
         ] {
-            let mut malformed_resource = fixture("files.json");
-            malformed_resource["resources"][0]["uri"] = Value::String(uri.to_owned());
-            assert!(
-                validate_manifest_document(&malformed_resource).is_err(),
-                "{uri:?}"
+            check(
+                "/resources/0/uri",
+                json!(uri),
+                "resources[0].uri must be an appres:// resource URI",
             );
         }
+        check(
+            "/resources/0/mediaType",
+            json!("Image/PNG"),
+            "resources[0].mediaType must be a canonical media type",
+        );
+        check(
+            "/backgroundServices/0/id",
+            json!("Bad"),
+            "backgroundServices[0].id must be a valid symbol",
+        );
+        check(
+            "/backgroundServices/0/entrypoint",
+            json!("../index"),
+            "backgroundServices[0].entrypoint must be a package-relative path",
+        );
+        check(
+            "/backgroundServices/0/activation",
+            json!("elevated"),
+            "backgroundServices[0].activation must be deferred, on-demand or system-event",
+        );
+    }
 
-        for target in ["bin/a b.napp", "bin/日本語.napp", "bin//notes.napp"] {
-            let mut malformed_entrypoint = fixture("files.json");
-            malformed_entrypoint["entrypoint"]["target"] = Value::String(target.to_owned());
-            assert!(
-                validate_manifest_document(&malformed_entrypoint).is_err(),
-                "{target:?}"
-            );
+    #[test]
+    fn duplicate_declarations_point_to_the_later_item() {
+        for field in [
+            "intents",
+            "requestedCapabilities",
+            "resources",
+            "backgroundServices",
+        ] {
+            let mut document = complete_manifest();
+            let items = document[field].as_array_mut().unwrap();
+            items.push(items[0].clone());
+            let index = items.len() - 1;
+            assert_diagnostic(&document, &format!("{field}[{index}].id must be unique"));
         }
+    }
 
-        let mut incompatible_state = fixture("notes.json");
-        incompatible_state["stateCompatibility"]["minimumReadableVersion"] = Value::from(3);
-        assert!(validate_manifest_document(&incompatible_state).is_err());
+    #[test]
+    fn structural_errors_report_the_full_path_and_numeric_limits() {
+        for (pointer, value, message) in [
+            (
+                "/sdkContractVersion",
+                json!({ "major": 1 }),
+                "sdkContractVersion.minor is required",
+            ),
+            ("/entrypoint", json!([]), "entrypoint must be an object"),
+            (
+                "/backgroundServices",
+                json!(null),
+                "backgroundServices must be an array",
+            ),
+            (
+                "/supportedLocales/1",
+                json!(42),
+                "supportedLocales[1] must be a string",
+            ),
+            (
+                "/intents/0/routeId",
+                json!(null),
+                "intents[0].routeId must be a string",
+            ),
+            (
+                "/intents/0/version",
+                json!(-1),
+                "intents[0].version must be a non-negative integer",
+            ),
+            (
+                "/sdkContractVersion/minor",
+                json!(65536),
+                "sdkContractVersion.minor must be at most 65535",
+            ),
+            (
+                "/stateCompatibility/currentVersion",
+                json!(4294967296_u64),
+                "stateCompatibility.currentVersion must be at most 4294967295",
+            ),
+        ] {
+            check(pointer, value, message);
+        }
+    }
 
-        let mut duplicate_intent = fixture("notes.json");
-        let intent = duplicate_intent["intents"][0].clone();
-        duplicate_intent["intents"]
-            .as_array_mut()
-            .unwrap()
-            .push(intent);
-        assert!(validate_manifest_document(&duplicate_intent).is_err());
-
-        let mut unsupported_version = fixture("notes.json");
-        unsupported_version["version"] = Value::String("1.0.0-01".to_owned());
-        assert!(validate_manifest_document(&unsupported_version).is_err());
-
-        let mut missing_japanese_name = fixture("notes.json");
-        missing_japanese_name["displayName"]
-            .as_object_mut()
-            .unwrap()
-            .remove("ja-JP");
-        assert!(validate_manifest_document(&missing_japanese_name).is_err());
-
-        let mut malformed_service = fixture("notes.json");
-        malformed_service["backgroundServices"][0]["activation"] =
-            Value::String("elevated".to_owned());
-        assert!(validate_manifest_document(&malformed_service).is_err());
+    #[test]
+    fn unknown_keys_cannot_inject_paths_or_extra_diagnostic_lines() {
+        let mut document = fixture("notes.json");
+        document["unscopedVendorData"] = json!(true);
+        assert_diagnostic(&document, "unscopedVendorData is not recognized");
+        for key in ["field\nother", "a..b", "path/item", &"x".repeat(129)] {
+            let mut document = fixture("notes.json");
+            document["intents"][0][key] = json!(true);
+            assert_diagnostic(&document, "intents[0].<key> is not recognized");
+            let mut document = fixture("notes.json");
+            document["extensions"][key] = json!(true);
+            assert_diagnostic(&document, "extensions.<key> must be namespaced");
+        }
     }
 
     #[test]
@@ -534,9 +748,10 @@ mod tests {
     fn loader_rejects_malformed_json_and_oversized_input() {
         let malformed_path = temporary_path("malformed.json");
         fs::write(&malformed_path, b"{").unwrap();
-        assert!(load_manifest(&malformed_path)
-            .unwrap_err()
-            .contains("not valid JSON"));
+        assert_eq!(
+            load_manifest(&malformed_path).unwrap_err(),
+            "manifest is not valid JSON at line 1, column 1"
+        );
         fs::remove_file(&malformed_path).unwrap();
 
         let oversized_path = temporary_path("oversized.json");
@@ -545,9 +760,10 @@ mod tests {
             vec![b' '; MAX_APP_MANIFEST_BYTES as usize + 1],
         )
         .unwrap();
-        assert!(load_manifest(&oversized_path)
-            .unwrap_err()
-            .contains("exceeds the 1048576 byte limit"));
+        assert_eq!(
+            load_manifest(&oversized_path).unwrap_err(),
+            "manifest exceeds the 1048576 byte limit"
+        );
         fs::remove_file(&oversized_path).unwrap();
     }
 

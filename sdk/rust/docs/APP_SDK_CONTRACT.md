@@ -28,6 +28,10 @@ The command only validates metadata. It never launches the declared entrypoint.
 `nagi-pkg` rejects manifests larger than 1 MiB, malformed JSON, unknown
 unscoped properties, unsafe package-relative entrypoints, unsupported versions,
 duplicate declarations, and invalid locale/resource/route metadata.
+See the [full diagnostic catalog](MANIFEST_DIAGNOSTICS.md) for messages and
+fixes. Use `AppIdentity::new_detailed` and `AppManifestContract::validate_detailed`
+to inspect a failure in Rust. The existing `new` and `validate` entry points
+use the same rules and retain the v1 wire codes. No manifest migration is required.
 
 For independent JSON Schema Draft 2020-12 validation of the examples:
 
