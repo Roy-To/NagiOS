@@ -1027,6 +1027,77 @@ fn h03_sections_move_with_children_and_invalid_positions_leave_snapshot_intact()
     assert_eq!(e.document(), &before);
 }
 #[test]
+fn h06_stale_review_can_be_rejected_without_replaying_or_changing_its_neighbors() {
+    let mut e = engine();
+    let change = ObjectId(5);
+    let object = ObjectId(3);
+    paragraph(&mut e, 3, "draft");
+    for id in [ObjectId(4), change, ObjectId(6)] {
+        edit(
+            &mut e,
+            Operation::Suggest {
+                id,
+                operations: vec![Operation::DeleteObject { object }],
+            },
+        );
+    }
+    edit(&mut e, Operation::DeleteObject { object });
+    let before = e.document().clone();
+    let accept = Operation::Accept { change };
+    let reject = Operation::Reject { change };
+    let missing = ObjectId(7);
+    assert_eq!(
+        e.preview(
+            before.revision,
+            std::slice::from_ref(&accept),
+            &provenance()
+        ),
+        Err(Error::Conflict {
+            expected: before.tracked_changes[1].base,
+            actual: before.revision,
+        })
+    );
+    assert_eq!(
+        e.preview(
+            before.revision,
+            &[Operation::Reject { change: missing }],
+            &provenance()
+        ),
+        Err(Error::MissingObject(missing))
+    );
+    let preview = e
+        .preview(
+            before.revision,
+            std::slice::from_ref(&reject),
+            &provenance(),
+        )
+        .unwrap();
+    assert_eq!(e.document(), &before);
+    let mut expected = before.tracked_changes.clone();
+    expected[1].status = ReviewStatus::Rejected;
+    assert_eq!(preview.document.tracked_changes, expected);
+    assert_eq!(preview.document.revision, RevisionId(before.revision.0 + 1));
+    let changes = e
+        .apply(before.revision, std::slice::from_ref(&reject), provenance())
+        .unwrap();
+    assert_eq!(
+        changes.changes,
+        vec![Change {
+            kind: ChangeKind::Review,
+            object: Some(change),
+            operation: reject,
+        }]
+    );
+    assert_eq!(e.document(), &preview.document);
+    assert_eq!(e.document().sections, before.sections);
+    assert_eq!(
+        e.preview(e.document().revision, &[accept], &provenance()),
+        Err(Error::InvalidReview)
+    );
+    assert_eq!(e.preview_suggestion(change), Err(Error::InvalidReview));
+}
+
+#[test]
 fn h06_review_nested_operations_and_duplicate_decisions_fail() {
     let mut e = engine();
     paragraph(&mut e, 3, "a");
