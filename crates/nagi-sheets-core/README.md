@@ -11,6 +11,20 @@ cargo clippy --manifest-path crates/nagi-sheets-core/Cargo.toml --all-targets --
 cargo run --manifest-path crates/nagi-sheets-core/Cargo.toml --example measure --release --locked --offline
 ```
 
+### Measuring 10,000 recalculated formulas
+
+Append `-- --recalc-only` to the release example command to skip sparse insertion.
+Both cases update A1 and recalculate A2:A10001. Each formula adds one to the
+previous row in `chain` or to A1 in `fanout`. The input is an extra cell.
+After three warmups, the example reports the median and nearest-rank p95 of
+31 different input updates. The timer covers `set_value` through delivery of
+the change event. Construction, parsing and result checks are outside it.
+Each update checks success, exact evaluation order and the final value. An
+unrelated B1 edit must evaluate zero formulas. Timings are host observations
+and have no pass threshold.
+
+### Workbook and calculation rules
+
 Workbook and sheet ObjectIds are caller-supplied identities, never paths or
 permissions. Sheet names are exact, case-sensitive UTF-8 display names. SheetId
 is opaque; the workbook checks uniqueness and retains deleted IDs. There are at
@@ -41,12 +55,17 @@ numbers by nonzero; text does not convert. Text comparisons are exact Unicode
 scalar ordering; numeric comparisons use arithmetic conversion. Aggregates
 SUM/AVERAGE/MIN/MAX/COUNT accept numbers and ignore other non-error types, even
 for scalar arguments. COUNTA counts all non-Empty values, including empty text
-and errors. COUNT ignores errors; other numeric aggregates propagate errors.
+and errors. COUNT ignores errors. Other numeric aggregates propagate errors.
+These rules cover inline calculations and stored values. If evaluation of an
+argument raises INVALID_REFERENCE (for example, a deleted sheet binding), the
+aggregate propagates it. An error read directly from an existing cell or range
+follows the ordinary counting rules.
 Empty SUM/MIN/MAX ranges yield zero; AVERAGE without numbers yields DIV_BY_ZERO.
 All functions require at least one argument; IF requires three, NOT/LEN/TRIM one,
-ROUND/IFERROR/LEFT/RIGHT two and MID three.
+ROUND/ROUNDUP/ROUNDDOWN/IFERROR/LEFT/RIGHT two and MID three. IFS takes one
+or more condition/value pairs and returns NOT_AVAILABLE if none match.
 
-IF, IFERROR, AND and OR evaluate only necessary branches/arguments. Dependency
+IF, IFS, IFERROR, AND and OR evaluate only necessary branches/arguments. Dependency
 edges nevertheless include all syntactic references. Cycle detection is
 conservative: even a reference in an inactive IF branch can create a circular
 formula. Kahn's algorithm assigns CIRCULAR_REFERENCE to cycle members and all
@@ -69,6 +88,24 @@ errors. Their ChangeEvent has `is_successful() == false` and enumerates errors;
 callers must inspect that result before claiming formula success. Successful
 mutation emits an in-memory ChangeEvent with changed addresses and recalculated
 addresses. No asynchronous notification delivery or external logging is implied.
+
+`CellError::formula_token()` gives the short host display marker for a stored
+calculation error or a rejected formula. `code()` and `Display` keep the
+diagnostic identifier. Duplicate identities, duplicate names and unsupported
+snapshot versions have no formula marker. These markers do not change formula
+syntax or imply GUI or file format support.
+
+| Diagnostic | Marker | Example |
+| --- | --- | --- |
+| DIV_BY_ZERO | `#DIV/0!` | `=1/0` |
+| INVALID_REFERENCE | `#REF!` | Reference to a deleted sheet |
+| VALUE_ERROR | `#VALUE!` | `="x"+1` |
+| NAME_ERROR | `#NAME?` | `=UNKNOWN(1)` (rejected) |
+| NOT_AVAILABLE | `#N/A` | `=IFS(FALSE,1)` |
+| CIRCULAR_REFERENCE | `#CIRC!` | `=A1` in A1 |
+| INVALID_SYNTAX | `#ERROR!` | `=SUM(` (rejected) |
+| LIMIT_EXCEEDED | `#LIMIT!` | `=LEFT("x",65537)` |
+| NUMERIC_ERROR | `#NUM!` | `=1e308*10` |
 
 Updates replace outgoing edges and walk only transitive reverse dependencies.
 Evaluation is iterative across cells, in deterministic topological order (CellKey
