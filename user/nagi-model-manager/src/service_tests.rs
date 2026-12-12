@@ -294,6 +294,44 @@ fn incompatible_capability_role_and_manual_model_selection_fail_closed() {
 }
 
 #[test]
+fn rejected_selection_keeps_the_configured_model_resident_and_reusable() {
+    let mut service = service();
+    let cap = capability();
+    let configured = service.model_id().clone();
+    let other = ModelId::new("another.model").unwrap();
+    let role = RoleId::new("default_standard_candidate").unwrap();
+    let prefix = RoleId::new("default_standard").unwrap();
+    assert!(service.model.manifest().has_role(&role));
+    assert!(!service.model.manifest().has_role(&prefix));
+
+    let first = service.generate(&request(&cap), &NeverCancel).unwrap();
+    assert_eq!(first.model_id, configured);
+    for (requested_role, preferred) in [(&prefix, &configured), (&role, &other)] {
+        assert_eq!(
+            service.select(&cap, Some(requested_role), Some(preferred)),
+            Err(ModelServiceError::ModelUnavailable)
+        );
+        assert_eq!(service.model_id(), &configured);
+        assert_eq!(service.state(), LifecycleState::Ready);
+        assert_eq!(service.resource_report().loaded_model_sessions, 1);
+    }
+    assert_eq!(
+        service.select(&cap, Some(&role), Some(&configured)),
+        Ok(&configured)
+    );
+    let next = ModelRequest {
+        request_id: 2,
+        ..request(&cap)
+    };
+    let second = service.generate(&next, &NeverCancel).unwrap();
+    assert_eq!(second.model_id, configured);
+    assert_eq!(service.artifacts.opens.get(), 1);
+    assert_eq!(service.backend().fake.load_count, 1);
+    assert_eq!(service.backend().fake.unload_count, 0);
+    assert_eq!(service.backend().fake.infer_count, 2);
+}
+
+#[test]
 fn low_resource_budget_unloads_and_prevents_reload_until_resources_recover() {
     let mut service = service();
     let cap = capability();
