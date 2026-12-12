@@ -313,6 +313,28 @@ fn h04_styles_inherit_and_outline_follows_structural_order() {
     assert_eq!(e.document(), &before);
 }
 #[test]
+fn h04_validate_checks_late_style_references_and_unused_definitions() {
+    let mut doc = import_text(Format::PlainText, &vec!["text"; 64].join("\n\n")).document;
+    for block in &mut doc.sections[0].blocks {
+        block.style = "Caption".into();
+    }
+    let limits = Limits::default();
+    assert_eq!(doc.validate(limits), Ok(()));
+
+    // Even the last block must name a defined style.
+    let last = doc.sections[0].blocks.last_mut().unwrap();
+    last.style = "Absent".into();
+    assert_eq!(doc.validate(limits), Err(Error::InvalidStyle));
+    doc.sections[0].blocks.last_mut().unwrap().style = "Caption".into();
+
+    // Invalid definitions cannot hide behind a document that never uses them.
+    doc.styles.get_mut("Title").unwrap().parent = Some("Absent".into());
+    assert_eq!(doc.validate(limits), Err(Error::InvalidStyle));
+    doc.styles.get_mut("Title").unwrap().parent = Some("Title".into());
+    assert_eq!(doc.validate(limits), Err(Error::StyleCycle));
+}
+
+#[test]
 fn h05_immutable_history_conflicts_and_failed_batches() {
     let mut e = engine();
     let old = e.document().clone();
