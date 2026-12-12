@@ -252,6 +252,25 @@ jobs:
           export CODEC_CANDIDATE_TMP
           trap 'rm -rf "$CODEC_CANDIDATE_TMP"' EXIT
           cargo test --manifest-path tools/linux-boot/notes-desktop-dev-20261116/notes-codec/Cargo.toml --locked
+      - name: Test read-only Files trash listing in the Linux owner scope
+        shell: bash
+        run: |
+          files_owner_test_dir=$(mktemp -d "$RUNNER_TEMP/nagi-files-owner.XXXXXX")
+          trap 'sudo rm -rf "$files_owner_test_dir"' EXIT
+          files_owner_cargo=$(command -v cargo)
+          selector=sandbox::owner_scoped::tests::owner_scoped_list_trash_recovers_orphans_and_skips_dangling_index_without_persisted_changes
+          sudo env \
+            HOME="$HOME" \
+            CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+            RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+            PATH="$(dirname "$files_owner_cargo"):$PATH" \
+            TMPDIR="$files_owner_test_dir" \
+            CARGO_TARGET_DIR="$files_owner_test_dir/target" \
+            "$files_owner_cargo" +nightly-2025-08-01 test \
+              --manifest-path apps/nagi-files/Cargo.toml --locked --offline \
+              --target x86_64-unknown-linux-gnu --lib -- --exact "$selector" --ignored \
+            | tee "$files_owner_test_dir/test.log"
+          test "$(grep -Fxc "test $selector ... ok" "$files_owner_test_dir/test.log")" -eq 1
       - name: Build and inspect the Linux product Files ELF
         shell: bash
         run: |
@@ -324,6 +343,7 @@ jobs:
           grep -F 'test calendar_surface_console::tests::shared_surface_client_copies_calendar_frame_and_keeps_input_polling_timed ... ok' <<< "$calendar_surface_tests"
           grep -F 'test calendar_surface_console::tests::pointer_events_do_not_become_calendar_keyboard_input ... ok' <<< "$calendar_surface_tests"
       - name: Settings copied-frame surface regressions
+        shell: bash
         run: |
           export RUSTFLAGS='--cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer'
           cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
@@ -333,7 +353,9 @@ jobs:
           cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
             --locked --offline --target x86_64-unknown-linux-musl --no-default-features \
             --features linux-service-action-bridge,linux-settings-surface,desktop-login,system-service-readiness,production-session \
-            --bin nagi-init -- settings_store::panel::tests
+            --bin nagi-init -- settings_store::panel::tests | tee "$RUNNER_TEMP/settings-panel-tests.log"
+          selector=settings_store::panel::tests::corrupt_reload_keeps_displayed_preferences_and_snapshot_without_writing
+          test "$(grep -Fxc "test $selector ... ok" "$RUNNER_TEMP/settings-panel-tests.log")" -eq 1
       - name: Linux Files PID 1 and profile storage owner regressions
         shell: bash
         run: |
@@ -363,10 +385,16 @@ jobs:
             --locked --offline --no-default-features \
             --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-desktop \
             --bin nagi-init -- --exact desktop_shell_model::tests::focus_cycles_and_only_key_press_activates
+          c1_revalidation_test='profile_volume_notes_owner::c1_session_binding_tests::revalidation_binding_includes_exact_session_and_profile_scope'
+          c1_revalidation_log="$RUNNER_TEMP/c1-revalidation-regression.log"
           cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
             --locked --offline --no-default-features \
             --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-desktop \
-            --bin nagi-init -- --exact profile_volume_notes_owner::c1_session_binding_tests::revalidation_binding_includes_exact_session_and_profile_scope
+            --bin nagi-init -- --exact "$c1_revalidation_test" | tee "$c1_revalidation_log"
+          if [[ "$(grep -Fxc "test $c1_revalidation_test ... ok" "$c1_revalidation_log" || true)" != 1 ]]; then
+            printf 'Expected exactly one success for %s\n' "$c1_revalidation_test" >&2
+            exit 1
+          fi
           desktop_shell_test_names=$(cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
             --locked --offline --no-default-features \
             --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-desktop \

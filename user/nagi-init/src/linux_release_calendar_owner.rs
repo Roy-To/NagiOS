@@ -64,11 +64,11 @@ fn serve(
         io.deadline = Instant::now() + TRANSFER_BUDGET;
         let request = wire::read_request(&mut io)?;
         let mut provider = owner.provider.lock().map_err(|_| unavailable())?;
-        io.poll_socket(0, Duration::ZERO)?;
         io.check_owner()?;
         if Instant::now() >= io.deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
+        io.poll_socket(0, Duration::ZERO)?;
         let reply = wire::dispatch_request(&mut *provider, request);
         drop(provider);
 
@@ -157,12 +157,20 @@ impl Write for OwnerIo<'_> {
             return Ok(0);
         }
         let count = bytes.len().min(TRANSFER_CHUNK);
-        self.transfer(libc::POLLOUT, |mut socket| socket.write(&bytes[..count]))
+        self.transfer(libc::POLLOUT, |socket| {
+            write_reply_chunk(socket, self.child_fd, &bytes[..count])
+        })
     }
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+fn write_reply_chunk(socket: &UnixStream, child_fd: i32, bytes: &[u8]) -> io::Result<usize> {
+    // The peer may half-close after readiness while C1 revalidates the Session.
+    poll_owner_socket(socket, child_fd, 0, Duration::ZERO)?;
+    (&*socket).write(bytes)
 }
 
 fn poll_owner_socket(
@@ -215,11 +223,26 @@ mod tests {
         let (owner, mut child) = UnixStream::pair().unwrap();
         // An idle stream provides a quiet poll fd in this socket-only test.
         let (quiet_child, _keep_quiet) = UnixStream::pair().unwrap();
+        assert_eq!(
+            write_reply_chunk(&owner, quiet_child.as_raw_fd(), b"live reply").unwrap(),
+            10
+        );
+        let mut received = [0; 10];
+        child.read_exact(&mut received).unwrap();
+        assert_eq!(&received, b"live reply");
+
         child.write_all(b"complete buffered request").unwrap();
         assert!(poll_owner_socket(
             &owner,
             quiet_child.as_raw_fd(),
             libc::POLLIN,
+            Duration::ZERO
+        )
+        .unwrap());
+        assert!(poll_owner_socket(
+            &owner,
+            quiet_child.as_raw_fd(),
+            libc::POLLOUT,
             Duration::ZERO
         )
         .unwrap());
@@ -233,5 +256,16 @@ mod tests {
                 io::ErrorKind::BrokenPipe
             );
         }
+        assert_eq!(
+            write_reply_chunk(&owner, quiet_child.as_raw_fd(), b"late reply")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        child.set_nonblocking(true).unwrap();
+        assert_eq!(
+            child.read(&mut received).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 }
