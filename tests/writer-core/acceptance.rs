@@ -1,6 +1,7 @@
 use nagi_history::activity::{ActorId, ActorKind};
 use nagi_writer_core::{adapters::*, formats::*, *};
 
+mod large_document;
 mod paragraph_styles;
 
 fn actor() -> Actor {
