@@ -19,6 +19,9 @@ use wayland_client::{
     Connection, Dispatch, QueueHandle,
 };
 
+#[path = "clipboard/replacement.rs"]
+mod replacement;
+
 const MIME: &str = "text/plain;charset=utf-8";
 const TEXT: &str = "synthetic · 合成\n";
 
