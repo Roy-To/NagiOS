@@ -303,6 +303,10 @@ impl Dispatch<client_seat::WlSeat, ()> for App {
         }
     }
 }
+
+#[path = "host_session/keymap.rs"]
+mod keymap;
+
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
     fn event(
         app: &mut Self,
