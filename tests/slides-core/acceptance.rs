@@ -357,6 +357,60 @@ fn malformed_ids_indices_and_duplicate_mapping_leave_state_unchanged() {
         Error::DuplicateId(ObjectId(30)),
     );
 }
+
+#[test]
+fn layout_changes_survive_native_reopen_for_every_v1_kind() {
+    // IDs are independent of both declaration order and the native v1 tag.
+    let cases = [
+        (8, 1, LayoutKind::SectionHeader, "見出し"),
+        (7, 4, LayoutKind::Custom, "自由 / Custom"),
+        (4, 3, LayoutKind::Blank, "空白"),
+        (6, 2, LayoutKind::TitleOnly, "タイトル"),
+        (3, 0, LayoutKind::TitleContent, "Title + 内容"),
+    ];
+    let layouts = cases
+        .iter()
+        .map(|&(id, _, kind, name)| Layout {
+            id: ObjectId(id),
+            kind,
+            name: name.into(),
+        })
+        .collect();
+    let base = populated();
+    let limits = Limits::default();
+    let mut p = Presentation::new(base.id(), base.theme().clone(), layouts, limits).unwrap();
+    for (index, slide) in base.slides().iter().enumerate() {
+        apply(
+            &mut p,
+            &[Edit::AddSlide {
+                index,
+                slide: slide.clone(),
+            }],
+        )
+        .unwrap();
+    }
+
+    let mut expected = base.slides().to_vec();
+    for (id, tag, _, name) in cases {
+        apply(
+            &mut p,
+            &[Edit::SetLayout {
+                slide: ObjectId(20),
+                layout: ObjectId(id),
+            }],
+        )
+        .unwrap();
+        let bytes = native::encode(&p, limits).unwrap();
+        let record = [le(&[id]), vec![tag], wire_text(name)].concat();
+        find_unique(&bytes, &record);
+        let reopened = native::decode(&bytes, limits).unwrap();
+        assert_eq!(reopened, p);
+        expected[1].layout = ObjectId(id);
+        assert_eq!(reopened.slides(), expected);
+        p = reopened;
+    }
+}
+
 #[test]
 fn theme_layout_references_validate_atomically() {
     let mut p = populated();
