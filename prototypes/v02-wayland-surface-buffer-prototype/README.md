@@ -13,10 +13,10 @@ buffer assignment from a committed `WlSurface`, then copies an
 ARGB8888/XRGB8888 wl_shm buffer into the owner-bound RGBA8 slot after checking
 the assignment, dimensions, stride, offset, and pool bounds. Other SHM formats
 are rejected; ARGB alpha is preserved and XRGB is imported as opaque. The
-adapter can register a typed Smithay post-commit hook and returns its `HookId`
-for removal when revoking the surface. It does not send `wl_buffer.release` or
-retain the proxy; Smithay's normal `on_commit_buffer_handler` remains
-responsible for release after the copy. It does not establish browser
+adapter permits one active import hook per surface. Removing its Smithay
+`HookId` allows a new registration after any in-flight callback finishes.
+The hook only copies the pixels. Smithay's normal `on_commit_buffer_handler`
+remains responsible for `wl_buffer.release`. It does not establish browser
 connectivity, guest/runtime acceptance, real C1/C3 composition, buffer reuse
 performance, or a total memory budget across many surfaces.
 

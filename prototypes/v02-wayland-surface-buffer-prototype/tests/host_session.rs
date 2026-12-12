@@ -1,7 +1,7 @@
 //! A single synthetic client, with no display socket or physical devices.
 use nagi_desktop_surface_contract::SurfaceOwnerBinding;
 use nagi_v02_wayland_surface_buffer_prototype::{
-    attach_to_wl_surface, register_wl_surface_commit_hook, SurfaceCommitOutcome,
+    attach_to_wl_surface, register_wl_surface_commit_hook, SurfaceBufferError, SurfaceCommitOutcome,
 };
 use smithay::{
     backend::input::KeyState,
@@ -451,11 +451,23 @@ impl Session {
         self.map_size(window, (2, 2))
     }
 
-    fn map_size(&mut self, window: &Window, (width, height): (i32, i32)) -> wl_buffer::WlBuffer {
+    fn map_size(&mut self, window: &Window, size: (i32, i32)) -> wl_buffer::WlBuffer {
+        self.map_pixels(
+            window,
+            size,
+            [0xff112233, 0xff445566, 0xff778899, 0xffaabbcc],
+        )
+    }
+
+    fn map_pixels(
+        &mut self,
+        window: &Window,
+        (width, height): (i32, i32),
+        pixels: [u32; 4],
+    ) -> wl_buffer::WlBuffer {
         let q = self.queue.handle();
         let surface = &window.surface;
         let mut file = tempfile::tempfile().unwrap();
-        let pixels = [0xff112233u32, 0xff445566, 0xff778899, 0xffaabbcc];
         for pixel in pixels.into_iter().cycle().take((width * height) as usize) {
             file.write_all(&pixel.to_ne_bytes()).unwrap();
         }
@@ -614,6 +626,46 @@ fn host_window_lifecycle() {
     slot.lock().unwrap().revoke().unwrap();
     session.destroy(window, buffer);
     assert!(session.host.shell.toplevel_surfaces().is_empty());
+}
+
+#[test]
+fn one_import_per_commit_until_the_hook_is_removed() {
+    let mut session = connect();
+    let window = session.open();
+    let target = &window.target;
+    let owner = SurfaceOwnerBinding::new("session-host-fixture", 41, 7, 3, 5).unwrap();
+    let slot = attach_to_wl_surface(target, owner.clone(), 2, 2).unwrap();
+    let register = || register_wl_surface_commit_hook::<Host, _>(target, owner.clone(), |_| {});
+    let hook = register().unwrap();
+    let first = session.map(&window);
+    let original = slot.lock().unwrap().front_buffer().unwrap().clone();
+    assert_eq!(original.frame_id, 1);
+
+    let duplicate = register();
+    let second = session.map_pixels(&window, (2, 2), [0xff123456; 4]);
+    {
+        let slot = slot.lock().unwrap();
+        let frame = slot.front_buffer().unwrap();
+        assert_eq!(frame.frame_id, 2);
+        assert_eq!(&*frame.pixels, &[0x12, 0x34, 0x56, 255].repeat(4));
+        assert_eq!(slot.back_buffer(), Some(&original));
+    }
+    assert!(matches!(
+        duplicate,
+        Err(SurfaceBufferError::CommitHookAlreadyRegistered)
+    ));
+    assert_eq!(
+        std::mem::take(&mut session.app.windows[window.index].releases),
+        1
+    );
+    first.destroy();
+    remove_post_commit_hook(target, hook);
+
+    let replacement = register().unwrap();
+    session.close_and_detach(&window);
+    assert!(slot.lock().unwrap().front_buffer().is_none());
+    remove_post_commit_hook(target, replacement);
+    session.destroy(window, second);
 }
 
 #[test]

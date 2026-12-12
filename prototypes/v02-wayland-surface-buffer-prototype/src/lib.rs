@@ -48,6 +48,8 @@ pub struct SurfaceBufferSlot {
     front: Option<SurfaceBuffer>,
     back: Option<SurfaceBuffer>,
     quarantined: Vec<SurfaceBuffer>,
+    #[cfg(feature = "smithay-integration")]
+    commit_hook: std::sync::Weak<()>,
 }
 
 impl SurfaceBufferSlot {
@@ -66,6 +68,8 @@ impl SurfaceBufferSlot {
             front: None,
             back: None,
             quarantined: Vec::new(),
+            #[cfg(feature = "smithay-integration")]
+            commit_hook: std::sync::Weak::new(),
         })
     }
 
@@ -263,6 +267,8 @@ pub enum SurfaceBufferError {
     #[cfg(feature = "smithay-integration")]
     SurfaceSlotNotAttached,
     #[cfg(feature = "smithay-integration")]
+    CommitHookAlreadyRegistered,
+    #[cfg(feature = "smithay-integration")]
     ShmBufferUnavailable,
     #[cfg(feature = "smithay-integration")]
     UnsupportedShmFormat,
@@ -281,7 +287,8 @@ pub enum SurfaceCommitOutcome {
     Imported,
 }
 
-/// Register this slot with Smithay's post-commit phase for one WlSurface.
+/// Register a single importer for this WlSurface in Smithay's post-commit phase.
+/// A second registration is rejected until the previous hook is removed.
 ///
 /// The surface must already have a slot from [`attach_to_wl_surface`], and
 /// `D` must be the compositor state type used to create Smithay's
@@ -306,17 +313,24 @@ where
             .cloned()
     })
     .ok_or(SurfaceBufferError::SurfaceSlotNotAttached)?;
+    let registration = Arc::new(());
     {
-        let slot = slot.lock().map_err(|_| SurfaceBufferError::StatePoisoned)?;
+        let mut slot = slot.lock().map_err(|_| SurfaceBufferError::StatePoisoned)?;
         slot.ensure_active()?;
         if slot.owner != authenticated_owner {
             return Err(SurfaceBufferError::UnauthorizedOwner);
         }
+        if slot.commit_hook.upgrade().is_some() {
+            return Err(SurfaceBufferError::CommitHookAlreadyRegistered);
+        }
+        slot.commit_hook = Arc::downgrade(&registration);
     }
 
     Ok(add_post_commit_hook::<D, _>(
         surface,
         move |_state, _display, surface| {
+            // Smithay drops this token with the hook, including any in-flight calls.
+            let _keep_alive = &registration;
             let result = slot
                 .lock()
                 .map_err(|_| SurfaceBufferError::StatePoisoned)
