@@ -89,6 +89,14 @@ pub struct Theme {
     /// RGBA tokens, sorted by name in native serialization.
     pub colors: BTreeMap<String, u32>,
 }
+impl Theme {
+    pub(crate) const MAX_FONTS: usize = 64;
+    pub(crate) const MAX_COLORS: usize = 256;
+
+    pub(crate) fn exceeds_token_limits(&self) -> bool {
+        self.fonts.len() > Self::MAX_FONTS || self.colors.len() > Self::MAX_COLORS
+    }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LayoutKind {
     TitleContent,
@@ -259,8 +267,7 @@ impl Presentation {
         self.theme.slide_size.validate()?;
         if self.theme.fonts.is_empty()
             || self.theme.colors.is_empty()
-            || self.theme.fonts.len() > 64
-            || self.theme.colors.len() > 256
+            || self.theme.exceeds_token_limits()
         {
             return Err(Error::InvalidTheme);
         }

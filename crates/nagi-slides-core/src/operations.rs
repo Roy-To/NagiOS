@@ -321,7 +321,7 @@ impl Edit {
             }
             Self::SetNotes { notes, .. } | Self::SetTitle(notes) => add(notes)?,
             Self::SetTheme(theme) => {
-                if theme.fonts.len() > 64 || theme.colors.len() > 256 {
+                if theme.exceeds_token_limits() {
                     return Err(Error::LimitExceeded);
                 }
                 for (key, value) in &theme.fonts {

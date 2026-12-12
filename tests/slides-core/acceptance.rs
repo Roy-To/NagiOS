@@ -378,6 +378,57 @@ fn theme_layout_references_validate_atomically() {
     o.theme_token = Some("missing".into());
     unchanged(&mut p, &[Edit::SetObject(o)], Error::InvalidTheme);
 }
+
+#[test]
+fn theme_token_counts_accept_exact_limits_and_reject_one_more() {
+    let mut p = populated();
+    let mut theme = p.theme().clone();
+    for i in 1..64 {
+        theme.fonts.insert(format!("font{i}"), "Noto Sans".into());
+    }
+    for i in 1..256 {
+        theme.colors.insert(format!("color{i}"), i);
+    }
+    assert_eq!((theme.fonts.len(), theme.colors.len()), (64, 256));
+    apply(&mut p, &[Edit::SetTheme(theme.clone())]).unwrap();
+    assert_eq!(p.theme(), &theme);
+    let limits = Limits::default();
+    let bytes = native::encode(&p, limits).unwrap();
+    assert_eq!(native::decode(&bytes, limits).unwrap(), p);
+
+    let mut extra_font = theme.clone();
+    extra_font.fonts.insert("extra".into(), "Noto Sans".into());
+    let mut extra_color = theme;
+    extra_color.colors.insert("extra".into(), 0);
+    for oversized in [extra_font, extra_color] {
+        assert_eq!(
+            Presentation::new(p.id(), oversized.clone(), p.layouts().to_vec(), limits),
+            Err(Error::InvalidTheme)
+        );
+        unchanged(
+            &mut p,
+            &[Edit::SetTitle("rollback".into()), Edit::SetTheme(oversized)],
+            Error::LimitExceeded,
+        );
+    }
+    for (count, first_key, value) in [
+        (64u32, "body", wire_text("Noto Sans")),
+        (256, "accent", 0u32.to_le_bytes().to_vec()),
+    ] {
+        let header = [count.to_le_bytes().to_vec(), wire_text(first_key)].concat();
+        let at = find_unique(&bytes, &header);
+        rejects_mutant(
+            &bytes,
+            |b| {
+                // Add a complete, correctly sorted entry so later fields stay aligned.
+                b[at..at + 4].copy_from_slice(&(count + 1).to_le_bytes());
+                b.splice(at + 4..at + 4, [wire_text("a"), value].concat());
+            },
+            Error::LimitExceeded,
+        );
+    }
+}
+
 #[test]
 fn count_byte_and_text_bounds_preserve_snapshot() {
     let mut p = populated();
