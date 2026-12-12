@@ -42,8 +42,9 @@ The `clipboard::compositor` test first asks the client to send its UTF-8
 selection to the compositor. On the same synthetic seat the compositor then
 offers different text, cancelling the original source once. The client reads
 the new offer through `SelectionHandler::send_selection` and receives an empty
-selection when the compositor clears it. Both transfers use private socket
-pairs and fixed test data. Neither accesses the system clipboard.
+selection when the compositor clears it. The compositor reads from a private
+socket and serves both a socket and an anonymous pipe after a cancelled paste.
+The test uses fixed text and never accesses the system clipboard.
 
 ### Client-provided clipboard text
 
