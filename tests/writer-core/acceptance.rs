@@ -218,6 +218,43 @@ fn h03_duplicates_tombstones_and_parent_cycles_are_rejected_atomically() {
     );
 }
 #[test]
+fn h04_nearest_settings_win_but_cannot_hide_bad_style_ancestors() {
+    let mut doc = engine().document().clone();
+    for i in 0..=64 {
+        doc.styles.insert(
+            format!("段落{i}"),
+            Style {
+                parent: (i > 0).then(|| format!("段落{}", i - 1)),
+                formatting: Formatting {
+                    bold: match i {
+                        0 => Some(true),
+                        64 => Some(false),
+                        _ => None,
+                    },
+                    italic: (i == 1).then_some(true),
+                    size_points: (i == 32).then_some(15),
+                },
+            },
+        );
+    }
+    let expected = Formatting {
+        bold: Some(false),
+        italic: Some(true),
+        size_points: Some(15),
+    };
+    assert_eq!(doc.effective_style("段落64"), Ok(expected.clone()));
+    // Vary cycle length and the number of acyclic links preceding it.
+    for i in 0..=64 {
+        doc.styles.get_mut("段落0").unwrap().parent = Some(format!("段落{i}"));
+        assert_eq!(doc.effective_style("段落64"), Err(Error::StyleCycle), "{i}");
+    }
+    doc.styles.get_mut("段落0").unwrap().parent = Some("missing".into());
+    assert_eq!(doc.effective_style("段落64"), Err(Error::InvalidStyle));
+    doc.styles.get_mut("段落0").unwrap().parent = None;
+    assert_eq!(doc.effective_style("段落64"), Ok(expected));
+}
+
+#[test]
 fn h04_styles_inherit_and_outline_follows_structural_order() {
     let mut e = engine();
     insert(
