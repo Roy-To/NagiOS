@@ -1,6 +1,7 @@
 use super::{
     AppError, AppIdentity, AppStateVersion, CapabilityRequest, ContractVersion, DisplayName,
-    ErrorCode, IntentDeclaration, APP_MANIFEST_SCHEMA_VERSION, EN_US, JA_JP, SDK_CONTRACT_VERSION,
+    IntentDeclaration, ManifestDiagnostic, APP_MANIFEST_SCHEMA_VERSION, EN_US, JA_JP,
+    SDK_CONTRACT_VERSION,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,85 +57,143 @@ pub struct AppManifestContract<'a> {
 
 impl AppManifestContract<'_> {
     pub fn validate(&self) -> Result<(), AppError> {
-        if self.schema_version != APP_MANIFEST_SCHEMA_VERSION
-            || self.identity.validate().is_err()
-            || self.supported_locales.is_empty()
-            || !self.supported_locales.contains(&EN_US)
-            || self.display_name.en_us.trim().is_empty()
-            || self
-                .display_name
-                .ja_jp
-                .is_some_and(|name| name.trim().is_empty())
-            || self.display_name.ja_jp.is_some() && !self.supported_locales.contains(&JA_JP)
-            || self.icon.is_some_and(|uri| !valid_resource_uri(uri))
-            || !valid_package_relative_target(self.entrypoint.target)
-            || self.state.current.0 == 0
-            || self.state.minimum_readable.0 == 0
-            || self.state.minimum_readable > self.state.current
-        {
-            return Err(AppError::new(ErrorCode::InvalidManifest));
+        self.validate_detailed().map_err(AppError::from)
+    }
+
+    /// Validate the same rules as `validate`, preserving the first failing
+    /// field and, for collections, its zero-based index.
+    pub fn validate_detailed(&self) -> Result<(), ManifestDiagnostic> {
+        use ManifestDiagnostic::*;
+
+        if self.schema_version != APP_MANIFEST_SCHEMA_VERSION {
+            return Err(UnsupportedSchema);
+        }
+        self.identity.validate_detailed()?;
+        // A mistyped tag can also make a required locale appear to be missing.
+        // Report its index without moving other locale checks ahead of SDK compatibility.
+        let invalid_tag = self
+            .supported_locales
+            .iter()
+            .position(|locale| !valid_locale_tag(locale))
+            .map(InvalidLocale);
+        if !self.supported_locales.contains(&EN_US) {
+            return Err(invalid_tag.unwrap_or(MissingFallbackLocale));
+        }
+        if self.display_name.en_us.trim().is_empty() {
+            return Err(BlankEnglishName);
+        }
+        if let Some(name) = self.display_name.ja_jp {
+            if name.trim().is_empty() {
+                return Err(BlankJapaneseName);
+            }
+            if !self.supported_locales.contains(&JA_JP) {
+                return Err(invalid_tag.unwrap_or(MissingJapaneseLocale));
+            }
+        }
+        if self.icon.is_some_and(|uri| !valid_resource_uri(uri)) {
+            return Err(InvalidIcon);
+        }
+        if !valid_package_relative_target(self.entrypoint.target) {
+            return Err(InvalidTarget);
+        }
+        if self.state.current.0 == 0 {
+            return Err(InvalidCurrentVersion);
+        }
+        if self.state.minimum_readable.0 == 0 {
+            return Err(InvalidMinimumVersion);
+        }
+        if self.state.minimum_readable > self.state.current {
+            return Err(UnreadableCurrentVersion);
         }
         if !self
             .sdk_contract_version
             .is_compatible_with(SDK_CONTRACT_VERSION)
         {
-            return Err(AppError::new(ErrorCode::IncompatibleContractVersion));
+            return Err(IncompatibleSdk(self.sdk_contract_version));
+        }
+        if let Some(error) = invalid_tag {
+            return Err(error);
         }
         for (index, locale) in self.supported_locales.iter().enumerate() {
-            if !valid_locale_tag(locale)
-                || self.supported_locales[..index].contains(locale)
-                || *locale == JA_JP && self.display_name.ja_jp.is_none()
-            {
-                return Err(AppError::new(ErrorCode::InvalidManifest));
+            if self.supported_locales[..index].contains(locale) {
+                return Err(DuplicateLocale(index));
+            }
+            if *locale == JA_JP && self.display_name.ja_jp.is_none() {
+                return Err(MissingJapaneseName);
             }
         }
         for (index, intent) in self.intents.iter().enumerate() {
             if self.intents[..index]
                 .iter()
                 .any(|previous| previous.id == intent.id)
-                || intent.version == 0
-                || !valid_symbol(intent.id)
-                || !valid_payload_type(intent.payload_type)
-                || intent.route_id.is_some_and(|route| !valid_symbol(route))
             {
-                return Err(AppError::new(ErrorCode::InvalidManifest));
+                return Err(DuplicateIntent(index));
+            }
+            if intent.version == 0 {
+                return Err(InvalidIntentVersion(index));
+            }
+            if !valid_symbol(intent.id) {
+                return Err(InvalidIntentId(index));
+            }
+            if !valid_payload_type(intent.payload_type) {
+                return Err(InvalidPayloadType(index));
+            }
+            if intent.route_id.is_some_and(|route| !valid_symbol(route)) {
+                return Err(InvalidRouteId(index));
             }
         }
         for (index, request) in self.requested_capabilities.iter().enumerate() {
             if self.requested_capabilities[..index]
                 .iter()
                 .any(|previous| previous.id == request.id)
-                || !super::capability::valid_capability_id(request.id)
-                || request.purpose_key.is_some_and(|key| !valid_symbol(key))
             {
-                return Err(AppError::new(ErrorCode::InvalidManifest));
+                return Err(DuplicateCapability(index));
+            }
+            if !super::capability::valid_capability_id(request.id) {
+                return Err(InvalidCapabilityId(index));
+            }
+            if request.purpose_key.is_some_and(|key| !valid_symbol(key)) {
+                return Err(InvalidPurposeKey(index));
             }
         }
         for (index, resource) in self.resources.iter().enumerate() {
             if self.resources[..index]
                 .iter()
                 .any(|previous| previous.id == resource.id)
-                || !valid_symbol(resource.id)
-                || !valid_resource_uri(resource.uri)
-                || resource
-                    .media_type
-                    .is_some_and(|media_type| !valid_media_type(media_type))
             {
-                return Err(AppError::new(ErrorCode::InvalidManifest));
+                return Err(DuplicateResource(index));
+            }
+            if !valid_symbol(resource.id) {
+                return Err(InvalidResourceId(index));
+            }
+            if !valid_resource_uri(resource.uri) {
+                return Err(InvalidResourceUri(index));
+            }
+            if resource
+                .media_type
+                .is_some_and(|media_type| !valid_media_type(media_type))
+            {
+                return Err(InvalidMediaType(index));
             }
         }
         for (index, service) in self.background_services.iter().enumerate() {
-            if !valid_symbol(service.id)
-                || self.background_services[..index]
-                    .iter()
-                    .any(|previous| previous.id == service.id)
-                || !valid_package_relative_target(service.entrypoint)
-                || !matches!(
-                    service.activation,
-                    "deferred" | "on-demand" | "system-event"
-                )
+            if !valid_symbol(service.id) {
+                return Err(InvalidServiceId(index));
+            }
+            if self.background_services[..index]
+                .iter()
+                .any(|previous| previous.id == service.id)
             {
-                return Err(AppError::new(ErrorCode::InvalidManifest));
+                return Err(DuplicateService(index));
+            }
+            if !valid_package_relative_target(service.entrypoint) {
+                return Err(InvalidServiceEntrypoint(index));
+            }
+            if !matches!(
+                service.activation,
+                "deferred" | "on-demand" | "system-event"
+            ) {
+                return Err(InvalidActivation(index));
             }
         }
         Ok(())
@@ -166,17 +225,9 @@ fn valid_package_relative_target(value: &str) -> bool {
 }
 
 fn valid_resource_uri(value: &str) -> bool {
-    let Some(path) = value.strip_prefix("appres://") else {
-        return false;
-    };
-    !path.is_empty()
-        && !path.starts_with('/')
-        && path
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/'))
-        && path
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
+    value
+        .strip_prefix("appres://")
+        .is_some_and(valid_package_relative_target)
 }
 
 fn valid_symbol(value: &str) -> bool {
@@ -212,7 +263,7 @@ mod tests {
     };
     use crate::app_contract::{
         AppIdentity, AppOrigin, AppStateVersion, CapabilityRequest, ContractVersion, DisplayName,
-        ErrorCode, IntentDeclaration, EN_US, JA_JP, SDK_CONTRACT_VERSION,
+        ErrorCode, IntentDeclaration, ManifestDiagnostic, EN_US, JA_JP, SDK_CONTRACT_VERSION,
     };
 
     fn manifest<'a>(locales: &'a [&'a str]) -> AppManifestContract<'a> {
@@ -304,6 +355,31 @@ mod tests {
             invalid.validate().unwrap_err().code,
             ErrorCode::InvalidManifest
         );
+    }
+
+    #[test]
+    fn detailed_errors_preserve_the_original_wire_codes_and_precedence() {
+        let mut invalid = manifest(&[EN_US]);
+        invalid.sdk_contract_version.minor += 1;
+        invalid.schema_version += 1;
+        assert_eq!(
+            invalid.validate_detailed(),
+            Err(ManifestDiagnostic::UnsupportedSchema)
+        );
+        let code = invalid.validate().unwrap_err().code;
+        assert_eq!(code as u16, 1);
+        assert_eq!(code.identifier(), "APP_INVALID_MANIFEST");
+
+        invalid.schema_version -= 1;
+        assert_eq!(
+            invalid.validate_detailed(),
+            Err(ManifestDiagnostic::IncompatibleSdk(
+                invalid.sdk_contract_version
+            ))
+        );
+        let code = invalid.validate().unwrap_err().code;
+        assert_eq!(code as u16, 2);
+        assert_eq!(code.identifier(), "APP_INCOMPATIBLE_CONTRACT_VERSION");
     }
 
     #[test]
