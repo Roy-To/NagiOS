@@ -457,6 +457,26 @@ impl Session {
         self.queue.dispatch_pending(&mut self.app).unwrap();
     }
 
+    fn acknowledge_configure(
+        &mut self,
+        index: usize,
+        expected_size: (i32, i32),
+    ) -> (WlSurface, Serial) {
+        // The client queues ack_configure during dispatch. Only the next
+        // exchange may deliver it to the compositor.
+        self.exchange();
+        let events = &mut self.app.windows[index];
+        let (serial, size) = events.acked.take().expect("missing client configure");
+        assert_eq!(size, expected_size);
+        assert!(events.releases.is_empty());
+        assert!(self.host.ack.is_none());
+        self.exchange();
+        let (target, ack) = self.host.ack.take().expect("missing configure ack");
+        assert_eq!(ack, serial);
+        assert!(self.app.windows[index].releases.is_empty());
+        (target, serial)
+    }
+
     fn open(&mut self) -> Window {
         let q = self.queue.handle();
         // Keep a fresh event slot even when Wayland recycles an object ID.
@@ -471,13 +491,7 @@ impl Session {
             .get_xdg_surface(&surface, &q, index);
         let toplevel = role.get_toplevel(&q, index);
         surface.commit();
-        self.exchange();
-        let (serial, size) = self.app.windows[index].acked.take().unwrap();
-        assert_eq!(size, (2, 2));
-        assert!(self.host.ack.is_none());
-        self.exchange();
-        let (target, ack) = self.host.ack.take().unwrap();
-        assert_eq!(ack, serial);
+        let (target, serial) = self.acknowledge_configure(index, (2, 2));
         // Compare the two ends of a live object on this one connection.
         assert_eq!(target.id().protocol_id(), surface.id().protocol_id());
         assert!(!self.app.windows[index].closed);
@@ -763,15 +777,9 @@ fn mapped_window_acknowledges_resize_before_committing_the_new_size() {
         toplevel.with_pending_state(|state| state.size = Some(size.into()));
         let serial = toplevel.send_configure();
         assert_ne!(serial, last_serial);
-        session.exchange();
-        let events = &mut session.app.windows[window.index];
-        assert_eq!(events.acked.take(), Some((serial, size)));
-        assert!(events.releases.is_empty());
-        assert!(session.host.ack.is_none());
-        session.exchange();
         assert_eq!(
-            session.host.ack.take(),
-            Some((window.target.clone(), serial))
+            session.acknowledge_configure(window.index, size),
+            (window.target.clone(), serial)
         );
         assert_eq!(toplevel.current_state().size, Some(previous.into()));
 
