@@ -978,6 +978,10 @@ delegate_noop!(App: ignore wl_shm::WlShm);
 mod shm_formats;
 
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
+
+#[path = "host_session/input_region.rs"]
+mod input_region;
+
 impl Dispatch<wl_buffer::WlBuffer, usize> for App {
     fn event(
         app: &mut Self,
