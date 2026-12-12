@@ -93,6 +93,8 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for App {
 
 #[test]
 fn closing_one_paste_reader_does_not_cancel_the_next_transfer() {
+    use smithay::reexports::rustix::fs::{fcntl_setfl, OFlags};
+
     let mut session = connect();
     let window = session.open();
     let buffer = session.map(&window);
@@ -108,23 +110,25 @@ fn closing_one_paste_reader_does_not_cancel_the_next_transfer() {
     session.exchange();
     let offer = session.app.clipboard.selections[1].clone().unwrap();
 
-    // Queue two requests for the same offer. The first reader has gone away
-    // by the time the source sees either send event.
+    // Abandon the first request, then read from both a socket and a pipe.
     let (abandoned, writer) = UnixStream::pair().unwrap();
     offer.receive(MIME.into(), writer.as_fd());
     drop((abandoned, writer));
-    let (mut reader, writer) = UnixStream::pair().unwrap();
+    let (reader, writer) = UnixStream::pair().unwrap();
+    offer.receive(MIME.into(), writer.as_fd());
+    drop(writer);
+    let (pipe, writer) = std::io::pipe().unwrap();
+    fcntl_setfl(&pipe, OFlags::NONBLOCK).unwrap();
     offer.receive(MIME.into(), writer.as_fd());
     drop(writer);
     session.exchange();
 
     reader.set_nonblocking(true).unwrap();
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes).unwrap();
-    assert_eq!(bytes, TEXT.as_bytes());
+    assert_eq!(std::io::read_to_string(reader).unwrap(), TEXT);
+    assert_eq!(std::io::read_to_string(pipe).unwrap(), TEXT);
     let clipboard = &session.app.clipboard;
     assert_eq!(clipboard.aborted, std::slice::from_ref(&source));
-    assert_eq!(clipboard.sent, std::slice::from_ref(&source));
+    assert_eq!(clipboard.sent, [source.clone(), source.clone()]);
     assert!(clipboard.cancelled.is_empty());
     assert_eq!(clipboard.selections, [None, Some(offer.clone())]);
 
@@ -153,7 +157,8 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for App {
         match event {
             wl_data_source::Event::Send { mime_type, fd } => {
                 assert_eq!(mime_type, MIME);
-                match UnixStream::from(fd).write_all(TEXT.as_bytes()) {
+                // The recipient chooses the descriptor type, including pipes.
+                match std::fs::File::from(fd).write_all(TEXT.as_bytes()) {
                     Ok(()) => app.clipboard.sent.push(source.clone()),
                     Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
                         app.clipboard.aborted.push(source.clone());
