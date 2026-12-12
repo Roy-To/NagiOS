@@ -2762,6 +2762,89 @@ pub mod sandbox {
             id
         }
 
+        #[test]
+        fn partial_restore_keeps_the_recovery_checkpoint_in_the_original_transaction() {
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            let mut store = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let ids = [ObjectId(4), ObjectId(5)];
+            let scope = CheckpointScope::Transaction;
+            let transaction = TransactionId(17);
+            for id in ids {
+                sandbox
+                    .register_object(id, RevisionId(1), b"saved")
+                    .unwrap();
+            }
+            let objects = ids.map(|id| CheckpointObject::new(id, RevisionId(1)));
+            let reference = sandbox.capture(scope, &objects).unwrap();
+            let draft = CheckpointDraft::new(
+                time(1),
+                USER,
+                CONTEXT,
+                scope,
+                CheckpointOrigin::User,
+                CheckpointReason::TransactionBoundary,
+                reference,
+            )
+            .with_object(objects[0])
+            .unwrap()
+            .with_object(objects[1])
+            .unwrap();
+            let (original, _) = store
+                .create(draft.with_transaction(transaction), &mut activity)
+                .unwrap();
+            // A different transaction covers the same objects at the same time.
+            store
+                .create(draft.with_transaction(TransactionId(18)), &mut activity)
+                .unwrap();
+            for id in ids {
+                sandbox.update_object(id, RevisionId(2), b"live").unwrap();
+            }
+            let plan = build_plan(
+                store.get(original).unwrap(),
+                &mut activity,
+                RestoreMode::InPlace,
+                &ids[1..],
+                &ids.map(|id| CurrentObjectRevision::new(id, RevisionId(2))),
+            );
+            let outcome = execute_restore(
+                plan.confirm(USER, true).unwrap(),
+                time(13),
+                &AllowRestore,
+                &mut store,
+                &mut sandbox,
+                &mut activity,
+            )
+            .unwrap();
+            assert_eq!(outcome.result(), EventResult::Succeeded);
+            let recovery = outcome.recovery_checkpoint().unwrap();
+            let before = store.get(recovery).unwrap();
+            assert_eq!(before.scope(), scope);
+            assert_eq!(before.transaction_id(), Some(transaction));
+            assert!(before
+                .objects()
+                .eq([CheckpointObject::new(ids[1], RevisionId(2))]));
+            assert_eq!(sandbox.object_bytes(ids[0]), Some(b"live".as_slice()));
+            assert_eq!(sandbox.object_bytes(ids[1]), Some(b"saved".as_slice()));
+
+            let query = CheckpointQuery::default().transaction(transaction);
+            assert!(store
+                .query(query)
+                .map(CheckpointRecord::id)
+                .eq([original, recovery]));
+            assert!(store
+                .query(query.object(ids[0]))
+                .map(CheckpointRecord::id)
+                .eq([original]));
+            let created = ActivityQuery::default()
+                .transaction(transaction)
+                .action(ActionKind::CheckpointCreated);
+            assert!(activity
+                .query(created)
+                .map(|event| event.checkpoint_after())
+                .eq([Some(original), Some(recovery)]));
+        }
+
         fn build_plan(
             checkpoint: &CheckpointRecord,
             activity: &mut ActivityLedger,
