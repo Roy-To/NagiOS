@@ -641,6 +641,72 @@ fn denied_write_read_and_clear_fail_closed_without_state_change() {
 }
 
 #[test]
+fn profile_authorizer_denies_cross_profile_paste_for_the_same_app() {
+    let writer_a = notes();
+    let reader_a = files();
+    let writer_b = CallerContext::from_trusted_boundary(
+        writer_a.app(),
+        AppSessionId(3),
+        ExecutionInstanceId(30),
+    );
+    let reader_b = CallerContext::from_trusted_boundary(
+        reader_a.app(),
+        AppSessionId(4),
+        ExecutionInstanceId(40),
+    );
+
+    // The test authorizer maps trusted caller contexts to profiles.
+    let memberships = [
+        (writer_a, "A"),
+        (reader_a, "A"),
+        (writer_b, "B"),
+        (reader_b, "B"),
+    ];
+    for (profile, writer, local, foreign) in [
+        ("A", writer_a, reader_a, reader_b),
+        ("B", writer_b, reader_b, reader_a),
+    ] {
+        let authorize = |request: &AuthorizationRequest<'_>| {
+            if memberships.contains(&(*request.caller, profile)) {
+                AuthorizationDecision::Allow
+            } else {
+                AuthorizationDecision::Deny
+            }
+        };
+        let mut clipboard = InMemoryClipboard::new(authorize, ClipboardLimits::DEFAULT).unwrap();
+        let generation = clipboard
+            .write(
+                &writer,
+                WriteRequest::replace(ClipboardContent::plain_text("sample")),
+            )
+            .unwrap();
+        let paste = ReadRequest::new(0, media("text/plain")).at_generation(generation);
+
+        assert_eq!(
+            clipboard.read(&foreign, paste.clone()),
+            Err(ClipboardError::Denied)
+        );
+        // A stale paste must not disclose the current generation either.
+        assert_eq!(
+            clipboard.read(
+                &foreign,
+                paste.clone().at_generation(ClipboardGeneration::INITIAL)
+            ),
+            Err(ClipboardError::Denied)
+        );
+        assert_eq!(clipboard.formats(&foreign, V1), Err(ClipboardError::Denied));
+        assert_eq!(
+            clipboard.generation(&foreign, V1),
+            Err(ClipboardError::Denied)
+        );
+
+        let result = clipboard.read(&local, paste).unwrap();
+        assert_eq!(result.generation, generation);
+        assert_eq!(text_of(&result), "sample");
+    }
+}
+
+#[test]
 fn default_and_unavailable_authorizers_fail_closed() {
     let mut denied = InMemoryClipboard::new(DenyAllAuthorizer, ClipboardLimits::DEFAULT).unwrap();
     assert_eq!(
