@@ -79,11 +79,11 @@ impl Presentation {
             // Intermediate snapshots must fit even if a later edit removes the
             // content. Measure the current source (including earlier edits) before
             // either a content clone or insertion into the candidate.
-            let next_bytes = candidate.prospective_bytes(edit, snapshot_bytes, limits)?;
-            if let Edit::DuplicateSlide { slide, .. } = edit {
-                let source = &candidate.slides[candidate.slide_index(*slide)?];
+            let (next_bytes, duplicate_bytes) =
+                candidate.prospective_bytes(edit, snapshot_bytes, limits)?;
+            if let Some(duplicate_bytes) = duplicate_bytes {
                 payload = payload
-                    .checked_add(native::slide_len(source, limits.max_bytes)?)
+                    .checked_add(duplicate_bytes)
                     .ok_or(Error::LimitExceeded)?;
                 if payload > limits.max_bytes {
                     return Err(Error::LimitExceeded);
@@ -118,8 +118,15 @@ impl Presentation {
     }
     /// Exact native-size changes; fixed-width collection counts do not grow.
     /// Deletions retain issued IDs, while insertions add 8-byte tombstones.
-    fn prospective_bytes(&self, edit: &Edit, current: usize, limits: Limits) -> Result<usize> {
+    /// For a duplicate, also return its source size for the batch copy budget.
+    fn prospective_bytes(
+        &self,
+        edit: &Edit,
+        current: usize,
+        limits: Limits,
+    ) -> Result<(usize, Option<usize>)> {
         let bound = limits.max_bytes;
+        let mut duplicate_bytes = None;
         let (removed, added) = match edit {
             Edit::AddSlide { slide, .. } => (
                 0,
@@ -134,9 +141,11 @@ impl Presentation {
                 if object_ids.len() != source.objects.len() {
                     return Err(Error::InvalidReference);
                 }
+                let source_bytes = native::slide_len(source, bound)?;
+                duplicate_bytes = Some(source_bytes);
                 (
                     0,
-                    native::slide_len(source, bound)?
+                    source_bytes
                         .checked_add(issued_bytes(source.objects.len())?)
                         .ok_or(Error::LimitExceeded)?,
                 )
@@ -183,7 +192,7 @@ impl Presentation {
         if next > bound {
             return Err(Error::LimitExceeded);
         }
-        Ok(next)
+        Ok((next, duplicate_bytes))
     }
     fn edit(&mut self, edit: &Edit, limits: Limits) -> Result<()> {
         match edit {
