@@ -805,6 +805,67 @@ mod tests {
     }
 
     #[test]
+    fn replacing_the_last_object_switches_embedding_space_only_after_commit() {
+        let backend = MemoryBackend::default();
+        let mut index = open_index(backend.clone());
+        let id = ObjectId(1);
+        let peer = ObjectId(2);
+        let old = indexed(id, 0, 0, 4, vec![1.0, 0.0], SPACE_A);
+        let replacement = [
+            indexed(id, 0, 0, 3, vec![0.0, 1.0, 0.0], SPACE_B),
+            indexed(id, 1, 3, 8, vec![0.0, 0.0, 1.0], SPACE_B),
+        ];
+        index
+            .replace_object(id, core::slice::from_ref(&old))
+            .unwrap();
+        index
+            .replace_object(peer, &[indexed(peer, 0, 0, 2, vec![0.0, 1.0], SPACE_A)])
+            .unwrap();
+        assert_eq!(
+            index.replace_object(id, &replacement),
+            Err(VectorIndexError::EmbeddingSpaceMismatch)
+        );
+        index.remove_object(peer).unwrap();
+
+        let check_view = |view: &PersistentVectorIndex<MemoryBackend>,
+                          best: &IndexedChunk,
+                          other_space| {
+            assert_eq!(view.dimensions(), Some(best.embedding.dimensions()));
+            assert_eq!(
+                view.search(&best.embedding, &[id], 1).unwrap(),
+                [VectorMatch {
+                    object_id: id,
+                    chunk_ordinal: best.chunk.ordinal,
+                    start_byte: best.chunk.start_byte,
+                    end_byte: best.chunk.end_byte,
+                    similarity: 1.0,
+                }]
+            );
+            // Keep the dimensions identical so only the space ID can reject the query.
+            let incompatible =
+                Embedding::try_from_values_in_space(best.embedding.values().to_vec(), other_space)
+                    .unwrap();
+            assert_eq!(
+                view.search(&incompatible, &[id], 1),
+                Err(VectorIndexError::EmbeddingSpaceMismatch)
+            );
+        };
+        backend.shared.lock().unwrap().fail_write = true;
+        assert_eq!(
+            index.replace_object(id, &replacement),
+            Err(VectorIndexError::Unavailable)
+        );
+        assert!(!index.requires_reload());
+        check_view(&index, &old, SPACE_B);
+        check_view(&open_index(backend.clone()), &old, SPACE_B);
+
+        backend.shared.lock().unwrap().fail_write = false;
+        index.replace_object(id, &replacement).unwrap();
+        check_view(&index, &replacement[1], SPACE_A);
+        check_view(&open_index(backend), &replacement[1], SPACE_A);
+    }
+
+    #[test]
     fn rejects_invalid_metadata_unspecified_space_and_incompatible_vectors() {
         let mut index = open_index(MemoryBackend::default());
         let gap = [
