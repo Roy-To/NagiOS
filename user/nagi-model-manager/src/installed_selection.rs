@@ -2048,18 +2048,43 @@ mod tests {
 
         #[test]
         fn final_owner_callback_receipt_revocation_discards_completed_response() {
-            let (mut service, state, cap, id) = setup();
-            selected(&mut service, &cap, &id);
-            state.final_admit_revoke.set(true);
-            state.final_admit_receipt.set(true);
-            assert_eq!(
-                service
-                    .generate(1, &1, &generation(&cap, 1), &NeverCancel)
-                    .err(),
-                Some(InstalledSelectionError::Owner(ReceiptError::Stale))
-            );
-            assert_eq!(service.backend().inner.infer_count, 1);
-            assert_eq!(service.backend().live.get(), 0);
+            // Start each replay from the same discarded response so one rejection
+            // cannot mask a counter update made by the other.
+            for (epoch, request_id) in [(1, 2), (2, 1)] {
+                let (mut service, state, cap, id) = setup();
+                selected(&mut service, &cap, &id);
+                state.final_admit_revoke.set(true);
+                state.final_admit_receipt.set(true);
+                assert_eq!(
+                    service
+                        .generate(1, &1, &generation(&cap, 1), &NeverCancel)
+                        .err(),
+                    Some(InstalledSelectionError::Owner(ReceiptError::Stale))
+                );
+                assert_eq!(service.backend().inner.infer_count, 1);
+                assert_eq!(service.backend().live.get(), 0);
+
+                // Inference consumed both counters even though the response was discarded.
+                state.final_admit_revoke.set(false);
+                state.stale_receipt.set(false);
+                selected(&mut service, &cap, &id);
+                state.epoch.set(epoch);
+                assert_eq!(
+                    service.generate(epoch, &1, &generation(&cap, request_id), &NeverCancel),
+                    Err(InstalledSelectionError::Owner(ReceiptError::Stale))
+                );
+                assert_eq!(service.backend().inner.infer_count, 1);
+
+                state.epoch.set(2);
+                let response = service
+                    .generate(2, &1, &generation(&cap, 2), &NeverCancel)
+                    .unwrap();
+                assert_eq!(response.request_id, 2);
+                assert_eq!(response.model_id, id);
+                assert_eq!(service.backend().inner.load_count, 2);
+                assert_eq!(service.backend().inner.unload_count, 1);
+                assert_eq!(service.backend().inner.infer_count, 2);
+            }
         }
         #[test]
         fn final_receipt_callback_crossing_deadline_discards_completed_response() {
