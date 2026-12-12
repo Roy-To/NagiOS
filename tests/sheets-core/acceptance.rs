@@ -281,6 +281,66 @@ fn sheets_h09_unicode_and_canonical_names() {
     assert_eq!(parse_formula("=合計(1,2)"), Err(CellError::NameError));
 }
 #[test]
+fn quoted_names_require_a_sheet_reference_and_rejection_is_atomic() {
+    let (mut book, sheet, _) = fixture();
+    let output = key(sheet, "B1");
+    book.set_formula(output, "=C1+1").unwrap();
+    for formula in [
+        "='A1'",
+        "='A1':B2",
+        "='TRUE'",
+        "='SUM'(1,2)",
+        "=IF(TRUE,1,'A1')",
+    ] {
+        assert_eq!(
+            book.set_formula(output, formula),
+            Err(CellError::InvalidSyntax),
+            "{formula}"
+        );
+        assert_eq!(book.get_cell(output).unwrap(), &CellValue::Number(1.));
+    }
+    let changed = book
+        .set_value(key(sheet, "C1"), CellValue::Number(7.))
+        .unwrap();
+    assert_eq!(changed.recalculation.evaluated, [output]);
+    assert_eq!(book.get_cell(output).unwrap(), &CellValue::Number(8.));
+    assert_eq!(
+        eval(&mut book, sheet, r#"="A1""#),
+        CellValue::Text("A1".into())
+    );
+}
+
+#[test]
+fn quoted_sheet_range_preserves_escapes_and_absolute_markers() {
+    let (mut book, sheet, source) = fixture();
+    let name = "O'Brien 集計";
+    book.rename_sheet(source, name).unwrap();
+    let formula = "=SUM('O''Brien 集計'!$A1:B$2)";
+    let parsed = parse_formula(formula).unwrap();
+    let Expr::Range(first, last) = &parsed.nodes()[0] else {
+        panic!("expected a range");
+    };
+    assert_eq!(first.sheet.as_deref(), Some(name));
+    assert_eq!(last.sheet, first.sheet);
+    assert!(first.absolute_column && !first.absolute_row);
+    assert!(!last.absolute_column && last.absolute_row);
+
+    let total = key(sheet, "A1");
+    book.set_formula(total, formula).unwrap();
+    let cells = ["A1", "B1", "A2", "B2"].map(|address| key(source, address));
+    assert_eq!(book.dependencies(total).collect::<Vec<_>>(), cells);
+    book.rename_sheet(source, "TRUE").unwrap();
+    let mut restored = Workbook::load(book.snapshot()).unwrap();
+    let event = restored.set_value(cells[3], CellValue::Number(9.)).unwrap();
+    assert_eq!(event.recalculation.evaluated, [total]);
+    assert_eq!(restored.get_cell(total).unwrap(), &CellValue::Number(9.));
+    assert_eq!(
+        eval(&mut restored, sheet, "='TRUE'!B2"),
+        CellValue::Number(9.)
+    );
+}
+
+#[test]
 fn sheets_h10_sparse_100k_and_long_chain() {
     let (mut w, a, _) = fixture();
     let input = (1..=100_000)
