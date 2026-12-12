@@ -461,6 +461,7 @@ impl Document {
                 bytes = bytes.saturating_add(block_bytes(&b.kind));
             }
         }
+        let mut anchors = BTreeSet::new();
         for c in &self.comments {
             check(c.id)?;
             if c.messages.len() > limits.max_objects {
@@ -473,6 +474,7 @@ impl Document {
             {
                 return Err(Error::InvalidStructure);
             }
+            anchors.insert(c.object);
             for m in &c.messages {
                 bytes = bytes.saturating_add(m.text.len()).saturating_add(32);
             }
@@ -490,6 +492,18 @@ impl Document {
             for op in &t.operations {
                 bytes = bytes.saturating_add(op.payload_bytes());
             }
+        }
+        // A deleted block or section can still be an anchor. IDs belonging
+        // to a comment or review could never have named either.
+        if !anchors.is_empty()
+            && self
+                .comments
+                .iter()
+                .map(|c| c.id)
+                .chain(self.tracked_changes.iter().map(|t| t.id))
+                .any(|id| anchors.contains(&id))
+        {
+            return Err(Error::InvalidStructure);
         }
         if bytes > limits.max_bytes {
             return Err(Error::LimitExceeded);
