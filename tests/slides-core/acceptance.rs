@@ -810,24 +810,6 @@ fn object_head(id: u64) -> Vec<u8> {
     ]
     .concat()
 }
-fn fonts_wire() -> Vec<u8> {
-    [
-        wire_text("body"),
-        wire_text("Noto Sans"),
-        wire_text("head"),
-        wire_text("Noto Sans"),
-    ]
-    .concat()
-}
-fn colors_wire() -> Vec<u8> {
-    [
-        wire_text("accent"),
-        0x1234_56ffu32.to_le_bytes().to_vec(),
-        wire_text("border"),
-        0xabcd_ef80u32.to_le_bytes().to_vec(),
-    ]
-    .concat()
-}
 /// The untouched bytes must decode; only the single mutation may be rejected.
 fn rejects_mutant(bytes: &[u8], mutate: impl FnOnce(&mut Vec<u8>), error: Error) {
     native::decode(bytes, Limits::default()).unwrap();
@@ -905,67 +887,45 @@ fn rich_native_save_load_save_is_byte_stable_and_reopened_state_edits_identicall
     );
 }
 
-#[test]
-fn native_rejects_noncanonical_issued_font_and_color_order() {
+// Mutate only the keys. Keep the values in place and the entry lengths unchanged.
+fn rejects_native_key_change(change: impl Fn(&mut [u8], &mut [u8])) {
+    let check = |bytes: &[u8], key1: &[u8], value1: &[u8], key2: &[u8], value2: &[u8]| {
+        assert_eq!(key1.len(), key2.len());
+        let at = find_unique(bytes, &[key1, value1, key2, value2].concat());
+        rejects_mutant(
+            bytes,
+            |b| {
+                let (first, second) = b[at..].split_at_mut(key1.len() + value1.len());
+                change(&mut first[..key1.len()], &mut second[..key2.len()]);
+            },
+            Error::MalformedNative,
+        );
+    };
+
     let plain = native::encode(&populated(), Limits::default()).unwrap();
-    rejects_mutant(
-        &plain,
-        |b| {
-            let at = find_unique(b, &le(&[10, 11]));
-            b[at..at + 16].copy_from_slice(&le(&[11, 10]));
-        },
-        Error::MalformedNative,
-    );
+    // Issued IDs are a set, so there are no values between the keys.
+    check(&plain, &le(&[10]), &[], &le(&[11]), &[]);
     let rich = native::encode(&rich(), Limits::default()).unwrap();
-    rejects_mutant(
+    let font = wire_text("Noto Sans");
+    check(&rich, &wire_text("body"), &font, &wire_text("head"), &font);
+    check(
         &rich,
-        |b| {
-            let at = find_unique(b, &fonts_wire());
-            b[at + 4..at + 8].copy_from_slice(b"head");
-            b[at + 25..at + 29].copy_from_slice(b"body");
-        },
-        Error::MalformedNative,
-    );
-    rejects_mutant(
-        &rich,
-        |b| {
-            let at = find_unique(b, &colors_wire());
-            b[at + 4..at + 10].copy_from_slice(b"border");
-            b[at + 18..at + 24].copy_from_slice(b"accent");
-        },
-        Error::MalformedNative,
+        &wire_text("accent"),
+        &0x1234_56ffu32.to_le_bytes(),
+        &wire_text("border"),
+        &0xabcd_ef80u32.to_le_bytes(),
     );
 }
 
 #[test]
+fn native_rejects_noncanonical_issued_font_and_color_order() {
+    rejects_native_key_change(|first, second| first.swap_with_slice(second));
+}
+
+#[test]
 fn native_rejects_duplicate_issued_font_and_color_entries() {
-    let plain = native::encode(&populated(), Limits::default()).unwrap();
     // Without the duplicate check, set dedup would surface InvalidReference.
-    rejects_mutant(
-        &plain,
-        |b| {
-            let at = find_unique(b, &le(&[10, 11]));
-            b[at + 8..at + 16].copy_from_slice(&le(&[10]));
-        },
-        Error::MalformedNative,
-    );
-    let rich = native::encode(&rich(), Limits::default()).unwrap();
-    rejects_mutant(
-        &rich,
-        |b| {
-            let at = find_unique(b, &fonts_wire());
-            b[at + 25..at + 29].copy_from_slice(b"body");
-        },
-        Error::MalformedNative,
-    );
-    rejects_mutant(
-        &rich,
-        |b| {
-            let at = find_unique(b, &colors_wire());
-            b[at + 18..at + 24].copy_from_slice(b"accent");
-        },
-        Error::MalformedNative,
-    );
+    rejects_native_key_change(|first, second| second.copy_from_slice(first));
 }
 
 #[test]
