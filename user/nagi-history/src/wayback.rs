@@ -3445,34 +3445,47 @@ pub mod sandbox {
             );
 
             let current = [CurrentObjectRevision::new(ObjectId(4), RevisionId(3))];
-            let denied_plan = build_plan(
-                checkpoints.get(id).unwrap(),
-                &mut activity,
-                RestoreMode::InPlace,
-                &[ObjectId(4)],
-                &current,
-            );
-            let denied = execute_restore(
-                denied_plan.confirm(USER, true).unwrap(),
-                time(14),
-                &DenyRestore,
-                &mut checkpoints,
-                &mut sandbox,
-                &mut activity,
-            )
-            .unwrap();
-            assert_eq!(
-                denied.result(),
-                EventResult::Failed(FailureCode::PermissionDenied)
-            );
-            assert_eq!(
-                sandbox.object_bytes(ObjectId(4)),
-                Some(b"changed again".as_slice())
-            );
-            assert_eq!(
-                activity.get(denied.event_id()).unwrap().action(),
-                ActionKind::RestoreFailed
-            );
+            let snapshots = sandbox.snapshots.iter().flatten().count();
+            let saved = checkpoints.len();
+            for mode in [RestoreMode::InPlace, RestoreMode::AsCopy] {
+                let denied_plan = build_plan(
+                    checkpoints.get(id).unwrap(),
+                    &mut activity,
+                    mode,
+                    &[ObjectId(4)],
+                    &current,
+                );
+                let events = activity.len();
+                let denied = execute_restore(
+                    denied_plan.confirm(USER, true).unwrap(),
+                    time(14),
+                    &DenyRestore,
+                    &mut checkpoints,
+                    &mut sandbox,
+                    &mut activity,
+                )
+                .unwrap();
+                assert_eq!(
+                    denied.result(),
+                    EventResult::Failed(FailureCode::PermissionDenied)
+                );
+                assert!(!denied.backend_executed());
+                assert_eq!(denied.recovery_checkpoint(), None);
+                assert_eq!(denied.created_objects().next(), None);
+                assert_eq!(sandbox.snapshots.iter().flatten().count(), snapshots);
+                assert_eq!(checkpoints.len(), saved);
+                assert_eq!(sandbox.object_count(), 1);
+                assert_eq!(sandbox.current_revision(ObjectId(4)), Some(RevisionId(3)));
+                assert_eq!(
+                    sandbox.object_bytes(ObjectId(4)),
+                    Some(b"changed again".as_slice())
+                );
+                assert_eq!(activity.len(), events + 1);
+                let event = activity.get(denied.event_id()).unwrap();
+                assert_eq!(event.action(), ActionKind::RestoreFailed);
+                assert_eq!(event.result(), denied.result());
+                assert_eq!(event.checkpoint_before(), None);
+            }
         }
 
         #[test]
