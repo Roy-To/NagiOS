@@ -1298,6 +1298,30 @@ fn h10_digit_strings_beyond_commonmark_marker_width_stay_literal_without_overflo
 }
 
 #[test]
+fn h10_ordered_marker_width_controls_paragraph_boundaries() {
+    for delimiter in ['.', ')'] {
+        let last_marker = format!("999999999{delimiter} 終");
+        let doc = import_text(Format::Markdown, &format!("前文\n{last_marker}"));
+        assert_eq!(
+            kinds(&doc.document),
+            vec![
+                BlockKind::Paragraph("前文".into()),
+                BlockKind::Paragraph(last_marker),
+            ]
+        );
+        assert_eq!(warned_lines(&doc), vec![2]);
+
+        // Width, not numeric value, decides whether the line breaks the paragraph.
+        for digits in ["1000000000", "0000000001"] {
+            let input = format!("前文\n{digits}{delimiter} 続き");
+            let doc = import_text(Format::Markdown, &input);
+            assert_eq!(kinds(&doc.document), vec![BlockKind::Paragraph(input)]);
+            assert!(doc.warnings.is_empty());
+        }
+    }
+}
+
+#[test]
 fn h09_repeated_number_after_blank_is_not_a_restart() {
     let input = "1. a\n\n1. b";
     let imported = import_text(Format::Markdown, input);
