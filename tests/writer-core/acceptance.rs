@@ -350,6 +350,67 @@ fn h05_immutable_history_conflicts_and_failed_batches() {
     assert_eq!(e.history().len(), count);
 }
 #[test]
+fn h05_failed_utf8_edit_rolls_back_style_and_paragraph_then_retries() {
+    let mut e = engine();
+    let history = e.history().to_vec();
+    let revision = e.document().revision;
+    let object = ObjectId(3);
+    let batch = |range| {
+        [
+            Operation::DefineStyle {
+                name: "Lead".into(),
+                style: Style {
+                    parent: Some("Quote".into()),
+                    formatting: Formatting::default(),
+                },
+            },
+            Operation::InsertBlock {
+                section: ObjectId(2),
+                index: 0,
+                block: Block::new(object, BlockKind::Paragraph("春の記録".into())),
+            },
+            Operation::ApplyStyle {
+                object,
+                style: "Lead".into(),
+            },
+            Operation::ReplaceText {
+                object,
+                range,
+                text: "秋".into(),
+            },
+        ]
+    };
+
+    // Only the last operation fails, inside the first UTF-8 scalar.
+    let invalid = batch(0..1);
+    assert_eq!(
+        e.preview(revision, &invalid, &provenance()),
+        Err(Error::InvalidTextRange)
+    );
+    assert_eq!(e.history(), history);
+    assert_eq!(
+        e.apply(revision, &invalid, provenance()),
+        Err(Error::InvalidTextRange)
+    );
+    assert_eq!(e.history(), history);
+
+    // The same revision, style name and issued ID must still be usable.
+    let retry = batch(0.."春".len());
+    let preview = e.preview(revision, &retry, &provenance()).unwrap();
+    assert_eq!(e.history(), history);
+    e.apply(revision, &retry, provenance()).unwrap();
+    assert_eq!(e.history().len(), history.len() + 1);
+    assert_eq!(e.history().last(), Some(&preview));
+    let block = e.document().block(object).unwrap();
+    assert_eq!(block.style, "Lead");
+    assert_eq!(block.kind.text(), Some("秋の記録"));
+    assert_eq!(
+        e.document().effective_style(&block.style).unwrap().italic,
+        Some(true)
+    );
+}
+
+#[test]
 fn h06_changesets_cover_add_delete_move_format_and_provenance() {
     let mut e = engine();
     paragraph(&mut e, 3, "a");
