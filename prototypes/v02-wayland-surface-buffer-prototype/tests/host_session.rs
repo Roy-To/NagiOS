@@ -1,6 +1,8 @@
 //! A single synthetic client, with no display socket or physical devices.
 #[path = "host_session/clipboard.rs"]
 mod clipboard;
+#[path = "host_session/shm.rs"]
+mod shm;
 
 use nagi_desktop_surface_contract::SurfaceOwnerBinding;
 use nagi_v02_wayland_surface_buffer_prototype::{
