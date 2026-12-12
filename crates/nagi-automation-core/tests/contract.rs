@@ -81,6 +81,48 @@ fn denied_scope_is_not_previewed_as_authorized() {
     );
 }
 #[test]
+fn pending_confirmation_does_not_skip_scope_checks_for_later_actions() {
+    struct Documents;
+    impl ActionBoundary<String, Vec<u64>> for Documents {
+        fn inspect(&self, action: &String, scope: &Vec<u64>) -> Result<ActionInfo, BoundaryError> {
+            let (effects, resource) = match action.as_str() {
+                "document.export" => (Effects::External, 7),
+                "document.remove" => (Effects::Destructive, 8),
+                _ => return Err(BoundaryError::UnknownAction),
+            };
+            Ok(ActionInfo {
+                action_id: action.clone(),
+                effects,
+                permissions: vec![action.clone()],
+                resources: vec![resource],
+                scope_restricted: scope.contains(&resource),
+            })
+        }
+    }
+
+    let mut d = draft();
+    for (first, second) in [
+        (("document.export", 7), ("document.remove", 8)),
+        (("document.remove", 8), ("document.export", 7)),
+    ] {
+        d.actions = vec![first.0.into(), second.0.into()];
+        // The first step already needs confirmation. The second still needs its own scope.
+        d.scope = vec![first.1];
+        let error = ValidationError::ScopeRestrictionRequired { index: 1 };
+        assert_eq!(preview(&d, &Documents).unwrap_err(), error);
+        assert_eq!(request_run_once(&d, &Documents), Err(error));
+
+        d.scope.push(second.1);
+        let report = preview(&d, &Documents).unwrap();
+        assert!(report.confirmation_required);
+        assert_eq!(report.actions.len(), 2);
+        assert_eq!(
+            request_run_once(&d, &Documents),
+            Ok(Admission::PendingConfirmation)
+        );
+    }
+}
+#[test]
 fn disabled_request_short_circuits_and_preview_is_read_only() {
     let b = boundary();
     let mut d = draft();
