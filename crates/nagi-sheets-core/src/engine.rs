@@ -165,7 +165,7 @@ impl Formula {
             IfError | Round | RoundUp | RoundDown | Left | Right => args.len() == 2,
             Ifs => true,
             Mid => args.len() == 3,
-            Not | Len | Trim => args.len() == 1,
+            Not | Len | Trim | Year => args.len() == 1,
             _ => !args.is_empty(),
         };
         if !valid {
@@ -182,6 +182,7 @@ impl Formula {
                 Err(_) => self.scalar(args[1], book),
             },
             Not => Ok(CellValue::Boolean(!boolean(self.scalar(args[0], book)?)?)),
+            Year => crate::functions::year::evaluate(self.scalar(args[0], book)?),
             And | Or => {
                 for &arg in args {
                     for value in self.eval(arg, book)?.values() {

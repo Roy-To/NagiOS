@@ -65,6 +65,51 @@ fn sheets_h02_typed_sparse_values() {
     );
 }
 #[test]
+fn year_extracts_the_utc_year_from_typed_dates() {
+    let (mut w, a, b) = fixture();
+    w.set_formula(key(a, "B1"), "=yEaR('日本語 集計'!A1)")
+        .unwrap();
+
+    for (source, expected) in [
+        (CellValue::Date(-573_066), CellValue::Number(400.)),
+        (CellValue::Date(-573_065), CellValue::Number(401.)),
+        (CellValue::Date(-25_203), CellValue::Number(1900.)),
+        (CellValue::Date(-25_202), CellValue::Number(1901.)),
+        (CellValue::Date(-365), CellValue::Number(1969.)),
+        (CellValue::Date(0), CellValue::Number(1970.)),
+        (CellValue::Date(10_956), CellValue::Number(1999.)),
+        (CellValue::Date(10_957), CellValue::Number(2000.)),
+        (CellValue::DateTime(-1), CellValue::Number(1969.)),
+        (
+            CellValue::DateTime(946_684_799_999),
+            CellValue::Number(1999.),
+        ),
+        (
+            CellValue::DateTime(946_684_800_000),
+            CellValue::Number(2000.),
+        ),
+        (
+            CellValue::Number(10_957.),
+            CellValue::Error(CellError::ValueError),
+        ),
+        (
+            CellValue::Error(CellError::NotAvailable),
+            CellValue::Error(CellError::NotAvailable),
+        ),
+    ] {
+        w.set_value(key(b, "A1"), source.clone()).unwrap();
+        assert_eq!(value(&w, a, "B1"), expected, "{source:?}");
+    }
+
+    for invalid in ["=YEAR()", "=YEAR(A1:B2)", "=YEAR(A1,A2)"] {
+        assert_eq!(
+            eval(&mut w, a, invalid),
+            CellValue::Error(CellError::ValueError)
+        );
+    }
+}
+
+#[test]
 fn sheets_h03_parser_and_arithmetic() {
     let (mut w, a, _) = fixture();
     w.set_value(key(a, "A1"), CellValue::Number(7.)).unwrap();
