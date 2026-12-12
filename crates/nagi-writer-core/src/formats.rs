@@ -3,6 +3,7 @@
 //! isolated in ordered_lists; the public document model remains flat.
 mod ordered_lists;
 use crate::*;
+use std::borrow::Cow;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Format {
     Markdown,
@@ -114,8 +115,11 @@ pub fn import(
     if text.len() > limits.max_bytes {
         return Err(Error::LimitExceeded);
     }
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = normalized.split('\n').collect();
+    let normalized = if text.contains('\r') {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(text)
+    };
     let section = next_id()?;
     let mut document = Document::new(id, RevisionId(1), String::new())?;
     document.issue(section)?;
@@ -125,6 +129,38 @@ pub fn import(
         blocks: vec![],
     });
     let mut warnings = vec![];
+    let mut append = |doc: &mut Document, kind| -> Result<(), Error> {
+        let object = next_id()?;
+        doc.issue(object)?;
+        doc.sections[0].blocks.push(Block::new(object, kind));
+        Ok(())
+    };
+    if format == Format::PlainText {
+        // Keep single newlines inside paragraphs. Only outer newlines and
+        // runs beyond the two separator bytes are lost on a round trip.
+        let mut rest = normalized.trim_matches('\n');
+        let mut lossy = rest.len() != normalized.len();
+        let multiline = rest.contains('\n');
+        while !rest.is_empty() {
+            if document.issued_ids.len() >= limits.max_objects {
+                return Err(Error::LimitExceeded);
+            }
+            let (paragraph, tail) = if multiline {
+                rest.split_once("\n\n").unwrap_or((rest, ""))
+            } else {
+                (rest, "")
+            };
+            rest = tail.trim_start_matches('\n');
+            lossy |= rest.len() != tail.len();
+            append(&mut document, BlockKind::Paragraph(paragraph.into()))?;
+        }
+        document.validate(limits)?;
+        if lossy {
+            warnings.push(warn(WarningKind::StructuralLoss, None, None));
+        }
+        return Ok(ImportResult { document, warnings });
+    }
+    let lines: Vec<&str> = normalized.split('\n').collect();
     let mut i = 0;
     while i < lines.len() {
         if lines[i].is_empty() {
@@ -137,12 +173,7 @@ pub fn import(
         let start = i;
         let line = lines[i];
         let kind;
-        if format == Format::PlainText {
-            while i < lines.len() && !lines[i].is_empty() {
-                i += 1;
-            }
-            kind = BlockKind::Paragraph(lines[start..i].join("\n"));
-        } else if let Some((c, n, language)) = fence(line) {
+        if let Some((c, n, language)) = fence(line) {
             i += 1;
             let content = i;
             while i < lines.len()
@@ -272,22 +303,9 @@ pub fn import(
             }
             kind = BlockKind::Paragraph(content.join("\n"));
         }
-        let object = next_id()?;
-        document.issue(object)?;
-        document.sections[0].blocks.push(Block::new(object, kind));
+        append(&mut document, kind)?;
     }
     document.validate(limits)?;
-    if format == Format::PlainText {
-        let canonical = document.sections[0]
-            .blocks
-            .iter()
-            .filter_map(|b| b.kind.text())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        if canonical != normalized {
-            warnings.push(warn(WarningKind::StructuralLoss, None, None));
-        }
-    }
     Ok(ImportResult { document, warnings })
 }
 /// Returns warnings with output before any caller writes a file. Native IDs,
