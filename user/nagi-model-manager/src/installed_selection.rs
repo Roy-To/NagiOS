@@ -1834,6 +1834,28 @@ mod tests {
             }
         }
         #[test]
+        fn rejects_unadmitted_sessions_before_inference() {
+            for (case, session, locked) in [
+                ("separate session", 2, false),
+                ("locked session", 1, true),
+                ("missing session token", 0, false),
+            ] {
+                let (mut service, state, cap, id) = setup();
+                selected(&mut service, &cap, &id);
+                state.locked.set(locked);
+
+                let result = service.generate(1, &session, &generation(&cap, 1), &NeverCancel);
+
+                assert_eq!(
+                    result.err(),
+                    Some(InstalledSelectionError::Owner(ReceiptError::Denied)),
+                    "{case}",
+                );
+                assert_eq!(service.backend().inner.infer_count, 0, "{case}");
+                assert_eq!(service.backend().live.get(), 0, "{case}");
+            }
+        }
+        #[test]
         fn canonical_revoke_cancel_epoch_and_receipt_changes_during_checkpoint_discard() {
             for phase in [3, 5] {
                 for mode in 0..4 {
