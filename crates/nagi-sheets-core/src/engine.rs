@@ -164,8 +164,8 @@ impl Formula {
             If => args.len() == 3,
             IfError | Round | RoundUp | RoundDown | Left | Right => args.len() == 2,
             Ifs => true,
-            Mid => args.len() == 3,
-            Not | Len | Trim | Year => args.len() == 1,
+            Mid | Date => args.len() == 3,
+            Not | Len | Trim | Year | Month | Day => args.len() == 1,
             _ => !args.is_empty(),
         };
         if !valid {
@@ -182,7 +182,22 @@ impl Formula {
                 Err(_) => self.scalar(args[1], book),
             },
             Not => Ok(CellValue::Boolean(!boolean(self.scalar(args[0], book)?)?)),
-            Year => crate::functions::year::evaluate(self.scalar(args[0], book)?),
+            Date => functions::dates::date(
+                self.scalar(args[0], book)?,
+                self.scalar(args[1], book)?,
+                self.scalar(args[2], book)?,
+            ),
+            Year | Month | Day => {
+                let (year, month, day) = functions::dates::parts(self.scalar(args[0], book)?)?;
+                let part = if f == Year {
+                    year
+                } else if f == Month {
+                    month
+                } else {
+                    day
+                };
+                Ok(CellValue::Number(part as f64))
+            }
             And | Or => {
                 for &arg in args {
                     for value in self.eval(arg, book)?.values() {
