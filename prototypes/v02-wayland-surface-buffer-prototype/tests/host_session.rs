@@ -155,6 +155,9 @@ struct WindowEvents {
     releases: Vec<wayland_client::backend::ObjectId>,
 }
 
+#[path = "host_session/opaque_region.rs"]
+mod opaque_region;
+
 #[derive(Debug, PartialEq)]
 enum KeyboardFocus {
     Enter(u32, wl_surface::WlSurface),
