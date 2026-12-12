@@ -190,37 +190,32 @@ fn read_bounded_file(path: &std::path::Path, limit: usize) -> io::Result<Vec<u8>
     read_bounded(&mut file, limit)
 }
 
+fn read_retrying_interrupts(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 fn read_bounded(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
     // Allocate no more than the format limit. Probe one byte separately so an
     // oversized input is rejected without growing the package buffer.
     let mut bytes = vec![0; limit];
     let mut length = 0;
     while length < limit {
-        let count = loop {
-            match reader.read(&mut bytes[length..]) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                result => break result?,
-            }
-        };
+        let count = read_retrying_interrupts(reader, &mut bytes[length..])?;
         if count == 0 {
             break;
         }
         length += count;
     }
-    if length == limit {
-        let mut extra = [0; 1];
-        let count = loop {
-            match reader.read(&mut extra) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                result => break result?,
-            }
-        };
-        if count != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "input exceeds its byte limit",
-            ));
-        }
+    if length == limit && read_retrying_interrupts(reader, &mut [0; 1])? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "input exceeds its byte limit",
+        ));
     }
     bytes.truncate(length);
     Ok(bytes)
@@ -302,6 +297,47 @@ mod bounded_read_tests {
         let mut reader = InterruptOnCalls::new(Cursor::new(b"1234"), &[1, 3]);
         let bytes = read_bounded(&mut reader, 4).expect("retry interrupted reads");
         assert_eq!(bytes, b"1234");
+    }
+
+    #[test]
+    fn bounded_reader_preserves_short_reads_through_repeated_interruptions() {
+        let chunks = b"ab".as_slice().chain(b"cd".as_slice());
+        // Interrupt twice between chunks, then once during the overflow probe.
+        let mut reader = InterruptOnCalls::new(chunks, &[2, 3, 5]);
+        assert_eq!(read_bounded(&mut reader, 4).unwrap(), b"abcd");
+        assert_eq!(reader.calls, 6);
+    }
+
+    #[test]
+    fn bounded_reader_propagates_errors_during_body_and_probe() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        // With space left the error comes from the body, at the limit from the probe.
+        for limit in [3, 2] {
+            let mut reader = b"ab".as_slice().chain(Broken);
+            assert_eq!(
+                read_bounded(&mut reader, limit).unwrap_err().kind(),
+                ErrorKind::BrokenPipe
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_reader_probes_only_one_extra_byte_even_at_zero_limit() {
+        assert!(read_bounded(&mut io::empty(), 0).unwrap().is_empty());
+        for limit in [0, 2, 4] {
+            let mut reader = Cursor::new(b"abcdef");
+            assert_eq!(
+                read_bounded(&mut reader, limit).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert_eq!(reader.position(), limit as u64 + 1);
+        }
     }
 
     #[test]
