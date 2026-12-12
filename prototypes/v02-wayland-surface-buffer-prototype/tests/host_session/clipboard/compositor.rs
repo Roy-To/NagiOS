@@ -8,8 +8,9 @@ use smithay::wayland::selection::data_device::{
 use std::{io::Read, os::fd::AsFd, os::unix::net::UnixStream};
 use wayland_client::Proxy;
 
-fn read_to_eof(mut reader: UnixStream) -> Vec<u8> {
-    reader.set_nonblocking(true).unwrap();
+fn read_to_eof(mut reader: impl Read + AsFd) -> Vec<u8> {
+    use smithay::reexports::rustix::fs::{fcntl_setfl, OFlags};
+    fcntl_setfl(&reader, OFlags::NONBLOCK).unwrap();
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).unwrap();
     bytes
@@ -81,7 +82,7 @@ fn compositor_reads_then_replaces_and_clears_a_client_selection() {
     ));
 
     // Abandon the first read before the compositor handles it. The same
-    // server-side offer must still service the next request.
+    // server-side offer must still service both a socket and a pipe.
     let (abandoned, writer) = UnixStream::pair().unwrap();
     offer.receive(MIME.into(), writer.as_fd());
     drop((abandoned, writer));
@@ -90,8 +91,12 @@ fn compositor_reads_then_replaces_and_clears_a_client_selection() {
     let (reader, writer) = UnixStream::pair().unwrap();
     offer.receive(MIME.into(), writer.as_fd());
     drop(writer);
+    let (pipe, writer) = std::io::pipe().unwrap();
+    offer.receive(MIME.into(), writer.as_fd());
+    drop(writer);
     session.exchange();
     assert_eq!(read_to_eof(reader), hosted.as_bytes());
+    assert_eq!(read_to_eof(pipe), hosted.as_bytes());
     assert_eq!(session.app.clipboard.sent, std::slice::from_ref(&source));
 
     clear_data_device_selection(&session.host.display, &seat);
