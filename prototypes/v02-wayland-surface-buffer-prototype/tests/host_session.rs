@@ -86,6 +86,10 @@ impl BufferHandler for Host {
     ) {
     }
 }
+
+#[path = "host_session/remap.rs"]
+mod remap;
+
 impl CompositorHandler for Host {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor
