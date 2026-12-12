@@ -20,6 +20,12 @@ fn object(id: u64) -> Object {
         target: None,
     }
 }
+fn shape(id: u64, name: &str, z_order: i32) -> Object {
+    let mut shape = object(id);
+    shape.content = Content::Shape(name.into());
+    shape.geometry.z_order = z_order;
+    shape
+}
 fn slide(id: u64, objects: Vec<Object>) -> Slide {
     Slide {
         id: ObjectId(id),
@@ -313,6 +319,39 @@ fn valid_negative_geometry_is_logical_and_roundtrips() {
         )
         .unwrap(),
         p
+    );
+}
+#[test]
+fn native_roundtrip_preserves_overlapping_shape_z_order_and_ties() {
+    // All shapes overlap. Stored order differs from both ID and z order.
+    let shapes = vec![
+        shape(14, "ellipse", 0),
+        shape(12, "triangle", i32::MAX),
+        shape(11, "rectangle", 0),
+        shape(13, "diamond", i32::MIN),
+    ];
+    let mut p = presentation();
+    apply(
+        &mut p,
+        &[Edit::AddSlide {
+            index: 0,
+            slide: slide(10, shapes),
+        }],
+    )
+    .unwrap();
+
+    let limits = Limits::default();
+    let bytes = native::encode(&p, limits).unwrap();
+    let reopened = native::decode(&bytes, limits).unwrap();
+    let objects = &reopened.slides()[0].objects;
+    assert_eq!(objects, &p.slides()[0].objects);
+
+    // Stable sorting keeps 14 before 11 at the same z, even though 11 has a lower ID.
+    let mut stack: Vec<_> = objects.iter().collect();
+    stack.sort_by_key(|o| o.geometry.z_order);
+    assert_eq!(
+        stack.iter().map(|o| o.id.0).collect::<Vec<_>>(),
+        [13, 14, 11, 12]
     );
 }
 #[test]
