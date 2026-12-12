@@ -347,6 +347,67 @@ fn untrusted_formula_and_range_bounds() {
     );
 }
 #[test]
+fn formula_limits_accept_exact_boundaries_and_preserve_the_previous_formula_on_overflow() {
+    // A multibyte string isolates the source byte limit from syntax tree size.
+    let budget = MAX_FORMULA_BYTES - "=LEN(\"\")+A1".len();
+    let text = "あ".repeat(budget / 3) + &"x".repeat(budget % 3);
+    let bytes = format!("=LEN(\"{text}\")+A1");
+    assert_eq!(bytes.len(), MAX_FORMULA_BYTES);
+
+    // A wide call adds one node for SUM. Left-associative addition grows depth
+    // without nesting parentheses or approaching the node limit.
+    let wide = |args| format!("=SUM(A1{})", ",1".repeat(args - 1));
+    let deep = |terms| format!("=A1{}", "+1".repeat(terms - 1));
+    let nodes = wide(MAX_AST_NODES - 1);
+    assert_eq!(parse_formula(&nodes).unwrap().nodes().len(), MAX_AST_NODES);
+
+    for (limit, exact, over, expected) in [
+        (
+            "bytes",
+            bytes.clone(),
+            format!("{bytes} "),
+            text.chars().count() + 1,
+        ),
+        ("nodes", nodes, wide(MAX_AST_NODES), MAX_AST_NODES - 1),
+        (
+            "depth",
+            deep(MAX_AST_DEPTH),
+            deep(MAX_AST_DEPTH + 1),
+            MAX_AST_DEPTH,
+        ),
+    ] {
+        let (mut w, sheet, _) = fixture();
+        let source = key(sheet, "A1");
+        let target = key(sheet, "B1");
+        w.set_value(source, CellValue::Number(1.)).unwrap();
+        w.set_formula(target, &exact).unwrap();
+        assert_eq!(
+            w.get_cell(target),
+            Ok(&CellValue::Number(expected as f64)),
+            "{limit}"
+        );
+        assert_eq!(
+            w.set_formula(target, &over),
+            Err(CellError::LimitExceeded),
+            "{limit}"
+        );
+        assert_eq!(
+            w.cell(target).unwrap().input(),
+            &CellInput::Formula(exact),
+            "{limit}"
+        );
+        assert!(w.dependencies(target).eq([source]), "{limit}");
+        let event = w.set_value(source, CellValue::Number(2.)).unwrap();
+        assert_eq!(event.recalculation.evaluated, [target], "{limit}");
+        assert_eq!(
+            w.get_cell(target),
+            Ok(&CellValue::Number((expected + 1) as f64)),
+            "{limit}"
+        );
+    }
+}
+
+#[test]
 fn snapshot_roundtrip_rename_cycles_and_validation() {
     let (mut w, a, b) = fixture();
     w.set_value(key(b, "A1"), CellValue::Number(9.)).unwrap();
