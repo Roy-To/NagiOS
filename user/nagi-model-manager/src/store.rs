@@ -299,6 +299,29 @@ mod tests {
         record.transition(InstallState::Installed).unwrap();
         assert_eq!(record.installed_version(), Some("4.2.1"));
 
+        let reject_update = |record: &mut ModelStoreRecord, version: &str| {
+            let before = record.clone();
+            assert_eq!(
+                record.publish_update(version),
+                Err(StoreError::InvalidTransition)
+            );
+            assert_eq!(*record, before);
+        };
+        // The manifest still names 4.2 after the first update.
+        reject_update(&mut record, "4.2.1");
+        reject_update(&mut record, "   ");
+        record.publish_update("4.2.2").unwrap();
+        reject_update(&mut record, "4.2.3");
+        record.request_install().unwrap();
+        record.transition(InstallState::Installing).unwrap();
+        record.transition(InstallState::Verifying).unwrap();
+        reject_update(&mut record, "4.2.3");
+        assert_eq!(record.installed_version(), Some("4.2.1"));
+        assert_eq!(record.update_version(), Some("4.2.2"));
+        record.transition(InstallState::Installed).unwrap();
+        assert_eq!(record.installed_version(), Some("4.2.2"));
+        assert_eq!(record.update_version(), None);
+
         record.set_removal_constraint(RemovalEligibility::InUse);
         assert_eq!(record.request_remove(), Err(StoreError::InUse));
         record.set_removal_constraint(RemovalEligibility::SystemRequired);
