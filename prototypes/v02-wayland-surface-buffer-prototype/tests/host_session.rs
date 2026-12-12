@@ -39,6 +39,7 @@ use smithay::{
 };
 use std::{io::Write, os::fd::AsFd, os::unix::net::UnixStream, sync::mpsc, sync::Arc};
 use wayland_client::{
+    backend::ObjectId,
     delegate_noop,
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry,
@@ -152,7 +153,7 @@ struct WindowEvents {
     pending_size: Option<(i32, i32)>,
     acked: Option<(Serial, (i32, i32))>,
     closed: bool,
-    releases: Vec<wayland_client::backend::ObjectId>,
+    releases: Vec<ObjectId>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -169,7 +170,7 @@ struct App {
     compositor: Option<wl_compositor::WlCompositor>,
     shell: Option<xdg_wm_base::XdgWmBase>,
     windows: Vec<WindowEvents>,
-    output_events: Vec<wl_output::Event>,
+    output_events: Vec<(ObjectId, wl_output::Event)>,
     keyboard_focus: Option<wl_surface::WlSurface>,
     pointer_focus: Option<wl_surface::WlSurface>,
     keys: Vec<(u32, wl_keyboard::KeyState)>,
@@ -270,7 +271,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, usize> for App {
 impl Dispatch<wl_output::WlOutput, ()> for App {
     fn event(
         app: &mut Self,
-        _: &wl_output::WlOutput,
+        output: &wl_output::WlOutput,
         event: wl_output::Event,
         _: &(),
         _: &Connection,
@@ -280,7 +281,7 @@ impl Dispatch<wl_output::WlOutput, ()> for App {
             event,
             wl_output::Event::Scale { .. } | wl_output::Event::Done
         ) {
-            app.output_events.push(event);
+            app.output_events.push((output.id(), event));
         }
     }
 }
@@ -592,44 +593,64 @@ impl Session {
         buffer.destroy();
         self.exchange();
     }
+
+    fn publish_output(&mut self, name: &str, factor: i32) -> (Output, ObjectId) {
+        let output = Output::new(
+            name.into(),
+            PhysicalProperties {
+                size: (480, 270).into(),
+                subpixel: Subpixel::Unknown,
+                make: "synthetic".into(),
+                model: "host".into(),
+            },
+        );
+        let mode = Mode {
+            size: (1920, 1080).into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(Some(mode), None, Some(Scale::Integer(factor)), None);
+        output.set_preferred(mode);
+        output.create_global::<Host>(&self.display.handle());
+        self.exchange(); // Discover the global and queue the v2 bind.
+        (output, self.expect_scale(factor))
+    }
+
+    fn expect_scale(&mut self, expected: i32) -> ObjectId {
+        self.exchange();
+        let events = std::mem::take(&mut self.app.output_events);
+        match events.as_slice() {
+            [(id, wl_output::Event::Scale { factor }), (done_id, wl_output::Event::Done)] => {
+                assert_eq!(*factor, expected);
+                assert_eq!(id, done_id);
+                id.clone()
+            }
+            _ => panic!("expected scale {expected} followed by done, got {events:?}"),
+        }
+    }
 }
 
 #[test]
 fn output_reports_initial_and_changed_scale_before_done() {
     let mut session = connect();
-    let output = Output::new(
-        "synthetic-1".into(),
-        PhysicalProperties {
-            size: (480, 270).into(),
-            subpixel: Subpixel::Unknown,
-            make: "synthetic".into(),
-            model: "host".into(),
-        },
-    );
-    let mode = Mode {
-        size: (1920, 1080).into(),
-        refresh: 60_000,
-    };
-    output.change_current_state(Some(mode), None, Some(Scale::Integer(1)), None);
-    output.set_preferred(mode);
-    output.create_global::<Host>(&session.display.handle());
-    session.exchange(); // Discover the global and queue the v2 bind.
-    let mut check_scale = |expected: i32| {
-        session.exchange();
-        let events = std::mem::take(&mut session.app.output_events);
-        assert!(
-            matches!(
-                events.as_slice(),
-                [wl_output::Event::Scale { factor }, wl_output::Event::Done] if *factor == expected
-            ),
-            "expected scale {expected} followed by done, got {events:?}"
-        );
-    };
-    check_scale(1);
+    let (output, id) = session.publish_output("synthetic-1", 1);
     for factor in [2, 1] {
         output.change_current_state(None, None, Some(Scale::Integer(factor)), None);
-        check_scale(factor);
+        assert_eq!(session.expect_scale(factor), id);
     }
+}
+
+#[test]
+fn output_scale_changes_are_scoped_to_the_updated_output() {
+    let mut session = connect();
+    let (first, first_id) = session.publish_output("synthetic-1", 1);
+    let (second, second_id) = session.publish_output("synthetic-2", 2);
+    assert_ne!(first_id, second_id);
+
+    // Check the entire event batch so a broadcast to both outputs also fails.
+    first.change_current_state(None, None, Some(Scale::Integer(2)), None);
+    assert_eq!(session.expect_scale(2), first_id);
+    second.change_current_state(None, None, Some(Scale::Integer(1)), None);
+    assert_eq!(session.expect_scale(1), second_id);
 }
 
 #[test]
