@@ -51,6 +51,8 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 #[derive(Default)]
 struct Peer(CompositorClientState);
 impl ClientData for Peer {}
+#[path = "host_session/keyboard_resync.rs"]
+mod keyboard_resync;
 
 struct Host {
     display: DisplayHandle,
