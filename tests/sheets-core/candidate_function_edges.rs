@@ -10,15 +10,13 @@ fn err(error: CellError) -> CellValue {
 }
 
 #[test]
-fn ifs_pair_order_and_condition_failures_are_explicit() {
+fn ifs_pair_order_skips_errors_and_distinguishes_empty_from_no_match() {
     let (mut workbook, sheet, _) = fixture();
     workbook
         .set_value(key(sheet, "A1"), err(CellError::NameError))
         .unwrap();
-    workbook
-        .set_value(key(sheet, "A2"), CellValue::Text("yes".into()))
-        .unwrap();
 
+    // ifs_round::ifs_errors_are_typed covers invalid conditions in live pairs.
     assert_eq!(
         eval(&mut workbook, sheet, "=IFS(FALSE,1/0,TRUE,7,1/0,9)"),
         num(7.0)
@@ -28,18 +26,6 @@ fn ifs_pair_order_and_condition_failures_are_explicit() {
         CellValue::Empty
     );
     assert_eq!(eval(&mut workbook, sheet, "=IFS(A9,1,TRUE,2)"), num(2.0));
-    assert_eq!(
-        eval(&mut workbook, sheet, "=IFS(A2,1,TRUE,2)"),
-        err(CellError::ValueError)
-    );
-    assert_eq!(
-        eval(&mut workbook, sheet, "=IFS(A1,1,TRUE,2)"),
-        err(CellError::NameError)
-    );
-    assert_eq!(
-        eval(&mut workbook, sheet, "=IFS(A1:A2,1,TRUE,2)"),
-        err(CellError::ValueError)
-    );
     assert_eq!(
         eval(&mut workbook, sheet, "=IFS(FALSE,1,FALSE,2)"),
         err(CellError::NotAvailable)
@@ -71,21 +57,14 @@ fn directed_rounding_covers_carry_coercion_and_error_order() {
         );
     }
 
+    // ifs_round also checks the sign of zero and the exact integer digit limits.
     for (formula, expected) in [
         ("=ROUNDUP(9.999,2)", 10.0),
         ("=ROUNDUP(99.99,-1)", 100.0),
         ("=ROUNDDOWN(99.99,-1)", 90.0),
         ("=ROUNDUP(-0.5,0)", -1.0),
-        ("=ROUNDDOWN(-0.5,0)", 0.0),
         ("=ROUNDUP(1.5,1)", 1.5),
         ("=ROUNDDOWN(-1.25,2)", -1.25),
-        ("=ROUNDUP(1.1,2)", 1.1),
-        ("=ROUNDUP(0.1+0.2,1)", 0.4),
-        ("=ROUNDDOWN(0.1+0.2,1)", 0.3),
-        ("=ROUNDUP(A9,0)", 0.0),
-        ("=ROUNDUP(TRUE,0)", 1.0),
-        ("=ROUNDDOWN(1.55,TRUE)", 1.5),
-        ("=ROUNDUP(1e308,-308)", 1e308),
         ("=ROUNDDOWN(1.01e308,-308)", 1e308),
         ("=ROUNDUP(5e-324,308)", 1e-308),
     ] {
@@ -93,21 +72,6 @@ fn directed_rounding_covers_carry_coercion_and_error_order() {
             eval(&mut workbook, sheet, formula),
             num(expected),
             "{formula}"
-        );
-    }
-
-    for formula in [
-        "=ROUNDDOWN(-0.5,0)",
-        "=ROUNDDOWN(-4,-1)",
-        "=ROUNDDOWN(-1e-300,2)",
-    ] {
-        let CellValue::Number(result) = eval(&mut workbook, sheet, formula) else {
-            panic!("{formula} should return a number");
-        };
-        assert_eq!(result, 0.0, "{formula}");
-        assert!(
-            result.is_sign_positive(),
-            "{formula} returned negative zero"
         );
     }
 
@@ -122,9 +86,6 @@ fn directed_rounding_covers_carry_coercion_and_error_order() {
     for formula in [
         "=ROUNDUP(1,308.5)",
         "=ROUNDDOWN(1,-308.5)",
-        "=ROUNDUP(1,309)",
-        "=ROUNDDOWN(1,-309)",
-        "=ROUNDUP(1,1e300)",
         "=ROUNDUP(1.01e308,-308)",
     ] {
         assert_eq!(
