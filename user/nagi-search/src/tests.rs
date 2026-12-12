@@ -52,8 +52,8 @@ impl MemoryBackend {
         })))
     }
 
-    fn fail_writes(&self) {
-        self.0.lock().expect("memory state").fail_writes = true;
+    fn set_fail_writes(&self, fail: bool) {
+        self.0.lock().expect("memory state").fail_writes = fail;
     }
 }
 
@@ -416,13 +416,69 @@ fn snapshot_version_checksum_truncation_and_unknown_version_fail_closed() {
 #[test]
 fn failed_snapshot_write_does_not_publish_in_memory_mutation() {
     let backend = MemoryBackend::default();
-    backend.fail_writes();
+    backend.set_fail_writes(true);
     let mut service = SearchService::open(backend, FixtureVisibility::default()).expect("open");
     assert_eq!(
         service.upsert_record(public_record(5, "not committed")),
         Err(MetadataStoreError::Backend(BackendError::Io))
     );
     assert_eq!(service.get_object(access(), ObjectId(5)), None);
+}
+
+#[test]
+fn failed_delete_preserves_links_and_membership_until_a_durable_retry() {
+    let mut backend = MemoryBackend::default();
+    let mut service = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    let record = public_record(1, "member");
+    let id = record.object_id;
+    let other = ObjectId(2);
+    service.upsert_record(record.clone()).unwrap();
+    service
+        .upsert_record(public_record(other.0, "peer"))
+        .unwrap();
+    service
+        .add_relation(Relation {
+            source: id,
+            target: other,
+            kind: RelationKind::References,
+            provenance: RelationProvenance::Application,
+        })
+        .unwrap();
+    let mut group = public_workspace(3, "group");
+    group.objects = vec![id, other];
+    service.upsert_workspace(group.clone()).unwrap();
+    let saved = backend.load_snapshot().unwrap();
+
+    backend.set_fail_writes(true);
+    assert_eq!(
+        service.remove_record(id, 100),
+        Err(MetadataStoreError::Backend(BackendError::Io))
+    );
+    assert!(!service.requires_reload());
+    assert_eq!(backend.load_snapshot().unwrap(), saved);
+    assert_eq!(service.get_object(access(), id), Some(record));
+    assert_eq!(
+        service.get_workspace(access(), group.workspace_id).as_ref(),
+        Some(&group)
+    );
+    assert_eq!(
+        service.related_objects(access(), id, RelationDirection::Outgoing, 1, 10),
+        Ok(vec![other])
+    );
+
+    backend.set_fail_writes(false);
+    assert_eq!(service.remove_record(id, 200), Ok(true));
+    let persisted = codec::decode(&backend.load_snapshot().unwrap().unwrap()).unwrap();
+    assert_eq!(persisted.records[&id].tombstoned_at, Some(200));
+    assert!(persisted.relations.is_empty());
+    assert_eq!(persisted.workspaces[&group.workspace_id].objects, [other]);
+    let reopened = SearchService::open(backend, FixtureVisibility::default()).unwrap();
+    assert_eq!(reopened.get_object(access(), id), None);
+    group.objects = vec![other];
+    assert_eq!(
+        reopened.get_workspace(access(), group.workspace_id),
+        Some(group)
+    );
 }
 
 #[test]
