@@ -435,6 +435,75 @@ pub mod sandbox {
         }
 
         #[test]
+        fn undo_retries_record_each_attempt_and_apply_the_inverse_only_once() {
+            use ActionKind::{OperationFailed, UndoApplied};
+            use EventResult::{Failed, Succeeded};
+            use FailureCode::{BackendFailure, MissingObject, PermissionDenied, StaleState};
+
+            struct Deny;
+            impl UndoPolicy for Deny {
+                fn authorize(&self, _: Actor, _: &UndoPlan) -> Result<(), FailureCode> {
+                    Err(PermissionDenied)
+                }
+            }
+
+            let mut activity = ActivityLedger::new();
+            let source = reversible_event(&mut activity, 2);
+            let mut sandbox = InMemoryUndoSandbox::new();
+            // Preflight failures must leave this fault for the first actual write.
+            sandbox.fail_next(BackendFailure);
+            let object = ObjectId(7);
+            let mut attempt =
+                |sandbox: &mut InMemoryUndoSandbox, policy: &dyn UndoPolicy, expected, action| {
+                    let before = activity.len();
+                    let plan = plan_undo(activity.get(source).unwrap(), UndoPlanId(before as u64))
+                        .unwrap();
+                    let at = time(before as i64 + 1);
+                    let outcome = execute_undo(
+                        plan.confirm(true).unwrap(),
+                        USER,
+                        DIRECT,
+                        at,
+                        policy,
+                        sandbox,
+                        &mut activity,
+                    )
+                    .unwrap();
+                    assert_eq!(outcome.result(), expected);
+                    assert_eq!(activity.len(), before + 1);
+                    let event = activity.get(outcome.event_id()).unwrap();
+                    assert_eq!(event.occurred_at(), at);
+                    assert_eq!(event.action(), action);
+                    assert_eq!(event.result(), expected);
+                    assert_eq!(event.causal_parent(), Some(CausalParent(source)));
+                    assert_eq!(event.transaction_id(), Some(TransactionId(9)));
+                    assert_eq!(event.correlation_id(), Some(CorrelationId(10)));
+                    assert!(event.targets().eq([object]));
+                };
+
+            attempt(
+                &mut sandbox,
+                &Deny,
+                Failed(PermissionDenied),
+                OperationFailed,
+            );
+            attempt(&mut sandbox, &Allow, Failed(MissingObject), OperationFailed);
+            assert_eq!(sandbox.current_revision(object), None);
+            sandbox.insert(object, RevisionId(2)).unwrap();
+            attempt(
+                &mut sandbox,
+                &Allow,
+                Failed(BackendFailure),
+                OperationFailed,
+            );
+            assert_eq!(sandbox.current_revision(object), Some(RevisionId(2)));
+            attempt(&mut sandbox, &Allow, Succeeded, UndoApplied);
+            assert_eq!(sandbox.current_revision(object), Some(RevisionId(1)));
+            attempt(&mut sandbox, &Allow, Failed(StaleState), OperationFailed);
+            assert_eq!(sandbox.current_revision(object), Some(RevisionId(1)));
+        }
+
+        #[test]
         fn undo_query_can_find_original_and_inverse_in_one_transaction() {
             let mut activity = ActivityLedger::new();
             let source = reversible_event(&mut activity, 2);
