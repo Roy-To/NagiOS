@@ -917,8 +917,10 @@ mod tests {
             })
         }
     }
+    const ARTIFACT_REVISION: u64 = 3;
     struct Snapshot {
         identity: crate::ModelStoreIdentity,
+        revision: u64,
         reader: MemoryArtifactReader,
         stale: bool,
         revoke_on_read: bool,
@@ -946,7 +948,7 @@ mod tests {
             self.identity
         }
         fn revision(&self) -> u64 {
-            3
+            self.revision
         }
         fn validate_lease(&self) -> Result<(), ReceiptError> {
             if self.stale {
@@ -962,6 +964,7 @@ mod tests {
         fn capture(&mut self, m: &ModelManifest, _: u64) -> Result<Snapshot, ReceiptError> {
             Ok(Snapshot {
                 identity: crate::ModelStoreIdentity(1),
+                revision: ARTIFACT_REVISION,
                 reader: MemoryArtifactReader::for_manifest(m, vec![1]),
                 stale: false,
                 revoke_on_read: false,
@@ -1006,6 +1009,7 @@ mod tests {
     }
     struct Models {
         lease_identity: crate::ModelStoreIdentity,
+        lease_revision: u64,
         manifests: Vec<ModelManifest>,
         opens: Vec<ModelId>,
         bad: Option<ModelId>,
@@ -1034,6 +1038,7 @@ mod tests {
                 receipt(m),
                 Snapshot {
                     identity: self.lease_identity,
+                    revision: self.lease_revision,
                     reader: MemoryArtifactReader::for_manifest(m, bytes),
                     stale: self.stale,
                     revoke_on_read: self.revoke_on_read,
@@ -1167,6 +1172,7 @@ mod tests {
             InstalledModelSelector::new(backend),
             Models {
                 lease_identity: crate::ModelStoreIdentity(1),
+                lease_revision: ARTIFACT_REVISION,
                 manifests: vec![a, b],
                 opens: vec![],
                 bad: None,
@@ -1528,6 +1534,41 @@ mod tests {
         assert_eq!(m.opens.len(), 2);
         assert_eq!(s.backend().inner.load_count, 1);
     }
+    #[test]
+    fn receipt_commit_revision_cannot_substitute_for_the_artifact_revision() {
+        let (mut selector, mut models, authority, cap) = fixture();
+        let old = models.manifests[0].model_id.clone();
+        let next = models.manifests[1].model_id.clone();
+        pick(&mut selector, &mut models, &authority, &cap, &old).unwrap();
+
+        let candidate = models.capture_installed(&next).unwrap();
+        let revision = candidate.receipt().artifact_revision();
+        assert_eq!(candidate.reader().revision(), revision);
+        models.lease_revision = candidate.receipt().committed_revision();
+        assert_ne!(models.lease_revision, revision);
+        models.opens.clear();
+        assert_eq!(
+            selector.select(
+                InstalledSelectionMode::Automatic(&[next.clone(), old.clone()]),
+                &request(&cap),
+                &authority,
+                &1,
+                &NeverCancel,
+                &mut models,
+            ),
+            Err(InstalledSelectionError::Owner(ReceiptError::Stale))
+        );
+        assert_eq!(models.opens, core::slice::from_ref(&next));
+        assert_eq!(selector.model_id(), Some(&old));
+        assert_eq!(selector.backend().inner.load_count, 1);
+        assert_eq!(selector.backend().inner.unload_count, 0);
+
+        models.lease_revision = revision;
+        pick(&mut selector, &mut models, &authority, &cap, &next).unwrap();
+        assert_eq!(selector.model_id(), Some(&next));
+        assert_eq!(selector.backend().inner.unload_count, 1);
+    }
+
     #[test]
     fn artifact_from_another_store_cannot_bind_an_installed_receipt() {
         let (mut s, mut m, a, cap) = fixture();
