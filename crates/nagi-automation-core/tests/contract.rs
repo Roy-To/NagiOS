@@ -45,6 +45,12 @@ fn draft() -> Draft<String, Vec<u64>> {
         },
     }
 }
+fn assert_invalid_shape(d: &Draft<String, Vec<u64>>, expected: ValidationError) {
+    let b = boundary();
+    assert_eq!(preview(d, &b).unwrap_err(), expected, "{d:?}");
+    assert_eq!(request_run_once(d, &b), Err(expected), "{d:?}");
+    assert_eq!(b.calls.get(), 0, "{expected:?}");
+}
 #[test]
 fn unknown_action_is_rejected() {
     let mut d = draft();
@@ -59,14 +65,12 @@ fn unknown_action_is_rejected() {
 }
 #[test]
 fn oversized_workflow_and_retry_are_rejected_before_adapter_calls() {
-    let b = boundary();
     let mut d = draft();
     d.actions = vec!["notes.create".into(); MAX_ACTIONS + 1];
-    assert_eq!(preview(&d, &b).unwrap_err(), ValidationError::ActionCount);
+    assert_invalid_shape(&d, ValidationError::ActionCount);
     d.actions.truncate(1);
     d.error_policy.retries = MAX_RETRIES + 1;
-    assert_eq!(preview(&d, &b).unwrap_err(), ValidationError::RetryLimit);
-    assert_eq!(b.calls.get(), 0);
+    assert_invalid_shape(&d, ValidationError::RetryLimit);
 }
 #[test]
 fn denied_scope_is_not_previewed_as_authorized() {
@@ -156,21 +160,24 @@ fn multi_action_preview_preserves_order_and_complete_draft() {
 }
 #[test]
 fn malformed_trigger_and_conditions_fail_before_action_inspection() {
-    let b = boundary();
     let mut d = draft();
     for trigger in [
         Trigger::Interval { seconds: 0 },
         Trigger::PlatformEvent { event: "".into() },
+        Trigger::PlatformEvent {
+            event: "e".repeat(MAX_IDENTIFIER_BYTES + 1),
+        },
+        Trigger::DeviceState {
+            device: "bad device".into(),
+            state: "online".into(),
+        },
         Trigger::DeviceState {
             device: "device".into(),
             state: "bad\nstate".into(),
         },
     ] {
         d.trigger = trigger;
-        assert_eq!(
-            preview(&d, &b).unwrap_err(),
-            ValidationError::InvalidTrigger
-        );
+        assert_invalid_shape(&d, ValidationError::InvalidTrigger);
     }
     d.trigger = Trigger::Manual;
     for (key, value) in [
@@ -183,10 +190,7 @@ fn malformed_trigger_and_conditions_fail_before_action_inspection() {
         ),
     ] {
         d.conditions = vec![Condition { key, value }];
-        assert_eq!(
-            preview(&d, &b).unwrap_err(),
-            ValidationError::InvalidCondition { index: 0 }
-        );
+        assert_invalid_shape(&d, ValidationError::InvalidCondition { index: 0 });
     }
     d.conditions = vec![
         Condition {
@@ -195,14 +199,10 @@ fn malformed_trigger_and_conditions_fail_before_action_inspection() {
         };
         MAX_CONDITIONS + 1
     ];
-    assert_eq!(
-        preview(&d, &b).unwrap_err(),
-        ValidationError::ConditionCount
-    );
+    assert_invalid_shape(&d, ValidationError::ConditionCount);
     d.conditions.clear();
     d.actions.clear();
-    assert_eq!(preview(&d, &b).unwrap_err(), ValidationError::ActionCount);
-    assert_eq!(b.calls.get(), 0);
+    assert_invalid_shape(&d, ValidationError::ActionCount);
 }
 #[test]
 fn each_structured_trigger_is_described_without_scheduling() {
