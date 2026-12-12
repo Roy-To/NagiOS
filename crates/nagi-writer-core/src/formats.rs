@@ -436,5 +436,8 @@ pub fn export(format: Format, document: &Document, limits: Limits) -> Result<Exp
     if text.len() > limits.max_bytes {
         return Err(Error::LimitExceeded);
     }
+    // All warnings for a block are emitted together. Newline, spacing and
+    // block-kind checks can describe the same loss for that object.
+    warnings.dedup_by(|a, b| a.kind == WarningKind::StructuralLoss && a == b);
     Ok(ExportResult { text, warnings })
 }
