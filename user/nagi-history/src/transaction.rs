@@ -385,6 +385,71 @@ pub mod sandbox {
         }
 
         #[test]
+        fn undo_rechecks_the_revision_if_an_edit_lands_after_preflight() {
+            struct ConcurrentEdit {
+                sandbox: InMemoryUndoSandbox,
+                preflight: core::cell::Cell<Option<ObjectId>>,
+            }
+
+            impl UndoBackend for ConcurrentEdit {
+                fn current_revision(&self, object: ObjectId) -> Option<RevisionId> {
+                    self.preflight.set(Some(object));
+                    self.sandbox.current_revision(object)
+                }
+
+                fn apply_inverse(
+                    &mut self,
+                    object: ObjectId,
+                    descriptor: UndoDescriptor,
+                ) -> Result<(), FailureCode> {
+                    // Preflight saw revision 2. Interleave the other edit here
+                    // and let the sandbox perform the actual mutation check.
+                    assert_eq!(self.preflight.get(), Some(object));
+                    assert_eq!(self.sandbox.current_revision(object), Some(RevisionId(2)));
+                    self.sandbox.insert(object, RevisionId(3))?;
+                    self.sandbox.apply_inverse(object, descriptor)
+                }
+            }
+
+            let mut activity = ActivityLedger::new();
+            let source = reversible_event(&mut activity, 2);
+            let plan = plan_undo(activity.get(source).unwrap(), UndoPlanId(7)).unwrap();
+            let object = plan.object();
+            let mut backend = ConcurrentEdit {
+                sandbox: InMemoryUndoSandbox::new(),
+                preflight: core::cell::Cell::new(None),
+            };
+            backend.sandbox.insert(object, RevisionId(2)).unwrap();
+            let result = execute_undo(
+                plan.confirm(true).unwrap(),
+                USER,
+                DIRECT,
+                time(2),
+                &Allow,
+                &mut backend,
+                &mut activity,
+            )
+            .unwrap();
+
+            assert_eq!(
+                result.result(),
+                EventResult::Failed(FailureCode::StaleState)
+            );
+            assert_eq!(
+                backend.sandbox.current_revision(object),
+                Some(RevisionId(3))
+            );
+            assert_eq!(activity.len(), 2);
+            let failure = activity.get(result.event_id()).unwrap();
+            assert_eq!(failure.action(), ActionKind::OperationFailed);
+            assert_eq!(failure.result(), result.result());
+            assert_eq!(failure.causal_parent(), Some(CausalParent(source)));
+            assert_eq!(failure.transaction_id(), Some(TransactionId(9)));
+            assert_eq!(failure.correlation_id(), Some(CorrelationId(10)));
+            assert!(failure.targets().eq([object]));
+        }
+
+        #[test]
         fn irreversible_unknown_failed_and_conditional_actions_do_not_offer_unsafe_undo() {
             let mut activity = ActivityLedger::new();
             let irreversible = activity
