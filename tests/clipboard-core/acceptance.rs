@@ -1072,6 +1072,34 @@ fn envelope_content_is_fully_validated() {
     );
 }
 
+#[test]
+fn decoding_rejects_duplicate_media_types_only_within_the_same_item() {
+    let limits = ClipboardLimits::DEFAULT;
+    let alternate = "text/x-alt";
+    let content = ClipboardContent::new(vec![
+        ClipboardItem::new(vec![Representation::plain_text("first")]),
+        ClipboardItem::new(vec![
+            Representation::plain_text("second"),
+            Representation::new(media(alternate), Payload::Text("alternative".into())).unwrap(),
+        ]),
+    ]);
+    let mut encoded = encode_content(&content, &limits).unwrap();
+    assert_eq!(decode_content(&encoded, &limits), Ok(content));
+
+    // Replace just the second item's alternate type, preserving all length fields.
+    let offset = encoded
+        .windows(alternate.len())
+        .position(|bytes| bytes == alternate.as_bytes())
+        .unwrap();
+    encoded[offset..offset + alternate.len()].copy_from_slice(b"text/plain");
+    assert_eq!(
+        decode_content(&encoded, &limits),
+        Err(DecodeError::Invalid(ContentError::DuplicateMediaType {
+            item: 1
+        }))
+    );
+}
+
 #[derive(Clone, Default)]
 struct RecordingSink {
     events: Rc<RefCell<Vec<ClipboardEvent>>>,
