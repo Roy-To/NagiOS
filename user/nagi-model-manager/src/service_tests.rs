@@ -363,6 +363,37 @@ fn invalid_input_and_limits_are_rejected_before_artifact_io() {
 }
 
 #[test]
+fn deadline_overflow_preserves_the_resident_session_for_a_shorter_retry() {
+    let mut service = service();
+    let cap = capability();
+    let limit = service.limits.max_request_millis;
+    let mut query = request(&cap);
+    query.timeout_millis = Some(u64::MAX);
+
+    // Capping the requested duration before adding it makes this deadline fit exactly.
+    service.clock.millis.set(u64::MAX - limit);
+    service.generate(&query, &NeverCancel).unwrap();
+    service.clock.millis.set(u64::MAX - limit + 1);
+    query.request_id = 2;
+    assert_eq!(
+        service.generate(&query, &NeverCancel),
+        Err(ModelServiceError::ClockUnavailable)
+    );
+    assert_eq!(service.state(), LifecycleState::Ready);
+    assert_eq!(service.backend().fake.infer_count, 1);
+    assert_eq!(service.resource_report().loaded_model_sessions, 1);
+
+    query.request_id = 3;
+    query.timeout_millis = Some(limit - 1);
+    let response = service.generate(&query, &NeverCancel).unwrap();
+    assert_eq!(response.request_id, 3);
+    assert_eq!(service.artifacts.opens.get(), 1);
+    assert_eq!(service.backend().fake.load_count, 1);
+    assert_eq!(service.backend().fake.infer_count, 2);
+    assert_eq!(service.backend().unloads.get(), 0);
+}
+
+#[test]
 fn pre_cancelled_request_does_not_load_and_hashing_can_be_cancelled() {
     let mut service = fixture(vec![1; 20000]);
     let cap = capability();
