@@ -2668,6 +2668,71 @@ pub mod sandbox {
         const USER: Actor = Actor::new(ActorId(8), ActorKind::User);
         const AGENT: Actor = Actor::new(ActorId(9), ActorKind::Agent);
 
+        #[test]
+        fn workspace_filters_agree_for_revisions_and_checkpoints_of_the_same_object() {
+            let mut revisions = RevisionStore::new();
+            let mut checkpoints = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let object = ObjectId(7);
+            let first = WorkspaceId(4);
+            let second = WorkspaceId(5);
+            // Identical timestamps and interleaved workspaces, including an unscoped edit.
+            for (id, workspace_id) in [
+                (1, Some(first)),
+                (2, None),
+                (3, Some(second)),
+                (4, Some(first)),
+            ] {
+                let context = ActivityContext {
+                    workspace_id,
+                    ..CONTEXT
+                };
+                let backend = SnapshotBackendRef(id);
+                let revision = revisions
+                    .append(RevisionDraft::new(
+                        object,
+                        None,
+                        time(1),
+                        USER,
+                        context,
+                        backend,
+                    ))
+                    .unwrap();
+                let draft = CheckpointDraft::new(
+                    time(1),
+                    USER,
+                    context,
+                    CheckpointScope::Document,
+                    CheckpointOrigin::User,
+                    CheckpointReason::UserRequested,
+                    backend,
+                )
+                .with_object(CheckpointObject::new(object, revision))
+                .unwrap();
+                checkpoints.create(draft, &mut activity).unwrap();
+            }
+
+            let versions = RevisionQuery::default().object(object);
+            let points = CheckpointQuery::default().object(object);
+            assert_eq!(revisions.query(versions).count(), 4);
+            assert_eq!(checkpoints.query(points).count(), 4);
+            for (workspace, expected) in [
+                (first, &[1, 4][..]),
+                (second, &[3][..]),
+                (WorkspaceId(6), &[][..]),
+            ] {
+                let ids = expected.iter().copied().map(SnapshotBackendRef);
+                assert!(revisions
+                    .query(versions.workspace(workspace))
+                    .map(RevisionRecord::backend_ref)
+                    .eq(ids.clone()));
+                assert!(checkpoints
+                    .query(points.workspace(workspace))
+                    .map(CheckpointRecord::backend_ref)
+                    .eq(ids));
+            }
+        }
+
         fn time(seconds: i64) -> Timestamp {
             Timestamp::new(seconds, 0).unwrap()
         }
