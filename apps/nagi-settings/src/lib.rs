@@ -44,12 +44,9 @@ impl PreferencesPersistence for UnavailableSettingsProvider {
     }
 }
 
-/// Product process entry. C3 supplies the connected C2 surface on inherited
-/// FD 3. Until C1 supplies the Settings root and same-live-Session callbacks,
-/// the visible panel is read/write unavailable: no path, raw FD, environment
-/// value, development Session, or libnagi Session is used as a fallback.
+/// Parse optional display metadata supplied by the Desktop.
 #[cfg(unix)]
-pub fn product_locale_from_args(
+fn product_locale_from_args(
     arguments: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> Result<Locale, String> {
     use std::ffi::OsStr;
@@ -74,6 +71,10 @@ pub fn product_locale_from_args(
     Locale::parse(value).ok_or_else(|| "--locale requires en-US or ja-JP".into())
 }
 
+/// Product process entry. C3 supplies the connected C2 surface on inherited
+/// FD 3. Until C1 supplies the Settings root and same-live-Session callbacks,
+/// the visible panel is read/write unavailable: no path, raw FD, environment
+/// value, development Session, or libnagi Session is used as a fallback.
 #[cfg(unix)]
 pub fn run_product() -> Result<(), String> {
     let locale = product_locale_from_args(std::env::args_os().skip(1))?;
@@ -329,15 +330,19 @@ mod tests {
             surface.handle_focused_input(SettingsSurfaceInput::FocusNext),
             SettingsSurfaceAction::Redraw(_)
         ));
-        assert!(matches!(
+        // ReloadRequired blocks language changes but leaves the C1 request available.
+        assert_eq!(
             surface.handle_focused_input(SettingsSurfaceInput::Activate),
-            SettingsSurfaceAction::Redraw(_)
-        ));
+            SettingsSurfaceAction::Ignored
+        );
         assert_eq!(surface.preferences().locale, Locale::EnUs);
-        assert!(matches!(
-            surface.handle_focused_input(SettingsSurfaceInput::FocusNext),
-            SettingsSurfaceAction::Redraw(_)
-        ));
+        // Japanese -> Light -> Dark -> Password.
+        for _ in 0..3 {
+            assert!(matches!(
+                surface.handle_focused_input(SettingsSurfaceInput::FocusNext),
+                SettingsSurfaceAction::Redraw(_)
+            ));
+        }
         assert_eq!(
             surface.handle_focused_input(SettingsSurfaceInput::Activate),
             SettingsSurfaceAction::PasswordChangeRequested
@@ -380,7 +385,12 @@ mod tests {
             change_password: &mut change_password,
         };
 
-        let surface = SettingsSurface::open(runtime);
+        let mut surface = SettingsSurface::open(runtime);
+        assert_eq!(surface.preferences().locale, Locale::JaJp);
+        assert_eq!(
+            surface.handle_focused_input(SettingsSurfaceInput::Activate),
+            SettingsSurfaceAction::Ignored
+        );
         assert_eq!(surface.preferences().locale, Locale::JaJp);
         assert_eq!(reads.get(), 1);
         assert_eq!(writes.get(), 0);
