@@ -466,3 +466,53 @@ impl<'a> Reader<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshots_reject_references_to_missing_or_tombstoned_records() {
+        let mut state = StoreState::default();
+        let source = ObjectId(1);
+        let target = ObjectId(2);
+        let member = ObjectId(3);
+        for id in [source, target, member] {
+            state
+                .records
+                .insert(id, MetadataRecord::new(id, ObjectKind::File, "active"));
+        }
+        state.relations.insert(Relation {
+            source,
+            kind: RelationKind::References,
+            target,
+            provenance: RelationProvenance::User,
+        });
+        let mut workspace = Workspace::new(WorkspaceId(7), "project");
+        workspace.objects.push(member);
+        state.workspaces.insert(workspace.workspace_id, workspace);
+
+        // A tombstone without any incoming or outgoing references is valid.
+        let mut deleted = MetadataRecord::new(ObjectId(4), ObjectKind::File, "deleted");
+        deleted.tombstoned_at = Some(10);
+        state.records.insert(deleted.object_id, deleted);
+        assert_eq!(decode(&encode(&state).unwrap()).unwrap(), state);
+
+        // Each ID has just one reference. Re-encode so the checksum stays valid.
+        for id in [source, target, member] {
+            let mut broken = state.clone();
+            broken.records.get_mut(&id).unwrap().tombstoned_at = Some(10);
+            assert_eq!(
+                decode(&encode(&broken).unwrap()),
+                Err(MetadataStoreError::CorruptSnapshot),
+                "tombstoned {id:?}"
+            );
+            broken.records.remove(&id);
+            assert_eq!(
+                decode(&encode(&broken).unwrap()),
+                Err(MetadataStoreError::CorruptSnapshot),
+                "missing {id:?}"
+            );
+        }
+    }
+}
