@@ -141,8 +141,15 @@ struct WindowEvents {
     releases: usize,
 }
 
+#[derive(Debug, PartialEq)]
+enum KeyboardFocus {
+    Enter(u32, wl_surface::WlSurface),
+    Leave(u32, wl_surface::WlSurface),
+}
+
 #[derive(Default)]
 struct App {
+    focus_events: Vec<KeyboardFocus>,
     shm: Option<wl_shm::WlShm>,
     compositor: Option<wl_compositor::WlCompositor>,
     shell: Option<xdg_wm_base::XdgWmBase>,
@@ -264,11 +271,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wl_keyboard::Event::Enter { surface, .. } => {
+            wl_keyboard::Event::Enter {
+                serial, surface, ..
+            } => {
+                app.focus_events
+                    .push(KeyboardFocus::Enter(serial, surface.clone()));
                 assert!(app.keyboard_focus.replace(surface).is_none());
             }
-            wl_keyboard::Event::Leave { surface, .. } => {
-                assert_eq!(app.keyboard_focus.take(), Some(surface));
+            wl_keyboard::Event::Leave { serial, surface } => {
+                assert_eq!(app.keyboard_focus.take().as_ref(), Some(&surface));
+                app.focus_events.push(KeyboardFocus::Leave(serial, surface));
             }
             wl_keyboard::Event::Key { key, state, .. } => {
                 assert!(app.keyboard_focus.is_some());
@@ -662,6 +674,54 @@ fn two_windows_switch_focus_and_close_independently() {
     session.close_and_detach(&second);
     session.destroy(second, second_buffer);
     assert!(session.host.shell.toplevel_surfaces().is_empty());
+}
+
+#[test]
+fn keyboard_focus_moves_without_moving_the_pointer() {
+    use KeyboardFocus::{Enter, Leave};
+
+    let mut session = connect();
+    let first = session.open();
+    let a = session.map(&first);
+    let second = session.open();
+    let b = session.map(&second);
+    session.focus(Some(&first), 1);
+
+    // A repeated focus request must not send another leave/enter pair.
+    for (serial, next) in [
+        (3u32, Some(&second)),
+        (4, Some(&second)),
+        (5, Some(&first)),
+        (6, None),
+    ] {
+        session.keyboard.set_focus(
+            &mut session.host,
+            next.map(|w| w.target.clone()),
+            serial.into(),
+        );
+        session.exchange();
+        assert_eq!(
+            session.app.keyboard_focus.as_ref(),
+            next.map(|w| &w.surface)
+        );
+        assert_eq!(session.app.pointer_focus.as_ref(), Some(&first.surface));
+    }
+    assert_eq!(
+        session.app.focus_events,
+        [
+            Enter(1, first.surface.clone()),
+            Leave(3, first.surface.clone()),
+            Enter(3, second.surface.clone()),
+            Leave(5, second.surface.clone()),
+            Enter(5, first.surface.clone()),
+            Leave(6, first.surface.clone()),
+        ]
+    );
+    session.focus(None, 7);
+    session.close_and_detach(&first);
+    session.destroy(first, a);
+    session.close_and_detach(&second);
+    session.destroy(second, b);
 }
 
 #[test]
