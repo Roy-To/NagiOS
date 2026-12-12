@@ -58,6 +58,30 @@ fn unknown_action_is_rejected() {
     );
 }
 #[test]
+fn mid_run_failure_at_inspection_admits_no_prefix_and_stops_before_the_tail() {
+    for failure in [FailurePolicy::Stop, FailurePolicy::ContinueSafeSteps] {
+        let mut d = draft();
+        d.actions = vec![
+            "notes.create".into(),
+            "unknown".into(),
+            "notes.create".into(),
+        ];
+        d.error_policy.failure = failure;
+        d.error_policy.retries = MAX_RETRIES;
+        let expected = ValidationError::Action {
+            index: 1,
+            reason: BoundaryError::UnknownAction,
+        };
+        // Run-time error policy cannot make an invalid draft partially admissible.
+        let b = boundary();
+        assert_eq!(preview(&d, &b).unwrap_err(), expected);
+        assert_eq!(b.calls.get(), 2);
+        let b = boundary();
+        assert_eq!(request_run_once(&d, &b), Err(expected));
+        assert_eq!(b.calls.get(), 2);
+    }
+}
+#[test]
 fn oversized_workflow_and_retry_are_rejected_before_adapter_calls() {
     let b = boundary();
     let mut d = draft();

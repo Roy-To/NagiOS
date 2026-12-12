@@ -88,6 +88,43 @@ fn run_summary_requires_this_approval_run_and_exact_unique_registered_step_order
 }
 
 #[test]
+fn mid_run_failure_does_not_imply_rollback_of_completed_steps() {
+    let run = approval_run_ref("approval/partial");
+    let steps = ["edit", "publish", "archive", "notify"].map(step_id);
+    let mut results = vec![
+        step_result(&run, &steps[0], StepOutcome::Succeeded),
+        step_result(&run, &steps[1], StepOutcome::Succeeded),
+        step_result(&run, &steps[2], StepOutcome::Failed),
+    ];
+    // Missing, explicitly skipped and completed safe work are distinct reports.
+    assert_eq!(
+        summarize_run(&run, &steps, &results),
+        Ok(RunStatus::Pending)
+    );
+    for tail in [StepOutcome::Skipped, StepOutcome::Succeeded] {
+        results.push(step_result(&run, &steps[3], tail));
+        assert_eq!(
+            summarize_run(&run, &steps, &results),
+            Ok(RunStatus::Partial)
+        );
+        results.pop();
+    }
+
+    // Recovery is a barrier even with a missing tail. A second result for an
+    // earlier step cannot be used to retract its success or clear that barrier.
+    results[2].outcome = StepOutcome::RecoveryRequired;
+    assert_eq!(
+        summarize_run(&run, &steps, &results),
+        Ok(RunStatus::RecoveryRequired)
+    );
+    results.push(step_result(&run, &steps[0], StepOutcome::Cancelled));
+    assert_eq!(
+        summarize_run(&run, &steps, &results),
+        Err(SummaryError::DuplicateStepResult { index: 3 })
+    );
+}
+
+#[test]
 fn structural_summary_errors_precede_recovery_required_outcomes() {
     let run_ref = approval_run_ref("approval/run-structural");
     let other_run_ref = approval_run_ref("approval/run-other");
