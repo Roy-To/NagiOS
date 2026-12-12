@@ -634,6 +634,25 @@ fn embedded_reference_roundtrips_and_missing_metadata_rejects() {
     );
 }
 
+// Append a copy of the first slide in populated(), using the next ID for its object.
+fn duplicate_first_slide(id: u64) -> Edit {
+    Edit::DuplicateSlide {
+        slide: ObjectId(10),
+        index: 2,
+        id: ObjectId(id),
+        object_ids: vec![ObjectId(id + 1)],
+    }
+}
+
+fn duplicate_delete_cycles(count: usize) -> Vec<Edit> {
+    (0..count as u64)
+        .flat_map(|i| {
+            let id = 30 + 2 * i;
+            [duplicate_first_slide(id), Edit::DeleteSlide(ObjectId(id))]
+        })
+        .collect()
+}
+
 #[test]
 fn duplicate_cannot_exceed_intermediate_bytes_even_if_deleted_in_same_batch() {
     let mut p = populated();
@@ -647,33 +666,12 @@ fn duplicate_cannot_exceed_intermediate_bytes_even_if_deleted_in_same_batch() {
         ..Limits::default()
     };
     assert_eq!(
-        p.apply(
-            p.revision(),
-            &[
-                Edit::DuplicateSlide {
-                    slide: ObjectId(10),
-                    index: 2,
-                    id: ObjectId(30),
-                    object_ids: vec![ObjectId(31)]
-                },
-                Edit::DeleteSlide(ObjectId(30)),
-            ],
-            limits
-        ),
+        p.apply(p.revision(), &duplicate_delete_cycles(1), limits),
         Err(Error::LimitExceeded)
     );
     assert_eq!(p, before);
     // Failed accounting must not consume supplied IDs.
-    apply(
-        &mut p,
-        &[Edit::DuplicateSlide {
-            slide: ObjectId(10),
-            index: 2,
-            id: ObjectId(30),
-            object_ids: vec![ObjectId(31)],
-        }],
-    )
-    .unwrap();
+    apply(&mut p, &[duplicate_first_slide(30)]).unwrap();
 }
 
 #[test]
@@ -681,16 +679,7 @@ fn repeated_duplicate_delete_charges_cumulative_copied_bytes() {
     let mut p = populated();
     let before = p.clone();
     let mut once = p.clone();
-    apply(
-        &mut once,
-        &[Edit::DuplicateSlide {
-            slide: ObjectId(10),
-            index: 2,
-            id: ObjectId(30),
-            object_ids: vec![ObjectId(31)],
-        }],
-    )
-    .unwrap();
+    apply(&mut once, &[duplicate_first_slide(30)]).unwrap();
     let once_bytes = native::encode(&once, Limits::default()).unwrap().len();
     // Every intermediate snapshot can fit, including the eight pairs of
     // tombstones. Repeated copying still exhausts the separate batch budget.
@@ -700,17 +689,7 @@ fn repeated_duplicate_delete_charges_cumulative_copied_bytes() {
         ..Limits::default()
     };
     assert!(limits.max_bytes < 2048);
-    let mut edits = vec![];
-    for i in 0..8 {
-        let id = 30 + 2 * i;
-        edits.push(Edit::DuplicateSlide {
-            slide: ObjectId(10),
-            index: 2,
-            id: ObjectId(id),
-            object_ids: vec![ObjectId(id + 1)],
-        });
-        edits.push(Edit::DeleteSlide(ObjectId(id)));
-    }
+    let edits = duplicate_delete_cycles(8);
     assert_eq!(
         p.apply(p.revision(), &edits, limits),
         Err(Error::LimitExceeded)
@@ -721,12 +700,7 @@ fn repeated_duplicate_delete_charges_cumulative_copied_bytes() {
 #[test]
 fn duplicate_accepts_exact_wire_budget_and_rejects_one_byte_less() {
     let p = populated();
-    let edit = Edit::DuplicateSlide {
-        slide: ObjectId(10),
-        index: 2,
-        id: ObjectId(30),
-        object_ids: vec![ObjectId(31)],
-    };
+    let edit = duplicate_first_slide(30);
     let mut expected = p.clone();
     apply(&mut expected, std::slice::from_ref(&edit)).unwrap();
     let exact = native::encode(&expected, Limits::default()).unwrap().len();
@@ -1207,12 +1181,7 @@ fn duplicate_exhausting_id_budget_midway_leaks_no_ids_or_revision() {
 fn second_duplicate_over_capacity_rolls_back_first_duplicate() {
     let mut p = populated();
     let batch = [
-        Edit::DuplicateSlide {
-            slide: ObjectId(10),
-            index: 2,
-            id: ObjectId(30),
-            object_ids: vec![ObjectId(31)],
-        },
+        duplicate_first_slide(30),
         Edit::DuplicateSlide {
             slide: ObjectId(30),
             index: 3,
@@ -1295,29 +1264,12 @@ fn duplicate_over_slide_limit_after_earlier_add_rolls_back_both() {
     );
 }
 
-fn duplicate_delete_cycles(count: usize) -> Vec<Edit> {
-    (0..count as u64)
-        .flat_map(|i| {
-            let id = 30 + 2 * i;
-            [
-                Edit::DuplicateSlide {
-                    slide: ObjectId(10),
-                    index: 2,
-                    id: ObjectId(id),
-                    object_ids: vec![ObjectId(id + 1)],
-                },
-                Edit::DeleteSlide(ObjectId(id)),
-            ]
-        })
-        .collect()
-}
-
 #[test]
 fn copy_budget_accepts_last_fitting_cycle_and_rejects_next_without_id_leak() {
     let base = populated();
     let base_bytes = native::encode(&base, Limits::default()).unwrap().len();
     let mut once = base.clone();
-    apply(&mut once, &duplicate_delete_cycles(1)[..1]).unwrap();
+    apply(&mut once, &[duplicate_first_slide(30)]).unwrap();
     // Copied slide size, excluding its two 8-byte issued-ID tombstones.
     let slide_bytes = native::encode(&once, Limits::default()).unwrap().len() - base_bytes - 16;
     // Smallest n whose cumulative copies exceed base + 16n + slide, which is
