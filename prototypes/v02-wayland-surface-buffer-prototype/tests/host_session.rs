@@ -61,7 +61,7 @@ struct Host {
     shell: XdgShellState,
     ack: Option<(WlSurface, Serial)>,
     destroyed: Option<WlSurface>,
-    disconnected_toplevels: Vec<WlSurface>,
+    earlier_destroyed: Vec<WlSurface>,
 }
 
 impl Host {
@@ -71,6 +71,12 @@ impl Host {
             .iter()
             .find(|window| window.wl_surface() == surface)
             .unwrap()
+    }
+
+    fn take_destroyed(&mut self) -> Vec<WlSurface> {
+        let mut retired = std::mem::take(&mut self.earlier_destroyed);
+        retired.extend(self.destroyed.take());
+        retired
     }
 }
 
@@ -115,12 +121,10 @@ impl XdgShellHandler for Host {
         assert!(self.ack.replace((surface, config.serial)).is_none());
     }
     fn toplevel_destroyed(&mut self, window: ToplevelSurface) {
-        let surface = window.wl_surface().clone();
-        if surface.client().is_none() {
-            // One disconnect can retire every toplevel of this client at once.
-            self.disconnected_toplevels.push(surface);
-        } else {
-            assert!(self.destroyed.replace(surface).is_none());
+        // Both explicit requests and a disconnect may retire multiple windows
+        // in one dispatch. The usual single destroy needs no allocation.
+        if let Some(previous) = self.destroyed.replace(window.wl_surface().clone()) {
+            self.earlier_destroyed.push(previous);
         }
     }
     fn new_popup(&mut self, _: PopupSurface, _: PositionerState) {
@@ -144,6 +148,43 @@ impl SeatHandler for Host {
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         set_data_device_focus(&self.display, seat, focused.and_then(Resource::client));
     }
+}
+
+#[test]
+fn one_dispatch_can_destroy_two_windows_and_keep_the_third_usable() {
+    let mut session = connect();
+    let first = session.open();
+    let a = session.map(&first);
+    let second = session.open();
+    let b = session.map(&second);
+    let survivor = session.open();
+    let c = session.map(&survivor);
+    session.focus(Some(&survivor), 1);
+
+    // Queue both teardowns before the server processes either request.
+    for window in [&second, &first] {
+        window.toplevel.destroy();
+        window.role.destroy();
+        window.surface.destroy();
+    }
+    session.exchange();
+    assert_eq!(
+        session.host.take_destroyed(),
+        [second.target.clone(), first.target.clone()]
+    );
+    assert_eq!(session.host.shell.toplevel_surfaces().len(), 1);
+    assert!(!first.target.is_alive() && !second.target.is_alive());
+    assert!(session.app.windows[survivor.index].releases.is_empty());
+    session.assert_focus(Some(&survivor));
+
+    session.focus(None, 3);
+    session.destroy(survivor, c);
+    assert_eq!(session.app.windows[first.index].releases, [a.id()]);
+    assert_eq!(session.app.windows[second.index].releases, [b.id()]);
+    a.destroy();
+    b.destroy();
+    session.exchange();
+    assert!(session.host.shell.toplevel_surfaces().is_empty());
 }
 
 #[test]
@@ -172,13 +213,12 @@ fn disconnect_destroys_all_mapped_toplevels_without_client_requests() {
     assert!(session.host.shell.toplevel_surfaces().is_empty());
     assert!(!first.target.is_alive() && !second.target.is_alive());
     assert!(buffers.iter().all(|buffer| !buffer.is_alive()));
-    assert!(session.host.destroyed.is_none());
-    let retired = std::mem::take(&mut session.host.disconnected_toplevels);
+    let retired = session.host.take_destroyed();
     assert_eq!(retired.len(), 2);
     assert!(retired.contains(&first.target));
     assert!(retired.contains(&second.target));
     session.display.dispatch_clients(&mut session.host).unwrap();
-    assert!(session.host.disconnected_toplevels.is_empty());
+    assert!(session.host.take_destroyed().is_empty());
 }
 
 impl OutputHandler for Host {}
@@ -450,7 +490,7 @@ fn connect() -> Session {
         shell: XdgShellState::new::<Host>(&dh),
         ack: None,
         destroyed: None,
-        disconnected_toplevels: Vec::new(),
+        earlier_destroyed: Vec::new(),
     };
     let mut seat = host.seats.new_wl_seat(&dh, "synthetic");
     let keyboard = seat
@@ -627,6 +667,7 @@ impl Session {
         window.surface.destroy();
         self.exchange();
         assert_eq!(self.host.destroyed.take(), Some(window.target));
+        assert!(self.host.earlier_destroyed.is_empty());
         // Keep the client buffer alive until release, including direct destruction
         // without a NULL attachment. A prior detach must not release it twice.
         assert_eq!(self.app.windows[index].releases, [buffer.id()]);
