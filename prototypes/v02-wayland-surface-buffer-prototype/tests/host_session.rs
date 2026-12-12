@@ -52,6 +52,9 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 struct Peer(CompositorClientState);
 impl ClientData for Peer {}
 
+#[path = "host_session/window_geometry.rs"]
+mod window_geometry;
+
 struct Host {
     display: DisplayHandle,
     data_device: DataDeviceState,
