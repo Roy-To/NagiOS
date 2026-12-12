@@ -973,6 +973,32 @@ fn h08_fenced_code_language_with_backticks_roundtrips() {
 }
 
 #[test]
+fn h08_invalid_backtick_info_preserves_the_following_blocks() {
+    let imported = import_text(
+        Format::Markdown,
+        "lead\n```bad`tag\n# continued\n\n~~~ good`tag\n日本語\n~~~",
+    );
+
+    assert_eq!(
+        kinds(&imported.document),
+        vec![
+            BlockKind::Paragraph("lead\n```bad`tag".into()),
+            BlockKind::Heading {
+                level: 1,
+                text: "continued".into(),
+            },
+            BlockKind::Code {
+                language: "good`tag".into(),
+                text: "日本語".into(),
+            },
+        ]
+    );
+    assert_eq!(imported.warnings.len(), 1);
+    assert_eq!(imported.warnings[0].kind, WarningKind::UnsupportedSyntax);
+    assert_eq!(imported.warnings[0].line, Some(2));
+}
+
+#[test]
 fn h10_allocator_collisions_and_object_operation_limits_are_explicit() {
     assert!(matches!(
         import(

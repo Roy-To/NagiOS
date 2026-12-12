@@ -43,6 +43,9 @@ fn fence(line: &str) -> Option<(char, usize, &str)> {
     let count = line.chars().take_while(|ch| *ch == c).count();
     (count >= 3).then(|| (c, count, &line[count..]))
 }
+fn opening_fence(line: &str) -> Option<(char, usize, &str)> {
+    fence(line).filter(|(delimiter, _, info)| *delimiter != '`' || !info.contains('`'))
+}
 fn unordered_item(line: &str) -> Option<&str> {
     line.strip_prefix("- ")
         .or_else(|| line.strip_prefix("* "))
@@ -142,7 +145,7 @@ pub fn import(
                 i += 1;
             }
             kind = BlockKind::Paragraph(lines[start..i].join("\n"));
-        } else if let Some((c, n, language)) = fence(line) {
+        } else if let Some((c, n, language)) = opening_fence(line) {
             i += 1;
             let content = i;
             while i < lines.len()
@@ -251,7 +254,7 @@ pub fn import(
             while i < lines.len()
                 && !lines[i].is_empty()
                 && heading(lines[i]).is_none()
-                && fence(lines[i]).is_none()
+                && opening_fence(lines[i]).is_none()
                 && unordered_item(lines[i]).is_none()
                 && !ordered_lists::starts_marker(lines[i])
                 && !lines[i].starts_with("> ")
