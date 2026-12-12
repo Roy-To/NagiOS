@@ -3609,5 +3609,96 @@ pub mod sandbox {
             assert_eq!(sandbox.object_count(), before);
             assert_eq!(outcome.created_objects().count(), 0);
         }
+
+        #[test]
+        fn delegated_restore_authorizes_the_confirmer_and_preserves_agent_provenance() {
+            use crate::activity::{AuthorityRef, IntentId, MetadataKey, MetadataValue};
+
+            struct Review(core::cell::Cell<Option<Actor>>);
+            impl RestorePolicy for Review {
+                fn authorize(&self, actor: Actor, plan: &RestorePlan) -> Result<(), FailureCode> {
+                    assert_eq!(plan.actor(), AGENT);
+                    assert_eq!(self.0.replace(Some(actor)), None);
+                    Ok(())
+                }
+            }
+
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            let mut checkpoints = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let object = ObjectId(9);
+            sandbox
+                .register_object(object, RevisionId(1), b"saved")
+                .unwrap();
+            let id = add_checkpoint(
+                &mut sandbox,
+                &mut checkpoints,
+                &mut activity,
+                &[object],
+                false,
+                1,
+            );
+            sandbox
+                .update_object(object, RevisionId(2), b"current")
+                .unwrap();
+            let provenance = Provenance::Delegated {
+                requested_by: USER,
+                originating_intent: IntentId(4),
+                delegated_authority: AuthorityRef(7),
+            };
+            let plan = prepare_restore_plan(
+                RestorePlanRequest {
+                    id: RestorePlanId(5),
+                    checkpoint: checkpoints.get(id).unwrap(),
+                    actor: AGENT,
+                    provenance,
+                    context: CONTEXT,
+                    created_at: time(2),
+                    mode: RestoreMode::InPlace,
+                    selected_objects: &[object],
+                    current: &[CurrentObjectRevision::new(object, RevisionId(2))],
+                    correlation: CorrelationId(77),
+                },
+                &mut activity,
+            )
+            .unwrap();
+            let preview = plan.plan_event_id();
+            let policy = Review(core::cell::Cell::new(None));
+            let outcome = execute_restore(
+                plan.confirm(USER, true).unwrap(),
+                time(3),
+                &policy,
+                &mut checkpoints,
+                &mut sandbox,
+                &mut activity,
+            )
+            .unwrap();
+            assert_eq!(policy.0.get(), Some(USER));
+            assert_eq!(outcome.result(), EventResult::Succeeded);
+            assert_eq!(sandbox.object_bytes(object), Some(b"saved".as_slice()));
+
+            let recovery = checkpoints
+                .get(outcome.recovery_checkpoint().unwrap())
+                .unwrap();
+            assert_eq!(recovery.actor(), AGENT);
+            assert_eq!(recovery.provenance(), provenance);
+            assert_eq!(
+                recovery.object(object).unwrap().revision_id(),
+                RevisionId(2)
+            );
+            let applied = activity.get(outcome.event_id()).unwrap();
+            for event in [activity.get(preview).unwrap(), applied] {
+                assert_eq!(event.actor(), AGENT);
+                assert_eq!(event.provenance(), provenance);
+                assert_eq!(event.correlation_id(), Some(CorrelationId(77)));
+            }
+            assert_eq!(applied.causal_parent(), Some(CausalParent(preview)));
+            assert_eq!(applied.checkpoint_before(), Some(recovery.id()));
+            assert!(applied
+                .metadata()
+                .filter(|entry| entry.key() == MetadataKey::ConfirmedByActor)
+                .map(|entry| entry.value())
+                .eq([MetadataValue::ActorReference(USER.id())]));
+        }
     }
 }
