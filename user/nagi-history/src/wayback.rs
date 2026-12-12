@@ -3057,6 +3057,54 @@ pub mod sandbox {
         }
 
         #[test]
+        fn sandbox_diff_checks_both_revisions_before_reporting_content_changes() {
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            let object = ObjectId(13);
+            let saved = RevisionId(1);
+            let live = RevisionId(2);
+            let bytes = "凪".as_bytes();
+            sandbox.register_object(object, saved, bytes).unwrap();
+            let snapshot = sandbox
+                .capture(
+                    CheckpointScope::Document,
+                    &[CheckpointObject::new(object, saved)],
+                )
+                .unwrap();
+            sandbox.update_object(object, live, bytes).unwrap();
+            assert_eq!(
+                sandbox.compare(snapshot, object, Some(live), saved),
+                Ok(DiffSummary::Unchanged)
+            );
+            for stale in [None, Some(saved)] {
+                assert_eq!(
+                    sandbox.compare(snapshot, object, stale, saved),
+                    Err(DiffError::BackendFailure)
+                );
+            }
+            for (reference, id, target) in [
+                (SnapshotBackendRef(99), object, saved),
+                (snapshot, ObjectId(14), saved),
+                (snapshot, object, live),
+            ] {
+                assert_eq!(
+                    sandbox.compare(reference, id, Some(live), target),
+                    Err(DiffError::MissingRevision)
+                );
+            }
+
+            // Simulate deletion after capture while retaining the snapshot.
+            sandbox.objects.fill(None);
+            assert_eq!(
+                sandbox.compare(snapshot, object, Some(live), saved),
+                Err(DiffError::BackendFailure)
+            );
+            assert_eq!(
+                sandbox.compare(snapshot, object, None, saved),
+                Ok(DiffSummary::MissingCurrent { target_bytes: 3 })
+            );
+        }
+
+        #[test]
         fn sandbox_diff_provider_is_permission_gated_and_returns_summary_only() {
             struct AllowDiff;
             impl DiffAccessPolicy for AllowDiff {
