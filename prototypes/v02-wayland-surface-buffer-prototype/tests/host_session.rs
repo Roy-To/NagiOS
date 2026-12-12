@@ -83,6 +83,7 @@ struct Host {
     ack: Option<(WlSurface, Serial)>,
     pong: Option<ShellClient>,
     destroyed: Option<WlSurface>,
+    disconnected_toplevels: Vec<WlSurface>,
 }
 
 #[path = "host_session/rotated_damage.rs"]
@@ -168,10 +169,13 @@ impl XdgShellHandler for Host {
         }
     }
     fn toplevel_destroyed(&mut self, window: ToplevelSurface) {
-        assert!(self
-            .destroyed
-            .replace(window.wl_surface().clone())
-            .is_none());
+        let surface = window.wl_surface().clone();
+        if surface.client().is_none() {
+            // One disconnect can retire every toplevel of this client at once.
+            self.disconnected_toplevels.push(surface);
+        } else {
+            assert!(self.destroyed.replace(surface).is_none());
+        }
     }
     fn new_popup(&mut self, _: PopupSurface, _: PositionerState) {
         unreachable!()
@@ -253,6 +257,42 @@ impl SeatHandler for Host {
         set_data_device_focus(&self.display, seat, focused.and_then(Resource::client));
     }
 }
+
+#[test]
+fn disconnect_destroys_all_mapped_toplevels_without_client_requests() {
+    use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+
+    let mut session = connect();
+    let first = session.open();
+    let a = session.map(&first);
+    let second = session.open();
+    let b = session.map(&second);
+    let client = first.target.client().unwrap();
+    let buffers = [a, b].map(|buffer| {
+        client
+            .object_from_protocol_id::<WlBuffer>(&session.host.display, buffer.id().protocol_id())
+            .unwrap()
+    });
+    assert!(buffers.iter().all(Resource::is_alive));
+    assert_eq!(session.host.shell.toplevel_surfaces().len(), 2);
+    assert!(first.target.is_alive() && second.target.is_alive());
+
+    // Close the private client socket without sending any destroy requests.
+    // Only dispatch the server now, as no client remains to read events.
+    drop((session.connection, session.queue, session.app));
+    session.display.dispatch_clients(&mut session.host).unwrap();
+    assert!(session.host.shell.toplevel_surfaces().is_empty());
+    assert!(!first.target.is_alive() && !second.target.is_alive());
+    assert!(buffers.iter().all(|buffer| !buffer.is_alive()));
+    assert!(session.host.destroyed.is_none());
+    let retired = std::mem::take(&mut session.host.disconnected_toplevels);
+    assert_eq!(retired.len(), 2);
+    assert!(retired.contains(&first.target));
+    assert!(retired.contains(&second.target));
+    session.display.dispatch_clients(&mut session.host).unwrap();
+    assert!(session.host.disconnected_toplevels.is_empty());
+}
+
 impl OutputHandler for Host {}
 delegate_output!(Host);
 delegate_seat!(Host);
@@ -994,6 +1034,7 @@ fn connect() -> Session {
         ack: None,
         pong: None,
         destroyed: None,
+        disconnected_toplevels: Vec::new(),
     };
     let mut seat = host.seats.new_wl_seat(&dh, "synthetic");
     let keyboard = add_keyboard(&mut seat);
