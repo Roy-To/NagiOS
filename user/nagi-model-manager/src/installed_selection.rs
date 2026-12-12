@@ -1874,6 +1874,38 @@ mod tests {
             assert_eq!(service.backend().inner.unload_count, 2);
         }
         #[test]
+        fn a_warm_model_rejects_foreign_locked_and_external_requests() {
+            use nagi_model::AppId;
+
+            // Claiming the assistant's app ID does not make a request OS-owned.
+            for (live, locked, caller) in [
+                (2, false, None),
+                (1, true, None),
+                (1, false, Some(AppId::from_identifier(b"org.nagi.bar"))),
+                (1, false, Some(AppId::from_identifier(b"org.nagi.albert"))),
+            ] {
+                let (mut service, state, cap, id) = setup();
+                selected(&mut service, &cap, &id);
+                service
+                    .generate(1, &1, &generation(&cap, 1), &NeverCancel)
+                    .unwrap();
+
+                state.epoch.set(2);
+                state.locked.set(locked);
+                let mut request = generation(&cap, 2);
+                request.caller = caller;
+                assert_eq!(
+                    service.generate(2, &live, &request, &NeverCancel).err(),
+                    Some(InstalledSelectionError::Owner(ReceiptError::Denied)),
+                    "live={live}, locked={locked}, caller={caller:?}"
+                );
+                assert_eq!(service.backend().inner.infer_count, 1);
+                assert_eq!(service.backend().inner.unload_count, 1);
+                assert_eq!(service.backend().live.get(), 0);
+                assert!(service.model_id().is_none());
+            }
+        }
+        #[test]
         fn old_epoch_receipt_and_live_session_fail_without_inference() {
             for mode in 0..4 {
                 let (mut service, state, cap, id) = setup();
