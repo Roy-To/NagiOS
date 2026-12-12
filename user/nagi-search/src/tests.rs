@@ -287,6 +287,30 @@ fn existing_stable_object_id_survives_rename_and_file_store_restart() {
 }
 
 #[test]
+fn host_failed_rename_cleans_up_and_retries_the_configured_path() {
+    let directory = host_test_path();
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("index.snapshot");
+    let mut backend = HostFileBackend::new(&path);
+    assert_eq!(backend.path(), path);
+
+    // A directory at the destination lets the temporary write finish but blocks rename.
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(backend.write_snapshot(b"rejected"), Err(BackendError::Io));
+    assert!(path.is_dir());
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+    assert_eq!(backend.path(), path);
+
+    std::fs::remove_dir(&path).unwrap();
+    assert_eq!(backend.load_snapshot(), Ok(None));
+    backend.write_snapshot(b"retry").unwrap();
+    let mut reopened = HostFileBackend::new(&path);
+    assert_eq!(reopened.load_snapshot(), Ok(Some(b"retry".to_vec())));
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(directory).unwrap();
+}
+
+#[test]
 fn host_restart_persists_relations_workspace_membership_and_metadata_fields() {
     let path = host_test_path();
     {
