@@ -2759,6 +2759,59 @@ fn store_interruption_and_corruption_fail_closed_without_partial_insert() {
 }
 
 #[test]
+fn enqueue_rejections_report_only_the_rejected_request_immediately() {
+    let harness = harness(SchedulerConfig::new(1, 1, 1).unwrap());
+    let caller = caller("user.alice");
+    let queued = enqueue(&harness, &caller, &handler_ref("already-queued"));
+
+    for (now, handler, constraints, error, code, reason) in [
+        (
+            TimestampMillis(10),
+            handler_ref("expired"),
+            JobConstraints::default().with_deadline(TimestampMillis(10)),
+            SchedulerError::DeadlineAlreadyPassed,
+            JobEventCode::EnqueueRejected,
+            JobEventReason::DeadlineExceeded,
+        ),
+        (
+            TimestampMillis(20),
+            handler_ref("no-room"),
+            JobConstraints::default(),
+            SchedulerError::QueueFull,
+            JobEventCode::QueueSaturated,
+            JobEventReason::QueueCapacity,
+        ),
+    ] {
+        harness.clock.set(now).unwrap();
+        let request = JobRequest::new(handler.clone())
+            .with_constraints(constraints)
+            .with_correlation_ref(OpaqueRef::new("request-correlation").unwrap());
+        let count = harness.events.snapshot().len();
+        assert_eq!(
+            harness.scheduler.enqueue(&caller, request).unwrap_err(),
+            error
+        );
+
+        let events = harness.events.snapshot();
+        assert_eq!(events.len(), count + 1);
+        let event = &events[count];
+        assert_eq!(event.schema_version(), JOB_EVENT_SCHEMA_VERSION);
+        assert_eq!(event.timestamp(), now);
+        assert_eq!(event.code(), code);
+        assert_eq!(event.reason(), Some(reason));
+        assert_eq!(event.handler(), Some(&handler));
+        assert_eq!(event.job_id(), None);
+        assert_eq!(event.attempt(), None);
+        assert_eq!(event.progress(), None);
+        assert_eq!(
+            serde_json::to_value(event).unwrap().get("correlation"),
+            Some(&serde_json::Value::Null)
+        );
+    }
+    assert_eq!(harness.store.list().unwrap(), [queued.record]);
+}
+
+#[test]
 fn deadlines_and_invalid_bounds_fail_before_handler_start() {
     let harness = harness(SchedulerConfig::default());
     let caller = caller("user.alice");
