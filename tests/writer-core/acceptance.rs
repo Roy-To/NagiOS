@@ -824,6 +824,85 @@ fn h03_platform_identity_compatibility_fixture() {
     assert_eq!(CONTRACT_VERSION, 1);
 }
 #[test]
+fn h11_search_uses_committed_content_across_review_decisions() {
+    struct SearchAccess(Result<(), Error>);
+    impl PermissionBoundary for SearchAccess {
+        fn authorize(&self, _: Actor, _: DocumentId, access: Access) -> Result<(), Error> {
+            assert_eq!(access, Access::Read);
+            self.0.clone()
+        }
+    }
+
+    let mut writer = engine();
+    paragraph(&mut writer, 3, "旧稿");
+    paragraph(&mut writer, 4, "削除予定");
+    let title = writer.document().metadata.title.clone();
+    let change = ObjectId(5);
+    edit(
+        &mut writer,
+        Operation::Suggest {
+            id: change,
+            operations: vec![
+                Operation::SetMetadata(Metadata {
+                    title: "新版".into(),
+                    language: "ja".into(),
+                }),
+                Operation::ReplaceText {
+                    object: ObjectId(3),
+                    range: 0..3,
+                    text: "新".into(),
+                },
+                Operation::DeleteObject {
+                    object: ObjectId(4),
+                },
+                Operation::InsertBlock {
+                    section: ObjectId(2),
+                    index: 0,
+                    block: Block::new(
+                        ObjectId(6),
+                        BlockKind::Heading {
+                            level: 1,
+                            text: "要点".into(),
+                        },
+                    ),
+                },
+            ],
+        },
+    );
+    let check = |doc: &Document, expected: &[(u64, &str)]| {
+        let items = index_items(doc, actor(), &SearchAccess(Ok(()))).unwrap();
+        assert_eq!(items.len(), expected.len());
+        for (item, &(id, text)) in items.iter().zip(expected) {
+            assert_eq!(item.document, doc.id);
+            assert_eq!(item.revision, doc.revision);
+            assert_eq!(item.object, ObjectId(id));
+            assert_eq!(item.text, text);
+        }
+        // A previous successful read cannot bypass a provider failure.
+        assert_eq!(
+            index_items(doc, actor(), &SearchAccess(Err(Error::Unavailable))),
+            Err(Error::Unavailable)
+        );
+    };
+    let old = [(1, title.as_str()), (3, "旧稿"), (4, "削除予定")];
+    let new = [(1, "新版"), (6, "要点"), (3, "新稿")];
+    let pending = writer.document().clone();
+    check(&pending, &old);
+    let preview = writer.preview_suggestion(change).unwrap();
+    assert_eq!(preview.metadata.title, "新版");
+    check(writer.document(), &old);
+    let mut rejected = Engine::open(pending.clone(), Limits::default()).unwrap();
+    edit(&mut rejected, Operation::Reject { change });
+    check(rejected.document(), &old);
+    edit(&mut writer, Operation::Accept { change });
+    check(writer.document(), &new);
+    // The decisions can share a revision number in separate history windows.
+    assert_eq!(writer.document().revision, rejected.document().revision);
+    check(rejected.document(), &old);
+    check(&pending, &old);
+}
+
+#[test]
 fn h08_fenced_code_and_literal_punctuation_roundtrip() {
     let mut e = engine();
     paragraph(&mut e, 3, "# literal\n- no list\n[link](x) \\ end");
