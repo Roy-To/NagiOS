@@ -650,6 +650,51 @@ fn h09_export_table_and_reference_reports_loss_before_write() {
     );
 }
 #[test]
+fn h09_text_exports_report_each_lost_section_boundary_once() {
+    let mut e = engine();
+    paragraph(&mut e, 3, "前半");
+    for (index, id, title) in [(1, 4, ""), (2, 5, ""), (3, 6, "付録")] {
+        edit(
+            &mut e,
+            Operation::InsertSection {
+                id: ObjectId(id),
+                index,
+                title: title.into(),
+            },
+        );
+    }
+    edit(
+        &mut e,
+        Operation::InsertBlock {
+            section: ObjectId(5),
+            index: 0,
+            block: Block::new(ObjectId(7), BlockKind::Paragraph("後半".into())),
+        },
+    );
+    for format in [Format::PlainText, Format::Markdown] {
+        let output = export(format, e.document(), Limits::default()).unwrap();
+        assert_eq!(output.text, "前半\n\n後半\n\n付録");
+        let warnings: Vec<_> = output
+            .warnings
+            .iter()
+            .map(|w| (&w.kind, w.object))
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                (&WarningKind::NativeMetadata, None),
+                (&WarningKind::StructuralLoss, Some(ObjectId(4))),
+                (&WarningKind::StructuralLoss, Some(ObjectId(5))),
+                (&WarningKind::StructuralLoss, Some(ObjectId(6))),
+            ]
+        );
+        let imported = import_text(format, &output.text);
+        assert_eq!(imported.document.sections.len(), 1);
+        assert_eq!(imported.document.sections[0].blocks.len(), 3);
+    }
+}
+
+#[test]
 fn h10_unicode_byte_boundaries_and_overflow_ranges_do_not_panic() {
     let mut e = engine();
     paragraph(&mut e, 3, "日本🌊e\u{301}");
