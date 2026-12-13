@@ -956,9 +956,21 @@ pub(super) fn run_release_login(
     let mut lifecycle = new_lifecycle();
     let mut lifecycle_ready = false;
     loop {
+        let mut identity_failed = false;
         let input = console
-            .read_unlock(&mut unlock, || boot.poll_task24_required_identity_exit())
-            .map_err(|_| BackendError::Unavailable)?;
+            .read_unlock(&mut unlock, || {
+                let result = boot.poll_task24_required_identity_exit();
+                identity_failed = !matches!(result, Ok(false));
+                result
+            })
+            .map_err(|_| {
+                if identity_failed {
+                    super::log_pid1_stderr(format_args!("NAGI_DIAG_READ_UNLOCK_IDENTITY_FAILED"));
+                } else {
+                    super::log_pid1_stderr(format_args!("NAGI_DIAG_READ_UNLOCK_INPUT_FAILED"));
+                }
+                BackendError::Unavailable
+            })?;
         match boot.poll_task24_required_identity_exit() {
             Ok(false) => {}
             Ok(true) => {
@@ -1071,6 +1083,11 @@ pub(super) fn run_release_login(
                 // safe display state is confirmed.
                 let mut display_cleared =
                     super::linux_release_desktop::clear_surface_view(&mut console).is_ok();
+                if desktop.is_ok() {
+                    super::log_pid1_stderr(format_args!("NAGI_DIAG_DESKTOP_USER_LOGOUT"));
+                } else {
+                    super::log_pid1_stderr(format_args!("NAGI_DIAG_DESKTOP_ERR"));
+                }
                 let _ = lifecycle.shutdown_with_launch_lease(revoke_login_record, |lease, _| {
                     owners.retire(lease)
                 });
@@ -1106,6 +1123,7 @@ pub(super) fn run_release_login(
                         .finish_release_session(attached.lease, end)
                         .is_ok()
                 {
+                    super::log_pid1_stderr(format_args!("NAGI_DIAG_SESSION_FINISHED"));
                     if desktop.is_ok() {
                         if storage.end_session_for_release_unlock().is_ok() {
                             let (next_request, next_key) = new_release_unlock_request()?;
@@ -1125,9 +1143,11 @@ pub(super) fn run_release_login(
                                     .login_failures()
                                     .map_err(|_| BackendError::Unavailable)?,
                             );
+                            super::log_pid1_stderr(format_args!("NAGI_DIAG_PRESENT_UNLOCK_BEGIN"));
                             console
                                 .present_unlock(&unlock)
                                 .map_err(|_| BackendError::Unavailable)?;
+                            super::log_pid1_stderr(format_args!("NAGI_DIAG_PRESENT_UNLOCK_OK"));
                             continue;
                         }
                     } else if storage.end().is_ok() {
