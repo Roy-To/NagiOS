@@ -2387,14 +2387,20 @@ fn restored_and_migrated_group_quota_counts_unique_keys_and_ignores_missing_keys
     }
 }
 
-fn grouped_allocation_fixture(grouping: SnapshotGrouping) -> NotificationSnapshot<String> {
-    snapshot_fixture(128, grouping, NOTIFICATION_STORE_SCHEMA_VERSION)
+fn grouped_allocation_fixtures() -> [NotificationSnapshot<String>; 2] {
+    use std::sync::LazyLock;
+
+    // Share only the immutable inputs. Each test owns its copies before tracking starts.
+    static FIXTURES: LazyLock<[NotificationSnapshot<String>; 2]> = LazyLock::new(|| {
+        [SnapshotGrouping::Unique, SnapshotGrouping::None]
+            .map(|grouping| snapshot_fixture(128, grouping, NOTIFICATION_STORE_SCHEMA_VERSION))
+    });
+    FIXTURES.clone()
 }
 
 #[test]
 fn item_quota_rejects_before_group_workspace_allocation() {
-    let grouped = grouped_allocation_fixture(SnapshotGrouping::Unique);
-    let without_groups = grouped_allocation_fixture(SnapshotGrouping::None);
+    let [grouped, without_groups] = grouped_allocation_fixtures();
     let quota = StoreQuota {
         max_notifications_per_profile: 127,
         max_groups_per_profile: 128,
@@ -2411,8 +2417,7 @@ fn item_quota_rejects_before_group_workspace_allocation() {
 
 #[test]
 fn profile_byte_quota_rejects_before_group_workspace_allocation() {
-    let grouped = grouped_allocation_fixture(SnapshotGrouping::Unique);
-    let without_groups = grouped_allocation_fixture(SnapshotGrouping::None);
+    let [grouped, without_groups] = grouped_allocation_fixtures();
     let byte_limit = without_groups.estimated_bytes() - 1;
     assert!(grouped.estimated_bytes() > byte_limit);
 
