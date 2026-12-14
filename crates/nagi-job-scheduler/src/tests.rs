@@ -389,6 +389,17 @@ struct Harness {
     events: Arc<BoundedJobEventRecorder>,
 }
 
+impl Harness {
+    fn event_codes_for(&self, id: &JobId) -> Vec<JobEventCode> {
+        self.events
+            .snapshot()
+            .into_iter()
+            .filter(|event| event.job_id() == Some(id))
+            .map(|event| event.code())
+            .collect()
+    }
+}
+
 fn harness(config: SchedulerConfig) -> Harness {
     let events = Arc::new(BoundedJobEventRecorder::new(32));
     harness_with_diagnostics(config, events.clone(), events)
@@ -2107,15 +2118,8 @@ fn missing_handler_diagnostic_can_reenter_dispatch_after_dispatch_lock_release()
         failed.state(),
         &JobState::Failed(JobFailureCode::MissingHandler)
     );
-    let job_events = harness
-        .events
-        .snapshot()
-        .into_iter()
-        .filter(|event| event.job_id() == Some(queued.record.id()))
-        .map(|event| event.code())
-        .collect::<Vec<_>>();
     assert_eq!(
-        job_events,
+        harness.event_codes_for(queued.record.id()),
         vec![JobEventCode::EnqueueAccepted, JobEventCode::HandlerMissing]
     );
 }
@@ -2150,15 +2154,8 @@ fn timeout_diagnostic_can_reenter_dispatch_after_dispatch_lock_release() {
     let timed_out = harness.store.get(queued.record.id()).unwrap().unwrap();
     assert_eq!(timed_out.state(), &JobState::TimedOut);
     assert_eq!(provider.call_count(), 0);
-    let job_events = harness
-        .events
-        .snapshot()
-        .into_iter()
-        .filter(|event| event.job_id() == Some(queued.record.id()))
-        .map(|event| event.code())
-        .collect::<Vec<_>>();
     assert_eq!(
-        job_events,
+        harness.event_codes_for(queued.record.id()),
         vec![JobEventCode::EnqueueAccepted, JobEventCode::TimedOut]
     );
 }
@@ -2215,15 +2212,8 @@ fn timeout_recovery_fences_a_claim_selected_by_the_same_dispatch() {
             .state(),
         &JobState::RecoveryRequired(JobFailureCode::Permanent)
     );
-    let selected_events = harness
-        .events
-        .snapshot()
-        .into_iter()
-        .filter(|event| event.job_id() == Some(selected.record.id()))
-        .map(|event| event.code())
-        .collect::<Vec<_>>();
     assert_eq!(
-        selected_events,
+        harness.event_codes_for(selected.record.id()),
         vec![
             JobEventCode::EnqueueAccepted,
             JobEventCode::RecoveryRequired
@@ -2265,15 +2255,8 @@ fn cancellation_during_started_diagnostic_fences_claim_before_provider() {
     assert!(!harness
         .scheduler
         .has_active_control_for_test(queued.record.id()));
-    let selected_events = harness
-        .events
-        .snapshot()
-        .into_iter()
-        .filter(|event| event.job_id() == Some(queued.record.id()))
-        .map(|event| event.code())
-        .collect::<Vec<_>>();
     assert_eq!(
-        selected_events,
+        harness.event_codes_for(queued.record.id()),
         vec![
             JobEventCode::EnqueueAccepted,
             JobEventCode::Started,
@@ -2471,15 +2454,8 @@ fn recovered_diagnostic_can_reenter_startup_recovery_after_lock_release() {
         &JobState::RecoveryRequired(JobFailureCode::Permanent)
     );
     assert_eq!(provider.call_count(), 0);
-    let job_events = harness
-        .events
-        .snapshot()
-        .into_iter()
-        .filter(|event| event.job_id() == Some(queued.record.id()))
-        .map(|event| event.code())
-        .collect::<Vec<_>>();
     assert_eq!(
-        job_events,
+        harness.event_codes_for(queued.record.id()),
         vec![
             JobEventCode::EnqueueAccepted,
             JobEventCode::RecoveryRequired
@@ -2599,13 +2575,7 @@ fn progress_diagnostic_waits_behind_started_in_the_shared_fifo() {
         "progress overtook its Started event: {observed:?}"
     );
     assert_eq!(
-        harness
-            .events
-            .snapshot()
-            .into_iter()
-            .filter(|event| event.job_id() == Some(enqueued.record.id()))
-            .map(|event| event.code())
-            .collect::<Vec<_>>(),
+        harness.event_codes_for(enqueued.record.id()),
         vec![
             JobEventCode::EnqueueAccepted,
             JobEventCode::Started,
