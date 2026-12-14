@@ -50,6 +50,9 @@ use wayland_client::{
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
+#[path = "host_session/pending.rs"]
+mod pending;
+
 #[derive(Default)]
 struct Peer(CompositorClientState);
 impl ClientData for Peer {}
@@ -75,12 +78,19 @@ impl Host {
     }
 }
 
+#[path = "host_session/pool_growth.rs"]
+mod pool_growth;
+
 impl ShmHandler for Host {
     fn shm_state(&self) -> &ShmState {
         &self.shm
     }
 }
 delegate_shm!(Host);
+
+#[path = "host_session/early_buffer_destroy.rs"]
+mod early_buffer_destroy;
+
 impl BufferHandler for Host {
     fn buffer_destroyed(
         &mut self,
@@ -156,6 +166,9 @@ struct WindowEvents {
     closed: bool,
     releases: Vec<wayland_client::backend::ObjectId>,
 }
+
+#[path = "host_session/opaque_region.rs"]
+mod opaque_region;
 
 #[derive(Debug, PartialEq)]
 enum KeyboardFocus {
@@ -364,6 +377,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
 }
 
 delegate_noop!(App: ignore wl_shm::WlShm);
+
+#[path = "host_session/shm_formats.rs"]
+mod shm_formats;
+
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
 impl Dispatch<wl_buffer::WlBuffer, usize> for App {
     fn event(
@@ -563,6 +580,18 @@ impl Session {
     fn map_pixels(
         &mut self,
         window: &Window,
+        size: (i32, i32),
+        pixels: [u32; 4],
+    ) -> wl_buffer::WlBuffer {
+        let buffer = self.attach_pixels(window, size, pixels);
+        window.surface.commit();
+        self.exchange();
+        buffer
+    }
+
+    fn attach_pixels(
+        &self,
+        window: &Window,
         (width, height): (i32, i32),
         pixels: [u32; 4],
     ) -> wl_buffer::WlBuffer {
@@ -592,8 +621,6 @@ impl Session {
         pool.destroy();
         surface.attach(Some(&buffer), 0, 0);
         surface.damage(0, 0, width, height);
-        surface.commit();
-        self.exchange();
         buffer
     }
 
@@ -658,6 +685,57 @@ impl Session {
         assert_eq!(self.app.windows[index].releases, [buffer.id()]);
         buffer.destroy();
         self.exchange();
+    }
+}
+
+#[test]
+fn padded_shm_rows_respect_offset_and_the_advertised_alpha_format() {
+    let mut session = connect();
+    for (format, alpha) in [
+        (wl_shm::Format::Argb8888, [0x40, 0x80, 0xc0, 0xff]),
+        (wl_shm::Format::Xrgb8888, [0xff; 4]),
+    ] {
+        let window = session.open();
+        let owner = SurfaceOwnerBinding::new("session-host-fixture", 41, 7, 3, 5).unwrap();
+        let slot = attach_to_wl_surface(&window.target, owner.clone(), 2, 2).unwrap();
+        let hook = register_wl_surface_commit_hook::<Host, _>(&window.target, owner, |result| {
+            assert_eq!(result.unwrap(), SurfaceCommitOutcome::Imported);
+        })
+        .unwrap();
+
+        // One prefix word and one padding word per row, all outside the image.
+        let words = [
+            0xdeadbeefu32,
+            0x40112233,
+            0x80445566,
+            0xdeadbeef,
+            0xc0778899,
+            0xffaabbcc,
+            0xdeadbeef,
+        ];
+        let mut file = tempfile::tempfile().unwrap();
+        let bytes = words.map(u32::to_ne_bytes);
+        file.write_all(bytes.as_flattened()).unwrap();
+        let q = session.queue.handle();
+        let shm = session.app.shm.as_ref().unwrap();
+        let pool = shm.create_pool(file.as_fd(), bytes.as_flattened().len() as i32, &q, ());
+        let buffer = pool.create_buffer(4, 2, 2, 12, format, &q, window.index);
+        pool.destroy();
+        window.surface.attach(Some(&buffer), 0, 0);
+        window.surface.damage(0, 0, 2, 2);
+        window.surface.commit();
+        session.exchange();
+
+        assert_eq!(
+            &*slot.lock().unwrap().front_buffer().unwrap().pixels,
+            &[
+                0x11, 0x22, 0x33, alpha[0], 0x44, 0x55, 0x66, alpha[1], 0x77, 0x88, 0x99, alpha[2],
+                0xaa, 0xbb, 0xcc, alpha[3],
+            ],
+            "{format:?}"
+        );
+        remove_post_commit_hook(&window.target, hook);
+        session.destroy(window, buffer);
     }
 }
 
@@ -901,6 +979,47 @@ fn two_windows_switch_focus_and_close_independently() {
     session.close_and_detach(&second);
     session.destroy(second, second_buffer);
     assert!(session.host.shell.toplevel_surfaces().is_empty());
+}
+
+#[test]
+fn a_released_shm_buffer_can_be_reattached_after_its_pool_is_destroyed() {
+    let mut session = connect();
+    let window = session.open();
+    let target = &window.target;
+    let owner = SurfaceOwnerBinding::new("session-host-fixture", 41, 7, 3, 5).unwrap();
+    let slot = attach_to_wl_surface(target, owner.clone(), 2, 2).unwrap();
+    let hook = register_wl_surface_commit_hook::<Host, _>(target, owner, |result| {
+        assert_eq!(result.unwrap(), SurfaceCommitOutcome::Imported);
+    })
+    .unwrap();
+
+    // map_pixels destroys each pool after creating its buffer.
+    let first = session.map(&window);
+    let original = slot.lock().unwrap().front_buffer().unwrap().clone();
+    let second = session.map_pixels(&window, (2, 2), [0xff123456; 4]);
+    assert_eq!(session.app.windows[window.index].releases, [first.id()]);
+
+    // Reuse the same client object only after its release.
+    window.surface.attach(Some(&first), 0, 0);
+    window.surface.damage(0, 0, 2, 2);
+    window.surface.commit();
+    session.exchange();
+    let releases = &mut session.app.windows[window.index].releases;
+    assert_eq!(*releases, [first.id(), second.id()]);
+    releases.clear();
+    second.destroy();
+    {
+        let slot = slot.lock().unwrap();
+        let front = slot.front_buffer().unwrap();
+        let back = slot.back_buffer().unwrap();
+        assert_eq!((front.frame_id, back.frame_id), (3, 2));
+        assert_eq!(front.pixels, original.pixels);
+        assert_eq!(&*back.pixels, &[0x12, 0x34, 0x56, 255].repeat(4));
+    }
+
+    remove_post_commit_hook(target, hook);
+    // The second use of the first buffer also requires exactly one release.
+    session.destroy(window, first);
 }
 
 #[test]
