@@ -4037,6 +4037,47 @@ mod tests {
         );
         recover(&scope, 4107, operation).unwrap();
         assert_eq!(store_open_attempts.get(), 1);
+
+        // A newer reservation or an unfinished launch must also fence the
+        // otherwise matching committed Live receipt from this boot.
+        let assert_fenced = || {
+            let Err(BootIdentityRecoveryError::LiveEffect(error)) =
+                recover(&scope, 4107, operation)
+            else {
+                panic!("release recovery accepted a superseded Live receipt");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert_eq!(store_open_attempts.get(), 1);
+        };
+        let reservation = journal.reserve_next_generation().unwrap();
+        assert_fenced();
+
+        let mut next_scope = scope_snapshot(reservation.launch_generation().get());
+        next_scope.catalog_generation = nonzero(2);
+        next_scope.binding_digest = next_scope.canonical_digest();
+        let transition = journal.transition_reserved_launch(
+            reservation,
+            next_scope.catalog_generation,
+            next_scope.binding_digest,
+            next_scope,
+            |stage| {
+                stage(4108)?;
+                Err(io::Error::other(
+                    "fixture stops before completing the launch",
+                ))
+            },
+        );
+        assert!(matches!(transition, Err(C3SlotJournalError::Unknown)));
+        let scan = super::scan_journal(&journal.path, SERVICE_ID, None).unwrap();
+        assert!(scan.reservation.is_none());
+        assert_eq!(scan.current.unwrap().row.operation_id, operation.get());
+        assert_eq!(
+            scan.pending
+                .and_then(|intent| intent.row.launch_evidence)
+                .map(|evidence| evidence.process_id()),
+            Some(4108)
+        );
+        assert_fenced();
     }
 
     #[cfg(all(
