@@ -167,7 +167,10 @@ pub(super) fn run(
                     _ => fence_app_cleanup(console, false, (children, ())),
                 }
                 check_desktop_liveness(boot, &mut login_live, "after_app")?;
-                render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?;
+                render_desktop_if_login_live(console, &desktop, &model, &mut login_live)
+                    .inspect_err(|_| {
+                        super::log_pid1_stderr(format_args!("NAGI_DIAG_AFTER_APP_RENDER_FAILED"));
+                    })?;
             }
         }
     }
@@ -837,6 +840,7 @@ fn launch(
         display_cleared = clear_surface_view(console).is_ok();
     }
     if !display_cleared {
+        super::log_pid1_stderr(format_args!("NAGI_DIAG_APP_FINAL_CLEAR_FAILED"));
         return Err(AppLaunchError::DisplayUnavailable);
     }
     retired?;
