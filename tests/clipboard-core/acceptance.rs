@@ -747,6 +747,47 @@ fn restricted_representation_is_neither_listed_nor_readable() {
 }
 
 #[test]
+fn paste_rechecks_format_permission_even_when_the_generation_is_unchanged() {
+    let revoked = std::cell::Cell::new(false);
+    let authorize = |request: &AuthorizationRequest<'_>| {
+        if let ClipboardOperation::ReadRepresentation { media_type } = request.operation {
+            if revoked.get() && media_type.as_str() == "text/plain" {
+                return AuthorizationDecision::Deny;
+            }
+        }
+        AuthorizationDecision::Allow
+    };
+    let mut clipboard = InMemoryClipboard::new(authorize, ClipboardLimits::DEFAULT).unwrap();
+    clipboard
+        .write(
+            &notes(),
+            WriteRequest::replace(ClipboardContent::new(vec![rich_item()])),
+        )
+        .unwrap();
+    let offer = clipboard.formats(&files(), V1).unwrap();
+    let plain = media("text/plain");
+    assert!(offer.items[0]
+        .formats
+        .iter()
+        .any(|format| format.media_type == plain));
+    let paste = ReadRequest::new(0, plain).at_generation(offer.generation);
+
+    revoked.set(true);
+    assert_eq!(
+        clipboard.read(&files(), paste.clone()),
+        Err(ClipboardError::Denied)
+    );
+    let html = ReadRequest::new(0, media("text/html")).at_generation(offer.generation);
+    assert_eq!(
+        text_of(&clipboard.read(&files(), html).unwrap()),
+        "<b>hi</b>"
+    );
+
+    revoked.set(false);
+    assert_eq!(text_of(&clipboard.read(&files(), paste).unwrap()), "hi");
+}
+
+#[test]
 fn claimed_origin_is_preserved_but_never_grants_authority() {
     let log: Log = Rc::default();
     let mut clipboard = InMemoryClipboard::new(
