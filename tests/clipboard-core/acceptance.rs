@@ -1151,6 +1151,42 @@ fn diagnostics_sink_failure_never_changes_outcomes() {
         .read(&notes(), ReadRequest::new(0, media("text/plain")))
         .is_ok());
     assert_eq!(clipboard.dropped_diagnostics(), 2);
+    assert_eq!(
+        clipboard.write(
+            &notes(),
+            WriteRequest::replace(ClipboardContent::new(Vec::new())),
+        ),
+        Err(ClipboardError::Invalid(ContentError::NoItems))
+    );
+    assert_eq!(clipboard.dropped_diagnostics(), 3);
+
+    // Replacing the sink resumes reporting without replaying dropped events.
+    let sink = RecordingSink::default();
+    let events = sink.events.clone();
+    let mut clipboard = clipboard.with_diagnostics_sink(Box::new(sink));
+    let result = clipboard
+        .read(&notes(), ReadRequest::new(0, media("text/plain")))
+        .unwrap();
+    assert_eq!(text_of(&result), "x");
+    assert_eq!(result.generation, ClipboardGeneration::new(1));
+    let cleared = clipboard
+        .clear(&notes(), ClearRequest::unconditional())
+        .unwrap();
+    assert_eq!(cleared, ClipboardGeneration::new(2));
+    assert_eq!(
+        events.borrow().as_slice(),
+        [
+            ClipboardEvent {
+                code: ClipboardEventCode::RepresentationRead,
+                generation: result.generation,
+            },
+            ClipboardEvent {
+                code: ClipboardEventCode::Cleared,
+                generation: cleared,
+            },
+        ]
+    );
+    assert_eq!(clipboard.dropped_diagnostics(), 3);
 }
 
 #[test]
