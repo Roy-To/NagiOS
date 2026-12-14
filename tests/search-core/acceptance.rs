@@ -278,6 +278,30 @@ fn stale_duplicate_and_conflicting_revisions_are_rejected() {
 }
 
 #[test]
+fn newer_remove_advances_only_the_tombstone_and_blocks_intermediate_replays() {
+    let mut fx = Fixture::new();
+    fx.core.upsert(FILES, rev(1), record(10, "Plan")).unwrap();
+    fx.core.remove(FILES, ObjectId(10), rev(2), 10).unwrap();
+    let metadata_writes = fx.metadata.writes();
+    let ledger_writes = fx.ledger.writes();
+
+    assert_eq!(
+        fx.core.remove(FILES, ObjectId(10), rev(4), 20),
+        Ok(RemoveOutcome::Removed)
+    );
+    assert_eq!(fx.metadata.writes(), metadata_writes);
+    assert_eq!(fx.ledger.writes(), ledger_writes + 1);
+
+    let mut reopened = fx.reopen().unwrap();
+    assert_eq!(reopened.revision(FILES, ObjectId(10)), Some(rev(4)));
+    assert_eq!(
+        reopened.upsert(FILES, rev(3), record(10, "Revised plan")),
+        Err(SearchCoreError::StaleRevision)
+    );
+    assert!(ids(&search(&reopened, text("plan"))).is_empty());
+}
+
+#[test]
 fn delayed_older_upsert_cannot_resurrect_removed_object() {
     let mut fx = Fixture::new();
     fx.core
