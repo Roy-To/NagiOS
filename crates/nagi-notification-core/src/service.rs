@@ -612,15 +612,11 @@ where
         if snapshot.records().iter().any(|existing| existing.id == id) {
             return Err(NotificationError::DuplicateNotificationId);
         }
-        let now_expired = snapshot
-            .records()
-            .iter()
-            .filter(|existing| existing.expired_at(now))
-            .count();
-        snapshot
-            .records_mut()
-            .retain(|existing| !existing.expired_at(now));
-        snapshot.records_mut().push(record);
+        let records = snapshot.records_mut();
+        let before_expiry = records.len();
+        records.retain(|existing| !existing.expired_at(now));
+        let now_expired = before_expiry - records.len();
+        records.push(record);
         let mut evicted = Vec::new();
         if !self.make_room(&profile, &mut snapshot, &mut evicted)? {
             self.emit(

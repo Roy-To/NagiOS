@@ -808,39 +808,58 @@ fn publish_evicts_expired_items_before_considering_read_or_unread_capacity() {
         max_query_results: 1,
         ..StoreQuota::default()
     };
-    let (mut service, _, clock, store_control, _) = make_service(quota);
-    let expired = publish(
-        &mut service,
-        "A",
-        request(
-            "app.notes",
-            public_text("old"),
-            public_text("body"),
-            Priority::Normal,
-            Some(Timestamp(101)),
-            None,
-            Vec::new(),
-        ),
-    );
+    let (mut service, _, clock, store, _) = make_service(quota);
+    let expired = publish(&mut service, "A", expiry_request(Some(Timestamp(101))));
     clock.set(101);
-    let next = publish(
-        &mut service,
-        "A",
-        request(
-            "app.notes",
-            public_text("new"),
-            public_text("body"),
-            Priority::Normal,
-            None,
-            None,
-            Vec::new(),
-        ),
-    );
-    let snapshot = store_control.snapshot("A").unwrap();
-    let records = snapshot.records();
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].id(), next);
-    assert_ne!(records[0].id(), expired);
+    let next = publish(&mut service, "A", expiry_request(None));
+    let snapshot = store.snapshot("A").unwrap();
+    assert_eq!(snapshot.records().len(), 1);
+    assert_eq!(snapshot.records()[0].id(), next);
+    assert_ne!(next, expired);
+}
+
+fn expiry_request(expires_at: Option<Timestamp>) -> PublishRequest<String> {
+    request(
+        "app.notes",
+        public_text("title"),
+        public_text("body"),
+        Priority::Normal,
+        expires_at,
+        None,
+        Vec::new(),
+    )
+}
+
+#[test]
+fn publish_counts_expiry_and_retention_deadlines_without_evicting_live_records() {
+    let quota = StoreQuota {
+        max_notifications_per_profile: 3,
+        max_query_results: 1,
+        ..StoreQuota::default()
+    };
+    let (mut service, shared, clock, store, diagnostics) = make_service(quota);
+    let deadline = Timestamp(101);
+    publish(&mut service, "A", expiry_request(Some(deadline)));
+    let live = publish(&mut service, "A", expiry_request(None));
+    shared.0.borrow_mut().policy = Ok(PolicyDecision::SuppressWithRetention(deadline));
+    publish(&mut service, "A", expiry_request(None));
+    shared.0.borrow_mut().policy = Ok(PolicyDecision::Permit);
+
+    // Both the explicit expiry and the end of suppression free space before eviction.
+    clock.set(deadline.0);
+    let next = service.publish(&caller("A"), expiry_request(None)).unwrap();
+    assert!(next.evicted.is_empty());
+    let snapshot = store.snapshot("A").unwrap();
+    let ids: Vec<_> = snapshot.records().iter().map(|item| item.id()).collect();
+    assert_eq!(ids, [live, next.id]);
+    let expired_counts: Vec<_> = diagnostics
+        .events
+        .borrow()
+        .iter()
+        .filter(|event| event.code == NotificationEventCode::Expired)
+        .map(|event| event.count)
+        .collect();
+    assert_eq!(expired_counts, [2]);
 }
 
 #[test]
