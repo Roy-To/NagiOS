@@ -477,7 +477,7 @@ impl<A: ClipboardAuthorizer> ClipboardService for InMemoryClipboard<A> {
             .ok_or(ClipboardError::FormatNotAvailable)?;
         let result = ReadResult {
             generation: self.generation,
-            media_type: representation.media_type().clone(),
+            media_type: request.media_type,
             payload: representation.payload().clone(),
         };
         self.emit(ClipboardEventCode::RepresentationRead);
