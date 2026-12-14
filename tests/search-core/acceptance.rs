@@ -809,6 +809,37 @@ fn unsupported_ledger_version_is_rejected_not_reinterpreted() {
 }
 
 #[test]
+fn ledger_rejects_duplicate_and_descending_ids_even_with_valid_checksums() {
+    let mut fx = Fixture::new();
+    fx.core.upsert(FILES, rev(1), record(10, "First")).unwrap();
+    fx.core.upsert(FILES, rev(1), record(20, "Second")).unwrap();
+    let valid = fx.ledger.snapshot().unwrap();
+    assert!(fx.reopen().is_ok());
+
+    // Ledger v1 has an 8-byte header and a u32 count before each table.
+    // Move whole entries so each fingerprint stays with its object.
+    let providers = 8 + 4;
+    let entries = providers + 2 * 8 + 4;
+    let entry_size = 8 + 8 + 8 + 1 + 8;
+    for (table, start, width) in [("provider", providers, 8), ("object", entries, entry_size)] {
+        let mut duplicate = valid.clone();
+        duplicate.copy_within(start..start + width, start + width);
+        let mut descending = valid.clone();
+        descending[start..start + 2 * width].rotate_left(width);
+
+        for (order, mut bytes) in [("duplicate", duplicate), ("descending", descending)] {
+            reseal(&mut bytes);
+            fx.ledger.set_snapshot(Some(bytes));
+            assert_eq!(
+                fx.reopen().err(),
+                Some(SearchCoreError::Ledger(LedgerError::Corrupt)),
+                "{order} {table} IDs"
+            );
+        }
+    }
+}
+
+#[test]
 fn corrupt_ledger_snapshots_are_rejected() {
     let mut fx = Fixture::new();
     fx.core.upsert(FILES, rev(1), record(10, "x")).unwrap();
