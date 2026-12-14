@@ -1098,10 +1098,12 @@ fn sensitive_content_is_redacted_before_storage_query_ui_export_and_diagnostics(
         .query(&caller("A"), NotificationQuery::default())
         .unwrap();
     assert_eq!(queried[0].body, NotificationContent::Redacted);
+    assert_eq!(queried[0].actions, record.actions());
     let ui = service.ui_view(&caller("A"), id, &locale()).unwrap();
     assert_eq!(ui.body, "redacted@ja-JP");
     let exported = service.export(&caller("A"), id).unwrap();
     assert_eq!(exported.body, NotificationContent::Redacted);
+    assert_eq!(exported.actions, record.actions());
     let event_log = format!("{:?}", diagnostics.events.borrow());
     assert!(!event_log.contains(secret));
 }
@@ -1148,6 +1150,12 @@ fn every_non_public_sensitivity_class_is_redacted_before_storage() {
 #[test]
 fn redaction_policy_can_only_restrict_query_ui_and_export_views() {
     let (mut service, shared, _, _, _) = make_service(StoreQuota::default());
+    let open = ActionDescriptor::new(
+        ActionId::new("notes.open").unwrap(),
+        None,
+        vec![ActionParameter::new("page", ActionValue::Unsigned(2), Sensitivity::Public).unwrap()],
+    )
+    .unwrap();
     let id = publish(
         &mut service,
         "A",
@@ -1158,16 +1166,21 @@ fn redaction_policy_can_only_restrict_query_ui_and_export_views() {
             Priority::Normal,
             None,
             None,
-            Vec::new(),
+            vec![open.clone()],
         ),
     );
     shared.0.borrow_mut().redact_boundary = Some(RedactionBoundary::Query);
+    let queried = service
+        .query(&caller("A"), NotificationQuery::default())
+        .unwrap();
+    assert_eq!(queried[0].body, NotificationContent::Redacted);
     assert_eq!(
-        service
-            .query(&caller("A"), NotificationQuery::default())
-            .unwrap()[0]
-            .body,
-        NotificationContent::Redacted
+        queried[0].actions[0].parameters()[0].value(),
+        &ActionValue::Redacted
+    );
+    assert_eq!(
+        service.export(&caller("A"), id).unwrap().actions,
+        std::slice::from_ref(&open)
     );
     shared.0.borrow_mut().redact_boundary = Some(RedactionBoundary::Ui);
     assert_eq!(
@@ -1175,10 +1188,13 @@ fn redaction_policy_can_only_restrict_query_ui_and_export_views() {
         "redacted@ja-JP"
     );
     shared.0.borrow_mut().redact_boundary = Some(RedactionBoundary::Export);
+    let exported = service.export(&caller("A"), id).unwrap();
+    assert_eq!(exported.body, NotificationContent::Redacted);
     assert_eq!(
-        service.export(&caller("A"), id).unwrap().body,
-        NotificationContent::Redacted
+        exported.actions[0].parameters()[0].value(),
+        &ActionValue::Redacted
     );
+    assert_eq!(query_active(&mut service, "A")[0].actions, [open]);
 }
 
 #[test]

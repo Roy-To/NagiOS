@@ -1507,14 +1507,13 @@ where
         let actions = record
             .actions
             .iter()
-            .cloned()
             .map(|action| {
                 self.redact_action(
                     caller,
                     profile,
                     &record.source,
                     boundary,
-                    &action,
+                    action,
                     may_view_sensitive,
                 )
             })
