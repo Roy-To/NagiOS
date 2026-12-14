@@ -79,18 +79,24 @@ The current release verification boundaries are:
 
 ## What we verified in QEMU
 
-Signed candidate `42974b91` passed all 16 steps of the desktop test. We
-registered an owner, signed in, saved a note and a calendar event, signed out,
-and signed back in on the same boot. We reopened both items, opened Files and
-Settings, and signed out again to the unlock screen. We opened Settings without making
-changes. The Japanese glyph correction in
-[PR #762](https://github.com/Roy-To/NagiOS/pull/762) came after this test.
+Signed release candidate `712d904b` passed all 16 steps of the desktop test.
+We registered an owner, signed in, saved a note and a calendar event, then
+signed out and back in without rebooting. We reopened both items, opened
+Files and Settings, and signed out again to the unlock screen.
+
+In a separate run, we selected Japanese during setup. The desktop and
+Settings showed the corrected glyphs from [PR #762](https://github.com/Roy-To/NagiOS/pull/762).
+The characters フ, ウ and ワ appeared upright. We saw no clipping in the
+labels on those two screens. This check covered only the characters shown.
+Neither run tested saving preferences.
 
 ### Login time
 
-On the same candidate with 8 GiB of RAM and four vCPUs, we measured five
-cold boots and five reboots, each reboot using the same data as its paired
-cold boot. Timing started just before sending Enter at login and ended when
+The 0.1 timing results come from signed candidate `42974b91`, before the
+Japanese glyph correction. We did not repeat the measurements on `712d904b`.
+With 8 GiB of RAM and four vCPUs, we measured five cold boots and five
+reboots, each reboot using the same data as its paired cold boot.
+Timing started just before sending Enter at login and ended when
 we received the first complete desktop frame. We then checked that an arrow
 key moved the selection, outside the timed interval.
 
@@ -115,10 +121,11 @@ launch time of each app. We plan to measure all three in 0.1.1.
   Password changes are also unavailable in Settings.
 - **Signing out.** In one test on `42974b91`, we could not confirm a return
   to the unlock screen after signing back in, closing Settings and signing
-  out a second time. The next acceptance run and three diagnostic runs
-  did not reproduce the problem. The cause is unknown. We plan to investigate
-  in 0.1.1. Evidence identifiers (SHA-256 prefixes) are `b7f14e09` for the
-  serial log and `bdf42938` for the first diagnostic report.
+  out a second time. The issue did not recur in the next test of that
+  candidate, in three diagnostic runs or in the acceptance test on `712d904b`.
+  The cause is unknown. We plan to investigate in 0.1.1.
+  The SHA-256 prefixes are `b7f14e09` for the serial log and `bdf42938` for
+  the first diagnostic report.
 - The 9bab2b47 development run has serial PASS records for WS-10 steps 6–8
   (session revocation, Identity abnormal stop, and recovery read), but these
   cases have not been accepted on the release image. Development-run serial

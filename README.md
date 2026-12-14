@@ -111,7 +111,7 @@ and the [product decisions](docs/product-decisions/README.md).
 
 The Linux line has completed its first integration
 ([PR #163](https://github.com/Roy-To/NagiOS/pull/163)): milestones L0–L6 passed
-development-image acceptance on QEMU. Signed candidate `42974b91` later passed
+development-image acceptance on QEMU. Signed candidate `712d904b` later passed
 the 16-step desktop test, including reopening a note and calendar event after
 signing out and back in. See [ROADMAP.md](ROADMAP.md) for the scope of L7–L12.
 
