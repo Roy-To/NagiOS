@@ -920,6 +920,32 @@ fn ledger_load_failure_is_reported_on_open() {
     );
 }
 
+#[test]
+fn metadata_load_failure_preserves_both_snapshots_for_retry() {
+    let mut fx = Fixture::new();
+    fx.core
+        .upsert(FILES, rev(7), record(10, "Work plan"))
+        .unwrap();
+    let before = search(&fx.core, text("plan"));
+    assert_eq!(ids(&before), [10]);
+    let metadata_writes = fx.metadata.writes();
+    let ledger_writes = fx.ledger.writes();
+
+    fx.metadata.set_fail_loads(true);
+    assert_eq!(
+        fx.reopen().err(),
+        Some(SearchCoreError::Index(MetadataStoreError::Backend(
+            BackendError::Io
+        )))
+    );
+    fx.metadata.set_fail_loads(false);
+
+    let reopened = fx.reopen().unwrap();
+    assert_eq!(search(&reopened, text("plan")), before);
+    assert_eq!(fx.metadata.writes(), metadata_writes);
+    assert_eq!(fx.ledger.writes(), ledger_writes);
+}
+
 fn scripted_run() -> (Vec<u8>, Vec<ScopedSearchResponse>) {
     let mut fx = Fixture::new();
     for id in 0..40u64 {
