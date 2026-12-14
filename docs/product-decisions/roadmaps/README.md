@@ -1,5 +1,9 @@
 # NAGI Future Roadmaps
 
+## 外部事例を使った設計・評価の優先順（2026-12-04）
+
+[製品決定の索引](../README.md#外部事例を使った開発方針の具体化2026-12-04)に従い、Omarchyの操作体験、llm.asmのLinux推論比較、Zero-App OSの隔離試用・修復の順に設計・評価の参考とする。[0.3改訂版](Nagi_OS_0.3_Architecture_Roadmap_Revised.md)と[0.5–1.0 Master Roadmap](Nagi_OS_0.5-1.0_Master_Roadmap.md)に関連DECへの参照を置く。技術・性能・提供版はPROVISIONALで、既存の開発順、Gate、Acceptanceを維持する。
+
 ## 段階公開と受入（2026-11-25）
 
 [DEC-103の12/12 B案](../DEC-103-testing-release-evidence-baseline-ai-assisted-staged.md#1212-リリース受入基準-b案2026-11-25)を参照。Linux版0.1は検証済みQEMUを中心に公開し、後続版は既存の範囲・Gate・Ownerに従う。公開順と許可済み独立作業の開発順を分ける。1.0は実用OS Bを維持し、版別の名称・重点と0.8の有無、代表E2Eの最終範囲、公開日はPROVISIONAL。

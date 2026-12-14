@@ -94,6 +94,10 @@
 
 **Cloud Permission:** [DEC-002](../DEC-002-cloud-ai-data-sharing.md)の事前許可・送信対象／目的／Provider・機密分類・現行Permission／Policy／Activity・取消を必須とし、ソース全文・秘密情報・個人Memoryの無断送信を認めない。Local LLMをCloud Agentの秘密の権限経路にしない。Cloud連携方式・Provider／Model・UI・性能・具体的提供Version、対応Framework／受入は未決定。既存Release／Activation／Acceptance GateとWorkstream owner・先行準備の個別許可を維持する。
 
+### Zero-App OSを参考にした試用・修復の研究（2026-12-04）
+
+[DEC-071](../DEC-071-nagi-native-app-creation-experience.md)と[DEC-075](../DEC-075-builder-app-trial-and-installation.md)を参照。小規模なNative Appの生成・隔離試用・修復・継続改善を長期の制作体験につなげる設計研究とする。PX-13の既存IDE／許可済み外部開発AIとの橋渡し・移植支援を先に進め、既存の0.4 Entry Gate、正式導入の別承認、1.0までの公開開発環境・配布基盤の目標を維持する。方式・性能と版割当てはPROVISIONAL。
+
 ## PX-14 — 公開開発者環境・Porting ToolkitとAI橋渡しの統合体験（2026-11-17）
 
 **CONFIRMED（高水準方向）:** [DEC-017](../DEC-017-third-party-developer-ecosystem.md)のPX-14では**B：既存IDE・ホストから公開SDKとPorting Toolkit（PT-01〜06）の診断・雛形・移植案、任意のLocal LLM／許可済みCloud開発AIの橋渡し、Build／Test／PackageとNagi Targetの独立検証までを一貫した開発者体験にする**方針を採用。将来は**C：SDK／依存の互換性・更新影響、継続保守、更新Package／配布準備をより広く支援**する方向へ拡張する。Nagi Native Apps専用、Level 0〜3、Windows／Linux重点、Android将来候補／Apple系後順位は変更しない。Storeを唯一の配布先としない。

@@ -1,7 +1,7 @@
 # DEC-125 — AI稼働状況パネル：Task・Model・Resource可視化
 
 **状態:** CONFIRMED（AI／Modelの稼働、Task、資源の可視化パネルを採用）／PROVISIONAL（指標・Provider接続・UI・技術・時期・版）  
-**最終合意日:** 2026-11-24  
+**最終合意日:** 2026-12-04\
 **適用候補:** Nagi Home／Desktop、Taskセンター、Model Runtime／Resource Managerの統合表示  
 **関連:** [DEC-002](DEC-002-cloud-ai-data-sharing.md)、[DEC-009](DEC-009-nagi-first-home-desktop.md)、[DEC-011](DEC-011-task-approval-progress-ui.md)、[DEC-020](DEC-020-ai-os-interaction-path.md)、[DEC-094](DEC-094-resource-manager-linux-baseline-custom-scheduling-research.md)、[DEC-123](DEC-123-kernel-unification-and-linux-0.1.md)、[0.3 Roadmap](roadmaps/Nagi_OS_0.3_Architecture_Roadmap_Revised.md)
 
@@ -37,8 +37,15 @@ Nagi上のAI／モデルとTaskがいつ動作しているのか、RAM等の資�
 - 0.3以降：Personal Agent／Taskの見える化と接続する方向。既存Gateを変更しない。
 - 本DECは実装・検証・表示機能の完成宣言ではない。
 
+## Omarchyを参考にした状態と導線の具体化（2026-12-04）
+
+**CONFIRMED:** [Omarchy 4.5](https://omarchy.jp/news/2026/11/omarchy-4-5/)の利用枠表示と、[Omarchy 4.6 RC3](https://omarchy.org/news/2026/12/omarchy-4-6/)で公開されたローカルモデルの選択・導入・起動の導線を、稼働状況を把握しやすくするための参考とする。待ちの理由を把握できる表示を目指し、Taskの進捗と、認証済みで取得可能な外部利用枠の情報を区別する。4.6 RC3はリリース候補である。
+
+**PROVISIONAL:** モデル読込み中、推論中、資源待ち、ユーザー停止の表示や、利用枠・リセット時刻、端末に合うローカルモデルの候補表示を検討する。モデル導入・切替・起動をパネルから行うかは未確定とし、採る場合もDEC-020のモデル固定と既存の認可・停止条件に従う。UI、計測元、Provider連携、技術、性能、提供版は未確定。
+
 ## 決定履歴
 
 | 日付 | 内容 |
 |---|---|
 | 2026-11-24 | ユーザーがOmarchyを参考にAI稼働状況パネルを進めることを承認。高水準の可視化方針をCONFIRMED、UI・計測・Provider／提供版をPROVISIONALとした。 |
+| 2026-12-04 | Omarchy 4.5の利用枠表示と4.6 RC3のローカルモデル導線を稼働状況パネルの設計に参照。具体UI・操作はPROVISIONAL。 |

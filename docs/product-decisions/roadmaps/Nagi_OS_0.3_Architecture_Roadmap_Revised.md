@@ -44,6 +44,10 @@ Profile／model-independent Canonical Memory、Context/Event、型付きPublic A
 
 [版別重点案](Nagi_OS_0.5-1.0_Master_Roadmap.md#版別の重点案)の「Personal Intelligence」は暫定名称。Personal Agentの§26・§28・§34.11、§19のProfile Backup／Restore、[DEC-013](../DEC-013-lightweight-memory-engine-benchmark.md)／[DEC-020](../DEC-020-ai-os-interaction-path.md)の先行評価は既存の条件に従う。Memory／Persona／SecretとProfile移行を次の詳細設計の入力とする。Personaの追加案とF16はそれぞれ[PR #249](https://github.com/Roy-To/NagiOS/pull/249)・[PR #251](https://github.com/Roy-To/NagiOS/pull/251)の範囲を参照する。
 
+## 操作体験とLinux推論比較の参照（2026-12-04）
+
+Omarchyを参考にした[System Skills](../DEC-124-nagi-system-skills.md)・[AI稼働状況パネル](../DEC-125-ai-operations-status-panel.md)・[Workspace手動表示](../DEC-010-intent-first-adaptive-ui.md)・[日本語入力](../DEC-060-responsive-ime-ai-learning.md)は、Personal Agentと通常GUIをつなぐ設計上の参照とする。[DEC-020](../DEC-020-ai-os-interaction-path.md)のllm.asmを参考にしたLinux推論比較は、8GB級での先行評価に位置付ける。技術・性能・提供版はPROVISIONALとし、既存のRelease／Activationと§26／28／34のGate・Acceptanceに従う。
+
 ## 1. Overview
 
 NAGI OS 0.3は、NAGIを「ローカルAIを搭載したOS」から、**ユーザーと継続的に関係を構築し、記憶・学習・行動履歴を保持しながら成長する Personal Agent OS** へ進化させるための世代と位置付ける。

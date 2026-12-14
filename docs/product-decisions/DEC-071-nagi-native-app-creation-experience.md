@@ -1,7 +1,7 @@
 # DEC-071 — 初心者向けNagi Native App制作体験
 
 **状態:** CONFIRMED（既存の初心者向け自然言語・ローカルLLM制作／試用・導入・共有の将来方向、PX-13の対話型共同制作B＋将来の継続的・個人適応型共同制作C、当面はローカル完結型制作環境よりCloud AIとの橋渡し・移植支援を重視する優先方向、初心者を含む開発参加の拡大と共通化・創作自由の両立）／PROVISIONAL（画面・Preview・修正導線・Memory許可UI、Cloud接続・Provider／データ交換方式・モデル／SDK／技術・性能・具体版・受入）
-**最終合意日:** 2026-11-25（開発参加の裾野と創作の自由を追加。2026-11-17のPX-13優先順位と2026-11-15の制作構想を維持）
+**最終合意日:** 2026-12-04
 **適用候補:** 将来のNagi Native App制作・開発者／配布環境。高度な統合制作体験は低優先の長期目標（1.0計画のごく後期が目安）とし、release確約・実装時期は未確定
 **関連:** [DEC-001](DEC-001-agent-autonomy-actions.md)、[DEC-002](DEC-002-cloud-ai-data-sharing.md)、[DEC-015](DEC-015-builder-role-review.md)、[DEC-016](DEC-016-builder-autonomy-risk-based-completion.md)、[DEC-017](DEC-017-third-party-developer-ecosystem.md)、[DEC-018](DEC-018-builder-isolated-edit-conditional-apply.md)、[DEC-026](DEC-026-ai-change-verification-and-recovery.md)、[DEC-053（AI Task開始前の復元可能性表示）](DEC-053-ai-task-recovery-preview.md)、[DEC-075（アプリ試用・導入）](DEC-075-builder-app-trial-and-installation.md)、[DEC-036（共有・公開）](DEC-036-builder-app-sharing-and-publication.md)、[DEC-040（開発Project保存）](DEC-040-builder-app-development-project-retention.md)、[DEC-076（Action API連携）](DEC-076-builder-generated-action-api-integration.md)、[DEC-045（Nagi Porting Toolkit）](DEC-045-nagi-porting-toolkit.md)、[DEC-043（独立OS方針）](DEC-043-nagi-userland-independent-os.md)、[0.4+ Roadmap](roadmaps/Nagi_OS_0.4+_Multi-Agent_Organization_Roadmap.md)、[0.5–1.0 Master Roadmap](roadmaps/Nagi_OS_0.5-1.0_Master_Roadmap.md)
 
@@ -110,6 +110,19 @@
 
 DEC-017が定める1.0に向けた公開開発者環境とアプリ配布基盤、およびDEC-043の独立したNagi Native App環境の製品方針と整合する。0.4+ Roadmapの初期Nagi／builder Role workflowを補うユーザー向け構想だが、本DECでは0.4や他の特定Versionに割り当てない。リリース版、順序、Acceptance、実装開始は別途決定する。
 
+## Zero-App OSを参考にした生成・試用・修復（2026-12-04）
+
+**CONFIRMED:** [llm.asmのZero-App OS](https://github.com/alesha-pro/llm.asm/blob/2e5203d79786854dc5388ff23b22050958cd31f4/06-zero-app-os/README.md)を、小さなNagi Native Appを生成し、安全に試し、検証結果から修正して継続改善する体験の研究に用いる。PX-13のB＋将来Cに沿い、既存IDE・許可された外部開発AIとの橋渡しと移植支援を当面優先する。高度な独立制作環境は長期・後順位に置き、DEC-017／021の公開開発者環境・配布基盤の既存目標を維持する。
+
+**PROVISIONAL — 小規模アプリでの検証案:**
+
+1. 自然言語の依頼から、実在する公開SDK／APIで候補を作り、要求権限を示す。
+2. [DEC-075](DEC-075-builder-app-trial-and-installation.md)に従って隔離試用し、起動、入力、計算、保存・読み戻しなど目的に必要な動作を検証する。
+3. ビルドエラー、クラッシュ、タイムアウト、期待結果との差を診断として修正へ返す。承認済みScope内で時間や回数を区切り、未解決なら理由と状態を示して終了する。
+4. 検証結果と未確認事項を示し、ユーザーの採用判断、正規Package検証と正式導入の別承認へつなぐ。DEC-035／040／041に従い、ソース・版・利用者データを保護し、後日見直して改善できる方向を検討する。
+
+[紹介記事](https://wirelesswire.jp/2026/12/95023/)が扱う実験について、上流の自由生成と局所修正の結果は別の評価として扱う。モデル、生成言語、隔離技術、UI、修復上限、性能・成功率、提供版は未確定。Cloud送信、権限付与、正式導入・更新・公開はそれぞれ既存の認可に従い、0.4 Entry等の既存Gateを維持する。
+
 ## 決定履歴
 
 | 日付 | 内容 |
@@ -118,6 +131,7 @@ DEC-017が定める1.0に向けた公開開発者環境とアプリ配布基盤�
 | 2026-11-16 | PR #110の旧DEC-052をDEC-071へ改番。mainの実機候補DEC-052との番号競合を解消。決定内容・状態・原合意日を保持。 |
 | 2026-11-17 | PX-13は対話型共同制作Bを基本・将来の個人適応型継続制作Cを高水準CONFIRMED。ただし当面はローカル完結型の制作環境完成を急がず、ローカルLLMをNagi SDK／移植診断とCloud AI／既存IDE・人間との安全な橋渡しに活用する方向を優先。独立した高度な制作環境は1.0計画の最終盤を目安とする低優先長期目標（提供Version・時期はPROVISIONAL）とし、DEC-017の1.0公開開発者環境／配布基盤目標、DEC-002の事前許可、既存試用・導入・更新・共有Gateを維持。 |
 | 2026-11-25 | 専門知識のない人もAI支援で実際のアプリ開発に参加できる世界の礎となる理念、閉じた部品組換えに制限しない共通化と創作自由の両立をCONFIRMED。具体的な開発UI・Framework・API・提供版はPROVISIONAL。既存の安全契約と優先順位は維持。 |
+| 2026-12-04 | Zero-App OSを小規模アプリの生成・隔離試用・修復・継続改善の研究に参照。PX-13の優先順位と承認境界を維持。 |
 
 関連する個人化の追加決定は[DEC-070](DEC-070-memory-informed-native-app-creation.md)を参照。初心者向け制作という共通方針を共有し、Memory利用の別決定を置き換えない。
 
