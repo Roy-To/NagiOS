@@ -606,6 +606,46 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_provider_invalidates_its_manual_route_and_preserves_alternatives() {
+        let registry = model_registry_with_defaults();
+        let capability = CapabilityId::new("text.generate").unwrap();
+        let standard = RoleId::new("standard").unwrap();
+        let mut providers = available_providers();
+        let removed = ProviderId::new("ibm").unwrap();
+        let other = ProviderId::new("alibaba").unwrap();
+        let model = model_id("ibm.granite-4.2-3b");
+
+        assert!(providers.remove(&removed));
+        assert!(!providers.remove(&removed));
+        assert_eq!(providers.health(&removed), None);
+        assert_eq!(providers.health(&other), Some(ProviderHealth::Available));
+
+        let mut route = ModelRouteRequest {
+            route: RouteKind::Generative,
+            selection: selection(&capability, Some(&standard)),
+            provider_availability: &providers,
+            manual_override: Some(&model),
+            generative_fallback: None,
+        };
+        assert_eq!(
+            registry.route(&route),
+            Err(RoutingError::ManualOverrideUnavailable(
+                ManualOverrideFailure::ProviderStateUnknown
+            ))
+        );
+        route.manual_override = None;
+        route.selection.preferred_model_id = Some(&model);
+        let ModelRouteResolution::Selected(plan) = registry.route(&route).unwrap() else {
+            panic!("another Standard provider is still available");
+        };
+        assert_eq!(plan.selected.provider_id, other);
+        assert!(plan
+            .fallbacks
+            .iter()
+            .all(|item| item.provider_id != removed));
+    }
+
+    #[test]
     fn manual_override_is_validated_and_never_silently_replaced() {
         let registry = model_registry_with_defaults();
         let standard = RoleId::new("standard").unwrap();
