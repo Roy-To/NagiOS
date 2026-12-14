@@ -337,13 +337,15 @@ where
                 });
             }
         }
-        let returned: BTreeSet<ObjectId> =
-            objects.iter().map(|hit| hit.hit.record.object_id).collect();
         let mut workspace_groups = response.workspace_groups;
-        for group in &mut workspace_groups {
-            group.object_ids.retain(|id| returned.contains(id));
+        if !workspace_groups.is_empty() {
+            let returned: BTreeSet<ObjectId> =
+                objects.iter().map(|hit| hit.hit.record.object_id).collect();
+            for group in &mut workspace_groups {
+                group.object_ids.retain(|id| returned.contains(id));
+            }
+            workspace_groups.retain(|group| !group.object_ids.is_empty());
         }
-        workspace_groups.retain(|group| !group.object_ids.is_empty());
         let workspaces = match query.providers {
             ProviderScope::All => response.workspaces,
             ProviderScope::Only(_) => Vec::new(),
