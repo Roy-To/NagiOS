@@ -371,6 +371,37 @@ fn scope_is_applied_before_the_result_limit() {
 }
 
 #[test]
+fn same_removal_retries_only_the_pending_ledger_write() {
+    let mut fx = Fixture::new();
+    fx.core.upsert(FILES, rev(1), record(10, "Budget")).unwrap();
+    let metadata_writes = fx.metadata.writes();
+    let ledger_writes = fx.ledger.writes();
+    let remove = |core: &mut Core| core.remove(FILES, ObjectId(10), rev(2), 5_000);
+
+    fx.ledger.set_fail_writes(true);
+    for _ in 0..2 {
+        assert_eq!(
+            remove(&mut fx.core),
+            Err(SearchCoreError::LedgerPersist(BackendError::Io))
+        );
+        assert!(fx.core.ledger_dirty());
+        assert_eq!(fx.metadata.writes(), metadata_writes + 1);
+        assert_eq!(fx.ledger.writes(), ledger_writes);
+    }
+
+    // The index already committed. Recovery must work even if it is now read-only.
+    fx.metadata.set_fail_writes(true);
+    fx.ledger.set_fail_writes(false);
+    assert_eq!(remove(&mut fx.core), Ok(RemoveOutcome::AlreadyRemoved));
+    assert!(!fx.core.ledger_dirty());
+    let mut reopened = fx.reopen().unwrap();
+    assert_eq!(reopened.revision(FILES, ObjectId(10)), Some(rev(2)));
+    assert!(search(&reopened, text("budget")).objects.is_empty());
+    assert_eq!(remove(&mut reopened), Ok(RemoveOutcome::AlreadyRemoved));
+    assert_eq!(fx.ledger.writes(), ledger_writes + 1);
+}
+
+#[test]
 fn provider_cannot_touch_another_providers_object() {
     let mut fx = Fixture::new();
     fx.core
