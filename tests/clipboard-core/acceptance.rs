@@ -887,6 +887,41 @@ fn sample_content() -> ClipboardContent {
 }
 
 #[test]
+fn v1_envelope_preserves_claimed_session_with_and_without_app() {
+    let limits = ClipboardLimits::DEFAULT;
+    let session = AppSessionId(0x8877_6655_4433_2211);
+    let session_only = ClaimedOrigin {
+        app_session: Some(session),
+        ..ClaimedOrigin::default()
+    };
+    let full = ClaimedOrigin {
+        app: Some(AppId(0x0102_0304_0506_0708)),
+        app_session: Some(session),
+        label: Some("凪".into()),
+    };
+
+    // Independent v1 Copy fixtures catch matching mistakes in both codec directions.
+    let mut session_bytes = b"NCLP\x01\x00\x00\x02".to_vec();
+    session_bytes.extend_from_slice(&session.0.to_le_bytes());
+    let mut full_bytes = b"NCLP\x01\x00\x00\x07".to_vec();
+    full_bytes.extend_from_slice(&[8, 7, 6, 5, 4, 3, 2, 1]);
+    full_bytes.extend_from_slice(&session.0.to_le_bytes());
+    put(&mut full_bytes, "凪".as_bytes());
+
+    for (origin, mut bytes) in [(session_only, session_bytes), (full, full_bytes)] {
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // No metadata
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // One item
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // One representation
+        put(&mut bytes, b"text/plain");
+        bytes.push(0); // Text
+        put(&mut bytes, b"hello");
+        let content = ClipboardContent::plain_text("hello").with_claimed_origin(origin);
+        assert_eq!(encode_content(&content, &limits).unwrap(), bytes);
+        assert_eq!(decode_content(&bytes, &limits), Ok(content));
+    }
+}
+
+#[test]
 fn encoding_roundtrips_and_is_deterministic() {
     let limits = ClipboardLimits::DEFAULT;
     let content = sample_content();
