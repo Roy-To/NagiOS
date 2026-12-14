@@ -902,6 +902,37 @@ fn encoding_roundtrips_and_is_deterministic() {
 }
 
 #[test]
+fn decoding_counts_inline_bytes_across_items_and_alternative_formats() {
+    let content = ClipboardContent::new(vec![
+        ClipboardItem::new(vec![
+            Representation::plain_text("凪"),
+            Representation::new(media("image/png"), Payload::Binary(vec![1, 2])).unwrap(),
+        ]),
+        ClipboardItem::new(vec![
+            Representation::plain_text("x"),
+            Representation::new(
+                media("application/x.nagi.object-ref"),
+                Payload::ObjectReference(ObjectId(42)),
+            )
+            .unwrap(),
+        ]),
+    ]);
+    let encoded = encode_content(&content, &ClipboardLimits::DEFAULT).unwrap();
+    // Three UTF-8 bytes, two binary bytes, one ASCII byte and no inline object data.
+    let mut receiver = ClipboardLimits {
+        max_representation_bytes: 3,
+        max_total_bytes: 6,
+        ..ClipboardLimits::DEFAULT
+    };
+    assert_eq!(decode_content(&encoded, &receiver), Ok(content));
+    receiver.max_total_bytes -= 1;
+    assert_eq!(
+        decode_content(&encoded, &receiver),
+        Err(DecodeError::Invalid(ContentError::TotalTooLarge))
+    );
+}
+
+#[test]
 fn malformed_or_unsupported_envelopes_are_rejected() {
     let limits = ClipboardLimits::DEFAULT;
     let encoded = encode_content(&sample_content(), &limits).unwrap();
