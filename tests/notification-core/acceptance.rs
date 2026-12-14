@@ -1007,36 +1007,61 @@ fn quiet_focus_policy_permit_defer_suppress_and_provider_failure_are_explicit() 
         ),
         Err(NotificationError::PolicyUnavailable)
     );
+}
 
+#[test]
+fn policy_failure_defers_only_when_the_deadline_fits() {
     let quota = StoreQuota::default();
-    let (mut defer_service, defer_shared, defer_clock, defer_store_control, _) = service_with(
+    let (mut service, shared, clock, store, _) = service_with(
         quota,
         PolicyFailureMode::DeferForMillis(25),
         TestStore::new(quota),
     );
-    defer_shared.0.borrow_mut().policy = Err(AdapterFailure::Unavailable);
-    let id = publish(
-        &mut defer_service,
-        "A",
-        request(
-            "app.notes",
-            public_text("retry later"),
-            public_text("body"),
-            Priority::Normal,
-            None,
-            None,
-            Vec::new(),
-        ),
+    shared.0.borrow_mut().policy = Err(AdapterFailure::Unavailable);
+    let retry = request(
+        "app.notes",
+        public_text("retry later"),
+        public_text("body"),
+        Priority::Normal,
+        None,
+        None,
+        Vec::new(),
     );
+    let id = publish(&mut service, "A", retry.clone());
     assert_eq!(
-        defer_store_control.snapshot("A").unwrap().records()[0].delivery(),
+        store.snapshot("A").unwrap().records()[0].delivery(),
         DeliveryState::Deferred {
             until: Timestamp(125)
         }
     );
-    assert!(query_active(&mut defer_service, "A").is_empty());
-    defer_clock.set(125);
-    assert_eq!(query_active(&mut defer_service, "A")[0].id, id);
+    assert!(query_active(&mut service, "A").is_empty());
+    clock.set(125);
+    assert_eq!(query_active(&mut service, "A")[0].id, id);
+
+    clock.set(u64::MAX - 25);
+    let last = service.publish(&caller("A"), retry.clone()).unwrap();
+    assert_eq!(
+        last.delivery,
+        DeliveryState::Deferred {
+            until: Timestamp(u64::MAX)
+        }
+    );
+    let before = store.snapshot("A").unwrap();
+    let attempts = store.commit_attempts.get();
+    clock.set(u64::MAX - 24);
+    assert_eq!(
+        service.publish(&caller("A"), retry),
+        Err(NotificationError::PolicyUnavailable)
+    );
+    assert_eq!(store.commit_attempts.get(), attempts);
+    assert_eq!(store.snapshot("A").unwrap(), before);
+    assert!(!query_active(&mut service, "A")
+        .iter()
+        .any(|item| item.id == last.id));
+    clock.set(u64::MAX);
+    assert!(query_active(&mut service, "A")
+        .iter()
+        .any(|item| item.id == last.id));
 }
 
 #[test]
