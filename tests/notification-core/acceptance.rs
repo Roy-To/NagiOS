@@ -1273,6 +1273,35 @@ fn failed_atomic_update_preserves_previous_snapshot_and_operation_result() {
 }
 
 #[test]
+fn atomic_commit_rejects_stale_writers_and_nonconsecutive_generations() {
+    let mut store = InMemoryNotificationPersistence::new(StoreQuota::default()).unwrap();
+    let profile = "A";
+    let version = NOTIFICATION_STORE_SCHEMA_VERSION;
+    let saved = snapshot_fixture(1, SnapshotGrouping::None, version);
+    store.commit_atomic(&profile, 0, saved.clone()).unwrap();
+    let usage = store.usage();
+    assert!(usage.total_bytes > 0);
+
+    // A stale writer, a repeated generation and a skipped generation must
+    // all leave the saved notification intact.
+    let empty = |generation| NotificationSnapshot::from_parts(version, generation, Vec::new());
+    for (expected, next) in [(0, 1), (1, 1), (1, 3)] {
+        assert_eq!(
+            store.commit_atomic(&profile, expected, empty(next)),
+            Err(PersistenceError::Conflict),
+            "expected generation {expected}, proposed {next}"
+        );
+        assert_eq!(store.snapshot(&profile), Some(&saved));
+        assert_eq!(store.usage(), usage);
+    }
+
+    store.commit_atomic(&profile, 1, empty(2)).unwrap();
+    assert_eq!(store.load(&profile), Ok(StoreLoad::Snapshot(empty(2))));
+    assert_eq!(store.usage().profile_count, 1);
+    assert_eq!(store.usage().total_bytes, 0);
+}
+
+#[test]
 fn corrupt_store_recovers_to_read_only_empty_state_without_inventing_records() {
     let quota = StoreQuota::default();
     let mut store = TestStore::new(quota);
