@@ -875,15 +875,14 @@ where
         let mut snapshot = self.load_snapshot(&profile)?;
         let now = self.clock.now();
         let mut expired = Vec::new();
-        let mut retained = Vec::with_capacity(snapshot.records().len());
-        for record in snapshot.records_mut().drain(..) {
-            if record.expired_at(now) && expired.len() < MAX_CLEANUP_BATCH {
+        snapshot.records_mut().retain(|record| {
+            if expired.len() < MAX_CLEANUP_BATCH && record.expired_at(now) {
                 expired.push(record.id);
+                false
             } else {
-                retained.push(record);
+                true
             }
-        }
-        *snapshot.records_mut() = retained;
+        });
         if !expired.is_empty() {
             self.commit_next(&profile, snapshot)?;
             self.emit(
