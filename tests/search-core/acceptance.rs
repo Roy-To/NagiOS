@@ -645,6 +645,38 @@ fn invalid_provider_scopes_are_rejected() {
     );
 }
 
+#[test]
+fn scope_limit_counts_distinct_ids_before_filtering_unregistered_providers() {
+    let mut fx = Fixture::new();
+    fx.core.upsert(FILES, rev(1), record(10, "Plan")).unwrap();
+    fx.core.upsert(NOTES, rev(1), record(20, "Plan")).unwrap();
+
+    // The repeated FILES ID does not consume another slot.
+    let unknown = (1..MAX_PROVIDERS as u64).map(|n| AppId(ALBERT.0 + n));
+    let at_limit = ScopedQuery::only(text("plan"), unknown.clone().chain([FILES, FILES]));
+    assert_eq!(ids(&fx.core.search(caller(), &at_limit).unwrap()), [10]);
+    assert!(fx
+        .core
+        .get(caller(), &at_limit.providers, ObjectId(10))
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        fx.core.get(caller(), &at_limit.providers, ObjectId(20)),
+        Ok(None)
+    );
+
+    // ALBERT is unregistered, but still counts toward the requested scope.
+    let over_limit = ScopedQuery::only(text("plan"), unknown.chain([FILES, ALBERT]));
+    assert_eq!(
+        fx.core.search(caller(), &over_limit),
+        Err(SearchCoreError::ProviderScopeTooLarge)
+    );
+    assert_eq!(
+        fx.core.get(caller(), &over_limit.providers, ObjectId(10)),
+        Err(SearchCoreError::ProviderScopeTooLarge)
+    );
+}
+
 fn populate_with_denied(core: &mut Core, include_denied: bool) {
     core.upsert(FILES, rev(1), record(10, "Project alpha"))
         .unwrap();
