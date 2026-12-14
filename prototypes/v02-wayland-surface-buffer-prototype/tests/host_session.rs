@@ -1,6 +1,8 @@
 //! A single synthetic client, with no display socket or physical devices.
 #[path = "host_session/clipboard.rs"]
 mod clipboard;
+#[path = "host_session/shm.rs"]
+mod shm;
 
 use nagi_desktop_surface_contract::SurfaceOwnerBinding;
 use nagi_v02_wayland_surface_buffer_prototype::{
@@ -378,6 +380,61 @@ impl Dispatch<wl_buffer::WlBuffer, usize> for App {
     }
 }
 
+#[test]
+fn revoked_slot_rejects_queued_commits_without_delaying_buffer_release() {
+    let mut session = connect();
+    let window = session.open();
+    let owner = SurfaceOwnerBinding::new("session-host-fixture", 41, 7, 3, 5).unwrap();
+    let slot = attach_to_wl_surface(&window.target, owner.clone(), 2, 2).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let hook =
+        register_wl_surface_commit_hook::<Host, _>(&window.target, owner.clone(), move |result| {
+            tx.send(result).unwrap();
+        })
+        .unwrap();
+
+    let first = session.map(&window);
+    assert_eq!(rx.try_recv().unwrap(), Ok(SurfaceCommitOutcome::Imported));
+    let pixels = Arc::downgrade(&slot.lock().unwrap().front_buffer().unwrap().pixels);
+
+    // Put a damage-only commit on the wire before revocation. Deliberately
+    // keep the hook installed to exercise a callback that runs too late.
+    window.surface.damage(0, 0, 1, 1);
+    window.surface.commit();
+    session.connection.flush().unwrap();
+    slot.lock().unwrap().revoke().unwrap();
+    session.exchange();
+    assert_eq!(rx.try_recv().unwrap(), Err(SurfaceBufferError::Revoked));
+    assert!(session.app.windows[window.index].releases.is_empty());
+
+    // Smithay still replaces the actual wl_buffer even when the import fails.
+    let second = session.map_pixels(&window, (2, 2), [0xff123456; 4]);
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [Err(SurfaceBufferError::Revoked)]
+    );
+    {
+        let slot = slot.lock().unwrap();
+        assert!(slot.front_buffer().is_none());
+        assert!(slot.back_buffer().is_none());
+    }
+    assert_eq!(
+        std::mem::take(&mut session.app.windows[window.index].releases),
+        [first.id()]
+    );
+    first.destroy();
+    remove_post_commit_hook(&window.target, hook);
+    assert!(matches!(
+        register_wl_surface_commit_hook::<Host, _>(&window.target, owner.clone(), |_| {}),
+        Err(SurfaceBufferError::Revoked)
+    ));
+    session.destroy(window, second);
+
+    assert!(pixels.upgrade().is_some());
+    slot.lock().unwrap().confirm_exact_reap(&owner).unwrap();
+    assert!(pixels.upgrade().is_none());
+}
+
 struct Window {
     index: usize,
     initial_serial: Serial,
@@ -511,10 +568,12 @@ impl Session {
     ) -> wl_buffer::WlBuffer {
         let q = self.queue.handle();
         let surface = &window.surface;
-        let mut file = tempfile::tempfile().unwrap();
+        let mut writer = std::io::BufWriter::new(tempfile::tempfile().unwrap());
         for pixel in pixels.into_iter().cycle().take((width * height) as usize) {
-            file.write_all(&pixel.to_ne_bytes()).unwrap();
+            writer.write_all(&pixel.to_ne_bytes()).unwrap();
         }
+        // Flush the complete frame before sharing the file with the compositor.
+        let file = writer.into_inner().unwrap();
         let pool =
             self.app
                 .shm
@@ -565,6 +624,14 @@ impl Session {
         let surface = window.map(|w| &w.surface);
         assert_eq!(self.app.keyboard_focus.as_ref(), surface);
         assert_eq!(self.app.pointer_focus.as_ref(), surface);
+    }
+
+    fn retire_replaced_buffer(&mut self, window: &Window, old: wl_buffer::WlBuffer) {
+        let releases = &mut self.app.windows[window.index].releases;
+        assert_eq!(releases.as_slice(), [old.id()]);
+        // Retain capacity for the next replacement or detach.
+        releases.clear();
+        old.destroy();
     }
 
     fn close_and_detach(&mut self, window: &Window) {
@@ -736,11 +803,7 @@ fn one_import_per_commit_until_the_hook_is_removed() {
         duplicate,
         Err(SurfaceBufferError::CommitHookAlreadyRegistered)
     ));
-    assert_eq!(
-        std::mem::take(&mut session.app.windows[window.index].releases),
-        [first.id()]
-    );
-    first.destroy();
+    session.retire_replaced_buffer(&window, first);
     remove_post_commit_hook(target, hook);
 
     let replacement = register().unwrap();
@@ -777,17 +840,42 @@ fn mapped_window_acknowledges_resize_before_committing_the_new_size() {
 
         let next = session.map_size(&window, size);
         assert_eq!(toplevel.current_state().size, Some(size.into()));
-        // Consume this release before checking the next replacement or detach.
-        assert_eq!(
-            std::mem::take(&mut session.app.windows[window.index].releases),
-            [buffer.id()]
-        );
-        buffer.destroy();
+        session.retire_replaced_buffer(&window, buffer);
         buffer = next;
         previous = size;
         last_serial = serial;
     }
     session.close_and_detach(&window);
+    session.destroy(window, buffer);
+}
+
+#[test]
+fn surface_reattachment_preserves_the_original_assignment_and_frame() {
+    let mut session = connect();
+    let window = session.open();
+    let target = &window.target;
+    let owner = SurfaceOwnerBinding::new("session-host-fixture", 41, 7, 3, 5).unwrap();
+    let slot = attach_to_wl_surface(target, owner.clone(), 2, 2).unwrap();
+    let hook = register_wl_surface_commit_hook::<Host, _>(target, owner.clone(), |_| {}).unwrap();
+    let buffer = session.map(&window);
+    let original = slot.lock().unwrap().front_buffer().unwrap().clone();
+
+    let next_generation = SurfaceOwnerBinding::new("session-host-fixture", 41, 7, 3, 6).unwrap();
+    for (binding, width, height) in [
+        (next_generation, 2, 2),
+        (owner.clone(), 3, 2),
+        (owner.clone(), 2, 3),
+    ] {
+        assert!(matches!(
+            attach_to_wl_surface(target, binding, width, height),
+            Err(SurfaceBufferError::SurfaceAssignmentMismatch)
+        ));
+    }
+
+    let same = attach_to_wl_surface(target, owner, 2, 2).unwrap();
+    assert!(Arc::ptr_eq(&slot, &same));
+    assert_eq!(same.lock().unwrap().front_buffer(), Some(&original));
+    remove_post_commit_hook(target, hook);
     session.destroy(window, buffer);
 }
 
@@ -882,4 +970,40 @@ fn same_client_reopens_after_destroying_its_last_window() {
         assert!(session.host.shell.toplevel_surfaces().is_empty());
         session.assert_focus(None);
     }
+}
+
+#[test]
+fn rejected_import_hooks_leave_the_registration_available_to_the_owner() {
+    let mut session = connect();
+    let window = session.open();
+    let target = &window.target;
+    let owner = SurfaceOwnerBinding::new("session-host-fixture", 41, 7, 3, 5).unwrap();
+    let stale = SurfaceOwnerBinding::new("session-host-fixture", 41, 6, 3, 5).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let register = |binding| {
+        let tx = tx.clone();
+        register_wl_surface_commit_hook::<Host, _>(target, binding, move |result| {
+            tx.send(result).unwrap();
+        })
+    };
+
+    assert!(matches!(
+        register(owner.clone()),
+        Err(SurfaceBufferError::SurfaceSlotNotAttached)
+    ));
+    let slot = attach_to_wl_surface(target, owner.clone(), 2, 2).unwrap();
+    assert!(matches!(
+        register(stale),
+        Err(SurfaceBufferError::UnauthorizedOwner)
+    ));
+
+    let hook = register(owner).unwrap();
+    let buffer = session.map(&window);
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [Ok(SurfaceCommitOutcome::Imported)]
+    );
+    assert_eq!(slot.lock().unwrap().front_buffer().unwrap().frame_id, 1);
+    remove_post_commit_hook(target, hook);
+    session.destroy(window, buffer);
 }
