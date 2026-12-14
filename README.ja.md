@@ -76,8 +76,8 @@ Agent 構想では、ユーザー所有の Profile やモデル非依存の Memo
 | Linux 上の Minagi PID 1 | 当時の記録：[PR #163](https://github.com/Roy-To/NagiOS/pull/163) で、QEMU 開発イメージの受け入れに合格。署名付きの起動入力、サービスのライフサイクルと異常終了後の復旧、集約 READY を確認。 | この結果は開発イメージに限られ、現行リリースイメージの受け入れを示しません。 |
 | Identity とセッション | 所有者の登録、誤ったパスワードの拒否を含むログイン、ログアウト、所有者経路での失効、Identity サービス強制終了後の復旧が、同じイメージで合格。 | 別の権限主体による失効は未実装です。 |
 | Notes と永続 Data | [PR #163](https://github.com/Roy-To/NagiOS/pull/163) 当時の開発イメージで、Notes を書き込み可能な Data ディスクに保存し、再起動後に開き直した内容がバイト単位で一致。System ディスクへの書き込みは拒否。 | 当時の開発イメージに限る記録であり、現行リリースイメージの受け入れを示しません。 |
-| 応答性 | 8 GiB / 4 vCPU の TCG ゲストで、キー入力から表示までの中央値は約 41〜43 ms（目標 50 ms、DEC-116）。 | debug ビルドの PID 1 での測定です。 |
-| 英語と日本語 | どちらも第一級のユーザー言語です。 | Linux のデスクトップ、Settings、全体の翻訳は今後の 0.1 マイルストーンです。 |
+| 応答性 | 8 GiB / 4 vCPU の TCG ゲストで、キー入力から表示までの中央値は約 41〜43 ms（目標 50 ms、DEC-116）。 | 過去のデバッグビルドの測定値です。0.1 リリース向けのキー入力から表示までの時間は未計測です。 |
+| 英語と日本語 | 初回登録時に表示言語を選べます。 | 0.1 の Settings では変更を保存できません。日本語 IME 入力は 0.2 で対応予定です。 |
 | Personal Agent | Minagi 0.3 のアーキテクチャで、Profile、モデル非依存の Memory、学習、Capability を考慮した Agent 実行を記述しています。 | 将来のロードマップであり、0.1 の実装ではありません。 |
 
 ## アーキテクチャ
@@ -105,9 +105,10 @@ PID 1 は署名付きの boot catalog とサービスのパッケージを検証
 ## 現在の開発状況
 
 Linux 版は最初の統合を終えました（[PR #163](https://github.com/Roy-To/NagiOS/pull/163)）。
-L0〜L6 は QEMU の開発イメージで受け入れに合格しています。0.1 の残りは
-[ROADMAP.md](ROADMAP.md) の L7〜L12（デスクトップの基本、Files、Settings、
-Calendar、製品ビルドの固め、配布物）です。
+L0〜L6 は QEMU の開発イメージで受け入れに合格しました。その後、署名済み候補
+`42974b91` がデスクトップの受入試験 16 段階に合格しました。ログアウトして
+再ログインした後、ノートと予定を開き直せることも確認しました。
+L7〜L12 の範囲は [ROADMAP.md](ROADMAP.md) を参照してください。
 
 公開範囲BはMinagiのデスクトップと、Minagi Notes・Minagi Files・Minagi Settings・
 Minagi Calendarです。一定時間後の自動ロック（idle lock）は未実装です。
@@ -147,9 +148,8 @@ Minagi は製品としてのセキュリティを保証しません。[SECURITY.
 
 - **Minagi 0.1 — Developer Preview（Linux 版）:** Linux カーネル上で、
   範囲を絞った最初のリリースです。起動、ログイン、デスクトップの基本、
-  Minagi Notes・Minagi Files・Minagi Settings・Minagi Calendar、検証済みの
-  配布物。L0〜L6 は合格し、
-  L7〜L12 が残っています。
+  Minagi Notes・Minagi Files・Minagi Settings・Minagi Calendar が対象です。
+  配布物は準備中です。
 - **Minagi 0.2 — Platform Foundation:** ブラウザー、ローカル AI、音声、
   意味検索、A/B 起動と復旧などです。開始の条件は Linux 版 0.1 Developer
   Preview の公開です（DEC-123）。

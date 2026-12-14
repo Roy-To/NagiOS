@@ -21,9 +21,12 @@ qcow2, `SHA256SUMS`, release source tag, or release build manifest. The steps
 below boot the prepared **development** image; they do not install or boot a
 released scope B package.
 
-On a host with the dependencies reported by `./nagi doctor`, prepare a Task24
-run directory containing its `preflight.json` and the verified boot inputs,
-then run these commands from the repository root:
+In addition to the dependencies checked by `./nagi doctor`, bundle creation
+requires OpenSSL with Ed25519 support. Replace `path/to/prepared-task24-run`
+with a Task24 run directory containing `preflight.json` and a private copy of
+`data.raw`. The preflight record must identify the Data UUID and the verified
+kernel, initramfs and System image. Run these commands from the repository
+root. Skip bundle creation if you are reusing an existing `out/linux-dev/`.
 
 ```sh
 ./nagi doctor
@@ -74,24 +77,48 @@ The current release verification boundaries are:
   read-only. UKI signing and UEFI Secure Boot are outside the 0.1 acceptance
   scope.
 
-Host checks have verified candidate-specific Data-selection, Login-package,
-and System-metadata signatures for their respective fixed inputs. These are
-separate checks and do not establish one complete, matched release image. A
-bounded development-only QEMU check accepted a clean System fixture and rejected
-a tampered one; it did not validate the final product trust chain.
+## What we verified in QEMU
 
-The current source contains release verification and System-mount code, but no
-final release image has passed the complete power-on, owner registration or
-login, authenticated session, Desktop, app launch, and logout or restart flow.
-The matching Data, Login, System, and initramfs inputs still need final
-integration and guest acceptance. No final product boot is claimed here.
+Signed candidate `42974b91` passed all 16 steps of the desktop test. We
+registered an owner, signed in, saved a note and a calendar event, signed out,
+and signed back in on the same boot. We reopened both items, opened Files and
+Settings, and signed out again to the unlock screen. We opened Settings without making
+changes. The Japanese glyph correction in
+[PR #762](https://github.com/Roy-To/NagiOS/pull/762) came after this test.
+
+### Login time
+
+On the same candidate with 8 GiB of RAM and four vCPUs, we measured five
+cold boots and five reboots, each reboot using the same data as its paired
+cold boot. Timing started just before sending Enter at login and ended when
+we received the first complete desktop frame. We then checked that an arrow
+key moved the selection, outside the timed interval.
+
+All ten runs met the [five-second target](../product-decisions/DEC-116-performance-targets-and-minimum-requirements.md).
+The median was **1.646 seconds**, including the fifth cold boot, an outlier
+at 2.095 seconds. For the **0.1 release** we did not measure the time from
+power-on to the login screen, from a key press to a display update, or the
+launch time of each app. We plan to measure all three in 0.1.1.
 
 ## Known limitations
 
 - Automatic idle lock is not implemented in 0.1.
-- 0.1 app text entry is limited to English letters and numbers; existing fields
-  may also accept spaces. Japanese IME input is not available and is planned
-  alongside Wayland-style text-input support in 0.2.
+- **Text input.** Notes titles and bodies accept lowercase ASCII letters and
+  digits. Calendar event titles also accept spaces. Date and time fields take
+  digits only. File names can also include uppercase letters, spaces, hyphens,
+  underscores and periods, but cannot end in a space or period. Japanese IME
+  input is unavailable in 0.1. We plan to add it in 0.2 alongside Wayland-style
+  text input.
+- **Settings.** You can select the display language during initial setup.
+  Settings cannot save or reload language or theme changes in 0.1. The message
+  “Reload settings before saving.” may appear, but reloading cannot enable saving.
+  Password changes are also unavailable in Settings.
+- **Signing out.** In one test on `42974b91`, we could not confirm a return
+  to the unlock screen after signing back in, closing Settings and signing
+  out a second time. The next acceptance run and three diagnostic runs
+  did not reproduce the problem. The cause is unknown. We plan to investigate
+  in 0.1.1. Evidence identifiers (SHA-256 prefixes) are `b7f14e09` for the
+  serial log and `bdf42938` for the first diagnostic report.
 - The 9bab2b47 development run has serial PASS records for WS-10 steps 6–8
   (session revocation, Identity abnormal stop, and recovery read), but these
   cases have not been accepted on the release image. Development-run serial

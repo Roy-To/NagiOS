@@ -21,12 +21,16 @@ configuration. The milestone boundaries and names below are provisional (DEC-123
 | Milestone | Intended outcome | Status |
 | --- | --- | --- |
 | L0–L6 | Linux x86-64 QEMU boot, Minagi PID 1 and service lifecycle, Identity and sessions, Notes save/restart/read, read-only System and writable Data, measured input latency. | Development-image acceptance passed in [PR #163](https://github.com/Roy-To/NagiOS/pull/163). |
-| L7 | Desktop basics: a shell after login, launching and switching apps. | Not started |
-| L8 | Files. | Not started |
-| L9 | Settings, including English and Japanese. | Not started |
-| L10 | Calendar. | Not started |
-| L11 | Release build hardening: login, Data and Notes paths in release PID 1, Data selection without the kernel command line, a verified boot chain, a pinned kernel, app isolation, and a security review. | Not started |
-| L12 | Release artifacts: QEMU image, checksums, source revision and build manifest, notices, reproducibility evidence, and documentation. | Not started |
+| L7 | Desktop basics: a shell after login, launching and switching apps. | Desktop and all four app launches verified. |
+| L8 | Files. | Opened Files and returned to the desktop. |
+| L9 | Settings, including English and Japanese. | Opened Settings. Saving preferences is unavailable. |
+| L10 | Calendar. | Saved and reopened an event after signing back in. |
+| L11 | Release build hardening: login, Data and Notes paths in release PID 1, Data selection without the kernel command line, a verified boot chain, a pinned kernel, app isolation, and a security review. | The 16-step desktop test passed. See the preview guides for timing results and unmeasured targets. |
+| L12 | Release artifacts: QEMU image, checksums, source revision and build manifest, notices, reproducibility evidence, and documentation. | Documentation in draft. Packaging in progress. |
+
+The L7–L11 observations above refer to signed candidate `42974b91` in QEMU.
+They cover the tested workflows only. In 0.1.1 we plan to investigate a single
+sign-out issue that did not recur in subsequent tests.
 
 The 0.1 scope is intentionally narrow. A `PARTIAL` result or a host-only test
 does not satisfy guest acceptance. Performance targets follow

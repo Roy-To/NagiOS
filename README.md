@@ -82,8 +82,8 @@ future architecture, not a completed 0.1 feature.
 | Minagi PID 1 on Linux | Historical record: [PR #163](https://github.com/Roy-To/NagiOS/pull/163) passed development-image acceptance on QEMU at the time, covering signed boot inputs, service lifecycle and recovery after abnormal exit, and an aggregate READY signal. | This result is specific to the development image and does not establish acceptance of the current release image. |
 | Identity and sessions | Owner registration, login with rejection of a wrong password, logout, owner-path revocation, and recovery after the Identity service is killed passed on the same image. | Revocation by a different authority is not implemented. |
 | Notes and persistent Data | At the time of [PR #163](https://github.com/Roy-To/NagiOS/pull/163), the development image saved Notes to a writable Data disk, reopened it after reboot, and matched contents byte-for-byte; writes to the System disk were rejected. | This is historical development-image evidence only and does not establish acceptance of the current release image. |
-| Responsiveness | Median key-to-present latency of about 41–43 ms on an 8 GiB / 4 vCPU TCG guest (target: 50 ms, DEC-116). | Measured on a debug-profile PID 1. |
-| English and Japanese | Both are first-class user languages. | The Linux desktop, Settings and full translation are future 0.1 milestones. |
+| Responsiveness | Median key-to-present latency of about 41–43 ms on an 8 GiB / 4 vCPU TCG guest (target: 50 ms, DEC-116). | Historical debug build only. Key-to-display latency was not measured for the 0.1 release. |
+| English and Japanese | Choose the display language during initial setup. | Settings cannot save changes in 0.1. Japanese IME input is planned for 0.2. |
 | Personal Agent | Minagi 0.3 architecture work describes profile, model-independent memory, learning, and capability-aware agent execution. | This is a forward roadmap, not a 0.1 implementation claim. |
 
 ## Architecture
@@ -111,9 +111,9 @@ and the [product decisions](docs/product-decisions/README.md).
 
 The Linux line has completed its first integration
 ([PR #163](https://github.com/Roy-To/NagiOS/pull/163)): milestones L0–L6 passed
-development-image acceptance on QEMU. The remaining 0.1 work is listed in
-[ROADMAP.md](ROADMAP.md) (L7–L12: desktop basics, Files, Settings, Calendar,
-release hardening, and release artifacts).
+development-image acceptance on QEMU. Signed candidate `42974b91` later passed
+the 16-step desktop test, including reopening a note and calendar event after
+signing out and back in. See [ROADMAP.md](ROADMAP.md) for the scope of L7–L12.
 
 The confirmed public scope is B: the Minagi desktop plus Minagi Notes,
 Minagi Files, Minagi Settings, and Minagi Calendar. Automatic idle lock is not
@@ -154,8 +154,7 @@ recording based on reverified guest behavior.
 
 - **Minagi 0.1 — Developer Preview (Linux):** a narrow first release on the
   Linux kernel: boot, login, desktop basics, Minagi Notes, Minagi Files, Minagi
-  Settings and Minagi Calendar,
-  and verified release artifacts. L0–L6 have passed; L7–L12 remain.
+  Settings and Minagi Calendar. Release packaging is in progress.
 - **Minagi 0.2 — Platform Foundation:** browser, local AI, voice, semantic
   search, and A/B boot and recovery, among others. Activation requires the
   Linux 0.1 Developer Preview to be published (DEC-123).
