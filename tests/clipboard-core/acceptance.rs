@@ -829,7 +829,12 @@ fn move_intent_is_a_non_destructive_hint() {
 
 #[test]
 fn unsupported_contract_version_is_rejected_for_every_operation() {
-    let mut clipboard = open_clipboard();
+    let log: Log = Rc::default();
+    let mut clipboard = InMemoryClipboard::new(
+        policy(files().app(), vec![notes().app()], "", log.clone()),
+        ClipboardLimits::DEFAULT,
+    )
+    .unwrap();
     let v2 = ContractVersion(2);
     assert_eq!(
         clipboard.write(
@@ -859,8 +864,22 @@ fn unsupported_contract_version_is_rejected_for_every_operation() {
             requested: ContractVersion(0)
         })
     );
-    assert!(clipboard.formats(&notes(), v2).is_err());
-    assert!(clipboard.generation(&notes(), v2).is_err());
+    assert_eq!(
+        clipboard.formats(&notes(), v2),
+        Err(ClipboardError::UnsupportedVersion { requested: v2 })
+    );
+    assert_eq!(
+        clipboard.generation(&notes(), v2),
+        Err(ClipboardError::UnsupportedVersion { requested: v2 })
+    );
+    assert!(log.borrow().is_empty());
+
+    // With a supported version the same clear reaches the policy and is denied.
+    assert_eq!(
+        clipboard.clear(&notes(), ClearRequest::unconditional()),
+        Err(ClipboardError::Denied)
+    );
+    assert_eq!(log.borrow().len(), 1);
     assert_eq!(
         clipboard.generation(&notes(), V1),
         Ok(ClipboardGeneration::INITIAL)
