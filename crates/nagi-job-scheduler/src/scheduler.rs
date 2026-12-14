@@ -750,16 +750,15 @@ impl Scheduler {
             .deadline()
             .is_some_and(|deadline| deadline <= now)
         {
-            self.emit(
+            self.emit_event(JobDiagnosticEvent::new(
                 now,
                 JobEventCode::EnqueueRejected,
-                None,
-                Some(request.handler().clone()),
-                None,
-                None,
-                Some(JobEventReason::DeadlineExceeded),
-                None,
-            );
+                JobDiagnosticDetails {
+                    handler: Some(request.handler().clone()),
+                    reason: Some(JobEventReason::DeadlineExceeded),
+                    ..JobDiagnosticDetails::default()
+                },
+            ));
             return Err(SchedulerError::DeadlineAlreadyPassed);
         }
 
@@ -833,16 +832,15 @@ impl Scheduler {
                 })
             }
             Err(JobStoreError::Capacity) => {
-                self.emit(
+                self.emit_event(JobDiagnosticEvent::new(
                     now,
                     JobEventCode::QueueSaturated,
-                    None,
-                    Some(request.handler().clone()),
-                    None,
-                    None,
-                    Some(JobEventReason::QueueCapacity),
-                    None,
-                );
+                    JobDiagnosticDetails {
+                        handler: Some(request.handler().clone()),
+                        reason: Some(JobEventReason::QueueCapacity),
+                        ..JobDiagnosticDetails::default()
+                    },
+                ));
                 Err(SchedulerError::QueueFull)
             }
             Err(JobStoreError::DuplicateId) => Err(SchedulerError::DuplicateJobId),
@@ -1609,16 +1607,14 @@ impl Scheduler {
         let records = self.store.list().map_err(SchedulerError::Store)?;
         if has_dependency_cycle(&records) {
             if let Ok(now) = self.sample_time() {
-                self.emit_deferred(
+                self.enqueue_diagnostic(JobDiagnosticEvent::new(
                     now,
                     JobEventCode::StoreCorruption,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(JobEventReason::CorruptRecord),
-                    None,
-                );
+                    JobDiagnosticDetails {
+                        reason: Some(JobEventReason::CorruptRecord),
+                        ..JobDiagnosticDetails::default()
+                    },
+                ));
             }
             return Err(SchedulerError::DependencyCycle);
         }
@@ -2179,16 +2175,8 @@ impl Scheduler {
         record: &JobRecord,
         reason: Option<JobEventReason>,
     ) {
-        self.emit(
-            now,
-            code,
-            Some(record.id().clone()),
-            Some(record.handler().clone()),
-            Some(record.attempt_count()),
-            correlation_id(record),
-            reason,
-            record.progress().cloned(),
-        );
+        self.emit_for_record_deferred(now, code, record, reason);
+        self.drain_diagnostics();
     }
 
     fn emit_for_record_deferred(
@@ -2198,96 +2186,23 @@ impl Scheduler {
         record: &JobRecord,
         reason: Option<JobEventReason>,
     ) {
-        self.emit_deferred(
+        self.enqueue_diagnostic(JobDiagnosticEvent::new(
             now,
             code,
-            Some(record.id().clone()),
-            Some(record.handler().clone()),
-            Some(record.attempt_count()),
-            correlation_id(record),
-            reason,
-            record.progress().cloned(),
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit(
-        &self,
-        now: TimestampMillis,
-        code: JobEventCode,
-        job_id: Option<JobId>,
-        handler: Option<HandlerRef>,
-        attempt: Option<u8>,
-        correlation: Option<JobId>,
-        reason: Option<JobEventReason>,
-        progress: Option<ProgressSummary>,
-    ) {
-        self.enqueue_diagnostic(self.diagnostic_event(
-            now,
-            code,
-            job_id,
-            handler,
-            attempt,
-            correlation,
-            reason,
-            progress,
-        ));
-        self.drain_diagnostics();
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_deferred(
-        &self,
-        now: TimestampMillis,
-        code: JobEventCode,
-        job_id: Option<JobId>,
-        handler: Option<HandlerRef>,
-        attempt: Option<u8>,
-        correlation: Option<JobId>,
-        reason: Option<JobEventReason>,
-        progress: Option<ProgressSummary>,
-    ) {
-        self.enqueue_diagnostic(self.diagnostic_event(
-            now,
-            code,
-            job_id,
-            handler,
-            attempt,
-            correlation,
-            reason,
-            progress,
+            JobDiagnosticDetails {
+                job_id: Some(record.id().clone()),
+                handler: Some(record.handler().clone()),
+                attempt: Some(record.attempt_count()),
+                correlation: correlation_id(record),
+                reason,
+                progress: record.progress().cloned(),
+            },
         ));
     }
 
     fn emit_event(&self, event: JobDiagnosticEvent) {
         self.enqueue_diagnostic(event);
         self.drain_diagnostics();
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn diagnostic_event(
-        &self,
-        now: TimestampMillis,
-        code: JobEventCode,
-        job_id: Option<JobId>,
-        handler: Option<HandlerRef>,
-        attempt: Option<u8>,
-        correlation: Option<JobId>,
-        reason: Option<JobEventReason>,
-        progress: Option<ProgressSummary>,
-    ) -> JobDiagnosticEvent {
-        JobDiagnosticEvent::new(
-            now,
-            code,
-            JobDiagnosticDetails {
-                job_id,
-                handler,
-                attempt,
-                correlation,
-                reason,
-                progress,
-            },
-        )
     }
 
     fn enqueue_diagnostic(&self, event: JobDiagnosticEvent) {
