@@ -761,6 +761,41 @@ fn out_of_scope_providers_do_not_leak() {
 }
 
 #[test]
+fn replay_after_reopen_distinguishes_tag_and_attribute_boundaries() {
+    let mut fx = Fixture::new();
+    let mut original = record(10, "Plan");
+    original.tags = ["a".into(), "bc".into()].into_iter().collect();
+    original.attributes.insert("ab".into(), "c".into());
+    fx.core.upsert(FILES, rev(4), original.clone()).unwrap();
+    let before = search(&fx.core, text("plan"));
+    assert_eq!(ids(&before), [10]);
+    let metadata_writes = fx.metadata.writes();
+    let ledger_writes = fx.ledger.writes();
+
+    // Each pair still concatenates to "abc". Only the field boundaries change.
+    let mut split_tags = original.clone();
+    split_tags.tags = ["ab".into(), "c".into()].into_iter().collect();
+    let mut split_attribute = original.clone();
+    split_attribute.attributes.clear();
+    split_attribute.attributes.insert("a".into(), "bc".into());
+
+    let mut reopened = fx.reopen().unwrap();
+    for changed in [split_tags, split_attribute] {
+        assert_eq!(
+            reopened.upsert(FILES, rev(4), changed),
+            Err(SearchCoreError::RevisionConflict)
+        );
+    }
+    assert_eq!(
+        reopened.upsert(FILES, rev(4), original),
+        Ok(IngestOutcome::Unchanged)
+    );
+    assert_eq!(search(&reopened, text("plan")), before);
+    assert_eq!(fx.metadata.writes(), metadata_writes);
+    assert_eq!(fx.ledger.writes(), ledger_writes);
+}
+
+#[test]
 fn ledger_survives_reopen_and_keeps_rejecting_stale_updates() {
     let mut fx = Fixture::new();
     fx.core
