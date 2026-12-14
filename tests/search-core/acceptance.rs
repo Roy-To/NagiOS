@@ -395,6 +395,36 @@ fn provider_cannot_touch_another_providers_object() {
 }
 
 #[test]
+fn unregistering_a_provider_does_not_release_its_object_ids_to_other_providers() {
+    let mut fx = Fixture::new();
+    fx.core.upsert(FILES, rev(1), record(10, "Plan")).unwrap();
+    assert_eq!(fx.core.unregister_provider(FILES, 100), Ok(1));
+
+    let mut reopened = fx.reopen().unwrap();
+    assert_eq!(
+        reopened.upsert(NOTES, rev(9), record(10, "Other plan")),
+        Err(SearchCoreError::ObjectOwnedByOtherProvider)
+    );
+    assert_eq!(
+        reopened.remove(NOTES, ObjectId(10), rev(9), 200),
+        Err(SearchCoreError::UnknownObject)
+    );
+    assert_eq!(reopened.revision(NOTES, ObjectId(10)), None);
+    assert!(search(&reopened, text("plan")).objects.is_empty());
+
+    // The rejected higher revision must not block the original owner's next update.
+    reopened.register_provider(FILES).unwrap();
+    assert_eq!(
+        reopened.upsert(FILES, rev(2), record(10, "Restored plan")),
+        Ok(IngestOutcome::Applied)
+    );
+    let response = search(&reopened, text("plan"));
+    assert_eq!(ids(&response), [10]);
+    assert_eq!(response.objects[0].provider, FILES);
+    assert_eq!(response.objects[0].revision, rev(2));
+}
+
+#[test]
 fn payload_source_claim_is_not_identity() {
     let mut fx = Fixture::new();
     let mut spoof = record(10, "Spoofed");
