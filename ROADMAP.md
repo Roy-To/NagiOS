@@ -26,7 +26,7 @@ configuration. The milestone boundaries and names below are provisional (DEC-123
 | L9 | Settings, including English and Japanese. | Opened Settings in English and Japanese in separate runs. Saving preferences is unavailable. |
 | L10 | Calendar. | Saved and reopened an event after signing back in. |
 | L11 | Release build hardening: login, Data and Notes paths in release PID 1, Data selection without the kernel command line, a verified boot chain, a pinned kernel, app isolation, and a security review. | The 16-step desktop test passed. See the preview guides for timing results and unmeasured targets. |
-| L12 | Release artifacts: QEMU image, checksums, source revision and build manifest, notices, reproducibility evidence, and documentation. | Documentation in draft. Packaging in progress. |
+| L12 | Release artifacts: QEMU image, checksums, source revision and build manifest, notices, reproducibility evidence, and documentation. | The x86-64 QEMU guide covers the split boot files and checksum verification. |
 
 The L7–L11 observations above refer to signed candidate `712d904b` in QEMU.
 They cover the tested workflows only. In 0.1.1 we plan to investigate a single
@@ -40,8 +40,8 @@ The confirmed public scope is B: the Minagi desktop and first-party apps
 Minagi Notes, Minagi Files, Minagi Settings, and Minagi Calendar. Automatic
 idle lock is not implemented in 0.1. The
 [English](docs/releases/linux-0.1-preview.en.md) and
-[Japanese](docs/releases/linux-0.1-preview.ja.md) scope B guides are drafts; they
-do not indicate that L7–L12 acceptance or a release image is complete.
+[Japanese](docs/releases/linux-0.1-preview.ja.md) guides describe the scope B package,
+its `BOOT.md` instructions and the limits of the QEMU results.
 
 ## Later versions
 

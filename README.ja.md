@@ -112,9 +112,9 @@ L7〜L12 の範囲は [ROADMAP.md](ROADMAP.md) を参照してください。
 
 公開範囲BはMinagiのデスクトップと、Minagi Notes・Minagi Files・Minagi Settings・
 Minagi Calendarです。一定時間後の自動ロック（idle lock）は未実装です。
-[日本語の範囲B草案](docs/releases/linux-0.1-preview.ja.md)
-と[英語草案](docs/releases/linux-0.1-preview.en.md)を参照してください。草案は
-リリース受入の完了を示しません。
+確認済みの操作、既知の制限、QEMUの起動方法は
+[日本語ガイド](docs/releases/linux-0.1-preview.ja.md)または
+[英語ガイド](docs/releases/linux-0.1-preview.en.md)を参照してください。
 
 以前の独自カーネル版のマイルストーン M0〜M30 は履歴の記録です。結果は
 [docs/implementation_status.md](docs/implementation_status.md) に残しており、
@@ -149,7 +149,7 @@ Minagi は製品としてのセキュリティを保証しません。[SECURITY.
 - **Minagi 0.1 — Developer Preview（Linux 版）:** Linux カーネル上で、
   範囲を絞った最初のリリースです。起動、ログイン、デスクトップの基本、
   Minagi Notes・Minagi Files・Minagi Settings・Minagi Calendar が対象です。
-  配布物は準備中です。
+  対象環境は x86-64 の QEMU です。
 - **Minagi 0.2 — Platform Foundation:** ブラウザー、ローカル AI、音声、
   意味検索、A/B 起動と復旧などです。開始の条件は Linux 版 0.1 Developer
   Preview の公開です（DEC-123）。
@@ -188,8 +188,11 @@ python3 tools/linux-boot/make_dev_bundle.py path/to/prepared-task24-run
 イメージを再利用します。Windows ではバンドル作成に `python`、起動に
 `.\nagi.ps1 run` を使います。イメージの準備手順は
 [Developer Preview ガイド](docs/developer-preview/README.md)を参照してください。
-これらは開発イメージの手順であり、公開範囲Bのリリースqcow2の起動手順では
-ありません。配布物名は未決定です。上記の英日草案を参照してください。
+
+**0.1 の配布物**は [GitHub Releases](https://github.com/Roy-To/NagiOS/releases)
+の `v0.1.0` で `minagi-0.1-developer-preview-x86_64-712d904b` を探してください。
+`SHA256SUMS` で照合し、同梱の `BOOT.md` に従って Linux を直接起動します。
+System と Data は別々のディスクです。空の Data テンプレートは専用のコピーを作って使います。
 
 公開リポジトリであること自体は、明示された適用範囲を超える権利を
 付与しません。利用・再配布は [LICENSE_SCOPE.md](LICENSE_SCOPE.md) と

@@ -118,9 +118,9 @@ signing out and back in. See [ROADMAP.md](ROADMAP.md) for the scope of L7–L12.
 The confirmed public scope is B: the Minagi desktop plus Minagi Notes,
 Minagi Files, Minagi Settings, and Minagi Calendar. Automatic idle lock is not
 implemented. See the
-[English scope B preview draft](docs/releases/linux-0.1-preview.en.md) and
-[Japanese draft](docs/releases/linux-0.1-preview.ja.md); release acceptance is
-tracked separately from these drafts.
+[English guide](docs/releases/linux-0.1-preview.en.md) or
+[Japanese guide](docs/releases/linux-0.1-preview.ja.md) for the tested
+workflows, known limitations and QEMU setup.
 
 The earlier custom-kernel milestones M0–M30 are historical records. Their
 results are kept in [docs/implementation_status.md](docs/implementation_status.md)
@@ -154,7 +154,7 @@ recording based on reverified guest behavior.
 
 - **Minagi 0.1 — Developer Preview (Linux):** a narrow first release on the
   Linux kernel: boot, login, desktop basics, Minagi Notes, Minagi Files, Minagi
-  Settings and Minagi Calendar. Release packaging is in progress.
+  Settings and Minagi Calendar. The release targets x86-64 QEMU.
 - **Minagi 0.2 — Platform Foundation:** browser, local AI, voice, semantic
   search, and A/B boot and recovery, among others. Activation requires the
   Linux 0.1 Developer Preview to be published (DEC-123).
@@ -193,8 +193,12 @@ python3 tools/linux-boot/make_dev_bundle.py path/to/prepared-task24-run
 `./nagi run` opens QEMU and reuses the bundle's writable Data image. On Windows,
 use `python` for bundle creation and `.\nagi.ps1 run` to launch. See the
 [Developer Preview guide](docs/developer-preview/README.md) for image preparation.
-These are development-image steps, not instructions for a released scope B
-qcow2. The release artifact name is still undecided; see the draft guides above.
+
+For the **0.1 release package**, look for
+`minagi-0.1-developer-preview-x86_64-712d904b` under `v0.1.0` on
+[GitHub Releases](https://github.com/Roy-To/NagiOS/releases). Check
+`SHA256SUMS` and follow the included `BOOT.md` for direct Linux boot with
+separate System and Data disks. Use a private copy of the blank Data template.
 
 Public visibility alone does not grant rights beyond the scoped source license.
 Use and redistribution follow [LICENSE_SCOPE.md](LICENSE_SCOPE.md), [LICENSE](LICENSE),

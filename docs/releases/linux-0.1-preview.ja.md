@@ -1,51 +1,45 @@
-# Minagi 0.1 Developer Preview — 公開範囲B（草案）
+# Minagi 0.1 Developer Preview（x86-64 QEMU 向け）
 
-> 公開ドキュメントの草案です。正式な受入記録でも、ダウンロード可能な
-> イメージが完成したという告知でもありません。配布物名とqcow2のファイル名は
-> 未決定です。
+- **配布物** `minagi-0.1-developer-preview-x86_64-712d904b`
+- **配布先** [GitHub Releases](https://github.com/Roy-To/NagiOS/releases) の `v0.1.0`
+- **ビルド元** [`712d904b12cf95da424331487779d1fa15979eea`](https://github.com/Roy-To/NagiOS/commit/712d904b12cf95da424331487779d1fa15979eea)
 
 ## 対象範囲
 
-0.1の公開範囲Bは、Minagiのデスクトップと標準アプリのMinagi Notes、
-Minagi Files、Minagi Settings、Minagi Calendarです。MinagiはLinuxカーネル上で
-動くNagi独自のユーザーランドで、
-汎用Linuxディストリビューションを土台にしません。この範囲の決定は、
-アプリの全動作やリリース受入が完了したことを意味しません。
+Minagi 0.1の対象は、デスクトップと標準アプリのNotes、Files、Settings、
+Calendarです。MinagiはLinuxカーネル上で独自のユーザーランドを動かします。
+このガイドでは、確認済みの操作と利用できない機能を説明します。
 [ロードマップ](../../ROADMAP.md)と
 [DEC-123](../product-decisions/DEC-123-kernel-unification-and-linux-0.1.md)を
 参照してください。
 
-## 現在の開発イメージを起動する
+## 配布物を起動する
 
-この草案の基点となるリポジトリには、固定されたリリースqcow2、
-`SHA256SUMS`、リリース用ソースタグ、build manifestがありません。以下は
-準備済みの**開発イメージ**を起動する手順であり、公開範囲Bの配布物を
-インストール・起動する手順ではありません。
+公開後、同じリリースのファイルをすべて揃えてください。QEMUで `kernel.bzImage` と
+`initramfs.cpio` からLinux 6.18.65を直接起動し、2つのrawディスクを接続します。
+qcow2イメージはありません。QEMUはホスト側に用意してください。QEMU、OVMF、
+その他のファームウェアは同梱しません。確認環境はQEMU 11.1.1、TCG、q35、
+仮想CPU 4基、メモリ8 GiBです。
 
-バンドル作成には、`./nagi doctor` が確認する依存関係に加えて、Ed25519に対応した
-OpenSSLが必要です。`path/to/prepared-task24-run` を、`preflight.json` と専用の
-`data.raw` のコピーを直下に置いたTask24実行ディレクトリに置き換えてください。
-`preflight.json` にはDataのUUIDと検証済みのカーネル、initramfs、Systemイメージの
-情報が必要です。リポジトリのルートで実行し、既存の `out/linux-dev/` を再利用する
-場合はバンドル作成を省きます。
+1. 配布物のディレクトリで `shasum -a 256 -c SHA256SUMS` を実行します。
+   ファイルの不足や不一致があれば起動を中止してください。`ed25519.raw` の
+   SHA-256指紋を、信頼できる別の経路で得た指紋と照合します。チェックサム一覧は
+   未署名です。カーネルとinitramfsにはそれぞれを対象とする製品署名はありません。
+   署名の対象は `verification.json` で確認できます。
+2. 同梱の `BOOT.md` にある**初回起動**の例に従います。`system.raw` は読み取り専用です。
+   起動例は `data-template.raw` から専用の `data.raw` を作り、保存先を表示します。
+   変更内容を残すには、次回から起動例のディレクトリ作成とコピーの手順を省き、
+   `state` に前回の保存先を指定して、既存の `data.raw` を使います。
+   同じコピーを複数のゲストに同時接続しないでください。署名済みのData選択情報は
+   テンプレートと同じファイルシステムUUIDを要求します。
+3. VNCビューアーで `127.0.0.1` のポート `5968` に接続します。
+   **VNCにパスワードはありません。** 信頼できる専用ホストで、試験用の認証情報だけを
+   使ってください。接続先はループバックに限定し、外部には公開しないでください。
 
-```sh
-./nagi doctor
-python3 tools/linux-boot/make_dev_bundle.py path/to/prepared-task24-run
-./nagi run
-```
-
-既定のバンドル出力先は `out/linux-dev/` です。`./nagi run` はQEMUの開発イメージを
-起動し、バンドル内の書き込み可能なDataイメージを再利用します。ホストQEMUの
-要件とOVMFの候補パスは [`nagi.toml`](../../nagi.toml) にあります。プロジェクトの
-参照環境はx86-64、q35、UEFI、仮想CPU 4基、RAM 8 GiBです。リリース用の正確な
-起動コマンドとfirmwareの梱包方法は、リリースmanifestとともに固定する必要が
-あります。ホストのQEMU/OVMF要件は、ゲストイメージにこれらを同梱する意味では
-ありません。
-
-リリースイメージ、配布先、checksum、ソースrevision、build manifest、最終起動手順は、
-成果物が固定された後に記載します。この草案ではファイル名を決めません。現在の
-開発手順は[開発者ガイド](../developer-preview/README.md)を参照してください。
+カーネルの上流ソース `linux-6.18.65.tar.xz`（変更なし）とビルド設定
+`linux-6.18.65.config` の配布先も同じGitHub Releaseです。ハッシュは
+`kernel.json` と[第三者通知](../../THIRD_PARTY_NOTICES.md)を参照してください。
+`./nagi run` 用の開発バンドルについては[開発者ガイド](../developer-preview/README.md)を参照してください。
 
 ## 署名と製品起動の状況
 
@@ -71,6 +65,8 @@ rollback防止、起動全体の保証は、[DEC-087](../product-decisions/DEC-0
   Secure Bootは0.1の受入範囲外です。
 
 ## QEMUで確認した範囲
+
+試験結果は `acceptance.json`、計測値は `timing.json` を参照してください。
 
 署名済みリリース候補 `712d904b` は、デスクトップの受入試験16段階すべてに合格しました。
 所有者を登録してログインし、ノートと予定を保存しました。ログアウト後に再起動せず
@@ -121,10 +117,6 @@ rollback防止、起動全体の保証は、[DEC-087](../product-decisions/DEC-0
 - Albert/Servoブラウザー、ローカルAI、音声、意味検索、A/B起動と復旧は0.1の範囲外です。
 - Minagiは実験段階のソフトウェアであり、本番環境向けのセキュリティ保証を提供しません。
   [セキュリティポリシー](../../SECURITY.md)を参照してください。
-- 最終qcow2と、イメージ固有の依存関係・カーネル・firmwareの通知情報は、この草案には
-  ありません。[THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)と
-  [LICENSE_SCOPE.md](../../LICENSE_SCOPE.md)を参照してください。ソースの公開やこの草案は、
-  コンパイル済みイメージの再配布許可を示しません。
 
 ## 不具合の報告
 
@@ -142,5 +134,5 @@ rollback防止、起動全体の保証は、[DEC-087](../product-decisions/DEC-0
 
 Minagiソースのライセンスは[LICENSE_SCOPE.md](../../LICENSE_SCOPE.md)に定めた範囲に
 限られます。第三者のコンポーネントやアセットには各々の条件が適用されます。
-現行の通知ファイルはソース準備の記録であり、完全な部品表やコンパイル済みイメージの
-再配布許可を示すものではありません。
+[第三者通知](../../THIRD_PARTY_NOTICES.md)には一部の構成要素を記載しています。
+完全な部品表やコンパイル済みイメージの再配布許可を示すものではありません。
