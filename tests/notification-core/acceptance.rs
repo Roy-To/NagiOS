@@ -1712,6 +1712,56 @@ fn total_store_bytes_are_bounded_without_eviction_across_profiles() {
 }
 
 #[test]
+fn total_byte_quota_allows_only_local_eviction_at_the_exact_limit() {
+    let note = |body: &str| {
+        request(
+            "app.notes",
+            public_text("title"),
+            public_text(body),
+            Priority::Normal,
+            None,
+            None,
+            Vec::new(),
+        )
+    };
+    let single = snapshot_fixture(1, SnapshotGrouping::None, NOTIFICATION_STORE_SCHEMA_VERSION);
+    let quota = StoreQuota {
+        max_total_store_bytes: 2 * single.estimated_bytes(),
+        ..StoreQuota::default()
+    };
+    let (mut service, _, _, store, _) = make_service(quota);
+    let a = publish(&mut service, "A", note("body"));
+    let b = publish(&mut service, "B", note("body"));
+    service.mark_read(&caller("A"), a).unwrap();
+    service.mark_read(&caller("B"), b).unwrap();
+    let before_a = store.snapshot("A").unwrap();
+    let before_b = store.snapshot("B").unwrap();
+    assert_eq!(
+        before_a.estimated_bytes() + before_b.estimated_bytes(),
+        quota.max_total_store_bytes
+    );
+    let attempts = store.commit_attempts.get();
+
+    // Even after evicting A's read item, one extra byte would require space from B.
+    assert_eq!(
+        service.publish(&caller("A"), note("extra")),
+        Err(NotificationError::CapacityRejected)
+    );
+    assert_eq!(store.commit_attempts.get(), attempts);
+    assert_eq!(store.snapshot("A").unwrap(), before_a);
+    assert_eq!(store.snapshot("B").unwrap(), before_b);
+
+    let replacement = service.publish(&caller("A"), note("next")).unwrap();
+    assert_eq!(replacement.evicted, [a]);
+    assert_eq!(store.commit_attempts.get(), attempts + 1);
+    let after_a = store.snapshot("A").unwrap();
+    assert_eq!(after_a.records().len(), 1);
+    assert_eq!(after_a.records()[0].id(), replacement.id);
+    assert_eq!(after_a.estimated_bytes(), before_a.estimated_bytes());
+    assert_eq!(store.snapshot("B").unwrap(), before_b);
+}
+
+#[test]
 fn diagnostics_sink_failure_does_not_change_publish_or_store_results() {
     let (mut service, _, _, store_control, diagnostics) = make_service(StoreQuota::default());
     diagnostics.fail.set(true);
