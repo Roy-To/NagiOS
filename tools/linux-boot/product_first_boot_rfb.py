@@ -874,6 +874,14 @@ class RfbError(RunnerError):
     """The loopback peer did not satisfy the raw framebuffer/key-only protocol."""
 
 
+class IncompleteFullFrame(RfbError):
+    """A complete response did not provide a full image at stable geometry."""
+
+    def __init__(self, message: str, response_bytes_received: int):
+        super().__init__(message)
+        self.response_bytes_received = response_bytes_received
+
+
 class RfbUpdateTimeout(RfbError):
     """A requested RFB update did not finish before its absolute deadline."""
 
@@ -1208,7 +1216,7 @@ class RfbSession:
         if delay_seconds:
             time.sleep(delay_seconds)
 
-    def capture_full(self, timeout: float = 10.0) -> CapturedFrame:
+    def capture_full(self, timeout: float = 10.0, *, single_response: bool = False) -> CapturedFrame:
         if timeout <= 0:
             raise RfbError("frame deadline must be positive")
         deadline = time.monotonic() + timeout
@@ -1222,10 +1230,10 @@ class RfbSession:
         last_rectangle_count = 0
         if self._framebuffer_update_request_pending:
             raise RfbError("previous RFB framebuffer update request remains unresolved")
-        while time.monotonic() < deadline:
+        # A scheduled control refresh must stand on its first response.
+        limit = 1 if single_response else 4
+        while attempts < limit and time.monotonic() < deadline:
             attempts += 1
-            if attempts > 4:
-                break
             self._send_framebuffer_update_request(
                 struct.pack(">BBHHHH", 3, 0, 0, 0, self.width, self.height), deadline
             )
@@ -1271,12 +1279,13 @@ class RfbSession:
                     rectangle_count,
                     attempts,
                 )
-        reason = "after the response limit" if attempts > 4 else "before its deadline"
-        raise RfbError(
+        reason = "after the response limit" if attempts == limit else "before its deadline"
+        raise IncompleteFullFrame(
             "full framebuffer update was incomplete "
             f"{reason}; responses={responses_received} display={self.width}x{self.height} "
             f"last_rectangles={last_rectangle_count} covered_pixels={last_coverage}/{last_pixel_count} "
-            f"resize_events={resize_events} response_bytes={response_bytes_received}"
+            f"resize_events={resize_events} response_bytes={response_bytes_received}",
+            response_bytes_received,
         )
 
     def capture_no_input_control(
@@ -1347,17 +1356,16 @@ class RfbSession:
                 return result("control_window_timeout")
             try:
                 frame = self.capture_full(
-                    timeout=min(L11_7_NO_INPUT_CONTROL_CAPTURE_TIMEOUT_SECONDS, remaining)
+                    timeout=min(L11_7_NO_INPUT_CONTROL_CAPTURE_TIMEOUT_SECONDS, remaining),
+                    single_response=True,
                 )
             except RfbUpdateTimeout as error:
                 status = "partial_full_update" if error.response_bytes_received else "full_update_timeout"
                 return result(status, failed_response_bytes=error.response_bytes_received)
             except socket.timeout:
                 return result("full_update_send_timeout")
-            except RfbError as error:
-                if "full framebuffer update was incomplete" in str(error):
-                    return result("incomplete_full_frame")
-                raise
+            except IncompleteFullFrame as error:
+                return result("incomplete_full_frame", failed_response_bytes=error.response_bytes_received)
 
             frames.append(frame)
             frame_sha256s.append(hashlib.sha256(frame.rgb).hexdigest())
@@ -1815,6 +1823,8 @@ class EvidenceTracker:
             self.measurement_screen_confirmed = False
             self.desktop_capture_current = True
             self.desktop_capture_sha256 = image_sha256
+        else:
+            self.invalidate_measurement_screen()
         if label == "logout" and self.flow_mode == "run12":
             self.submitted_context = None
             self.invalidate_measurement_screen()
@@ -2276,6 +2286,9 @@ def measure_on_authenticated_screen(
         if baseline_timeout_seconds <= 0:
             raise RunnerError("first-boot deadline expired before the measurement baseline")
     baseline = rfb.capture_full(timeout=baseline_timeout_seconds)
+    if hashlib.sha256(png_bytes(baseline)).hexdigest() != tracker.desktop_capture_sha256:
+        tracker.invalidate_measurement_screen()
+        raise RunnerError("measurement baseline differs from the confirmed Desktop")
     control = rfb.capture_no_input_control(
         baseline,
         target_region,
@@ -2284,6 +2297,7 @@ def measure_on_authenticated_screen(
     if isinstance(tracker, ResponsivenessTracker):
         if (hashlib.sha256(baseline.rgb).hexdigest() != SHELL_RGB["notes"]
                 or any(hashlib.sha256(f.rgb).hexdigest() != SHELL_RGB["notes"] for f in control.frames)):
+            tracker.invalidate_measurement_screen()
             raise RunnerError("timing baseline changed; no measured key or images")
         tracker.focus_started = True
     if control.status != "quiet":

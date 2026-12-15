@@ -27,14 +27,18 @@ def recv_exact(connection: socket.socket, size: int) -> bytes:
     return bytes(data)
 
 
-def authenticated_evidence() -> runner.EvidenceTracker:
+def desktop_digest(rgb: bytes) -> str:
+    return hashlib.sha256(runner.png_bytes(runner.CapturedFrame(len(rgb) // 3, 1, rgb))).hexdigest()
+
+
+def authenticated_evidence(rgb: bytes = bytes(3)) -> runner.EvidenceTracker:
     evidence = runner.EvidenceTracker()
     evidence.record_capture("boot_screen")
     evidence.text_entered("username")
     evidence.text_entered("password")
     evidence.submit("login")
     evidence.record_capture("login")
-    desktop_png_sha = hashlib.sha256(b"authenticated desktop image").hexdigest()
+    desktop_png_sha = desktop_digest(rgb)
     evidence.record_capture("desktop", image_sha256=desktop_png_sha)
     evidence.confirm_measurement_screen(desktop_png_sha)
     return evidence
@@ -475,7 +479,7 @@ class RfbProtocolTests(unittest.TestCase):
         evidence.text_entered("password")
         evidence.submit("login")
         evidence.record_capture("login")
-        desktop_png_sha = hashlib.sha256(b"authenticated desktop image").hexdigest()
+        desktop_png_sha = desktop_digest(bytes(6))
         evidence.record_capture("desktop", image_sha256=desktop_png_sha)
         evidence.confirm_measurement_screen(desktop_png_sha)
         try:
@@ -589,7 +593,7 @@ class RfbProtocolTests(unittest.TestCase):
         evidence.text_entered("password")
         evidence.submit("login")
         evidence.record_capture("login")
-        desktop_png_sha = hashlib.sha256(b"authenticated desktop image").hexdigest()
+        desktop_png_sha = desktop_digest(bytes((255, 0, 0, 0, 255, 0)))
         evidence.record_capture("desktop", image_sha256=desktop_png_sha)
         evidence.confirm_measurement_screen(desktop_png_sha)
         try:
@@ -668,6 +672,29 @@ class RfbProtocolTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertEqual(errors, [])
 
+    def test_stable_but_different_desktop_is_rejected_before_control(self):
+        evidence = authenticated_evidence()
+        rfb = Mock(width=1, height=1)
+        frame = runner.CapturedFrame(1, 1, bytes((1, 0, 0)))
+        rfb.capture_full.return_value = frame
+        rfb.capture_no_input_control.return_value = quiet_no_input_control(frame, (0, 0, 1, 1))
+        rfb.measure_key_to_incremental_update.return_value = runner.DisplayLatencySample(
+            "candidate", 1, 2, None, 1, candidate_latency_ns=1
+        )
+        with self.assertRaisesRegex(runner.RunnerError, "confirmed Desktop"):
+            runner.measure_on_authenticated_screen(rfb, evidence, runner.KEYSYMS["tab"], (0, 0, 1, 1), 1)
+        rfb.capture_no_input_control.assert_not_called()
+        rfb.measure_key_to_incremental_update.assert_not_called()
+        self.assertFalse(evidence.can_measure())
+        self.assertFalse(evidence.keyboard_input_seen)
+
+    def test_intervening_capture_invalidates_desktop_confirmation(self):
+        evidence = authenticated_evidence()
+        evidence.record_capture("notes")
+        self.assertFalse(evidence.can_measure())
+        with self.assertRaisesRegex(runner.RunnerError, "latest authenticated Desktop"):
+            evidence.confirm_measurement_screen(desktop_digest(bytes(3)))
+
     def test_pre_input_frame_change_is_not_quiet_and_sends_no_measured_key(self) -> None:
         client, server = socket.socketpair()
         errors: list[BaseException] = []
@@ -709,6 +736,34 @@ class RfbProtocolTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertEqual(errors, [])
 
+    def test_incomplete_control_never_retries_or_sends_key_even_if_next_frame_matches(self):
+        request = struct.pack(">BBHHHH", 3, 0, 0, 0, 2, 1)
+        header = b"\x00\x00\x00\x01"
+        full = header + struct.pack(">HHHHi", 0, 0, 2, 1, 0) + bytes(8)
+        partial = header + struct.pack(">HHHHi", 0, 0, 1, 1, 0) + bytes(4)
+        resize = header + struct.pack(">HHHHi", 0, 0, 2, 1, runner.RFB_ENCODING_DESKTOP_SIZE)
+        for bad in (partial, resize, bytes(4)):
+            for position in (1, 2, 3):
+                with self.subTest(update=bad, position=position):
+                    client, server = socket.socketpair()
+                    session = runner.RfbSession(FragmentedSocket(client, 2), 2, 1)
+                    evidence = authenticated_evidence(bytes(6))
+                    with client, server, patch.object(runner, "L11_7_NO_INPUT_CONTROL_SAMPLE_INTERVAL_SECONDS", 0):
+                        # A retry would conceal this response and allow the key.
+                        server.sendall(full * position + bad + full * 4)
+                        _, sample = runner.measure_on_authenticated_screen(
+                            session, evidence, runner.KEYSYMS["tab"], (0, 0, 1, 1), 1
+                        )
+                        self.assertEqual(session.connection.sent, [request] * (position + 1))
+                        self.assertEqual(sample.status, "baseline_control_timeout")
+                        self.assertEqual(sample.no_input_control.status, "incomplete_full_frame")
+                        self.assertEqual(len(sample.no_input_control.frames), position - 1)
+                        self.assertEqual(sample.no_input_control.response_bytes_received,
+                                         len(full) * position + len(bad))
+                        self.assertFalse(session._framebuffer_update_request_pending)
+                        self.assertFalse(evidence.can_measure())
+                        self.assertFalse(evidence.keyboard_input_seen)
+
     def test_partial_no_input_full_update_is_not_quiet_and_cannot_be_reissued(self) -> None:
         client, server = socket.socketpair()
         request_seen = threading.Event()
@@ -734,7 +789,7 @@ class RfbProtocolTests(unittest.TestCase):
         thread = threading.Thread(target=serve, daemon=True)
         thread.start()
         session = runner.RfbSession(FragmentedSocket(client, 2), 2, 1)
-        evidence = authenticated_evidence()
+        evidence = authenticated_evidence(bytes(6))
         try:
             with patch.object(runner, "L11_7_NO_INPUT_CONTROL_SAMPLE_COUNT", 1), patch.object(
                 runner, "L11_7_NO_INPUT_CONTROL_CAPTURE_TIMEOUT_SECONDS", 0.03
@@ -1651,7 +1706,7 @@ class EvidenceGateTests(unittest.TestCase):
         evidence.text_entered("password")
         evidence.submit("login")
         evidence.record_capture("login")
-        desktop_png_sha = hashlib.sha256(b"authenticated desktop image").hexdigest()
+        desktop_png_sha = desktop_digest(bytes((1, 2, 3)))
         evidence.record_capture("desktop", image_sha256=desktop_png_sha)
         self.assertFalse(evidence.can_measure())
         evidence.confirm_measurement_screen(desktop_png_sha)
@@ -1706,7 +1761,7 @@ class EvidenceGateTests(unittest.TestCase):
         evidence.text_entered("password")
         evidence.submit("login")
         evidence.record_capture("login")
-        desktop_png_sha = hashlib.sha256(b"authenticated desktop image").hexdigest()
+        desktop_png_sha = desktop_digest(bytes(3))
         evidence.record_capture("desktop", image_sha256=desktop_png_sha)
         evidence.confirm_measurement_screen(desktop_png_sha)
         with patch.object(runner.time, "monotonic", side_effect=lambda: rfb.now):

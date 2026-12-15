@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,7 +26,15 @@ assert SPEC is not None and SPEC.loader is not None
 run_qemu_child = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(run_qemu_child)
 
-SLEEPING_CHILD = "import time; time.sleep(30)"
+# The stand-in runs in a separate session. Even if its supervisor is
+# forcibly killed, it must not keep sleeping until the test timeout.
+SLEEPING_CHILD = """
+import os, time
+parent = os.getppid()
+deadline = time.monotonic() + 30
+while parent > 1 and os.getppid() == parent and time.monotonic() < deadline:
+    time.sleep(0.05)
+"""
 EXITING_CHILD = "raise SystemExit(0)"
 
 
@@ -191,6 +201,55 @@ class RunQemuChildTests(unittest.TestCase):
         self.assertEqual(len(connection.outgoing), writes)
         self.assertTrue(connection.closed)
 
+    @contextmanager
+    def supervised_fixture(self, command: list[str]):
+        with subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True,
+        ) as runner:
+            try:
+                yield runner
+            finally:
+                if runner.poll() is None:
+                    # The runner owns a separate child session. Let its signal
+                    # handler terminate and reap that child before escalation.
+                    runner.terminate()
+                    try:
+                        runner.communicate(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        if runner.poll() is None:
+                            os.killpg(runner.pid, signal.SIGKILL)
+                        runner.communicate(timeout=2)
+
+    def await_startup(
+        self, runner: subprocess.Popen, pid_file: Path | None = None, *, timeout: float = 10.0,
+    ) -> str:
+        assert runner.stdout is not None
+        deadline = time.monotonic() + timeout
+        line = bytearray()
+        while not line.endswith(b"\n"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([runner.stdout], [], [], remaining)[0]:
+                raise TimeoutError("startup line deadline expired")
+            # Read exactly through LF without a blocking readline on a fragment
+            # or buffering bytes belonging to the final JSON result.
+            byte = os.read(runner.stdout.fileno(), 1)
+            if not byte:
+                self.fail("runner exited or closed stdout before startup")
+            line.extend(byte)
+            self.assertLessEqual(len(line), 80)
+        startup = line.decode("ascii")
+        self.assertRegex(startup, r"^qemu_child_started pid=[1-9][0-9]*\n$")
+        if pid_file is not None:
+            while not pid_file.is_file():
+                if runner.poll() is not None:
+                    self.fail(f"runner exited before PID publication (exit {runner.returncode})")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("startup PID deadline expired")
+                time.sleep(0.01)
+            self.assertEqual(pid_file.read_text(), startup.strip().split("=")[1])
+        return startup
+
     def test_sigint_and_sigterm_cancellation_are_nonzero_and_recorded(self) -> None:
         for cancel_signal in (signal.SIGINT, signal.SIGTERM):
             with self.subTest(signal=cancel_signal.name):
@@ -200,18 +259,10 @@ class RunQemuChildTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             command, qmp_socket, _ = self.make_command(directory, SLEEPING_CHILD)
-            runner = subprocess.Popen(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            assert runner.stdout is not None
-            started_line = runner.stdout.readline()
-            self.assertIn("qemu_child_started pid=", started_line)
-            runner.send_signal(cancel_signal)
-            stdout, stderr = runner.communicate(timeout=6)
+            with self.supervised_fixture(command) as runner:
+                self.await_startup(runner)
+                runner.send_signal(cancel_signal)
+                stdout, stderr = runner.communicate(timeout=6)
             self.assertEqual(runner.returncode, 128 + cancel_signal, stderr + stdout)
             result = self.result_json(stdout)
             self.assertTrue(result["cancelled"])
@@ -223,16 +274,10 @@ class RunQemuChildTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             command, qmp_socket, _ = self.make_command(directory, SLEEPING_CHILD, timeout=1)
-            completed = subprocess.run(
-                command,
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=5,
-                check=False,
-            )
-            self.assertEqual(completed.returncode, 124, completed.stderr + completed.stdout)
-            self.assertTrue(self.result_json(completed.stdout)["timed_out"])
+            with self.supervised_fixture(command) as runner:
+                stdout, stderr = runner.communicate(timeout=8)
+            self.assertEqual(runner.returncode, 124, stderr + stdout)
+            self.assertTrue(self.result_json(stdout)["timed_out"])
             self.assertFalse(qmp_socket.exists())
 
     def test_daemonize_is_rejected_before_launch(self) -> None:
@@ -283,7 +328,7 @@ class RunQemuChildTests(unittest.TestCase):
         child_code = (
             "import os,sys,time; from pathlib import Path; "
             "pid = Path(sys.argv[1]); tmp = pid.with_suffix('.tmp'); "
-            "tmp.write_text(str(os.getpid())); tmp.replace(pid); time.sleep(30)"
+            "tmp.write_text(str(os.getpid())); tmp.replace(pid)\n" + SLEEPING_CHILD
         )
         command = [
             sys.executable,
@@ -307,6 +352,29 @@ class RunQemuChildTests(unittest.TestCase):
             "none",
         ]
         return command, pid_file
+
+    def test_partial_startup_line_times_out_and_reaps_runner(self) -> None:
+        command = [sys.executable, "-c", "import time; print('partial', end='', flush=True); time.sleep(30)"]
+        with self.assertRaisesRegex(TimeoutError, "startup"):
+            with self.supervised_fixture(command) as runner:
+                self.await_startup(runner, timeout=0.25)
+        self.assertIsNotNone(runner.poll())
+
+    def test_early_runner_exit_rejects_missing_pid_without_waiting_for_timeout(self) -> None:
+        command = [sys.executable, "-c", "print('qemu_child_started pid=1'); raise SystemExit(2)"]
+        with tempfile.TemporaryDirectory() as tmp, self.supervised_fixture(command) as runner:
+            with self.assertRaisesRegex(AssertionError, "exited"):
+                self.await_startup(runner, Path(tmp) / "child.pid")
+
+    def test_outer_timeout_allows_supervisor_to_reap_stand_in(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            command, pid_file = self.make_operator_stop_command(Path(tmp))
+            with self.assertRaises(subprocess.TimeoutExpired):
+                with self.supervised_fixture(command) as runner:
+                    self.await_startup(runner, pid_file)
+                    runner.communicate(timeout=0.05)
+            self.assertEqual(runner.returncode, 128 + signal.SIGTERM)
+            self.assert_pid_reaped(pid_file)
 
     def test_operator_complete_stops_and_reaps_only_the_owned_child_without_qmp(self) -> None:
         self.check_operator_completion("raise SystemExit(0)", 0)
@@ -332,25 +400,9 @@ class RunQemuChildTests(unittest.TestCase):
                     "signal.signal(signal.SIGTERM, stop)\n" + command[index]
                 )
             before_ns = time.monotonic_ns()
-            runner = subprocess.Popen(
-                command,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-            )
-            self.assertIsNotNone(runner.stdin)
-            self.assertIsNotNone(runner.stdout)
-            startup = runner.stdout.readline()
-            self.assertRegex(startup, r"^qemu_child_started pid=[1-9][0-9]*\n$")
-            deadline = time.monotonic() + 2
-            while not pid_file.is_file() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            self.assertTrue(pid_file.is_file(), startup)
-            runner.stdin.write("COMPLETE\n")
-            runner.stdin.flush()
-            remaining, error = runner.communicate(timeout=12)
+            with self.supervised_fixture(command) as runner:
+                startup = self.await_startup(runner, pid_file)
+                remaining, error = runner.communicate(input="COMPLETE\n", timeout=12)
 
             result = self.result_json(startup + remaining)
             self.assertEqual(result["qemu_spawn_pid"], int(pid_file.read_text()))
@@ -372,17 +424,10 @@ class RunQemuChildTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             command, pid_file = self.make_operator_stop_command(directory, timeout=1)
-            completed = subprocess.run(
-                command,
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=6,
-                check=False,
-            )
-
-            self.assertEqual(completed.returncode, 124, completed.stderr + completed.stdout)
-            result = self.result_json(completed.stdout)
+            with self.supervised_fixture(command) as runner:
+                stdout, stderr = runner.communicate(timeout=8)
+            self.assertEqual(runner.returncode, 124, stderr + stdout)
+            result = self.result_json(stdout)
             self.assertTrue(result["timed_out"])
             self.assertFalse(result["operator_stopped"])
             self.assertFalse(result["cancelled"])
