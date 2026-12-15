@@ -305,9 +305,28 @@ class RunQemuChildTests(unittest.TestCase):
         return command, pid_file
 
     def test_operator_complete_stops_and_reaps_only_the_owned_child_without_qmp(self) -> None:
+        self.check_operator_completion("raise SystemExit(0)", 0)
+
+    def test_operator_complete_rejects_abnormal_exit_after_reaping(self) -> None:
+        for action, expected in (
+            ("raise SystemExit(1)", 1),
+            ("return", -signal.SIGKILL),  # Ignore TERM until the supervisor escalates.
+            (None, -signal.SIGTERM),
+        ):
+            with self.subTest(expected=expected):
+                self.check_operator_completion(action, expected)
+
+    def check_operator_completion(self, action: str | None, expected: int) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             command, pid_file = self.make_operator_stop_command(directory)
+            if action is not None:
+                # Install the handler before publishing the PID to the test.
+                index = command.index("-c") + 1
+                command[index] = (
+                    f"import signal\ndef stop(*_): {action}\n"
+                    "signal.signal(signal.SIGTERM, stop)\n" + command[index]
+                )
             before_ns = time.monotonic_ns()
             runner = subprocess.Popen(
                 command,
@@ -327,9 +346,8 @@ class RunQemuChildTests(unittest.TestCase):
             self.assertTrue(pid_file.is_file(), startup)
             runner.stdin.write("COMPLETE\n")
             runner.stdin.flush()
-            remaining, error = runner.communicate(timeout=6)
+            remaining, error = runner.communicate(timeout=12)
 
-            self.assertEqual(runner.returncode, 0, error + startup + remaining)
             result = self.result_json(startup + remaining)
             self.assertEqual(result["qemu_spawn_pid"], int(pid_file.read_text()))
             self.assertLessEqual(before_ns, result["qemu_spawn_monotonic_ns"])
@@ -338,9 +356,13 @@ class RunQemuChildTests(unittest.TestCase):
             self.assertEqual(result["stop_reason"], "operator_complete")
             self.assertFalse(result["timed_out"])
             self.assertFalse(result["cancelled"])
-            self.assertNotEqual(result["qemu_exit"], 0)
+            self.assertEqual(result["qemu_exit"], expected)
             self.assertTrue((directory / "qemu.log").is_file())
             self.assert_pid_reaped(pid_file)
+            if expected == 0:
+                self.assertEqual(runner.returncode, 0, error + startup + remaining)
+            else:
+                self.assertNotEqual(runner.returncode, 0, error + startup + remaining)
 
     def test_operator_stop_timeout_is_nonzero_and_reaps_the_owned_child(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

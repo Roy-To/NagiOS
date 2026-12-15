@@ -2531,9 +2531,10 @@ class LoginPhaseTests(unittest.TestCase):
                          initramfs_sha256=runner.CPIO_SHA256, system_sha256=runner.SYSTEM_SHA256,
                          data_filesystem_uuid="fixed", post_data=frozen, child_runner_exit=0,
                          stop_reason="operator_logout_complete", serial_truncated=False, serial_sha256="a"*64,
-                         qemu_child_reaped_by_runner=True, l11_7=dict(phase="cold_boot", pair=2, generation=1),
+                         qemu_child_reaped_by_runner=True, qemu_child_exit=0,
+                         l11_7=dict(phase="cold_boot", pair=2, generation=1),
                          child_runner_result=dict(operator_stopped=True, stop_reason="operator_complete",
-                                                  qemu_exit=-15, timed_out=False, cancelled=False),
+                                                  qemu_exit=0, timed_out=False, cancelled=False),
                          login_observation=dict(confirmed_desktop_sha256=next(iter(runner.LOGIN_DESKTOP_PNG))),
                          captures=[dict(label="logout", complete_full_frame=True, screen_confirmation="operator_confirmed_empty_form",
                                         image_saved=False)])
@@ -2549,8 +2550,20 @@ class LoginPhaseTests(unittest.TestCase):
                 with self.assertRaises(runner.RunnerError):
                     runner._login_data(source, runner._login_input(dict(source, l11_7=dict(phase, **change))))
             for change in (dict(qemu_child_reaped_by_runner=False), dict(child_runner_exit=1),
+                           dict(child_runner_exit=False),
                            dict(child_runner_result=dict(prior["child_runner_result"], timed_out=True))):
-                self.assertFalse(runner._login_retired(dict(prior, **change)))
+                with self.subTest(fields=change):
+                    self.assertFalse(runner._login_retired(dict(prior, **change)))
+            for outer, inner in ((-9, -9), (1, 1), (-15, -15), (0, -9), (1, 0),
+                                 (False, 0), (0, False), (None, 0), (0, None)):
+                invalid = dict(prior, qemu_child_exit=outer,
+                               child_runner_result=dict(prior["child_runner_result"], qemu_exit=inner))
+                with self.subTest(outer=outer, inner=inner):
+                    self.assertFalse(runner._login_retired(invalid))
+                with (self.subTest(reuse=(outer, inner)),
+                      patch.object(runner, "_read_bytes", return_value=runner._canonical_json(invalid)),
+                      self.assertRaisesRegex(runner.RunnerError, "retirement")):
+                    runner._login_data(source, phase)
             data.chmod(0o600)
             with self.assertRaises(runner.RunnerError):
                 runner._login_data(source, phase)

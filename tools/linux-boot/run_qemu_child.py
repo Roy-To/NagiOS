@@ -350,8 +350,9 @@ def main() -> int:
             if timed_out:
                 return 124
             if args.shutdown_mode == "operator-stop":
-                if operator_stopped and not timed_out and stop_signal is None:
-                    return 0
+                if operator_stopped:
+                    # COMPLETE requests a stop. Reaping alone does not prove a clean exit.
+                    return 0 if return_code == 0 else 1
                 return return_code if return_code != 0 else 1
             return return_code
     finally:

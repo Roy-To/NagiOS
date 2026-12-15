@@ -2942,12 +2942,15 @@ def _login_retired(result: dict[str, Any]) -> bool:
     child = result.get("child_runner_result")
     return (
         result.get("flow_mode") == "l11_7_login" and result.get("slot") == 2
-        and result.get("qemu_started") is True and result.get("child_runner_exit") == 0
+        and result.get("qemu_started") is True
+        and type(result.get("child_runner_exit")) is int and result["child_runner_exit"] == 0
+        and type(result.get("qemu_child_exit")) is int and result["qemu_child_exit"] == 0
         and result.get("qemu_child_reaped_by_runner") is True
         and result.get("stop_reason") == "operator_logout_complete"
         and result.get("serial_truncated") is False and bool(result.get("serial_sha256"))
         and result.get("failure_marker") is None
         and isinstance(child, dict) and type(child.get("qemu_exit")) is int
+        and child["qemu_exit"] == result["qemu_child_exit"]
         and child.get("operator_stopped") is True and child.get("stop_reason") == "operator_complete"
         and child.get("timed_out") is False and child.get("cancelled") is False
         and result.get("login_observation", {}).get("confirmed_desktop_sha256") in LOGIN_DESKTOP_PNG
@@ -3071,7 +3074,7 @@ def run_interactive(args: argparse.Namespace) -> dict[str, Any]:
             if getattr(args, "language_screen_diagnostic", False)
             else "post-credential-submit"
         )
-        print(f"rfb_connected=127.0.0.1:5968; input=RFB-KeyEvent-only; screenshots={screenshot_mode}")
+        print(f"rfb_connected=127.0.0.1:{RFB_PORT}; input=RFB-KeyEvent-only; screenshots={screenshot_mode}")
         stop_reason = "operator_abort"
         if getattr(args, "language_screen_diagnostic", False):
             if process is None:
