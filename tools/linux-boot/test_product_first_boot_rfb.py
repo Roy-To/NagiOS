@@ -2795,20 +2795,23 @@ class InteractiveDeadlineTests(unittest.TestCase):
                         rfb.capture_full.assert_called_once_with(timeout=remaining)
 
     def test_interrupted_send_redacts_full_value_and_partial_echo(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            raw, final = Path(tmp) / "serial.raw.tmp", Path(tmp) / "serial.log"
-            secret = os.urandom(12).hex()
-            values = []
-            rfb = Mock()
-            rfb.tap.side_effect = [None, None, OSError("send interrupted")]
-            with self.assertRaises(OSError):
-                self.run_command(Path(tmp), rfb, "type password", values, secret=secret)
-            self.assertEqual(rfb.tap.call_count, 3)
-            self.assertTrue(secret in values)
-            raw.write_bytes((secret + "\n" + secret[:2] + "\n" + secret[:3]).encode())
-            runner._redact_and_store_serial(raw, final, values)
-            self.assertTrue(final.read_bytes() == b"*" * len(secret) + b"\n**\n***")
-            self.assertFalse(raw.exists())
+        for initial in ("a", "b"):
+            with tempfile.TemporaryDirectory() as tmp:
+                raw, final = Path(tmp) / "serial.raw.tmp", Path(tmp) / "serial.log"
+                secret = initial + os.urandom(12).hex()
+                values = []
+                rfb = Mock()
+                rfb.tap.side_effect = [None, None, OSError("send interrupted")]
+                with self.assertRaises(OSError):
+                    self.run_command(Path(tmp), rfb, "type password", values, secret=secret)
+                self.assertEqual(rfb.tap.call_count, 3)
+                self.assertTrue(secret in values)
+                raw.write_bytes(b"boot nagi-init: startup failed\n" + secret.encode()
+                                + b"\n" + secret[:2].encode() + b"\n" + secret[:3].encode())
+                result = runner._redact_and_store_serial(raw, final, values)
+                self.assertTrue(final.read_bytes() == b"[serial withheld: credential input interrupted]\n")
+                self.assertEqual(result[-1], "nagi-init: startup failed")
+                self.assertFalse(raw.exists())
 
     def test_credential_deadline_registers_redaction_before_first_tap(self):
         with tempfile.TemporaryDirectory() as tmp:

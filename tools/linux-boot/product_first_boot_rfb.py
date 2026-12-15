@@ -2737,7 +2737,7 @@ def _child_pid(supervisor_log: Path) -> int | None:
 
 
 def _redact_and_store_serial(
-    raw_path: Path, final_path: Path, secrets: Iterable[str],
+    raw_path: Path, final_path: Path, secrets: Iterable[str | None],
 ) -> tuple[str, int, int, int, bool, str | None]:
     try:
         metadata = raw_path.lstat()
@@ -2768,14 +2768,20 @@ def _redact_and_store_serial(
     # Match the final, stable bytes before a value can mask part of a marker.
     failure_marker = _serial_failure(raw)
     redacted = 0
-    for value in sorted(dict.fromkeys(secrets), key=len, reverse=True):
-        encoded = value.encode("ascii", errors="ignore")
-        if not encoded:
-            continue
-        count = raw.count(encoded)
-        if count:
-            raw = raw.replace(encoded, b"*" * len(encoded))
-            redacted += 1
+    values = set(secrets)
+    if None in values:
+        # Masking short prefixes in predictable boot text can reveal the prefix.
+        raw = b"[serial withheld: credential input interrupted]\n"
+        redacted = 1
+    else:
+        for value in sorted((v for v in values if v), key=len, reverse=True):
+            encoded = value.encode("ascii", errors="ignore")
+            if not encoded:
+                continue
+            count = raw.count(encoded)
+            if count:
+                raw = raw.replace(encoded, b"*" * len(encoded))
+                redacted += 1
     sha, size = _write_new(final_path, raw, 0o600)
     raw_path.unlink(missing_ok=True)
     return sha, size, redacted, raw_size, truncated, failure_marker
@@ -3027,7 +3033,7 @@ def run_interactive(args: argparse.Namespace) -> dict[str, Any]:
         tracker = ResponsivenessTracker(login_input["phase"])
     else:
         tracker = LoginTracker(login_input["phase"]) if login_input else EvidenceTracker()
-    typed_values: list[str] = []
+    typed_values: list[str | None] = []
     events_path = directory / "events.jsonl"
     captures: list[dict[str, Any]] = []
     display_latency_observations: list[dict[str, Any]] = []
@@ -3440,7 +3446,7 @@ def _interactive_commands(
     directory: Path,
     rfb: RfbSession,
     tracker: EvidenceTracker,
-    typed_values: list[str],
+    typed_values: list[str | None],
     captures: list[dict[str, Any]],
     display_latency_observations: list[dict[str, Any]],
     child: subprocess.Popen,
@@ -3783,18 +3789,13 @@ def _interactive_commands(
                 if not owned_loopback_listener(qemu_pid, RFB_PORT):
                     raise RunnerError("RFB listener ownership changed before credential input")
                 typed_values.append(value)
-                attempted = 0
-                try:
-                    for char in value:
-                        if time.monotonic() >= deadline:
-                            raise RunnerError("first-boot input deadline expired during credential input")
-                        attempted += 1
-                        rfb.tap(ord(char), delay_seconds=0.05)
-                except BaseException:
-                    # A failed tap may already have delivered its press. The guest
-                    # may have echoed any prefix up to that character.
-                    typed_values.extend(value[:n] for n in range(1, attempted + 1))
-                    raise
+                # Keep the withholding sentinel until the entire send succeeds.
+                typed_values.append(None)
+                for char in value:
+                    if time.monotonic() >= deadline:
+                        raise RunnerError("first-boot input deadline expired during credential input")
+                    rfb.tap(ord(char), delay_seconds=0.05)
+                typed_values.pop()
                 tracker.text_entered(field)
                 _safe_write_event(event_path, {"event": "credential_text_sent", "field": field, "character_count": len(value), "host_monotonic_seconds": now})
                 continue
