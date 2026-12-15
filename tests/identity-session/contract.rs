@@ -1601,6 +1601,7 @@ fn notes_autosave_and_screen_revalidation_share_storage_admission() {
 
 #[test]
 fn settings_object_is_isolated_between_two_live_profiles_of_one_user() {
+    // Exercise the storage adapter contract with synthetic in-memory profile storage.
     let (mut service, _) = new_service(SharedStore::default(), TestCleaner::default());
     let home = TestCaller::new("settings-home");
     let work = TestCaller::new("settings-work");
