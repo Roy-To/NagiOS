@@ -103,6 +103,80 @@ class CandidateBindingTests(unittest.TestCase):
             spawn.assert_not_called()
 
 
+class RfbPeerTests(unittest.TestCase):
+    def setUp(self):
+        self.conn = Mock()
+        self.conn.getsockname.return_value = ("127.0.0.1", 50001)
+        self.conn.getpeername.return_value = ("127.0.0.1", runner.RFB_PORT)
+        self.conn.fileno.return_value = 8
+        self.pid = os.getpid() + 1
+        self.session = runner.RfbSession(self.conn, 1, 1)
+        self.client = f"p{os.getpid()}\nf8\nn127.0.0.1:50001->127.0.0.1:{runner.RFB_PORT}\n"
+        self.server = f"p{self.pid}\nf9\nn127.0.0.1:{runner.RFB_PORT}->127.0.0.1:50001\n"
+
+    def test_exact_pair_both_orders_and_bounded_deadline(self):
+        with patch.object(runner.subprocess, "run") as inspect, patch.object(runner.time, "monotonic", return_value=5):
+            for output in (self.server + self.client, self.client + self.server):
+                inspect.return_value = runner.subprocess.CompletedProcess([], 0, output, "")
+                self.session.bind_owner(self.pid, 6)
+                self.assertIn("-sTCP:ESTABLISHED", inspect.call_args.args[0])
+                self.assertIn(f"-iTCP:{runner.RFB_PORT}", inspect.call_args.args[0])
+                self.assertNotIn("-p", inspect.call_args.args[0])
+                self.assertEqual(inspect.call_args.kwargs["timeout"], 1)
+            with self.assertRaises(runner.RfbPeerError):
+                self.session.check_peer(4)
+            self.assertEqual(inspect.call_count, 2)
+
+    def test_extra_or_unverified_peer_blocks_sends(self):
+        pair = self.client + self.server
+        other = pair.replace("50001", "50002")
+        for output in ("", self.client, self.server, pair + other, other,
+                       pair.replace("f8\n", "f7\n"), pair.replace(f"p{self.pid}\n", "p0\n"),
+                       pair.replace("f9\n", "f\n"), pair + "unexpected\n"):
+            with self.subTest(output=output), patch.object(runner.subprocess, "run") as inspect:
+                inspect.return_value = runner.subprocess.CompletedProcess([], 0, output, "")
+                with self.assertRaises(runner.RfbPeerError):
+                    self.session.bind_owner(self.pid, time.monotonic()+2)
+        for error in (OSError(), runner.subprocess.TimeoutExpired("lsof", 2)):
+            with patch.object(runner.subprocess, "run", side_effect=error):
+                with self.assertRaises(runner.RfbPeerError):
+                    self.session.tap(ord("a"))
+        self.conn.sendall.assert_not_called()
+
+    def test_recheck_ordinary_press_release_and_full_frame_retry(self):
+        order = []
+        self.conn.sendall.side_effect = lambda data: order.append(data[0])
+        with patch.object(runner, "_require_sole_rfb_peer", side_effect=lambda *args: order.append("check")):
+            self.session.bind_owner(self.pid, time.monotonic()+5)
+            self.session.tap(ord("a"), 0)
+            # An empty complete update permits a second full request.
+            self.conn.recv.side_effect = [bytes(1), bytes(1), bytes(2), b""]
+            with self.assertRaisesRegex(runner.RfbError, "disconnected"):
+                self.session.capture_full()
+        self.assertEqual(order, ["check", "check", 4, "check", 4, "check", 3, "check", 3])
+
+    def test_incremental_stops_at_first_failed_check(self):
+        for sent in range(3):
+            with self.subTest(sent=sent), patch.object(runner, "_require_sole_rfb_peer",
+                    side_effect=[None] * (sent+1) + [runner.RfbPeerError("stop")]):
+                self.conn.reset_mock()
+                self.session.bind_owner(self.pid, time.monotonic()+5)
+                with self.assertRaises(runner.RfbPeerError):
+                    self.session.measure_key_to_incremental_update(
+                        runner.KEYSYMS["down"], baseline_frame=runner.CapturedFrame(1, 1, bytes(3)),
+                        target_region=(0, 0, 1, 1), timeout_seconds=2)
+                self.assertEqual(self.conn.sendall.call_count, sent)
+                self.conn.recv.assert_not_called()
+
+    def test_control_peer_error_is_never_classified_as_quiet(self):
+        with patch.object(runner, "_require_sole_rfb_peer", side_effect=[None, runner.RfbPeerError("stop")]):
+            self.session.bind_owner(self.pid, time.monotonic()+5)
+            with self.assertRaises(runner.RfbPeerError):
+                self.session.capture_no_input_control(
+                    runner.CapturedFrame(1, 1, bytes(3)), (0, 0, 1, 1))
+        self.conn.sendall.assert_not_called()
+
+
 class RfbProtocolTests(unittest.TestCase):
     def test_l11_7_contract_records_dec116_targets_and_repetitions(self) -> None:
         contract = runner.L11_7_MEASUREMENT_CONTRACT
@@ -2533,8 +2607,10 @@ class LoginPhaseTests(unittest.TestCase):
                 serial.touch()
                 keys = []
                 def enter(key):
+                    sent = time.monotonic_ns()
                     keys.append(key)
                     serial.write_bytes(markers)
+                    return sent
                 images = iter([empty] * (3 if phase == "prepare" else 2) + [desktop, empty])
                 rfb = SimpleNamespace(key=enter, tap=lambda *a, **kw: None, capture_full=lambda timeout: next(images))
                 with (patch.object(runner, "LOGIN_DESKTOP_PNG", {digest}),
@@ -2766,10 +2842,12 @@ class ResponsivenessTests(unittest.TestCase):
             serial.touch()
 
             def key(k):
+                sent = time.monotonic_ns()
                 if not keys:
                     serial.write_bytes(b"nagi-init: release Login session committed\n"
                                        b"nagi-init: release Desktop initial frame committed\n")
                 keys.append(k)
+                return sent
 
             def capture(timeout):
                 return runner.replace(screens.pop(0), completed_monotonic_ns=time.monotonic_ns())
@@ -2805,6 +2883,10 @@ class ResponsivenessTests(unittest.TestCase):
             self.assertEqual(screens, [])
             self.assertEqual(len(display), 1)
             self.assertEqual(display[0]["latency_ns"], 30)
+            for line in (root / "events.jsonl").read_text().splitlines():
+                event = json.loads(line)
+                self.assertIsNone(event.get("latency_ns"))
+                self.assertIsNone(event.get("candidate_latency_ns"))
             self.assertEqual(display[0]["phase"], "same_data_reboot")
             self.assertEqual(display[0]["transition_profile_sha256"], runner.FOCUS_PROFILE)
             self.assertEqual(list(tracker.apps), names)
@@ -2880,7 +2962,7 @@ class InteractiveDeadlineTests(unittest.TestCase):
 
 
 class FinalizationTests(unittest.TestCase):
-    def fake_run(self, directory, *, serial=b"ok", cleanup=None):
+    def fake_run(self, directory, *, serial=b"ok", cleanup=None, late_peer=False):
         raw = directory / "serial.raw.tmp"
         command = ["synthetic"]
         child = runner.child_runner_argv(command, raw, directory / "qemu.log")
@@ -2894,7 +2976,12 @@ class FinalizationTests(unittest.TestCase):
             raw.write_bytes(serial)
             return process
 
-        def commands(root, rfb, tracker, values, captures, *args):
+        def commands(root, rfb, tracker, values, captures, observations, *args):
+            rfb.bind_owner.assert_called_once_with(42, runner.TIMEOUT_SECONDS)
+            if late_peer:
+                tracker.sent_ns, tracker.received_ns, tracker.confirmed_sha = 100, 200, "c" * 64
+                observations.append(dict(status="observed", latency_ns=100, candidate_latency_ns=100))
+                rfb.check_peer.side_effect = runner.RfbPeerError("unexpected shared connection")
             if cleanup:
                 clock.return_value = runner.TIMEOUT_SECONDS + 1
                 raise runner.RunnerError("observation expired")
@@ -2906,7 +2993,9 @@ class FinalizationTests(unittest.TestCase):
         with (patch.object(runner, "OUT_ROOT", directory.parent),
               patch.object(runner, "_require_bound_inputs"),
               patch.object(runner, "_verify_prepared", return_value=(
-                  {"qemu_argv_sha256": "c" * 64}, {"child_runner_argv": {"sha256": "d" * 64}})),
+                  {"qemu_argv_sha256": "c" * 64, "data_filesystem_uuid": "fixture",
+                   "l11_7": {"phase": "cold_boot", "profile": "fixture"} if late_peer else None},
+                  {"child_runner_argv": {"sha256": "d" * 64}})),
               patch.object(runner, "_validate_start_gate", return_value=({}, "e" * 64)),
               patch.object(runner, "_port_is_free", return_value=True),
               patch.object(runner, "_read_bytes", side_effect=[json.dumps(a).encode() for a in (child, command)]),
@@ -2918,6 +3007,22 @@ class FinalizationTests(unittest.TestCase):
               patch("builtins.print")):
             process.wait.side_effect = cleanup
             return runner.run_interactive(args)
+
+    def test_late_peer_invalidates_all_timing_without_losing_reap(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "_freeze_login_data") as freeze:
+            directory = Path(tmp).resolve()
+            self.fake_run(directory, late_peer=True)
+            result = json.loads((directory / "run-receipt.json").read_text())
+            self.assertEqual(result["status"], "INCOMPLETE")
+            self.assertEqual(result["error_type"], "RfbPeerError")
+            self.assertTrue(result["rfb_peer_check_failed"])
+            self.assertTrue(result["qemu_child_reaped_by_runner"])
+            self.assertEqual(result["rfb_access"], runner.RFB_ACCESS_CONTRACT)
+            self.assertFalse(result["login_observation"])
+            self.assertNotIn("responsiveness", result)
+            self.assertEqual(result["l11_7_display_measurements"]["observations"], [])
+            self.assertEqual(result["l11_7_display_measurements"]["formal_profiles"], [])
+            freeze.assert_not_called()
 
     def test_final_serial_failure_blocks_pass_even_when_redacted(self):
         for marker in (b"", b"nagi-init: startup failed"):

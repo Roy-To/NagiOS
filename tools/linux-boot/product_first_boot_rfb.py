@@ -70,6 +70,12 @@ TIMEOUT_SECONDS = 600
 # Operator-stop supervision allows five seconds for TERM before KILL and wait().
 SUPERVISOR_CLEANUP_SECONDS = 10.0
 RFB_PORT = 5968
+RFB_ACCESS_CONTRACT = {
+    "requires": "trusted dedicated host, IPv4 loopback only",
+    "check": "sole established runner socket and reverse QEMU peer before each KeyEvent and frame request",
+    "scope": "point-in-time checks, no continuous exclusion; in-interval checks contribute to latency",
+    "failure": "INCOMPLETE, no measurement results",
+}
 RFB_WIDTH = 640
 RFB_HEIGHT = 480
 MAX_SERIAL_BYTES = 16 * 1024 * 1024
@@ -746,6 +752,7 @@ def prepare(output_dir: Path) -> dict[str, Any]:
         "qemu_argv": {"path": (output_dir / "qemu-argv.json").as_posix(), "sha256": argv_sha, "bytes": argv_size},
         "child_runner_argv": {"path": (output_dir / "child-runner-argv.json").as_posix(), "sha256": runner_sha, "bytes": runner_size},
         "run_contract": {
+            "rfb_access": RFB_ACCESS_CONTRACT,
             "timeout_seconds": TIMEOUT_SECONDS,
             "shutdown_mode": "operator-stop",
             "completion": "interactive mode: COMPLETE follows the required Logout capture; language diagnostic mode: COMPLETE stops after the fixed bounded diagnostic and remains INCOMPLETE",
@@ -809,6 +816,7 @@ def prepare(output_dir: Path) -> dict[str, Any]:
         "system_read_only": True,
         "data_read_only": False,
         "timeout_seconds": TIMEOUT_SECONDS,
+        "rfb_access": RFB_ACCESS_CONTRACT,
         "rfb_endpoint": f"127.0.0.1:{RFB_PORT}",
         "screenshots_before_credentials_submitted": True,
         "l11_7_measurement_contract": L11_7_MEASUREMENT_CONTRACT,
@@ -872,6 +880,41 @@ def owned_loopback_listener(pid: int, port: int, *, timeout: float = 2.0) -> boo
 
 class RfbError(RunnerError):
     """The loopback peer did not satisfy the raw framebuffer/key-only protocol."""
+
+
+class RfbPeerError(RfbError):
+    """The dedicated loopback connection could not be verified."""
+
+
+def _require_sole_rfb_peer(connection: socket.socket, pid: int, deadline: float) -> None:
+    # Inspect both directions, including other clients on this port. One TCP
+    # connection has two records, in arbitrary process order. Never log them.
+    message = "cannot establish sole runner connection to the owned QEMU RFB port"
+    try:
+        local_host, local_port = connection.getsockname()
+        fd = connection.fileno()
+        if (fd < 0 or local_host != "127.0.0.1" or not 0 < local_port <= 65535
+                or connection.getpeername() != ("127.0.0.1", RFB_PORT)):
+            raise RfbPeerError(message)
+        command = [shutil.which("lsof") or "/usr/sbin/lsof", "-nP", "-a",
+                   f"-iTCP:{RFB_PORT}", "-sTCP:ESTABLISHED", "-Fpfn"]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RfbPeerError(message)
+        check = subprocess.run(command, capture_output=True, text=True,
+                               timeout=min(2.0, remaining), check=False)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise RfbPeerError(message) from None
+    client, server = f"127.0.0.1:{local_port}", f"127.0.0.1:{RFB_PORT}"
+    lines = check.stdout.splitlines()
+    if (check.returncode or check.stderr or len(lines) != 6 or time.monotonic() >= deadline):
+        raise RfbPeerError(message)
+    if lines[0] == f"p{pid}":
+        lines = lines[3:] + lines[:3]
+    if (lines[:3] != [f"p{os.getpid()}", f"f{fd}", f"n{client}->{server}"]
+            or lines[3] != f"p{pid}" or not re.fullmatch(r"f[0-9]+", lines[4])
+            or lines[5] != f"n{server}->{client}"):
+        raise RfbPeerError(message)
 
 
 class IncompleteFullFrame(RfbError):
@@ -993,6 +1036,17 @@ class RfbSession:
         self.width = width
         self.height = height
         self._framebuffer_update_request_pending = False
+        self._owner: tuple[int, float] | None = None
+
+    def bind_owner(self, pid: int, deadline: float) -> None:
+        self._owner = pid, deadline
+        self.check_peer()
+
+    def check_peer(self, deadline: float | None = None) -> None:
+        # Only protocol fixtures operate without the supervised child.
+        if self._owner is not None:
+            pid, limit = self._owner
+            _require_sole_rfb_peer(self.connection, pid, limit if deadline is None else min(limit, deadline))
 
     @classmethod
     def connect_local(cls, port: int, timeout: float) -> "RfbSession":
@@ -1047,6 +1101,7 @@ class RfbSession:
     def _send_framebuffer_update_request(self, payload: bytes, deadline: float) -> None:
         if self._framebuffer_update_request_pending:
             raise RfbError("previous RFB framebuffer update request remains unresolved")
+        self.check_peer(deadline)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise RfbUpdateTimeout("RFB framebuffer update deadline expired before request send")
@@ -1079,14 +1134,18 @@ class RfbSession:
             struct.pack(">BBHii", 2, 0, 2, RFB_ENCODING_RAW, RFB_ENCODING_DESKTOP_SIZE)
         )
 
-    def _send_key_event(self, keysym: int, down: bool) -> None:
+    def _send_key_event(self, keysym: int, down: bool) -> int:
         if keysym not in KEYSYMS.values() and not 0x20 <= keysym <= 0x7E:
             raise RfbError("unsupported RFB keysym")
+        self.check_peer()
+        started = time.monotonic_ns()
         self.connection.sendall(struct.pack(">BBHI", 4, int(down), 0, keysym))
+        return started
 
-    def key(self, keysym: int) -> None:
-        self._send_key_event(keysym, True)
+    def key(self, keysym: int) -> int:
+        started = self._send_key_event(keysym, True)
         self._send_key_event(keysym, False)
+        return started
 
     def measure_key_to_incremental_update(
         self,
@@ -1111,6 +1170,7 @@ class RfbSession:
             deadline = min(deadline, absolute_deadline)
 
         def send_before_deadline(payload: bytes) -> None:
+            self.check_peer(deadline)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise RfbUpdateTimeout("RFB framebuffer update deadline expired during input send")
@@ -1124,6 +1184,7 @@ class RfbSession:
         waiting_for_update = False
 
         try:
+            self.check_peer(deadline)
             press_remaining = deadline - time.monotonic()
             if press_remaining <= 0:
                 raise RfbUpdateTimeout("RFB framebuffer update deadline expired before the key event")
@@ -2164,16 +2225,14 @@ def _measure_app(tracker, app, directory, rfb, child, pid, deadline):
     item = {"focus_png": save(focus, app + "-focus"), "confirmed": False}
     tracker.apps[app] = item
     ready()
-    item["enter_ns"] = time.monotonic_ns()
-    rfb.key(KEYSYMS["enter"])
+    item["enter_ns"] = rfb.key(KEYSYMS["enter"])
     item["enter_sent_ns"] = time.monotonic_ns()
     screen = _first_matching_frame(rfb, child, deadline,
                                    lambda f: _screen_hash(f, app) == APP_RGB[app])
     item["received_ns"] = screen.completed_monotonic_ns
     item["screen_png"] = save(screen, app + "-open")
     ready()
-    item["escape_ns"] = time.monotonic_ns()
-    rfb.key(KEYSYMS["escape"])
+    item["escape_ns"] = rfb.key(KEYSYMS["escape"])
     back = _first_matching_frame(rfb, child, deadline, focused)
     item["return_ns"] = back.completed_monotonic_ns
     if not (focus.completed_monotonic_ns <= item["enter_ns"] <= item["enter_sent_ns"]
@@ -2199,8 +2258,7 @@ def _unlock_desktop(tracker: LoginTracker, rfb: RfbSession, serial: Path,
         raise RunnerError("unexpected session or failed serial before Unlock")
     if time.monotonic() >= deadline or child.poll() is not None:
         raise RunnerError("Unlock deadline or child exit")
-    tracker.sent_ns = time.monotonic_ns()
-    rfb.key(KEYSYMS["enter"])
+    tracker.sent_ns = rfb.key(KEYSYMS["enter"])
     while time.monotonic() < deadline and child.poll() is None:
         current = _read_serial(serial)
         if not current.startswith(before) or _serial_failure(current):
@@ -2871,6 +2929,7 @@ def _verify_prepared(directory: Path, expected_receipt_sha: str) -> tuple[dict[s
         or receipt.get("interactive_start_authorized") is not False
         or receipt.get("candidate_source_commit") != CANDIDATE_SOURCE
         or receipt.get("output_directory") != directory.as_posix()
+        or receipt.get("rfb_access") != RFB_ACCESS_CONTRACT
     ):
         raise RunnerError("SDK receipt is not the fixed unstarted first-boot preparation")
     if (
@@ -3055,6 +3114,7 @@ def run_interactive(args: argparse.Namespace) -> dict[str, Any]:
     deadline = started_monotonic + TIMEOUT_SECONDS
     stop_reason = "not_started"
     exception_name: str | None = None
+    peer_failed = False
     supervisor_result: dict[str, Any] | None = None
     supervisor_exit: int | None = None
     qemu_pid: int | None = None
@@ -3095,6 +3155,7 @@ def run_interactive(args: argparse.Namespace) -> dict[str, Any]:
         rfb = RfbSession.connect_local(RFB_PORT, timeout=min(5.0, max(0.1, deadline - time.monotonic())))
         if not owned_loopback_listener(qemu_pid, RFB_PORT):
             raise RunnerError("QEMU RFB listener ownership changed after handshake")
+        rfb.bind_owner(qemu_pid, deadline)
         screenshot_mode = (
             "language-diagnostic-full-frames"
             if getattr(args, "language_screen_diagnostic", False)
@@ -3130,6 +3191,7 @@ def run_interactive(args: argparse.Namespace) -> dict[str, Any]:
             completion_stop_reason = (
                 "operator_run12_complete" if tracker.flow_mode == "run12" else "operator_logout_complete"
             )
+        rfb.check_peer()
         if process.stdin is None:
             raise RunnerError("owned child runner control pipe is unavailable")
         process.stdin.write(b"COMPLETE\n")
@@ -3143,6 +3205,7 @@ def run_interactive(args: argparse.Namespace) -> dict[str, Any]:
         stop_reason = "operator_interrupt"
     except BaseException as error:
         exception_name = error.__class__.__name__
+        peer_failed = isinstance(error, RfbPeerError)
         if isinstance(error, RunnerError):
             rfb_error = str(error)
         stop_reason = "runner_error"
@@ -3181,6 +3244,8 @@ def run_interactive(args: argparse.Namespace) -> dict[str, Any]:
                     supervisor_result = candidate
             except json.JSONDecodeError:
                 pass
+    if peer_failed:
+        display_latency_observations.clear()
     for measurement_id in finalize_unconfirmed_measurements(display_latency_observations):
         _safe_write_event(
             events_path,
@@ -3250,6 +3315,8 @@ def run_interactive(args: argparse.Namespace) -> dict[str, Any]:
         "l11_7_display_measurements": summarize_display_measurements(display_latency_observations),
         "event_log_sha256": hash_file(events_path, "first-boot event log")[0] if events_path.exists() else None,
         "failure_marker": failure_marker,
+        "rfb_access": RFB_ACCESS_CONTRACT,
+        "rfb_peer_check_failed": peer_failed,
         "error_type": exception_name,
         "error": rfb_error,
         "credential_values_logged": False,
@@ -3259,7 +3326,7 @@ def run_interactive(args: argparse.Namespace) -> dict[str, Any]:
         "qemu_started": qemu_pid is not None,
     }
     if isinstance(tracker, LoginTracker):
-        result.update(l11_7=login_input, login_observation=tracker.observation(),
+        result.update(l11_7=login_input, login_observation={} if peer_failed else tracker.observation(),
                       data_filesystem_uuid=receipt["data_filesystem_uuid"],
                       initramfs_sha256=CPIO_SHA256, system_sha256=SYSTEM_SHA256, kernel_sha256=KERNEL_SHA256)
         if result["status"] == "PASS" and _login_retired(result):
@@ -3269,7 +3336,7 @@ def run_interactive(args: argparse.Namespace) -> dict[str, Any]:
                 result.update(status="INCOMPLETE", error="cannot freeze completed Data")
         else:
             result["status"] = "INCOMPLETE"
-    if isinstance(tracker, ResponsivenessTracker):
+    if isinstance(tracker, ResponsivenessTracker) and not peer_failed:
         timing = tracker.timings(supervisor_result or {}, qemu_pid, result["status"] == "PASS")
         result["responsiveness"] = timing
         if (timing["power_to_unlock_ns"] is None or not tracker.focus_verified
@@ -3749,8 +3816,11 @@ def _interactive_commands(
                     entry["candidate_latency_ns"] = sample.candidate_latency_ns
                     entry["latency_ns"] = None
                 display_latency_observations.append(entry)
-                _safe_write_event(event_path, entry)
-                print(json.dumps(entry, sort_keys=True))
+                # A subsequent peer failure invalidates even confirmed samples.
+                # Publish latency values only in the final run receipt.
+                provisional = dict(entry, candidate_latency_ns=None, latency_ns=None)
+                _safe_write_event(event_path, provisional)
+                print(json.dumps(provisional, sort_keys=True))
                 if status == "awaiting_visual_confirmation":
                     print(
                         f"inspect baseline={measurement_baseline_path.as_posix()} update={updated_path.as_posix()} "
@@ -3785,13 +3855,13 @@ def _interactive_commands(
                         "measurement_id": measurement_id,
                         "decision": pieces[2].lower(),
                         "status": entry["status"],
-                        "latency_ns": entry["latency_ns"],
+                        "latency_ns": None,
                         "host_monotonic_seconds": now,
                     },
                 )
                 if extended:
                     tracker.focus_verified = entry["status"] == "observed"
-                print(json.dumps({"measurement_id": measurement_id, "status": entry["status"], "latency_ns": entry["latency_ns"]}, sort_keys=True))
+                print(json.dumps({"measurement_id": measurement_id, "status": entry["status"], "latency_ns": None}, sort_keys=True))
                 continue
             if action == "type" and len(pieces) == 2 and pieces[1].lower() in ("username", "password", "confirm"):
                 field = pieces[1].lower()
