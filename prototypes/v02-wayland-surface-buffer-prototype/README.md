@@ -38,11 +38,11 @@ identity on replacement and release on detach or surface destruction.
 
 ### Clipboard scope
 
-The fixture binds the seat and `wl_data_device_manager` independently, then
-creates a data device once both globals are available. Smithay routes the
-selection to the client with keyboard focus. The test checks that a selection
-submitted before focus is absent, requests a single UTF-8 text offer via a
-private file descriptor and checks cancellation when the selection is cleared.
+The [clipboard design note](../../docs/architecture/wayland-clipboard-host-prototype.md)
+describes the seat, selection and offer lifetimes. The tests check UTF-8 text
+transfer through a private descriptor and cancellation on clear. They also
+check that a client with only pointer focus cannot overwrite the selection
+and gets a fresh offer for the original source when keyboard focus returns.
 Only the synthetic client supplies and receives the bytes. There is no bridge
 to a system clipboard, real input devices, product authorization or storage.
 This single-client test does not establish isolation between clients or
