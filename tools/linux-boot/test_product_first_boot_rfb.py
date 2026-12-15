@@ -12,7 +12,7 @@ import unittest
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import product_first_boot_rfb as runner
 
@@ -370,11 +370,17 @@ class RfbProtocolTests(unittest.TestCase):
         self.assertEqual(errors, [])
 
     def test_single_absolute_deadline_includes_key_and_request_sends(self) -> None:
+        for request_duration in (0.6, 0.4):
+            with self.subTest(request_duration=request_duration):
+                self.check_update_deadline(request_duration)
+
+    def check_update_deadline(self, request_duration: float) -> None:
         class AdvancingSocket:
             def __init__(self) -> None:
                 self.now = 0.0
                 self.sent: list[bytes] = []
                 self.timeouts: list[float] = []
+                self.recv_timeouts: list[float | None] = []
                 self.send_timeouts: list[float | None] = []
                 self.timeout: float | None = None
 
@@ -384,7 +390,7 @@ class RfbProtocolTests(unittest.TestCase):
 
             def sendall(self, payload: bytes) -> None:
                 self.sent.append(payload)
-                duration = 0.6 if payload[0] == 3 else 0.2
+                duration = request_duration if payload[0] == 3 else 0.2
                 self.send_timeouts.append(self.timeout)
                 if self.timeout is not None and duration > self.timeout:
                     self.now += self.timeout
@@ -392,6 +398,7 @@ class RfbProtocolTests(unittest.TestCase):
                 self.now += duration
 
             def recv(self, size: int) -> bytes:
+                self.recv_timeouts.append(self.timeout)
                 self.now += self.timeout or 0
                 raise socket.timeout("simulated receive timeout")
 
@@ -426,6 +433,12 @@ class RfbProtocolTests(unittest.TestCase):
             self.assertAlmostEqual(connection.send_timeouts[0], 1.0)
             self.assertAlmostEqual(connection.send_timeouts[1], 0.8)
             self.assertAlmostEqual(connection.send_timeouts[2], 0.6)
+            if request_duration == 0.6:
+                self.assertEqual(connection.recv_timeouts, [])
+            else:
+                self.assertEqual(len(connection.recv_timeouts), 1)
+                self.assertAlmostEqual(connection.recv_timeouts[0], 0.2)
+            self.assertAlmostEqual(connection.now, 1.0)
         finally:
             session.close()
 
@@ -2220,7 +2233,7 @@ class EvidenceGateTests(unittest.TestCase):
             final = root / "serial.log"
             raw.write_bytes(b"boot user=alice\n")
             os.chmod(raw, 0o600)
-            digest, size, redacted, raw_size, truncated = runner._redact_and_store_serial(raw, final, ["alice"])
+            digest, size, redacted, raw_size, truncated, _ = runner._redact_and_store_serial(raw, final, ["alice"])
             content = final.read_bytes()
             self.assertNotIn(b"alice", content)
             self.assertEqual(redacted, 1)
@@ -2238,7 +2251,7 @@ class EvidenceGateTests(unittest.TestCase):
             final = root / "serial.log"
             raw.write_bytes(b"password=" + b"x" * (runner.MAX_SERIAL_BYTES + 32))
             os.chmod(raw, 0o600)
-            digest, size, redacted, raw_size, truncated = runner._redact_and_store_serial(raw, final, ["password"])
+            digest, size, redacted, raw_size, truncated, _ = runner._redact_and_store_serial(raw, final, ["password"])
             content = final.read_bytes()
             self.assertTrue(truncated)
             self.assertEqual(raw_size, runner.MAX_SERIAL_BYTES + 41)
@@ -2752,6 +2765,140 @@ class ResponsivenessTests(unittest.TestCase):
                 self.assertLess(item["received_ns"], item["escape_ns"])
 
 
+class InteractiveDeadlineTests(unittest.TestCase):
+    def run_command(self, directory, rfb, command, values, *, remaining=1.0, secret=""):
+        with (patch.object(runner.sys, "stdin") as tty,
+              patch.object(runner.selectors, "DefaultSelector") as selector,
+              patch.object(runner, "owned_loopback_listener", return_value=True),
+              patch.object(runner, "hidden_input", return_value=secret),
+              patch.object(runner.time, "monotonic", return_value=0.0) as clock,
+              patch("builtins.print")):
+            def read():
+                clock.return_value = 1.0 - remaining
+                return command
+            tty.readline.side_effect = read
+            selector.return_value.select.return_value = [True]
+            runner._interactive_commands(directory, rfb, runner.EvidenceTracker(), values, [], [],
+                                         SimpleNamespace(poll=lambda: None), 1, 1.0)
+
+    def test_capture_checks_remaining_time_after_command_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for remaining in (-1.0, 0.0, 0.03125, 1.0):
+                with self.subTest(remaining=remaining):
+                    rfb = Mock()
+                    rfb.capture_full.side_effect = runner.RunnerError("capture stopped")
+                    with self.assertRaises(runner.RunnerError):
+                        self.run_command(Path(tmp), rfb, "capture boot_screen", [], remaining=remaining)
+                    if remaining <= 0:
+                        rfb.capture_full.assert_not_called()
+                    else:
+                        rfb.capture_full.assert_called_once_with(timeout=remaining)
+
+    def test_interrupted_send_redacts_full_value_and_partial_echo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            raw, final = Path(tmp) / "serial.raw.tmp", Path(tmp) / "serial.log"
+            secret = os.urandom(12).hex()
+            values = []
+            rfb = Mock()
+            rfb.tap.side_effect = [None, None, OSError("send interrupted")]
+            with self.assertRaises(OSError):
+                self.run_command(Path(tmp), rfb, "type password", values, secret=secret)
+            self.assertEqual(rfb.tap.call_count, 3)
+            self.assertTrue(secret in values)
+            raw.write_bytes((secret + "\n" + secret[:2] + "\n" + secret[:3]).encode())
+            runner._redact_and_store_serial(raw, final, values)
+            self.assertTrue(final.read_bytes() == b"*" * len(secret) + b"\n**\n***")
+            self.assertFalse(raw.exists())
+
+    def test_credential_deadline_registers_redaction_before_first_tap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            values = []
+            rfb = Mock()
+            secret = os.urandom(12).hex()
+            with self.assertRaisesRegex(runner.RunnerError, "during credential input"):
+                self.run_command(Path(tmp), rfb, "type password", values, remaining=0, secret=secret)
+            self.assertTrue(secret in values)
+            rfb.tap.assert_not_called()
+
+
+class FinalizationTests(unittest.TestCase):
+    def fake_run(self, directory, *, serial=b"ok", cleanup=None):
+        raw = directory / "serial.raw.tmp"
+        command = ["synthetic"]
+        child = runner.child_runner_argv(command, raw, directory / "qemu.log")
+        args = SimpleNamespace(slot=2, output_dir=directory, receipt_sha256="a" * 64,
+                               integration_receipt_sha256="b" * 64)
+        process = Mock(returncode=0)
+        process.poll.return_value = None if cleanup else 0
+
+        def start(*args, **kwargs):
+            os.write(kwargs["stdout"], b"qemu_child_started pid=42\n")
+            raw.write_bytes(serial)
+            return process
+
+        def commands(root, rfb, tracker, values, captures, *args):
+            if cleanup:
+                clock.return_value = runner.TIMEOUT_SECONDS + 1
+                raise runner.RunnerError("observation expired")
+            captures.append({"label": "logout"})
+            values.append("startup")  # Redaction must not hide a late failure.
+            with (directory / "supervisor.log").open("ab") as log:
+                log.write(b'{"operator_stopped":true,"qemu_exit":0}\n')
+
+        with (patch.object(runner, "OUT_ROOT", directory.parent),
+              patch.object(runner, "_require_bound_inputs"),
+              patch.object(runner, "_verify_prepared", return_value=(
+                  {"qemu_argv_sha256": "c" * 64}, {"child_runner_argv": {"sha256": "d" * 64}})),
+              patch.object(runner, "_validate_start_gate", return_value=({}, "e" * 64)),
+              patch.object(runner, "_port_is_free", return_value=True),
+              patch.object(runner, "_read_bytes", side_effect=[json.dumps(a).encode() for a in (child, command)]),
+              patch.object(runner.subprocess, "Popen", side_effect=start),
+              patch.object(runner, "owned_loopback_listener", return_value=True),
+              patch.object(runner.RfbSession, "connect_local"),
+              patch.object(runner, "_interactive_commands", side_effect=commands),
+              patch.object(runner.time, "monotonic", return_value=0.0) as clock,
+              patch("builtins.print")):
+            process.wait.side_effect = cleanup
+            return runner.run_interactive(args)
+
+    def test_final_serial_failure_blocks_pass_even_when_redacted(self):
+        for marker in (b"", b"nagi-init: startup failed"):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as tmp:
+                result = self.fake_run(Path(tmp).resolve(), serial=b"boot\n" + marker)
+                self.assertEqual(result["status"], "INCOMPLETE" if marker else "PASS")
+                self.assertEqual(result["failure_marker"], marker.decode() or None)
+
+    def test_language_diagnostic_cannot_succeed_with_failure_marker(self):
+        result = dict(status="INCOMPLETE", language_screen_diagnostic={"status": "captured"},
+                      stop_reason="language_screen_diagnostic_complete", child_runner_exit=0,
+                      child_runner_result=dict(qemu_exit=0, operator_stopped=True, timed_out=False, cancelled=False),
+                      qemu_child_reaped_by_runner=True, serial_truncated=False, failure_marker=None)
+        with (patch.object(runner.argparse.ArgumentParser, "parse_args", return_value=SimpleNamespace(command="run")),
+              patch.object(runner, "run_interactive", return_value=result)):
+            self.assertEqual(runner.main(), 0)
+            result["failure_marker"] = runner.FAILURE_MARKERS[0].decode()
+            self.assertEqual(runner.main(), 1)
+
+    def test_expired_observation_still_waits_for_owned_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp).resolve()
+            def cleanup(timeout):
+                self.assertGreater(timeout, 5)
+                (directory / "serial.raw.tmp").write_bytes(b"last bytes")
+                return 0
+            result = self.fake_run(directory, cleanup=cleanup)
+            self.assertEqual(result["status"], "INCOMPLETE")
+            self.assertEqual((directory / "serial.log").read_bytes(), b"last bytes")
+
+    def test_unconfirmed_cleanup_never_finalizes_live_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp).resolve()
+            with self.assertRaisesRegex(runner.RunnerError, "cleanup"):
+                self.fake_run(directory, cleanup=runner.subprocess.TimeoutExpired("synthetic", 10))
+            self.assertFalse((directory / "serial.log").exists())
+            self.assertFalse((directory / "run-receipt.json").exists())
+
+
 class RunReceiptClassificationTests(unittest.TestCase):
     def test_guest_natural_exit_requires_clean_uncancelled_child_completion(self) -> None:
         self.assertTrue(
@@ -2796,6 +2943,10 @@ class RunReceiptClassificationTests(unittest.TestCase):
             )
         )
         self.assertFalse(runner._guest_natural_exit(None))
+        for code in (False, True, None, 0.0, "0", [], {}):
+            with self.subTest(code=code):
+                self.assertFalse(runner._guest_natural_exit(dict(
+                    qemu_exit=code, timed_out=False, cancelled=False, operator_stopped=False)))
 
 
 if __name__ == "__main__":

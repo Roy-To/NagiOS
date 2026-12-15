@@ -280,7 +280,11 @@ class RunQemuChildTests(unittest.TestCase):
         serial_log = directory / "serial.log"
         qemu_log = directory / "qemu.log"
         pid_file = directory / "child.pid"
-        child_code = "import os,sys,time; open(sys.argv[1],'w').write(str(os.getpid())); time.sleep(30)"
+        child_code = (
+            "import os,sys,time; from pathlib import Path; "
+            "pid = Path(sys.argv[1]); tmp = pid.with_suffix('.tmp'); "
+            "tmp.write_text(str(os.getpid())); tmp.replace(pid); time.sleep(30)"
+        )
         command = [
             sys.executable,
             str(RUNNER),

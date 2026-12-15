@@ -67,6 +67,8 @@ SYSTEM_METADATA_SHA256 = "UNBOUND"
 PAIRED_PREFLIGHT_SHA256 = "UNBOUND"
 QEMU_SHA256 = "UNBOUND"
 TIMEOUT_SECONDS = 600
+# Operator-stop supervision allows five seconds for TERM before KILL and wait().
+SUPERVISOR_CLEANUP_SECONDS = 10.0
 RFB_PORT = 5968
 RFB_WIDTH = 640
 RFB_HEIGHT = 480
@@ -2734,7 +2736,9 @@ def _child_pid(supervisor_log: Path) -> int | None:
     return int(match.group(1))
 
 
-def _redact_and_store_serial(raw_path: Path, final_path: Path, secrets: Iterable[str]) -> tuple[str, int, int, int, bool]:
+def _redact_and_store_serial(
+    raw_path: Path, final_path: Path, secrets: Iterable[str],
+) -> tuple[str, int, int, int, bool, str | None]:
     try:
         metadata = raw_path.lstat()
     except OSError as error:
@@ -2761,8 +2765,10 @@ def _redact_and_store_serial(raw_path: Path, final_path: Path, secrets: Iterable
         raw = bytes(data)
     finally:
         os.close(fd)
+    # Match the final, stable bytes before a value can mask part of a marker.
+    failure_marker = _serial_failure(raw)
     redacted = 0
-    for value in secrets:
+    for value in sorted(dict.fromkeys(secrets), key=len, reverse=True):
         encoded = value.encode("ascii", errors="ignore")
         if not encoded:
             continue
@@ -2772,7 +2778,7 @@ def _redact_and_store_serial(raw_path: Path, final_path: Path, secrets: Iterable
             redacted += 1
     sha, size = _write_new(final_path, raw, 0o600)
     raw_path.unlink(missing_ok=True)
-    return sha, size, redacted, raw_size, truncated
+    return sha, size, redacted, raw_size, truncated, failure_marker
 
 
 def _validate_integration_receipt(path: Path, expected_sha: str, sdk_receipt: dict[str, Any], sdk_receipt_sha: str) -> dict[str, Any]:
@@ -3109,50 +3115,42 @@ def run_interactive(args: argparse.Namespace) -> dict[str, Any]:
         process.stdin.write(b"COMPLETE\n")
         process.stdin.flush()
         process.stdin.close()
-        process.wait(timeout=max(1.0, deadline - time.monotonic()))
+        process.wait(timeout=max(0.0, deadline - time.monotonic()))
         supervisor_exit = process.returncode
         stop_reason = completion_stop_reason if supervisor_exit == 0 else "runner_exit_nonzero"
     except KeyboardInterrupt:
         exception_name = "KeyboardInterrupt"
         stop_reason = "operator_interrupt"
-        if process is not None and process.poll() is None:
-            process.send_signal(signal.SIGTERM)
-            try:
-                process.wait(timeout=max(1.0, min(30.0, deadline - time.monotonic())))
-            except subprocess.TimeoutExpired:
-                exception_name = "KeyboardInterrupt_reap_wait_timeout"
     except BaseException as error:
         exception_name = error.__class__.__name__
         if isinstance(error, RunnerError):
             rfb_error = str(error)
         stop_reason = "runner_error"
-        if process is not None and process.poll() is None:
-            process.send_signal(signal.SIGTERM)
-            try:
-                process.wait(timeout=max(1.0, min(30.0, deadline - time.monotonic())))
-            except subprocess.TimeoutExpired:
-                exception_name += "_reap_wait_timeout"
     finally:
         if rfb is not None:
             rfb.close()
+        if supervisor_fd >= 0:
+            os.close(supervisor_fd)
         if process is not None:
             if process.poll() is None:
                 process.send_signal(signal.SIGTERM)
                 try:
-                    process.wait(timeout=max(1.0, min(30.0, deadline - time.monotonic())))
+                    process.wait(timeout=SUPERVISOR_CLEANUP_SECONDS)
                 except subprocess.TimeoutExpired:
-                    exception_name = (exception_name or "RunnerError") + "_reap_wait_timeout"
+                    # Never publish a receipt or consume a potentially live serial.
+                    raise RunnerError("child runner cleanup unconfirmed; run artifacts not finalized") from None
             supervisor_exit = process.returncode
-        if supervisor_fd >= 0:
-            os.close(supervisor_fd)
 
     serial_sha = None
     serial_bytes = 0
     serial_raw_bytes = 0
     serial_truncated = False
     redacted = 0
+    failure_marker = None
     if raw_serial.exists():
-        serial_sha, serial_bytes, redacted, serial_raw_bytes, serial_truncated = _redact_and_store_serial(raw_serial, final_serial, typed_values)
+        serial_sha, serial_bytes, redacted, serial_raw_bytes, serial_truncated, failure_marker = (
+            _redact_and_store_serial(raw_serial, final_serial, typed_values)
+        )
     if supervisor_log.exists():
         raw_text = supervisor_log.read_text(encoding="utf-8", errors="replace")
         json_lines = [line for line in raw_text.splitlines() if line.startswith("{") and line.endswith("}")]
@@ -3182,7 +3180,12 @@ def run_interactive(args: argparse.Namespace) -> dict[str, Any]:
     ) or (stop_reason == "operator_logout_complete" and tracker.flow_mode in (None, "l11_7_login"))
     result = {
         "schema": "nagi-product-first-boot-run/v1",
-        "status": "PASS" if flow_completed and supervisor_exit == 0 and supervisor_result and supervisor_result.get("operator_stopped") is True and not serial_truncated and len([x for x in captures if x["label"] == "logout"]) == 1 else "INCOMPLETE",
+        "status": "PASS" if (
+            flow_completed and supervisor_exit == 0 and supervisor_result
+            and supervisor_result.get("operator_stopped") is True
+            and not serial_truncated and failure_marker is None
+            and sum(x["label"] == "logout" for x in captures) == 1
+        ) else "INCOMPLETE",
         "candidate_source_commit": CANDIDATE_SOURCE,
         "sdk_preflight_receipt_sha256": args.receipt_sha256,
         "integration_no_start_receipt_sha256": args.integration_receipt_sha256,
@@ -3226,7 +3229,7 @@ def run_interactive(args: argparse.Namespace) -> dict[str, Any]:
         "l11_7_measurement_contract": L11_7_MEASUREMENT_CONTRACT,
         "l11_7_display_measurements": summarize_display_measurements(display_latency_observations),
         "event_log_sha256": hash_file(events_path, "first-boot event log")[0] if events_path.exists() else None,
-        "failure_marker": _serial_failure(final_serial.read_bytes()) if final_serial.exists() else None,
+        "failure_marker": failure_marker,
         "error_type": exception_name,
         "error": rfb_error,
         "credential_values_logged": False,
@@ -3779,11 +3782,19 @@ def _interactive_commands(
                     raise RunnerError("credential text must be 1-128 printable ASCII characters")
                 if not owned_loopback_listener(qemu_pid, RFB_PORT):
                     raise RunnerError("RFB listener ownership changed before credential input")
-                for char in value:
-                    if time.monotonic() >= deadline:
-                        raise RunnerError("first-boot input deadline expired during credential input")
-                    rfb.tap(ord(char), delay_seconds=0.05)
                 typed_values.append(value)
+                attempted = 0
+                try:
+                    for char in value:
+                        if time.monotonic() >= deadline:
+                            raise RunnerError("first-boot input deadline expired during credential input")
+                        attempted += 1
+                        rfb.tap(ord(char), delay_seconds=0.05)
+                except BaseException:
+                    # A failed tap may already have delivered its press. The guest
+                    # may have echoed any prefix up to that character.
+                    typed_values.extend(value[:n] for n in range(1, attempted + 1))
+                    raise
                 tracker.text_entered(field)
                 _safe_write_event(event_path, {"event": "credential_text_sent", "field": field, "character_count": len(value), "host_monotonic_seconds": now})
                 continue
@@ -3807,7 +3818,10 @@ def _interactive_commands(
                     raise RunnerError(f"capture {label!r} is not allowed before required credential submission or UI stage")
                 if not owned_loopback_listener(qemu_pid, RFB_PORT):
                     raise RunnerError("RFB listener ownership changed before framebuffer capture")
-                frame = rfb.capture_full(timeout=min(15.0, max(0.1, deadline - time.monotonic())))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RunnerError("first-boot observation deadline expired before capture")
+                frame = rfb.capture_full(timeout=min(15.0, remaining))
             elif action == "complete" and len(pieces) == 1:
                 tracker.complete()
                 return
@@ -3886,6 +3900,7 @@ def main() -> int:
             and result["child_runner_result"].get("cancelled") is False
             and result.get("qemu_child_reaped_by_runner") is True
             and result.get("serial_truncated") is False
+            and result.get("failure_marker") is None
         )
         return 0 if result["status"] == "PASS" or diagnostic_completed else 1
     except (RunnerError, OSError, subprocess.SubprocessError) as error:
