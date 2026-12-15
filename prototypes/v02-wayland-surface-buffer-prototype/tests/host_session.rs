@@ -261,8 +261,8 @@ mod deferred_close;
 struct WindowEvents {
     pending_size: Option<(i32, i32)>,
     acked: Option<(Serial, (i32, i32))>,
-    // A pending xdg_toplevel.close request. The surface may still be mapped.
-    closed: bool,
+    // Received xdg_toplevel.close events. The surface may still be mapped.
+    close_requests: usize,
     releases: Vec<ObjectId>,
 }
 
@@ -503,7 +503,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, usize> for App {
             }
             xdg_toplevel::Event::Close => {
                 // A second request while the first is pending is harmless.
-                app.windows[index].closed = true;
+                app.windows[index].close_requests += 1;
             }
             _ => {}
         }
@@ -878,7 +878,7 @@ impl Session {
         let (target, serial) = self.acknowledge_configure(index, (2, 2));
         // Compare the two ends of a live object on this one connection.
         assert_eq!(target.id().protocol_id(), surface.id().protocol_id());
-        assert!(!self.app.windows[index].closed);
+        assert_eq!(self.app.windows[index].close_requests, 0);
         Window {
             index,
             initial_serial: serial,
@@ -1010,17 +1010,18 @@ impl Session {
 
     fn close_and_detach(&mut self, window: &Window) {
         assert!(self.app.windows[window.index].releases.is_empty());
-        assert!(
-            !self.app.windows[window.index].closed,
+        assert_eq!(
+            self.app.windows[window.index].close_requests, 0,
             "close already received before normal teardown"
         );
         self.host.window(&window.target).send_close();
         self.exchange();
+        assert_eq!(self.app.windows[window.index].close_requests, 1);
         self.detach_after_close(window);
     }
 
     fn detach_after_close(&mut self, window: &Window) {
-        assert!(self.app.windows[window.index].closed);
+        assert!(self.app.windows[window.index].close_requests > 0);
         assert!(self.app.windows[window.index].releases.is_empty());
         window.surface.attach(None, 0, 0);
         window.surface.commit();
@@ -1428,7 +1429,7 @@ fn two_windows_switch_focus_and_close_independently() {
     session.close_and_detach(&first);
     session.destroy(first, first_buffer);
     assert_eq!(session.host.shell.toplevel_surfaces().len(), 1);
-    assert!(!session.app.windows[second.index].closed);
+    assert_eq!(session.app.windows[second.index].close_requests, 0);
     assert!(session.app.windows[second.index].releases.is_empty());
     session.assert_focus(Some(&second));
 

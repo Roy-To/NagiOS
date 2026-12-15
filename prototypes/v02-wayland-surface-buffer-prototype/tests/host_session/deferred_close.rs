@@ -19,11 +19,11 @@ fn repeated_close_requests_allow_redrawing_until_the_client_detaches() {
     session.focus(Some(&window), 1);
 
     // A client may defer the close while asking the user to save changes.
-    for _ in 0..2 {
+    for expected_requests in 1..=2 {
         session.host.window(&window.target).send_close();
         session.exchange();
         let events = &session.app.windows[window.index];
-        assert!(events.closed);
+        assert_eq!(events.close_requests, expected_requests);
         assert!(events.releases.is_empty());
         assert!(session.host.destroyed.is_none());
         session.assert_focus(Some(&window));

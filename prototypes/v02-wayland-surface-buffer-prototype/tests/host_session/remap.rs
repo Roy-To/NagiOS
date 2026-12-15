@@ -37,7 +37,7 @@ fn unmapping_clears_both_frames_and_remapping_requires_a_fresh_configure() {
         assert!(slot.back_buffer().is_none());
     }
     let events = &mut session.app.windows[window.index];
-    assert!(!events.closed);
+    assert_eq!(events.close_requests, 0);
     assert!(events.acked.is_none());
     assert_eq!(
         std::mem::take(&mut events.releases),
