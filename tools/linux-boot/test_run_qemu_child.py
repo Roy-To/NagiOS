@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
+import os
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -265,6 +268,142 @@ class RunQemuChildTests(unittest.TestCase):
             self.assertIn("-daemonize is incompatible", completed.stderr)
             self.assertFalse(qemu_log.exists())
             self.assertFalse(qmp_socket.exists())
+
+    def assert_pid_reaped(self, pid_file: Path) -> None:
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def make_operator_stop_command(
+        self, directory: Path, timeout: int = 30
+    ) -> tuple[list[str], Path]:
+        serial_log = directory / "serial.log"
+        qemu_log = directory / "qemu.log"
+        pid_file = directory / "child.pid"
+        child_code = "import os,sys,time; open(sys.argv[1],'w').write(str(os.getpid())); time.sleep(30)"
+        command = [
+            sys.executable,
+            str(RUNNER),
+            "--shutdown-mode",
+            "operator-stop",
+            "--timeout-seconds",
+            str(timeout),
+            "--serial-log",
+            str(serial_log),
+            "--qemu-log",
+            str(qemu_log),
+            "--",
+            sys.executable,
+            "-c",
+            child_code,
+            str(pid_file),
+            "-serial",
+            f"file:{serial_log}",
+            "-monitor",
+            "none",
+        ]
+        return command, pid_file
+
+    def test_operator_complete_stops_and_reaps_only_the_owned_child_without_qmp(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            command, pid_file = self.make_operator_stop_command(directory)
+            before_ns = time.monotonic_ns()
+            runner = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            self.assertIsNotNone(runner.stdin)
+            self.assertIsNotNone(runner.stdout)
+            startup = runner.stdout.readline()
+            self.assertRegex(startup, r"^qemu_child_started pid=[1-9][0-9]*\n$")
+            deadline = time.monotonic() + 2
+            while not pid_file.is_file() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(pid_file.is_file(), startup)
+            runner.stdin.write("COMPLETE\n")
+            runner.stdin.flush()
+            remaining, error = runner.communicate(timeout=6)
+
+            self.assertEqual(runner.returncode, 0, error + startup + remaining)
+            result = self.result_json(startup + remaining)
+            self.assertEqual(result["qemu_spawn_pid"], int(pid_file.read_text()))
+            self.assertLessEqual(before_ns, result["qemu_spawn_monotonic_ns"])
+            self.assertLessEqual(result["qemu_spawn_monotonic_ns"], time.monotonic_ns())
+            self.assertTrue(result["operator_stopped"])
+            self.assertEqual(result["stop_reason"], "operator_complete")
+            self.assertFalse(result["timed_out"])
+            self.assertFalse(result["cancelled"])
+            self.assertNotEqual(result["qemu_exit"], 0)
+            self.assertTrue((directory / "qemu.log").is_file())
+            self.assert_pid_reaped(pid_file)
+
+    def test_operator_stop_timeout_is_nonzero_and_reaps_the_owned_child(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            command, pid_file = self.make_operator_stop_command(directory, timeout=1)
+            completed = subprocess.run(
+                command,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=6,
+                check=False,
+            )
+
+            self.assertEqual(completed.returncode, 124, completed.stderr + completed.stdout)
+            result = self.result_json(completed.stdout)
+            self.assertTrue(result["timed_out"])
+            self.assertFalse(result["operator_stopped"])
+            self.assertFalse(result["cancelled"])
+            self.assert_pid_reaped(pid_file)
+
+    def test_operator_stop_argv_requires_no_qmp_and_file_serial(self) -> None:
+        qemu_argv = ["qemu", "-serial", "file:serial.log", "-monitor", "none"]
+        run_qemu_child.validate_qemu_argv(qemu_argv, None, "file:serial.log")
+        with self.assertRaisesRegex(ValueError, "must not configure QMP"):
+            run_qemu_child.validate_qemu_argv(
+                qemu_argv + ["-qmp", "unix:socket"], None, "file:serial.log"
+            )
+        with self.assertRaisesRegex(ValueError, "file serial log"):
+            run_qemu_child.validate_qemu_argv(
+                ["qemu", "-serial", "stdio", "-monitor", "none"],
+                None,
+                "file:serial.log",
+            )
+
+    def test_shutdown_mode_requires_only_its_own_control_arguments(self) -> None:
+        for argv in (
+            [str(RUNNER), "--qemu-log", "qemu.log"],
+            [
+                str(RUNNER),
+                "--shutdown-mode",
+                "qmp",
+                "--qmp-socket",
+                "qmp.sock",
+                "--serial-log",
+                "serial.log",
+                "--qemu-log",
+                "qemu.log",
+            ],
+            [
+                str(RUNNER),
+                "--shutdown-mode",
+                "operator-stop",
+                "--qemu-log",
+                "qemu.log",
+            ],
+        ):
+            with self.subTest(argv=argv):
+                with patch.object(run_qemu_child.sys, "argv", argv):
+                    with patch("sys.stderr", new_callable=io.StringIO):
+                        with self.assertRaises(SystemExit) as failure:
+                            run_qemu_child.main()
+                self.assertEqual(failure.exception.code, 2)
 
 
 if __name__ == "__main__":
