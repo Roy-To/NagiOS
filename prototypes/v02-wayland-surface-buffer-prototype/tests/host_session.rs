@@ -33,8 +33,8 @@ use smithay::{
         output::OutputHandler,
         selection::data_device::{set_data_device_focus, DataDeviceState},
         shell::xdg::{
-            Configure, PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler,
-            XdgShellState,
+            Configure, PopupSurface, PositionerState, ShellClient, ToplevelSurface,
+            XdgShellHandler, XdgShellState,
         },
     },
     wayland::{
@@ -53,6 +53,8 @@ use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+#[path = "host_session/resize_in_flight.rs"]
+mod resize_in_flight;
 
 #[path = "host_session/pending.rs"]
 mod pending;
@@ -71,7 +73,11 @@ struct Host {
     seats: SeatState<Self>,
     compositor: CompositorState,
     shell: XdgShellState,
+    // The common single-window exchange only needs the last ACK. Keep
+    // preceding ACKs from the same dispatch when other windows respond too.
+    earlier_acks: Vec<(WlSurface, Serial)>,
     ack: Option<(WlSurface, Serial)>,
+    pong: Option<ShellClient>,
     destroyed: Option<WlSurface>,
 }
 
@@ -79,6 +85,12 @@ struct Host {
 mod rotated_damage;
 
 impl Host {
+    fn take_acks(&mut self) -> Vec<(WlSurface, Serial)> {
+        let mut acks = std::mem::take(&mut self.earlier_acks);
+        acks.extend(self.ack.take());
+        acks
+    }
+
     fn window(&self, surface: &WlSurface) -> &ToplevelSurface {
         self.shell
             .toplevel_surfaces()
@@ -108,6 +120,10 @@ impl BufferHandler for Host {
     ) {
     }
 }
+
+#[path = "host_session/remap.rs"]
+mod remap;
+
 impl CompositorHandler for Host {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor
@@ -128,12 +144,24 @@ impl XdgShellHandler for Host {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.shell
     }
+    fn client_pong(&mut self, client: ShellClient) {
+        assert!(self.pong.replace(client).is_none());
+    }
     fn new_toplevel(&mut self, _: ToplevelSurface) {}
     fn ack_configure(&mut self, surface: WlSurface, config: Configure) {
         let Configure::Toplevel(config) = config else {
             panic!("expected a toplevel configure")
         };
-        assert!(self.ack.replace((surface, config.serial)).is_none());
+        assert!(
+            self.earlier_acks
+                .iter()
+                .chain(&self.ack)
+                .all(|(target, _)| target != &surface),
+            "duplicate ACK for one surface in the same dispatch"
+        );
+        if let Some(previous) = self.ack.replace((surface, config.serial)) {
+            self.earlier_acks.push(previous);
+        }
     }
     fn toplevel_destroyed(&mut self, window: ToplevelSurface) {
         assert!(self
@@ -151,6 +179,64 @@ impl XdgShellHandler for Host {
         unreachable!()
     }
 }
+
+#[test]
+fn two_windows_acknowledge_resizes_together_and_commit_independently() {
+    let mut session = connect();
+    let first = session.open();
+    let a = session.map(&first);
+    let second = session.open();
+    let b = session.map(&second);
+    let left = session.host.window(&first.target).clone();
+    let right = session.host.window(&second.target).clone();
+    let left_size = (3, 2);
+    let right_size = (2, 4);
+    left.with_pending_state(|state| state.size = Some(left_size.into()));
+    let left_serial = left.send_configure();
+    right.with_pending_state(|state| state.size = Some(right_size.into()));
+    let right_serial = right.send_configure();
+    session.exchange();
+    assert!(session.host.ack.is_none());
+    assert_eq!(
+        session.app.windows[first.index].acked.take(),
+        Some((left_serial, left_size))
+    );
+    assert_eq!(
+        session.app.windows[second.index].acked.take(),
+        Some((right_serial, right_size))
+    );
+
+    session.exchange();
+    // Different windows may return their ACKs in either order.
+    let acks = session.host.take_acks();
+    assert_eq!(acks.len(), 2);
+    assert!(acks.contains(&(first.target.clone(), left_serial)));
+    assert!(acks.contains(&(second.target.clone(), right_serial)));
+    assert_eq!(left.current_state().size, Some((2, 2).into()));
+    assert_eq!(right.current_state().size, Some((2, 2).into()));
+    assert!(session.app.windows[first.index].releases.is_empty());
+    assert!(session.app.windows[second.index].releases.is_empty());
+
+    // Commit the second resize first. The first window must keep its old size and buffer.
+    let next_b = session.map_size(&second, right_size);
+    assert_eq!(session.app.windows[second.index].releases, [b.id()]);
+    assert_eq!(right.current_state().size, Some(right_size.into()));
+    assert_eq!(left.current_state().size, Some((2, 2).into()));
+    assert!(session.app.windows[first.index].releases.is_empty());
+    let next_a = session.map_size(&first, left_size);
+    assert_eq!(left.current_state().size, Some(left_size.into()));
+    assert_eq!(right.current_state().size, Some(right_size.into()));
+    for (window, old) in [(&first, a), (&second, b)] {
+        assert_eq!(
+            std::mem::take(&mut session.app.windows[window.index].releases),
+            [old.id()]
+        );
+        old.destroy();
+    }
+    session.destroy(first, next_a);
+    session.destroy(second, next_b);
+}
+
 impl SeatHandler for Host {
     type KeyboardFocus = WlSurface;
     type PointerFocus = WlSurface;
@@ -168,11 +254,14 @@ delegate_output!(Host);
 delegate_seat!(Host);
 delegate_compositor!(Host);
 delegate_xdg_shell!(Host);
+#[path = "host_session/deferred_close.rs"]
+mod deferred_close;
 
 #[derive(Default)]
 struct WindowEvents {
     pending_size: Option<(i32, i32)>,
     acked: Option<(Serial, (i32, i32))>,
+    // A pending xdg_toplevel.close request. The surface may still be mapped.
     closed: bool,
     releases: Vec<ObjectId>,
 }
@@ -187,11 +276,18 @@ enum KeyboardEvent {
     Key(u32, u32, wl_keyboard::KeyState),
 }
 
+struct PendingConfigure {
+    surface: xdg_surface::XdgSurface,
+    serial: u32,
+    size: (i32, i32),
+}
+
 #[derive(Default)]
 struct App {
     clipboard: clipboard::Clipboard,
     keyboard_events: Vec<KeyboardEvent>,
     shm: Option<wl_shm::WlShm>,
+    pending_configures: std::collections::HashMap<usize, PendingConfigure>,
     compositor: Option<wl_compositor::WlCompositor>,
     shell: Option<xdg_wm_base::XdgWmBase>,
     windows: Vec<WindowEvents>,
@@ -277,6 +373,39 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for App {
         }
     }
 }
+
+#[test]
+fn xdg_ping_requires_the_matching_pong_before_another_ping() {
+    use smithay::wayland::shell::PingError;
+
+    let mut session = connect();
+    let window = session.open();
+    let buffer = session.map(&window);
+    let client = session.host.window(&window.target).client();
+
+    let mut previous = None;
+    for serial in [41_u32, 42] {
+        client.send_ping(serial.into()).unwrap();
+        if let Some(stale) = previous {
+            // Replay the first reply before the client sees the second ping.
+            session.app.shell.as_ref().unwrap().pong(stale);
+        }
+        session.exchange();
+        // Dispatch queued the real pong on the client, but it has not been
+        // flushed to the server yet. A stale reply must not clear the ping.
+        assert!(session.host.pong.is_none());
+        assert!(matches!(
+            client.send_ping(43.into()),
+            Err(PingError::PingAlreadyPending(pending)) if pending == serial.into()
+        ));
+
+        session.exchange();
+        assert_eq!(session.host.pong.take().as_ref(), Some(&client));
+        previous = Some(serial);
+    }
+    session.destroy(window, buffer);
+}
+
 impl Dispatch<xdg_surface::XdgSurface, usize> for App {
     fn event(
         app: &mut Self,
@@ -289,11 +418,73 @@ impl Dispatch<xdg_surface::XdgSurface, usize> for App {
         if let xdg_surface::Event::Configure { serial } = event {
             let events = &mut app.windows[index];
             let size = events.pending_size.take().expect("missing toplevel size");
-            surface.ack_configure(serial);
-            assert!(events.acked.replace((serial.into(), size)).is_none());
+            // A later configure for this window supersedes the earlier one
+            // in the same dispatch. Keep its serial and size together.
+            app.pending_configures.insert(
+                index,
+                PendingConfigure {
+                    surface: surface.clone(),
+                    serial,
+                    size,
+                },
+            );
         }
     }
 }
+
+#[test]
+fn resize_burst_acknowledges_only_the_last_configure_before_commit() {
+    use smithay::wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData};
+
+    let mut session = connect();
+    let window = session.open();
+    let first = session.map(&window);
+    let toplevel = session.host.window(&window.target).clone();
+    let pending = || {
+        with_states(&window.target, |states| {
+            let data = states.data_map.get::<XdgToplevelSurfaceData>().unwrap();
+            data.lock()
+                .unwrap()
+                .pending_configures()
+                .iter()
+                .map(|config| config.serial)
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // Queue two different sizes before the client dispatches either event.
+    let last_size = (4, 3);
+    let serials = [(3, 2), last_size].map(|size| {
+        toplevel.with_pending_state(|state| state.size = Some(size.into()));
+        toplevel.send_configure()
+    });
+    session.exchange();
+    assert_eq!(pending(), serials);
+    assert!(session.host.ack.is_none());
+    assert_eq!(
+        session.app.windows[window.index].acked.take(),
+        Some((serials[1], last_size))
+    );
+
+    session.exchange();
+    assert_eq!(
+        session.host.ack.take(),
+        Some((window.target.clone(), serials[1]))
+    );
+    assert!(pending().is_empty());
+    assert_eq!(toplevel.current_state().size, Some((2, 2).into()));
+    assert!(session.app.windows[window.index].releases.is_empty());
+
+    let latest = session.map_size(&window, last_size);
+    assert_eq!(toplevel.current_state().size, Some(last_size.into()));
+    assert_eq!(
+        std::mem::take(&mut session.app.windows[window.index].releases),
+        [first.id()]
+    );
+    first.destroy();
+    session.destroy(window, latest);
+}
+
 impl Dispatch<xdg_toplevel::XdgToplevel, usize> for App {
     fn event(
         app: &mut Self,
@@ -311,7 +502,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, usize> for App {
                     .is_none());
             }
             xdg_toplevel::Event::Close => {
-                assert!(!app.windows[index].closed);
+                // A second request while the first is pending is harmless.
                 app.windows[index].closed = true;
             }
             _ => {}
@@ -586,7 +777,9 @@ fn connect() -> Session {
         seats: SeatState::new(),
         compositor: CompositorState::new::<Host>(&dh),
         shell: XdgShellState::new::<Host>(&dh),
+        earlier_acks: Vec::new(),
         ack: None,
+        pong: None,
         destroyed: None,
     };
     let mut seat = host.seats.new_wl_seat(&dh, "synthetic");
@@ -621,6 +814,10 @@ fn connect() -> Session {
 
 impl Session {
     fn exchange(&mut self) {
+        assert!(
+            self.host.earlier_acks.is_empty() && self.host.ack.is_none(),
+            "unconsumed configure ACKs"
+        );
         self.connection.flush().unwrap();
         self.display.dispatch_clients(&mut self.host).unwrap();
         self.display.flush_clients().unwrap();
@@ -634,6 +831,34 @@ impl Session {
             }
         }
         self.queue.dispatch_pending(&mut self.app).unwrap();
+        for (index, config) in self.app.pending_configures.drain() {
+            config.surface.ack_configure(config.serial);
+            let events = &mut self.app.windows[index];
+            assert!(events
+                .acked
+                .replace((config.serial.into(), config.size))
+                .is_none());
+        }
+    }
+
+    fn acknowledge_configure(
+        &mut self,
+        index: usize,
+        expected_size: (i32, i32),
+    ) -> (WlSurface, Serial) {
+        // The client queues ack_configure during dispatch. Only the next
+        // exchange may deliver it to the compositor.
+        self.exchange();
+        let events = &mut self.app.windows[index];
+        let (serial, size) = events.acked.take().expect("missing client configure");
+        assert_eq!(size, expected_size);
+        assert!(events.releases.is_empty());
+        assert!(self.host.ack.is_none());
+        self.exchange();
+        let (target, ack) = self.host.ack.take().expect("missing configure ack");
+        assert_eq!(ack, serial);
+        assert!(self.app.windows[index].releases.is_empty());
+        (target, serial)
     }
 
     fn open(&mut self) -> Window {
@@ -650,13 +875,7 @@ impl Session {
             .get_xdg_surface(&surface, &q, index);
         let toplevel = role.get_toplevel(&q, index);
         surface.commit();
-        self.exchange();
-        let (serial, size) = self.app.windows[index].acked.take().unwrap();
-        assert_eq!(size, (2, 2));
-        assert!(self.host.ack.is_none());
-        self.exchange();
-        let (target, ack) = self.host.ack.take().unwrap();
-        assert_eq!(ack, serial);
+        let (target, serial) = self.acknowledge_configure(index, (2, 2));
         // Compare the two ends of a live object on this one connection.
         assert_eq!(target.id().protocol_id(), surface.id().protocol_id());
         assert!(!self.app.windows[index].closed);
@@ -791,10 +1010,18 @@ impl Session {
 
     fn close_and_detach(&mut self, window: &Window) {
         assert!(self.app.windows[window.index].releases.is_empty());
-        assert!(!self.app.windows[window.index].closed);
+        assert!(
+            !self.app.windows[window.index].closed,
+            "close already received before normal teardown"
+        );
         self.host.window(&window.target).send_close();
         self.exchange();
+        self.detach_after_close(window);
+    }
+
+    fn detach_after_close(&mut self, window: &Window) {
         assert!(self.app.windows[window.index].closed);
+        assert!(self.app.windows[window.index].releases.is_empty());
         window.surface.attach(None, 0, 0);
         window.surface.commit();
         self.exchange();
@@ -1140,15 +1367,9 @@ fn mapped_window_acknowledges_resize_before_committing_the_new_size() {
         toplevel.with_pending_state(|state| state.size = Some(size.into()));
         let serial = toplevel.send_configure();
         assert_ne!(serial, last_serial);
-        session.exchange();
-        let events = &mut session.app.windows[window.index];
-        assert_eq!(events.acked.take(), Some((serial, size)));
-        assert!(events.releases.is_empty());
-        assert!(session.host.ack.is_none());
-        session.exchange();
         assert_eq!(
-            session.host.ack.take(),
-            Some((window.target.clone(), serial))
+            session.acknowledge_configure(window.index, size),
+            (window.target.clone(), serial)
         );
         assert_eq!(toplevel.current_state().size, Some(previous.into()));
 
