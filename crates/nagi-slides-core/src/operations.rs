@@ -57,14 +57,9 @@ impl Presentation {
             return Err(Error::LimitExceeded);
         }
         // Check untrusted input before cloning it into the candidate snapshot.
-        let mut payload = 0usize;
+        let mut payload = 0;
         for edit in edits {
-            payload = payload
-                .checked_add(edit.payload(limits)?)
-                .ok_or(Error::LimitExceeded)?;
-            if payload > limits.max_bytes {
-                return Err(Error::LimitExceeded);
-            }
+            payload = add_bytes(payload, edit.payload(limits)?, limits.max_bytes)?;
         }
         let revision = RevisionId::new(
             self.revision
@@ -79,16 +74,9 @@ impl Presentation {
             // Intermediate snapshots must fit even if a later edit removes the
             // content. Measure the current source (including earlier edits) before
             // either a content clone or insertion into the candidate.
-            let next_bytes = candidate.prospective_bytes(edit, snapshot_bytes, limits)?;
-            if let Edit::DuplicateSlide { slide, .. } = edit {
-                let source = &candidate.slides[candidate.slide_index(*slide)?];
-                payload = payload
-                    .checked_add(native::slide_len(source, limits.max_bytes)?)
-                    .ok_or(Error::LimitExceeded)?;
-                if payload > limits.max_bytes {
-                    return Err(Error::LimitExceeded);
-                }
-            }
+            let (next_bytes, copied) =
+                candidate.prospective_bytes(edit, snapshot_bytes, limits.max_bytes)?;
+            payload = add_bytes(payload, copied, limits.max_bytes)?;
             candidate.edit(edit, limits)?;
             snapshot_bytes = next_bytes;
         }
@@ -116,17 +104,20 @@ impl Presentation {
             })
             .ok_or(Error::MissingObject(id))
     }
-    /// Exact native-size changes; fixed-width collection counts do not grow.
+    /// Next snapshot size and additional copy payload for this edit.
     /// Deletions retain issued IDs, while insertions add 8-byte tombstones.
-    fn prospective_bytes(&self, edit: &Edit, current: usize, limits: Limits) -> Result<usize> {
-        let bound = limits.max_bytes;
+    fn prospective_bytes(
+        &self,
+        edit: &Edit,
+        current: usize,
+        bound: usize,
+    ) -> Result<(usize, usize)> {
+        let mut copied = 0;
         let (removed, added) = match edit {
-            Edit::AddSlide { slide, .. } => (
-                0,
-                native::slide_len(slide, bound)?
-                    .checked_add(issued_bytes(slide.objects.len())?)
-                    .ok_or(Error::LimitExceeded)?,
-            ),
+            Edit::AddSlide { slide, .. } => {
+                let (growth, _) = slide_insertion_bytes(slide, bound)?;
+                (0, growth)
+            }
             Edit::DuplicateSlide {
                 slide, object_ids, ..
             } => {
@@ -134,23 +125,17 @@ impl Presentation {
                 if object_ids.len() != source.objects.len() {
                     return Err(Error::InvalidReference);
                 }
-                (
-                    0,
-                    native::slide_len(source, bound)?
-                        .checked_add(issued_bytes(source.objects.len())?)
-                        .ok_or(Error::LimitExceeded)?,
-                )
+                let (growth, wire) = slide_insertion_bytes(source, bound)?;
+                copied = wire;
+                (0, growth)
             }
             Edit::DeleteSlide(id) => (
                 native::slide_len(&self.slides[self.slide_index(*id)?], bound)?,
                 0,
             ),
-            Edit::AddObject { object, .. } => (
-                0,
-                native::object_len(object, bound)?
-                    .checked_add(8)
-                    .ok_or(Error::LimitExceeded)?,
-            ),
+            Edit::AddObject { object, .. } => {
+                (0, add_bytes(native::object_len(object, bound)?, 8, bound)?)
+            }
             Edit::DeleteObject(id) => {
                 let (s, o) = self.object_index(*id)?;
                 (native::object_len(&self.slides[s].objects[o], bound)?, 0)
@@ -176,14 +161,8 @@ impl Presentation {
             ),
             Edit::ReorderSlide { .. } | Edit::SetLayout { .. } => (0, 0),
         };
-        let next = current
-            .checked_sub(removed)
-            .and_then(|n| n.checked_add(added))
-            .ok_or(Error::LimitExceeded)?;
-        if next > bound {
-            return Err(Error::LimitExceeded);
-        }
-        Ok(next)
+        let retained = current.checked_sub(removed).ok_or(Error::LimitExceeded)?;
+        Ok((add_bytes(retained, added, bound)?, copied))
     }
     fn edit(&mut self, edit: &Edit, limits: Limits) -> Result<()> {
         match edit {
@@ -291,11 +270,23 @@ impl Presentation {
     }
 }
 
-fn issued_bytes(object_count: usize) -> Result<usize> {
-    object_count
+fn add_bytes(current: usize, added: usize, bound: usize) -> Result<usize> {
+    current
+        .checked_add(added)
+        .filter(|&total| total <= bound)
+        .ok_or(Error::LimitExceeded)
+}
+
+/// Snapshot growth includes newly issued IDs. Only the slide itself is copied.
+fn slide_insertion_bytes(slide: &Slide, bound: usize) -> Result<(usize, usize)> {
+    let wire = native::slide_len(slide, bound)?;
+    let issued = slide
+        .objects
+        .len()
         .checked_add(1)
         .and_then(|n| n.checked_mul(8))
-        .ok_or(Error::LimitExceeded)
+        .ok_or(Error::LimitExceeded)?;
+    Ok((add_bytes(wire, issued, bound)?, wire))
 }
 
 impl Edit {
