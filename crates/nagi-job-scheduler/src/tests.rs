@@ -1,6 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::thread;
 
 use super::*;
@@ -85,8 +85,11 @@ impl JobAuthorization for TestAuthority {
     }
 }
 
+const HANDLER_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 enum HandlerMode {
     Script(Mutex<VecDeque<HandlerOutcome>>),
+    HoldFirstUntilReleased(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>),
     WaitFirst(Arc<Barrier>),
     OutcomeUnknownAfterStop(Arc<Barrier>),
     OutcomeUnknownAfterDeadline(Arc<ManualClock>),
@@ -105,9 +108,16 @@ struct TestHandler {
 
 impl TestHandler {
     fn scripted(reference: HandlerRef, outcomes: impl IntoIterator<Item = HandlerOutcome>) -> Self {
+        Self::new(
+            reference,
+            HandlerMode::Script(Mutex::new(outcomes.into_iter().collect())),
+        )
+    }
+
+    fn new(reference: HandlerRef, mode: HandlerMode) -> Self {
         Self {
             reference,
-            mode: HandlerMode::Script(Mutex::new(outcomes.into_iter().collect())),
+            mode,
             recovery: RecoveryPolicy::NonIdempotent,
             supports_pause: false,
             checkpoint_valid: AtomicBool::new(false),
@@ -160,6 +170,15 @@ impl JobHandler for TestHandler {
                 .unwrap()
                 .pop_front()
                 .unwrap_or(HandlerOutcome::Succeeded),
+            HandlerMode::HoldFirstUntilReleased(started, release) if call == 1 => {
+                started.send(()).unwrap();
+                release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(HANDLER_WAIT_LIMIT)
+                    .unwrap();
+                HandlerOutcome::Succeeded
+            }
             HandlerMode::WaitFirst(started) if call == 1 => {
                 let child_work = context.cancellation_token().child_token().child_token();
                 started.wait();
@@ -382,11 +401,36 @@ fn reentrant_harness(
 
 struct Harness {
     scheduler: Scheduler,
+    config: SchedulerConfig,
     store: Arc<InMemoryJobStore>,
     clock: Arc<ManualClock>,
     authority: Arc<TestAuthority>,
     providers: Arc<JobProviderRegistry>,
     events: Arc<BoundedJobEventRecorder>,
+}
+
+impl Harness {
+    fn independent_scheduler(&self) -> Scheduler {
+        Scheduler::new(
+            self.store.clone(),
+            self.clock.clone(),
+            self.authority.clone(),
+            self.events.clone(),
+            self.providers.clone(),
+            self.config.clone(),
+        )
+        .unwrap()
+    }
+
+    fn claim(&self, snapshot: &JobRecord) -> Result<Option<JobRecord>, JobStoreError> {
+        self.store.claim(
+            snapshot.id(),
+            snapshot.revision(),
+            self.clock.now(),
+            self.config.global_concurrency(),
+            self.config.per_owner_concurrency(),
+        )
+    }
 }
 
 fn harness(config: SchedulerConfig) -> Harness {
@@ -409,11 +453,12 @@ fn harness_with_diagnostics(
         authority.clone(),
         diagnostics,
         providers.clone(),
-        config,
+        config.clone(),
     )
     .unwrap();
     Harness {
         scheduler,
+        config,
         store,
         clock,
         authority,
@@ -1311,14 +1356,8 @@ fn global_and_per_owner_concurrency_limits_are_atomic() {
     let bob = caller("user.bob");
     let handler = handler_ref("concurrent");
     let started = Arc::new(Barrier::new(2));
-    let provider = TestHandler {
-        reference: handler.clone(),
-        mode: HandlerMode::WaitFirst(started.clone()),
-        recovery: RecoveryPolicy::Idempotent,
-        supports_pause: false,
-        checkpoint_valid: AtomicBool::new(false),
-        calls: AtomicUsize::new(0),
-    };
+    let provider = TestHandler::new(handler.clone(), HandlerMode::WaitFirst(started.clone()))
+        .with_recovery(RecoveryPolicy::Idempotent);
     let provider = register(&harness, provider);
     let alice_first = enqueue(&harness, &alice, &handler);
     let alice_second = enqueue(&harness, &alice, &handler);
@@ -1369,15 +1408,7 @@ fn independent_workers_cannot_claim_the_same_job() {
     );
     enqueue(&harness, &caller, &handler);
 
-    let second_scheduler = Scheduler::new(
-        harness.store.clone(),
-        harness.clock.clone(),
-        harness.authority.clone(),
-        harness.events.clone(),
-        harness.providers.clone(),
-        SchedulerConfig::new(1, 1, 8).unwrap(),
-    )
-    .unwrap();
+    let second_scheduler = harness.independent_scheduler();
     let first = harness.scheduler.clone();
     let left = thread::spawn(move || first.dispatch_one().unwrap());
     let right = thread::spawn(move || second_scheduler.dispatch_one().unwrap());
@@ -1396,6 +1427,101 @@ fn independent_workers_cannot_claim_the_same_job() {
             .count(),
         1
     );
+    assert_eq!(provider.call_count(), 1);
+}
+
+#[test]
+fn running_job_cannot_start_twice_even_with_spare_capacity() {
+    let harness = harness(SchedulerConfig::new(2, 2, 8).unwrap());
+    let other = harness.independent_scheduler();
+    let owner = caller("user.alice");
+    let handler = handler_ref("running-job");
+    let (started, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let provider = register(
+        &harness,
+        TestHandler::new(
+            handler.clone(),
+            HandlerMode::HoldFirstUntilReleased(started, Mutex::new(resume)),
+        ),
+    );
+    let queued = enqueue(&harness, &owner, &handler).record;
+    let id = queued.id();
+    let first = harness.scheduler.clone();
+    let worker = thread::spawn(move || first.dispatch_one());
+    entered.recv_timeout(HANDLER_WAIT_LIMIT).unwrap();
+
+    let running = record(&harness, &owner, id);
+    assert_eq!(running.state(), &JobState::Running);
+    assert_eq!(running.attempt_count(), 1);
+    let events = harness.events.snapshot();
+    // A worker may still have the queued snapshot, or read the current revision.
+    assert_eq!(harness.claim(&queued), Err(JobStoreError::Conflict));
+    assert_eq!(harness.claim(&running), Ok(None));
+    assert_eq!(other.dispatch_one(), Ok(DispatchResult::Idle));
+    assert_eq!(record(&harness, &owner, id), running);
+    assert_eq!(harness.events.snapshot(), events);
+
+    release.send(()).unwrap();
+    let DispatchResult::Completed(completed) = worker.join().unwrap().unwrap() else {
+        panic!("the original worker should complete the job")
+    };
+    assert_eq!(completed.id(), id);
+    assert_eq!(completed.state(), &JobState::Succeeded);
+    assert_eq!(completed.attempt_count(), 1);
+    assert_eq!(other.dispatch_one(), Ok(DispatchResult::Idle));
+    assert_eq!(record(&harness, &owner, id), *completed);
+    assert_eq!(provider.call_count(), 1);
+    assert_eq!(
+        harness
+            .events
+            .snapshot()
+            .iter()
+            .filter(|event| event.code() == JobEventCode::Started)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn stale_queued_claim_cannot_start_a_recovered_job() {
+    let harness = harness(SchedulerConfig::default().with_dedupe_window(DurationMillis(10)));
+    let owner = caller("user.alice");
+    let handler = handler_ref("recovered-claim");
+    let provider = register(
+        &harness,
+        TestHandler::scripted(handler.clone(), []).with_recovery(RecoveryPolicy::Idempotent),
+    );
+    let request = JobRequest::new(handler)
+        .with_idempotency_key(IdempotencyKey::new("recovered-request").unwrap());
+    let queued = harness
+        .scheduler
+        .enqueue(&owner, request.clone())
+        .unwrap()
+        .record;
+
+    // The worker stopped after claiming the job, before invoking the handler.
+    let claimed = harness.claim(&queued).unwrap().unwrap();
+    assert_eq!(claimed.state(), &JobState::Running);
+    harness.clock.advance(DurationMillis(11));
+    let restarted = harness.independent_scheduler();
+    restarted.recover_startup().unwrap();
+    let recovered = restarted.inspect(&owner, queued.id()).unwrap();
+    assert_eq!(recovered.state(), &JobState::Queued);
+    assert!(recovered.revision() > claimed.revision());
+
+    // The state matches the old snapshot again, but the revision must not.
+    assert_eq!(harness.claim(&queued), Err(JobStoreError::Conflict));
+    let duplicate = restarted.enqueue(&owner, request).unwrap();
+    assert!(duplicate.deduplicated);
+    assert_eq!(duplicate.record, recovered);
+    let DispatchResult::Completed(completed) = restarted.dispatch_one().unwrap() else {
+        panic!("the recovered job should be dispatched")
+    };
+    assert_eq!(completed.id(), queued.id());
+    assert_eq!(completed.state(), &JobState::Succeeded);
+    assert_eq!(completed.attempt_count(), 2);
+    assert_eq!(restarted.dispatch_one(), Ok(DispatchResult::Idle));
     assert_eq!(provider.call_count(), 1);
 }
 
@@ -1673,14 +1799,7 @@ fn cancellation_propagates_to_child_work_and_timeout_uses_virtual_time() {
     let started = Arc::new(Barrier::new(2));
     register(
         &cancel_harness,
-        TestHandler {
-            reference: handler.clone(),
-            mode: HandlerMode::WaitFirst(started.clone()),
-            recovery: RecoveryPolicy::NonIdempotent,
-            supports_pause: false,
-            checkpoint_valid: AtomicBool::new(false),
-            calls: AtomicUsize::new(0),
-        },
+        TestHandler::new(handler.clone(), HandlerMode::WaitFirst(started.clone())),
     );
     let queued = enqueue(&cancel_harness, &alice, &handler);
     let scheduler = cancel_harness.scheduler.clone();
@@ -1701,14 +1820,7 @@ fn cancellation_propagates_to_child_work_and_timeout_uses_virtual_time() {
     let started = Arc::new(Barrier::new(2));
     register(
         &timeout_harness,
-        TestHandler {
-            reference: handler.clone(),
-            mode: HandlerMode::WaitFirst(started.clone()),
-            recovery: RecoveryPolicy::NonIdempotent,
-            supports_pause: false,
-            checkpoint_valid: AtomicBool::new(false),
-            calls: AtomicUsize::new(0),
-        },
+        TestHandler::new(handler.clone(), HandlerMode::WaitFirst(started.clone())),
     );
     let queued = timeout_harness
         .scheduler

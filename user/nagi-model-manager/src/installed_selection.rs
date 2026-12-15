@@ -917,8 +917,10 @@ mod tests {
             })
         }
     }
+    const ARTIFACT_REVISION: u64 = 3;
     struct Snapshot {
         identity: crate::ModelStoreIdentity,
+        revision: u64,
         reader: MemoryArtifactReader,
         stale: bool,
         revoke_on_read: bool,
@@ -946,7 +948,7 @@ mod tests {
             self.identity
         }
         fn revision(&self) -> u64 {
-            3
+            self.revision
         }
         fn validate_lease(&self) -> Result<(), ReceiptError> {
             if self.stale {
@@ -962,6 +964,7 @@ mod tests {
         fn capture(&mut self, m: &ModelManifest, _: u64) -> Result<Snapshot, ReceiptError> {
             Ok(Snapshot {
                 identity: crate::ModelStoreIdentity(1),
+                revision: ARTIFACT_REVISION,
                 reader: MemoryArtifactReader::for_manifest(m, vec![1]),
                 stale: false,
                 revoke_on_read: false,
@@ -1006,6 +1009,7 @@ mod tests {
     }
     struct Models {
         lease_identity: crate::ModelStoreIdentity,
+        lease_revision: u64,
         manifests: Vec<ModelManifest>,
         opens: Vec<ModelId>,
         bad: Option<ModelId>,
@@ -1034,6 +1038,7 @@ mod tests {
                 receipt(m),
                 Snapshot {
                     identity: self.lease_identity,
+                    revision: self.lease_revision,
                     reader: MemoryArtifactReader::for_manifest(m, bytes),
                     stale: self.stale,
                     revoke_on_read: self.revoke_on_read,
@@ -1074,6 +1079,7 @@ mod tests {
     }
     struct Backend {
         inner: FakeModelBackend,
+        active_invocations: Cell<u32>,
         fail_load: Rc<Cell<bool>>,
         fail_unload: Rc<Cell<bool>>,
         peak: u32,
@@ -1088,7 +1094,10 @@ mod tests {
             self.inner.health()
         }
         fn resource_report(&self) -> RuntimeResourceReport {
-            self.inner.resource_report()
+            RuntimeResourceReport {
+                active_invocations: self.active_invocations.get(),
+                ..self.inner.resource_report()
+            }
         }
         fn load(
             &mut self,
@@ -1158,6 +1167,7 @@ mod tests {
         b.model_id = ModelId::new("synthetic.second").unwrap();
         let backend = Backend {
             inner: FakeModelBackend::for_manifest(&a),
+            active_invocations: Cell::new(0),
             fail_load: Rc::new(Cell::new(false)),
             fail_unload: Rc::new(Cell::new(false)),
             peak: 0,
@@ -1167,6 +1177,7 @@ mod tests {
             InstalledModelSelector::new(backend),
             Models {
                 lease_identity: crate::ModelStoreIdentity(1),
+                lease_revision: ARTIFACT_REVISION,
                 manifests: vec![a, b],
                 opens: vec![],
                 bad: None,
@@ -1222,6 +1233,49 @@ mod tests {
         assert_eq!(s.backend().peak, 1);
         assert_eq!(s.backend().live.get(), 1);
         assert_eq!(s.backend().inner.unload_count, 1);
+    }
+    #[test]
+    fn active_invocation_or_one_byte_ram_shortfall_blocks_switch_before_retirement() {
+        let (mut s, mut m, a, cap) = fixture();
+        let old = m.manifests[0].model_id.clone();
+        let new = m.manifests[1].model_id.clone();
+        let minimum = m.manifests[1].resources.minimum_ram_bytes;
+        pick(&mut s, &mut m, &a, &cap, &old).unwrap();
+        let mut r = request(&cap);
+        for (active, ram) in [(1, minimum), (0, minimum - 1)] {
+            s.backend().active_invocations.set(active);
+            r.resources.available_ram_bytes = ram;
+            assert_eq!(
+                s.select(
+                    InstalledSelectionMode::Manual(&new),
+                    &r,
+                    &a,
+                    &1,
+                    &NeverCancel,
+                    &mut m
+                ),
+                Err(InstalledSelectionError::AdmissionRejected)
+            );
+            assert_eq!(s.model_id(), Some(&old));
+            assert_eq!(s.backend().inner.load_count, 1);
+            assert_eq!(s.backend().inner.unload_count, 0);
+            assert_eq!(s.backend().live.get(), 1);
+        }
+        r.resources.available_ram_bytes = minimum;
+        assert_eq!(
+            s.select(
+                InstalledSelectionMode::Manual(&new),
+                &r,
+                &a,
+                &1,
+                &NeverCancel,
+                &mut m
+            ),
+            Ok(new)
+        );
+        assert_eq!(s.backend().inner.unload_count, 1);
+        assert_eq!(s.backend().inner.load_count, 2);
+        assert_eq!(s.backend().peak, 1);
     }
     #[test]
     fn invalid_bytes_and_resource_admission_keep_old_resident() {
@@ -1529,6 +1583,41 @@ mod tests {
         assert_eq!(s.backend().inner.load_count, 1);
     }
     #[test]
+    fn receipt_commit_revision_cannot_substitute_for_the_artifact_revision() {
+        let (mut selector, mut models, authority, cap) = fixture();
+        let old = models.manifests[0].model_id.clone();
+        let next = models.manifests[1].model_id.clone();
+        pick(&mut selector, &mut models, &authority, &cap, &old).unwrap();
+
+        let candidate = models.capture_installed(&next).unwrap();
+        let revision = candidate.receipt().artifact_revision();
+        assert_eq!(candidate.reader().revision(), revision);
+        models.lease_revision = candidate.receipt().committed_revision();
+        assert_ne!(models.lease_revision, revision);
+        models.opens.clear();
+        assert_eq!(
+            selector.select(
+                InstalledSelectionMode::Automatic(&[next.clone(), old.clone()]),
+                &request(&cap),
+                &authority,
+                &1,
+                &NeverCancel,
+                &mut models,
+            ),
+            Err(InstalledSelectionError::Owner(ReceiptError::Stale))
+        );
+        assert_eq!(models.opens, core::slice::from_ref(&next));
+        assert_eq!(selector.model_id(), Some(&old));
+        assert_eq!(selector.backend().inner.load_count, 1);
+        assert_eq!(selector.backend().inner.unload_count, 0);
+
+        models.lease_revision = revision;
+        pick(&mut selector, &mut models, &authority, &cap, &next).unwrap();
+        assert_eq!(selector.model_id(), Some(&next));
+        assert_eq!(selector.backend().inner.unload_count, 1);
+    }
+
+    #[test]
     fn artifact_from_another_store_cannot_bind_an_installed_receipt() {
         let (mut s, mut m, a, cap) = fixture();
         let ids: Vec<_> = m.manifests.iter().map(|m| m.model_id.clone()).collect();
@@ -1553,6 +1642,11 @@ mod tests {
             InstalledModelService, LiveRequestAuthority, ModelServiceClock, ModelServiceLimits,
             TrustedResidentModels,
         };
+        #[derive(Clone, Copy)]
+        enum ResponseRace {
+            EpochChange,
+            Deadline { at: u64, cancel: bool },
+        }
         struct State {
             authority_checks: Cell<u64>,
             rotate_at: Cell<u64>,
@@ -1562,7 +1656,7 @@ mod tests {
             cancel: Cell<bool>,
             stale_receipt: Cell<bool>,
             policy: Cell<bool>,
-            response_race: Cell<bool>,
+            response_race: Cell<Option<ResponseRace>>,
             final_admit_revoke: Cell<bool>,
             final_admit_receipt: Cell<bool>,
             revoke_next_admit: Cell<bool>,
@@ -1681,8 +1775,15 @@ mod tests {
                 if self.state.final_admit_revoke.get() {
                     self.state.revoke_next_admit.set(true);
                 }
-                if self.state.response_race.get() {
-                    self.state.epoch.set(self.state.epoch.get() + 1);
+                match self.state.response_race.get() {
+                    Some(ResponseRace::EpochChange) => {
+                        self.state.epoch.set(self.state.epoch.get() + 1)
+                    }
+                    Some(ResponseRace::Deadline { at, cancel }) => {
+                        self.state.clock_jump_to.set(at);
+                        self.state.cancel.set(cancel);
+                    }
+                    None => {}
                 }
                 Ok(())
             }
@@ -1723,8 +1824,13 @@ mod tests {
         fn setup() -> (Service, Rc<State>, CapabilityId, ModelId) {
             let (_unused, models, _a, cap) = fixture();
             let id = models.manifests[0].model_id.clone();
+            let (service, state) = setup_with_models(models);
+            (service, state, cap, id)
+        }
+        fn setup_with_models(models: Models) -> (Service, Rc<State>) {
             let backend = Backend {
                 inner: FakeModelBackend::for_manifest(&models.manifests[0]),
+                active_invocations: Cell::new(0),
                 fail_load: Rc::new(Cell::new(false)),
                 fail_unload: Rc::new(Cell::new(false)),
                 peak: 0,
@@ -1739,7 +1845,7 @@ mod tests {
                 cancel: Cell::new(false),
                 stale_receipt: Cell::new(false),
                 policy: Cell::new(false),
-                response_race: Cell::new(false),
+                response_race: Cell::new(None),
                 final_admit_revoke: Cell::new(false),
                 final_admit_receipt: Cell::new(false),
                 revoke_next_admit: Cell::new(false),
@@ -1771,7 +1877,7 @@ mod tests {
                 },
             )
             .unwrap();
-            (service, state, cap, id)
+            (service, state)
         }
         fn selected(service: &mut Service, cap: &CapabilityId, id: &ModelId) {
             service
@@ -1816,6 +1922,92 @@ mod tests {
             assert_eq!(service.backend().live.get(), 1);
         }
         #[test]
+        fn a_request_between_failed_and_successful_provider_replacement_has_no_resident() {
+            let (_unused, mut models, _authority, cap) = fixture();
+            let old = models.manifests[0].model_id.clone();
+            let old_provider = models.manifests[0].provider.provider_id.clone();
+            let new = models.manifests[1].model_id.clone();
+            let new_provider = crate::ProviderId::new("synthetic.replacement").unwrap();
+            models.manifests[1].provider.provider_id = new_provider.clone();
+            let (mut service, state) = setup_with_models(models);
+            selected(&mut service, &cap, &old);
+            let old_response = service
+                .generate(1, &1, &generation(&cap, 1), &NeverCancel)
+                .unwrap();
+            assert_eq!(old_response.model_id, old);
+            assert_eq!(old_response.provider_id, old_provider);
+
+            service.backend().fail_load.set(true);
+            assert_eq!(
+                service.select(
+                    InstalledSelectionMode::Manual(&new),
+                    &request(&cap),
+                    &1,
+                    &NeverCancel
+                ),
+                Err(InstalledSelectionError::Runtime(RuntimeError::LoadFailed))
+            );
+            assert!(service.model_id().is_none());
+            assert_eq!(service.backend().live.get(), 0);
+            assert_eq!(service.backend().inner.unload_count, 1);
+            state.epoch.set(2);
+            assert_eq!(
+                service
+                    .generate(2, &1, &generation(&cap, 2), &NeverCancel)
+                    .err(),
+                Some(InstalledSelectionError::Unavailable)
+            );
+            assert_eq!(service.backend().inner.load_count, 1);
+            assert_eq!(service.backend().inner.infer_count, 1);
+
+            selected(&mut service, &cap, &new);
+            state.epoch.set(3);
+            let new_response = service
+                .generate(3, &1, &generation(&cap, 3), &NeverCancel)
+                .unwrap();
+            assert_eq!(new_response.model_id, new);
+            assert_eq!(new_response.provider_id, new_provider);
+            assert_eq!(service.backend().inner.load_count, 2);
+            assert_eq!(service.backend().inner.infer_count, 2);
+            assert_eq!(service.backend().peak, 1);
+            assert_eq!(service.backend().live.get(), 1);
+            service.unload().unwrap();
+            assert_eq!(service.backend().live.get(), 0);
+            assert_eq!(service.backend().inner.unload_count, 2);
+        }
+        #[test]
+        fn a_warm_model_rejects_foreign_locked_and_external_requests() {
+            use nagi_model::AppId;
+
+            // Claiming the assistant's app ID does not make a request OS-owned.
+            for (live, locked, caller) in [
+                (2, false, None),
+                (1, true, None),
+                (1, false, Some(AppId::from_identifier(b"org.nagi.bar"))),
+                (1, false, Some(AppId::from_identifier(b"org.nagi.albert"))),
+            ] {
+                let (mut service, state, cap, id) = setup();
+                selected(&mut service, &cap, &id);
+                service
+                    .generate(1, &1, &generation(&cap, 1), &NeverCancel)
+                    .unwrap();
+
+                state.epoch.set(2);
+                state.locked.set(locked);
+                let mut request = generation(&cap, 2);
+                request.caller = caller;
+                assert_eq!(
+                    service.generate(2, &live, &request, &NeverCancel).err(),
+                    Some(InstalledSelectionError::Owner(ReceiptError::Denied)),
+                    "live={live}, locked={locked}, caller={caller:?}"
+                );
+                assert_eq!(service.backend().inner.infer_count, 1);
+                assert_eq!(service.backend().inner.unload_count, 1);
+                assert_eq!(service.backend().live.get(), 0);
+                assert!(service.model_id().is_none());
+            }
+        }
+        #[test]
         fn old_epoch_receipt_and_live_session_fail_without_inference() {
             for mode in 0..4 {
                 let (mut service, state, cap, id) = setup();
@@ -1831,6 +2023,28 @@ mod tests {
                     .is_err());
                 assert_eq!(service.backend().inner.infer_count, 0);
                 assert_eq!(service.backend().live.get(), 0);
+            }
+        }
+        #[test]
+        fn rejects_unadmitted_sessions_before_inference() {
+            for (case, session, locked) in [
+                ("separate session", 2, false),
+                ("locked session", 1, true),
+                ("missing session token", 0, false),
+            ] {
+                let (mut service, state, cap, id) = setup();
+                selected(&mut service, &cap, &id);
+                state.locked.set(locked);
+
+                let result = service.generate(1, &session, &generation(&cap, 1), &NeverCancel);
+
+                assert_eq!(
+                    result.err(),
+                    Some(InstalledSelectionError::Owner(ReceiptError::Denied)),
+                    "{case}",
+                );
+                assert_eq!(service.backend().inner.infer_count, 0, "{case}");
+                assert_eq!(service.backend().live.get(), 0, "{case}");
             }
         }
         #[test]
@@ -1853,7 +2067,7 @@ mod tests {
         fn response_admission_epoch_race_never_exposes_output() {
             let (mut service, state, cap, id) = setup();
             selected(&mut service, &cap, &id);
-            state.response_race.set(true);
+            state.response_race.set(Some(ResponseRace::EpochChange));
             assert_eq!(
                 service
                     .generate(1, &1, &generation(&cap, 1), &NeverCancel)
@@ -1864,11 +2078,73 @@ mod tests {
             assert_eq!(service.backend().live.get(), 0);
         }
         #[test]
+        fn cancellation_at_response_deadline_discards_the_installed_model_result_once() {
+            for (cancel, expected) in [
+                (
+                    false,
+                    InstalledSelectionError::Runtime(RuntimeError::Timeout),
+                ),
+                (
+                    true,
+                    InstalledSelectionError::Owner(ReceiptError::Cancelled),
+                ),
+            ] {
+                let (mut service, state, cap, id) = setup();
+                selected(&mut service, &cap, &id);
+                let request = generation(&cap, 1);
+                // The clock starts at zero and stands still until response admission.
+                state.response_race.set(Some(ResponseRace::Deadline {
+                    at: request.timeout_millis.unwrap(),
+                    cancel,
+                }));
+                assert_eq!(
+                    service.generate(1, &1, &request, &Cancel(state)),
+                    Err(expected)
+                );
+                assert_eq!(service.backend().inner.infer_count, 1);
+                assert_eq!(service.backend().inner.unload_count, 1);
+                assert_eq!(service.backend().live.get(), 0);
+                assert!(service.model_id().is_none());
+            }
+        }
+        #[test]
+        fn explicit_unload_retries_cleanup_without_lifting_quarantine() {
+            let (mut service, _, cap, id) = setup();
+            selected(&mut service, &cap, &id);
+            service.backend().fail_unload.set(true);
+            assert_eq!(
+                service.unload(),
+                Err(InstalledSelectionError::Runtime(RuntimeError::UnloadFailed))
+            );
+            assert!(service.is_quarantined());
+            assert_eq!(service.model_id(), None);
+            assert_eq!(service.resource_report().loaded_model_sessions, 1);
+            assert_eq!(service.backend().live.get(), 1);
+
+            service.backend().fail_unload.set(false);
+            service.unload().unwrap();
+            service.unload().unwrap();
+            assert_eq!(service.backend().inner.unload_count, 1);
+            assert_eq!(service.backend().live.get(), 0);
+            assert_eq!(service.resource_report().loaded_model_sessions, 0);
+            assert!(service.is_quarantined());
+            assert_eq!(
+                service.select(
+                    InstalledSelectionMode::Manual(&id),
+                    &request(&cap),
+                    &1,
+                    &NeverCancel,
+                ),
+                Err(InstalledSelectionError::Quarantined)
+            );
+            assert_eq!(service.backend().inner.load_count, 1);
+        }
+        #[test]
         fn failure_cleanup_quarantines_retained_owner_no_new_load_or_fallback() {
             let (mut service, state, cap, id) = setup();
             selected(&mut service, &cap, &id);
             service.backend().fail_unload.set(true);
-            state.response_race.set(true);
+            state.response_race.set(Some(ResponseRace::EpochChange));
             assert!(service
                 .generate(1, &1, &generation(&cap, 1), &NeverCancel)
                 .is_err());
@@ -1902,6 +2178,34 @@ mod tests {
                 assert!(service.generate(1, &1, &req, &NeverCancel).is_err());
                 assert_eq!(service.backend().inner.infer_count, 0);
             }
+        }
+        #[test]
+        fn combined_utf8_input_limit_rejects_before_consuming_the_request() {
+            let (mut service, _, cap, id) = setup();
+            selected(&mut service, &cap, &id);
+            let prompt = "あ".repeat(84);
+            let mut request = generation(&cap, 1);
+            request.system_prompt = Some(&prompt);
+            request.input = "海ab";
+            assert_eq!(prompt.len() + request.input.len(), 257);
+            assert_eq!(
+                service.generate(1, &1, &request, &NeverCancel),
+                Err(InstalledSelectionError::AdmissionRejected)
+            );
+            assert_eq!(service.backend().inner.infer_count, 0);
+            assert_eq!(service.backend().inner.unload_count, 0);
+
+            // Reuse the same epoch and request ID at the exact byte limit.
+            request.input = "海a";
+            assert_eq!(prompt.len() + request.input.len(), 256);
+            let response = service.generate(1, &1, &request, &NeverCancel).unwrap();
+            assert_eq!(response.request_id, request.request_id);
+            assert_eq!(response.model_id, id);
+            let backend = &service.backend().inner;
+            assert_eq!(backend.last_system_prompt.as_deref(), request.system_prompt);
+            assert_eq!(backend.load_count, 1);
+            assert_eq!(backend.infer_count, 1);
+            assert_eq!(backend.unload_count, 0);
         }
         #[test]
         fn monotonic_deadline_and_unavailable_clock_never_fake_success() {
@@ -1967,6 +2271,37 @@ mod tests {
             assert_eq!(service.backend().inner.infer_count, 0);
             assert_eq!(service.backend().inner.unload_count, 0);
             assert_eq!(service.backend().live.get(), 1);
+        }
+        #[test]
+        fn epoch_and_request_id_replays_preserve_the_next_valid_pair() {
+            let (mut service, state, cap, id) = setup();
+            selected(&mut service, &cap, &id);
+            state.epoch.set(5);
+            service
+                .generate(5, &1, &generation(&cap, 20), &NeverCancel)
+                .unwrap();
+
+            // Let the authority accept each supplied epoch, including a rollback.
+            // The service must still enforce both monotonic counters.
+            for (epoch, request_id) in [(4, 21), (5, 21), (6, 20), (6, 19)] {
+                state.epoch.set(epoch);
+                assert_eq!(
+                    service.generate(epoch, &1, &generation(&cap, request_id), &NeverCancel),
+                    Err(InstalledSelectionError::Owner(ReceiptError::Stale))
+                );
+                assert_eq!(service.backend().inner.infer_count, 1);
+                assert_eq!(service.backend().inner.unload_count, 0);
+                assert_eq!(service.model_id(), Some(&id));
+            }
+
+            // Epoch 6 and request 21 each appeared in a rejected pair.
+            state.epoch.set(6);
+            let response = service
+                .generate(6, &1, &generation(&cap, 21), &NeverCancel)
+                .unwrap();
+            assert_eq!(response.request_id, 21);
+            assert_eq!(service.backend().inner.load_count, 1);
+            assert_eq!(service.backend().inner.infer_count, 2);
         }
         #[test]
         fn replay_and_explicit_lock_sync_cannot_publish_or_reuse_after_retirement() {
@@ -2048,18 +2383,43 @@ mod tests {
 
         #[test]
         fn final_owner_callback_receipt_revocation_discards_completed_response() {
-            let (mut service, state, cap, id) = setup();
-            selected(&mut service, &cap, &id);
-            state.final_admit_revoke.set(true);
-            state.final_admit_receipt.set(true);
-            assert_eq!(
-                service
-                    .generate(1, &1, &generation(&cap, 1), &NeverCancel)
-                    .err(),
-                Some(InstalledSelectionError::Owner(ReceiptError::Stale))
-            );
-            assert_eq!(service.backend().inner.infer_count, 1);
-            assert_eq!(service.backend().live.get(), 0);
+            // Start each replay from the same discarded response so one rejection
+            // cannot mask a counter update made by the other.
+            for (epoch, request_id) in [(1, 2), (2, 1)] {
+                let (mut service, state, cap, id) = setup();
+                selected(&mut service, &cap, &id);
+                state.final_admit_revoke.set(true);
+                state.final_admit_receipt.set(true);
+                assert_eq!(
+                    service
+                        .generate(1, &1, &generation(&cap, 1), &NeverCancel)
+                        .err(),
+                    Some(InstalledSelectionError::Owner(ReceiptError::Stale))
+                );
+                assert_eq!(service.backend().inner.infer_count, 1);
+                assert_eq!(service.backend().live.get(), 0);
+
+                // Inference consumed both counters even though the response was discarded.
+                state.final_admit_revoke.set(false);
+                state.stale_receipt.set(false);
+                selected(&mut service, &cap, &id);
+                state.epoch.set(epoch);
+                assert_eq!(
+                    service.generate(epoch, &1, &generation(&cap, request_id), &NeverCancel),
+                    Err(InstalledSelectionError::Owner(ReceiptError::Stale))
+                );
+                assert_eq!(service.backend().inner.infer_count, 1);
+
+                state.epoch.set(2);
+                let response = service
+                    .generate(2, &1, &generation(&cap, 2), &NeverCancel)
+                    .unwrap();
+                assert_eq!(response.request_id, 2);
+                assert_eq!(response.model_id, id);
+                assert_eq!(service.backend().inner.load_count, 2);
+                assert_eq!(service.backend().inner.unload_count, 1);
+                assert_eq!(service.backend().inner.infer_count, 2);
+            }
         }
         #[test]
         fn final_receipt_callback_crossing_deadline_discards_completed_response() {
