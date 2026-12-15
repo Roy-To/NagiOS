@@ -633,6 +633,38 @@ class RfbProtocolTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertEqual(errors, [])
 
+    def test_control_deadline_includes_final_pixel_comparison(self):
+        for delta in (-1, 0, 1):
+            with self.subTest(delta_ns=delta):
+                clock = Mock()
+                now = 1_000_000_000
+                cutoff = now + int(runner.L11_7_NO_INPUT_CONTROL_MAX_SECONDS * 1e9)
+                clock.monotonic_ns.side_effect = lambda: now
+                clock.monotonic.side_effect = lambda: now / 1e9
+
+                def advance(seconds):
+                    nonlocal now
+                    now += max(1, round(seconds * 1e9))
+
+                clock.sleep.side_effect = advance
+                comparisons = 0
+
+                def compare(*args):
+                    nonlocal comparisons, now
+                    comparisons += 1
+                    if comparisons == 2 * runner.L11_7_NO_INPUT_CONTROL_SAMPLE_COUNT:
+                        now = cutoff + delta
+                    return 0
+
+                session = runner.RfbSession(Mock(), 1, 1)
+                frame = runner.CapturedFrame(1, 1, bytes(3))
+                with (patch.object(runner, "time", clock),
+                      patch.object(runner, "_changed_pixel_count", side_effect=compare),
+                      patch.object(session, "capture_full", return_value=frame)):
+                    control = session.capture_no_input_control(frame, (0, 0, 1, 1))
+                self.assertEqual(control.completed_monotonic_ns, cutoff + delta)
+                self.assertEqual(control.status, "quiet" if delta < 0 else "control_window_timeout")
+
     def test_authenticated_full_baseline_and_quiet_control_precede_key(self) -> None:
         client, server = socket.socketpair()
         errors: list[BaseException] = []

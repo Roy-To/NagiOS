@@ -1384,6 +1384,9 @@ class RfbSession:
 
         def result(status: str, *, failed_response_bytes: int = 0) -> NoInputControlObservation:
             completed_ns = time.monotonic_ns()
+            # The last comparison can finish after the final frame arrived.
+            if status == "quiet" and completed_ns >= control_deadline * 1_000_000_000:
+                status = "control_window_timeout"
             return NoInputControlObservation(
                 status=status,
                 started_monotonic_ns=started_ns,

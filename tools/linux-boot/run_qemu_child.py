@@ -301,8 +301,10 @@ def main() -> int:
                     command = raw_command.upper()
                     if args.shutdown_mode == "operator-stop":
                         if command == "COMPLETE":
-                            operator_stopped = True
-                            terminate_owned_child(process)
+                            # The child may have exited while we read the command.
+                            if process.poll() is None:
+                                operator_stopped = True
+                                terminate_owned_child(process)
                             break
                         if command:
                             print("accepted_control=COMPLETE", flush=True)
@@ -356,11 +358,14 @@ def main() -> int:
                 return return_code if return_code != 0 else 1
             return return_code
     finally:
-        selector.close()
-        for signum, handler in previous_handlers.items():
-            signal.signal(signum, handler)
-        if process is not None and process.poll() is None:
-            terminate_owned_child(process)
+        # Keep cancellation deferred until the owned child has been reaped.
+        try:
+            if process is not None and process.poll() is None:
+                terminate_owned_child(process)
+        finally:
+            for signum, handler in previous_handlers.items():
+                signal.signal(signum, handler)
+            selector.close()
         if args.qmp_socket is not None:
             try:
                 if stat.S_ISSOCK(args.qmp_socket.lstat().st_mode):

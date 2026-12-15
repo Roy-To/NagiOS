@@ -16,7 +16,7 @@ import time
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 TOOLS = Path(__file__).parent
@@ -375,6 +375,45 @@ class RunQemuChildTests(unittest.TestCase):
                     runner.communicate(timeout=0.05)
             self.assertEqual(runner.returncode, 128 + signal.SIGTERM)
             self.assert_pid_reaped(pid_file)
+
+    def test_cleanup_keeps_signal_handlers_until_child_is_reaped(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=sig), tempfile.TemporaryDirectory() as tmp:
+                command, _ = self.make_operator_stop_command(Path(tmp))
+                previous = signal.getsignal(sig)
+                with (patch.object(sys, "argv", command[1:]), patch.object(sys, "stdout", io.StringIO()),
+                      patch.object(subprocess, "Popen") as spawn,
+                      patch.object(run_qemu_child.selectors, "DefaultSelector") as selector):
+                    child = spawn.return_value
+                    child.poll.side_effect = [None, None, None, 0]
+                    selector.return_value.select.side_effect = RuntimeError("fixture exit")
+                    installed = []
+                    child.terminate.side_effect = lambda: installed.append(signal.getsignal(sig))
+                    with self.assertRaisesRegex(RuntimeError, "fixture exit"):
+                        run_qemu_child.main()
+                    child.wait.assert_called_once()
+                    self.assertEqual(len(installed), 1)
+                    self.assertIsNot(installed[0], previous)
+                    self.assertIs(signal.getsignal(sig), previous)
+
+    def test_natural_exit_during_complete_read_is_not_operator_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            command, _ = self.make_operator_stop_command(Path(tmp))
+            with (patch.object(sys, "argv", command[1:]), patch.object(sys, "stdout", io.StringIO()) as out,
+                  patch.object(subprocess, "Popen") as spawn,
+                  patch.object(run_qemu_child.selectors, "DefaultSelector") as selector):
+                child = spawn.return_value
+                child.pid = 123
+                child.poll.side_effect = [None, 0, 0, 0]
+                child.wait.return_value = 0
+                key = Mock()
+                key.fileobj.readline.return_value = "COMPLETE"
+                selector.return_value.select.return_value = [(key, 1)]
+                self.assertEqual(run_qemu_child.main(), 1)
+                result = self.result_json(out.getvalue())
+                self.assertFalse(result["operator_stopped"])
+                self.assertIsNone(result["stop_reason"])
+                child.terminate.assert_not_called()
 
     def test_operator_complete_stops_and_reaps_only_the_owned_child_without_qmp(self) -> None:
         self.check_operator_completion("raise SystemExit(0)", 0)
