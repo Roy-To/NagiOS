@@ -197,6 +197,39 @@ fn references_follow_identity_and_deletion_requires_atomic_repair() {
         Error::DuplicateId(ObjectId(20)),
     );
 }
+
+#[test]
+fn references_require_the_right_kind_and_allow_forward_targets() {
+    let mut p = populated();
+    for id in [1, 2, 3] {
+        let mut link = object(11);
+        link.target = Some(ObjectId(id));
+        unchanged(&mut p, &[Edit::SetObject(link)], Error::InvalidReference);
+    }
+    for id in [1, 2, 10, 11, 20, 21] {
+        unchanged(
+            &mut p,
+            &[Edit::SetLayout {
+                slide: ObjectId(20),
+                layout: ObjectId(id),
+            }],
+            Error::InvalidReference,
+        );
+    }
+
+    // Both targets are declared later in the presentation.
+    let limits = Limits::default();
+    for id in [20, 21] {
+        let mut link = object(11);
+        link.target = Some(ObjectId(id));
+        apply(&mut p, &[Edit::SetObject(link)]).unwrap();
+        let bytes = native::encode(&p, limits).unwrap();
+        let reopened = native::decode(&bytes, limits).unwrap();
+        assert_eq!(reopened.slides()[0].objects[0].target, Some(ObjectId(id)));
+        assert_eq!(reopened, p);
+    }
+}
+
 #[test]
 fn object_delete_and_add_are_transactional_and_ids_never_reused() {
     let mut p = populated();
@@ -508,6 +541,57 @@ fn theme_layout_references_validate_atomically() {
     o.theme_token = Some("missing".into());
     unchanged(&mut p, &[Edit::SetObject(o)], Error::InvalidTheme);
 }
+
+#[test]
+fn theme_token_counts_accept_exact_limits_and_reject_one_more() {
+    let mut p = populated();
+    let mut theme = p.theme().clone();
+    for i in 1..64 {
+        theme.fonts.insert(format!("font{i}"), "Noto Sans".into());
+    }
+    for i in 1..256 {
+        theme.colors.insert(format!("color{i}"), i);
+    }
+    assert_eq!((theme.fonts.len(), theme.colors.len()), (64, 256));
+    apply(&mut p, &[Edit::SetTheme(theme.clone())]).unwrap();
+    assert_eq!(p.theme(), &theme);
+    let limits = Limits::default();
+    let bytes = native::encode(&p, limits).unwrap();
+    assert_eq!(native::decode(&bytes, limits).unwrap(), p);
+
+    let mut extra_font = theme.clone();
+    extra_font.fonts.insert("extra".into(), "Noto Sans".into());
+    let mut extra_color = theme;
+    extra_color.colors.insert("extra".into(), 0);
+    for oversized in [extra_font, extra_color] {
+        assert_eq!(
+            Presentation::new(p.id(), oversized.clone(), p.layouts().to_vec(), limits),
+            Err(Error::InvalidTheme)
+        );
+        unchanged(
+            &mut p,
+            &[Edit::SetTitle("rollback".into()), Edit::SetTheme(oversized)],
+            Error::LimitExceeded,
+        );
+    }
+    for (count, first_key, value) in [
+        (64u32, "body", wire_text("Noto Sans")),
+        (256, "accent", 0u32.to_le_bytes().to_vec()),
+    ] {
+        let header = [count.to_le_bytes().to_vec(), wire_text(first_key)].concat();
+        let at = find_unique(&bytes, &header);
+        rejects_mutant(
+            &bytes,
+            |b| {
+                // Add a complete, correctly sorted entry so later fields stay aligned.
+                b[at..at + 4].copy_from_slice(&(count + 1).to_le_bytes());
+                b.splice(at + 4..at + 4, [wire_text("a"), value].concat());
+            },
+            Error::LimitExceeded,
+        );
+    }
+}
+
 #[test]
 fn count_byte_and_text_bounds_preserve_snapshot() {
     let mut p = populated();
@@ -669,6 +753,26 @@ fn hostile_native_lengths_and_invalid_utf8_rejected() {
         Err(Error::MalformedNative)
     );
 }
+
+#[test]
+fn native_order_check_follows_validation_but_duplicates_fail_during_parsing() {
+    let bytes = native::encode(&populated(), Limits::default()).unwrap();
+    let ids = find_unique(&bytes, &le(&[10, 11]));
+    for (pair, error) in [
+        ([11, 10], Error::InvalidRevision),
+        ([10, 10], Error::MalformedNative),
+    ] {
+        rejects_mutant(
+            &bytes,
+            |b| {
+                b[18..26].fill(0); // Invalid presentation revision.
+                b[ids..ids + 16].copy_from_slice(&le(&pair));
+            },
+            error,
+        );
+    }
+}
+
 #[test]
 fn invalid_native_revision_and_revision_overflow_are_rejected() {
     let bytes = native::encode(&populated(), Limits::default()).unwrap();
@@ -941,24 +1045,6 @@ fn object_head(id: u64) -> Vec<u8> {
     ]
     .concat()
 }
-fn fonts_wire() -> Vec<u8> {
-    [
-        wire_text("body"),
-        wire_text("Noto Sans"),
-        wire_text("head"),
-        wire_text("Noto Sans"),
-    ]
-    .concat()
-}
-fn colors_wire() -> Vec<u8> {
-    [
-        wire_text("accent"),
-        0x1234_56ffu32.to_le_bytes().to_vec(),
-        wire_text("border"),
-        0xabcd_ef80u32.to_le_bytes().to_vec(),
-    ]
-    .concat()
-}
 /// The untouched bytes must decode; only the single mutation may be rejected.
 fn rejects_mutant(bytes: &[u8], mutate: impl FnOnce(&mut Vec<u8>), error: Error) {
     native::decode(bytes, Limits::default()).unwrap();
@@ -1036,67 +1122,45 @@ fn rich_native_save_load_save_is_byte_stable_and_reopened_state_edits_identicall
     );
 }
 
-#[test]
-fn native_rejects_noncanonical_issued_font_and_color_order() {
+// Mutate only the keys. Keep the values in place and the entry lengths unchanged.
+fn rejects_native_key_change(change: impl Fn(&mut [u8], &mut [u8])) {
+    let check = |bytes: &[u8], key1: &[u8], value1: &[u8], key2: &[u8], value2: &[u8]| {
+        assert_eq!(key1.len(), key2.len());
+        let at = find_unique(bytes, &[key1, value1, key2, value2].concat());
+        rejects_mutant(
+            bytes,
+            |b| {
+                let (first, second) = b[at..].split_at_mut(key1.len() + value1.len());
+                change(&mut first[..key1.len()], &mut second[..key2.len()]);
+            },
+            Error::MalformedNative,
+        );
+    };
+
     let plain = native::encode(&populated(), Limits::default()).unwrap();
-    rejects_mutant(
-        &plain,
-        |b| {
-            let at = find_unique(b, &le(&[10, 11]));
-            b[at..at + 16].copy_from_slice(&le(&[11, 10]));
-        },
-        Error::MalformedNative,
-    );
+    // Issued IDs are a set, so there are no values between the keys.
+    check(&plain, &le(&[10]), &[], &le(&[11]), &[]);
     let rich = native::encode(&rich(), Limits::default()).unwrap();
-    rejects_mutant(
+    let font = wire_text("Noto Sans");
+    check(&rich, &wire_text("body"), &font, &wire_text("head"), &font);
+    check(
         &rich,
-        |b| {
-            let at = find_unique(b, &fonts_wire());
-            b[at + 4..at + 8].copy_from_slice(b"head");
-            b[at + 25..at + 29].copy_from_slice(b"body");
-        },
-        Error::MalformedNative,
-    );
-    rejects_mutant(
-        &rich,
-        |b| {
-            let at = find_unique(b, &colors_wire());
-            b[at + 4..at + 10].copy_from_slice(b"border");
-            b[at + 18..at + 24].copy_from_slice(b"accent");
-        },
-        Error::MalformedNative,
+        &wire_text("accent"),
+        &0x1234_56ffu32.to_le_bytes(),
+        &wire_text("border"),
+        &0xabcd_ef80u32.to_le_bytes(),
     );
 }
 
 #[test]
+fn native_rejects_noncanonical_issued_font_and_color_order() {
+    rejects_native_key_change(|first, second| first.swap_with_slice(second));
+}
+
+#[test]
 fn native_rejects_duplicate_issued_font_and_color_entries() {
-    let plain = native::encode(&populated(), Limits::default()).unwrap();
     // Without the duplicate check, set dedup would surface InvalidReference.
-    rejects_mutant(
-        &plain,
-        |b| {
-            let at = find_unique(b, &le(&[10, 11]));
-            b[at + 8..at + 16].copy_from_slice(&le(&[10]));
-        },
-        Error::MalformedNative,
-    );
-    let rich = native::encode(&rich(), Limits::default()).unwrap();
-    rejects_mutant(
-        &rich,
-        |b| {
-            let at = find_unique(b, &fonts_wire());
-            b[at + 25..at + 29].copy_from_slice(b"body");
-        },
-        Error::MalformedNative,
-    );
-    rejects_mutant(
-        &rich,
-        |b| {
-            let at = find_unique(b, &colors_wire());
-            b[at + 18..at + 24].copy_from_slice(b"accent");
-        },
-        Error::MalformedNative,
-    );
+    rejects_native_key_change(|first, second| second.copy_from_slice(first));
 }
 
 #[test]
@@ -1126,15 +1190,75 @@ fn native_rejects_unknown_enum_and_presence_tags() {
         Error::MalformedNative,
     );
     let rich = native::encode(&rich(), Limits::default()).unwrap();
-    rejects_mutant(
-        &rich,
-        |b| {
-            let source = [vec![1], le(&[1001, 5])].concat();
-            let at = find_unique(b, &source);
-            b[at + 17] = 6;
-        },
-        Error::MalformedNative,
-    );
+    let kind = source_header(&rich).end;
+    rejects_mutant(&rich, |b| b[kind] = 6, Error::MalformedNative);
+}
+
+// Resource ID, optional object ID (present), and baseline revision from reference().
+fn source_header(bytes: &[u8]) -> std::ops::Range<usize> {
+    let header = [le(&[11]), vec![1], le(&[1001, 5])].concat();
+    let start = find_unique(bytes, &header);
+    start..start + header.len()
+}
+
+#[test]
+fn native_source_kinds_use_the_v1_tags() {
+    let limits = Limits::default();
+    let bytes = native::encode(&rich(), limits).unwrap();
+    let at = source_header(&bytes).end;
+    assert_eq!(bytes[at], 0);
+    for (tag, kind) in [
+        (0, SourceKind::SheetsChart),
+        (1, SourceKind::SheetsTable),
+        (2, SourceKind::Writer),
+        (3, SourceKind::Notes),
+        (4, SourceKind::Albert),
+        (5, SourceKind::Other),
+    ] {
+        let mut input = bytes.clone();
+        input[at] = tag;
+        let reopened = native::decode(&input, limits).unwrap();
+        assert_eq!(
+            reopened.slides()[0].objects[0].source,
+            Some(SourceReference {
+                kind,
+                ..reference()
+            })
+        );
+        assert_eq!(native::encode(&reopened, limits).unwrap(), input);
+    }
+}
+
+#[test]
+fn native_source_rejects_invalid_metadata() {
+    let bytes = native::encode(&rich(), Limits::default()).unwrap();
+    let resource = source_header(&bytes).start;
+    let object = resource + 8 + 1;
+    let revision = object + 8;
+    for invalid in [0, u64::MAX] {
+        for (at, error) in [
+            (resource, Error::InvalidId),
+            (object, Error::InvalidId),
+            (revision, Error::InvalidRevision),
+        ] {
+            rejects_mutant(
+                &bytes,
+                |b| b[at..at + 8].copy_from_slice(&invalid.to_le_bytes()),
+                error,
+            );
+        }
+    }
+    let locator = find_unique(&bytes, &wire_text("sheet:売上!A1"));
+    for at in [object - 1, locator - 1] {
+        rejects_mutant(&bytes, |b| b[at] = 2, Error::MalformedNative);
+    }
+    // Replace ASCII so the strings remain valid UTF-8 but contain a NUL.
+    for at in [
+        find_unique(&bytes, b"Sales"),
+        find_unique(&bytes, b"sheet:"),
+    ] {
+        rejects_mutant(&bytes, |b| b[at] = 0, Error::InvalidText);
+    }
 }
 
 #[test]
