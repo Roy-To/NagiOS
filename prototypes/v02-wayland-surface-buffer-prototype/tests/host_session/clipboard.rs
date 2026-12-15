@@ -1,5 +1,5 @@
 //! Clipboard protocol exercise confined to the synthetic seat and socket pair.
-use super::{connect, App, Host};
+use super::{connect, App, Host, Session};
 use smithay::{
     delegate_data_device,
     wayland::selection::{
@@ -111,22 +111,52 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for App {
     }
 }
 
+impl Session {
+    fn data_device(&self) -> wl_data_device::WlDataDevice {
+        let clipboard = &self.app.clipboard;
+        let manager = clipboard.manager.as_ref().unwrap();
+        manager.get_data_device(clipboard.seat.as_ref().unwrap(), &self.queue.handle(), ())
+    }
+
+    fn text_source(&self) -> wl_data_source::WlDataSource {
+        let manager = self.app.clipboard.manager.as_ref().unwrap();
+        let source = manager.create_data_source(&self.queue.handle(), ());
+        source.offer(MIME.into());
+        source
+    }
+
+    fn receive_text(&mut self, offer: &wl_data_offer::WlDataOffer) {
+        assert!(self.app.keyboard_focus.is_some());
+        assert_eq!(
+            self.app
+                .clipboard
+                .selections
+                .last()
+                .and_then(Option::as_ref),
+            Some(offer)
+        );
+        let (mut reader, writer) = UnixStream::pair().unwrap();
+        offer.receive(MIME.into(), writer.as_fd());
+        drop(writer);
+        self.exchange();
+        reader.set_nonblocking(true).unwrap();
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, TEXT.as_bytes());
+    }
+}
+
 #[test]
 fn focused_client_round_trips_a_text_selection_and_clears_it() {
     let mut session = connect();
     let window = session.open();
     let buffer = session.map(&window);
-    let q = session.queue.handle();
-    let clipboard = &session.app.clipboard;
-    let manager = clipboard.manager.as_ref().unwrap();
-    let device = manager.get_data_device(clipboard.seat.as_ref().unwrap(), &q, ());
+    let device = session.data_device();
 
     // An unfocused client cannot install a selection to be offered on focus.
-    let ignored = manager.create_data_source(&q, ());
-    ignored.offer(MIME.into());
+    let ignored = session.text_source();
     device.set_selection(Some(&ignored), 1);
-    let source = manager.create_data_source(&q, ());
-    source.offer(MIME.into());
+    let source = session.text_source();
     session.exchange();
     session.focus(Some(&window), 2);
     assert_eq!(session.app.clipboard.selections, [None]);
@@ -140,14 +170,7 @@ fn focused_client_round_trips_a_text_selection_and_clears_it() {
     let offer = clipboard.selections[1].clone().unwrap();
     assert!(clipboard.sent.is_empty());
 
-    let (mut reader, writer) = UnixStream::pair().unwrap();
-    offer.receive(MIME.into(), writer.as_fd());
-    drop(writer);
-    session.exchange();
-    reader.set_nonblocking(true).unwrap();
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes).unwrap();
-    assert_eq!(bytes, TEXT.as_bytes());
+    session.receive_text(&offer);
     assert_eq!(session.app.clipboard.sent, std::slice::from_ref(&source));
     assert!(session.app.clipboard.cancelled.is_empty());
 
@@ -166,5 +189,63 @@ fn focused_client_round_trips_a_text_selection_and_clears_it() {
     device.release();
     session.focus(None, 4);
     session.close_and_detach(&window);
+    session.destroy(window, buffer);
+}
+
+#[test]
+fn refocusing_reoffers_the_original_selection_after_an_unfocused_write() {
+    let mut session = connect();
+    let window = session.open();
+    let buffer = session.map(&window);
+    let device = session.data_device();
+    let source = session.text_source();
+    let ignored = session.text_source();
+    session.exchange();
+
+    session.focus(Some(&window), 1);
+    assert_eq!(session.app.clipboard.selections, [None]);
+    device.set_selection(Some(&source), 1);
+    session.exchange();
+    assert_eq!(session.app.clipboard.formats, [MIME]);
+    let original = session.app.clipboard.selections[1].clone().unwrap();
+
+    // Pointer focus alone must not allow the client to replace the selection.
+    session.set_keyboard_focus(None, 3);
+    session.exchange();
+    assert!(session.app.keyboard_focus.is_none());
+    assert_eq!(session.app.pointer_focus.as_ref(), Some(&window.surface));
+    original.destroy(); // The source survives loss of client focus.
+    device.set_selection(Some(&ignored), 1);
+    session.exchange();
+    assert_eq!(session.app.clipboard.selections.len(), 2);
+    assert!(session.app.clipboard.cancelled.is_empty());
+    ignored.destroy();
+
+    session.set_keyboard_focus(Some(&window), 5);
+    session.exchange();
+    session.assert_focus(Some(&window));
+    let clipboard = &session.app.clipboard;
+    assert_eq!(clipboard.selections.len(), 3);
+    assert_eq!(clipboard.formats, [MIME, MIME]);
+    let fresh = clipboard.selections[2].clone().unwrap();
+    assert_ne!(fresh, original);
+    assert!(clipboard.sent.is_empty());
+    session.receive_text(&fresh);
+    assert_eq!(session.app.clipboard.sent, std::slice::from_ref(&source));
+
+    device.set_selection(None, 5);
+    session.exchange();
+    assert_eq!(
+        session.app.clipboard.cancelled,
+        std::slice::from_ref(&source)
+    );
+    assert_eq!(
+        session.app.clipboard.selections,
+        [None, Some(original), Some(fresh.clone()), None]
+    );
+    fresh.destroy();
+    source.destroy();
+    device.release();
+    session.focus(None, 7);
     session.destroy(window, buffer);
 }
