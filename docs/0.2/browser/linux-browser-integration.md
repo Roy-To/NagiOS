@@ -24,7 +24,8 @@ Albertの[選択画面](../../../user/nagi-albert/src/file_picker.rs)は内部�
 ### 互換性を確認する箇所
 
 [XDG FileChooser](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html)
-の `OpenFile` と `SaveFile` は選択結果を `file://` URIの配列で返す。
+の `OpenFile` と `SaveFile` の直接応答には `Request` のオブジェクトパスが入る。
+選択に成功すると、`Request::Response` の `uris` に `file://` URIの配列が入り、`SaveFile` では1要素となる。
 Nagiのハンドルを受け取れないクライアントには、選択した1件だけをアプリ専用の名前空間に公開し、そこを指すURIを返す案を検討する。
 親ディレクトリやホームは公開しない。すでに開いた記述子も含めて必要な失効を強制できない場合は、この互換経路を提供しない。
 [Request](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Request.html)
