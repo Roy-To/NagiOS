@@ -1646,6 +1646,7 @@ fn settings_object_is_isolated_between_two_live_profiles_of_one_user() {
             &home_profile,
             &home_root,
             &work_root,
+            &work_profile,
             b"alerts=on".as_slice(),
         ),
         (
@@ -1653,29 +1654,35 @@ fn settings_object_is_isolated_between_two_live_profiles_of_one_user() {
             &work_profile,
             &work_root,
             &home_root,
+            &home_profile,
             b"alerts=off".as_slice(),
         ),
     ];
-    for (access, profile, own, _, value) in profiles {
+    for (access, profile, own, _, _, value) in profiles {
         roots
             .with_live_root_effect(access, own, profile, &mut policy, |io| {
                 io.write_object(setting, value)
             })
             .unwrap();
     }
-    for (access, profile, _, foreign, _) in profiles {
-        assert_eq!(
-            roots.with_live_root_effect(
-                access,
-                foreign,
-                profile,
-                &mut policy,
-                |_| -> Result<(), _> { panic!("foreign Settings root reached the write callback") }
-            ),
-            Err(StorageRootFailure::CrossProfile)
-        );
+    for (access, profile, _, foreign, foreign_profile, _) in profiles {
+        // A foreign root must be rejected even when it matches the requested profile.
+        for requested_profile in [profile, foreign_profile] {
+            assert_eq!(
+                roots.with_live_root_effect(
+                    access,
+                    foreign,
+                    requested_profile,
+                    &mut policy,
+                    |_| -> Result<(), _> {
+                        panic!("foreign Settings root reached the write callback")
+                    }
+                ),
+                Err(StorageRootFailure::CrossProfile)
+            );
+        }
     }
-    for (access, profile, own, _, value) in profiles {
+    for (access, profile, own, _, _, value) in profiles {
         let stored = roots
             .with_live_root_effect(access, own, profile, &mut policy, |io| {
                 io.read_object(setting)
