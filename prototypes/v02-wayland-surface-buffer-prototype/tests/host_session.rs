@@ -1016,16 +1016,22 @@ impl Session {
         );
         self.host.window(&window.target).send_close();
         self.exchange();
-        assert_eq!(self.app.windows[window.index].close_requests, 1);
-        self.detach_after_close(window);
+        self.detach_after_close(window, 1);
     }
 
-    fn detach_after_close(&mut self, window: &Window) {
-        assert!(self.app.windows[window.index].close_requests > 0);
+    fn detach_after_close(&mut self, window: &Window, expected_close_requests: usize) {
+        assert_eq!(
+            self.app.windows[window.index].close_requests,
+            expected_close_requests
+        );
         assert!(self.app.windows[window.index].releases.is_empty());
         window.surface.attach(None, 0, 0);
         window.surface.commit();
         self.exchange();
+        assert_eq!(
+            self.app.windows[window.index].close_requests,
+            expected_close_requests
+        );
         assert_eq!(self.app.windows[window.index].releases.len(), 1);
     }
 

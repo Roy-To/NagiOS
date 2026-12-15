@@ -6,6 +6,7 @@ fn unmapping_clears_both_frames_and_remapping_requires_a_fresh_configure() {
 
     let mut session = connect();
     let window = session.open();
+    let index = window.index;
     let owner = SurfaceOwnerBinding::new("session-host-fixture", 41, 7, 3, 5).unwrap();
     let slot = attach_to_wl_surface(&window.target, owner.clone(), 2, 2).unwrap();
     let (tx, rx) = mpsc::channel();
@@ -24,7 +25,7 @@ fn unmapping_clears_both_frames_and_remapping_requires_a_fresh_configure() {
         assert_eq!(slot.front_buffer().unwrap().frame_id, 2);
         assert_eq!(slot.back_buffer().unwrap().frame_id, 1);
     }
-    assert_eq!(session.app.windows[window.index].releases, [first.id()]);
+    assert_eq!(session.app.windows[index].releases, [first.id()]);
 
     // The client hides the window without a close request or role destruction.
     window.surface.attach(None, 0, 0);
@@ -36,7 +37,7 @@ fn unmapping_clears_both_frames_and_remapping_requires_a_fresh_configure() {
         assert!(slot.front_buffer().is_none());
         assert!(slot.back_buffer().is_none());
     }
-    let events = &mut session.app.windows[window.index];
+    let events = &mut session.app.windows[index];
     assert_eq!(events.close_requests, 0);
     assert!(events.acked.is_none());
     assert_eq!(
@@ -50,7 +51,8 @@ fn unmapping_clears_both_frames_and_remapping_requires_a_fresh_configure() {
     window.surface.commit();
     session.exchange();
     assert_eq!(outcome(), Unchanged);
-    let (serial, size) = session.app.windows[window.index].acked.take().unwrap();
+    assert_eq!(session.app.windows[index].close_requests, 0);
+    let (serial, size) = session.app.windows[index].acked.take().unwrap();
     assert_ne!(serial, window.initial_serial);
     assert_eq!(size, (2, 2));
     assert!(session.host.ack.is_none());
@@ -59,8 +61,10 @@ fn unmapping_clears_both_frames_and_remapping_requires_a_fresh_configure() {
         session.host.ack.take(),
         Some((window.target.clone(), serial))
     );
+    assert_eq!(session.app.windows[index].close_requests, 0);
 
     let next = session.map_pixels(&window, (2, 2), [0xff123456; 4]);
+    assert_eq!(session.app.windows[index].close_requests, 0);
     assert_eq!(outcome(), Imported);
     {
         let slot = slot.lock().unwrap();
@@ -69,7 +73,8 @@ fn unmapping_clears_both_frames_and_remapping_requires_a_fresh_configure() {
         assert_eq!(&*front.pixels, &[0x12, 0x34, 0x56, 255].repeat(4));
         assert!(slot.back_buffer().is_none());
     }
-    assert!(session.app.windows[window.index].releases.is_empty());
+    assert!(session.app.windows[index].releases.is_empty());
     remove_post_commit_hook(&window.target, hook);
     session.destroy(window, next);
+    assert_eq!(session.app.windows[index].close_requests, 0);
 }
