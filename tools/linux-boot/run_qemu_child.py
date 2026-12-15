@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one foreground QEMU child with a hard timeout and explicit QMP control."""
+"""Run one foreground QEMU child with QMP or an operator stop."""
 
 from __future__ import annotations
 
@@ -129,19 +129,57 @@ def wait_child(process: subprocess.Popen, timeout: float) -> int | None:
     return process.poll()
 
 
-def validate_qemu_argv(argv: list[str], qmp_argument: str) -> None:
+def terminate_owned_child(process: subprocess.Popen, timeout: float = 5.0) -> int:
+    """Terminate and reap only the foreground child started by this runner."""
+    if process.poll() is None:
+        try:
+            process.terminate()
+        except ProcessLookupError:
+            pass
+        if wait_child(process, timeout) is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+    return process.wait()
+
+
+def validate_qemu_argv(
+    argv: list[str], qmp_argument: str | None, serial_argument: str | None = None
+) -> None:
     if not argv or not argv[0]:
         raise ValueError("QEMU argv is required after --")
     if any(argument == "-daemonize" for argument in argv[1:]):
         raise ValueError("-daemonize is incompatible with foreground child supervision")
-    if qmp_argument not in argv:
-        raise ValueError("QEMU argv must include the requested QMP socket")
+    if qmp_argument is not None:
+        if qmp_argument not in argv:
+            raise ValueError("QEMU argv must include the requested QMP socket")
+        return
+    if "-qmp" in argv:
+        raise ValueError("non-QMP shutdown must not configure QMP")
+    if serial_argument is None or not any(
+        argv[index] == "-serial" and index + 1 < len(argv)
+        and argv[index + 1] == serial_argument
+        for index in range(len(argv))
+    ):
+        raise ValueError("non-QMP shutdown must include the requested file serial log")
+    if not any(
+        argv[index] == "-monitor" and index + 1 < len(argv) and argv[index + 1] == "none"
+        for index in range(len(argv))
+    ):
+        raise ValueError("non-QMP shutdown requires -monitor none")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--timeout-seconds", type=int, default=600)
-    parser.add_argument("--qmp-socket", type=Path, required=True)
+    parser.add_argument(
+        "--shutdown-mode",
+        choices=("qmp", "operator-stop"),
+        default="qmp",
+    )
+    parser.add_argument("--qmp-socket", type=Path)
+    parser.add_argument("--serial-log", type=Path)
     parser.add_argument("--qemu-log", type=Path, required=True)
     parser.add_argument("qemu_argv", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -149,13 +187,32 @@ def main() -> int:
         parser.error("timeout must be between 1 and 600 seconds")
     if args.qemu_argv[:1] == ["--"]:
         args.qemu_argv = args.qemu_argv[1:]
-    if args.qmp_socket.exists():
-        parser.error("QMP socket path already exists")
     if not args.qemu_log.parent.is_dir():
         parser.error("QEMU log parent directory must already exist")
-    qmp_argument = f"unix:{args.qmp_socket},server=on,wait=off"
+
+    qmp_argument: str | None = None
+    serial_argument: str | None = None
+    if args.shutdown_mode == "qmp":
+        if args.qmp_socket is None:
+            parser.error("--shutdown-mode qmp requires --qmp-socket")
+        if args.serial_log is not None:
+            parser.error("--serial-log requires operator-stop mode")
+        if args.qmp_socket.exists() or args.qmp_socket.is_symlink():
+            parser.error("QMP socket path already exists")
+        qmp_argument = f"unix:{args.qmp_socket},server=on,wait=off"
+    else:
+        if args.qmp_socket is not None:
+            parser.error("operator-stop shutdown does not accept QMP")
+        if args.serial_log is None:
+            parser.error("operator-stop shutdown requires --serial-log")
+        if not args.serial_log.parent.is_dir():
+            parser.error("serial log parent directory must already exist")
+        if args.serial_log.exists() or args.serial_log.is_symlink():
+            parser.error("refusing to reuse a serial log")
+        serial_argument = f"file:{args.serial_log}"
+
     try:
-        validate_qemu_argv(args.qemu_argv, qmp_argument)
+        validate_qemu_argv(args.qemu_argv, qmp_argument, serial_argument)
     except ValueError as error:
         parser.error(str(error))
 
@@ -169,6 +226,8 @@ def main() -> int:
     selector = selectors.DefaultSelector()
     stop_requested = False
     stop_signal: int | None = None
+    timed_out = False
+    operator_stopped = False
 
     def request_stop(signum: int, _frame: object) -> None:
         nonlocal stop_requested, stop_signal
@@ -181,45 +240,56 @@ def main() -> int:
     }
     try:
         with os.fdopen(log_fd, "wb", closefd=True) as qemu_log:
-            process = subprocess.Popen(
-                args.qemu_argv,
-                stdin=subprocess.DEVNULL,
-                stdout=qemu_log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
+            try:
+                spawn_ns = time.monotonic_ns()
+                process = subprocess.Popen(
+                    args.qemu_argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=qemu_log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            except OSError as error:
+                print(f"qemu child could not start ({error.__class__.__name__})", file=sys.stderr)
+                return 127
             started = time.monotonic()
             print(f"qemu_child_started pid={process.pid}", flush=True)
             try:
                 selector.register(sys.stdin, selectors.EVENT_READ)
             except (OSError, ValueError):
                 pass
-            timed_out = False
+
             while process.poll() is None:
                 if stop_requested:
-                    try:
-                        qmp_command(args.qmp_socket, "quit", timeout=1.0)
-                    except (OSError, RuntimeError, ValueError):
-                        process.terminate()
-                    if wait_child(process, 5.0) is None:
-                        process.terminate()
-                    if wait_child(process, 5.0) is None:
-                        process.kill()
+                    if args.shutdown_mode == "qmp":
+                        try:
+                            qmp_command(args.qmp_socket, "quit", timeout=1.0)
+                        except (OSError, RuntimeError, ValueError):
+                            terminate_owned_child(process)
+                        else:
+                            if wait_child(process, 5.0) is None:
+                                terminate_owned_child(process)
+                    else:
+                        terminate_owned_child(process)
                     break
+
                 elapsed = time.monotonic() - started
                 if elapsed >= args.timeout_seconds:
                     timed_out = True
-                    requested_powerdown = False
-                    try:
-                        qmp_command(args.qmp_socket, "system_powerdown", timeout=1.0)
-                        requested_powerdown = True
-                    except (OSError, RuntimeError, ValueError):
-                        process.terminate()
-                    if requested_powerdown and wait_child(process, 15.0) is None:
-                        process.terminate()
-                    if wait_child(process, 5.0) is None:
-                        process.kill()
+                    if args.shutdown_mode == "qmp":
+                        requested_powerdown = False
+                        try:
+                            qmp_command(args.qmp_socket, "system_powerdown", timeout=1.0)
+                            requested_powerdown = True
+                        except (OSError, RuntimeError, ValueError):
+                            pass
+                        if requested_powerdown:
+                            wait_child(process, 15.0)
+                        terminate_owned_child(process)
+                    else:
+                        terminate_owned_child(process)
                     break
+
                 for key, _ in selector.select(timeout=min(0.25, args.timeout_seconds - elapsed)):
                     line = key.fileobj.readline()
                     if not line:
@@ -229,6 +299,16 @@ def main() -> int:
                         line = line.decode("utf-8", errors="replace")
                     raw_command = line.strip()
                     command = raw_command.upper()
+                    if args.shutdown_mode == "operator-stop":
+                        if command == "COMPLETE":
+                            # The child may have exited while we read the command.
+                            if process.poll() is None:
+                                operator_stopped = True
+                                terminate_owned_child(process)
+                            break
+                        if command:
+                            print("accepted_control=COMPLETE", flush=True)
+                        continue
                     if command in ("QUIT", "POWERDOWN"):
                         try:
                             qmp_command(
@@ -238,53 +318,60 @@ def main() -> int:
                             )
                         except (OSError, RuntimeError, ValueError):
                             if command == "QUIT":
-                                process.terminate()
+                                terminate_owned_child(process)
                         if command == "QUIT":
-                            if wait_child(process, 5.0) is None:
-                                process.terminate()
-                            if wait_child(process, 5.0) is None:
-                                process.kill()
+                            if process.poll() is None and wait_child(process, 5.0) is None:
+                                terminate_owned_child(process)
                             break
                     elif command.startswith("KEY "):
-                        key = raw_command.split(maxsplit=1)[1]
-                        qmp_sendkey(args.qmp_socket, key, timeout=1.0)
+                        key_name = raw_command.split(maxsplit=1)[1]
+                        qmp_sendkey(args.qmp_socket, key_name, timeout=1.0)
                     elif command:
                         print(
                             "accepted_control=QUIT|POWERDOWN|KEY tab|KEY ret|KEY a|KEY s|KEY spc",
                             flush=True,
                         )
+
             return_code = process.wait()
             elapsed = time.monotonic() - started
-            print(
-                json.dumps(
-                    {
-                        "qemu_exit": return_code,
-                        "timed_out": timed_out,
-                        "cancelled": stop_signal is not None,
-                        "cancel_signal": stop_signal,
-                        "elapsed_seconds": round(elapsed, 3),
-                    },
-                    sort_keys=True,
-                ),
-                flush=True,
-            )
+            result = {
+                "qemu_exit": return_code,
+                "timed_out": timed_out,
+                "cancelled": stop_signal is not None,
+                "cancel_signal": stop_signal,
+                "elapsed_seconds": round(elapsed, 3),
+            }
+            if args.shutdown_mode == "operator-stop":
+                result["qemu_spawn_monotonic_ns"] = spawn_ns
+                result["qemu_spawn_pid"] = process.pid
+                result["operator_stopped"] = operator_stopped
+                result["stop_reason"] = "operator_complete" if operator_stopped else None
+            print(json.dumps(result, sort_keys=True), flush=True)
             if stop_signal is not None:
                 return 128 + stop_signal
-            return 124 if timed_out else return_code
+            if timed_out:
+                return 124
+            if args.shutdown_mode == "operator-stop":
+                if operator_stopped:
+                    # COMPLETE requests a stop. Reaping alone does not prove a clean exit.
+                    return 0 if return_code == 0 else 1
+                return return_code if return_code != 0 else 1
+            return return_code
     finally:
-        selector.close()
-        for signum, handler in previous_handlers.items():
-            signal.signal(signum, handler)
-        if process is not None and process.poll() is None:
-            process.terminate()
-            if wait_child(process, 5.0) is None:
-                process.kill()
-            process.wait()
+        # Keep cancellation deferred until the owned child has been reaped.
         try:
-            if stat.S_ISSOCK(args.qmp_socket.lstat().st_mode):
-                args.qmp_socket.unlink()
-        except FileNotFoundError:
-            pass
+            if process is not None and process.poll() is None:
+                terminate_owned_child(process)
+        finally:
+            for signum, handler in previous_handlers.items():
+                signal.signal(signum, handler)
+            selector.close()
+        if args.qmp_socket is not None:
+            try:
+                if stat.S_ISSOCK(args.qmp_socket.lstat().st_mode):
+                    args.qmp_socket.unlink()
+            except FileNotFoundError:
+                pass
 
 
 if __name__ == "__main__":
