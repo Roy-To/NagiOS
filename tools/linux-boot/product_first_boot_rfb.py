@@ -3061,7 +3061,34 @@ def _freeze_login_data(directory: Path) -> dict[str, Any]:
     return dict(path=str(path), sha256=digest, bytes=size)
 
 
+class _RunCancellation:
+    """Interrupt observation once, never lose ownership during spawn or reap."""
+
+    def __init__(self) -> None:
+        self.interruptible = False
+        self.requested = False
+
+    def request(self, signum: int, frame: object) -> None:
+        if self.requested:
+            return
+        self.requested = True
+        if self.interruptible:
+            raise KeyboardInterrupt
+
+
 def run_interactive(args: argparse.Namespace) -> dict[str, Any]:
+    cancellation = _RunCancellation()
+    previous = {}
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            previous[sig] = signal.signal(sig, cancellation.request)
+        return _run_supervised(args, cancellation)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def _run_supervised(args: argparse.Namespace, cancellation: _RunCancellation) -> dict[str, Any]:
     _require_bound_inputs()
     directory = Path(args.output_dir)
     if not directory.is_absolute():
@@ -3125,6 +3152,8 @@ def run_interactive(args: argparse.Namespace) -> dict[str, Any]:
     language_screen_diagnostic: dict[str, Any] | None = None
     completion_stop_reason: str | None = None
     try:
+        if cancellation.requested:
+            raise KeyboardInterrupt
         old_umask = os.umask(0o077)
         try:
             process = subprocess.Popen(
@@ -3139,6 +3168,9 @@ def run_interactive(args: argparse.Namespace) -> dict[str, Any]:
             os.umask(old_umask)
         os.close(supervisor_fd)
         supervisor_fd = -1
+        cancellation.interruptible = True
+        if cancellation.requested:
+            raise KeyboardInterrupt
         print(f"first_boot_runner_started pid={process.pid}; QEMU start is now owned by run_qemu_child")
         while time.monotonic() < deadline:
             qemu_pid = _child_pid(supervisor_log)
@@ -3213,6 +3245,7 @@ def run_interactive(args: argparse.Namespace) -> dict[str, Any]:
             rfb_error = str(error)
         stop_reason = "runner_error"
     finally:
+        cancellation.interruptible = False
         if rfb is not None:
             rfb.close()
         if supervisor_fd >= 0:
@@ -3227,6 +3260,8 @@ def run_interactive(args: argparse.Namespace) -> dict[str, Any]:
                     raise RunnerError("child runner cleanup unconfirmed; run artifacts not finalized") from None
             supervisor_exit = process.returncode
 
+    if cancellation.requested:
+        stop_reason = "operator_interrupt"
     serial_sha = None
     serial_bytes = 0
     serial_raw_bytes = 0

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import signal
 import socket
 import struct
 import tempfile
@@ -2994,7 +2995,7 @@ class InteractiveDeadlineTests(unittest.TestCase):
 
 
 class FinalizationTests(unittest.TestCase):
-    def fake_run(self, directory, *, serial=b"ok", cleanup=None, late_peer=False):
+    def fake_run(self, directory, *, serial=b"ok", cleanup=None, late_peer=False, interrupt=None):
         raw = directory / "serial.raw.tmp"
         command = ["synthetic"]
         child = runner.child_runner_argv(command, raw, directory / "qemu.log")
@@ -3014,6 +3015,10 @@ class FinalizationTests(unittest.TestCase):
                 tracker.sent_ns, tracker.received_ns, tracker.confirmed_sha = 100, 200, "c" * 64
                 observations.append(dict(status="observed", latency_ns=100, candidate_latency_ns=100))
                 rfb.check_peer.side_effect = runner.RfbPeerError("unexpected shared connection")
+            if interrupt:
+                values.append("startup")
+                signal.raise_signal(interrupt)
+                self.fail("first interrupt was ignored")
             if cleanup:
                 clock.return_value = runner.TIMEOUT_SECONDS + 1
                 raise runner.RunnerError("observation expired")
@@ -3073,6 +3078,37 @@ class FinalizationTests(unittest.TestCase):
             self.assertEqual(runner.main(), 0)
             result["failure_marker"] = runner.FAILURE_MARKERS[0].decode()
             self.assertEqual(runner.main(), 1)
+
+    def test_parent_signal_and_repeated_interrupts_during_reap(self):
+        def unexpected(*args):
+            raise AssertionError("old handler ran before finalization")
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig=sig), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp).resolve()
+                seen = []
+
+                def cleanup(timeout):
+                    signal.raise_signal(signal.SIGINT)
+                    signal.raise_signal(signal.SIGINT)
+                    signal.raise_signal(signal.SIGTERM)
+                    self.assertFalse((directory / "run-receipt.json").exists())
+                    seen.append(timeout)
+                    return 0
+
+                previous = {s: signal.signal(s, unexpected) for s in (signal.SIGTERM, signal.SIGINT)}
+                try:
+                    result = self.fake_run(directory, serial=b"startup", cleanup=cleanup, interrupt=sig)
+                    for s in previous:
+                        self.assertIs(signal.getsignal(s), unexpected)
+                finally:
+                    for s, handler in previous.items():
+                        signal.signal(s, handler)
+                self.assertEqual(seen, [runner.SUPERVISOR_CLEANUP_SECONDS])
+                self.assertEqual(result["status"], "INCOMPLETE")
+                self.assertEqual(result["stop_reason"], "operator_interrupt")
+                self.assertFalse((directory / "serial.raw.tmp").exists())
+                self.assertEqual((directory / "serial.log").read_bytes(), b"*******")
 
     def test_expired_observation_still_waits_for_owned_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
