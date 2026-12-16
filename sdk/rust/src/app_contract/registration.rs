@@ -150,6 +150,22 @@ mod tests {
     }
 
     #[test]
+    fn reusing_storage_clears_the_unregistered_tail() {
+        let first =
+            AppIdentity::new("org.example.one", "1.0.0", AppOrigin::ThirdParty, None).unwrap();
+        let stale =
+            AppIdentity::new("org.example.stale", "1.0.0", AppOrigin::ThirdParty, None).unwrap();
+        let mut storage = [Some(stale); 2];
+        {
+            let mut registry = AppRegistry::new(&mut storage);
+            registry.register(first).unwrap();
+            assert_eq!(registry.lookup(first.app_id()), Some(first));
+            assert_eq!(registry.lookup(stale.app_id()), None);
+        }
+        assert_eq!(storage, [Some(first), None]);
+    }
+
+    #[test]
     fn registry_distinguishes_hash_collision_from_duplicate_identifier() {
         assert_eq!(
             registration_conflict(AppId(99), "com.example.one", AppId(99), "org.example.two"),
