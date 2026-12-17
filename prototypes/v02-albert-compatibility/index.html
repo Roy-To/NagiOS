@@ -49,6 +49,19 @@
     }, null, 2);
   }
 
+  function resetSubmittedInput() {
+    if (!submitted) return;
+    submitted = false;
+    compositionStarts = 0;
+    compositionEnds = 0;
+    committedText = "";
+    transferredText = false;
+    try {
+      sessionStorage.removeItem(fixture);
+    } catch {}
+    showResult();
+  }
+
   try {
     const navigation = performance.getEntriesByType("navigation")[0];
     stored = navigation?.type === "reload" &&
@@ -57,6 +70,7 @@
   } catch {}
 
   phrase.addEventListener("compositionstart", () => {
+    resetSubmittedInput();
     compositionStarts += 1;
     composing = true;
   });
@@ -65,8 +79,12 @@
     if (composing) committedText += event.data;
     composing = false;
   });
+  phrase.addEventListener("input", resetSubmittedInput);
   for (const eventName of ["paste", "drop"]) {
-    phrase.addEventListener(eventName, () => { transferredText = true; });
+    phrase.addEventListener(eventName, () => {
+      resetSubmittedInput();
+      transferredText = true;
+    });
   }
   document.querySelector("form").addEventListener("submit", event => {
     event.preventDefault();

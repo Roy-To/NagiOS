@@ -25,6 +25,12 @@ composition counts, `submitted=true`, and `imeCommitMatched=true`. The
 fixture compares the committed IME text and the final field value and rejects
 paste and drop. Reload the same tab and check for `restoredAfterReload=true`
 on the first reload. Check visually that focus reaches the submit button by Tab.
+If you edit the submitted field before reloading, commit the phrase with the
+IME and submit again to create a fresh marker.
+
+Run `node --test prototypes/v02-albert-compatibility/test.mjs` from the
+repository root to check the fixture's result and marker logic with simulated
+events. This test requires no browser, network or dependencies.
 
 ## Representative HTTPS measurements
 
