@@ -4869,6 +4869,40 @@ fn files_action_catalog_has_stable_ids_rights_and_destructive_risk() {
 }
 
 #[test]
+fn files_action_catalog_preserves_v1_schema_mapping() {
+    let v1 = [
+        ("files.list", "files.entries.v1"),
+        ("files.search", "files.search_results.v1"),
+        ("files.open", "files.open_result.v1"),
+        ("files.write", "files.resource.v1"),
+        ("files.create_folder", "files.resource.v1"),
+        ("files.copy", "files.resource.v1"),
+        ("files.move", "files.resource.v1"),
+        ("files.rename", "files.resource.v1"),
+        ("files.duplicate", "files.resource.v1"),
+        ("files.delete", "files.trash_entry.v1"),
+        ("files.restore", "files.resource.v1"),
+        ("files.get_metadata", "files.metadata.v1"),
+        ("files.set_tags", "files.metadata.v1"),
+        ("files.add_to_workspace", "files.workspace_reference.v1"),
+        (
+            "files.remove_from_workspace",
+            "files.workspace_reference.v1",
+        ),
+        ("files.delete_permanently", "files.operation_result.v1"),
+    ];
+
+    assert_eq!(crate::FILES_ACTIONS.len(), v1.len());
+    for (id, output_schema) in v1 {
+        let descriptor = crate::find_action(id).expect(id);
+        let input_schema = format!("{id}.v1");
+        assert_eq!(descriptor.input_schema, input_schema, "{id}");
+        assert_eq!(descriptor.output_schema, output_schema, "{id}");
+        assert!(crate::find_action(&input_schema).is_none(), "{id}");
+    }
+}
+
+#[test]
 fn typed_action_api_dispatches_calls_through_files_service() {
     let mut service = memory_service();
     let created = FilesActionApi::execute(
