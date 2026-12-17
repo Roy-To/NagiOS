@@ -4408,6 +4408,19 @@ fn sandbox_copy_nested_rename_move_identity_conflicts_and_descendant_guard() {
         .unwrap_err();
     assert_eq!(error.kind, FilesErrorKind::DestinationInsideSource);
     assert_file_bytes(temp.path().join("conflict.txt"), b"keep");
+
+    #[cfg(unix)]
+    {
+        drop(service);
+        let mut reopened = FilesService::new(
+            SandboxProvider::new(temp.path()).unwrap(),
+            full_capabilities(),
+        );
+        let entry = reopened.metadata(&moved.child_location()).unwrap();
+        assert_eq!(entry.id, copy.id);
+        let nested = Location::parse("destination/renamed/nested/file.txt").unwrap();
+        assert_eq!(reopened.read_file(&nested).unwrap(), b"payload");
+    }
 }
 
 #[test]
@@ -4506,6 +4519,9 @@ fn sandbox_copy_cancellation_creates_no_destination() {
         FilesErrorKind::Cancelled
     );
     assert!(!temp.path().join("cancelled-copy").exists());
+    let entries = service.list(&Location::root()).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, source.id);
     assert_file_bytes(temp.path().join("source/file.txt"), b"contents");
 }
 
@@ -5033,6 +5049,35 @@ fn sandbox_trash_handle_fails_closed_if_internal_store_is_moved_outside_root() {
         .unwrap()
         .next()
         .is_some());
+}
+
+#[test]
+fn sandbox_rejects_duplicate_resource_ids_in_trash_index() {
+    let temp = TempSandbox::new();
+    let mut provider = SandboxProvider::new(temp.path()).unwrap();
+    for name in ["first.txt", "second.txt"] {
+        fs::write(temp.path().join(name), name).unwrap();
+        provider.trash(&Location::parse(name).unwrap()).unwrap();
+    }
+    drop(provider);
+
+    let index = temp.path().join(".nagi-files/trash-index-v1");
+    let contents = fs::read_to_string(&index).unwrap();
+    let rows: Vec<_> = contents.lines().collect();
+    assert_eq!(rows.len(), 2);
+    let (first_id, _) = rows[0].split_once('\t').unwrap();
+    let (second_id, second_fields) = rows[1].split_once('\t').unwrap();
+    assert_ne!(first_id, second_id);
+    fs::write(
+        &index,
+        format!("{}\n{first_id}\t{second_fields}\n", rows[0]),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        SandboxProvider::new(temp.path()),
+        Err(error) if error.kind == FilesErrorKind::CorruptMetadata
+    ));
 }
 
 #[test]
