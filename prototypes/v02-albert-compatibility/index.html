@@ -24,9 +24,16 @@
   const expected = "日本語入力";
   let compositionStarts = 0;
   let compositionEnds = 0;
+  let committedText = "";
+  let transferredText = false;
   let composing = false;
   let submitted = false;
   let stored = false;
+
+  function matchesImeCommit() {
+    return committedText === expected && phrase.value === expected &&
+      !transferredText && compositionStarts === compositionEnds;
+  }
 
   function showResult() {
     result.textContent = JSON.stringify({
@@ -37,12 +44,15 @@
       compositionEnds,
       submitted,
       exactCommit: submitted && phrase.value === expected,
+      imeCommitMatched: submitted && matchesImeCommit(),
       restoredAfterReload: stored
     }, null, 2);
   }
 
   try {
-    stored = sessionStorage.getItem(fixture) === "passed";
+    const navigation = performance.getEntriesByType("navigation")[0];
+    stored = navigation?.type === "reload" &&
+      sessionStorage.getItem(fixture) === "passed";
     sessionStorage.removeItem(fixture);
   } catch {}
 
@@ -50,18 +60,21 @@
     compositionStarts += 1;
     composing = true;
   });
-  phrase.addEventListener("compositionend", () => {
+  phrase.addEventListener("compositionend", event => {
     compositionEnds += 1;
+    if (composing) committedText += event.data;
     composing = false;
   });
+  for (const eventName of ["paste", "drop"]) {
+    phrase.addEventListener(eventName, () => { transferredText = true; });
+  }
   document.querySelector("form").addEventListener("submit", event => {
     event.preventDefault();
     if (composing) return;
     submitted = true;
     try {
       sessionStorage.removeItem(fixture);
-      if (phrase.value === expected && compositionStarts > 0 &&
-          compositionStarts === compositionEnds) {
+      if (matchesImeCommit()) {
         sessionStorage.setItem(fixture, "passed");
       }
     } catch {}
