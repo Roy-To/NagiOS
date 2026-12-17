@@ -34,6 +34,9 @@ events. This test requires no browser, network or dependencies.
 
 ## Representative HTTPS measurements
 
+Use the [paired measurement record](measurement.md) to pin the fixture, both
+engine builds and the common runtime conditions before recording results.
+
 Start with the provisional DEC-115 site list. Run Servo first on the same
 Linux image and hardware configuration planned for WPE. For each engine and
 site, record navigation, layout, authorized test-account login when needed,
