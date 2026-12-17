@@ -5555,6 +5555,7 @@ mod tests {
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
 
+        let cancellation_requested = std::cell::Cell::new(false);
         let error = unsafe {
             owner.launch_admitted_with_identity_listener(
                 &scope,
@@ -5567,11 +5568,35 @@ mod tests {
                 Duration::from_millis(10),
                 &mut listener,
                 // Cancel on the first check after the exact child has bound.
-                || !events.lock().unwrap().is_empty(),
+                || {
+                    let bound = !events.lock().unwrap().is_empty();
+                    cancellation_requested.set(bound);
+                    bound
+                },
             )
         }
         .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        assert!(
+            cancellation_requested.get(),
+            "launch failed before the fixture requested cancellation: {error}"
+        );
+        // An immediate nonblocking reap can leave the cancelled child in
+        // quarantine. Drive the existing reaper before checking retirement.
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            assert_eq!(error.kind(), std::io::ErrorKind::Other, "{error}");
+            let (process_id, token) = {
+                let state = state.lock().unwrap();
+                let [child] = state.lifecycle.quarantine.as_slice() else {
+                    panic!("failed cancellation must retain exactly one child: {error}");
+                };
+                (child.process_id, child.record.as_ref().unwrap().0)
+            };
+            assert_eq!(process_id, events.lock().unwrap()[0].process_id);
+            assert_eq!(token, generation);
+            owner
+                .reap_until_quiescent(Duration::from_secs(2), Duration::from_millis(10))
+                .unwrap();
+        }
         let record = record.lock().unwrap().take().expect("bound launch record");
         assert_eq!(record.generation(), generation);
         assert!(!record.is_live());
