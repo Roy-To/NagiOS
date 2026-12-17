@@ -928,7 +928,20 @@ fn keyboard_reconnect_preserves_the_pointer_and_restores_focus_delivery() {
     assert_ne!(session.app.keyboard_device.as_ref().unwrap(), &original);
     assert_eq!(session.app.pointer_device.as_ref(), Some(&pointer));
     session.focus(Some(&window), 5);
-    session.focus(None, 7);
+    session.key(30, KeyState::Pressed, 7);
+    session.key(30, KeyState::Released, 8);
+    session.focus(None, 9);
+    assert_eq!(
+        session.app.keyboard_events,
+        [
+            KeyboardEvent::Enter(1, window.surface.clone(), vec![]),
+            KeyboardEvent::Leave(3, window.surface.clone()),
+            KeyboardEvent::Enter(5, window.surface.clone(), vec![]),
+            KeyboardEvent::Key(7, 30, wl_keyboard::KeyState::Pressed),
+            KeyboardEvent::Key(8, 30, wl_keyboard::KeyState::Released),
+            KeyboardEvent::Leave(9, window.surface.clone()),
+        ]
+    );
     session.destroy(window, buffer);
 }
 
