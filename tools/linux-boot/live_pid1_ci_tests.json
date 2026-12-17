@@ -10,6 +10,7 @@
   "linux_init::linux_init_c3_system_service_owner::tests::dropped_owner_keeps_unique_slot_until_exact_child_reaps",
   "linux_init::linux_init_c3_system_service_owner::tests::exact_slot_owner_issues_proof_replaces_revokes_and_reaps_real_clone3_children",
   "linux_init::linux_init_c3_system_service_owner::tests::explicit_shutdown_retires_current_child_before_return",
+  "linux_init::linux_init_c3_system_service_owner::tests::cancellation_after_identity_listener_binding_retires_that_launch_once",
   "linux_init::linux_init_c3_system_service_owner::tests::identity_listener_handoff_binds_exact_spawn_retains_and_retires_after_normal_exit",
   "linux_init::linux_init_c3_system_service_owner::tests::identity_listener_handoff_restarts_same_owner_after_normal_exit",
   "linux_init::linux_init_c3_system_service_owner::tests::identity_listener_handoff_retires_once_after_sigill_and_rejects_old_proof_reuse",
