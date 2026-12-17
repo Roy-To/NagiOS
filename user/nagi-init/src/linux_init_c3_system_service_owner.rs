@@ -5534,6 +5534,62 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_after_identity_listener_binding_retires_that_launch_once() {
+        let service_id = "system.fixture.identity-listener-cancel";
+        let owner = LinuxC3SystemServiceSlotOwner::new(service_id).unwrap();
+        let _shutdown = OwnerShutdownGuard(&owner);
+        let generation = owner.reserve_launch_generation().unwrap();
+        let scope = FixtureScope::new(
+            service_id,
+            1,
+            RecoveryLifecycleTransition::Initial,
+            generation,
+        );
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::new(Mutex::new(None));
+        let state = retained_owner_state(service_id);
+        let mut listener = RecordingPendingIdentityListener::with_launch_record_probe(
+            Arc::clone(&events),
+            Arc::clone(&record),
+            Arc::downgrade(&state),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+
+        let error = unsafe {
+            owner.launch_admitted_with_identity_listener(
+                &scope,
+                &namespace_root_probe_elf(),
+                &[],
+                true,
+                Duration::from_secs(10),
+                Duration::from_millis(20),
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+                &mut listener,
+                // Cancel on the first check after the exact child has bound.
+                || !events.lock().unwrap().is_empty(),
+            )
+        }
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        let record = record.lock().unwrap().take().expect("bound launch record");
+        assert_eq!(record.generation(), generation);
+        assert!(!record.is_live());
+        assert_eq!(owner.active_child_count().unwrap(), 0);
+        assert!(owner.poll().unwrap().is_none());
+        let observed = events.lock().unwrap();
+        let [bound, retired] = observed.as_slice() else {
+            panic!("expected one bind and one retirement: {observed:?}");
+        };
+        assert_eq!(bound.phase, IdentityListenerPhase::BoundBeforeExec);
+        assert_eq!(retired.phase, IdentityListenerPhase::RetiredAfterReap);
+        assert!(bound.exact_spawn && retired.exact_spawn);
+        assert_eq!(bound.process_id, record.process_identity().process_id());
+        assert_eq!(retired.process_id, bound.process_id);
+        assert!(!bound.launch_record_revoked && retired.launch_record_revoked);
+    }
+
+    #[test]
     fn identity_listener_handoff_restarts_same_owner_after_normal_exit() {
         let service_id = "system.fixture.identity-listener-normal-restart";
         let journal_directory = JournalDirectory::new();
