@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Albert compatibility fixture</title>
+<style>
+  main { display: grid; grid-template-columns: minmax(0, 40rem); gap: 1rem; }
+  :focus-visible { outline: 3px solid #005eda; }
+</style>
+<main>
+  <h1>Albert compatibility fixture</h1>
+  <p>日本語 IME で「日本語入力」と入力し、候補を確定してから Tab で確認ボタンに移動してください。</p>
+  <form>
+    <label for="phrase">確認用テキスト</label>
+    <input id="phrase" type="text" autocomplete="off">
+    <button>確認</button>
+  </form>
+  <pre id="result" aria-live="polite"></pre>
+</main>
+<script>
+  const fixture = "albert-compatibility-v1";
+  const phrase = document.querySelector("#phrase");
+  const result = document.querySelector("#result");
+  const expected = "日本語入力";
+  let compositionStarts = 0;
+  let compositionEnds = 0;
+  let composing = false;
+  let submitted = false;
+  let stored = false;
+
+  function showResult() {
+    result.textContent = JSON.stringify({
+      fixture,
+      grid: getComputedStyle(document.querySelector("main")).display === "grid",
+      secureContext: window.isSecureContext,
+      compositionStarts,
+      compositionEnds,
+      submitted,
+      exactCommit: submitted && phrase.value === expected,
+      restoredAfterReload: stored
+    }, null, 2);
+  }
+
+  try {
+    stored = sessionStorage.getItem(fixture) === "passed";
+    sessionStorage.removeItem(fixture);
+  } catch {}
+
+  phrase.addEventListener("compositionstart", () => {
+    compositionStarts += 1;
+    composing = true;
+  });
+  phrase.addEventListener("compositionend", () => {
+    compositionEnds += 1;
+    composing = false;
+  });
+  document.querySelector("form").addEventListener("submit", event => {
+    event.preventDefault();
+    if (composing) return;
+    submitted = true;
+    try {
+      sessionStorage.removeItem(fixture);
+      if (phrase.value === expected && compositionStarts > 0 &&
+          compositionStarts === compositionEnds) {
+        sessionStorage.setItem(fixture, "passed");
+      }
+    } catch {}
+    showResult();
+  });
+  showResult();
+</script>
