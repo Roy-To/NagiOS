@@ -1,6 +1,6 @@
 # M00 Linux migration ledger
 
-Decision reference: release coordination board, **2026-12-17 13:05 JST**. Integration Owner: **Roy-To**. Integration branch: `main`. This record starts from public main `2a49ca2d99d68a253f428abb2f269c78df87ed8b`. Protect the `release/0.1` line and retain both published baselines. Apply [DEC-123](../product-decisions/DEC-123-kernel-unification-and-linux-0.1.md) to the historical M30 prerequisite.
+Decision reference: release coordination board, **2026-12-17 13:05 JST**. Integration Owner: **Roy-To**. Integration branch: `main`. This checkpoint is based on public main `9b148ecd23994d32734a4cd9ecea9a1b164f2ade`, after [#786](https://github.com/Roy-To/NagiOS/pull/786). Protect the `release/0.1` line and retain both published baselines. Apply [DEC-123](../product-decisions/DEC-123-kernel-unification-and-linux-0.1.md) to the historical M30 prerequisite.
 
 | Frozen baseline | Source commit | Published checksum list SHA-256 |
 | --- | --- | --- |
