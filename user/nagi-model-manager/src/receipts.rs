@@ -909,6 +909,29 @@ mod tests {
         }
     }
     #[test]
+    fn final_store_revision_remains_readable_after_next_capture_overflows() {
+        let (mut manager, state, manifest, cancel) = setup();
+        state.borrow_mut().revision = u64::MAX - 1;
+        let terms = manifest.license.terms_reference.as_deref();
+        let candidate = manager
+            .capture_artifact(&5, &manifest, terms, u64::MAX - 1, &cancel)
+            .unwrap();
+        let receipt = manager
+            .commit_verified_install(&5, &manifest, candidate, &cancel)
+            .unwrap();
+        assert_eq!(receipt.committed_revision(), u64::MAX);
+
+        assert!(matches!(
+            manager.capture_artifact(&5, &manifest, terms, u64::MAX, &cancel),
+            Err(ReceiptError::Capacity)
+        ));
+        assert_eq!(
+            manager.reopen_receipts(&5, &manifest, u64::MAX, &cancel),
+            Ok(receipt)
+        );
+        assert_eq!(state.borrow().writes, 1);
+    }
+    #[test]
     fn capacity_denial_missing_and_corrupt_reopen_are_failure_atomic() {
         let (mut manager, s, m, c) = setup();
         let candidate = capture(&mut manager, &m, &c);
