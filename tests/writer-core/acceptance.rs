@@ -73,6 +73,71 @@ fn import_text(format: Format, text: &str) -> ImportResult {
     .unwrap()
 }
 #[test]
+fn h07_comment_budget_counts_each_message_and_its_utf8_text_after_resolution() {
+    let mut doc = engine().document().clone();
+    doc.styles.retain(|name, _| name == "Body");
+    let section = doc.sections[0].id;
+    let comment = ObjectId(3);
+    // The section is untitled. Each message adds 32 bytes plus its UTF-8 text.
+    let exact = doc.metadata.title.len()
+        + doc.metadata.language.len()
+        + "Body".len()
+        + 2 * 32
+        + "質問".len()
+        + "回答🌊".len();
+    let limits = Limits {
+        max_bytes: exact,
+        ..Limits::default()
+    };
+    let mut writer = Engine::open(doc, limits).unwrap();
+    edit(
+        &mut writer,
+        Operation::AddComment {
+            id: comment,
+            object: section,
+            message: message("質問"),
+        },
+    );
+
+    let before = writer.document().clone();
+    let reply = |text| Operation::Reply {
+        comment,
+        message: message(text),
+    };
+    assert_eq!(
+        writer.apply(before.revision, &[reply("回答🌊!")], provenance()),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(writer.document(), &before);
+    edit(&mut writer, reply("回答🌊"));
+    edit(
+        &mut writer,
+        Operation::Resolve {
+            comment,
+            resolved: true,
+        },
+    );
+
+    let saved = writer.document();
+    assert!(saved.comments[0].resolved);
+    assert_eq!(
+        saved.comments[0].messages,
+        [message("質問"), message("回答🌊")]
+    );
+    assert_eq!(
+        Engine::open(saved.clone(), limits).unwrap().document(),
+        saved
+    );
+    let short = Limits {
+        max_bytes: exact - 1,
+        ..limits
+    };
+    assert!(matches!(
+        Engine::open(saved.clone(), short),
+        Err(Error::LimitExceeded)
+    ));
+}
+#[test]
 fn h01_create_insert_move_delete_and_read_without_ai() {
     let mut e = engine();
     paragraph(&mut e, 3, "a");
