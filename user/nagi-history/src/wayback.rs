@@ -2864,32 +2864,25 @@ pub mod sandbox {
 
         #[test]
         fn opening_a_checkpoint_version_requires_visibility_and_object_authority() {
-            struct Visible;
-            impl CheckpointAccessPolicy for Visible {
-                fn can_read(&self, _viewer: Actor, _checkpoint: &CheckpointRecord) -> bool {
-                    true
+            struct UserOnly;
+            impl CheckpointAccessPolicy for UserOnly {
+                fn can_read(&self, viewer: Actor, _checkpoint: &CheckpointRecord) -> bool {
+                    viewer == USER
                 }
             }
-            struct AllowOpen;
-            impl CheckpointVersionOpenPolicy for AllowOpen {
+            struct OpenPolicy(Result<(), FailureCode>);
+            impl CheckpointVersionOpenPolicy for OpenPolicy {
                 fn authorize_open(
                     &self,
-                    _actor: Actor,
-                    _checkpoint: &CheckpointRecord,
-                    _object: ObjectId,
+                    actor: Actor,
+                    checkpoint: &CheckpointRecord,
+                    object: ObjectId,
                 ) -> Result<(), FailureCode> {
-                    Ok(())
-                }
-            }
-            struct DenyOpen;
-            impl CheckpointVersionOpenPolicy for DenyOpen {
-                fn authorize_open(
-                    &self,
-                    _actor: Actor,
-                    _checkpoint: &CheckpointRecord,
-                    _object: ObjectId,
-                ) -> Result<(), FailureCode> {
-                    Err(FailureCode::PermissionDenied)
+                    // Object authorization must only see visible members.
+                    assert_eq!(actor, USER);
+                    assert_eq!(object, ObjectId(12));
+                    assert!(checkpoint.object(object).is_some());
+                    self.0
                 }
             }
             #[derive(Default)]
@@ -2919,14 +2912,35 @@ pub mod sandbox {
                 1,
             );
             let mut opener = RecordingOpener::default();
+            let allow = OpenPolicy(Ok(()));
+            // A hidden checkpoint reveals neither its existence nor its membership.
+            for (id, object) in [
+                (checkpoint, ObjectId(12)),
+                (checkpoint, ObjectId(13)),
+                (CheckpointId(checkpoint.0 + 1), ObjectId(12)),
+            ] {
+                assert_eq!(
+                    open_checkpoint_version(
+                        &store,
+                        id,
+                        object,
+                        AGENT,
+                        &UserOnly,
+                        &allow,
+                        &mut opener,
+                    ),
+                    Err(CheckpointVersionOpenError::CheckpointUnavailable)
+                );
+                assert_eq!(opener.0, None);
+            }
             assert_eq!(
                 open_checkpoint_version(
                     &store,
                     checkpoint,
                     ObjectId(12),
                     USER,
-                    &Visible,
-                    &DenyOpen,
+                    &UserOnly,
+                    &OpenPolicy(Err(FailureCode::PermissionDenied)),
                     &mut opener,
                 ),
                 Err(CheckpointVersionOpenError::Denied(
@@ -2939,12 +2953,14 @@ pub mod sandbox {
                 checkpoint,
                 ObjectId(12),
                 USER,
-                &Visible,
-                &AllowOpen,
+                &UserOnly,
+                &allow,
                 &mut opener,
             )
             .unwrap();
-            let request = opener.0.unwrap();
+            let request = opener.0.take().unwrap();
+            assert_eq!(request.opened_by(), USER);
+            assert_eq!(request.context(), CONTEXT);
             assert_eq!(request.checkpoint_id(), checkpoint);
             assert_eq!(request.object_id(), ObjectId(12));
             assert_eq!(request.revision_id(), RevisionId(1));
@@ -2955,12 +2971,13 @@ pub mod sandbox {
                     checkpoint,
                     ObjectId(13),
                     USER,
-                    &Visible,
-                    &AllowOpen,
+                    &UserOnly,
+                    &allow,
                     &mut opener,
                 ),
                 Err(CheckpointVersionOpenError::ObjectNotInCheckpoint)
             );
+            assert_eq!(opener.0, None);
         }
 
         #[test]
