@@ -324,6 +324,41 @@ mod tests {
     }
 
     #[test]
+    fn failed_first_install_can_reset_and_retry_without_losing_acknowledged_terms() {
+        use InstallState::*;
+
+        let model = manifest(include_str!("../tests/fixtures/gemma-3-1b.json"));
+        let mut initial = ModelStoreRecord::discovered(model).unwrap();
+        assert!(!initial.license_acknowledged());
+        acknowledge_required_terms(&mut initial);
+
+        // Fail independently at each stage before a first version is installed.
+        let mut progress = initial.clone();
+        for stage in [InstallRequested, Installing, Verifying] {
+            progress.transition(stage).unwrap();
+            let mut record = progress.clone();
+            record.transition(Failed).unwrap();
+            assert_eq!(record.state(), Failed);
+            assert_eq!(record.installed_version(), None);
+            assert_eq!(record.request_remove(), Err(StoreError::NotInstalled));
+            assert_eq!(
+                record.transition(Installed),
+                Err(StoreError::InvalidTransition)
+            );
+            assert_eq!(record.state(), Failed);
+
+            record.transition(NotInstalled).unwrap();
+            assert_eq!(record, initial, "reset after {stage:?}");
+            record.request_install().unwrap();
+            record.transition(Installing).unwrap();
+            record.transition(Verifying).unwrap();
+            record.transition(Installed).unwrap();
+            assert_eq!(record.installed_version(), Some("3"));
+            assert_eq!(record.update_version(), None);
+        }
+    }
+
+    #[test]
     fn does_not_install_manifest_without_an_integrity_digest() {
         let mut qwen =
             ModelManifest::parse_json(include_str!("../tests/fixtures/qwen3-4b.json").as_bytes())
