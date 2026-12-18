@@ -1,4 +1,4 @@
-//! Host tests for IFS, ROUNDUP and ROUNDDOWN (Nagi 0.2 spec 58.6
+//! Host tests for IFS, ROUND, ROUNDUP and ROUNDDOWN (Nagi 0.2 spec 58.6
 //! "IF/IFS/AND/OR/NOT", "ROUND variants"; 58.7 structured errors).
 use super::{eval, fixture, key, value};
 use nagi_sheets_core::*;
@@ -184,6 +184,50 @@ fn ifs_incremental_recalculation_tracks_all_branch_refs() {
     let reloaded = Workbook::load(w.snapshot()).unwrap();
     for cell in ["B1", "C1", "D1"] {
         assert_eq!(value(&reloaded, a, cell), value(&w, a, cell), "{cell}");
+    }
+}
+
+#[test]
+fn round_handles_ties_and_both_scaling_overflows_across_edits() {
+    let (mut w, sheet, _) = fixture();
+    let [input, digits, rounded, handled] = ["A1", "B1", "C1", "D1"].map(|a| key(sheet, a));
+    w.set_formula(rounded, "=ROUND(A1,B1)").unwrap();
+    w.set_formula(handled, "=IFERROR(C1,99)").unwrap();
+
+    let numeric_error = Err(CellError::NumericError);
+    for (number, places, expected) in [
+        (1.25, 1., Ok(1.3)),
+        (-1.25, 1., Ok(-1.3)),
+        (125., -1., Ok(130.)),
+        (-125., -1., Ok(-130.)),
+        (1., 308., Ok(1.)),
+        (1., 309., numeric_error),
+        (1., -308., Ok(0.)),
+        (1., -309., numeric_error),
+        (1., 0.5, numeric_error),
+        // The input is finite, but scaling up before rounding overflows.
+        (1e308, 1., numeric_error),
+        // For negative places it is the multiplication after rounding that overflows.
+        (1.7e308, -308., numeric_error),
+        (-2.5, 0., Ok(-3.)),
+    ] {
+        let event = w
+            .set_values(vec![
+                (input, CellInput::Value(num(number))),
+                (digits, CellInput::Value(num(places))),
+            ])
+            .unwrap();
+        assert_eq!(event.recalculation.evaluated, [rounded, handled]);
+        assert_eq!(
+            value(&w, sheet, "C1"),
+            expected.map_or_else(err, num),
+            "ROUND({number:e}, {places})"
+        );
+        assert_eq!(value(&w, sheet, "D1"), num(expected.unwrap_or(99.)));
+        match expected {
+            Ok(_) => assert!(event.is_successful()),
+            Err(error) => assert_eq!(event.recalculation.errors, [(rounded, error)]),
+        }
     }
 }
 
