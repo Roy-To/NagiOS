@@ -1343,6 +1343,55 @@ fn recovery_retry_rechecks_current_profile_after_cas_conflict() {
     assert!(matches!(started.try_recv(), Err(mpsc::TryRecvError::Empty)));
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CallbackStartError {
+    WorkerExited,
+    TimedOut,
+    Disconnected,
+}
+
+fn wait_for_recovery_callback(
+    started: &mpsc::Receiver<CallbackHandle>,
+    worker: &thread::JoinHandle<Result<DispatchResult, SchedulerError>>,
+) -> Result<CallbackHandle, CallbackStartError> {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match started.recv_timeout(remaining.min(Duration::from_millis(10))) {
+            Ok(callback) => return Ok(callback),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(CallbackStartError::Disconnected);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if worker.is_finished() => {
+                // The worker may have sent the callback just before exiting.
+                return started
+                    .try_recv()
+                    .map_err(|_| CallbackStartError::WorkerExited);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
+                return Err(CallbackStartError::TimedOut);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+#[test]
+fn recovery_callback_wait_detects_dispatch_that_exits_before_start() {
+    let (scheduler, _, caller, id, started) = callback_harness();
+    scheduler.cancel(&caller, &id).unwrap();
+    let dispatch_scheduler = scheduler.clone();
+    let worker = thread::spawn(move || dispatch_scheduler.dispatch_one());
+
+    assert!(matches!(
+        wait_for_recovery_callback(&started, &worker),
+        Err(CallbackStartError::WorkerExited)
+    ));
+    assert_eq!(worker.join().unwrap().unwrap(), DispatchResult::Idle);
+}
+
 #[test]
 fn recovery_retry_emits_its_transition_only_after_the_store_accepts_it() {
     let (store, _, _) = ControlledStore::new();
@@ -1356,7 +1405,8 @@ fn recovery_retry_emits_its_transition_only_after_the_store_accepts_it() {
         let scheduler = scheduler.clone();
         thread::spawn(move || scheduler.dispatch_one())
     };
-    let attempt = started.recv().unwrap();
+    let attempt = wait_for_recovery_callback(&started, &worker)
+        .expect("dispatch must start the recovery callback");
     scheduler.recover_startup().unwrap();
     attempt.command.send(CallbackCommand::Finish).unwrap();
     worker.join().unwrap().unwrap();
