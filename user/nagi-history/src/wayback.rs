@@ -2701,6 +2701,69 @@ pub mod sandbox {
             }
         }
 
+        #[test]
+        fn delegated_revisions_are_filtered_by_actor_not_requester_or_viewer() {
+            use crate::activity::{AuthorityRef, IntentId};
+
+            struct ReadableBy(Actor);
+            impl RevisionAccessPolicy for ReadableBy {
+                fn can_read(&self, viewer: Actor, _: &RevisionRecord) -> bool {
+                    viewer == self.0
+                }
+            }
+
+            let mut store = RevisionStore::new();
+            let draft = |actor, n, transaction| {
+                RevisionDraft::new(
+                    ObjectId(3),
+                    None,
+                    time(1),
+                    actor,
+                    CONTEXT,
+                    SnapshotBackendRef(n),
+                )
+                .with_transaction(transaction)
+            };
+            let transaction = TransactionId(4);
+            let direct = store.append(draft(USER, 1, transaction)).unwrap();
+            let pending = draft(AGENT, 2, transaction);
+            assert_eq!(
+                store.append(pending),
+                Err(RevisionError::MissingDelegationProvenance)
+            );
+            assert_eq!(store.len(), 1);
+
+            let delegation = Provenance::Delegated {
+                requested_by: USER,
+                originating_intent: IntentId(5),
+                delegated_authority: AuthorityRef(6),
+            };
+            let delegated = store.append(pending.with_provenance(delegation)).unwrap();
+            assert_eq!(delegated, RevisionId(2));
+            // Same agent, object and timestamp, but outside the requested transaction.
+            store
+                .append(draft(AGENT, 3, TransactionId(7)).with_provenance(delegation))
+                .unwrap();
+
+            let viewer = Actor::new(ActorId(10), ActorKind::User);
+            let policy = ReadableBy(viewer);
+            let query = RevisionQuery::default().transaction(transaction);
+            let mut agents = store.query_visible(query.actor(AGENT), viewer, &policy);
+            let record = agents.next().unwrap();
+            assert_eq!(record.id(), delegated);
+            assert_eq!(record.actor(), AGENT);
+            assert_eq!(record.provenance(), delegation);
+            assert!(agents.next().is_none());
+            assert!(store
+                .query_visible(query.actor(USER), viewer, &policy)
+                .map(RevisionRecord::id)
+                .eq([direct]));
+            assert!(store
+                .query_visible(query.actor(AGENT), USER, &policy)
+                .next()
+                .is_none());
+        }
+
         fn pin_request(
             checkpoint_id: CheckpointId,
             pinned: bool,
