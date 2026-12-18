@@ -897,6 +897,96 @@ fn h10_allocator_collisions_and_object_operation_limits_are_explicit() {
     );
 }
 #[test]
+fn h10_saved_block_insertions_check_intrinsic_fields_without_a_live_section() {
+    let mut e = engine();
+    let change = ObjectId(3);
+    let limits = Limits {
+        max_objects: 10,
+        ..Limits::default()
+    };
+    let list = |count| BlockKind::List {
+        ordered: false,
+        items: vec![String::new(); count],
+    };
+    let insertion = |kind| Operation::InsertBlock {
+        section: ObjectId(2),
+        index: 0,
+        block: Block::new(ObjectId(4), kind),
+    };
+    edit(
+        &mut e,
+        Operation::Suggest {
+            id: change,
+            operations: vec![insertion(list(limits.max_objects))],
+        },
+    );
+    edit(&mut e, Operation::Reject { change });
+    edit(
+        &mut e,
+        Operation::DeleteObject {
+            object: ObjectId(2),
+        },
+    );
+    let saved = e.document();
+    assert!(saved.sections.is_empty());
+    assert!(!saved.issued_ids.contains(&4));
+    Engine::open(saved.clone(), limits).unwrap();
+
+    let bad_reference = Reference {
+        resource: ObjectId(900),
+        revision: Some(RevisionId(0)),
+        object: None,
+        label: "参照".into(),
+        locator: None,
+    };
+    for (kind, error) in [
+        (
+            BlockKind::Heading {
+                level: 0,
+                text: "題".into(),
+            },
+            Error::InvalidStructure,
+        ),
+        (
+            BlockKind::Heading {
+                level: 7,
+                text: "題".into(),
+            },
+            Error::InvalidStructure,
+        ),
+        (list(limits.max_objects + 1), Error::LimitExceeded),
+        (BlockKind::Citation(bad_reference.clone()), Error::InvalidId),
+        (
+            BlockKind::LinkedReference(bad_reference.clone()),
+            Error::InvalidId,
+        ),
+        (
+            BlockKind::Figure {
+                alt: "図".into(),
+                source: Some(bad_reference),
+            },
+            Error::InvalidId,
+        ),
+    ] {
+        let mut corrupted = saved.clone();
+        corrupted.tracked_changes[0].operations[0] = insertion(kind);
+        assert_eq!(Engine::open(corrupted, limits).err(), Some(error));
+    }
+    for (section, id) in [(0, 4), (2, u64::MAX)] {
+        let mut corrupted = saved.clone();
+        corrupted.tracked_changes[0].operations[0] = Operation::InsertBlock {
+            section: ObjectId(section),
+            index: 0,
+            block: Block::new(ObjectId(id), list(1)),
+        };
+        assert_eq!(
+            Engine::open(corrupted, limits).err(),
+            Some(Error::InvalidId)
+        );
+    }
+}
+
+#[test]
 fn h10_large_bounded_input_and_empty_structural_elements() {
     let input = "日English🌊".repeat(10000);
     let doc = import_text(Format::PlainText, &input);
