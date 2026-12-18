@@ -210,6 +210,9 @@ pub fn import(
             let mut raw = vec![];
             while i < lines.len() {
                 if let Some(text) = unordered_item(lines[i]) {
+                    if raw.len() >= limits.max_objects {
+                        return Err(Error::LimitExceeded);
+                    }
                     raw.push(text);
                     i += 1;
                 } else {
