@@ -326,6 +326,23 @@ mod tests {
     }
 
     #[test]
+    fn chunk_breaks_prefer_paragraph_then_sentence_within_the_soft_window() {
+        for (source, first) in [
+            ("abcde\nf. g hijkl", "abcde\n"),
+            ("abcd。xy z  tail", "abcd。"),
+            ("a\nbcdef ghi jkl", "a\nbcdef ghi "),
+        ] {
+            let chunks = chunk_text_with_limit(ObjectId(1), source, 12).unwrap();
+            assert_eq!(chunks[0].text, first);
+            assert_eq!(chunks[1].start_byte as usize, first.len());
+            assert_eq!(
+                chunks.iter().map(|c| c.text.as_str()).collect::<String>(),
+                source
+            );
+        }
+    }
+
+    #[test]
     fn chunking_rejects_unbounded_input_and_invalid_limits() {
         let too_long = "x".repeat(MAX_SEMANTIC_SOURCE_BYTES + 1);
         assert_eq!(
