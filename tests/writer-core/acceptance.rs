@@ -1172,6 +1172,33 @@ fn warned_lines(doc: &ImportResult) -> Vec<usize> {
     doc.warnings.iter().map(|w| w.line.unwrap()).collect()
 }
 #[test]
+fn h09_unsupported_inline_markup_keeps_escapes_only_on_its_own_paragraph_line() {
+    for literal in [
+        r"[資料](x) \*",
+        r"\# **太字**",
+        r"<tag> \_",
+        r"| a \| b |",
+        r"文 \! _note_",
+    ] {
+        let input = format!("\\# 見出し\n{literal}\n\\- 文");
+        let (doc, _, _) = md_roundtrip(&input);
+        assert_eq!(warned_lines(&doc), vec![2]);
+        assert_eq!(
+            kinds(&doc.document),
+            vec![BlockKind::Paragraph(format!("# 見出し\n{literal}\n- 文"))]
+        );
+    }
+
+    // Whitespace alone also triggers a warning. The escaped punctuation on
+    // those lines must still decode when reading Writer's own output.
+    let doc = import_text(Format::Markdown, " \\#\nA\\.  \n末尾\\\\");
+    assert_eq!(
+        kinds(&doc.document),
+        vec![BlockKind::Paragraph(" #\nA.  \n末尾\\".into())]
+    );
+}
+
+#[test]
 fn h09_ordered_list_non_one_start_is_kept_literally_not_renumbered() {
     // Regression: "9. item" used to import as List{ordered} and export "1. item".
     let (doc, text, reopened) = md_roundtrip("9. item");
