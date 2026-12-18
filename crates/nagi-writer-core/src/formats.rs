@@ -297,14 +297,18 @@ pub fn export(format: Format, document: &Document, limits: Limits) -> Result<Exp
     let mut parts = vec![];
     let mut warnings = vec![warn(WarningKind::NativeMetadata, None, None)];
     let mut previous_ordered_markdown_block = false;
-    for s in &document.sections {
+    for (index, s) in document.sections.iter().enumerate() {
+        // Both text importers build exactly one section. A title becomes
+        // body text and every subsequent section loses its boundary.
+        if index != 0 || !s.title.is_empty() {
+            warnings.push(warn(WarningKind::StructuralLoss, None, Some(s.id)));
+        }
         if !s.title.is_empty() {
             parts.push(if format == Format::Markdown {
                 escape(&s.title)
             } else {
                 s.title.clone()
             });
-            warnings.push(warn(WarningKind::StructuralLoss, None, Some(s.id)));
             previous_ordered_markdown_block = false;
         }
         for b in &s.blocks {
