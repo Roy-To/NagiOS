@@ -682,6 +682,52 @@ fn h10_unicode_byte_boundaries_and_overflow_ranges_do_not_panic() {
         Some("日本波e\u{301}")
     );
 }
+
+#[test]
+fn h10_batch_counts_both_table_replacements_even_when_only_the_last_survives() {
+    let mut fixture = engine();
+    let table = |text: &str| {
+        let mut rows = vec![vec![String::new(); 4]; 4];
+        rows[3][3] = text.into();
+        Table::new(rows).unwrap()
+    };
+    insert(&mut fixture, 3, BlockKind::Table(table("original")));
+    let before = fixture.document();
+    // Each cell costs 24 bytes plus its UTF-8 text. Both individual
+    // documents fit, so only the cumulative operation budget can reject this.
+    let limits = Limits {
+        max_bytes: 2 * 16 * 24 + "表".len(),
+        ..Limits::default()
+    };
+    let mut e = Engine::open(before.clone(), limits).unwrap();
+    let replace = |text| Operation::ReplaceTable {
+        object: ObjectId(3),
+        table: table(text),
+    };
+    let over = [replace("x"), replace("表")];
+    assert_eq!(
+        e.preview(before.revision, &over, &provenance()),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(
+        e.apply(before.revision, &over, provenance()),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(e.document(), before);
+    assert_eq!(e.history().len(), 1);
+
+    let exact = [replace(""), replace("表")];
+    let preview = e.preview(before.revision, &exact, &provenance()).unwrap();
+    let changes = e.apply(before.revision, &exact, provenance()).unwrap();
+    assert_eq!(changes.changes.len(), 2);
+    assert_eq!(e.document(), &preview.document);
+    assert_eq!(
+        e.document().block(ObjectId(3)).unwrap().kind,
+        BlockKind::Table(table("表"))
+    );
+    assert_eq!(e.history().len(), 2);
+}
+
 #[test]
 fn h10_limits_and_corrupt_native_inputs_are_rejected() {
     let e = engine();
