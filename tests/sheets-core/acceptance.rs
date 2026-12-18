@@ -333,10 +333,21 @@ fn untrusted_formula_and_range_bounds() {
         Err(CellError::LimitExceeded)
     );
     let (mut w, a, _) = fixture();
-    assert_eq!(
-        w.set_formula(key(a, "A1"), "=SUM(B1:B100000,B1:B100000)"),
-        Err(CellError::LimitExceeded)
-    );
+    // Go one visit over the limit with overlapping ranges. Put the large
+    // range last so rejection needs only one distinct dependency up front.
+    for formula in [
+        format!("=SUM(B1:B1,B1:B{MAX_RANGE_CELLS})"),
+        format!("=SUM(B1:B1,B1:B1,B1:B{})", MAX_RANGE_CELLS - 1),
+    ] {
+        assert!(parse_formula(&formula).is_ok(), "{formula}");
+        assert_eq!(
+            w.set_formula(key(a, "A1"), &formula),
+            Err(CellError::LimitExceeded),
+            "{formula}"
+        );
+        assert!(w.cell(key(a, "A1")).is_none());
+        assert_eq!(w.dependency_edge_count(), 0);
+    }
     assert_eq!(
         w.get_range(
             a,
