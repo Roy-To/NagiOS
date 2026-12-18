@@ -1536,6 +1536,48 @@ fn h09_mixed_ordered_unordered_runs_keep_every_number() {
     assert_eq!(text, "1. a\n\n- b\n\n2\\. c\n\n- d\n\n1. e\n2. f");
 }
 #[test]
+fn h08_escaped_trailing_backslashes_roundtrip_without_becoming_hard_breaks() {
+    for count in 1..=6 {
+        let text = format!("記号*{}", "\\".repeat(count));
+        let mut e = engine();
+        for (i, kind) in [
+            BlockKind::Heading {
+                level: 2,
+                text: text.clone(),
+            },
+            BlockKind::Quote(text.clone()),
+            BlockKind::List {
+                ordered: true,
+                items: vec![text.clone()],
+            },
+            BlockKind::List {
+                ordered: false,
+                items: vec![text.clone()],
+            },
+            BlockKind::Paragraph(text),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            insert(&mut e, i as u64 + 3, kind);
+        }
+        let out = export(Format::Markdown, e.document(), Limits::default()).unwrap();
+        let read = import_text(Format::Markdown, &out.text);
+        assert_eq!(kinds(&read.document), kinds(e.document()), "{count}");
+        assert!(read.warnings.is_empty());
+
+        // An unpaired final backslash can still mean a hard line break.
+        let literal = format!("行末{}", "\\".repeat(2 * count - 1));
+        let read = import_text(Format::Markdown, &format!("> {literal}\n> 次"));
+        assert_eq!(warned_lines(&read), vec![1]);
+        assert_eq!(
+            kinds(&read.document),
+            vec![BlockKind::Quote(format!("{literal}\n次"))]
+        );
+    }
+}
+
+#[test]
 fn h08_escaped_list_markers_are_text_not_lists() {
     let (doc, text, _) = md_roundtrip("9\\. not a list");
     assert!(doc.warnings.is_empty());

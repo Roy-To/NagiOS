@@ -73,11 +73,13 @@ fn unsupported(line: &str) -> bool {
             return true;
         }
     }
-    line.starts_with(' ')
+    // Only an unpaired backslash at the end can mark a hard line break.
+    // A pair represents the literal backslash emitted by escape().
+    escaped
+        || line.starts_with(' ')
         || line.starts_with('\t')
         || matches!(line, "---" | "===" | "***")
         || line.ends_with("  ")
-        || line.ends_with('\\')
 }
 fn unescape(text: &str) -> String {
     let mut result = String::new();
