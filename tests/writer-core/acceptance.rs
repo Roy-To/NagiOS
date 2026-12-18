@@ -1164,6 +1164,15 @@ fn md_roundtrip(input: &str) -> (ImportResult, String, ImportResult) {
     assert!(reopened.warnings.is_empty(), "{:?}", reopened.warnings);
     (imported, output.text, reopened)
 }
+#[track_caller]
+fn assert_literal_ordered_run(doc: &ImportResult, input: &str, lines: &[usize]) {
+    assert_eq!(
+        kinds(&doc.document),
+        vec![BlockKind::Paragraph(input.into())],
+        "{input:?}"
+    );
+    assert_eq!(warned_lines(doc), lines, "{input:?}");
+}
 fn warned_lines(doc: &ImportResult) -> Vec<usize> {
     assert!(doc
         .warnings
@@ -1175,46 +1184,27 @@ fn warned_lines(doc: &ImportResult) -> Vec<usize> {
 fn h09_ordered_list_non_one_start_is_kept_literally_not_renumbered() {
     // Regression: "9. item" used to import as List{ordered} and export "1. item".
     let (doc, text, reopened) = md_roundtrip("9. item");
-    assert_eq!(
-        kinds(&doc.document),
-        vec![BlockKind::Paragraph("9. item".into())]
-    );
-    assert_eq!(warned_lines(&doc), vec![1]);
+    assert_literal_ordered_run(&doc, "9. item", &[1]);
     assert_eq!(text, "9\\. item");
     assert_ne!(text, "1. item");
     assert_eq!(
         kinds(&reopened.document),
         vec![BlockKind::Paragraph("9. item".into())]
     );
-    for input in ["0. zero", "01. leading zero", "2. b\n3. c"] {
+    for (input, lines) in [
+        ("0. zero", &[1][..]),
+        ("01. leading zero", &[1]),
+        ("2. b\n3. c", &[1, 2]),
+    ] {
         let doc = import_text(Format::Markdown, input);
-        assert_eq!(
-            kinds(&doc.document),
-            vec![BlockKind::Paragraph(input.into())]
-        );
-        assert_eq!(
-            warned_lines(&doc),
-            (1..=input.lines().count()).collect::<Vec<_>>()
-        );
+        assert_literal_ordered_run(&doc, input, lines);
     }
 }
 #[test]
 fn h09_ordered_list_gaps_and_resumed_numbering_are_not_lost() {
-    let (doc, text, _) = md_roundtrip(
-        "1. a
-2. b
-4. c",
-    );
-    assert_eq!(
-        kinds(&doc.document),
-        vec![BlockKind::Paragraph(
-            "1. a
-2. b
-4. c"
-                .into()
-        )]
-    );
-    assert_eq!(warned_lines(&doc), vec![1, 2, 3]);
+    let input = "1. a\n2. b\n4. c";
+    let (doc, text, _) = md_roundtrip(input);
+    assert_literal_ordered_run(&doc, input, &[1, 2, 3]);
     assert!(text.contains(r"4\. c"));
 
     // CommonMark keeps same-type items together across blank lines. The flat
@@ -1301,11 +1291,7 @@ fn h10_digit_strings_beyond_commonmark_marker_width_stay_literal_without_overflo
 fn h09_repeated_number_after_blank_is_not_a_restart() {
     let input = "1. a\n\n1. b";
     let imported = import_text(Format::Markdown, input);
-    assert_eq!(
-        kinds(&imported.document),
-        vec![BlockKind::Paragraph(input.into())]
-    );
-    assert_eq!(warned_lines(&imported), vec![1, 3]);
+    assert_literal_ordered_run(&imported, input, &[1, 3]);
 
     let output = export(Format::Markdown, &imported.document, Limits::default()).unwrap();
     let expected = [r"1\. a", r"1\. b"].join("\n\n");
@@ -1357,11 +1343,7 @@ fn h09_restart_after_a_real_block_boundary_starts_a_new_list() {
 fn h09_nested_ordered_content_is_preserved_as_one_literal_run() {
     let input = "1. parent\n  - child\n2. sibling";
     let imported = import_text(Format::Markdown, input);
-    assert_eq!(
-        kinds(&imported.document),
-        vec![BlockKind::Paragraph(input.into())]
-    );
-    assert_eq!(warned_lines(&imported), vec![1, 2, 3]);
+    assert_literal_ordered_run(&imported, input, &[1, 2, 3]);
 
     let output = export(Format::Markdown, &imported.document, Limits::default()).unwrap();
     let reopened = import_text(Format::Markdown, &output.text);
@@ -1374,11 +1356,7 @@ fn h09_multiline_ordered_item_is_not_split_into_false_blocks() {
 continued text
 2. second";
     let (doc, _, _) = md_roundtrip(input);
-    assert_eq!(
-        kinds(&doc.document),
-        vec![BlockKind::Paragraph(input.into())]
-    );
-    assert_eq!(warned_lines(&doc), vec![1, 2, 3]);
+    assert_literal_ordered_run(&doc, input, &[1, 2, 3]);
 }
 
 #[test]
@@ -1386,11 +1364,7 @@ fn h09_alternate_ordered_delimiter_is_preserved_with_line_warnings() {
     let input = "1) first
 2) second";
     let (doc, _, _) = md_roundtrip(input);
-    assert_eq!(
-        kinds(&doc.document),
-        vec![BlockKind::Paragraph(input.into())]
-    );
-    assert_eq!(warned_lines(&doc), vec![1, 2]);
+    assert_literal_ordered_run(&doc, input, &[1, 2]);
 }
 
 #[test]
