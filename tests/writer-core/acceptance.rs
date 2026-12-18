@@ -178,26 +178,56 @@ fn h03_duplicates_tombstones_and_parent_cycles_are_rejected_atomically() {
     let mut e = engine();
     paragraph(&mut e, 3, "a");
     let before = e.document().clone();
-    for op in [
-        Operation::MoveObject {
-            object: ObjectId(2),
-            section: Some(ObjectId(2)),
-            index: 0,
-        },
-        Operation::InsertBlock {
-            section: ObjectId(3),
-            index: 0,
-            block: Block::new(ObjectId(4), BlockKind::Paragraph("x".into())),
-        },
-        Operation::InsertSection {
-            id: ObjectId(3),
-            index: 0,
-            title: "dup".into(),
-        },
+    let history = e.history().to_vec();
+    let prefix = Operation::InsertSection {
+        id: ObjectId(5),
+        index: 1,
+        title: "second".into(),
+    };
+    for (op, expected) in [
+        (
+            Operation::MoveObject {
+                object: ObjectId(2),
+                section: Some(ObjectId(2)),
+                index: 0,
+            },
+            Error::InvalidParent,
+        ),
+        (
+            Operation::InsertBlock {
+                section: ObjectId(3),
+                index: 0,
+                block: Block::new(ObjectId(4), BlockKind::Paragraph("x".into())),
+            },
+            Error::InvalidParent,
+        ),
+        (
+            Operation::InsertSection {
+                id: ObjectId(3),
+                index: 0,
+                title: "dup".into(),
+            },
+            Error::DuplicateId(ObjectId(3)),
+        ),
     ] {
-        assert!(e.apply(before.revision, &[op], provenance()).is_err());
-        assert_eq!(e.document(), &before);
+        let batch = [prefix.clone(), op];
+        for ops in [&batch[1..], &batch[..]] {
+            assert_eq!(
+                e.preview(before.revision, ops, &provenance()).unwrap_err(),
+                expected
+            );
+            assert_eq!(
+                e.apply(before.revision, ops, provenance()).unwrap_err(),
+                expected
+            );
+            assert_eq!(e.document(), &before);
+            assert_eq!(e.history(), history);
+        }
     }
+    // A rejected batch must not reserve the valid prefix's ID.
+    edit(&mut e, prefix);
+    assert_eq!(e.document().sections[1].id, ObjectId(5));
+    assert_eq!(e.history().len(), history.len() + 1);
     edit(
         &mut e,
         Operation::DeleteObject {
