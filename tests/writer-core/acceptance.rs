@@ -1251,7 +1251,7 @@ fn h09_ordered_list_gaps_and_resumed_numbering_are_not_lost() {
 
 #[test]
 fn h08_canonical_ordered_lists_still_roundtrip_exactly() {
-    let input = (1..=12)
+    let input = (1..=1000)
         .map(|n| format!("{n}. item {n}"))
         .collect::<Vec<_>>()
         .join("\n");
@@ -1261,13 +1261,23 @@ fn h08_canonical_ordered_lists_still_roundtrip_exactly() {
         kinds(&doc.document),
         vec![BlockKind::List {
             ordered: true,
-            items: (1..=12).map(|n| format!("item {n}")).collect(),
+            items: (1..=1000).map(|n| format!("item {n}")).collect(),
         }]
     );
     assert_eq!(text, input);
     // Inline-unsupported items in a canonical list keep exact line numbers.
     let doc = import_text(Format::Markdown, "intro\n\n1. a\n2. **b**");
     assert_eq!(warned_lines(&doc), vec![4]);
+}
+#[test]
+fn h09_ordered_list_keeps_late_noncanonical_markers_after_width_change() {
+    let prefix = (1..=99).map(|n| format!("{n}. 項目\n")).collect::<String>();
+    for marker in ["0100.", "000000100.", "999999999.", "100)"] {
+        let input = format!("{prefix}{marker} 百\n101. 次");
+        let doc = import_text(Format::Markdown, &input);
+        assert_eq!(kinds(&doc.document), vec![BlockKind::Paragraph(input)]);
+        assert_eq!(warned_lines(&doc), (1..=101).collect::<Vec<_>>());
+    }
 }
 #[test]
 fn h10_digit_strings_beyond_commonmark_marker_width_stay_literal_without_overflow() {
