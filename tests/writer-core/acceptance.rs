@@ -174,6 +174,97 @@ fn h03_ids_stay_stable_across_changes_and_native_reopen() {
     assert_eq!(snapshot.id, DocumentId(ObjectId(1)));
 }
 #[test]
+fn h03_accepted_section_deletion_keeps_child_ids_reserved_after_reopen() {
+    let mut e = engine();
+    paragraph(&mut e, 3, "move");
+    paragraph(&mut e, 4, "delete");
+    paragraph(&mut e, 5, "unreferenced");
+    edit(
+        &mut e,
+        Operation::InsertSection {
+            id: ObjectId(6),
+            index: 1,
+            title: "destination".into(),
+        },
+    );
+    for (id, object) in [(7, 3), (8, 4)] {
+        edit(
+            &mut e,
+            Operation::AddComment {
+                id: ObjectId(id),
+                object: ObjectId(object),
+                message: message("確認"),
+            },
+        );
+    }
+    let change = ObjectId(9);
+    edit(
+        &mut e,
+        Operation::Suggest {
+            id: change,
+            operations: vec![
+                Operation::MoveObject {
+                    object: ObjectId(3),
+                    section: Some(ObjectId(6)),
+                    index: 0,
+                },
+                Operation::DeleteObject {
+                    object: ObjectId(2),
+                },
+            ],
+        },
+    );
+    let pending = e.document().clone();
+    edit(&mut e, Operation::Accept { change });
+    let saved = e.document();
+    assert_eq!(saved.issued_ids, pending.issued_ids);
+    assert_eq!(saved.comments, pending.comments);
+    assert_eq!(saved.sections.len(), 1);
+    assert_eq!(saved.sections[0].id, ObjectId(6));
+    assert_eq!(
+        saved.sections[0].blocks,
+        vec![pending.sections[0].blocks[0].clone()]
+    );
+    assert!(saved.block(saved.comments[0].object).is_some());
+    assert!(saved.block(saved.comments[1].object).is_none());
+
+    let limits = Limits {
+        max_objects: saved.issued_ids.len(),
+        ..Limits::default()
+    };
+    let mut reopened = Engine::open(saved.clone(), limits).unwrap();
+    let insert = |id| Operation::InsertBlock {
+        section: ObjectId(6),
+        index: 1,
+        block: Block::new(ObjectId(id), BlockKind::Paragraph("new".into())),
+    };
+    // Even the deleted child without a comment or an explicit operation
+    // of its own stays reserved. A fresh ID needs additional capacity.
+    for id in [2, 4, 5] {
+        assert_eq!(
+            reopened.apply(saved.revision, &[insert(id)], provenance()),
+            Err(Error::DuplicateId(ObjectId(id)))
+        );
+    }
+    assert_eq!(
+        reopened.apply(saved.revision, &[insert(10)], provenance()),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(reopened.document(), saved);
+    assert_eq!(reopened.history().len(), 1);
+    edit(
+        &mut reopened,
+        Operation::Reply {
+            comment: ObjectId(8),
+            message: message("削除後"),
+        },
+    );
+    assert_eq!(reopened.document().comments[1].object, ObjectId(4));
+    assert_eq!(reopened.document().comments[1].messages.len(), 2);
+    assert_eq!(reopened.document().issued_ids, pending.issued_ids);
+}
+
+#[test]
 fn h03_duplicates_tombstones_and_parent_cycles_are_rejected_atomically() {
     let mut e = engine();
     paragraph(&mut e, 3, "a");
