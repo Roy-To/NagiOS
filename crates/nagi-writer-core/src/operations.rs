@@ -259,6 +259,19 @@ fn position(document: &Document, id: ObjectId) -> Result<(usize, usize), Error> 
         })
         .ok_or(Error::MissingObject(id))
 }
+// The destination is the final index, including when moving forward.
+// Only move the affected span, not the whole suffix twice.
+fn move_within<T>(items: &mut [T], from: usize, to: usize) -> Result<(), Error> {
+    if to >= items.len() {
+        return Err(Error::InvalidIndex);
+    }
+    if from < to {
+        items[from..=to].rotate_left(1);
+    } else if from > to {
+        items[to..=from].rotate_right(1);
+    }
+    Ok(())
+}
 fn comment_mut(document: &mut Document, id: ObjectId) -> Result<&mut Comment, Error> {
     document
         .comments
@@ -356,23 +369,21 @@ fn apply(
                 if section.is_some() {
                     return Err(Error::InvalidParent);
                 }
-                if *index >= document.sections.len() {
-                    return Err(Error::InvalidIndex);
-                }
-                let s = document.sections.remove(source);
-                document.sections.insert(*index, s);
+                move_within(&mut document.sections, source, *index)?;
             } else {
                 let (source, b) = position(document, *object)?;
                 let target = section
                     .and_then(|id| document.sections.iter().position(|s| s.id == id))
                     .ok_or(Error::InvalidParent)?;
-                let target_len =
-                    document.sections[target].blocks.len() - usize::from(source == target);
-                if *index > target_len {
-                    return Err(Error::InvalidIndex);
+                if source == target {
+                    move_within(&mut document.sections[source].blocks, b, *index)?;
+                } else {
+                    if *index > document.sections[target].blocks.len() {
+                        return Err(Error::InvalidIndex);
+                    }
+                    let block = document.sections[source].blocks.remove(b);
+                    document.sections[target].blocks.insert(*index, block);
                 }
-                let block = document.sections[source].blocks.remove(b);
-                document.sections[target].blocks.insert(*index, block);
             }
             (ChangeKind::Move, Some(*object))
         }

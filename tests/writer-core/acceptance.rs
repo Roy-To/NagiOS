@@ -99,6 +99,69 @@ fn h01_create_insert_move_delete_and_read_without_ai() {
     );
 }
 #[test]
+fn h01_move_indexes_match_removal_then_insertion_for_sections_and_blocks() {
+    let mut e = engine();
+    for index in 1..4 {
+        edit(
+            &mut e,
+            Operation::InsertSection {
+                id: ObjectId(2 + index as u64),
+                index,
+                title: format!("節{index}"),
+            },
+        );
+    }
+    for id in 6..10 {
+        paragraph(&mut e, id, &format!("段落{id}"));
+    }
+    let original = e.document();
+    let check = |object, section, index, expected: Option<Vec<Section>>| {
+        let op = Operation::MoveObject {
+            object,
+            section,
+            index,
+        };
+        let result = e.preview(original.revision, std::slice::from_ref(&op), &provenance());
+        if let Some(sections) = expected {
+            let revision = result.unwrap();
+            assert_eq!(revision.document.sections, sections);
+            assert_eq!(revision.document.issued_ids, original.issued_ids);
+            let changes = revision.changes.unwrap().changes;
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].kind, ChangeKind::Move);
+            assert_eq!(changes[0].operation, op);
+        } else {
+            assert_eq!(result, Err(Error::InvalidIndex));
+        }
+    };
+    for from in 0..4 {
+        for to in 0..4 {
+            let mut sections = original.sections.clone();
+            let section = sections.remove(from);
+            let id = section.id;
+            sections.insert(to, section);
+            check(id, None, to, Some(sections));
+
+            let mut sections = original.sections.clone();
+            let block = sections[0].blocks.remove(from);
+            let id = block.id;
+            sections[0].blocks.insert(to, block);
+            check(id, Some(ObjectId(2)), to, Some(sections));
+        }
+    }
+    for to in [4, usize::MAX] {
+        check(ObjectId(2), None, to, None);
+        check(ObjectId(6), Some(ObjectId(2)), to, None);
+    }
+    // A different section can append at its current length.
+    let mut sections = original.sections.clone();
+    let block = sections[0].blocks.remove(2);
+    sections[1].blocks.push(block);
+    check(ObjectId(8), Some(ObjectId(3)), 0, Some(sections));
+    check(ObjectId(8), Some(ObjectId(3)), 1, None);
+}
+
+#[test]
 fn h02_all_block_types_are_retained() {
     let mut e = engine();
     let reference = Reference {
