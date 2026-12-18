@@ -164,6 +164,15 @@ impl Engine {
         operations: &[Operation],
         provenance: &Provenance,
     ) -> Result<Revision, Error> {
+        self.preview_inner(expected, operations, provenance, true)
+    }
+    fn preview_inner(
+        &self,
+        expected: RevisionId,
+        operations: &[Operation],
+        provenance: &Provenance,
+        record_changes: bool,
+    ) -> Result<Revision, Error> {
         let current = self.document();
         if expected != current.revision {
             return Err(Error::Conflict {
@@ -192,7 +201,7 @@ impl Engine {
         let next = RevisionId(expected.0.checked_add(1).ok_or(Error::LimitExceeded)?);
         valid_revision(next)?;
         let mut document = current.clone();
-        let mut changes = vec![];
+        let mut changes = record_changes.then(Vec::new);
         for op in operations {
             apply(
                 &mut document,
@@ -200,14 +209,14 @@ impl Engine {
                 provenance,
                 next,
                 self.limits,
-                &mut changes,
+                changes.as_mut(),
             )?;
             document.validate(self.limits)?;
         }
         document.revision = next;
         Ok(Revision {
             document,
-            changes: Some(ChangeSet {
+            changes: changes.map(|changes| ChangeSet {
                 document: current.id,
                 from: expected,
                 to: next,
@@ -242,7 +251,11 @@ impl Engine {
         if t.status != ReviewStatus::Pending {
             return Err(Error::InvalidReview);
         }
-        Ok(self.preview(t.base, &t.operations, &t.provenance)?.document)
+        // Only the candidate document escapes. Avoid cloning the full proposal
+        // into a second, immediately discarded change set.
+        Ok(self
+            .preview_inner(t.base, &t.operations, &t.provenance, false)?
+            .document)
     }
 }
 fn position(document: &Document, id: ObjectId) -> Result<(usize, usize), Error> {
@@ -272,9 +285,13 @@ fn apply(
     provenance: &Provenance,
     next: RevisionId,
     limits: Limits,
-    changes: &mut Vec<Change>,
+    mut changes: Option<&mut Vec<Change>>,
 ) -> Result<(), Error> {
-    if op.payload_bytes() > limits.max_bytes || changes.len() >= limits.max_operations {
+    if op.payload_bytes() > limits.max_bytes
+        || changes
+            .as_ref()
+            .is_some_and(|c| c.len() >= limits.max_operations)
+    {
         return Err(Error::LimitExceeded);
     }
     let (kind, object) = match op {
@@ -442,16 +459,8 @@ fn apply(
             validate_payload_budget(operations, limits)?;
             let mut trial = document.clone();
             trial.issue(*id)?;
-            let mut trial_changes = vec![];
             for operation in operations {
-                apply(
-                    &mut trial,
-                    operation,
-                    provenance,
-                    next,
-                    limits,
-                    &mut trial_changes,
-                )?;
+                apply(&mut trial, operation, provenance, next, limits, None)?;
                 trial.validate(limits)?;
             }
             document.issue(*id)?;
@@ -482,7 +491,14 @@ fn apply(
                     });
                 }
                 for operation in &t.operations {
-                    apply(document, operation, &t.provenance, next, limits, changes)?;
+                    apply(
+                        document,
+                        operation,
+                        &t.provenance,
+                        next,
+                        limits,
+                        changes.as_deref_mut(),
+                    )?;
                     document.validate(limits)?;
                 }
                 document.tracked_changes[index].status = ReviewStatus::Accepted;
@@ -492,11 +508,13 @@ fn apply(
             (ChangeKind::Review, Some(*change))
         }
     };
-    changes.push(Change {
-        kind,
-        object,
-        operation: op.clone(),
-    });
+    if let Some(changes) = changes {
+        changes.push(Change {
+            kind,
+            object,
+            operation: op.clone(),
+        });
+    }
     Ok(())
 }
 
