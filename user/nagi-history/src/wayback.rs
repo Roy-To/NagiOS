@@ -2717,6 +2717,78 @@ pub mod sandbox {
             )
         }
 
+        #[test]
+        fn fully_pinned_store_blocks_recovery_but_still_allows_restore_as_copy() {
+            let object = ObjectId(9);
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            sandbox
+                .register_object(object, RevisionId(1), b"saved")
+                .unwrap();
+            let saved = CheckpointObject::new(object, RevisionId(1));
+            // Share one real snapshot so only the checkpoint store reaches capacity.
+            let snapshot = sandbox
+                .capture(CheckpointScope::Workspace, &[saved])
+                .unwrap();
+            let draft = CheckpointDraft::new(
+                time(1),
+                USER,
+                CONTEXT,
+                CheckpointScope::Workspace,
+                CheckpointOrigin::User,
+                CheckpointReason::UserRequested,
+                snapshot,
+            )
+            .with_object(saved)
+            .unwrap();
+            let mut store = CheckpointStore::new();
+            let mut setup = ActivityLedger::new();
+            let ids: [_; MAX_CHECKPOINTS] = core::array::from_fn(|_| {
+                let id = store.create(draft, &mut setup).unwrap().0;
+                store
+                    .set_pinned(pin_request(id, true, 2), &AllowCheckpointPin, &mut setup)
+                    .unwrap();
+                id
+            });
+            sandbox
+                .update_object(object, RevisionId(2), b"live")
+                .unwrap();
+
+            // Creation and pin events fill the setup ledger. Give both plans ample space.
+            let mut activity = ActivityLedger::new();
+            let mut restore = |mode| {
+                let plan = build_plan(
+                    store.get(ids[0]).unwrap(),
+                    &mut activity,
+                    mode,
+                    &[object],
+                    &[CurrentObjectRevision::new(object, RevisionId(2))],
+                );
+                execute_restore(
+                    plan.confirm(USER, true).unwrap(),
+                    time(13),
+                    &AllowRestore,
+                    &mut store,
+                    &mut sandbox,
+                    &mut activity,
+                )
+                .unwrap()
+            };
+            let blocked = restore(RestoreMode::InPlace);
+            assert_eq!(blocked.result(), EventResult::Failed(FailureCode::Capacity));
+            assert!(!blocked.backend_executed());
+            assert_eq!(blocked.recovery_checkpoint(), None);
+
+            let copied = restore(RestoreMode::AsCopy);
+            assert_eq!(copied.result(), EventResult::Succeeded);
+            assert_eq!(copied.recovery_checkpoint(), None);
+            let copy = copied.created_objects().next().unwrap();
+            assert_eq!(sandbox.object_count(), 2);
+            assert_eq!(sandbox.object_bytes(copy), Some(b"saved".as_slice()));
+            assert_eq!(sandbox.object_bytes(object), Some(b"live".as_slice()));
+            assert_eq!(sandbox.current_revision(object), Some(RevisionId(2)));
+            assert!(ids.iter().all(|id| store.get(*id).unwrap().is_pinned()));
+        }
+
         fn add_checkpoint(
             sandbox: &mut InMemoryRestoreSandbox,
             store: &mut CheckpointStore,
