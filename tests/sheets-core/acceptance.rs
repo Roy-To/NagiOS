@@ -504,6 +504,84 @@ fn incremental_matches_rebuilt_graph_for_many_edits() {
     }
 }
 #[test]
+fn cross_sheet_batch_transitions_match_reload_and_future_edits_in_both_orders() {
+    use CellInput::{Formula, Value};
+    use CellValue::{Empty, Error, Number};
+
+    let (mut base, a, b) = fixture();
+    let left = key(a, "A1");
+    let right = key(b, "A1");
+    let total = key(a, "B1");
+    base.set_formula(total, "=SUM(A1,'日本語 集計'!A1)")
+        .unwrap();
+    let from_left = Formula("=Sheet1!A1+1".into());
+    let from_right = Formula("='日本語 集計'!A1*2".into());
+    let states = [
+        (Value(Number(3.)), from_left.clone(), Number(7.)),
+        (from_right.clone(), Value(Number(4.)), Number(12.)),
+        (Value(Empty), from_left.clone(), Number(1.)),
+        (
+            from_right.clone(),
+            Value(Error(CellError::DivByZero)),
+            Error(CellError::DivByZero),
+        ),
+        (Value(Empty), Value(Empty), Number(0.)),
+        (from_right, from_left, Error(CellError::CircularReference)),
+    ];
+    let batch =
+        |(l, r, _): &(CellInput, CellInput, CellValue)| vec![(left, l.clone()), (right, r.clone())];
+
+    for start in &states {
+        let mut before = base.clone();
+        before.set_values(batch(start)).unwrap();
+        for end @ (_, _, expected_total) in &states {
+            let mut forward = before.clone();
+            let mut reverse = before.clone();
+            let mut edits = batch(end);
+            let event = forward.set_values(edits.clone()).unwrap();
+            edits.reverse();
+            assert_eq!(
+                reverse.set_values(edits).unwrap(),
+                event,
+                "{start:?} -> {end:?}"
+            );
+            assert_eq!(event.changed, [left, right]);
+            assert_eq!(
+                forward.get_cell(total),
+                Ok(expected_total),
+                "{start:?} -> {end:?}"
+            );
+
+            let rebuilt = Workbook::load(forward.snapshot()).unwrap();
+            for book in [&forward, &reverse] {
+                assert_eq!(
+                    book.dependency_edge_count(),
+                    rebuilt.dependency_edge_count()
+                );
+                assert_eq!(book.populated_cell_count(), rebuilt.populated_cell_count());
+                for cell in [left, right, total] {
+                    assert_eq!(book.get_cell(cell), rebuilt.get_cell(cell));
+                    assert!(book.dependencies(cell).eq(rebuilt.dependencies(cell)));
+                }
+                // Changing each endpoint separately also checks the reverse edges.
+                for cell in [left, right] {
+                    let mut edited = book.clone();
+                    let mut reference = rebuilt.clone();
+                    assert_eq!(
+                        edited.set_value(cell, Number(7.)).unwrap(),
+                        reference.set_value(cell, Number(7.)).unwrap(),
+                        "{start:?} -> {end:?}, edit {cell:?}"
+                    );
+                    for target in [left, right, total] {
+                        assert_eq!(edited.get_cell(target), reference.get_cell(target));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn parser_malformed_corpus_on_small_stack() {
     std::thread::Builder::new()
         .stack_size(512 * 1024)
