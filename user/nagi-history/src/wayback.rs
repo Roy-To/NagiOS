@@ -2672,6 +2672,69 @@ pub mod sandbox {
             Timestamp::new(seconds, 0).unwrap()
         }
 
+        #[test]
+        fn binary_snapshot_preserves_the_last_byte_and_rejects_oversized_writes() {
+            let object = ObjectId(5);
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            let oversized = [0x55; MAX_SNAPSHOT_BYTES + 1];
+            assert_eq!(
+                sandbox.register_object(object, RevisionId(1), &oversized),
+                Err(SnapshotError::SnapshotTooLarge)
+            );
+            assert_eq!(sandbox.object_count(), 0);
+
+            // Include embedded zeroes and non-UTF-8 bytes. Only the final byte changes.
+            let saved: [u8; MAX_SNAPSHOT_BYTES] = core::array::from_fn(|i| i as u8);
+            sandbox
+                .register_object(object, RevisionId(1), &saved)
+                .unwrap();
+            let mut store = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let id = add_checkpoint(&mut sandbox, &mut store, &mut activity, &[object], false, 1);
+            let mut live = saved;
+            live[MAX_SNAPSHOT_BYTES - 1] ^= 1;
+            sandbox.update_object(object, RevisionId(2), &live).unwrap();
+            assert_eq!(
+                sandbox.update_object(object, RevisionId(3), &oversized),
+                Err(SnapshotError::SnapshotTooLarge)
+            );
+            assert_eq!(sandbox.current_revision(object), Some(RevisionId(2)));
+            assert_eq!(sandbox.object_bytes(object), Some(live.as_slice()));
+
+            let checkpoint = store.get(id).unwrap();
+            assert_eq!(
+                sandbox.compare(
+                    checkpoint.backend_ref(),
+                    object,
+                    Some(RevisionId(2)),
+                    RevisionId(1)
+                ),
+                Ok(DiffSummary::Changed {
+                    current_bytes: MAX_SNAPSHOT_BYTES as u32,
+                    target_bytes: MAX_SNAPSHOT_BYTES as u32,
+                })
+            );
+            let plan = build_plan(
+                checkpoint,
+                &mut activity,
+                RestoreMode::InPlace,
+                &[object],
+                &[CurrentObjectRevision::new(object, RevisionId(2))],
+            );
+            let outcome = execute_restore(
+                plan.confirm(USER, true).unwrap(),
+                time(13),
+                &AllowRestore,
+                &mut store,
+                &mut sandbox,
+                &mut activity,
+            )
+            .unwrap();
+            assert_eq!(outcome.result(), EventResult::Succeeded);
+            assert_eq!(sandbox.object_bytes(object), Some(saved.as_slice()));
+            assert_eq!(sandbox.current_revision(object), Some(RevisionId(1)));
+        }
+
         struct AllowRestore;
 
         impl RestorePolicy for AllowRestore {
