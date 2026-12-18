@@ -191,6 +191,17 @@ impl Engine {
         validate_payload_budget(operations, self.limits)?;
         let next = RevisionId(expected.0.checked_add(1).ok_or(Error::LimitExceeded)?);
         valid_revision(next)?;
+        // Suggest owns a separate batch. Validate its shape before inspecting
+        // payloads so nested reviews never reach the trial or snapshot clone.
+        if let [Operation::Suggest { operations, .. }] = operations {
+            if operations.is_empty()
+                || operations.len() > self.limits.max_operations
+                || operations.iter().any(|o| !o.is_content())
+            {
+                return Err(Error::InvalidReview);
+            }
+            validate_payload_budget(operations, self.limits)?;
+        }
         let mut document = current.clone();
         let mut changes = vec![];
         for op in operations {
@@ -433,13 +444,6 @@ fn apply(
             (ChangeKind::Comment, Some(*comment))
         }
         Operation::Suggest { id, operations } => {
-            if operations.is_empty()
-                || operations.len() > limits.max_operations
-                || operations.iter().any(|o| !o.is_content())
-            {
-                return Err(Error::InvalidReview);
-            }
-            validate_payload_budget(operations, limits)?;
             let mut trial = document.clone();
             trial.issue(*id)?;
             let mut trial_changes = vec![];
