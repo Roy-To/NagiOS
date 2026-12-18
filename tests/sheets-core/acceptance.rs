@@ -153,6 +153,44 @@ fn sheets_h05_transitive_dependents_only() {
     );
 }
 #[test]
+fn overlapping_arguments_count_each_occurrence_but_recalculate_each_formula_once() {
+    let (mut w, sheet, _) = fixture();
+    let inputs = ["A1", "A2", "A3"].map(|s| key(sheet, s));
+    let [sum, count, mean] = ["B1", "C1", "D1"].map(|s| key(sheet, s));
+    for (cell, n) in inputs.into_iter().zip([1., 2., 3.]) {
+        w.set_value(cell, CellValue::Number(n)).unwrap();
+    }
+    // A2 contributes through both ranges and an absolute reference.
+    w.set_formula(sum, "=SUM(A1:A2,A2:A3,$A$2)").unwrap();
+    w.set_formula(count, "=COUNT(A1:A2,A2:A3,$A$2)").unwrap();
+    w.set_formula(mean, "=B1/C1").unwrap();
+
+    let check = |w: &Workbook, total, n| {
+        assert!(w.dependencies(sum).eq(inputs));
+        assert!(w.dependencies(count).eq(inputs));
+        assert!(w.dependencies(mean).eq([sum, count]));
+        assert_eq!(w.dependency_edge_count(), 8);
+        assert_eq!(w.get_cell(sum), Ok(&CellValue::Number(total)));
+        assert_eq!(w.get_cell(count), Ok(&CellValue::Number(n)));
+        assert_eq!(w.get_cell(mean), Ok(&CellValue::Number(total / n)));
+    };
+    check(&w, 10., 5.);
+    let edit = w.set_value(inputs[1], CellValue::Number(5.)).unwrap();
+    assert_eq!(edit.recalculation.evaluated, [sum, count, mean]);
+    check(&w, 19., 5.);
+
+    let mut loaded = Workbook::load(w.snapshot()).unwrap();
+    check(&loaded, 19., 5.);
+    // The empty cell still contributes one dependency to each aggregate.
+    let clear = loaded.set_value(inputs[1], CellValue::Empty).unwrap();
+    assert_eq!(clear.recalculation.evaluated, [sum, count, mean]);
+    check(&loaded, 4., 2.);
+    let refill = loaded.set_value(inputs[1], CellValue::Number(2.)).unwrap();
+    assert_eq!(refill.recalculation.evaluated, [sum, count, mean]);
+    check(&loaded, 10., 5.);
+}
+
+#[test]
 fn sheets_h06_cycles_and_recovery() {
     let (mut w, a, b) = fixture();
     let e = w.set_formula(key(a, "A1"), "=A1").unwrap();
