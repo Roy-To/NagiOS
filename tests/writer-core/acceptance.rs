@@ -1415,6 +1415,71 @@ fn h09_empty_ordered_item_roundtrips_without_inventing_text() {
 }
 
 #[test]
+fn h08_markdown_list_and_quote_writers_keep_empty_lines_and_literal_punctuation() {
+    let mut e = engine();
+    for (id, ordered) in [(3, true), (4, false)] {
+        insert(
+            &mut e,
+            id,
+            BlockKind::List {
+                ordered,
+                items: vec![String::new(), r"波*\.".into(), String::new()],
+            },
+        );
+    }
+    insert(&mut e, 5, BlockKind::Quote("波*\n\n[末]".into()));
+    let output = export(Format::Markdown, e.document(), Limits::default()).unwrap();
+    let expected = [
+        "1.",
+        r"2. 波\*\\\.",
+        "3.",
+        "",
+        "- ",
+        r"- 波\*\\\.",
+        "- ",
+        "",
+        r"> 波\*",
+        "> ",
+        r"> \[末\]",
+    ]
+    .join("\n");
+    assert_eq!(output.text, expected);
+    assert_eq!(output.warnings.len(), 1);
+    assert_eq!(output.warnings[0].kind, WarningKind::NativeMetadata);
+    let reopened = import_text(Format::Markdown, &output.text);
+    assert!(reopened.warnings.is_empty());
+    assert_eq!(kinds(&reopened.document), kinds(e.document()));
+}
+
+#[test]
+fn h10_markdown_list_budget_includes_markers_and_escaped_punctuation() {
+    let mut e = engine();
+    insert(
+        &mut e,
+        3,
+        BlockKind::List {
+            ordered: true,
+            items: vec!["*".repeat(256)],
+        },
+    );
+    let expected = format!("1. {}", r"\*".repeat(256));
+    let mut limits = Limits {
+        max_bytes: expected.len(),
+        ..Limits::default()
+    };
+    assert_eq!(
+        export(Format::Markdown, e.document(), limits).unwrap().text,
+        expected
+    );
+    limits.max_bytes -= 1;
+    e.document().validate(limits).unwrap();
+    assert_eq!(
+        export(Format::Markdown, e.document(), limits),
+        Err(Error::LimitExceeded)
+    );
+}
+
+#[test]
 fn h09_ordered_item_leading_whitespace_warns_before_structural_loss() {
     let mut missing_warnings = vec![];
     for item in [" a", "\ta", "  a", " "] {
