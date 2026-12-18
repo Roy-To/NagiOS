@@ -305,3 +305,35 @@ fn core_step_ids_keep_their_grammar_and_scheduler_ids_require_explicit_validatio
         Err(IdentifierError::TooLong)
     );
 }
+
+#[test]
+fn identifier_grammar_distinguishes_core_and_scheduler_without_normalization() {
+    use IdentifierError::{Empty, InvalidCharacter, InvalidStart, TooLong};
+    for raw in ["7", "Az09._:-", "run-01.02:step_3"] {
+        assert_eq!(ApprovalRunRef::new(raw).unwrap().as_str(), raw);
+        assert_eq!(StepId::new(raw).unwrap().as_str(), raw);
+        assert_eq!(SchedulerJobId::new(raw).unwrap().as_str(), raw);
+    }
+    for raw in [".run", "-run", ":run", "_run", "/run"] {
+        assert_eq!(ApprovalRunRef::new(raw).unwrap().as_str(), raw);
+        assert_eq!(StepId::new(raw).unwrap().as_str(), raw);
+        assert_eq!(SchedulerJobId::new(raw), Err(InvalidStart), "{raw:?}");
+    }
+    for (raw, core_error, scheduler_error) in [
+        ("", Empty, Empty),
+        (" run", InvalidCharacter, InvalidStart),
+        ("run ", InvalidCharacter, InvalidCharacter),
+        ("run\n", InvalidCharacter, InvalidCharacter),
+        ("凪", InvalidCharacter, InvalidStart),
+        ("run凪", InvalidCharacter, InvalidCharacter),
+    ] {
+        assert_eq!(ApprovalRunRef::new(raw), Err(core_error), "{raw:?}");
+        assert_eq!(StepId::new(raw), Err(core_error), "{raw:?}");
+        assert_eq!(SchedulerJobId::new(raw), Err(scheduler_error), "{raw:?}");
+    }
+    // The byte budget is checked before the invalid final character.
+    let oversized = format!("{}凪", "a".repeat(MAX_IDENTIFIER_BYTES - 1));
+    assert_eq!(ApprovalRunRef::new(&oversized), Err(TooLong));
+    assert_eq!(StepId::new(&oversized), Err(TooLong));
+    assert_eq!(SchedulerJobId::new(&oversized), Err(TooLong));
+}
