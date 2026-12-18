@@ -489,6 +489,7 @@ impl Document {
             bytes = bytes.saturating_add(t.provenance.source.len());
             for op in &t.operations {
                 bytes = bytes.saturating_add(op.payload_bytes());
+                op.validate_stored_ids()?;
             }
         }
         if bytes > limits.max_bytes {

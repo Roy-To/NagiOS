@@ -394,6 +394,91 @@ fn h06_changesets_cover_add_delete_move_format_and_provenance() {
         && s.document == e.document().id));
 }
 #[test]
+fn h06_stored_proposals_reject_reserved_ids_but_allow_proposal_local_targets() {
+    let mut e = engine();
+    let section = ObjectId(5);
+    let block = ObjectId(6);
+    let paragraph = |id| Block::new(id, BlockKind::Paragraph("本文".into()));
+    let move_to = |object, section| Operation::MoveObject {
+        object,
+        section: Some(section),
+        index: 0,
+    };
+    let change = ObjectId(4);
+    edit(
+        &mut e,
+        Operation::Suggest {
+            id: change,
+            operations: vec![
+                Operation::InsertSection {
+                    id: section,
+                    index: 1,
+                    title: "新節".into(),
+                },
+                Operation::InsertBlock {
+                    section,
+                    index: 0,
+                    block: paragraph(block),
+                },
+                move_to(block, ObjectId(2)),
+            ],
+        },
+    );
+    let saved = e.document();
+    // Later operations may refer to IDs introduced only inside this proposal.
+    assert!(!saved.issued_ids.contains(&section.0));
+    assert!(!saved.issued_ids.contains(&block.0));
+    let reopened = Engine::open(saved.clone(), Limits::default()).unwrap();
+    assert_eq!(
+        reopened.preview_suggestion(change).unwrap().block(block),
+        Some(&paragraph(block))
+    );
+
+    for invalid in [ObjectId(0), ObjectId(u64::MAX)] {
+        for op in [
+            Operation::InsertSection {
+                id: invalid,
+                index: 1,
+                title: String::new(),
+            },
+            Operation::InsertBlock {
+                section: invalid,
+                index: 0,
+                block: paragraph(block),
+            },
+            Operation::InsertBlock {
+                section,
+                index: 0,
+                block: paragraph(invalid),
+            },
+            Operation::ReplaceText {
+                object: invalid,
+                range: 0..0,
+                text: "字".into(),
+            },
+            Operation::ReplaceTable {
+                object: invalid,
+                table: Table::new(vec![vec!["a".into()]]).unwrap(),
+            },
+            Operation::DeleteObject { object: invalid },
+            Operation::ApplyStyle {
+                object: invalid,
+                style: "Body".into(),
+            },
+            move_to(invalid, section),
+            move_to(block, invalid),
+        ] {
+            let mut damaged = saved.clone();
+            damaged.tracked_changes[0].operations.push(op);
+            assert_eq!(
+                Engine::open(damaged, Limits::default()).err(),
+                Some(Error::InvalidId)
+            );
+        }
+    }
+}
+
+#[test]
 fn h07_comments_reply_resolve_and_deleted_anchor_preservation() {
     let mut e = engine();
     paragraph(&mut e, 3, "a");
