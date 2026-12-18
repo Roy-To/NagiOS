@@ -60,6 +60,14 @@ pub struct Settings {
     pub columns: u16,
     pub landscape: bool,
 }
+impl Settings {
+    fn validate(&self) -> Result<(), Error> {
+        if self.columns == 0 {
+            return Err(Error::LimitExceeded);
+        }
+        Ok(())
+    }
+}
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -227,6 +235,11 @@ pub struct Formatting {
 pub struct Style {
     pub parent: Option<String>,
     pub formatting: Formatting,
+}
+impl Style {
+    fn has_valid_fields(&self, name: &str) -> bool {
+        !name.is_empty() && self.formatting.size_points != Some(0)
+    }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Message {
@@ -400,10 +413,8 @@ impl Document {
     pub fn validate(&self, limits: Limits) -> Result<(), Error> {
         valid_id(self.id.0)?;
         valid_revision(self.revision)?;
-        if self.settings.columns == 0
-            || self.styles.len() > limits.max_objects
-            || self.issued_ids.len() > limits.max_objects
-        {
+        self.settings.validate()?;
+        if self.styles.len() > limits.max_objects || self.issued_ids.len() > limits.max_objects {
             return Err(Error::LimitExceeded);
         }
         for id in &self.issued_ids {
@@ -427,7 +438,7 @@ impl Document {
         };
         check(self.id.0)?;
         for (name, style) in &self.styles {
-            if name.is_empty() || style.formatting.size_points == Some(0) {
+            if !style.has_valid_fields(name) {
                 return Err(Error::InvalidStyle);
             }
             self.effective_style(name)?;
@@ -489,6 +500,20 @@ impl Document {
             bytes = bytes.saturating_add(t.provenance.source.len());
             for op in &t.operations {
                 bytes = bytes.saturating_add(op.payload_bytes());
+                // These fields do not depend on the original revision. A
+                // historical target or parent style need not exist today.
+                match op {
+                    crate::Operation::SetSettings(settings) => settings.validate()?,
+                    crate::Operation::DefineStyle { name, style }
+                        if !style.has_valid_fields(name) =>
+                    {
+                        return Err(Error::InvalidStyle);
+                    }
+                    crate::Operation::ReplaceText { range, .. } if range.start > range.end => {
+                        return Err(Error::InvalidTextRange);
+                    }
+                    _ => (),
+                }
             }
         }
         if bytes > limits.max_bytes {

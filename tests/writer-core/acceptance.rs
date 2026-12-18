@@ -564,6 +564,72 @@ fn h06_preview_has_no_effects_and_review_batch_is_rejected() {
     );
 }
 #[test]
+fn h06_reopen_checks_stored_fields_without_replaying_a_rejected_proposal() {
+    let mut e = engine();
+    let object = ObjectId(3);
+    let change = ObjectId(4);
+    paragraph(&mut e, 3, "初稿");
+    let define = |name: &str, size| Operation::DefineStyle {
+        name: name.into(),
+        style: Style {
+            parent: Some("Body".into()),
+            formatting: Formatting {
+                size_points: Some(size),
+                ..Formatting::default()
+            },
+        },
+    };
+    let settings = |columns| {
+        Operation::SetSettings(Settings {
+            columns,
+            landscape: true,
+        })
+    };
+    let replace = |range| Operation::ReplaceText {
+        object,
+        range,
+        text: "改".into(),
+    };
+    edit(
+        &mut e,
+        Operation::Suggest {
+            id: change,
+            operations: vec![
+                settings(2),
+                define("校正", 12),
+                Operation::ApplyStyle {
+                    object,
+                    style: "校正".into(),
+                },
+                replace(0..3),
+            ],
+        },
+    );
+    let pending = e.document().clone();
+    edit(&mut e, Operation::Reject { change });
+    edit(&mut e, Operation::DeleteObject { object });
+    // The proposed style was never installed and the original text is gone.
+    // Neither is needed to check the fields stored in the historical record.
+    for valid in [&pending, e.document()] {
+        Engine::open(valid.clone(), Limits::default()).unwrap();
+        for (index, op, error) in [
+            (0, settings(0), Error::LimitExceeded),
+            (1, define("", 12), Error::InvalidStyle),
+            (1, define("校正", 0), Error::InvalidStyle),
+            (
+                3,
+                replace(std::ops::Range { start: 3, end: 0 }),
+                Error::InvalidTextRange,
+            ),
+        ] {
+            let mut broken = valid.clone();
+            broken.tracked_changes[0].operations[index] = op;
+            assert_eq!(Engine::open(broken, Limits::default()).err(), Some(error));
+        }
+    }
+}
+
+#[test]
 fn h08_bilingual_markdown_subset_roundtrips() {
     let imported = import_text(Format::Markdown, include_str!("fixtures/bilingual.md"));
     assert!(imported.warnings.is_empty());
