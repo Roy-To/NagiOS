@@ -906,6 +906,34 @@ mod tests {
                     .err(),
                 Some(ReceiptError::RecoveryRequired)
             );
+            assert_eq!(
+                manager.reopen_receipts(&5, &m, rev, &c),
+                Err(ReceiptError::RecoveryRequired)
+            );
+            drop(manager);
+
+            // The simulated flush error writes nothing. The bad acknowledgement
+            // reports 12 even though the store committed revision 11.
+            assert_eq!(rev, if wrong_ack { 11 } else { 10 });
+            let mut restarted =
+                Manager::new(Authority(s.clone()), Artifacts(s.clone()), Store(s.clone()));
+            let reads = s.borrow().reads;
+            assert_eq!(
+                restarted.reopen_receipts(&5, &m, rev + 1, &c),
+                Err(ReceiptError::Stale)
+            );
+            assert_eq!(s.borrow().reads, reads);
+            let recovered = restarted.reopen_receipts(&5, &m, rev, &c);
+            if wrong_ack {
+                let receipt = recovered.unwrap();
+                assert_eq!(receipt.committed_revision(), rev);
+                assert_eq!(receipt.manifest(), &m);
+                assert!(s.borrow().reads > reads);
+            } else {
+                assert_eq!(recovered, Err(ReceiptError::Missing));
+                assert_eq!(s.borrow().reads, reads);
+            }
+            assert_eq!(s.borrow().writes, usize::from(wrong_ack));
         }
     }
     #[test]
