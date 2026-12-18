@@ -80,7 +80,10 @@ fn unsupported(line: &str) -> bool {
         || line.ends_with('\\')
 }
 fn unescape(text: &str) -> String {
-    let mut result = String::new();
+    if !text.contains('\\') {
+        return text.to_owned();
+    }
+    let mut result = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\' && chars.peek().is_some_and(|c| c.is_ascii_punctuation()) {

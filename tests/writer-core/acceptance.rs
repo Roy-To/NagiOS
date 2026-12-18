@@ -577,6 +577,32 @@ fn h08_bilingual_markdown_subset_roundtrips() {
     assert_eq!(kinds(&reopened.document), kinds(&imported.document));
 }
 #[test]
+fn h08_markdown_unescapes_only_ascii_punctuation_and_keeps_unicode_verbatim() {
+    let literal = "春の記録🌊 e\u{301} ＃＊＼";
+    let mut input = literal.to_string();
+    let mut expected = literal.to_string();
+    for byte in b'!'..=b'~' {
+        if byte.is_ascii_punctuation() {
+            input.push('\\');
+            input.push(char::from(byte));
+            expected.push(char::from(byte));
+        }
+    }
+    // Backslashes before letters, digits and full-width punctuation are text.
+    let suffix = r"\a\1\字\＊🌊";
+    input.push_str(suffix);
+    expected.push_str(suffix);
+    for (source, text) in [(literal, literal), (&input, &expected)] {
+        let doc = import_text(Format::Markdown, source);
+        assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
+        assert_eq!(
+            kinds(&doc.document),
+            vec![BlockKind::Paragraph(text.into())]
+        );
+    }
+}
+
+#[test]
 fn h08_plaintext_is_literal_and_normalizes_newlines() {
     let input = "# literal\r\n日本語\r\n\r\n<script> *text*";
     let doc = import_text(Format::PlainText, input);
