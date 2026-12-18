@@ -768,6 +768,39 @@ mod tests {
     }
 
     #[test]
+    fn schema_node_limit_is_shared_by_properties_and_additional_properties() {
+        let mut document = serde_json::json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": true
+        });
+        let parse = |value: &serde_json::Value| {
+            StructuredOutputSchema::parse_json(&serde_json::to_vec(value).unwrap())
+        };
+
+        // The root counts once. A boolean flag adds no schema node.
+        for index in 0..super::MAX_SCHEMA_NODES - 1 {
+            document["properties"][format!("p{index}")] = serde_json::json!({});
+        }
+        parse(&document).expect("exactly the schema node limit");
+
+        document["additionalProperties"] = serde_json::json!({"type": "boolean"});
+        assert_eq!(
+            parse(&document),
+            Err(StructuredOutputError::ComplexityLimit)
+        );
+
+        // Make room for the extra schema and verify it governs the removed key.
+        document["properties"].as_object_mut().unwrap().remove("p0");
+        let schema = parse(&document).expect("one fewer named property");
+        assert_eq!(schema.validate_json(br#"{"p0":true}"#), Ok(()));
+        assert_eq!(
+            schema.validate_json(br#"{"p0":1}"#),
+            Err(StructuredOutputError::OutputRejected)
+        );
+    }
+
+    #[test]
     fn complexity_limits_cover_unconstrained_output_subtrees() {
         let schema =
             StructuredOutputSchema::parse_json(br#"{"type":"object","additionalProperties":true}"#)
