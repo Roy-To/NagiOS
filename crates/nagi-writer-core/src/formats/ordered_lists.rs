@@ -23,12 +23,16 @@ struct Marker<'a> {
 }
 
 fn marker(line: &str) -> Option<Marker<'_>> {
+    // CommonMark allows at most nine digits. The next byte must be a
+    // delimiter, so even a very long numeric paragraph needs only one peek.
+    const MAX_DIGITS: usize = 9;
     let bytes = line.as_bytes();
     let digit_end = bytes
         .iter()
+        .take(MAX_DIGITS)
         .take_while(|byte| byte.is_ascii_digit())
         .count();
-    if !(1..=9).contains(&digit_end) {
+    if digit_end == 0 {
         return None;
     }
 
