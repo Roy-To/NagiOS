@@ -426,11 +426,24 @@ impl Document {
             Ok(())
         };
         check(self.id.0)?;
+        let mut visited_from = BTreeMap::new();
         for (name, style) in &self.styles {
             if name.is_empty() || style.formatting.size_points == Some(0) {
                 return Err(Error::InvalidStyle);
             }
-            self.effective_style(name)?;
+            // A parent seen on this walk forms a cycle. A previous walk
+            // already checked the entire chain from that parent onward.
+            let mut parent = style.parent.as_deref();
+            while let Some(key) = parent {
+                if let Some(start) = visited_from.insert(key, name) {
+                    if start == name {
+                        return Err(Error::StyleCycle);
+                    }
+                    break;
+                }
+                let ancestor = self.styles.get(key).ok_or(Error::InvalidStyle)?;
+                parent = ancestor.parent.as_deref();
+            }
             bytes = bytes
                 .saturating_add(name.len())
                 .saturating_add(style.parent.as_ref().map_or(0, String::len));
