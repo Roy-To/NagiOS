@@ -15,7 +15,12 @@ use crate::{
     },
 };
 
-type ScopeCell = Rc<RefCell<Option<BTreeSet<AppId>>>>;
+enum Scope {
+    Read(BTreeSet<AppId>),
+    Replay(ObjectId),
+}
+
+type ScopeCell = Rc<RefCell<Option<Scope>>>;
 
 /// Wraps the caller's canonical `VisibilityFilter` with the provider scope of
 /// the operation in progress. Outside a scoped operation the scope is `None`
@@ -31,13 +36,16 @@ impl<V: VisibilityFilter> VisibilityFilter for ScopedVisibility<V> {
         let Some(provider) = record.source_app else {
             return false;
         };
-        if !self
-            .scope
-            .borrow()
-            .as_ref()
-            .is_some_and(|scope| scope.contains(&provider))
-            || !self.inner.can_read_object(access, record)
-        {
+        let in_scope = match self.scope.borrow().as_ref() {
+            Some(Scope::Read(providers)) => {
+                providers.contains(&provider) && self.inner.can_read_object(access, record)
+            }
+            // A publisher may reconcile this object after the ownership check.
+            // The lookup stays internal and only determines the write outcome.
+            Some(Scope::Replay(object_id)) => *object_id == record.object_id,
+            None => false,
+        };
+        if !in_scope {
             return false;
         }
 
@@ -73,7 +81,7 @@ impl<V: VisibilityFilter> VisibilityFilter for ScopedVisibility<V> {
 struct ScopeGuard<'a>(&'a ScopeCell);
 
 impl<'a> ScopeGuard<'a> {
-    fn enter(cell: &'a ScopeCell, scope: BTreeSet<AppId>) -> Self {
+    fn enter(cell: &'a ScopeCell, scope: Scope) -> Self {
         *cell.borrow_mut() = Some(scope);
         Self(cell)
     }
@@ -230,6 +238,16 @@ where
             Some(entry) if revision < entry.revision => return Err(SearchCoreError::StaleRevision),
             Some(entry) if revision == entry.revision => {
                 if !entry.removed && entry.fingerprint == fingerprint {
+                    let matches = {
+                        let _guard = ScopeGuard::enter(&self.scope, Scope::Replay(object_id));
+                        self.service
+                            .get_object(AccessContext::anonymous(), object_id)
+                            .as_ref()
+                            == Some(&record)
+                    };
+                    if !matches {
+                        return Err(SearchCoreError::RevisionConflict);
+                    }
                     self.persist_ledger()?;
                     return Ok(IngestOutcome::Unchanged);
                 }
@@ -345,7 +363,7 @@ where
     ) -> Result<ScopedSearchResponse, SearchCoreError> {
         let scope = self.resolve_scope(&query.providers)?;
         let response = {
-            let _guard = ScopeGuard::enter(&self.scope, scope);
+            let _guard = ScopeGuard::enter(&self.scope, Scope::Read(scope));
             self.service
                 .search(access, &query.query)
                 .map_err(SearchCoreError::Search)?
@@ -395,7 +413,7 @@ where
     ) -> Result<Option<ProviderHit>, SearchCoreError> {
         let resolved = self.resolve_scope(scope)?;
         let record = {
-            let _guard = ScopeGuard::enter(&self.scope, resolved);
+            let _guard = ScopeGuard::enter(&self.scope, Scope::Read(resolved));
             self.service.get_object(access, object_id)
         };
         let Some(record) = record else {

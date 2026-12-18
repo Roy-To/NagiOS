@@ -986,6 +986,68 @@ fn ledger_persist_failure_is_reported_truthfully_and_recoverable() {
 }
 
 #[test]
+fn old_revision_replay_rejects_index_and_ledger_mismatch_after_reopen() {
+    let mut fx = Fixture::new();
+    let object = ObjectId(10);
+    let old = record(10, "Draft");
+    let new = record(10, "Final");
+    fx.core.upsert(FILES, rev(1), old.clone()).unwrap();
+    fx.ledger.set_fail_writes(true);
+    assert_eq!(
+        fx.core.upsert(FILES, rev(2), new.clone()),
+        Err(SearchCoreError::LedgerPersist(BackendError::Io))
+    );
+    fx.ledger.set_fail_writes(false);
+    let mut reopened = fx.reopen().unwrap();
+    let index = fx.metadata.snapshot();
+    let ledger = fx.ledger.snapshot();
+    let writes = (fx.metadata.writes(), fx.ledger.writes());
+    assert_eq!(reopened.revision(FILES, object), Some(rev(1)));
+    assert_eq!(
+        reopened.upsert(FILES, rev(1), old),
+        Err(SearchCoreError::RevisionConflict)
+    );
+    assert_eq!(fx.metadata.snapshot(), index);
+    assert_eq!(fx.ledger.snapshot(), ledger);
+    assert_eq!((fx.metadata.writes(), fx.ledger.writes()), writes);
+    assert_eq!(
+        reopened.get(caller(), &ProviderScope::All, object).unwrap(),
+        None
+    );
+    assert!(ids(&search(&reopened, text("draft"))).is_empty());
+    assert!(ids(&search(&reopened, text("final"))).is_empty());
+
+    assert_eq!(
+        reopened.upsert(FILES, rev(2), new.clone()),
+        Ok(IngestOutcome::Applied)
+    );
+    let mut recovered = fx.reopen().unwrap();
+    assert_eq!(ids(&search(&recovered, text("final"))), vec![10]);
+    assert!(ids(&search(&recovered, text("draft"))).is_empty());
+    let hit = recovered
+        .get(caller(), &ProviderScope::All, object)
+        .unwrap()
+        .unwrap();
+    assert_eq!((hit.provider, hit.revision), (FILES, rev(2)));
+    assert_eq!(hit.hit.record.title, "Final");
+
+    // An authorized publisher can replay its write even when read policy denies it.
+    fx.policy.deny(10);
+    let writes = (fx.metadata.writes(), fx.ledger.writes());
+    assert_eq!(
+        recovered.upsert(FILES, rev(2), new),
+        Ok(IngestOutcome::Unchanged)
+    );
+    assert_eq!((fx.metadata.writes(), fx.ledger.writes()), writes);
+    assert_eq!(
+        recovered
+            .get(caller(), &ProviderScope::All, object)
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
 fn unregister_ledger_failure_keeps_removals_through_explicit_recovery() {
     let mut fx = Fixture::new();
     let removed = [(10, rev(1), "shared term a"), (11, rev(2), "shared term b")];
