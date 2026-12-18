@@ -426,6 +426,7 @@ impl Workbook {
 
 pub const SNAPSHOT_VERSION: u32 = 1;
 /// Typed in-memory snapshot, not a durable storage format or a permission token.
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub version: u32,
@@ -433,6 +434,7 @@ pub struct Snapshot {
     pub retired_sheet_ids: Vec<ObjectId>,
     pub sheets: Vec<SheetSnapshot>,
 }
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Debug)]
 pub struct SheetSnapshot {
     pub id: ObjectId,
@@ -446,6 +448,7 @@ pub enum SnapshotInput {
 }
 /// Preserves resolved sheet IDs across rename. AST is reparsed and binding coordinates
 /// are checked on load; caches and dependency edges are never trusted from the snapshot.
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Debug)]
 pub struct FormulaSnapshot {
     pub source: String,
@@ -656,12 +659,23 @@ mod tests {
         (book, sheet)
     }
 
+    impl PartialEq for SnapshotInput {
+        fn eq(&self, other: &Self) -> bool {
+            match (self, other) {
+                // Preserve the distinction between signed zeros in saved inputs.
+                (Self::Value(CellValue::Number(a)), Self::Value(CellValue::Number(b))) => {
+                    a.to_bits() == b.to_bits()
+                }
+                (Self::Value(a), Self::Value(b)) => a == b,
+                (Self::Formula(a), Self::Formula(b)) => a == b,
+                _ => false,
+            }
+        }
+    }
+
     fn assert_same_workbook(actual: &Workbook, expected: &Workbook) {
         // Snapshots include identities, names, inputs and resolved bindings.
-        assert_eq!(
-            format!("{:?}", actual.snapshot()),
-            format!("{:?}", expected.snapshot())
-        );
+        assert_eq!(actual.snapshot(), expected.snapshot());
         assert_eq!(actual.cells.len(), expected.cells.len());
         for (key, cell) in &actual.cells {
             let expected = &expected.cells[key];
