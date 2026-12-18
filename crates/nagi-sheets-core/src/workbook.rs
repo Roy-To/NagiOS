@@ -663,13 +663,17 @@ mod tests {
             format!("{:?}", expected.snapshot())
         );
         assert_eq!(actual.cells.len(), expected.cells.len());
-        for (key, cell) in &actual.cells {
-            let expected = &expected.cells[key];
-            assert_eq!(cell.value, expected.value);
-            assert_eq!(
-                format!("{:?}", cell.formula),
-                format!("{:?}", expected.formula)
-            );
+        // Both maps iterate in key order. Compare in one pass even at the cell limit.
+        for ((key, cell), (other_key, other)) in actual.cells.iter().zip(&expected.cells) {
+            assert_eq!(key, other_key);
+            assert_eq!(cell.value, other.value, "{key:?}");
+            if cell.formula.is_some() || other.formula.is_some() {
+                assert_eq!(
+                    format!("{:?}", cell.formula),
+                    format!("{:?}", other.formula),
+                    "{key:?}"
+                );
+            }
         }
         assert_eq!(actual.dependencies, expected.dependencies);
         assert_eq!(actual.dependents, expected.dependents);
