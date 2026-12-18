@@ -761,6 +761,56 @@ mod tests {
     }
 
     #[test]
+    fn manual_decision_adapter_respects_its_ram_limit_without_substitution() {
+        let registry = model_registry_with_defaults();
+        let providers = available_providers();
+        let granite = model_id("ibm.granite-4.2-3b");
+        let decision = CapabilityId::new("decision.boolean").unwrap();
+        let generate = CapabilityId::new("text.generate").unwrap();
+        let standard = RoleId::new("standard").unwrap();
+        let entry = registry.get(&granite).unwrap();
+        let minimum = entry.manifest.resources.minimum_ram_bytes;
+        let route = |manual_override, adapter_ram| {
+            let mut adapter = selection(&generate, Some(&standard));
+            adapter.resources.available_ram_bytes = adapter_ram;
+            registry.route(&ModelRouteRequest {
+                route: RouteKind::Decision,
+                selection: selection(&decision, None),
+                provider_availability: &providers,
+                manual_override,
+                generative_fallback: Some(adapter),
+            })
+        };
+        let ModelRouteResolution::Selected(plan) = route(Some(&granite), minimum).unwrap() else {
+            panic!("the requested adapter fits exactly");
+        };
+        assert_eq!(plan.requested_route, RouteKind::Decision);
+        assert_eq!(
+            plan.selected_path,
+            SelectedRoutePath::GenerativeDecisionAdapter
+        );
+        assert_eq!(plan.selected.model_id, granite);
+        assert!(plan.fallbacks.is_empty());
+
+        // Only the adapter budget changes. The original decision request still has ample RAM.
+        assert_eq!(
+            route(Some(&granite), minimum - 1),
+            Err(RoutingError::ManualOverrideUnavailable(
+                ManualOverrideFailure::ResourceBudget
+            ))
+        );
+
+        let ModelRouteResolution::Selected(plan) = route(None, minimum - 1).unwrap() else {
+            panic!("a different model still fits in automatic mode");
+        };
+        assert_eq!(
+            plan.selected_path,
+            SelectedRoutePath::GenerativeDecisionAdapter
+        );
+        assert_eq!(plan.selected.model_id, model_id("qwen.qwen3-4b"));
+    }
+
+    #[test]
     fn an_unreported_provider_is_not_treated_as_available() {
         let registry = model_registry_with_defaults();
         let standard = RoleId::new("standard").unwrap();
