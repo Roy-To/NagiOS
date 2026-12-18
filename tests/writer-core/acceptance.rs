@@ -1074,6 +1074,76 @@ fn h06_review_nested_operations_and_duplicate_decisions_fail() {
 }
 
 #[test]
+fn h06_review_capacity_failure_keeps_the_entire_pending_change_recoverable() {
+    let mut e = engine();
+    paragraph(&mut e, 3, "a");
+    let change = ObjectId(4);
+    let suffix = "字".repeat(200);
+    edit(
+        &mut e,
+        Operation::Suggest {
+            id: change,
+            operations: vec![
+                Operation::ReplaceText {
+                    object: ObjectId(3),
+                    range: 0..1,
+                    text: "b".into(),
+                },
+                Operation::ReplaceText {
+                    object: ObjectId(3),
+                    range: 1..1,
+                    text: suffix.clone(),
+                },
+            ],
+        },
+    );
+
+    // Reopen with room for the pending payload, but not a second copy of
+    // its 600-byte suffix in the paragraph alongside the retained review.
+    let pending = e.document().clone();
+    let mut small = Engine::open(
+        pending.clone(),
+        Limits {
+            max_bytes: 1024,
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    let accept = Operation::Accept { change };
+    assert_eq!(small.preview_suggestion(change), Err(Error::LimitExceeded));
+    assert_eq!(
+        small.apply(
+            pending.revision,
+            std::slice::from_ref(&accept),
+            provenance()
+        ),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(small.document(), &pending);
+    assert_eq!(small.history().len(), 1);
+
+    // Either decision is still possible from the unmodified revision.
+    let mut retry = Engine::open(small.document().clone(), Limits::default()).unwrap();
+    edit(&mut small, Operation::Reject { change });
+    assert_eq!(small.document().sections, pending.sections);
+    assert_eq!(
+        small.document().tracked_changes[0].status,
+        ReviewStatus::Rejected
+    );
+    let preview = retry.preview_suggestion(change).unwrap();
+    edit(&mut retry, accept);
+    assert_eq!(retry.document().sections, preview.sections);
+    assert_eq!(
+        kinds(retry.document()),
+        vec![BlockKind::Paragraph(format!("b{suffix}"))]
+    );
+    assert_eq!(
+        retry.document().tracked_changes[0].status,
+        ReviewStatus::Accepted
+    );
+}
+
+#[test]
 fn h06_proposal_identity_cannot_collide_with_proposed_object() {
     let mut e = engine();
     let before = e.document().clone();
