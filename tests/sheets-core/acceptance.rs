@@ -92,6 +92,46 @@ fn sheets_h03_parser_and_arithmetic() {
     assert_eq!(eval(&mut w, a, "=\"a\"<\"b\""), CellValue::Boolean(true));
 }
 #[test]
+fn a1_ranges_bind_numeric_neighbors_across_column_rollovers() {
+    let (mut w, sheet, _) = fixture();
+    let total = key(sheet, "A1");
+    for (row, column, range) in [
+        (2, 26, "$z2:Aa$2"),
+        (3, 52, "AZ3:BA3"),
+        (4, 702, "zz4:$AAA$4"),
+        (MAX_ROWS, MAX_COLUMNS - 1, "XFC1048576:xFd1048576"),
+    ] {
+        // Build the expected keys without parsing the same A1 spelling as the formula.
+        let [left, right] = [column, column + 1]
+            .map(|col| CellKey::new(sheet, CellAddress::new(row, col).unwrap()));
+        w.set_value(left, CellValue::Number(3.)).unwrap();
+        w.set_formula(total, &format!("=SUM({range})")).unwrap();
+        assert!(w.dependencies(total).eq([left, right]), "{range}");
+        assert_eq!(w.get_cell(total), Ok(&CellValue::Number(3.)), "{range}");
+        let edit = w.set_value(right, CellValue::Number(4.)).unwrap();
+        assert_eq!(edit.recalculation.evaluated, [total], "{range}");
+        assert_eq!(w.get_cell(total), Ok(&CellValue::Number(7.)), "{range}");
+    }
+
+    for invalid in ["XFE1", "XFD1048577", "ZZZZZZZZ1", "A4294967296"] {
+        assert_eq!(
+            CellAddress::from_a1(invalid),
+            Err(CellError::InvalidReference),
+            "{invalid}"
+        );
+        assert_eq!(
+            w.set_formula(total, &format!("={invalid}")),
+            Err(CellError::InvalidReference),
+            "{invalid}"
+        );
+    }
+    let last = CellKey::new(sheet, CellAddress::new(MAX_ROWS, MAX_COLUMNS).unwrap());
+    let edit = w.set_value(last, CellValue::Number(5.)).unwrap();
+    assert_eq!(edit.recalculation.evaluated, [total]);
+    assert_eq!(w.get_cell(total), Ok(&CellValue::Number(8.)));
+}
+
+#[test]
 fn sheets_h04_functions_ranges_and_lazy_branches() {
     let (mut w, a, _) = fixture();
     for (i, v) in [
