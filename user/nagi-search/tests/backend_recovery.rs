@@ -779,6 +779,39 @@ fn host_size_bound_and_io_errors_remain_distinct() {
 }
 
 #[test]
+fn corrupt_slots_without_a_valid_generation_cannot_be_reinitialized_by_a_write() {
+    // An empty store and one with a surviving generation are both writable.
+    for kind in ["missing", "corrupt-manifest"] {
+        let files = prepared(kind);
+        let mut backend = GuestSnapshotBackend::new(files.clone());
+        backend.write_snapshot(b"candidate").unwrap();
+        let mut reopened = GuestSnapshotBackend::new(files);
+        assert_eq!(
+            reopened.load_snapshot().unwrap(),
+            Some(b"candidate".to_vec())
+        );
+    }
+
+    for missing in [None, Some(0), Some(1)] {
+        let files = prepared("both-corrupt");
+        if let Some(slot) = missing {
+            let mut disk = files.0.lock().unwrap();
+            disk.visible[slot] = [None; 5];
+            disk.durable = disk.visible;
+        }
+        let saved = files.image();
+        let mut backend = GuestSnapshotBackend::new(files.clone());
+        assert_eq!(
+            backend.write_snapshot(b"candidate"),
+            Err(BackendError::Io),
+            "missing slot {missing:?}"
+        );
+        assert_eq!(files.effects(), (0, 0, 0));
+        assert_eq!(files.image(), saved);
+    }
+}
+
+#[test]
 fn write_preflight_oom_never_reaches_file_mutations() {
     let probe = prepared("two");
     let mut backend = GuestSnapshotBackend::new(probe);
