@@ -398,6 +398,38 @@ fn batch_topology_diamond_and_error_recovery() {
 }
 
 #[test]
+fn shifting_a_cross_sheet_range_detaches_only_the_obsolete_dependents() {
+    let (mut w, summary, data) = fixture();
+    let [sum, peer, tail] = ["A1", "B1", "C1"].map(|s| key(summary, s));
+    let [removed, shared, blank, added] = ["A1", "A2", "A3", "A4"].map(|s| key(data, s));
+    w.set_value(removed, CellValue::Number(1.)).unwrap();
+    w.set_value(shared, CellValue::Number(2.)).unwrap();
+    w.set_formula(sum, "=SUM('日本語 集計'!A1:A3)").unwrap();
+    w.set_formula(peer, "='日本語 集計'!A1+10").unwrap();
+    w.set_formula(tail, "=A1*2").unwrap();
+    assert_eq!(w.get_cell(tail), Ok(&CellValue::Number(6.)));
+
+    w.set_formula(sum, "=SUM('日本語 集計'!A2:A4)").unwrap();
+    assert!(w.dependencies(sum).eq([shared, blank, added]));
+    assert_eq!(w.dependency_edge_count(), 5);
+    assert_eq!(w.get_cell(tail), Ok(&CellValue::Number(4.)));
+
+    // A stale reverse edge would silently recalculate the same sum and tail.
+    // Removing every reverse edge would lose the peer that still reads A1.
+    let event = w.set_value(removed, CellValue::Number(9.)).unwrap();
+    assert_eq!(event.recalculation.evaluated, [peer]);
+    assert_eq!(w.get_cell(peer), Ok(&CellValue::Number(19.)));
+    assert_eq!(w.get_cell(tail), Ok(&CellValue::Number(4.)));
+
+    for (source, input, expected) in [(shared, 5., 5.), (added, 3., 8.), (blank, 4., 12.)] {
+        let event = w.set_value(source, CellValue::Number(input)).unwrap();
+        assert_eq!(event.recalculation.evaluated, [sum, tail]);
+        assert_eq!(w.get_cell(sum), Ok(&CellValue::Number(expected)));
+        assert_eq!(w.get_cell(tail), Ok(&CellValue::Number(2. * expected)));
+    }
+}
+
+#[test]
 fn sheet_identity_cannot_be_recycled_even_after_snapshot() {
     let (mut w, a, b) = fixture();
     w.delete_sheet(b).unwrap();
