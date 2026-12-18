@@ -657,6 +657,49 @@ mod tests {
     }
 
     #[test]
+    fn role_policy_rejects_nonadjacent_duplicates_and_clears_stale_defaults() {
+        let standard = RoleDefault {
+            role: RoleId::new("standard").unwrap(),
+            model_id: ModelId::new("model.standard").unwrap(),
+        };
+        let lite = RoleDefault {
+            role: RoleId::new("lite").unwrap(),
+            model_id: ModelId::new("model.lite").unwrap(),
+        };
+        let conflict = RoleDefault {
+            role: standard.role.clone(),
+            model_id: ModelId::new("model.other").unwrap(),
+        };
+        assert_eq!(
+            RoleDefaultPolicy::new(vec![standard.clone(), lite.clone(), conflict]),
+            Err(RolePolicyError::DuplicateRole)
+        );
+
+        let policy = RoleDefaultPolicy::new(vec![standard.clone(), lite.clone()]).unwrap();
+        let unknown = RoleId::new("standard.extra").unwrap();
+        assert_eq!(
+            policy.default_model_for(&standard.role),
+            Some(&standard.model_id)
+        );
+        assert_eq!(policy.default_model_for(&lite.role), Some(&lite.model_id));
+        assert_eq!(policy.default_model_for(&unknown), None);
+
+        let capability = CapabilityId::new("text.generate").unwrap();
+        let mut selection = request(&capability);
+        selection.preferred_model_id = Some(&lite.model_id);
+        selection.role = Some(&standard.role);
+        let selection = selection.use_role_policy(&policy);
+        assert_eq!(selection.role_default_model_id, Some(&standard.model_id));
+        for role in [Some(&unknown), None] {
+            let mut changed = selection.clone();
+            changed.role = role;
+            let changed = changed.use_role_policy(&policy);
+            assert_eq!(changed.role_default_model_id, None);
+            assert_eq!(changed.preferred_model_id, Some(&lite.model_id));
+        }
+    }
+
+    #[test]
     fn selection_preference_role_default_and_fallback_are_deterministic() {
         let fixtures = [
             include_str!("../tests/fixtures/qwen3-4b.json"),
