@@ -397,35 +397,60 @@ pub mod sandbox {
                 plan_undo(activity.get(irreversible).unwrap(), UndoPlanId(3)),
                 Err(UndoError::NotReversible)
             );
+            let descriptor = UndoDescriptor::new(
+                crate::activity::InverseKind::RestoreObjectRevision,
+                RevisionId(2),
+                RevisionId(1),
+            );
             let failed = activity
                 .append(
                     ActivityDraft::new(time(2), USER, CONTEXT, ActionKind::OperationFailed)
                         .with_result(EventResult::Failed(FailureCode::BackendFailure))
-                        .with_reversibility(Reversibility::Reversible(UndoDescriptor::new(
-                            crate::activity::InverseKind::RestoreObjectRevision,
-                            RevisionId(2),
-                            RevisionId(1),
-                        ))),
+                        .with_reversibility(Reversibility::Reversible(descriptor)),
                 )
                 .unwrap();
             assert_eq!(
                 plan_undo(activity.get(failed).unwrap(), UndoPlanId(4)),
                 Err(UndoError::SourceActionDidNotSucceed)
             );
+            // Keep a valid single target so only the source result and reversibility vary.
+            let change = |result, reversibility| {
+                ActivityDraft::new(time(3), USER, CONTEXT, ActionKind::ObjectChanged)
+                    .with_result(result)
+                    .with_target(ObjectId(7))
+                    .unwrap()
+                    .with_reversibility(reversibility)
+            };
+            for kind in [Reversibility::Unknown, Reversibility::Irreversible] {
+                let source = activity
+                    .append(change(EventResult::Succeeded, kind))
+                    .unwrap();
+                assert_eq!(
+                    plan_undo(activity.get(source).unwrap(), UndoPlanId(5)),
+                    Err(UndoError::NotReversible),
+                    "{kind:?}"
+                );
+            }
+            let conditional_kind = Reversibility::ConditionallyReversible(descriptor);
+            for kind in [Reversibility::Reversible(descriptor), conditional_kind] {
+                for result in [
+                    EventResult::Pending,
+                    EventResult::Partial {
+                        succeeded: 1,
+                        failed: 1,
+                    },
+                    EventResult::Failed(FailureCode::BackendFailure),
+                ] {
+                    let source = activity.append(change(result, kind)).unwrap();
+                    assert_eq!(
+                        plan_undo(activity.get(source).unwrap(), UndoPlanId(5)),
+                        Err(UndoError::SourceActionDidNotSucceed),
+                        "{kind:?} / {result:?}"
+                    );
+                }
+            }
             let conditional = activity
-                .append(
-                    ActivityDraft::new(time(3), USER, CONTEXT, ActionKind::ObjectChanged)
-                        .with_result(EventResult::Succeeded)
-                        .with_target(ObjectId(7))
-                        .unwrap()
-                        .with_reversibility(Reversibility::ConditionallyReversible(
-                            UndoDescriptor::new(
-                                crate::activity::InverseKind::RestoreObjectRevision,
-                                RevisionId(2),
-                                RevisionId(1),
-                            ),
-                        )),
-                )
+                .append(change(EventResult::Succeeded, conditional_kind))
                 .unwrap();
             let plan = plan_undo(activity.get(conditional).unwrap(), UndoPlanId(5)).unwrap();
             assert!(plan.is_conditional());
