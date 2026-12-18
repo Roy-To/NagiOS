@@ -887,6 +887,55 @@ fn workspace_title_search_grouping_and_modified_order_are_deterministic() {
 }
 
 #[test]
+fn title_sort_projects_visible_limited_results_into_workspace_groups() {
+    let mut service = service();
+    for (id, title) in [(1, "zulu"), (2, "bravo"), (3, "BRAVO"), (4, "alpha")] {
+        service.upsert_record(public_record(id, title)).unwrap();
+    }
+    let mut hidden = public_record(5, "aardvark");
+    hidden.visibility = VisibilityScope::Private;
+    service.upsert_record(hidden).unwrap();
+
+    let mut all = public_workspace(20, "archive");
+    all.objects = (1..=5).map(ObjectId).collect();
+    service.upsert_workspace(all).unwrap();
+    let mut subset = public_workspace(30, "ARCHIVE");
+    subset.objects = vec![ObjectId(1), ObjectId(2), ObjectId(4), ObjectId(5)];
+    service.upsert_workspace(subset).unwrap();
+    let mut excluded = public_workspace(10, "Zulu");
+    excluded.objects = vec![ObjectId(1), ObjectId(5)];
+    service.upsert_workspace(excluded).unwrap();
+
+    let response = service
+        .search(
+            access(),
+            &SearchQuery {
+                sort: SearchSort::TitleAscending,
+                limit: 3,
+                ..SearchQuery::default()
+            },
+        )
+        .unwrap();
+    // The private entry must not consume a slot. Equal folded titles use ID order.
+    let expected = [ObjectId(4), ObjectId(2), ObjectId(3)];
+    assert_eq!(result_ids(&response), expected);
+    assert_eq!(
+        response
+            .workspaces
+            .iter()
+            .map(|hit| hit.workspace_id)
+            .collect::<Vec<_>>(),
+        [WorkspaceId(20), WorkspaceId(30), WorkspaceId(10)]
+    );
+    // Workspace 10 matches as a title, but neither of its members made the cut.
+    assert_eq!(response.workspace_groups.len(), 2);
+    assert_eq!(response.workspace_groups[0].workspace_id, WorkspaceId(20));
+    assert_eq!(response.workspace_groups[0].object_ids, expected);
+    assert_eq!(response.workspace_groups[1].workspace_id, WorkspaceId(30));
+    assert_eq!(response.workspace_groups[1].object_ids, expected[..2]);
+}
+
+#[test]
 fn denied_metadata_ids_counts_groups_rationales_and_relations_are_hidden() {
     let backend = MemoryBackend::default();
     let mut writer = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
