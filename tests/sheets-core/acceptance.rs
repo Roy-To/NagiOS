@@ -39,6 +39,66 @@ fn sheets_h01_identity_and_rename() {
     assert_eq!(w.rename_sheet(b, "Sheet1"), Err(CellError::DuplicateName));
 }
 #[test]
+fn comparisons_follow_operand_types_and_recover_after_invalid_pairs() {
+    use CellValue::{Boolean, Date, Duration, Empty, Error, Number, Text};
+
+    let (mut w, sheet, _) = fixture();
+    let outputs = ["C1", "D1", "E1", "F1", "G1", "H1"].map(|a| key(sheet, a));
+    let operators = ["=", "<>", "<", "<=", ">", ">="];
+    for (cell, op) in outputs.into_iter().zip(operators) {
+        w.set_formula(cell, &format!("=A1{op}B1")).unwrap();
+    }
+    // Columns follow the operator order above. Reuse the same formulas as
+    // A1 and B1 switch between text ordering and arithmetic conversion.
+    let less = Ok([false, true, true, true, false, false]);
+    let equal = Ok([true, false, false, true, false, true]);
+    let greater = Ok([false, true, false, false, true, true]);
+    let invalid = Err(CellError::ValueError);
+    for (left, right, expected) in [
+        (Number(10.), Number(2.), greater),
+        (Text("10".into()), Text("2".into()), less),
+        (Text("が".into()), Text("か\u{3099}".into()), greater),
+        (Text("10".into()), Number(10.), invalid),
+        (Number(0.), Date(0), invalid),
+        (Duration(1), Number(1.), invalid),
+        (Boolean(true), Number(1.), equal),
+        (Empty, Boolean(false), equal),
+        (
+            Number(1.),
+            Error(CellError::NotAvailable),
+            Err(CellError::NotAvailable),
+        ),
+        (Number(-1.), Empty, less),
+    ] {
+        let event = w
+            .set_values(vec![
+                (key(sheet, "A1"), CellInput::Value(left.clone())),
+                (key(sheet, "B1"), CellInput::Value(right.clone())),
+            ])
+            .unwrap();
+        assert_eq!(event.recalculation.evaluated, outputs);
+        let values = outputs.map(|cell| w.get_cell(cell).unwrap().clone());
+        match expected {
+            Ok(bits) => {
+                assert!(event.is_successful());
+                assert_eq!(values, bits.map(Boolean), "{left:?} vs {right:?}");
+            }
+            Err(error) => {
+                assert_eq!(
+                    event.recalculation.errors,
+                    outputs.map(|cell| (cell, error))
+                );
+                assert_eq!(
+                    values,
+                    outputs.map(|_| Error(error)),
+                    "{left:?} vs {right:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn sheets_h02_typed_sparse_values() {
     let (mut w, a, _) = fixture();
     let values = [
