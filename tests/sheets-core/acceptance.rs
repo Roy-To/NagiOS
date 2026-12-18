@@ -454,6 +454,45 @@ fn graph_limits_are_atomic_and_ranges_include_empty_cells() {
     assert_eq!(w.dependency_edge_count(), 2);
 }
 #[test]
+fn snapshot_load_distinguishes_unknown_and_retired_cross_sheet_bindings() {
+    let (mut book, summary, data) = fixture();
+    let total = key(summary, "A1");
+    book.set_formula(total, "=SUM('日本語 集計'!A1:A2)")
+        .unwrap();
+
+    // A matching sheet name cannot legitimize a binding to an unknown ID.
+    let mut forged = book.snapshot();
+    let SnapshotInput::Formula(formula) = &mut forged.sheets[0].cells[0].1 else {
+        panic!("expected the summary formula");
+    };
+    let [(_, id)] = formula.bindings.as_mut_slice() else {
+        panic!("expected one range binding");
+    };
+    assert_eq!(*id, data.object_id());
+    *id = ObjectId(103);
+    assert_eq!(
+        Workbook::load(forged).unwrap_err(),
+        CellError::InvalidReference
+    );
+
+    // A deleted sheet remains a known identity. Only its dependent cell is invalid.
+    book.delete_sheet(data).unwrap();
+    let mut snapshot = book.snapshot();
+    let loaded = Workbook::load(snapshot.clone()).unwrap();
+    assert_eq!(
+        loaded.get_cell(total),
+        Ok(&CellValue::Error(CellError::InvalidReference))
+    );
+    assert!(loaded
+        .dependencies(total)
+        .eq([key(data, "A1"), key(data, "A2")]));
+    snapshot.retired_sheet_ids.clear();
+    assert_eq!(
+        Workbook::load(snapshot).unwrap_err(),
+        CellError::InvalidReference
+    );
+}
+#[test]
 fn invalid_snapshots_reject_missing_extra_and_duplicate_bindings() {
     let (mut w, a, b) = fixture();
     w.set_formula(key(a, "A1"), "=B1").unwrap();
