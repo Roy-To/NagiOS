@@ -312,6 +312,76 @@ pub mod sandbox {
             Timestamp::new(seconds, 0).unwrap()
         }
 
+        #[test]
+        fn confirmed_conditional_undo_forwards_each_declared_inverse_exactly_once() {
+            use crate::activity::InverseKind;
+
+            // A revision-only sandbox cannot distinguish a move from a deletion.
+            struct Recorder(Option<(ObjectId, UndoDescriptor)>);
+            impl UndoBackend for Recorder {
+                fn current_revision(&self, object: ObjectId) -> Option<RevisionId> {
+                    assert_eq!(object, ObjectId(7));
+                    Some(RevisionId(17))
+                }
+
+                fn apply_inverse(
+                    &mut self,
+                    object: ObjectId,
+                    descriptor: UndoDescriptor,
+                ) -> Result<(), FailureCode> {
+                    assert!(self.0.is_none());
+                    assert_eq!(
+                        self.current_revision(object),
+                        Some(descriptor.expected_current())
+                    );
+                    self.0 = Some((object, descriptor));
+                    Ok(())
+                }
+            }
+
+            let mut activity = ActivityLedger::new();
+            for (action, inverse) in [
+                (ActionKind::ObjectCreated, InverseKind::RemoveCreatedObject),
+                (
+                    ActionKind::ObjectChanged,
+                    InverseKind::RestoreObjectRevision,
+                ),
+                (ActionKind::ObjectMoved, InverseKind::MoveToPreviousLocation),
+                (ActionKind::ObjectDeleted, InverseKind::RestoreDeletedObject),
+            ] {
+                // The target is deliberately not the previous revision number.
+                let descriptor = UndoDescriptor::new(inverse, RevisionId(17), RevisionId(4));
+                let source = activity
+                    .append(
+                        ActivityDraft::new(time(1), USER, CONTEXT, action)
+                            .with_target(ObjectId(7))
+                            .unwrap()
+                            .with_result(EventResult::Succeeded)
+                            .with_reversibility(Reversibility::ConditionallyReversible(descriptor)),
+                    )
+                    .unwrap();
+                let plan = plan_undo(activity.get(source).unwrap(), UndoPlanId(1)).unwrap();
+                assert!(plan.is_conditional());
+                let mut backend = Recorder(None);
+                let outcome = execute_undo(
+                    plan.confirm(true).unwrap(),
+                    USER,
+                    DIRECT,
+                    time(2),
+                    &Allow,
+                    &mut backend,
+                    &mut activity,
+                )
+                .unwrap();
+                assert_eq!(outcome.result(), EventResult::Succeeded);
+                assert_eq!(backend.0, Some((ObjectId(7), descriptor)), "{action:?}");
+                let event = activity.get(outcome.event_id()).unwrap();
+                assert_eq!(event.causal_parent(), Some(CausalParent(source)));
+                assert_eq!(event.transaction_id(), None);
+                assert_eq!(event.correlation_id(), None);
+            }
+        }
+
         fn reversible_event(activity: &mut ActivityLedger, current: u64) -> EventId {
             activity
                 .append(
