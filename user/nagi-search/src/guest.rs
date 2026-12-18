@@ -435,6 +435,33 @@ mod tests {
     }
 
     #[test]
+    fn generation_exhaustion_preserves_both_snapshot_slots() {
+        let mut files = MemoryFiles::default();
+        let mut backend = GuestSnapshotBackend::new(files.clone());
+        let first = b"previous";
+        backend.write_snapshot(first).unwrap();
+        let manifest =
+            super::encode_slot_manifest(SnapshotSlot::A.index(), u64::MAX - 1, first).unwrap();
+        files
+            .write_file(SnapshotSlot::A, SnapshotFile::Manifest, &manifest)
+            .unwrap();
+
+        let last = b"last";
+        backend.write_snapshot(last).unwrap();
+        let before = files.0.lock().unwrap().files.clone();
+        assert_eq!(backend.write_snapshot(b"overflow"), Err(BackendError::Io));
+        assert_eq!(files.0.lock().unwrap().files, before);
+        let mut reopened = GuestSnapshotBackend::new(files.clone());
+        assert_eq!(reopened.load_snapshot().unwrap(), Some(last.to_vec()));
+
+        files.corrupt(SnapshotSlot::B, 20);
+        assert_eq!(
+            GuestSnapshotBackend::new(files).load_snapshot().unwrap(),
+            Some(first.to_vec())
+        );
+    }
+
+    #[test]
     fn guest_snapshot_limit_does_not_replace_the_last_valid_generation() {
         let files = MemoryFiles::default();
         let mut backend = GuestSnapshotBackend::new(files.clone());
