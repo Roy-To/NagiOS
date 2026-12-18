@@ -182,3 +182,46 @@ fn function_dependencies_recalculate_and_recover_through_snapshots() {
         );
     }
 }
+
+#[test]
+fn function_arity_errors_precede_argument_errors_and_are_recorded_on_the_cell() {
+    let (mut w, sheet, _) = fixture();
+    let output = key(sheet, "B1");
+    w.set_value(key(sheet, "A1"), err(CellError::DivByZero))
+        .unwrap();
+    let arguments = ["", "A1", "A1,1", "A1,1,1", "A1,1,1,1"];
+    for (name, arity) in [
+        ("NOT", 1),
+        ("LEN", 1),
+        ("TRIM", 1),
+        ("ROUND", 2),
+        ("ROUNDUP", 2),
+        ("ROUNDDOWN", 2),
+        ("LEFT", 2),
+        ("RIGHT", 2),
+        ("IFERROR", 2),
+        ("IF", 3),
+        ("MID", 3),
+    ] {
+        for count in [arity - 1, arity + 1, arity] {
+            let formula = format!("={name}({})", arguments[count]);
+            let event = w.set_formula(output, &formula).unwrap();
+            // Only a well-formed call can evaluate A1 or catch its error.
+            let expected = if count != arity {
+                CellError::ValueError
+            } else if name == "IFERROR" {
+                assert!(event.is_successful());
+                assert_eq!(value(&w, sheet, "B1"), num(1.));
+                continue;
+            } else {
+                CellError::DivByZero
+            };
+            assert_eq!(
+                event.recalculation.errors,
+                [(output, expected)],
+                "{formula}"
+            );
+            assert_eq!(value(&w, sheet, "B1"), err(expected), "{formula}");
+        }
+    }
+}
