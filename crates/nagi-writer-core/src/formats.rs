@@ -114,16 +114,22 @@ pub fn import(
     if text.len() > limits.max_bytes {
         return Err(Error::LimitExceeded);
     }
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = normalized.split('\n').collect();
-    let section = next_id()?;
     let mut document = Document::new(id, RevisionId(1), String::new())?;
+    // Every import needs its default styles and at least one section.
+    // Reject impossible inputs before consuming a caller-supplied ID.
+    if document.styles.len() > limits.max_objects || document.issued_ids.len() >= limits.max_objects
+    {
+        return Err(Error::LimitExceeded);
+    }
+    let section = next_id()?;
     document.issue(section)?;
     document.sections.push(Section {
         id: section,
         title: String::new(),
         blocks: vec![],
     });
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
     let mut warnings = vec![];
     let mut i = 0;
     while i < lines.len() {
