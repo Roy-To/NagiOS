@@ -313,6 +313,68 @@ fn h04_styles_inherit_and_outline_follows_structural_order() {
     assert_eq!(e.document(), &before);
 }
 #[test]
+fn h05_text_batches_check_every_byte_limit_after_metadata_and_utf8_changes() {
+    let mut seed = engine();
+    paragraph(&mut seed, 3, "波");
+    let mut original = seed.document().clone();
+    original.metadata = Metadata::default();
+    original.styles.retain(|name, _| name == "Body");
+    // Body definition + block style + metadata title + final paragraph.
+    let limits = Limits {
+        max_bytes: 2 * "Body".len() + "x".len() + "🌊雪".len(),
+        ..Limits::default()
+    };
+    let mut e = Engine::open(original.clone(), limits).unwrap();
+    let replace = |range, text: &str| Operation::ReplaceText {
+        object: ObjectId(3),
+        range,
+        text: text.into(),
+    };
+    let mut batch = vec![
+        replace(0..3, "🌊"),
+        replace(4..4, "雪"),
+        Operation::SetMetadata(Metadata {
+            title: "x".into(),
+            ..Metadata::default()
+        }),
+    ];
+    // The transient overflow must fail even if the last edit would undo it.
+    let mut overflow = batch.clone();
+    overflow.extend([replace(7..7, "!"), replace(7..8, "")]);
+    assert_eq!(
+        e.apply(original.revision, &overflow, provenance()),
+        Err(Error::LimitExceeded)
+    );
+    batch.push(replace(4..7, "a"));
+    let mut invalid = batch.clone();
+    invalid.push(replace(1..4, ""));
+    assert_eq!(
+        e.apply(original.revision, &invalid, provenance()),
+        Err(Error::InvalidTextRange)
+    );
+    assert_eq!(e.document(), &original);
+    assert_eq!(e.history().len(), 1);
+
+    batch.push(replace(4..5, "雨"));
+    let preview = e.preview(original.revision, &batch, &provenance()).unwrap();
+    let changes = e.apply(original.revision, &batch, provenance()).unwrap();
+    assert_eq!(changes.changes.len(), batch.len());
+    assert_eq!(e.document(), &preview.document);
+    assert_eq!(
+        kinds(e.document()),
+        vec![BlockKind::Paragraph("🌊雨".into())]
+    );
+    e.document().validate(limits).unwrap();
+    assert_eq!(
+        e.document().validate(Limits {
+            max_bytes: limits.max_bytes - 1,
+            ..limits
+        }),
+        Err(Error::LimitExceeded)
+    );
+}
+
+#[test]
 fn h05_immutable_history_conflicts_and_failed_batches() {
     let mut e = engine();
     let old = e.document().clone();

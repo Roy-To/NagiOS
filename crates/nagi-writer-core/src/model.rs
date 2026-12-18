@@ -398,6 +398,9 @@ impl Document {
         Ok(())
     }
     pub fn validate(&self, limits: Limits) -> Result<(), Error> {
+        self.validated_bytes(limits).map(|_| ())
+    }
+    pub(crate) fn validated_bytes(&self, limits: Limits) -> Result<usize, Error> {
         valid_id(self.id.0)?;
         valid_revision(self.revision)?;
         if self.settings.columns == 0
@@ -494,7 +497,7 @@ impl Document {
         if bytes > limits.max_bytes {
             return Err(Error::LimitExceeded);
         }
-        Ok(())
+        Ok(bytes)
     }
 }
 pub(crate) fn valid_id(id: ObjectId) -> Result<(), Error> {
