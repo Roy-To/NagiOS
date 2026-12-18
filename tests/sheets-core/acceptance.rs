@@ -457,20 +457,42 @@ fn graph_limits_are_atomic_and_ranges_include_empty_cells() {
 fn invalid_snapshots_reject_missing_extra_and_duplicate_bindings() {
     let (mut w, a, b) = fixture();
     w.set_formula(key(a, "A1"), "=B1").unwrap();
-    for mode in 0..4 {
-        let mut snapshot = w.snapshot();
-        let SnapshotInput::Formula(f) = &mut snapshot.sheets[0].cells[0].1 else {
-            panic!("formula");
-        };
-        match mode {
-            0 => f.bindings.clear(),
-            1 => f.bindings[0].1 = b.object_id(),
-            2 => f.bindings[0].0 = 999,
-            _ => f.bindings.push(f.bindings[0]),
-        };
-        assert!(Workbook::load(snapshot).is_err());
+    let valid = w.snapshot();
+    let SnapshotInput::Formula(source) = &valid.sheets[0].cells[0].1 else {
+        panic!("expected formula");
+    };
+    let binding = source.bindings[0];
+    for (case, bindings, expected) in [
+        ("missing", vec![], CellError::InvalidReference),
+        (
+            "redirected local reference",
+            vec![(binding.0, b.object_id())],
+            CellError::InvalidReference,
+        ),
+        (
+            "unknown node",
+            vec![(999, binding.1)],
+            CellError::InvalidReference,
+        ),
+        (
+            "duplicate node",
+            vec![binding; 2],
+            CellError::DuplicateIdentity,
+        ),
+        (
+            "oversized",
+            vec![binding; MAX_AST_NODES + 1],
+            CellError::LimitExceeded,
+        ),
+    ] {
+        let mut snapshot = valid.clone();
+        snapshot.sheets[0].cells[0].1 = SnapshotInput::Formula(FormulaSnapshot {
+            bindings,
+            ..source.clone()
+        });
+        assert_eq!(Workbook::load(snapshot).unwrap_err(), expected, "{case}");
     }
-    let mut snapshot = w.snapshot();
+    let mut snapshot = valid;
     snapshot.sheets[0].cells = vec![
         (
             CellAddress::from_a1("A1").unwrap(),
