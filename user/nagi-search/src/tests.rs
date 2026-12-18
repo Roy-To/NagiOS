@@ -115,7 +115,7 @@ struct FixedEmbeddingProvider;
 
 impl EmbeddingProvider for FixedEmbeddingProvider {
     fn embed(&self, _purpose: EmbeddingPurpose, _text: &str) -> Result<Embedding, SemanticError> {
-        Embedding::try_from_values(vec![1.0, 0.0])
+        Embedding::try_from_values_in_space(vec![1.0, 0.0], crate::EmbeddingSpaceId([1; 32]))
     }
 }
 
@@ -1161,6 +1161,53 @@ fn files_pages_and_workspace_producer_fixtures_index_and_search() {
         all_results.workspace_groups[0].object_ids,
         [ObjectId(101), ObjectId(100)]
     );
+}
+
+#[test]
+fn empty_reindex_removes_only_the_target_chunks_after_a_durable_retry() {
+    let mut service = service();
+    let target = public_record(1, "Draft");
+    service.upsert_record(target.clone()).unwrap();
+    service.upsert_record(public_record(2, "Other")).unwrap();
+    let backend = MemoryBackend::default();
+    let reopen = || crate::PersistentVectorIndex::open(backend.clone()).unwrap();
+    let mut index = reopen();
+    let provider = FixedEmbeddingProvider;
+    let text = "x".repeat(crate::DEFAULT_SEMANTIC_CHUNK_BYTES + 1);
+    assert_eq!(
+        service.index_semantic_text(access(), target.object_id, &text, &provider, &mut index),
+        Ok(2)
+    );
+    assert_eq!(
+        service.index_semantic_text(access(), ObjectId(2), "other", &provider, &mut index),
+        Ok(1)
+    );
+    let hits = |index: &crate::PersistentVectorIndex<MemoryBackend>| {
+        service
+            .semantic_search(access(), "query", &provider, index, 2)
+            .unwrap()
+    };
+    let before = hits(&index);
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[0].record.object_id, target.object_id);
+    assert_eq!(before[1].record.object_id, ObjectId(2));
+
+    backend.0.lock().unwrap().fail_writes = true;
+    assert_eq!(
+        service.index_semantic_text(access(), target.object_id, "", &provider, &mut index),
+        Err(SemanticError::IndexUnavailable)
+    );
+    assert_eq!(hits(&index), before);
+    assert_eq!(hits(&reopen()), before);
+
+    backend.0.lock().unwrap().fail_writes = false;
+    assert_eq!(
+        service.index_semantic_text(access(), target.object_id, "", &provider, &mut index),
+        Ok(0)
+    );
+    assert_eq!(hits(&index), before[1..]);
+    assert_eq!(hits(&reopen()), before[1..]);
+    assert_eq!(service.get_object(access(), target.object_id), Some(target));
 }
 
 #[test]
