@@ -940,11 +940,13 @@ fn h09_plaintext_whitespace_structure_loss_is_reported() {
 #[test]
 fn h10_every_utf8_boundary_is_checked_against_scalar_positions() {
     let text = "日A🌊e\u{301}";
+    let mut fixture = engine();
+    paragraph(&mut fixture, 3, text);
+    let before = fixture.document();
     for start in 0..=text.len() + 1 {
         for end in 0..=text.len() + 1 {
-            let mut e = engine();
-            paragraph(&mut e, 3, text);
-            let before = e.document().clone();
+            // Each edit starts from the same snapshot with its own history.
+            let mut e = Engine::open(before.clone(), Limits::default()).unwrap();
             let result = e.apply(
                 before.revision,
                 &[Operation::ReplaceText {
@@ -963,7 +965,8 @@ fn h10_every_utf8_boundary_is_checked_against_scalar_positions() {
                 );
             } else {
                 assert_eq!(result, Err(Error::InvalidTextRange));
-                assert_eq!(e.document(), &before);
+                assert_eq!(e.document(), before);
+                assert_eq!(e.history().len(), 1);
             }
         }
     }
