@@ -998,6 +998,53 @@ fn denied_metadata_ids_counts_groups_rationales_and_relations_are_hidden() {
 }
 
 #[test]
+fn relation_traversal_never_uses_a_hidden_object_as_a_bridge() {
+    let mut service = service();
+    for id in 1..=5 {
+        let mut record = public_record(id, &format!("object {id}"));
+        if id == 2 {
+            record.source_app = Some(AppId(7));
+            record.visibility = VisibilityScope::SourceApplication;
+        }
+        service.upsert_record(record).unwrap();
+    }
+    // Both leaves are public. Only the source app can follow 1 -> 2 -> 4.
+    for (source, target) in [(1, 2), (2, 4), (1, 3), (3, 5)] {
+        service
+            .add_relation(Relation {
+                source: ObjectId(source),
+                target: ObjectId(target),
+                kind: RelationKind::References,
+                provenance: RelationProvenance::Application,
+            })
+            .unwrap();
+    }
+    let traverse = |caller, start, limit| {
+        service
+            .related_objects(
+                caller,
+                ObjectId(start),
+                RelationDirection::Outgoing,
+                2,
+                limit,
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        traverse(access(), 1, 4),
+        [ObjectId(2), ObjectId(3), ObjectId(4), ObjectId(5)]
+    );
+    let anonymous = AccessContext::anonymous();
+    assert!(service.get_object(anonymous, ObjectId(4)).is_some());
+    assert!(traverse(anonymous, 2, 4).is_empty());
+    assert_eq!(traverse(anonymous, 1, 4), [ObjectId(3), ObjectId(5)]);
+
+    // A hidden first neighbor must not consume the only result slot.
+    assert_eq!(traverse(access(), 1, 1), [ObjectId(2)]);
+    assert_eq!(traverse(anonymous, 1, 1), [ObjectId(3)]);
+}
+
+#[test]
 fn ai_relation_provenance_survives_storage_and_match_rationale() {
     let mut service = service();
     service.upsert_record(public_record(1, "origin")).unwrap();
