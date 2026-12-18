@@ -842,6 +842,67 @@ fn h08_fenced_code_and_literal_punctuation_roundtrip() {
 }
 
 #[test]
+fn h10_final_valid_revision_commits_once_and_cannot_wrap_on_reopen() {
+    let last = u64::MAX - 1;
+    let mut original = engine().document().clone();
+    original.revision = RevisionId(last - 1);
+    let mut e = Engine::open(original.clone(), Limits::default()).unwrap();
+    let insert = |id, index| Operation::InsertBlock {
+        section: ObjectId(2),
+        index,
+        block: Block::new(ObjectId(id), BlockKind::Paragraph("最終稿".into())),
+    };
+    // A bad second ID must not consume the first ID or the final revision.
+    for invalid in [0, u64::MAX] {
+        assert_eq!(
+            e.apply(
+                original.revision,
+                &[insert(last, 0), insert(invalid, 1)],
+                provenance()
+            ),
+            Err(Error::InvalidId)
+        );
+        assert_eq!(e.document(), &original);
+        assert_eq!(e.history().len(), 1);
+    }
+    let batch = [
+        insert(last, 0),
+        Operation::ApplyStyle {
+            object: ObjectId(last),
+            style: "Title".into(),
+        },
+    ];
+    let preview = e.preview(original.revision, &batch, &provenance()).unwrap();
+    let changes = e.apply(original.revision, &batch, provenance()).unwrap();
+    assert_eq!(changes.from, original.revision);
+    assert_eq!(changes.to, RevisionId(last));
+    assert_eq!(e.history().last(), Some(&preview));
+    assert_eq!(e.document().block(ObjectId(last)).unwrap().style, "Title");
+
+    let mut reopened = Engine::open(e.document().clone(), Limits::default()).unwrap();
+    for writer in [&mut e, &mut reopened] {
+        let history = writer.history().to_vec();
+        let next = [insert(3, 1)];
+        assert_eq!(
+            writer.preview(original.revision, &next, &provenance()),
+            Err(Error::Conflict {
+                expected: original.revision,
+                actual: RevisionId(last)
+            })
+        );
+        assert_eq!(
+            writer.preview(RevisionId(last), &next, &provenance()),
+            Err(Error::InvalidId)
+        );
+        assert_eq!(
+            writer.apply(RevisionId(last), &next, provenance()),
+            Err(Error::InvalidId)
+        );
+        assert_eq!(writer.history(), history);
+    }
+}
+
+#[test]
 fn h10_allocator_collisions_and_object_operation_limits_are_explicit() {
     assert!(matches!(
         import(
