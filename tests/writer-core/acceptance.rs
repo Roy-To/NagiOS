@@ -607,6 +607,39 @@ fn h09_unsupported_markdown_is_preserved_with_line_warnings() {
     );
 }
 #[test]
+fn h09_inline_escapes_are_preserved_only_on_unsupported_structured_lines() {
+    let clean = r"波\*";
+    let raw = r"波\* [リンク](x)";
+    let input = format!(
+        "# {clean}\n## {raw}\n\n1. {clean}\n2. {raw}\n\n- {clean}\n+ {raw}\n\n> {clean}\n> {raw}"
+    );
+    let doc = import_text(Format::Markdown, &input);
+    assert_eq!(warned_lines(&doc), vec![2, 5, 8, 11]);
+    let items = vec!["波*".to_string(), raw.to_string()];
+    assert_eq!(
+        kinds(&doc.document),
+        vec![
+            BlockKind::Heading {
+                level: 1,
+                text: "波*".into()
+            },
+            BlockKind::Heading {
+                level: 2,
+                text: raw.into()
+            },
+            BlockKind::List {
+                ordered: true,
+                items: items.clone()
+            },
+            BlockKind::List {
+                ordered: false,
+                items
+            },
+            BlockKind::Quote(format!("波*\n{raw}")),
+        ]
+    );
+}
+#[test]
 fn h09_unclosed_fence_keeps_all_content_and_warns() {
     let doc = import_text(Format::Markdown, "```rust\n秘密\nlast");
     assert_eq!(doc.warnings[0].kind, WarningKind::UnclosedFence);
