@@ -693,6 +693,42 @@ mod tests {
     const PLAN_SCHEMA: &[u8] = include_bytes!("../../../schemas/NagiPlan@1.json");
 
     #[test]
+    fn schema_document_and_validation_use_decoded_unicode_scalars() {
+        let schema = StructuredOutputSchema::parse_json(
+            br#"{
+                "type":"object",
+                "required":["\u540d"],
+                "properties":{"\u540d":{"type":"string","minLength":2,"maxLength":2}}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            schema.document(),
+            &serde_json::json!({
+                "type": "object",
+                "required": ["名"],
+                "properties": {"名": {"type": "string", "minLength": 2, "maxLength": 2}}
+            })
+        );
+
+        // A supplementary character counts once, even when encoded as a surrogate pair.
+        for output in [
+            r#"{"名":"海🌊"}"#,
+            r#"{"\u540d":"\u6d77\ud83c\udf0a"}"#,
+            r#"{"名":"e\u0301"}"#,
+        ] {
+            assert_eq!(schema.validate_json(output.as_bytes()), Ok(()), "{output}");
+        }
+        for output in [r#"{"名":"🌊"}"#, r#"{"名":"海🌊波"}"#] {
+            assert_eq!(
+                schema.validate_json(output.as_bytes()),
+                Err(StructuredOutputError::OutputRejected),
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
     fn validates_nagi_plan_schema_subset_without_replacing_the_plan_validator() {
         let schema = StructuredOutputSchema::parse_json(PLAN_SCHEMA).expect("plan schema");
         schema
