@@ -331,6 +331,81 @@ pub mod sandbox {
         }
 
         #[test]
+        fn undo_requires_a_recordable_attempt_before_changing_any_revision() {
+            use crate::activity::{AuthorityRef, IntentId};
+
+            struct UnexpectedPolicy;
+            impl UndoPolicy for UnexpectedPolicy {
+                fn authorize(&self, _: Actor, _: &UndoPlan) -> Result<(), FailureCode> {
+                    panic!("an unrecordable attempt reached authorization")
+                }
+            }
+
+            let mut activity = ActivityLedger::new();
+            let earlier = reversible_event(&mut activity, 2);
+            let latest = reversible_event(&mut activity, 3);
+            while activity.remaining_capacity() > 1 {
+                activity
+                    .append(
+                        ActivityDraft::new(time(1), USER, CONTEXT, ActionKind::ObjectAccessed)
+                            .with_result(EventResult::Succeeded),
+                    )
+                    .unwrap();
+            }
+            let mut sandbox = InMemoryUndoSandbox::new();
+            let object = ObjectId(7);
+            sandbox.insert(object, RevisionId(3)).unwrap();
+            let agent = Actor::new(ActorId(2), ActorKind::Agent);
+            let delegated = Provenance::Delegated {
+                requested_by: USER,
+                originating_intent: IntentId(1),
+                delegated_authority: AuthorityRef(1),
+            };
+            let mut attempt = |source, id, provenance, policy: &dyn UndoPolicy| {
+                let plan = plan_undo(activity.get(source).unwrap(), UndoPlanId(id)).unwrap();
+                let result = execute_undo(
+                    plan.confirm(true).unwrap(),
+                    agent,
+                    provenance,
+                    time(id as i64 + 1),
+                    policy,
+                    &mut sandbox,
+                    &mut activity,
+                );
+                (
+                    result,
+                    activity.remaining_capacity(),
+                    sandbox.current_revision(object),
+                )
+            };
+
+            // A missing delegation must not consume the only free entry.
+            let (result, free, revision) = attempt(latest, 1, DIRECT, &UnexpectedPolicy);
+            assert_eq!(
+                result,
+                Err(UndoError::Activity(
+                    ActivityError::MissingDelegationProvenance
+                ))
+            );
+            assert_eq!((free, revision), (1, Some(RevisionId(3))));
+
+            let (result, free, revision) = attempt(latest, 2, delegated, &Allow);
+            let outcome = result.unwrap();
+            assert_eq!(outcome.result(), EventResult::Succeeded);
+            assert_eq!((free, revision), (0, Some(RevisionId(2))));
+
+            // Revision 2 now matches the earlier plan, but there is no audit slot.
+            let (result, free, revision) = attempt(earlier, 3, delegated, &UnexpectedPolicy);
+            assert_eq!(result, Err(UndoError::Capacity));
+            assert_eq!((free, revision), (0, Some(RevisionId(2))));
+
+            let last = activity.get(outcome.event_id()).unwrap();
+            assert_eq!(last.actor(), agent);
+            assert_eq!(last.provenance(), delegated);
+            assert_eq!(last.causal_parent(), Some(CausalParent(latest)));
+        }
+
+        #[test]
         fn undo_success_applies_inverse_and_records_causal_transaction_activity() {
             let mut activity = ActivityLedger::new();
             let source = reversible_event(&mut activity, 2);
