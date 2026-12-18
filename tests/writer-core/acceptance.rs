@@ -1576,6 +1576,55 @@ fn h10_japanese_ordered_items_keep_numbers() {
     );
 }
 #[test]
+fn h10_markdown_import_stops_requesting_ids_at_the_last_available_block() {
+    // Allow the nine default styles. The document and its section leave seven
+    // block IDs, including a single ID for the two-item list.
+    let limits = Limits {
+        max_objects: 9,
+        ..Limits::default()
+    };
+    let read = |text: &str, available| {
+        let mut calls = 0;
+        let result = import(
+            Format::Markdown,
+            text,
+            DocumentId(ObjectId(1)),
+            || {
+                calls += 1;
+                if calls > available {
+                    return Err(Error::Unavailable);
+                }
+                Ok(ObjectId(calls + 1))
+            },
+            limits,
+            provenance(),
+        );
+        (result, calls)
+    };
+    let text = "a\n\nb\n\nc\n\nd\n\ne\n\nf\n\n1. 春\n2. 夏";
+    let (result, calls) = read(text, 8);
+    let doc = result.unwrap().document;
+    assert_eq!(calls, 8);
+    assert_eq!(doc.issued_ids.len(), limits.max_objects);
+    let blocks = &doc.sections[0].blocks;
+    assert_eq!(blocks.len(), 7);
+    assert_eq!(blocks[6].id, ObjectId(9));
+    assert_eq!(
+        blocks[6].kind,
+        BlockKind::List {
+            ordered: true,
+            items: vec!["春".into(), "夏".into()],
+        }
+    );
+
+    // An unavailable final ID is distinct from an over-budget eighth block.
+    assert_eq!(read(text, 7), (Err(Error::Unavailable), 8));
+    assert_eq!(
+        read(&format!("{text}\n\n# Next"), 8),
+        (Err(Error::LimitExceeded), 8)
+    );
+}
+#[test]
 fn h09_import_export_import_never_drops_an_ordered_number() {
     for input in [
         "5. a",
