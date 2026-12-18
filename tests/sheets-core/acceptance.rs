@@ -542,3 +542,41 @@ fn parser_malformed_corpus_on_small_stack() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn snapshot_literals_are_validated_before_recalculation_and_empty_cells_stay_sparse() {
+    let (mut w, sheet, _) = fixture();
+    let input = key(sheet, "A1");
+    let dependent = key(sheet, "B1");
+    w.set_formula(dependent, "=A1+1").unwrap();
+    // Supply the literal after its dependent, bypassing set_value's validation.
+    let load = |literal| {
+        let mut snapshot = w.snapshot();
+        snapshot.sheets[0]
+            .cells
+            .push((input.address, SnapshotInput::Value(literal)));
+        Workbook::load(snapshot)
+    };
+
+    for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            load(CellValue::Number(n)).unwrap_err(),
+            CellError::NumericError
+        );
+    }
+    assert_eq!(
+        load(CellValue::Text("é".repeat(MAX_TEXT_BYTES / 2) + "x")).unwrap_err(),
+        CellError::LimitExceeded
+    );
+    let text = CellValue::Text("é".repeat(MAX_TEXT_BYTES / 2));
+    assert_eq!(load(text.clone()).unwrap().get_cell(input).unwrap(), &text);
+
+    let mut loaded = load(CellValue::Empty).unwrap();
+    assert!(loaded.cell(input).is_none());
+    assert_eq!(loaded.populated_cell_count(), 1);
+    assert!(loaded.dependencies(dependent).eq([input]));
+    assert_eq!(value(&loaded, sheet, "B1"), CellValue::Number(1.));
+    let change = loaded.set_value(input, CellValue::Number(6.)).unwrap();
+    assert_eq!(change.recalculation.evaluated, [dependent]);
+    assert_eq!(value(&loaded, sheet, "B1"), CellValue::Number(7.));
+}
