@@ -616,6 +616,57 @@ fn h09_unclosed_fence_keeps_all_content_and_warns() {
     );
 }
 #[test]
+fn h09_export_reports_overlapping_structural_losses_once_per_block() {
+    let mut e = engine();
+    for (i, kind) in [
+        BlockKind::Paragraph(" 本文\n".into()),
+        BlockKind::Heading {
+            level: 1,
+            text: "題\n".into(),
+        },
+        BlockKind::Quote("引用\n".into()),
+        BlockKind::Table(Table::new(vec![vec!["表".into()]]).unwrap()),
+        BlockKind::Code {
+            language: "a\nb".into(),
+            text: "甲\r乙".into(),
+        },
+        BlockKind::List {
+            ordered: true,
+            items: vec![" 前".into()],
+        },
+        BlockKind::List {
+            ordered: true,
+            items: vec![" 後".into()],
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        insert(&mut e, i as u64 + 3, kind);
+    }
+    let mut expected = vec![UnsupportedWarning {
+        kind: WarningKind::NativeMetadata,
+        line: None,
+        object: None,
+    }];
+    for block in &e.document().sections[0].blocks {
+        expected.push(UnsupportedWarning {
+            kind: if matches!(block.kind, BlockKind::Table(_)) {
+                WarningKind::UnsupportedBlock
+            } else {
+                WarningKind::StructuralLoss
+            },
+            line: None,
+            object: Some(block.id),
+        });
+    }
+    for format in [Format::PlainText, Format::Markdown] {
+        let out = export(format, e.document(), Limits::default()).unwrap();
+        assert_eq!(out.warnings, expected, "{format:?}");
+    }
+}
+
+#[test]
 fn h09_export_table_and_reference_reports_loss_before_write() {
     let mut e = engine();
     insert(
