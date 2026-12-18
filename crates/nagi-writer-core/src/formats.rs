@@ -294,16 +294,31 @@ pub fn import(
 /// styles, comments and review metadata require a native provider snapshot.
 pub fn export(format: Format, document: &Document, limits: Limits) -> Result<ExportResult, Error> {
     document.validate(limits)?;
-    let mut parts = vec![];
+    // Reuse the first allocation and keep only one rendered part at a time.
+    // An empty first part still needs a separator before the next one.
+    let mut output: Option<String> = None;
+    let mut append = |part: String| {
+        let prefix = output.as_ref().map_or(0, |s| s.len().saturating_add(2));
+        if prefix.saturating_add(part.len()) > limits.max_bytes {
+            return Err(Error::LimitExceeded);
+        }
+        if let Some(text) = &mut output {
+            text.push_str("\n\n");
+            text.push_str(&part);
+        } else {
+            output = Some(part);
+        }
+        Ok(())
+    };
     let mut warnings = vec![warn(WarningKind::NativeMetadata, None, None)];
     let mut previous_ordered_markdown_block = false;
     for s in &document.sections {
         if !s.title.is_empty() {
-            parts.push(if format == Format::Markdown {
+            append(if format == Format::Markdown {
                 escape(&s.title)
             } else {
                 s.title.clone()
-            });
+            })?;
             warnings.push(warn(WarningKind::StructuralLoss, None, Some(s.id)));
             previous_ordered_markdown_block = false;
         }
@@ -429,12 +444,11 @@ pub fn export(format: Format, document: &Document, limits: Limits) -> Result<Exp
                     }
                 }
             };
-            parts.push(text);
+            append(text)?;
         }
     }
-    let text = parts.join("\n\n");
-    if text.len() > limits.max_bytes {
-        return Err(Error::LimitExceeded);
-    }
-    Ok(ExportResult { text, warnings })
+    Ok(ExportResult {
+        text: output.unwrap_or_default(),
+        warnings,
+    })
 }
