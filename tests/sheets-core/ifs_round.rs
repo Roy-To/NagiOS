@@ -9,13 +9,6 @@ fn num(n: f64) -> CellValue {
 fn err(e: CellError) -> CellValue {
     CellValue::Error(e)
 }
-fn assert_finite_or_error(v: &CellValue, f: &str) {
-    match v {
-        CellValue::Number(n) => assert!(n.is_finite(), "{f} produced {n}"),
-        CellValue::Error(_) => {}
-        other => panic!("{f} produced non-numeric {other:?}"),
-    }
-}
 
 #[test]
 fn ifs_canonical_names_resolve_case_insensitively() {
@@ -313,7 +306,7 @@ fn roundup_rounddown_extremes_never_produce_nonfinite() {
     assert_eq!(eval(&mut w, a, "=ROUNDDOWN(A4,308)"), num(0.));
     assert_eq!(eval(&mut w, a, "=ROUNDUP(A3,308)"), num(3e-308));
     assert_eq!(eval(&mut w, a, "=ROUNDUP(-A4,-308)"), num(-1e308));
-    // Sweep: every combination is finite or a typed error.
+    // Only rounding ±MAX away from zero to 2e308 or 1.8e308 overflows here.
     let inputs = [
         "A1",
         "A2",
@@ -335,7 +328,10 @@ fn roundup_rounddown_extremes_never_produce_nonfinite() {
             for fname in ["ROUNDUP", "ROUNDDOWN"] {
                 let f = format!("={fname}({x},{d})");
                 let v = eval(&mut w, a, &f);
-                assert_finite_or_error(&v, &f);
+                if fname == "ROUNDUP" && matches!(x, "A1" | "A2") && matches!(d, -308 | -307) {
+                    assert_eq!(v, err(CellError::NumericError), "{f}");
+                    continue;
+                }
                 if let CellValue::Number(r) = v {
                     let CellValue::Number(src) = eval(&mut w, a, &format!("=+{x}")) else {
                         panic!("{x}")
@@ -345,7 +341,10 @@ fn roundup_rounddown_extremes_never_produce_nonfinite() {
                     } else {
                         assert!(r.abs() <= src.abs(), "{f}: {r} vs {src}");
                     }
+                    assert!(r.is_finite(), "{f} produced {r}");
                     assert!(r == 0.0 || r.signum() == src.signum(), "{f}: sign");
+                } else {
+                    panic!("{f} produced {v:?}, expected a finite number");
                 }
             }
         }
