@@ -205,6 +205,55 @@ fn malformed_trigger_and_conditions_fail_before_action_inspection() {
     assert_eq!(b.calls.get(), 0);
 }
 #[test]
+fn condition_limits_use_utf8_bytes_and_reject_invalid_tails_before_inspection() {
+    let mut d = draft();
+    d.conditions = (0..MAX_CONDITIONS)
+        .map(|i| Condition {
+            key: format!("field-{i}"),
+            value: "value".into(),
+        })
+        .collect();
+    let last = MAX_CONDITIONS - 1;
+    let value = "🌊".repeat(MAX_CONDITION_VALUE_BYTES / "🌊".len());
+    assert_eq!(value.len(), MAX_CONDITION_VALUE_BYTES);
+    d.conditions[last].value = value.clone();
+    d.conditions[last].key = "k".repeat(MAX_IDENTIFIER_BYTES);
+    let b = boundary();
+    assert!(preview(&d, &b).is_ok());
+    assert_eq!(
+        request_run_once(&d, &b),
+        Ok(Admission::ReadyForPlatformValidation)
+    );
+    assert_eq!(b.calls.get(), 2);
+
+    let b = boundary();
+    let invalid = ValidationError::InvalidCondition { index: last };
+    for bad in [
+        format!("{value}a"),
+        "\u{3000}".into(),
+        "ok\u{0085}end".into(),
+    ] {
+        d.conditions[last].value = bad;
+        assert_eq!(preview(&d, &b).unwrap_err(), invalid);
+        assert_eq!(request_run_once(&d, &b), Err(invalid));
+    }
+    d.conditions[last].value = value;
+    d.conditions[last].key.push('x');
+    assert_eq!(preview(&d, &b).unwrap_err(), invalid);
+    assert_eq!(request_run_once(&d, &b), Err(invalid));
+    d.conditions[last].key.pop();
+    d.conditions.push(Condition {
+        key: "extra".into(),
+        value: "value".into(),
+    });
+    assert_eq!(
+        request_run_once(&d, &b),
+        Err(ValidationError::ConditionCount)
+    );
+    assert_eq!(b.calls.get(), 0);
+}
+
+#[test]
 fn each_structured_trigger_is_described_without_scheduling() {
     for trigger in [
         Trigger::Manual,
