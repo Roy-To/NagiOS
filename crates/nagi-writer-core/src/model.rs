@@ -488,6 +488,20 @@ impl Document {
             }
             bytes = bytes.saturating_add(t.provenance.source.len());
             for op in &t.operations {
+                // Validate the stored table itself. The original target may
+                // have been deleted since the review was recorded.
+                if let crate::Operation::ReplaceTable { table, .. }
+                | crate::Operation::InsertBlock {
+                    block:
+                        Block {
+                            kind: BlockKind::Table(table),
+                            ..
+                        },
+                    ..
+                } = op
+                {
+                    table.validate(limits.max_table_cells)?;
+                }
                 bytes = bytes.saturating_add(op.payload_bytes());
             }
         }
