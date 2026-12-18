@@ -280,8 +280,7 @@ mod tests {
         assert_eq!(record.state(), InstallState::InstallRequested);
     }
 
-    #[test]
-    fn enforces_install_verification_update_and_removal_states() {
+    fn installed_granite() -> ModelStoreRecord {
         let granite = manifest(include_str!("../tests/fixtures/granite-4.2-3b.json"));
         let mut record = ModelStoreRecord::discovered(granite).unwrap();
         acknowledge_required_terms(&mut record);
@@ -290,7 +289,12 @@ mod tests {
         record.transition(InstallState::Verifying).unwrap();
         record.transition(InstallState::Installed).unwrap();
         assert_eq!(record.installed_version(), Some("4.2"));
+        record
+    }
 
+    #[test]
+    fn enforces_install_verification_update_and_removal_states() {
+        let mut record = installed_granite();
         record.publish_update("4.2.1").unwrap();
         assert_eq!(record.state(), InstallState::UpdateAvailable);
         record.request_install().unwrap();
@@ -337,13 +341,7 @@ mod tests {
 
     #[test]
     fn failed_update_keeps_the_installed_version_and_retry_target() {
-        let granite = manifest(include_str!("../tests/fixtures/granite-4.2-3b.json"));
-        let mut record = ModelStoreRecord::discovered(granite).unwrap();
-        acknowledge_required_terms(&mut record);
-        record.request_install().unwrap();
-        record.transition(InstallState::Installing).unwrap();
-        record.transition(InstallState::Verifying).unwrap();
-        record.transition(InstallState::Installed).unwrap();
+        let mut record = installed_granite();
         record.publish_update("4.2.1").unwrap();
         record.request_install().unwrap();
         record.transition(InstallState::Installing).unwrap();
@@ -356,5 +354,28 @@ mod tests {
         );
         record.request_install().unwrap();
         assert_eq!(record.state(), InstallState::InstallRequested);
+    }
+
+    #[test]
+    fn cancelling_removal_after_failed_verification_never_promotes_the_update() {
+        let mut record = installed_granite();
+        record.publish_update("4.2.1").unwrap();
+        record.request_install().unwrap();
+        record.transition(InstallState::Installing).unwrap();
+        record.transition(InstallState::Verifying).unwrap();
+        record.transition(InstallState::Failed).unwrap();
+
+        record.request_remove().unwrap();
+        assert_eq!(record.state(), InstallState::RemovalRequested);
+        record.transition(InstallState::Installed).unwrap();
+        assert_eq!(record.state(), InstallState::Installed);
+        assert_eq!(record.installed_version(), Some("4.2"));
+        assert_eq!(record.update_version(), Some("4.2.1"));
+
+        record.request_remove().unwrap();
+        record.transition(InstallState::NotInstalled).unwrap();
+        assert_eq!(record.installed_version(), None);
+        assert_eq!(record.update_version(), None);
+        assert_eq!(record.request_remove(), Err(StoreError::NotInstalled));
     }
 }
