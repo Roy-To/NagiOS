@@ -640,4 +640,32 @@ mod tests {
         assert!(reads.get() > reads_before_load);
         assert_eq!(runtime.backend().load_count, 0);
     }
+
+    #[test]
+    fn volume_must_fit_both_the_partition_and_fat_before_root_lookup() {
+        // One FAT sector holds 128 entries. The two reserved entries balance
+        // the boot and FAT sectors in this one-sector-per-cluster fixture.
+        let capacity = FAT32_SECTOR_SIZE / 4;
+        let open = |partition_sectors: usize, volume_sectors: usize| {
+            let id = ArtifactId::new("fixture.volume").unwrap();
+            let mut disk = fixture_partition(&id, &[42]);
+            disk.0.resize(partition_sectors * FAT32_SECTOR_SIZE, 0);
+            disk.0[32..36].copy_from_slice(&(volume_sectors as u32).to_le_bytes());
+            let reads = Rc::new(Cell::new(0));
+            let reader = CountingPartition {
+                inner: disk,
+                reads: reads.clone(),
+            };
+            let result = Fat32ArtifactReader::open(reader, partition_sectors as u64, id)
+                .map(|artifact| artifact.len());
+            (result, reads.get())
+        };
+        assert_eq!(open(capacity, capacity).0, Ok(1));
+
+        // The root itself is readable in both cases. Reject the geometry
+        // after reading only the boot sector.
+        let rejected = (Err(Fat32ArtifactError::UnsupportedGeometry), 1);
+        assert_eq!(open(capacity - 1, capacity), rejected);
+        assert_eq!(open(capacity + 1, capacity + 1), rejected);
+    }
 }
