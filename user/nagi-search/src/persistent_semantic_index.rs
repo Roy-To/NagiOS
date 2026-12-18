@@ -1071,6 +1071,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn full_index_retries_a_larger_replacement_after_another_object_shrinks() {
+        let mut index = ranking_fixture(MAX_INDEXED_CHUNKS / 4);
+        index.commit(index.state.clone()).unwrap();
+        let mut backend = index.backend.clone();
+        let snapshot = backend.load_snapshot().unwrap().unwrap();
+        let ids = [ObjectId(1), ObjectId(2)];
+        let query = Embedding::try_from_values_in_space(vec![1.0, 0.0], SPACE_A).unwrap();
+        let before = index.search(&query, &ids, 2).unwrap();
+        let chunks = |id, count: u16| {
+            (0..count)
+                .map(|ordinal| {
+                    let start = u32::from(ordinal);
+                    let values = if ordinal == 4 {
+                        vec![1.0, 0.0]
+                    } else {
+                        vec![0.0, 1.0]
+                    };
+                    indexed(id, ordinal, start, start + 1, values, SPACE_A)
+                })
+                .collect::<Vec<_>>()
+        };
+        let larger = chunks(ids[0], 5);
+        assert_eq!(
+            index.replace_object(ids[0], &larger),
+            Err(VectorIndexError::Capacity)
+        );
+        assert_eq!(index.search(&query, &ids, 2).unwrap(), before);
+        assert_eq!(backend.load_snapshot().unwrap(), Some(snapshot));
+
+        // Both objects started with four chunks. Free exactly one slot.
+        index.replace_object(ids[1], &chunks(ids[1], 3)).unwrap();
+        assert_eq!(index.state.chunk_count, MAX_INDEXED_CHUNKS - 1);
+        index.replace_object(ids[0], &larger).unwrap();
+        let reopened = open_index(backend);
+        assert_eq!(reopened.state.chunk_count, MAX_INDEXED_CHUNKS);
+        assert_eq!(reopened.state.objects[&ids[0]].len(), 5);
+        assert_eq!(reopened.state.objects[&ids[1]].len(), 3);
+        let hits = reopened.search(&query, &ids, 2).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].object_id, ids[0]);
+        assert_eq!(hits[0].chunk_ordinal, 4);
+    }
+
     // Frozen 0328d68 search for same-input timing and result comparisons.
     fn linear_search(
         index: &PersistentVectorIndex<MemoryBackend>,
