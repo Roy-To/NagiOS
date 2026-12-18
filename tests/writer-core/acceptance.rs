@@ -982,6 +982,70 @@ fn h11_activity_projection_contains_only_identity_and_categories() {
     assert!(!format!("{projection:?}").contains("secret document text"));
 }
 #[test]
+fn h07_reply_limit_is_per_thread_and_failed_batches_can_be_retried() {
+    let mut e = engine();
+    let full = ObjectId(3);
+    let other = ObjectId(4);
+    for id in [full, other] {
+        edit(
+            &mut e,
+            Operation::AddComment {
+                id,
+                object: ObjectId(2),
+                message: message("質問"),
+            },
+        );
+    }
+    let limits = Limits {
+        max_objects: 12,
+        ..Limits::default()
+    };
+    let mut e = Engine::open(e.document().clone(), limits).unwrap();
+    let reply = |comment, text| Operation::Reply {
+        comment,
+        message: message(text),
+    };
+    // The opening message counts, even when subsequent replies are empty.
+    let fill = vec![reply(full, ""); limits.max_objects - 1];
+    e.apply(e.document().revision, &fill, provenance()).unwrap();
+    edit(&mut e, reply(other, "別の回答"));
+    let before = e.document().clone();
+    assert_eq!(before.comments[0].messages.len(), limits.max_objects);
+    assert_eq!(before.comments[1].messages.len(), 2);
+
+    let batch = [
+        Operation::Resolve {
+            comment: other,
+            resolved: true,
+        },
+        reply(full, "追記"),
+    ];
+    let history = e.history().len();
+    assert_eq!(
+        e.apply(before.revision, &batch, provenance()),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(e.document(), &before);
+    assert_eq!(e.history().len(), history);
+
+    let larger = Limits {
+        max_objects: limits.max_objects + 1,
+        ..limits
+    };
+    let mut retry = Engine::open(before.clone(), larger).unwrap();
+    retry.apply(before.revision, &batch, provenance()).unwrap();
+    let doc = retry.document();
+    assert!(doc.comments[1].resolved);
+    assert_eq!(doc.comments[0].messages.len(), larger.max_objects);
+    assert_eq!(doc.comments[0].messages.last(), Some(&message("追記")));
+    assert_eq!(doc.issued_ids, before.issued_ids);
+    assert_eq!(
+        Engine::open(doc.clone(), limits).err(),
+        Some(Error::LimitExceeded)
+    );
+}
+
+#[test]
 fn h03_sections_move_with_children_and_invalid_positions_leave_snapshot_intact() {
     let mut e = engine();
     paragraph(&mut e, 3, "child");
