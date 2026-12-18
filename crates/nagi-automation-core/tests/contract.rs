@@ -235,23 +235,18 @@ fn malformed_or_oversized_injected_metadata_is_rejected() {
     let valid = boundary()
         .inspect(&"notes.create".into(), &vec![7])
         .unwrap();
-    let mut cases = vec![];
-    let mut info = valid.clone();
-    info.action_id.clear();
-    cases.push(info);
-    let mut info = valid.clone();
-    info.action_id = "x".repeat(MAX_IDENTIFIER_BYTES + 1);
-    cases.push(info);
-    let mut info = valid.clone();
-    info.permissions = vec!["notes.write".into(); MAX_PERMISSIONS + 1];
-    cases.push(info);
-    let mut info = valid.clone();
-    info.permissions = vec!["forged\npermission".into()];
-    cases.push(info);
-    let mut info = valid.clone();
-    info.resources = vec![7; MAX_RESOURCES + 1];
-    cases.push(info);
-    for info in cases {
+    // Start each case from the same valid descriptor and change only one field.
+    let cases: [fn(&mut ActionInfo); 6] = [
+        |info| info.action_id.clear(),
+        |info| info.action_id.push(' '),
+        |info| info.action_id = "x".repeat(MAX_IDENTIFIER_BYTES + 1),
+        |info| info.permissions = vec!["notes.write".into(); MAX_PERMISSIONS + 1],
+        |info| info.permissions = vec!["forged\npermission".into()],
+        |info| info.resources = vec![7; MAX_RESOURCES + 1],
+    ];
+    for invalidate in cases {
+        let mut info = valid.clone();
+        invalidate(&mut info);
         assert_eq!(
             preview(&draft(), &MetadataBoundary(info)).unwrap_err(),
             ValidationError::InvalidMetadata { index: 0 }
