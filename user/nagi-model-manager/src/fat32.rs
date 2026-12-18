@@ -585,6 +585,34 @@ mod tests {
     }
 
     #[test]
+    fn into_inner_returns_the_same_partition_without_extra_reads() {
+        let id = ArtifactId::new("fixture.reopen").unwrap();
+        let mut content = [0x11; FAT32_SECTOR_SIZE + 1];
+        content[FAT32_SECTOR_SIZE] = 0x22;
+        let reads = Rc::new(Cell::new(0));
+        let partition = CountingPartition {
+            inner: fixture_partition(&id, &content),
+            reads: reads.clone(),
+        };
+        let mut artifact =
+            Fat32ArtifactReader::open(partition, TEST_SECTORS as u64, id.clone()).unwrap();
+        let mut byte = [0];
+        assert_eq!(artifact.read_at(FAT32_SECTOR_SIZE as u64, &mut byte), Ok(1));
+        assert_eq!(byte, [0x22]);
+
+        let before = reads.get();
+        let partition = artifact.into_inner();
+        assert!(Rc::ptr_eq(&partition.reads, &reads));
+        assert_eq!(reads.get(), before);
+
+        let mut reopened = Fat32ArtifactReader::open(partition, TEST_SECTORS as u64, id).unwrap();
+        let mut all = [0; FAT32_SECTOR_SIZE + 1];
+        assert_eq!(reopened.read_at(0, &mut all), Ok(content.len()));
+        assert_eq!(all, content);
+        assert!(reads.get() > before);
+    }
+
+    #[test]
     fn runtime_hashes_fat32_artifact_bytes_before_backend_load() {
         let artifact_id = ArtifactId::new("ibm.granite-4.2-3b").unwrap();
         let content = b"GGUF deterministic test artifact";
