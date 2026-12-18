@@ -484,6 +484,30 @@ fn invalid_snapshots_reject_missing_extra_and_duplicate_bindings() {
     );
 }
 #[test]
+fn snapshot_load_counts_overlapping_range_visits_before_deduplicating_edges() {
+    let (mut w, sheet, _) = fixture();
+    // Revisit 1,000 cells 100 times without building a 100,000-edge graph.
+    let source = format!("=SUM({})", ["A1:A1000"; 100].join(","));
+    w.set_formula(key(sheet, "B1"), &source).unwrap();
+    let mut snapshot = w.snapshot();
+    let mut loaded = Workbook::load(snapshot.clone()).unwrap();
+    assert_eq!(loaded.dependency_edge_count(), 1_000);
+    loaded
+        .set_value(key(sheet, "A1000"), CellValue::Number(2.))
+        .unwrap();
+    assert_eq!(value(&loaded, sheet, "B1"), CellValue::Number(200.));
+
+    // Extend just one range by one visit. Every binding still points to a valid node.
+    let SnapshotInput::Formula(formula) = &mut snapshot.sheets[0].cells[0].1 else {
+        panic!("expected B1 formula");
+    };
+    formula.source = source.replacen("A1000", "A1001", 1);
+    assert_eq!(
+        Workbook::load(snapshot).unwrap_err(),
+        CellError::LimitExceeded
+    );
+}
+#[test]
 fn incremental_matches_rebuilt_graph_for_many_edits() {
     let (mut w, a, _) = fixture();
     for formula in [
