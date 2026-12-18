@@ -155,6 +155,63 @@ fn multi_action_preview_preserves_order_and_complete_draft() {
     );
 }
 #[test]
+fn mixed_effects_preserve_action_metadata_and_require_confirmation_at_any_position() {
+    struct Catalog([ActionInfo; 3]);
+    impl ActionBoundary<String, Vec<u64>> for Catalog {
+        fn inspect(&self, action: &String, scope: &Vec<u64>) -> Result<ActionInfo, BoundaryError> {
+            let info = self
+                .0
+                .iter()
+                .find(|item| item.action_id == *action)
+                .ok_or(BoundaryError::UnknownAction)?;
+            if !info.resources.iter().all(|id| scope.contains(id)) {
+                return Err(BoundaryError::Denied);
+            }
+            Ok(info.clone())
+        }
+    }
+
+    let action = |name: &str, effects, permission: &str, resource| ActionInfo {
+        action_id: name.into(),
+        effects,
+        permissions: vec![permission.into()],
+        resources: vec![resource],
+        scope_restricted: true,
+    };
+    let mut d = draft();
+    d.scope = vec![7, 8, 9];
+    for effect in [
+        Effects::External,
+        Effects::Destructive,
+        Effects::ExternalAndDestructive,
+    ] {
+        let mut catalog = Catalog([
+            action("document.read", Effects::Local, "document.read", 7),
+            action("document.transfer", effect, "transfer.write", 8),
+            action("document.index", Effects::Local, "index.write", 9),
+        ]);
+        for order in [[1, 2, 0], [0, 1, 2], [2, 0, 1]] {
+            let expected = order.map(|i| catalog.0[i].clone());
+            d.actions = expected.iter().map(|info| info.action_id.clone()).collect();
+            let report = preview(&d, &catalog).unwrap();
+            assert_eq!(report.actions, expected);
+            assert!(report.confirmation_required);
+            assert_eq!(
+                request_run_once(&d, &catalog),
+                Ok(Admission::PendingConfirmation)
+            );
+
+            catalog.0[1].scope_restricted = false;
+            let index = order.iter().position(|&id| id == 1).unwrap();
+            let error = ValidationError::ScopeRestrictionRequired { index };
+            assert_eq!(preview(&d, &catalog).unwrap_err(), error);
+            assert_eq!(request_run_once(&d, &catalog), Err(error));
+            catalog.0[1].scope_restricted = true;
+        }
+    }
+}
+
+#[test]
 fn malformed_trigger_and_conditions_fail_before_action_inspection() {
     let b = boundary();
     let mut d = draft();
