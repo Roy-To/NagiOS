@@ -3017,6 +3017,76 @@ pub mod sandbox {
         }
 
         #[test]
+        fn visible_queries_recheck_access_without_rewinding_the_time_cursor() {
+            struct Hidden(core::cell::Cell<SnapshotBackendRef>);
+            impl RevisionAccessPolicy for Hidden {
+                fn can_read(&self, viewer: Actor, record: &RevisionRecord) -> bool {
+                    assert_eq!(viewer, AGENT);
+                    record.backend_ref() != self.0.get()
+                }
+            }
+            impl CheckpointAccessPolicy for Hidden {
+                fn can_read(&self, viewer: Actor, record: &CheckpointRecord) -> bool {
+                    assert_eq!(viewer, AGENT);
+                    record.backend_ref() != self.0.get()
+                }
+            }
+
+            let mut revisions = RevisionStore::new();
+            let mut checkpoints = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let object = ObjectId(8);
+            // Both indexes have the same timeline, deliberately out of insertion order.
+            for (id, seconds) in [(1, 12), (2, 10), (3, 10), (4, 11), (5, 9), (6, 13)] {
+                let backend = SnapshotBackendRef(id);
+                let revision = revisions
+                    .append(RevisionDraft::new(
+                        object,
+                        None,
+                        time(seconds),
+                        USER,
+                        CONTEXT,
+                        backend,
+                    ))
+                    .unwrap();
+                let draft = CheckpointDraft::new(
+                    time(seconds),
+                    USER,
+                    CONTEXT,
+                    CheckpointScope::Document,
+                    CheckpointOrigin::User,
+                    CheckpointReason::UserRequested,
+                    backend,
+                )
+                .with_object(CheckpointObject::new(object, revision))
+                .unwrap();
+                checkpoints.create(draft, &mut activity).unwrap();
+            }
+
+            let range = ActivityTimeRange::new(time(10), time(13)).unwrap();
+            let hidden = Hidden(core::cell::Cell::new(SnapshotBackendRef(3)));
+            let mut versions = revisions
+                .query_visible(RevisionQuery::default().time_range(range), AGENT, &hidden)
+                .map(RevisionRecord::backend_ref);
+            let mut points = checkpoints
+                .query_visible(CheckpointQuery::default().time_range(range), AGENT, &hidden)
+                .map(CheckpointRecord::backend_ref);
+
+            assert_eq!(versions.next(), Some(SnapshotBackendRef(2)));
+            assert_eq!(points.next(), Some(SnapshotBackendRef(2)));
+            // Grant the other record at time 10 and revoke the one at time 11.
+            hidden.0.set(SnapshotBackendRef(4));
+            for expected in [SnapshotBackendRef(3), SnapshotBackendRef(1)] {
+                assert_eq!(versions.next(), Some(expected));
+                assert_eq!(points.next(), Some(expected));
+            }
+            // Restoring access to an earlier record must not move either cursor back.
+            hidden.0.set(SnapshotBackendRef(3));
+            assert_eq!(versions.next(), None);
+            assert_eq!(points.next(), None);
+        }
+
+        #[test]
         fn revision_draft_materializes_existing_ids_and_write_contract_is_usable() {
             let draft = RevisionDraft::new(
                 ObjectId(3),
