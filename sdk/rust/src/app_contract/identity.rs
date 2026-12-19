@@ -296,4 +296,25 @@ mod tests {
         assert!(!is_valid_app_version("1.2.3-01"));
         assert!(!is_valid_app_version("1.2.3-"));
     }
+
+    #[test]
+    fn app_version_rejects_line_endings() {
+        assert!(is_valid_app_version("1.2.3-rc.1+build.07"));
+        for input in [
+            "1.2.3\n",
+            "1.2.3\r",
+            "1.2.3\r\n",
+            "1.2.3\u{0085}",
+            "1.2.3\u{2028}",
+            "1.2.3\u{2029}",
+            "1.2.3-rc.1+build.07\n",
+            "1.2.3-rc.1+build.07\r",
+            "1.2.3-rc.1+build.07\r\n",
+            "1.2.3-rc.1+build.07\u{0085}",
+            "1.2.3-rc.1+build.07\u{2028}",
+            "1.2.3-rc.1+build.07\u{2029}",
+        ] {
+            assert!(!is_valid_app_version(input), "{input:?}");
+        }
+    }
 }

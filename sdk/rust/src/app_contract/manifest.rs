@@ -267,6 +267,25 @@ mod tests {
     }
 
     #[test]
+    fn japanese_display_name_and_supported_locale_must_agree() {
+        let mut english_only = manifest(&[EN_US]);
+        assert_eq!(english_only.validate(), Ok(()));
+        english_only.display_name.ja_jp = Some("Notes in Japanese");
+        assert_eq!(
+            english_only.validate().unwrap_err().code,
+            ErrorCode::InvalidManifest
+        );
+
+        let mut bilingual = manifest(&[JA_JP, EN_US]);
+        assert_eq!(bilingual.validate(), Ok(()));
+        bilingual.display_name.ja_jp = None;
+        assert_eq!(
+            bilingual.validate().unwrap_err().code,
+            ErrorCode::InvalidManifest
+        );
+    }
+
+    #[test]
     fn manifest_contract_rejects_non_canonical_capability_ids() {
         for id in [
             "files",
@@ -382,6 +401,33 @@ mod tests {
                 "accepted non-canonical media type {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn background_service_ids_are_unique_independent_of_metadata() {
+        let mut candidate = manifest(&[EN_US]);
+        let indexer = candidate.background_services[0];
+        let refresh = BackgroundServiceDeclaration {
+            id: "notes.refresh",
+            entrypoint: "bin/refresh.napp",
+            activation: "on-demand",
+        };
+        let distinct_services = [indexer, refresh];
+        candidate.background_services = &distinct_services;
+        assert_eq!(candidate.validate(), Ok(()));
+
+        let duplicate_services = [
+            indexer,
+            BackgroundServiceDeclaration {
+                id: indexer.id,
+                ..refresh
+            },
+        ];
+        candidate.background_services = &duplicate_services;
+        assert_eq!(
+            candidate.validate().unwrap_err().code,
+            ErrorCode::InvalidManifest
+        );
     }
 
     #[test]
