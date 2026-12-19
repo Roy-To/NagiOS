@@ -337,13 +337,36 @@ impl NotificationClock for FakeClock {
     }
 }
 
-struct SequenceIds(u128);
+struct SequenceIds {
+    next: u128,
+    first_pair: Option<[u128; 2]>,
+}
+
+impl SequenceIds {
+    fn increasing(next: u128) -> Self {
+        Self {
+            next,
+            first_pair: None,
+        }
+    }
+
+    fn with_reversed_first_pair() -> Self {
+        Self {
+            next: 1,
+            first_pair: Some([2, 1]),
+        }
+    }
+}
 
 impl NotificationIdGenerator for SequenceIds {
     fn next_id(&mut self) -> Result<NotificationId, AdapterFailure> {
-        let id = NotificationId::new(self.0.to_be_bytes()).map_err(|_| AdapterFailure::Rejected)?;
-        self.0 += 1;
-        Ok(id)
+        let value = match (self.first_pair, self.next) {
+            (Some([first, _]), 1) => first,
+            (Some([_, second]), 2) => second,
+            _ => self.next,
+        };
+        self.next += 1;
+        NotificationId::new(value.to_be_bytes()).map_err(|_| AdapterFailure::Rejected)
     }
 }
 
@@ -468,6 +491,21 @@ fn service_with(
     StoreControl,
     DiagnosticsControl,
 ) {
+    service_with_ids(quota, failure_mode, store, SequenceIds::increasing(1))
+}
+
+fn service_with_ids(
+    quota: StoreQuota,
+    failure_mode: PolicyFailureMode,
+    store: TestStore,
+    ids: SequenceIds,
+) -> (
+    TestService,
+    Shared,
+    FakeClock,
+    StoreControl,
+    DiagnosticsControl,
+) {
     let shared = Shared::new();
     let clock = FakeClock::new(100);
     let store_control = store.control.clone();
@@ -479,7 +517,7 @@ fn service_with(
         MockAdapters(shared.clone()),
         store,
         clock.clone(),
-        SequenceIds(1),
+        ids,
         TestDiagnostics(diagnostics_control.clone()),
         quota,
         failure_mode,
@@ -636,6 +674,49 @@ fn localized_title_and_body_use_shared_message_ids_and_selected_locale_adapter()
 }
 
 #[test]
+fn query_applies_source_group_and_read_state_before_the_limit() {
+    let (mut service, _, _, _, _) = make_service(StoreQuota::default());
+    let mut send = |source: &str, group: &str, priority| {
+        publish(
+            &mut service,
+            "A",
+            request(
+                source,
+                public_text("title"),
+                public_text("body"),
+                priority,
+                None,
+                Some(GroupingKey::new(group).unwrap()),
+                Vec::new(),
+            ),
+        )
+    };
+    // Each urgent notification misses exactly one filter and would otherwise rank first.
+    send("app.mail", "thread.b", Priority::Urgent);
+    send("app.notes", "thread.a", Priority::Urgent);
+    let read = send("app.notes", "thread.b", Priority::Urgent);
+    let low = send("app.notes", "thread.b", Priority::Low);
+    let normal = send("app.notes", "thread.b", Priority::Normal);
+
+    let caller = caller("A");
+    service.mark_read(&caller, read).unwrap();
+    let query = NotificationQuery {
+        source: Some("app.notes".into()),
+        grouping_key: Some(GroupingKey::new("thread.b").unwrap()),
+        read_state: Some(ReadState::Unread),
+        limit: 1,
+        ..NotificationQuery::default()
+    };
+    for expected in [normal, low] {
+        let results = service.query(&caller, query.clone()).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, expected);
+        service.mark_read(&caller, expected).unwrap();
+    }
+    assert!(service.query(&caller, query).unwrap().is_empty());
+}
+
+#[test]
 fn query_order_is_deterministic_by_group_then_priority_then_time_and_id() {
     let (mut service, _, clock, _, _) = make_service(StoreQuota::default());
     let z_group = GroupingKey::new("thread.z").unwrap();
@@ -687,6 +768,87 @@ fn query_order_is_deterministic_by_group_then_priority_then_time_and_id() {
         .map(|item| item.id)
         .collect();
     assert_eq!(ids, [a_urgent, a_normal, z]);
+}
+
+#[test]
+fn a_thousand_unread_notifications_follow_query_order_and_quotas() {
+    use std::cmp::Reverse;
+
+    let full_batch = StoreQuota {
+        max_notifications_per_profile: 1_000,
+        max_query_results: 1_000,
+        ..StoreQuota::default()
+    };
+    let priorities = [
+        Priority::Urgent,
+        Priority::High,
+        Priority::Normal,
+        Priority::Low,
+    ];
+    for quota in [StoreQuota::default(), full_batch] {
+        let (mut service, _, clock, store, _) = service_with_ids(
+            quota,
+            PolicyFailureMode::Reject,
+            TestStore::new(quota),
+            SequenceIds::with_reversed_first_pair(),
+        );
+        let mut expected = Vec::new();
+        for i in 0..=1_000 {
+            // Each tick covers three groups and four priorities, with two IDs per tie.
+            let group = [Some("thread.z"), Some("thread.a"), None][(i / 2) % 3];
+            let priority_order = (i / 6) % priorities.len();
+            let time = 100 + (i / 24) as u64;
+            clock.set(time);
+            let req = request(
+                "app.notes",
+                public_text("title"),
+                public_text("body"),
+                priorities[priority_order],
+                None,
+                group.map(|name| GroupingKey::new(name).unwrap()),
+                Vec::new(),
+            );
+            let result = service.publish(&caller("A"), req);
+            if i >= quota.max_notifications_per_profile {
+                assert_eq!(
+                    result,
+                    Err(NotificationError::CapacityRejected),
+                    "index {i}"
+                );
+                continue;
+            }
+            let id = result.unwrap().id;
+            expected.push((group, priority_order, Reverse(time), id));
+        }
+
+        let snapshot = store.snapshot("A").unwrap();
+        assert_eq!(
+            snapshot.records().len(),
+            quota.max_notifications_per_profile
+        );
+        let stored: BTreeSet<_> = snapshot.records().iter().map(|item| item.id()).collect();
+        assert_eq!(stored, expected.iter().map(|entry| entry.3).collect());
+
+        // The first two entries tie on all preceding keys and were inserted in descending ID order.
+        assert!(expected[0] > expected[1]);
+        expected.sort_unstable();
+        let query = |limit| NotificationQuery {
+            limit,
+            ..NotificationQuery::default()
+        };
+        let limit = quota.max_query_results;
+        let results = service.query(&caller("A"), query(limit)).unwrap();
+        assert_eq!(results.len(), limit);
+        for (index, result) in results.iter().enumerate() {
+            assert_eq!(result.id, expected[index].3, "index {index}");
+        }
+        assert_eq!(
+            service.query(&caller("A"), query(limit + 1)),
+            Err(NotificationError::Validation(
+                ValidationError::InvalidQueryLimit
+            ))
+        );
+    }
 }
 
 #[test]
@@ -918,6 +1080,14 @@ fn profiles_are_isolated_for_query_update_and_action() {
         ),
     );
     assert!(query_active(&mut service, "profile.b").is_empty());
+    assert_eq!(
+        service.ui_view(&caller("profile.b"), id, &locale()),
+        Err(NotificationError::NotFound)
+    );
+    assert_eq!(
+        service.export(&caller("profile.b"), id),
+        Err(NotificationError::NotFound)
+    );
     assert_eq!(
         service.dismiss(&caller("profile.b"), id),
         Err(NotificationError::NotFound)
@@ -1292,7 +1462,18 @@ fn denied_capability_fails_closed_for_publish_list_read_and_dismiss() {
         .denied
         .push(NotificationOperation::Read);
     assert!(query_active(&mut service, "A").is_empty());
+    assert_eq!(
+        service.ui_view(&caller("A"), id, &locale()),
+        Err(NotificationError::PermissionDenied)
+    );
+    shared.0.borrow_mut().denied = vec![NotificationOperation::Export];
+    assert_eq!(service.ui_view(&caller("A"), id, &locale()).unwrap().id, id);
+    assert_eq!(
+        service.export(&caller("A"), id),
+        Err(NotificationError::PermissionDenied)
+    );
     shared.0.borrow_mut().denied.clear();
+    assert_eq!(service.export(&caller("A"), id).unwrap().id, id);
     shared
         .0
         .borrow_mut()
@@ -1392,6 +1573,53 @@ fn version_zero_snapshot_migrates_atomically_and_unknown_version_fails_closed() 
         service.query(&caller("B"), NotificationQuery::default()),
         Err(NotificationError::RecoveryReadOnly)
     );
+}
+
+#[test]
+fn failed_migration_commit_preserves_the_old_snapshot_and_isolates_recovery() {
+    let quota = StoreQuota::default();
+    let original = snapshot_fixture(2, SnapshotGrouping::Shared, 0);
+    let mut store = TestStore::new(quota);
+    for profile in ["A", "B"] {
+        store
+            .inner
+            .inject_snapshot(profile.into(), original.clone());
+    }
+    let (mut service, _, _, control, diagnostics) =
+        service_with(quota, PolicyFailureMode::Reject, store);
+    control.fail_next_commit.set(true);
+
+    assert_eq!(
+        query_snapshot(&mut service),
+        Err(NotificationError::PersistenceUnavailable)
+    );
+    assert_eq!(
+        query_snapshot(&mut service),
+        Err(NotificationError::RecoveryReadOnly)
+    );
+    assert_eq!(control.commit_attempts.get(), 1);
+    assert_eq!(control.snapshot("A").as_ref(), Some(&original));
+    {
+        let events = diagnostics.events.borrow();
+        assert!(events
+            .iter()
+            .any(|event| event.code == NotificationEventCode::StoreFailure
+                && event.reason == Some(NotificationReasonCode::PersistenceUnavailable)));
+        assert!(!events
+            .iter()
+            .any(|event| event.code == NotificationEventCode::MigrationApplied));
+    }
+
+    // The same legacy data can still migrate in a different profile.
+    assert_eq!(
+        query_active(&mut service, "B").len(),
+        original.records().len()
+    );
+    let migrated = control.snapshot("B").unwrap();
+    assert_eq!(migrated.schema_version(), NOTIFICATION_STORE_SCHEMA_VERSION);
+    assert_eq!(migrated.generation(), original.generation() + 1);
+    assert_eq!(migrated.records(), original.records());
+    assert_eq!(control.snapshot("A"), Some(original));
 }
 
 #[test]
@@ -1576,6 +1804,18 @@ fn capacity_never_evicts_unread_and_evicts_oldest_read_after_terminal_items() {
     assert_eq!(result.evicted, [acknowledged]);
 }
 
+fn notes_quota_request() -> PublishRequest<String> {
+    request(
+        "app.notes",
+        public_text("a"),
+        public_text("b"),
+        Priority::Normal,
+        None,
+        None,
+        Vec::new(),
+    )
+}
+
 #[test]
 fn group_byte_profile_and_query_quotas_are_bounded_and_report_rejection() {
     let group_quota = StoreQuota {
@@ -1618,18 +1858,7 @@ fn group_byte_profile_and_query_quotas_are_bounded_and_report_rejection() {
     };
     let (mut item_service, _, _, _, _) = make_service(item_quota);
     assert_eq!(
-        item_service.publish(
-            &caller("A"),
-            request(
-                "app.notes",
-                public_text("a"),
-                public_text("b"),
-                Priority::Normal,
-                None,
-                None,
-                Vec::new()
-            )
-        ),
+        item_service.publish(&caller("A"), notes_quota_request()),
         Err(NotificationError::CapacityRejected)
     );
 
@@ -1639,18 +1868,7 @@ fn group_byte_profile_and_query_quotas_are_bounded_and_report_rejection() {
     };
     let (mut store_service, _, _, _, _) = make_service(store_quota);
     assert_eq!(
-        store_service.publish(
-            &caller("A"),
-            request(
-                "app.notes",
-                public_text("a"),
-                public_text("b"),
-                Priority::Normal,
-                None,
-                None,
-                Vec::new()
-            )
-        ),
+        store_service.publish(&caller("A"), notes_quota_request()),
         Err(NotificationError::CapacityRejected)
     );
 
@@ -1682,19 +1900,7 @@ fn group_byte_profile_and_query_quotas_are_bounded_and_report_rejection() {
         ..StoreQuota::default()
     };
     let (mut profile_service, _, _, _, _) = make_service(profile_quota);
-    publish(
-        &mut profile_service,
-        "A",
-        request(
-            "app.notes",
-            public_text("a"),
-            public_text("b"),
-            Priority::Normal,
-            None,
-            None,
-            Vec::new(),
-        ),
-    );
+    publish(&mut profile_service, "A", notes_quota_request());
     assert_eq!(
         profile_service.publish(
             &caller("B"),
@@ -1737,19 +1943,7 @@ fn total_store_bytes_are_bounded_without_eviction_across_profiles() {
         ..StoreQuota::default()
     };
     let (mut service, _, _, store_control, _) = make_service(quota);
-    publish(
-        &mut service,
-        "A",
-        request(
-            "app.notes",
-            public_text("a"),
-            public_text("b"),
-            Priority::Normal,
-            None,
-            None,
-            Vec::new(),
-        ),
-    );
+    publish(&mut service, "A", notes_quota_request());
     assert_eq!(
         service.publish(
             &caller("B"),
@@ -2062,28 +2256,7 @@ fn migrated_snapshots_enforce_group_quota() {
 
 fn assert_snapshot_group_quota(version: u16) {
     for groups in [1, 2] {
-        let (mut seed, _, _, seed_store, _) = make_service(StoreQuota::default());
-        for index in 0..groups {
-            publish(
-                &mut seed,
-                "A",
-                request(
-                    "app.notes",
-                    public_text("title"),
-                    public_text("body"),
-                    Priority::Normal,
-                    None,
-                    Some(GroupingKey::new(format!("group-{index}")).unwrap()),
-                    Vec::new(),
-                ),
-            );
-        }
-        let original = seed_store.snapshot("A").unwrap();
-        let snapshot = NotificationSnapshot::from_parts(
-            version,
-            original.generation(),
-            original.records().to_vec(),
-        );
+        let snapshot = snapshot_fixture(groups, SnapshotGrouping::Unique, version);
         let quota = StoreQuota {
             max_groups_per_profile: 1,
             ..StoreQuota::default()
@@ -2336,7 +2509,7 @@ fn rejected_snapshot_allocation_profile(
         MockAdapters(Shared::new()),
         MoveOnlySnapshotStore(Some(snapshot)),
         FakeClock::new(100),
-        SequenceIds(1000),
+        SequenceIds::increasing(1000),
         NullNotificationDiagnostics,
         quota,
         PolicyFailureMode::Reject,
@@ -2445,14 +2618,20 @@ fn restored_and_migrated_group_quota_counts_unique_keys_and_ignores_missing_keys
     }
 }
 
-fn grouped_allocation_fixture(grouping: SnapshotGrouping) -> NotificationSnapshot<String> {
-    snapshot_fixture(128, grouping, NOTIFICATION_STORE_SCHEMA_VERSION)
+fn grouped_allocation_fixtures() -> [NotificationSnapshot<String>; 2] {
+    use std::sync::LazyLock;
+
+    // Share only the immutable inputs. Each test owns its copies before tracking starts.
+    static FIXTURES: LazyLock<[NotificationSnapshot<String>; 2]> = LazyLock::new(|| {
+        [SnapshotGrouping::Unique, SnapshotGrouping::None]
+            .map(|grouping| snapshot_fixture(128, grouping, NOTIFICATION_STORE_SCHEMA_VERSION))
+    });
+    FIXTURES.clone()
 }
 
 #[test]
 fn item_quota_rejects_before_group_workspace_allocation() {
-    let grouped = grouped_allocation_fixture(SnapshotGrouping::Unique);
-    let without_groups = grouped_allocation_fixture(SnapshotGrouping::None);
+    let [grouped, without_groups] = grouped_allocation_fixtures();
     let quota = StoreQuota {
         max_notifications_per_profile: 127,
         max_groups_per_profile: 128,
@@ -2469,8 +2648,7 @@ fn item_quota_rejects_before_group_workspace_allocation() {
 
 #[test]
 fn profile_byte_quota_rejects_before_group_workspace_allocation() {
-    let grouped = grouped_allocation_fixture(SnapshotGrouping::Unique);
-    let without_groups = grouped_allocation_fixture(SnapshotGrouping::None);
+    let [grouped, without_groups] = grouped_allocation_fixtures();
     let byte_limit = without_groups.estimated_bytes() - 1;
     assert!(grouped.estimated_bytes() > byte_limit);
 
