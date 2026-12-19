@@ -412,6 +412,51 @@ fn invalid_content_and_metadata_are_rejected_without_state_change() {
 }
 
 #[test]
+fn format_limit_is_per_item_and_a_late_violation_preserves_the_entire_copy() {
+    let limits = ClipboardLimits {
+        max_representations_per_item: 2,
+        ..ClipboardLimits::DEFAULT
+    };
+    let mut clipboard = InMemoryClipboard::new(allow_all, limits).unwrap();
+    let item = |text: &str| {
+        ClipboardItem::new(vec![
+            Representation::plain_text(text),
+            Representation::new(media("text/html"), Payload::Text(format!("<b>{text}</b>")))
+                .unwrap(),
+        ])
+    };
+    let original = ClipboardContent::new(vec![item("one"), item("two")]);
+    let generation = clipboard
+        .write(&notes(), WriteRequest::replace(original))
+        .unwrap();
+    let before = clipboard.formats(&files(), V1).unwrap();
+    assert_eq!(before.items.len(), 2);
+    assert!(before.items.iter().all(|item| item.formats.len() == 2));
+
+    // Only the second item exceeds the limit. The first must not be committed either.
+    let replacement = ClipboardContent::new(vec![item("new"), rich_item()]);
+    assert_eq!(
+        clipboard.write(&notes(), WriteRequest::replace(replacement)),
+        Err(ClipboardError::Invalid(
+            ContentError::TooManyRepresentations { item: 1 }
+        ))
+    );
+    assert_eq!(clipboard.formats(&files(), V1), Ok(before));
+    for (index, expected_text) in ["one", "two"].into_iter().enumerate() {
+        let text_request = ReadRequest::new(index, media("text/plain")).at_generation(generation);
+        assert_eq!(
+            text_of(&clipboard.read(&files(), text_request).unwrap()),
+            expected_text
+        );
+        let html_request = ReadRequest::new(index, media("text/html")).at_generation(generation);
+        assert_eq!(
+            text_of(&clipboard.read(&files(), html_request).unwrap()),
+            format!("<b>{expected_text}</b>")
+        );
+    }
+}
+
+#[test]
 fn payload_bounds_reject_oversized_content_without_truncation() {
     let limits = ClipboardLimits {
         max_representation_bytes: 16,
@@ -932,6 +977,37 @@ fn unsupported_contract_version_is_rejected_for_every_operation() {
     );
 }
 
+#[test]
+fn origin_label_limit_counts_utf8_bytes_on_encode_and_decode() {
+    let limits = ClipboardLimits::DEFAULT;
+    let with_label = |label: &str| {
+        ClipboardContent::plain_text("sample").with_claimed_origin(ClaimedOrigin {
+            label: Some(label.into()),
+            ..ClaimedOrigin::default()
+        })
+    };
+    let exact = format!("{}凪", "x".repeat(MAX_ORIGIN_LABEL_BYTES - "凪".len()));
+    let content = with_label(&exact);
+    let mut encoded = encode_content(&content, &limits).unwrap();
+    assert_eq!(decode_content(&encoded, &limits), Ok(content));
+
+    let over = format!("{exact}x");
+    assert!(over.chars().count() < MAX_ORIGIN_LABEL_BYTES);
+    assert_eq!(
+        encode_content(&with_label(&over), &limits),
+        Err(ContentError::InvalidOriginLabel)
+    );
+
+    // With only the label flag set, its u32 length follows the 8-byte v1 header.
+    // Keep the rest of the envelope intact so only the label exceeds its bound.
+    encoded[8..12].copy_from_slice(&(over.len() as u32).to_le_bytes());
+    encoded.insert(12 + exact.len(), b'x');
+    assert_eq!(
+        decode_content(&encoded, &limits),
+        Err(DecodeError::BoundExceeded)
+    );
+}
+
 fn sample_content() -> ClipboardContent {
     ClipboardContent::new(vec![
         rich_item(),
@@ -952,6 +1028,41 @@ fn sample_content() -> ClipboardContent {
 }
 
 #[test]
+fn v1_envelope_preserves_claimed_session_with_and_without_app() {
+    let limits = ClipboardLimits::DEFAULT;
+    let session = AppSessionId(0x8877_6655_4433_2211);
+    let session_only = ClaimedOrigin {
+        app_session: Some(session),
+        ..ClaimedOrigin::default()
+    };
+    let full = ClaimedOrigin {
+        app: Some(AppId(0x0102_0304_0506_0708)),
+        app_session: Some(session),
+        label: Some("凪".into()),
+    };
+
+    // Independent v1 Copy fixtures catch matching mistakes in both codec directions.
+    let mut session_bytes = b"NCLP\x01\x00\x00\x02".to_vec();
+    session_bytes.extend_from_slice(&session.0.to_le_bytes());
+    let mut full_bytes = b"NCLP\x01\x00\x00\x07".to_vec();
+    full_bytes.extend_from_slice(&[8, 7, 6, 5, 4, 3, 2, 1]);
+    full_bytes.extend_from_slice(&session.0.to_le_bytes());
+    put(&mut full_bytes, "凪".as_bytes());
+
+    for (origin, mut bytes) in [(session_only, session_bytes), (full, full_bytes)] {
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // No metadata
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // One item
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // One representation
+        put(&mut bytes, b"text/plain");
+        bytes.push(0); // Text
+        put(&mut bytes, b"hello");
+        let content = ClipboardContent::plain_text("hello").with_claimed_origin(origin);
+        assert_eq!(encode_content(&content, &limits).unwrap(), bytes);
+        assert_eq!(decode_content(&bytes, &limits), Ok(content));
+    }
+}
+
+#[test]
 fn encoding_roundtrips_and_is_deterministic() {
     let limits = ClipboardLimits::DEFAULT;
     let content = sample_content();
@@ -963,6 +1074,37 @@ fn encoding_roundtrips_and_is_deterministic() {
     assert_eq!(
         encode_content(&ClipboardContent::new(Vec::new()), &limits),
         Err(ContentError::NoItems)
+    );
+}
+
+#[test]
+fn decoding_counts_inline_bytes_across_items_and_alternative_formats() {
+    let content = ClipboardContent::new(vec![
+        ClipboardItem::new(vec![
+            Representation::plain_text("凪"),
+            Representation::new(media("image/png"), Payload::Binary(vec![1, 2])).unwrap(),
+        ]),
+        ClipboardItem::new(vec![
+            Representation::plain_text("x"),
+            Representation::new(
+                media("application/x.nagi.object-ref"),
+                Payload::ObjectReference(ObjectId(42)),
+            )
+            .unwrap(),
+        ]),
+    ]);
+    let encoded = encode_content(&content, &ClipboardLimits::DEFAULT).unwrap();
+    // Three UTF-8 bytes, two binary bytes, one ASCII byte and no inline object data.
+    let mut receiver = ClipboardLimits {
+        max_representation_bytes: 3,
+        max_total_bytes: 6,
+        ..ClipboardLimits::DEFAULT
+    };
+    assert_eq!(decode_content(&encoded, &receiver), Ok(content));
+    receiver.max_total_bytes -= 1;
+    assert_eq!(
+        decode_content(&encoded, &receiver),
+        Err(DecodeError::Invalid(ContentError::TotalTooLarge))
     );
 }
 
@@ -1018,11 +1160,19 @@ fn malformed_or_unsupported_envelopes_are_rejected() {
     );
 }
 
-fn header(flags: u8) -> Vec<u8> {
+fn envelope_header(metadata_count: u32) -> Vec<u8> {
     let mut bytes = b"NCLP".to_vec();
     bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.push(0);
-    bytes.push(flags);
+    bytes.push(0); // Copy
+    bytes.push(0); // No origin fields
+    bytes.extend_from_slice(&metadata_count.to_le_bytes());
+    bytes
+}
+
+fn single_item_header(representation_count: u32) -> Vec<u8> {
+    let mut bytes = envelope_header(0);
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&representation_count.to_le_bytes());
     bytes
 }
 
@@ -1035,17 +1185,13 @@ fn put(bytes: &mut Vec<u8>, value: &[u8]) {
 fn envelope_bounds_are_checked_before_allocation() {
     let limits = ClipboardLimits::DEFAULT;
     // Declares u32::MAX metadata entries.
-    let mut huge_count = header(0);
-    huge_count.extend_from_slice(&u32::MAX.to_le_bytes());
+    let huge_count = envelope_header(u32::MAX);
     assert_eq!(
         decode_content(&huge_count, &limits),
         Err(DecodeError::BoundExceeded)
     );
     // Declares a 4 GiB text payload in a tiny buffer.
-    let mut huge_payload = header(0);
-    huge_payload.extend_from_slice(&0u32.to_le_bytes());
-    huge_payload.extend_from_slice(&1u32.to_le_bytes());
-    huge_payload.extend_from_slice(&1u32.to_le_bytes());
+    let mut huge_payload = single_item_header(1);
     put(&mut huge_payload, b"text/plain");
     huge_payload.push(0);
     huge_payload.extend_from_slice(&u32::MAX.to_le_bytes());
@@ -1067,18 +1213,14 @@ fn envelope_preallocation_is_bounded_by_input_even_with_unvalidated_limits() {
     };
     assert_eq!(loose.validate(), Err(LimitsError));
     // 16-byte envelope declaring u32::MAX items.
-    let mut huge_items = header(0);
-    huge_items.extend_from_slice(&0u32.to_le_bytes());
+    let mut huge_items = envelope_header(0);
     huge_items.extend_from_slice(&u32::MAX.to_le_bytes());
     assert_eq!(
         decode_content(&huge_items, &loose),
         Err(DecodeError::Truncated)
     );
     // 20-byte envelope declaring one item with u32::MAX representations.
-    let mut huge_representations = header(0);
-    huge_representations.extend_from_slice(&0u32.to_le_bytes());
-    huge_representations.extend_from_slice(&1u32.to_le_bytes());
-    huge_representations.extend_from_slice(&u32::MAX.to_le_bytes());
+    let huge_representations = single_item_header(u32::MAX);
     assert_eq!(
         decode_content(&huge_representations, &loose),
         Err(DecodeError::Truncated)
@@ -1092,10 +1234,7 @@ fn envelope_preallocation_is_bounded_by_input_even_with_unvalidated_limits() {
 fn envelope_content_is_fully_validated() {
     let limits = ClipboardLimits::DEFAULT;
     let item = |media_type: &[u8], kind: u8, payload: &[u8]| {
-        let mut bytes = header(0);
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&1u32.to_le_bytes());
-        bytes.extend_from_slice(&1u32.to_le_bytes());
+        let mut bytes = single_item_header(1);
         put(&mut bytes, media_type);
         bytes.push(kind);
         put(&mut bytes, payload);
@@ -1118,15 +1257,13 @@ fn envelope_content_is_fully_validated() {
         decode_content(&item(b"text/plain", 7, b"ok"), &limits),
         Err(DecodeError::UnknownTag)
     );
-    let mut no_items = header(0);
-    no_items.extend_from_slice(&0u32.to_le_bytes());
+    let mut no_items = envelope_header(0);
     no_items.extend_from_slice(&0u32.to_le_bytes());
     assert_eq!(
         decode_content(&no_items, &limits),
         Err(DecodeError::Invalid(ContentError::NoItems))
     );
-    let mut duplicate_key = header(0);
-    duplicate_key.extend_from_slice(&2u32.to_le_bytes());
+    let mut duplicate_key = envelope_header(2);
     for _ in 0..2 {
         put(&mut duplicate_key, b"k");
         put(&mut duplicate_key, b"v");
@@ -1134,6 +1271,34 @@ fn envelope_content_is_fully_validated() {
     assert_eq!(
         decode_content(&duplicate_key, &limits),
         Err(DecodeError::DuplicateMetadataKey)
+    );
+}
+
+#[test]
+fn decoding_rejects_duplicate_media_types_only_within_the_same_item() {
+    let limits = ClipboardLimits::DEFAULT;
+    let alternate = "text/x-alt";
+    let content = ClipboardContent::new(vec![
+        ClipboardItem::new(vec![Representation::plain_text("first")]),
+        ClipboardItem::new(vec![
+            Representation::plain_text("second"),
+            Representation::new(media(alternate), Payload::Text("alternative".into())).unwrap(),
+        ]),
+    ]);
+    let mut encoded = encode_content(&content, &limits).unwrap();
+    assert_eq!(decode_content(&encoded, &limits), Ok(content));
+
+    // Replace just the second item's alternate type, preserving all length fields.
+    let offset = encoded
+        .windows(alternate.len())
+        .position(|bytes| bytes == alternate.as_bytes())
+        .unwrap();
+    encoded[offset..offset + alternate.len()].copy_from_slice(b"text/plain");
+    assert_eq!(
+        decode_content(&encoded, &limits),
+        Err(DecodeError::Invalid(ContentError::DuplicateMediaType {
+            item: 1
+        }))
     );
 }
 
