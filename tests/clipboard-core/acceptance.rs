@@ -223,6 +223,48 @@ fn multiple_ordered_items_preserve_order() {
 }
 
 #[test]
+fn object_reference_and_empty_binary_remain_distinct_with_zero_inline_bytes() {
+    let mut clipboard = open_clipboard();
+    let format = media("application/octet-stream");
+    let cases = [
+        (
+            Payload::ObjectReference(ObjectId(42)),
+            PayloadKind::ObjectReference,
+        ),
+        (Payload::Binary(Vec::new()), PayloadKind::Binary),
+    ];
+    let items = cases
+        .iter()
+        .map(|(payload, _)| {
+            let representation = Representation::new(format.clone(), payload.clone()).unwrap();
+            ClipboardItem::new(vec![representation])
+        })
+        .collect();
+    let generation = clipboard
+        .write(
+            &notes(),
+            WriteRequest::replace(ClipboardContent::new(items)),
+        )
+        .unwrap();
+
+    let offer = clipboard.formats(&files(), V1).unwrap();
+    assert_eq!(offer.generation, generation);
+    assert_eq!(offer.items.len(), cases.len());
+    for (index, (payload, kind)) in cases.into_iter().enumerate() {
+        assert_eq!(
+            offer.items[index].formats,
+            [FormatDescriptor {
+                media_type: format.clone(),
+                kind,
+                inline_len: 0,
+            }]
+        );
+        let request = ReadRequest::new(index, format.clone()).at_generation(offer.generation);
+        assert_eq!(clipboard.read(&files(), request).unwrap().payload, payload);
+    }
+}
+
+#[test]
 fn unsupported_format_is_reported_not_converted() {
     let mut clipboard = open_clipboard();
     clipboard
