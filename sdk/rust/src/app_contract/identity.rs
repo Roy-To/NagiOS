@@ -1,6 +1,6 @@
 use crate::AppId;
 
-use super::{AppError, ErrorCode};
+use super::{AppError, ManifestDiagnostic};
 
 pub const EN_US: &str = "en-US";
 pub const JA_JP: &str = "ja-JP";
@@ -29,12 +29,27 @@ impl<'a> AppIdentity<'a> {
         origin: AppOrigin,
         publisher_id: Option<&'a str>,
     ) -> Result<Self, AppError> {
-        if !is_valid_app_identifier(identifier)
-            || publisher_id.is_some_and(|publisher| !is_valid_app_identifier(publisher))
-            || !is_valid_app_version(version)
-            || origin == AppOrigin::FirstParty && publisher_id.is_none()
-        {
-            return Err(AppError::new(ErrorCode::InvalidManifest));
+        Self::new_detailed(identifier, version, origin, publisher_id).map_err(AppError::from)
+    }
+
+    /// Construct an identity and identify the manifest field that failed validation.
+    pub fn new_detailed(
+        identifier: &'a str,
+        version: &'a str,
+        origin: AppOrigin,
+        publisher_id: Option<&'a str>,
+    ) -> Result<Self, ManifestDiagnostic> {
+        if !is_valid_app_identifier(identifier) {
+            return Err(ManifestDiagnostic::InvalidId);
+        }
+        if !is_valid_app_version(version) {
+            return Err(ManifestDiagnostic::InvalidVersion);
+        }
+        if origin == AppOrigin::FirstParty && publisher_id.is_none() {
+            return Err(ManifestDiagnostic::MissingPublisher);
+        }
+        if publisher_id.is_some_and(|publisher| !is_valid_app_identifier(publisher)) {
+            return Err(ManifestDiagnostic::InvalidPublisher);
         }
         Ok(Self {
             app_id: AppId::from_identifier(identifier.as_bytes()),
@@ -46,17 +61,20 @@ impl<'a> AppIdentity<'a> {
     }
 
     /// Recheck invariants at public contract boundaries. The fields are
-    /// private so ordinary callers can only create identities with `new`.
+    /// private so both public constructors enforce these invariants.
     pub fn validate(&self) -> Result<(), AppError> {
-        if !is_valid_app_identifier(self.identifier)
-            || self.app_id != AppId::from_identifier(self.identifier.as_bytes())
-            || !is_valid_app_version(self.version)
-            || self
-                .publisher_id
-                .is_some_and(|publisher| !is_valid_app_identifier(publisher))
-            || self.origin == AppOrigin::FirstParty && self.publisher_id.is_none()
-        {
-            return Err(AppError::new(ErrorCode::InvalidManifest));
+        self.validate_detailed().map_err(AppError::from)
+    }
+
+    pub(super) fn validate_detailed(&self) -> Result<(), ManifestDiagnostic> {
+        let expected = Self::new_detailed(
+            self.identifier,
+            self.version,
+            self.origin,
+            self.publisher_id,
+        )?;
+        if self.app_id != expected.app_id {
+            return Err(ManifestDiagnostic::AppIdMismatch);
         }
         Ok(())
     }
@@ -252,6 +270,10 @@ mod tests {
             origin: AppOrigin::ThirdParty,
             publisher_id: Some("com.example.publisher"),
         };
+        assert_eq!(
+            wrong_app_id_and_publisher.validate_detailed(),
+            Err(super::ManifestDiagnostic::AppIdMismatch)
+        );
         assert_eq!(
             wrong_app_id_and_publisher.validate(),
             Err(crate::app_contract::AppError::new(
