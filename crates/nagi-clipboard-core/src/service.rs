@@ -328,6 +328,16 @@ impl<A: ClipboardAuthorizer> InMemoryClipboard<A> {
         }
     }
 
+    fn authorize_versioned(
+        &mut self,
+        caller: &CallerContext,
+        version: ContractVersion,
+        operation: ClipboardOperation<'_>,
+    ) -> Result<(), ClipboardError> {
+        self.check_version(version)?;
+        self.authorize(caller, operation)
+    }
+
     fn check_generation(
         &mut self,
         expected: Option<ClipboardGeneration>,
@@ -356,8 +366,7 @@ impl<A: ClipboardAuthorizer> ClipboardService for InMemoryClipboard<A> {
         caller: &CallerContext,
         request: WriteRequest,
     ) -> Result<ClipboardGeneration, ClipboardError> {
-        self.check_version(request.version)?;
-        self.authorize(caller, ClipboardOperation::Write)?;
+        self.authorize_versioned(caller, request.version, ClipboardOperation::Write)?;
         if let Err(error) = request.content.validate(&self.limits) {
             self.emit(ClipboardEventCode::Rejected);
             return Err(ClipboardError::Invalid(error));
@@ -378,8 +387,7 @@ impl<A: ClipboardAuthorizer> ClipboardService for InMemoryClipboard<A> {
         caller: &CallerContext,
         request: ClearRequest,
     ) -> Result<ClipboardGeneration, ClipboardError> {
-        self.check_version(request.version)?;
-        self.authorize(caller, ClipboardOperation::Clear)?;
+        self.authorize_versioned(caller, request.version, ClipboardOperation::Clear)?;
         self.check_generation(request.expected_generation)?;
         if self.current.is_none() {
             return Ok(self.generation);
@@ -396,8 +404,7 @@ impl<A: ClipboardAuthorizer> ClipboardService for InMemoryClipboard<A> {
         caller: &CallerContext,
         version: ContractVersion,
     ) -> Result<ClipboardGeneration, ClipboardError> {
-        self.check_version(version)?;
-        self.authorize(caller, ClipboardOperation::ReadGeneration)?;
+        self.authorize_versioned(caller, version, ClipboardOperation::ReadGeneration)?;
         Ok(self.generation)
     }
 
