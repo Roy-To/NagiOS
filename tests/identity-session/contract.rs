@@ -771,6 +771,92 @@ fn guest_cleanup_only_targets_its_ephemeral_profile() {
 }
 
 #[test]
+fn restart_retries_guest_cleanup_without_restoring_session_authority() {
+    use nagi_identity_session::{GuestCleanupStatus, SessionEndReason, SessionLifecycle};
+
+    let store = SharedStore::default();
+    let cleaner = TestCleaner::default();
+    let caller = TestCaller::new("guest-restart");
+    let (mut service, _) = new_service(store.clone(), cleaner.clone());
+    recover(&mut service, &caller);
+    let (user_id, persistent_profile) = service
+        .create_local_user(&caller, metadata("Owner").0, metadata("Home").1)
+        .unwrap();
+    let guest = service
+        .create_guest_session(
+            &caller,
+            None,
+            nagi_identity_session::IdempotencyKey::new("guest-before-restart").unwrap(),
+        )
+        .unwrap();
+    let identity = service.resolve_current_identity(&caller).unwrap();
+    let guest_profile = identity.profile_id().clone();
+    assert_eq!(identity.session_id(), &guest);
+    assert_eq!(identity.check_live(), Ok(()));
+    drop(service);
+
+    cleaner.fail.store(true, Ordering::SeqCst);
+    let (mut restarted, _) = new_service(store.clone(), cleaner.clone());
+    let report = restarted.recover(&caller).unwrap();
+    assert_eq!(report.source, RecoverySource::Current);
+    assert_eq!(report.interrupted_sessions_ended, 1);
+    assert_eq!(report.guest_cleanups_pending, 1);
+    let durable = IdentitySnapshot::from_json(&store.current().unwrap()).unwrap();
+    let ended = durable
+        .sessions
+        .iter()
+        .find(|row| row.session_id == guest)
+        .unwrap();
+    assert!(matches!(
+        ended.lifecycle,
+        SessionLifecycle::Ended {
+            reason: SessionEndReason::SystemRestart,
+            ..
+        }
+    ));
+    assert_eq!(ended.guest_cleanup, GuestCleanupStatus::Pending);
+    assert_eq!(ended.profile_id, guest_profile);
+    // The dropped issuer rejects its old handle before reading the snapshot.
+    assert_eq!(identity.check_live(), Err(ResolutionError::Unavailable));
+    assert_eq!(
+        restarted.resolve_current_identity(&caller).unwrap_err(),
+        ResolutionError::NoSession
+    );
+    drop(restarted);
+
+    cleaner.fail.store(false, Ordering::SeqCst);
+    let (mut retried, _) = new_service(store.clone(), cleaner.clone());
+    let report = retried.recover(&caller).unwrap();
+    assert_eq!(report.source, RecoverySource::Current);
+    assert_eq!(report.interrupted_sessions_ended, 0);
+    assert_eq!(report.guest_cleanups_pending, 0);
+    assert_eq!(
+        *cleaner.cleaned.lock().unwrap(),
+        vec![guest_profile.clone()]
+    );
+    let durable = IdentitySnapshot::from_json(&store.current().unwrap()).unwrap();
+    assert!(!durable
+        .profiles
+        .iter()
+        .any(|row| row.profile_id == guest_profile));
+    assert!(durable
+        .profiles
+        .iter()
+        .any(|row| { row.profile_id == persistent_profile && row.owner_user_id == Some(user_id) }));
+    let ended = durable
+        .sessions
+        .iter()
+        .find(|row| row.session_id == guest)
+        .unwrap();
+    assert_eq!(ended.guest_cleanup, GuestCleanupStatus::Complete);
+    assert_eq!(identity.check_live(), Err(ResolutionError::Unavailable));
+    assert_eq!(
+        retried.resolve_current_identity(&caller).unwrap_err(),
+        ResolutionError::NoSession
+    );
+}
+
+#[test]
 fn stale_store_revision_is_rejected_after_lkg_recovery_from_missing_current() {
     let store = SharedStore::default();
     let caller = TestCaller::new("lkg-store-revision-aba");
