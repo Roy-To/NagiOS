@@ -953,11 +953,19 @@ fn malformed_or_unsupported_envelopes_are_rejected() {
     );
 }
 
-fn header(flags: u8) -> Vec<u8> {
+fn envelope_header(metadata_count: u32) -> Vec<u8> {
     let mut bytes = b"NCLP".to_vec();
     bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.push(0);
-    bytes.push(flags);
+    bytes.push(0); // Copy
+    bytes.push(0); // No origin fields
+    bytes.extend_from_slice(&metadata_count.to_le_bytes());
+    bytes
+}
+
+fn single_item_header(representation_count: u32) -> Vec<u8> {
+    let mut bytes = envelope_header(0);
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&representation_count.to_le_bytes());
     bytes
 }
 
@@ -970,17 +978,13 @@ fn put(bytes: &mut Vec<u8>, value: &[u8]) {
 fn envelope_bounds_are_checked_before_allocation() {
     let limits = ClipboardLimits::DEFAULT;
     // Declares u32::MAX metadata entries.
-    let mut huge_count = header(0);
-    huge_count.extend_from_slice(&u32::MAX.to_le_bytes());
+    let huge_count = envelope_header(u32::MAX);
     assert_eq!(
         decode_content(&huge_count, &limits),
         Err(DecodeError::BoundExceeded)
     );
     // Declares a 4 GiB text payload in a tiny buffer.
-    let mut huge_payload = header(0);
-    huge_payload.extend_from_slice(&0u32.to_le_bytes());
-    huge_payload.extend_from_slice(&1u32.to_le_bytes());
-    huge_payload.extend_from_slice(&1u32.to_le_bytes());
+    let mut huge_payload = single_item_header(1);
     put(&mut huge_payload, b"text/plain");
     huge_payload.push(0);
     huge_payload.extend_from_slice(&u32::MAX.to_le_bytes());
@@ -1002,18 +1006,14 @@ fn envelope_preallocation_is_bounded_by_input_even_with_unvalidated_limits() {
     };
     assert_eq!(loose.validate(), Err(LimitsError));
     // 16-byte envelope declaring u32::MAX items.
-    let mut huge_items = header(0);
-    huge_items.extend_from_slice(&0u32.to_le_bytes());
+    let mut huge_items = envelope_header(0);
     huge_items.extend_from_slice(&u32::MAX.to_le_bytes());
     assert_eq!(
         decode_content(&huge_items, &loose),
         Err(DecodeError::Truncated)
     );
     // 20-byte envelope declaring one item with u32::MAX representations.
-    let mut huge_representations = header(0);
-    huge_representations.extend_from_slice(&0u32.to_le_bytes());
-    huge_representations.extend_from_slice(&1u32.to_le_bytes());
-    huge_representations.extend_from_slice(&u32::MAX.to_le_bytes());
+    let huge_representations = single_item_header(u32::MAX);
     assert_eq!(
         decode_content(&huge_representations, &loose),
         Err(DecodeError::Truncated)
@@ -1027,10 +1027,7 @@ fn envelope_preallocation_is_bounded_by_input_even_with_unvalidated_limits() {
 fn envelope_content_is_fully_validated() {
     let limits = ClipboardLimits::DEFAULT;
     let item = |media_type: &[u8], kind: u8, payload: &[u8]| {
-        let mut bytes = header(0);
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&1u32.to_le_bytes());
-        bytes.extend_from_slice(&1u32.to_le_bytes());
+        let mut bytes = single_item_header(1);
         put(&mut bytes, media_type);
         bytes.push(kind);
         put(&mut bytes, payload);
@@ -1053,15 +1050,13 @@ fn envelope_content_is_fully_validated() {
         decode_content(&item(b"text/plain", 7, b"ok"), &limits),
         Err(DecodeError::UnknownTag)
     );
-    let mut no_items = header(0);
-    no_items.extend_from_slice(&0u32.to_le_bytes());
+    let mut no_items = envelope_header(0);
     no_items.extend_from_slice(&0u32.to_le_bytes());
     assert_eq!(
         decode_content(&no_items, &limits),
         Err(DecodeError::Invalid(ContentError::NoItems))
     );
-    let mut duplicate_key = header(0);
-    duplicate_key.extend_from_slice(&2u32.to_le_bytes());
+    let mut duplicate_key = envelope_header(2);
     for _ in 0..2 {
         put(&mut duplicate_key, b"k");
         put(&mut duplicate_key, b"v");
