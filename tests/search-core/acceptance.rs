@@ -343,6 +343,51 @@ fn multiple_providers_are_searched_and_scoped() {
 }
 
 #[test]
+fn provider_scope_trims_workspace_members_and_omits_empty_groups() {
+    use nagi_search_core::{nagi_model::WorkspaceId, nagi_search::SearchService};
+
+    let mut fx = Fixture::new();
+    fx.core
+        .upsert(FILES, rev(1), record(10, "Trip map"))
+        .unwrap();
+    fx.core
+        .upsert(NOTES, rev(1), record(20, "Trip plan"))
+        .unwrap();
+
+    // Workspace membership is managed by the canonical metadata service.
+    let mut metadata = SearchService::open(fx.metadata.clone(), fx.policy.clone()).unwrap();
+    let mut shared = Workspace::new(WorkspaceId(1), "Trip");
+    shared.visibility = VisibilityScope::Public;
+    shared.objects = vec![ObjectId(10), ObjectId(20)];
+    metadata.upsert_workspace(shared).unwrap();
+    let mut notes_only = Workspace::new(WorkspaceId(2), "Trip journal");
+    notes_only.visibility = VisibilityScope::Public;
+    notes_only.objects = vec![ObjectId(20)];
+    metadata.upsert_workspace(notes_only).unwrap();
+
+    let core = fx.reopen().unwrap();
+    let all = search(&core, text("trip"));
+    assert_eq!(ids(&all), [10, 20]);
+    assert_eq!(all.workspaces.len(), 2);
+    assert_eq!(all.workspace_groups.len(), 2);
+    assert_eq!(
+        all.workspace_groups[0].object_ids,
+        [ObjectId(10), ObjectId(20)]
+    );
+    assert_eq!(all.workspace_groups[1].object_ids, [ObjectId(20)]);
+
+    let files = core
+        .search(caller(), &ScopedQuery::only(text("trip"), [FILES]))
+        .unwrap();
+    assert_eq!(ids(&files), [10]);
+    assert!(files.workspaces.is_empty());
+    assert_eq!(files.workspace_groups.len(), 1);
+    assert_eq!(files.workspace_groups[0].workspace_id, WorkspaceId(1));
+    assert_eq!(files.workspace_groups[0].object_ids, [ObjectId(10)]);
+    assert_eq!(search(&core, text("trip")), all);
+}
+
+#[test]
 fn scope_is_applied_before_the_result_limit() {
     let mut fx = Fixture::new();
     for id in 1..=5 {
