@@ -690,6 +690,80 @@ fn query_order_is_deterministic_by_group_then_priority_then_time_and_id() {
 }
 
 #[test]
+fn a_thousand_unread_notifications_follow_query_order_and_quotas() {
+    use std::cmp::Reverse;
+
+    let full_batch = StoreQuota {
+        max_notifications_per_profile: 1_000,
+        max_query_results: 1_000,
+        ..StoreQuota::default()
+    };
+    let priorities = [
+        Priority::Urgent,
+        Priority::High,
+        Priority::Normal,
+        Priority::Low,
+    ];
+    for quota in [StoreQuota::default(), full_batch] {
+        let (mut service, _, clock, store, _) = make_service(quota);
+        let mut expected = Vec::new();
+        for i in 0..=1_000 {
+            // Each tick covers three groups and four priorities, with two IDs per tie.
+            let group = [Some("thread.z"), Some("thread.a"), None][(i / 2) % 3];
+            let priority_order = (i / 6) % priorities.len();
+            let time = 100 + (i / 24) as u64;
+            clock.set(time);
+            let req = request(
+                "app.notes",
+                public_text("title"),
+                public_text("body"),
+                priorities[priority_order],
+                None,
+                group.map(|name| GroupingKey::new(name).unwrap()),
+                Vec::new(),
+            );
+            let result = service.publish(&caller("A"), req);
+            if i >= quota.max_notifications_per_profile {
+                assert_eq!(
+                    result,
+                    Err(NotificationError::CapacityRejected),
+                    "index {i}"
+                );
+                continue;
+            }
+            let id = result.unwrap().id;
+            expected.push((group, priority_order, Reverse(time), id));
+        }
+
+        let snapshot = store.snapshot("A").unwrap();
+        assert_eq!(
+            snapshot.records().len(),
+            quota.max_notifications_per_profile
+        );
+        let stored: BTreeSet<_> = snapshot.records().iter().map(|item| item.id()).collect();
+        assert_eq!(stored, expected.iter().map(|entry| entry.3).collect());
+
+        expected.sort_unstable();
+        let query = |limit| NotificationQuery {
+            limit,
+            ..NotificationQuery::default()
+        };
+        let limit = quota.max_query_results;
+        let results = service.query(&caller("A"), query(limit)).unwrap();
+        assert_eq!(results.len(), limit);
+        for (index, result) in results.iter().enumerate() {
+            assert_eq!(result.id, expected[index].3, "index {index}");
+        }
+        assert_eq!(
+            service.query(&caller("A"), query(limit + 1)),
+            Err(NotificationError::Validation(
+                ValidationError::InvalidQueryLimit
+            ))
+        );
+    }
+}
+
+#[test]
 fn read_acknowledge_and_dismiss_transitions_are_idempotent_and_keep_audit_record() {
     let (mut service, _, _, store_control, _) = make_service(StoreQuota::default());
     let first = publish(
