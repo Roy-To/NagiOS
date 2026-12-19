@@ -368,12 +368,14 @@ impl IdentityAuthorizer for TestAuthorizer {
 
 #[derive(Clone, Default)]
 pub(crate) struct TestCleaner {
+    attempts: Arc<Mutex<Vec<ProfileId>>>,
     cleaned: Arc<Mutex<Vec<ProfileId>>>,
     fail: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl GuestProfileCleaner for TestCleaner {
     fn cleanup_guest_profile(&mut self, profile_id: &ProfileId) -> Result<(), GuestCleanupFailure> {
+        self.attempts.lock().unwrap().push(profile_id.clone());
         if self.fail.load(Ordering::SeqCst) {
             return Err(GuestCleanupFailure::Unavailable);
         }
@@ -801,6 +803,11 @@ fn restart_retries_guest_cleanup_without_restoring_session_authority() {
     assert_eq!(report.source, RecoverySource::Current);
     assert_eq!(report.interrupted_sessions_ended, 1);
     assert_eq!(report.guest_cleanups_pending, 1);
+    assert_eq!(
+        *cleaner.attempts.lock().unwrap(),
+        vec![guest_profile.clone()]
+    );
+    assert!(cleaner.cleaned.lock().unwrap().is_empty());
     let durable = IdentitySnapshot::from_json(&store.current().unwrap()).unwrap();
     let ended = durable
         .sessions
@@ -830,6 +837,10 @@ fn restart_retries_guest_cleanup_without_restoring_session_authority() {
     assert_eq!(report.source, RecoverySource::Current);
     assert_eq!(report.interrupted_sessions_ended, 0);
     assert_eq!(report.guest_cleanups_pending, 0);
+    assert_eq!(
+        *cleaner.attempts.lock().unwrap(),
+        vec![guest_profile.clone(), guest_profile.clone()]
+    );
     assert_eq!(
         *cleaner.cleaned.lock().unwrap(),
         vec![guest_profile.clone()]
