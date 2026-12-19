@@ -131,6 +131,78 @@ fn sheets_h04_functions_ranges_and_lazy_branches() {
     }
 }
 #[test]
+fn range_reads_preserve_sparse_row_order_and_errors() {
+    use CellValue::*;
+    let (mut book, source, summary) = fixture();
+    let start = CellAddress::from_a1("B2").unwrap();
+    let end = CellAddress::from_a1("D3").unwrap();
+    for (address, input) in [
+        ("B2", Text("先".into())),
+        ("C2", Number(2.)),
+        ("D2", Boolean(false)),
+        ("B3", Text(String::new())),
+        ("D3", Text("終".into())),
+    ] {
+        book.set_value(key(source, address), input).unwrap();
+    }
+    let values = book.get_range(source, start, end).unwrap();
+    assert_eq!(
+        values,
+        [
+            Text("先".into()),
+            Number(2.),
+            Boolean(false),
+            Text(String::new()),
+            Empty,
+            Text("終".into())
+        ]
+    );
+    assert_eq!(book.populated_cell_count(), 5);
+    let joined = key(summary, "A1");
+    let counted = key(summary, "A2");
+    book.set_formula(joined, "=CONCAT(Sheet1!B2:D3)").unwrap();
+    book.set_formula(counted, "=COUNTA(Sheet1!B2:D3)").unwrap();
+    assert_eq!(book.get_cell(joined).unwrap(), &Text("先2FALSE終".into()));
+    assert_eq!(book.get_cell(counted).unwrap(), &Number(5.));
+
+    let error = CellError::NotAvailable;
+    let event = book.set_value(key(source, "C3"), Error(error)).unwrap();
+    assert_eq!(event.recalculation.errors, [(joined, error)]);
+    assert_eq!(book.get_range(source, start, end).unwrap()[4], Error(error));
+    assert_eq!(book.get_cell(counted).unwrap(), &Number(6.));
+    assert_eq!(values[4], Empty);
+    book.delete_sheet(source).unwrap();
+    assert_eq!(
+        book.get_range(source, start, end),
+        Err(CellError::InvalidReference)
+    );
+    assert_eq!(
+        book.get_cell(joined).unwrap(),
+        &Error(CellError::InvalidReference)
+    );
+}
+
+#[test]
+fn range_reads_keep_single_cell_ranges_distinct_from_scalars() {
+    let (mut book, sheet, _) = fixture();
+    let last = key(sheet, "XFD1048576");
+    book.set_value(last, CellValue::Number(7.)).unwrap();
+    assert_eq!(
+        book.get_range(sheet, last.address, last.address).unwrap(),
+        [CellValue::Number(7.)]
+    );
+    assert_eq!(eval(&mut book, sheet, "=XFD1048576"), CellValue::Number(7.));
+    assert_eq!(
+        eval(&mut book, sheet, "=XFD1048576:XFD1048576"),
+        CellValue::Error(CellError::ValueError)
+    );
+    assert_eq!(
+        eval(&mut book, sheet, "=SUM(XFD1048576:XFD1048576)"),
+        CellValue::Number(7.)
+    );
+}
+
+#[test]
 fn sheets_h05_transitive_dependents_only() {
     let (mut w, a, b) = fixture();
     w.set_formula(key(a, "B1"), "=A1+1").unwrap();

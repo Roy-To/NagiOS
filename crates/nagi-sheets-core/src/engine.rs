@@ -90,28 +90,13 @@ impl Formula {
     fn eval(&self, i: usize, book: &Workbook) -> Result<Value, CellError> {
         let v = match &self.ast.nodes[i] {
             Expr::Literal(v) => v.clone(),
-            Expr::Reference(_) | Expr::Range(_, _) => {
+            Expr::Reference(_) => {
                 let b = &self.bindings[&i];
-                if book.sheet(b.sheet).is_none() {
-                    return Err(CellError::InvalidReference);
-                }
-                if matches!(&self.ast.nodes[i], Expr::Reference(_)) {
-                    book.get_cell(CellKey::new(b.sheet, b.start))?.clone()
-                } else {
-                    let mut values = Vec::new();
-                    for row in b.start.row()..=b.end.row() {
-                        for column in b.start.column()..=b.end.column() {
-                            values.push(
-                                book.get_cell(CellKey::new(
-                                    b.sheet,
-                                    CellAddress::new(row, column)?,
-                                ))?
-                                .clone(),
-                            );
-                        }
-                    }
-                    return Ok(Value::Range(values));
-                }
+                book.get_cell(CellKey::new(b.sheet, b.start))?.clone()
+            }
+            Expr::Range(_, _) => {
+                let b = &self.bindings[&i];
+                return book.get_range(b.sheet, b.start, b.end).map(Value::Range);
             }
             Expr::Unary(op, a) => {
                 let n = number(self.scalar(*a, book)?)?;
