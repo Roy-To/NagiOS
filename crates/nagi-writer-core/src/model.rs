@@ -440,7 +440,11 @@ impl Document {
             bytes = bytes.saturating_add(s.title.len());
             for b in &s.blocks {
                 check(b.id)?;
-                self.effective_style(&b.style)?;
+                // Every definition and its parent chain were checked above.
+                // Blocks only need to reference a known style.
+                if !self.styles.contains_key(&b.style) {
+                    return Err(Error::InvalidStyle);
+                }
                 bytes = bytes.saturating_add(b.style.len());
                 match &b.kind {
                     BlockKind::Heading { level, .. } if !(1..=6).contains(level) => {
