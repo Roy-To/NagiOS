@@ -618,7 +618,12 @@ fn generation_advances_only_on_successful_mutation_and_never_wraps() {
 
 #[test]
 fn stale_generation_is_rejected_for_write_clear_and_read() {
-    let mut clipboard = open_clipboard();
+    let decision = std::cell::Cell::new(AuthorizationDecision::Allow);
+    let mut clipboard = InMemoryClipboard::new(
+        |_: &AuthorizationRequest<'_>| decision.get(),
+        ClipboardLimits::DEFAULT,
+    )
+    .unwrap();
     let first = clipboard
         .write(
             &notes(),
@@ -634,33 +639,34 @@ fn stale_generation_is_rejected_for_write_clear_and_read() {
             },
         )
         .unwrap();
-    assert_eq!(
-        clipboard.write(
-            &notes(),
-            WriteRequest {
-                expected_generation: Some(first),
-                ..WriteRequest::replace(ClipboardContent::plain_text("late"))
-            }
+    let write = WriteRequest {
+        expected_generation: Some(first),
+        ..WriteRequest::replace(ClipboardContent::plain_text("late"))
+    };
+    let clear = ClearRequest {
+        expected_generation: Some(first),
+        ..ClearRequest::unconditional()
+    };
+    let read = ReadRequest::new(0, media("text/plain")).at_generation(first);
+
+    // Only an authorized caller may learn the current generation from a stale request.
+    for (verdict, expected) in [
+        (AuthorizationDecision::Deny, ClipboardError::Denied),
+        (
+            AuthorizationDecision::Unavailable,
+            ClipboardError::AuthorizationUnavailable,
         ),
-        Err(ClipboardError::StaleGeneration { current: second })
-    );
-    assert_eq!(
-        clipboard.clear(
-            &notes(),
-            ClearRequest {
-                expected_generation: Some(first),
-                ..ClearRequest::unconditional()
-            }
+        (
+            AuthorizationDecision::Allow,
+            ClipboardError::StaleGeneration { current: second },
         ),
-        Err(ClipboardError::StaleGeneration { current: second })
-    );
-    assert_eq!(
-        clipboard.read(
-            &notes(),
-            ReadRequest::new(0, media("text/plain")).at_generation(first)
-        ),
-        Err(ClipboardError::StaleGeneration { current: second })
-    );
+    ] {
+        decision.set(verdict);
+        assert_eq!(clipboard.write(&notes(), write.clone()), Err(expected));
+        assert_eq!(clipboard.clear(&notes(), clear), Err(expected));
+        assert_eq!(clipboard.read(&notes(), read.clone()), Err(expected));
+    }
+    decision.set(AuthorizationDecision::Allow);
     let current = clipboard
         .read(
             &notes(),
@@ -669,6 +675,41 @@ fn stale_generation_is_rejected_for_write_clear_and_read() {
         .unwrap();
     assert_eq!(text_of(&current), "two");
     assert_eq!(clipboard.generation(&notes(), V1), Ok(second));
+}
+
+#[test]
+fn cleared_clipboard_rejects_stale_requests_even_when_empty_again() {
+    let mut clipboard = open_clipboard();
+    let read_at = |generation| ReadRequest::new(0, media("text/plain")).at_generation(generation);
+    let clear_at = |generation| ClearRequest {
+        expected_generation: Some(generation),
+        ..ClearRequest::unconditional()
+    };
+    let write_at = |generation| WriteRequest {
+        expected_generation: Some(generation),
+        ..WriteRequest::replace(ClipboardContent::plain_text("copy"))
+    };
+
+    let initial = clipboard.generation(&notes(), V1).unwrap();
+    let copied = clipboard.write(&notes(), write_at(initial)).unwrap();
+    let cleared = clipboard.clear(&notes(), clear_at(copied)).unwrap();
+
+    // The two empty states have different generations.
+    for stale in [initial, copied] {
+        let error = ClipboardError::StaleGeneration { current: cleared };
+        assert_eq!(clipboard.read(&notes(), read_at(stale)), Err(error));
+        assert_eq!(clipboard.clear(&notes(), clear_at(stale)), Err(error));
+        assert_eq!(clipboard.write(&notes(), write_at(stale)), Err(error));
+    }
+    assert_eq!(
+        clipboard.read(&notes(), read_at(cleared)),
+        Err(ClipboardError::Empty)
+    );
+    assert_eq!(clipboard.clear(&notes(), clear_at(cleared)), Ok(cleared));
+    assert_eq!(
+        clipboard.write(&notes(), write_at(cleared)),
+        Ok(ClipboardGeneration::new(3))
+    );
 }
 
 type Log = Rc<RefCell<Vec<String>>>;
@@ -761,6 +802,72 @@ fn denied_write_read_and_clear_fail_closed_without_state_change() {
 }
 
 #[test]
+fn profile_authorizer_denies_cross_profile_paste_for_the_same_app() {
+    let writer_a = notes();
+    let reader_a = files();
+    let writer_b = CallerContext::from_trusted_boundary(
+        writer_a.app(),
+        AppSessionId(3),
+        ExecutionInstanceId(30),
+    );
+    let reader_b = CallerContext::from_trusted_boundary(
+        reader_a.app(),
+        AppSessionId(4),
+        ExecutionInstanceId(40),
+    );
+
+    // The test authorizer maps trusted caller contexts to profiles.
+    let memberships = [
+        (writer_a, "A"),
+        (reader_a, "A"),
+        (writer_b, "B"),
+        (reader_b, "B"),
+    ];
+    for (profile, writer, local, foreign) in [
+        ("A", writer_a, reader_a, reader_b),
+        ("B", writer_b, reader_b, reader_a),
+    ] {
+        let authorize = |request: &AuthorizationRequest<'_>| {
+            if memberships.contains(&(*request.caller, profile)) {
+                AuthorizationDecision::Allow
+            } else {
+                AuthorizationDecision::Deny
+            }
+        };
+        let mut clipboard = InMemoryClipboard::new(authorize, ClipboardLimits::DEFAULT).unwrap();
+        let generation = clipboard
+            .write(
+                &writer,
+                WriteRequest::replace(ClipboardContent::plain_text("sample")),
+            )
+            .unwrap();
+        let paste = ReadRequest::new(0, media("text/plain")).at_generation(generation);
+
+        assert_eq!(
+            clipboard.read(&foreign, paste.clone()),
+            Err(ClipboardError::Denied)
+        );
+        // A stale paste must not disclose the current generation either.
+        assert_eq!(
+            clipboard.read(
+                &foreign,
+                paste.clone().at_generation(ClipboardGeneration::INITIAL)
+            ),
+            Err(ClipboardError::Denied)
+        );
+        assert_eq!(clipboard.formats(&foreign, V1), Err(ClipboardError::Denied));
+        assert_eq!(
+            clipboard.generation(&foreign, V1),
+            Err(ClipboardError::Denied)
+        );
+
+        let result = clipboard.read(&local, paste).unwrap();
+        assert_eq!(result.generation, generation);
+        assert_eq!(text_of(&result), "sample");
+    }
+}
+
+#[test]
 fn default_and_unavailable_authorizers_fail_closed() {
     let mut denied = InMemoryClipboard::new(DenyAllAuthorizer, ClipboardLimits::DEFAULT).unwrap();
     assert_eq!(
@@ -826,6 +933,38 @@ fn default_and_unavailable_authorizers_fail_closed() {
 }
 
 #[test]
+fn formats_discards_partial_results_when_authorization_becomes_unavailable() {
+    let unavailable = std::cell::Cell::new(false);
+    let authorize = |request: &AuthorizationRequest<'_>| match request.operation {
+        // The first format (text/html) is still allowed.
+        ClipboardOperation::ReadRepresentation { media_type }
+            if unavailable.get() && media_type.as_str() == "text/plain" =>
+        {
+            AuthorizationDecision::Unavailable
+        }
+        _ => AuthorizationDecision::Allow,
+    };
+    let mut clipboard = InMemoryClipboard::new(authorize, ClipboardLimits::DEFAULT).unwrap();
+    let generation = clipboard
+        .write(
+            &notes(),
+            WriteRequest::replace(ClipboardContent::new(vec![rich_item()])),
+        )
+        .unwrap();
+    let complete = clipboard.formats(&files(), V1).unwrap();
+    assert_eq!(complete.generation, generation);
+    assert_eq!(complete.items[0].formats.len(), 3);
+
+    unavailable.set(true);
+    assert_eq!(
+        clipboard.formats(&files(), V1),
+        Err(ClipboardError::AuthorizationUnavailable)
+    );
+    unavailable.set(false);
+    assert_eq!(clipboard.formats(&files(), V1), Ok(complete));
+}
+
+#[test]
 fn restricted_representation_is_neither_listed_nor_readable() {
     let log: Log = Rc::default();
     let mut clipboard = InMemoryClipboard::new(
@@ -838,32 +977,90 @@ fn restricted_representation_is_neither_listed_nor_readable() {
         ClipboardLimits::DEFAULT,
     )
     .unwrap();
+    let image_only = ClipboardItem::new(vec![Representation::new(
+        media("image/png"),
+        Payload::Binary(vec![1]),
+    )
+    .unwrap()]);
+    clipboard
+        .write(
+            &notes(),
+            WriteRequest::replace(ClipboardContent::new(vec![image_only, rich_item()])),
+        )
+        .unwrap();
+    let reader_offer = clipboard.formats(&files(), V1).unwrap();
+    // Hiding every format of item 0 must not renumber item 1.
+    assert_eq!(reader_offer.items.len(), 2);
+    assert!(reader_offer.items[0].formats.is_empty());
+    let listed: Vec<_> = reader_offer.items[1]
+        .formats
+        .iter()
+        .map(|format| format.media_type.as_str())
+        .collect();
+    assert_eq!(listed, vec!["text/html", "text/plain"]);
+    let read = |item, format: &str| {
+        ReadRequest::new(item, media(format)).at_generation(reader_offer.generation)
+    };
+    for item in [0, 1] {
+        assert_eq!(
+            clipboard.read(&files(), read(item, "image/png")),
+            Err(ClipboardError::Denied)
+        );
+    }
+    assert_eq!(
+        clipboard.read(&files(), read(0, "text/plain")),
+        Err(ClipboardError::FormatNotAvailable)
+    );
+    let text = clipboard.read(&files(), read(1, "text/plain")).unwrap();
+    assert_eq!(text_of(&text), "hi");
+    assert!(clipboard.read(&notes(), read(0, "image/png")).is_ok());
+    assert_eq!(
+        clipboard.formats(&notes(), V1).unwrap().items[1]
+            .formats
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn paste_rechecks_format_permission_even_when_the_generation_is_unchanged() {
+    let revoked = std::cell::Cell::new(false);
+    let authorize = |request: &AuthorizationRequest<'_>| {
+        if let ClipboardOperation::ReadRepresentation { media_type } = request.operation {
+            if revoked.get() && media_type.as_str() == "text/plain" {
+                return AuthorizationDecision::Deny;
+            }
+        }
+        AuthorizationDecision::Allow
+    };
+    let mut clipboard = InMemoryClipboard::new(authorize, ClipboardLimits::DEFAULT).unwrap();
     clipboard
         .write(
             &notes(),
             WriteRequest::replace(ClipboardContent::new(vec![rich_item()])),
         )
         .unwrap();
-    let reader_offer = clipboard.formats(&files(), V1).unwrap();
-    let listed: Vec<_> = reader_offer.items[0]
+    let offer = clipboard.formats(&files(), V1).unwrap();
+    let plain = media("text/plain");
+    assert!(offer.items[0]
         .formats
         .iter()
-        .map(|format| format.media_type.as_str())
-        .collect();
-    assert_eq!(listed, vec!["text/html", "text/plain"]);
+        .any(|format| format.media_type == plain));
+    let paste = ReadRequest::new(0, plain).at_generation(offer.generation);
+
+    revoked.set(true);
     assert_eq!(
-        clipboard.read(&files(), ReadRequest::new(0, media("image/png"))),
+        clipboard.read(&files(), paste.clone()),
         Err(ClipboardError::Denied)
     );
-    assert!(clipboard
-        .read(&files(), ReadRequest::new(0, media("text/plain")))
-        .is_ok());
+    let html = ReadRequest::new(0, media("text/html")).at_generation(offer.generation);
     assert_eq!(
-        clipboard.formats(&notes(), V1).unwrap().items[0]
-            .formats
-            .len(),
-        3
+        text_of(&clipboard.read(&files(), html).unwrap()),
+        "<b>hi</b>"
     );
+
+    revoked.set(false);
+    assert_eq!(text_of(&clipboard.read(&files(), paste).unwrap()), "hi");
 }
 
 #[test]
@@ -949,7 +1146,12 @@ fn move_intent_is_a_non_destructive_hint() {
 
 #[test]
 fn unsupported_contract_version_is_rejected_for_every_operation() {
-    let mut clipboard = open_clipboard();
+    let log: Log = Rc::default();
+    let mut clipboard = InMemoryClipboard::new(
+        policy(files().app(), vec![notes().app()], "", log.clone()),
+        ClipboardLimits::DEFAULT,
+    )
+    .unwrap();
     let v2 = ContractVersion(2);
     assert_eq!(
         clipboard.write(
@@ -979,8 +1181,22 @@ fn unsupported_contract_version_is_rejected_for_every_operation() {
             requested: ContractVersion(0)
         })
     );
-    assert!(clipboard.formats(&notes(), v2).is_err());
-    assert!(clipboard.generation(&notes(), v2).is_err());
+    assert_eq!(
+        clipboard.formats(&notes(), v2),
+        Err(ClipboardError::UnsupportedVersion { requested: v2 })
+    );
+    assert_eq!(
+        clipboard.generation(&notes(), v2),
+        Err(ClipboardError::UnsupportedVersion { requested: v2 })
+    );
+    assert!(log.borrow().is_empty());
+
+    // With a supported version the same clear reaches the policy and is denied.
+    assert_eq!(
+        clipboard.clear(&notes(), ClearRequest::unconditional()),
+        Err(ClipboardError::Denied)
+    );
+    assert_eq!(log.borrow().len(), 1);
     assert_eq!(
         clipboard.generation(&notes(), V1),
         Ok(ClipboardGeneration::INITIAL)
