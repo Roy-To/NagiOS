@@ -782,10 +782,13 @@ fn h11_absent_adapters_never_claim_persistence_activity_or_restore() {
         Err(Error::Unavailable)
     );
 }
-struct Permission(bool);
-impl PermissionBoundary for Permission {
-    fn authorize(&self, _: Actor, _: DocumentId, _: Access) -> Result<(), Error> {
-        if self.0 {
+struct ReadGrant {
+    reader: Actor,
+    document: DocumentId,
+}
+impl PermissionBoundary for ReadGrant {
+    fn authorize(&self, caller: Actor, document: DocumentId, access: Access) -> Result<(), Error> {
+        if (caller, document, access) == (self.reader, self.document, Access::Read) {
             Ok(())
         } else {
             Err(Error::PermissionDenied)
@@ -795,6 +798,14 @@ impl PermissionBoundary for Permission {
 #[test]
 fn h11_search_projection_requires_permission_and_excludes_comments() {
     let mut e = engine();
+    insert(
+        &mut e,
+        9,
+        BlockKind::Heading {
+            level: 2,
+            text: "公開見出し".into(),
+        },
+    );
     paragraph(&mut e, 3, "visible");
     edit(
         &mut e,
@@ -804,15 +815,50 @@ fn h11_search_projection_requires_permission_and_excludes_comments() {
             message: message("secret comment"),
         },
     );
+    let reference = Reference {
+        resource: ObjectId(900),
+        revision: Some(RevisionId(7)),
+        object: Some(ObjectId(901)),
+        label: "private source".into(),
+        locator: Some("private locator".into()),
+    };
+    insert(&mut e, 5, BlockKind::Citation(reference.clone()));
+    insert(&mut e, 6, BlockKind::LinkedReference(reference));
+    // A quote has text but is outside the search projection.
+    insert(&mut e, 7, BlockKind::Quote("private quote".into()));
+
+    let doc = e.document();
+    let grant = ReadGrant {
+        reader: actor(),
+        document: doc.id,
+    };
+    let other = Actor::new(ActorId(11), ActorKind::User);
     assert_eq!(
-        index_items(e.document(), actor(), &Permission(false)),
+        index_items(doc, other, &grant),
         Err(Error::PermissionDenied)
     );
-    let items = index_items(e.document(), actor(), &Permission(true)).unwrap();
-    assert_eq!(items.len(), 2);
-    assert_eq!(items[1].object, ObjectId(3));
-    assert_eq!(items[1].revision, e.document().revision);
-    assert!(!items.iter().any(|i| i.text.contains("secret")));
+    let other_grant = ReadGrant {
+        document: DocumentId(ObjectId(42)),
+        ..grant
+    };
+    assert_eq!(
+        index_items(doc, actor(), &other_grant),
+        Err(Error::PermissionDenied)
+    );
+    let item = |object, text: &str| IndexItem {
+        document: doc.id,
+        revision: doc.revision,
+        object,
+        text: text.into(),
+    };
+    assert_eq!(
+        index_items(doc, actor(), &grant).unwrap(),
+        vec![
+            item(doc.id.0, &doc.metadata.title),
+            item(ObjectId(9), "公開見出し"),
+            item(ObjectId(3), "visible"),
+        ]
+    );
 }
 #[test]
 fn h03_platform_identity_compatibility_fixture() {
