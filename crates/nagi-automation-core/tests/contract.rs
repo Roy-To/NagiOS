@@ -294,34 +294,41 @@ fn success_requires_exactly_one_successful_final_outcome_per_expected_step() {
         StepOutcome::Skipped,
         StepOutcome::Pending,
     ];
-    for expected in 0..=4 {
-        let expected_steps: Vec<_> = (0..expected)
-            .map(|index| StepId::new(format!("step-{index}")).unwrap())
-            .collect();
-        for len in 0..=5 {
-            for mut bits in 0..4_usize.pow(len as u32) {
-                let outcomes: Vec<_> = (0..len)
-                    .map(|step_index| {
-                        let outcome = choices[bits % 4];
-                        bits /= 4;
-                        StepResult {
-                            approval_run_ref: approval_run_ref.clone(),
-                            step_id: StepId::new(format!("step-{step_index}")).unwrap(),
-                            outcome,
-                        }
-                    })
-                    .collect();
-                let should_succeed = expected > 0
-                    && len == expected
-                    && outcomes
-                        .iter()
-                        .all(|result| result.outcome == StepOutcome::Succeeded);
-                let summary = summarize_run(&approval_run_ref, &expected_steps, &outcomes)
-                    .unwrap_or(RunStatus::Failed);
+    // Reuse the same identities for every combination. Only the outcomes
+    // and the lengths of the expected and reported prefixes vary.
+    let steps: Vec<_> = (0..5)
+        .map(|i| StepId::new(format!("step-{i}")).unwrap())
+        .collect();
+    let mut results: Vec<_> = steps
+        .iter()
+        .map(|step| StepResult {
+            approval_run_ref: approval_run_ref.clone(),
+            step_id: step.clone(),
+            outcome: StepOutcome::Pending,
+        })
+        .collect();
+    for len in 0..=results.len() {
+        let reported = &mut results[..len];
+        for mut pattern in 0..choices.len().pow(len as u32) {
+            for result in reported.iter_mut() {
+                result.outcome = choices[pattern % choices.len()];
+                pattern /= choices.len();
+            }
+            let all_succeeded = reported.iter().all(|r| r.outcome == StepOutcome::Succeeded);
+            for expected in 0..steps.len() {
+                let summary = summarize_run(&approval_run_ref, &steps[..expected], reported);
+                if len > expected {
+                    assert_eq!(
+                        summary,
+                        Err(SummaryError::UnregisteredStep { index: expected }),
+                        "expected={expected} outcomes={reported:?}"
+                    );
+                    continue;
+                }
                 assert_eq!(
-                    summary == RunStatus::Success,
-                    should_succeed,
-                    "expected={expected} outcomes={outcomes:?}"
+                    summary.unwrap() == RunStatus::Success,
+                    expected > 0 && len == expected && all_succeeded,
+                    "expected={expected} outcomes={reported:?}"
                 );
             }
         }
