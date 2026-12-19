@@ -794,6 +794,48 @@ fn ledger_survives_reopen_and_keeps_rejecting_stale_updates() {
 }
 
 #[test]
+fn reopen_withholds_a_new_record_until_its_first_ledger_entry_is_committed() {
+    let mut fx = Fixture::new();
+    fx.core
+        .upsert(NOTES, rev(1), record(20, "Trip notes"))
+        .unwrap();
+    let baseline = search(&fx.core, text("trip"));
+    assert_eq!(ids(&baseline), [20]);
+
+    let pending = record(10, "Trip map");
+    fx.ledger.set_fail_writes(true);
+    assert_eq!(
+        fx.core.upsert(FILES, rev(1), pending.clone()),
+        Err(SearchCoreError::LedgerPersist(BackendError::Io))
+    );
+    assert_eq!(ids(&search(&fx.core, text("trip"))), [10, 20]);
+
+    // Reopen from the two persisted snapshots before the dirty ledger is retried.
+    fx.ledger.set_fail_writes(false);
+    let mut reopened = fx.reopen().unwrap();
+    assert_eq!(reopened.revision(FILES, ObjectId(10)), None);
+    assert_eq!(search(&reopened, text("trip")), baseline);
+    assert_eq!(
+        reopened
+            .get(caller(), &ProviderScope::All, ObjectId(10))
+            .unwrap(),
+        None
+    );
+
+    assert_eq!(
+        reopened.upsert(FILES, rev(1), pending),
+        Ok(IngestOutcome::Applied)
+    );
+    let recovered = fx.reopen().unwrap();
+    assert_eq!(ids(&search(&recovered, text("trip"))), [10, 20]);
+    let hit = recovered
+        .get(caller(), &ProviderScope::All, ObjectId(10))
+        .unwrap()
+        .unwrap();
+    assert_eq!((hit.provider, hit.revision), (FILES, rev(1)));
+}
+
+#[test]
 fn unsupported_ledger_version_is_rejected_not_reinterpreted() {
     let mut fx = Fixture::new();
     fx.core.upsert(FILES, rev(1), record(10, "x")).unwrap();
