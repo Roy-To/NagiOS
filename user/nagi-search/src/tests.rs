@@ -497,6 +497,57 @@ fn relations_are_unique_queryable_removable_and_tombstone_cleaned() {
 }
 
 #[test]
+fn workspace_limits_apply_before_deduplication_and_preserve_saved_membership() {
+    use crate::model::{ModelError, MAX_WORKSPACE_OBJECTS, MAX_WORKSPACE_SESSIONS};
+
+    let backend = MemoryBackend::default();
+    let mut search = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    search.upsert_record(public_record(1, "Member")).unwrap();
+    let session = WorkspaceSession {
+        app_id: AppId(7),
+        session_id: AppSessionId(70),
+    };
+    let mut saved = public_workspace(5, "Work");
+    saved.sessions.push(session);
+    saved.objects.push(ObjectId(1));
+
+    // Repeated IDs distinguish the input limits from the stored membership count.
+    let mut at_limit = saved.clone();
+    at_limit.sessions.resize(MAX_WORKSPACE_SESSIONS, session);
+    at_limit.objects.resize(MAX_WORKSPACE_OBJECTS, ObjectId(1));
+    assert_eq!(at_limit.validate(), Ok(()));
+    search.upsert_workspace(at_limit).unwrap();
+    assert_eq!(
+        search.get_workspace(access(), saved.workspace_id).as_ref(),
+        Some(&saved)
+    );
+
+    let mut too_many_sessions = public_workspace(5, "Rejected sessions");
+    too_many_sessions.sessions = vec![session; MAX_WORKSPACE_SESSIONS + 1];
+    let mut too_many_objects = public_workspace(5, "Rejected objects");
+    too_many_objects.objects = vec![ObjectId(1); MAX_WORKSPACE_OBJECTS + 1];
+    for (update, error) in [
+        (too_many_sessions, ModelError::TooManySessions),
+        (too_many_objects, ModelError::TooManyWorkspaceObjects),
+    ] {
+        assert_eq!(update.validate(), Err(error));
+        assert_eq!(
+            search.upsert_workspace(update),
+            Err(MetadataStoreError::InvalidRecord(error))
+        );
+        assert_eq!(
+            search.get_workspace(access(), saved.workspace_id).as_ref(),
+            Some(&saved)
+        );
+    }
+    let reopened = SearchService::open(backend, FixtureVisibility::default()).unwrap();
+    assert_eq!(
+        reopened.get_workspace(access(), saved.workspace_id),
+        Some(saved)
+    );
+}
+
+#[test]
 fn workspace_membership_is_logical_multi_workspace_and_session_scoped() {
     let visibility = FixtureVisibility {
         denied_objects: [ObjectId(11)].into_iter().collect(),
