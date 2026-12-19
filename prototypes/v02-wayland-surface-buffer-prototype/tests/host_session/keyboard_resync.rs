@@ -1,4 +1,5 @@
 use super::*;
+use smithay::input::keyboard::Layout;
 
 #[derive(Debug, PartialEq)]
 enum Notice {
@@ -98,6 +99,75 @@ fn refocusing_reports_lock_and_held_keys_changed_while_unfocused() {
     }
 
     session.focus(None, 17);
+    keyboard.release();
+    session.destroy(window, buffer);
+}
+
+#[test]
+fn refocusing_replays_latched_modifier_and_non_default_layout() {
+    const CAPS_LOCK: u32 = 58;
+    const RIGHT_ALT: u32 = 100;
+    let mut session = connect();
+    session
+        .keyboard
+        .set_xkb_config(
+            &mut session.host,
+            XkbConfig {
+                layout: "us,de",
+                options: Some("lv3:ralt_switch,lv3:caps_switch_latch".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let window = session.open();
+    let buffer = session.map(&window);
+    let (tx, rx) = mpsc::channel::<Notice>();
+    let seat = session.app.clipboard.seat.as_ref().unwrap();
+    let keyboard = seat.get_keyboard(&session.queue.handle(), tx);
+    session.exchange();
+    let notices = || rx.try_iter().collect::<Vec<_>>();
+
+    session.set_keyboard_focus(Some(&window), 1);
+    session.exchange();
+    assert_eq!(
+        notices(),
+        [
+            Notice::Enter(1, vec![]),
+            Notice::Modifiers {
+                serial: 1,
+                state: SerializedMods::default()
+            },
+        ]
+    );
+    session.set_keyboard_focus(None, 2);
+    session.exchange();
+    assert_eq!(notices(), [Notice::Leave(2)]);
+
+    session
+        .keyboard
+        .with_xkb_state(&mut session.host, |mut xkb| xkb.set_layout(Layout(1)));
+    // Caps Lock acts as ISO_Level3_Latch while Right Alt selects level three.
+    session.key(RIGHT_ALT, KeyState::Pressed, 3);
+    session.key(CAPS_LOCK, KeyState::Pressed, 4);
+    session.key(CAPS_LOCK, KeyState::Released, 5);
+    session.key(RIGHT_ALT, KeyState::Released, 6);
+    session.exchange();
+    assert!(notices().is_empty());
+    let state = session.keyboard.modifier_state().serialized;
+    assert_ne!(state.latched, 0);
+    assert_eq!(state.layout_effective, 1);
+
+    session.set_keyboard_focus(Some(&window), 7);
+    session.exchange();
+    assert_eq!(
+        notices(),
+        [
+            Notice::Enter(7, vec![]),
+            Notice::Modifiers { serial: 7, state }
+        ]
+    );
+
+    session.set_keyboard_focus(None, 8);
     keyboard.release();
     session.destroy(window, buffer);
 }
