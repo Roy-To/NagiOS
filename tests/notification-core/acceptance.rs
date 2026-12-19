@@ -1576,6 +1576,18 @@ fn capacity_never_evicts_unread_and_evicts_oldest_read_after_terminal_items() {
     assert_eq!(result.evicted, [acknowledged]);
 }
 
+fn notes_quota_request() -> PublishRequest<String> {
+    request(
+        "app.notes",
+        public_text("a"),
+        public_text("b"),
+        Priority::Normal,
+        None,
+        None,
+        Vec::new(),
+    )
+}
+
 #[test]
 fn group_byte_profile_and_query_quotas_are_bounded_and_report_rejection() {
     let group_quota = StoreQuota {
@@ -1618,18 +1630,7 @@ fn group_byte_profile_and_query_quotas_are_bounded_and_report_rejection() {
     };
     let (mut item_service, _, _, _, _) = make_service(item_quota);
     assert_eq!(
-        item_service.publish(
-            &caller("A"),
-            request(
-                "app.notes",
-                public_text("a"),
-                public_text("b"),
-                Priority::Normal,
-                None,
-                None,
-                Vec::new()
-            )
-        ),
+        item_service.publish(&caller("A"), notes_quota_request()),
         Err(NotificationError::CapacityRejected)
     );
 
@@ -1639,18 +1640,7 @@ fn group_byte_profile_and_query_quotas_are_bounded_and_report_rejection() {
     };
     let (mut store_service, _, _, _, _) = make_service(store_quota);
     assert_eq!(
-        store_service.publish(
-            &caller("A"),
-            request(
-                "app.notes",
-                public_text("a"),
-                public_text("b"),
-                Priority::Normal,
-                None,
-                None,
-                Vec::new()
-            )
-        ),
+        store_service.publish(&caller("A"), notes_quota_request()),
         Err(NotificationError::CapacityRejected)
     );
 
@@ -1682,19 +1672,7 @@ fn group_byte_profile_and_query_quotas_are_bounded_and_report_rejection() {
         ..StoreQuota::default()
     };
     let (mut profile_service, _, _, _, _) = make_service(profile_quota);
-    publish(
-        &mut profile_service,
-        "A",
-        request(
-            "app.notes",
-            public_text("a"),
-            public_text("b"),
-            Priority::Normal,
-            None,
-            None,
-            Vec::new(),
-        ),
-    );
+    publish(&mut profile_service, "A", notes_quota_request());
     assert_eq!(
         profile_service.publish(
             &caller("B"),
@@ -1737,19 +1715,7 @@ fn total_store_bytes_are_bounded_without_eviction_across_profiles() {
         ..StoreQuota::default()
     };
     let (mut service, _, _, store_control, _) = make_service(quota);
-    publish(
-        &mut service,
-        "A",
-        request(
-            "app.notes",
-            public_text("a"),
-            public_text("b"),
-            Priority::Normal,
-            None,
-            None,
-            Vec::new(),
-        ),
-    );
+    publish(&mut service, "A", notes_quota_request());
     assert_eq!(
         service.publish(
             &caller("B"),
