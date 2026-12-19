@@ -218,6 +218,49 @@ fn h03_duplicates_tombstones_and_parent_cycles_are_rejected_atomically() {
     );
 }
 #[test]
+fn h03_native_reopen_preserves_deleted_and_surviving_object_identity() {
+    let mut e = engine();
+    let deleted = ObjectId(3);
+    let surviving = ObjectId(4);
+    paragraph(&mut e, 3, "retired");
+    paragraph(&mut e, 4, "日本語");
+    edit(&mut e, Operation::DeleteObject { object: deleted });
+
+    let snapshot = e.document().clone();
+    let mut reopened = Engine::open(snapshot.clone(), Limits::default()).unwrap();
+    assert_eq!(
+        reopened.apply(
+            snapshot.revision,
+            &[Operation::InsertBlock {
+                section: ObjectId(2),
+                index: 0,
+                block: Block::new(deleted, BlockKind::Paragraph("replacement".into())),
+            }],
+            provenance()
+        ),
+        Err(Error::DuplicateId(deleted))
+    );
+    assert_eq!(reopened.document(), &snapshot);
+
+    edit(
+        &mut reopened,
+        Operation::ReplaceText {
+            object: surviving,
+            range: 0..'日'.len_utf8(),
+            text: "英".into(),
+        },
+    );
+    let document = reopened.document();
+    assert_eq!(document.id, snapshot.id);
+    assert_ne!(document.revision, snapshot.revision);
+    assert!(document.block(deleted).is_none());
+    assert_eq!(
+        document.block(surviving).unwrap().kind.text(),
+        Some("英本語")
+    );
+}
+
+#[test]
 fn h04_styles_inherit_and_outline_follows_structural_order() {
     let mut e = engine();
     insert(
@@ -577,6 +620,31 @@ fn h08_bilingual_markdown_subset_roundtrips() {
     assert_eq!(kinds(&reopened.document), kinds(&imported.document));
 }
 #[test]
+fn h08_markdown_quote_preserves_empty_line_and_literal_block_markers() {
+    let mut e = engine();
+    insert(
+        &mut e,
+        3,
+        BlockKind::Quote("引用\n\n# literal heading\n- literal item".into()),
+    );
+    paragraph(&mut e, 4, "following paragraph");
+
+    let output = export(Format::Markdown, e.document(), Limits::default()).unwrap();
+    assert!(output
+        .warnings
+        .iter()
+        .all(|warning| warning.kind == WarningKind::NativeMetadata));
+    let reopened = import_text(Format::Markdown, &output.text);
+    assert!(reopened.warnings.is_empty());
+    assert_eq!(kinds(&reopened.document), kinds(e.document()));
+    assert_eq!(
+        export(Format::Markdown, &reopened.document, Limits::default())
+            .unwrap()
+            .text,
+        output.text
+    );
+}
+#[test]
 fn h08_plaintext_is_literal_and_normalizes_newlines() {
     let input = "# literal\r\n日本語\r\n\r\n<script> *text*";
     let doc = import_text(Format::PlainText, input);
@@ -607,6 +675,37 @@ fn h09_unsupported_markdown_is_preserved_with_line_warnings() {
     );
 }
 #[test]
+fn h09_unsupported_table_keeps_escaped_cell_delimiters_visible() {
+    let table = "| column | another |\n| --- | --- |\n| 日本語\\|escaped | \\*literal |";
+    let input = format!("{table}\n\nLiteral \\| punctuation");
+    let imported = import_text(Format::Markdown, &input);
+    assert_eq!(
+        kinds(&imported.document),
+        vec![
+            BlockKind::Paragraph(table.into()),
+            BlockKind::Paragraph("Literal | punctuation".into()),
+        ]
+    );
+    assert_eq!(
+        imported
+            .warnings
+            .iter()
+            .map(|warning| (warning.kind.clone(), warning.line))
+            .collect::<Vec<_>>(),
+        vec![
+            (WarningKind::UnsupportedSyntax, Some(1)),
+            (WarningKind::UnsupportedSyntax, Some(2)),
+            (WarningKind::UnsupportedSyntax, Some(3)),
+        ]
+    );
+
+    let exported = export(Format::Markdown, &imported.document, Limits::default()).unwrap();
+    let reopened = import_text(Format::Markdown, &exported.text);
+    assert!(reopened.warnings.is_empty());
+    assert_eq!(kinds(&reopened.document), kinds(&imported.document));
+}
+
+#[test]
 fn h09_unclosed_fence_keeps_all_content_and_warns() {
     let doc = import_text(Format::Markdown, "```rust\n秘密\nlast");
     assert_eq!(doc.warnings[0].kind, WarningKind::UnclosedFence);
@@ -614,6 +713,47 @@ fn h09_unclosed_fence_keeps_all_content_and_warns() {
         doc.document.sections[0].blocks[0].kind.text(),
         Some("```rust\n秘密\nlast")
     );
+}
+#[test]
+fn h09_markdown_code_language_trimming_warns_before_structural_loss() {
+    for (language, text, expected_text, expected_warnings) in [
+        (" rust ", "日本語🌊", "日本語🌊", 1),
+        ("\u{3000}rust\u{a0}", "日本語🌊", "日本語🌊", 1),
+        ("rust", "日本語🌊", "日本語🌊", 0),
+        (" rust ", "日本語\r🌊", "日本語\n🌊", 1),
+    ] {
+        let mut e = engine();
+        insert(
+            &mut e,
+            3,
+            BlockKind::Code {
+                language: language.into(),
+                text: text.into(),
+            },
+        );
+        let output = export(Format::Markdown, e.document(), Limits::default()).unwrap();
+        assert_eq!(output.text, format!("```{language}\n{text}\n```"));
+        let reopened = import_text(Format::Markdown, &output.text);
+        assert_eq!(
+            kinds(&reopened.document),
+            vec![BlockKind::Code {
+                language: "rust".into(),
+                text: expected_text.into(),
+            }]
+        );
+        assert_eq!(
+            output
+                .warnings
+                .iter()
+                .filter(|warning| {
+                    warning.kind == WarningKind::StructuralLoss
+                        && warning.object == Some(ObjectId(3))
+                })
+                .count(),
+            expected_warnings,
+            "export warning for language {language:?}"
+        );
+    }
 }
 #[test]
 fn h09_export_table_and_reference_reports_loss_before_write() {
@@ -755,6 +895,158 @@ fn h02_table_operations_are_transactional_and_stable() {
     assert_eq!(e.document(), &before);
 }
 #[test]
+fn h02_table_undo_redo_append_revisions_and_preserve_other_blocks() {
+    let mut e = engine();
+    paragraph(&mut e, 9, "unchanged");
+    let original = Table::new(vec![vec!["最初".into()]]).unwrap();
+    insert(&mut e, 3, BlockKind::Table(original.clone()));
+    let replace = |table: &Table| Operation::ReplaceTable {
+        object: ObjectId(3),
+        table: table.clone(),
+    };
+    let mut expanded = original.clone();
+    expanded.insert_column(1).unwrap();
+    expanded
+        .insert_row(1, vec!["一".into(), "二".into()])
+        .unwrap();
+    edit(&mut e, replace(&expanded));
+    let mut edited = expanded.clone();
+    edited.set_cell(1, 0, "改訂".into()).unwrap();
+    edited.delete_column(1).unwrap();
+    edit(&mut e, replace(&edited));
+    let history = e.history().to_vec();
+    for (undo, table) in [
+        (true, &expanded),
+        (true, &original),
+        (false, &expanded),
+        (false, &edited),
+    ] {
+        let from = e.document().revision;
+        let changes = if undo {
+            e.undo_table_edit(from, provenance())
+        } else {
+            e.redo_table_edit(from, provenance())
+        }
+        .unwrap();
+        assert_eq!(changes.from, from);
+        assert_eq!(changes.to, RevisionId(from.0 + 1));
+        assert_eq!(changes.provenance, provenance());
+        assert_eq!(changes.changes.len(), 1);
+        assert_eq!(changes.changes[0].operation, replace(table));
+        assert_eq!(
+            e.document().block(ObjectId(3)).unwrap().kind,
+            BlockKind::Table(table.clone())
+        );
+        assert_eq!(
+            e.document().block(ObjectId(9)),
+            history.last().unwrap().document.block(ObjectId(9))
+        );
+    }
+    assert_eq!(e.history().len(), history.len() + 4);
+    assert_eq!(&e.history()[..history.len()], history);
+}
+
+#[test]
+fn h02_table_history_rejects_stale_edits_and_discards_redo_only_on_commit() {
+    let mut e = engine();
+    let mut table = Table::new(vec![vec!["a".into()]]).unwrap();
+    insert(&mut e, 3, BlockKind::Table(table.clone()));
+    let replace = |table| Operation::ReplaceTable {
+        object: ObjectId(3),
+        table,
+    };
+    let base = e.document().revision;
+    assert_eq!(
+        e.undo_table_edit(base, provenance()),
+        Err(Error::Unavailable)
+    );
+    table.set_cell(0, 0, "b".into()).unwrap();
+    edit(&mut e, replace(table.clone()));
+    let edited = e.document().revision;
+    assert_eq!(
+        e.undo_table_edit(base, provenance()),
+        Err(Error::Conflict {
+            expected: base,
+            actual: edited
+        })
+    );
+    e.undo_table_edit(edited, provenance()).unwrap();
+    let undone = e.document().revision;
+    let invalid = replace(Table { rows: vec![] });
+    assert_eq!(
+        e.apply(undone, &[invalid], provenance()),
+        Err(Error::InvalidStructure)
+    );
+    assert_eq!(
+        e.redo_table_edit(edited, provenance()),
+        Err(Error::Conflict {
+            expected: edited,
+            actual: undone
+        })
+    );
+    e.redo_table_edit(undone, provenance()).unwrap();
+    e.undo_table_edit(e.document().revision, provenance())
+        .unwrap();
+    table.set_cell(0, 0, "branch".into()).unwrap();
+    edit(&mut e, replace(table));
+    assert_eq!(
+        e.redo_table_edit(e.document().revision, provenance()),
+        Err(Error::Unavailable)
+    );
+    paragraph(&mut e, 4, "separate transaction");
+    assert_eq!(
+        e.undo_table_edit(e.document().revision, provenance()),
+        Err(Error::Unavailable)
+    );
+}
+
+#[test]
+fn h02_table_batch_undo_fits_the_original_byte_budget_and_retries_atomically() {
+    let mut e = engine();
+    let table = |n| Table::new(vec![vec!["a".repeat(n)]]).unwrap();
+    let replace = |id, n| Operation::ReplaceTable {
+        object: ObjectId(id),
+        table: table(n),
+    };
+    insert(&mut e, 3, BlockKind::Table(table(400)));
+    insert(&mut e, 4, BlockKind::Table(table(1)));
+    let original = e.document().clone();
+    let limits = Limits {
+        max_bytes: 700,
+        max_revisions: 4,
+        ..Limits::default()
+    };
+    let mut e = Engine::open(original.clone(), limits).unwrap();
+    let edits = [replace(3, 1), replace(4, 400), replace(3, 2)];
+    e.apply(original.revision, &edits, provenance()).unwrap();
+    let edited = e.document().clone();
+    let mut oversized = provenance();
+    oversized.source = "a".repeat(limits.max_bytes + 1);
+    assert_eq!(
+        e.undo_table_edit(edited.revision, oversized),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(e.document(), &edited);
+    assert_eq!(
+        e.undo_table_edit(edited.revision, provenance())
+            .unwrap()
+            .changes
+            .len(),
+        2
+    );
+    assert_eq!(e.document().sections, original.sections);
+    e.redo_table_edit(e.document().revision, provenance())
+        .unwrap();
+    assert_eq!(e.document().sections, edited.sections);
+    let history = e.history().to_vec();
+    assert_eq!(
+        e.undo_table_edit(e.document().revision, provenance()),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(e.history(), history);
+}
+
+#[test]
 fn h11_absent_adapters_never_claim_persistence_activity_or_restore() {
     let mut e = engine();
     paragraph(&mut e, 3, "a");
@@ -839,6 +1131,54 @@ fn h08_fenced_code_and_literal_punctuation_roundtrip() {
     let imported = import_text(Format::Markdown, &output.text);
     assert!(imported.warnings.is_empty());
     assert_eq!(kinds(&imported.document), kinds(e.document()));
+}
+
+#[test]
+fn h08_fenced_code_language_with_backticks_roundtrips() {
+    let mut e = engine();
+    insert(
+        &mut e,
+        3,
+        BlockKind::Code {
+            language: "~lang`tag".into(),
+            text: "~~~~\n`日本語`".into(),
+        },
+    );
+    let output = export(Format::Markdown, e.document(), Limits::default()).unwrap();
+    assert_eq!(output.text, "~~~~~ ~lang`tag\n~~~~\n`日本語`\n~~~~~");
+    assert!(output
+        .warnings
+        .iter()
+        .all(|warning| warning.object.is_none()));
+    let reopened = import_text(Format::Markdown, &output.text);
+    assert!(reopened.warnings.is_empty());
+    assert_eq!(kinds(&reopened.document), kinds(e.document()));
+}
+
+#[test]
+fn h08_invalid_backtick_info_preserves_the_following_blocks() {
+    let imported = import_text(
+        Format::Markdown,
+        "lead\n```bad`tag\n# continued\n\n~~~ good`tag\n日本語\n~~~",
+    );
+
+    assert_eq!(
+        kinds(&imported.document),
+        vec![
+            BlockKind::Paragraph("lead\n```bad`tag".into()),
+            BlockKind::Heading {
+                level: 1,
+                text: "continued".into(),
+            },
+            BlockKind::Code {
+                language: "good`tag".into(),
+                text: "日本語".into(),
+            },
+        ]
+    );
+    assert_eq!(imported.warnings.len(), 1);
+    assert_eq!(imported.warnings[0].kind, WarningKind::UnsupportedSyntax);
+    assert_eq!(imported.warnings[0].line, Some(2));
 }
 
 #[test]
@@ -937,6 +1277,87 @@ fn h09_plaintext_whitespace_structure_loss_is_reported() {
     let plain = export(Format::PlainText, &imported.document, Limits::default()).unwrap();
     assert_eq!(plain.text, "first\n\nsecond");
 }
+#[test]
+fn h10_near_limit_split_is_atomic_and_can_be_reversed_after_reopen() {
+    let prefix = "日🌊".repeat(74_880);
+    let suffix = "A日本".repeat(74_880);
+    let text = format!("{prefix}{suffix}");
+    let original_id = ObjectId(3);
+    let split_id = ObjectId(4);
+    let mut e = engine();
+    paragraph(&mut e, original_id.0, &text);
+    let original = e.document().clone();
+    let history_len = e.history().len();
+
+    let trim = Operation::ReplaceText {
+        object: original_id,
+        range: prefix.len()..text.len(),
+        text: String::new(),
+    };
+    let insert_suffix = |text| Operation::InsertBlock {
+        section: ObjectId(2),
+        index: 1,
+        block: Block::new(split_id, BlockKind::Paragraph(text)),
+    };
+    let oversized = format!("{suffix}{}", "x".repeat(512));
+    assert_eq!(
+        e.apply(
+            original.revision,
+            &[trim.clone(), insert_suffix(oversized)],
+            provenance(),
+        ),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(e.document(), &original);
+    assert_eq!(e.history().len(), history_len);
+
+    let change = e
+        .apply(
+            original.revision,
+            &[trim, insert_suffix(suffix.clone())],
+            provenance(),
+        )
+        .unwrap();
+    assert_eq!(change.from, original.revision);
+    assert_eq!(change.to, RevisionId(original.revision.0 + 1));
+    assert_eq!(change.changes.len(), 2);
+    assert_eq!(e.history().len(), history_len + 1);
+    assert_eq!(e.history()[history_len - 1].document, original);
+
+    let split = e.document().clone();
+    let blocks = &split.sections[0].blocks;
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].id, original_id);
+    assert_eq!(blocks[0].kind.text(), Some(prefix.as_str()));
+    assert_eq!(blocks[1].id, split_id);
+    assert_eq!(blocks[1].kind.text(), Some(suffix.as_str()));
+    let mut reopened = Engine::open(split.clone(), Limits::default()).unwrap();
+    assert_eq!(reopened.document(), &split);
+    reopened
+        .apply(
+            split.revision,
+            &[
+                Operation::DeleteObject { object: split_id },
+                Operation::ReplaceText {
+                    object: original_id,
+                    range: prefix.len()..prefix.len(),
+                    text: suffix,
+                },
+            ],
+            provenance(),
+        )
+        .unwrap();
+    assert_eq!(
+        reopened.document().revision,
+        RevisionId(split.revision.0 + 1)
+    );
+    assert_eq!(
+        reopened.document().sections[0].blocks,
+        original.sections[0].blocks
+    );
+    assert_eq!(reopened.history()[0].document, split);
+}
+
 #[test]
 fn h10_every_utf8_boundary_is_checked_against_scalar_positions() {
     let text = "日A🌊e\u{301}";
@@ -1445,6 +1866,33 @@ fn h09_ordered_item_leading_whitespace_warns_before_structural_loss() {
         missing_warnings.is_empty(),
         "ordered items lost list structure without an export warning: {missing_warnings:?}"
     );
+}
+
+#[test]
+fn h09_markdown_list_item_line_breaks_warn_before_structural_loss() {
+    for ordered in [false, true] {
+        for line_break in ["\n", "\r", "\r\n"] {
+            let mut e = engine();
+            insert(
+                &mut e,
+                3,
+                BlockKind::List {
+                    ordered,
+                    items: vec![format!("日本語{line_break}🌊"), "next".into()],
+                },
+            );
+            let output = export(Format::Markdown, e.document(), Limits::default()).unwrap();
+            let reopened = import_text(Format::Markdown, &output.text);
+            assert_ne!(kinds(&reopened.document), kinds(e.document()));
+            assert!(
+                output.warnings.iter().any(|warning| {
+                    warning.kind == WarningKind::StructuralLoss
+                        && warning.object == Some(ObjectId(3))
+                }),
+                "ordered={ordered}, line break={line_break:?}"
+            );
+        }
+    }
 }
 
 #[test]
