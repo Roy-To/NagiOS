@@ -137,6 +137,70 @@ fn h02_all_block_types_are_retained() {
     assert_eq!(kinds(e.document()), blocks);
 }
 #[test]
+fn h03_invalid_reference_ids_are_rejected_on_edit_and_reopen() {
+    let valid = Reference {
+        resource: ObjectId(90),
+        object: Some(ObjectId(91)),
+        revision: Some(RevisionId(7)),
+        label: "source".into(),
+        locator: None,
+    };
+    let blocks = |source: Reference| {
+        [
+            BlockKind::Citation(source.clone()),
+            BlockKind::LinkedReference(source.clone()),
+            BlockKind::Figure {
+                alt: "diagram".into(),
+                source: Some(source),
+            },
+        ]
+    };
+    for reserved in [0, u64::MAX] {
+        for invalid in [
+            Reference {
+                resource: ObjectId(reserved),
+                ..valid.clone()
+            },
+            Reference {
+                object: Some(ObjectId(reserved)),
+                ..valid.clone()
+            },
+            Reference {
+                revision: Some(RevisionId(reserved)),
+                ..valid.clone()
+            },
+        ] {
+            for (bad, good) in blocks(invalid).into_iter().zip(blocks(valid.clone())) {
+                let mut e = engine();
+                let before = e.history().to_vec();
+                let op = Operation::InsertBlock {
+                    section: ObjectId(2),
+                    index: 0,
+                    block: Block::new(ObjectId(3), bad.clone()),
+                };
+                assert_eq!(
+                    e.apply(e.document().revision, &[op], provenance()),
+                    Err(Error::InvalidId),
+                    "{bad:?}"
+                );
+                assert_eq!(e.history(), before);
+
+                // A rejected insert must not reserve its block ID. Corrupt
+                // only the reference in the otherwise valid native snapshot.
+                insert(&mut e, 3, good);
+                let mut native = e.document().clone();
+                Engine::open(native.clone(), Limits::default()).unwrap();
+                native.sections[0].blocks[0].kind = bad;
+                assert_eq!(
+                    Engine::open(native, Limits::default()).err(),
+                    Some(Error::InvalidId)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn h03_ids_stay_stable_across_changes_and_native_reopen() {
     let mut e = engine();
     paragraph(&mut e, 3, "日本語");
