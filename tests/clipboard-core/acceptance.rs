@@ -706,6 +706,38 @@ fn default_and_unavailable_authorizers_fail_closed() {
 }
 
 #[test]
+fn formats_discards_partial_results_when_authorization_becomes_unavailable() {
+    let unavailable = std::cell::Cell::new(false);
+    let authorize = |request: &AuthorizationRequest<'_>| match request.operation {
+        // The first format (text/html) is still allowed.
+        ClipboardOperation::ReadRepresentation { media_type }
+            if unavailable.get() && media_type.as_str() == "text/plain" =>
+        {
+            AuthorizationDecision::Unavailable
+        }
+        _ => AuthorizationDecision::Allow,
+    };
+    let mut clipboard = InMemoryClipboard::new(authorize, ClipboardLimits::DEFAULT).unwrap();
+    let generation = clipboard
+        .write(
+            &notes(),
+            WriteRequest::replace(ClipboardContent::new(vec![rich_item()])),
+        )
+        .unwrap();
+    let complete = clipboard.formats(&files(), V1).unwrap();
+    assert_eq!(complete.generation, generation);
+    assert_eq!(complete.items[0].formats.len(), 3);
+
+    unavailable.set(true);
+    assert_eq!(
+        clipboard.formats(&files(), V1),
+        Err(ClipboardError::AuthorizationUnavailable)
+    );
+    unavailable.set(false);
+    assert_eq!(clipboard.formats(&files(), V1), Ok(complete));
+}
+
+#[test]
 fn restricted_representation_is_neither_listed_nor_readable() {
     let log: Log = Rc::default();
     let mut clipboard = InMemoryClipboard::new(
