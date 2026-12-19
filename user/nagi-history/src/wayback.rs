@@ -3250,6 +3250,102 @@ pub mod sandbox {
         }
 
         #[test]
+        fn restore_requires_activity_space_before_touching_the_backend() {
+            for (mode, slots) in [
+                (RestoreMode::InPlace, 0),
+                (RestoreMode::InPlace, 1),
+                (RestoreMode::InPlace, 2),
+                (RestoreMode::AsCopy, 1),
+            ] {
+                let object = ObjectId(12);
+                let mut sandbox = InMemoryRestoreSandbox::new();
+                let mut store = CheckpointStore::new();
+                let mut activity = ActivityLedger::new();
+                sandbox
+                    .register_object(object, RevisionId(1), b"saved")
+                    .unwrap();
+                let id =
+                    add_checkpoint(&mut sandbox, &mut store, &mut activity, &[object], false, 1);
+                sandbox
+                    .update_object(object, RevisionId(2), b"live")
+                    .unwrap();
+                let plan = build_plan(
+                    store.get(id).unwrap(),
+                    &mut activity,
+                    mode,
+                    &[object],
+                    &[CurrentObjectRevision::new(object, RevisionId(2))],
+                );
+                let parent = plan.plan_event_id();
+                let next_snapshot = sandbox.next_snapshot;
+                while activity.remaining_capacity() > slots {
+                    activity
+                        .append(ActivityDraft::new(
+                            time(13),
+                            USER,
+                            CONTEXT,
+                            ActionKind::ObjectAccessed,
+                        ))
+                        .unwrap();
+                }
+                let result = execute_restore(
+                    plan.confirm(USER, true).unwrap(),
+                    time(14),
+                    &AllowRestore,
+                    &mut store,
+                    &mut sandbox,
+                    &mut activity,
+                );
+                assert_eq!(activity.remaining_capacity(), 0);
+                if slots < 2 && mode == RestoreMode::InPlace {
+                    assert_eq!(store.len(), 1);
+                    assert_eq!(sandbox.next_snapshot, next_snapshot);
+                    assert_eq!(sandbox.object_count(), 1);
+                    assert_eq!(sandbox.object_bytes(object), Some(b"live".as_slice()));
+                    assert_eq!(sandbox.current_revision(object), Some(RevisionId(2)));
+                    if slots == 0 {
+                        assert_eq!(result, Err(RestoreError::Capacity));
+                        continue;
+                    }
+                    // One slot can record the refusal but cannot also save a recovery point.
+                    let outcome = result.unwrap();
+                    assert!(!outcome.backend_executed());
+                    assert_eq!(outcome.recovery_checkpoint(), None);
+                    assert_eq!(outcome.result(), EventResult::Failed(FailureCode::Capacity));
+                    let event = activity.get(outcome.event_id()).unwrap();
+                    assert_eq!(event.action(), ActionKind::RestoreFailed);
+                    assert_eq!(event.result(), outcome.result());
+                    assert_eq!(event.causal_parent(), Some(CausalParent(parent)));
+                    continue;
+                }
+
+                let outcome = result.unwrap();
+                assert!(outcome.backend_executed());
+                assert_eq!(outcome.result(), EventResult::Succeeded);
+                let event = activity.get(outcome.event_id()).unwrap();
+                assert_eq!(event.action(), ActionKind::RestoreApplied);
+                assert_eq!(event.checkpoint_after(), Some(id));
+                assert_eq!(event.causal_parent(), Some(CausalParent(parent)));
+                let restored = match mode {
+                    RestoreMode::InPlace => {
+                        let recovery = outcome.recovery_checkpoint().unwrap();
+                        assert_eq!(event.checkpoint_before(), Some(recovery));
+                        let prior = store.get(recovery).unwrap().object(object).unwrap();
+                        assert_eq!(prior.revision_id(), RevisionId(2));
+                        object
+                    }
+                    RestoreMode::AsCopy => {
+                        assert_eq!(outcome.recovery_checkpoint(), None);
+                        assert_eq!(store.len(), 1);
+                        assert_eq!(sandbox.object_bytes(object), Some(b"live".as_slice()));
+                        outcome.created_objects().next().unwrap()
+                    }
+                };
+                assert_eq!(sandbox.object_bytes(restored), Some(b"saved".as_slice()));
+            }
+        }
+
+        #[test]
         fn restore_plan_is_preview_only_supports_partial_workspace_and_copy_mode() {
             let mut sandbox = InMemoryRestoreSandbox::new();
             for id in [ObjectId(1), ObjectId(2)] {
