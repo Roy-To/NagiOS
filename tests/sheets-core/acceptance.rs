@@ -416,6 +416,78 @@ fn sheet_identity_cannot_be_recycled_even_after_snapshot() {
     );
     assert_eq!(value(&loaded, a, "A1"), CellValue::Empty);
 }
+
+#[test]
+fn sheet_identity_limit_includes_retired_ids_across_reload() {
+    let mut book = Workbook::new(ObjectId(u64::MAX));
+    for id in 1..MAX_SHEETS as u64 {
+        let sheet = book.create_sheet(ObjectId(id), "一時").unwrap();
+        book.delete_sheet(sheet).unwrap();
+    }
+    let mut book = Workbook::load(book.snapshot()).unwrap();
+    let last = book
+        .create_sheet(ObjectId(MAX_SHEETS as u64), "一時")
+        .unwrap();
+    let extra = ObjectId(MAX_SHEETS as u64 + 1);
+    let mut snapshot = book.snapshot();
+    assert_eq!(snapshot.sheets.len(), 1);
+    assert_eq!(snapshot.retired_sheet_ids.len(), MAX_SHEETS - 1);
+    let mut full = Workbook::load(snapshot.clone()).unwrap();
+    assert_eq!(
+        full.create_sheet(extra, "追加"),
+        Err(CellError::LimitExceeded)
+    );
+    assert_eq!(full.sheet_by_name("一時"), Some(last));
+    assert_eq!(full.sheet_by_name("追加"), None);
+    full.delete_sheet(last).unwrap();
+    assert_eq!(
+        full.create_sheet(extra, "一時"),
+        Err(CellError::LimitExceeded)
+    );
+
+    snapshot.retired_sheet_ids.push(extra);
+    assert_eq!(
+        Workbook::load(snapshot).unwrap_err(),
+        CellError::LimitExceeded
+    );
+}
+
+#[test]
+fn sheet_identity_rejects_retired_id_collisions_on_load() {
+    let (mut book, active, retired) = fixture();
+    book.delete_sheet(retired).unwrap();
+    for duplicate in [book.id(), active.object_id(), retired.object_id()] {
+        let mut snapshot = book.snapshot();
+        snapshot.retired_sheet_ids.push(duplicate);
+        assert_eq!(
+            Workbook::load(snapshot).unwrap_err(),
+            CellError::DuplicateIdentity
+        );
+    }
+}
+
+#[test]
+fn sheet_identity_invalid_names_preserve_ids_and_name_index() {
+    let (mut book, sheet, _) = fixture();
+    let id = ObjectId(103);
+    let max_name = "表".repeat(85); // 255 UTF-8 bytes
+    let too_long = format!("{max_name}x");
+    for name in ["", "　 ", &too_long] {
+        assert_eq!(book.create_sheet(id, name), Err(CellError::ValueError));
+        assert_eq!(book.rename_sheet(sheet, name), Err(CellError::ValueError));
+        assert_eq!(book.sheet_by_name(name), None);
+        assert_eq!(book.sheet_by_name("Sheet1"), Some(sheet));
+    }
+    assert_eq!(
+        book.create_sheet(id, "Sheet1"),
+        Err(CellError::DuplicateName)
+    );
+    let added = book.create_sheet(id, &max_name).unwrap();
+    let loaded = Workbook::load(book.snapshot()).unwrap();
+    assert_eq!(loaded.sheet_by_name(&max_name), Some(added));
+    assert_eq!(loaded.sheet(sheet).unwrap().name(), "Sheet1");
+}
+
 #[test]
 fn formula_errors_are_reported_as_unsuccessful_events() {
     let (mut w, a, _) = fixture();
