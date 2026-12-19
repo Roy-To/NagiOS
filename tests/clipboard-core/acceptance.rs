@@ -223,6 +223,48 @@ fn multiple_ordered_items_preserve_order() {
 }
 
 #[test]
+fn object_reference_and_empty_binary_remain_distinct_with_zero_inline_bytes() {
+    let mut clipboard = open_clipboard();
+    let format = media("application/octet-stream");
+    let cases = [
+        (
+            Payload::ObjectReference(ObjectId(42)),
+            PayloadKind::ObjectReference,
+        ),
+        (Payload::Binary(Vec::new()), PayloadKind::Binary),
+    ];
+    let items = cases
+        .iter()
+        .map(|(payload, _)| {
+            let representation = Representation::new(format.clone(), payload.clone()).unwrap();
+            ClipboardItem::new(vec![representation])
+        })
+        .collect();
+    let generation = clipboard
+        .write(
+            &notes(),
+            WriteRequest::replace(ClipboardContent::new(items)),
+        )
+        .unwrap();
+
+    let offer = clipboard.formats(&files(), V1).unwrap();
+    assert_eq!(offer.generation, generation);
+    assert_eq!(offer.items.len(), cases.len());
+    for (index, (payload, kind)) in cases.into_iter().enumerate() {
+        assert_eq!(
+            offer.items[index].formats,
+            [FormatDescriptor {
+                media_type: format.clone(),
+                kind,
+                inline_len: 0,
+            }]
+        );
+        let request = ReadRequest::new(index, format.clone()).at_generation(offer.generation);
+        assert_eq!(clipboard.read(&files(), request).unwrap().payload, payload);
+    }
+}
+
+#[test]
 fn unsupported_format_is_reported_not_converted() {
     let mut clipboard = open_clipboard();
     clipboard
@@ -429,16 +471,39 @@ fn payload_bounds_reject_oversized_content_without_truncation() {
 #[test]
 fn limits_must_be_non_zero_and_within_hard_caps() {
     assert_eq!(ClipboardLimits::DEFAULT.validate(), Ok(()));
-    let zero = ClipboardLimits {
-        max_items: 0,
-        ..ClipboardLimits::DEFAULT
-    };
-    let over = ClipboardLimits {
-        max_representation_bytes: hard_caps::MAX_REPRESENTATION_BYTES + 1,
-        ..ClipboardLimits::DEFAULT
-    };
-    for limits in [zero, over] {
-        assert!(InMemoryClipboard::new(DenyAllAuthorizer, limits).is_err());
+    type Field = fn(&mut ClipboardLimits) -> &mut usize;
+    let fields: [(Field, usize); 6] = [
+        (|l| &mut l.max_items, hard_caps::MAX_ITEMS),
+        (
+            |l| &mut l.max_representations_per_item,
+            hard_caps::MAX_REPRESENTATIONS_PER_ITEM,
+        ),
+        (
+            |l| &mut l.max_representation_bytes,
+            hard_caps::MAX_REPRESENTATION_BYTES,
+        ),
+        (|l| &mut l.max_total_bytes, hard_caps::MAX_TOTAL_BYTES),
+        (
+            |l| &mut l.max_metadata_entries,
+            hard_caps::MAX_METADATA_ENTRIES,
+        ),
+        (
+            |l| &mut l.max_metadata_value_bytes,
+            hard_caps::MAX_METADATA_VALUE_BYTES,
+        ),
+    ];
+    for (field, cap) in fields {
+        // Vary one setting at a time so another invalid bound cannot mask a missing check.
+        for (value, valid) in [(0, false), (1, true), (cap, true), (cap + 1, false)] {
+            let mut limits = ClipboardLimits::DEFAULT;
+            *field(&mut limits) = value;
+            assert_eq!(limits.validate().is_ok(), valid, "{limits:?}");
+            assert_eq!(
+                InMemoryClipboard::new(DenyAllAuthorizer, limits).is_ok(),
+                valid,
+                "{limits:?}"
+            );
+        }
     }
 }
 

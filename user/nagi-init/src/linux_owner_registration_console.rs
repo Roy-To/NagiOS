@@ -993,7 +993,7 @@ impl BootOwnerConsole {
         mut report_stage: impl FnMut(&'static str),
     ) -> Result<(), RegistrationConsoleError<E>>
     where
-        SaveAccount: FnOnce(AccountRecord) -> Result<(), E>,
+        SaveAccount: FnOnce(AccountRecord, nagi_localization::Locale) -> Result<(), E>,
     {
         use RegistrationConsoleError::*;
         #[cfg(nagi_release_build)]
@@ -1528,13 +1528,15 @@ mod tests {
         let mut console = registration_test_console(File::from(OwnedFd::from(keyboard)));
         let locale = nagi_localization::Locale::EnUs;
         let submitted = Cell::new(false);
-        let screen = LinuxOwnerRegistration::new(locale, |record: AccountRecord| {
-            assert!(!submitted.replace(true));
-            assert_eq!(record.name(), b"b");
-            assert!(record.credential.verify(b"bbbb"));
-            Ok::<_, ()>(())
-        });
-        let mut blank = LinuxOwnerRegistration::new(locale, |_| Ok::<_, ()>(()));
+        let screen =
+            LinuxOwnerRegistration::new(locale, |record: AccountRecord, selected_locale| {
+                assert!(!submitted.replace(true));
+                assert_eq!(record.name(), b"b");
+                assert!(record.credential.verify(b"bbbb"));
+                assert_eq!(selected_locale, locale);
+                Ok::<_, ()>(())
+            });
+        let mut blank = LinuxOwnerRegistration::new(locale, |_, _| Ok::<_, ()>(()));
         blank.handle_event(InputEvent {
             event_type: libnagi::INPUT_EVENT_KEY,
             code: enter,
@@ -1579,10 +1581,12 @@ mod tests {
     fn registration_language_diagnostic_reports_a_failed_draw() {
         let mut console = registration_test_console(File::open("/dev/null").unwrap());
         let mut stages = Vec::new();
-        let screen =
-            LinuxOwnerRegistration::new(nagi_localization::Locale::EnUs, |_| -> Result<(), ()> {
+        let screen = LinuxOwnerRegistration::new(
+            nagi_localization::Locale::EnUs,
+            |_, _| -> Result<(), ()> {
                 panic!("language selection must not submit registration");
-            });
+            },
+        );
         let down = libnagi::INPUT_KEY_DOWN;
         let enter = libnagi::INPUT_KEY_ENTER;
         let mut keys = [down, down, enter].into_iter();

@@ -613,6 +613,10 @@ impl NotesProductCanvas {
 
             let line_x = margin + 16;
             let first_y = card_y + 20;
+            let compact_saved_note = view.storage_state == ProductStorageState::Ready
+                && view.selected_document.is_some()
+                && view.title_draft.is_none()
+                && view.body_draft.is_none();
             let (notice, detail) = match view.storage_state {
                 ProductStorageState::Unavailable => {
                     ("product.storage_notice", "product.storage_detail")
@@ -641,18 +645,25 @@ impl NotesProductCanvas {
                 1,
                 rgba(color(LIGHT_THEME, ColorRole::Warning)),
             );
-            self.draw_wrapped_text(
-                line_x,
-                first_y + 20,
-                view.localizer.text(detail),
-                (card_width - 32).max(0),
-                2,
-                rgba(color(LIGHT_THEME, ColorRole::TextSecondary)),
-            );
+            if !compact_saved_note {
+                self.draw_wrapped_text(
+                    line_x,
+                    first_y + 20,
+                    view.localizer.text(detail),
+                    (card_width - 32).max(0),
+                    2,
+                    rgba(color(LIGHT_THEME, ColorRole::TextSecondary)),
+                );
+            }
+            let footer_y = if compact_saved_note {
+                (card_y + card_height - 30).max(first_y + 42)
+            } else {
+                (card_y + card_height - 50).max(first_y + 42)
+            };
             if let Some(note) = view.selected_document.as_ref() {
                 self.draw_text(
                     line_x,
-                    first_y + 42,
+                    first_y + if compact_saved_note { 20 } else { 42 },
                     view.title_draft.as_deref().unwrap_or(&note.title),
                     1,
                     rgba(color(LIGHT_THEME, ColorRole::TextPrimary)),
@@ -670,13 +681,17 @@ impl NotesProductCanvas {
                 };
                 self.draw_text(
                     line_x,
-                    first_y + 62,
+                    first_y + if compact_saved_note { 36 } else { 62 },
                     &position,
                     1,
                     rgba(color(LIGHT_THEME, ColorRole::TextSecondary)),
                 );
-                let body_y = first_y + 84;
-                let body_max_height = (card_y + card_height - 58 - body_y).max(0);
+                let body_y = first_y + if compact_saved_note { 52 } else { 84 };
+                let body_max_height = if compact_saved_note {
+                    (footer_y - 18 - body_y).max(0)
+                } else {
+                    (card_y + card_height - 58 - body_y).max(0)
+                };
                 let body_lines = (body_max_height / 14) as usize;
                 self.draw_wrapped_text(
                     line_x,
@@ -687,7 +702,6 @@ impl NotesProductCanvas {
                     rgba(color(LIGHT_THEME, ColorRole::TextPrimary)),
                 );
             }
-            let footer_y = (card_y + card_height - 50).max(first_y + 42);
             if view.save_rejected {
                 self.draw_text(
                     line_x,
@@ -697,9 +711,7 @@ impl NotesProductCanvas {
                     rgba(color(LIGHT_THEME, ColorRole::Danger)),
                 );
             }
-            self.draw_text(
-                line_x,
-                footer_y,
+            let selection_hint =
                 view.localizer
                     .text(if view.title_draft.is_some() || view.body_draft.is_some() {
                         "product.editing_hint"
@@ -707,7 +719,20 @@ impl NotesProductCanvas {
                         "product.empty_hint"
                     } else {
                         "product.selection_hint"
-                    }),
+                    });
+            let selection_hint = if compact_saved_note {
+                format!(
+                    "{}  |  {}",
+                    selection_hint,
+                    view.localizer.text("product.close_hint")
+                )
+            } else {
+                selection_hint.to_owned()
+            };
+            self.draw_text(
+                line_x,
+                footer_y,
+                &selection_hint,
                 1,
                 rgba(color(LIGHT_THEME, ColorRole::TextDisabled)),
             );
@@ -723,17 +748,19 @@ impl NotesProductCanvas {
                 1,
                 rgba(color(LIGHT_THEME, ColorRole::TextSecondary)),
             );
-            self.draw_text(
-                line_x,
-                footer_y + 32,
-                view.localizer.text(if view.title_draft.is_some() {
-                    "product.cancel_hint"
-                } else {
-                    "product.close_hint"
-                }),
-                1,
-                rgba(color(LIGHT_THEME, ColorRole::TextSecondary)),
-            );
+            if !compact_saved_note {
+                self.draw_text(
+                    line_x,
+                    footer_y + 32,
+                    view.localizer.text(if view.title_draft.is_some() {
+                        "product.cancel_hint"
+                    } else {
+                        "product.close_hint"
+                    }),
+                    1,
+                    rgba(color(LIGHT_THEME, ColorRole::TextSecondary)),
+                );
+            }
         }
     }
 
@@ -1429,7 +1456,7 @@ mod tests {
             wrong_revision_responses: Mutex::new(Vec::new()),
         });
         let store_trait: Arc<dyn NoteStore> = store.clone();
-        let mut view = NotesProductView::with_store(Locale::EnUs, store_trait);
+        let mut view = NotesProductView::with_store(Locale::EnUs, store_trait.clone());
         assert_eq!(view.storage_state, ProductStorageState::Empty);
 
         assert_eq!(
@@ -1489,6 +1516,62 @@ mod tests {
         assert_eq!(saved.title, "a");
         assert_eq!(saved.search_text(), "s");
         assert_eq!(saved.revision, 2);
+
+        for locale in [Locale::EnUs, Locale::JaJp] {
+            let reopened = NotesProductView::with_store(locale, store_trait.clone());
+            let reopened_note = reopened.selected_document.as_ref().unwrap();
+            assert_eq!(reopened_note.id, saved_id);
+            assert_eq!(reopened_note.revision, 2);
+            assert_eq!(reopened_note.search_text(), "s");
+
+            let mut canvas = NotesProductCanvas::for_assignment(320, 200).unwrap();
+            canvas.render(&reopened);
+            let margin = (200_i32 / 16).clamp(8, 24);
+            let line_x = margin + 16;
+            let first_y = margin + 36 + 20;
+            let body_y = first_y + 52;
+            let text_color = rgba(color(LIGHT_THEME, ColorRole::TextPrimary));
+            let surface_color = rgba(color(LIGHT_THEME, ColorRole::Surface));
+            let selection_hint_color = rgba(color(LIGHT_THEME, ColorRole::TextDisabled));
+            let edit_hint_color = rgba(color(LIGHT_THEME, ColorRole::TextSecondary));
+            let body_glyph = glyph('s');
+            for (row_index, row) in body_glyph.rows.iter().enumerate() {
+                for column in 0..body_glyph.width {
+                    let mask = 1_u16 << (body_glyph.width - 1 - column);
+                    let expected = if row & mask == 0 {
+                        surface_color
+                    } else {
+                        text_color
+                    };
+                    let offset = ((body_y + row_index as i32) as usize * 320
+                        + (line_x + i32::from(column)) as usize)
+                        * 4;
+                    assert_eq!(
+                        &canvas.pixels[offset..offset + 4],
+                        &expected,
+                        "saved body glyph was not rendered at the product-sized body row"
+                    );
+                }
+            }
+            let footer_y = first_y + 90;
+            let selection_hint_visible = (footer_y..footer_y + 9).any(|y| {
+                (line_x..320 - margin).any(|x| {
+                    let offset = (y as usize * 320 + x as usize) * 4;
+                    canvas.pixels[offset..offset + 4] == selection_hint_color
+                })
+            });
+            let edit_hint_visible = (footer_y + 16..footer_y + 25).any(|y| {
+                (line_x..320 - margin).any(|x| {
+                    let offset = (y as usize * 320 + x as usize) * 4;
+                    canvas.pixels[offset..offset + 4] == edit_hint_color
+                })
+            });
+            assert!(
+                selection_hint_visible,
+                "selection/close hint was not rendered"
+            );
+            assert!(edit_hint_visible, "edit hint was not rendered");
+        }
     }
 
     #[test]
