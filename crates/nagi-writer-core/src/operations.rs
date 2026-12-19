@@ -202,9 +202,11 @@ impl Engine {
                 self.limits,
                 &mut changes,
             )?;
+            // Accept checks the original revision in apply. A new suggestion
+            // is based on the candidate revision when we validate it.
+            document.revision = next;
             document.validate(self.limits)?;
         }
-        document.revision = next;
         Ok(Revision {
             document,
             changes: Some(ChangeSet {

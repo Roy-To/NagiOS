@@ -533,6 +533,55 @@ fn h06_track_changes_preview_accept_reject_and_stale_review() {
     ));
 }
 #[test]
+fn h06_reopen_distinguishes_current_stale_and_future_review_bases() {
+    let mut e = engine();
+    paragraph(&mut e, 3, "reviewed");
+    let change = ObjectId(4);
+    edit(
+        &mut e,
+        Operation::Suggest {
+            id: change,
+            operations: vec![Operation::ApplyStyle {
+                object: ObjectId(3),
+                style: "Quote".into(),
+            }],
+        },
+    );
+    let current = e.document().clone();
+    let limits = Limits::default();
+    let mut reopened = Engine::open(current.clone(), limits).unwrap();
+    assert_eq!(current.tracked_changes[0].base, current.revision);
+    edit(&mut reopened, Operation::Accept { change });
+    assert_eq!(
+        reopened.document().block(ObjectId(3)).unwrap().style,
+        "Quote"
+    );
+
+    // An older proposal is still inspectable, but can no longer be accepted.
+    paragraph(&mut e, 5, "unrelated");
+    let mut stale = Engine::open(e.document().clone(), limits).unwrap();
+    let revision = stale.document().revision;
+    let conflict = Error::Conflict {
+        expected: current.revision,
+        actual: revision,
+    };
+    assert_eq!(stale.preview_suggestion(change), Err(conflict.clone()));
+    assert_eq!(
+        stale.apply(revision, &[Operation::Accept { change }], provenance()),
+        Err(conflict)
+    );
+    assert_eq!(stale.document(), e.document());
+
+    // A later, unrelated edit must never make a malformed proposal current.
+    let mut future = current;
+    future.tracked_changes[0].base = RevisionId(future.revision.0 + 1);
+    assert!(matches!(
+        Engine::open(future, limits),
+        Err(Error::InvalidReview)
+    ));
+}
+
+#[test]
 fn h06_preview_has_no_effects_and_review_batch_is_rejected() {
     let e = engine();
     let before = e.document().clone();

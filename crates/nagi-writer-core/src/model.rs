@@ -480,7 +480,8 @@ impl Document {
         for t in &self.tracked_changes {
             check(t.id)?;
             valid_revision(t.base)?;
-            if t.operations.is_empty()
+            if t.base > self.revision
+                || t.operations.is_empty()
                 || t.operations.len() > limits.max_operations
                 || t.operations.iter().any(|o| !o.is_content())
             {
