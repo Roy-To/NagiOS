@@ -57,6 +57,16 @@ test("the submitted IME input restores once on a same-tab reload", () => {
   assert.equal(fixture(view.storage, "reload").read().restoredAfterReload, false);
 });
 
+test("reloading a separate profile leaves the original tab receipt intact", () => {
+  const original = fixture();
+  original.commit(expected);
+  original.submit();
+
+  const separate = fixture();
+  assert.equal(fixture(separate.storage, "reload").read().restoredAfterReload, false);
+  assert.equal(fixture(original.storage, "reload").read().restoredAfterReload, true);
+});
+
 test("editing after submission clears the receipt and requires a new IME commit", () => {
   const view = fixture();
   view.commit(expected);
