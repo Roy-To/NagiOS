@@ -17,6 +17,54 @@ fn step_result(run_ref: &ApprovalRunRef, step_id: &StepId, outcome: StepOutcome)
 }
 
 #[test]
+fn maximum_run_checks_the_last_results_before_aggregating_outcomes() {
+    let run = approval_run_ref("approval/full");
+    let steps: Vec<_> = (0..MAX_ACTIONS)
+        .map(|i| step_id(&format!("step/{i}")))
+        .collect();
+    let mut results: Vec<_> = steps
+        .iter()
+        .map(|id| step_result(&run, id, StepOutcome::Succeeded))
+        .collect();
+    let last = MAX_ACTIONS - 1;
+    let summarize = |results: &[StepResult]| summarize_run(&run, &steps, results);
+    assert_eq!(summarize(&results[..last]), Ok(RunStatus::Pending));
+    assert_eq!(summarize(&results), Ok(RunStatus::Success));
+
+    // A recovery barrier at the front cannot hide a malformed tail.
+    results[0].outcome = StepOutcome::RecoveryRequired;
+    assert_eq!(summarize(&results), Ok(RunStatus::RecoveryRequired));
+    results.swap(last - 1, last);
+    assert_eq!(
+        summarize(&results),
+        Err(SummaryError::OutOfOrderStepResult { index: last - 1 })
+    );
+    results.swap(last - 1, last);
+    results[last].step_id = steps[0].clone();
+    assert_eq!(
+        summarize(&results),
+        Err(SummaryError::DuplicateStepResult { index: last })
+    );
+    results[last].step_id = step_id("unregistered");
+    assert_eq!(
+        summarize(&results),
+        Err(SummaryError::UnregisteredStep { index: last })
+    );
+    results[last].approval_run_ref = approval_run_ref("approval/other");
+    assert_eq!(
+        summarize(&results),
+        Err(SummaryError::WrongApprovalRunRef { index: last })
+    );
+
+    let mut duplicate = steps.clone();
+    duplicate[last] = steps[0].clone();
+    assert_eq!(
+        summarize_run(&run, &duplicate, &results),
+        Err(SummaryError::DuplicateExpectedStep { index: last })
+    );
+}
+
+#[test]
 fn run_summary_requires_this_approval_run_and_exact_unique_registered_step_order() {
     let run_ref = approval_run_ref("approval/run-1");
     let other_run_ref = approval_run_ref("approval/run-2");
