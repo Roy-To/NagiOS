@@ -265,7 +265,15 @@ impl Formula {
                 let mut min = f64::INFINITY;
                 let mut max = f64::NEG_INFINITY;
                 for &arg in args {
-                    for v in self.eval(arg, book)?.values() {
+                    // Inline calculations can fail before yielding a CellValue.
+                    // Apply the same aggregate policy as for stored errors,
+                    // while keeping unresolved sheet bindings visible.
+                    let argument = match self.eval(arg, book) {
+                        Ok(value) => value,
+                        Err(error @ CellError::InvalidReference) => return Err(error),
+                        Err(error) => Value::Scalar(CellValue::Error(error)),
+                    };
+                    for v in argument.values() {
                         if !matches!(v, CellValue::Empty) {
                             occupied += 1;
                         }

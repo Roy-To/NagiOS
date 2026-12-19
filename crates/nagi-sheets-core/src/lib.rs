@@ -35,6 +35,24 @@ pub enum CellError {
     UnsupportedVersion,
 }
 impl CellError {
+    /// Short spreadsheet marker for a calculated error or a rejected formula.
+    /// Workbook-only diagnostics have no formula marker. Use `code()` or
+    /// `Display` for the stable diagnostic identifier.
+    pub const fn formula_token(self) -> Option<&'static str> {
+        match self {
+            Self::DivByZero => Some("#DIV/0!"),
+            Self::InvalidReference => Some("#REF!"),
+            Self::ValueError => Some("#VALUE!"),
+            Self::NameError => Some("#NAME?"),
+            Self::NotAvailable => Some("#N/A"),
+            Self::CircularReference => Some("#CIRC!"),
+            Self::InvalidSyntax => Some("#ERROR!"),
+            Self::LimitExceeded => Some("#LIMIT!"),
+            Self::NumericError => Some("#NUM!"),
+            Self::DuplicateIdentity | Self::DuplicateName | Self::UnsupportedVersion => None,
+        }
+    }
+
     pub const fn code(self) -> &'static str {
         match self {
             Self::DivByZero => "DIV_BY_ZERO",
