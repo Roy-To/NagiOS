@@ -67,6 +67,12 @@ fn rich_item() -> ClipboardItem {
 
 const V1: ContractVersion = CLIPBOARD_CONTRACT_VERSION;
 
+fn assert_copy_without_claims(offer: &ClipboardOffer) {
+    assert_eq!(offer.intent, TransferIntent::Copy);
+    assert_eq!(offer.claimed_origin, ClaimedOrigin::default());
+    assert!(offer.metadata.is_empty());
+}
+
 #[test]
 fn empty_clipboard_reads_are_explicit() {
     let mut clipboard = open_clipboard();
@@ -77,8 +83,7 @@ fn empty_clipboard_reads_are_explicit() {
     let offer = clipboard.formats(&notes(), V1).unwrap();
     assert!(offer.is_empty());
     assert_eq!(offer.verified_origin, None);
-    assert_eq!(offer.claimed_origin, ClaimedOrigin::default());
-    assert!(offer.metadata.is_empty());
+    assert_copy_without_claims(&offer);
     assert_eq!(
         clipboard.read(&notes(), ReadRequest::new(0, media("text/plain"))),
         Err(ClipboardError::Empty)
@@ -103,15 +108,22 @@ fn write_then_read_returns_the_exact_payload() {
     assert_eq!(result.media_type, media("text/plain"));
 }
 
-#[test]
-fn write_replaces_all_previous_items_and_formats() {
+fn clipboard_with_move_offer() -> impl ClipboardService {
     let mut clipboard = open_clipboard();
     clipboard
-        .write(
-            &notes(),
-            WriteRequest::replace(ClipboardContent::new(vec![rich_item(), rich_item()])),
-        )
+        .write(&notes(), WriteRequest::replace(sample_content()))
         .unwrap();
+    let offer = clipboard.formats(&notes(), V1).unwrap();
+    assert_eq!(offer.intent, TransferIntent::Move);
+    assert_eq!(offer.verified_origin, Some(VerifiedOrigin::from(&notes())));
+    assert!(offer.claimed_origin.label.is_some());
+    assert!(!offer.metadata.is_empty());
+    clipboard
+}
+
+#[test]
+fn write_replaces_all_previous_items_and_formats() {
+    let mut clipboard = clipboard_with_move_offer();
     clipboard
         .write(
             &files(),
@@ -121,7 +133,8 @@ fn write_replaces_all_previous_items_and_formats() {
     let offer = clipboard.formats(&notes(), V1).unwrap();
     assert_eq!(offer.items.len(), 1);
     assert_eq!(offer.items[0].formats.len(), 1);
-    assert_eq!(offer.verified_origin.unwrap().app, files().app());
+    assert_eq!(offer.verified_origin, Some(VerifiedOrigin::from(&files())));
+    assert_copy_without_claims(&offer);
     assert_eq!(
         clipboard.read(&notes(), ReadRequest::new(0, media("image/png"))),
         Err(ClipboardError::FormatNotAvailable)
@@ -134,18 +147,15 @@ fn write_replaces_all_previous_items_and_formats() {
 
 #[test]
 fn clear_removes_content_and_is_idempotent_when_empty() {
-    let mut clipboard = open_clipboard();
-    clipboard
-        .write(
-            &notes(),
-            WriteRequest::replace(ClipboardContent::plain_text("x")),
-        )
-        .unwrap();
+    let mut clipboard = clipboard_with_move_offer();
     assert_eq!(
         clipboard.clear(&notes(), ClearRequest::unconditional()),
         Ok(ClipboardGeneration::new(2))
     );
-    assert!(clipboard.formats(&notes(), V1).unwrap().is_empty());
+    let offer = clipboard.formats(&notes(), V1).unwrap();
+    assert!(offer.is_empty());
+    assert_eq!(offer.verified_origin, None);
+    assert_copy_without_claims(&offer);
     assert_eq!(
         clipboard.read(&notes(), ReadRequest::new(0, media("text/plain"))),
         Err(ClipboardError::Empty)
