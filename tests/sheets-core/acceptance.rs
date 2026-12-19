@@ -174,6 +174,136 @@ fn sheets_h06_cycles_and_recovery() {
     );
 }
 #[test]
+fn sheets_h06_partial_recalc_keeps_unrelated_cycles_until_each_is_broken() {
+    let (mut w, a, _) = fixture();
+    let left = key(a, "A1");
+    let right = key(a, "B1");
+    let downstream = key(a, "C1");
+    let self_ref = key(a, "D1");
+    let initial = w
+        .set_values(vec![
+            (left, CellInput::Formula("=B1+1".into())),
+            (right, CellInput::Formula("=A1".into())),
+            (downstream, CellInput::Formula("=A1+B1".into())),
+            (self_ref, CellInput::Formula("=D1".into())),
+            (key(a, "F1"), CellInput::Formula("=E1*2".into())),
+        ])
+        .unwrap();
+    let blocked = [left, right, downstream, self_ref];
+    assert_eq!(initial.recalculation.circular, blocked);
+    let error = CellValue::Error(CellError::CircularReference);
+
+    // Success describes this edit, not the health of the entire workbook.
+    let unrelated = w.set_value(key(a, "E1"), CellValue::Number(7.)).unwrap();
+    assert!(unrelated.is_successful());
+    assert_eq!(unrelated.recalculation.evaluated, [key(a, "F1")]);
+    assert!(unrelated.recalculation.circular.is_empty());
+    assert_eq!(value(&w, a, "F1"), CellValue::Number(14.));
+    for cell in blocked {
+        assert_eq!(w.get_cell(cell).unwrap(), &error, "{cell:?}");
+    }
+
+    let repaired = w.set_value(right, CellValue::Number(4.)).unwrap();
+    assert!(repaired.is_successful());
+    assert_eq!(repaired.recalculation.evaluated, [left, downstream]);
+    assert!(repaired.recalculation.circular.is_empty());
+    assert_eq!(value(&w, a, "A1"), CellValue::Number(5.));
+    assert_eq!(value(&w, a, "C1"), CellValue::Number(9.));
+    assert_eq!(w.get_cell(self_ref).unwrap(), &error);
+    let repaired = w.set_formula(self_ref, "=C1+1").unwrap();
+    assert!(repaired.is_successful());
+    assert_eq!(repaired.recalculation.evaluated, [self_ref]);
+    assert_eq!(value(&w, a, "D1"), CellValue::Number(10.));
+}
+
+#[test]
+fn sheets_h06_partial_recalc_propagates_cached_cross_sheet_cycle_errors() {
+    let (mut w, a, b) = fixture();
+    let left = key(a, "A1");
+    let right = key(b, "A1");
+    let downstream = key(a, "C1");
+    let blocked = [left, downstream, right];
+    let initial = w
+        .set_values(vec![
+            (left, CellInput::Formula("='日本語 集計'!A1+B1".into())),
+            (right, CellInput::Formula("=Sheet1!A1".into())),
+            (downstream, CellInput::Formula("=A1+D1".into())),
+        ])
+        .unwrap();
+    assert_eq!(initial.recalculation.circular, blocked);
+    let error = CellError::CircularReference;
+
+    // Only the dependent is visited. Its input still holds a circular error
+    // even though this pass does not traverse either member of the cycle.
+    let tail = w.set_value(key(a, "D1"), CellValue::Number(2.)).unwrap();
+    assert!(!tail.is_successful());
+    assert_eq!(tail.recalculation.evaluated, [downstream]);
+    assert!(tail.recalculation.circular.is_empty());
+    assert_eq!(tail.recalculation.errors, [(downstream, error)]);
+    let rebuilt = Workbook::load(w.snapshot()).unwrap();
+    for cell in blocked {
+        assert_eq!(
+            w.get_cell(cell).unwrap(),
+            &CellValue::Error(error),
+            "{cell:?}"
+        );
+        assert_eq!(w.get_cell(cell), rebuilt.get_cell(cell), "{cell:?}");
+    }
+
+    // Changing a direct input to the cycle revisits the whole blocked chain.
+    let input = w.set_value(key(a, "B1"), CellValue::Number(3.)).unwrap();
+    assert!(!input.is_successful());
+    assert_eq!(input.recalculation.evaluated, blocked);
+    assert_eq!(input.recalculation.circular, blocked);
+    assert_eq!(
+        input.recalculation.errors,
+        blocked.map(|cell| (cell, error))
+    );
+    for cell in blocked {
+        assert_eq!(
+            w.get_cell(cell).unwrap(),
+            &CellValue::Error(error),
+            "{cell:?}"
+        );
+    }
+    let repaired = w.set_value(right, CellValue::Number(10.)).unwrap();
+    assert!(repaired.is_successful());
+    assert_eq!(repaired.recalculation.evaluated, [left, downstream]);
+    assert!(repaired.recalculation.circular.is_empty());
+    assert_eq!(value(&w, a, "A1"), CellValue::Number(13.));
+    assert_eq!(value(&w, a, "C1"), CellValue::Number(15.));
+}
+
+#[test]
+fn sheets_h06_partial_recalc_preserves_a_cycle_inside_iferror() {
+    let (mut w, a, _) = fixture();
+    let member = key(a, "A1");
+    let fallback = key(a, "B1");
+    let other = key(a, "C1");
+    w.set_formula(other, "=10").unwrap();
+    let initial = w.set_formula(member, "=IFERROR(A1,B1)").unwrap();
+    assert_eq!(initial.recalculation.circular, [member]);
+
+    // The fallback is a syntactic dependency. Editing it never breaks the
+    // self-reference, so IFERROR itself stays blocked before evaluation.
+    for input in [CellValue::Number(42.), CellValue::Empty] {
+        let event = w.set_value(fallback, input).unwrap();
+        assert!(!event.is_successful());
+        assert_eq!(event.recalculation.evaluated, [member]);
+        assert_eq!(event.recalculation.circular, [member]);
+        assert_eq!(
+            event.recalculation.errors,
+            [(member, CellError::CircularReference)]
+        );
+        assert_eq!(
+            value(&w, a, "A1"),
+            CellValue::Error(CellError::CircularReference)
+        );
+        assert_eq!(value(&w, a, "C1"), CellValue::Number(10.));
+    }
+}
+
+#[test]
 fn sheets_h07_errors_and_atomicity() {
     let (mut w, a, b) = fixture();
     assert_eq!(
