@@ -3,11 +3,7 @@ use super::*;
 #[derive(Debug, PartialEq)]
 enum Notice {
     Enter(u32, Vec<u8>),
-    Modifiers {
-        serial: u32,
-        depressed: u32,
-        locked: u32,
-    },
+    Modifiers { serial: u32, state: SerializedMods },
     Leave(u32),
 }
 
@@ -25,12 +21,17 @@ impl Dispatch<wl_keyboard::WlKeyboard, mpsc::Sender<Notice>> for App {
             wl_keyboard::Event::Modifiers {
                 serial,
                 mods_depressed,
+                mods_latched,
                 mods_locked,
-                ..
+                group,
             } => Notice::Modifiers {
                 serial,
-                depressed: mods_depressed,
-                locked: mods_locked,
+                state: SerializedMods {
+                    depressed: mods_depressed,
+                    latched: mods_latched,
+                    locked: mods_locked,
+                    layout_effective: group,
+                },
             },
             wl_keyboard::Event::Leave { serial, .. } => Notice::Leave(serial),
             wl_keyboard::Event::Key { .. } => {
@@ -54,21 +55,17 @@ fn refocusing_reports_lock_and_held_keys_changed_while_unfocused() {
     let keyboard = seat.get_keyboard(&session.queue.handle(), tx);
     session.exchange();
     let notices = || rx.try_iter().collect::<Vec<_>>();
-    let check_enter = |session: &mut Session, serial, keys, locked| {
+    let check_enter = |session: &mut Session, serial, keys, state| {
         session.focus(Some(&window), serial);
         assert_eq!(
             notices(),
             [
                 Notice::Enter(serial, keys),
-                Notice::Modifiers {
-                    serial,
-                    depressed: 0,
-                    locked
-                },
+                Notice::Modifiers { serial, state },
             ]
         );
     };
-    check_enter(&mut session, 1, vec![], 0);
+    check_enter(&mut session, 1, vec![], SerializedMods::default());
 
     // Both the lock toggle and the change in held keys happen in the gap
     // between leave and enter. Only their resulting state should be sent.
@@ -97,7 +94,7 @@ fn refocusing_reports_lock_and_held_keys_changed_while_unfocused() {
         let mods = session.keyboard.modifier_state();
         assert_eq!(mods.caps_lock, caps_on);
         assert_eq!(mods.serialized.locked != 0, caps_on);
-        check_enter(&mut session, serial + 5, keys, mods.serialized.locked);
+        check_enter(&mut session, serial + 5, keys, mods.serialized);
     }
 
     session.focus(None, 17);

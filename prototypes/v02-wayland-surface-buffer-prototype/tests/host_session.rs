@@ -14,12 +14,12 @@ use nagi_v02_wayland_surface_buffer_prototype::{
     attach_to_wl_surface, register_wl_surface_commit_hook, SurfaceBufferError, SurfaceCommitOutcome,
 };
 use smithay::{
-    backend::input::KeyState,
+    backend::input::{ButtonState, KeyState},
     backend::renderer::utils::on_commit_buffer_handler,
     delegate_compositor, delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell,
     input::{
         keyboard::{FilterResult, KeyboardHandle, Keycode, SerializedMods, XkbConfig},
-        pointer::{MotionEvent, PointerHandle},
+        pointer::{ButtonEvent, MotionEvent, PointerHandle},
         Seat, SeatHandler, SeatState,
     },
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
@@ -301,6 +301,8 @@ struct App {
     keyboard_focus: Option<wl_surface::WlSurface>,
     modifiers: Vec<(u32, wl_surface::WlSurface, SerializedMods)>,
     pointer_focus: Option<wl_surface::WlSurface>,
+    pointer_focus_changes: usize,
+    pointer_buttons: Vec<(u32, u32, wl_pointer::ButtonState)>,
     motion: Option<(f64, f64)>,
     outputs: Vec<wl_output::WlOutput>,
     surface_outputs: Vec<SurfaceOutput>,
@@ -738,9 +740,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
         match event {
             wl_pointer::Event::Enter { surface, .. } => {
                 assert!(app.pointer_focus.replace(surface).is_none());
+                app.pointer_focus_changes += 1;
             }
             wl_pointer::Event::Leave { surface, .. } => {
                 assert_eq!(app.pointer_focus.take(), Some(surface));
+                app.pointer_focus_changes += 1;
             }
             wl_pointer::Event::Motion {
                 surface_x,
@@ -749,6 +753,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
             } => {
                 assert!(app.pointer_focus.is_some());
                 app.motion = Some((surface_x, surface_y));
+            }
+            wl_pointer::Event::Button {
+                serial,
+                button,
+                state,
+                ..
+            } => {
+                assert!(app.pointer_focus.is_some());
+                app.pointer_buttons
+                    .push((serial, button, state.into_result().unwrap()));
             }
             _ => {}
         }
@@ -902,6 +916,7 @@ fn connect() -> Session {
 
 #[test]
 fn keyboard_reconnect_preserves_the_pointer_and_restores_focus_delivery() {
+    const LEFT_BUTTON: u32 = 0x110;
     let mut session = connect();
     let window = session.open();
     let buffer = session.map(&window);
@@ -913,33 +928,82 @@ fn keyboard_reconnect_preserves_the_pointer_and_restores_focus_delivery() {
     let mut seat = Seat::<Host>::from_resource(&resource).unwrap();
 
     session.focus(Some(&window), 1);
-    session.focus(None, 3);
+    session.set_keyboard_focus(None, 3);
+    let move_pointer = |session: &mut Session, serial: u32, location: (f64, f64)| {
+        session.pointer.motion(
+            &mut session.host,
+            Some((window.target.clone(), (0., 0.).into())),
+            &MotionEvent {
+                location: location.into(),
+                serial: serial.into(),
+                time: serial,
+            },
+        );
+    };
+    let button = |session: &mut Session, serial: u32, state| {
+        session.pointer.button(
+            &mut session.host,
+            &ButtonEvent {
+                serial: serial.into(),
+                time: serial,
+                button: LEFT_BUTTON,
+                state,
+            },
+        );
+        session.pointer.frame(&mut session.host);
+        session.exchange();
+    };
+    move_pointer(&mut session, 4, (1., 1.));
+    button(&mut session, 5, ButtonState::Pressed);
+    assert_eq!(session.app.motion.take(), Some((1., 1.)));
+    assert_eq!(
+        session.app.pointer_buttons,
+        [(5, LEFT_BUTTON, wl_pointer::ButtonState::Pressed)]
+    );
     let original = session.app.keyboard_device.clone().unwrap();
     let pointer = session.app.pointer_device.clone().unwrap();
+    let check_pointer = |session: &Session| {
+        assert!(pointer.is_alive());
+        assert_eq!(session.app.pointer_device.as_ref(), Some(&pointer));
+        assert_eq!(session.app.pointer_focus.as_ref(), Some(&window.surface));
+        assert_eq!(session.app.pointer_focus_changes, 1);
+    };
     seat.remove_keyboard();
     session.exchange();
     assert!(session.app.keyboard_device.is_none());
     assert!(!original.is_alive());
-    assert_eq!(session.app.pointer_device.as_ref(), Some(&pointer));
+    check_pointer(&session);
 
     session.keyboard = add_keyboard(&mut seat);
     session.exchange();
     session.exchange(); // Bind the replacement keyboard before moving focus.
     assert_ne!(session.app.keyboard_device.as_ref().unwrap(), &original);
-    assert_eq!(session.app.pointer_device.as_ref(), Some(&pointer));
-    session.focus(Some(&window), 5);
-    session.key(30, KeyState::Pressed, 7);
-    session.key(30, KeyState::Released, 8);
-    session.focus(None, 9);
+    check_pointer(&session);
+    move_pointer(&mut session, 6, (1.5, 1.5));
+    button(&mut session, 7, ButtonState::Released);
+    assert_eq!(session.app.motion.take(), Some((1.5, 1.5)));
+    assert_eq!(
+        session.app.pointer_buttons,
+        [
+            (5, LEFT_BUTTON, wl_pointer::ButtonState::Pressed),
+            (7, LEFT_BUTTON, wl_pointer::ButtonState::Released),
+        ]
+    );
+    check_pointer(&session);
+    session.set_keyboard_focus(Some(&window), 8);
+    session.key(30, KeyState::Pressed, 9);
+    session.key(30, KeyState::Released, 10);
+    session.set_keyboard_focus(None, 11);
+    session.exchange();
     assert_eq!(
         session.app.keyboard_events,
         [
             KeyboardEvent::Enter(1, window.surface.clone(), vec![]),
             KeyboardEvent::Leave(3, window.surface.clone()),
-            KeyboardEvent::Enter(5, window.surface.clone(), vec![]),
-            KeyboardEvent::Key(7, 30, wl_keyboard::KeyState::Pressed),
-            KeyboardEvent::Key(8, 30, wl_keyboard::KeyState::Released),
-            KeyboardEvent::Leave(9, window.surface.clone()),
+            KeyboardEvent::Enter(8, window.surface.clone(), vec![]),
+            KeyboardEvent::Key(9, 30, wl_keyboard::KeyState::Pressed),
+            KeyboardEvent::Key(10, 30, wl_keyboard::KeyState::Released),
+            KeyboardEvent::Leave(11, window.surface.clone()),
         ]
     );
     session.destroy(window, buffer);
