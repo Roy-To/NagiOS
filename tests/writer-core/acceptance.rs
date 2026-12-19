@@ -37,15 +37,13 @@ fn edit(e: &mut Engine, op: Operation) {
     e.apply(e.document().revision, &[op], provenance()).unwrap();
 }
 fn insert(e: &mut Engine, id: u64, kind: BlockKind) {
-    let index = e.document().sections[0].blocks.len();
-    edit(
-        e,
-        Operation::InsertBlock {
-            section: ObjectId(2),
-            index,
-            block: Block::new(ObjectId(id), kind),
-        },
-    );
+    let first = &e.document().sections[0];
+    let op = Operation::InsertBlock {
+        section: first.id,
+        index: first.blocks.len(),
+        block: Block::new(ObjectId(id), kind),
+    };
+    edit(e, op);
 }
 fn paragraph(e: &mut Engine, id: u64, text: &str) {
     insert(e, id, BlockKind::Paragraph(text.into()));
@@ -1002,6 +1000,11 @@ fn h03_sections_move_with_children_and_invalid_positions_leave_snapshot_intact()
         },
     );
     assert_eq!(e.document().sections[1].blocks[0].id, ObjectId(3));
+    paragraph(&mut e, 5, "new first section");
+    assert_eq!(e.document().sections[0].id, ObjectId(4));
+    assert_eq!(e.document().sections[0].blocks.len(), 1);
+    assert_eq!(e.document().sections[0].blocks[0].id, ObjectId(5));
+    assert_eq!(e.document().sections[1].blocks.len(), 1);
     edit(
         &mut e,
         Operation::MoveObject {
@@ -1010,7 +1013,10 @@ fn h03_sections_move_with_children_and_invalid_positions_leave_snapshot_intact()
             index: 0,
         },
     );
+    assert_eq!(e.document().sections[0].blocks.len(), 2);
     assert_eq!(e.document().sections[0].blocks[0].id, ObjectId(3));
+    assert_eq!(e.document().sections[0].blocks[1].id, ObjectId(5));
+    assert!(e.document().sections[1].blocks.is_empty());
     let before = e.document().clone();
     assert_eq!(
         e.apply(
