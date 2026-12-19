@@ -1114,6 +1114,59 @@ fn h06_proposal_identity_cannot_collide_with_proposed_object() {
 }
 
 #[test]
+fn h05_history_limit_counts_committed_batches_and_resets_on_reopen() {
+    let mut seed = engine();
+    paragraph(&mut seed, 3, "初稿");
+    let limits = Limits {
+        max_revisions: 2,
+        ..Limits::default()
+    };
+    let original = seed.document();
+    let mut e = Engine::open(original.clone(), limits).unwrap();
+    let batch = [
+        Operation::ReplaceText {
+            object: ObjectId(3),
+            range: 0.."初".len(),
+            text: "最終".into(),
+        },
+        Operation::ApplyStyle {
+            object: ObjectId(3),
+            style: "Title".into(),
+        },
+    ];
+    let preview = e.preview(original.revision, &batch, &provenance()).unwrap();
+    assert_eq!(e.history().len(), 1);
+    e.apply(original.revision, &batch, provenance()).unwrap();
+    assert_eq!(e.history().len(), 2);
+    assert_eq!(e.history().last(), Some(&preview));
+
+    let next = [Operation::ApplyStyle {
+        object: ObjectId(3),
+        style: "Body".into(),
+    }];
+    let revision = e.document().revision;
+    assert_eq!(
+        e.preview(revision, &next, &provenance()),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(
+        e.apply(revision, &next, provenance()),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(e.history().len(), 2);
+    assert_eq!(&e.history()[0].document, original);
+    assert_eq!(&e.history()[1], &preview);
+
+    let mut reopened = Engine::open(e.document().clone(), limits).unwrap();
+    assert_eq!(reopened.history().len(), 1);
+    reopened.apply(revision, &next, provenance()).unwrap();
+    let block = reopened.document().block(ObjectId(3)).unwrap();
+    assert_eq!(block.kind.text(), Some("最終稿"));
+    assert_eq!(block.style, "Body");
+    assert_eq!(reopened.document().revision, RevisionId(revision.0 + 1));
+}
+
+#[test]
 fn h10_review_and_batch_budgets_include_empty_table_cells_before_preview() {
     let mut e = engine();
     insert(
