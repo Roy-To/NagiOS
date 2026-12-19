@@ -1260,6 +1260,10 @@ fn object_id_exhaustion_survives_deletion_and_reopen_without_blocking_updates() 
     let mut service = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
     assert_eq!(service.get_object(access(), last), None);
     assert_eq!(service.next_object_id(), None);
+    assert_eq!(
+        service.get_object(access(), existing),
+        Some(public_record(existing.0, "Draft"))
+    );
     let updated = public_record(existing.0, "Final");
     service.upsert_record(updated.clone()).unwrap();
     drop(service);
