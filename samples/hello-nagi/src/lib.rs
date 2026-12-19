@@ -4,6 +4,10 @@ use nagi_sdk::{AppSessionId, Application, PresentationContext, HELLO_APP_ID, HEL
 
 pub const APP: Application = Application::new(HELLO_APP_ID, AppSessionId(1));
 
+/// SDK manifest v1, staged alongside the portable payload by the host tool.
+pub const APP_MANIFEST_JSON: &str = include_str!("../manifest.json");
+
+/// Legacy M16 key/value metadata for the existing XAPP v1 packager.
 pub fn package_manifest() -> &'static [u8] {
     nagi_sdk::HELLO_MANIFEST
 }
