@@ -1,5 +1,5 @@
 //! Bounded, deterministic, host-only Sheets calculation foundation.
-//! No I/O, permission grants, clock, UI or production service adapters.
+//! No I/O, permission grants, system clock access, UI or production service adapters.
 mod engine;
 mod functions;
 mod parser;

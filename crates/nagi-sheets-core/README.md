@@ -43,7 +43,8 @@ SUM/AVERAGE/MIN/MAX/COUNT accept numbers and ignore other non-error types, even
 for scalar arguments. COUNTA counts all non-Empty values, including empty text
 and errors. COUNT ignores errors; other numeric aggregates propagate errors.
 Empty SUM/MIN/MAX ranges yield zero; AVERAGE without numbers yields DIV_BY_ZERO.
-All functions require at least one argument; IF requires three, NOT/LEN/TRIM one,
+Except for TODAY and NOW, functions require at least one argument.
+IF requires three, NOT/LEN/TRIM one,
 ROUND/IFERROR/LEFT/RIGHT two and MID three.
 
 IF, IFERROR, AND and OR evaluate only necessary branches/arguments. Dependency
@@ -59,7 +60,19 @@ integer digits in [-308, 308]; overflowing scaling yields NUMERIC_ERROR.
 LEFT/RIGHT/MID/LEN operate on Unicode scalar values, not bytes or grapheme clusters.
 MID is one-based; negative/fractional counts yield VALUE_ERROR. TRIM collapses
 Unicode whitespace. CONCAT accepts text/numbers/booleans/Empty and is bounded.
-TODAY/NOW are absent: there is no host clock hidden inside the core.
+
+DATE(year, month, day) builds a typed Gregorian date from integral Number
+arguments. Years run from 1 through 9999. Invalid dates and fractional
+components yield NUMERIC_ERROR. YEAR, MONTH and DAY each accept one Date or
+UTC DateTime. Other types yield VALUE_ERROR. Month and day start at one.
+
+TODAY() and NOW() use a single UTC sample supplied by the caller through
+`Workbook::refresh_clock`, in Unix milliseconds. TODAY returns a Date
+(NUMERIC_ERROR if outside the signed 32-bit day range), NOW a DateTime.
+Both yield NOT_AVAILABLE before injection, after loading a snapshot or
+when the caller supplies None. A refresh recalculates NOW formulas when
+the sample changes and TODAY formulas when the UTC day changes, together
+with their dependents. The core never reads the host clock.
 
 `set_value`, `set_formula` and batch `set_values` validate the entire request
 before mutating cells or graph. Duplicate batch addresses are rejected. Invalid
