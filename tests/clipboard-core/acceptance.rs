@@ -429,16 +429,39 @@ fn payload_bounds_reject_oversized_content_without_truncation() {
 #[test]
 fn limits_must_be_non_zero_and_within_hard_caps() {
     assert_eq!(ClipboardLimits::DEFAULT.validate(), Ok(()));
-    let zero = ClipboardLimits {
-        max_items: 0,
-        ..ClipboardLimits::DEFAULT
-    };
-    let over = ClipboardLimits {
-        max_representation_bytes: hard_caps::MAX_REPRESENTATION_BYTES + 1,
-        ..ClipboardLimits::DEFAULT
-    };
-    for limits in [zero, over] {
-        assert!(InMemoryClipboard::new(DenyAllAuthorizer, limits).is_err());
+    type Field = fn(&mut ClipboardLimits) -> &mut usize;
+    let fields: [(Field, usize); 6] = [
+        (|l| &mut l.max_items, hard_caps::MAX_ITEMS),
+        (
+            |l| &mut l.max_representations_per_item,
+            hard_caps::MAX_REPRESENTATIONS_PER_ITEM,
+        ),
+        (
+            |l| &mut l.max_representation_bytes,
+            hard_caps::MAX_REPRESENTATION_BYTES,
+        ),
+        (|l| &mut l.max_total_bytes, hard_caps::MAX_TOTAL_BYTES),
+        (
+            |l| &mut l.max_metadata_entries,
+            hard_caps::MAX_METADATA_ENTRIES,
+        ),
+        (
+            |l| &mut l.max_metadata_value_bytes,
+            hard_caps::MAX_METADATA_VALUE_BYTES,
+        ),
+    ];
+    for (field, cap) in fields {
+        // Vary one setting at a time so another invalid bound cannot mask a missing check.
+        for (value, valid) in [(0, false), (1, true), (cap, true), (cap + 1, false)] {
+            let mut limits = ClipboardLimits::DEFAULT;
+            *field(&mut limits) = value;
+            assert_eq!(limits.validate().is_ok(), valid, "{limits:?}");
+            assert_eq!(
+                InMemoryClipboard::new(DenyAllAuthorizer, limits).is_ok(),
+                valid,
+                "{limits:?}"
+            );
+        }
     }
 }
 
