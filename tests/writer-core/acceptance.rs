@@ -135,6 +135,40 @@ fn h02_all_block_types_are_retained() {
         insert(&mut e, 10 + n as u64, block.clone());
     }
     assert_eq!(kinds(e.document()), blocks);
+
+    // Preview every edit from the same snapshot. Other strings such as
+    // language tags, list items, cell contents and labels are not text bodies.
+    for block in &e.document().sections[0].blocks {
+        let mut expected = block.clone();
+        let replacement = "日本語🌊";
+        let body = match &mut expected.kind {
+            BlockKind::Paragraph(text)
+            | BlockKind::Heading { text, .. }
+            | BlockKind::Quote(text)
+            | BlockKind::Code { text, .. } => Some(text),
+            BlockKind::List { .. }
+            | BlockKind::Table(_)
+            | BlockKind::Citation(_)
+            | BlockKind::LinkedReference(_)
+            | BlockKind::Figure { .. } => None,
+        };
+        let text = block.kind.text();
+        let op = Operation::ReplaceText {
+            object: block.id,
+            range: 0..text.map_or(0, str::len),
+            text: replacement.into(),
+        };
+        let result = e.preview(e.document().revision, &[op], &provenance());
+        if let Some(body) = body {
+            assert_eq!(text, Some(body.as_str()));
+            *body = replacement.into();
+            assert_eq!(result.unwrap().document.block(block.id), Some(&expected));
+        } else {
+            assert_eq!(text, None);
+            assert_eq!(result, Err(Error::InvalidStructure), "{:?}", block.kind);
+        }
+    }
+    assert_eq!(kinds(e.document()), blocks);
 }
 #[test]
 fn h03_ids_stay_stable_across_changes_and_native_reopen() {
