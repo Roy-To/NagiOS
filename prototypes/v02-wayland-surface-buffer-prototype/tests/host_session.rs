@@ -1,4 +1,6 @@
 //! A single synthetic client, with no display socket or physical devices.
+#[path = "host_session/captured_keys.rs"]
+mod captured_keys;
 #[path = "host_session/clipboard.rs"]
 mod clipboard;
 #[path = "host_session/shm.rs"]
@@ -12,12 +14,12 @@ use nagi_v02_wayland_surface_buffer_prototype::{
     attach_to_wl_surface, register_wl_surface_commit_hook, SurfaceBufferError, SurfaceCommitOutcome,
 };
 use smithay::{
-    backend::input::KeyState,
+    backend::input::{ButtonState, KeyState},
     backend::renderer::utils::on_commit_buffer_handler,
     delegate_compositor, delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell,
     input::{
-        keyboard::{FilterResult, KeyboardHandle, Keycode, XkbConfig},
-        pointer::{MotionEvent, PointerHandle},
+        keyboard::{FilterResult, KeyboardHandle, Keycode, SerializedMods, XkbConfig},
+        pointer::{ButtonEvent, MotionEvent, PointerHandle},
         Seat, SeatHandler, SeatState,
     },
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
@@ -62,6 +64,8 @@ mod pending;
 #[derive(Default)]
 struct Peer(CompositorClientState);
 impl ClientData for Peer {}
+#[path = "host_session/keyboard_resync.rs"]
+mod keyboard_resync;
 
 #[path = "host_session/window_geometry.rs"]
 mod window_geometry;
@@ -290,10 +294,15 @@ struct App {
     pending_configures: std::collections::HashMap<usize, PendingConfigure>,
     compositor: Option<wl_compositor::WlCompositor>,
     shell: Option<xdg_wm_base::XdgWmBase>,
+    keyboard_device: Option<wl_keyboard::WlKeyboard>,
+    pointer_device: Option<wl_pointer::WlPointer>,
     windows: Vec<WindowEvents>,
     output_events: Vec<(ObjectId, wl_output::Event)>,
     keyboard_focus: Option<wl_surface::WlSurface>,
+    modifiers: Vec<(u32, wl_surface::WlSurface, SerializedMods)>,
     pointer_focus: Option<wl_surface::WlSurface>,
+    pointer_focus_changes: usize,
+    pointer_buttons: Vec<(u32, u32, wl_pointer::ButtonState)>,
     motion: Option<(f64, f64)>,
     outputs: Vec<wl_output::WlOutput>,
     surface_outputs: Vec<SurfaceOutput>,
@@ -586,7 +595,7 @@ mod output_reconnect;
 
 impl Dispatch<client_seat::WlSeat, ()> for App {
     fn event(
-        _: &mut Self,
+        app: &mut Self,
         seat: &client_seat::WlSeat,
         event: client_seat::Event,
         _: &(),
@@ -595,14 +604,25 @@ impl Dispatch<client_seat::WlSeat, ()> for App {
     ) {
         if let client_seat::Event::Capabilities { capabilities } = event {
             let caps = capabilities.into_result().unwrap();
-            assert!(
-                caps.contains(client_seat::Capability::Keyboard | client_seat::Capability::Pointer)
-            );
-            seat.get_keyboard(q, ());
-            seat.get_pointer(q, ());
+            // The synthetic seat starts with both devices and keeps its pointer.
+            assert!(caps.contains(client_seat::Capability::Pointer));
+            if app.pointer_device.is_none() {
+                assert!(caps.contains(client_seat::Capability::Keyboard));
+                app.pointer_device = Some(seat.get_pointer(q, ()));
+            }
+            if caps.contains(client_seat::Capability::Keyboard) {
+                app.keyboard_device
+                    .get_or_insert_with(|| seat.get_keyboard(q, ()));
+            } else if let Some(keyboard) = app.keyboard_device.take() {
+                keyboard.release();
+            }
         }
     }
 }
+
+#[path = "host_session/keymap.rs"]
+mod keymap;
+
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
     fn event(
         app: &mut Self,
@@ -613,6 +633,25 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
         _: &QueueHandle<Self>,
     ) {
         match event {
+            wl_keyboard::Event::Modifiers {
+                serial,
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+            } => {
+                let surface = app.keyboard_focus.clone().expect("modifiers before enter");
+                app.modifiers.push((
+                    serial,
+                    surface,
+                    SerializedMods {
+                        depressed: mods_depressed,
+                        latched: mods_latched,
+                        locked: mods_locked,
+                        layout_effective: group,
+                    },
+                ));
+            }
             wl_keyboard::Event::Enter {
                 serial,
                 surface,
@@ -641,6 +680,54 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
         }
     }
 }
+
+#[test]
+fn shift_modifiers_follow_keyboard_focus_and_clear_on_release() {
+    let mut session = connect();
+    let first = session.open();
+    let a = session.map(&first);
+    let second = session.open();
+    let b = session.map(&second);
+
+    let shift = |session: &mut Session, state, serial: u32| {
+        session.keyboard.input(
+            &mut session.host,
+            Keycode::new(42 + 8), // Left Shift, evdev to XKB.
+            state,
+            serial.into(),
+            serial,
+            |_, _, _| FilterResult::<()>::Forward,
+        );
+        session.keyboard.modifier_state()
+    };
+
+    session.focus(Some(&first), 1);
+    let held = shift(&mut session, KeyState::Pressed, 3);
+    assert!(held.shift);
+    assert_ne!(held.serialized.depressed, 0);
+    session.focus(Some(&second), 4);
+    let released = shift(&mut session, KeyState::Released, 6);
+    assert!(!released.shift);
+    let clear = SerializedMods::default();
+    assert_eq!(released.serialized, clear);
+    session.focus(Some(&first), 7);
+    session.focus(None, 9);
+
+    // The recipient is the surface focused when each modifiers event arrives.
+    assert_eq!(
+        session.app.modifiers,
+        [
+            (1, first.surface.clone(), clear),
+            (3, first.surface.clone(), held.serialized),
+            (4, second.surface.clone(), held.serialized),
+            (6, second.surface.clone(), clear),
+            (7, first.surface.clone(), clear),
+        ]
+    );
+    session.destroy(first, a);
+    session.destroy(second, b);
+}
+
 impl Dispatch<wl_pointer::WlPointer, ()> for App {
     fn event(
         app: &mut Self,
@@ -653,9 +740,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
         match event {
             wl_pointer::Event::Enter { surface, .. } => {
                 assert!(app.pointer_focus.replace(surface).is_none());
+                app.pointer_focus_changes += 1;
             }
             wl_pointer::Event::Leave { surface, .. } => {
                 assert_eq!(app.pointer_focus.take(), Some(surface));
+                app.pointer_focus_changes += 1;
             }
             wl_pointer::Event::Motion {
                 surface_x,
@@ -664,6 +753,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
             } => {
                 assert!(app.pointer_focus.is_some());
                 app.motion = Some((surface_x, surface_y));
+            }
+            wl_pointer::Event::Button {
+                serial,
+                button,
+                state,
+                ..
+            } => {
+                assert!(app.pointer_focus.is_some());
+                app.pointer_buttons
+                    .push((serial, button, state.into_result().unwrap()));
             }
             _ => {}
         }
@@ -766,6 +865,18 @@ struct Session {
     pointer: PointerHandle<Host>,
 }
 
+fn add_keyboard(seat: &mut Seat<Host>) -> KeyboardHandle<Host> {
+    seat.add_keyboard(
+        XkbConfig {
+            layout: "us",
+            ..Default::default()
+        },
+        200,
+        25,
+    )
+    .unwrap()
+}
+
 fn connect() -> Session {
     let (server, client) = UnixStream::pair().unwrap();
     let display = Display::<Host>::new().unwrap();
@@ -783,16 +894,7 @@ fn connect() -> Session {
         destroyed: None,
     };
     let mut seat = host.seats.new_wl_seat(&dh, "synthetic");
-    let keyboard = seat
-        .add_keyboard(
-            XkbConfig {
-                layout: "us",
-                ..Default::default()
-            },
-            200,
-            25,
-        )
-        .unwrap();
+    let keyboard = add_keyboard(&mut seat);
     let pointer = seat.add_pointer();
     let _peer = dh.insert_client(server, Arc::new(Peer::default())).unwrap();
     let connection = Connection::from_socket(client).unwrap();
@@ -810,6 +912,101 @@ fn connect() -> Session {
     };
     session.exchange();
     session
+}
+
+#[test]
+fn keyboard_reconnect_preserves_the_pointer_and_restores_focus_delivery() {
+    const LEFT_BUTTON: u32 = 0x110;
+    let mut session = connect();
+    let window = session.open();
+    let buffer = session.map(&window);
+    let seat_id = session.app.clipboard.seat.as_ref().unwrap().id();
+    let client = window.target.client().unwrap();
+    let resource = client
+        .object_from_protocol_id::<wl_seat::WlSeat>(&session.host.display, seat_id.protocol_id())
+        .unwrap();
+    let mut seat = Seat::<Host>::from_resource(&resource).unwrap();
+
+    session.focus(Some(&window), 1);
+    session.set_keyboard_focus(None, 3);
+    let move_pointer = |session: &mut Session, serial: u32, location: (f64, f64)| {
+        session.pointer.motion(
+            &mut session.host,
+            Some((window.target.clone(), (0., 0.).into())),
+            &MotionEvent {
+                location: location.into(),
+                serial: serial.into(),
+                time: serial,
+            },
+        );
+    };
+    let button = |session: &mut Session, serial: u32, state| {
+        session.pointer.button(
+            &mut session.host,
+            &ButtonEvent {
+                serial: serial.into(),
+                time: serial,
+                button: LEFT_BUTTON,
+                state,
+            },
+        );
+        session.pointer.frame(&mut session.host);
+        session.exchange();
+    };
+    move_pointer(&mut session, 4, (1., 1.));
+    button(&mut session, 5, ButtonState::Pressed);
+    assert_eq!(session.app.motion.take(), Some((1., 1.)));
+    assert_eq!(
+        session.app.pointer_buttons,
+        [(5, LEFT_BUTTON, wl_pointer::ButtonState::Pressed)]
+    );
+    let original = session.app.keyboard_device.clone().unwrap();
+    let pointer = session.app.pointer_device.clone().unwrap();
+    let check_pointer = |session: &Session| {
+        assert!(pointer.is_alive());
+        assert_eq!(session.app.pointer_device.as_ref(), Some(&pointer));
+        assert_eq!(session.app.pointer_focus.as_ref(), Some(&window.surface));
+        assert_eq!(session.app.pointer_focus_changes, 1);
+    };
+    seat.remove_keyboard();
+    session.exchange();
+    assert!(session.app.keyboard_device.is_none());
+    assert!(!original.is_alive());
+    check_pointer(&session);
+
+    session.keyboard = add_keyboard(&mut seat);
+    session.exchange();
+    session.exchange(); // Bind the replacement keyboard before moving focus.
+    assert_ne!(session.app.keyboard_device.as_ref().unwrap(), &original);
+    check_pointer(&session);
+    move_pointer(&mut session, 6, (1.5, 1.5));
+    button(&mut session, 7, ButtonState::Released);
+    assert_eq!(session.app.motion.take(), Some((1.5, 1.5)));
+    assert_eq!(
+        session.app.pointer_buttons,
+        [
+            (5, LEFT_BUTTON, wl_pointer::ButtonState::Pressed),
+            (7, LEFT_BUTTON, wl_pointer::ButtonState::Released),
+        ]
+    );
+    check_pointer(&session);
+    session.set_keyboard_focus(Some(&window), 8);
+    session.key(30, KeyState::Pressed, 9);
+    session.key(30, KeyState::Released, 10);
+    session.set_keyboard_focus(None, 11);
+    session.exchange();
+    assert_eq!(
+        session.app.keyboard_events,
+        [
+            KeyboardEvent::Enter(1, window.surface.clone(), vec![]),
+            KeyboardEvent::Leave(3, window.surface.clone()),
+            KeyboardEvent::Enter(8, window.surface.clone(), vec![]),
+            KeyboardEvent::Key(9, 30, wl_keyboard::KeyState::Pressed),
+            KeyboardEvent::Key(10, 30, wl_keyboard::KeyState::Released),
+            KeyboardEvent::Leave(11, window.surface.clone()),
+        ]
+    );
+    session.destroy(window, buffer);
 }
 
 impl Session {
