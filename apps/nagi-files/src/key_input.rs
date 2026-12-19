@@ -3,7 +3,7 @@
 use crate::{EntryKind, FileName, FilesViewState, Location, ResourceId, TrashEntry};
 use nagi_abi::{InputEvent, INPUT_EVENT_KEY};
 
-const ESC: u16 = 1;
+pub(super) const ESC: u16 = 1;
 const BACKSPACE: u16 = 14;
 const ENTER: u16 = 28;
 const KEYPAD_ENTER: u16 = 96;
