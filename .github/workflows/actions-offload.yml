@@ -1,0 +1,102 @@
+name: Nagi Actions offload
+
+on:
+  # Exercise the new workflow before it is present on the default branch.
+  push:
+    branches:
+      - codex/actions-offload-kvm-20261220
+    paths:
+      - .github/workflows/actions-offload.yml
+      - tools/linux-boot/probe_qemu_acceleration.py
+  workflow_dispatch:
+    inputs:
+      workload:
+        description: Workload to run
+        type: choice
+        options:
+          - host
+          - probe
+          - all
+        default: host
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nagi-actions-offload-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  qemu-probe:
+    if: github.event_name == 'push' || inputs.workload == 'probe' || inputs.workload == 'all'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y qemu-system-x86
+      - name: Check KVM access and measure synthetic BIOS boot
+        run: python3 -u tools/linux-boot/probe_qemu_acceleration.py | tee "$RUNNER_TEMP/qemu-acceleration.txt"
+      - name: Upload probe timings
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: qemu-acceleration-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qemu-acceleration.txt
+          retention-days: 7
+
+  host-offload:
+    if: github.event_name == 'push' || inputs.workload == 'host' || inputs.workload == 'all'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libxkbcommon-dev pkg-config xkb-data time
+      - name: Install repository Rust toolchain
+        run: rustc --version --verbose
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          cache-bin: false
+          workspaces: |
+            prototypes/v02-wayland-surface-buffer-prototype -> target
+            crates/nagi-writer-core -> target
+      - name: Test Wayland host session
+        run: |
+          /usr/bin/time -f 'wayland-host-test wall_seconds=%e' \
+            cargo test --locked --manifest-path prototypes/v02-wayland-surface-buffer-prototype/Cargo.toml \
+            --features host-session --test host_session
+      - name: Test Writer host acceptance
+        run: |
+          /usr/bin/time -f 'writer-host-test wall_seconds=%e' \
+            cargo test --locked --manifest-path crates/nagi-writer-core/Cargo.toml --test writer-core-acceptance
+      - name: Build unsigned Writer release library
+        run: |
+          /usr/bin/time -f 'writer-release-build wall_seconds=%e' \
+            cargo build --locked --release --manifest-path crates/nagi-writer-core/Cargo.toml --lib
+          install -D crates/nagi-writer-core/target/release/libnagi_writer_core.rlib "$RUNNER_TEMP/unsigned/libnagi_writer_core.rlib"
+          cd "$RUNNER_TEMP/unsigned"
+          sha256sum libnagi_writer_core.rlib > SHA256SUMS
+          printf 'source=%s\ntarget=x86_64-unknown-linux-gnu\n' "$GITHUB_SHA" > build-info.txt
+          rustc --version >> build-info.txt
+      - name: Upload unsigned Linux Writer library
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: nagi-writer-core-linux-x86_64-unsigned-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/unsigned/
+          retention-days: 7
+          if-no-files-found: error
