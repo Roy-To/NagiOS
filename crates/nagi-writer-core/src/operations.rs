@@ -1,4 +1,4 @@
-use crate::model::{block_bytes, table_bytes, valid_revision};
+use crate::model::{block_bytes, table_bytes, valid_id, valid_revision};
 use crate::*;
 use std::ops::Range;
 
@@ -82,6 +82,30 @@ impl Operation {
                 | Self::SetSettings(_)
         )
     }
+
+    // A proposal can create its own targets or outlive a deleted target.
+    // Only the reserved values are invalid independently of the base revision.
+    pub(crate) fn validate_stored_ids(&self) -> Result<(), Error> {
+        match self {
+            Self::InsertSection { id, .. } => valid_id(*id),
+            Self::InsertBlock { section, block, .. } => {
+                valid_id(*section)?;
+                valid_id(block.id)
+            }
+            Self::ReplaceText { object, .. }
+            | Self::ReplaceTable { object, .. }
+            | Self::DeleteObject { object }
+            | Self::ApplyStyle { object, .. } => valid_id(*object),
+            Self::MoveObject {
+                object, section, ..
+            } => {
+                valid_id(*object)?;
+                section.map_or(Ok(()), valid_id)
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn payload_bytes(&self) -> usize {
         match self {
             Self::InsertSection { title, .. } => title.len(),
@@ -208,9 +232,11 @@ impl Engine {
                 self.limits,
                 &mut changes,
             )?;
+            // Accept checks the original revision in apply. A new suggestion
+            // is based on the candidate revision when we validate it.
+            document.revision = next;
             document.validate(self.limits)?;
         }
-        document.revision = next;
         Ok(Revision {
             document,
             changes: Some(ChangeSet {

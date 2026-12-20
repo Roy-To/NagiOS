@@ -60,6 +60,14 @@ pub struct Settings {
     pub columns: u16,
     pub landscape: bool,
 }
+impl Settings {
+    fn validate(&self) -> Result<(), Error> {
+        if self.columns == 0 {
+            return Err(Error::LimitExceeded);
+        }
+        Ok(())
+    }
+}
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -103,6 +111,22 @@ pub enum BlockKind {
     },
 }
 impl BlockKind {
+    fn validate_content(&self, limits: Limits) -> Result<(), Error> {
+        match self {
+            Self::Heading { level, .. } if !(1..=6).contains(level) => Err(Error::InvalidStructure),
+            Self::Table(table) => table.validate(limits.max_table_cells),
+            Self::List { items, .. } if items.len() > limits.max_objects => {
+                Err(Error::LimitExceeded)
+            }
+            Self::Citation(r)
+            | Self::LinkedReference(r)
+            | Self::Figure {
+                source: Some(r), ..
+            } => validate_reference(r),
+            _ => Ok(()),
+        }
+    }
+
     pub fn text(&self) -> Option<&str> {
         match self {
             Self::Paragraph(t)
@@ -227,6 +251,11 @@ pub struct Formatting {
 pub struct Style {
     pub parent: Option<String>,
     pub formatting: Formatting,
+}
+impl Style {
+    fn has_valid_fields(&self, name: &str) -> bool {
+        !name.is_empty() && self.formatting.size_points != Some(0)
+    }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Message {
@@ -398,10 +427,8 @@ impl Document {
     pub fn validate(&self, limits: Limits) -> Result<(), Error> {
         valid_id(self.id.0)?;
         valid_revision(self.revision)?;
-        if self.settings.columns == 0
-            || self.styles.len() > limits.max_objects
-            || self.issued_ids.len() > limits.max_objects
-        {
+        self.settings.validate()?;
+        if self.styles.len() > limits.max_objects || self.issued_ids.len() > limits.max_objects {
             return Err(Error::LimitExceeded);
         }
         for id in &self.issued_ids {
@@ -432,7 +459,7 @@ impl Document {
         check(self.id.0)?;
         let mut visited_from = BTreeMap::new();
         for (name, style) in &self.styles {
-            if name.is_empty() || style.formatting.size_points == Some(0) {
+            if !style.has_valid_fields(name) {
                 return Err(Error::InvalidStyle);
             }
             // A parent seen on this walk forms a cycle. A previous walk
@@ -463,25 +490,11 @@ impl Document {
                     return Err(Error::InvalidStyle);
                 }
                 bytes = bytes.saturating_add(b.style.len());
-                match &b.kind {
-                    BlockKind::Heading { level, .. } if !(1..=6).contains(level) => {
-                        return Err(Error::InvalidStructure)
-                    }
-                    BlockKind::Table(t) => t.validate(limits.max_table_cells)?,
-                    BlockKind::List { items, .. } if items.len() > limits.max_objects => {
-                        return Err(Error::LimitExceeded)
-                    }
-                    BlockKind::Citation(r) | BlockKind::LinkedReference(r) => {
-                        validate_reference(r)?
-                    }
-                    BlockKind::Figure {
-                        source: Some(r), ..
-                    } => validate_reference(r)?,
-                    _ => (),
-                }
+                b.kind.validate_content(limits)?;
                 bytes = bytes.saturating_add(block_bytes(&b.kind));
             }
         }
+        let mut anchors = BTreeSet::new();
         for c in &self.comments {
             check(c.id)?;
             if c.messages.len() > limits.max_objects {
@@ -494,6 +507,7 @@ impl Document {
             {
                 return Err(Error::InvalidStructure);
             }
+            anchors.insert(c.object);
             for m in &c.messages {
                 bytes = bytes.saturating_add(m.text.len()).saturating_add(32);
             }
@@ -501,7 +515,8 @@ impl Document {
         for t in &self.tracked_changes {
             check(t.id)?;
             valid_revision(t.base)?;
-            if t.operations.is_empty()
+            if t.base > self.revision
+                || t.operations.is_empty()
                 || t.operations.len() > limits.max_operations
                 || t.operations.iter().any(|o| !o.is_content())
             {
@@ -509,8 +524,45 @@ impl Document {
             }
             bytes = bytes.saturating_add(t.provenance.source.len());
             for op in &t.operations {
+                // Validate the stored table itself. The original target may
+                // have been deleted since the review was recorded.
+                if let crate::Operation::ReplaceTable { table, .. } = op {
+                    table.validate(limits.max_table_cells)?;
+                }
+                if let crate::Operation::InsertBlock { block, .. } = op {
+                    // The stored content is independent of whether its
+                    // destination still exists in the current document.
+                    block.kind.validate_content(limits)?;
+                }
                 bytes = bytes.saturating_add(op.payload_bytes());
+                op.validate_stored_ids()?;
+                // These fields do not depend on the original revision. A
+                // historical target or parent style need not exist today.
+                match op {
+                    crate::Operation::SetSettings(settings) => settings.validate()?,
+                    crate::Operation::DefineStyle { name, style }
+                        if !style.has_valid_fields(name) =>
+                    {
+                        return Err(Error::InvalidStyle);
+                    }
+                    crate::Operation::ReplaceText { range, .. } if range.start > range.end => {
+                        return Err(Error::InvalidTextRange);
+                    }
+                    _ => (),
+                }
             }
+        }
+        // A deleted block or section can still be an anchor. IDs belonging
+        // to a comment or review could never have named either.
+        if !anchors.is_empty()
+            && self
+                .comments
+                .iter()
+                .map(|c| c.id)
+                .chain(self.tracked_changes.iter().map(|t| t.id))
+                .any(|id| anchors.contains(&id))
+        {
+            return Err(Error::InvalidStructure);
         }
         if bytes > limits.max_bytes {
             return Err(Error::LimitExceeded);
