@@ -737,6 +737,32 @@ fn h08_markdown_quote_preserves_empty_line_and_literal_block_markers() {
     );
 }
 #[test]
+fn h08_markdown_unescapes_only_ascii_punctuation_and_keeps_unicode_verbatim() {
+    let literal = "春の記録🌊 e\u{301} ＃＊＼";
+    let mut input = literal.to_string();
+    let mut expected = literal.to_string();
+    for byte in b'!'..=b'~' {
+        if byte.is_ascii_punctuation() {
+            input.push('\\');
+            input.push(char::from(byte));
+            expected.push(char::from(byte));
+        }
+    }
+    // Backslashes before letters, digits and full-width punctuation are text.
+    let suffix = r"\a\1\字\＊🌊";
+    input.push_str(suffix);
+    expected.push_str(suffix);
+    for (source, text) in [(literal, literal), (&input, &expected)] {
+        let doc = import_text(Format::Markdown, source);
+        assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
+        assert_eq!(
+            kinds(&doc.document),
+            vec![BlockKind::Paragraph(text.into())]
+        );
+    }
+}
+
+#[test]
 fn h08_plaintext_is_literal_and_normalizes_newlines() {
     let input = "# literal\r\n日本語\r\n\r\n<script> *text*";
     let doc = import_text(Format::PlainText, input);
@@ -797,6 +823,39 @@ fn h09_unsupported_table_keeps_escaped_cell_delimiters_visible() {
     assert_eq!(kinds(&reopened.document), kinds(&imported.document));
 }
 
+#[test]
+fn h09_inline_escapes_are_preserved_only_on_unsupported_structured_lines() {
+    let clean = r"波\*";
+    let raw = r"波\* [リンク](x)";
+    let input = format!(
+        "# {clean}\n## {raw}\n\n1. {clean}\n2. {raw}\n\n- {clean}\n+ {raw}\n\n> {clean}\n> {raw}"
+    );
+    let doc = import_text(Format::Markdown, &input);
+    assert_eq!(warned_lines(&doc), vec![2, 5, 8, 11]);
+    let items = vec!["波*".to_string(), raw.to_string()];
+    assert_eq!(
+        kinds(&doc.document),
+        vec![
+            BlockKind::Heading {
+                level: 1,
+                text: "波*".into()
+            },
+            BlockKind::Heading {
+                level: 2,
+                text: raw.into()
+            },
+            BlockKind::List {
+                ordered: true,
+                items: items.clone()
+            },
+            BlockKind::List {
+                ordered: false,
+                items
+            },
+            BlockKind::Quote(format!("波*\n{raw}")),
+        ]
+    );
+}
 #[test]
 fn h09_unclosed_fence_keeps_all_content_and_warns() {
     let doc = import_text(Format::Markdown, "```rust\n秘密\nlast");
@@ -1638,6 +1697,58 @@ fn h10_near_limit_split_is_atomic_and_can_be_reversed_after_reopen() {
 }
 
 #[test]
+fn h10_export_counts_separators_around_empty_parts_and_escaped_section_titles() {
+    let mut e = engine();
+    for format in [Format::Markdown, Format::PlainText] {
+        let out = export(format, e.document(), Limits::default()).unwrap();
+        assert!(out.text.is_empty());
+    }
+    paragraph(&mut e, 3, "");
+    paragraph(&mut e, 4, "");
+    let title = "*".repeat(256);
+    edit(
+        &mut e,
+        Operation::InsertSection {
+            id: ObjectId(5),
+            index: 1,
+            title: title.clone(),
+        },
+    );
+    for (index, text) in ["", "末", ""].into_iter().enumerate() {
+        edit(
+            &mut e,
+            Operation::InsertBlock {
+                section: ObjectId(5),
+                index,
+                block: Block::new(
+                    ObjectId(6 + index as u64),
+                    BlockKind::Paragraph(text.into()),
+                ),
+            },
+        );
+    }
+    let doc = e.document();
+    let plain = export(Format::PlainText, doc, Limits::default()).unwrap();
+    assert_eq!(plain.text, ["", "", &title, "", "末", ""].join("\n\n"));
+    let expected = ["", "", &r"\*".repeat(256), "", "末", ""].join("\n\n");
+    let mut limits = Limits {
+        max_bytes: expected.len(),
+        ..Limits::default()
+    };
+    assert_eq!(
+        export(Format::Markdown, doc, limits).unwrap().text,
+        expected
+    );
+    // The last part is empty: its separator alone exceeds this budget.
+    limits.max_bytes -= 1;
+    doc.validate(limits).unwrap();
+    assert_eq!(
+        export(Format::Markdown, doc, limits),
+        Err(Error::LimitExceeded)
+    );
+}
+
+#[test]
 fn h10_every_utf8_boundary_is_checked_against_scalar_positions() {
     let text = "日A🌊e\u{301}";
     for start in 0..=text.len() + 1 {
@@ -1872,6 +1983,33 @@ fn warned_lines(doc: &ImportResult) -> Vec<usize> {
         .all(|w| w.kind == WarningKind::UnsupportedSyntax && w.object.is_none()));
     doc.warnings.iter().map(|w| w.line.unwrap()).collect()
 }
+#[test]
+fn h09_unsupported_inline_markup_keeps_escapes_only_on_its_own_paragraph_line() {
+    for literal in [
+        r"[資料](x) \*",
+        r"\# **太字**",
+        r"<tag> \_",
+        r"| a \| b |",
+        r"文 \! _note_",
+    ] {
+        let input = format!("\\# 見出し\n{literal}\n\\- 文");
+        let (doc, _, _) = md_roundtrip(&input);
+        assert_eq!(warned_lines(&doc), vec![2]);
+        assert_eq!(
+            kinds(&doc.document),
+            vec![BlockKind::Paragraph(format!("# 見出し\n{literal}\n- 文"))]
+        );
+    }
+
+    // Whitespace alone also triggers a warning. The escaped punctuation on
+    // those lines must still decode when reading Writer's own output.
+    let doc = import_text(Format::Markdown, " \\#\nA\\.  \n末尾\\\\");
+    assert_eq!(
+        kinds(&doc.document),
+        vec![BlockKind::Paragraph(" #\nA.  \n末尾\\".into())]
+    );
+}
+
 #[test]
 fn h09_ordered_list_non_one_start_is_kept_literally_not_renumbered() {
     // Regression: "9. item" used to import as List{ordered} and export "1. item".
@@ -2114,6 +2252,71 @@ fn h09_empty_ordered_item_roundtrips_without_inventing_text() {
 }
 
 #[test]
+fn h08_markdown_list_and_quote_writers_keep_empty_lines_and_literal_punctuation() {
+    let mut e = engine();
+    for (id, ordered) in [(3, true), (4, false)] {
+        insert(
+            &mut e,
+            id,
+            BlockKind::List {
+                ordered,
+                items: vec![String::new(), r"波*\.".into(), String::new()],
+            },
+        );
+    }
+    insert(&mut e, 5, BlockKind::Quote("波*\n\n[末]".into()));
+    let output = export(Format::Markdown, e.document(), Limits::default()).unwrap();
+    let expected = [
+        "1.",
+        r"2. 波\*\\\.",
+        "3.",
+        "",
+        "- ",
+        r"- 波\*\\\.",
+        "- ",
+        "",
+        r"> 波\*",
+        "> ",
+        r"> \[末\]",
+    ]
+    .join("\n");
+    assert_eq!(output.text, expected);
+    assert_eq!(output.warnings.len(), 1);
+    assert_eq!(output.warnings[0].kind, WarningKind::NativeMetadata);
+    let reopened = import_text(Format::Markdown, &output.text);
+    assert!(reopened.warnings.is_empty());
+    assert_eq!(kinds(&reopened.document), kinds(e.document()));
+}
+
+#[test]
+fn h10_markdown_list_budget_includes_markers_and_escaped_punctuation() {
+    let mut e = engine();
+    insert(
+        &mut e,
+        3,
+        BlockKind::List {
+            ordered: true,
+            items: vec!["*".repeat(256)],
+        },
+    );
+    let expected = format!("1. {}", r"\*".repeat(256));
+    let mut limits = Limits {
+        max_bytes: expected.len(),
+        ..Limits::default()
+    };
+    assert_eq!(
+        export(Format::Markdown, e.document(), limits).unwrap().text,
+        expected
+    );
+    limits.max_bytes -= 1;
+    e.document().validate(limits).unwrap();
+    assert_eq!(
+        export(Format::Markdown, e.document(), limits),
+        Err(Error::LimitExceeded)
+    );
+}
+
+#[test]
 fn h09_ordered_item_leading_whitespace_warns_before_structural_loss() {
     let mut missing_warnings = vec![];
     for item in [" a", "\ta", "  a", " "] {
@@ -2170,6 +2373,66 @@ fn h09_markdown_list_item_line_breaks_warn_before_structural_loss() {
                 "ordered={ordered}, line break={line_break:?}"
             );
         }
+    }
+}
+
+#[test]
+fn h09_markdown_warns_when_spacing_keeps_escaped_punctuation_literal() {
+    for kind in [
+        BlockKind::Heading {
+            level: 2,
+            text: " *".into(),
+        },
+        BlockKind::Quote("通常\n\t[引用]".into()),
+        BlockKind::List {
+            ordered: false,
+            items: vec![" #".into()],
+        },
+        BlockKind::List {
+            ordered: true,
+            items: vec!["文末.  ".into()],
+        },
+    ] {
+        let mut e = engine();
+        insert(&mut e, 3, kind);
+        let out = export(Format::Markdown, e.document(), Limits::default()).unwrap();
+        let read = import_text(Format::Markdown, &out.text);
+        assert_ne!(kinds(&read.document), kinds(e.document()));
+        assert_eq!(out.warnings[0].kind, WarningKind::NativeMetadata);
+        assert_eq!(
+            &out.warnings[1..],
+            &[UnsupportedWarning {
+                kind: WarningKind::StructuralLoss,
+                line: None,
+                object: Some(ObjectId(3)),
+            }],
+            "{:?}",
+            out.text
+        );
+    }
+
+    // Whitespace and punctuation on different lines or items do not interact.
+    for kind in [
+        BlockKind::Heading {
+            level: 2,
+            text: " 本文".into(),
+        },
+        BlockKind::Quote(" 通常\n*".into()),
+        BlockKind::List {
+            ordered: false,
+            items: vec![" 本文".into(), "#".into()],
+        },
+        BlockKind::List {
+            ordered: true,
+            items: vec!["本文  ".into(), ".".into()],
+        },
+    ] {
+        let mut e = engine();
+        insert(&mut e, 3, kind);
+        let out = export(Format::Markdown, e.document(), Limits::default()).unwrap();
+        let read = import_text(Format::Markdown, &out.text);
+        assert_eq!(kinds(&read.document), kinds(e.document()));
+        assert_eq!(out.warnings.len(), 1);
     }
 }
 
@@ -2261,6 +2524,48 @@ fn h09_mixed_ordered_unordered_runs_keep_every_number() {
     assert_eq!(warned_lines(&doc), vec![3]);
     assert_eq!(text, "1. a\n\n- b\n\n2\\. c\n\n- d\n\n1. e\n2. f");
 }
+#[test]
+fn h08_escaped_trailing_backslashes_roundtrip_without_becoming_hard_breaks() {
+    for count in 1..=6 {
+        let text = format!("記号*{}", "\\".repeat(count));
+        let mut e = engine();
+        for (i, kind) in [
+            BlockKind::Heading {
+                level: 2,
+                text: text.clone(),
+            },
+            BlockKind::Quote(text.clone()),
+            BlockKind::List {
+                ordered: true,
+                items: vec![text.clone()],
+            },
+            BlockKind::List {
+                ordered: false,
+                items: vec![text.clone()],
+            },
+            BlockKind::Paragraph(text),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            insert(&mut e, i as u64 + 3, kind);
+        }
+        let out = export(Format::Markdown, e.document(), Limits::default()).unwrap();
+        let read = import_text(Format::Markdown, &out.text);
+        assert_eq!(kinds(&read.document), kinds(e.document()), "{count}");
+        assert!(read.warnings.is_empty());
+
+        // An unpaired final backslash can still mean a hard line break.
+        let literal = format!("行末{}", "\\".repeat(2 * count - 1));
+        let read = import_text(Format::Markdown, &format!("> {literal}\n> 次"));
+        assert_eq!(warned_lines(&read), vec![1]);
+        assert_eq!(
+            kinds(&read.document),
+            vec![BlockKind::Quote(format!("{literal}\n次"))]
+        );
+    }
+}
+
 #[test]
 fn h08_escaped_list_markers_are_text_not_lists() {
     let (doc, text, _) = md_roundtrip("9\\. not a list");
