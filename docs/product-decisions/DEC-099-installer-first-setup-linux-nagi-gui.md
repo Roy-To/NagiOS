@@ -1,7 +1,7 @@
 # DEC-099 — Installer / First Setup：Linux機構を利用するNagi専用GUI方式B
 
-**状態:** CONFIRMED（Foundation #30の方式B：Linuxの既存ディスク／インストール関連機構を活用し、Nagi独自GUIでOSインストールと初回設定を案内する。ローカルLLMによる高度な設定判断を標準構成・前提にせず、AIがなくても基本セットアップできる）／PROVISIONAL（GUI・採用部品・ディスク／暗号化／Owner初期化の実装詳細・対応機器・適用版・実機Acceptance）\
-**最終合意日:** 2026-11-16\
+**状態:** CONFIRMED（Foundation #30の方式B：Linuxの既存ディスク／インストール関連機構を活用し、Nagi独自GUIでOSインストールと初回設定を案内する。ローカルLLMによる高度な設定判断を標準構成・前提にせず、AIがなくても基本セットアップできる。下記①〜⑦の初回体験も採用）／PROVISIONAL（GUI詳細・採用部品・ディスク／暗号化／Owner初期化の実装詳細・対応機器・適用版・実機Acceptance）\
+**最終合意日:** 2026-12-20\
 **適用候補:** Nagi OS Foundation #30。Release割当て・実装開始条件は未確定\
 **関連:** [Foundation Checklist #30](NAGI_OS_FOUNDATION_CHECKLIST.md#f30)、[DEC-043（Linux＋Nagi専用ユーザーランド）](DEC-043-nagi-userland-independent-os.md)、[DEC-079（read-only System／User Data分離・A/B更新）](DEC-079-system-image-readonly-ab-data-separation.md)、[DEC-009（通常GUI／AIがないときの操作）](DEC-009-nagi-first-home-desktop.md)、[DEC-017（Nagi Native Apps）](DEC-017-third-party-developer-ecosystem.md)、[DEC-020（決定論的なService／非特権AI）](DEC-020-ai-os-interaction-path.md)、[DEC-078（Boot System）](DEC-078-boot-platform-entry-and-common-nagi-startup.md)、[0.2実装仕様 §16](../Nagi_OS_0.2_Codex_Implementation_Spec.md)、[Roadmaps](roadmaps/README.md)
 
@@ -56,10 +56,25 @@ Nagi OSを導入するユーザーが、端末・保存先を把握し、取り�
 
 Linux＋Nagi独自ユーザーランド、Desktop first、System／User Data分離と既存0.2 Install／Update・Release gateの方向に接続する。方式Bを決めたことは物理ディスクへの導入成功や、Linux targetのOwner初期化、Recovery検証、対応端末・提供版の確定ではない。
 
+## Minagiの初回起動と初対面（2026-12-20、CONFIRMED）
+
+[DEC-120](DEC-120-development-codename-and-dco.md)に従い、利用者にはMinagiと名乗る。以下は製品の体験方針。インストール先の確認と書き込みは先行するInstallerで扱う。
+
+1. **GUIと案内役を組み合わせる。** 基本設定は通常のGUIで完結する。途中からMinagiが案内し、推論の準備中は定型案内、準備後は実際の対話へ移る。AIなしでも進める。
+2. **必須設定を絞る。** 静かなロゴ演出と控えめな起動音で始め、演出で起動を遅らせない。最初からアクセシビリティ設定を開ける。言語・地域・配列・入力方式・時刻帯・表示倍率等は検出可能な値を提示し、変更できる。ネットワークは省略可。ローカルOwner、認証、端末名、データ保護を設定し、[DEC-117](DEC-117-user-data-encryption-and-lost-device.md)に従い回復キーの端末外保管と紛失時のリスクを案内する。ユーザー名・表示名・任意の呼び方は分け、呼び方は変更可能。新規開始／以前のMinagiを引き継ぐ／他OSから移行／移行を後にする、の選択肢を設ける。
+3. **軽量モデルを同梱し、必要なら追加取得する。** オフラインでの初対面を目指す。端末に応じた推奨を示し、バランス・軽さ・AI性能重視、モデルの手動選択、AIを今は使わない選択を提供する。詳細にはモデル名、必要容量、想定メモリ、言語、ライセンス、取得量を表示する。
+4. **落ち着いたパートナーとして挨拶する。** 新規は「はじめまして、Minagiです」と始め、使うほど好みを学べることを伝える。本人のProfileの復元を確認できた場合は「おかえりなさい」と迎え、引き継げた内容と未復元の内容を区別する。結果不明時に成功を告げない。
+5. **初回の質問は呼び方・話し方・PCの主な用途の3つだけとし、すべて任意。** 詳しいプロフィールは日々の利用から、学習設定と許可の範囲で徐々に形成する。回答は初期の好みとして扱い、閲覧権限や実行許可を付与しない。推測と本人の回答を区別し、重要事項の確認・訂正・忘却は[DEC-004](DEC-004-memory-learning-forgetting.md)に従う。
+6. **学習を自分で管理できるようにする。** 端末内での利用、外部AIへの事前許可、記憶の確認・訂正・忘却、学習停止を短く説明する。標準（自然学習）／控えめ（明示依頼中心）／学習しない（個人向け長期学習を停止）／詳細設定（情報種別ごと）を用意する。クラウドAIは別設定で、初期状態で外部送信を許可しない。
+7. **任意の実操作チュートリアルを提供する。** 架空の旅行を例に、資料検索、要約・計画作成、確認後の練習用カレンダー登録、可能な操作の取り消し、好みの記憶を体験する。実データから隔離し、終了時は練習用の記憶もリセットする。スキップ・後日の再体験を可能にし、利用可能な機能から段階導入する。終了後は[DEC-009](DEC-009-nagi-first-home-desktop.md)のHomeへ進む。
+
+**PROVISIONAL** 画面・文言・演出の細部、同梱モデルの選定と配布条件の検証、端末別の推奨基準、他OS移行の対応範囲、学習の判定方法、提供版と受入条件。従来の安全確認と有効化条件を維持する。
+
 ## 決定履歴
 
 | 日付 | 内容 |
 |---|---|
+| 2026-12-20 | Minagiの初回体験①〜⑦を承認。初回の任意質問と利用中の自然学習を分けた。 |
 | 2026-11-24 | Omarchy参考の高度なインストール高速化・端末別自動化の追加提案を今回は見送り。既存のNagi専用GUI Installer（DEC-099）の採用済み方向は維持。 |
 | 2026-11-16 | Foundation #30についてユーザーが方式Bを承認。Linuxの低レイヤー＋Nagi専用GUI Installerを標準とし、ローカルLLMで高度なInstaller判断を行う方式Cは採らず、Offline-first／AI非必須での基本セットアップ、危険操作の明示確認を維持。OSS・GUI・暗号化・実機・版は未確定。 |
 
