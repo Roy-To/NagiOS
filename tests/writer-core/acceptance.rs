@@ -1,5 +1,9 @@
 use nagi_history::activity::{ActorId, ActorKind};
 use nagi_writer_core::{adapters::*, formats::*, *};
+
+mod large_document;
+mod paragraph_styles;
+
 fn actor() -> Actor {
     Actor::new(ActorId(10), ActorKind::User)
 }
@@ -58,19 +62,22 @@ fn kinds(doc: &Document) -> Vec<BlockKind> {
         .collect()
 }
 fn import_text(format: Format, text: &str) -> ImportResult {
+    import_with_limits(format, text, Limits::default()).unwrap()
+}
+fn import_with_limits(format: Format, text: &str, limits: Limits) -> Result<ImportResult, Error> {
+    // Allocate the document first, then its section and blocks from the same sequence.
     let mut id = 1;
     import(
         format,
         text,
-        DocumentId(ObjectId(100)),
+        DocumentId(ObjectId(id)),
         || {
             id += 1;
             Ok(ObjectId(id))
         },
-        Limits::default(),
+        limits,
         provenance(),
     )
-    .unwrap()
 }
 #[test]
 fn h01_create_insert_move_delete_and_read_without_ai() {
@@ -174,6 +181,32 @@ fn h03_ids_stay_stable_across_changes_and_native_reopen() {
     assert_eq!(snapshot.id, DocumentId(ObjectId(1)));
 }
 #[test]
+fn h03_native_validation_distinguishes_sparse_duplicates_from_unissued_ids() {
+    let mut e = engine();
+    let high = u64::MAX - 1;
+    paragraph(&mut e, high, "first");
+    paragraph(&mut e, 10, "second");
+    paragraph(&mut e, 7, "deleted");
+    edit(
+        &mut e,
+        Operation::DeleteObject {
+            object: ObjectId(7),
+        },
+    );
+    let mut doc = e.document().clone();
+    let limits = Limits::default();
+    assert_eq!(doc.validate(limits), Ok(()));
+    assert!(doc.issued_ids.contains(&7));
+
+    for id in [1, 2, high] {
+        doc.sections[0].blocks[1].id = ObjectId(id);
+        assert_eq!(doc.validate(limits), Err(Error::DuplicateId(ObjectId(id))));
+    }
+    doc.sections[0].blocks[1].id = ObjectId(42);
+    assert_eq!(doc.validate(limits), Err(Error::InvalidId));
+}
+
+#[test]
 fn h03_duplicates_tombstones_and_parent_cycles_are_rejected_atomically() {
     let mut e = engine();
     paragraph(&mut e, 3, "a");
@@ -217,6 +250,43 @@ fn h03_duplicates_tombstones_and_parent_cycles_are_rejected_atomically() {
         Err(Error::DuplicateId(ObjectId(3)))
     );
 }
+#[test]
+fn h04_nearest_settings_win_but_cannot_hide_bad_style_ancestors() {
+    let mut doc = engine().document().clone();
+    for i in 0..=64 {
+        doc.styles.insert(
+            format!("段落{i}"),
+            Style {
+                parent: (i > 0).then(|| format!("段落{}", i - 1)),
+                formatting: Formatting {
+                    bold: match i {
+                        0 => Some(true),
+                        64 => Some(false),
+                        _ => None,
+                    },
+                    italic: (i == 1).then_some(true),
+                    size_points: (i == 32).then_some(15),
+                },
+            },
+        );
+    }
+    let expected = Formatting {
+        bold: Some(false),
+        italic: Some(true),
+        size_points: Some(15),
+    };
+    assert_eq!(doc.effective_style("段落64"), Ok(expected.clone()));
+    // Vary cycle length and the number of acyclic links preceding it.
+    for i in 0..=64 {
+        doc.styles.get_mut("段落0").unwrap().parent = Some(format!("段落{i}"));
+        assert_eq!(doc.effective_style("段落64"), Err(Error::StyleCycle), "{i}");
+    }
+    doc.styles.get_mut("段落0").unwrap().parent = Some("missing".into());
+    assert_eq!(doc.effective_style("段落64"), Err(Error::InvalidStyle));
+    doc.styles.get_mut("段落0").unwrap().parent = None;
+    assert_eq!(doc.effective_style("段落64"), Ok(expected));
+}
+
 #[test]
 fn h04_styles_inherit_and_outline_follows_structural_order() {
     let mut e = engine();
@@ -312,6 +382,28 @@ fn h04_styles_inherit_and_outline_follows_structural_order() {
     );
     assert_eq!(e.document(), &before);
 }
+#[test]
+fn h04_validate_checks_late_style_references_and_unused_definitions() {
+    let mut doc = import_text(Format::PlainText, &vec!["text"; 64].join("\n\n")).document;
+    for block in &mut doc.sections[0].blocks {
+        block.style = "Caption".into();
+    }
+    let limits = Limits::default();
+    assert_eq!(doc.validate(limits), Ok(()));
+
+    // Even the last block must name a defined style.
+    let last = doc.sections[0].blocks.last_mut().unwrap();
+    last.style = "Absent".into();
+    assert_eq!(doc.validate(limits), Err(Error::InvalidStyle));
+    doc.sections[0].blocks.last_mut().unwrap().style = "Caption".into();
+
+    // Invalid definitions cannot hide behind a document that never uses them.
+    doc.styles.get_mut("Title").unwrap().parent = Some("Absent".into());
+    assert_eq!(doc.validate(limits), Err(Error::InvalidStyle));
+    doc.styles.get_mut("Title").unwrap().parent = Some("Title".into());
+    assert_eq!(doc.validate(limits), Err(Error::StyleCycle));
+}
+
 #[test]
 fn h05_immutable_history_conflicts_and_failed_batches() {
     let mut e = engine();
@@ -683,6 +775,59 @@ fn h10_unicode_byte_boundaries_and_overflow_ranges_do_not_panic() {
     );
 }
 #[test]
+fn h10_style_assignment_counts_utf8_bytes_at_the_document_limit() {
+    let mut doc = import_text(Format::PlainText, "本文").document;
+    doc.styles.retain(|name, _| name == "Body");
+    doc.styles.insert(
+        "強調".into(),
+        Style {
+            parent: Some("Body".into()),
+            formatting: Formatting {
+                bold: Some(true),
+                ..Default::default()
+            },
+        },
+    );
+    // Two style names, the parent name, and one paragraph's style and text.
+    let exact = doc.metadata.language.len()
+        + "Body".len()
+        + "強調".len()
+        + "Body".len()
+        + "強調".len()
+        + "本文".len();
+    let object = doc.sections[0].blocks[0].id;
+    let apply_style = Operation::ApplyStyle {
+        object,
+        style: "強調".into(),
+    };
+    let open = |max_bytes| {
+        Engine::open(
+            doc.clone(),
+            Limits {
+                max_bytes,
+                ..Limits::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut short = open(exact - 1);
+    assert_eq!(
+        short.apply(
+            doc.revision,
+            std::slice::from_ref(&apply_style),
+            provenance()
+        ),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(short.document(), &doc);
+    assert_eq!(short.history().len(), 1);
+
+    let mut fits = open(exact);
+    edit(&mut fits, apply_style);
+    assert_eq!(fits.document().block(object).unwrap().style, "強調");
+}
+
+#[test]
 fn h10_limits_and_corrupt_native_inputs_are_rejected() {
     let e = engine();
     let mut doc = e.document().clone();
@@ -842,6 +987,19 @@ fn h08_fenced_code_and_literal_punctuation_roundtrip() {
 }
 
 #[test]
+fn h10_import_fixture_keeps_document_and_paragraph_ids_distinct() {
+    let text = vec!["段落 Paragraph"; 100].join("\n\n");
+    for format in [Format::PlainText, Format::Markdown] {
+        let imported = import_text(format, &text);
+        assert!(imported.warnings.is_empty());
+        let doc = imported.document;
+        assert_eq!(doc.sections[0].blocks.len(), 100);
+        assert_eq!(doc.issued_ids.len(), 102);
+        assert!(doc.sections[0].blocks.iter().all(|b| b.id != doc.id.0));
+    }
+}
+
+#[test]
 fn h10_allocator_collisions_and_object_operation_limits_are_explicit() {
     assert!(matches!(
         import(
@@ -858,19 +1016,8 @@ fn h10_allocator_collisions_and_object_operation_limits_are_explicit() {
         max_objects: 3,
         ..Limits::default()
     };
-    let mut id = 1;
     assert_eq!(
-        import(
-            Format::Markdown,
-            "a\n\nb",
-            DocumentId(ObjectId(100)),
-            || {
-                id += 1;
-                Ok(ObjectId(id))
-            },
-            limits,
-            provenance()
-        ),
+        import_with_limits(Format::Markdown, "a\n\nb", limits),
         Err(Error::LimitExceeded)
     );
     let mut e = engine();
