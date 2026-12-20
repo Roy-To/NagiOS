@@ -543,6 +543,42 @@ mod tests {
     }
 
     #[test]
+    fn root_scan_finds_the_last_allowed_entry_and_rejects_a_longer_chain() {
+        let id = ArtifactId::new("fixture.root").unwrap();
+        let open = |clusters: usize| {
+            let mut disk = fixture_partition(&id, b"model");
+            // This fixture maps one sector per cluster. Leave file clusters
+            // 3 and 4 intact and extend the root from 2 to 5, 6, ...
+            let root = 2 * FAT32_SECTOR_SIZE;
+            let last = clusters + 3;
+            let last_entry = (last + 1) * FAT32_SECTOR_SIZE - 32;
+            disk.0[last * FAT32_SECTOR_SIZE..last_entry].fill(0xe5);
+            disk.0.copy_within(root..root + 32, last_entry);
+            let mut current = 2;
+            for next in 5..=last {
+                let sector = current * FAT32_SECTOR_SIZE;
+                disk.0[sector..sector + FAT32_SECTOR_SIZE].fill(0xe5);
+                let entry = FAT32_SECTOR_SIZE + current * 4;
+                disk.0[entry..entry + 4].copy_from_slice(&(next as u32).to_le_bytes());
+                current = next;
+            }
+            let end = FAT32_SECTOR_SIZE + last * 4;
+            disk.0[end..end + 4].copy_from_slice(&super::FAT32_EOC_MIN.to_le_bytes());
+            Fat32ArtifactReader::open(disk, TEST_SECTORS as u64, id.clone())
+        };
+
+        let limit = super::MAX_ROOT_DIRECTORY_CLUSTERS as usize;
+        let mut artifact = open(limit).unwrap();
+        let mut bytes = [0; 5];
+        assert_eq!(artifact.read_at(0, &mut bytes), Ok(bytes.len()));
+        assert_eq!(&bytes, b"model");
+        assert_eq!(
+            open(limit + 1).err(),
+            Some(Fat32ArtifactError::CorruptDirectory)
+        );
+    }
+
+    #[test]
     fn derives_stable_distinct_fat32_names_from_artifact_ids() {
         let granite = ArtifactId::new("ibm.granite-4.2-3b").unwrap();
         let qwen = ArtifactId::new("qwen.qwen3-4b").unwrap();
@@ -627,6 +663,34 @@ mod tests {
     }
 
     #[test]
+    fn into_inner_returns_the_same_partition_without_extra_reads() {
+        let id = ArtifactId::new("fixture.reopen").unwrap();
+        let mut content = [0x11; FAT32_SECTOR_SIZE + 1];
+        content[FAT32_SECTOR_SIZE] = 0x22;
+        let reads = Rc::new(Cell::new(0));
+        let partition = CountingPartition {
+            inner: fixture_partition(&id, &content),
+            reads: reads.clone(),
+        };
+        let mut artifact =
+            Fat32ArtifactReader::open(partition, TEST_SECTORS as u64, id.clone()).unwrap();
+        let mut byte = [0];
+        assert_eq!(artifact.read_at(FAT32_SECTOR_SIZE as u64, &mut byte), Ok(1));
+        assert_eq!(byte, [0x22]);
+
+        let before = reads.get();
+        let partition = artifact.into_inner();
+        assert!(Rc::ptr_eq(&partition.reads, &reads));
+        assert_eq!(reads.get(), before);
+
+        let mut reopened = Fat32ArtifactReader::open(partition, TEST_SECTORS as u64, id).unwrap();
+        let mut all = [0; FAT32_SECTOR_SIZE + 1];
+        assert_eq!(reopened.read_at(0, &mut all), Ok(content.len()));
+        assert_eq!(all, content);
+        assert!(reads.get() > before);
+    }
+
+    #[test]
     fn runtime_hashes_fat32_artifact_bytes_before_backend_load() {
         let artifact_id = ArtifactId::new("ibm.granite-4.2-3b").unwrap();
         let content = b"GGUF deterministic test artifact";
@@ -673,5 +737,33 @@ mod tests {
         );
         assert!(reads.get() > reads_before_load);
         assert_eq!(runtime.backend().load_count, 0);
+    }
+
+    #[test]
+    fn volume_must_fit_both_the_partition_and_fat_before_root_lookup() {
+        // One FAT sector holds 128 entries. The two reserved entries balance
+        // the boot and FAT sectors in this one-sector-per-cluster fixture.
+        let capacity = FAT32_SECTOR_SIZE / 4;
+        let open = |partition_sectors: usize, volume_sectors: usize| {
+            let id = ArtifactId::new("fixture.volume").unwrap();
+            let mut disk = fixture_partition(&id, &[42]);
+            disk.0.resize(partition_sectors * FAT32_SECTOR_SIZE, 0);
+            disk.0[32..36].copy_from_slice(&(volume_sectors as u32).to_le_bytes());
+            let reads = Rc::new(Cell::new(0));
+            let reader = CountingPartition {
+                inner: disk,
+                reads: reads.clone(),
+            };
+            let result = Fat32ArtifactReader::open(reader, partition_sectors as u64, id)
+                .map(|artifact| artifact.len());
+            (result, reads.get())
+        };
+        assert_eq!(open(capacity, capacity).0, Ok(1));
+
+        // The root itself is readable in both cases. Reject the geometry
+        // after reading only the boot sector.
+        let rejected = (Err(Fat32ArtifactError::UnsupportedGeometry), 1);
+        assert_eq!(open(capacity - 1, capacity), rejected);
+        assert_eq!(open(capacity + 1, capacity + 1), rejected);
     }
 }
