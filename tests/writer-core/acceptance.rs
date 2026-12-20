@@ -144,6 +144,70 @@ fn h02_all_block_types_are_retained() {
     assert_eq!(kinds(e.document()), blocks);
 }
 #[test]
+fn h03_invalid_reference_ids_are_rejected_on_edit_and_reopen() {
+    let valid = Reference {
+        resource: ObjectId(90),
+        object: Some(ObjectId(91)),
+        revision: Some(RevisionId(7)),
+        label: "source".into(),
+        locator: None,
+    };
+    let blocks = |source: Reference| {
+        [
+            BlockKind::Citation(source.clone()),
+            BlockKind::LinkedReference(source.clone()),
+            BlockKind::Figure {
+                alt: "diagram".into(),
+                source: Some(source),
+            },
+        ]
+    };
+    for reserved in [0, u64::MAX] {
+        for invalid in [
+            Reference {
+                resource: ObjectId(reserved),
+                ..valid.clone()
+            },
+            Reference {
+                object: Some(ObjectId(reserved)),
+                ..valid.clone()
+            },
+            Reference {
+                revision: Some(RevisionId(reserved)),
+                ..valid.clone()
+            },
+        ] {
+            for (bad, good) in blocks(invalid).into_iter().zip(blocks(valid.clone())) {
+                let mut e = engine();
+                let before = e.history().to_vec();
+                let op = Operation::InsertBlock {
+                    section: ObjectId(2),
+                    index: 0,
+                    block: Block::new(ObjectId(3), bad.clone()),
+                };
+                assert_eq!(
+                    e.apply(e.document().revision, &[op], provenance()),
+                    Err(Error::InvalidId),
+                    "{bad:?}"
+                );
+                assert_eq!(e.history(), before);
+
+                // A rejected insert must not reserve its block ID. Corrupt
+                // only the reference in the otherwise valid native snapshot.
+                insert(&mut e, 3, good);
+                let mut native = e.document().clone();
+                Engine::open(native.clone(), Limits::default()).unwrap();
+                native.sections[0].blocks[0].kind = bad;
+                assert_eq!(
+                    Engine::open(native, Limits::default()).err(),
+                    Some(Error::InvalidId)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn h03_ids_stay_stable_across_changes_and_native_reopen() {
     let mut e = engine();
     paragraph(&mut e, 3, "日本語");
@@ -529,6 +593,91 @@ fn h06_changesets_cover_add_delete_move_format_and_provenance() {
         && s.document == e.document().id));
 }
 #[test]
+fn h06_stored_proposals_reject_reserved_ids_but_allow_proposal_local_targets() {
+    let mut e = engine();
+    let section = ObjectId(5);
+    let block = ObjectId(6);
+    let paragraph = |id| Block::new(id, BlockKind::Paragraph("本文".into()));
+    let move_to = |object, section| Operation::MoveObject {
+        object,
+        section: Some(section),
+        index: 0,
+    };
+    let change = ObjectId(4);
+    edit(
+        &mut e,
+        Operation::Suggest {
+            id: change,
+            operations: vec![
+                Operation::InsertSection {
+                    id: section,
+                    index: 1,
+                    title: "新節".into(),
+                },
+                Operation::InsertBlock {
+                    section,
+                    index: 0,
+                    block: paragraph(block),
+                },
+                move_to(block, ObjectId(2)),
+            ],
+        },
+    );
+    let saved = e.document();
+    // Later operations may refer to IDs introduced only inside this proposal.
+    assert!(!saved.issued_ids.contains(&section.0));
+    assert!(!saved.issued_ids.contains(&block.0));
+    let reopened = Engine::open(saved.clone(), Limits::default()).unwrap();
+    assert_eq!(
+        reopened.preview_suggestion(change).unwrap().block(block),
+        Some(&paragraph(block))
+    );
+
+    for invalid in [ObjectId(0), ObjectId(u64::MAX)] {
+        for op in [
+            Operation::InsertSection {
+                id: invalid,
+                index: 1,
+                title: String::new(),
+            },
+            Operation::InsertBlock {
+                section: invalid,
+                index: 0,
+                block: paragraph(block),
+            },
+            Operation::InsertBlock {
+                section,
+                index: 0,
+                block: paragraph(invalid),
+            },
+            Operation::ReplaceText {
+                object: invalid,
+                range: 0..0,
+                text: "字".into(),
+            },
+            Operation::ReplaceTable {
+                object: invalid,
+                table: Table::new(vec![vec!["a".into()]]).unwrap(),
+            },
+            Operation::DeleteObject { object: invalid },
+            Operation::ApplyStyle {
+                object: invalid,
+                style: "Body".into(),
+            },
+            move_to(invalid, section),
+            move_to(block, invalid),
+        ] {
+            let mut damaged = saved.clone();
+            damaged.tracked_changes[0].operations.push(op);
+            assert_eq!(
+                Engine::open(damaged, Limits::default()).err(),
+                Some(Error::InvalidId)
+            );
+        }
+    }
+}
+
+#[test]
 fn h07_comments_reply_resolve_and_deleted_anchor_preservation() {
     let mut e = engine();
     paragraph(&mut e, 3, "a");
@@ -576,6 +725,57 @@ fn h07_comments_reply_resolve_and_deleted_anchor_preservation() {
         )
         .is_err());
 }
+#[test]
+fn h07_reopen_preserves_deleted_anchors_but_rejects_comment_and_review_ids() {
+    let mut e = engine();
+    paragraph(&mut e, 3, "body");
+    for (id, object) in [(4, 2), (5, 3)] {
+        edit(
+            &mut e,
+            Operation::AddComment {
+                id: ObjectId(id),
+                object: ObjectId(object),
+                message: message("確認"),
+            },
+        );
+    }
+    edit(
+        &mut e,
+        Operation::Suggest {
+            id: ObjectId(6),
+            operations: vec![Operation::ApplyStyle {
+                object: ObjectId(3),
+                style: "Caption".into(),
+            }],
+        },
+    );
+    edit(
+        &mut e,
+        Operation::DeleteObject {
+            object: ObjectId(2),
+        },
+    );
+    let snapshot = e.document();
+    let limits = Limits::default();
+    let reopened = Engine::open(snapshot.clone(), limits).unwrap();
+    assert_eq!(reopened.document().comments, snapshot.comments);
+    assert_eq!(snapshot.comments[0].object, ObjectId(2));
+    assert_eq!(snapshot.comments[1].object, ObjectId(3));
+
+    // These IDs were issued, but none was a section or block.
+    for target in [4, 5, 6] {
+        let mut malformed = snapshot.clone();
+        malformed.comments[0].object = ObjectId(target);
+        assert!(
+            matches!(
+                Engine::open(malformed, limits),
+                Err(Error::InvalidStructure)
+            ),
+            "accepted invalid anchor {target}"
+        );
+    }
+}
+
 #[test]
 fn h06_track_changes_preview_accept_reject_and_stale_review() {
     let mut e = engine();
@@ -668,6 +868,55 @@ fn h06_track_changes_preview_accept_reject_and_stale_review() {
     ));
 }
 #[test]
+fn h06_reopen_distinguishes_current_stale_and_future_review_bases() {
+    let mut e = engine();
+    paragraph(&mut e, 3, "reviewed");
+    let change = ObjectId(4);
+    edit(
+        &mut e,
+        Operation::Suggest {
+            id: change,
+            operations: vec![Operation::ApplyStyle {
+                object: ObjectId(3),
+                style: "Quote".into(),
+            }],
+        },
+    );
+    let current = e.document().clone();
+    let limits = Limits::default();
+    let mut reopened = Engine::open(current.clone(), limits).unwrap();
+    assert_eq!(current.tracked_changes[0].base, current.revision);
+    edit(&mut reopened, Operation::Accept { change });
+    assert_eq!(
+        reopened.document().block(ObjectId(3)).unwrap().style,
+        "Quote"
+    );
+
+    // An older proposal is still inspectable, but can no longer be accepted.
+    paragraph(&mut e, 5, "unrelated");
+    let mut stale = Engine::open(e.document().clone(), limits).unwrap();
+    let revision = stale.document().revision;
+    let conflict = Error::Conflict {
+        expected: current.revision,
+        actual: revision,
+    };
+    assert_eq!(stale.preview_suggestion(change), Err(conflict.clone()));
+    assert_eq!(
+        stale.apply(revision, &[Operation::Accept { change }], provenance()),
+        Err(conflict)
+    );
+    assert_eq!(stale.document(), e.document());
+
+    // A later, unrelated edit must never make a malformed proposal current.
+    let mut future = current;
+    future.tracked_changes[0].base = RevisionId(future.revision.0 + 1);
+    assert!(matches!(
+        Engine::open(future, limits),
+        Err(Error::InvalidReview)
+    ));
+}
+
+#[test]
 fn h06_preview_has_no_effects_and_review_batch_is_rejected() {
     let e = engine();
     let before = e.document().clone();
@@ -698,6 +947,72 @@ fn h06_preview_has_no_effects_and_review_batch_is_rejected() {
         Err(Error::InvalidReview)
     );
 }
+#[test]
+fn h06_reopen_checks_stored_fields_without_replaying_a_rejected_proposal() {
+    let mut e = engine();
+    let object = ObjectId(3);
+    let change = ObjectId(4);
+    paragraph(&mut e, 3, "初稿");
+    let define = |name: &str, size| Operation::DefineStyle {
+        name: name.into(),
+        style: Style {
+            parent: Some("Body".into()),
+            formatting: Formatting {
+                size_points: Some(size),
+                ..Formatting::default()
+            },
+        },
+    };
+    let settings = |columns| {
+        Operation::SetSettings(Settings {
+            columns,
+            landscape: true,
+        })
+    };
+    let replace = |range| Operation::ReplaceText {
+        object,
+        range,
+        text: "改".into(),
+    };
+    edit(
+        &mut e,
+        Operation::Suggest {
+            id: change,
+            operations: vec![
+                settings(2),
+                define("校正", 12),
+                Operation::ApplyStyle {
+                    object,
+                    style: "校正".into(),
+                },
+                replace(0..3),
+            ],
+        },
+    );
+    let pending = e.document().clone();
+    edit(&mut e, Operation::Reject { change });
+    edit(&mut e, Operation::DeleteObject { object });
+    // The proposed style was never installed and the original text is gone.
+    // Neither is needed to check the fields stored in the historical record.
+    for valid in [&pending, e.document()] {
+        Engine::open(valid.clone(), Limits::default()).unwrap();
+        for (index, op, error) in [
+            (0, settings(0), Error::LimitExceeded),
+            (1, define("", 12), Error::InvalidStyle),
+            (1, define("校正", 0), Error::InvalidStyle),
+            (
+                3,
+                replace(std::ops::Range { start: 3, end: 0 }),
+                Error::InvalidTextRange,
+            ),
+        ] {
+            let mut broken = valid.clone();
+            broken.tracked_changes[0].operations[index] = op;
+            assert_eq!(Engine::open(broken, Limits::default()).err(), Some(error));
+        }
+    }
+}
+
 #[test]
 fn h08_bilingual_markdown_subset_roundtrips() {
     let imported = import_text(Format::Markdown, include_str!("fixtures/bilingual.md"));
@@ -1160,6 +1475,79 @@ fn h10_limits_and_corrupt_native_inputs_are_rejected() {
     assert!(Document::new(DocumentId(ObjectId(1)), RevisionId(u64::MAX), String::new()).is_err());
 }
 #[test]
+fn h10_stored_review_tables_obey_shape_and_cell_limits_on_reopen() {
+    let mut e = engine();
+    let original = Table::new(vec![vec!["a".into()]]).unwrap();
+    insert(&mut e, 3, BlockKind::Table(original));
+    let proposed = Table::new(vec![vec!["b".into(), "c".into()]]).unwrap();
+    let operations = |table: Table| {
+        [
+            Operation::ReplaceTable {
+                object: ObjectId(3),
+                table: table.clone(),
+            },
+            Operation::InsertBlock {
+                section: ObjectId(2),
+                index: 1,
+                block: Block::new(ObjectId(5), BlockKind::Table(table)),
+            },
+        ]
+    };
+    edit(
+        &mut e,
+        Operation::Suggest {
+            id: ObjectId(4),
+            operations: operations(proposed).into(),
+        },
+    );
+    let limits = Limits {
+        max_table_cells: 2,
+        ..Limits::default()
+    };
+    let snapshot = e.document();
+    assert!(Engine::open(snapshot.clone(), limits).is_ok());
+
+    let empty_rows = Table {
+        rows: vec![vec![], vec![]],
+    };
+    let ragged = Table {
+        rows: vec![vec!["a".into()], vec![]],
+    };
+    let oversized = Table::new(vec![vec![String::new(); 3]]).unwrap();
+    for (bad, expected) in [
+        (empty_rows, Error::InvalidStructure),
+        (ragged, Error::InvalidStructure),
+        (oversized, Error::LimitExceeded),
+    ] {
+        for (index, operation) in operations(bad).into_iter().enumerate() {
+            let mut corrupt = snapshot.clone();
+            corrupt.tracked_changes[0].operations[index] = operation;
+            assert_eq!(
+                Engine::open(corrupt, limits).err(),
+                Some(expected.clone()),
+                "operation {index}"
+            );
+        }
+    }
+
+    // An accepted review remains readable after its target and section are gone.
+    edit(
+        &mut e,
+        Operation::Accept {
+            change: ObjectId(4),
+        },
+    );
+    edit(
+        &mut e,
+        Operation::DeleteObject {
+            object: ObjectId(2),
+        },
+    );
+    let reopened = Engine::open(e.document().clone(), limits).unwrap();
+    assert_eq!(reopened.document(), e.document());
+}
+
+#[test]
 fn h02_table_operations_are_transactional_and_stable() {
     let mut e = engine();
     let mut t = Table::new(vec![vec!["a".into(), "b".into()]]).unwrap();
@@ -1538,6 +1926,96 @@ fn h10_allocator_collisions_and_object_operation_limits_are_explicit() {
         Err(Error::LimitExceeded)
     );
 }
+#[test]
+fn h10_saved_block_insertions_check_intrinsic_fields_without_a_live_section() {
+    let mut e = engine();
+    let change = ObjectId(3);
+    let limits = Limits {
+        max_objects: 10,
+        ..Limits::default()
+    };
+    let list = |count| BlockKind::List {
+        ordered: false,
+        items: vec![String::new(); count],
+    };
+    let insertion = |kind| Operation::InsertBlock {
+        section: ObjectId(2),
+        index: 0,
+        block: Block::new(ObjectId(4), kind),
+    };
+    edit(
+        &mut e,
+        Operation::Suggest {
+            id: change,
+            operations: vec![insertion(list(limits.max_objects))],
+        },
+    );
+    edit(&mut e, Operation::Reject { change });
+    edit(
+        &mut e,
+        Operation::DeleteObject {
+            object: ObjectId(2),
+        },
+    );
+    let saved = e.document();
+    assert!(saved.sections.is_empty());
+    assert!(!saved.issued_ids.contains(&4));
+    Engine::open(saved.clone(), limits).unwrap();
+
+    let bad_reference = Reference {
+        resource: ObjectId(900),
+        revision: Some(RevisionId(0)),
+        object: None,
+        label: "参照".into(),
+        locator: None,
+    };
+    for (kind, error) in [
+        (
+            BlockKind::Heading {
+                level: 0,
+                text: "題".into(),
+            },
+            Error::InvalidStructure,
+        ),
+        (
+            BlockKind::Heading {
+                level: 7,
+                text: "題".into(),
+            },
+            Error::InvalidStructure,
+        ),
+        (list(limits.max_objects + 1), Error::LimitExceeded),
+        (BlockKind::Citation(bad_reference.clone()), Error::InvalidId),
+        (
+            BlockKind::LinkedReference(bad_reference.clone()),
+            Error::InvalidId,
+        ),
+        (
+            BlockKind::Figure {
+                alt: "図".into(),
+                source: Some(bad_reference),
+            },
+            Error::InvalidId,
+        ),
+    ] {
+        let mut corrupted = saved.clone();
+        corrupted.tracked_changes[0].operations[0] = insertion(kind);
+        assert_eq!(Engine::open(corrupted, limits).err(), Some(error));
+    }
+    for (section, id) in [(0, 4), (2, u64::MAX)] {
+        let mut corrupted = saved.clone();
+        corrupted.tracked_changes[0].operations[0] = Operation::InsertBlock {
+            section: ObjectId(section),
+            index: 0,
+            block: Block::new(ObjectId(id), list(1)),
+        };
+        assert_eq!(
+            Engine::open(corrupted, limits).err(),
+            Some(Error::InvalidId)
+        );
+    }
+}
+
 #[test]
 fn h10_large_bounded_input_and_empty_structural_elements() {
     let input = "日English🌊".repeat(10000);
