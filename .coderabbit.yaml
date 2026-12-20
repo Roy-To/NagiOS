@@ -1,0 +1,44 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "ja-JP"
+reviews:
+  auto_review:
+    enabled: true
+    drafts: true
+    base_branches:
+      - ".*"
+  path_filters:
+    - "!**/*.lock"
+    - "!**/package-lock.json"
+    - "!**/generated/**"
+    - "!**/target/**"
+    - "!**/out/**"
+    - "!**/dist/**"
+    - "!tests/m24-embedding/tokenizer_parity.json"
+    - "!tests/m24-embedding/parity_reference.json"
+  path_instructions:
+    - path: "crates/nagi-account-credential/**"
+      instructions: "認証境界。資格情報の取扱い、失敗時の拒否、互換性、および秘密値がログへ出ないことを確認してください。"
+    - path: "crates/nagi-identity-session/**"
+      instructions: "認証・セッション境界。呼出元と主体の対応、失効後の拒否、再起動時の権限継承を確認してください。"
+    - path: "services/nagi-identity-ready/**"
+      instructions: "認証・起動境界。主体の確認とサービス準備完了状態の対応、および失敗時の停止を確認してください。"
+    - path: "crates/nagi-profile-volume-owner/**"
+      instructions: "ストレージ所有境界。主体・プロファイルごとの分離、書込み権限、失敗時のデータ保全を確認してください。"
+    - path: "user/libnagi/src/storage.rs"
+      instructions: "ストレージ所有境界。既定の所有者と操作対象の結び付け、他の所有者のデータへのアクセス拒否を確認してください。"
+    - path: "user/libnagi/src/credential.rs"
+      instructions: "認証境界。資格情報の検証、失敗時の拒否、秘密値を含まない診断を確認してください。"
+    - path: "user/nagi-init/**"
+      instructions: "PID 1・nagi-init境界。子プロセスの所有・起動・回収、失敗時の停止、製品ビルドの開発用入口の排除を確認してください。"
+    - path: "crates/nagi-system-service-launch/**"
+      instructions: "PID 1・署名境界。起動対象と検証済みメタデータの対応、および不一致時の拒否を確認してください。"
+    - path: "tools/linux-boot/*sign*.py"
+      instructions: "署名境界。秘密鍵の扱い、署名対象と検証入力の一致、検証失敗時の停止を確認してください。"
+    - path: "tools/nagi-pkg/**"
+      instructions: "パッケージ署名境界。署名対象と成果物の対応、検証失敗時の扱い、および署名素材を公開成果物に混入させないことを確認してください。"
+    - path: "tools/nagi-release/**"
+      instructions: "リリース配布境界。入力の固定、成果物とダイジェストの一致、公開前検証と失敗時の停止を確認してください。"
+    - path: "release/**"
+      instructions: "リリース配布境界。公開するファイル、ハッシュ、バージョン、受け手の検証手順の対応を確認してください。"
+    - path: ".github/workflows/*release*.yml"
+      instructions: "リリース配布境界。ジョブの権限、成果物の来歴、公開前の検証を確認してください。"
