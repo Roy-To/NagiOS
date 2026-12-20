@@ -81,3 +81,7 @@ Linux＋Nagi独自ユーザーランド、Desktop first、System／User Data分�
 ## 関連決定の参照注記（2026-11-21）
 
 - [DEC-117](DEC-117-user-data-encryption-and-lost-device.md) — 初回セットアップで回復キーを表示して端末外での保管を強く促し、パスワード・PIN・回復キーをすべて失うとデータを復元できないことを伝える。
+
+## 2026-12-20 — 初対面での相棒の名前（CONFIRMED）
+
+[DEC-057](DEC-057-growing-personal-agent-os.md)の追加決定により、初対面でMinagiのままでも好きな名前を付けてもよいと案内する。ユーザーをどう呼ぶかとは別の任意操作とし、初回の質問3つは維持する。案内文・画面はPROVISIONAL。
