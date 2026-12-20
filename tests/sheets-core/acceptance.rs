@@ -140,6 +140,46 @@ fn sheets_h03_parser_and_arithmetic() {
     assert_eq!(eval(&mut w, a, "=\"a\"<\"b\""), CellValue::Boolean(true));
 }
 #[test]
+fn a1_ranges_bind_numeric_neighbors_across_column_rollovers() {
+    let (mut w, sheet, _) = fixture();
+    let total = key(sheet, "A1");
+    for (row, column, range) in [
+        (2, 26, "$z2:Aa$2"),
+        (3, 52, "AZ3:BA3"),
+        (4, 702, "zz4:$AAA$4"),
+        (MAX_ROWS, MAX_COLUMNS - 1, "XFC1048576:xFd1048576"),
+    ] {
+        // Build the expected keys without parsing the same A1 spelling as the formula.
+        let [left, right] = [column, column + 1]
+            .map(|col| CellKey::new(sheet, CellAddress::new(row, col).unwrap()));
+        w.set_value(left, CellValue::Number(3.)).unwrap();
+        w.set_formula(total, &format!("=SUM({range})")).unwrap();
+        assert!(w.dependencies(total).eq([left, right]), "{range}");
+        assert_eq!(w.get_cell(total), Ok(&CellValue::Number(3.)), "{range}");
+        let edit = w.set_value(right, CellValue::Number(4.)).unwrap();
+        assert_eq!(edit.recalculation.evaluated, [total], "{range}");
+        assert_eq!(w.get_cell(total), Ok(&CellValue::Number(7.)), "{range}");
+    }
+
+    for invalid in ["XFE1", "XFD1048577", "ZZZZZZZZ1", "A4294967296"] {
+        assert_eq!(
+            CellAddress::from_a1(invalid),
+            Err(CellError::InvalidReference),
+            "{invalid}"
+        );
+        assert_eq!(
+            w.set_formula(total, &format!("={invalid}")),
+            Err(CellError::InvalidReference),
+            "{invalid}"
+        );
+    }
+    let last = CellKey::new(sheet, CellAddress::new(MAX_ROWS, MAX_COLUMNS).unwrap());
+    let edit = w.set_value(last, CellValue::Number(5.)).unwrap();
+    assert_eq!(edit.recalculation.evaluated, [total]);
+    assert_eq!(w.get_cell(total), Ok(&CellValue::Number(8.)));
+}
+
+#[test]
 fn sheets_h04_functions_ranges_and_lazy_branches() {
     let (mut w, a, _) = fixture();
     for (i, v) in [
@@ -272,6 +312,44 @@ fn sheets_h05_transitive_dependents_only() {
         0
     );
 }
+#[test]
+fn overlapping_arguments_count_each_occurrence_but_recalculate_each_formula_once() {
+    let (mut w, sheet, _) = fixture();
+    let inputs = ["A1", "A2", "A3"].map(|s| key(sheet, s));
+    let [sum, count, mean] = ["B1", "C1", "D1"].map(|s| key(sheet, s));
+    for (cell, n) in inputs.into_iter().zip([1., 2., 3.]) {
+        w.set_value(cell, CellValue::Number(n)).unwrap();
+    }
+    // A2 contributes through both ranges and an absolute reference.
+    w.set_formula(sum, "=SUM(A1:A2,A2:A3,$A$2)").unwrap();
+    w.set_formula(count, "=COUNT(A1:A2,A2:A3,$A$2)").unwrap();
+    w.set_formula(mean, "=B1/C1").unwrap();
+
+    let check = |w: &Workbook, total, n| {
+        assert!(w.dependencies(sum).eq(inputs));
+        assert!(w.dependencies(count).eq(inputs));
+        assert!(w.dependencies(mean).eq([sum, count]));
+        assert_eq!(w.dependency_edge_count(), 8);
+        assert_eq!(w.get_cell(sum), Ok(&CellValue::Number(total)));
+        assert_eq!(w.get_cell(count), Ok(&CellValue::Number(n)));
+        assert_eq!(w.get_cell(mean), Ok(&CellValue::Number(total / n)));
+    };
+    check(&w, 10., 5.);
+    let edit = w.set_value(inputs[1], CellValue::Number(5.)).unwrap();
+    assert_eq!(edit.recalculation.evaluated, [sum, count, mean]);
+    check(&w, 19., 5.);
+
+    let mut loaded = Workbook::load(w.snapshot()).unwrap();
+    check(&loaded, 19., 5.);
+    // The empty cell still contributes one dependency to each aggregate.
+    let clear = loaded.set_value(inputs[1], CellValue::Empty).unwrap();
+    assert_eq!(clear.recalculation.evaluated, [sum, count, mean]);
+    check(&loaded, 4., 2.);
+    let refill = loaded.set_value(inputs[1], CellValue::Number(2.)).unwrap();
+    assert_eq!(refill.recalculation.evaluated, [sum, count, mean]);
+    check(&loaded, 10., 5.);
+}
+
 #[test]
 fn sheets_h06_cycles_and_recovery() {
     let (mut w, a, b) = fixture();
@@ -1023,6 +1101,38 @@ fn batch_topology_diamond_and_error_recovery() {
 }
 
 #[test]
+fn shifting_a_cross_sheet_range_detaches_only_the_obsolete_dependents() {
+    let (mut w, summary, data) = fixture();
+    let [sum, peer, tail] = ["A1", "B1", "C1"].map(|s| key(summary, s));
+    let [removed, shared, blank, added] = ["A1", "A2", "A3", "A4"].map(|s| key(data, s));
+    w.set_value(removed, CellValue::Number(1.)).unwrap();
+    w.set_value(shared, CellValue::Number(2.)).unwrap();
+    w.set_formula(sum, "=SUM('日本語 集計'!A1:A3)").unwrap();
+    w.set_formula(peer, "='日本語 集計'!A1+10").unwrap();
+    w.set_formula(tail, "=A1*2").unwrap();
+    assert_eq!(w.get_cell(tail), Ok(&CellValue::Number(6.)));
+
+    w.set_formula(sum, "=SUM('日本語 集計'!A2:A4)").unwrap();
+    assert!(w.dependencies(sum).eq([shared, blank, added]));
+    assert_eq!(w.dependency_edge_count(), 5);
+    assert_eq!(w.get_cell(tail), Ok(&CellValue::Number(4.)));
+
+    // A stale reverse edge would silently recalculate the same sum and tail.
+    // Removing every reverse edge would lose the peer that still reads A1.
+    let event = w.set_value(removed, CellValue::Number(9.)).unwrap();
+    assert_eq!(event.recalculation.evaluated, [peer]);
+    assert_eq!(w.get_cell(peer), Ok(&CellValue::Number(19.)));
+    assert_eq!(w.get_cell(tail), Ok(&CellValue::Number(4.)));
+
+    for (source, input, expected) in [(shared, 5., 5.), (added, 3., 8.), (blank, 4., 12.)] {
+        let event = w.set_value(source, CellValue::Number(input)).unwrap();
+        assert_eq!(event.recalculation.evaluated, [sum, tail]);
+        assert_eq!(w.get_cell(sum), Ok(&CellValue::Number(expected)));
+        assert_eq!(w.get_cell(tail), Ok(&CellValue::Number(2. * expected)));
+    }
+}
+
+#[test]
 fn sheet_identity_cannot_be_recycled_even_after_snapshot() {
     let (mut w, a, b) = fixture();
     w.delete_sheet(b).unwrap();
@@ -1041,6 +1151,133 @@ fn sheet_identity_cannot_be_recycled_even_after_snapshot() {
     );
     assert_eq!(value(&loaded, a, "A1"), CellValue::Empty);
 }
+
+#[test]
+fn sheet_identity_limit_includes_retired_ids_across_reload() {
+    let mut book = Workbook::new(ObjectId(u64::MAX));
+    for id in 1..MAX_SHEETS as u64 {
+        let sheet = book.create_sheet(ObjectId(id), "一時").unwrap();
+        book.delete_sheet(sheet).unwrap();
+    }
+    let mut book = Workbook::load(book.snapshot()).unwrap();
+    let last = book
+        .create_sheet(ObjectId(MAX_SHEETS as u64), "一時")
+        .unwrap();
+    let extra = ObjectId(MAX_SHEETS as u64 + 1);
+    let mut snapshot = book.snapshot();
+    assert_eq!(snapshot.sheets.len(), 1);
+    assert_eq!(snapshot.retired_sheet_ids.len(), MAX_SHEETS - 1);
+    let mut full = Workbook::load(snapshot.clone()).unwrap();
+    assert_eq!(
+        full.create_sheet(extra, "追加"),
+        Err(CellError::LimitExceeded)
+    );
+    assert_eq!(full.sheet_by_name("一時"), Some(last));
+    assert_eq!(full.sheet_by_name("追加"), None);
+    full.delete_sheet(last).unwrap();
+    assert_eq!(
+        full.create_sheet(extra, "一時"),
+        Err(CellError::LimitExceeded)
+    );
+
+    snapshot.retired_sheet_ids.push(extra);
+    assert_eq!(
+        Workbook::load(snapshot).unwrap_err(),
+        CellError::LimitExceeded
+    );
+}
+
+#[test]
+fn sheet_identity_rejects_retired_id_collisions_on_load() {
+    let (mut book, active, retired) = fixture();
+    book.delete_sheet(retired).unwrap();
+    for duplicate in [book.id(), active.object_id(), retired.object_id()] {
+        let mut snapshot = book.snapshot();
+        snapshot.retired_sheet_ids.push(duplicate);
+        assert_eq!(
+            Workbook::load(snapshot).unwrap_err(),
+            CellError::DuplicateIdentity
+        );
+    }
+}
+
+#[test]
+fn sheet_identity_invalid_names_preserve_ids_and_name_index() {
+    let (mut book, sheet, _) = fixture();
+    let id = ObjectId(103);
+    let max_name = "表".repeat(85); // 255 UTF-8 bytes
+    let too_long = format!("{max_name}x");
+    for name in ["", "　 ", &too_long] {
+        assert_eq!(book.create_sheet(id, name), Err(CellError::ValueError));
+        assert_eq!(book.rename_sheet(sheet, name), Err(CellError::ValueError));
+        assert_eq!(book.sheet_by_name(name), None);
+        assert_eq!(book.sheet_by_name("Sheet1"), Some(sheet));
+    }
+    assert_eq!(
+        book.create_sheet(id, "Sheet1"),
+        Err(CellError::DuplicateName)
+    );
+    let added = book.create_sheet(id, &max_name).unwrap();
+    let loaded = Workbook::load(book.snapshot()).unwrap();
+    assert_eq!(loaded.sheet_by_name(&max_name), Some(added));
+    assert_eq!(loaded.sheet(sheet).unwrap().name(), "Sheet1");
+}
+
+#[test]
+fn reusing_a_sheet_name_keeps_old_and_new_formula_bindings_distinct() {
+    let (mut w, summary, original) = fixture();
+    let old = key(summary, "A1");
+    let new = key(summary, "B1");
+    let formula = "=SUM('日本語 集計'!A1:A2)";
+    w.set_value(key(original, "A1"), CellValue::Number(5.))
+        .unwrap();
+    w.set_formula(old, formula).unwrap();
+    assert_eq!(w.get_cell(old), Ok(&CellValue::Number(5.)));
+    let deletion = w.delete_sheet(original).unwrap();
+    assert_eq!(
+        deletion.recalculation.errors,
+        [(old, CellError::InvalidReference)]
+    );
+
+    // Identical source text now resolves to a different sheet identity.
+    let replacement = w.create_sheet(ObjectId(103), "日本語 集計").unwrap();
+    w.set_formula(new, formula).unwrap();
+    for amount in [7., 11.] {
+        let update = w
+            .set_value(key(replacement, "A2"), CellValue::Number(amount))
+            .unwrap();
+        assert_eq!(update.recalculation.evaluated, [new]);
+        assert!(update.is_successful());
+        for (cell, source) in [(old, original), (new, replacement)] {
+            assert_eq!(
+                w.dependencies(cell).collect::<Vec<_>>(),
+                [key(source, "A1"), key(source, "A2")]
+            );
+        }
+        assert_eq!(
+            w.get_cell(old),
+            Ok(&CellValue::Error(CellError::InvalidReference))
+        );
+        assert_eq!(w.get_cell(new), Ok(&CellValue::Number(amount)));
+        w = Workbook::load(w.snapshot()).unwrap();
+        assert_eq!(
+            w.get_cell(old),
+            Ok(&CellValue::Error(CellError::InvalidReference))
+        );
+        assert_eq!(w.get_cell(new), Ok(&CellValue::Number(amount)));
+    }
+
+    // Explicitly re-entering the old formula is what changes its binding.
+    w.set_formula(old, formula).unwrap();
+    let update = w
+        .set_value(key(replacement, "A1"), CellValue::Number(3.))
+        .unwrap();
+    assert_eq!(update.recalculation.evaluated, [old, new]);
+    for cell in [old, new] {
+        assert_eq!(w.get_cell(cell), Ok(&CellValue::Number(14.)));
+    }
+}
+
 #[test]
 fn formula_errors_are_reported_as_unsuccessful_events() {
     let (mut w, a, _) = fixture();
@@ -1128,6 +1365,84 @@ fn incremental_matches_rebuilt_graph_for_many_edits() {
         }
     }
 }
+#[test]
+fn cross_sheet_batch_transitions_match_reload_and_future_edits_in_both_orders() {
+    use CellInput::{Formula, Value};
+    use CellValue::{Empty, Error, Number};
+
+    let (mut base, a, b) = fixture();
+    let left = key(a, "A1");
+    let right = key(b, "A1");
+    let total = key(a, "B1");
+    base.set_formula(total, "=SUM(A1,'日本語 集計'!A1)")
+        .unwrap();
+    let from_left = Formula("=Sheet1!A1+1".into());
+    let from_right = Formula("='日本語 集計'!A1*2".into());
+    let states = [
+        (Value(Number(3.)), from_left.clone(), Number(7.)),
+        (from_right.clone(), Value(Number(4.)), Number(12.)),
+        (Value(Empty), from_left.clone(), Number(1.)),
+        (
+            from_right.clone(),
+            Value(Error(CellError::DivByZero)),
+            Error(CellError::DivByZero),
+        ),
+        (Value(Empty), Value(Empty), Number(0.)),
+        (from_right, from_left, Error(CellError::CircularReference)),
+    ];
+    let batch =
+        |(l, r, _): &(CellInput, CellInput, CellValue)| vec![(left, l.clone()), (right, r.clone())];
+
+    for start in &states {
+        let mut before = base.clone();
+        before.set_values(batch(start)).unwrap();
+        for end @ (_, _, expected_total) in &states {
+            let mut forward = before.clone();
+            let mut reverse = before.clone();
+            let mut edits = batch(end);
+            let event = forward.set_values(edits.clone()).unwrap();
+            edits.reverse();
+            assert_eq!(
+                reverse.set_values(edits).unwrap(),
+                event,
+                "{start:?} -> {end:?}"
+            );
+            assert_eq!(event.changed, [left, right]);
+            assert_eq!(
+                forward.get_cell(total),
+                Ok(expected_total),
+                "{start:?} -> {end:?}"
+            );
+
+            let rebuilt = Workbook::load(forward.snapshot()).unwrap();
+            for book in [&forward, &reverse] {
+                assert_eq!(
+                    book.dependency_edge_count(),
+                    rebuilt.dependency_edge_count()
+                );
+                assert_eq!(book.populated_cell_count(), rebuilt.populated_cell_count());
+                for cell in [left, right, total] {
+                    assert_eq!(book.get_cell(cell), rebuilt.get_cell(cell));
+                    assert!(book.dependencies(cell).eq(rebuilt.dependencies(cell)));
+                }
+                // Changing each endpoint separately also checks the reverse edges.
+                for cell in [left, right] {
+                    let mut edited = book.clone();
+                    let mut reference = rebuilt.clone();
+                    assert_eq!(
+                        edited.set_value(cell, Number(7.)).unwrap(),
+                        reference.set_value(cell, Number(7.)).unwrap(),
+                        "{start:?} -> {end:?}, edit {cell:?}"
+                    );
+                    for target in [left, right, total] {
+                        assert_eq!(edited.get_cell(target), reference.get_cell(target));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn parser_malformed_corpus_on_small_stack() {
     std::thread::Builder::new()
