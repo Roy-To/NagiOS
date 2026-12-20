@@ -78,6 +78,66 @@ fn sheets_h01_identity_and_rename() {
     assert_eq!(w.rename_sheet(b, "Sheet1"), Err(CellError::DuplicateName));
 }
 #[test]
+fn comparisons_follow_operand_types_and_recover_after_invalid_pairs() {
+    use CellValue::{Boolean, Date, Duration, Empty, Error, Number, Text};
+
+    let (mut w, sheet, _) = fixture();
+    let outputs = ["C1", "D1", "E1", "F1", "G1", "H1"].map(|a| key(sheet, a));
+    let operators = ["=", "<>", "<", "<=", ">", ">="];
+    for (cell, op) in outputs.into_iter().zip(operators) {
+        w.set_formula(cell, &format!("=A1{op}B1")).unwrap();
+    }
+    // Columns follow the operator order above. Reuse the same formulas as
+    // A1 and B1 switch between text ordering and arithmetic conversion.
+    let less = Ok([false, true, true, true, false, false]);
+    let equal = Ok([true, false, false, true, false, true]);
+    let greater = Ok([false, true, false, false, true, true]);
+    let invalid = Err(CellError::ValueError);
+    for (left, right, expected) in [
+        (Number(10.), Number(2.), greater),
+        (Text("10".into()), Text("2".into()), less),
+        (Text("が".into()), Text("か\u{3099}".into()), greater),
+        (Text("10".into()), Number(10.), invalid),
+        (Number(0.), Date(0), invalid),
+        (Duration(1), Number(1.), invalid),
+        (Boolean(true), Number(1.), equal),
+        (Empty, Boolean(false), equal),
+        (
+            Number(1.),
+            Error(CellError::NotAvailable),
+            Err(CellError::NotAvailable),
+        ),
+        (Number(-1.), Empty, less),
+    ] {
+        let event = w
+            .set_values(vec![
+                (key(sheet, "A1"), CellInput::Value(left.clone())),
+                (key(sheet, "B1"), CellInput::Value(right.clone())),
+            ])
+            .unwrap();
+        assert_eq!(event.recalculation.evaluated, outputs);
+        let values = outputs.map(|cell| w.get_cell(cell).unwrap().clone());
+        match expected {
+            Ok(bits) => {
+                assert!(event.is_successful());
+                assert_eq!(values, bits.map(Boolean), "{left:?} vs {right:?}");
+            }
+            Err(error) => {
+                assert_eq!(
+                    event.recalculation.errors,
+                    outputs.map(|cell| (cell, error))
+                );
+                assert_eq!(
+                    values,
+                    outputs.map(|_| Error(error)),
+                    "{left:?} vs {right:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn sheets_h02_typed_sparse_values() {
     let (mut w, a, _) = fixture();
     let values = [
@@ -1416,6 +1476,31 @@ fn formula_errors_are_reported_as_unsuccessful_events() {
     assert!(!event.is_successful());
     let event = w.set_formula(key(a, "A1"), "=2").unwrap();
     assert!(event.is_successful());
+}
+#[test]
+fn mixed_arithmetic_and_comparison_precedence_survives_recalculation() {
+    let (mut w, sheet, _) = fixture();
+    let left = key(sheet, "A1");
+    let right = key(sheet, "B1");
+    let result = key(sheet, "C1");
+    w.set_value(left, CellValue::Number(1.)).unwrap();
+    w.set_value(right, CellValue::Number(11.)).unwrap();
+    w.set_formula(result, "=IF(A1+2*3>=B1-4,24/3/2,24/(3/2))")
+        .unwrap();
+
+    // Start exactly at 7 >= 7. Division groups to the left unless overridden.
+    assert_eq!(w.get_cell(result), Ok(&CellValue::Number(4.)));
+    let error = CellValue::Error(CellError::NotAvailable);
+    for (input, value, expected) in [
+        (right, CellValue::Number(12.), CellValue::Number(16.)),
+        (left, CellValue::Number(3.), CellValue::Number(4.)),
+        (right, error.clone(), error),
+        (right, CellValue::Number(14.), CellValue::Number(16.)),
+    ] {
+        let event = w.set_value(input, value).unwrap();
+        assert_eq!(event.recalculation.evaluated, vec![result]);
+        assert_eq!(w.get_cell(result), Ok(&expected));
+    }
 }
 #[test]
 fn graph_limits_are_atomic_and_ranges_include_empty_cells() {
