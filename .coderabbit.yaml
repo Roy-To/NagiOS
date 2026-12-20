@@ -1,6 +1,7 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 language: "ja-JP"
 reviews:
+  review_status: false
   auto_review:
     enabled: true
     drafts: true
@@ -40,5 +41,11 @@ reviews:
       instructions: "リリース配布境界。入力の固定、成果物とダイジェストの一致、公開前検証と失敗時の停止を確認してください。"
     - path: "release/**"
       instructions: "リリース配布境界。公開するファイル、ハッシュ、バージョン、受け手の検証手順の対応を確認してください。"
+    - path: ".github/workflows/ci.yml"
+      instructions: "Task24 のリリースゲートを確認してください。製品ビルドからの開発用入口の排除、署名と成果物検証の必須条件、失敗時の停止に注目してください。"
+    - path: "tools/linux-boot/task24_release_gate.py"
+      instructions: "Task24 のリリースゲート境界。リリース ELF の検証条件、開発用入口の拒否、不合格時の停止を確認してください。"
+    - path: "tools/linux-boot/release_system_image.py"
+      instructions: "リリース配布境界。System イメージと署名済みメタデータの対応、不一致の拒否、検証前の配布防止を確認してください。"
     - path: ".github/workflows/*release*.yml"
       instructions: "リリース配布境界。ジョブの権限、成果物の来歴、公開前の検証を確認してください。"
