@@ -101,8 +101,9 @@ Servo/Mesa の取得・生成時には時間とディスク容量が必要です
 - **Nagi CI** は Cargo のビルド・テスト、受け入れハーネスの自動テスト、
   ディスクレス QEMU での PID 1 ライフサイクル試験を実行します。x86-64 の
   PID 1 試験はランナー上で KVM の起動を確認し、利用できなければ TCG を使います。
-- **Minagi release boot smoke** は固定ハッシュで照合した公開版 v0.1.1 を
-  TCG で起動し、新しい Data コピーで初回セットアップの言語選択画面まで確認します。
+- **Minagi release boot smoke** は固定ハッシュで照合した x86-64 公開版
+  v0.1.1 を x64 と arm64 のランナーで TCG 起動します。新しい Data コピーで
+  初回セットアップの言語選択画面までを計測します。
   Actions タブで対象のワークフローを選び、**Run workflow** から再実行できます。
 - **QEMU runner capability** は x64 と arm64 の標準ランナーで
   QEMU が KVM を有効にして稼働できるかを調べます。KVM が使えない場合は
