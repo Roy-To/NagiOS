@@ -13,6 +13,10 @@ concurrency:
 jobs:
   build-x86_64:
     name: Build x86_64 bzImage and modules
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -27,7 +31,38 @@ jobs:
         shell: bash
         run: >-
           bash tools/linux-boot/kernel-pins/linux-6.18.65/build-gcc13-artifact.sh
-          "$KERNEL_ARTIFACT_ROOT"
+          "$KERNEL_ARTIFACT_ROOT" "$RUNNER_TEMP/kernel-build"
+
+      - name: Stage the kernel release files
+        env:
+          KERNEL_ARTIFACT_ROOT: ${{ runner.temp }}/l11-4-kernel-6.18.65-gcc13-${{ github.run_id }}-${{ github.run_attempt }}
+        shell: bash
+        run: |
+          release_dir="$RUNNER_TEMP/kernel-release"
+          mkdir "$release_dir"
+          install -m 0644 "$KERNEL_ARTIFACT_ROOT/boot/bzImage" "$release_dir/kernel.bzImage"
+          install -m 0644 "$KERNEL_ARTIFACT_ROOT/config/x86_64.config" "$release_dir/linux-6.18.65.config"
+          install -m 0644 "$RUNNER_TEMP/kernel-build/linux-6.18.65.tar.xz" "$release_dir/"
+          jq --argjson config_bytes "$(stat -c '%s' "$release_dir/linux-6.18.65.config")" \
+            --argjson kernel_bytes "$(stat -c '%s' "$release_dir/kernel.bzImage")" \
+            '{kernel, source, downstream_patches: [],
+              config: {bytes: $config_bytes, sha256: .configuration.gcc13_config_sha256},
+              bzImage: {bytes: $kernel_bytes, sha256: .build.bzimage_sha256},
+              boot: "QEMU direct Linux boot. No firmware included."}' \
+            "$KERNEL_ARTIFACT_ROOT/build-receipt.json" > "$release_dir/kernel.json"
+
+      - name: Attest the kernel release files
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/kernel-release/*
+
+      - name: Upload the attested kernel release files
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: linux-6.18.65-release-files-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kernel-release/*
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Upload kernel outputs and build evidence
         if: always()

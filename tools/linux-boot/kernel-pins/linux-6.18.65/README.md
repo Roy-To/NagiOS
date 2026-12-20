@@ -71,3 +71,13 @@ exactly match the generated config, including `DM_VERITY`, `DRM_BOCHS`,
 
 The build produced `bzImage` and modules. No QEMU boot was performed, so this
 receipt does not claim Linux-image acceptance.
+
+## GitHub Release files
+
+After a successful dispatch, download the `linux-6.18.65-release-files-<run-id>-<attempt>`
+Actions artifact. It contains `kernel.bzImage`, `linux-6.18.65.config`,
+`kernel.json`, and the verified upstream `linux-6.18.65.tar.xz`, with GitHub
+build provenance for each file. Verify the extracted files using the
+[release guide](../../../../docs/releases/linux-0.1-preview.en.md#verify-github-build-provenance).
+For an approved release, upload those exact files and identify the kernel build
+run and covered files in the release notes.

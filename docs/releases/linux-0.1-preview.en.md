@@ -44,6 +44,30 @@ covers the separate development bundle used by `./nagi run`.
 
 ## Signing and product boot status
 
+### Verify GitHub build provenance
+
+For a release that lists attested files, sign in with `gh auth login` and run
+this command on each listed file before booting the image. Replace the filename
+with the file you downloaded from GitHub Releases.
+
+```sh
+gh attestation verify kernel.bzImage --repo Roy-To/NagiOS
+```
+
+For the Linux 6.18.65 kernel files, expect the signer workflow
+`.github/workflows/l11-4-kernel-6.18.65-gcc13.yml` and check the reported source
+revision against the kernel build identified in the release notes. The workflow
+covers `kernel.bzImage`, `linux-6.18.65.config`, `kernel.json`, and the verified
+copy of the upstream `linux-6.18.65.tar.xz`. For the tarball, the attestation
+records the workflow's copy of the upstream source. Stop if verification fails
+for an asset the release lists as attested.
+
+The original `v0.1.0` and `v0.1.1` releases shipped without GitHub attestations.
+Use `SHA256SUMS` and the Ed25519 checks below for those releases. Continue to
+use the Ed25519 checks for product boot records and packages on later releases.
+
+### Verify the Ed25519 product signatures
+
 The source currently registers an Ed25519 public key for Linux 0.1 release
 verification. Its SHA-256 fingerprint is
 `6feb76c98097b74988b1cc2f61d6fae31d640a98aef40712dc325ba7b2a65794`. This is
