@@ -34,8 +34,8 @@ def list_api(path):
     return [item for page in pages for item in page]
 
 
-def check_release(release, tag, commit):
-    if release["tag_name"] != tag or release["draft"] is not True:
+def check_release(release, release_id, tag, commit):
+    if release["id"] != release_id or release["tag_name"] != tag or release["draft"] is not True:
         raise ValueError(f"Expected a draft Release for {tag}.")
     claims = [line.strip() for line in (release["body"] or "").splitlines()
               if line.strip().startswith(COMMIT_LINE)]
@@ -60,15 +60,9 @@ def asset_inventory(release_id):
     return by_name
 
 
-def verify_draft(tag, commit, staged):
-    matches = [release for release in list_api("releases")
-               if release["tag_name"] == tag and release["draft"] is True]
-    if len(matches) != 1:
-        raise ValueError(f"Expected exactly one draft Release for {tag}.")
-    release, = matches
-    check_release(release, tag, commit)
+def verify_draft(release_id, tag, commit, staged):
+    check_release(api(f"releases/{release_id}"), release_id, tag, commit)
     check_tag(tag, commit)
-    release_id = release["id"]
     assets = asset_inventory(release_id)
     staged_names = {path.name for path in staged.iterdir() if path.is_file() and not path.is_symlink()}
     if not set(ATTESTED) <= staged_names or staged_names != set(assets):
@@ -93,33 +87,36 @@ def verify_draft(tag, commit, staged):
                    "--source-digest", commit, stdout=sys.stdout)
             downloaded.unlink()
 
-    check_release(api(f"releases/{release_id}"), tag, commit)
+    check_release(api(f"releases/{release_id}"), release_id, tag, commit)
     check_tag(tag, commit)
     if assets != asset_inventory(release_id):
         raise ValueError("Draft assets changed during verification. Run the gate again.")
-    return release_id, {name: value[3] for name, value in sorted(assets.items())}
+    return {name: value[3] for name, value in sorted(assets.items())}
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("release_id", type=int, help="numeric GitHub draft Release ID")
     parser.add_argument("tag", help="new release tag (vMAJOR.MINOR.PATCH)")
     parser.add_argument("reviewed_sha", help="independently reviewed full commit SHA")
     parser.add_argument("staged_dir", type=Path, help="directory containing the reviewed release assets")
     args = parser.parse_args(argv)
+    if args.release_id <= 0:
+        parser.error("release_id must be a positive integer")
     if (not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", args.tag)
             or args.tag in {"v0.1.0", "v0.1.1"}):
         parser.error("expected a new attested release tag (vMAJOR.MINOR.PATCH)")
     if not re.fullmatch(r"[0-9a-f]{40}", args.reviewed_sha):
         parser.error("reviewed_sha must be the full lowercase 40-character commit SHA")
     try:
-        release_id, digests = verify_draft(args.tag, args.reviewed_sha, args.staged_dir)
+        digests = verify_draft(args.release_id, args.tag, args.reviewed_sha, args.staged_dir)
     except subprocess.CalledProcessError as error:
         print(f"Release gate failed: GitHub CLI exited with status {error.returncode}.", file=sys.stderr)
         return 1
     except (OSError, KeyError, TypeError, ValueError) as error:
         print(f"Release gate failed: {error}", file=sys.stderr)
         return 1
-    print(f"Verified draft {release_id} for {args.tag} at {args.reviewed_sha}.")
+    print(f"Verified draft {args.release_id} for {args.tag} at {args.reviewed_sha}.")
     for name, digest in digests.items():
         print(f"{digest}  {name}")
     return 0

@@ -80,13 +80,18 @@ Ed25519 の確認も行ってください。v0.1.0 と v0.1.1 はチェックサ
    run the following as the authorized maintainer with Python 3 and an
    authenticated GitHub CLI that can read the draft. Set `RELEASE_TAG` to the
    new release tag, `REVIEWED_SHA` to the independently reviewed full commit
-   SHA, and `STAGED_DIR` to the directory of reviewed assets. Keep the draft
+   SHA, and `STAGED_DIR` to the directory of reviewed assets. Read the numeric
+   `RELEASE_ID` from the matching draft. For example, run
+   `gh release view "$RELEASE_TAG" --repo github.com/Roy-To/NagiOS --json databaseId,tagName,isDraft`
+   and confirm the tag and draft status. Keep the draft
    and its attachments fixed while the command runs.
 
    ```sh
    python3 tools/nagi-release/verify_draft_provenance.py \
-     "$RELEASE_TAG" "$REVIEWED_SHA" "$STAGED_DIR" &&
-     gh release edit "$RELEASE_TAG" --repo Roy-To/NagiOS --verify-tag --draft=false
+     "$RELEASE_ID" "$RELEASE_TAG" "$REVIEWED_SHA" "$STAGED_DIR" &&
+     gh api --hostname github.com --method PATCH \
+       "repos/Roy-To/NagiOS/releases/$RELEASE_ID" \
+       -f "tag_name=$RELEASE_TAG" -F draft=false
    ```
 
    The check compares every draft asset's downloaded bytes and Release API

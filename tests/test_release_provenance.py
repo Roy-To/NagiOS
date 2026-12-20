@@ -28,6 +28,7 @@ finally:
 
 
 class DraftGateTests(unittest.TestCase):
+    release_id = 17
     tag = "v0.1.2"
     reviewed = "1" * 40
     other = "2" * 40
@@ -81,8 +82,6 @@ class DraftGateTests(unittest.TestCase):
             self.verified.append(name)
             return b""
         endpoint = args[1].split("?")[0]
-        if endpoint == "repos/Roy-To/NagiOS/releases":
-            return json.dumps([[self.release]]).encode()
         if endpoint.endswith(f"/git/ref/tags/{self.tag}"):
             return json.dumps({"object": {"type": "tag", "sha": "3" * 40}}).encode()
         if "/git/tags/" in endpoint:
@@ -101,14 +100,14 @@ class DraftGateTests(unittest.TestCase):
         self.fail(f"Unexpected GitHub request {args}")
 
     def run_gate(self):
-        return gate.verify_draft(self.tag, self.reviewed, self.staged)
+        return gate.verify_draft(self.release_id, self.tag, self.reviewed, self.staged)
 
     def test_exact_match_requires_both_attestations(self):
         self.run_gate()
         self.assertEqual(self.verified, ["kernel.bzImage", "linux-6.18.65.config"])
 
     def test_omitted_or_short_pin_is_rejected_before_github(self):
-        for arguments in [[self.tag], [self.tag, self.reviewed[:12], str(self.staged)]]:
+        for arguments in [["17", self.tag], ["17", self.tag, self.reviewed[:12], str(self.staged)]]:
             with self.subTest(arguments=arguments), self.assertRaises(SystemExit) as caught:
                 gate.main(arguments)
             self.assertEqual(caught.exception.code, 2)
@@ -116,7 +115,7 @@ class DraftGateTests(unittest.TestCase):
 
     def test_same_tag_at_another_commit_is_rejected(self):
         self.attested_commit = self.other
-        self.assertEqual(gate.main([self.tag, self.reviewed, str(self.staged)]), 1)
+        self.assertEqual(gate.main(["17", self.tag, self.reviewed, str(self.staged)]), 1)
         self.assertFalse(self.verified)
 
     def test_tag_target_must_match_the_reviewed_pin(self):
@@ -154,6 +153,11 @@ class DraftGateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed during verification"):
             self.run_gate()
 
+    def test_mismatched_release_id_is_rejected(self):
+        self.release["id"] = 18
+        with self.assertRaisesRegex(ValueError, "draft Release"):
+            self.run_gate()
+
     def test_published_release_is_rejected(self):
         self.release["draft"] = False
         with self.assertRaisesRegex(ValueError, "draft Release"):
@@ -175,8 +179,11 @@ class WorkflowPermissionsTests(unittest.TestCase):
         self.assertIn("    needs: build-release-kernel\n", attest)
         self.assertIn("steps.upload-kernel.outputs.artifact-id", build)
         self.assertIn("artifact-ids: ${{ needs.build-release-kernel.outputs.kernel-artifact-id", attest)
-        self.assertIn("      id-token: write\n", attest)
-        self.assertIn("      attestations: write\n", attest)
+        self.assertIn(
+            "    permissions:\n      contents: read\n      id-token: write\n"
+            "      attestations: write\n    steps:",
+            attest,
+        )
         steps = attest.split("    steps:\n", 1)[1]
         self.assertNotRegex(steps, r"(?m)^\s+(?:- )?run\s*:")
         self.assertEqual(len(re.findall(r"(?m)^      - ", steps)), 2)
