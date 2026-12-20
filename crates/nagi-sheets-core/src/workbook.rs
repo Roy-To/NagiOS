@@ -1,5 +1,5 @@
 use crate::engine::{Binding, Formula};
-use crate::parser::range_size;
+use crate::parser::{parse_snapshot_formula, range_size};
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -541,7 +541,7 @@ impl Workbook {
                         (CellInput::Value(v.clone()), None, v, BTreeSet::new())
                     }
                     SnapshotInput::Formula(f) => {
-                        let ast = parse_formula(&f.source)?;
+                        let ast = parse_snapshot_formula(&f.source)?;
                         let mut bindings = BTreeMap::new();
                         let mut refs = BTreeSet::new();
                         let mut visits = 0;

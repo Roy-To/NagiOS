@@ -286,6 +286,7 @@ struct Parser {
     pos: usize,
     nodes: Vec<Expr>,
     depths: Vec<usize>,
+    allow_legacy_quoted_names: bool,
 }
 impl Parser {
     fn peek(&self) -> &Token {
@@ -348,7 +349,11 @@ impl Parser {
         if depth >= MAX_AST_DEPTH {
             return Err(CellError::LimitExceeded);
         }
-        match self.take() {
+        let token = match self.take() {
+            Token::Quoted(name) if self.allow_legacy_quoted_names => Token::Word(name),
+            token => token,
+        };
+        match token {
             Token::Number(n) => self.node(Expr::Literal(CellValue::Number(n))),
             Token::Text(s) => self.node(Expr::Literal(CellValue::Text(s))),
             Token::Symbol(c @ ('+' | '-')) => {
@@ -428,6 +433,18 @@ pub(crate) fn range_size(start: CellAddress, end: CellAddress) -> Result<usize, 
     }
 }
 pub fn parse_formula(text: &str) -> Result<ParsedFormula, CellError> {
+    parse_formula_with_options(text, false)
+}
+
+pub(crate) fn parse_snapshot_formula(text: &str) -> Result<ParsedFormula, CellError> {
+    // Version 1 snapshots may contain names accepted by the earlier parser.
+    parse_formula_with_options(text, true)
+}
+
+fn parse_formula_with_options(
+    text: &str,
+    allow_legacy_quoted_names: bool,
+) -> Result<ParsedFormula, CellError> {
     if text.len() > MAX_FORMULA_BYTES {
         return Err(CellError::LimitExceeded);
     }
@@ -439,6 +456,7 @@ pub fn parse_formula(text: &str) -> Result<ParsedFormula, CellError> {
         pos: 0,
         nodes: Vec::new(),
         depths: Vec::new(),
+        allow_legacy_quoted_names,
     };
     let root = p.expr(1, 0)?;
     if p.peek() != &Token::End {
