@@ -1,0 +1,118 @@
+name: QEMU runner capability
+
+on:
+  push:
+    paths:
+      - '.github/workflows/qemu-runner-probe.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    name: QEMU probe (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x64
+            package: qemu-system-x86
+            binary: qemu-system-x86_64
+            machine: q35
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            package: qemu-system-arm
+            binary: qemu-system-aarch64
+            machine: virt
+    steps:
+      - name: Install QEMU
+        env:
+          QEMU_PACKAGE: ${{ matrix.package }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends acl "$QEMU_PACKAGE"
+      - name: Check the KVM device and start a QEMU VM
+        shell: bash
+        env:
+          QEMU: ${{ matrix.binary }}
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          mkdir -p out/qemu-probe
+          if [[ -c /dev/kvm ]]; then
+            ls -l /dev/kvm
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          fi
+          python3 - <<'PY' | tee out/qemu-probe/result.log
+          import json
+          import os
+          import stat
+          import subprocess
+          import time
+
+          device = "/dev/kvm"
+          print(f"KVM device: {os.path.exists(device) and stat.S_ISCHR(os.stat(device).st_mode)}")
+          try:
+              with open(device, "r+b", buffering=0):
+                  print("KVM device open: OK")
+          except OSError as error:
+              print(f"KVM device open: {error}")
+
+          def probe(accel, cpu):
+              start = time.monotonic()
+              commands = [
+                  {"execute": "qmp_capabilities"},
+                  {"execute": "query-kvm", "id": "kvm"},
+                  {"execute": "cont", "id": "start"},
+                  {"execute": "query-status", "id": "status"},
+                  {"execute": "quit"},
+              ]
+              machine = os.environ["MACHINE"]
+              if machine == "virt" and accel == "kvm":
+                  machine += ",gic-version=host"
+              result = subprocess.run(
+                  [os.environ["QEMU"], "-machine", machine,
+                   "-accel", accel, "-cpu", cpu, "-m", "128", "-nodefaults",
+                   "-display", "none", "-serial", "none", "-monitor", "none",
+                   "-S", "-qmp", "stdio"],
+                  input="".join(json.dumps(command) + "\n" for command in commands),
+                  capture_output=True, text=True, timeout=15,
+              )
+              elapsed = time.monotonic() - start
+              print(f"{accel}: exit={result.returncode}, VM start through QMP quit={elapsed:.3f} s")
+              print(result.stdout, end="")
+              print(result.stderr, end="")
+              replies = {
+                  message.get("id"): message["return"]
+                  for line in result.stdout.splitlines()
+                  if "return" in (message := json.loads(line))
+              }
+              return (
+                  result.returncode == 0
+                  and replies.get("kvm", {}).get("enabled") is (accel == "kvm")
+                  and replies.get("status", {}).get("running") is True
+              )
+
+          try:
+              kvm = probe("kvm", "host")
+          except subprocess.TimeoutExpired:
+              print("KVM probe timed out")
+              kvm = False
+          print(f"KVM usable by QEMU: {kvm}")
+          if not kvm and not probe("tcg", "max"):
+              raise SystemExit("TCG QEMU probe failed")
+          PY
+      - name: Upload capability log
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: qemu-probe-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: out/qemu-probe/result.log
+          retention-days: 7
