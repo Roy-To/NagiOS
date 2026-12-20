@@ -436,6 +436,49 @@ mod tests {
     }
 
     #[test]
+    fn fallback_to_english_interpolates_named_arguments() {
+        let english = Catalog::parse(
+            r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"common.greeting":"Hello, {name}!","system.message_unavailable":"Unavailable"}}"#,
+        )
+        .unwrap();
+        let japanese = Catalog::parse(
+            r#"{"schema_version":1,"locale":"ja-JP","script":"Jpan","direction":"ltr","font_fallback_scripts":["Jpan"],"messages":{"system.message_unavailable":"利用できません"}}"#,
+        )
+        .unwrap();
+        let sink = RecordingSink::default();
+        let localizer = Localizer::new(
+            CatalogSet::new([english, japanese]).unwrap(),
+            LocaleContext::new(
+                LocaleId::parse("ja-JP").unwrap(),
+                LocaleId::parse("ja-JP").unwrap(),
+            ),
+            sink.clone(),
+        );
+        let greeting = MessageId::new("common.greeting").unwrap();
+        let mut arguments = MessageArgs::new();
+        arguments.insert("name", "Nagi").unwrap();
+
+        assert_eq!(
+            localizer.render(&greeting, &arguments).unwrap(),
+            "Hello, Nagi!"
+        );
+
+        let diagnostics = sink.0.lock().unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic.kind, DiagnosticKind::FallbackUsed);
+        assert_eq!(&diagnostic.message_id, &greeting);
+        assert_eq!(
+            diagnostic.requested_locale,
+            LocaleId::parse("ja-JP").unwrap()
+        );
+        assert_eq!(
+            diagnostic.resolved_locale,
+            Some(LocaleId::parse("en-US").unwrap())
+        );
+    }
+
+    #[test]
     fn interpolates_named_arguments_and_reports_missing_arguments() {
         let english = Catalog::parse(
             r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"common.greeting":"Hello, {name}!","system.message_unavailable":"Unavailable"}}"#,
