@@ -288,6 +288,7 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 | DEC-126 | [Writer／Sheets／Slidesの標準保存形式とOffice互換](DEC-126-office-native-format-and-interchange.md) | CONFIRMED（B：公開Native形式を標準、Office形式入出力、共通コンテナと用途別内部表現、Office互換OSS活用と編集／連携への重点投入、独自アプリ＋OSS選択的活用・Document Framework発展）／PROVISIONAL（拡張子・コンテナ・Schema・互換範囲・性能・版） | 2026-11-25 |
 | DEC-127 | [Nagi Design System：ミニマルな共通UIと創作の自由](DEC-127-nagi-design-system.md) | CONFIRMED（ミニマル・フラット、共通UIによる支援と独自デザインの自由、Desktop軽量性重視、統合OSの端末横断Desktop体験、既存Desktop環境の基盤採用なし、端末横断ShellのDesktop first設計、独自GUI ToolkitとOSS活用、共通2D描画API、Vello採用方針、OSSフォント優先・将来10言語対応目標、Wayland／Smithay条件付き採用と独立した操作体系）／PROVISIONAL（配色・部品・API・技術・版） | 2026-11-25 |
 | DEC-128 | [Nagi Searchの適応型検索（B案）](DEC-128-nagi-search-adaptive-retrieval.md) | CONFIRMED（Nagi独自のSearch Service／Provider、軽量検索優先、必要時のローカル意味検索、検索前の権限適用と正本分離）／PROVISIONAL（技術・API・精度・性能・閾値・版） | 2026-11-25 |
+| DEC-129 | [Minagi for Windows / Minagi for Mac](DEC-129-minagi-desktop-apps.md) | CONFIRMED（独立アプリ・共通化・Profile継続・将来Linux展開の方向）／PROVISIONAL（先行公開・OSS化・技術・版） | 2026-12-20 |
 
 
 端末間連携の接続方針（2026-11-16追加）:
@@ -343,6 +344,7 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 
 | 日付 | 内容 |
 |---|---|
+| 2026-12-20 | [DEC-129](DEC-129-minagi-desktop-apps.md)に第5回特別編10項目を記録。[DEC-099](DEC-099-installer-first-setup-linux-nagi-gui.md)の他OS上での体験の保留を解消。 |
 | 2026-12-20 | [DEC-004](DEC-004-memory-learning-forgetting.md)に長期適応10項目、[DEC-013](DEC-013-lightweight-memory-engine-benchmark.md)に性能試験、[DEC-059](DEC-059-learning-history-insights.md)に記憶の点検、[DEC-057](DEC-057-growing-personal-agent-os.md)にモデル変更時の比較と調整を記録。 |
 | 2026-12-20 | [DEC-057](DEC-057-growing-personal-agent-os.md)で静かな初期体験を明確化。アバターは補助表示、Roomは任意とし、非表示でも相棒の個性や記憶、支援を維持する。 |
 | 2026-12-20 | [DEC-057](DEC-057-growing-personal-agent-os.md)にパートナー特別編8項目を追加。[DEC-059](DEC-059-learning-history-insights.md)で成長の振り返り、[DEC-105](DEC-105-user-environment-backup-and-wayback.md)で記憶を保つ個別復元を具体化。 |
