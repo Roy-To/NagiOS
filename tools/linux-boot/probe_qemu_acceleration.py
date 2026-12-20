@@ -74,12 +74,16 @@ def main():
         (Path(directory) / "boot.img").write_bytes(BOOT_IMAGE)
         kvm_status = kvm_device_status()
         print(f"/dev/kvm: {kvm_status}")
-        kvm_usable = kvm_status == "opened read/write" and measure(qemu, "kvm", directory)
-        print(f"KVM boot: {'available' if kvm_usable else 'unavailable'}")
+        kvm_boot_failed = False
+        if kvm_status == "opened read/write":
+            kvm_boot_failed = not measure(qemu, "kvm", directory)
+            print(f"KVM boot: {'failed' if kvm_boot_failed else 'available'}")
+        else:
+            print("KVM boot: unavailable")
         # Measure TCG on both hosts even if KVM works, for a comparable baseline.
         tcg_usable = measure(qemu, "tcg", directory)
         print(f"TCG boot: {'available' if tcg_usable else 'unavailable'}")
-    return 0 if tcg_usable else 1
+    return int(kvm_boot_failed or not tcg_usable)
 
 
 if __name__ == "__main__":

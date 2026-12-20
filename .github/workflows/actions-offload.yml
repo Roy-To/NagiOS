@@ -8,6 +8,7 @@ on:
     paths:
       - .github/workflows/actions-offload.yml
       - tools/linux-boot/probe_qemu_acceleration.py
+      - tools/linux-boot/test_qemu_acceleration_probe.py
   workflow_dispatch:
     inputs:
       workload:
@@ -23,7 +24,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: nagi-actions-offload-${{ github.ref }}
+  group: nagi-actions-offload-${{ github.ref }}-${{ inputs.workload || 'all' }}
   cancel-in-progress: true
 
 defaults:
@@ -39,6 +40,8 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - name: Test accelerator outcome classification
+        run: python3 -B -m unittest discover -s tools/linux-boot -p test_qemu_acceleration_probe.py -v
       - name: Install QEMU
         run: |
           sudo apt-get update
