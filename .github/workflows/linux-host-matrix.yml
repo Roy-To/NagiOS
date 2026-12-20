@@ -1,0 +1,89 @@
+name: Nagi Linux host matrix
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/linux-host-matrix.yml
+      - rust-toolchain.toml
+      - prototypes/v02-wayland-surface-buffer-prototype/**
+      - crates/nagi-desktop-surface-contract/**
+      - crates/nagi-nipc-v1-stream/**
+      - sdk/rust/**
+      - crates/nagi-model/**
+      - user/nagi-history/**
+      - crates/nagi-writer-core/**
+      - tests/writer-core/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nagi-linux-host-matrix-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host:
+    name: Host tests and unsigned Writer build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: '2'
+      RUST_HOST: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install Wayland host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libxkbcommon-dev pkg-config xkb-data time
+      - name: Verify pinned Rust toolchain and native host
+        run: |
+          rustc --version --verbose | tee "$RUNNER_TEMP/rustc-version.txt"
+          grep -Fx "host: $RUST_HOST" "$RUNNER_TEMP/rustc-version.txt"
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: ${{ matrix.target }}
+          cache-bin: false
+          workspaces: |
+            prototypes/v02-wayland-surface-buffer-prototype -> target
+            crates/nagi-writer-core -> target
+      - name: Test Wayland host session
+        run: |
+          /usr/bin/time -f 'wayland-host-test wall_seconds=%e' \
+            cargo test --locked --manifest-path prototypes/v02-wayland-surface-buffer-prototype/Cargo.toml \
+            --features host-session --test host_session
+      - name: Test Writer host acceptance
+        run: |
+          /usr/bin/time -f 'writer-host-test wall_seconds=%e' \
+            cargo test --locked --manifest-path crates/nagi-writer-core/Cargo.toml --test writer-core-acceptance
+      - name: Build unsigned Writer release library
+        run: |
+          /usr/bin/time -f 'writer-release-build wall_seconds=%e' \
+            cargo build --locked --release --manifest-path crates/nagi-writer-core/Cargo.toml --lib
+          output="$RUNNER_TEMP/unsigned"
+          install -D crates/nagi-writer-core/target/release/libnagi_writer_core.rlib "$output/libnagi_writer_core.rlib"
+          {
+            printf 'source=%s\ntarget=%s\n' "$GITHUB_SHA" "$RUST_HOST"
+            cat "$RUNNER_TEMP/rustc-version.txt"
+          } > "$output/build-info.txt"
+          cd "$output"
+          sha256sum libnagi_writer_core.rlib > SHA256SUMS
+      - name: Upload unsigned Writer library
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: nagi-writer-core-unsigned-${{ matrix.target }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/unsigned/
+          retention-days: 7
+          if-no-files-found: error
