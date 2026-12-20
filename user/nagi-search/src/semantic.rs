@@ -344,6 +344,34 @@ mod tests {
     }
 
     #[test]
+    fn maximum_width_embeddings_preserve_direction_at_extreme_scales() {
+        let dimensions = MAX_SEMANTIC_EMBEDDING_DIMENSIONS;
+        let expected = 1.0 / (dimensions as f32).sqrt();
+        for scale in [f32::MAX, f32::MIN_POSITIVE] {
+            // Squaring these inputs directly in f32 would overflow or underflow.
+            let values = (0..dimensions)
+                .map(|i| if i % 2 == 0 { scale } else { -scale })
+                .collect();
+            let embedding = Embedding::try_from_values(values).unwrap();
+            assert_eq!(embedding.dimensions(), dimensions);
+            for (i, &value) in embedding.values().iter().enumerate() {
+                let target = if i % 2 == 0 { expected } else { -expected };
+                assert!(
+                    (value - target).abs() <= f32::EPSILON * expected,
+                    "scale {scale}, component {i}, expected {target}, got {value}"
+                );
+            }
+        }
+
+        let mut oversized = alloc::vec![0.0; dimensions + 1];
+        oversized[0] = 1.0;
+        assert_eq!(
+            Embedding::try_from_values(oversized),
+            Err(SemanticError::InvalidEmbedding)
+        );
+    }
+
+    #[test]
     fn embedding_normalization_rejects_invalid_vectors() {
         let embedding = Embedding::try_from_values(alloc::vec![3.0, 4.0]).expect("finite vector");
         assert_eq!(embedding.values(), [0.6, 0.8]);
