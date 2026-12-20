@@ -650,6 +650,22 @@ mod tests {
     }
 
     #[test]
+    fn rejects_whitespace_only_message_values() {
+        for whitespace in [" \\t\\r\\n", "\u{3000}\u{3000}"] {
+            let catalog = VALID.replace("Save {name}", whitespace);
+            let error = Catalog::parse(&catalog).unwrap_err().to_string();
+            assert!(error.contains("message `common.save` must not be empty"));
+        }
+
+        for whitespace in [" ", "\u{3000}"] {
+            let message = format!("{whitespace}Save {{name}}{whitespace}");
+            let catalog = Catalog::parse(&VALID.replace("Save {name}", &message)).unwrap();
+            let id = MessageId::new("common.save").unwrap();
+            assert_eq!(catalog.message(&id), Some(message.as_str()));
+        }
+    }
+
+    #[test]
     fn validates_declared_package_namespaces() {
         let catalog = Catalog::parse(
             r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"app.files.rename":"Rename"}}"#,
