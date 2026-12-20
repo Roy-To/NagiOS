@@ -311,6 +311,29 @@ fn quoted_names_require_a_sheet_reference_and_rejection_is_atomic() {
 }
 
 #[test]
+fn snapshot_rejects_a_legacy_unqualified_quoted_name() {
+    let (mut book, sheet, _) = fixture();
+    let output = key(sheet, "B1");
+    book.set_value(key(sheet, "A1"), CellValue::Number(7.))
+        .unwrap();
+    book.set_formula(output, "=A1").unwrap();
+
+    let mut snapshot = book.snapshot();
+    let restored = Workbook::load(snapshot.clone()).unwrap();
+    assert_eq!(restored.get_cell(output).unwrap(), &CellValue::Number(7.));
+
+    let SnapshotInput::Formula(formula) = &mut snapshot.sheets[0].cells[1].1 else {
+        panic!("expected the saved B1 formula");
+    };
+    assert_eq!(formula.source, "=A1");
+    formula.source = "='A1'".into();
+    assert!(matches!(
+        Workbook::load(snapshot),
+        Err(CellError::InvalidSyntax)
+    ));
+}
+
+#[test]
 fn quoted_sheet_range_preserves_escapes_and_absolute_markers() {
     let (mut book, sheet, source) = fixture();
     let name = "O'Brien 集計";
