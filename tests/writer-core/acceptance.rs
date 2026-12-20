@@ -269,6 +269,97 @@ fn h03_native_validation_distinguishes_sparse_duplicates_from_unissued_ids() {
 }
 
 #[test]
+fn h03_accepted_section_deletion_keeps_child_ids_reserved_after_reopen() {
+    let mut e = engine();
+    paragraph(&mut e, 3, "move");
+    paragraph(&mut e, 4, "delete");
+    paragraph(&mut e, 5, "unreferenced");
+    edit(
+        &mut e,
+        Operation::InsertSection {
+            id: ObjectId(6),
+            index: 1,
+            title: "destination".into(),
+        },
+    );
+    for (id, object) in [(7, 3), (8, 4)] {
+        edit(
+            &mut e,
+            Operation::AddComment {
+                id: ObjectId(id),
+                object: ObjectId(object),
+                message: message("確認"),
+            },
+        );
+    }
+    let change = ObjectId(9);
+    edit(
+        &mut e,
+        Operation::Suggest {
+            id: change,
+            operations: vec![
+                Operation::MoveObject {
+                    object: ObjectId(3),
+                    section: Some(ObjectId(6)),
+                    index: 0,
+                },
+                Operation::DeleteObject {
+                    object: ObjectId(2),
+                },
+            ],
+        },
+    );
+    let pending = e.document().clone();
+    edit(&mut e, Operation::Accept { change });
+    let saved = e.document();
+    assert_eq!(saved.issued_ids, pending.issued_ids);
+    assert_eq!(saved.comments, pending.comments);
+    assert_eq!(saved.sections.len(), 1);
+    assert_eq!(saved.sections[0].id, ObjectId(6));
+    assert_eq!(
+        saved.sections[0].blocks,
+        vec![pending.sections[0].blocks[0].clone()]
+    );
+    assert!(saved.block(saved.comments[0].object).is_some());
+    assert!(saved.block(saved.comments[1].object).is_none());
+
+    let limits = Limits {
+        max_objects: saved.issued_ids.len(),
+        ..Limits::default()
+    };
+    let mut reopened = Engine::open(saved.clone(), limits).unwrap();
+    let insert = |id| Operation::InsertBlock {
+        section: ObjectId(6),
+        index: 1,
+        block: Block::new(ObjectId(id), BlockKind::Paragraph("new".into())),
+    };
+    // Even the deleted child without a comment or an explicit operation
+    // of its own stays reserved. A fresh ID needs additional capacity.
+    for id in [2, 4, 5] {
+        assert_eq!(
+            reopened.apply(saved.revision, &[insert(id)], provenance()),
+            Err(Error::DuplicateId(ObjectId(id)))
+        );
+    }
+    assert_eq!(
+        reopened.apply(saved.revision, &[insert(10)], provenance()),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(reopened.document(), saved);
+    assert_eq!(reopened.history().len(), 1);
+    edit(
+        &mut reopened,
+        Operation::Reply {
+            comment: ObjectId(8),
+            message: message("削除後"),
+        },
+    );
+    assert_eq!(reopened.document().comments[1].object, ObjectId(4));
+    assert_eq!(reopened.document().comments[1].messages.len(), 2);
+    assert_eq!(reopened.document().issued_ids, pending.issued_ids);
+}
+
+#[test]
 fn h03_duplicates_tombstones_and_parent_cycles_are_rejected_atomically() {
     let mut e = engine();
     paragraph(&mut e, 3, "a");
@@ -778,41 +869,54 @@ fn h07_reopen_preserves_deleted_anchors_but_rejects_comment_and_review_ids() {
 fn h06_track_changes_preview_accept_reject_and_stale_review() {
     let mut e = engine();
     paragraph(&mut e, 3, "a");
-    let operation = Operation::ReplaceText {
-        object: ObjectId(3),
-        range: 0..1,
-        text: "提案".into(),
-    };
+    let operations = vec![
+        Operation::ReplaceText {
+            object: ObjectId(3),
+            range: 0..1,
+            text: "提案".into(),
+        },
+        Operation::ApplyStyle {
+            object: ObjectId(3),
+            style: "Quote".into(),
+        },
+    ];
     edit(
         &mut e,
         Operation::Suggest {
             id: ObjectId(4),
-            operations: vec![operation.clone()],
+            operations: operations.clone(),
         },
     );
     assert_eq!(
         e.document().block(ObjectId(3)).unwrap().kind.text(),
         Some("a")
     );
-    assert_eq!(
-        e.preview_suggestion(ObjectId(4))
-            .unwrap()
-            .block(ObjectId(3))
-            .unwrap()
-            .kind
-            .text(),
-        Some("提案")
-    );
-    edit(
-        &mut e,
-        Operation::Accept {
-            change: ObjectId(4),
-        },
-    );
-    assert_eq!(
-        e.document().block(ObjectId(3)).unwrap().kind.text(),
-        Some("提案")
-    );
+    let preview = e.preview_suggestion(ObjectId(4)).unwrap();
+    let full = e
+        .preview(e.document().revision, &operations, &provenance())
+        .unwrap();
+    assert_eq!(preview, full.document);
+    let proposed = preview.block(ObjectId(3)).unwrap();
+    assert_eq!(proposed.kind.text(), Some("提案"));
+    assert_eq!(proposed.style, "Quote");
+    let edits = full.changes.unwrap().changes;
+    assert_eq!(edits.len(), 2);
+    assert_eq!(edits[0].operation, operations[0]);
+    assert_eq!(edits[1].operation, operations[1]);
+    let accepted = &e
+        .apply(
+            e.document().revision,
+            &[Operation::Accept {
+                change: ObjectId(4),
+            }],
+            provenance(),
+        )
+        .unwrap()
+        .changes;
+    assert_eq!(accepted.len(), 3);
+    assert_eq!(accepted[..2], edits);
+    assert_eq!(accepted[2].kind, ChangeKind::Review);
+    assert_eq!(e.document().block(ObjectId(3)), Some(proposed));
     assert_eq!(
         e.document().tracked_changes[0].status,
         ReviewStatus::Accepted
@@ -1733,6 +1837,76 @@ fn h02_table_batch_undo_fits_the_original_byte_budget_and_retries_atomically() {
 }
 
 #[test]
+fn h06_only_the_current_style_proposal_can_define_and_format_a_paragraph() {
+    let mut e = engine();
+    let object = ObjectId(3);
+    paragraph(&mut e, object.0, "本文");
+    let old = ObjectId(4);
+    let current = ObjectId(5);
+    for (id, name, parent) in [(old, "旧案", "Title"), (current, "新案", "Quote")] {
+        edit(
+            &mut e,
+            Operation::Suggest {
+                id,
+                operations: vec![
+                    Operation::DefineStyle {
+                        name: name.into(),
+                        style: Style {
+                            parent: Some(parent.into()),
+                            formatting: Formatting::default(),
+                        },
+                    },
+                    Operation::ApplyStyle {
+                        object,
+                        style: name.into(),
+                    },
+                ],
+            },
+        );
+    }
+
+    let pending = e.document();
+    let mut reopened = Engine::open(pending.clone(), Limits::default()).unwrap();
+    let conflict = Error::Conflict {
+        expected: pending.tracked_changes[0].base,
+        actual: pending.revision,
+    };
+    assert_eq!(reopened.preview_suggestion(old), Err(conflict.clone()));
+    assert_eq!(
+        reopened.apply(
+            pending.revision,
+            &[Operation::Accept { change: old }],
+            provenance()
+        ),
+        Err(conflict)
+    );
+    let preview = reopened.preview_suggestion(current).unwrap();
+    assert_eq!(reopened.document(), pending);
+    assert_eq!(reopened.history().len(), 1);
+    assert_eq!(pending.block(object).unwrap().style, "Body");
+    assert!(!pending.styles.contains_key("旧案"));
+    assert!(!pending.styles.contains_key("新案"));
+
+    edit(&mut reopened, Operation::Accept { change: current });
+    edit(&mut reopened, Operation::Reject { change: old });
+    let finished = Engine::open(reopened.document().clone(), Limits::default()).unwrap();
+    let doc = finished.document();
+    assert_eq!(doc.tracked_changes[0].status, ReviewStatus::Rejected);
+    assert_eq!(doc.tracked_changes[1].status, ReviewStatus::Accepted);
+    assert_eq!(doc.block(object), preview.block(object));
+    assert_eq!(doc.block(object).unwrap().style, "新案");
+    assert_eq!(doc.styles, preview.styles);
+    assert_eq!(doc.effective_style("旧案"), Err(Error::InvalidStyle));
+    assert_eq!(
+        doc.effective_style("新案").unwrap(),
+        Formatting {
+            italic: Some(true),
+            ..Formatting::default()
+        }
+    );
+}
+
+#[test]
 fn h11_absent_adapters_never_claim_persistence_activity_or_restore() {
     let mut e = engine();
     paragraph(&mut e, 3, "a");
@@ -1847,6 +2021,85 @@ fn h03_platform_identity_compatibility_fixture() {
     assert_eq!(revision, RevisionId::new(7).unwrap());
     assert_eq!(CONTRACT_VERSION, 1);
 }
+#[test]
+fn h11_search_uses_committed_content_across_review_decisions() {
+    struct SearchAccess(Result<(), Error>);
+    impl PermissionBoundary for SearchAccess {
+        fn authorize(&self, _: Actor, _: DocumentId, access: Access) -> Result<(), Error> {
+            assert_eq!(access, Access::Read);
+            self.0.clone()
+        }
+    }
+
+    let mut writer = engine();
+    paragraph(&mut writer, 3, "旧稿");
+    paragraph(&mut writer, 4, "削除予定");
+    let title = writer.document().metadata.title.clone();
+    let change = ObjectId(5);
+    edit(
+        &mut writer,
+        Operation::Suggest {
+            id: change,
+            operations: vec![
+                Operation::SetMetadata(Metadata {
+                    title: "新版".into(),
+                    language: "ja".into(),
+                }),
+                Operation::ReplaceText {
+                    object: ObjectId(3),
+                    range: 0..3,
+                    text: "新".into(),
+                },
+                Operation::DeleteObject {
+                    object: ObjectId(4),
+                },
+                Operation::InsertBlock {
+                    section: ObjectId(2),
+                    index: 0,
+                    block: Block::new(
+                        ObjectId(6),
+                        BlockKind::Heading {
+                            level: 1,
+                            text: "要点".into(),
+                        },
+                    ),
+                },
+            ],
+        },
+    );
+    let check = |doc: &Document, expected: &[(u64, &str)]| {
+        let items = index_items(doc, actor(), &SearchAccess(Ok(()))).unwrap();
+        assert_eq!(items.len(), expected.len());
+        for (item, &(id, text)) in items.iter().zip(expected) {
+            assert_eq!(item.document, doc.id);
+            assert_eq!(item.revision, doc.revision);
+            assert_eq!(item.object, ObjectId(id));
+            assert_eq!(item.text, text);
+        }
+        // A previous successful read cannot bypass a provider failure.
+        assert_eq!(
+            index_items(doc, actor(), &SearchAccess(Err(Error::Unavailable))),
+            Err(Error::Unavailable)
+        );
+    };
+    let old = [(1, title.as_str()), (3, "旧稿"), (4, "削除予定")];
+    let new = [(1, "新版"), (6, "要点"), (3, "新稿")];
+    let pending = writer.document().clone();
+    check(&pending, &old);
+    let preview = writer.preview_suggestion(change).unwrap();
+    assert_eq!(preview.metadata.title, "新版");
+    check(writer.document(), &old);
+    let mut rejected = Engine::open(pending.clone(), Limits::default()).unwrap();
+    edit(&mut rejected, Operation::Reject { change });
+    check(rejected.document(), &old);
+    edit(&mut writer, Operation::Accept { change });
+    check(writer.document(), &new);
+    // The decisions can share a revision number in separate history windows.
+    assert_eq!(writer.document().revision, rejected.document().revision);
+    check(rejected.document(), &old);
+    check(&pending, &old);
+}
+
 #[test]
 fn h08_fenced_code_and_literal_punctuation_roundtrip() {
     let mut e = engine();
@@ -2424,6 +2677,77 @@ fn h03_sections_move_with_children_and_invalid_positions_leave_snapshot_intact()
     assert_eq!(e.document(), &before);
 }
 #[test]
+fn h06_stale_review_can_be_rejected_without_replaying_or_changing_its_neighbors() {
+    let mut e = engine();
+    let change = ObjectId(5);
+    let object = ObjectId(3);
+    paragraph(&mut e, 3, "draft");
+    for id in [ObjectId(4), change, ObjectId(6)] {
+        edit(
+            &mut e,
+            Operation::Suggest {
+                id,
+                operations: vec![Operation::DeleteObject { object }],
+            },
+        );
+    }
+    edit(&mut e, Operation::DeleteObject { object });
+    let before = e.document().clone();
+    let accept = Operation::Accept { change };
+    let reject = Operation::Reject { change };
+    let missing = ObjectId(7);
+    assert_eq!(
+        e.preview(
+            before.revision,
+            std::slice::from_ref(&accept),
+            &provenance()
+        ),
+        Err(Error::Conflict {
+            expected: before.tracked_changes[1].base,
+            actual: before.revision,
+        })
+    );
+    assert_eq!(
+        e.preview(
+            before.revision,
+            &[Operation::Reject { change: missing }],
+            &provenance()
+        ),
+        Err(Error::MissingObject(missing))
+    );
+    let preview = e
+        .preview(
+            before.revision,
+            std::slice::from_ref(&reject),
+            &provenance(),
+        )
+        .unwrap();
+    assert_eq!(e.document(), &before);
+    let mut expected = before.tracked_changes.clone();
+    expected[1].status = ReviewStatus::Rejected;
+    assert_eq!(preview.document.tracked_changes, expected);
+    assert_eq!(preview.document.revision, RevisionId(before.revision.0 + 1));
+    let changes = e
+        .apply(before.revision, std::slice::from_ref(&reject), provenance())
+        .unwrap();
+    assert_eq!(
+        changes.changes,
+        vec![Change {
+            kind: ChangeKind::Review,
+            object: Some(change),
+            operation: reject,
+        }]
+    );
+    assert_eq!(e.document(), &preview.document);
+    assert_eq!(e.document().sections, before.sections);
+    assert_eq!(
+        e.preview(e.document().revision, &[accept], &provenance()),
+        Err(Error::InvalidReview)
+    );
+    assert_eq!(e.preview_suggestion(change), Err(Error::InvalidReview));
+}
+
+#[test]
 fn h06_review_nested_operations_and_duplicate_decisions_fail() {
     let mut e = engine();
     paragraph(&mut e, 3, "a");
@@ -2467,6 +2791,76 @@ fn h06_review_nested_operations_and_duplicate_decisions_fail() {
             provenance()
         ),
         Err(Error::InvalidReview)
+    );
+}
+
+#[test]
+fn h06_review_capacity_failure_keeps_the_entire_pending_change_recoverable() {
+    let mut e = engine();
+    paragraph(&mut e, 3, "a");
+    let change = ObjectId(4);
+    let suffix = "字".repeat(200);
+    edit(
+        &mut e,
+        Operation::Suggest {
+            id: change,
+            operations: vec![
+                Operation::ReplaceText {
+                    object: ObjectId(3),
+                    range: 0..1,
+                    text: "b".into(),
+                },
+                Operation::ReplaceText {
+                    object: ObjectId(3),
+                    range: 1..1,
+                    text: suffix.clone(),
+                },
+            ],
+        },
+    );
+
+    // Reopen with room for the pending payload, but not a second copy of
+    // its 600-byte suffix in the paragraph alongside the retained review.
+    let pending = e.document().clone();
+    let mut small = Engine::open(
+        pending.clone(),
+        Limits {
+            max_bytes: 1024,
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    let accept = Operation::Accept { change };
+    assert_eq!(small.preview_suggestion(change), Err(Error::LimitExceeded));
+    assert_eq!(
+        small.apply(
+            pending.revision,
+            std::slice::from_ref(&accept),
+            provenance()
+        ),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(small.document(), &pending);
+    assert_eq!(small.history().len(), 1);
+
+    // Either decision is still possible from the unmodified revision.
+    let mut retry = Engine::open(small.document().clone(), Limits::default()).unwrap();
+    edit(&mut small, Operation::Reject { change });
+    assert_eq!(small.document().sections, pending.sections);
+    assert_eq!(
+        small.document().tracked_changes[0].status,
+        ReviewStatus::Rejected
+    );
+    let preview = retry.preview_suggestion(change).unwrap();
+    edit(&mut retry, accept);
+    assert_eq!(retry.document().sections, preview.sections);
+    assert_eq!(
+        kinds(retry.document()),
+        vec![BlockKind::Paragraph(format!("b{suffix}"))]
+    );
+    assert_eq!(
+        retry.document().tracked_changes[0].status,
+        ReviewStatus::Accepted
     );
 }
 
@@ -2548,6 +2942,43 @@ fn h10_review_and_batch_budgets_include_empty_table_cells_before_preview() {
     );
     assert_eq!(e.document(), &before);
 }
+#[test]
+fn h10_proposal_shape_and_total_payload_are_checked_before_the_trial() {
+    let original = engine().document().clone();
+    let limits = Limits {
+        max_bytes: 256,
+        max_operations: 2,
+        ..Limits::default()
+    };
+    let mut e = Engine::open(original.clone(), limits).unwrap();
+    let text = |bytes| Operation::ReplaceText {
+        object: ObjectId(99),
+        range: 0..0,
+        text: "x".repeat(bytes),
+    };
+    // The occupied ID detects whether the trial was reached. Its first
+    // operation also targets a missing block, so it must never be replayed.
+    let id = original.sections[0].id;
+    for (operations, error) in [
+        (vec![], Error::InvalidReview),
+        (vec![text(1); 3], Error::InvalidReview),
+        (
+            vec![text(257), Operation::Reject { change: id }],
+            Error::InvalidReview,
+        ),
+        (vec![text(128), text(129)], Error::LimitExceeded),
+        (vec![text(128), text(128)], Error::DuplicateId(id)),
+    ] {
+        let proposal = Operation::Suggest { id, operations };
+        assert_eq!(
+            e.apply(original.revision, &[proposal], provenance()),
+            Err(error)
+        );
+        assert_eq!(e.document(), &original);
+        assert_eq!(e.history().len(), 1);
+    }
+}
+
 fn md_roundtrip(input: &str) -> (ImportResult, String, ImportResult) {
     let imported = import_text(Format::Markdown, input);
     let output = export(Format::Markdown, &imported.document, Limits::default()).unwrap();
