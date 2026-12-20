@@ -1,4 +1,6 @@
-# NAGI Product Decisions — 決定済み仕様の保管庫
+# Minagi Product Decisions — 決定済み仕様の保管庫
+
+製品名は **Minagi**、開発名は **Nagi**。既存文書の開発名表記は[DEC-120](DEC-120-development-codename-and-dco.md)を参照。
 
 **目的:** チャット上で合意したNAGIの製品挙動・AIポリシー・ユーザー体験を、消えないMarkdownとして継続蓄積する。
 
@@ -162,16 +164,16 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 | DEC-001 | [AIの自律性とAction／PX-05 B＋将来C承認体験](DEC-001-agent-autonomy-actions.md) | CONFIRMED（既存自律実行・安全境界／PX-05のB基本＋将来C方向）／PROVISIONAL（Risk分類・閾値・未判定時の条件・UI・実装・版） | 2026-11-25 |
 | DEC-002 | [クラウドAI・外部情報共有](DEC-002-cloud-ai-data-sharing.md) | CONFIRMED | 2026-10-25 |
 | DEC-003 | [Memoryの機密分類と所有範囲](DEC-003-memory-classification.md) | CONFIRMED | 2026-10-25 |
-| DEC-004 | [Memory保存・学習・自然忘却／PX-08・PX-09基本方針](DEC-004-memory-learning-forgetting.md) | CONFIRMED（既存Memory lifecycle、PX-08 Bの学習対象・本人確認・学習状態・未回答・Insights、PX-09 B・将来Cの方向・Persona別自然忘却・重み付けと長期容量／応答性）／PROVISIONAL（UI・Schema・閾値・保持期間・Cの具体方式・版／受入） | 2026-11-25 |
+| DEC-004 | [Memory保存・学習・自然忘却／PX-08・PX-09基本方針](DEC-004-memory-learning-forgetting.md) | CONFIRMED（長期利用と環境変化への適応、既存Memory lifecycle、PX-08 Bの学習対象・本人確認・学習状態・未回答・Insights、PX-09 B・将来Cの方向・Persona別自然忘却・重み付けと長期容量／応答性）／PROVISIONAL（UI・Schema・閾値・保持期間・Cの具体方式・版／受入） | 2026-12-20 |
 | DEC-005 | [Files・AlbertとMemoryの連動](DEC-005-files-albert-memory-lifecycle.md) | CONFIRMED（一部パラメータは暫定） | 2026-10-25 |
 | DEC-006 | [日常利用シナリオ](DEC-006-daily-use-scenarios.md) | CONFIRMED | 2026-10-25 |
 | DEC-007 | [ロードマップ・版境界との整合](DEC-007-roadmap-alignment.md) | REVIEW NOTE | 2026-10-25 |
-| DEC-008 | [控えめな働きかけ／小さな用事の静かな準備・学習・Reminder／PX-02・PX-04・PX-07](DEC-008-proactive-behavior.md) | CONFIRMED（既存の控えめな通常提案・客観的重大警告、PX-02適応UIとの整合、PX-04音声／Text基本B＋将来ハンズフリーC、PX-07文脈提案B＋将来高度管理C、小さな用事の静かな準備・会話からの一時記録・状況／期限型Reminder・確証による完了／重要度の学習と不要な催促抑制）／PROVISIONAL（頻度・UI・Wake Word・録音／Transcript・AI技術・性能・版） | 2026-11-17 |
+| DEC-008 | [Minagiの働きかけ・通知とパートナー体験](DEC-008-proactive-behavior.md) | CONFIRMED（積極性5段階、提示6段階、6モード、気遣い・静かな準備・反応と頻度の学習、重大警告、PX-02・04・07）／PROVISIONAL（頻度上限・UI詳細・技術・版） | 2026-12-20 |
 | DEC-009 | [Nagi-first操作思想・Nagi Home / Desktop／PX-01統合Home B＋将来適応C](DEC-009-nagi-first-home-desktop.md) | CONFIRMED（既存Home／Desktop遷移・状態保持・AI不在時通常GUI、PX-01 B基本＋将来C方向）／PROVISIONAL（画面配置・導線・カード数・Nagi Bar位置・AI停止時UI・技術・提供版） | 2026-11-17 |
 | DEC-010 | [Intent-first／Workspace配置・PX-01／02適応UI・手動モード切替](DEC-010-intent-first-adaptive-ui.md) | CONFIRMED（Intent-first／新規Workspace自動配置・既存手動配置保護・PX-01／02とWorkspace表示モードのユーザー手動切替）／PROVISIONAL（詳細モード・UI・技術・性能・提供版） | 2026-11-24 |
 | DEC-011 | [Task承認・進捗・PX-04音声／TextとPX-06統合Taskセンター](DEC-011-task-approval-progress-ui.md) | CONFIRMED（従前の承認・進捗・Role／Stop／復旧、PX-04音声／Text切替・画面訂正、PX-06統合TaskセンターB＋将来高度Task管理C）／PROVISIONAL（具体UI・Queue／Priority／Scheduler・Voice UI・技術・性能・版） | 2026-11-17 |
 | DEC-012 | [Workspaceの自動命名・整理と自然言語検索／PX-03との整合](DEC-012-workspace-naming-organization.md) | CONFIRMED（既存の自動命名・分類・意味検索／ユーザー選択優先とPX-03統合作業ビューの高水準接続）／PROVISIONAL（具体的なProjectとの一覧・検索／再開UI・技術・版） | 2026-11-17 |
-| DEC-013 | [Hardware-Adaptive Memory Engineの先行設計と性能評価](DEC-013-lightweight-memory-engine-benchmark.md) | CONFIRMED（適応・評価方針、長期蓄積、SQLite初期実用経路／比較baseline、Rust独自DBの並行研究・条件付き置換）／PROVISIONAL（正式DB・置換時期・版・データ構造・閾値・Refresh構想） | 2026-11-25 |
+| DEC-013 | [Hardware-Adaptive Memory Engineの先行設計と性能評価](DEC-013-lightweight-memory-engine-benchmark.md) | CONFIRMED（長期利用の性能評価、適応・評価方針、長期蓄積、SQLite初期実用経路／比較baseline、Rust独自DBの並行研究・条件付き置換）／PROVISIONAL（正式DB・置換時期・版・データ構造・閾値・Refresh構想） | 2026-12-20 |
 | DEC-014 | [Workspace自動保存・Checkpoint・履歴・復元／端末移行・同期／PX-03との整合](DEC-014-workspace-state-checkpoints.md) | CONFIRMED（既存Workspace自動保存・履歴・復元本人選択・現行権限／Handoff分離、PX-03の高水準接続）／PROVISIONAL（Projectビューからの一覧・検索／復元導線・技術・性能・版） | 2026-11-17 |
 | DEC-015 | [`builder` Roleの初期Nagi実行・切替・別会話継続・追加依頼分類](DEC-015-builder-role-review.md) | CONFIRMED（Role名／初期実行C／自動切替C／会話継続C／追加・別件依頼C）／PROVISIONAL（Runtime・Queue詳細） | 2026-11-05 |
 | DEC-016 | [`builder`のScope内自律実行・リスク別完了・追加指示の承認境界](DEC-016-builder-autonomy-risk-based-completion.md) | CONFIRMED（自律B／完了判定C／再試行C／追加指示分類Cと承認・Scope制限）／PROVISIONAL（実装詳細） | 2026-11-05 |
@@ -184,7 +186,7 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 | DEC-023 | [作業・データ中心のOS基本思想](DEC-023-work-data-centric-os.md) | CONFIRMED（作業中心・従来操作・Permissionの維持）／PROVISIONAL（連携方式・適用版） | 2026-11-05 |
 | DEC-024 | [TypeSafe AI Jev名称の訂正と`builder` Role・DecisionProvider方針](DEC-024-external-jev-reference-and-builder-label-correction.md) | CONFIRMED（名称訂正、Role切替C、DecisionProvider優先）／PROVISIONAL（将来Agent・専用判断モデル） | 2026-11-05 |
 | DEC-025 | [アプリ横断の共通参照・更新提案／PX-12・共通データ契約](DEC-025-cross-app-data-reference-and-updates.md) | CONFIRMED（共通参照・分散正本A、変更検知／更新提案A、事前承認Taskの限定自動更新、PX-12高水準体験、内部保存・通信と公開契約の分離、不要な永続JSON複製を前提としない方針）／PROVISIONAL（詳細Transfer・更新UI・技術・性能・版） | 2026-11-25 |
-| DEC-026 | [AIによる変更の検証可能性と復元可能性／PX-05との整合](DEC-026-ai-change-verification-and-recovery.md) | CONFIRMED（既存の思想⑨・選択A／リスク別検証・Wayback事前表示、PX-05 B＋将来C方針との両立）／PROVISIONAL（Risk taxonomy・未判定時の条件・UI・数値・実装・版） | 2026-11-17 |
+| DEC-026 | [AIの変更検証・訂正・部分復元・Redo／PX-05](DEC-026-ai-change-verification-and-recovery.md) | CONFIRMED（訂正と復旧の9項目・WaybackのRedo、既存の思想⑨・選択A／リスク別検証・Wayback事前表示、PX-05 B＋将来C方針との両立）／PROVISIONAL（Risk taxonomy・未判定時の条件・UI・数値・実装・版） | 2026-12-20 |
 | DEC-027 | [正規Public Action優先・限定GUI fallback／PX-12との整合](DEC-027-public-action-and-scoped-gui-fallback.md) | CONFIRMED（Public Action優先A、明示許可・限定ScopeのGUI fallback、PX-12高水準体験と整合）／PROVISIONAL（具体GUI／fallback制御・対象App・性能・適用版） | 2026-11-17 |
 | DEC-028 | [反復Workflowの学習・改善案・承認制改訂](DEC-028-deterministic-workflows-from-habits.md) | CONFIRMED（Workflow化と正式改訂に明示承認・履歴保持）／PROVISIONAL（変換・検証・UI・保持詳細） | 2026-11-05 |
 | DEC-029 | [明示許可に基づくScheduled / Event-triggered Workflow実行](DEC-029-scheduled-event-triggered-workflows.md) | CONFIRMED（条件付き無人起動・実行時再検証・停止制御）／PROVISIONAL（実装詳細） | 2026-11-05 |
@@ -214,9 +216,9 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 | DEC-053 | [AI Task開始前のWayback復元可能性表示](DEC-053-ai-task-recovery-preview.md) | CONFIRMED（Task開始前に復元可能性を表示する高水準の方向）／PROVISIONAL（分類・UI・判定基準・実装・適用版） | 2026-11-15 |
 | DEC-055 | [Projectフォルダ中心の純正アプリ横断AI体験／PX-03 B＋将来C](DEC-055-project-folder-cross-app-context.md) | CONFIRMED（Project指定・Resource参照／横断Task・ProjectとWorkspace分離、PX-03統合作業ビューB＋将来文脈継続Cの高水準方針）／PROVISIONAL（画面／関連付け・一覧・検索／復元導線・技術・性能・版） | 2026-11-17 |
 | DEC-056 | [Smart Paste・意味付き転送／PX-12案内型B＋将来高度Workflow C](DEC-056-smart-paste-semantic-transfer.md) | CONFIRMED（従来の意味付き転送・通常GUI、PX-12の方式案内B＋将来Workflow Cの高水準体験）／PROVISIONAL（初期App組合せ・既定転送方式・UI／Preview・Transfer／fallback技術・性能・提供版） | 2026-11-17 |
-| DEC-057 | [学習・適応・継続によって成長するPersonal Agent OS](DEC-057-growing-personal-agent-os.md) | CONFIRMED（中核コンセプト・個人適応・モデル非依存の継続・ユーザー主導・PX-10 B／将来C方向・通常Personaの手動／AI切替・曖昧時の共通Memoryへの限定・全Personaの本人専用Secretとその有効化・学習・露出・移動の境界）／PROVISIONAL（UI・状況判定・本人認証強度・技術・版／受入） | 2026-11-25 |
+| DEC-057 | [学習・適応・継続によって成長するPersonal Agent OS](DEC-057-growing-personal-agent-os.md) | CONFIRMED（モデル変更時の個性の比較・調整、静かな初期表示・アバターは任意の補助表示、相棒の個性と部分固定・反対意見・感情表現・Memories・Insights・選択的復元・一人の相棒とPersona・任意のRoom、相棒の名前・性格形成・親しさの独立設定・外見と表示場所・共有経験の継続、中核コンセプト・個人適応・モデル非依存の継続・ユーザー主導・PX-10 B／将来C方向・通常Personaの手動／AI切替・曖昧時の共通Memoryへの限定・全Personaの本人専用Secretとその有効化・学習・露出・移動の境界）／PROVISIONAL（UI・状況判定・本人認証強度・技術・版／受入） | 2026-12-20 |
 | DEC-058 | [習慣学習を主軸に、Teach Modeを任意の補助機能とする](DEC-058-habit-first-learning-and-optional-teach-mode.md) | CONFIRMED（Habit-first・Teach補助・既存の保存／実行承認維持）／PROVISIONAL（Teach UI・記録技術・実装版） | 2026-11-16 |
-| DEC-059 | [学習履歴を分かりやすく閲覧するNagi Insights（仮称）](DEC-059-learning-history-insights.md) | CONFIRMED（学習履歴・訂正権とPX-09のB管理方針／将来C方向との整合）／PROVISIONAL（UI・履歴Schema・C処理詳細・評価指標・適用版） | 2026-11-17 |
+| DEC-059 | [学習履歴を分かりやすく閲覧するMinagi Insights（仮称）](DEC-059-learning-history-insights.md) | CONFIRMED（Insightsでの記憶の点検、成長と共同成果の振り返り・学習履歴・訂正権とPX-09のB管理方針／将来C方向との整合）／PROVISIONAL（UI・履歴Schema・C処理詳細・評価指標・適用版） | 2026-12-20 |
 | DEC-060 | [応答速度を優先するIMEとAIを活用した学習](DEC-060-responsive-ime-ai-learning.md) | CONFIRMED（入力応答優先・許可されたAI学習・秘密入力除外と忘却・Cloud許可・AI不可時の通常IME・モデル非依存の継続性を目指す方針、独自変換エンジンの長期目標）／PROVISIONAL（方式・数値・版） | 2026-11-25 |
 | DEC-061 | [純正PDF Reader兼Editorと段階的な高度編集／PX-11品質優先方針への整合](DEC-061-first-party-pdf-reader-editor.md) | CONFIRMED（PDF純正採用・基本機能先行・AI非依存／公開API、PX-11高水準方針との整合）／PROVISIONAL（1.0搭載区分・最小機能・高度機能／形式・技術・性能・版） | 2026-11-17 |
 | DEC-062 | [純正ユーティリティ4分野採用とPX-11品質優先方針への整合](DEC-062-first-party-utilities.md) | CONFIRMED（4分野すべて採用・AI不要の軽量基本機能優先／PX-11高水準方針との整合、Nagi Media共通API・OSS優先評価・[6/12 Nagi Vision B案](DEC-062-first-party-utilities.md#2026-11-25--612-nagi-vision-b案)）／PROVISIONAL（アプリ分割・1.0搭載区分・最小機能・形式・個別モデル／技術・性能・版） | 2026-11-25 |
@@ -256,13 +258,13 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 | DEC-096 | [Settings / Notification：Cの状況適応を最終目標に、Bの統合基盤を段階導入](DEC-096-settings-notifications-context-adaptive-staged.md) | CONFIRMED（#27 Cが最終目標、Bの統合Settings／Notificationを段階導入。明示設定・重大警告・Privacy／Permission維持）／PROVISIONAL（状況判定・習慣連携・自動調整詳細・版／受入） | 2026-11-16 |
 | DEC-097 | [通常a11y基盤の先行整備とAI-native操作の長期方向](DEC-097-accessibility-foundation-and-ai-native-long-term-direction.md) | CONFIRMED（#28 通常a11y先行、長期方向との両立、GUI・AI不在時操作・認可維持）／PROVISIONAL（具体入力技術・時期・time／locale詳細・受入） | 2026-11-16 |
 | DEC-098 | [Diagnostics / Logging：Nagi統合診断・ローカルAI簡易調査と報告支援](DEC-098-diagnostics-linux-nagi-ai-assisted-staged.md) | CONFIRMED（B統合診断＋将来C、ローカルAIは簡易調査・バグ報告の支援を中心とする）／PROVISIONAL（backend・モデル・具体解析・UI・性能・版・受入） | 2026-11-24 |
-| DEC-099 | [Installer / First Setup：Linux基盤＋Nagi専用GUI（方式B）](DEC-099-installer-first-setup-linux-nagi-gui.md) | CONFIRMED（#30 Linuxの既存disk等を活用したNagi GUI Installer、AI非依存の安全なOffline-first導入、破壊前確認）／PROVISIONAL（Linux部品・GUI・partition／暗号化・端末・実機受入・適用版） | 2026-11-16 |
+| DEC-099 | [InstallerとMinagiの初回体験・他OS移行](DEC-099-installer-first-setup-linux-nagi-gui.md) | CONFIRMED（オフラインGUI導入、破壊前確認、軽量モデル同梱、初対面、任意質問と自然学習、隔離チュートリアル、導入前診断・段階移行・書き出し）／PROVISIONAL（実装・モデル選定・対応範囲・版） | 2026-12-20 |
 | DEC-100 | [System Update：Linux更新基盤＋Nagi統合Update Service（B）](DEC-100-system-update-linux-nagi-coordinated-ab.md) | CONFIRMED（#31 B：Linuxの更新機構とNagiの署名・互換検証／A/B切替・失敗時復旧・System／App／Model別管理）／PROVISIONAL（Linux採用部品・配信／鍵・更新単位・UI／自動適用・実機／版） | 2026-11-16 |
 | DEC-101 | [Nagi Network・Connectivity／7/12 B案](DEC-101-device-connectivity-nagi-protocol-linux-research.md) | CONFIRMED（Linux／OSS基盤とNagi独自Service・意味的Protocol、Transport分離、LAN先行、評価の優先方針）／PROVISIONAL（個別OSS採用・API／版・実機性能、端末間AI推論・計算資源共有） | 2026-11-25 |
 | DEC-102 | [Hardware Support：Linux Driverを活用した段階的マルチデバイス対応](DEC-102-hardware-support-staged-multidevice-linux-drivers.md) | CONFIRMED（#33 B：PC／ARM64／Tabletへ段階的に拡張、Linux Driver活用・機種別実機検証で正式対応を判断）／PROVISIONAL（対応機種・Driver／Firmware Matrix・具体対応Version・Linux実機受入） | 2026-11-16 |
 | DEC-103 | [Testing / Release：段階的検証B・将来の自動化／AI支援C](DEC-103-testing-release-evidence-baseline-ai-assisted-staged.md)／[12/12 リリース・受入基準 B](DEC-103-testing-release-evidence-baseline-ai-assisted-staged.md#1212-リリース受入基準-b案2026-11-25) | CONFIRMED（#34の段階的検証B・将来C、AIは補助、合否は既存Acceptanceと決定論的試験、版ごとの段階公開、Linux版0.1は検証済みQEMU中心、正式公開は人間承認）／PROVISIONAL（試験網・AI支援の詳細・対応環境／受入結果・性能合格値・公開物・版別計画／公開日） | 2026-11-25 |
 | DEC-104 | [Build / Supply Chain：B先行と独立検証・強化自動化Cの正式な将来目標](DEC-104-build-supply-chain-baseline-independent-verification-staged.md) | CONFIRMED（統合供給網管理B先行・C正式目標）／PROVISIONAL（ツール・CI規模・予算・日程・閾値・必須Release・Linux実証） | 2026-11-16 |
-| DEC-105 | [ユーザー環境のバックアップとWaybackの分担・連携](DEC-105-user-environment-backup-and-wayback.md) | CONFIRMED（B基本・4機能の分担・自動差分バックアップ・選択式復元・独立Profile移行・保存と復元の安全方針・必要時のC追加）／PROVISIONAL（保存・復元契約・技術・運用・提供版） | 2026-11-25 |
+| DEC-105 | [ユーザー環境のバックアップとWaybackの分担・連携](DEC-105-user-environment-backup-and-wayback.md) | CONFIRMED（B基本・4機能の分担・自動差分バックアップ・選択式復元・相棒の性格や話し方の個別復元・独立Profile移行・保存と復元の安全方針・必要時のC追加）／PROVISIONAL（保存・復元契約・技術・運用・提供版） | 2026-12-20 |
 | DEC-106 | [Device Manager：内部責務分離と統合UI](DEC-106-device-manager-local-remote-unified-ui.md) | CONFIRMED（方式B：周辺機器・Nagi端末管理の内部責務分離、Settings／Devices UI統合、Linux機器基盤の活用）／PROVISIONAL（stack・機器・実装版） | 2026-11-16 |
 | DEC-107 | [Network Devices：Ethernet／Wi-Fiを基本、Bluetoothを段階対応](DEC-107-network-devices-ethernet-wifi-bluetooth-staged.md) | CONFIRMED（方式B：Ethernet・Wi-Fiを基本機能、Bluetooth段階対応）／PROVISIONAL（chipset・無線stack・適用版） | 2026-11-16 |
 | DEC-108 | [Display／GPU：Nagi独自Shell＋OSS描画基盤](DEC-108-display-gpu-nagi-shell-oss-graphics.md) | CONFIRMED（B改良案：Nagi独自のHome／Desktop・Workspace・端末適応UI、Linux／OSS描画基盤の活用、DEC-127のVello採用方針、Wayland／Smithay条件付き採用・独立した操作体系）／PROVISIONAL（具体protocol・依存・その他基盤・対象機器・版・受入） | 2026-11-25 |
@@ -277,7 +279,7 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 | DEC-117 | [ユーザーデータの暗号化と端末紛失時の方針](DEC-117-user-data-encryption-and-lost-device.md) | CONFIRMED（解除可能なUser Dataの既定暗号化、解除不可のMemory／Profile常時暗号化、Profile別鍵、解錠・回復と端末紛失時の方針）／PROVISIONAL（暗号方式・Filesystem連携・鍵階層・保護の実効性・UI・適用版） | 2026-11-25 |
 | DEC-118 | [サポート期間と脆弱性対応の目標](DEC-118-support-period-and-vulnerability-response.md) | CONFIRMED（1.0までは最新版のみサポート、種類別の脆弱性修正目標、GitHubの非公開報告機能を利用） | 2026-11-20 |
 | DEC-119 | [不具合報告：ユーザー送信・伏せ字・ローカルAIによる報告準備支援](DEC-119-user-initiated-problem-reports.md) | CONFIRMED（本人送信・事前プレビュー／項目除外・自動クラッシュ報告なし、ローカルLLMの簡易調査・報告支援）／PROVISIONAL（報告形式・UI・AI整理・伏せ字・版） | 2026-11-24 |
-| DEC-120 | [開発名称「Nagi」とDCOによる貢献の受け付け](DEC-120-development-codename-and-dco.md) | CONFIRMED（「Nagi」を開発名称として使用し、1.0までに製品名の扱いを決定、DCOで貢献を受け付け） | 2026-11-20 |
+| DEC-120 | [製品名Minagi・開発名NagiとDCO](DEC-120-development-codename-and-dco.md) | CONFIRMED（名称決定、DCO継続）／PROVISIONAL（表記移行の詳細） | 2026-12-20 |
 | DEC-121 | [無操作時の自動ロックとセッションの有効期間](DEC-121-idle-lock-and-session-lifetime.md) | CONFIRMED（無操作15分で自動ロック・設定は1〜60分または「しない」、ロック中もセッション維持・承認操作は受け付けない、絶対期限なし）／PROVISIONAL（ゲスト・端末別初期値・ロック画面の通知・版） | 2026-11-22 |
 | DEC-122 | [Supervisor Council：端末適応型の安全審査・独立OS認可](DEC-122-adaptive-supervisor-council-security.md) | CONFIRMED（Councilはセキュリティ審査を主目的とし通常の深掘りでは常時合議しない、端末Resource適応、独立OS認可）／PROVISIONAL（Council審査条件・票数・低スペック時の省略／直列推論・Cloud深掘りの具体ルーティング・技術・版） | 2026-11-22 |
 | DEC-123 | [独自カーネルの終了とLinux版 Nagi OS 0.1 Developer Preview](DEC-123-kernel-unification-and-linux-0.1.md) | CONFIRMED（独自カーネル凍結・Linux版0.1公開範囲B: Desktop／Notes／Files／Settings／Calendar・旧M0〜M30記録保持・0.2有効化条件の置き換え）／PROVISIONAL（各アプリの機能深度・受入詳細・マイルストーン・旧コード整理・CI・公開時期） | 2026-11-25 |
@@ -286,6 +288,7 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 | DEC-126 | [Writer／Sheets／Slidesの標準保存形式とOffice互換](DEC-126-office-native-format-and-interchange.md) | CONFIRMED（B：公開Native形式を標準、Office形式入出力、共通コンテナと用途別内部表現、Office互換OSS活用と編集／連携への重点投入、独自アプリ＋OSS選択的活用・Document Framework発展）／PROVISIONAL（拡張子・コンテナ・Schema・互換範囲・性能・版） | 2026-11-25 |
 | DEC-127 | [Nagi Design System：ミニマルな共通UIと創作の自由](DEC-127-nagi-design-system.md) | CONFIRMED（ミニマル・フラット、共通UIによる支援と独自デザインの自由、Desktop軽量性重視、統合OSの端末横断Desktop体験、既存Desktop環境の基盤採用なし、端末横断ShellのDesktop first設計、独自GUI ToolkitとOSS活用、共通2D描画API、Vello採用方針、OSSフォント優先・将来10言語対応目標、Wayland／Smithay条件付き採用と独立した操作体系）／PROVISIONAL（配色・部品・API・技術・版） | 2026-11-25 |
 | DEC-128 | [Nagi Searchの適応型検索（B案）](DEC-128-nagi-search-adaptive-retrieval.md) | CONFIRMED（Nagi独自のSearch Service／Provider、軽量検索優先、必要時のローカル意味検索、検索前の権限適用と正本分離）／PROVISIONAL（技術・API・精度・性能・閾値・版） | 2026-11-25 |
+| DEC-129 | [Minagi for Windows / Minagi for Mac](DEC-129-minagi-desktop-apps.md) | CONFIRMED（独立アプリ・共通化・Profile継続・将来Linux展開の方向）／PROVISIONAL（先行公開・OSS化・技術・版） | 2026-12-20 |
 
 
 端末間連携の接続方針（2026-11-16追加）:
@@ -341,6 +344,15 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 
 | 日付 | 内容 |
 |---|---|
+| 2026-12-20 | [DEC-129](DEC-129-minagi-desktop-apps.md)に第5回特別編10項目を記録。[DEC-099](DEC-099-installer-first-setup-linux-nagi-gui.md)の他OS上での体験の保留を解消。 |
+| 2026-12-20 | [DEC-004](DEC-004-memory-learning-forgetting.md)に長期適応10項目、[DEC-013](DEC-013-lightweight-memory-engine-benchmark.md)に性能試験、[DEC-059](DEC-059-learning-history-insights.md)に記憶の点検、[DEC-057](DEC-057-growing-personal-agent-os.md)にモデル変更時の比較と調整を記録。 |
+| 2026-12-20 | [DEC-057](DEC-057-growing-personal-agent-os.md)で静かな初期体験を明確化。アバターは補助表示、Roomは任意とし、非表示でも相棒の個性や記憶、支援を維持する。 |
+| 2026-12-20 | [DEC-057](DEC-057-growing-personal-agent-os.md)にパートナー特別編8項目を追加。[DEC-059](DEC-059-learning-history-insights.md)で成長の振り返り、[DEC-105](DEC-105-user-environment-backup-and-wayback.md)で記憶を保つ個別復元を具体化。 |
+| 2026-12-20 | [DEC-057](DEC-057-growing-personal-agent-os.md)にパートナー体験の追加5項目を記録。[DEC-008](DEC-008-proactive-behavior.md)の積極性と親しさを分け、[DEC-099](DEC-099-installer-first-setup-linux-nagi-gui.md)に初対面での任意の命名を追記。 |
+| 2026-12-20 | [DEC-008](DEC-008-proactive-behavior.md)に距離感・介入・通知・沈黙の9項目と、自然なパートナー体験を強める方針を記録。 |
+| 2026-12-20 | [DEC-120](DEC-120-development-codename-and-dco.md)で製品名Minagiと開発名Nagiを確定。[DEC-099](DEC-099-installer-first-setup-linux-nagi-gui.md)で初回起動から初対面・学習設定・体験までの7項目を採用。 |
+| 2026-12-20 | [DEC-026](DEC-026-ai-change-verification-and-recovery.md)に自然言語での部分取消、後続編集の保護、自己訂正と復旧、学習・履歴など9項目とWaybackのRedoを追加。 |
+| 2026-12-20 | [DEC-099](DEC-099-installer-first-setup-linux-nagi-gui.md)に他OSからの引っ越し10項目を追加。Windows・macOS上のMinagi体験は別途検討。 |
 | 2026-11-25 | [DEC-103](DEC-103-testing-release-evidence-baseline-ai-assisted-staged.md#1212-リリース受入基準-b案2026-11-25)に12/12の段階公開B、検証済みQEMU中心のLinux版0.1、再現可能な動作証拠と人間承認、1.0実用OS Bを記録。既存Gate・担当を維持。試験・対応環境・性能合格値・版別重点・日程はPROVISIONAL。[DEC-116](DEC-116-performance-targets-and-minimum-requirements.md)のLLMに応じた推奨スペックも検討案。 |
 | 2026-11-25 | [DEC-101](DEC-101-device-connectivity-nagi-protocol-linux-research.md#nagi-networkconnectivity-b案2026-11-25)に7/12 Nagi Network・ConnectivityのB案と優先評価方針を記録。Share／Handoffの共通基盤、LAN先行、既存の認可・Gateと実装範囲を維持。個別OSS採用と端末間AI推論・計算資源共有はPROVISIONAL。 |
 | 2026-11-25 | [DEC-020](DEC-020-ai-os-interaction-path.md#512-model-runtime--適応型モデル構成b2026-11-25)に5/12 Model Runtimeの適応型モデル構成Bを記録。Granite標準契約、手動固定、前景優先と独立したOS認可を維持し、Task・端末資源・将来のRoleに応じたモデル選択をCONFIRMED。軽量モデル等の評価候補・実装詳細・提供版はPROVISIONAL。既存Gateと受入条件を維持。 |

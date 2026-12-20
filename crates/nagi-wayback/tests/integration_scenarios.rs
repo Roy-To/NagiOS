@@ -145,14 +145,17 @@ fn scenario_b_ai_tool_and_state_change_chain_is_queryable_by_cause_and_correlati
         .unwrap()
         .id;
     let transaction_id = ledger.start_transaction(tx("scenario-b", 201)).unwrap();
-    let mut ai_action = action(
-        "scenario-b-ai",
-        202,
-        ActorKind::Ai,
-        "note-b",
-        Some("scenario-b"),
-        Reversibility::ExactReversible,
-    );
+    let transaction_action = |id: &str, at_ms, kind| {
+        action(
+            id,
+            at_ms,
+            kind,
+            "note-b",
+            Some("scenario-b"),
+            Reversibility::ExactReversible,
+        )
+    };
+    let mut ai_action = transaction_action("scenario-b-ai", 202, ActorKind::Ai);
     ai_action.provenance = Provenance {
         initiating_event: Some("user-request/note-title".into()),
         parent_entry_id: Some(request.clone()),
@@ -160,14 +163,7 @@ fn scenario_b_ai_tool_and_state_change_chain_is_queryable_by_cause_and_correlati
         correlation_id: Some(correlation.clone()),
     };
     let ai_id = ledger.append_entry(ai_action).unwrap().id;
-    let mut tool_action = action(
-        "scenario-b-tool",
-        203,
-        ActorKind::Application,
-        "note-b",
-        Some("scenario-b"),
-        Reversibility::ExactReversible,
-    );
+    let mut tool_action = transaction_action("scenario-b-tool", 203, ActorKind::Application);
     tool_action.provenance = Provenance {
         initiating_event: Some("tool/notes.update".into()),
         parent_entry_id: Some(ai_id.clone()),
@@ -175,14 +171,7 @@ fn scenario_b_ai_tool_and_state_change_chain_is_queryable_by_cause_and_correlati
         correlation_id: Some(correlation.clone()),
     };
     let tool_id = ledger.append_entry(tool_action).unwrap().id;
-    let mut state_change = action(
-        "scenario-b-state",
-        204,
-        ActorKind::Application,
-        "note-b",
-        Some("scenario-b"),
-        Reversibility::ExactReversible,
-    );
+    let mut state_change = transaction_action("scenario-b-state", 204, ActorKind::Application);
     state_change.provenance = Provenance {
         initiating_event: Some("state-change/object-revision-19".into()),
         parent_entry_id: Some(tool_id.clone()),
