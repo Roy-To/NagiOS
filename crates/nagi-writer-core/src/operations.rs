@@ -273,6 +273,7 @@ impl Engine {
         let mut document = current.clone();
         document.revision = next;
         let mut changes = record_changes.then(Vec::new);
+        let mut validated_bytes: Option<usize> = None;
         for op in edits {
             apply(
                 &mut document,
@@ -282,7 +283,17 @@ impl Engine {
                 self.limits,
                 changes.as_mut(),
             )?;
-            document.validate(self.limits)?;
+            // After a full check, a successful ReplaceText can only change
+            // the UTF-8 byte count. Check the limit at every intermediate
+            // step, even if a later edit would shrink the document again.
+            validated_bytes = Some(match (validated_bytes, op) {
+                (Some(bytes), Operation::ReplaceText { range, text, .. }) => bytes
+                    .checked_sub(range.len())
+                    .and_then(|n| n.checked_add(text.len()))
+                    .filter(|&n| n <= self.limits.max_bytes)
+                    .ok_or(Error::LimitExceeded)?,
+                _ => document.validated_bytes(self.limits)?,
+            });
         }
         if let Some((index, status, op)) = decision {
             // Content edits cannot reorder proposals. Changing the status
