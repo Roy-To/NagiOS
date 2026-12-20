@@ -78,6 +78,71 @@ fn import_with_limits(format: Format, text: &str, limits: Limits) -> Result<Impo
     )
 }
 #[test]
+fn h07_comment_budget_counts_each_message_and_its_utf8_text_after_resolution() {
+    let mut doc = engine().document().clone();
+    doc.styles.retain(|name, _| name == "Body");
+    let section = doc.sections[0].id;
+    let comment = ObjectId(3);
+    // The section is untitled. Each message adds 32 bytes plus its UTF-8 text.
+    let exact = doc.metadata.title.len()
+        + doc.metadata.language.len()
+        + "Body".len()
+        + 2 * 32
+        + "質問".len()
+        + "回答🌊".len();
+    let limits = Limits {
+        max_bytes: exact,
+        ..Limits::default()
+    };
+    let mut writer = Engine::open(doc, limits).unwrap();
+    edit(
+        &mut writer,
+        Operation::AddComment {
+            id: comment,
+            object: section,
+            message: message("質問"),
+        },
+    );
+
+    let before = writer.document().clone();
+    let reply = |text| Operation::Reply {
+        comment,
+        message: message(text),
+    };
+    assert_eq!(
+        writer.apply(before.revision, &[reply("回答🌊!")], provenance()),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(writer.document(), &before);
+    edit(&mut writer, reply("回答🌊"));
+    edit(
+        &mut writer,
+        Operation::Resolve {
+            comment,
+            resolved: true,
+        },
+    );
+
+    let saved = writer.document();
+    assert!(saved.comments[0].resolved);
+    assert_eq!(
+        saved.comments[0].messages,
+        [message("質問"), message("回答🌊")]
+    );
+    assert_eq!(
+        Engine::open(saved.clone(), limits).unwrap().document(),
+        saved
+    );
+    let short = Limits {
+        max_bytes: exact - 1,
+        ..limits
+    };
+    assert!(matches!(
+        Engine::open(saved.clone(), short),
+        Err(Error::LimitExceeded)
+    ));
+}
+#[test]
 fn h01_create_insert_move_delete_and_read_without_ai() {
     let mut e = engine();
     paragraph(&mut e, 3, "a");
@@ -201,6 +266,40 @@ fn h02_all_block_types_are_retained() {
     ];
     for (n, block) in blocks.iter().enumerate() {
         insert(&mut e, 10 + n as u64, block.clone());
+    }
+    assert_eq!(kinds(e.document()), blocks);
+
+    // Preview every edit from the same snapshot. Other strings such as
+    // language tags, list items, cell contents and labels are not text bodies.
+    for block in &e.document().sections[0].blocks {
+        let mut expected = block.clone();
+        let replacement = "日本語🌊";
+        let body = match &mut expected.kind {
+            BlockKind::Paragraph(text)
+            | BlockKind::Heading { text, .. }
+            | BlockKind::Quote(text)
+            | BlockKind::Code { text, .. } => Some(text),
+            BlockKind::List { .. }
+            | BlockKind::Table(_)
+            | BlockKind::Citation(_)
+            | BlockKind::LinkedReference(_)
+            | BlockKind::Figure { .. } => None,
+        };
+        let text = block.kind.text();
+        let op = Operation::ReplaceText {
+            object: block.id,
+            range: 0..text.map_or(0, str::len),
+            text: replacement.into(),
+        };
+        let result = e.preview(e.document().revision, &[op], &provenance());
+        if let Some(body) = body {
+            assert_eq!(text, Some(body.as_str()));
+            *body = replacement.into();
+            assert_eq!(result.unwrap().document.block(block.id), Some(&expected));
+        } else {
+            assert_eq!(text, None);
+            assert_eq!(result, Err(Error::InvalidStructure), "{:?}", block.kind);
+        }
     }
     assert_eq!(kinds(e.document()), blocks);
 }
@@ -691,6 +790,68 @@ fn h04_validate_checks_late_style_references_and_unused_definitions() {
     assert_eq!(doc.validate(limits), Err(Error::InvalidStyle));
     doc.styles.get_mut("Title").unwrap().parent = Some("Title".into());
     assert_eq!(doc.validate(limits), Err(Error::StyleCycle));
+}
+
+#[test]
+fn h05_text_batches_check_every_byte_limit_after_metadata_and_utf8_changes() {
+    let mut seed = engine();
+    paragraph(&mut seed, 3, "波");
+    let mut original = seed.document().clone();
+    original.metadata = Metadata::default();
+    original.styles.retain(|name, _| name == "Body");
+    // Body definition + block style + metadata title + final paragraph.
+    let limits = Limits {
+        max_bytes: 2 * "Body".len() + "x".len() + "🌊雪".len(),
+        ..Limits::default()
+    };
+    let mut e = Engine::open(original.clone(), limits).unwrap();
+    let replace = |range, text: &str| Operation::ReplaceText {
+        object: ObjectId(3),
+        range,
+        text: text.into(),
+    };
+    let mut batch = vec![
+        replace(0..3, "🌊"),
+        replace(4..4, "雪"),
+        Operation::SetMetadata(Metadata {
+            title: "x".into(),
+            ..Metadata::default()
+        }),
+    ];
+    // The transient overflow must fail even if the last edit would undo it.
+    let mut overflow = batch.clone();
+    overflow.extend([replace(7..7, "!"), replace(7..8, "")]);
+    assert_eq!(
+        e.apply(original.revision, &overflow, provenance()),
+        Err(Error::LimitExceeded)
+    );
+    batch.push(replace(4..7, "a"));
+    let mut invalid = batch.clone();
+    invalid.push(replace(1..4, ""));
+    assert_eq!(
+        e.apply(original.revision, &invalid, provenance()),
+        Err(Error::InvalidTextRange)
+    );
+    assert_eq!(e.document(), &original);
+    assert_eq!(e.history().len(), 1);
+
+    batch.push(replace(4..5, "雨"));
+    let preview = e.preview(original.revision, &batch, &provenance()).unwrap();
+    let changes = e.apply(original.revision, &batch, provenance()).unwrap();
+    assert_eq!(changes.changes.len(), batch.len());
+    assert_eq!(e.document(), &preview.document);
+    assert_eq!(
+        kinds(e.document()),
+        vec![BlockKind::Paragraph("🌊雨".into())]
+    );
+    e.document().validate(limits).unwrap();
+    assert_eq!(
+        e.document().validate(Limits {
+            max_bytes: limits.max_bytes - 1,
+            ..limits
+        }),
+        Err(Error::LimitExceeded)
+    );
 }
 
 #[test]
@@ -1698,6 +1859,52 @@ fn h10_unicode_byte_boundaries_and_overflow_ranges_do_not_panic() {
         Some("日本波e\u{301}")
     );
 }
+
+#[test]
+fn h10_batch_counts_both_table_replacements_even_when_only_the_last_survives() {
+    let mut fixture = engine();
+    let table = |text: &str| {
+        let mut rows = vec![vec![String::new(); 4]; 4];
+        rows[3][3] = text.into();
+        Table::new(rows).unwrap()
+    };
+    insert(&mut fixture, 3, BlockKind::Table(table("original")));
+    let before = fixture.document();
+    // Each cell costs 24 bytes plus its UTF-8 text. Both individual
+    // documents fit, so only the cumulative operation budget can reject this.
+    let limits = Limits {
+        max_bytes: 2 * 16 * 24 + "表".len(),
+        ..Limits::default()
+    };
+    let mut e = Engine::open(before.clone(), limits).unwrap();
+    let replace = |text| Operation::ReplaceTable {
+        object: ObjectId(3),
+        table: table(text),
+    };
+    let over = [replace("x"), replace("表")];
+    assert_eq!(
+        e.preview(before.revision, &over, &provenance()),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(
+        e.apply(before.revision, &over, provenance()),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(e.document(), before);
+    assert_eq!(e.history().len(), 1);
+
+    let exact = [replace(""), replace("表")];
+    let preview = e.preview(before.revision, &exact, &provenance()).unwrap();
+    let changes = e.apply(before.revision, &exact, provenance()).unwrap();
+    assert_eq!(changes.changes.len(), 2);
+    assert_eq!(e.document(), &preview.document);
+    assert_eq!(
+        e.document().block(ObjectId(3)).unwrap().kind,
+        BlockKind::Table(table("表"))
+    );
+    assert_eq!(e.history().len(), 2);
+}
+
 #[test]
 fn h10_style_assignment_counts_utf8_bytes_at_the_document_limit() {
     let mut doc = import_text(Format::PlainText, "本文").document;
