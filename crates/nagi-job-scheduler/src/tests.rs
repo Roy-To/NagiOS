@@ -431,6 +431,15 @@ impl Harness {
             self.config.per_owner_concurrency(),
         )
     }
+
+    fn event_codes_for(&self, id: &JobId) -> Vec<JobEventCode> {
+        self.events
+            .snapshot()
+            .into_iter()
+            .filter(|event| event.job_id() == Some(id))
+            .map(|event| event.code())
+            .collect()
+    }
 }
 
 fn harness(config: SchedulerConfig) -> Harness {
@@ -2324,15 +2333,8 @@ fn missing_handler_diagnostic_can_reenter_dispatch_after_dispatch_lock_release()
         failed.state(),
         &JobState::Failed(JobFailureCode::MissingHandler)
     );
-    let job_events = harness
-        .events
-        .snapshot()
-        .into_iter()
-        .filter(|event| event.job_id() == Some(queued.record.id()))
-        .map(|event| event.code())
-        .collect::<Vec<_>>();
     assert_eq!(
-        job_events,
+        harness.event_codes_for(queued.record.id()),
         vec![JobEventCode::EnqueueAccepted, JobEventCode::HandlerMissing]
     );
 }
@@ -2367,15 +2369,8 @@ fn timeout_diagnostic_can_reenter_dispatch_after_dispatch_lock_release() {
     let timed_out = harness.store.get(queued.record.id()).unwrap().unwrap();
     assert_eq!(timed_out.state(), &JobState::TimedOut);
     assert_eq!(provider.call_count(), 0);
-    let job_events = harness
-        .events
-        .snapshot()
-        .into_iter()
-        .filter(|event| event.job_id() == Some(queued.record.id()))
-        .map(|event| event.code())
-        .collect::<Vec<_>>();
     assert_eq!(
-        job_events,
+        harness.event_codes_for(queued.record.id()),
         vec![JobEventCode::EnqueueAccepted, JobEventCode::TimedOut]
     );
 }
@@ -2432,15 +2427,8 @@ fn timeout_recovery_fences_a_claim_selected_by_the_same_dispatch() {
             .state(),
         &JobState::RecoveryRequired(JobFailureCode::Permanent)
     );
-    let selected_events = harness
-        .events
-        .snapshot()
-        .into_iter()
-        .filter(|event| event.job_id() == Some(selected.record.id()))
-        .map(|event| event.code())
-        .collect::<Vec<_>>();
     assert_eq!(
-        selected_events,
+        harness.event_codes_for(selected.record.id()),
         vec![
             JobEventCode::EnqueueAccepted,
             JobEventCode::RecoveryRequired
@@ -2482,15 +2470,8 @@ fn cancellation_during_started_diagnostic_fences_claim_before_provider() {
     assert!(!harness
         .scheduler
         .has_active_control_for_test(queued.record.id()));
-    let selected_events = harness
-        .events
-        .snapshot()
-        .into_iter()
-        .filter(|event| event.job_id() == Some(queued.record.id()))
-        .map(|event| event.code())
-        .collect::<Vec<_>>();
     assert_eq!(
-        selected_events,
+        harness.event_codes_for(queued.record.id()),
         vec![
             JobEventCode::EnqueueAccepted,
             JobEventCode::Started,
@@ -2688,15 +2669,8 @@ fn recovered_diagnostic_can_reenter_startup_recovery_after_lock_release() {
         &JobState::RecoveryRequired(JobFailureCode::Permanent)
     );
     assert_eq!(provider.call_count(), 0);
-    let job_events = harness
-        .events
-        .snapshot()
-        .into_iter()
-        .filter(|event| event.job_id() == Some(queued.record.id()))
-        .map(|event| event.code())
-        .collect::<Vec<_>>();
     assert_eq!(
-        job_events,
+        harness.event_codes_for(queued.record.id()),
         vec![
             JobEventCode::EnqueueAccepted,
             JobEventCode::RecoveryRequired
@@ -2808,13 +2782,7 @@ fn progress_diagnostic_waits_behind_started_in_the_shared_fifo() {
         "progress overtook its Started event: {observed:?}"
     );
     assert_eq!(
-        harness
-            .events
-            .snapshot()
-            .into_iter()
-            .filter(|event| event.job_id() == Some(enqueued.record.id()))
-            .map(|event| event.code())
-            .collect::<Vec<_>>(),
+        harness.event_codes_for(enqueued.record.id()),
         vec![
             JobEventCode::EnqueueAccepted,
             JobEventCode::Started,
@@ -3008,6 +2976,59 @@ fn store_interruption_and_corruption_fail_closed_without_partial_insert() {
         record(&harness, &caller, queued.record.id()).state(),
         &JobState::Queued
     );
+}
+
+#[test]
+fn enqueue_rejections_report_only_the_rejected_request_immediately() {
+    let harness = harness(SchedulerConfig::new(1, 1, 1).unwrap());
+    let caller = caller("user.alice");
+    let queued = enqueue(&harness, &caller, &handler_ref("already-queued"));
+
+    for (now, handler, constraints, error, code, reason) in [
+        (
+            TimestampMillis(10),
+            handler_ref("expired"),
+            JobConstraints::default().with_deadline(TimestampMillis(10)),
+            SchedulerError::DeadlineAlreadyPassed,
+            JobEventCode::EnqueueRejected,
+            JobEventReason::DeadlineExceeded,
+        ),
+        (
+            TimestampMillis(20),
+            handler_ref("no-room"),
+            JobConstraints::default(),
+            SchedulerError::QueueFull,
+            JobEventCode::QueueSaturated,
+            JobEventReason::QueueCapacity,
+        ),
+    ] {
+        harness.clock.set(now).unwrap();
+        let request = JobRequest::new(handler.clone())
+            .with_constraints(constraints)
+            .with_correlation_ref(OpaqueRef::new("request-correlation").unwrap());
+        let count = harness.events.snapshot().len();
+        assert_eq!(
+            harness.scheduler.enqueue(&caller, request).unwrap_err(),
+            error
+        );
+
+        let events = harness.events.snapshot();
+        assert_eq!(events.len(), count + 1);
+        let event = &events[count];
+        assert_eq!(event.schema_version(), JOB_EVENT_SCHEMA_VERSION);
+        assert_eq!(event.timestamp(), now);
+        assert_eq!(event.code(), code);
+        assert_eq!(event.reason(), Some(reason));
+        assert_eq!(event.handler(), Some(&handler));
+        assert_eq!(event.job_id(), None);
+        assert_eq!(event.attempt(), None);
+        assert_eq!(event.progress(), None);
+        assert_eq!(
+            serde_json::to_value(event).unwrap().get("correlation"),
+            Some(&serde_json::Value::Null)
+        );
+    }
+    assert_eq!(harness.store.list().unwrap(), [queued.record]);
 }
 
 #[test]
