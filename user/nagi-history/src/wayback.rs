@@ -2744,6 +2744,69 @@ pub mod sandbox {
             Timestamp::new(seconds, 0).unwrap()
         }
 
+        #[test]
+        fn binary_snapshot_preserves_the_last_byte_and_rejects_oversized_writes() {
+            let object = ObjectId(5);
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            let oversized = [0x55; MAX_SNAPSHOT_BYTES + 1];
+            assert_eq!(
+                sandbox.register_object(object, RevisionId(1), &oversized),
+                Err(SnapshotError::SnapshotTooLarge)
+            );
+            assert_eq!(sandbox.object_count(), 0);
+
+            // Include embedded zeroes and non-UTF-8 bytes. Only the final byte changes.
+            let saved: [u8; MAX_SNAPSHOT_BYTES] = core::array::from_fn(|i| i as u8);
+            sandbox
+                .register_object(object, RevisionId(1), &saved)
+                .unwrap();
+            let mut store = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let id = add_checkpoint(&mut sandbox, &mut store, &mut activity, &[object], false, 1);
+            let mut live = saved;
+            live[MAX_SNAPSHOT_BYTES - 1] ^= 1;
+            sandbox.update_object(object, RevisionId(2), &live).unwrap();
+            assert_eq!(
+                sandbox.update_object(object, RevisionId(3), &oversized),
+                Err(SnapshotError::SnapshotTooLarge)
+            );
+            assert_eq!(sandbox.current_revision(object), Some(RevisionId(2)));
+            assert_eq!(sandbox.object_bytes(object), Some(live.as_slice()));
+
+            let checkpoint = store.get(id).unwrap();
+            assert_eq!(
+                sandbox.compare(
+                    checkpoint.backend_ref(),
+                    object,
+                    Some(RevisionId(2)),
+                    RevisionId(1)
+                ),
+                Ok(DiffSummary::Changed {
+                    current_bytes: MAX_SNAPSHOT_BYTES as u32,
+                    target_bytes: MAX_SNAPSHOT_BYTES as u32,
+                })
+            );
+            let plan = build_plan(
+                checkpoint,
+                &mut activity,
+                RestoreMode::InPlace,
+                &[object],
+                &[CurrentObjectRevision::new(object, RevisionId(2))],
+            );
+            let outcome = execute_restore(
+                plan.confirm(USER, true).unwrap(),
+                time(13),
+                &AllowRestore,
+                &mut store,
+                &mut sandbox,
+                &mut activity,
+            )
+            .unwrap();
+            assert_eq!(outcome.result(), EventResult::Succeeded);
+            assert_eq!(sandbox.object_bytes(object), Some(saved.as_slice()));
+            assert_eq!(sandbox.current_revision(object), Some(RevisionId(1)));
+        }
+
         struct AllowRestore;
 
         impl RestorePolicy for AllowRestore {
@@ -2758,6 +2821,71 @@ pub mod sandbox {
             fn authorize(&self, _actor: Actor, _plan: &RestorePlan) -> Result<(), FailureCode> {
                 Err(FailureCode::PermissionDenied)
             }
+        }
+
+        #[test]
+        fn last_snapshot_slot_allows_one_restore_but_blocks_an_unguarded_rollback() {
+            let object = ObjectId(7);
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            let mut store = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            sandbox
+                .register_object(object, RevisionId(1), b"saved")
+                .unwrap();
+            let saved =
+                add_checkpoint(&mut sandbox, &mut store, &mut activity, &[object], false, 1);
+            // Leave room for one more capture without filling the store or Activity.
+            for _ in 1..MAX_SANDBOX_SNAPSHOTS - 1 {
+                sandbox
+                    .capture(
+                        CheckpointScope::Workspace,
+                        &[CheckpointObject::new(object, RevisionId(1))],
+                    )
+                    .unwrap();
+            }
+            sandbox
+                .update_object(object, RevisionId(2), b"live")
+                .unwrap();
+            let mut restore = |id, revision, seconds| {
+                let plan = build_plan(
+                    store.get(id).unwrap(),
+                    &mut activity,
+                    RestoreMode::InPlace,
+                    &[object],
+                    &[CurrentObjectRevision::new(object, revision)],
+                );
+                assert!(store.can_create());
+                assert!(activity.remaining_capacity() >= 2);
+                let before = activity.len();
+                let outcome = execute_restore(
+                    plan.confirm(USER, true).unwrap(),
+                    time(seconds),
+                    &AllowRestore,
+                    &mut store,
+                    &mut sandbox,
+                    &mut activity,
+                )
+                .unwrap();
+                (outcome, activity.len() - before)
+            };
+            let (first, recorded) = restore(saved, RevisionId(2), 13);
+            assert_eq!(first.result(), EventResult::Succeeded);
+            assert_eq!(recorded, 2);
+            let recovery = first.recovery_checkpoint().unwrap();
+
+            let (blocked, recorded) = restore(recovery, RevisionId(1), 14);
+            assert!(blocked.backend_executed());
+            assert_eq!(blocked.result(), EventResult::Failed(FailureCode::Capacity));
+            assert_eq!(blocked.recovery_checkpoint(), None);
+            assert_eq!(recorded, 1);
+            assert_eq!(store.len(), 2);
+            assert_eq!(sandbox.current_revision(object), Some(RevisionId(1)));
+            assert_eq!(sandbox.object_bytes(object), Some(b"saved".as_slice()));
+            let event = activity.get(blocked.event_id()).unwrap();
+            assert_eq!(event.action(), ActionKind::RestoreFailed);
+            assert_eq!(event.result(), blocked.result());
+            assert_eq!(event.checkpoint_before(), None);
+            assert_eq!(event.checkpoint_after(), None);
         }
 
         struct AllowCheckpointPin;
@@ -2787,6 +2915,78 @@ pub mod sandbox {
                     originating_intent: None,
                 },
             )
+        }
+
+        #[test]
+        fn fully_pinned_store_blocks_recovery_but_still_allows_restore_as_copy() {
+            let object = ObjectId(9);
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            sandbox
+                .register_object(object, RevisionId(1), b"saved")
+                .unwrap();
+            let saved = CheckpointObject::new(object, RevisionId(1));
+            // Share one real snapshot so only the checkpoint store reaches capacity.
+            let snapshot = sandbox
+                .capture(CheckpointScope::Workspace, &[saved])
+                .unwrap();
+            let draft = CheckpointDraft::new(
+                time(1),
+                USER,
+                CONTEXT,
+                CheckpointScope::Workspace,
+                CheckpointOrigin::User,
+                CheckpointReason::UserRequested,
+                snapshot,
+            )
+            .with_object(saved)
+            .unwrap();
+            let mut store = CheckpointStore::new();
+            let mut setup = ActivityLedger::new();
+            let ids: [_; MAX_CHECKPOINTS] = core::array::from_fn(|_| {
+                let id = store.create(draft, &mut setup).unwrap().0;
+                store
+                    .set_pinned(pin_request(id, true, 2), &AllowCheckpointPin, &mut setup)
+                    .unwrap();
+                id
+            });
+            sandbox
+                .update_object(object, RevisionId(2), b"live")
+                .unwrap();
+
+            // Creation and pin events fill the setup ledger. Give both plans ample space.
+            let mut activity = ActivityLedger::new();
+            let mut restore = |mode| {
+                let plan = build_plan(
+                    store.get(ids[0]).unwrap(),
+                    &mut activity,
+                    mode,
+                    &[object],
+                    &[CurrentObjectRevision::new(object, RevisionId(2))],
+                );
+                execute_restore(
+                    plan.confirm(USER, true).unwrap(),
+                    time(13),
+                    &AllowRestore,
+                    &mut store,
+                    &mut sandbox,
+                    &mut activity,
+                )
+                .unwrap()
+            };
+            let blocked = restore(RestoreMode::InPlace);
+            assert_eq!(blocked.result(), EventResult::Failed(FailureCode::Capacity));
+            assert!(!blocked.backend_executed());
+            assert_eq!(blocked.recovery_checkpoint(), None);
+
+            let copied = restore(RestoreMode::AsCopy);
+            assert_eq!(copied.result(), EventResult::Succeeded);
+            assert_eq!(copied.recovery_checkpoint(), None);
+            let copy = copied.created_objects().next().unwrap();
+            assert_eq!(sandbox.object_count(), 2);
+            assert_eq!(sandbox.object_bytes(copy), Some(b"saved".as_slice()));
+            assert_eq!(sandbox.object_bytes(object), Some(b"live".as_slice()));
+            assert_eq!(sandbox.current_revision(object), Some(RevisionId(2)));
+            assert!(ids.iter().all(|id| store.get(*id).unwrap().is_pinned()));
         }
 
         fn add_checkpoint(
@@ -2919,6 +3119,83 @@ pub mod sandbox {
                 assert_eq!(event.action(), ActionKind::RestorePlanned);
                 assert_eq!(event.checkpoint_before(), Some(id));
             }
+        }
+
+        #[test]
+        fn invalid_checkpoint_drafts_never_publish_a_record_or_creation_event() {
+            use CheckpointScope::{Document, Transaction, Workspace};
+
+            let mut store = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let first = CheckpointId::new(1).unwrap();
+            let draft = |scope, actor, context, reference| {
+                CheckpointDraft::new(
+                    time(1),
+                    actor,
+                    context,
+                    scope,
+                    CheckpointOrigin::User,
+                    CheckpointReason::UserRequested,
+                    SnapshotBackendRef(reference),
+                )
+            };
+            let object = CheckpointObject::new(ObjectId(7), RevisionId(2));
+            let empty = draft(Document, USER, CONTEXT, 1);
+            let valid = empty.with_object(object).unwrap();
+            let no_workspace = ActivityContext {
+                workspace_id: None,
+                ..CONTEXT
+            };
+            for (bad, error) in [
+                (empty, CheckpointError::EmptyCheckpoint),
+                (
+                    valid
+                        .with_object(CheckpointObject::new(ObjectId(8), RevisionId(1)))
+                        .unwrap(),
+                    CheckpointError::InvalidScopeObjects,
+                ),
+                (
+                    draft(Document, USER, CONTEXT, 0)
+                        .with_object(object)
+                        .unwrap(),
+                    CheckpointError::InvalidBackendReference,
+                ),
+                (
+                    draft(Workspace, USER, no_workspace, 1)
+                        .with_object(object)
+                        .unwrap(),
+                    CheckpointError::MissingWorkspace,
+                ),
+                (
+                    draft(Transaction, USER, CONTEXT, 1)
+                        .with_object(object)
+                        .unwrap(),
+                    CheckpointError::MissingTransaction,
+                ),
+                (
+                    draft(Document, AGENT, CONTEXT, 1)
+                        .with_object(object)
+                        .unwrap(),
+                    CheckpointError::MissingDelegationProvenance,
+                ),
+            ] {
+                assert_eq!(bad.into_record(first), Err(error));
+                assert_eq!(bad.creation_activity(first), Err(error));
+                assert_eq!(store.create(bad, &mut activity), Err(error));
+                assert!(store.is_empty());
+                assert!(activity.is_empty());
+            }
+            // Rejected drafts must not consume either store's first ID.
+            let (id, event) = store.create(valid, &mut activity).unwrap();
+            assert_eq!(id, first);
+            assert_eq!(event, EventId::new(1).unwrap());
+            assert_eq!(store.get(id), Some(&valid.into_record(id).unwrap()));
+            let expected = valid
+                .creation_activity(id)
+                .unwrap()
+                .into_event(event)
+                .unwrap();
+            assert_eq!(activity.get(event), Some(&expected));
         }
 
         #[test]
@@ -3422,6 +3699,52 @@ pub mod sandbox {
                 ),
             )
             .unwrap();
+            let child = |parent, index| {
+                RevisionDraft::new(
+                    ObjectId(10),
+                    Some(parent),
+                    time(index as i64),
+                    USER,
+                    CONTEXT,
+                    SnapshotBackendRef(index),
+                )
+            };
+            let mut parent = stored;
+            for index in 2..MAX_REVISIONS as u64 {
+                parent = store.append_revision(child(parent, index)).unwrap();
+            }
+
+            // A missing parent, including a reference to the pending ID itself,
+            // must not consume the last slot or advance the ID sequence.
+            let next = parent.0 + 1;
+            for missing in [RevisionId(0), RevisionId(next), RevisionId(u64::MAX)] {
+                assert_eq!(
+                    store.append_revision(child(missing, next)),
+                    Err(RevisionError::MissingParent)
+                );
+                assert_eq!(store.len(), MAX_REVISIONS - 1);
+                assert!(store.can_append_revision());
+                assert!(store.get(RevisionId(next)).is_none());
+            }
+
+            let last = store.append_revision(child(parent, next)).unwrap();
+            assert_eq!(last, RevisionId(next));
+            assert_eq!(store.len(), MAX_REVISIONS);
+            assert!(!store.can_append_revision());
+            assert_eq!(
+                store.append_revision(child(last, next + 1)),
+                Err(RevisionError::Capacity)
+            );
+            // Every link back to the original revision must still be readable.
+            let mut cursor = last;
+            for index in (stored.0 + 1..=last.0).rev() {
+                let record = store.get(cursor).unwrap();
+                assert_eq!(record.backend_ref(), SnapshotBackendRef(index));
+                cursor = record.parent().unwrap();
+                assert_eq!(cursor, RevisionId(index - 1));
+            }
+            assert_eq!(cursor, stored);
+            assert_eq!(store.get(stored).unwrap().parent(), None);
             assert_eq!(store.get(stored).unwrap().object_id(), ObjectId(10));
         }
 
@@ -3530,7 +3853,82 @@ pub mod sandbox {
         }
 
         #[test]
+        fn copy_restore_reserves_space_for_all_items_before_creating_the_first_copy() {
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            let mut checkpoints = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let ids = [ObjectId(1), ObjectId(2)];
+            for (id, bytes) in ids.into_iter().zip([b"first".as_slice(), b"second"]) {
+                sandbox.register_object(id, RevisionId(1), bytes).unwrap();
+            }
+            let checkpoint = add_checkpoint(
+                &mut sandbox,
+                &mut checkpoints,
+                &mut activity,
+                &ids,
+                false,
+                1,
+            );
+            for id in ids {
+                sandbox
+                    .update_object(id, RevisionId(2), b"current")
+                    .unwrap();
+            }
+            for id in 3..MAX_SANDBOX_OBJECTS as u64 {
+                sandbox
+                    .register_object(ObjectId(id), RevisionId(1), b"occupied")
+                    .unwrap();
+            }
+            assert_eq!(sandbox.object_count(), MAX_SANDBOX_OBJECTS - 1);
+
+            // Neither a partial copy nor a consumed ID is expected on a capacity refusal.
+            let next = ObjectId(100);
+            sandbox.set_next_copy_object_for_test(next.0);
+            for selected in [&ids[..], &ids[1..]] {
+                let plan = build_plan(
+                    checkpoints.get(checkpoint).unwrap(),
+                    &mut activity,
+                    RestoreMode::AsCopy,
+                    selected,
+                    &ids.map(|id| CurrentObjectRevision::new(id, RevisionId(2))),
+                );
+                let outcome = execute_restore(
+                    plan.confirm(USER, true).unwrap(),
+                    time(13),
+                    &AllowRestore,
+                    &mut checkpoints,
+                    &mut sandbox,
+                    &mut activity,
+                )
+                .unwrap();
+                let event = activity.get(outcome.event_id()).unwrap();
+                assert_eq!(event.result(), outcome.result());
+                assert!(event.sources().eq(selected.iter().copied()));
+                assert_eq!(outcome.recovery_checkpoint(), None);
+                if selected.len() == 2 {
+                    assert_eq!(outcome.result(), EventResult::Failed(FailureCode::Capacity));
+                    assert_eq!(sandbox.object_count(), MAX_SANDBOX_OBJECTS - 1);
+                    assert_eq!(outcome.created_objects().next(), None);
+                    assert_eq!(event.targets().next(), None);
+                    assert_eq!(sandbox.current_revision(next), None);
+                } else {
+                    assert_eq!(outcome.result(), EventResult::Succeeded);
+                    assert_eq!(sandbox.object_count(), MAX_SANDBOX_OBJECTS);
+                    assert!(outcome.created_objects().eq([next]));
+                    assert!(event.targets().eq([next]));
+                    assert_eq!(sandbox.object_bytes(next), Some(b"second".as_slice()));
+                }
+                for id in ids {
+                    assert_eq!(sandbox.current_revision(id), Some(RevisionId(2)));
+                    assert_eq!(sandbox.object_bytes(id), Some(b"current".as_slice()));
+                }
+            }
+        }
+
+        #[test]
         fn pinned_checkpoints_survive_bounded_retention() {
+            use crate::activity::{AuthorityRef, IntentId};
+
             let mut store = CheckpointStore::new();
             let mut activity = ActivityLedger::new();
             let make_draft = |id: u64, seconds: i64| {
@@ -3554,11 +3952,56 @@ pub mod sandbox {
                     &mut activity,
                 )
                 .unwrap();
-            for index in 1..=MAX_CHECKPOINTS {
+            let mut create = |id, seconds| {
                 store
-                    .create(make_draft(index as u64 + 1, index as i64), &mut activity)
-                    .unwrap();
+                    .create(make_draft(id, seconds), &mut activity)
+                    .unwrap()
+                    .0
+            };
+            let oldest = create(2, 1);
+            let newer = create(3, 3);
+            let tied = create(4, 2);
+            for id in 5..=MAX_CHECKPOINTS as u64 {
+                create(id, id as i64);
             }
+            // Reuse the earliest unpinned slot with the same timestamp as a later
+            // slot. The next eviction must use the smaller ID, not slot order.
+            let replacement = create(MAX_CHECKPOINTS as u64 + 1, 2);
+            assert!(store.get(oldest).is_none());
+            assert!(store.get(tied).is_some());
+            assert_eq!(store.len(), MAX_CHECKPOINTS);
+
+            let next = make_draft(replacement.0 + 1, 100);
+            let invalid = next.with_provenance(Provenance::Delegated {
+                requested_by: USER,
+                originating_intent: IntentId(1),
+                delegated_authority: AuthorityRef(0),
+            });
+            let before = activity.len();
+            assert!(activity.can_append());
+            assert_eq!(
+                store.create(invalid, &mut activity),
+                Err(CheckpointError::Activity(
+                    ActivityError::InvalidAuthorityReference
+                ))
+            );
+            assert_eq!(activity.len(), before);
+            assert_eq!(store.len(), MAX_CHECKPOINTS);
+            for id in 3..=replacement.0 {
+                assert_eq!(
+                    store.get(CheckpointId(id)).unwrap().backend_ref(),
+                    SnapshotBackendRef(id)
+                );
+            }
+
+            let (id, event) = store.create(next, &mut activity).unwrap();
+            assert_eq!(id, CheckpointId(replacement.0 + 1));
+            assert_eq!(activity.len(), before + 1);
+            assert_eq!(activity.get(event).unwrap().checkpoint_after(), Some(id));
+            assert_eq!(store.get(id), Some(&next.into_record(id).unwrap()));
+            assert!(store.get(tied).is_none());
+            assert!(store.get(newer).is_some());
+            assert!(store.get(replacement).is_some());
             assert_eq!(store.len(), MAX_CHECKPOINTS);
             assert!(store.get(pinned).unwrap().is_pinned());
             assert_eq!(
@@ -3570,18 +4013,57 @@ pub mod sandbox {
         }
 
         #[test]
-        fn pin_and_unpin_are_authorized_and_recorded_as_activity() {
-            struct AllowPin;
-            impl CheckpointMutationPolicy for AllowPin {
-                fn can_change_pin(
-                    &self,
-                    _actor: Actor,
-                    _checkpoint: &CheckpointRecord,
-                    _pinned: bool,
-                ) -> bool {
-                    true
-                }
+        fn pin_and_unpin_roll_back_if_the_ledger_rejects_the_event() {
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            let mut store = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let object = ObjectId(6);
+            sandbox
+                .register_object(object, RevisionId(1), b"state")
+                .unwrap();
+            let id = add_checkpoint(&mut sandbox, &mut store, &mut activity, &[object], false, 1);
+
+            for (pinned, action) in [
+                (true, ActionKind::CheckpointPinned),
+                (false, ActionKind::CheckpointUnpinned),
+            ] {
+                let before = *store.get(id).unwrap();
+                assert_ne!(before.is_pinned(), pinned);
+                let count = activity.len();
+                assert!(activity.can_append());
+                // The pin policy allows the request, but the Activity ledger
+                // rejects a direct agent event lacking delegation provenance.
+                let invalid = CheckpointPinRequest {
+                    actor: AGENT,
+                    ..pin_request(id, pinned, 2)
+                };
+                assert_eq!(
+                    store.set_pinned(invalid, &AllowCheckpointPin, &mut activity),
+                    Err(CheckpointError::Activity(
+                        ActivityError::MissingDelegationProvenance
+                    ))
+                );
+                assert_eq!(store.get(id), Some(&before));
+                assert_eq!(activity.len(), count);
+
+                let retry = store
+                    .set_pinned(
+                        pin_request(id, pinned, 3),
+                        &AllowCheckpointPin,
+                        &mut activity,
+                    )
+                    .unwrap();
+                let CheckpointPinChange::Changed(event) = retry else {
+                    panic!("a rejected change must remain retryable");
+                };
+                assert_eq!(activity.len(), count + 1);
+                assert_eq!(activity.get(event).unwrap().action(), action);
+                assert_eq!(store.get(id).unwrap().is_pinned(), pinned);
             }
+        }
+
+        #[test]
+        fn pin_and_unpin_are_authorized_and_recorded_as_activity() {
             struct DenyPin;
             impl CheckpointMutationPolicy for DenyPin {
                 fn can_change_pin(
@@ -3609,7 +4091,7 @@ pub mod sandbox {
                 1,
             );
             let pinned = store
-                .set_pinned(pin_request(id, true, 2), &AllowPin, &mut activity)
+                .set_pinned(pin_request(id, true, 2), &AllowCheckpointPin, &mut activity)
                 .unwrap();
             let CheckpointPinChange::Changed(pin_event) = pinned else {
                 panic!("pin must change an unpinned checkpoint");
@@ -3620,11 +4102,15 @@ pub mod sandbox {
                 ActionKind::CheckpointPinned
             );
             assert_eq!(
-                store.set_pinned(pin_request(id, true, 3), &AllowPin, &mut activity,),
+                store.set_pinned(pin_request(id, true, 3), &AllowCheckpointPin, &mut activity,),
                 Ok(CheckpointPinChange::Unchanged)
             );
             let unpinned = store
-                .set_pinned(pin_request(id, false, 4), &AllowPin, &mut activity)
+                .set_pinned(
+                    pin_request(id, false, 4),
+                    &AllowCheckpointPin,
+                    &mut activity,
+                )
                 .unwrap();
             let CheckpointPinChange::Changed(unpin_event) = unpinned else {
                 panic!("unpin must change the pinned checkpoint");
@@ -3660,10 +4146,106 @@ pub mod sandbox {
                     .unwrap();
             }
             assert_eq!(
-                store.set_pinned(pin_request(id, true, 7), &AllowPin, &mut activity,),
+                store.set_pinned(pin_request(id, true, 7), &AllowCheckpointPin, &mut activity,),
                 Err(CheckpointError::Capacity)
             );
             assert!(!store.get(id).unwrap().is_pinned());
+        }
+
+        #[test]
+        fn restore_requires_activity_space_before_touching_the_backend() {
+            for (mode, slots) in [
+                (RestoreMode::InPlace, 0),
+                (RestoreMode::InPlace, 1),
+                (RestoreMode::InPlace, 2),
+                (RestoreMode::AsCopy, 1),
+            ] {
+                let object = ObjectId(12);
+                let mut sandbox = InMemoryRestoreSandbox::new();
+                let mut store = CheckpointStore::new();
+                let mut activity = ActivityLedger::new();
+                sandbox
+                    .register_object(object, RevisionId(1), b"saved")
+                    .unwrap();
+                let id =
+                    add_checkpoint(&mut sandbox, &mut store, &mut activity, &[object], false, 1);
+                sandbox
+                    .update_object(object, RevisionId(2), b"live")
+                    .unwrap();
+                let plan = build_plan(
+                    store.get(id).unwrap(),
+                    &mut activity,
+                    mode,
+                    &[object],
+                    &[CurrentObjectRevision::new(object, RevisionId(2))],
+                );
+                let parent = plan.plan_event_id();
+                let next_snapshot = sandbox.next_snapshot;
+                while activity.remaining_capacity() > slots {
+                    activity
+                        .append(ActivityDraft::new(
+                            time(13),
+                            USER,
+                            CONTEXT,
+                            ActionKind::ObjectAccessed,
+                        ))
+                        .unwrap();
+                }
+                let result = execute_restore(
+                    plan.confirm(USER, true).unwrap(),
+                    time(14),
+                    &AllowRestore,
+                    &mut store,
+                    &mut sandbox,
+                    &mut activity,
+                );
+                assert_eq!(activity.remaining_capacity(), 0);
+                if slots < 2 && mode == RestoreMode::InPlace {
+                    assert_eq!(store.len(), 1);
+                    assert_eq!(sandbox.next_snapshot, next_snapshot);
+                    assert_eq!(sandbox.object_count(), 1);
+                    assert_eq!(sandbox.object_bytes(object), Some(b"live".as_slice()));
+                    assert_eq!(sandbox.current_revision(object), Some(RevisionId(2)));
+                    if slots == 0 {
+                        assert_eq!(result, Err(RestoreError::Capacity));
+                        continue;
+                    }
+                    // One slot can record the refusal but cannot also save a recovery point.
+                    let outcome = result.unwrap();
+                    assert!(!outcome.backend_executed());
+                    assert_eq!(outcome.recovery_checkpoint(), None);
+                    assert_eq!(outcome.result(), EventResult::Failed(FailureCode::Capacity));
+                    let event = activity.get(outcome.event_id()).unwrap();
+                    assert_eq!(event.action(), ActionKind::RestoreFailed);
+                    assert_eq!(event.result(), outcome.result());
+                    assert_eq!(event.causal_parent(), Some(CausalParent(parent)));
+                    continue;
+                }
+
+                let outcome = result.unwrap();
+                assert!(outcome.backend_executed());
+                assert_eq!(outcome.result(), EventResult::Succeeded);
+                let event = activity.get(outcome.event_id()).unwrap();
+                assert_eq!(event.action(), ActionKind::RestoreApplied);
+                assert_eq!(event.checkpoint_after(), Some(id));
+                assert_eq!(event.causal_parent(), Some(CausalParent(parent)));
+                let restored = match mode {
+                    RestoreMode::InPlace => {
+                        let recovery = outcome.recovery_checkpoint().unwrap();
+                        assert_eq!(event.checkpoint_before(), Some(recovery));
+                        let prior = store.get(recovery).unwrap().object(object).unwrap();
+                        assert_eq!(prior.revision_id(), RevisionId(2));
+                        object
+                    }
+                    RestoreMode::AsCopy => {
+                        assert_eq!(outcome.recovery_checkpoint(), None);
+                        assert_eq!(store.len(), 1);
+                        assert_eq!(sandbox.object_bytes(object), Some(b"live".as_slice()));
+                        outcome.created_objects().next().unwrap()
+                    }
+                };
+                assert_eq!(sandbox.object_bytes(restored), Some(b"saved".as_slice()));
+            }
         }
 
         #[test]
