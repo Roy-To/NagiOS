@@ -164,7 +164,7 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 | DEC-001 | [AIの自律性とAction／PX-05 B＋将来C承認体験](DEC-001-agent-autonomy-actions.md) | CONFIRMED（既存自律実行・安全境界／PX-05のB基本＋将来C方向）／PROVISIONAL（Risk分類・閾値・未判定時の条件・UI・実装・版） | 2026-11-25 |
 | DEC-002 | [クラウドAI・外部情報共有](DEC-002-cloud-ai-data-sharing.md) | CONFIRMED | 2026-10-25 |
 | DEC-003 | [Memoryの機密分類と所有範囲](DEC-003-memory-classification.md) | CONFIRMED | 2026-10-25 |
-| DEC-004 | [Memory保存・学習・自然忘却／PX-08・PX-09基本方針](DEC-004-memory-learning-forgetting.md) | CONFIRMED（既存Memory lifecycle、PX-08 Bの学習対象・本人確認・学習状態・未回答・Insights、PX-09 B・将来Cの方向・Persona別自然忘却・重み付けと長期容量／応答性）／PROVISIONAL（UI・Schema・閾値・保持期間・Cの具体方式・版／受入） | 2026-11-25 |
+| DEC-004 | [Memory保存・学習・自然忘却／PX-08・PX-09基本方針](DEC-004-memory-learning-forgetting.md) | CONFIRMED（長期利用と環境変化への適応、既存Memory lifecycle、PX-08 Bの学習対象・本人確認・学習状態・未回答・Insights、PX-09 B・将来Cの方向・Persona別自然忘却・重み付けと長期容量／応答性）／PROVISIONAL（UI・Schema・閾値・保持期間・Cの具体方式・版／受入） | 2026-12-20 |
 | DEC-005 | [Files・AlbertとMemoryの連動](DEC-005-files-albert-memory-lifecycle.md) | CONFIRMED（一部パラメータは暫定） | 2026-10-25 |
 | DEC-006 | [日常利用シナリオ](DEC-006-daily-use-scenarios.md) | CONFIRMED | 2026-10-25 |
 | DEC-007 | [ロードマップ・版境界との整合](DEC-007-roadmap-alignment.md) | REVIEW NOTE | 2026-10-25 |
@@ -173,7 +173,7 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 | DEC-010 | [Intent-first／Workspace配置・PX-01／02適応UI・手動モード切替](DEC-010-intent-first-adaptive-ui.md) | CONFIRMED（Intent-first／新規Workspace自動配置・既存手動配置保護・PX-01／02とWorkspace表示モードのユーザー手動切替）／PROVISIONAL（詳細モード・UI・技術・性能・提供版） | 2026-11-24 |
 | DEC-011 | [Task承認・進捗・PX-04音声／TextとPX-06統合Taskセンター](DEC-011-task-approval-progress-ui.md) | CONFIRMED（従前の承認・進捗・Role／Stop／復旧、PX-04音声／Text切替・画面訂正、PX-06統合TaskセンターB＋将来高度Task管理C）／PROVISIONAL（具体UI・Queue／Priority／Scheduler・Voice UI・技術・性能・版） | 2026-11-17 |
 | DEC-012 | [Workspaceの自動命名・整理と自然言語検索／PX-03との整合](DEC-012-workspace-naming-organization.md) | CONFIRMED（既存の自動命名・分類・意味検索／ユーザー選択優先とPX-03統合作業ビューの高水準接続）／PROVISIONAL（具体的なProjectとの一覧・検索／再開UI・技術・版） | 2026-11-17 |
-| DEC-013 | [Hardware-Adaptive Memory Engineの先行設計と性能評価](DEC-013-lightweight-memory-engine-benchmark.md) | CONFIRMED（適応・評価方針、長期蓄積、SQLite初期実用経路／比較baseline、Rust独自DBの並行研究・条件付き置換）／PROVISIONAL（正式DB・置換時期・版・データ構造・閾値・Refresh構想） | 2026-11-25 |
+| DEC-013 | [Hardware-Adaptive Memory Engineの先行設計と性能評価](DEC-013-lightweight-memory-engine-benchmark.md) | CONFIRMED（長期利用の性能評価、適応・評価方針、長期蓄積、SQLite初期実用経路／比較baseline、Rust独自DBの並行研究・条件付き置換）／PROVISIONAL（正式DB・置換時期・版・データ構造・閾値・Refresh構想） | 2026-12-20 |
 | DEC-014 | [Workspace自動保存・Checkpoint・履歴・復元／端末移行・同期／PX-03との整合](DEC-014-workspace-state-checkpoints.md) | CONFIRMED（既存Workspace自動保存・履歴・復元本人選択・現行権限／Handoff分離、PX-03の高水準接続）／PROVISIONAL（Projectビューからの一覧・検索／復元導線・技術・性能・版） | 2026-11-17 |
 | DEC-015 | [`builder` Roleの初期Nagi実行・切替・別会話継続・追加依頼分類](DEC-015-builder-role-review.md) | CONFIRMED（Role名／初期実行C／自動切替C／会話継続C／追加・別件依頼C）／PROVISIONAL（Runtime・Queue詳細） | 2026-11-05 |
 | DEC-016 | [`builder`のScope内自律実行・リスク別完了・追加指示の承認境界](DEC-016-builder-autonomy-risk-based-completion.md) | CONFIRMED（自律B／完了判定C／再試行C／追加指示分類Cと承認・Scope制限）／PROVISIONAL（実装詳細） | 2026-11-05 |
@@ -216,9 +216,9 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 | DEC-053 | [AI Task開始前のWayback復元可能性表示](DEC-053-ai-task-recovery-preview.md) | CONFIRMED（Task開始前に復元可能性を表示する高水準の方向）／PROVISIONAL（分類・UI・判定基準・実装・適用版） | 2026-11-15 |
 | DEC-055 | [Projectフォルダ中心の純正アプリ横断AI体験／PX-03 B＋将来C](DEC-055-project-folder-cross-app-context.md) | CONFIRMED（Project指定・Resource参照／横断Task・ProjectとWorkspace分離、PX-03統合作業ビューB＋将来文脈継続Cの高水準方針）／PROVISIONAL（画面／関連付け・一覧・検索／復元導線・技術・性能・版） | 2026-11-17 |
 | DEC-056 | [Smart Paste・意味付き転送／PX-12案内型B＋将来高度Workflow C](DEC-056-smart-paste-semantic-transfer.md) | CONFIRMED（従来の意味付き転送・通常GUI、PX-12の方式案内B＋将来Workflow Cの高水準体験）／PROVISIONAL（初期App組合せ・既定転送方式・UI／Preview・Transfer／fallback技術・性能・提供版） | 2026-11-17 |
-| DEC-057 | [学習・適応・継続によって成長するPersonal Agent OS](DEC-057-growing-personal-agent-os.md) | CONFIRMED（静かな初期表示・アバターは任意の補助表示、相棒の個性と部分固定・反対意見・感情表現・Memories・Insights・選択的復元・一人の相棒とPersona・任意のRoom、相棒の名前・性格形成・親しさの独立設定・外見と表示場所・共有経験の継続、中核コンセプト・個人適応・モデル非依存の継続・ユーザー主導・PX-10 B／将来C方向・通常Personaの手動／AI切替・曖昧時の共通Memoryへの限定・全Personaの本人専用Secretとその有効化・学習・露出・移動の境界）／PROVISIONAL（UI・状況判定・本人認証強度・技術・版／受入） | 2026-12-20 |
+| DEC-057 | [学習・適応・継続によって成長するPersonal Agent OS](DEC-057-growing-personal-agent-os.md) | CONFIRMED（モデル変更時の個性の比較・調整、静かな初期表示・アバターは任意の補助表示、相棒の個性と部分固定・反対意見・感情表現・Memories・Insights・選択的復元・一人の相棒とPersona・任意のRoom、相棒の名前・性格形成・親しさの独立設定・外見と表示場所・共有経験の継続、中核コンセプト・個人適応・モデル非依存の継続・ユーザー主導・PX-10 B／将来C方向・通常Personaの手動／AI切替・曖昧時の共通Memoryへの限定・全Personaの本人専用Secretとその有効化・学習・露出・移動の境界）／PROVISIONAL（UI・状況判定・本人認証強度・技術・版／受入） | 2026-12-20 |
 | DEC-058 | [習慣学習を主軸に、Teach Modeを任意の補助機能とする](DEC-058-habit-first-learning-and-optional-teach-mode.md) | CONFIRMED（Habit-first・Teach補助・既存の保存／実行承認維持）／PROVISIONAL（Teach UI・記録技術・実装版） | 2026-11-16 |
-| DEC-059 | [学習履歴を分かりやすく閲覧するMinagi Insights（仮称）](DEC-059-learning-history-insights.md) | CONFIRMED（成長と共同成果の振り返り・学習履歴・訂正権とPX-09のB管理方針／将来C方向との整合）／PROVISIONAL（UI・履歴Schema・C処理詳細・評価指標・適用版） | 2026-12-20 |
+| DEC-059 | [学習履歴を分かりやすく閲覧するMinagi Insights（仮称）](DEC-059-learning-history-insights.md) | CONFIRMED（Insightsでの記憶の点検、成長と共同成果の振り返り・学習履歴・訂正権とPX-09のB管理方針／将来C方向との整合）／PROVISIONAL（UI・履歴Schema・C処理詳細・評価指標・適用版） | 2026-12-20 |
 | DEC-060 | [応答速度を優先するIMEとAIを活用した学習](DEC-060-responsive-ime-ai-learning.md) | CONFIRMED（入力応答優先・許可されたAI学習・秘密入力除外と忘却・Cloud許可・AI不可時の通常IME・モデル非依存の継続性を目指す方針、独自変換エンジンの長期目標）／PROVISIONAL（方式・数値・版） | 2026-11-25 |
 | DEC-061 | [純正PDF Reader兼Editorと段階的な高度編集／PX-11品質優先方針への整合](DEC-061-first-party-pdf-reader-editor.md) | CONFIRMED（PDF純正採用・基本機能先行・AI非依存／公開API、PX-11高水準方針との整合）／PROVISIONAL（1.0搭載区分・最小機能・高度機能／形式・技術・性能・版） | 2026-11-17 |
 | DEC-062 | [純正ユーティリティ4分野採用とPX-11品質優先方針への整合](DEC-062-first-party-utilities.md) | CONFIRMED（4分野すべて採用・AI不要の軽量基本機能優先／PX-11高水準方針との整合、Nagi Media共通API・OSS優先評価・[6/12 Nagi Vision B案](DEC-062-first-party-utilities.md#2026-11-25--612-nagi-vision-b案)）／PROVISIONAL（アプリ分割・1.0搭載区分・最小機能・形式・個別モデル／技術・性能・版） | 2026-11-25 |
@@ -343,6 +343,7 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 
 | 日付 | 内容 |
 |---|---|
+| 2026-12-20 | [DEC-004](DEC-004-memory-learning-forgetting.md)に長期適応10項目、[DEC-013](DEC-013-lightweight-memory-engine-benchmark.md)に性能試験、[DEC-059](DEC-059-learning-history-insights.md)に記憶の点検、[DEC-057](DEC-057-growing-personal-agent-os.md)にモデル変更時の比較と調整を記録。 |
 | 2026-12-20 | [DEC-057](DEC-057-growing-personal-agent-os.md)で静かな初期体験を明確化。アバターは補助表示、Roomは任意とし、非表示でも相棒の個性や記憶、支援を維持する。 |
 | 2026-12-20 | [DEC-057](DEC-057-growing-personal-agent-os.md)にパートナー特別編8項目を追加。[DEC-059](DEC-059-learning-history-insights.md)で成長の振り返り、[DEC-105](DEC-105-user-environment-backup-and-wayback.md)で記憶を保つ個別復元を具体化。 |
 | 2026-12-20 | [DEC-057](DEC-057-growing-personal-agent-os.md)にパートナー体験の追加5項目を記録。[DEC-008](DEC-008-proactive-behavior.md)の積極性と親しさを分け、[DEC-099](DEC-099-installer-first-setup-linux-nagi-gui.md)に初対面での任意の命名を追記。 |
