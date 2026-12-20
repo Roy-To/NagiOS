@@ -896,6 +896,54 @@ mod tests {
     }
 
     #[test]
+    fn ram_budget_filters_automatic_routes_and_rejects_an_unfit_manual_pin() {
+        let registry = model_registry_with_defaults();
+        let standard = RoleId::new("standard").unwrap();
+        let capability = CapabilityId::new("text.generate").unwrap();
+        let granite = model_id("ibm.granite-4.2-3b");
+        let qwen = model_id("qwen.qwen3-4b");
+        let minimum_ram = registry
+            .get(&granite)
+            .unwrap()
+            .manifest
+            .resources
+            .minimum_ram_bytes;
+        let providers = available_providers();
+        let mut route = ModelRouteRequest {
+            route: RouteKind::Generative,
+            selection: selection(&capability, Some(&standard)),
+            provider_availability: &providers,
+            manual_override: None,
+            generative_fallback: None,
+        };
+        route.selection.preferred_model_id = Some(&granite);
+        route.selection.resources.available_ram_bytes = minimum_ram;
+
+        let ModelRouteResolution::Selected(plan) = registry.route(&route).unwrap() else {
+            panic!("the preferred model should fit at its minimum RAM");
+        };
+        assert_eq!(plan.selected.model_id, granite);
+
+        route.selection.resources.available_ram_bytes = minimum_ram - 1;
+        let ModelRouteResolution::Selected(plan) = registry.route(&route).unwrap() else {
+            panic!("the smaller compatible Standard model should fit");
+        };
+        assert_eq!(plan.selected.model_id, qwen);
+        assert!(plan
+            .fallbacks
+            .iter()
+            .all(|candidate| candidate.model_id != granite));
+
+        route.manual_override = Some(&granite);
+        assert_eq!(
+            registry.route(&route),
+            Err(RoutingError::ManualOverrideUnavailable(
+                ManualOverrideFailure::ResourceBudget
+            ))
+        );
+    }
+
+    #[test]
     fn an_unreported_provider_is_not_treated_as_available() {
         let registry = model_registry_with_defaults();
         let standard = RoleId::new("standard").unwrap();
