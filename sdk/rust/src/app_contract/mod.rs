@@ -5,6 +5,7 @@
 //! files and devices.
 
 mod capability;
+mod diagnostic;
 mod error;
 mod identity;
 mod intent;
@@ -17,6 +18,7 @@ mod state;
 pub use capability::{
     resolve_capabilities, CapabilityDecision, CapabilityRequest, CapabilityResolver,
 };
+pub use diagnostic::ManifestDiagnostic;
 pub use error::{AppError, ErrorCode, ErrorEnvelope};
 pub use identity::{
     is_valid_app_identifier, is_valid_app_version, AppIdentity, AppOrigin, CorrelationId,

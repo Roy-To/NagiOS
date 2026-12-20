@@ -609,15 +609,11 @@ where
         if snapshot.records().iter().any(|existing| existing.id == id) {
             return Err(NotificationError::DuplicateNotificationId);
         }
-        let now_expired = snapshot
-            .records()
-            .iter()
-            .filter(|existing| existing.expired_at(now))
-            .count();
-        snapshot
-            .records_mut()
-            .retain(|existing| !existing.expired_at(now));
-        snapshot.records_mut().push(record);
+        let records = snapshot.records_mut();
+        let before_expiry = records.len();
+        records.retain(|existing| !existing.expired_at(now));
+        let now_expired = before_expiry - records.len();
+        records.push(record);
         let mut evicted = Vec::new();
         if !self.make_room(&profile, &mut snapshot, &mut evicted)? {
             self.emit(
@@ -866,15 +862,14 @@ where
         let mut snapshot = self.load_snapshot(&profile)?;
         let now = self.clock.now();
         let mut expired = Vec::new();
-        let mut retained = Vec::with_capacity(snapshot.records().len());
-        for record in snapshot.records_mut().drain(..) {
-            if record.expired_at(now) && expired.len() < MAX_CLEANUP_BATCH {
+        snapshot.records_mut().retain(|record| {
+            if expired.len() < MAX_CLEANUP_BATCH && record.expired_at(now) {
                 expired.push(record.id);
+                false
             } else {
-                retained.push(record);
+                true
             }
-        }
-        *snapshot.records_mut() = retained;
+        });
         if !expired.is_empty() {
             self.commit_next(&profile, snapshot)?;
             self.emit(
