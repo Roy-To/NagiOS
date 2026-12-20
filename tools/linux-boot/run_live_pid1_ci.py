@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a fixed live-test manifest in an isolated TCG guest, fail closed.
+"""Run a fixed live-test manifest in an isolated QEMU guest, fail closed.
 
 Inputs are supplied artifacts, never generated substitutes. --manifest is a JSON
 array of exactly 34 unique Rust test names; --exact-test selects one. The prebuilt
@@ -205,6 +205,7 @@ def main() -> int:
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--manifest", type=Path)
     selection.add_argument("--exact-test")
+    parser.add_argument("--accel", choices=("tcg", "kvm"), default="tcg")
     parser.add_argument("--timeout-seconds", type=int, default=600)
     args = parser.parse_args()
     output: Path | None = None
@@ -242,9 +243,10 @@ def main() -> int:
         write_new(output / "initramfs.cpio", cpio)
         write_new(output / "manifest.json", json.dumps(names, indent=2).encode() + b"\n")
         helper = Path(__file__).resolve().with_name("run_qemu_child.py")
+        cpu = "host" if args.accel == "kvm" else "max"
         command = [sys.executable, str(helper), "--timeout-seconds", str(args.timeout_seconds),
                    "--qmp-socket", str(qmp), "--qemu-log", str(output / "serial.log"),
-                   "--", qemu, "-machine", "q35", "-accel", "tcg", "-cpu", "max", "-m", "2048",
+                   "--", qemu, "-machine", "q35", "-accel", args.accel, "-cpu", cpu, "-m", "2048",
                    "-smp", "4", "-nodefaults", "-no-user-config", "-display", "none",
                    "-monitor", "none", "-serial", "stdio", "-nic", "none", "-no-reboot",
                    "-kernel", str(output / "kernel.bzImage"),
@@ -264,7 +266,8 @@ def main() -> int:
         validate_serial(read_regular(output / "serial.log", 32 * 1024 * 1024)
                         .decode("utf-8", errors="strict"), names)
         write_new(output / "result.json", json.dumps(
-            {"passed": True, "tests": names, "count": len(names), "qemu": records[0]},
+            {"passed": True, "tests": names, "count": len(names),
+             "accelerator": args.accel, "qemu": records[0]},
             indent=2).encode() + b"\n")
         print(f"LIVE_PID1_CI_HOST PASS {len(names)}")
         return 0

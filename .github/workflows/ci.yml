@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   change-scope:
     runs-on: ubuntu-24.04
@@ -82,9 +86,6 @@ jobs:
   ubuntu-host:
     needs: change-scope
     if: needs.change-scope.outputs.docs_only != 'true'
-    concurrency:
-      group: nagi-ci-ubuntu-host-${{ github.ref }}
-      cancel-in-progress: true
     timeout-minutes: 30
     runs-on: ubuntu-24.04
     steps:
@@ -92,13 +93,15 @@ jobs:
       - name: Install supported host dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y clang clang-19 lld lld-19 qemu-system-x86 ovmf cmake meson ninja-build python3
+          sudo apt-get install --no-install-recommends -y acl clang clang-19 lld lld-19 qemu-system-x86 ovmf cmake meson ninja-build python3
           sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-19 190
           sudo update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-19 190
           sudo update-alternatives --install /usr/bin/lld lld /usr/bin/lld-19 190
       - name: Install pinned Rust toolchain
         run: |
           rustup toolchain install nightly-2025-08-01 --profile minimal --component rustfmt --component clippy --component rust-src
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
       - name: Bootstrap pinned host fonts and source metadata
         run: cargo run --locked --manifest-path tools/nagi-bootstrap/Cargo.toml -p nagi-bootstrap -- fetch
       - name: Format
@@ -117,7 +120,12 @@ jobs:
           python3 -m unittest discover -s tools/linux-boot -p 'test_live_serial.py' -v
           python3 -m unittest discover -s tools/linux-boot -p 'test_run_dev_image.py' -v
           python3 -m unittest discover -s tools/linux-boot -p 'test_calendar_l10_acceptance.py' -v
-          python3 -m unittest discover -s tools/linux-boot -p 'test_task24_rfb_automatic.py' -v
+      - name: Task24 headless acceptance harness tests
+        shell: bash
+        run: |
+          mkdir -p out/logs
+          python3 -B -m unittest discover -s tools/linux-boot -p 'test_task24_*.py' -v \
+            2>&1 | tee out/logs/task24-harness.log
       - name: Lint host-compatible workspace
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Build host-compatible workspace
@@ -154,9 +162,22 @@ jobs:
           cargo fmt --manifest-path user/nagi-notes/Cargo.toml -- --check
           cargo test --manifest-path user/nagi-notes/Cargo.toml --locked
       - name: Required Linux PID1 lifecycle tests in diskless QEMU
+        shell: bash
         run: |
           mkdir -p out/logs/linux-pid1-inputs
           inputs=out/logs/linux-pid1-inputs
+          accel=tcg
+          if [[ -c /dev/kvm ]] && sudo setfacl -m "u:$(id -un):rw" /dev/kvm; then
+            if printf '%s\n' '{"execute":"qmp_capabilities"}' '{"execute":"quit"}' |
+              timeout 10s qemu-system-x86_64 -machine q35 -accel kvm -cpu host -smp 4 \
+                -m 2048 -S -nodefaults -display none -serial none -monitor none -qmp stdio \
+                > "$inputs/kvm.log" 2>&1; then
+              accel=kvm
+            else
+              cat "$inputs/kvm.log"
+            fi
+          fi
+          echo "PID1 QEMU accelerator: $accel"
           rustup target add --toolchain nightly-2025-08-01 x86_64-unknown-linux-musl
           sysroot=$(rustc +nightly-2025-08-01 --print sysroot)
           rust_lld="$sysroot/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
@@ -169,7 +190,7 @@ jobs:
           # tests with sudo or change runner namespace/security settings.
           runner_kernel="/boot/vmlinuz-$(uname -r)"
           sudo cat "$runner_kernel" > "$inputs/kernel"
-          python3 -B tools/linux-boot/run_live_pid1_ci.py --kernel "$inputs/kernel" --test-elf "$test_elf" --init-elf "$inputs/init" --manifest tools/linux-boot/live_pid1_ci_tests.json --output-dir out/logs/linux-pid1-live --timeout-seconds 240
+          python3 -B tools/linux-boot/run_live_pid1_ci.py --kernel "$inputs/kernel" --test-elf "$test_elf" --init-elf "$inputs/init" --accel "$accel" --manifest tools/linux-boot/live_pid1_ci_tests.json --output-dir out/logs/linux-pid1-live --timeout-seconds 240
           RUSTFLAGS='--cfg linux_dev_ws10' cargo +nightly-2025-08-01 test \
             --manifest-path user/nagi-init-linux-tests/Cargo.toml \
             --locked --features m10-desktop --bin nagi-init --target x86_64-unknown-linux-musl \
@@ -178,7 +199,7 @@ jobs:
           ws10_test='linux_init::linux_init_c3_system_service_owner::tests::ws10_stop_reaps_the_exact_owned_identity_child'
           python3 -B tools/linux-boot/run_live_pid1_ci.py \
             --kernel "$inputs/kernel" --test-elf "$ws10_elf" --init-elf "$inputs/init" \
-            --exact-test "$ws10_test" --output-dir out/logs/linux-pid1-ws10 --timeout-seconds 120
+            --accel "$accel" --exact-test "$ws10_test" --output-dir out/logs/linux-pid1-ws10 --timeout-seconds 120
       - name: Compile release Files C1 consumer and retain the debug-only guard
         run: |
           export RUSTFLAGS='--cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer --cfg linux_dev_ws10 --cfg linux_dev_notes_performance --cfg linux_dev_system_mount --cfg linux_task24_desktop_shell --cfg linux_task24_settings --cfg linux_task24_calendar_app'
@@ -506,6 +527,8 @@ jobs:
           path: |
             out/test-results/
             out/logs/acceptance/
+            out/logs/task24-harness.log
+            out/logs/linux-pid1-inputs/kvm.log
             out/logs/linux-pid1-live/serial.log
             out/logs/linux-pid1-live/supervisor.log
             out/logs/linux-pid1-live/result.json
@@ -515,6 +538,7 @@ jobs:
             out/logs/linux-pid1-ws10/result.json
             out/logs/linux-pid1-ws10/failure.json
           if-no-files-found: ignore
+          retention-days: 7
       - name: Verify development workstream state
         run: ./nagi dev verify
       - name: Test Albert browser state and input adapters
@@ -534,6 +558,8 @@ jobs:
         run: |
           rustup toolchain install nightly-2025-08-01 --profile minimal
           rustup target add --toolchain nightly-2025-08-01 x86_64-unknown-linux-musl
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
       - name: Run release Identity listener and C3 boot receipt regressions
         shell: bash
         env:
@@ -641,12 +667,10 @@ jobs:
           name: task24-release-elf-receipt-${{ github.run_attempt }}
           path: out/logs/task24-release-elf/build-receipt.json
           if-no-files-found: error
+          retention-days: 7
   windows-launcher:
     needs: change-scope
     if: needs.change-scope.outputs.docs_only != 'true'
-    concurrency:
-      group: nagi-ci-windows-launcher-${{ github.ref }}
-      cancel-in-progress: true
     timeout-minutes: 30
     runs-on: windows-2022
     steps:
@@ -656,6 +680,8 @@ jobs:
         run: |
           rustup toolchain install nightly-2025-08-01 --profile minimal --component rustfmt --component clippy --component rust-src
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
       - name: Bootstrap pinned host fonts and source metadata
         shell: pwsh
         run: |
@@ -734,3 +760,4 @@ jobs:
             out/test-results/
             out/logs/acceptance/
           if-no-files-found: ignore
+          retention-days: 7
