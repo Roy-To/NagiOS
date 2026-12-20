@@ -269,6 +269,7 @@ def main() -> int:
             {"passed": True, "tests": names, "count": len(names),
              "accelerator": args.accel, "qemu": records[0]},
             indent=2).encode() + b"\n")
+        print(f"PID1 QEMU ({args.accel}, {len(names)} tests): {records[0]['elapsed_seconds']} s")
         print(f"LIVE_PID1_CI_HOST PASS {len(names)}")
         return 0
     except (OSError, ValueError, RepackError, boot_acceptance.AcceptanceError) as error:

@@ -93,7 +93,7 @@ jobs:
       - name: Install supported host dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y acl clang clang-19 lld lld-19 qemu-system-x86 ovmf cmake meson ninja-build python3
+          sudo apt-get install --no-install-recommends -y acl clang clang-19 lld lld-19 lsof qemu-system-x86 ovmf cmake meson ninja-build python3
           sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-19 190
           sudo update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-19 190
           sudo update-alternatives --install /usr/bin/lld lld /usr/bin/lld-19 190
