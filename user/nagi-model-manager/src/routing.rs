@@ -606,6 +606,46 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_provider_invalidates_its_manual_route_and_preserves_alternatives() {
+        let registry = model_registry_with_defaults();
+        let capability = CapabilityId::new("text.generate").unwrap();
+        let standard = RoleId::new("standard").unwrap();
+        let mut providers = available_providers();
+        let removed = ProviderId::new("ibm").unwrap();
+        let other = ProviderId::new("alibaba").unwrap();
+        let model = model_id("ibm.granite-4.2-3b");
+
+        assert!(providers.remove(&removed));
+        assert!(!providers.remove(&removed));
+        assert_eq!(providers.health(&removed), None);
+        assert_eq!(providers.health(&other), Some(ProviderHealth::Available));
+
+        let mut route = ModelRouteRequest {
+            route: RouteKind::Generative,
+            selection: selection(&capability, Some(&standard)),
+            provider_availability: &providers,
+            manual_override: Some(&model),
+            generative_fallback: None,
+        };
+        assert_eq!(
+            registry.route(&route),
+            Err(RoutingError::ManualOverrideUnavailable(
+                ManualOverrideFailure::ProviderStateUnknown
+            ))
+        );
+        route.manual_override = None;
+        route.selection.preferred_model_id = Some(&model);
+        let ModelRouteResolution::Selected(plan) = registry.route(&route).unwrap() else {
+            panic!("another Standard provider is still available");
+        };
+        assert_eq!(plan.selected.provider_id, other);
+        assert!(plan
+            .fallbacks
+            .iter()
+            .all(|item| item.provider_id != removed));
+    }
+
+    #[test]
     fn manual_override_is_validated_and_never_silently_replaced() {
         let registry = model_registry_with_defaults();
         let standard = RoleId::new("standard").unwrap();
@@ -658,6 +698,51 @@ mod tests {
                 ManualOverrideFailure::RoleMismatch
             ))
         );
+    }
+
+    #[test]
+    fn degraded_preferred_provider_stays_usable_and_regains_priority_on_recovery() {
+        let registry = model_registry_with_defaults();
+        let mut providers = available_providers();
+        let standard = RoleId::new("standard").unwrap();
+        let capability = CapabilityId::new("text.generate").unwrap();
+        let granite = model_id("ibm.granite-4.2-3b");
+        let ibm = ProviderId::new("ibm").unwrap();
+        let mut preferred = selection(&capability, Some(&standard));
+        preferred.preferred_model_id = Some(&granite);
+        let route = |availability: &ProviderAvailabilityRegistry, manual_override| {
+            let request = ModelRouteRequest {
+                route: RouteKind::Generative,
+                selection: preferred.clone(),
+                provider_availability: availability,
+                manual_override,
+                generative_fallback: None,
+            };
+            let ModelRouteResolution::Selected(plan) = registry.route(&request).unwrap() else {
+                panic!("a degraded provider remains usable");
+            };
+            plan
+        };
+
+        let original = route(&providers, None);
+        assert_eq!(original.selected.model_id, granite);
+        assert_eq!(original.selected.provider_id, ibm);
+        assert_eq!(original.selected.health, ProviderHealth::Available);
+        let mut degraded = original.selected.clone();
+        degraded.health = ProviderHealth::Degraded;
+        providers.set(ibm.clone(), ProviderHealth::Degraded);
+        let automatic = route(&providers, None);
+        assert_eq!(automatic.selected.model_id, model_id("qwen.qwen3-4b"));
+        assert_eq!(automatic.selected.health, ProviderHealth::Available);
+        assert_eq!(original.fallbacks, [automatic.selected]);
+        assert_eq!(automatic.fallbacks, core::slice::from_ref(&degraded));
+
+        let manual = route(&providers, Some(&granite));
+        assert_eq!(manual.selected, degraded);
+        assert!(manual.fallbacks.is_empty());
+
+        providers.set(ibm, ProviderHealth::Available);
+        assert_eq!(route(&providers, None), original);
     }
 
     #[test]
