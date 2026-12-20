@@ -21,21 +21,17 @@ product signatures in v0.1.0 or v0.1.1.
 
 ## GitHub build provenance
 
-For each asset that the release notes identify as attested, use an authenticated
-GitHub CLI to verify the file you downloaded. Replace `<file>` with its path.
+For each attested asset, use an authenticated GitHub CLI. Obtain the full
+40-character commit SHA from the reviewed release record. Compare it with the
+`Release source commit` recorded in the official Release notes. Supply both the
+release tag and that SHA on every verification. Run the command for both
+`kernel.bzImage` and `linux-6.18.65.config`.
 
 ```text
-gh attestation verify <file> --repo Roy-To/NagiOS
-```
-
-For kernel assets, require the release build workflow and the release tag.
-Replace `<release-tag>` with the tag shown on the Release page. Run the same
-check for `linux-6.18.65.config`.
-
-```text
-gh attestation verify kernel.bzImage --repo Roy-To/NagiOS \
+gh attestation verify <file> --repo Roy-To/NagiOS \
   --signer-workflow Roy-To/NagiOS/.github/workflows/release-kernel-provenance.yml \
-  --source-ref refs/tags/<release-tag>
+  --source-ref refs/tags/<release-tag> \
+  --source-digest <reviewed-full-commit-sha>
 ```
 
 This check binds the file digest to a GitHub Actions build. Use the Ed25519
@@ -56,28 +52,46 @@ Ed25519 で System メタデータ、Data 選択情報、サービスカタロ�
 
 Release ノートに attestation 対象として記載されたファイルは、
 [上の GitHub CLI コマンド](#github-build-provenance)で検証します。
-カーネルと config は workflow と配布タグも指定してください。これはファイルの
-ダイジェストと Actions ビルドを結ぶ確認です。製品の署名済み起動素材には
+カーネルと config の検証には毎回、workflow、配布タグ、審査済みの完全な40桁の
+コミット SHA を指定します。審査記録の SHA と Release ノートの
+`Release source commit` を照合してください。製品の署名済み起動素材には
 Ed25519 の確認も行ってください。v0.1.0 と v0.1.1 はチェックサムと製品署名を
 確認してください。来歴証明は今後のタグから適用します。
 
-## Maintainer gate for the first attested release
+## Maintainer gate for every attested release
 
-This gate is pending until the first release that uses the workflow.
+1. Confirm that the active GitHub tag ruleset restricts updates and deletions
+   for `v*`. Record the reviewed full commit SHA before creating the new tag
+   on the reviewed release commit containing the workflow.
+2. Confirm the tag, commit, and successful build and attest jobs in Actions.
+   Use the exact kernel and config from the build job and the matching modules
+   and build records for assembly on the owner's machine. If the kernel
+   or modules differ from those used in acceptance, rerun the affected release
+   acceptance checks on the final boot inputs.
+3. Check `SHA256SUMS` and the existing Ed25519 boot-material verification.
+   Upload the resulting files to a draft Release. Put this line in the draft
+   notes, replacing the placeholder with the independently reviewed SHA.
 
-1. Create a new version tag on the reviewed release commit containing the
-   workflow. Confirm the tag, commit, and successful release job in Actions.
-2. Download both artifacts from the same job attempt. Use the two attested
-   files as-is and use the matching modules and build records for local
-   assembly. Keep the product signing key on the owner's machine. If the
-   kernel or modules differ from those used in acceptance, rerun the affected
-   release acceptance checks on the final boot inputs.
-3. Upload the final package to the new draft Release. Download both kernel
-   assets from that draft. Verify each against the workflow and source tag
-   above. Add `--source-digest` with the reviewed release commit SHA and
-   confirm both file digests match the staged files and the Release API. A missing
-   or failed attestation blocks publication.
-4. Recheck `SHA256SUMS` and the existing Ed25519 boot-material verification
-   for the final package. Record the Actions run and attempt, verified tag
-   and commit, and verified asset digests. List the two attested files in the
-   Release notes before publication.
+   ```text
+   Release source commit: `<reviewed-full-commit-sha>`
+   ```
+
+4. Record the build run and attempt in the release record. At publication,
+   run the following as the authorized maintainer with Python 3 and an
+   authenticated GitHub CLI that can read the draft. Set `RELEASE_TAG` to the
+   new release tag, `REVIEWED_SHA` to the independently reviewed full commit
+   SHA, and `STAGED_DIR` to the directory of reviewed assets. Keep the draft
+   and its attachments fixed while the command runs.
+
+   ```sh
+   python3 tools/nagi-release/verify_draft_provenance.py \
+     "$RELEASE_TAG" "$REVIEWED_SHA" "$STAGED_DIR" &&
+     gh release edit "$RELEASE_TAG" --repo Roy-To/NagiOS --verify-tag --draft=false
+   ```
+
+   The check compares every draft asset's downloaded bytes and Release API
+   SHA-256 with the reviewed staged file. For the kernel and config it also
+   verifies the attestation's workflow, tag, and full source SHA. A missing
+   proof or any mismatch stops the publication command. Save the successful
+   verifier output with the release record. After any edit to the draft or
+   its attachments, run the entire check again before publishing.
