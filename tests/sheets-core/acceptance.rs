@@ -311,26 +311,43 @@ fn quoted_names_require_a_sheet_reference_and_rejection_is_atomic() {
 }
 
 #[test]
-fn snapshot_rejects_a_legacy_unqualified_quoted_name() {
+fn snapshot_restores_legacy_quoted_names_without_accepting_new_ones() {
     let (mut book, sheet, _) = fixture();
-    let output = key(sheet, "B1");
     book.set_value(key(sheet, "A1"), CellValue::Number(7.))
         .unwrap();
-    book.set_formula(output, "=A1").unwrap();
+    book.set_formula(key(sheet, "B1"), "=A1").unwrap();
+    book.set_formula(key(sheet, "C1"), "=SUM(1,2)").unwrap();
 
     let mut snapshot = book.snapshot();
-    let restored = Workbook::load(snapshot.clone()).unwrap();
-    assert_eq!(restored.get_cell(output).unwrap(), &CellValue::Number(7.));
-
-    let SnapshotInput::Formula(formula) = &mut snapshot.sheets[0].cells[1].1 else {
-        panic!("expected the saved B1 formula");
-    };
-    assert_eq!(formula.source, "=A1");
-    formula.source = "='A1'".into();
-    assert!(matches!(
-        Workbook::load(snapshot),
-        Err(CellError::InvalidSyntax)
-    ));
+    for (address, input) in &mut snapshot.sheets[0].cells {
+        if let SnapshotInput::Formula(formula) = input {
+            formula.source = if *address == key(sheet, "B1").address {
+                "='A1'".into()
+            } else {
+                "='SUM'(1,2)".into()
+            };
+        }
+    }
+    let mut restored = Workbook::load(snapshot).unwrap();
+    for (address, formula, expected) in [("B1", "='A1'", 7.), ("C1", "='SUM'(1,2)", 3.)] {
+        assert_eq!(
+            value(&restored, sheet, address),
+            CellValue::Number(expected)
+        );
+        assert_eq!(
+            restored.set_formula(key(sheet, address), formula),
+            Err(CellError::InvalidSyntax)
+        );
+        assert_eq!(
+            value(&restored, sheet, address),
+            CellValue::Number(expected)
+        );
+    }
+    let mut restored = Workbook::load(restored.snapshot()).unwrap();
+    restored
+        .set_value(key(sheet, "A1"), CellValue::Number(9.))
+        .unwrap();
+    assert_eq!(value(&restored, sheet, "B1"), CellValue::Number(9.));
 }
 
 #[test]
