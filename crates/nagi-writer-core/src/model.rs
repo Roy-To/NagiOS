@@ -1,5 +1,5 @@
 use crate::{Actor, ObjectId, RevisionId};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Temporary document-role adapter over canonical ObjectId, matching Notes'
 /// logical identity. A future platform DocumentId migration preserves the u64.
@@ -365,28 +365,26 @@ impl Document {
             .collect()
     }
     pub fn effective_style(&self, name: &str) -> Result<Formatting, Error> {
-        let mut chain = vec![];
-        let mut next = Some(name);
-        let mut seen = BTreeSet::new();
-        while let Some(n) = next {
-            if !seen.insert(n) {
+        let mut style = self.styles.get(name).ok_or(Error::InvalidStyle)?;
+        let mut result = style.formatting.clone();
+        let mut checkpoint = name;
+        let mut depth = 0usize;
+        // Check the entire ancestry even when every field is already set.
+        while let Some(parent) = style.parent.as_deref() {
+            // Brent's cycle detection: compare with one fixed ancestor for
+            // progressively longer spans (1, 1, 2, 4, ...), without a set.
+            if parent == checkpoint {
                 return Err(Error::StyleCycle);
             }
-            let s = self.styles.get(n).ok_or(Error::InvalidStyle)?;
-            chain.push(&s.formatting);
-            next = s.parent.as_deref();
-        }
-        let mut result = Formatting::default();
-        for f in chain.into_iter().rev() {
-            if f.bold.is_some() {
-                result.bold = f.bold;
+            depth += 1;
+            if depth.is_power_of_two() {
+                checkpoint = parent;
             }
-            if f.italic.is_some() {
-                result.italic = f.italic;
-            }
-            if f.size_points.is_some() {
-                result.size_points = f.size_points;
-            }
+            style = self.styles.get(parent).ok_or(Error::InvalidStyle)?;
+            // The closest explicit setting wins, including Some(false).
+            result.bold = result.bold.or(style.formatting.bold);
+            result.italic = result.italic.or(style.formatting.italic);
+            result.size_points = result.size_points.or(style.formatting.size_points);
         }
         Ok(result)
     }
@@ -409,7 +407,13 @@ impl Document {
         for id in &self.issued_ids {
             valid_id(ObjectId(*id))?;
         }
-        let mut ids = BTreeSet::new();
+        // Reserve for live IDs, not for deleted objects in issued_ids.
+        let live = 1
+            + self.sections.len()
+            + self.sections.iter().map(|s| s.blocks.len()).sum::<usize>()
+            + self.comments.len()
+            + self.tracked_changes.len();
+        let mut ids = HashSet::with_capacity(live.min(self.issued_ids.len()));
         let mut bytes = self
             .metadata
             .title
@@ -426,11 +430,24 @@ impl Document {
             Ok(())
         };
         check(self.id.0)?;
+        let mut visited_from = BTreeMap::new();
         for (name, style) in &self.styles {
             if name.is_empty() || style.formatting.size_points == Some(0) {
                 return Err(Error::InvalidStyle);
             }
-            self.effective_style(name)?;
+            // A parent seen on this walk forms a cycle. A previous walk
+            // already checked the entire chain from that parent onward.
+            let mut parent = style.parent.as_deref();
+            while let Some(key) = parent {
+                if let Some(start) = visited_from.insert(key, name) {
+                    if start == name {
+                        return Err(Error::StyleCycle);
+                    }
+                    break;
+                }
+                let ancestor = self.styles.get(key).ok_or(Error::InvalidStyle)?;
+                parent = ancestor.parent.as_deref();
+            }
             bytes = bytes
                 .saturating_add(name.len())
                 .saturating_add(style.parent.as_ref().map_or(0, String::len));
@@ -440,7 +457,11 @@ impl Document {
             bytes = bytes.saturating_add(s.title.len());
             for b in &s.blocks {
                 check(b.id)?;
-                self.effective_style(&b.style)?;
+                // Every definition and its parent chain were checked above.
+                // Blocks only need to reference a known style.
+                if !self.styles.contains_key(&b.style) {
+                    return Err(Error::InvalidStyle);
+                }
                 bytes = bytes.saturating_add(b.style.len());
                 match &b.kind {
                     BlockKind::Heading { level, .. } if !(1..=6).contains(level) => {
