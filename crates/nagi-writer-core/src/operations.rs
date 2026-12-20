@@ -194,6 +194,15 @@ impl Engine {
         operations: &[Operation],
         provenance: &Provenance,
     ) -> Result<Revision, Error> {
+        self.preview_inner(expected, operations, provenance, true)
+    }
+    fn preview_inner(
+        &self,
+        expected: RevisionId,
+        operations: &[Operation],
+        provenance: &Provenance,
+        record_changes: bool,
+    ) -> Result<Revision, Error> {
         let current = self.document();
         if expected != current.revision {
             return Err(Error::Conflict {
@@ -221,25 +230,76 @@ impl Engine {
         validate_payload_budget(operations, self.limits)?;
         let next = RevisionId(expected.0.checked_add(1).ok_or(Error::LimitExceeded)?);
         valid_revision(next)?;
+        // Suggest owns a separate batch. Validate its shape before inspecting
+        // payloads so nested reviews never reach the trial or snapshot clone.
+        if let [Operation::Suggest { operations, .. }] = operations {
+            if operations.is_empty()
+                || operations.len() > self.limits.max_operations
+                || operations.iter().any(|o| !o.is_content())
+            {
+                return Err(Error::InvalidReview);
+            }
+            validate_payload_budget(operations, self.limits)?;
+        }
+
+        // A decision is always the only top-level operation. Resolve it on the
+        // immutable snapshot before copying the document. Accepted edits can
+        // borrow their original operations and provenance from that snapshot.
+        let (edits, source, decision) = match operations {
+            [op @ (Operation::Accept { change } | Operation::Reject { change })] => {
+                let (index, proposal) = self.pending_review(*change)?;
+                if matches!(op, Operation::Accept { .. }) {
+                    if proposal.base != current.revision {
+                        return Err(Error::Conflict {
+                            expected: proposal.base,
+                            actual: current.revision,
+                        });
+                    }
+                    (
+                        proposal.operations.as_slice(),
+                        &proposal.provenance,
+                        Some((index, ReviewStatus::Accepted, op)),
+                    )
+                } else {
+                    (
+                        &[][..],
+                        provenance,
+                        Some((index, ReviewStatus::Rejected, op)),
+                    )
+                }
+            }
+            _ => (operations, provenance, None),
+        };
         let mut document = current.clone();
-        let mut changes = vec![];
-        for op in operations {
+        document.revision = next;
+        let mut changes = record_changes.then(Vec::new);
+        for op in edits {
             apply(
                 &mut document,
                 op,
-                provenance,
+                source,
                 next,
                 self.limits,
-                &mut changes,
+                changes.as_mut(),
             )?;
-            // Accept checks the original revision in apply. A new suggestion
-            // is based on the candidate revision when we validate it.
-            document.revision = next;
             document.validate(self.limits)?;
+        }
+        if let Some((index, status, op)) = decision {
+            // Content edits cannot reorder proposals. Changing the status
+            // alone consumes no document budget and introduces no new IDs.
+            let proposal = &mut document.tracked_changes[index];
+            proposal.status = status;
+            if let Some(changes) = changes.as_mut() {
+                changes.push(Change {
+                    kind: ChangeKind::Review,
+                    object: Some(proposal.id),
+                    operation: op.clone(),
+                });
+            }
         }
         Ok(Revision {
             document,
-            changes: Some(ChangeSet {
+            changes: changes.map(|changes| ChangeSet {
                 document: current.id,
                 from: expected,
                 to: next,
@@ -358,17 +418,26 @@ impl Engine {
             .as_ref()
             .expect("edit changes")
     }
-    pub fn preview_suggestion(&self, change: ObjectId) -> Result<Document, Error> {
-        let t = self
+    fn pending_review(&self, change: ObjectId) -> Result<(usize, &TrackedChange), Error> {
+        let (index, t) = self
             .document()
             .tracked_changes
             .iter()
-            .find(|t| t.id == change)
+            .enumerate()
+            .find(|(_, t)| t.id == change)
             .ok_or(Error::MissingObject(change))?;
         if t.status != ReviewStatus::Pending {
             return Err(Error::InvalidReview);
         }
-        Ok(self.preview(t.base, &t.operations, &t.provenance)?.document)
+        Ok((index, t))
+    }
+    pub fn preview_suggestion(&self, change: ObjectId) -> Result<Document, Error> {
+        let (_, t) = self.pending_review(change)?;
+        // Only the candidate document escapes. Avoid cloning the full proposal
+        // into a second, immediately discarded change set.
+        Ok(self
+            .preview_inner(t.base, &t.operations, &t.provenance, false)?
+            .document)
     }
 }
 fn position(document: &Document, id: ObjectId) -> Result<(usize, usize), Error> {
@@ -398,9 +467,13 @@ fn apply(
     provenance: &Provenance,
     next: RevisionId,
     limits: Limits,
-    changes: &mut Vec<Change>,
+    changes: Option<&mut Vec<Change>>,
 ) -> Result<(), Error> {
-    if op.payload_bytes() > limits.max_bytes || changes.len() >= limits.max_operations {
+    if op.payload_bytes() > limits.max_bytes
+        || changes
+            .as_ref()
+            .is_some_and(|c| c.len() >= limits.max_operations)
+    {
         return Err(Error::LimitExceeded);
     }
     let (kind, object) = match op {
@@ -559,25 +632,10 @@ fn apply(
             (ChangeKind::Comment, Some(*comment))
         }
         Operation::Suggest { id, operations } => {
-            if operations.is_empty()
-                || operations.len() > limits.max_operations
-                || operations.iter().any(|o| !o.is_content())
-            {
-                return Err(Error::InvalidReview);
-            }
-            validate_payload_budget(operations, limits)?;
             let mut trial = document.clone();
             trial.issue(*id)?;
-            let mut trial_changes = vec![];
             for operation in operations {
-                apply(
-                    &mut trial,
-                    operation,
-                    provenance,
-                    next,
-                    limits,
-                    &mut trial_changes,
-                )?;
+                apply(&mut trial, operation, provenance, next, limits, None)?;
                 trial.validate(limits)?;
             }
             document.issue(*id)?;
@@ -590,39 +648,15 @@ fn apply(
             });
             (ChangeKind::Review, Some(*id))
         }
-        Operation::Accept { change } | Operation::Reject { change } => {
-            let index = document
-                .tracked_changes
-                .iter()
-                .position(|t| t.id == *change)
-                .ok_or(Error::MissingObject(*change))?;
-            let t = document.tracked_changes[index].clone();
-            if t.status != ReviewStatus::Pending {
-                return Err(Error::InvalidReview);
-            }
-            if matches!(op, Operation::Accept { .. }) {
-                if t.base != document.revision {
-                    return Err(Error::Conflict {
-                        expected: t.base,
-                        actual: document.revision,
-                    });
-                }
-                for operation in &t.operations {
-                    apply(document, operation, &t.provenance, next, limits, changes)?;
-                    document.validate(limits)?;
-                }
-                document.tracked_changes[index].status = ReviewStatus::Accepted;
-            } else {
-                document.tracked_changes[index].status = ReviewStatus::Rejected;
-            }
-            (ChangeKind::Review, Some(*change))
-        }
+        Operation::Accept { .. } | Operation::Reject { .. } => return Err(Error::InvalidReview),
     };
-    changes.push(Change {
-        kind,
-        object,
-        operation: op.clone(),
-    });
+    if let Some(changes) = changes {
+        changes.push(Change {
+            kind,
+            object,
+            operation: op.clone(),
+        });
+    }
     Ok(())
 }
 
