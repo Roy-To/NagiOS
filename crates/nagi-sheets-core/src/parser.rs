@@ -369,14 +369,13 @@ impl Parser {
                 }
                 Ok(i)
             }
-            Token::Word(s) | Token::Quoted(s) => {
-                if self.symbol('!') {
-                    let Token::Word(address) = self.take() else {
-                        return Err(CellError::InvalidReference);
-                    };
-                    let r = Reference::parse(Some(s), &address)?;
-                    return self.reference(r);
-                }
+            Token::Word(sheet) | Token::Quoted(sheet) if self.symbol('!') => {
+                let Token::Word(address) = self.take() else {
+                    return Err(CellError::InvalidReference);
+                };
+                self.reference(Reference::parse(Some(sheet), &address)?)
+            }
+            Token::Word(s) => {
                 if self.symbol('(') {
                     let f = FunctionId::resolve(&s)?;
                     let mut args = Vec::new();
