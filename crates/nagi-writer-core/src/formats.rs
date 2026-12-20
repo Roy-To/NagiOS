@@ -76,18 +76,27 @@ fn contains_unescaped(line: &str, markers: &str) -> bool {
     }
     false
 }
-fn unsupported(line: &str) -> bool {
-    // Subset is block-only; inline styling/links, HTML, images, tables,
-    // indented/nested blocks, setext headings and thematic breaks are literal.
+fn has_inline_markup(line: &str) -> bool {
     contains_unescaped(line, "[]<>|*_`")
-        || line.starts_with(' ')
+}
+fn ends_with_unescaped_backslash(line: &str) -> bool {
+    line.bytes().rev().take_while(|byte| *byte == b'\\').count() % 2 == 1
+}
+fn unsupported_layout(line: &str) -> bool {
+    line.starts_with(' ')
         || line.starts_with('\t')
         || matches!(line, "---" | "===" | "***")
         || line.ends_with("  ")
-        || line.ends_with('\\')
+        || ends_with_unescaped_backslash(line)
+}
+fn unsupported(line: &str) -> bool {
+    has_inline_markup(line) || unsupported_layout(line)
 }
 fn unescape(text: &str) -> String {
-    let mut result = String::new();
+    if !text.contains('\\') {
+        return text.to_owned();
+    }
+    let mut result = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\' && chars.peek().is_some_and(|c| c.is_ascii_punctuation()) {
@@ -98,15 +107,28 @@ fn unescape(text: &str) -> String {
     }
     result
 }
+// Headings, quotes and list items preserve the entire source fragment when
+// it includes unsupported syntax, including any escapes alongside it.
+fn import_inline(text: &str, line: usize, warnings: &mut Vec<UnsupportedWarning>) -> String {
+    if unsupported(text) {
+        warnings.push(warn(WarningKind::UnsupportedSyntax, Some(line), None));
+        text.into()
+    } else {
+        unescape(text)
+    }
+}
 fn escape(text: &str) -> String {
-    let mut result = String::new();
+    let mut result = String::with_capacity(text.len());
+    escape_into(&mut result, text);
+    result
+}
+fn escape_into(result: &mut String, text: &str) {
     for c in text.chars() {
         if c.is_ascii_punctuation() {
             result.push('\\');
         }
         result.push(c);
     }
-    result
 }
 /// IDs come from an injected platform allocator. Fresh text imports create a
 /// fresh document; text formats do not carry stable native identity/history.
@@ -170,16 +192,9 @@ pub fn import(
                 i += 1;
             }
         } else if let Some((level, text)) = heading(line) {
-            if unsupported(text) {
-                warnings.push(warn(WarningKind::UnsupportedSyntax, Some(start + 1), None));
-            }
             kind = BlockKind::Heading {
                 level,
-                text: if unsupported(text) {
-                    text.into()
-                } else {
-                    unescape(text)
-                },
+                text: import_inline(text, start + 1, &mut warnings),
             };
             i += 1;
         } else if let Some(run) = ordered_lists::scan(&lines, i, limits.max_objects)? {
@@ -199,42 +214,20 @@ pub fn import(
                 if run.separated_by_blank_line {
                     warnings.push(warn(WarningKind::StructuralLoss, None, None));
                 }
-                let mut items = vec![];
-                for item in run.items {
-                    if unsupported(item.text) {
-                        warnings.push(warn(WarningKind::UnsupportedSyntax, Some(item.line), None));
-                        items.push(item.text.into());
-                    } else {
-                        items.push(unescape(item.text));
-                    }
-                }
                 kind = BlockKind::List {
                     ordered: true,
-                    items,
+                    items: run
+                        .items
+                        .into_iter()
+                        .map(|item| import_inline(item.text, item.line, &mut warnings))
+                        .collect(),
                 };
             }
         } else if unordered_item(line).is_some() {
-            let mut raw = vec![];
-            while i < lines.len() {
-                if let Some(text) = unordered_item(lines[i]) {
-                    raw.push(text);
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
             let mut items = vec![];
-            for (offset, text) in raw.into_iter().enumerate() {
-                if unsupported(text) {
-                    warnings.push(warn(
-                        WarningKind::UnsupportedSyntax,
-                        Some(start + offset + 1),
-                        None,
-                    ));
-                    items.push(text.into());
-                } else {
-                    items.push(unescape(text));
-                }
+            while let Some(text) = lines.get(i).and_then(|line| unordered_item(line)) {
+                items.push(import_inline(text, i + 1, &mut warnings));
+                i += 1;
             }
             kind = BlockKind::List {
                 ordered: false,
@@ -244,12 +237,7 @@ pub fn import(
             let mut content = vec![];
             while i < lines.len() && (lines[i].starts_with("> ") || lines[i] == ">") {
                 let t = lines[i].strip_prefix("> ").unwrap_or_default();
-                if unsupported(t) {
-                    warnings.push(warn(WarningKind::UnsupportedSyntax, Some(i + 1), None));
-                    content.push(t.into());
-                } else {
-                    content.push(unescape(t));
-                }
+                content.push(import_inline(t, i + 1, &mut warnings));
                 i += 1;
             }
             kind = BlockKind::Quote(content.join("\n"));
@@ -268,17 +256,18 @@ pub fn import(
             }
             let mut content = vec![];
             for (offset, t) in lines[start..i].iter().enumerate() {
-                if unsupported(t) {
+                // Preserve the entire line when it contains literal markup.
+                // A layout warning alone still allows Writer's escapes to decode.
+                let literal = has_inline_markup(t);
+                if literal || unsupported_layout(t) {
                     warnings.push(warn(
                         WarningKind::UnsupportedSyntax,
                         Some(start + offset + 1),
                         None,
                     ));
                 }
-                // Keep cell escapes visible on literal table lines. An exported
-                // paragraph has all of its pipes escaped and still unescapes.
-                content.push(if contains_unescaped(t, "|") {
-                    (*t).into()
+                content.push(if literal {
+                    (*t).to_owned()
                 } else {
                     unescape(t)
                 });
@@ -303,11 +292,41 @@ pub fn import(
     }
     Ok(ImportResult { document, warnings })
 }
+// Structured Markdown lines with unsupported spacing are imported literally,
+// so any backslashes added by escape() on that same line become visible.
+fn spacing_retains_escapes(kind: &BlockKind) -> bool {
+    let loses_text = |text: &str| {
+        (text.starts_with([' ', '\t']) || text.ends_with("  "))
+            && text.bytes().any(|b| b.is_ascii_punctuation())
+    };
+    match kind {
+        BlockKind::Heading { text, .. } => loses_text(text),
+        BlockKind::Quote(text) => text.split('\n').any(loses_text),
+        BlockKind::List { items, .. } => items.iter().any(|item| loses_text(item)),
+        _ => false,
+    }
+}
+
 /// Returns warnings with output before any caller writes a file. Native IDs,
 /// styles, comments and review metadata require a native provider snapshot.
 pub fn export(format: Format, document: &Document, limits: Limits) -> Result<ExportResult, Error> {
     document.validate(limits)?;
-    let mut parts = vec![];
+    // Reuse the first allocation and keep only one rendered part at a time.
+    // An empty first part still needs a separator before the next one.
+    let mut output: Option<String> = None;
+    let mut append = |part: String| {
+        let prefix = output.as_ref().map_or(0, |s| s.len().saturating_add(2));
+        if prefix.saturating_add(part.len()) > limits.max_bytes {
+            return Err(Error::LimitExceeded);
+        }
+        if let Some(text) = &mut output {
+            text.push_str("\n\n");
+            text.push_str(&part);
+        } else {
+            output = Some(part);
+        }
+        Ok(())
+    };
     let mut warnings = vec![warn(WarningKind::NativeMetadata, None, None)];
     let mut previous_ordered_markdown_block = false;
     for (index, s) in document.sections.iter().enumerate() {
@@ -317,14 +336,15 @@ pub fn export(format: Format, document: &Document, limits: Limits) -> Result<Exp
             warnings.push(warn(WarningKind::StructuralLoss, None, Some(s.id)));
         }
         if !s.title.is_empty() {
-            parts.push(if format == Format::Markdown {
+            append(if format == Format::Markdown {
                 escape(&s.title)
             } else {
                 s.title.clone()
-            });
+            })?;
             previous_ordered_markdown_block = false;
         }
         for b in &s.blocks {
+            let previous_warnings = warnings.len();
             let current_ordered_markdown_block = format == Format::Markdown
                 && matches!(&b.kind, BlockKind::List { ordered: true, .. });
             if current_ordered_markdown_block && previous_ordered_markdown_block {
@@ -362,29 +382,36 @@ pub fn export(format: Format, document: &Document, limits: Limits) -> Result<Exp
                     {
                         warnings.push(warn(WarningKind::StructuralLoss, None, Some(b.id)));
                     }
-                    items
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| {
-                            let marker = if *ordered {
-                                format!("{}.", i + 1)
-                            } else {
-                                "-".into()
-                            };
-                            if *ordered && s.is_empty() {
-                                marker
-                            } else {
-                                format!("{marker} {}", escape(s))
+                    use std::fmt::Write as _;
+                    let mut output = String::new();
+                    for (i, item) in items.iter().enumerate() {
+                        if i != 0 {
+                            output.push('\n');
+                        }
+                        if *ordered {
+                            write!(output, "{}.", i + 1).expect("writing to a String");
+                            if item.is_empty() {
+                                continue;
                             }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                            output.push(' ');
+                        } else {
+                            output.push_str("- ");
+                        }
+                        escape_into(&mut output, item);
+                    }
+                    output
                 }
-                (BlockKind::Quote(t), Format::Markdown) => t
-                    .split('\n')
-                    .map(|l| format!("> {}", escape(l)))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+                (BlockKind::Quote(t), Format::Markdown) => {
+                    let mut output = String::with_capacity(t.len());
+                    for (i, line) in t.split('\n').enumerate() {
+                        if i != 0 {
+                            output.push('\n');
+                        }
+                        output.push_str("> ");
+                        escape_into(&mut output, line);
+                    }
+                    output
+                }
                 (BlockKind::Code { language, text }, Format::Markdown)
                     if !language.contains(['\n', '\r']) =>
                 {
@@ -466,15 +493,20 @@ pub fn export(format: Format, document: &Document, limits: Limits) -> Result<Exp
                     }
                 }
             };
-            parts.push(text);
+            if format == Format::Markdown
+                && warnings.len() == previous_warnings
+                && spacing_retains_escapes(&b.kind)
+            {
+                warnings.push(warn(WarningKind::StructuralLoss, None, Some(b.id)));
+            }
+            append(text)?;
         }
-    }
-    let text = parts.join("\n\n");
-    if text.len() > limits.max_bytes {
-        return Err(Error::LimitExceeded);
     }
     // All warnings for a block are emitted together. Newline, spacing and
     // block-kind checks can describe the same loss for that object.
     warnings.dedup_by(|a, b| a.kind == WarningKind::StructuralLoss && a == b);
-    Ok(ExportResult { text, warnings })
+    Ok(ExportResult {
+        text: output.unwrap_or_default(),
+        warnings,
+    })
 }
