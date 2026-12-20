@@ -427,26 +427,56 @@ fn h03_duplicates_tombstones_and_parent_cycles_are_rejected_atomically() {
     let mut e = engine();
     paragraph(&mut e, 3, "a");
     let before = e.document().clone();
-    for op in [
-        Operation::MoveObject {
-            object: ObjectId(2),
-            section: Some(ObjectId(2)),
-            index: 0,
-        },
-        Operation::InsertBlock {
-            section: ObjectId(3),
-            index: 0,
-            block: Block::new(ObjectId(4), BlockKind::Paragraph("x".into())),
-        },
-        Operation::InsertSection {
-            id: ObjectId(3),
-            index: 0,
-            title: "dup".into(),
-        },
+    let history = e.history().to_vec();
+    let prefix = Operation::InsertSection {
+        id: ObjectId(5),
+        index: 1,
+        title: "second".into(),
+    };
+    for (op, expected) in [
+        (
+            Operation::MoveObject {
+                object: ObjectId(2),
+                section: Some(ObjectId(2)),
+                index: 0,
+            },
+            Error::InvalidParent,
+        ),
+        (
+            Operation::InsertBlock {
+                section: ObjectId(3),
+                index: 0,
+                block: Block::new(ObjectId(4), BlockKind::Paragraph("x".into())),
+            },
+            Error::InvalidParent,
+        ),
+        (
+            Operation::InsertSection {
+                id: ObjectId(3),
+                index: 0,
+                title: "dup".into(),
+            },
+            Error::DuplicateId(ObjectId(3)),
+        ),
     ] {
-        assert!(e.apply(before.revision, &[op], provenance()).is_err());
-        assert_eq!(e.document(), &before);
+        let batch = [prefix.clone(), op];
+        for ops in [&batch[1..], &batch[..]] {
+            assert_eq!(
+                e.preview(before.revision, ops, &provenance()).unwrap_err(),
+                expected
+            );
+            assert_eq!(
+                e.apply(before.revision, ops, provenance()).unwrap_err(),
+                expected
+            );
+            assert_eq!(e.document(), &before);
+            assert_eq!(e.history(), history);
+        }
     }
+    // A rejected batch must not reserve the valid prefix's ID.
+    edit(&mut e, prefix);
+    assert_eq!(e.document().sections[1].id, ObjectId(5));
+    assert_eq!(e.history().len(), history.len() + 1);
     edit(
         &mut e,
         Operation::DeleteObject {
@@ -700,6 +730,67 @@ fn h05_immutable_history_conflicts_and_failed_batches() {
     assert_eq!(e.document(), &before);
     assert_eq!(e.history().len(), count);
 }
+#[test]
+fn h05_failed_utf8_edit_rolls_back_style_and_paragraph_then_retries() {
+    let mut e = engine();
+    let history = e.history().to_vec();
+    let revision = e.document().revision;
+    let object = ObjectId(3);
+    let batch = |range| {
+        [
+            Operation::DefineStyle {
+                name: "Lead".into(),
+                style: Style {
+                    parent: Some("Quote".into()),
+                    formatting: Formatting::default(),
+                },
+            },
+            Operation::InsertBlock {
+                section: ObjectId(2),
+                index: 0,
+                block: Block::new(object, BlockKind::Paragraph("春の記録".into())),
+            },
+            Operation::ApplyStyle {
+                object,
+                style: "Lead".into(),
+            },
+            Operation::ReplaceText {
+                object,
+                range,
+                text: "秋".into(),
+            },
+        ]
+    };
+
+    // Only the last operation fails, inside the first UTF-8 scalar.
+    let invalid = batch(0..1);
+    assert_eq!(
+        e.preview(revision, &invalid, &provenance()),
+        Err(Error::InvalidTextRange)
+    );
+    assert_eq!(e.history(), history);
+    assert_eq!(
+        e.apply(revision, &invalid, provenance()),
+        Err(Error::InvalidTextRange)
+    );
+    assert_eq!(e.history(), history);
+
+    // The same revision, style name and issued ID must still be usable.
+    let retry = batch(0.."春".len());
+    let preview = e.preview(revision, &retry, &provenance()).unwrap();
+    assert_eq!(e.history(), history);
+    e.apply(revision, &retry, provenance()).unwrap();
+    assert_eq!(e.history().len(), history.len() + 1);
+    assert_eq!(e.history().last(), Some(&preview));
+    let block = e.document().block(object).unwrap();
+    assert_eq!(block.style, "Lead");
+    assert_eq!(block.kind.text(), Some("秋の記録"));
+    assert_eq!(
+        e.document().effective_style(&block.style).unwrap().italic,
+        Some(true)
+    );
+}
+
 #[test]
 fn h06_changesets_cover_add_delete_move_format_and_provenance() {
     let mut e = engine();
@@ -1254,6 +1345,64 @@ fn h08_plaintext_is_literal_and_normalizes_newlines() {
         kinds(&import_text(Format::PlainText, &output.text).document)
     );
 }
+#[test]
+fn h04_deep_headings_keep_structural_levels_when_restyled_and_moved() {
+    let doc = import_text(Format::Markdown, "前文\n\n#### 四\n\n##### 五\n\n###### 六").document;
+    let section = &doc.sections[0];
+    let [intro, four, five, six] = section.blocks.as_slice() else {
+        panic!("expected one paragraph and three headings");
+    };
+    // The visual fallback for levels 4–6 must not flatten their outline.
+    for heading in [four, five, six] {
+        assert_eq!(heading.style, "Heading3");
+    }
+    let original = section.id;
+    let target = ObjectId(doc.issued_ids.last().unwrap() + 1);
+    let entry = |id, section, level, text: &str| OutlineItem {
+        id,
+        section,
+        level,
+        text: text.into(),
+    };
+    let expected = vec![
+        entry(six.id, target, 6, "第六"),
+        entry(four.id, original, 4, "四"),
+        entry(five.id, original, 5, "五"),
+    ];
+    let ops = [
+        Operation::ApplyStyle {
+            object: intro.id,
+            style: "Heading1".into(),
+        },
+        Operation::ApplyStyle {
+            object: six.id,
+            style: "Body".into(),
+        },
+        Operation::ReplaceText {
+            object: six.id,
+            range: 0..0,
+            text: "第".into(),
+        },
+        Operation::InsertSection {
+            id: target,
+            index: 0,
+            title: "冒頭".into(),
+        },
+        Operation::MoveObject {
+            object: six.id,
+            section: Some(target),
+            index: 0,
+        },
+    ];
+    let mut e = Engine::open(doc, Limits::default()).unwrap();
+    e.apply(e.document().revision, &ops, provenance()).unwrap();
+    let reopened = Engine::open(e.document().clone(), Limits::default()).unwrap();
+    let sections = &reopened.document().sections;
+    assert_eq!(sections[0].blocks[0].style, "Body");
+    assert_eq!(sections[1].blocks[0].style, "Heading1");
+    assert_eq!(reopened.document().outline(), expected);
+}
+
 #[test]
 fn h09_unsupported_markdown_is_preserved_with_line_warnings() {
     let input =
@@ -2195,6 +2344,67 @@ fn h10_import_fixture_keeps_document_and_paragraph_ids_distinct() {
 }
 
 #[test]
+fn h10_final_valid_revision_commits_once_and_cannot_wrap_on_reopen() {
+    let last = u64::MAX - 1;
+    let mut original = engine().document().clone();
+    original.revision = RevisionId(last - 1);
+    let mut e = Engine::open(original.clone(), Limits::default()).unwrap();
+    let insert = |id, index| Operation::InsertBlock {
+        section: ObjectId(2),
+        index,
+        block: Block::new(ObjectId(id), BlockKind::Paragraph("最終稿".into())),
+    };
+    // A bad second ID must not consume the first ID or the final revision.
+    for invalid in [0, u64::MAX] {
+        assert_eq!(
+            e.apply(
+                original.revision,
+                &[insert(last, 0), insert(invalid, 1)],
+                provenance()
+            ),
+            Err(Error::InvalidId)
+        );
+        assert_eq!(e.document(), &original);
+        assert_eq!(e.history().len(), 1);
+    }
+    let batch = [
+        insert(last, 0),
+        Operation::ApplyStyle {
+            object: ObjectId(last),
+            style: "Title".into(),
+        },
+    ];
+    let preview = e.preview(original.revision, &batch, &provenance()).unwrap();
+    let changes = e.apply(original.revision, &batch, provenance()).unwrap();
+    assert_eq!(changes.from, original.revision);
+    assert_eq!(changes.to, RevisionId(last));
+    assert_eq!(e.history().last(), Some(&preview));
+    assert_eq!(e.document().block(ObjectId(last)).unwrap().style, "Title");
+
+    let mut reopened = Engine::open(e.document().clone(), Limits::default()).unwrap();
+    for writer in [&mut e, &mut reopened] {
+        let history = writer.history().to_vec();
+        let next = [insert(3, 1)];
+        assert_eq!(
+            writer.preview(original.revision, &next, &provenance()),
+            Err(Error::Conflict {
+                expected: original.revision,
+                actual: RevisionId(last)
+            })
+        );
+        assert_eq!(
+            writer.preview(RevisionId(last), &next, &provenance()),
+            Err(Error::InvalidId)
+        );
+        assert_eq!(
+            writer.apply(RevisionId(last), &next, provenance()),
+            Err(Error::InvalidId)
+        );
+        assert_eq!(writer.history(), history);
+    }
+}
+
+#[test]
 fn h08_fenced_code_language_with_backticks_roundtrips() {
     let mut e = engine();
     insert(
@@ -2589,11 +2799,13 @@ fn h10_export_counts_separators_around_empty_parts_and_escaped_section_titles() 
 #[test]
 fn h10_every_utf8_boundary_is_checked_against_scalar_positions() {
     let text = "日A🌊e\u{301}";
+    let mut fixture = engine();
+    paragraph(&mut fixture, 3, text);
+    let before = fixture.document();
     for start in 0..=text.len() + 1 {
         for end in 0..=text.len() + 1 {
-            let mut e = engine();
-            paragraph(&mut e, 3, text);
-            let before = e.document().clone();
+            // Each edit starts from the same snapshot with its own history.
+            let mut e = Engine::open(before.clone(), Limits::default()).unwrap();
             let result = e.apply(
                 before.revision,
                 &[Operation::ReplaceText {
@@ -2612,7 +2824,8 @@ fn h10_every_utf8_boundary_is_checked_against_scalar_positions() {
                 );
             } else {
                 assert_eq!(result, Err(Error::InvalidTextRange));
-                assert_eq!(e.document(), &before);
+                assert_eq!(e.document(), before);
+                assert_eq!(e.history().len(), 1);
             }
         }
     }
@@ -3029,6 +3242,59 @@ fn h06_proposal_identity_cannot_collide_with_proposed_object() {
         e.document().block(ObjectId(3)).unwrap().kind.text(),
         Some("p")
     );
+}
+
+#[test]
+fn h05_history_limit_counts_committed_batches_and_resets_on_reopen() {
+    let mut seed = engine();
+    paragraph(&mut seed, 3, "初稿");
+    let limits = Limits {
+        max_revisions: 2,
+        ..Limits::default()
+    };
+    let original = seed.document();
+    let mut e = Engine::open(original.clone(), limits).unwrap();
+    let batch = [
+        Operation::ReplaceText {
+            object: ObjectId(3),
+            range: 0.."初".len(),
+            text: "最終".into(),
+        },
+        Operation::ApplyStyle {
+            object: ObjectId(3),
+            style: "Title".into(),
+        },
+    ];
+    let preview = e.preview(original.revision, &batch, &provenance()).unwrap();
+    assert_eq!(e.history().len(), 1);
+    e.apply(original.revision, &batch, provenance()).unwrap();
+    assert_eq!(e.history().len(), 2);
+    assert_eq!(e.history().last(), Some(&preview));
+
+    let next = [Operation::ApplyStyle {
+        object: ObjectId(3),
+        style: "Body".into(),
+    }];
+    let revision = e.document().revision;
+    assert_eq!(
+        e.preview(revision, &next, &provenance()),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(
+        e.apply(revision, &next, provenance()),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(e.history().len(), 2);
+    assert_eq!(&e.history()[0].document, original);
+    assert_eq!(&e.history()[1], &preview);
+
+    let mut reopened = Engine::open(e.document().clone(), limits).unwrap();
+    assert_eq!(reopened.history().len(), 1);
+    reopened.apply(revision, &next, provenance()).unwrap();
+    let block = reopened.document().block(ObjectId(3)).unwrap();
+    assert_eq!(block.kind.text(), Some("最終稿"));
+    assert_eq!(block.style, "Body");
+    assert_eq!(reopened.document().revision, RevisionId(revision.0 + 1));
 }
 
 #[test]
