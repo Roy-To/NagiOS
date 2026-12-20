@@ -140,6 +140,7 @@ jobs:
           cargo clippy --manifest-path tools/legal/Cargo.toml --all-targets --locked -- -D warnings
           cargo test --manifest-path tools/legal/Cargo.toml --locked --offline
       - name: Test host-compatible workspace
+        shell: bash
         run: |
           cargo test --manifest-path crates/nagi-system-principal-contract/Cargo.toml --locked
           # These exact cases require real clone3, root-owned markers, or privileged mounts.
@@ -156,7 +157,8 @@ jobs:
           )
           CODEC_CANDIDATE_TMP=$(mktemp -d "$RUNNER_TEMP/nagi-notes-codec.XXXXXX")
           export CODEC_CANDIDATE_TMP
-          cargo test --workspace --locked -- "${host_args[@]}"
+          mkdir -p out/logs
+          cargo test --workspace --locked -- "${host_args[@]}" 2>&1 | tee out/logs/cargo-workspace-tests.log
       - name: Test Notes surface adapter
         run: |
           cargo fmt --manifest-path user/nagi-notes/Cargo.toml -- --check
@@ -528,6 +530,7 @@ jobs:
             out/test-results/
             out/logs/acceptance/
             out/logs/task24-harness.log
+            out/logs/cargo-workspace-tests.log
             out/logs/linux-pid1-inputs/kvm.log
             out/logs/linux-pid1-live/serial.log
             out/logs/linux-pid1-live/supervisor.log

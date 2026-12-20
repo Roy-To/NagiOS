@@ -1,3 +1,14 @@
+## GitHub Actions offload — CI / Acceptance Infrastructure
+
+The [runner probe](https://github.com/Roy-To/NagiOS/actions/runs/50571289041)
+started QEMU with KVM on `ubuntu-latest` x64. On `ubuntu-24.04-arm`,
+`/dev/kvm` was absent and the TCG VM start/quit probe took 0.025 s.
+The [public v0.1.1 boot smoke](https://github.com/Roy-To/NagiOS/actions/runs/50571634511)
+reached the first-owner language screen in 6.522 s with TCG on x64 and
+uploaded a 640×480 capture and serial log. This result covers boot/setup
+on the pinned public image. The development-image Task24 acceptance and
+owner signing continue to use the documented inputs and procedures.
+
 ## Linux development-target acceptance — 2026-11-16 13:16 JST (04:16 UTC)
 
 Status: **PASS for the bounded development-target scenario only; PARTIAL for production Linux integration.**

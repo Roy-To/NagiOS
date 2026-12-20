@@ -96,6 +96,36 @@ Data はバンドル内の書き込み可能なコピーを次回も使います
 workstream を確認してください。QEMU の受け入れコマンドはビルドを含み、
 Servo/Mesa の取得・生成時には時間とディスク容量が必要です。
 
+## GitHub Actions でビルド・試験を実行する
+
+- **Nagi CI** は Cargo のビルド・テスト、受け入れハーネスの自動テスト、
+  ディスクレス QEMU での PID 1 ライフサイクル試験を実行します。x86-64 の
+  PID 1 試験はランナー上で KVM の起動を確認し、利用できなければ TCG を使います。
+- **Minagi release boot smoke** は固定ハッシュで照合した公開版 v0.1.1 を
+  TCG で起動し、新しい Data コピーで初回セットアップの言語選択画面まで確認します。
+  Actions タブで対象のワークフローを選び、**Run workflow** から再実行できます。
+- **QEMU runner capability** は x64 と arm64 の標準ランナーで
+  QEMU が KVM を有効にして稼働できるかを調べます。KVM が使えない場合は
+  TCG の VM 起動から終了までを計測します。
+
+実行ページの **Artifacts** に試験ログと取得した PNG が 7 日間残ります。
+公開版の起動確認は固定済みイメージを使います。作業中の開発イメージの
+Task24 受け入れには、対象コミット用の署名済み成果物と専用 Data を準備してください。
+製品の署名は [所有者の手順](../development/linux-release-signing.md) に従い、
+実機と目視による GUI の確認は従来の環境で行います。
+
+公開版起動スモークは、同リリースの `BOOT.md` に従って検証した
+`kernel.bzImage`、`initramfs.cpio`、`system.raw`、`data-template.raw` を
+揃えたうえで、QEMU x86-64 が使えるローカル環境でも再実行できます。
+
+```sh
+mkdir -p out/logs
+python3 -B tools/linux-boot/run_release_boot_smoke.py \
+  path/to/minagi-v0.1.1 out/logs/release-boot-local
+```
+
+出力先には未作成のディレクトリを指定します。
+
 ## SDK サンプル
 
 `samples/hello-nagi` は Rust SDK の小さなサンプルです。CI と同じ手順で
