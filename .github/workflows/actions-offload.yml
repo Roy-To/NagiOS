@@ -89,10 +89,13 @@ jobs:
           /usr/bin/time -f 'writer-release-build wall_seconds=%e' \
             cargo build --locked --release --manifest-path crates/nagi-writer-core/Cargo.toml --lib
           install -D crates/nagi-writer-core/target/release/libnagi_writer_core.rlib "$RUNNER_TEMP/unsigned/libnagi_writer_core.rlib"
+          # Resolve rustc while the repository toolchain file is in scope.
+          {
+            printf 'source=%s\ntarget=x86_64-unknown-linux-gnu\n' "$GITHUB_SHA"
+            rustc --version
+          } > "$RUNNER_TEMP/unsigned/build-info.txt"
           cd "$RUNNER_TEMP/unsigned"
           sha256sum libnagi_writer_core.rlib > SHA256SUMS
-          printf 'source=%s\ntarget=x86_64-unknown-linux-gnu\n' "$GITHUB_SHA" > build-info.txt
-          rustc --version >> build-info.txt
       - name: Upload unsigned Linux Writer library
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
