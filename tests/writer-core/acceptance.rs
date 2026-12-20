@@ -2022,6 +2022,15 @@ fn md_roundtrip(input: &str) -> (ImportResult, String, ImportResult) {
     assert!(reopened.warnings.is_empty(), "{:?}", reopened.warnings);
     (imported, output.text, reopened)
 }
+#[track_caller]
+fn assert_literal_ordered_run(doc: &ImportResult, input: &str, lines: &[usize]) {
+    assert_eq!(
+        kinds(&doc.document),
+        vec![BlockKind::Paragraph(input.into())],
+        "{input:?}"
+    );
+    assert_eq!(warned_lines(doc), lines, "{input:?}");
+}
 fn warned_lines(doc: &ImportResult) -> Vec<usize> {
     assert!(doc
         .warnings
@@ -2060,46 +2069,83 @@ fn h09_unsupported_inline_markup_keeps_escapes_only_on_its_own_paragraph_line() 
 fn h09_ordered_list_non_one_start_is_kept_literally_not_renumbered() {
     // Regression: "9. item" used to import as List{ordered} and export "1. item".
     let (doc, text, reopened) = md_roundtrip("9. item");
-    assert_eq!(
-        kinds(&doc.document),
-        vec![BlockKind::Paragraph("9. item".into())]
-    );
-    assert_eq!(warned_lines(&doc), vec![1]);
+    assert_literal_ordered_run(&doc, "9. item", &[1]);
     assert_eq!(text, "9\\. item");
     assert_ne!(text, "1. item");
     assert_eq!(
         kinds(&reopened.document),
         vec![BlockKind::Paragraph("9. item".into())]
     );
-    for input in ["0. zero", "01. leading zero", "2. b\n3. c"] {
+    for (input, lines) in [
+        ("0. zero", &[1][..]),
+        ("01. leading zero", &[1]),
+        ("2. b\n3. c", &[1, 2]),
+    ] {
         let doc = import_text(Format::Markdown, input);
-        assert_eq!(
-            kinds(&doc.document),
-            vec![BlockKind::Paragraph(input.into())]
-        );
-        assert_eq!(
-            warned_lines(&doc),
-            (1..=input.lines().count()).collect::<Vec<_>>()
-        );
+        assert_literal_ordered_run(&doc, input, lines);
     }
 }
 #[test]
-fn h09_ordered_list_gaps_and_resumed_numbering_are_not_lost() {
-    let (doc, text, _) = md_roundtrip(
-        "1. a
-2. b
-4. c",
-    );
+fn ordered_item_limit_applies_only_after_the_entire_run_is_classified() {
+    let limits = Limits {
+        max_objects: 9,
+        ..Limits::default()
+    };
+    let read = |text: &str| {
+        let mut calls = 0;
+        let result = import(
+            Format::Markdown,
+            text,
+            DocumentId(ObjectId(100)),
+            || {
+                calls += 1;
+                Ok(ObjectId(calls))
+            },
+            limits,
+            provenance(),
+        );
+        (result, calls)
+    };
+
+    let exact = (1..=limits.max_objects)
+        .map(|i| format!("{i}. 行{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (doc, calls) = read(&exact);
+    let doc = doc.unwrap();
+    assert_eq!(calls, 2); // One section and one list.
+    assert!(doc.warnings.is_empty());
     assert_eq!(
         kinds(&doc.document),
-        vec![BlockKind::Paragraph(
-            "1. a
-2. b
-4. c"
-                .into()
-        )]
+        [BlockKind::List {
+            ordered: true,
+            items: (1..=limits.max_objects).map(|i| format!("行{i}")).collect(),
+        }]
     );
-    assert_eq!(warned_lines(&doc), vec![1, 2, 3]);
+
+    let over = format!("{exact}\n10. 行10");
+    assert_eq!(read(&over), (Err(Error::LimitExceeded), 1));
+
+    // A late numbering gap turns the whole run into one literal paragraph.
+    // Returning as soon as the tenth marker is seen would lose this fallback.
+    let gap = format!("{over}\n12. 行12");
+    let (literal, calls) = read(&gap);
+    let literal = literal.unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(warned_lines(&literal), (1..=11).collect::<Vec<_>>());
+    assert_eq!(kinds(&literal.document), [BlockKind::Paragraph(gap)]);
+    let output = export(Format::Markdown, &literal.document, limits).unwrap();
+    let (reopened, _) = read(&output.text);
+    let reopened = reopened.unwrap();
+    assert!(reopened.warnings.is_empty());
+    assert_eq!(kinds(&reopened.document), kinds(&literal.document));
+}
+
+#[test]
+fn h09_ordered_list_gaps_and_resumed_numbering_are_not_lost() {
+    let input = "1. a\n2. b\n4. c";
+    let (doc, text, _) = md_roundtrip(input);
+    assert_literal_ordered_run(&doc, input, &[1, 2, 3]);
     assert!(text.contains(r"4\. c"));
 
     // CommonMark keeps same-type items together across blank lines. The flat
@@ -2192,14 +2238,34 @@ fn h10_digit_strings_beyond_commonmark_marker_width_stay_literal_without_overflo
 }
 
 #[test]
+fn h10_ordered_marker_width_controls_paragraph_boundaries() {
+    for delimiter in ['.', ')'] {
+        let last_marker = format!("999999999{delimiter} 終");
+        let doc = import_text(Format::Markdown, &format!("前文\n{last_marker}"));
+        assert_eq!(
+            kinds(&doc.document),
+            vec![
+                BlockKind::Paragraph("前文".into()),
+                BlockKind::Paragraph(last_marker),
+            ]
+        );
+        assert_eq!(warned_lines(&doc), vec![2]);
+
+        // Width, not numeric value, decides whether the line breaks the paragraph.
+        for digits in ["1000000000", "0000000001"] {
+            let input = format!("前文\n{digits}{delimiter} 続き");
+            let doc = import_text(Format::Markdown, &input);
+            assert_eq!(kinds(&doc.document), vec![BlockKind::Paragraph(input)]);
+            assert!(doc.warnings.is_empty());
+        }
+    }
+}
+
+#[test]
 fn h09_repeated_number_after_blank_is_not_a_restart() {
     let input = "1. a\n\n1. b";
     let imported = import_text(Format::Markdown, input);
-    assert_eq!(
-        kinds(&imported.document),
-        vec![BlockKind::Paragraph(input.into())]
-    );
-    assert_eq!(warned_lines(&imported), vec![1, 3]);
+    assert_literal_ordered_run(&imported, input, &[1, 3]);
 
     let output = export(Format::Markdown, &imported.document, Limits::default()).unwrap();
     let expected = [r"1\. a", r"1\. b"].join("\n\n");
@@ -2251,11 +2317,7 @@ fn h09_restart_after_a_real_block_boundary_starts_a_new_list() {
 fn h09_nested_ordered_content_is_preserved_as_one_literal_run() {
     let input = "1. parent\n  - child\n2. sibling";
     let imported = import_text(Format::Markdown, input);
-    assert_eq!(
-        kinds(&imported.document),
-        vec![BlockKind::Paragraph(input.into())]
-    );
-    assert_eq!(warned_lines(&imported), vec![1, 2, 3]);
+    assert_literal_ordered_run(&imported, input, &[1, 2, 3]);
 
     let output = export(Format::Markdown, &imported.document, Limits::default()).unwrap();
     let reopened = import_text(Format::Markdown, &output.text);
@@ -2268,11 +2330,7 @@ fn h09_multiline_ordered_item_is_not_split_into_false_blocks() {
 continued text
 2. second";
     let (doc, _, _) = md_roundtrip(input);
-    assert_eq!(
-        kinds(&doc.document),
-        vec![BlockKind::Paragraph(input.into())]
-    );
-    assert_eq!(warned_lines(&doc), vec![1, 2, 3]);
+    assert_literal_ordered_run(&doc, input, &[1, 2, 3]);
 }
 
 #[test]
@@ -2280,11 +2338,7 @@ fn h09_alternate_ordered_delimiter_is_preserved_with_line_warnings() {
     let input = "1) first
 2) second";
     let (doc, _, _) = md_roundtrip(input);
-    assert_eq!(
-        kinds(&doc.document),
-        vec![BlockKind::Paragraph(input.into())]
-    );
-    assert_eq!(warned_lines(&doc), vec![1, 2]);
+    assert_literal_ordered_run(&doc, input, &[1, 2]);
 }
 
 #[test]
@@ -2643,6 +2697,46 @@ fn h08_escaped_list_markers_are_text_not_lists() {
     assert_eq!(text, "- 9\\. inside item\n- \\- dash");
 }
 #[test]
+fn h10_oversized_unordered_lists_fail_before_requesting_a_block_id() {
+    let limits = Limits {
+        max_objects: 9,
+        ..Limits::default()
+    };
+    for marker in ["- ", "+ ", "* "] {
+        let read = |count, calls: &mut u64| {
+            import(
+                Format::Markdown,
+                &vec![marker; count].join("\n"),
+                DocumentId(ObjectId(1)),
+                || {
+                    *calls += 1;
+                    Ok(ObjectId(*calls + 1))
+                },
+                limits,
+                provenance(),
+            )
+        };
+        let mut calls = 0;
+        let exact = read(limits.max_objects, &mut calls).unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(
+            kinds(&exact.document),
+            vec![BlockKind::List {
+                ordered: false,
+                items: vec![String::new(); limits.max_objects],
+            }]
+        );
+
+        let mut calls = 0;
+        assert_eq!(
+            read(limits.max_objects + 1, &mut calls),
+            Err(Error::LimitExceeded)
+        );
+        assert_eq!(calls, 1, "only the section needs an ID");
+    }
+}
+
+#[test]
 fn h10_japanese_ordered_items_keep_numbers() {
     let (doc, text, _) = md_roundtrip("1. 日本語\n2. 項目🌊");
     assert!(doc.warnings.is_empty());
@@ -2660,6 +2754,55 @@ fn h10_japanese_ordered_items_keep_numbers() {
     assert_eq!(
         kinds(&doc.document),
         vec![BlockKind::Paragraph("１. 全角".into())]
+    );
+}
+#[test]
+fn h10_markdown_import_stops_requesting_ids_at_the_last_available_block() {
+    // Allow the nine default styles. The document and its section leave seven
+    // block IDs, including a single ID for the two-item list.
+    let limits = Limits {
+        max_objects: 9,
+        ..Limits::default()
+    };
+    let read = |text: &str, available| {
+        let mut calls = 0;
+        let result = import(
+            Format::Markdown,
+            text,
+            DocumentId(ObjectId(1)),
+            || {
+                calls += 1;
+                if calls > available {
+                    return Err(Error::Unavailable);
+                }
+                Ok(ObjectId(calls + 1))
+            },
+            limits,
+            provenance(),
+        );
+        (result, calls)
+    };
+    let text = "a\n\nb\n\nc\n\nd\n\ne\n\nf\n\n1. 春\n2. 夏";
+    let (result, calls) = read(text, 8);
+    let doc = result.unwrap().document;
+    assert_eq!(calls, 8);
+    assert_eq!(doc.issued_ids.len(), limits.max_objects);
+    let blocks = &doc.sections[0].blocks;
+    assert_eq!(blocks.len(), 7);
+    assert_eq!(blocks[6].id, ObjectId(9));
+    assert_eq!(
+        blocks[6].kind,
+        BlockKind::List {
+            ordered: true,
+            items: vec!["春".into(), "夏".into()],
+        }
+    );
+
+    // An unavailable final ID is distinct from an over-budget eighth block.
+    assert_eq!(read(text, 7), (Err(Error::Unavailable), 8));
+    assert_eq!(
+        read(&format!("{text}\n\n# Next"), 8),
+        (Err(Error::LimitExceeded), 8)
     );
 }
 #[test]
@@ -2683,5 +2826,63 @@ fn h09_import_export_import_never_drops_an_ordered_number() {
             }
         }
         assert!(!kinds(&doc.document).is_empty());
+    }
+}
+
+#[test]
+fn h10_import_checks_document_and_initial_capacity_before_requesting_ids() {
+    let id = DocumentId(ObjectId(1));
+    let initial = Document::new(id, RevisionId(1), String::new()).unwrap();
+    let required = initial.styles.len().max(3);
+    let limits = Limits {
+        max_objects: required,
+        ..Limits::default()
+    };
+    for format in [Format::PlainText, Format::Markdown] {
+        for (document, capacity, expected) in [
+            (DocumentId(ObjectId(0)), required, Error::InvalidId),
+            (DocumentId(ObjectId(u64::MAX)), required, Error::InvalidId),
+            (id, 1, Error::LimitExceeded),
+            (id, required - 1, Error::LimitExceeded),
+        ] {
+            let mut calls = 0;
+            let result = import(
+                format,
+                "本文",
+                document,
+                || {
+                    calls += 1;
+                    Err(Error::Unavailable)
+                },
+                Limits {
+                    max_objects: capacity,
+                    ..limits
+                },
+                provenance(),
+            );
+            assert_eq!(calls, 0);
+            assert_eq!(result, Err(expected));
+        }
+        // A valid document still propagates allocation failures immediately.
+        for fail_on in [1, 2] {
+            let mut calls = 0;
+            let result = import(
+                format,
+                "本文",
+                id,
+                || {
+                    calls += 1;
+                    if calls == fail_on {
+                        Err(Error::Unavailable)
+                    } else {
+                        Ok(ObjectId(calls + 1))
+                    }
+                },
+                limits,
+                provenance(),
+            );
+            assert_eq!(result, Err(Error::Unavailable));
+            assert_eq!(calls, fail_on);
+        }
     }
 }
