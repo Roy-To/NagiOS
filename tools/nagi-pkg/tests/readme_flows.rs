@@ -4,9 +4,10 @@ mod unix {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const README: &str = include_str!("../../../sdk/README.md");
+    static NEXT_FLOW: AtomicUsize = AtomicUsize::new(0);
 
     fn block_containing(needle: &str) -> &'static str {
         let mut rest = README;
@@ -27,10 +28,7 @@ mod unix {
         fail_match: Option<&str>,
         fail_code: &str,
     ) -> (Output, Vec<String>, PathBuf) {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        let unique = NEXT_FLOW.fetch_add(1, Ordering::Relaxed);
         let root =
             std::env::temp_dir().join(format!("nagi-readme-flow-{}-{unique}", std::process::id()));
         let host_projects = root.join("host-projects");
@@ -45,6 +43,11 @@ if [ "$1" = init ]; then
   last=
   for arg in "$@"; do last="$arg"; done
   mkdir -p "$last/src"
+fi
+if [ "$1" = build ] && [ -n "${NAGI_README_REQUIRE_MANIFEST:-}" ] \
+  && [ ! -f manifest.json ]; then
+  printf '%s\n' 'embedded manifest.json is missing' >&2
+  exit 97
 fi
 if [ -n "${NAGI_README_FAIL_MATCH:-}" ]; then
   case "$*" in
@@ -77,6 +80,9 @@ fi
             )
             .env("NAGI_HOST_PROJECTS", &host_projects)
             .env("NAGI_README_CARGO_LOG", &log);
+        if block.contains("NAGI_HOST_PROJECTS") {
+            command.env("NAGI_README_REQUIRE_MANIFEST", "1");
+        }
         if let Some(fail_match) = fail_match {
             command
                 .env("NAGI_README_FAIL_MATCH", fail_match)
@@ -102,6 +108,18 @@ fi
         fs::remove_dir_all(root).unwrap();
         assert_eq!(output.status.code(), Some(42));
         assert!(calls.iter().any(|call| call.contains("hello-nagi-package")));
+        assert!(
+            !calls.iter().any(|call| call.contains("manifest validate")),
+            "{calls:?}"
+        );
+
+        let (output, calls, root) = run_block(separate, Some("build --locked --offline"), "41");
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(output.status.code(), Some(41));
+        assert!(calls
+            .iter()
+            .any(|call| call.contains("build --locked --offline")));
+        assert!(!calls.iter().any(|call| call.contains("hello-nagi-package")));
         assert!(!calls.iter().any(|call| call.contains("manifest validate")));
 
         let staged = block_containing("build-hello");
@@ -125,6 +143,9 @@ fi
         let (output, calls, root) = run_block(separate, None, "0");
         fs::remove_dir_all(root).unwrap();
         assert!(output.status.success());
+        assert!(calls
+            .iter()
+            .any(|call| call.contains("build --locked --offline")));
         assert!(calls.iter().any(|call| call.contains("manifest validate")));
 
         let staged = block_containing("build-hello");

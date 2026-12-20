@@ -98,6 +98,7 @@ The SDK is a local path dependency of the new project.
   cargo init --lib --name hello-nagi --edition 2021 --vcs none "$sample"
   cp -R "$nagi/samples/hello-nagi/src/." "$sample/src/"
   cp "$nagi/samples/hello-nagi/manifest-v1.json" "$sample/manifest-v1.json"
+  cp "$nagi/samples/hello-nagi/manifest.json" "$sample/manifest.json"
 
   cd "$sample"
   cargo add --offline --path "$nagi/sdk/rust"
