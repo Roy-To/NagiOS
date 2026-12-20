@@ -23,6 +23,42 @@ fn eval(w: &mut Workbook, s: SheetId, formula: &str) -> CellValue {
     value(w, s, "Z100")
 }
 #[test]
+fn escaped_quotes_keep_reference_like_text_out_of_the_dependency_graph() {
+    let (mut w, sheet, _) = fixture();
+    let input = key(sheet, "C1");
+    let output = key(sheet, "B1");
+    // Both the quoted cell and the range would introduce a cycle if bound.
+    let formula = r#"=CONCAT("表 ""B1"",A1:B2=",C1)"#;
+    w.set_value(input, CellValue::Number(7.)).unwrap();
+    w.set_formula(output, formula).unwrap();
+    assert_eq!(
+        value(&w, sheet, "B1"),
+        CellValue::Text("表 \"B1\",A1:B2=7".into())
+    );
+
+    let mut loaded = Workbook::load(w.snapshot()).unwrap();
+    // A doubled quote at the end of the text cannot close the string.
+    assert_eq!(
+        loaded.set_formula(output, r#"=CONCAT("A1"",B1)"#),
+        Err(CellError::InvalidSyntax)
+    );
+    assert_eq!(
+        loaded.cell(output).unwrap().input(),
+        &CellInput::Formula(formula.into())
+    );
+    assert!(loaded.dependencies(output).eq([input]));
+    let unrelated = loaded
+        .set_value(key(sheet, "A1"), CellValue::Number(9.))
+        .unwrap();
+    assert!(unrelated.recalculation.evaluated.is_empty());
+    let changed = loaded.set_value(input, CellValue::Number(8.)).unwrap();
+    assert_eq!(changed.recalculation.evaluated, vec![output]);
+    assert_eq!(
+        value(&loaded, sheet, "B1"),
+        CellValue::Text("表 \"B1\",A1:B2=8".into())
+    );
+}
+#[test]
 fn sheets_h01_identity_and_rename() {
     let (mut w, a, b) = fixture();
     w.set_value(key(a, "A1"), CellValue::Number(1.)).unwrap();
@@ -1377,23 +1413,84 @@ fn graph_limits_are_atomic_and_ranges_include_empty_cells() {
     assert_eq!(w.dependency_edge_count(), 2);
 }
 #[test]
+fn snapshot_load_distinguishes_unknown_and_retired_cross_sheet_bindings() {
+    let (mut book, summary, data) = fixture();
+    let total = key(summary, "A1");
+    book.set_formula(total, "=SUM('日本語 集計'!A1:A2)")
+        .unwrap();
+
+    // A matching sheet name cannot legitimize a binding to an unknown ID.
+    let mut forged = book.snapshot();
+    let SnapshotInput::Formula(formula) = &mut forged.sheets[0].cells[0].1 else {
+        panic!("expected the summary formula");
+    };
+    let [(_, id)] = formula.bindings.as_mut_slice() else {
+        panic!("expected one range binding");
+    };
+    assert_eq!(*id, data.object_id());
+    *id = ObjectId(103);
+    assert_eq!(
+        Workbook::load(forged).unwrap_err(),
+        CellError::InvalidReference
+    );
+
+    // A deleted sheet remains a known identity. Only its dependent cell is invalid.
+    book.delete_sheet(data).unwrap();
+    let mut snapshot = book.snapshot();
+    let loaded = Workbook::load(snapshot.clone()).unwrap();
+    assert_eq!(
+        loaded.get_cell(total),
+        Ok(&CellValue::Error(CellError::InvalidReference))
+    );
+    assert!(loaded
+        .dependencies(total)
+        .eq([key(data, "A1"), key(data, "A2")]));
+    snapshot.retired_sheet_ids.clear();
+    assert_eq!(
+        Workbook::load(snapshot).unwrap_err(),
+        CellError::InvalidReference
+    );
+}
+#[test]
 fn invalid_snapshots_reject_missing_extra_and_duplicate_bindings() {
     let (mut w, a, b) = fixture();
     w.set_formula(key(a, "A1"), "=B1").unwrap();
-    for mode in 0..4 {
-        let mut snapshot = w.snapshot();
-        let SnapshotInput::Formula(f) = &mut snapshot.sheets[0].cells[0].1 else {
-            panic!("formula");
-        };
-        match mode {
-            0 => f.bindings.clear(),
-            1 => f.bindings[0].1 = b.object_id(),
-            2 => f.bindings[0].0 = 999,
-            _ => f.bindings.push(f.bindings[0]),
-        };
-        assert!(Workbook::load(snapshot).is_err());
+    let valid = w.snapshot();
+    let SnapshotInput::Formula(source) = &valid.sheets[0].cells[0].1 else {
+        panic!("expected formula");
+    };
+    let binding = source.bindings[0];
+    for (case, bindings, expected) in [
+        ("missing", vec![], CellError::InvalidReference),
+        (
+            "redirected local reference",
+            vec![(binding.0, b.object_id())],
+            CellError::InvalidReference,
+        ),
+        (
+            "unknown node",
+            vec![(999, binding.1)],
+            CellError::InvalidReference,
+        ),
+        (
+            "duplicate node",
+            vec![binding; 2],
+            CellError::DuplicateIdentity,
+        ),
+        (
+            "oversized",
+            vec![binding; MAX_AST_NODES + 1],
+            CellError::LimitExceeded,
+        ),
+    ] {
+        let mut snapshot = valid.clone();
+        snapshot.sheets[0].cells[0].1 = SnapshotInput::Formula(FormulaSnapshot {
+            bindings,
+            ..source.clone()
+        });
+        assert_eq!(Workbook::load(snapshot).unwrap_err(), expected, "{case}");
     }
-    let mut snapshot = w.snapshot();
+    let mut snapshot = valid;
     snapshot.sheets[0].cells = vec![
         (
             CellAddress::from_a1("A1").unwrap(),
@@ -1404,6 +1501,30 @@ fn invalid_snapshots_reject_missing_extra_and_duplicate_bindings() {
     assert_eq!(
         Workbook::load(snapshot).unwrap_err(),
         CellError::DuplicateIdentity
+    );
+}
+#[test]
+fn snapshot_load_counts_overlapping_range_visits_before_deduplicating_edges() {
+    let (mut w, sheet, _) = fixture();
+    // Revisit 1,000 cells 100 times without building a 100,000-edge graph.
+    let source = format!("=SUM({})", ["A1:A1000"; 100].join(","));
+    w.set_formula(key(sheet, "B1"), &source).unwrap();
+    let mut snapshot = w.snapshot();
+    let mut loaded = Workbook::load(snapshot.clone()).unwrap();
+    assert_eq!(loaded.dependency_edge_count(), 1_000);
+    loaded
+        .set_value(key(sheet, "A1000"), CellValue::Number(2.))
+        .unwrap();
+    assert_eq!(value(&loaded, sheet, "B1"), CellValue::Number(200.));
+
+    // Extend just one range by one visit. Every binding still points to a valid node.
+    let SnapshotInput::Formula(formula) = &mut snapshot.sheets[0].cells[0].1 else {
+        panic!("expected B1 formula");
+    };
+    formula.source = source.replacen("A1000", "A1001", 1);
+    assert_eq!(
+        Workbook::load(snapshot).unwrap_err(),
+        CellError::LimitExceeded
     );
 }
 #[test]
@@ -1509,23 +1630,40 @@ fn parser_malformed_corpus_on_small_stack() {
     std::thread::Builder::new()
         .stack_size(512 * 1024)
         .spawn(|| {
-            for f in [
-                "",
-                "=",
-                "=1+",
-                "=SUM(,)",
-                "=A1:",
-                "='broken!A1",
-                "=\"unclosed",
-                "=1..2",
-                "=XFE1",
-                "=A1048577",
-                "=A1:B0",
-                "=SUM(A2:A1)",
-                "=IF(TRUE,1,2))",
+            use CellError::{InvalidReference, InvalidSyntax, NameError, NumericError};
+
+            let (mut w, sheet, _) = fixture();
+            let [input, formula] = ["A1", "B1"].map(|a| key(sheet, a));
+            w.set_value(input, CellValue::Number(2.)).unwrap();
+            w.set_formula(formula, "=A1+1").unwrap();
+            let original = w.cell(formula).unwrap().input().clone();
+            for (f, error) in [
+                ("", InvalidSyntax),
+                ("=", InvalidSyntax),
+                ("=1+", InvalidSyntax),
+                ("=SUM(,)", InvalidSyntax),
+                ("=A1:", InvalidReference),
+                ("='broken!A1", InvalidSyntax),
+                ("=\"unclosed", InvalidSyntax),
+                ("=1..2", InvalidSyntax),
+                ("=XFE1", InvalidReference),
+                ("=A1048577", InvalidReference),
+                ("=A1:B0", InvalidReference),
+                ("=SUM(A2:A1)", InvalidReference),
+                ("=IF(TRUE,1,2))", InvalidSyntax),
+                ("=1e309", NumericError),
+                ("=UNKNOWN(A1)", NameError),
             ] {
-                assert!(parse_formula(f).is_err(), "{f}");
+                assert_eq!(parse_formula(f).unwrap_err(), error, "{f:?}");
+                assert_eq!(w.set_formula(formula, f), Err(error), "{f:?}");
+                assert_eq!(w.cell(formula).unwrap().input(), &original, "{f:?}");
+                assert_eq!(w.get_cell(formula), Ok(&CellValue::Number(3.)), "{f:?}");
+                assert!(w.dependencies(formula).eq([input]), "{f:?}");
             }
+            let edit = w.set_value(input, CellValue::Number(4.)).unwrap();
+            assert_eq!(edit.recalculation.evaluated, [formula]);
+            assert_eq!(w.get_cell(formula), Ok(&CellValue::Number(5.)));
+
             let alphabet = [
                 '=', '(', ')', ',', '日', '"', '\'', '$', 'A', '0', '+', ':', '!', '\0',
             ];
@@ -1542,4 +1680,42 @@ fn parser_malformed_corpus_on_small_stack() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[test]
+fn snapshot_literals_are_validated_before_recalculation_and_empty_cells_stay_sparse() {
+    let (mut w, sheet, _) = fixture();
+    let input = key(sheet, "A1");
+    let dependent = key(sheet, "B1");
+    w.set_formula(dependent, "=A1+1").unwrap();
+    // Supply the literal after its dependent, bypassing set_value's validation.
+    let load = |literal| {
+        let mut snapshot = w.snapshot();
+        snapshot.sheets[0]
+            .cells
+            .push((input.address, SnapshotInput::Value(literal)));
+        Workbook::load(snapshot)
+    };
+
+    for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            load(CellValue::Number(n)).unwrap_err(),
+            CellError::NumericError
+        );
+    }
+    assert_eq!(
+        load(CellValue::Text("é".repeat(MAX_TEXT_BYTES / 2) + "x")).unwrap_err(),
+        CellError::LimitExceeded
+    );
+    let text = CellValue::Text("é".repeat(MAX_TEXT_BYTES / 2));
+    assert_eq!(load(text.clone()).unwrap().get_cell(input).unwrap(), &text);
+
+    let mut loaded = load(CellValue::Empty).unwrap();
+    assert!(loaded.cell(input).is_none());
+    assert_eq!(loaded.populated_cell_count(), 1);
+    assert!(loaded.dependencies(dependent).eq([input]));
+    assert_eq!(value(&loaded, sheet, "B1"), CellValue::Number(1.));
+    let change = loaded.set_value(input, CellValue::Number(6.)).unwrap();
+    assert_eq!(change.recalculation.evaluated, [dependent]);
+    assert_eq!(value(&loaded, sheet, "B1"), CellValue::Number(7.));
 }
