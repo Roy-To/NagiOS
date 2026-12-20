@@ -168,18 +168,14 @@ jobs:
         run: |
           mkdir -p out/logs/linux-pid1-inputs
           inputs=out/logs/linux-pid1-inputs
-          accel=tcg
-          if [[ -c /dev/kvm ]] && sudo setfacl -m "u:$(id -un):rw" /dev/kvm; then
-            if printf '%s\n' '{"execute":"qmp_capabilities"}' '{"execute":"quit"}' |
-              timeout 10s qemu-system-x86_64 -machine q35 -accel kvm -cpu host -smp 4 \
-                -m 2048 -S -nodefaults -display none -serial none -monitor none -qmp stdio \
-                > "$inputs/kvm.log" 2>&1; then
-              accel=kvm
-            else
-              cat "$inputs/kvm.log"
+          run_pid1() {
+            local accel=tcg
+            if [[ -c /dev/kvm ]] && sudo setfacl -m "u:$(id -un):rw" /dev/kvm; then
+              accel=auto
             fi
-          fi
-          echo "PID1 QEMU accelerator: $accel"
+            python3 -B tools/linux-boot/run_live_pid1_ci.py \
+              --kernel "$inputs/kernel" --init-elf "$inputs/init" --accel "$accel" "$@"
+          }
           rustup target add --toolchain nightly-2025-08-01 x86_64-unknown-linux-musl
           sysroot=$(rustc +nightly-2025-08-01 --print sysroot)
           rust_lld="$sysroot/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
@@ -192,16 +188,16 @@ jobs:
           # tests with sudo or change runner namespace/security settings.
           runner_kernel="/boot/vmlinuz-$(uname -r)"
           sudo cat "$runner_kernel" > "$inputs/kernel"
-          python3 -B tools/linux-boot/run_live_pid1_ci.py --kernel "$inputs/kernel" --test-elf "$test_elf" --init-elf "$inputs/init" --accel "$accel" --manifest tools/linux-boot/live_pid1_ci_tests.json --output-dir out/logs/linux-pid1-live --timeout-seconds 240
+          run_pid1 --test-elf "$test_elf" --manifest tools/linux-boot/live_pid1_ci_tests.json \
+            --output-dir out/logs/linux-pid1-live --timeout-seconds 240
           RUSTFLAGS='--cfg linux_dev_ws10' cargo +nightly-2025-08-01 test \
             --manifest-path user/nagi-init-linux-tests/Cargo.toml \
             --locked --features m10-desktop --bin nagi-init --target x86_64-unknown-linux-musl \
             --no-run --message-format=json > "$inputs/ws10-test-build.jsonl"
           ws10_elf=$(python3 -c 'import json,sys; xs=[r["executable"] for r in map(json.loads,sys.stdin) if r.get("reason")=="compiler-artifact" and r.get("executable") and r.get("target",{}).get("name")=="nagi-init" and r.get("profile",{}).get("test") is True]; assert len(xs)==1; print(xs[0])' < "$inputs/ws10-test-build.jsonl")
           ws10_test='linux_init::linux_init_c3_system_service_owner::tests::ws10_stop_reaps_the_exact_owned_identity_child'
-          python3 -B tools/linux-boot/run_live_pid1_ci.py \
-            --kernel "$inputs/kernel" --test-elf "$ws10_elf" --init-elf "$inputs/init" \
-            --accel "$accel" --exact-test "$ws10_test" --output-dir out/logs/linux-pid1-ws10 --timeout-seconds 120
+          run_pid1 --test-elf "$ws10_elf" --exact-test "$ws10_test" \
+            --output-dir out/logs/linux-pid1-ws10 --timeout-seconds 120
       - name: Compile release Files C1 consumer and retain the debug-only guard
         run: |
           export RUSTFLAGS='--cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer --cfg linux_dev_ws10 --cfg linux_dev_notes_performance --cfg linux_dev_system_mount --cfg linux_task24_desktop_shell --cfg linux_task24_settings --cfg linux_task24_calendar_app'
@@ -531,13 +527,16 @@ jobs:
             out/logs/acceptance/
             out/logs/task24-harness.log
             out/logs/cargo-workspace-tests.log
-            out/logs/linux-pid1-inputs/kvm.log
             out/logs/linux-pid1-live/serial.log
             out/logs/linux-pid1-live/supervisor.log
+            out/logs/linux-pid1-live/serial-kvm.log
+            out/logs/linux-pid1-live/supervisor-kvm.log
             out/logs/linux-pid1-live/result.json
             out/logs/linux-pid1-live/failure.json
             out/logs/linux-pid1-ws10/serial.log
             out/logs/linux-pid1-ws10/supervisor.log
+            out/logs/linux-pid1-ws10/serial-kvm.log
+            out/logs/linux-pid1-ws10/supervisor-kvm.log
             out/logs/linux-pid1-ws10/result.json
             out/logs/linux-pid1-ws10/failure.json
           if-no-files-found: ignore
