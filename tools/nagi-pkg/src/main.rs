@@ -240,7 +240,7 @@ fn append_default_entry(manifest: &mut Vec<u8>, name: Option<&str>) -> Result<()
         .len()
         .checked_add(separator_length)
         .and_then(|length| length.checked_add(entry.len()));
-    if completed_length.map_or(true, |length| length > MAX_MANIFEST_BYTES) {
+    if completed_length.is_none_or(|length| length > MAX_MANIFEST_BYTES) {
         return Err(format!(
             "manifest byte limit ({MAX_MANIFEST_BYTES}) exceeded after adding entry"
         ));
