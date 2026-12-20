@@ -629,6 +629,27 @@ mod tests {
     }
 
     #[test]
+    fn rejects_duplicate_ids_across_additional_catalogs() {
+        let original = Catalog::parse(VALID).unwrap();
+        let addition = Catalog::parse(&VALID.replace("Save {name}", "Overwrite {name}")).unwrap();
+        let catalogs = CatalogSet::new([original]).unwrap();
+        let error = catalogs
+            .with_additional_catalogs([addition])
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("duplicate message ID `common.save`"));
+        assert!(error.contains("locale `en-US`"));
+
+        let english = catalogs
+            .get(&super::LocaleId::parse("en-US").unwrap())
+            .unwrap();
+        let id = MessageId::new("common.save").unwrap();
+        assert_eq!(english.message(&id), Some("Save {name}"));
+        assert_eq!(english.message_count(), 1);
+    }
+
+    #[test]
     fn validates_declared_package_namespaces() {
         let catalog = Catalog::parse(
             r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"app.files.rename":"Rename"}}"#,
