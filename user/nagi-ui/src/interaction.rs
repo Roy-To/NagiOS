@@ -624,6 +624,29 @@ mod tests {
     }
 
     #[test]
+    fn text_field_focus_release_and_reacquisition_contract() {
+        let mut field = TextFieldModel::new(true, false);
+        field.set_focused(true);
+        assert!(field.accepts_edits());
+
+        field.set_focused(false);
+        assert!(!field.accepts_edits());
+        assert_eq!(field.handle_key_down(KeyCode::Enter), None);
+        assert_eq!(field.handle_key_down(KeyCode::Escape), None);
+
+        field.set_focused(true);
+        assert!(field.accepts_edits());
+        assert_eq!(
+            field.handle_key_down(KeyCode::Enter),
+            Some(TextFieldAction::Submit)
+        );
+        assert_eq!(
+            field.handle_key_down(KeyCode::Escape),
+            Some(TextFieldAction::Cancel)
+        );
+    }
+
+    #[test]
     fn every_required_visual_primitive_has_a_public_component_kind() {
         for kind in [
             ComponentKind::Button,
