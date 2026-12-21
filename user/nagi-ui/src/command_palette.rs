@@ -194,4 +194,49 @@ mod tests {
         palette.handle_key(KeyCode::ArrowDown);
         assert_eq!(palette.selected_index(), Some(0));
     }
+
+    #[test]
+    fn status_changes_clear_selection_and_ready_returns_only_new_id() {
+        let query = ResolvedText::new(MessageKey::new("command.search"), "nagi");
+        let mut palette = CommandPalette::new(query);
+
+        // Select the second result in the existing fixture, then confirm the
+        // selection survives a non-activating key before any status change.
+        palette.update(query, PaletteStatus::Ready, &COMMANDS);
+        assert_eq!(palette.handle_key(KeyCode::ArrowDown), None);
+        assert_eq!(palette.selected_index(), Some(1));
+
+        // Loading, Error, and Empty all clear the selection; Enter must not
+        // execute anything in any of those states.
+        for (status, empty) in [
+            (PaletteStatus::Loading, false),
+            (PaletteStatus::Error, false),
+            (PaletteStatus::Ready, true),
+        ] {
+            if empty {
+                palette.update(query, status, &[]);
+                assert_eq!(palette.status(), PaletteStatus::Empty);
+            } else {
+                palette.update(query, status, &COMMANDS);
+            }
+            assert_eq!(palette.selected_index(), None);
+            assert_eq!(palette.handle_key(KeyCode::Enter), None);
+        }
+
+        // A Ready update with exactly one new result makes Enter return that
+        // new command ID and nothing else.
+        const NEW_RESULTS: [CommandResult; 1] = [CommandResult {
+            id: CommandId(30),
+            label: MessageKey::new("command.open_calendar"),
+            description: None,
+            section: None,
+            shortcut: None,
+        }];
+        palette.update(query, PaletteStatus::Ready, &NEW_RESULTS);
+        assert_eq!(palette.selected_index(), Some(0));
+        assert_eq!(
+            palette.handle_key(KeyCode::Enter),
+            Some(CommandPaletteAction::Execute(CommandId(30)))
+        );
+    }
 }
