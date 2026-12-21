@@ -142,4 +142,24 @@ mod tests {
         assert_eq!(unclosed.byte_offset, 6);
         assert_eq!(unclosed.reason, "unclosed placeholder");
     }
+
+    #[test]
+    fn accepts_underscore_names_and_rejects_leading_digit_or_non_ascii() {
+        assert_eq!(
+            parse_template("日本{name_2}語").unwrap(),
+            [
+                TemplatePart::Literal("日本".to_owned()),
+                TemplatePart::Argument("name_2".to_owned()),
+                TemplatePart::Literal("語".to_owned())
+            ]
+        );
+
+        let leading_digit = parse_template("日本{2x}").unwrap_err();
+        assert_eq!(leading_digit.byte_offset, 6);
+        assert_eq!(leading_digit.reason, "invalid placeholder name");
+
+        let non_ascii = parse_template("日本{名前}").unwrap_err();
+        assert_eq!(non_ascii.byte_offset, 6);
+        assert_eq!(non_ascii.reason, "invalid placeholder name");
+    }
 }
