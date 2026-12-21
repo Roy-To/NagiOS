@@ -255,6 +255,19 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_numeric_region_tag_and_orders_fallbacks() {
+        let locale = LocaleId::parse("ES_419").unwrap();
+        assert_eq!(locale.as_str(), "es-419");
+        assert_eq!(locale.language(), "es");
+        assert_eq!(locale.script(), None);
+        assert_eq!(locale.region(), Some("419"));
+
+        let candidates = locale.fallback_candidates();
+        let tags: Vec<&str> = candidates.iter().map(LocaleId::as_str).collect();
+        assert_eq!(tags, ["es-419", "es"]);
+    }
+
+    #[test]
     fn rejects_malformed_or_unsupported_tags() {
         for tag in ["", " ja-JP", "j", "ja--JP", "ja-JP-u-ca-japanese", "日本語"] {
             assert!(LocaleId::parse(tag).is_err(), "accepted {tag:?}");
