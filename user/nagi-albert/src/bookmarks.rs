@@ -138,4 +138,37 @@ mod tests {
         assert_eq!(bookmarks.remove(id).unwrap().id, id);
         assert_eq!(bookmarks.open_url(id), Err(BookmarkError::NotFound));
     }
+
+    #[test]
+    fn full_store_updates_existing_url_but_rejects_a_new_one() {
+        let mut bookmarks = BookmarkStore::new();
+        for index in 0..MAX_BOOKMARKS {
+            bookmarks
+                .add_or_update(
+                    &format!("https://{index}.example/"),
+                    "Original",
+                    (index + 1) as u64,
+                )
+                .unwrap();
+        }
+        let first_id = bookmarks.entries()[0].id;
+        let first_created_at = bookmarks.entries()[0].created_at;
+
+        let updated = bookmarks
+            .add_or_update("https://0.example/", "Renamed", 1000)
+            .unwrap();
+        assert_eq!(updated, first_id);
+        assert_eq!(bookmarks.entries().len(), MAX_BOOKMARKS);
+        let entry = bookmarks.get(first_id).unwrap();
+        assert_eq!(entry.created_at, first_created_at);
+        assert_eq!(entry.title, "Renamed");
+        assert_eq!(entry.updated_at, 1000);
+
+        let entries_before = bookmarks.entries().to_vec();
+        assert_eq!(
+            bookmarks.add_or_update("https://overflow.example/", "Overflow", 1001),
+            Err(BookmarkError::CapacityReached)
+        );
+        assert_eq!(bookmarks.entries(), entries_before.as_slice());
+    }
 }
