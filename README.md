@@ -199,6 +199,7 @@ For the **0.1 release package**, look for
 [GitHub Releases](https://github.com/Roy-To/NagiOS/releases). Check
 `SHA256SUMS` and follow the included `BOOT.md` for direct Linux boot with
 separate System and Data disks. Use a private copy of the blank Data template.
+See [Release verification](docs/developer-preview/release-verification.md) for product signatures and GitHub build provenance.
 
 Public visibility alone does not grant rights beyond the scoped source license.
 Use and redistribution follow [LICENSE_SCOPE.md](LICENSE_SCOPE.md), [LICENSE](LICENSE),

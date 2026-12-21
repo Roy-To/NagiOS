@@ -37,7 +37,10 @@ Procedure (what `regenerate_reference.sh` does):
    `pip install --require-hashes --only-binary :all: -r requirements-reference.txt`
    and `pip check`; the installed set is logged with `pip freeze --all`.
 3. `reference_e5.py` over `tests/m24-embedding/parity_corpus.json` and
-   `tokenizer_parity.py` over the localization catalogs + seeded random strings.
+   `tokenizer_parity.py` over `tests/m24-embedding/tokenizer_localization_corpus.json`
+   and seeded random strings. The localization snapshot preserves the 188
+   distinct, eligible strings in the original reference order from commit
+   `70de76dab0`. Product localization edits do not change this input.
 4. Compare both outputs byte-for-byte with the committed copies; exit non-zero
    on any difference (`--write` replaces the committed copies instead).
 

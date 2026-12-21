@@ -1,4 +1,4 @@
-//! Host tests for IFS, ROUNDUP and ROUNDDOWN (Nagi 0.2 spec 58.6
+//! Host tests for IFS, ROUND, ROUNDUP and ROUNDDOWN (Nagi 0.2 spec 58.6
 //! "IF/IFS/AND/OR/NOT", "ROUND variants"; 58.7 structured errors).
 use super::{eval, fixture, key, value};
 use nagi_sheets_core::*;
@@ -8,13 +8,6 @@ fn num(n: f64) -> CellValue {
 }
 fn err(e: CellError) -> CellValue {
     CellValue::Error(e)
-}
-fn assert_finite_or_error(v: &CellValue, f: &str) {
-    match v {
-        CellValue::Number(n) => assert!(n.is_finite(), "{f} produced {n}"),
-        CellValue::Error(_) => {}
-        other => panic!("{f} produced non-numeric {other:?}"),
-    }
 }
 
 #[test]
@@ -32,6 +25,76 @@ fn ifs_canonical_names_resolve_case_insensitively() {
     assert_eq!(FunctionId::RoundDown.canonical_name(), "ROUNDDOWN");
     assert_eq!(FunctionId::resolve("IFSX"), Err(CellError::NameError));
     assert_eq!(FunctionId::resolve("ROUNDUPP"), Err(CellError::NameError));
+}
+
+#[test]
+fn logical_functions_share_condition_types_and_recover() {
+    use CellValue::*;
+    let (mut book, sheet, _) = fixture();
+    let formulas = [
+        ("B1", "=IF(A1,TRUE,FALSE)"),
+        ("C1", "=IFS(A1,TRUE,TRUE,FALSE)"),
+        ("D1", "=AND(A1,TRUE)"),
+        ("E1", "=OR(A1,FALSE)"),
+        ("F1", "=NOT(A1)"),
+    ];
+    for (address, formula) in formulas {
+        book.set_formula(key(sheet, address), formula).unwrap();
+    }
+    let outputs = formulas.map(|(address, _)| key(sheet, address));
+    for (input, expected) in [
+        (Boolean(true), Boolean(true)),
+        (Boolean(false), Boolean(false)),
+        (Empty, Boolean(false)),
+        (Number(-0.), Boolean(false)),
+        (Number(-0.5), Boolean(true)),
+        (Text(String::new()), Error(CellError::ValueError)),
+        (Text("TRUE".into()), Error(CellError::ValueError)),
+        (Text("1".into()), Error(CellError::ValueError)),
+        (Date(1), Error(CellError::ValueError)),
+        (DateTime(1), Error(CellError::ValueError)),
+        (Duration(1), Error(CellError::ValueError)),
+        (
+            Error(CellError::NotAvailable),
+            Error(CellError::NotAvailable),
+        ),
+        (Number(1.), Boolean(true)),
+    ] {
+        let event = book.set_value(key(sheet, "A1"), input.clone()).unwrap();
+        assert_eq!(event.recalculation.evaluated, outputs, "{input:?}");
+        assert_eq!(event.is_successful(), !matches!(expected, Error(_)));
+        for (address, formula) in &formulas[..4] {
+            assert_eq!(
+                value(&book, sheet, address),
+                expected,
+                "{formula} with {input:?}"
+            );
+        }
+        let negated = match expected {
+            Boolean(v) => Boolean(!v),
+            error => error,
+        };
+        assert_eq!(value(&book, sheet, "F1"), negated, "NOT with {input:?}");
+    }
+}
+
+#[test]
+fn logical_ranges_stop_before_errors_only_when_decided() {
+    let (mut book, sheet, _) = fixture();
+    book.set_formula(key(sheet, "A2"), "=1/0").unwrap();
+    book.set_formula(key(sheet, "B1"), "=AND(A1:A2)").unwrap();
+    book.set_formula(key(sheet, "C1"), "=OR(A1:A2)").unwrap();
+    for (first, decided, failing) in [(false, "B1", "C1"), (true, "C1", "B1")] {
+        let event = book
+            .set_value(key(sheet, "A1"), CellValue::Boolean(first))
+            .unwrap();
+        assert_eq!(value(&book, sheet, decided), CellValue::Boolean(first));
+        assert_eq!(value(&book, sheet, failing), err(CellError::DivByZero));
+        assert_eq!(
+            event.recalculation.errors,
+            [(key(sheet, failing), CellError::DivByZero)]
+        );
+    }
 }
 
 #[test]
@@ -188,6 +251,50 @@ fn ifs_incremental_recalculation_tracks_all_branch_refs() {
 }
 
 #[test]
+fn round_handles_ties_and_both_scaling_overflows_across_edits() {
+    let (mut w, sheet, _) = fixture();
+    let [input, digits, rounded, handled] = ["A1", "B1", "C1", "D1"].map(|a| key(sheet, a));
+    w.set_formula(rounded, "=ROUND(A1,B1)").unwrap();
+    w.set_formula(handled, "=IFERROR(C1,99)").unwrap();
+
+    let numeric_error = Err(CellError::NumericError);
+    for (number, places, expected) in [
+        (1.25, 1., Ok(1.3)),
+        (-1.25, 1., Ok(-1.3)),
+        (125., -1., Ok(130.)),
+        (-125., -1., Ok(-130.)),
+        (1., 308., Ok(1.)),
+        (1., 309., numeric_error),
+        (1., -308., Ok(0.)),
+        (1., -309., numeric_error),
+        (1., 0.5, numeric_error),
+        // The input is finite, but scaling up before rounding overflows.
+        (1e308, 1., numeric_error),
+        // For negative places it is the multiplication after rounding that overflows.
+        (1.7e308, -308., numeric_error),
+        (-2.5, 0., Ok(-3.)),
+    ] {
+        let event = w
+            .set_values(vec![
+                (input, CellInput::Value(num(number))),
+                (digits, CellInput::Value(num(places))),
+            ])
+            .unwrap();
+        assert_eq!(event.recalculation.evaluated, [rounded, handled]);
+        assert_eq!(
+            value(&w, sheet, "C1"),
+            expected.map_or_else(err, num),
+            "ROUND({number:e}, {places})"
+        );
+        assert_eq!(value(&w, sheet, "D1"), num(expected.unwrap_or(99.)));
+        match expected {
+            Ok(_) => assert!(event.is_successful()),
+            Err(error) => assert_eq!(event.recalculation.errors, [(rounded, error)]),
+        }
+    }
+}
+
+#[test]
 fn roundup_rounddown_directions_and_digits() {
     let (mut w, a, _) = fixture();
     for (f, v) in [
@@ -313,7 +420,7 @@ fn roundup_rounddown_extremes_never_produce_nonfinite() {
     assert_eq!(eval(&mut w, a, "=ROUNDDOWN(A4,308)"), num(0.));
     assert_eq!(eval(&mut w, a, "=ROUNDUP(A3,308)"), num(3e-308));
     assert_eq!(eval(&mut w, a, "=ROUNDUP(-A4,-308)"), num(-1e308));
-    // Sweep: every combination is finite or a typed error.
+    // Only rounding ±MAX away from zero to 2e308 or 1.8e308 overflows here.
     let inputs = [
         "A1",
         "A2",
@@ -331,21 +438,28 @@ fn roundup_rounddown_extremes_never_produce_nonfinite() {
         "9.999999999999999e307",
     ];
     for x in inputs {
+        // Only the result cell changes, so the comparison value is independent of d and fname.
+        let CellValue::Number(src) = eval(&mut w, a, &format!("=+{x}")) else {
+            panic!("{x}")
+        };
         for d in [-308, -307, -200, -16, -1, 0, 1, 15, 16, 17, 200, 307, 308] {
             for fname in ["ROUNDUP", "ROUNDDOWN"] {
                 let f = format!("={fname}({x},{d})");
                 let v = eval(&mut w, a, &f);
-                assert_finite_or_error(&v, &f);
+                if fname == "ROUNDUP" && matches!(x, "A1" | "A2") && matches!(d, -308 | -307) {
+                    assert_eq!(v, err(CellError::NumericError), "{f}");
+                    continue;
+                }
                 if let CellValue::Number(r) = v {
-                    let CellValue::Number(src) = eval(&mut w, a, &format!("=+{x}")) else {
-                        panic!("{x}")
-                    };
                     if fname == "ROUNDUP" {
                         assert!(r.abs() >= src.abs(), "{f}: {r} vs {src}");
                     } else {
                         assert!(r.abs() <= src.abs(), "{f}: {r} vs {src}");
                     }
+                    assert!(r.is_finite(), "{f} produced {r}");
                     assert!(r == 0.0 || r.signum() == src.signum(), "{f}: sign");
+                } else {
+                    panic!("{f} produced {v:?}, expected a finite number");
                 }
             }
         }

@@ -139,6 +139,7 @@ mod tests {
         bytes: [u8; 32],
         length: usize,
         corrupt: bool,
+        save_attempts: usize,
     }
 
     impl MemoryStore {
@@ -148,6 +149,7 @@ mod tests {
                 bytes: [0; 32],
                 length: 0,
                 corrupt: false,
+                save_attempts: 0,
             }
         }
     }
@@ -180,6 +182,7 @@ mod tests {
             version: AppStateVersion,
             bytes: &[u8],
         ) -> Result<(), AppError> {
+            self.save_attempts += 1;
             if bytes.len() > self.bytes.len() {
                 return Err(AppError::new(ErrorCode::StateUnavailable));
             }
@@ -309,6 +312,92 @@ mod tests {
         assert_eq!(result.kind, RestoreKind::Migrated);
         assert_eq!(store.version, Some(AppStateVersion(2)));
         assert_eq!(&output[..result.length], b"note2");
+    }
+
+    fn restore_from_v1(
+        store: &mut MemoryStore,
+        migrator: &impl StateMigrator,
+        target: u32,
+        output: &mut [u8],
+    ) -> Result<super::RestoreResult, AppError> {
+        restore_state(
+            store,
+            migrator,
+            namespace(),
+            AppStateVersion(target),
+            AppStateVersion(1),
+            &mut [0; 32],
+            output,
+        )
+    }
+
+    #[test]
+    fn incomplete_migrations_never_reach_save_and_can_be_retried() {
+        struct PartialMigration(Result<usize, AppError>);
+
+        impl StateMigrator for PartialMigration {
+            fn migrate(
+                &self,
+                scope: AppStateNamespace,
+                from: AppStateVersion,
+                to: AppStateVersion,
+                source: &[u8],
+                destination: &mut [u8],
+            ) -> Result<usize, AppError> {
+                assert_eq!(scope, namespace());
+                assert_eq!((from, to), (AppStateVersion(1), AppStateVersion(2)));
+                assert_eq!(source, b"note");
+                destination[0] = b'!';
+                self.0
+            }
+        }
+
+        for (migration, expected) in [
+            (
+                Err(AppError::new(ErrorCode::StateCorrupt)),
+                ErrorCode::StateMigrationFailed,
+            ),
+            (Ok(6), ErrorCode::BufferTooSmall),
+        ] {
+            let mut store = MemoryStore::new();
+            store
+                .save(namespace(), AppStateVersion(1), b"note")
+                .unwrap();
+            let mut output = [0; 5];
+            let result = restore_from_v1(&mut store, &PartialMigration(migration), 2, &mut output);
+            assert_eq!(result, Err(AppError::new(expected)));
+            assert_eq!(store.save_attempts, 1);
+            assert_eq!(store.version, Some(AppStateVersion(1)));
+            assert_eq!(&store.bytes[..store.length], b"note");
+
+            let retry = restore_from_v1(&mut store, &AppendVersion, 2, &mut output).unwrap();
+            assert_eq!(retry.kind, RestoreKind::Migrated);
+            assert_eq!(store.save_attempts, 2);
+            assert_eq!(store.version, Some(AppStateVersion(2)));
+            assert_eq!(&store.bytes[..store.length], b"note2");
+            assert_eq!(&output[..retry.length], b"note2");
+        }
+    }
+
+    #[test]
+    fn failed_migration_save_leaves_the_original_version_readable() {
+        let mut store = MemoryStore::new();
+        let original = [0x5a; 32];
+        store
+            .save(namespace(), AppStateVersion(1), &original)
+            .unwrap();
+        // The new value fits the caller's buffer but exceeds the store by one byte.
+        let mut output = [0; 33];
+        let result = restore_from_v1(&mut store, &AppendVersion, 2, &mut output);
+        assert_eq!(result, Err(AppError::new(ErrorCode::StateUnavailable)));
+        assert_eq!(store.save_attempts, 2);
+
+        output.fill(0);
+        let restored = restore_from_v1(&mut store, &AppendVersion, 1, &mut output).unwrap();
+        assert_eq!(restored.kind, RestoreKind::Restored);
+        assert_eq!(restored.version, AppStateVersion(1));
+        assert_eq!(&output[..restored.length], &original);
+        assert_eq!(store.save_attempts, 2);
     }
 
     #[test]

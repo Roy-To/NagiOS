@@ -220,12 +220,71 @@ fn identical_replay_is_idempotent_and_does_not_rewrite() {
 fn newer_revision_replaces_content_incrementally() {
     let mut fx = Fixture::new();
     fx.core.upsert(FILES, rev(1), record(10, "Draft")).unwrap();
+    fx.core
+        .upsert(NOTES, rev(4), record(20, "Draft notes"))
+        .unwrap();
     fx.core.upsert(FILES, rev(2), record(10, "Final")).unwrap();
-    assert!(ids(&search(&fx.core, text("draft"))).is_empty());
-    let response = search(&fx.core, text("final"));
+
+    let reopened = fx.reopen().unwrap();
+    for core in [&fx.core, &reopened] {
+        let draft = search(core, text("draft"));
+        assert_eq!(ids(&draft), vec![20]);
+        assert_eq!(draft.objects[0].revision, rev(4));
+        assert_eq!(draft.objects[0].provider, NOTES);
+        let final_version = search(core, text("final"));
+        assert_eq!(ids(&final_version), vec![10]);
+        assert_eq!(final_version.objects[0].revision, rev(2));
+        assert_eq!(final_version.objects[0].provider, FILES);
+        assert_eq!(core.revision(FILES, ObjectId(10)), Some(rev(2)));
+    }
+}
+
+#[test]
+fn rename_with_unpersisted_revision_does_not_displace_a_committed_hit_after_reopen() {
+    let mut fx = Fixture::new();
+    let mut original = record(10, "Draft report");
+    original.location = Some("vfs://files/draft-report".into());
+    let mut renamed = record(10, "Report");
+    renamed.location = Some("vfs://archive/report".into());
+
+    fx.core.upsert(FILES, rev(1), original).unwrap();
+    fx.core
+        .upsert(NOTES, rev(1), record(20, "Report notes"))
+        .unwrap();
+    fx.ledger.set_fail_writes(true);
+    assert_eq!(
+        fx.core.upsert(FILES, rev(2), renamed.clone()),
+        Err(SearchCoreError::LedgerPersist(BackendError::Io))
+    );
+
+    let mut reopened = fx.reopen().unwrap();
+    let query = SearchQuery {
+        limit: 1,
+        ..text("report")
+    };
+    assert_eq!(ids(&search(&reopened, query.clone())), vec![20]);
+    assert_eq!(
+        reopened
+            .get(caller(), &ProviderScope::All, ObjectId(10))
+            .unwrap(),
+        None
+    );
+
+    fx.ledger.set_fail_writes(false);
+    assert_eq!(
+        reopened.upsert(FILES, rev(2), renamed).unwrap(),
+        IngestOutcome::Applied
+    );
+    let reopened = fx.reopen().unwrap();
+    let response = search(&reopened, query);
     assert_eq!(ids(&response), vec![10]);
-    assert_eq!(response.objects[0].revision, rev(2));
-    assert_eq!(fx.core.revision(FILES, ObjectId(10)), Some(rev(2)));
+    let hit = &response.objects[0];
+    assert_eq!((hit.provider, hit.revision), (FILES, rev(2)));
+    assert_eq!(
+        hit.hit.record.location.as_deref(),
+        Some("vfs://archive/report")
+    );
+    assert!(ids(&search(&reopened, text("draft"))).is_empty());
 }
 
 #[test]
@@ -248,6 +307,53 @@ fn remove_hides_object_from_search_and_lookup() {
         fx.core.remove(FILES, ObjectId(10), rev(2), 5_000).unwrap(),
         RemoveOutcome::AlreadyRemoved
     );
+}
+
+#[test]
+fn search_returns_exactly_the_survivors_of_every_removal_subset() {
+    let documents = [
+        (10, FILES),
+        (20, NOTES),
+        (30, FILES),
+        (40, NOTES),
+        (50, FILES),
+    ];
+    let query = || SearchQuery {
+        sort: SearchSort::ObjectIdAscending,
+        ..text("report")
+    };
+
+    // Each bit selects one document for removal, including none and all.
+    for mask in 0..(1 << documents.len()) {
+        let mut fx = Fixture::new();
+        let mut live = Vec::new();
+        for (id, provider) in documents {
+            fx.core
+                .upsert(provider, rev(1), record(id, &format!("Report {id}")))
+                .unwrap();
+            live.push(id);
+        }
+        assert_eq!(ids(&search(&fx.core, query())), live);
+
+        for (bit, (id, provider)) in documents.into_iter().enumerate() {
+            if mask & (1 << bit) == 0 {
+                continue;
+            }
+            assert_eq!(
+                fx.core.remove(provider, ObjectId(id), rev(2), 5_000),
+                Ok(RemoveOutcome::Removed)
+            );
+            live.retain(|&other| other != id);
+            assert_eq!(
+                ids(&search(&fx.core, query())),
+                live,
+                "mask {mask}, id {id}"
+            );
+        }
+
+        let reopened = fx.reopen().unwrap();
+        assert_eq!(ids(&search(&reopened, query())), live, "reopen mask {mask}");
+    }
 }
 
 #[test]
@@ -275,6 +381,30 @@ fn stale_duplicate_and_conflicting_revisions_are_rejected() {
     assert_eq!(ids(&search(&fx.core, text("current"))), vec![10]);
     assert!(ids(&search(&fx.core, text("older"))).is_empty());
     assert!(ids(&search(&fx.core, text("different"))).is_empty());
+}
+
+#[test]
+fn newer_remove_advances_only_the_tombstone_and_blocks_intermediate_replays() {
+    let mut fx = Fixture::new();
+    fx.core.upsert(FILES, rev(1), record(10, "Plan")).unwrap();
+    fx.core.remove(FILES, ObjectId(10), rev(2), 10).unwrap();
+    let metadata_writes = fx.metadata.writes();
+    let ledger_writes = fx.ledger.writes();
+
+    assert_eq!(
+        fx.core.remove(FILES, ObjectId(10), rev(4), 20),
+        Ok(RemoveOutcome::Removed)
+    );
+    assert_eq!(fx.metadata.writes(), metadata_writes);
+    assert_eq!(fx.ledger.writes(), ledger_writes + 1);
+
+    let mut reopened = fx.reopen().unwrap();
+    assert_eq!(reopened.revision(FILES, ObjectId(10)), Some(rev(4)));
+    assert_eq!(
+        reopened.upsert(FILES, rev(3), record(10, "Revised plan")),
+        Err(SearchCoreError::StaleRevision)
+    );
+    assert!(ids(&search(&reopened, text("plan"))).is_empty());
 }
 
 #[test]
@@ -371,6 +501,37 @@ fn scope_is_applied_before_the_result_limit() {
 }
 
 #[test]
+fn same_removal_retries_only_the_pending_ledger_write() {
+    let mut fx = Fixture::new();
+    fx.core.upsert(FILES, rev(1), record(10, "Budget")).unwrap();
+    let metadata_writes = fx.metadata.writes();
+    let ledger_writes = fx.ledger.writes();
+    let remove = |core: &mut Core| core.remove(FILES, ObjectId(10), rev(2), 5_000);
+
+    fx.ledger.set_fail_writes(true);
+    for _ in 0..2 {
+        assert_eq!(
+            remove(&mut fx.core),
+            Err(SearchCoreError::LedgerPersist(BackendError::Io))
+        );
+        assert!(fx.core.ledger_dirty());
+        assert_eq!(fx.metadata.writes(), metadata_writes + 1);
+        assert_eq!(fx.ledger.writes(), ledger_writes);
+    }
+
+    // The index already committed. Recovery must work even if it is now read-only.
+    fx.metadata.set_fail_writes(true);
+    fx.ledger.set_fail_writes(false);
+    assert_eq!(remove(&mut fx.core), Ok(RemoveOutcome::AlreadyRemoved));
+    assert!(!fx.core.ledger_dirty());
+    let mut reopened = fx.reopen().unwrap();
+    assert_eq!(reopened.revision(FILES, ObjectId(10)), Some(rev(2)));
+    assert!(search(&reopened, text("budget")).objects.is_empty());
+    assert_eq!(remove(&mut reopened), Ok(RemoveOutcome::AlreadyRemoved));
+    assert_eq!(fx.ledger.writes(), ledger_writes + 1);
+}
+
+#[test]
 fn provider_cannot_touch_another_providers_object() {
     let mut fx = Fixture::new();
     fx.core
@@ -440,6 +601,9 @@ fn provider_authority_fails_closed_and_revocation_applies_immediately() {
     fx.core
         .upsert(FILES, rev(1), record(10, "Before revoke"))
         .unwrap();
+    fx.core
+        .upsert(NOTES, rev(1), record(20, "Other provider"))
+        .unwrap();
     fx.authority.revoke(FILES);
     assert_eq!(
         fx.core.upsert(FILES, rev(2), record(10, "After revoke")),
@@ -450,6 +614,22 @@ fn provider_authority_fails_closed_and_revocation_applies_immediately() {
         Err(SearchCoreError::ProviderNotAuthorized)
     );
     assert_eq!(fx.core.revision(FILES, ObjectId(10)), Some(rev(1)));
+
+    // Revocation blocks provider writes, but must not block administrative cleanup.
+    assert_eq!(fx.core.unregister_provider(FILES, 2_000), Ok(1));
+    let mut reopened = fx.reopen().unwrap();
+    assert_eq!(reopened.registered_providers().collect::<Vec<_>>(), [NOTES]);
+    assert_eq!(ids(&search(&reopened, SearchQuery::default())), [20]);
+    assert_eq!(
+        reopened
+            .get(caller(), &ProviderScope::All, ObjectId(10))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        reopened.register_provider(FILES),
+        Err(SearchCoreError::ProviderNotAuthorized)
+    );
 }
 
 #[test]
@@ -507,6 +687,79 @@ fn unregistering_a_provider_propagates_removal() {
         .upsert(FILES, rev(2), record(10, "shared term a2"))
         .unwrap();
     assert_eq!(ids(&search(&fx.core, text("shared"))), vec![10, 20]);
+}
+
+#[test]
+fn unregister_retries_only_remaining_objects_after_partial_index_failure() {
+    use nagi_search_core::nagi_search::SnapshotBackend;
+
+    struct FailSecondWrite {
+        inner: MemorySnapshotBackend,
+        attempts: usize,
+    }
+
+    impl SnapshotBackend for FailSecondWrite {
+        fn load_snapshot(&mut self) -> Result<Option<Vec<u8>>, BackendError> {
+            self.inner.load_snapshot()
+        }
+
+        fn write_snapshot(&mut self, bytes: &[u8]) -> Result<(), BackendError> {
+            self.attempts += 1;
+            if self.attempts == 2 {
+                return Err(BackendError::Io);
+            }
+            self.inner.write_snapshot(bytes)
+        }
+    }
+
+    let mut fx = Fixture::new();
+    for (provider, id) in [(FILES, 10), (FILES, 11), (NOTES, 20)] {
+        fx.core
+            .upsert(provider, rev(1), record(id, "Plan"))
+            .unwrap();
+    }
+    let metadata_writes = fx.metadata.writes();
+    let ledger_writes = fx.ledger.writes();
+    let mut core = SearchCore::open(
+        FailSecondWrite {
+            inner: fx.metadata.clone(),
+            attempts: 0,
+        },
+        fx.ledger.clone(),
+        fx.policy.clone(),
+        fx.authority.clone(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        core.unregister_provider(FILES, 100),
+        Err(SearchCoreError::Index(MetadataStoreError::Backend(
+            BackendError::Io
+        )))
+    );
+    assert!(core.ledger_dirty());
+    assert_eq!(fx.metadata.writes(), metadata_writes + 1);
+    assert_eq!(fx.ledger.writes(), ledger_writes);
+    let remaining = core
+        .search(caller(), &ScopedQuery::only(text("plan"), [FILES]))
+        .unwrap();
+    assert_eq!(remaining.objects.len(), 1);
+
+    assert_eq!(core.unregister_provider(FILES, 200), Ok(1));
+    assert!(!core.ledger_dirty());
+    assert_eq!(fx.metadata.writes(), metadata_writes + 2);
+    assert_eq!(fx.ledger.writes(), ledger_writes + 1);
+    let mut reopened = fx.reopen().unwrap();
+    assert_eq!(reopened.registered_providers().collect::<Vec<_>>(), [NOTES]);
+    // Restore the scope so a missing tombstone cannot hide behind unregistration.
+    reopened.register_provider(FILES).unwrap();
+    for id in [10, 11] {
+        assert_eq!(
+            reopened.upsert(FILES, rev(1), record(id, "Plan")),
+            Err(SearchCoreError::RevisionConflict)
+        );
+    }
+    assert_eq!(ids(&search(&reopened, text("plan"))), [20]);
 }
 
 #[test]
@@ -732,6 +985,41 @@ fn unauthorized_documents_do_not_leak_through_results_counts_or_rationale() {
 }
 
 #[test]
+fn updated_source_visibility_remains_effective_after_reopen() {
+    let mut fx = Fixture::new();
+    let object = ObjectId(20);
+    let mut note = record(20, "Project notes");
+    fx.core
+        .upsert(FILES, rev(1), record(10, "Project files"))
+        .unwrap();
+    fx.core.upsert(NOTES, rev(1), note.clone()).unwrap();
+    assert_eq!(ids(&search(&fx.core, text("notes"))), vec![20]);
+    assert!(fx
+        .core
+        .get(caller(), &ProviderScope::All, object)
+        .unwrap()
+        .is_some());
+
+    note.visibility = VisibilityScope::SourceApplication;
+    fx.core.upsert(NOTES, rev(2), note).unwrap();
+
+    let reopened = fx.reopen().unwrap();
+    let source = AccessContext::for_application(NOTES, AppSessionId(2));
+    for core in [&fx.core, &reopened] {
+        assert_eq!(ids(&search(core, text("project"))), vec![10]);
+        assert_eq!(
+            core.get(caller(), &ProviderScope::All, object).unwrap(),
+            None
+        );
+        let own = core
+            .get(source, &ProviderScope::All, object)
+            .unwrap()
+            .expect("source application retains access");
+        assert_eq!((own.provider, own.revision), (NOTES, rev(2)));
+    }
+}
+
+#[test]
 fn out_of_scope_providers_do_not_leak() {
     let mut fx = Fixture::new();
     fx.core
@@ -791,6 +1079,48 @@ fn ledger_survives_reopen_and_keeps_rejecting_stale_updates() {
             .unwrap(),
         IngestOutcome::Unchanged
     );
+}
+
+#[test]
+fn reopen_withholds_a_new_record_until_its_first_ledger_entry_is_committed() {
+    let mut fx = Fixture::new();
+    fx.core
+        .upsert(NOTES, rev(1), record(20, "Trip notes"))
+        .unwrap();
+    let baseline = search(&fx.core, text("trip"));
+    assert_eq!(ids(&baseline), [20]);
+
+    let pending = record(10, "Trip map");
+    fx.ledger.set_fail_writes(true);
+    assert_eq!(
+        fx.core.upsert(FILES, rev(1), pending.clone()),
+        Err(SearchCoreError::LedgerPersist(BackendError::Io))
+    );
+    assert_eq!(ids(&search(&fx.core, text("trip"))), [10, 20]);
+
+    // Reopen from the two persisted snapshots before the dirty ledger is retried.
+    fx.ledger.set_fail_writes(false);
+    let mut reopened = fx.reopen().unwrap();
+    assert_eq!(reopened.revision(FILES, ObjectId(10)), None);
+    assert_eq!(search(&reopened, text("trip")), baseline);
+    assert_eq!(
+        reopened
+            .get(caller(), &ProviderScope::All, ObjectId(10))
+            .unwrap(),
+        None
+    );
+
+    assert_eq!(
+        reopened.upsert(FILES, rev(1), pending),
+        Ok(IngestOutcome::Applied)
+    );
+    let recovered = fx.reopen().unwrap();
+    assert_eq!(ids(&search(&recovered, text("trip"))), [10, 20]);
+    let hit = recovered
+        .get(caller(), &ProviderScope::All, ObjectId(10))
+        .unwrap()
+        .unwrap();
+    assert_eq!((hit.provider, hit.revision), (FILES, rev(1)));
 }
 
 #[test]
@@ -892,6 +1222,167 @@ fn ledger_persist_failure_is_reported_truthfully_and_recoverable() {
 }
 
 #[test]
+fn old_revision_replay_rejects_index_and_ledger_mismatch_after_reopen() {
+    let mut fx = Fixture::new();
+    let object = ObjectId(10);
+    let old = record(10, "Draft");
+    let new = record(10, "Final");
+    fx.core.upsert(FILES, rev(1), old.clone()).unwrap();
+    fx.ledger.set_fail_writes(true);
+    assert_eq!(
+        fx.core.upsert(FILES, rev(2), new.clone()),
+        Err(SearchCoreError::LedgerPersist(BackendError::Io))
+    );
+    fx.ledger.set_fail_writes(false);
+    let mut reopened = fx.reopen().unwrap();
+    let index = fx.metadata.snapshot();
+    let ledger = fx.ledger.snapshot();
+    let writes = (fx.metadata.writes(), fx.ledger.writes());
+    assert_eq!(reopened.revision(FILES, object), Some(rev(1)));
+    assert_eq!(
+        reopened.upsert(FILES, rev(1), old),
+        Err(SearchCoreError::RevisionConflict)
+    );
+    assert_eq!(fx.metadata.snapshot(), index);
+    assert_eq!(fx.ledger.snapshot(), ledger);
+    assert_eq!((fx.metadata.writes(), fx.ledger.writes()), writes);
+    assert_eq!(
+        reopened.get(caller(), &ProviderScope::All, object).unwrap(),
+        None
+    );
+    assert!(ids(&search(&reopened, text("draft"))).is_empty());
+    assert!(ids(&search(&reopened, text("final"))).is_empty());
+
+    assert_eq!(
+        reopened.upsert(FILES, rev(2), new.clone()),
+        Ok(IngestOutcome::Applied)
+    );
+    let mut recovered = fx.reopen().unwrap();
+    assert_eq!(ids(&search(&recovered, text("final"))), vec![10]);
+    assert!(ids(&search(&recovered, text("draft"))).is_empty());
+    let hit = recovered
+        .get(caller(), &ProviderScope::All, object)
+        .unwrap()
+        .unwrap();
+    assert_eq!((hit.provider, hit.revision), (FILES, rev(2)));
+    assert_eq!(hit.hit.record.title, "Final");
+
+    // An authorized publisher can replay its write even when read policy denies it.
+    fx.policy.deny(10);
+    let writes = (fx.metadata.writes(), fx.ledger.writes());
+    assert_eq!(
+        recovered.upsert(FILES, rev(2), new),
+        Ok(IngestOutcome::Unchanged)
+    );
+    assert_eq!((fx.metadata.writes(), fx.ledger.writes()), writes);
+    assert_eq!(
+        recovered
+            .get(caller(), &ProviderScope::All, object)
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn unregister_ledger_failure_keeps_removals_through_explicit_recovery() {
+    let mut fx = Fixture::new();
+    let removed = [(10, rev(1), "shared term a"), (11, rev(2), "shared term b")];
+    for (id, revision, title) in removed {
+        fx.core.upsert(FILES, revision, record(id, title)).unwrap();
+    }
+    fx.core
+        .upsert(NOTES, rev(1), record(20, "shared term c"))
+        .unwrap();
+    assert_eq!(ids(&search(&fx.core, text("shared"))), vec![10, 11, 20]);
+
+    let persisted_before = fx.ledger.snapshot();
+    fx.ledger.set_fail_writes(true);
+    assert_eq!(
+        fx.core.unregister_provider(FILES, 2_000),
+        Err(SearchCoreError::LedgerPersist(BackendError::Io))
+    );
+    assert!(fx.core.ledger_dirty());
+    assert_eq!(fx.ledger.snapshot(), persisted_before);
+    assert_eq!(
+        fx.core.registered_providers().collect::<Vec<_>>(),
+        vec![NOTES]
+    );
+    assert_eq!(ids(&search(&fx.core, text("shared"))), vec![20]);
+
+    let metadata_after_removal = fx.metadata.snapshot();
+    assert_eq!(
+        fx.core.unregister_provider(FILES, 3_000),
+        Err(SearchCoreError::UnknownProvider)
+    );
+    assert_eq!(
+        fx.core.persist_ledger(),
+        Err(SearchCoreError::LedgerPersist(BackendError::Io))
+    );
+    assert!(fx.core.ledger_dirty());
+    assert_eq!(fx.metadata.snapshot(), metadata_after_removal);
+    assert_eq!(fx.ledger.snapshot(), persisted_before);
+
+    fx.ledger.set_fail_writes(false);
+    fx.core.persist_ledger().unwrap();
+    assert!(!fx.core.ledger_dirty());
+    let mut reopened = fx.reopen().unwrap();
+    assert_eq!(
+        reopened.registered_providers().collect::<Vec<_>>(),
+        vec![NOTES]
+    );
+    assert_eq!(ids(&search(&reopened, text("shared"))), vec![20]);
+
+    reopened.register_provider(FILES).unwrap();
+    for (id, revision, title) in removed {
+        assert_eq!(reopened.revision(FILES, ObjectId(id)), Some(revision));
+        assert_eq!(
+            reopened.upsert(FILES, revision, record(id, title)),
+            Err(SearchCoreError::RevisionConflict)
+        );
+    }
+    assert_eq!(ids(&search(&reopened, text("shared"))), vec![20]);
+}
+
+#[test]
+fn unrelated_write_persists_pending_tombstone_after_remove_ledger_failure() {
+    let mut fx = Fixture::new();
+    let removed_id = ObjectId(10);
+    let retained_id = ObjectId(20);
+    fx.core
+        .upsert(FILES, rev(1), record(10, "Shared budget"))
+        .unwrap();
+    fx.core
+        .upsert(NOTES, rev(1), record(20, "Shared notes"))
+        .unwrap();
+    let persisted_before = fx.ledger.snapshot();
+
+    fx.ledger.set_fail_writes(true);
+    assert_eq!(
+        fx.core.remove(FILES, removed_id, rev(2), 5_000),
+        Err(SearchCoreError::LedgerPersist(BackendError::Io))
+    );
+    assert!(fx.core.ledger_dirty());
+    assert_eq!(fx.ledger.snapshot(), persisted_before);
+    assert_eq!(fx.core.revision(FILES, removed_id), Some(rev(2)));
+    assert_eq!(ids(&search(&fx.core, text("shared"))), vec![20]);
+
+    fx.ledger.set_fail_writes(false);
+    assert_eq!(
+        fx.core
+            .upsert(NOTES, rev(2), record(20, "Updated notes"))
+            .unwrap(),
+        IngestOutcome::Applied
+    );
+    assert!(!fx.core.ledger_dirty());
+
+    let reopened = fx.reopen().unwrap();
+    assert_eq!(reopened.revision(FILES, removed_id), Some(rev(2)));
+    assert_eq!(reopened.revision(NOTES, retained_id), Some(rev(2)));
+    assert!(ids(&search(&reopened, text("shared"))).is_empty());
+    assert_eq!(ids(&search(&reopened, text("updated"))), vec![20]);
+}
+
+#[test]
 fn index_failure_leaves_ledger_unchanged() {
     let mut fx = Fixture::new();
     fx.metadata.set_fail_writes(true);
@@ -908,6 +1399,37 @@ fn index_failure_leaves_ledger_unchanged() {
         fx.core.upsert(FILES, rev(1), record(10, "Lost")).unwrap(),
         IngestOutcome::Applied
     );
+}
+
+#[test]
+fn failed_index_remove_preserves_visible_revision_until_retry() {
+    let mut fx = Fixture::new();
+    let object_id = ObjectId(10);
+    fx.core.upsert(FILES, rev(1), record(10, "Budget")).unwrap();
+    let metadata_before = fx.metadata.snapshot();
+    let ledger_before = fx.ledger.snapshot();
+
+    fx.metadata.set_fail_writes(true);
+    assert_eq!(
+        fx.core.remove(FILES, object_id, rev(2), 5_000),
+        Err(SearchCoreError::Index(MetadataStoreError::Backend(
+            BackendError::Io
+        )))
+    );
+    assert_eq!(fx.core.revision(FILES, object_id), Some(rev(1)));
+    assert_eq!(ids(&search(&fx.core, text("budget"))), vec![10]);
+    assert_eq!(fx.metadata.snapshot(), metadata_before);
+    assert_eq!(fx.ledger.snapshot(), ledger_before);
+    assert!(!fx.core.ledger_dirty());
+
+    fx.metadata.set_fail_writes(false);
+    assert_eq!(
+        fx.core.remove(FILES, object_id, rev(2), 5_000).unwrap(),
+        RemoveOutcome::Removed
+    );
+    let reopened = fx.reopen().unwrap();
+    assert_eq!(reopened.revision(FILES, object_id), Some(rev(2)));
+    assert!(ids(&search(&reopened, text("budget"))).is_empty());
 }
 
 #[test]

@@ -572,6 +572,7 @@ mod tests {
         ack_wrong: bool,
         writes: usize,
         reads: usize,
+        captures: usize,
     }
     type Shared = Rc<RefCell<State>>;
     fn hook(s: &Shared, at: At) {
@@ -665,6 +666,7 @@ mod tests {
         type Snapshot = Snapshot;
         fn capture(&mut self, m: &ModelManifest, _: u64) -> Result<Snapshot, ReceiptError> {
             let ArtifactReference::ModelStore { artifact_id } = &m.artifact.reference;
+            self.0.borrow_mut().captures += 1;
             let revision = self.0.borrow().artifact_revision;
             hook(&self.0, At::Capture);
             Ok(Snapshot {
@@ -751,6 +753,7 @@ mod tests {
             ack_wrong: false,
             writes: 0,
             reads: 0,
+            captures: 0,
         }));
         (
             Manager::new(Authority(s.clone()), Artifacts(s.clone()), Store(s.clone())),
@@ -789,6 +792,47 @@ mod tests {
         assert_eq!(restarted.reopen_receipts(&5, &m, 11, &c).unwrap(), receipt);
         assert!(s.borrow().reads > prior);
         assert_eq!(s.borrow().writes, 1);
+    }
+    #[test]
+    fn reopen_returns_one_verified_snapshot_and_rejects_revision_drift() {
+        let (mut manager, state, manifest, cancel) = setup();
+        let candidate = capture(&mut manager, &manifest, &cancel);
+        assert_eq!(candidate.manifest(), &manifest);
+        assert_eq!(candidate.store_identity(), manager.store().store_identity());
+        assert_eq!(
+            candidate.artifact_revision(),
+            state.borrow().artifact_revision
+        );
+        let installed = manager
+            .commit_verified_install(&5, &manifest, candidate, &cancel)
+            .unwrap();
+        let revision = installed.committed_revision();
+
+        let captures = state.borrow().captures;
+        let reads = state.borrow().reads;
+        let (receipt, mut snapshot) = manager
+            .reopen_verified_artifact(&5, &manifest, revision, &cancel)
+            .unwrap();
+        assert_eq!(receipt, installed);
+        assert_eq!(state.borrow().captures, captures + 1);
+        assert!(state.borrow().reads > reads);
+        assert_eq!(snapshot.store_identity(), receipt.store_identity());
+        assert_eq!(snapshot.revision(), receipt.artifact_revision());
+        assert_eq!(snapshot.validate_lease(), Ok(()));
+        let mut tail = [0; 4];
+        let offset = snapshot.len() - tail.len() as u64;
+        assert_eq!(snapshot.read_at(offset, &mut tail), Ok(tail.len()));
+        assert_eq!(tail, state.borrow().bytes[offset as usize..]);
+
+        state.borrow_mut().artifact_revision += 1;
+        assert_eq!(snapshot.validate_lease(), Err(ReceiptError::Stale));
+        assert_eq!(
+            manager
+                .reopen_verified_artifact(&5, &manifest, revision, &cancel)
+                .err(),
+            Some(ReceiptError::Stale)
+        );
+        assert_eq!(state.borrow().writes, 1);
     }
     #[test]
     fn cached_digest_never_substitutes_for_actual_hash() {

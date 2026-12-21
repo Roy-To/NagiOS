@@ -1,5 +1,5 @@
 use crate::engine::{Binding, Formula};
-use crate::parser::range_size;
+use crate::parser::{parse_snapshot_formula, range_size};
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -9,6 +9,15 @@ pub struct SheetId(u64);
 impl SheetId {
     pub const fn object_id(self) -> ObjectId {
         ObjectId(self.0)
+    }
+
+    // CellKey sorts by sheet first. Inclusive endpoints also cover u64::MAX.
+    fn cell_range(self) -> std::ops::RangeInclusive<CellKey> {
+        CellKey::new(self, CellAddress::new(1, 1).expect("minimum address"))
+            ..=CellKey::new(
+                self,
+                CellAddress::new(MAX_ROWS, MAX_COLUMNS).expect("maximum address"),
+            )
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -56,6 +65,9 @@ impl Sheet {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Recalculation {
     pub evaluated: Vec<CellKey>,
+    /// Cells blocked by a cycle in this recalculation pass. A recalculation
+    /// that only propagates an existing cycle error reports it in `errors`,
+    /// without classifying the dependent as a new cycle member.
     pub circular: Vec<CellKey>,
     pub errors: Vec<(CellKey, CellError)>,
 }
@@ -76,6 +88,10 @@ pub struct Workbook {
     dependencies: BTreeMap<CellKey, BTreeSet<CellKey>>,
     dependents: BTreeMap<CellKey, BTreeSet<CellKey>>,
     edge_count: usize,
+    cycle_blocked: BTreeSet<CellKey>,
+    clock_millis: Option<i64>,
+    now_cells: BTreeSet<CellKey>,
+    today_cells: BTreeSet<CellKey>,
 }
 impl ChangeEvent {
     /// False when a committed formula produced an error; never claims formula success.
@@ -95,7 +111,28 @@ impl Workbook {
             dependencies: BTreeMap::new(),
             dependents: BTreeMap::new(),
             edge_count: 0,
+            cycle_blocked: BTreeSet::new(),
+            clock_millis: None,
+            now_cells: BTreeSet::new(),
+            today_cells: BTreeSet::new(),
         }
+    }
+    /// Sample the caller's UTC clock once, in Unix milliseconds. None clears
+    /// the sample. New and restored workbooks start without a clock sample.
+    pub fn refresh_clock(&mut self, clock: impl FnOnce() -> Option<i64>) -> Recalculation {
+        let next = clock();
+        if next == self.clock_millis {
+            return Recalculation::default();
+        }
+        let mut roots: Vec<_> = self.now_cells.iter().copied().collect();
+        if next.map(functions::dates::utc_day) != self.clock_millis.map(functions::dates::utc_day) {
+            roots.extend(self.today_cells.iter().copied());
+        }
+        self.clock_millis = next;
+        self.recalculate(&roots)
+    }
+    pub(crate) fn clock_millis(&self) -> Result<i64, CellError> {
+        self.clock_millis.ok_or(CellError::NotAvailable)
     }
     pub const fn id(&self) -> ObjectId {
         self.id
@@ -221,7 +258,25 @@ impl Workbook {
         }
         Ok((Formula { ast, bindings }, refs))
     }
+    fn insert_cell(&mut self, key: CellKey, cell: Cell) {
+        if let Some(formula) = &cell.formula {
+            for node in &formula.ast.nodes {
+                match node {
+                    Expr::Call(FunctionId::Now, _) => {
+                        self.now_cells.insert(key);
+                    }
+                    Expr::Call(FunctionId::Today, _) => {
+                        self.today_cells.insert(key);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.cells.insert(key, cell);
+    }
     fn remove_edges(&mut self, key: CellKey) {
+        self.now_cells.remove(&key);
+        self.today_cells.remove(&key);
         if let Some(refs) = self.dependencies.remove(&key) {
             self.edge_count -= refs.len();
             for r in refs {
@@ -302,7 +357,7 @@ impl Workbook {
             if empty {
                 self.cells.remove(&key);
             } else {
-                self.cells.insert(key, cell);
+                self.insert_cell(key, cell);
             }
             if !refs.is_empty() {
                 for r in &refs {
@@ -326,6 +381,9 @@ impl Workbook {
             if !affected.insert(key) {
                 continue;
             }
+            // Recompute cycle blocking for affected cells, including removals.
+            // Unaffected cells retain their previous topological result.
+            self.cycle_blocked.remove(&key);
             if let Some(refs) = self.dependents.get(&key) {
                 queue.extend(refs.iter().copied());
             }
@@ -347,13 +405,27 @@ impl Workbook {
         }
         let mut result = Recalculation::default();
         while let Some(key) = ready.pop_first() {
-            let value = self.cells[&key]
-                .formula
-                .as_ref()
-                .expect("formula set")
-                .evaluate(self);
+            // A dependent recalculated without its existing cycle in the
+            // affected graph still has to keep the structural result. It is
+            // an error propagation, not a cycle discovered by this pass.
+            let blocked_by_existing_cycle = self
+                .dependencies
+                .get(&key)
+                .is_some_and(|refs| refs.iter().any(|r| self.cycle_blocked.contains(r)));
+            let value = if blocked_by_existing_cycle {
+                CellValue::Error(CellError::CircularReference)
+            } else {
+                self.cells[&key]
+                    .formula
+                    .as_ref()
+                    .expect("formula set")
+                    .evaluate(self)
+            };
             if let CellValue::Error(error) = value {
                 result.errors.push((key, error));
+            }
+            if blocked_by_existing_cycle {
+                self.cycle_blocked.insert(key);
             }
             self.cells.get_mut(&key).expect("formula cell").value = value;
             result.evaluated.push(key);
@@ -369,6 +441,7 @@ impl Workbook {
             }
             indegree.remove(&key);
         }
+        self.cycle_blocked.extend(indegree.keys().copied());
         for key in indegree.keys() {
             self.cells.get_mut(key).expect("remaining formula").value =
                 CellValue::Error(CellError::CircularReference);
@@ -381,12 +454,12 @@ impl Workbook {
     pub fn delete_sheet(&mut self, id: SheetId) -> Result<ChangeEvent, CellError> {
         let sheet = self.sheets.remove(&id).ok_or(CellError::InvalidReference)?;
         self.names.remove(&sheet.name);
+        // An empty address can still have dependents on surviving sheets.
         let keys: Vec<_> = self
             .cells
-            .keys()
-            .chain(self.dependents.keys())
-            .filter(|k| k.sheet == id)
-            .copied()
+            .range(id.cell_range())
+            .map(|(&key, _)| key)
+            .chain(self.dependents.range(id.cell_range()).map(|(&key, _)| key))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -426,6 +499,7 @@ impl Workbook {
 
 pub const SNAPSHOT_VERSION: u32 = 1;
 /// Typed in-memory snapshot, not a durable storage format or a permission token.
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub version: u32,
@@ -433,6 +507,7 @@ pub struct Snapshot {
     pub retired_sheet_ids: Vec<ObjectId>,
     pub sheets: Vec<SheetSnapshot>,
 }
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Debug)]
 pub struct SheetSnapshot {
     pub id: ObjectId,
@@ -446,6 +521,7 @@ pub enum SnapshotInput {
 }
 /// Preserves resolved sheet IDs across rename. AST is reparsed and binding coordinates
 /// are checked on load; caches and dependency edges are never trusted from the snapshot.
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Debug)]
 pub struct FormulaSnapshot {
     pub source: String,
@@ -468,14 +544,7 @@ impl Workbook {
                 .map(|sheet| {
                     let cells = self
                         .cells
-                        .range(
-                            CellKey::new(sheet.id, CellAddress::new(1, 1).expect("minimum address"))
-                                ..=CellKey::new(
-                                    sheet.id,
-                                    CellAddress::new(MAX_ROWS, MAX_COLUMNS)
-                                        .expect("maximum address"),
-                                ),
-                        )
+                        .range(sheet.id.cell_range())
                         .map(|(k, c)| {
                             let input = match &c.input {
                                 CellInput::Value(v) => SnapshotInput::Value(v.clone()),
@@ -541,7 +610,7 @@ impl Workbook {
                         (CellInput::Value(v.clone()), None, v, BTreeSet::new())
                     }
                     SnapshotInput::Formula(f) => {
-                        let ast = parse_formula(&f.source)?;
+                        let ast = parse_snapshot_formula(&f.source)?;
                         let mut bindings = BTreeMap::new();
                         let mut refs = BTreeSet::new();
                         let mut visits = 0;
@@ -607,7 +676,7 @@ impl Workbook {
                     return Err(CellError::LimitExceeded);
                 }
                 if input != CellInput::Value(CellValue::Empty) {
-                    book.cells.insert(
+                    book.insert_cell(
                         key,
                         Cell {
                             input,
@@ -638,7 +707,99 @@ mod tests {
         CellKey::new(sheet, CellAddress::new(row, column).unwrap())
     }
 
-    fn full_graph() -> (Workbook, SheetId) {
+    #[test]
+    fn delete_sheet_covers_populated_and_referenced_addresses_only_once() {
+        let mut book = Workbook::new(ObjectId(1));
+        let left = book.create_sheet(ObjectId(u64::MAX - 2), "Left").unwrap();
+        let target = book.create_sheet(ObjectId(u64::MAX - 1), "Data").unwrap();
+        let right = book.create_sheet(ObjectId(u64::MAX), "Right").unwrap();
+        let first = key(target, 1, 1);
+        let last = key(target, MAX_ROWS, MAX_COLUMNS);
+        let local = key(target, 2, 1);
+        let input = key(left, 1, 1);
+        let neighbor = key(right, MAX_ROWS, MAX_COLUMNS);
+        book.set_value(input, CellValue::Number(2.)).unwrap();
+        book.set_formula(neighbor, "=Left!A1+1").unwrap();
+        book.set_value(first, CellValue::Number(4.)).unwrap();
+        book.set_formula(local, "=Left!A1").unwrap();
+        let from_first = key(left, 1, 2);
+        let from_empty = key(right, 1, 1);
+        book.set_formula(from_first, "=Data!A1").unwrap();
+        book.set_formula(from_empty, "=Data!XFD1048576").unwrap();
+        assert!(book.cell(last).is_none());
+
+        let event = book.delete_sheet(target).unwrap();
+        assert_eq!(event.changed, [first, local, last]);
+        assert_eq!(event.recalculation.evaluated, [from_first, from_empty]);
+        assert_eq!(
+            event.recalculation.errors,
+            [
+                (from_first, CellError::InvalidReference),
+                (from_empty, CellError::InvalidReference),
+            ]
+        );
+        assert_eq!(book.populated_cell_count(), 4);
+        assert_eq!(book.dependency_edge_count(), 3);
+        let event = book.set_value(input, CellValue::Number(6.)).unwrap();
+        assert_eq!(event.recalculation.evaluated, [neighbor]);
+        assert_eq!(book.get_cell(neighbor).unwrap(), &CellValue::Number(7.));
+
+        let mut restored = Workbook::load(book.snapshot()).unwrap();
+        assert_same_workbook(&restored, &book);
+        let event = restored.delete_sheet(right).unwrap();
+        assert_eq!(event.changed, [from_empty, neighbor]);
+        assert!(event.recalculation.evaluated.is_empty());
+    }
+
+    #[test]
+    #[ignore = "release host measurement without a timing threshold"]
+    fn measure_delete_sheet_with_unrelated_cells() {
+        use std::time::Instant;
+        for rows in [10, 50_000] {
+            let mut book = Workbook::new(ObjectId(1));
+            let other = book.create_sheet(ObjectId(2), "Other").unwrap();
+            let inputs = (1..=rows)
+                .map(|row| (key(other, row, 1), CellInput::Value(CellValue::Number(1.))))
+                .collect();
+            book.set_values(inputs).unwrap();
+            let sum = key(other, 1, 2);
+            book.set_formula(sum, &format!("=SUM(A1:A{rows})")).unwrap();
+            let dependent = key(other, 1, 3);
+            let mut samples = Vec::new();
+            for i in 0..34 {
+                let target = book.create_sheet(ObjectId(3 + i), "Data").unwrap();
+                book.set_value(key(target, 1, 1), CellValue::Number(2.))
+                    .unwrap();
+                let setup = book
+                    .set_formula(dependent, "=Data!A1+Data!XFD1048576")
+                    .unwrap();
+                assert!(setup.is_successful());
+                let start = Instant::now();
+                let event = book.delete_sheet(target).unwrap();
+                let elapsed = start.elapsed();
+                assert_eq!(event.changed.len(), 2);
+                assert_eq!(event.recalculation.evaluated, [dependent]);
+                assert_eq!(
+                    event.recalculation.errors,
+                    [(dependent, CellError::InvalidReference)]
+                );
+                if i >= 3 {
+                    samples.push(elapsed);
+                }
+            }
+            assert_eq!(
+                book.get_cell(sum).unwrap(),
+                &CellValue::Number(f64::from(rows))
+            );
+            samples.sort_unstable();
+            println!(
+                "unrelated rows={rows}, median {:?}",
+                samples[samples.len() / 2]
+            );
+        }
+    }
+
+    fn sum_graph(last_row: usize) -> (Workbook, SheetId) {
         let mut book = Workbook::new(ObjectId(1));
         let sheet = book.create_sheet(ObjectId(2), "Data").unwrap();
         book.set_value(key(sheet, 1, 1), CellValue::Number(2.))
@@ -647,33 +808,104 @@ mod tests {
             .map(|row| {
                 (
                     key(sheet, row, 2),
-                    CellInput::Formula("=SUM(A1:A100000)".into()),
+                    CellInput::Formula(format!("=SUM(A1:A{last_row})")),
                 )
             })
             .collect();
         assert!(book.set_values(values).unwrap().is_successful());
+        assert_eq!(book.edge_count, 10 * last_row);
+        (book, sheet)
+    }
+
+    fn full_graph() -> (Workbook, SheetId) {
+        let (book, sheet) = sum_graph(MAX_RANGE_CELLS);
         assert_eq!(book.edge_count, MAX_DEPENDENCY_EDGES);
         (book, sheet)
     }
 
+    impl PartialEq for SnapshotInput {
+        fn eq(&self, other: &Self) -> bool {
+            match (self, other) {
+                // Preserve the distinction between signed zeros in saved inputs.
+                (Self::Value(CellValue::Number(a)), Self::Value(CellValue::Number(b))) => {
+                    a.to_bits() == b.to_bits()
+                }
+                (Self::Value(a), Self::Value(b)) => a == b,
+                (Self::Formula(a), Self::Formula(b)) => a == b,
+                _ => false,
+            }
+        }
+    }
+
     fn assert_same_workbook(actual: &Workbook, expected: &Workbook) {
         // Snapshots include identities, names, inputs and resolved bindings.
-        assert_eq!(
-            format!("{:?}", actual.snapshot()),
-            format!("{:?}", expected.snapshot())
-        );
+        assert_eq!(actual.snapshot(), expected.snapshot());
         assert_eq!(actual.cells.len(), expected.cells.len());
-        for (key, cell) in &actual.cells {
-            let expected = &expected.cells[key];
-            assert_eq!(cell.value, expected.value);
-            assert_eq!(
-                format!("{:?}", cell.formula),
-                format!("{:?}", expected.formula)
-            );
+        // Both maps iterate in key order. Compare in one pass even at the cell limit.
+        for ((key, cell), (other_key, other)) in actual.cells.iter().zip(&expected.cells) {
+            assert_eq!(key, other_key);
+            assert_eq!(cell.value, other.value, "{key:?}");
+            if cell.formula.is_some() || other.formula.is_some() {
+                assert_eq!(
+                    format!("{:?}", cell.formula),
+                    format!("{:?}", other.formula),
+                    "{key:?}"
+                );
+            }
         }
         assert_eq!(actual.dependencies, expected.dependencies);
         assert_eq!(actual.dependents, expected.dependents);
         assert_eq!(actual.edge_count, expected.edge_count);
+        assert_eq!(actual.cycle_blocked, expected.cycle_blocked);
+    }
+
+    #[test]
+    fn incremental_edit_preserves_cycle_blocking_outside_affected_cells() {
+        let mut book = Workbook::new(ObjectId(1));
+        let sheet = book.create_sheet(ObjectId(2), "Data").unwrap();
+        let cycle = key(sheet, 1, 1);
+        let dependent = key(sheet, 1, 2);
+        let input = key(sheet, 1, 3);
+        let downstream = key(sheet, 1, 4);
+        let other_input = key(sheet, 1, 5);
+        let circular = CellValue::Error(CellError::CircularReference);
+
+        book.set_values(vec![
+            (cycle, CellInput::Formula("=A1".into())),
+            (dependent, CellInput::Formula("=IF(FALSE,A1,C1)".into())),
+            (downstream, CellInput::Formula("=IF(FALSE,B1,E1)".into())),
+        ])
+        .unwrap();
+        assert_eq!(book.get_cell(dependent), Ok(&circular));
+
+        let event = book.set_value(input, CellValue::Number(7.)).unwrap();
+        assert_eq!(event.recalculation.evaluated, vec![dependent, downstream]);
+        assert!(event.recalculation.circular.is_empty());
+        assert_eq!(
+            event.recalculation.errors,
+            vec![
+                (dependent, CellError::CircularReference),
+                (downstream, CellError::CircularReference),
+            ]
+        );
+        let event = book.set_value(other_input, CellValue::Number(9.)).unwrap();
+        assert!(event.recalculation.circular.is_empty());
+        assert_eq!(
+            event.recalculation.errors,
+            vec![(downstream, CellError::CircularReference)]
+        );
+        let rebuilt = Workbook::load(book.snapshot()).unwrap();
+        assert_same_workbook(&book, &rebuilt);
+
+        // A literal error with the same value is not a graph cycle. Both IF
+        // formulas can recover because their error-valued branches are lazy.
+        let event = book.set_value(cycle, circular).unwrap();
+        assert!(event.recalculation.circular.is_empty());
+        assert!(event.is_successful());
+        assert_eq!(book.get_cell(dependent), Ok(&CellValue::Number(7.)));
+        assert_eq!(book.get_cell(downstream), Ok(&CellValue::Number(9.)));
+        let rebuilt = Workbook::load(book.snapshot()).unwrap();
+        assert_same_workbook(&book, &rebuilt);
     }
 
     #[test]
@@ -777,23 +1009,42 @@ mod tests {
         );
     }
 
+    fn check_sum_dependents(book: &mut Workbook, sheet: SheetId) {
+        let event = book
+            .set_value(key(sheet, 1, 1), CellValue::Number(7.))
+            .unwrap();
+        let expected: Vec<_> = (1..=10).map(|row| key(sheet, row, 2)).collect();
+        assert_eq!(event.recalculation.evaluated, expected);
+        for key in expected {
+            assert_eq!(book.get_cell(key), Ok(&CellValue::Number(7.)));
+        }
+    }
+
+    #[test]
+    fn failed_preparation_at_edge_limit_preserves_the_full_graph() {
+        let (mut book, sheet) = full_graph();
+        let before = book.clone();
+        let values = vec![
+            (key(sheet, 1, 2), CellInput::Value(CellValue::Empty)),
+            (
+                key(sheet, 11, 2),
+                CellInput::Formula("=SUM(A1:A100000)".into()),
+            ),
+            (key(sheet, 12, 2), CellInput::Formula("=A100001".into())),
+        ];
+        assert_eq!(book.set_values(values), Err(CellError::LimitExceeded));
+        assert_same_workbook(&book, &before);
+        check_sum_dependents(&mut book, sheet);
+    }
+
     #[test]
     fn failed_preparation_preserves_cells_and_both_graph_directions() {
-        let (mut book, sheet) = full_graph();
+        // These errors do not depend on the edge limit. Keep ten overlapping
+        // ranges but avoid comparing a million edges after each rejected edit.
+        let (mut book, sheet) = sum_graph(3);
         let before = book.clone();
         let removal = (key(sheet, 1, 2), CellInput::Value(CellValue::Empty));
         for (values, error) in [
-            (
-                vec![
-                    removal.clone(),
-                    (
-                        key(sheet, 11, 2),
-                        CellInput::Formula("=SUM(A1:A100000)".into()),
-                    ),
-                    (key(sheet, 12, 2), CellInput::Formula("=A100001".into())),
-                ],
-                CellError::LimitExceeded,
-            ),
             (
                 vec![
                     removal.clone(),
@@ -819,14 +1070,7 @@ mod tests {
             assert_eq!(book.set_values(values), Err(error));
             assert_same_workbook(&book, &before);
         }
-        let event = book
-            .set_value(key(sheet, 1, 1), CellValue::Number(7.))
-            .unwrap();
-        let expected: Vec<_> = (1..=10).map(|row| key(sheet, row, 2)).collect();
-        assert_eq!(event.recalculation.evaluated, expected);
-        for key in expected {
-            assert_eq!(book.get_cell(key), Ok(&CellValue::Number(7.)));
-        }
+        check_sum_dependents(&mut book, sheet);
     }
 
     #[test]

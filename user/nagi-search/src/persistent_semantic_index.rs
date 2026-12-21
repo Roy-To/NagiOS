@@ -1029,11 +1029,17 @@ mod tests {
         for values in [vec![1.0, 0.0], vec![0.0, -1.0], vec![-1.0, -1.0]] {
             let query = Embedding::try_from_values_in_space(values, SPACE_A).unwrap();
             for permitted in &allowlists {
+                // The reference truncates only after sorting. Every smaller
+                // limit therefore selects a prefix of this same ranking.
+                let ranked =
+                    legacy_search(&index, &query, permitted, MAX_SEMANTIC_RESULTS).unwrap();
                 for limit in 1..=MAX_SEMANTIC_RESULTS {
                     let actual = index.search(&query, permitted, limit).unwrap();
                     assert_eq!(
-                        actual,
-                        legacy_search(&index, &query, permitted, limit).unwrap()
+                        actual.as_slice(),
+                        &ranked[..limit.min(ranked.len())],
+                        "limit={limit}, allowlist length={}",
+                        permitted.len()
                     );
                     assert!(
                         actual.capacity()

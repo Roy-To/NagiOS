@@ -140,6 +140,44 @@ fn semantic_staging_preserves_multilingual_order_ranges_vectors_and_count() {
 }
 
 #[test]
+fn utf8_chunk_overflow_stops_before_embedding_or_replacing_the_previous_index() {
+    let service = fixture();
+    let id = ObjectId(1);
+    // The 512-byte window holds 170 complete three-byte characters, leaving two bytes.
+    let chunk = "日".repeat(DEFAULT_SEMANTIC_CHUNK_BYTES / '日'.len_utf8());
+    let mut text = chunk.repeat(MAX_SEMANTIC_CHUNKS_PER_OBJECT);
+    let expected: Vec<_> = (0..MAX_SEMANTIC_CHUNKS_PER_OBJECT)
+        .map(|ordinal| TextChunk {
+            object_id: id,
+            ordinal: ordinal as u16,
+            start_byte: (ordinal * chunk.len()) as u32,
+            end_byte: ((ordinal + 1) * chunk.len()) as u32,
+            text: chunk.clone(),
+        })
+        .collect();
+    let (provider, mut index) = boundaries(&expected, None);
+    assert_eq!(
+        service.index_semantic_text(ACCESS, id, &text, &provider, &mut index),
+        Ok(expected.len())
+    );
+    assert_eq!(provider.calls.get(), expected.len());
+    assert_eq!(index.replacements, 1);
+
+    text.push('日');
+    assert!(text.len() < MAX_SEMANTIC_SOURCE_BYTES);
+    provider.calls.set(0);
+    index.dimension_calls.set(0);
+    let (result, _, baseline) = measured(0, false, || {
+        service.index_semantic_text(ACCESS, id, &text, &provider, &mut index)
+    });
+    assert_eq!(result, Err(SemanticError::TooManyChunks));
+    assert_eq!(provider.calls.get(), 0);
+    assert_eq!(index.dimension_calls.get(), 0);
+    assert_eq!(index.replacements, 1);
+    assert_eq!(live(), baseline);
+}
+
+#[test]
 fn semantic_staging_mid_failure_skips_replace_and_drops_partial_embeddings() {
     let service = fixture();
     let text = source();

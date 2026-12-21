@@ -2,7 +2,7 @@
 """Run a fixed live-test manifest in an isolated TCG guest, fail closed.
 
 Inputs are supplied artifacts, never generated substitutes. --manifest is a JSON
-array of exactly 33 unique Rust test names; --exact-test selects one. The prebuilt
+array of exactly 34 unique Rust test names; --exact-test selects one. The prebuilt
 PID1 supervisor reads /tests.txt and runs /testbin --exact --test-threads=1 NAME, issuing:
   LIVE_PID1_CI BEGIN NAME
   [Rust output: exact qualified NAME and test result: ok. 1 passed; ...]
@@ -31,7 +31,7 @@ from build_dev_service_cpio import _entry
 from replace_initramfs_init import RepackError, _validate_static_pie
 
 
-COUNT = 33
+COUNT = 34
 NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]*(?:::[A-Za-z_][A-Za-z_0-9]*)+")
 SUMMARY = re.compile(
     r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
