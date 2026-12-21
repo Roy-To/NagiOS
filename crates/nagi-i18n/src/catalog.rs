@@ -171,11 +171,20 @@ impl Catalog {
                     "message `{id}` must not be empty"
                 )));
             }
-            parse_template(&value).map_err(|error| {
+            let parts = parse_template(&value).map_err(|error| {
                 CatalogError::new(format!(
                     "message `{id}` has malformed placeholders: {error}"
                 ))
             })?;
+            if id.as_str() == MISSING_MESSAGE_ID
+                && parts
+                    .iter()
+                    .any(|part| matches!(part, TemplatePart::Argument(_)))
+            {
+                return Err(CatalogError::new(format!(
+                    "reserved message `{id}` must not declare named arguments"
+                )));
+            }
             messages.insert(id, value);
         }
 
@@ -679,6 +688,27 @@ mod tests {
         let catalogs = CatalogSet::new([english, japanese]).unwrap();
 
         assert!(catalogs.validate_parity().is_empty());
+    }
+
+    #[test]
+    fn rejects_named_arguments_on_the_generic_missing_message() {
+        let with_argument = Catalog::parse(
+            r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"system.message_unavailable":"Unavailable {name}"}}"#,
+        );
+        assert!(with_argument.is_err());
+
+        assert!(
+            Catalog::parse(
+                r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"system.message_unavailable":"Unavailable"}}"#,
+            )
+            .is_ok()
+        );
+        assert!(
+            Catalog::parse(
+                r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"common.save":"Save"}}"#,
+            )
+            .is_ok()
+        );
     }
 
     #[test]
