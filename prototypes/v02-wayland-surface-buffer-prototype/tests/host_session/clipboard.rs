@@ -47,6 +47,7 @@ impl SelectionHandler for Host {
         if let Err(error) = std::fs::File::from(fd).write_all(text.as_bytes()) {
             // The recipient can stop reading without clearing the selection.
             assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+            self.abandoned_selection_writes += 1;
         }
     }
 }

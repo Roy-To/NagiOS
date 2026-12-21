@@ -83,10 +83,12 @@ fn compositor_reads_then_replaces_and_clears_a_client_selection() {
 
     // Abandon the first read before the compositor handles it. The same
     // server-side offer must still service both a socket and a pipe.
+    assert_eq!(session.host.abandoned_selection_writes, 0);
     let (abandoned, writer) = UnixStream::pair().unwrap();
     offer.receive(MIME.into(), writer.as_fd());
     drop((abandoned, writer));
     session.exchange();
+    assert_eq!(session.host.abandoned_selection_writes, 1);
 
     let (reader, writer) = UnixStream::pair().unwrap();
     offer.receive(MIME.into(), writer.as_fd());
@@ -97,6 +99,7 @@ fn compositor_reads_then_replaces_and_clears_a_client_selection() {
     session.exchange();
     assert_eq!(read_to_eof(reader), hosted.as_bytes());
     assert_eq!(read_to_eof(pipe), hosted.as_bytes());
+    assert_eq!(session.host.abandoned_selection_writes, 1);
     assert_eq!(session.app.clipboard.sent, std::slice::from_ref(&source));
 
     clear_data_device_selection(&session.host.display, &seat);
