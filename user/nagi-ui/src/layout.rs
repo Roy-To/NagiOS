@@ -513,6 +513,51 @@ mod tests {
     }
 
     #[test]
+    fn each_optional_shell_region_counts_once_and_keeps_its_label() {
+        let base = ApplicationShellSpec::new(
+            MessageKey::new("shell.title"),
+            ShellRegionSpec::new(MessageKey::new("shell.content")),
+        );
+        assert_eq!(base.visible_region_count(), 2);
+
+        let mut navigation = base;
+        navigation.navigation = Some(ShellRegionSpec::new(MessageKey::new("shell.navigation")));
+        assert_eq!(navigation.visible_region_count(), 3);
+        assert_eq!(
+            navigation.navigation.unwrap().label.as_str(),
+            "shell.navigation"
+        );
+
+        let mut sidebar = base;
+        sidebar.sidebar = Some(ShellRegionSpec::new(MessageKey::new("shell.sidebar")));
+        assert_eq!(sidebar.visible_region_count(), 3);
+        assert_eq!(sidebar.sidebar.unwrap().label.as_str(), "shell.sidebar");
+
+        let mut toolbar = base;
+        toolbar.toolbar = Some(ShellRegionSpec::new(MessageKey::new("shell.toolbar")));
+        assert_eq!(toolbar.visible_region_count(), 3);
+        assert_eq!(toolbar.toolbar.unwrap().label.as_str(), "shell.toolbar");
+
+        let mut status_area = base;
+        status_area.status_area = Some(ShellRegionSpec::new(MessageKey::new("shell.status")));
+        assert_eq!(status_area.visible_region_count(), 3);
+        assert_eq!(
+            status_area.status_area.unwrap().label.as_str(),
+            "shell.status"
+        );
+
+        let mut overlay = base;
+        overlay.overlay = Some(ShellRegionSpec::new(MessageKey::new("shell.overlay")));
+        assert_eq!(overlay.visible_region_count(), 3);
+        assert_eq!(overlay.overlay.unwrap().label.as_str(), "shell.overlay");
+
+        let mut dialog = base;
+        dialog.dialog = Some(ShellRegionSpec::new(MessageKey::new("shell.dialog")));
+        assert_eq!(dialog.visible_region_count(), 3);
+        assert_eq!(dialog.dialog.unwrap().label.as_str(), "shell.dialog");
+    }
+
+    #[test]
     fn error_state_uses_stable_localization_keys() {
         let error = ErrorStateSpec {
             title: MessageKey::new("network.error.title"),
