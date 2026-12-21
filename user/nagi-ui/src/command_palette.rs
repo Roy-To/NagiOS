@@ -200,28 +200,33 @@ mod tests {
         let query = ResolvedText::new(MessageKey::new("command.search"), "nagi");
         let mut palette = CommandPalette::new(query);
 
-        // Select the second result in the existing fixture, then confirm the
-        // selection survives a non-activating key before any status change.
+        // Each non-Ready status must clear a selection that existed
+        // immediately before the transition. Re-selecting every time prevents
+        // a later case from passing only because an earlier case already
+        // cleared the selection.
+        let assert_cleared = |palette: &mut CommandPalette<'_>| {
+            assert_eq!(palette.selected_index(), None);
+            assert_eq!(palette.handle_key(KeyCode::Enter), None);
+        };
+
         palette.update(query, PaletteStatus::Ready, &COMMANDS);
         assert_eq!(palette.handle_key(KeyCode::ArrowDown), None);
         assert_eq!(palette.selected_index(), Some(1));
+        palette.update(query, PaletteStatus::Loading, &COMMANDS);
+        assert_cleared(&mut palette);
 
-        // Loading, Error, and Empty all clear the selection; Enter must not
-        // execute anything in any of those states.
-        for (status, empty) in [
-            (PaletteStatus::Loading, false),
-            (PaletteStatus::Error, false),
-            (PaletteStatus::Ready, true),
-        ] {
-            if empty {
-                palette.update(query, status, &[]);
-                assert_eq!(palette.status(), PaletteStatus::Empty);
-            } else {
-                palette.update(query, status, &COMMANDS);
-            }
-            assert_eq!(palette.selected_index(), None);
-            assert_eq!(palette.handle_key(KeyCode::Enter), None);
-        }
+        palette.update(query, PaletteStatus::Ready, &COMMANDS);
+        assert_eq!(palette.handle_key(KeyCode::ArrowDown), None);
+        assert_eq!(palette.selected_index(), Some(1));
+        palette.update(query, PaletteStatus::Error, &COMMANDS);
+        assert_cleared(&mut palette);
+
+        palette.update(query, PaletteStatus::Ready, &COMMANDS);
+        assert_eq!(palette.handle_key(KeyCode::ArrowDown), None);
+        assert_eq!(palette.selected_index(), Some(1));
+        palette.update(query, PaletteStatus::Ready, &[]);
+        assert_eq!(palette.status(), PaletteStatus::Empty);
+        assert_cleared(&mut palette);
 
         // A Ready update with exactly one new result makes Enter return that
         // new command ID and nothing else.
