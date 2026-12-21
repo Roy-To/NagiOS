@@ -140,6 +140,32 @@ mod tests {
     }
 
     #[test]
+    fn readding_a_removed_url_uses_a_fresh_id_without_reusing_the_old_one() {
+        let mut bookmarks = BookmarkStore::new();
+        let first = bookmarks
+            .add_or_update("first.example", "First", 1)
+            .unwrap();
+        let second = bookmarks
+            .add_or_update("second.example", "Second", 2)
+            .unwrap();
+        assert_ne!(first, second);
+
+        assert_eq!(bookmarks.remove(first).unwrap().id, first);
+        assert_eq!(bookmarks.open_url(first), Err(BookmarkError::NotFound));
+
+        let readded = bookmarks
+            .add_or_update("first.example", "First again", 3)
+            .unwrap();
+        assert_ne!(readded, first);
+        assert_eq!(bookmarks.open_url(first), Err(BookmarkError::NotFound));
+        assert_eq!(bookmarks.open_url(readded), Ok("https://first.example/"));
+
+        assert_eq!(bookmarks.get(second).unwrap().id, second);
+        assert_eq!(bookmarks.open_url(second), Ok("https://second.example/"));
+        assert_eq!(bookmarks.entries().len(), 2);
+    }
+
+    #[test]
     fn full_store_updates_existing_url_but_rejects_a_new_one() {
         let mut bookmarks = BookmarkStore::new();
         for index in 0..MAX_BOOKMARKS {
