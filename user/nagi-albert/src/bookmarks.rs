@@ -197,4 +197,42 @@ mod tests {
         );
         assert_eq!(bookmarks.entries(), entries_before.as_slice());
     }
+
+    #[test]
+    fn title_limit_keeps_utf8_prefix_and_stable_id_on_add_and_update() {
+        let mut bookmarks = BookmarkStore::new();
+
+        // 511 ASCII bytes plus a 3-byte Japanese character puts the byte
+        // limit inside the character, so the split character must be dropped
+        // rather than producing invalid UTF-8.
+        let add_title = format!("{}あ", "x".repeat(MAX_BOOKMARK_TITLE_BYTES - 1));
+        let id = bookmarks
+            .add_or_update("example.jp", &add_title, 10)
+            .unwrap();
+
+        let entry = bookmarks.get(id).unwrap();
+        assert_eq!(
+            entry.title,
+            "x".repeat(MAX_BOOKMARK_TITLE_BYTES - 1).as_str()
+        );
+        assert!(entry.title.len() <= MAX_BOOKMARK_TITLE_BYTES);
+        assert_eq!(entry.created_at, 10);
+        assert_eq!(entry.updated_at, 10);
+
+        let update_title = format!("{}日", "y".repeat(MAX_BOOKMARK_TITLE_BYTES - 1));
+        let updated = bookmarks
+            .add_or_update("https://example.jp/", &update_title, 20)
+            .unwrap();
+        assert_eq!(updated, id);
+
+        let entry = bookmarks.get(id).unwrap();
+        assert_eq!(
+            entry.title,
+            "y".repeat(MAX_BOOKMARK_TITLE_BYTES - 1).as_str()
+        );
+        assert!(entry.title.len() <= MAX_BOOKMARK_TITLE_BYTES);
+        assert_eq!(entry.created_at, 10);
+        assert_eq!(entry.updated_at, 20);
+        assert_eq!(bookmarks.entries().len(), 1);
+    }
 }
