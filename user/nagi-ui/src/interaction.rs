@@ -610,6 +610,32 @@ mod tests {
     }
 
     #[test]
+    fn stale_space_release_after_focus_or_enabled_change_does_not_toggle() {
+        let mut refocused = ToggleModel::new(ToggleKind::Switch, false, true);
+        refocused.set_focused(true);
+        assert_eq!(refocused.handle_key_down(KeyCode::Space), None);
+        refocused.set_focused(false);
+        refocused.set_focused(true);
+        assert_eq!(refocused.handle_key_up(KeyCode::Space), None);
+        assert!(!refocused.is_selected());
+        assert_eq!(refocused.handle_key_down(KeyCode::Space), None);
+        assert_eq!(refocused.handle_key_up(KeyCode::Space), Some(true));
+        assert!(refocused.is_selected());
+
+        let mut reenabled = ToggleModel::new(ToggleKind::Switch, false, true);
+        reenabled.set_focused(true);
+        assert_eq!(reenabled.handle_key_down(KeyCode::Space), None);
+        reenabled.set_enabled(false);
+        reenabled.set_enabled(true);
+        reenabled.set_focused(true);
+        assert_eq!(reenabled.handle_key_up(KeyCode::Space), None);
+        assert!(!reenabled.is_selected());
+        assert_eq!(reenabled.handle_key_down(KeyCode::Space), None);
+        assert_eq!(reenabled.handle_key_up(KeyCode::Space), Some(true));
+        assert!(reenabled.is_selected());
+    }
+
+    #[test]
     fn text_field_key_actions_require_focus_and_enabled_state() {
         let mut field = TextFieldModel::new(true, false);
         assert_eq!(field.handle_key_down(KeyCode::Enter), None);
