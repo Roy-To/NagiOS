@@ -679,4 +679,23 @@ mod tests {
         assert_eq!(overlay.border, ColorRole::BorderStrong);
         assert_eq!(overlay.shadow_step, 2);
     }
+
+    #[test]
+    fn label_text_scale_rounds_up_and_preserves_weight_and_family() {
+        let standard = scaled_typography(TypeRole::Label, TextScale::Standard);
+        assert_eq!(standard.size_px, 13);
+        assert_eq!(standard.line_height_px, 19);
+
+        let large = scaled_typography(TypeRole::Label, TextScale::Large);
+        assert_eq!(large.size_px, 17);
+        assert_eq!(large.line_height_px, 24);
+        assert_eq!(large.weight, FontWeight::Medium);
+        assert_eq!(large.family, FontFamily::System);
+
+        let larger = scaled_typography(TypeRole::Label, TextScale::Larger);
+        assert_eq!(larger.size_px, 20);
+        assert_eq!(larger.line_height_px, 29);
+        assert_eq!(larger.weight, FontWeight::Medium);
+        assert_eq!(larger.family, FontFamily::System);
+    }
 }
