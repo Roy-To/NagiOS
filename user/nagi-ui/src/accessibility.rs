@@ -269,4 +269,57 @@ mod tests {
             Err(AccessibleFieldError::NotAnInput)
         );
     }
+
+    #[test]
+    fn search_box_and_combo_box_error_relations_follow_the_field_contract() {
+        let cases = [
+            (
+                AccessibleRole::SearchBox,
+                "search.query",
+                "search.query.invalid",
+            ),
+            (AccessibleRole::ComboBox, "view.sort", "view.sort.invalid"),
+        ];
+
+        for (role, name_key, error_key_text) in cases {
+            let error_key = MessageKey::new(error_key_text);
+
+            let valid_control = AccessibleNode {
+                role,
+                name: MessageKey::new(name_key),
+                description: None,
+                state: AccessibleState::new(),
+                focusable: true,
+                keyboard: KeyboardOperation::EditText,
+            };
+
+            // valid + no error succeeds
+            let valid = AccessibleField::new(valid_control, None).unwrap();
+            assert_eq!(valid.control.role, role);
+            assert_eq!(valid.error_message, None);
+
+            // invalid + error key succeeds and preserves the stable message key
+            let mut invalid_state = AccessibleState::new();
+            invalid_state.invalid = true;
+            let invalid_control = AccessibleNode {
+                state: invalid_state,
+                ..valid_control
+            };
+            let invalid = AccessibleField::new(invalid_control, Some(error_key)).unwrap();
+            assert_eq!(invalid.error_message, Some(error_key));
+            assert_eq!(invalid.error_message.unwrap().as_str(), error_key_text);
+
+            // invalid + no error is rejected
+            assert_eq!(
+                AccessibleField::new(invalid_control, None),
+                Err(AccessibleFieldError::InvalidStateNeedsMessage)
+            );
+
+            // valid + error key is rejected
+            assert_eq!(
+                AccessibleField::new(valid_control, Some(error_key)),
+                Err(AccessibleFieldError::ValidStateHasErrorMessage)
+            );
+        }
+    }
 }
