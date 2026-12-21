@@ -224,7 +224,7 @@ impl BrowserState {
             tab_id,
             url,
             NavigationReason::Back,
-            PendingKind::Traverse(target),
+            PendingKind::Traverse(entry_id),
         )
     }
 
@@ -246,7 +246,7 @@ impl BrowserState {
             tab_id,
             url,
             NavigationReason::Forward,
-            PendingKind::Traverse(target),
+            PendingKind::Traverse(entry_id),
         )
     }
 
@@ -300,7 +300,7 @@ impl BrowserState {
         }
         pending.request.url = normalized.clone();
         tab.navigation.redirect(normalized);
-        if self.active_tab_id == Some(tab_id) {
+        if self.active_tab_id == Some(tab_id) && !self.address_bar.is_focused() {
             self.refresh_address_bar();
         }
         Ok(NavigationEventResult::Applied)
@@ -330,35 +330,22 @@ impl BrowserState {
             .complete(bounded_text(title, MAX_HISTORY_TITLE_BYTES));
         match pending.kind {
             PendingKind::NewEntry => {
-                if let Some(cursor) = tab.history_cursor {
-                    tab.history_ids.truncate(cursor + 1);
-                } else {
-                    tab.history_ids.clear();
-                }
-                let id = HistoryEntryId(self.next_history_id);
-                self.next_history_id = self
-                    .next_history_id
-                    .checked_add(1)
-                    .ok_or(BrowserStateError::IdsExhausted)?;
-                self.history_entries.push(HistoryEntry {
-                    id,
+                Self::record_history_entry(
+                    &mut self.next_history_id,
+                    &mut self.history_entries,
+                    tab,
                     url,
-                    title: bounded_text(title, MAX_HISTORY_TITLE_BYTES),
+                    title,
                     visited_at,
-                });
-                tab.history_ids.push(id);
-                if tab.history_ids.len() > MAX_TAB_HISTORY_ENTRIES {
-                    tab.history_ids.remove(0);
-                }
-                tab.history_cursor = Some(tab.history_ids.len() - 1);
+                )?;
             }
-            PendingKind::Traverse(target) => {
-                if target < tab.history_ids.len() {
+            PendingKind::Traverse(entry_id) => {
+                if let Some(target) = tab.history_ids.iter().position(|id| *id == entry_id) {
                     tab.history_cursor = Some(target);
                     if let Some(entry) = self
                         .history_entries
                         .iter_mut()
-                        .find(|entry| entry.id == tab.history_ids[target])
+                        .find(|entry| entry.id == entry_id)
                     {
                         entry.title = bounded_text(title, MAX_HISTORY_TITLE_BYTES);
                     }
@@ -367,7 +354,24 @@ impl BrowserState {
                 }
             }
             PendingKind::Reload => {
-                if let Some(id) = tab
+                let retries_failed_visit = match tab
+                    .history_cursor
+                    .and_then(|cursor| tab.history_ids.get(cursor).copied())
+                    .and_then(|id| self.history_entries.iter().find(|entry| entry.id == id))
+                {
+                    Some(entry) => entry.url.as_str() != url.as_str(),
+                    None => false,
+                };
+                if retries_failed_visit {
+                    Self::record_history_entry(
+                        &mut self.next_history_id,
+                        &mut self.history_entries,
+                        tab,
+                        url,
+                        title,
+                        visited_at,
+                    )?;
+                } else if let Some(id) = tab
                     .history_cursor
                     .and_then(|cursor| tab.history_ids.get(cursor).copied())
                 {
@@ -384,7 +388,7 @@ impl BrowserState {
             let removed = self.history_entries.remove(0).id;
             self.remove_history_reference(removed);
         }
-        if self.active_tab_id == Some(tab_id) {
+        if self.active_tab_id == Some(tab_id) && !self.address_bar.is_focused() {
             self.refresh_address_bar();
         }
         Ok(NavigationEventResult::Applied)
@@ -465,7 +469,7 @@ impl BrowserState {
         tab.pending = None;
         tab.navigation
             .fail(bounded_text(message, MAX_HISTORY_TITLE_BYTES));
-        if self.active_tab_id == Some(tab_id) {
+        if self.active_tab_id == Some(tab_id) && !self.address_bar.is_focused() {
             self.refresh_address_bar();
         }
         Ok(NavigationEventResult::Applied)
@@ -622,6 +626,37 @@ impl BrowserState {
         }
     }
 
+    fn record_history_entry(
+        next_history_id: &mut u64,
+        history_entries: &mut Vec<HistoryEntry>,
+        tab: &mut Tab,
+        url: String,
+        title: &str,
+        visited_at: u64,
+    ) -> Result<(), BrowserStateError> {
+        if let Some(cursor) = tab.history_cursor {
+            tab.history_ids.truncate(cursor + 1);
+        } else {
+            tab.history_ids.clear();
+        }
+        let id = HistoryEntryId(*next_history_id);
+        *next_history_id = next_history_id
+            .checked_add(1)
+            .ok_or(BrowserStateError::IdsExhausted)?;
+        history_entries.push(HistoryEntry {
+            id,
+            url,
+            title: bounded_text(title, MAX_HISTORY_TITLE_BYTES),
+            visited_at,
+        });
+        tab.history_ids.push(id);
+        if tab.history_ids.len() > MAX_TAB_HISTORY_ENTRIES {
+            tab.history_ids.remove(0);
+        }
+        tab.history_cursor = Some(tab.history_ids.len() - 1);
+        Ok(())
+    }
+
     fn remove_history_reference(&mut self, id: HistoryEntryId) {
         for tab in &mut self.tabs {
             if let Some(index) = tab.history_ids.iter().position(|entry_id| *entry_id == id) {
@@ -747,6 +782,145 @@ mod tests {
         let retry = browser.reload(tab).unwrap();
         assert_eq!(retry.url, "https://broken.example/");
         assert_eq!(retry.reason, NavigationReason::Reload);
+    }
+
+    #[test]
+    fn foreground_completion_preserves_an_address_being_edited() {
+        let mut browser = BrowserState::new();
+        let tab = browser.active_tab_id().unwrap();
+        let visit = browser.navigate(tab, "one.example").unwrap();
+        browser.address_bar_mut().focus();
+        browser.address_bar_mut().set_text("editing").unwrap();
+        assert_eq!(
+            browser
+                .complete_navigation(tab, visit.id, "One", 1)
+                .unwrap(),
+            NavigationEventResult::Applied
+        );
+        assert!(browser.address_bar().is_focused());
+        assert_eq!(browser.address_bar().text(), "editing");
+        assert_eq!(
+            browser.tab(tab).unwrap().navigation().current_url(),
+            Some("https://one.example/")
+        );
+    }
+
+    #[test]
+    fn foreground_redirect_preserves_an_address_being_edited() {
+        let mut browser = BrowserState::new();
+        let tab = browser.active_tab_id().unwrap();
+        let visit = browser.navigate(tab, "one.example").unwrap();
+        browser.address_bar_mut().focus();
+        browser.address_bar_mut().set_text("editing").unwrap();
+        browser
+            .redirect(tab, visit.id, "https://www.one.example/")
+            .unwrap();
+        assert!(browser.address_bar().is_focused());
+        assert_eq!(browser.address_bar().text(), "editing");
+        assert_eq!(
+            browser.tab(tab).unwrap().navigation().requested_url(),
+            Some("https://www.one.example/")
+        );
+    }
+
+    #[test]
+    fn foreground_failure_preserves_an_address_being_edited() {
+        let mut browser = BrowserState::new();
+        let tab = browser.active_tab_id().unwrap();
+        let visit = browser.navigate(tab, "broken.example").unwrap();
+        browser.address_bar_mut().focus();
+        browser.address_bar_mut().set_text("editing").unwrap();
+        browser.fail_navigation(tab, visit.id, "offline").unwrap();
+        assert!(browser.address_bar().is_focused());
+        assert_eq!(browser.address_bar().text(), "editing");
+        assert!(matches!(
+            browser.tab(tab).unwrap().navigation().phase(),
+            NavigationPhase::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn foreground_completion_refreshes_the_address_bar_when_not_editing() {
+        let mut browser = BrowserState::new();
+        let tab = browser.active_tab_id().unwrap();
+        let visit = browser.navigate(tab, "one.example").unwrap();
+        browser
+            .complete_navigation(tab, visit.id, "One", 1)
+            .unwrap();
+        assert!(!browser.address_bar().is_focused());
+        assert_eq!(browser.address_bar().text(), "https://one.example/");
+    }
+
+    #[test]
+    fn reloading_a_failed_new_visit_records_it_without_losing_history() {
+        let mut browser = BrowserState::new();
+        let tab = browser.active_tab_id().unwrap();
+        let first = browser.navigate(tab, "one.example").unwrap();
+        complete(&mut browser, first, "One", 1);
+        let first_entry = browser.history()[0].clone();
+
+        let failed = browser.navigate(tab, "two.example").unwrap();
+        browser.fail_navigation(tab, failed.id, "offline").unwrap();
+
+        let retry = browser.reload(tab).unwrap();
+        complete(&mut browser, retry, "Two", 2);
+
+        assert_eq!(browser.history().len(), 2);
+        assert_eq!(browser.history()[0], first_entry);
+        assert_eq!(browser.history()[1].url, "https://two.example/");
+        assert_eq!(browser.history()[1].title, "Two");
+        assert!(browser.can_go_back(tab));
+        let back = browser.go_back(tab).unwrap();
+        assert_eq!(back.url, "https://one.example/");
+    }
+
+    #[test]
+    fn history_eviction_keeps_a_pending_back_on_the_original_entry() {
+        let mut browser = BrowserState::new();
+        let tab = browser.active_tab_id().unwrap();
+
+        let first = browser.navigate(tab, "one.example").unwrap();
+        complete(&mut browser, first, "One", 1);
+        let second = browser.navigate(tab, "two.example").unwrap();
+        complete(&mut browser, second, "Two", 2);
+        let third = browser.navigate(tab, "three.example").unwrap();
+        complete(&mut browser, third, "Three", 3);
+
+        let middle_id = browser.tab(tab).unwrap().history_ids[1];
+        let third_id = browser.tab(tab).unwrap().history_ids[2];
+        let pending_back = browser.go_back(tab).unwrap();
+
+        // Fill the shared history from another tab until the oldest entry is
+        // evicted exactly once.
+        let other = browser.new_tab().unwrap();
+        for index in 0..(MAX_HISTORY_ENTRIES - 3 + 1) {
+            let request = browser
+                .navigate(other, &format!("other-{index}.example"))
+                .unwrap();
+            complete(&mut browser, request, "Other", index as u64 + 10);
+        }
+        assert_eq!(browser.history().len(), MAX_HISTORY_ENTRIES);
+
+        // Completing the pending Back still lands on the middle entry, even
+        // though the front entry was removed underneath it.
+        complete(&mut browser, pending_back, "Two revisited", 9999);
+        let tab = browser.tab(tab).unwrap();
+        assert_eq!(tab.history_ids, vec![middle_id, third_id]);
+        assert_eq!(tab.history_cursor, Some(0));
+        assert!(!browser.can_go_back(tab.id));
+        assert!(browser.can_go_forward(tab.id));
+
+        let forward = browser.go_forward(tab.id).unwrap();
+        assert_eq!(forward.url, "https://three.example/");
+        assert_eq!(
+            browser
+                .history()
+                .iter()
+                .find(|entry| entry.id == third_id)
+                .unwrap()
+                .title,
+            "Three"
+        );
     }
 
     #[test]

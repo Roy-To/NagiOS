@@ -11,7 +11,7 @@ pub struct TabId(pub u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PendingKind {
     NewEntry,
-    Traverse(usize),
+    Traverse(HistoryEntryId),
     Reload,
 }
 
