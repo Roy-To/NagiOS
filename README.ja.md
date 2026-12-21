@@ -193,6 +193,7 @@ python3 tools/linux-boot/make_dev_bundle.py path/to/prepared-task24-run
 の `v0.1.0` で `minagi-0.1-developer-preview-x86_64-712d904b` を探してください。
 `SHA256SUMS` で照合し、同梱の `BOOT.md` に従って Linux を直接起動します。
 System と Data は別々のディスクです。空の Data テンプレートは専用のコピーを作って使います。
+製品署名とビルド来歴の確認は[配布ファイルの検証](docs/developer-preview/release-verification.md#配布ファイルの検証)を参照してください。
 
 公開リポジトリであること自体は、明示された適用範囲を超える権利を
 付与しません。利用・再配布は [LICENSE_SCOPE.md](LICENSE_SCOPE.md) と

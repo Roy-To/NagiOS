@@ -629,6 +629,59 @@ mod tests {
     }
 
     #[test]
+    fn rejects_duplicate_ids_across_additional_catalogs() {
+        let original = Catalog::parse(VALID).unwrap();
+        let addition = Catalog::parse(&VALID.replace("Save {name}", "Overwrite {name}")).unwrap();
+        let catalogs = CatalogSet::new([original]).unwrap();
+        let error = catalogs
+            .with_additional_catalogs([addition])
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("duplicate message ID `common.save`"));
+        assert!(error.contains("locale `en-US`"));
+
+        let english = catalogs
+            .get(&super::LocaleId::parse("en-US").unwrap())
+            .unwrap();
+        let id = MessageId::new("common.save").unwrap();
+        assert_eq!(english.message(&id), Some("Save {name}"));
+        assert_eq!(english.message_count(), 1);
+    }
+
+    #[test]
+    fn rejects_whitespace_only_message_values() {
+        for whitespace in [" \\t\\r\\n", "\u{3000}\u{3000}"] {
+            let catalog = VALID.replace("Save {name}", whitespace);
+            let error = Catalog::parse(&catalog).unwrap_err().to_string();
+            assert!(error.contains("message `common.save` must not be empty"));
+        }
+
+        for whitespace in [" ", "\u{3000}"] {
+            let message = format!("{whitespace}Save {{name}}{whitespace}");
+            let catalog = Catalog::parse(&VALID.replace("Save {name}", &message)).unwrap();
+            let id = MessageId::new("common.save").unwrap();
+            assert_eq!(catalog.message(&id), Some(message.as_str()));
+        }
+    }
+
+    #[test]
+    fn accepts_reordered_named_placeholders_in_translation() {
+        let english =
+            Catalog::parse(&VALID.replace("Save {name}", "Save {file} to {destination}")).unwrap();
+        let japanese = Catalog::parse(
+            &VALID
+                .replace("en-US", "ja-JP")
+                .replace("Latn", "Jpan")
+                .replace("Save {name}", "{destination}に{file}を保存"),
+        )
+        .unwrap();
+        let catalogs = CatalogSet::new([english, japanese]).unwrap();
+
+        assert!(catalogs.validate_parity().is_empty());
+    }
+
+    #[test]
     fn validates_declared_package_namespaces() {
         let catalog = Catalog::parse(
             r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"app.files.rename":"Rename"}}"#,
