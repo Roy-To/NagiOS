@@ -274,6 +274,7 @@ impl BrowserState {
         let Some(pending) = tab.pending.take() else {
             return Ok(None);
         };
+        tab.failed_navigation = None;
         let request = StopRequest {
             tab_id,
             navigation_id: pending.request.id,
@@ -484,7 +485,12 @@ impl BrowserState {
         if pending.request.id != navigation_id {
             return Ok(NavigationEventResult::IgnoredStale);
         }
-        tab.failed_navigation = Some(pending.kind);
+        // A failed retry keeps the visit kind of the navigation it is
+        // retrying. Recording `Reload` here would lose whether the original
+        // visit was a new entry or a history traversal.
+        if pending.kind != PendingKind::Reload {
+            tab.failed_navigation = Some(pending.kind);
+        }
         tab.pending = None;
         tab.navigation
             .fail(bounded_text(message, MAX_HISTORY_TITLE_BYTES));
@@ -952,6 +958,61 @@ mod tests {
 
         let back = browser.go_back(tab).unwrap();
         assert_eq!(back.url, "https://first.example/");
+    }
+
+    #[test]
+    fn retrying_a_failed_visit_that_fails_again_keeps_the_new_entry_kind() {
+        let mut browser = BrowserState::new();
+        let tab = browser.active_tab_id().unwrap();
+        let first = browser.navigate(tab, "one.example").unwrap();
+        complete(&mut browser, first, "One", 1);
+        let first_entry = browser.history()[0].clone();
+
+        let failed = browser.navigate(tab, "two.example").unwrap();
+        browser.fail_navigation(tab, failed.id, "offline").unwrap();
+
+        let retry = browser.reload(tab).unwrap();
+        browser
+            .fail_navigation(tab, retry.id, "offline again")
+            .unwrap();
+
+        let retry_again = browser.reload(tab).unwrap();
+        complete(&mut browser, retry_again, "Two", 2);
+
+        assert_eq!(browser.history().len(), 2);
+        assert_eq!(browser.history()[0], first_entry);
+        assert_eq!(browser.history()[1].url, "https://two.example/");
+        assert_eq!(browser.history()[1].title, "Two");
+        assert!(browser.can_go_back(tab));
+        let back = browser.go_back(tab).unwrap();
+        assert_eq!(back.url, "https://one.example/");
+    }
+
+    #[test]
+    fn cancelling_a_failed_retry_keeps_a_later_reload_in_place() {
+        let mut browser = BrowserState::new();
+        let tab = browser.active_tab_id().unwrap();
+        let first = browser.navigate(tab, "one.example").unwrap();
+        complete(&mut browser, first, "One", 1);
+
+        let failed = browser.navigate(tab, "two.example").unwrap();
+        browser.fail_navigation(tab, failed.id, "offline").unwrap();
+
+        let retry = browser.reload(tab).unwrap();
+        let stop = browser.stop(tab).unwrap().expect("retry is pending");
+        assert_eq!(stop.navigation_id, retry.id);
+        assert_eq!(
+            browser.tab(tab).unwrap().navigation().current_url(),
+            Some("https://one.example/")
+        );
+
+        let reload = browser.reload(tab).unwrap();
+        complete(&mut browser, reload, "One refreshed", 2);
+
+        assert_eq!(browser.history().len(), 1);
+        assert_eq!(browser.history()[0].url, "https://one.example/");
+        assert_eq!(browser.history()[0].title, "One refreshed");
+        assert!(!browser.can_go_back(tab));
     }
 
     #[test]
