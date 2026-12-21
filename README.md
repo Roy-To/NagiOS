@@ -2,11 +2,10 @@
 
 [English](README.md) · [日本語](README.ja.md)
 
-![Minagi 0.1.1 in QEMU, with Calendar, Notes, Settings and Files on the desktop](assets/readme/minagi-0.1.1-desktop.png)
+![Minagi 0.1.1 in QEMU showing a saved note open in Minagi Notes](assets/readme/minagi-0.1.1-notes.png)
 
 Minagi is a desktop operating system with its own Rust userland on the Linux
-kernel. We develop Minagi with AI assistance, and human contributors review
-the changes and the evidence for what ships.
+kernel. We develop Minagi with AI assistance.
 
 ## Try Minagi 0.1.1 in QEMU
 
@@ -52,7 +51,9 @@ keeps the System disk read-only.
 Connect your VNC viewer to `127.0.0.1` on TCP port `5968`. Register with
 disposable credentials and sign in to open the desktop. Keep VNC on the local
 host. This endpoint has no password. The command prints the state directory.
-Keep its `data.raw` and reuse that copy on later boots to keep your data.
+For later boots, replace the `state=$(mktemp …)` line with a `state`
+assignment to the directory printed on first boot, for example
+`state='./minagi-state.ACTUAL_ID'`, and omit the `cp data-template.raw …` line.
 Attach each Data copy to only one guest at a time.
 
 This preview targets x86-64 QEMU. Japanese IME input and saving Settings
@@ -66,6 +67,8 @@ for the full test scope and limits.
   back in with the same Data disk.
 - Boot with a read-only System disk and a separate writable Data disk.
 
+![Minagi 0.1.1 in QEMU, with Calendar, Notes, Settings and Files on the desktop](assets/readme/minagi-0.1.1-desktop.png)
+
 ## Plans for Minagi 0.2
 
 Planned work includes the Albert browser, local AI, voice, semantic search, and
@@ -76,9 +79,10 @@ been tested.
 ## Developing Minagi
 
 Work follows the [repository guidelines](AGENTS.md) and the relevant
-workstream. We review AI-assisted changes, run focused checks, and tie results
-to the tested revision. Host checks and QEMU guest acceptance are recorded
-separately.
+workstream. Before integrating changes, we run automated tests and use an AI
+reviewer independent of the author. People set project policy, decide what
+to release, and handle signing. We tie test results to the tested revision
+and record host checks and QEMU guest acceptance separately.
 
 For the pinned toolchain, source setup (`./nagi fetch` and `./nagi build`), host
 checks, and development-image boot, see the
