@@ -630,6 +630,16 @@ mod tests {
     }
 
     #[test]
+    fn focus_treatment_uses_focus_color_two_px_border_and_offset() {
+        let treatment = focus_treatment();
+        assert_eq!(treatment.color, ColorRole::Focus);
+        assert_eq!(treatment.width_px, 2);
+        assert_eq!(treatment.offset_px, 2);
+        assert_eq!(border_width_px(BorderRole::Standard), 1);
+        assert_eq!(border_width_px(BorderRole::Focus), 2);
+    }
+
+    #[test]
     fn control_size_and_density_tokens_cover_small_and_large() {
         let small_compact = control_tokens(ControlSize::Small, Density::Compact);
         assert_eq!(small_compact.min_height_px, 24);
