@@ -281,4 +281,25 @@ mod tests {
         assert_eq!(bar.committed_text(), "日本語");
         assert!(!bar.is_composing());
     }
+
+    #[test]
+    fn backward_delete_removes_one_utf8_character_and_reports_no_change_when_empty() {
+        let mut bar = AddressBar::new();
+        bar.set_text("nagi日本").unwrap();
+        assert_eq!(bar.text(), "nagi日本");
+        assert_eq!(bar.committed_text(), "nagi日本");
+
+        assert!(bar.delete_backward().unwrap());
+        assert_eq!(bar.text(), "nagi日");
+        assert_eq!(bar.committed_text(), "nagi日");
+
+        assert!(bar.delete_backward().unwrap());
+        assert_eq!(bar.text(), "nagi");
+        assert_eq!(bar.committed_text(), "nagi");
+
+        let mut empty = AddressBar::new();
+        assert!(!empty.delete_backward().unwrap());
+        assert_eq!(empty.text(), "");
+        assert_eq!(empty.committed_text(), "");
+    }
 }
