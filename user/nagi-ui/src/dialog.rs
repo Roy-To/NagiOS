@@ -84,4 +84,19 @@ mod tests {
         );
         assert_eq!(dismissible.handle_key_down(KeyCode::Escape), None);
     }
+
+    #[test]
+    fn enter_without_a_default_and_unrelated_keys_keep_the_dialog_open() {
+        let mut dialog = DialogModel::new(None, Some(ActionId(7)));
+        assert!(dialog.is_open());
+        assert_eq!(dialog.handle_key_down(KeyCode::Enter), None);
+        assert_eq!(dialog.handle_key_down(KeyCode::Tab), None);
+        assert!(dialog.is_open());
+        assert_eq!(
+            dialog.handle_key_down(KeyCode::Escape),
+            Some(DialogAction::Cancel(ActionId(7)))
+        );
+        assert!(!dialog.is_open());
+        assert_eq!(dialog.handle_key_down(KeyCode::Escape), None);
+    }
 }
