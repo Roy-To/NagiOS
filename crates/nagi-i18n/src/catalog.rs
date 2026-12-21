@@ -859,4 +859,32 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("duplicate catalog locale"));
     }
+
+    #[test]
+    fn font_fallback_metadata_preserves_order_and_rejects_duplicates_and_leading_mismatch() {
+        let ordered = VALID.replace(
+            "\"font_fallback_scripts\": [\"Latn\"]",
+            "\"font_fallback_scripts\": [\"Latn\", \"Jpan\"]",
+        );
+        let catalog = Catalog::parse(&ordered).unwrap();
+        assert_eq!(catalog.font_fallback_scripts(), ["Latn", "Jpan"]);
+
+        let duplicate = VALID.replace(
+            "\"font_fallback_scripts\": [\"Latn\"]",
+            "\"font_fallback_scripts\": [\"Latn\", \"Jpan\", \"Jpan\"]",
+        );
+        let duplicate_error = Catalog::parse(&duplicate).unwrap_err().to_string();
+        assert!(duplicate_error.contains("duplicate_font_fallback_script"));
+        assert!(duplicate_error.contains("`Jpan` appears more than once"));
+
+        let leading_mismatch = VALID.replace(
+            "\"font_fallback_scripts\": [\"Latn\"]",
+            "\"font_fallback_scripts\": [\"Jpan\", \"Latn\"]",
+        );
+        let mismatch_error = Catalog::parse(&leading_mismatch).unwrap_err().to_string();
+        assert!(mismatch_error.contains("catalog_script_not_in_fallbacks"));
+        assert!(
+            mismatch_error.contains("catalog script `Latn` must be the first font fallback script")
+        );
+    }
 }
