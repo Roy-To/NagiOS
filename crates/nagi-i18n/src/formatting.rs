@@ -408,4 +408,37 @@ mod tests {
             "2026年9月26日"
         );
     }
+
+    #[test]
+    fn formats_negative_number_boundaries_with_fixed_fraction_digits() {
+        let english = formatter("en-US");
+        let japanese = formatter("ja-JP");
+
+        // i64::MIN must render without negating its magnitude (which would
+        // overflow) and with the same grouping in both initial profiles.
+        assert_eq!(
+            english.format_integer(i64::MIN),
+            "-9,223,372,036,854,775,808"
+        );
+        assert_eq!(
+            japanese.format_integer(i64::MIN),
+            "-9,223,372,036,854,775,808"
+        );
+
+        // A two-fraction-digit request keeps both trailing zeros for a
+        // negative value, with grouping applied after the sign.
+        let two_fraction_digits = NumberOptions::new(2, 2).unwrap();
+        assert_eq!(
+            english
+                .format_decimal(-1234.5, two_fraction_digits)
+                .unwrap(),
+            "-1,234.50"
+        );
+        assert_eq!(
+            japanese
+                .format_decimal(-1234.5, two_fraction_digits)
+                .unwrap(),
+            "-1,234.50"
+        );
+    }
 }
