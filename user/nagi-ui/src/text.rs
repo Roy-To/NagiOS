@@ -510,6 +510,61 @@ mod tests {
     }
 
     #[test]
+    fn explicit_overflow_policy_preserves_clip_and_ellipsis_metrics_and_rejects() {
+        let text = ResolvedText::new(MessageKey::new("common.title"), "Nagi");
+        let constraints = TextConstraints {
+            max_width: 80,
+            max_lines: 3,
+            wrap: TextWrap::None,
+            overflow: TextOverflow::Clip,
+        };
+        // Synthetic adapter metrics stay inside the same limits, but the
+        // adapter still reports truncation. Clip and Ellipsis must keep the
+        // metrics and the truncation flag untouched.
+        let truncated_in_bounds = TextLayoutMetrics {
+            line_count: 1,
+            max_line_width: 40,
+            truncated: true,
+        };
+        assert_eq!(
+            layout_resolved_text(
+                &FixedMetricsLayout(truncated_in_bounds),
+                text,
+                TypeRole::Body,
+                constraints,
+            ),
+            Ok(truncated_in_bounds)
+        );
+        assert_eq!(
+            layout_resolved_text(
+                &FixedMetricsLayout(truncated_in_bounds),
+                text,
+                TypeRole::Body,
+                TextConstraints {
+                    overflow: TextOverflow::Ellipsis,
+                    ..constraints
+                },
+            ),
+            Ok(truncated_in_bounds)
+        );
+
+        // Reject is the only policy that turns the same in-bounds truncated
+        // metrics into a typed error.
+        assert_eq!(
+            layout_resolved_text(
+                &FixedMetricsLayout(truncated_in_bounds),
+                text,
+                TypeRole::Body,
+                TextConstraints {
+                    overflow: TextOverflow::Reject,
+                    ..constraints
+                },
+            ),
+            Err(TextLayoutError::TruncationRejected)
+        );
+    }
+
+    #[test]
     fn localized_size_constraints_reject_invalid_ranges_and_overflow() {
         let metrics = TextLayoutMetrics {
             line_count: 2,
