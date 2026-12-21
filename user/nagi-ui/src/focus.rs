@@ -547,6 +547,34 @@ mod tests {
     }
 
     #[test]
+    fn modal_focus_scope_handles_disabled_initial_and_all_disabled_targets() {
+        // A disabled initial focus falls back to the first enabled target.
+        let fallback = FocusScope::new(
+            [FocusTarget::new(30, false), FocusTarget::new(31, true)],
+            Some(9),
+            Some(30),
+        );
+        assert_eq!(fallback.focused(), Some(31));
+
+        // With every target disabled, Tab/Shift+Tab never select anything,
+        // outside IDs are rejected, and close returns the opener exactly once.
+        let mut empty = FocusScope::new(
+            [FocusTarget::new(40, false), FocusTarget::new(41, false)],
+            Some(8),
+            None,
+        );
+        assert_eq!(empty.focused(), None);
+        assert_eq!(empty.handle_tab(false), None);
+        assert_eq!(empty.handle_tab(true), None);
+        assert!(!empty.focus(41));
+        assert!(!empty.focus(99));
+        assert_eq!(empty.close(), Some(8));
+        assert_eq!(empty.close(), None);
+        assert_eq!(empty.handle_tab(false), None);
+        assert!(!empty.focus(40));
+    }
+
+    #[test]
     fn select_keyboard_navigation_skips_disabled_options_and_escape_preserves_value() {
         use crate::interaction::KeyCode;
 
