@@ -194,4 +194,54 @@ mod tests {
         palette.handle_key(KeyCode::ArrowDown);
         assert_eq!(palette.selected_index(), Some(0));
     }
+
+    #[test]
+    fn status_changes_clear_selection_and_ready_returns_only_new_id() {
+        let query = ResolvedText::new(MessageKey::new("command.search"), "nagi");
+        let mut palette = CommandPalette::new(query);
+
+        // Each non-Ready status must clear a selection that existed
+        // immediately before the transition. Re-selecting every time prevents
+        // a later case from passing only because an earlier case already
+        // cleared the selection.
+        let assert_cleared = |palette: &mut CommandPalette<'_>| {
+            assert_eq!(palette.selected_index(), None);
+            assert_eq!(palette.handle_key(KeyCode::Enter), None);
+        };
+
+        palette.update(query, PaletteStatus::Ready, &COMMANDS);
+        assert_eq!(palette.handle_key(KeyCode::ArrowDown), None);
+        assert_eq!(palette.selected_index(), Some(1));
+        palette.update(query, PaletteStatus::Loading, &COMMANDS);
+        assert_cleared(&mut palette);
+
+        palette.update(query, PaletteStatus::Ready, &COMMANDS);
+        assert_eq!(palette.handle_key(KeyCode::ArrowDown), None);
+        assert_eq!(palette.selected_index(), Some(1));
+        palette.update(query, PaletteStatus::Error, &COMMANDS);
+        assert_cleared(&mut palette);
+
+        palette.update(query, PaletteStatus::Ready, &COMMANDS);
+        assert_eq!(palette.handle_key(KeyCode::ArrowDown), None);
+        assert_eq!(palette.selected_index(), Some(1));
+        palette.update(query, PaletteStatus::Ready, &[]);
+        assert_eq!(palette.status(), PaletteStatus::Empty);
+        assert_cleared(&mut palette);
+
+        // A Ready update with exactly one new result makes Enter return that
+        // new command ID and nothing else.
+        const NEW_RESULTS: [CommandResult; 1] = [CommandResult {
+            id: CommandId(30),
+            label: MessageKey::new("command.open_calendar"),
+            description: None,
+            section: None,
+            shortcut: None,
+        }];
+        palette.update(query, PaletteStatus::Ready, &NEW_RESULTS);
+        assert_eq!(palette.selected_index(), Some(0));
+        assert_eq!(
+            palette.handle_key(KeyCode::Enter),
+            Some(CommandPaletteAction::Execute(CommandId(30)))
+        );
+    }
 }
