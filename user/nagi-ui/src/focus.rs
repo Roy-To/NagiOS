@@ -717,4 +717,31 @@ mod tests {
         assert_eq!(select.selected(), Some(0));
         assert_eq!(select.active(), Some(0));
     }
+
+    #[test]
+    fn focus_manager_disabling_focus_reaches_both_enabled_endpoints() {
+        let targets = [
+            FocusTarget::new(10, true),
+            FocusTarget::new(20, true),
+            FocusTarget::new(30, true),
+        ];
+
+        let mut forward = FocusManager::new(targets);
+        assert!(forward.focus(20));
+        assert!(forward.set_enabled(20, false));
+        assert_eq!(forward.focused(), None);
+        assert_eq!(forward.advance(FocusDirection::Forward), Some(10));
+
+        let mut backward = FocusManager::new(targets);
+        assert!(backward.focus(20));
+        assert!(backward.set_enabled(20, false));
+        assert_eq!(backward.focused(), None);
+        assert_eq!(backward.advance(FocusDirection::Backward), Some(30));
+
+        // Re-enabling the middle target restores the normal traversal order.
+        assert!(forward.set_enabled(20, true));
+        assert_eq!(forward.advance(FocusDirection::Forward), Some(20));
+        assert!(backward.set_enabled(20, true));
+        assert_eq!(backward.advance(FocusDirection::Backward), Some(20));
+    }
 }
