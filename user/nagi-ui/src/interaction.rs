@@ -539,13 +539,13 @@ mod tests {
     #[test]
     fn space_held_across_focus_loss_does_not_activate_and_next_space_press_does() {
         let mut button = ButtonModel::new(true);
-        button.handle(ButtonEvent::Focus);
-        button.handle(ButtonEvent::KeyDown(KeyCode::Space));
-        button.handle(ButtonEvent::Blur);
-        button.handle(ButtonEvent::Focus);
+        assert_eq!(button.handle(ButtonEvent::Focus), None);
+        assert_eq!(button.handle(ButtonEvent::KeyDown(KeyCode::Space)), None);
+        assert_eq!(button.handle(ButtonEvent::Blur), None);
+        assert_eq!(button.handle(ButtonEvent::Focus), None);
         assert_eq!(button.handle(ButtonEvent::KeyUp(KeyCode::Space)), None);
 
-        button.handle(ButtonEvent::KeyDown(KeyCode::Space));
+        assert_eq!(button.handle(ButtonEvent::KeyDown(KeyCode::Space)), None);
         assert_eq!(
             button.handle(ButtonEvent::KeyUp(KeyCode::Space)),
             Some(ButtonOutcome::Activated)
@@ -555,12 +555,12 @@ mod tests {
     #[test]
     fn pointer_held_across_busy_transition_does_not_activate_and_next_click_does() {
         let mut button = ButtonModel::new(true);
-        button.handle(ButtonEvent::PointerDown);
+        assert_eq!(button.handle(ButtonEvent::PointerDown), None);
         button.set_busy(true);
         button.set_busy(false);
         assert_eq!(button.handle(ButtonEvent::PointerUp { inside: true }), None);
 
-        button.handle(ButtonEvent::PointerDown);
+        assert_eq!(button.handle(ButtonEvent::PointerDown), None);
         assert_eq!(
             button.handle(ButtonEvent::PointerUp { inside: true }),
             Some(ButtonOutcome::Activated)
@@ -570,12 +570,12 @@ mod tests {
     #[test]
     fn pointer_held_across_disabled_transition_does_not_activate_and_next_click_does() {
         let mut button = ButtonModel::new(true);
-        button.handle(ButtonEvent::PointerDown);
+        assert_eq!(button.handle(ButtonEvent::PointerDown), None);
         button.set_enabled(false);
         button.set_enabled(true);
         assert_eq!(button.handle(ButtonEvent::PointerUp { inside: true }), None);
 
-        button.handle(ButtonEvent::PointerDown);
+        assert_eq!(button.handle(ButtonEvent::PointerDown), None);
         assert_eq!(
             button.handle(ButtonEvent::PointerUp { inside: true }),
             Some(ButtonOutcome::Activated)
