@@ -309,6 +309,34 @@ mod tests {
     }
 
     #[test]
+    fn pseudo_locale_preserves_literal_braces_when_rendering_named_arguments() {
+        let english = Catalog::parse(
+            r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"common.literal":"Save {{x}} for {name}","system.message_unavailable":"Unavailable"}}"#,
+        )
+        .unwrap();
+        let catalogs = CatalogSet::new([english])
+            .unwrap()
+            .with_pseudo_locale()
+            .unwrap();
+        let localizer = Localizer::new(
+            catalogs,
+            LocaleContext::new(
+                LocaleId::parse("en-XA").unwrap(),
+                LocaleId::parse("en-US").unwrap(),
+            ),
+            super::super::NoopDiagnosticSink,
+        );
+        let id = MessageId::new("common.literal").unwrap();
+        let mut args = MessageArgs::new();
+        args.insert("name", "Nagi").unwrap();
+        assert_eq!(
+            localizer.render(&id, &args).unwrap(),
+            "⟦Sáavée {x} fóor Nagi⟧"
+        );
+        assert!(localizer.render(&id, &MessageArgs::new()).is_err());
+    }
+
+    #[test]
     fn merges_namespaced_application_resources_into_shared_locale_catalogs() {
         let app_english = Catalog::parse(
             r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"app.files.root_title":"Files"}}"#,
