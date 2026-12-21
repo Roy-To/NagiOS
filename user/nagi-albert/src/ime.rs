@@ -284,4 +284,31 @@ mod tests {
         );
         assert!(entry.is_composing());
     }
+
+    #[test]
+    fn normal_edits_are_rejected_during_composition_and_recover_after_cancel() {
+        let mut entry = TextEntry::new("nagi").unwrap();
+        entry.select(1..3).unwrap();
+        entry.update_composition("日本語", 0..9).unwrap();
+
+        assert_eq!(entry.insert("X"), Err(TextEditError::CompositionActive));
+        assert_eq!(
+            entry.delete_backward(),
+            Err(TextEditError::CompositionActive)
+        );
+        assert_eq!(entry.text(), "nagi");
+        assert_eq!(entry.selection(), 1..3);
+        assert_eq!(
+            entry.composition(),
+            Some(&Composition {
+                text: "日本語".to_owned(),
+                selection: 0..9,
+            })
+        );
+
+        entry.cancel_composition().unwrap();
+        entry.insert("OS").unwrap();
+        assert_eq!(entry.text(), "nOSi");
+        assert!(!entry.is_composing());
+    }
 }
