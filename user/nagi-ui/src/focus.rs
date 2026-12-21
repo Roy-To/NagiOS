@@ -526,6 +526,46 @@ mod tests {
     }
 
     #[test]
+    fn navigation_invalidation_preserves_then_releases_selection() {
+        use crate::interaction::KeyCode;
+
+        let mut navigation = NavigationModel::new(
+            [true, true, true],
+            Some(0),
+            NavigationBehavior::ActivateSelection,
+        );
+
+        assert_eq!(
+            navigation.handle_key(KeyCode::Enter),
+            Some(NavigationAction::Selected(0))
+        );
+        assert_eq!(navigation.selected(), Some(0));
+        assert_eq!(
+            navigation.handle_key(KeyCode::ArrowDown),
+            Some(NavigationAction::Focused(1))
+        );
+
+        assert!(navigation.set_enabled(1, false));
+        assert_eq!(navigation.active(), None);
+        assert_eq!(navigation.selected(), Some(0));
+        assert_eq!(navigation.handle_key(KeyCode::Enter), None);
+        assert_eq!(navigation.selected(), Some(0));
+
+        assert!(navigation.set_enabled(0, false));
+        assert_eq!(navigation.selected(), None);
+
+        assert_eq!(
+            navigation.handle_key(KeyCode::ArrowDown),
+            Some(NavigationAction::Focused(2))
+        );
+        assert_eq!(
+            navigation.handle_key(KeyCode::Enter),
+            Some(NavigationAction::Selected(2))
+        );
+        assert_eq!(navigation.selected(), Some(2));
+    }
+
+    #[test]
     fn modal_focus_scope_contains_tab_traversal_and_restores_the_opener() {
         let mut scope = FocusScope::new(
             [
