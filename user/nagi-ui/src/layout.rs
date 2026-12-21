@@ -431,6 +431,18 @@ mod tests {
     }
 
     #[test]
+    fn status_color_role_maps_every_tone_to_its_semantic_color() {
+        assert_eq!(
+            status_color_role(StatusTone::Neutral),
+            ColorRole::TextSecondary
+        );
+        assert_eq!(status_color_role(StatusTone::Accent), ColorRole::Accent);
+        assert_eq!(status_color_role(StatusTone::Danger), ColorRole::Danger);
+        assert_eq!(status_color_role(StatusTone::Success), ColorRole::Success);
+        assert_eq!(status_color_role(StatusTone::Warning), ColorRole::Warning);
+    }
+
+    #[test]
     fn progress_percent_rejects_over_limit_and_bounds_valid_values() {
         assert_eq!(progress_percent(ProgressState::Indeterminate), None);
         assert_eq!(
