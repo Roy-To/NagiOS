@@ -622,4 +622,39 @@ mod tests {
             Err(TextSizeError::ContentExceedsMaximum)
         );
     }
+
+    #[test]
+    fn resolve_text_size_applies_height_minimum_and_restores_measured_height() {
+        // A synthetic 96 px × 2-line result (line height 22) measures 44 px
+        // tall. The 48 px height minimum is the only active floor: the 96 px
+        // width already satisfies the 80 px minimum, so width stays at 96.
+        let constraints = TextSizeConstraints::new(80, 96, 48, 66);
+        let two_lines = TextLayoutMetrics {
+            line_count: 2,
+            max_line_width: 96,
+            truncated: false,
+        };
+        assert_eq!(
+            resolve_text_size(two_lines, 22, constraints),
+            Ok(crate::layout::LogicalSize {
+                width: 96,
+                height: 48
+            })
+        );
+
+        // With a third line the measured height rises to 66 px, so the
+        // minimum is no longer applied and the measured height is restored.
+        let three_lines = TextLayoutMetrics {
+            line_count: 3,
+            max_line_width: 96,
+            truncated: false,
+        };
+        assert_eq!(
+            resolve_text_size(three_lines, 22, constraints),
+            Ok(crate::layout::LogicalSize {
+                width: 96,
+                height: 66
+            })
+        );
+    }
 }
