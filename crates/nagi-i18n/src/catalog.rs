@@ -686,6 +686,49 @@ mod tests {
     }
 
     #[test]
+    fn rejects_batch_merge_with_duplicate_id_without_partial_changes() {
+        let english = Catalog::parse(VALID).unwrap();
+        let french = Catalog::parse(
+            r#"{
+              "schema_version": 1,
+              "locale": "fr",
+              "script": "Latn",
+              "direction": "ltr",
+              "font_fallback_scripts": ["Latn"],
+              "messages": {"common.open": "Ouvrir"}
+            }"#,
+        )
+        .unwrap();
+        let english_duplicate =
+            Catalog::parse(&VALID.replace("Save {name}", "Overwrite {name}")).unwrap();
+
+        let catalogs = CatalogSet::new([english]).unwrap();
+        let error = catalogs
+            .with_additional_catalogs([french.clone(), english_duplicate])
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("duplicate message ID `common.save`"));
+        assert!(error.contains("locale `en-US`"));
+
+        let save = MessageId::new("common.save").unwrap();
+        assert!(catalogs
+            .get(&super::LocaleId::parse("fr").unwrap())
+            .is_none());
+        let english_after = catalogs
+            .get(&super::LocaleId::parse("en-US").unwrap())
+            .unwrap();
+        assert_eq!(english_after.message(&save), Some("Save {name}"));
+        assert_eq!(english_after.message_count(), 1);
+
+        let merged = catalogs.with_additional_catalogs([french]).unwrap();
+        let french_after = merged.get(&super::LocaleId::parse("fr").unwrap()).unwrap();
+        let open = MessageId::new("common.open").unwrap();
+        assert_eq!(french_after.message(&open), Some("Ouvrir"));
+        assert_eq!(french_after.message_count(), 1);
+    }
+
+    #[test]
     fn rejects_direction_conflicts_and_merges_matching_metadata() {
         let english = Catalog::parse(VALID).unwrap();
         let ar_base = Catalog::parse(AR_RTL).unwrap();
