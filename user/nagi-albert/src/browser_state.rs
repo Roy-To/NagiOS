@@ -32,6 +32,11 @@ pub struct StopRequest {
     pub navigation_id: NavigationId,
 }
 
+fn is_history_url(url: &str) -> bool {
+    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BrowserState {
     pub(crate) tabs: Vec<Tab>,
@@ -361,46 +366,56 @@ impl BrowserState {
                     tab.history_cursor = None;
                 }
             }
-            PendingKind::Reload => match failed_kind {
-                Some(PendingKind::NewEntry) => {
-                    Self::record_history_entry(
-                        &mut self.next_history_id,
-                        &mut self.history_entries,
-                        tab,
-                        url,
-                        title,
-                        visited_at,
-                    )?;
-                }
-                Some(PendingKind::Traverse(entry_id)) => {
-                    if let Some(target) = tab.history_ids.iter().position(|id| *id == entry_id) {
-                        tab.history_cursor = Some(target);
-                        if let Some(entry) = self
-                            .history_entries
-                            .iter_mut()
-                            .find(|entry| entry.id == entry_id)
-                        {
-                            entry.url = url.clone();
-                            entry.title = bounded_text(title, MAX_HISTORY_TITLE_BYTES);
+            PendingKind::Reload => {
+                // A reload landing on a non-HTTP(S) display-only URL (for
+                // example `about:blank`) belongs to the display-only branch
+                // and must not update or append history. The cursor still
+                // points at the last real visit.
+                if is_history_url(&url) {
+                    match failed_kind {
+                        Some(PendingKind::NewEntry) => {
+                            Self::record_history_entry(
+                                &mut self.next_history_id,
+                                &mut self.history_entries,
+                                tab,
+                                url,
+                                title,
+                                visited_at,
+                            )?;
                         }
-                    } else {
-                        tab.history_cursor = None;
+                        Some(PendingKind::Traverse(entry_id)) => {
+                            if let Some(target) =
+                                tab.history_ids.iter().position(|id| *id == entry_id)
+                            {
+                                tab.history_cursor = Some(target);
+                                if let Some(entry) = self
+                                    .history_entries
+                                    .iter_mut()
+                                    .find(|entry| entry.id == entry_id)
+                                {
+                                    entry.url = url.clone();
+                                    entry.title = bounded_text(title, MAX_HISTORY_TITLE_BYTES);
+                                }
+                            } else {
+                                tab.history_cursor = None;
+                            }
+                        }
+                        _ => {
+                            if let Some(id) = tab
+                                .history_cursor
+                                .and_then(|cursor| tab.history_ids.get(cursor).copied())
+                            {
+                                if let Some(entry) =
+                                    self.history_entries.iter_mut().find(|entry| entry.id == id)
+                                {
+                                    entry.url = url.clone();
+                                    entry.title = bounded_text(title, MAX_HISTORY_TITLE_BYTES);
+                                }
+                            }
+                        }
                     }
                 }
-                _ => {
-                    if let Some(id) = tab
-                        .history_cursor
-                        .and_then(|cursor| tab.history_ids.get(cursor).copied())
-                    {
-                        if let Some(entry) =
-                            self.history_entries.iter_mut().find(|entry| entry.id == id)
-                        {
-                            entry.url = url.clone();
-                            entry.title = bounded_text(title, MAX_HISTORY_TITLE_BYTES);
-                        }
-                    }
-                }
-            },
+            }
         }
         tab.pending = None;
         while self.history_entries.len() > MAX_HISTORY_ENTRIES {
@@ -436,8 +451,7 @@ impl BrowserState {
         if tab.pending.is_some() || tab.navigation.current_url() == Some(url) {
             return Ok(NavigationEventResult::IgnoredStale);
         }
-        let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
-        if lower.starts_with("https://") || lower.starts_with("http://") {
+        if is_history_url(url) {
             let Ok(normalized) = normalize_address(url) else {
                 return Ok(NavigationEventResult::IgnoredStale);
             };
@@ -462,6 +476,7 @@ impl BrowserState {
         tab.navigation.begin(shown);
         tab.navigation
             .complete(bounded_text(title, MAX_HISTORY_TITLE_BYTES));
+        tab.failed_navigation = None;
         if self.active_tab_id == Some(tab_id) && !self.address_bar.is_being_edited() {
             self.refresh_address_bar();
         }
@@ -1306,5 +1321,72 @@ mod tests {
         let open = browser.open_bookmark(tab, bookmark).unwrap();
         assert_eq!(open.reason, NavigationReason::Bookmark);
         assert_eq!(open.url, "https://bookmark.example/");
+    }
+
+    #[test]
+    fn reloading_a_display_only_url_keeps_history_ids_urls_and_traversal() {
+        let mut browser = BrowserState::new();
+        let tab = browser.active_tab_id().unwrap();
+
+        let first = browser.navigate(tab, "one.example").unwrap();
+        complete(&mut browser, first, "One", 1);
+        let second = browser.navigate(tab, "two.example").unwrap();
+        complete(&mut browser, second, "Two", 2);
+        let first_id = browser.history()[0].id;
+        let second_id = browser.history()[1].id;
+
+        assert_eq!(
+            browser
+                .content_navigated(tab, "about:blank", "Blank", 3)
+                .unwrap(),
+            NavigationEventResult::Applied
+        );
+
+        let reload = browser.reload(tab).unwrap();
+        complete(&mut browser, reload, "Blank", 4);
+
+        assert_eq!(browser.history().len(), 2);
+        assert_eq!(browser.history()[0].id, first_id);
+        assert_eq!(browser.history()[0].url, "https://one.example/");
+        assert_eq!(browser.history()[1].id, second_id);
+        assert_eq!(browser.history()[1].url, "https://two.example/");
+        assert_eq!(browser.tab(tab).unwrap().history_cursor, Some(1));
+        assert!(browser.can_go_back(tab));
+
+        let back = browser.go_back(tab).unwrap();
+        assert_eq!(back.url, "https://one.example/");
+    }
+
+    #[test]
+    fn a_failed_visit_is_discarded_when_a_display_only_url_is_reloaded() {
+        let mut browser = BrowserState::new();
+        let tab = browser.active_tab_id().unwrap();
+
+        let first = browser.navigate(tab, "one.example").unwrap();
+        complete(&mut browser, first, "One", 1);
+        let first_id = browser.history()[0].id;
+
+        let failed = browser.navigate(tab, "two.example").unwrap();
+        browser.fail_navigation(tab, failed.id, "offline").unwrap();
+
+        assert_eq!(
+            browser
+                .content_navigated(tab, "about:blank", "Blank", 2)
+                .unwrap(),
+            NavigationEventResult::Applied
+        );
+
+        let reload = browser.reload(tab).unwrap();
+        complete(&mut browser, reload, "Blank", 3);
+
+        assert_eq!(browser.history().len(), 1);
+        assert_eq!(browser.history()[0].id, first_id);
+        assert_eq!(browser.history()[0].url, "https://one.example/");
+        assert_eq!(browser.tab(tab).unwrap().history_cursor, Some(0));
+        assert!(!browser.can_go_back(tab));
+        assert_eq!(
+            browser.tab(tab).unwrap().navigation().current_url(),
+            Some("about:blank")
+        );
     }
 }
