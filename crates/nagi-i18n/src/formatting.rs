@@ -609,4 +609,32 @@ mod tests {
             FormatError::InvalidNumberOptions
         );
     }
+
+    #[test]
+    fn rounds_carry_across_grouping_boundary_with_explicit_region_digits() {
+        let english = formatter("en-US");
+        let japanese = formatter("ja-JP");
+        let fixed_two_digits = NumberOptions::new(2, 2).unwrap();
+
+        assert_eq!(
+            english.format_decimal(999.999, fixed_two_digits).unwrap(),
+            "1,000.00"
+        );
+        assert_eq!(
+            japanese.format_decimal(999.999, fixed_two_digits).unwrap(),
+            "1,000.00"
+        );
+        assert_eq!(
+            english
+                .format_decimal(999.999, NumberOptions::DECIMAL)
+                .unwrap(),
+            "1,000"
+        );
+        assert_eq!(
+            japanese
+                .format_decimal(999.999, NumberOptions::DECIMAL)
+                .unwrap(),
+            "1,000"
+        );
+    }
 }
