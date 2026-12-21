@@ -19,6 +19,9 @@ use wayland_client::{
     Connection, Dispatch, QueueHandle,
 };
 
+#[path = "clipboard/replacement.rs"]
+mod replacement;
+
 const MIME: &str = "text/plain;charset=utf-8";
 const TEXT: &str = "synthetic · 合成\n";
 
@@ -34,16 +37,23 @@ impl DataDeviceHandler for Host {
 }
 delegate_data_device!(Host);
 
+#[path = "clipboard/peers.rs"]
+mod peers;
+
 #[derive(Default)]
 pub(super) struct Clipboard {
     pub(super) manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     pub(super) seat: Option<wl_seat::WlSeat>,
     pending: Option<wl_data_offer::WlDataOffer>,
     selections: Vec<Option<wl_data_offer::WlDataOffer>>,
+    selection_devices: Vec<wl_data_device::WlDataDevice>,
     formats: Vec<String>,
     sent: Vec<wl_data_source::WlDataSource>,
     cancelled: Vec<wl_data_source::WlDataSource>,
 }
+
+#[path = "clipboard/source_destroy.rs"]
+mod source_destroy;
 
 delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
 
@@ -54,7 +64,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
 
     fn event(
         app: &mut Self,
-        _: &wl_data_device::WlDataDevice,
+        device: &wl_data_device::WlDataDevice,
         event: wl_data_device::Event,
         _: &(),
         _: &Connection,
@@ -68,10 +78,90 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
             wl_data_device::Event::Selection { id } => {
                 assert_eq!(id, clipboard.pending.take());
                 clipboard.selections.push(id);
+                clipboard.selection_devices.push(device.clone());
             }
             _ => unreachable!("no drag-and-drop in this session"),
         }
     }
+}
+
+#[test]
+fn releasing_the_publishing_device_keeps_the_seat_selection_for_another_device() {
+    use smithay::reexports::wayland_server::{protocol::wl_data_device::WlDataDevice, Resource};
+    use wayland_client::Proxy;
+
+    let mut session = connect();
+    let window = session.open();
+    let buffer = session.map(&window);
+    let q = session.queue.handle();
+    let clipboard = &session.app.clipboard;
+    let manager = clipboard.manager.as_ref().unwrap();
+    let seat = clipboard.seat.as_ref().unwrap();
+    let publisher = manager.get_data_device(seat, &q, ());
+    let recipient = manager.get_data_device(seat, &q, ());
+    let source = manager.create_data_source(&q, ());
+    source.offer(MIME.into());
+    session.exchange();
+    session.focus(Some(&window), 1);
+    assert_eq!(session.app.clipboard.selections, [None, None]);
+
+    publisher.set_selection(Some(&source), 1);
+    session.exchange();
+    let clipboard = &session.app.clipboard;
+    assert_eq!(clipboard.formats, [MIME, MIME]);
+    assert_eq!(clipboard.selections.len(), 4);
+    // Match by recipient, regardless of the order of the two announcements.
+    let offer_for = |device: &wl_data_device::WlDataDevice| {
+        clipboard
+            .selection_devices
+            .iter()
+            .zip(&clipboard.selections)
+            .find_map(|(target, offer)| offer.as_ref().filter(|_| target == device))
+            .unwrap()
+            .clone()
+    };
+    let retired = offer_for(&publisher);
+    let offer = offer_for(&recipient);
+    assert_ne!(retired, offer);
+    let server_device = window
+        .target
+        .client()
+        .unwrap()
+        .object_from_protocol_id::<WlDataDevice>(
+            &session.host.display,
+            publisher.id().protocol_id(),
+        )
+        .unwrap();
+    retired.destroy();
+    publisher.release();
+    session.exchange();
+    assert!(!publisher.is_alive() && !server_device.is_alive());
+    assert!(source.is_alive() && recipient.is_alive());
+    assert!(session.app.clipboard.cancelled.is_empty());
+    assert_eq!(session.app.clipboard.selections.len(), 4);
+
+    let (reader, writer) = UnixStream::pair().unwrap();
+    offer.receive(MIME.into(), writer.as_fd());
+    drop(writer);
+    session.exchange();
+    reader.set_nonblocking(true).unwrap();
+    assert_eq!(std::io::read_to_string(reader).unwrap(), TEXT);
+    assert_eq!(session.app.clipboard.sent, std::slice::from_ref(&source));
+
+    recipient.set_selection(None, 1);
+    session.exchange();
+    let clipboard = &session.app.clipboard;
+    assert_eq!(clipboard.cancelled, std::slice::from_ref(&source));
+    assert_eq!(&clipboard.selections[4..], &[None]);
+    assert_eq!(
+        &clipboard.selection_devices[4..],
+        std::slice::from_ref(&recipient)
+    );
+    offer.destroy();
+    source.destroy();
+    recipient.release();
+    session.focus(None, 3);
+    session.destroy(window, buffer);
 }
 
 impl Dispatch<wl_data_offer::WlDataOffer, ()> for App {
@@ -164,17 +254,34 @@ fn focused_client_round_trips_a_text_selection_and_clears_it() {
 
     device.set_selection(Some(&source), 2);
     session.exchange();
+    assert_eq!(session.app.clipboard.selections.len(), 2);
+    let offer = session.app.clipboard.selections[1].clone().unwrap();
+
+    // The receiving client stays the same across this surface transition.
+    let other = session.open();
+    let other_buffer = session.map(&other);
+    session.focus(Some(&other), 4);
     let clipboard = &session.app.clipboard;
+    assert_eq!(clipboard.selections, [None, Some(offer.clone())]);
+    assert!(clipboard.cancelled.is_empty());
     assert_eq!(clipboard.formats, [MIME]);
-    assert_eq!(clipboard.selections.len(), 2);
-    let offer = clipboard.selections[1].clone().unwrap();
     assert!(clipboard.sent.is_empty());
+    // An unadvertised format must close the descriptor without contacting
+    // the source. The same offer must still support its advertised text.
+    let (mut rejected, writer) = UnixStream::pair().unwrap();
+    offer.receive("image/png".into(), writer.as_fd());
+    drop(writer);
+    session.exchange();
+    rejected.set_nonblocking(true).unwrap();
+    assert_eq!(rejected.read(&mut [0; 1]).unwrap(), 0);
+    assert!(session.app.clipboard.sent.is_empty());
+    assert!(session.app.clipboard.cancelled.is_empty());
 
     session.receive_text(&offer);
     assert_eq!(session.app.clipboard.sent, std::slice::from_ref(&source));
     assert!(session.app.clipboard.cancelled.is_empty());
 
-    device.set_selection(None, 2);
+    device.set_selection(None, 4);
     session.exchange();
     assert_eq!(
         session.app.clipboard.cancelled,
@@ -187,7 +294,8 @@ fn focused_client_round_trips_a_text_selection_and_clears_it() {
     offer.destroy();
     source.destroy();
     device.release();
-    session.focus(None, 4);
+    session.focus(None, 6);
+    session.destroy(other, other_buffer);
     session.close_and_detach(&window);
     session.destroy(window, buffer);
 }

@@ -1065,6 +1065,17 @@ struct Window {
     target: WlSurface,
 }
 
+fn connect_client(dh: &mut DisplayHandle) -> (Connection, EventQueue<App>) {
+    let (server, client) = UnixStream::pair().unwrap();
+    let _peer = dh.insert_client(server, Arc::new(Peer::default())).unwrap();
+    let connection = Connection::from_socket(client).unwrap();
+    let queue = connection.new_event_queue::<App>();
+    let _registry = connection.display().get_registry(&queue.handle(), ());
+    (connection, queue)
+}
+
+/// Drives one client at a time. The clipboard peer test switches the active
+/// connection, queue and app together while sharing the display and seat.
 struct Session {
     host: Host,
     app: App,
@@ -1089,7 +1100,6 @@ fn add_keyboard(seat: &mut Seat<Host>) -> KeyboardHandle<Host> {
 }
 
 fn connect() -> Session {
-    let (server, client) = UnixStream::pair().unwrap();
     let display = Display::<Host>::new().unwrap();
     let mut dh = display.handle();
     let mut host = Host {
@@ -1109,10 +1119,7 @@ fn connect() -> Session {
     let mut seat = host.seats.new_wl_seat(&dh, "synthetic");
     let keyboard = add_keyboard(&mut seat);
     let pointer = seat.add_pointer();
-    let _peer = dh.insert_client(server, Arc::new(Peer::default())).unwrap();
-    let connection = Connection::from_socket(client).unwrap();
-    let queue = connection.new_event_queue::<App>();
-    let _registry = connection.display().get_registry(&queue.handle(), ());
+    let (connection, queue) = connect_client(&mut dh);
     let mut session = Session {
         host,
         app: App::default(),
