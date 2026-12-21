@@ -642,4 +642,41 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn exact_locale_match_is_preferred_and_emits_no_fallback_diagnostic() {
+        let save = MessageId::new("common.save").unwrap();
+        let exact = Catalog::parse(
+            r#"{"schema_version":1,"locale":"zh-Hant-TW","script":"Hant","direction":"ltr","font_fallback_scripts":["Hant"],"messages":{"common.save":"zh-Hant-TW value"}}"#,
+        )
+        .unwrap();
+        let script = Catalog::parse(
+            r#"{"schema_version":1,"locale":"zh-Hant","script":"Hant","direction":"ltr","font_fallback_scripts":["Hant"],"messages":{"common.save":"zh-Hant value"}}"#,
+        )
+        .unwrap();
+        let language = Catalog::parse(
+            r#"{"schema_version":1,"locale":"zh","script":"Hani","direction":"ltr","font_fallback_scripts":["Hani"],"messages":{"common.save":"zh value"}}"#,
+        )
+        .unwrap();
+        let english = Catalog::parse(
+            r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"common.save":"en value","system.message_unavailable":"Unavailable"}}"#,
+        )
+        .unwrap();
+
+        let sink = RecordingSink::default();
+        let localizer = Localizer::new(
+            CatalogSet::new([exact, script, language, english]).unwrap(),
+            LocaleContext::new(
+                LocaleId::parse("zh-Hant-TW").unwrap(),
+                LocaleId::parse("zh-Hant-TW").unwrap(),
+            ),
+            sink.clone(),
+        );
+
+        assert_eq!(
+            localizer.render(&save, &MessageArgs::new()).unwrap(),
+            "zh-Hant-TW value"
+        );
+        assert!(sink.0.lock().unwrap().is_empty());
+    }
 }
