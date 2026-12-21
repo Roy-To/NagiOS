@@ -520,6 +520,25 @@ mod tests {
     }
 
     #[test]
+    fn pointer_release_consumes_armed_state_so_only_a_new_press_activates() {
+        let mut button = ButtonModel::new(true);
+
+        button.handle(ButtonEvent::PointerDown);
+        assert_eq!(
+            button.handle(ButtonEvent::PointerUp { inside: false }),
+            None
+        );
+        assert_eq!(button.handle(ButtonEvent::PointerUp { inside: true }), None);
+
+        button.handle(ButtonEvent::PointerDown);
+        assert_eq!(
+            button.handle(ButtonEvent::PointerUp { inside: true }),
+            Some(ButtonOutcome::Activated)
+        );
+        assert_eq!(button.handle(ButtonEvent::PointerUp { inside: true }), None);
+    }
+
+    #[test]
     fn button_visual_state_progresses_through_pointer_and_keyboard() {
         let mut button = ButtonModel::new(true);
         assert_eq!(button.visual_state(), InteractionState::Idle);
