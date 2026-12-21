@@ -280,4 +280,27 @@ mod tests {
             Some(CommandPaletteAction::Execute(CommandId(30)))
         );
     }
+
+    #[test]
+    fn loading_and_error_ignore_navigation_and_execution_but_escape_dismisses() {
+        let query = ResolvedText::new(MessageKey::new("command.search"), "nagi");
+        let mut palette = CommandPalette::new(query);
+
+        // A stale result slice may still be attached while the palette is
+        // loading or has errored. Arrow keys and Enter must stay inert, and
+        // Escape must still dismiss.
+        for status in [PaletteStatus::Loading, PaletteStatus::Error] {
+            palette.update(query, status, &COMMANDS);
+            assert_eq!(palette.selected_index(), None);
+            assert_eq!(palette.handle_key(KeyCode::ArrowDown), None);
+            assert_eq!(palette.selected_index(), None);
+            assert_eq!(palette.handle_key(KeyCode::ArrowUp), None);
+            assert_eq!(palette.selected_index(), None);
+            assert_eq!(palette.handle_key(KeyCode::Enter), None);
+            assert_eq!(
+                palette.handle_key(KeyCode::Escape),
+                Some(CommandPaletteAction::Dismiss)
+            );
+        }
+    }
 }
