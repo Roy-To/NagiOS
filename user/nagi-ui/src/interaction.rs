@@ -530,7 +530,7 @@ mod tests {
         button.handle(ButtonEvent::Focus);
         assert_eq!(button.visual_state(), InteractionState::Focused);
 
-        button.handle(ButtonEvent::KeyDown(KeyCode::Space));
+        assert_eq!(button.handle(ButtonEvent::KeyDown(KeyCode::Space)), None);
         assert_eq!(button.visual_state(), InteractionState::Pressed);
 
         assert_eq!(
