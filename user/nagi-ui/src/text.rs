@@ -254,6 +254,19 @@ mod tests {
         }
     }
 
+    struct FixedMetricsLayout(TextLayoutMetrics);
+
+    impl TextLayoutAdapter for FixedMetricsLayout {
+        fn layout(
+            &self,
+            _text: &str,
+            _role: TypeRole,
+            _constraints: TextConstraints,
+        ) -> TextLayoutMetrics {
+            self.0
+        }
+    }
+
     #[test]
     fn localization_injects_japanese_text_before_measured_layout() {
         let key = MessageKey::new("settings.display.title");
@@ -391,6 +404,56 @@ mod tests {
                 TypeRole::Body,
                 constraints
             ),
+            Err(TextLayoutError::AdapterExceededConstraints)
+        );
+    }
+
+    #[test]
+    fn adapter_constraint_boundary_rejects_one_over_without_truncation() {
+        let text = ResolvedText::new(MessageKey::new("common.title"), "Nagi");
+        let constraints = TextConstraints {
+            max_width: 80,
+            max_lines: 3,
+            wrap: TextWrap::None,
+            overflow: TextOverflow::Clip,
+        };
+
+        // Exactly at both limits succeeds even when the adapter does not set
+        // the truncation flag.
+        let exact = TextLayoutMetrics {
+            line_count: 3,
+            max_line_width: 80,
+            truncated: false,
+        };
+        assert_eq!(
+            layout_resolved_text(
+                &FixedMetricsLayout(exact),
+                text,
+                TypeRole::Body,
+                constraints
+            ),
+            Ok(exact)
+        );
+
+        // Width alone one cell over the maximum is a typed rejection.
+        let wide = TextLayoutMetrics {
+            line_count: 3,
+            max_line_width: 81,
+            truncated: false,
+        };
+        assert_eq!(
+            layout_resolved_text(&FixedMetricsLayout(wide), text, TypeRole::Body, constraints),
+            Err(TextLayoutError::AdapterExceededConstraints)
+        );
+
+        // Line count alone one line over the maximum is a typed rejection.
+        let tall = TextLayoutMetrics {
+            line_count: 4,
+            max_line_width: 80,
+            truncated: false,
+        };
+        assert_eq!(
+            layout_resolved_text(&FixedMetricsLayout(tall), text, TypeRole::Body, constraints),
             Err(TextLayoutError::AdapterExceededConstraints)
         );
     }
