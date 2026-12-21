@@ -375,6 +375,34 @@ mod tests {
     }
 
     #[test]
+    fn missing_message_diagnostic_preserves_id_across_display_locales() {
+        let absent = MessageId::new("settings.not_yet_added").unwrap();
+
+        for (language, region, expected_text) in [
+            ("en-US", "ja-JP", "This message is unavailable."),
+            ("ja-JP", "en-US", "このメッセージは利用できません。"),
+        ] {
+            let sink = RecordingSink::default();
+            let localizer = localizer(language, region, sink.clone());
+            let rendered = localizer.render(&absent, &MessageArgs::new()).unwrap();
+
+            assert_eq!(rendered, expected_text);
+            assert!(!rendered.contains(absent.as_str()));
+
+            let diagnostics = sink.0.lock().unwrap();
+            assert_eq!(diagnostics.len(), 1);
+            let diagnostic = &diagnostics[0];
+            assert_eq!(diagnostic.kind, DiagnosticKind::MissingMessage);
+            assert_eq!(
+                diagnostic.requested_locale,
+                LocaleId::parse(language).unwrap()
+            );
+            assert_eq!(diagnostic.resolved_locale, None);
+            assert_eq!(&diagnostic.message_id, &absent);
+        }
+    }
+
+    #[test]
     fn falls_back_per_message_and_reports_the_actual_locale() {
         let english = Catalog::parse(
             r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"common.save":"Save","common.cancel":"Cancel","system.message_unavailable":"Unavailable"}}"#,
@@ -404,6 +432,49 @@ mod tests {
         assert_eq!(
             diagnostics[0].resolved_locale.as_ref().unwrap().as_str(),
             "en-US"
+        );
+    }
+
+    #[test]
+    fn fallback_to_english_interpolates_named_arguments() {
+        let english = Catalog::parse(
+            r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"common.greeting":"Hello, {name}!","system.message_unavailable":"Unavailable"}}"#,
+        )
+        .unwrap();
+        let japanese = Catalog::parse(
+            r#"{"schema_version":1,"locale":"ja-JP","script":"Jpan","direction":"ltr","font_fallback_scripts":["Jpan"],"messages":{"system.message_unavailable":"利用できません"}}"#,
+        )
+        .unwrap();
+        let sink = RecordingSink::default();
+        let localizer = Localizer::new(
+            CatalogSet::new([english, japanese]).unwrap(),
+            LocaleContext::new(
+                LocaleId::parse("ja-JP").unwrap(),
+                LocaleId::parse("ja-JP").unwrap(),
+            ),
+            sink.clone(),
+        );
+        let greeting = MessageId::new("common.greeting").unwrap();
+        let mut arguments = MessageArgs::new();
+        arguments.insert("name", "Nagi").unwrap();
+
+        assert_eq!(
+            localizer.render(&greeting, &arguments).unwrap(),
+            "Hello, Nagi!"
+        );
+
+        let diagnostics = sink.0.lock().unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic.kind, DiagnosticKind::FallbackUsed);
+        assert_eq!(&diagnostic.message_id, &greeting);
+        assert_eq!(
+            diagnostic.requested_locale,
+            LocaleId::parse("ja-JP").unwrap()
+        );
+        assert_eq!(
+            diagnostic.resolved_locale,
+            Some(LocaleId::parse("en-US").unwrap())
         );
     }
 

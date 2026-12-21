@@ -431,6 +431,15 @@ impl Harness {
             self.config.per_owner_concurrency(),
         )
     }
+
+    fn event_codes_for(&self, id: &JobId) -> Vec<JobEventCode> {
+        self.events
+            .snapshot()
+            .into_iter()
+            .filter(|event| event.job_id() == Some(id))
+            .map(|event| event.code())
+            .collect()
+    }
 }
 
 fn harness(config: SchedulerConfig) -> Harness {
@@ -534,10 +543,31 @@ fn records_are_versioned_validated_and_metadata_only() {
 
 #[test]
 fn retries_use_bounded_virtual_backoff_and_stop_at_attempt_limit() {
+    check_retry_exhaustion(
+        RetryTerminalAction::Failed,
+        JobState::Failed(JobFailureCode::Permanent),
+        JobEventCode::HandlerFailed,
+    );
+}
+
+#[test]
+fn retry_exhaustion_requires_recovery_and_preserves_the_failure_after_restart() {
+    check_retry_exhaustion(
+        RetryTerminalAction::RecoveryRequired,
+        JobState::RecoveryRequired(JobFailureCode::Transient),
+        JobEventCode::RecoveryRequired,
+    );
+}
+
+fn check_retry_exhaustion(
+    action: RetryTerminalAction,
+    expected_state: JobState,
+    expected_event: JobEventCode,
+) {
     let harness = harness(SchedulerConfig::default());
     let caller = caller("user.alice");
     let handler = handler_ref("retry");
-    register(
+    let provider = register(
         &harness,
         TestHandler::scripted(
             handler.clone(),
@@ -554,7 +584,7 @@ fn retries_use_bounded_virtual_backoff_and_stop_at_attempt_limit() {
         DurationMillis(250),
         2_000,
         [JobFailureCode::Transient],
-        RetryTerminalAction::Failed,
+        action,
     )
     .unwrap();
     assert_eq!(retry.delay_after(1), DurationMillis(100));
@@ -582,20 +612,65 @@ fn retries_use_bounded_virtual_backoff_and_stop_at_attempt_limit() {
         harness.scheduler.dispatch_one().unwrap(),
         DispatchResult::Idle
     );
-    harness.clock.advance(DurationMillis(100));
+    harness.clock.advance(DurationMillis(99));
+    assert_eq!(
+        harness.scheduler.dispatch_one().unwrap(),
+        DispatchResult::Idle
+    );
+    assert_eq!(provider.call_count(), 1);
+    harness.clock.advance(DurationMillis(1));
     let second = harness.scheduler.dispatch_one().unwrap();
     let DispatchResult::Completed(second_record) = second else {
         panic!("retry should execute after virtual backoff")
     };
-    assert_eq!(
-        second_record.state(),
-        &JobState::Failed(JobFailureCode::Permanent)
-    );
+    assert_eq!(second_record.id(), result.record.id());
+    assert_eq!(second_record.state(), &expected_state);
     assert_eq!(second_record.attempt_count(), 2);
     assert_eq!(
         harness.scheduler.dispatch_one().unwrap(),
         DispatchResult::Idle
     );
+    let events = harness.events.snapshot();
+    let outcomes = events
+        .iter()
+        .filter(|event| event.job_id() == Some(second_record.id()))
+        .filter(|event| {
+            matches!(
+                event.code(),
+                JobEventCode::RetryScheduled
+                    | JobEventCode::HandlerFailed
+                    | JobEventCode::RecoveryRequired
+            )
+        })
+        .map(|event| (event.code(), event.attempt()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        outcomes,
+        [
+            (JobEventCode::RetryScheduled, Some(1)),
+            (expected_event, Some(2))
+        ]
+    );
+
+    // A third handler call would succeed if restart silently retried the job.
+    harness.clock.advance(DurationMillis(1_000));
+    let restarted = Scheduler::new(
+        harness.store.clone(),
+        harness.clock.clone(),
+        harness.authority.clone(),
+        harness.events.clone(),
+        harness.providers.clone(),
+        SchedulerConfig::default(),
+    )
+    .unwrap();
+    assert!(restarted.recover_startup().unwrap().is_empty());
+    assert_eq!(restarted.dispatch_one().unwrap(), DispatchResult::Idle);
+    assert_eq!(
+        restarted.inspect(&caller, second_record.id()).unwrap(),
+        *second_record
+    );
+    assert_eq!(provider.call_count(), 2);
+    assert_eq!(harness.events.snapshot(), events);
 }
 
 #[test]
@@ -979,14 +1054,10 @@ fn deadline_reached_after_effect_keeps_unknown_outcome_in_recovery() {
     let reference = handler_ref("deadline-outcome-unknown");
     let handler = register(
         &harness,
-        TestHandler {
-            reference: reference.clone(),
-            mode: HandlerMode::OutcomeUnknownAfterDeadline(harness.clock.clone()),
-            recovery: RecoveryPolicy::NonIdempotent,
-            supports_pause: false,
-            checkpoint_valid: AtomicBool::new(false),
-            calls: AtomicUsize::new(0),
-        },
+        TestHandler::new(
+            reference.clone(),
+            HandlerMode::OutcomeUnknownAfterDeadline(harness.clock.clone()),
+        ),
     );
     let retry = RetryPolicy::new(
         3,
@@ -1207,6 +1278,49 @@ fn idempotency_deduplication_is_atomic_and_scoped() {
         )
         .unwrap();
     assert_ne!(other.record.id(), results[0].record.id());
+}
+
+#[test]
+fn deduplication_isolates_profiles_providers_handlers_and_versions() {
+    let harness = harness(SchedulerConfig::default());
+    let principal = PrincipalRef::new("user.alice").unwrap();
+    let mut requests = Vec::new();
+    // Change one part of the scope at a time, keeping the principal fixed.
+    for (profile, provider, name, version, key) in [
+        (Some("work"), "local", "index", 1, "request-a"),
+        (Some("home"), "local", "index", 1, "request-a"),
+        (None, "local", "index", 1, "request-a"),
+        (Some("work"), "other", "index", 1, "request-a"),
+        (Some("work"), "local", "sync", 1, "request-a"),
+        (Some("work"), "local", "index", 2, "request-a"),
+        (Some("work"), "local", "index", 1, "request-b"),
+    ] {
+        let owner = CallerRef::from_authenticated_adapter(
+            principal.clone(),
+            profile.map(|value| OwnerProfileRef::new(value).unwrap()),
+        );
+        let handler = HandlerRef::new(
+            OpaqueRef::new(provider).unwrap(),
+            OpaqueRef::new(name).unwrap(),
+            version,
+        )
+        .unwrap();
+        let request =
+            JobRequest::new(handler).with_idempotency_key(IdempotencyKey::new(key).unwrap());
+        let first = harness.scheduler.enqueue(&owner, request.clone()).unwrap();
+        assert!(!first.deduplicated, "unexpected match for {request:?}");
+        assert_eq!(first.record.owner().profile(), owner.profile());
+        assert_eq!(first.record.handler(), request.handler());
+        requests.push((owner, request, first.record));
+    }
+
+    // Replay only after all scopes coexist, so overwriting a mapping is observable.
+    for (owner, request, original) in &requests {
+        let replay = harness.scheduler.enqueue(owner, request.clone()).unwrap();
+        assert!(replay.deduplicated);
+        assert_eq!(&replay.record, original);
+    }
+    assert_eq!(harness.store.list().unwrap().len(), requests.len());
 }
 
 #[test]
@@ -2219,15 +2333,8 @@ fn missing_handler_diagnostic_can_reenter_dispatch_after_dispatch_lock_release()
         failed.state(),
         &JobState::Failed(JobFailureCode::MissingHandler)
     );
-    let job_events = harness
-        .events
-        .snapshot()
-        .into_iter()
-        .filter(|event| event.job_id() == Some(queued.record.id()))
-        .map(|event| event.code())
-        .collect::<Vec<_>>();
     assert_eq!(
-        job_events,
+        harness.event_codes_for(queued.record.id()),
         vec![JobEventCode::EnqueueAccepted, JobEventCode::HandlerMissing]
     );
 }
@@ -2262,15 +2369,8 @@ fn timeout_diagnostic_can_reenter_dispatch_after_dispatch_lock_release() {
     let timed_out = harness.store.get(queued.record.id()).unwrap().unwrap();
     assert_eq!(timed_out.state(), &JobState::TimedOut);
     assert_eq!(provider.call_count(), 0);
-    let job_events = harness
-        .events
-        .snapshot()
-        .into_iter()
-        .filter(|event| event.job_id() == Some(queued.record.id()))
-        .map(|event| event.code())
-        .collect::<Vec<_>>();
     assert_eq!(
-        job_events,
+        harness.event_codes_for(queued.record.id()),
         vec![JobEventCode::EnqueueAccepted, JobEventCode::TimedOut]
     );
 }
@@ -2327,15 +2427,8 @@ fn timeout_recovery_fences_a_claim_selected_by_the_same_dispatch() {
             .state(),
         &JobState::RecoveryRequired(JobFailureCode::Permanent)
     );
-    let selected_events = harness
-        .events
-        .snapshot()
-        .into_iter()
-        .filter(|event| event.job_id() == Some(selected.record.id()))
-        .map(|event| event.code())
-        .collect::<Vec<_>>();
     assert_eq!(
-        selected_events,
+        harness.event_codes_for(selected.record.id()),
         vec![
             JobEventCode::EnqueueAccepted,
             JobEventCode::RecoveryRequired
@@ -2377,15 +2470,8 @@ fn cancellation_during_started_diagnostic_fences_claim_before_provider() {
     assert!(!harness
         .scheduler
         .has_active_control_for_test(queued.record.id()));
-    let selected_events = harness
-        .events
-        .snapshot()
-        .into_iter()
-        .filter(|event| event.job_id() == Some(queued.record.id()))
-        .map(|event| event.code())
-        .collect::<Vec<_>>();
     assert_eq!(
-        selected_events,
+        harness.event_codes_for(queued.record.id()),
         vec![
             JobEventCode::EnqueueAccepted,
             JobEventCode::Started,
@@ -2583,15 +2669,8 @@ fn recovered_diagnostic_can_reenter_startup_recovery_after_lock_release() {
         &JobState::RecoveryRequired(JobFailureCode::Permanent)
     );
     assert_eq!(provider.call_count(), 0);
-    let job_events = harness
-        .events
-        .snapshot()
-        .into_iter()
-        .filter(|event| event.job_id() == Some(queued.record.id()))
-        .map(|event| event.code())
-        .collect::<Vec<_>>();
     assert_eq!(
-        job_events,
+        harness.event_codes_for(queued.record.id()),
         vec![
             JobEventCode::EnqueueAccepted,
             JobEventCode::RecoveryRequired
@@ -2614,14 +2693,10 @@ fn diagnostic_sink_panic_during_progress_does_not_fail_provider_outcome() {
     let progress_results = Arc::new(Mutex::new(Vec::new()));
     let provider = register(
         &harness,
-        TestHandler {
-            reference: handler.clone(),
-            mode: HandlerMode::ReportProgress(progress_results.clone()),
-            recovery: RecoveryPolicy::NonIdempotent,
-            supports_pause: false,
-            checkpoint_valid: AtomicBool::new(false),
-            calls: AtomicUsize::new(0),
-        },
+        TestHandler::new(
+            handler.clone(),
+            HandlerMode::ReportProgress(progress_results.clone()),
+        ),
     );
     let queued = enqueue(&harness, &caller, &handler);
 
@@ -2667,14 +2742,10 @@ fn progress_diagnostic_waits_behind_started_in_the_shared_fifo() {
     let progress_results = Arc::new(Mutex::new(Vec::new()));
     let provider = register(
         &harness,
-        TestHandler {
-            reference: handler.clone(),
-            mode: HandlerMode::ReportProgress(progress_results.clone()),
-            recovery: RecoveryPolicy::NonIdempotent,
-            supports_pause: false,
-            checkpoint_valid: AtomicBool::new(false),
-            calls: AtomicUsize::new(0),
-        },
+        TestHandler::new(
+            handler.clone(),
+            HandlerMode::ReportProgress(progress_results.clone()),
+        ),
     );
     let scheduler = harness.scheduler.clone();
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -2711,13 +2782,7 @@ fn progress_diagnostic_waits_behind_started_in_the_shared_fifo() {
         "progress overtook its Started event: {observed:?}"
     );
     assert_eq!(
-        harness
-            .events
-            .snapshot()
-            .into_iter()
-            .filter(|event| event.job_id() == Some(enqueued.record.id()))
-            .map(|event| event.code())
-            .collect::<Vec<_>>(),
+        harness.event_codes_for(enqueued.record.id()),
         vec![
             JobEventCode::EnqueueAccepted,
             JobEventCode::Started,
@@ -2800,14 +2865,10 @@ fn progress_is_rate_limited_bounded_and_redacted_by_construction() {
     let caller = caller("user.alice");
     let handler = handler_ref("progress");
     let results = Arc::new(Mutex::new(Vec::new()));
-    let provider = TestHandler {
-        reference: handler.clone(),
-        mode: HandlerMode::ReportProgress(results.clone()),
-        recovery: RecoveryPolicy::NonIdempotent,
-        supports_pause: false,
-        checkpoint_valid: AtomicBool::new(false),
-        calls: AtomicUsize::new(0),
-    };
+    let provider = TestHandler::new(
+        handler.clone(),
+        HandlerMode::ReportProgress(results.clone()),
+    );
     register(&harness, provider);
     let job = enqueue(&harness, &caller, &handler);
     let DispatchResult::Completed(completed) = harness.scheduler.dispatch_one().unwrap() else {
@@ -2915,6 +2976,59 @@ fn store_interruption_and_corruption_fail_closed_without_partial_insert() {
         record(&harness, &caller, queued.record.id()).state(),
         &JobState::Queued
     );
+}
+
+#[test]
+fn enqueue_rejections_report_only_the_rejected_request_immediately() {
+    let harness = harness(SchedulerConfig::new(1, 1, 1).unwrap());
+    let caller = caller("user.alice");
+    let queued = enqueue(&harness, &caller, &handler_ref("already-queued"));
+
+    for (now, handler, constraints, error, code, reason) in [
+        (
+            TimestampMillis(10),
+            handler_ref("expired"),
+            JobConstraints::default().with_deadline(TimestampMillis(10)),
+            SchedulerError::DeadlineAlreadyPassed,
+            JobEventCode::EnqueueRejected,
+            JobEventReason::DeadlineExceeded,
+        ),
+        (
+            TimestampMillis(20),
+            handler_ref("no-room"),
+            JobConstraints::default(),
+            SchedulerError::QueueFull,
+            JobEventCode::QueueSaturated,
+            JobEventReason::QueueCapacity,
+        ),
+    ] {
+        harness.clock.set(now).unwrap();
+        let request = JobRequest::new(handler.clone())
+            .with_constraints(constraints)
+            .with_correlation_ref(OpaqueRef::new("request-correlation").unwrap());
+        let count = harness.events.snapshot().len();
+        assert_eq!(
+            harness.scheduler.enqueue(&caller, request).unwrap_err(),
+            error
+        );
+
+        let events = harness.events.snapshot();
+        assert_eq!(events.len(), count + 1);
+        let event = &events[count];
+        assert_eq!(event.schema_version(), JOB_EVENT_SCHEMA_VERSION);
+        assert_eq!(event.timestamp(), now);
+        assert_eq!(event.code(), code);
+        assert_eq!(event.reason(), Some(reason));
+        assert_eq!(event.handler(), Some(&handler));
+        assert_eq!(event.job_id(), None);
+        assert_eq!(event.attempt(), None);
+        assert_eq!(event.progress(), None);
+        assert_eq!(
+            serde_json::to_value(event).unwrap().get("correlation"),
+            Some(&serde_json::Value::Null)
+        );
+    }
+    assert_eq!(harness.store.list().unwrap(), [queued.record]);
 }
 
 #[test]
@@ -4287,14 +4401,10 @@ mod fallible_clock_contracts {
         let events = Arc::new(BoundedJobEventRecorder::new(32));
         let providers = Arc::new(JobProviderRegistry::new());
         let started = Arc::new(Barrier::new(2));
-        let handler = Arc::new(TestHandler {
-            reference: handler_ref("unknown-stop-commit-failure"),
-            mode: HandlerMode::OutcomeUnknownAfterStop(started.clone()),
-            recovery: RecoveryPolicy::NonIdempotent,
-            supports_pause: false,
-            checkpoint_valid: AtomicBool::new(false),
-            calls: AtomicUsize::new(0),
-        });
+        let handler = Arc::new(TestHandler::new(
+            handler_ref("unknown-stop-commit-failure"),
+            HandlerMode::OutcomeUnknownAfterStop(started.clone()),
+        ));
         providers.register(handler.clone()).unwrap();
         let scheduler = Scheduler::new(
             store.clone(),

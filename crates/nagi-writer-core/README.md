@@ -93,6 +93,31 @@ The script runs offline/locked build,  host acceptance, rustfmt, warning-denied
 Clippy and rustdoc. `./nagi dev verify` separately validates durable State.
 Shared CI wiring belongs to the Integration Owner.
 
+## Paragraph styles and edit timing
+
+The save and reopen tests use a test-only in-memory `DocumentStore` and
+reopen native snapshots through `Engine::open`. From the repository root,
+run the focused tests and the opt-in timing test separately.
+
+```sh
+cargo test --manifest-path crates/nagi-writer-core/Cargo.toml --locked --offline \
+  --test writer-core-acceptance -- paragraph_styles:: large_document::h10
+cargo test --manifest-path crates/nagi-writer-core/Cargo.toml --locked --offline --release \
+  --test writer-core-acceptance large_document::time_edits_10k_paragraphs \
+  -- --exact --ignored --nocapture
+```
+
+The large document fixture imports 10,000 short bilingual paragraphs into one section.
+Only this fixture raises `max_objects` to 10,002 to include the document and
+section IDs. Each sample reopens the same snapshot and times one `Engine::apply`
+call, including revision creation and validation. It replaces 春 with 秋 or
+applies the Quote style at paragraph 1, 5,001 or 10,000. Setup and result
+checks are outside the timer. The six cases rotate over five warm-up rounds
+and 51 measured rounds. Median and nearest-rank p95 are in microseconds.
+These are host observations without a pass threshold, UI work or disk I/O.
+
+## Adoption notes
+
 Adoption checkpoint WS-HOST-PREP-20261008 uses current in-repository
 `nagi-model` and `nagi-history` 0.1.0 path dependencies. Writer, Sheets,
 Calendar and history therefore use the same canonical ObjectId source.

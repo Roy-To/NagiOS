@@ -326,6 +326,23 @@ mod tests {
     }
 
     #[test]
+    fn chunk_breaks_prefer_paragraph_then_sentence_within_the_soft_window() {
+        for (source, first) in [
+            ("abcde\nf. g hijkl", "abcde\n"),
+            ("abcd。xy z  tail", "abcd。"),
+            ("a\nbcdef ghi jkl", "a\nbcdef ghi "),
+        ] {
+            let chunks = chunk_text_with_limit(ObjectId(1), source, 12).unwrap();
+            assert_eq!(chunks[0].text, first);
+            assert_eq!(chunks[1].start_byte as usize, first.len());
+            assert_eq!(
+                chunks.iter().map(|c| c.text.as_str()).collect::<String>(),
+                source
+            );
+        }
+    }
+
+    #[test]
     fn chunking_rejects_unbounded_input_and_invalid_limits() {
         let too_long = "x".repeat(MAX_SEMANTIC_SOURCE_BYTES + 1);
         assert_eq!(
@@ -341,6 +358,34 @@ mod tests {
             Err(SemanticError::InvalidChunkSize)
         );
         assert!(chunk_text(ObjectId(1), "").expect("empty text").is_empty());
+    }
+
+    #[test]
+    fn maximum_width_embeddings_preserve_direction_at_extreme_scales() {
+        let dimensions = MAX_SEMANTIC_EMBEDDING_DIMENSIONS;
+        let expected = 1.0 / (dimensions as f32).sqrt();
+        for scale in [f32::MAX, f32::MIN_POSITIVE] {
+            // Squaring these inputs directly in f32 would overflow or underflow.
+            let values = (0..dimensions)
+                .map(|i| if i % 2 == 0 { scale } else { -scale })
+                .collect();
+            let embedding = Embedding::try_from_values(values).unwrap();
+            assert_eq!(embedding.dimensions(), dimensions);
+            for (i, &value) in embedding.values().iter().enumerate() {
+                let target = if i % 2 == 0 { expected } else { -expected };
+                assert!(
+                    (value - target).abs() <= f32::EPSILON * expected,
+                    "scale {scale}, component {i}, expected {target}, got {value}"
+                );
+            }
+        }
+
+        let mut oversized = alloc::vec![0.0; dimensions + 1];
+        oversized[0] = 1.0;
+        assert_eq!(
+            Embedding::try_from_values(oversized),
+            Err(SemanticError::InvalidEmbedding)
+        );
     }
 
     #[test]

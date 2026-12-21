@@ -606,6 +606,46 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_provider_invalidates_its_manual_route_and_preserves_alternatives() {
+        let registry = model_registry_with_defaults();
+        let capability = CapabilityId::new("text.generate").unwrap();
+        let standard = RoleId::new("standard").unwrap();
+        let mut providers = available_providers();
+        let removed = ProviderId::new("ibm").unwrap();
+        let other = ProviderId::new("alibaba").unwrap();
+        let model = model_id("ibm.granite-4.2-3b");
+
+        assert!(providers.remove(&removed));
+        assert!(!providers.remove(&removed));
+        assert_eq!(providers.health(&removed), None);
+        assert_eq!(providers.health(&other), Some(ProviderHealth::Available));
+
+        let mut route = ModelRouteRequest {
+            route: RouteKind::Generative,
+            selection: selection(&capability, Some(&standard)),
+            provider_availability: &providers,
+            manual_override: Some(&model),
+            generative_fallback: None,
+        };
+        assert_eq!(
+            registry.route(&route),
+            Err(RoutingError::ManualOverrideUnavailable(
+                ManualOverrideFailure::ProviderStateUnknown
+            ))
+        );
+        route.manual_override = None;
+        route.selection.preferred_model_id = Some(&model);
+        let ModelRouteResolution::Selected(plan) = registry.route(&route).unwrap() else {
+            panic!("another Standard provider is still available");
+        };
+        assert_eq!(plan.selected.provider_id, other);
+        assert!(plan
+            .fallbacks
+            .iter()
+            .all(|item| item.provider_id != removed));
+    }
+
+    #[test]
     fn manual_override_is_validated_and_never_silently_replaced() {
         let registry = model_registry_with_defaults();
         let standard = RoleId::new("standard").unwrap();
@@ -658,6 +698,51 @@ mod tests {
                 ManualOverrideFailure::RoleMismatch
             ))
         );
+    }
+
+    #[test]
+    fn degraded_preferred_provider_stays_usable_and_regains_priority_on_recovery() {
+        let registry = model_registry_with_defaults();
+        let mut providers = available_providers();
+        let standard = RoleId::new("standard").unwrap();
+        let capability = CapabilityId::new("text.generate").unwrap();
+        let granite = model_id("ibm.granite-4.2-3b");
+        let ibm = ProviderId::new("ibm").unwrap();
+        let mut preferred = selection(&capability, Some(&standard));
+        preferred.preferred_model_id = Some(&granite);
+        let route = |availability: &ProviderAvailabilityRegistry, manual_override| {
+            let request = ModelRouteRequest {
+                route: RouteKind::Generative,
+                selection: preferred.clone(),
+                provider_availability: availability,
+                manual_override,
+                generative_fallback: None,
+            };
+            let ModelRouteResolution::Selected(plan) = registry.route(&request).unwrap() else {
+                panic!("a degraded provider remains usable");
+            };
+            plan
+        };
+
+        let original = route(&providers, None);
+        assert_eq!(original.selected.model_id, granite);
+        assert_eq!(original.selected.provider_id, ibm);
+        assert_eq!(original.selected.health, ProviderHealth::Available);
+        let mut degraded = original.selected.clone();
+        degraded.health = ProviderHealth::Degraded;
+        providers.set(ibm.clone(), ProviderHealth::Degraded);
+        let automatic = route(&providers, None);
+        assert_eq!(automatic.selected.model_id, model_id("qwen.qwen3-4b"));
+        assert_eq!(automatic.selected.health, ProviderHealth::Available);
+        assert_eq!(original.fallbacks, [automatic.selected]);
+        assert_eq!(automatic.fallbacks, core::slice::from_ref(&degraded));
+
+        let manual = route(&providers, Some(&granite));
+        assert_eq!(manual.selected, degraded);
+        assert!(manual.fallbacks.is_empty());
+
+        providers.set(ibm, ProviderHealth::Available);
+        assert_eq!(route(&providers, None), original);
     }
 
     #[test]
@@ -757,6 +842,104 @@ mod tests {
         assert_eq!(
             registry.route(&route).unwrap(),
             ModelRouteResolution::Fallback(SafeRouteFallback::DeterministicOrManual)
+        );
+    }
+
+    #[test]
+    fn manual_decision_adapter_respects_its_ram_limit_without_substitution() {
+        let registry = model_registry_with_defaults();
+        let providers = available_providers();
+        let granite = model_id("ibm.granite-4.2-3b");
+        let decision = CapabilityId::new("decision.boolean").unwrap();
+        let generate = CapabilityId::new("text.generate").unwrap();
+        let standard = RoleId::new("standard").unwrap();
+        let entry = registry.get(&granite).unwrap();
+        let minimum = entry.manifest.resources.minimum_ram_bytes;
+        let route = |manual_override, adapter_ram| {
+            let mut adapter = selection(&generate, Some(&standard));
+            adapter.resources.available_ram_bytes = adapter_ram;
+            registry.route(&ModelRouteRequest {
+                route: RouteKind::Decision,
+                selection: selection(&decision, None),
+                provider_availability: &providers,
+                manual_override,
+                generative_fallback: Some(adapter),
+            })
+        };
+        let ModelRouteResolution::Selected(plan) = route(Some(&granite), minimum).unwrap() else {
+            panic!("the requested adapter fits exactly");
+        };
+        assert_eq!(plan.requested_route, RouteKind::Decision);
+        assert_eq!(
+            plan.selected_path,
+            SelectedRoutePath::GenerativeDecisionAdapter
+        );
+        assert_eq!(plan.selected.model_id, granite);
+        assert!(plan.fallbacks.is_empty());
+
+        // Only the adapter budget changes. The original decision request still has ample RAM.
+        assert_eq!(
+            route(Some(&granite), minimum - 1),
+            Err(RoutingError::ManualOverrideUnavailable(
+                ManualOverrideFailure::ResourceBudget
+            ))
+        );
+
+        let ModelRouteResolution::Selected(plan) = route(None, minimum - 1).unwrap() else {
+            panic!("a different model still fits in automatic mode");
+        };
+        assert_eq!(
+            plan.selected_path,
+            SelectedRoutePath::GenerativeDecisionAdapter
+        );
+        assert_eq!(plan.selected.model_id, model_id("qwen.qwen3-4b"));
+    }
+
+    #[test]
+    fn ram_budget_filters_automatic_routes_and_rejects_an_unfit_manual_pin() {
+        let registry = model_registry_with_defaults();
+        let standard = RoleId::new("standard").unwrap();
+        let capability = CapabilityId::new("text.generate").unwrap();
+        let granite = model_id("ibm.granite-4.2-3b");
+        let qwen = model_id("qwen.qwen3-4b");
+        let minimum_ram = registry
+            .get(&granite)
+            .unwrap()
+            .manifest
+            .resources
+            .minimum_ram_bytes;
+        let providers = available_providers();
+        let mut route = ModelRouteRequest {
+            route: RouteKind::Generative,
+            selection: selection(&capability, Some(&standard)),
+            provider_availability: &providers,
+            manual_override: None,
+            generative_fallback: None,
+        };
+        route.selection.preferred_model_id = Some(&granite);
+        route.selection.resources.available_ram_bytes = minimum_ram;
+
+        let ModelRouteResolution::Selected(plan) = registry.route(&route).unwrap() else {
+            panic!("the preferred model should fit at its minimum RAM");
+        };
+        assert_eq!(plan.selected.model_id, granite);
+
+        route.selection.resources.available_ram_bytes = minimum_ram - 1;
+        let ModelRouteResolution::Selected(plan) = registry.route(&route).unwrap() else {
+            panic!("the smaller compatible Standard model should fit");
+        };
+        assert_eq!(plan.selected.model_id, qwen);
+        assert!(plan
+            .fallbacks
+            .iter()
+            .all(|candidate| candidate.model_id != granite));
+
+        route.manual_override = Some(&granite);
+        assert_eq!(
+            registry.route(&route),
+            Err(RoutingError::ManualOverrideUnavailable(
+                ManualOverrideFailure::ResourceBudget
+            ))
         );
     }
 
