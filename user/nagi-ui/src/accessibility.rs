@@ -409,4 +409,19 @@ mod tests {
             assert_eq!(role_for_component(kind), role);
         }
     }
+
+    #[test]
+    fn navigation_components_have_semantic_roles() {
+        let cases = [
+            (ComponentKind::Sidebar, AccessibleRole::Navigation),
+            (ComponentKind::Toolbar, AccessibleRole::Toolbar),
+            (ComponentKind::List, AccessibleRole::List),
+            (ComponentKind::ListItem, AccessibleRole::ListItem),
+            (ComponentKind::TabSegment, AccessibleRole::Tab),
+        ];
+
+        for (kind, role) in cases {
+            assert_eq!(role_for_component(kind), role);
+        }
+    }
 }
