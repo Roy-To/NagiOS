@@ -399,6 +399,27 @@ mod tests {
     }
 
     #[test]
+    fn panel_and_popover_surface_frames_follow_the_shared_contract() {
+        let panel = surface_frame(SurfaceKind::Panel);
+        assert_eq!(panel.background, ColorRole::Surface);
+        assert_eq!(panel.border, ColorRole::Border);
+        assert_eq!(panel.elevation, ElevationRole::Flat);
+        assert_eq!(panel.radius, CornerRadius::Medium);
+        assert_eq!(panel.padding, Insets::all(SpacingRole::Large));
+        assert_eq!(panel.padding.left, spacing(SpacingRole::Large));
+
+        let popover = surface_frame(SurfaceKind::Popover);
+        assert_eq!(popover.background, ColorRole::SurfaceRaised);
+        assert_eq!(popover.border, ColorRole::BorderStrong);
+        assert_eq!(popover.elevation, ElevationRole::Overlay);
+        assert_eq!(popover.radius, CornerRadius::Medium);
+        assert_eq!(popover.padding, Insets::all(SpacingRole::Small));
+        assert_eq!(popover.padding.left, spacing(SpacingRole::Small));
+
+        assert!(panel.padding.left > popover.padding.left);
+    }
+
+    #[test]
     fn progress_and_status_semantics_are_bounded() {
         let progress = ProgressState::determinate(3, 4).unwrap();
         assert_eq!(progress_percent(progress), Some(75));
