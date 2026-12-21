@@ -520,6 +520,33 @@ mod tests {
     }
 
     #[test]
+    fn button_visual_state_progresses_through_pointer_and_keyboard() {
+        let mut button = ButtonModel::new(true);
+        assert_eq!(button.visual_state(), InteractionState::Idle);
+
+        button.handle(ButtonEvent::PointerEnter);
+        assert_eq!(button.visual_state(), InteractionState::Hovered);
+
+        button.handle(ButtonEvent::Focus);
+        assert_eq!(button.visual_state(), InteractionState::Focused);
+
+        assert_eq!(button.handle(ButtonEvent::KeyDown(KeyCode::Space)), None);
+        assert_eq!(button.visual_state(), InteractionState::Pressed);
+
+        assert_eq!(
+            button.handle(ButtonEvent::KeyUp(KeyCode::Space)),
+            Some(ButtonOutcome::Activated)
+        );
+        assert_eq!(button.visual_state(), InteractionState::Focused);
+
+        button.handle(ButtonEvent::Blur);
+        assert_eq!(button.visual_state(), InteractionState::Hovered);
+
+        button.handle(ButtonEvent::PointerLeave);
+        assert_eq!(button.visual_state(), InteractionState::Idle);
+    }
+
+    #[test]
     fn enter_key_repeat_does_not_repeat_activation() {
         let mut button = ButtonModel::new(true);
         assert_eq!(button.handle(ButtonEvent::KeyDown(KeyCode::Enter)), None);
