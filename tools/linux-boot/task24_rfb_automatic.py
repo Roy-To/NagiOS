@@ -346,7 +346,7 @@ def owned_loopback_listener(pid: int, port: int) -> bool:
         str(pid),
         f"-iTCP:{port}",
         "-sTCP:LISTEN",
-        "-Fpn",
+        "-Fpfn",
     ]
     try:
         completed = subprocess.run(

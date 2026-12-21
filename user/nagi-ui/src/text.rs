@@ -175,6 +175,7 @@ pub fn layout_resolved_text<A: TextLayoutAdapter>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::cell::Cell;
 
     struct CharacterCellLayout;
 
@@ -210,6 +211,24 @@ mod tests {
             match key.as_str() {
                 "settings.display.title" => Ok("画面とアクセシビリティの設定"),
                 _ => Err(()),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum FixtureError {
+        Missing,
+    }
+
+    struct TypedJapaneseResolver;
+
+    impl TextResolver for TypedJapaneseResolver {
+        type Error = FixtureError;
+
+        fn resolve(&self, key: MessageKey) -> Result<&str, Self::Error> {
+            match key.as_str() {
+                "settings.display.title" => Ok("画面とアクセシビリティの設定"),
+                _ => Err(FixtureError::Missing),
             }
         }
     }
@@ -254,6 +273,19 @@ mod tests {
         }
     }
 
+    struct FixedMetricsLayout(TextLayoutMetrics);
+
+    impl TextLayoutAdapter for FixedMetricsLayout {
+        fn layout(
+            &self,
+            _text: &str,
+            _role: TypeRole,
+            _constraints: TextConstraints,
+        ) -> TextLayoutMetrics {
+            self.0
+        }
+    }
+
     #[test]
     fn localization_injects_japanese_text_before_measured_layout() {
         let key = MessageKey::new("settings.display.title");
@@ -274,6 +306,20 @@ mod tests {
         .unwrap();
         assert_eq!(metrics.line_count, 3);
         assert!(!metrics.truncated);
+    }
+
+    #[test]
+    fn resolve_text_preserves_key_and_value_and_propagates_typed_errors() {
+        let key = MessageKey::new("settings.display.title");
+        let resolved = resolve_text(&TypedJapaneseResolver, key).unwrap();
+        assert_eq!(resolved.key, key);
+        assert_eq!(resolved.value, "画面とアクセシビリティの設定");
+
+        let missing = MessageKey::new("settings.display.brightness");
+        assert_eq!(
+            resolve_text(&TypedJapaneseResolver, missing).unwrap_err(),
+            FixtureError::Missing
+        );
     }
 
     #[test]
@@ -396,6 +442,56 @@ mod tests {
     }
 
     #[test]
+    fn adapter_constraint_boundary_rejects_one_over_without_truncation() {
+        let text = ResolvedText::new(MessageKey::new("common.title"), "Nagi");
+        let constraints = TextConstraints {
+            max_width: 80,
+            max_lines: 3,
+            wrap: TextWrap::None,
+            overflow: TextOverflow::Clip,
+        };
+
+        // Exactly at both limits succeeds even when the adapter does not set
+        // the truncation flag.
+        let exact = TextLayoutMetrics {
+            line_count: 3,
+            max_line_width: 80,
+            truncated: false,
+        };
+        assert_eq!(
+            layout_resolved_text(
+                &FixedMetricsLayout(exact),
+                text,
+                TypeRole::Body,
+                constraints
+            ),
+            Ok(exact)
+        );
+
+        // Width alone one cell over the maximum is a typed rejection.
+        let wide = TextLayoutMetrics {
+            line_count: 3,
+            max_line_width: 81,
+            truncated: false,
+        };
+        assert_eq!(
+            layout_resolved_text(&FixedMetricsLayout(wide), text, TypeRole::Body, constraints),
+            Err(TextLayoutError::AdapterExceededConstraints)
+        );
+
+        // Line count alone one line over the maximum is a typed rejection.
+        let tall = TextLayoutMetrics {
+            line_count: 4,
+            max_line_width: 80,
+            truncated: false,
+        };
+        assert_eq!(
+            layout_resolved_text(&FixedMetricsLayout(tall), text, TypeRole::Body, constraints),
+            Err(TextLayoutError::AdapterExceededConstraints)
+        );
+    }
+
+    #[test]
     fn reject_overflow_refuses_truncated_critical_text() {
         let text = ResolvedText::new(MessageKey::new("permission.denied"), "Access denied");
         assert_eq!(
@@ -409,6 +505,61 @@ mod tests {
                     wrap: TextWrap::None,
                     overflow: TextOverflow::Reject,
                 }
+            ),
+            Err(TextLayoutError::TruncationRejected)
+        );
+    }
+
+    #[test]
+    fn explicit_overflow_policy_preserves_clip_and_ellipsis_metrics_and_rejects() {
+        let text = ResolvedText::new(MessageKey::new("common.title"), "Nagi");
+        let constraints = TextConstraints {
+            max_width: 80,
+            max_lines: 3,
+            wrap: TextWrap::None,
+            overflow: TextOverflow::Clip,
+        };
+        // Synthetic adapter metrics stay inside the same limits, but the
+        // adapter still reports truncation. Clip and Ellipsis must keep the
+        // metrics and the truncation flag untouched.
+        let truncated_in_bounds = TextLayoutMetrics {
+            line_count: 1,
+            max_line_width: 40,
+            truncated: true,
+        };
+        assert_eq!(
+            layout_resolved_text(
+                &FixedMetricsLayout(truncated_in_bounds),
+                text,
+                TypeRole::Body,
+                constraints,
+            ),
+            Ok(truncated_in_bounds)
+        );
+        assert_eq!(
+            layout_resolved_text(
+                &FixedMetricsLayout(truncated_in_bounds),
+                text,
+                TypeRole::Body,
+                TextConstraints {
+                    overflow: TextOverflow::Ellipsis,
+                    ..constraints
+                },
+            ),
+            Ok(truncated_in_bounds)
+        );
+
+        // Reject is the only policy that turns the same in-bounds truncated
+        // metrics into a typed error.
+        assert_eq!(
+            layout_resolved_text(
+                &FixedMetricsLayout(truncated_in_bounds),
+                text,
+                TypeRole::Body,
+                TextConstraints {
+                    overflow: TextOverflow::Reject,
+                    ..constraints
+                },
             ),
             Err(TextLayoutError::TruncationRejected)
         );
@@ -440,5 +591,147 @@ mod tests {
             resolve_text_size(metrics, 22, TextSizeConstraints::new(0, 80, 40, 60)),
             Err(TextSizeError::ContentExceedsMaximum)
         );
+    }
+
+    #[test]
+    fn resolve_text_size_enforces_u16_height_maximum_without_truncation() {
+        // 257 lines at 255 px is exactly u16::MAX (65,535) and must resolve to
+        // the maximum. One more line must be rejected rather than rounded or
+        // truncated back into a success. Width is pinned to a valid range.
+        let width_fixed = TextSizeConstraints::new(0, 40, 0, u16::MAX);
+
+        let at_maximum = TextLayoutMetrics {
+            line_count: 257,
+            max_line_width: 40,
+            truncated: false,
+        };
+        assert_eq!(
+            resolve_text_size(at_maximum, 255, width_fixed),
+            Ok(crate::layout::LogicalSize {
+                width: 40,
+                height: u16::MAX,
+            })
+        );
+
+        let over_maximum = TextLayoutMetrics {
+            line_count: 258,
+            max_line_width: 40,
+            truncated: false,
+        };
+        assert_eq!(
+            resolve_text_size(over_maximum, 255, width_fixed),
+            Err(TextSizeError::ContentExceedsMaximum)
+        );
+    }
+
+    #[test]
+    fn resolve_text_size_applies_height_minimum_and_restores_measured_height() {
+        // A synthetic 96 px × 2-line result (line height 22) measures 44 px
+        // tall. The 48 px height minimum is the only active floor: the 96 px
+        // width already satisfies the 80 px minimum, so width stays at 96.
+        let constraints = TextSizeConstraints::new(80, 96, 48, 66);
+        let two_lines = TextLayoutMetrics {
+            line_count: 2,
+            max_line_width: 96,
+            truncated: false,
+        };
+        assert_eq!(
+            resolve_text_size(two_lines, 22, constraints),
+            Ok(crate::layout::LogicalSize {
+                width: 96,
+                height: 48
+            })
+        );
+
+        // With a third line the measured height rises to 66 px, so the
+        // minimum is no longer applied and the measured height is restored.
+        let three_lines = TextLayoutMetrics {
+            line_count: 3,
+            max_line_width: 96,
+            truncated: false,
+        };
+        assert_eq!(
+            resolve_text_size(three_lines, 22, constraints),
+            Ok(crate::layout::LogicalSize {
+                width: 96,
+                height: 66
+            })
+        );
+    }
+
+    const SETTINGS_DISPLAY_TITLE_JA: &str = "画面とアクセシビリティの設定";
+
+    struct RecordingLayout {
+        role: Cell<TypeRole>,
+        constraints: Cell<TextConstraints>,
+        received_translated_text: Cell<bool>,
+        received_key_text: Cell<bool>,
+    }
+
+    impl RecordingLayout {
+        fn new() -> Self {
+            Self {
+                role: Cell::new(TypeRole::Caption),
+                constraints: Cell::new(TextConstraints {
+                    max_width: 0,
+                    max_lines: 0,
+                    wrap: TextWrap::None,
+                    overflow: TextOverflow::Clip,
+                }),
+                received_translated_text: Cell::new(false),
+                received_key_text: Cell::new(false),
+            }
+        }
+    }
+
+    impl TextLayoutAdapter for RecordingLayout {
+        fn layout(
+            &self,
+            text: &str,
+            role: TypeRole,
+            constraints: TextConstraints,
+        ) -> TextLayoutMetrics {
+            self.role.set(role);
+            self.constraints.set(constraints);
+            self.received_translated_text
+                .set(text == SETTINGS_DISPLAY_TITLE_JA);
+            self.received_key_text.set(text == "settings.display.title");
+            TextLayoutMetrics {
+                line_count: 2,
+                max_line_width: 96,
+                truncated: false,
+            }
+        }
+    }
+
+    #[test]
+    fn localization_aware_layout_passes_translation_and_policy_to_adapter() {
+        let key = MessageKey::new("settings.display.title");
+        let resolved = resolve_text(&JapaneseResolver, key).unwrap();
+        assert_eq!(resolved.key, key);
+        assert_eq!(resolved.value, SETTINGS_DISPLAY_TITLE_JA);
+
+        let adapter = RecordingLayout::new();
+        let constraints = TextConstraints {
+            max_width: 96,
+            max_lines: 3,
+            wrap: TextWrap::AtAvailableLineBreaks,
+            overflow: TextOverflow::Ellipsis,
+        };
+        let metrics =
+            layout_resolved_text(&adapter, resolved, TypeRole::Heading, constraints).unwrap();
+
+        assert_eq!(
+            metrics,
+            TextLayoutMetrics {
+                line_count: 2,
+                max_line_width: 96,
+                truncated: false,
+            }
+        );
+        assert_eq!(adapter.role.get(), TypeRole::Heading);
+        assert_eq!(adapter.constraints.get(), constraints);
+        assert!(adapter.received_translated_text.get());
+        assert!(!adapter.received_key_text.get());
     }
 }

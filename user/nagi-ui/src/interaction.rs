@@ -520,6 +520,52 @@ mod tests {
     }
 
     #[test]
+    fn pointer_release_consumes_armed_state_so_only_a_new_press_activates() {
+        let mut button = ButtonModel::new(true);
+
+        button.handle(ButtonEvent::PointerDown);
+        assert_eq!(
+            button.handle(ButtonEvent::PointerUp { inside: false }),
+            None
+        );
+        assert_eq!(button.handle(ButtonEvent::PointerUp { inside: true }), None);
+
+        button.handle(ButtonEvent::PointerDown);
+        assert_eq!(
+            button.handle(ButtonEvent::PointerUp { inside: true }),
+            Some(ButtonOutcome::Activated)
+        );
+        assert_eq!(button.handle(ButtonEvent::PointerUp { inside: true }), None);
+    }
+
+    #[test]
+    fn button_visual_state_progresses_through_pointer_and_keyboard() {
+        let mut button = ButtonModel::new(true);
+        assert_eq!(button.visual_state(), InteractionState::Idle);
+
+        button.handle(ButtonEvent::PointerEnter);
+        assert_eq!(button.visual_state(), InteractionState::Hovered);
+
+        button.handle(ButtonEvent::Focus);
+        assert_eq!(button.visual_state(), InteractionState::Focused);
+
+        assert_eq!(button.handle(ButtonEvent::KeyDown(KeyCode::Space)), None);
+        assert_eq!(button.visual_state(), InteractionState::Pressed);
+
+        assert_eq!(
+            button.handle(ButtonEvent::KeyUp(KeyCode::Space)),
+            Some(ButtonOutcome::Activated)
+        );
+        assert_eq!(button.visual_state(), InteractionState::Focused);
+
+        button.handle(ButtonEvent::Blur);
+        assert_eq!(button.visual_state(), InteractionState::Hovered);
+
+        button.handle(ButtonEvent::PointerLeave);
+        assert_eq!(button.visual_state(), InteractionState::Idle);
+    }
+
+    #[test]
     fn enter_key_repeat_does_not_repeat_activation() {
         let mut button = ButtonModel::new(true);
         assert_eq!(button.handle(ButtonEvent::KeyDown(KeyCode::Enter)), None);
@@ -532,6 +578,52 @@ mod tests {
         button.handle(ButtonEvent::KeyUp(KeyCode::Enter));
         assert_eq!(
             button.handle(ButtonEvent::KeyDown(KeyCode::Enter)),
+            Some(ButtonOutcome::Activated)
+        );
+    }
+
+    #[test]
+    fn space_held_across_focus_loss_does_not_activate_and_next_space_press_does() {
+        let mut button = ButtonModel::new(true);
+        assert_eq!(button.handle(ButtonEvent::Focus), None);
+        assert_eq!(button.handle(ButtonEvent::KeyDown(KeyCode::Space)), None);
+        assert_eq!(button.handle(ButtonEvent::Blur), None);
+        assert_eq!(button.handle(ButtonEvent::Focus), None);
+        assert_eq!(button.handle(ButtonEvent::KeyUp(KeyCode::Space)), None);
+
+        assert_eq!(button.handle(ButtonEvent::KeyDown(KeyCode::Space)), None);
+        assert_eq!(
+            button.handle(ButtonEvent::KeyUp(KeyCode::Space)),
+            Some(ButtonOutcome::Activated)
+        );
+    }
+
+    #[test]
+    fn pointer_held_across_busy_transition_does_not_activate_and_next_click_does() {
+        let mut button = ButtonModel::new(true);
+        assert_eq!(button.handle(ButtonEvent::PointerDown), None);
+        button.set_busy(true);
+        button.set_busy(false);
+        assert_eq!(button.handle(ButtonEvent::PointerUp { inside: true }), None);
+
+        assert_eq!(button.handle(ButtonEvent::PointerDown), None);
+        assert_eq!(
+            button.handle(ButtonEvent::PointerUp { inside: true }),
+            Some(ButtonOutcome::Activated)
+        );
+    }
+
+    #[test]
+    fn pointer_held_across_disabled_transition_does_not_activate_and_next_click_does() {
+        let mut button = ButtonModel::new(true);
+        assert_eq!(button.handle(ButtonEvent::PointerDown), None);
+        button.set_enabled(false);
+        button.set_enabled(true);
+        assert_eq!(button.handle(ButtonEvent::PointerUp { inside: true }), None);
+
+        assert_eq!(button.handle(ButtonEvent::PointerDown), None);
+        assert_eq!(
+            button.handle(ButtonEvent::PointerUp { inside: true }),
             Some(ButtonOutcome::Activated)
         );
     }
@@ -564,6 +656,32 @@ mod tests {
     }
 
     #[test]
+    fn stale_space_release_after_focus_or_enabled_change_does_not_toggle() {
+        let mut refocused = ToggleModel::new(ToggleKind::Switch, false, true);
+        refocused.set_focused(true);
+        assert_eq!(refocused.handle_key_down(KeyCode::Space), None);
+        refocused.set_focused(false);
+        refocused.set_focused(true);
+        assert_eq!(refocused.handle_key_up(KeyCode::Space), None);
+        assert!(!refocused.is_selected());
+        assert_eq!(refocused.handle_key_down(KeyCode::Space), None);
+        assert_eq!(refocused.handle_key_up(KeyCode::Space), Some(true));
+        assert!(refocused.is_selected());
+
+        let mut reenabled = ToggleModel::new(ToggleKind::Switch, false, true);
+        reenabled.set_focused(true);
+        assert_eq!(reenabled.handle_key_down(KeyCode::Space), None);
+        reenabled.set_enabled(false);
+        reenabled.set_enabled(true);
+        reenabled.set_focused(true);
+        assert_eq!(reenabled.handle_key_up(KeyCode::Space), None);
+        assert!(!reenabled.is_selected());
+        assert_eq!(reenabled.handle_key_down(KeyCode::Space), None);
+        assert_eq!(reenabled.handle_key_up(KeyCode::Space), Some(true));
+        assert!(reenabled.is_selected());
+    }
+
+    #[test]
     fn text_field_key_actions_require_focus_and_enabled_state() {
         let mut field = TextFieldModel::new(true, false);
         assert_eq!(field.handle_key_down(KeyCode::Enter), None);
@@ -575,6 +693,50 @@ mod tests {
         assert!(field.accepts_edits());
         let readonly = TextFieldModel::new(true, true);
         assert!(!readonly.accepts_edits());
+    }
+
+    #[test]
+    fn text_field_focus_release_and_reacquisition_contract() {
+        let mut field = TextFieldModel::new(true, false);
+        field.set_focused(true);
+        assert!(field.accepts_edits());
+
+        field.set_focused(false);
+        assert!(!field.accepts_edits());
+        assert_eq!(field.handle_key_down(KeyCode::Enter), None);
+        assert_eq!(field.handle_key_down(KeyCode::Escape), None);
+
+        field.set_focused(true);
+        assert!(field.accepts_edits());
+        assert_eq!(
+            field.handle_key_down(KeyCode::Enter),
+            Some(TextFieldAction::Submit)
+        );
+        assert_eq!(
+            field.handle_key_down(KeyCode::Escape),
+            Some(TextFieldAction::Cancel)
+        );
+    }
+
+    #[test]
+    fn read_only_text_field_returns_key_actions_but_rejects_edits() {
+        let mut readonly = TextFieldModel::new(true, true);
+        readonly.set_focused(true);
+        assert!(!readonly.accepts_edits());
+        assert_eq!(
+            readonly.handle_key_down(KeyCode::Enter),
+            Some(TextFieldAction::Submit)
+        );
+        assert_eq!(
+            readonly.handle_key_down(KeyCode::Escape),
+            Some(TextFieldAction::Cancel)
+        );
+
+        let mut disabled = TextFieldModel::new(false, true);
+        disabled.set_focused(true);
+        assert!(!disabled.accepts_edits());
+        assert_eq!(disabled.handle_key_down(KeyCode::Enter), None);
+        assert_eq!(disabled.handle_key_down(KeyCode::Escape), None);
     }
 
     #[test]

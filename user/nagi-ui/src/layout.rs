@@ -399,6 +399,27 @@ mod tests {
     }
 
     #[test]
+    fn panel_and_popover_surface_frames_follow_the_shared_contract() {
+        let panel = surface_frame(SurfaceKind::Panel);
+        assert_eq!(panel.background, ColorRole::Surface);
+        assert_eq!(panel.border, ColorRole::Border);
+        assert_eq!(panel.elevation, ElevationRole::Flat);
+        assert_eq!(panel.radius, CornerRadius::Medium);
+        assert_eq!(panel.padding, Insets::all(SpacingRole::Large));
+        assert_eq!(panel.padding.left, spacing(SpacingRole::Large));
+
+        let popover = surface_frame(SurfaceKind::Popover);
+        assert_eq!(popover.background, ColorRole::SurfaceRaised);
+        assert_eq!(popover.border, ColorRole::BorderStrong);
+        assert_eq!(popover.elevation, ElevationRole::Overlay);
+        assert_eq!(popover.radius, CornerRadius::Medium);
+        assert_eq!(popover.padding, Insets::all(SpacingRole::Small));
+        assert_eq!(popover.padding.left, spacing(SpacingRole::Small));
+
+        assert!(panel.padding.left > popover.padding.left);
+    }
+
+    #[test]
     fn progress_and_status_semantics_are_bounded() {
         let progress = ProgressState::determinate(3, 4).unwrap();
         assert_eq!(progress_percent(progress), Some(75));
@@ -407,6 +428,18 @@ mod tests {
         assert_eq!(progress_percent(ProgressState::Indeterminate), None);
         assert_eq!(status_color_role(StatusTone::Danger), ColorRole::Danger);
         assert_eq!(divider_orientation(false), DividerOrientation::Horizontal);
+    }
+
+    #[test]
+    fn status_color_role_maps_every_tone_to_its_semantic_color() {
+        assert_eq!(
+            status_color_role(StatusTone::Neutral),
+            ColorRole::TextSecondary
+        );
+        assert_eq!(status_color_role(StatusTone::Accent), ColorRole::Accent);
+        assert_eq!(status_color_role(StatusTone::Danger), ColorRole::Danger);
+        assert_eq!(status_color_role(StatusTone::Success), ColorRole::Success);
+        assert_eq!(status_color_role(StatusTone::Warning), ColorRole::Warning);
     }
 
     #[test]
@@ -450,6 +483,15 @@ mod tests {
     }
 
     #[test]
+    fn progress_percent_handles_u32_max_bounds_without_overflow() {
+        let full = ProgressState::determinate(u32::MAX, u32::MAX).unwrap();
+        assert_eq!(progress_percent(full), Some(100));
+
+        let half = ProgressState::determinate((u32::MAX - 1) / 2, u32::MAX - 1).unwrap();
+        assert_eq!(progress_percent(half), Some(50));
+    }
+
+    #[test]
     fn application_shell_requires_title_and_content_and_names_optional_regions() {
         let mut shell = ApplicationShellSpec::new(
             MessageKey::new("files.title"),
@@ -471,6 +513,51 @@ mod tests {
     }
 
     #[test]
+    fn each_optional_shell_region_counts_once_and_keeps_its_label() {
+        let base = ApplicationShellSpec::new(
+            MessageKey::new("shell.title"),
+            ShellRegionSpec::new(MessageKey::new("shell.content")),
+        );
+        assert_eq!(base.visible_region_count(), 2);
+
+        let mut navigation = base;
+        navigation.navigation = Some(ShellRegionSpec::new(MessageKey::new("shell.navigation")));
+        assert_eq!(navigation.visible_region_count(), 3);
+        assert_eq!(
+            navigation.navigation.unwrap().label.as_str(),
+            "shell.navigation"
+        );
+
+        let mut sidebar = base;
+        sidebar.sidebar = Some(ShellRegionSpec::new(MessageKey::new("shell.sidebar")));
+        assert_eq!(sidebar.visible_region_count(), 3);
+        assert_eq!(sidebar.sidebar.unwrap().label.as_str(), "shell.sidebar");
+
+        let mut toolbar = base;
+        toolbar.toolbar = Some(ShellRegionSpec::new(MessageKey::new("shell.toolbar")));
+        assert_eq!(toolbar.visible_region_count(), 3);
+        assert_eq!(toolbar.toolbar.unwrap().label.as_str(), "shell.toolbar");
+
+        let mut status_area = base;
+        status_area.status_area = Some(ShellRegionSpec::new(MessageKey::new("shell.status")));
+        assert_eq!(status_area.visible_region_count(), 3);
+        assert_eq!(
+            status_area.status_area.unwrap().label.as_str(),
+            "shell.status"
+        );
+
+        let mut overlay = base;
+        overlay.overlay = Some(ShellRegionSpec::new(MessageKey::new("shell.overlay")));
+        assert_eq!(overlay.visible_region_count(), 3);
+        assert_eq!(overlay.overlay.unwrap().label.as_str(), "shell.overlay");
+
+        let mut dialog = base;
+        dialog.dialog = Some(ShellRegionSpec::new(MessageKey::new("shell.dialog")));
+        assert_eq!(dialog.visible_region_count(), 3);
+        assert_eq!(dialog.dialog.unwrap().label.as_str(), "shell.dialog");
+    }
+
+    #[test]
     fn error_state_uses_stable_localization_keys() {
         let error = ErrorStateSpec {
             title: MessageKey::new("network.error.title"),
@@ -479,5 +566,27 @@ mod tests {
         };
         assert_eq!(error.description.as_str(), "network.error.description");
         assert_eq!(error.action_label.unwrap().as_str(), "common.retry");
+    }
+
+    #[test]
+    fn symmetric_insets_apply_distinct_vertical_and_horizontal_roles() {
+        let mixed = Insets::symmetric(SpacingRole::Large, SpacingRole::Small);
+        assert_eq!(mixed.top, spacing(SpacingRole::Large));
+        assert_eq!(mixed.bottom, spacing(SpacingRole::Large));
+        assert_eq!(mixed.left, spacing(SpacingRole::Small));
+        assert_eq!(mixed.right, spacing(SpacingRole::Small));
+        assert_ne!(mixed.top, mixed.left);
+
+        let vertical_zero = Insets::symmetric(SpacingRole::Zero, SpacingRole::XLarge);
+        assert_eq!(vertical_zero.top, 0);
+        assert_eq!(vertical_zero.bottom, 0);
+        assert_eq!(vertical_zero.left, spacing(SpacingRole::XLarge));
+        assert_eq!(vertical_zero.right, spacing(SpacingRole::XLarge));
+
+        let horizontal_zero = Insets::symmetric(SpacingRole::XLarge, SpacingRole::Zero);
+        assert_eq!(horizontal_zero.top, spacing(SpacingRole::XLarge));
+        assert_eq!(horizontal_zero.bottom, spacing(SpacingRole::XLarge));
+        assert_eq!(horizontal_zero.left, 0);
+        assert_eq!(horizontal_zero.right, 0);
     }
 }

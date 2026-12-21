@@ -20,6 +20,7 @@ pub struct AddressBar {
     entry: TextEntry,
     focused: bool,
     invalid: bool,
+    edited: bool,
 }
 
 impl AddressBar {
@@ -28,6 +29,7 @@ impl AddressBar {
             entry: TextEntry::default(),
             focused: false,
             invalid: false,
+            edited: false,
         }
     }
 
@@ -41,6 +43,10 @@ impl AddressBar {
 
     pub fn is_focused(&self) -> bool {
         self.focused
+    }
+
+    pub fn is_being_edited(&self) -> bool {
+        self.focused && self.edited
     }
 
     pub fn is_invalid(&self) -> bool {
@@ -60,22 +66,38 @@ impl AddressBar {
     pub fn blur(&mut self) {
         self.focused = false;
         self.invalid = false;
+        self.edited = false;
     }
 
     pub fn set_text(&mut self, text: impl Into<String>) -> Result<(), AddressError> {
         self.entry.set_text(text).map_err(AddressError::Text)?;
+        self.edited = true;
+        self.invalid = false;
+        Ok(())
+    }
+
+    pub(crate) fn set_committed_text(
+        &mut self,
+        text: impl Into<String>,
+    ) -> Result<(), AddressError> {
+        self.entry.set_text(text).map_err(AddressError::Text)?;
+        self.edited = false;
         self.invalid = false;
         Ok(())
     }
 
     pub fn insert_text(&mut self, text: &str) -> Result<(), AddressError> {
         self.entry.insert(text).map_err(AddressError::Text)?;
+        self.edited = true;
         self.invalid = false;
         Ok(())
     }
 
     pub fn delete_backward(&mut self) -> Result<bool, AddressError> {
         let changed = self.entry.delete_backward().map_err(AddressError::Text)?;
+        if changed {
+            self.edited = true;
+        }
         self.invalid = false;
         Ok(changed)
     }
@@ -87,13 +109,17 @@ impl AddressBar {
     ) -> Result<(), AddressError> {
         self.entry
             .update_composition(text, selection)
-            .map_err(AddressError::Text)
+            .map_err(AddressError::Text)?;
+        self.edited = true;
+        Ok(())
     }
 
     pub fn commit_composition(&mut self, text: &str) -> Result<(), AddressError> {
         self.entry
             .commit_composition(text)
-            .map_err(AddressError::Text)
+            .map_err(AddressError::Text)?;
+        self.edited = true;
+        Ok(())
     }
 
     pub fn cancel_composition(&mut self) -> Result<(), AddressError> {
@@ -227,5 +253,74 @@ mod tests {
         assert_eq!(bar.committed_text(), "https://nagi.example");
         bar.blur();
         assert!(!bar.is_focused());
+    }
+
+    #[test]
+    fn ime_preedit_updates_display_without_committing_and_cancel_restores() {
+        let mut bar = AddressBar::new();
+        bar.set_text("https://example.org/path").unwrap();
+        bar.focus();
+
+        // A Japanese preedit replaces the selected display, while the
+        // committed value stays the original URL.
+        bar.update_composition("に", 0..3).unwrap();
+        assert_eq!(bar.text(), "に");
+        assert_eq!(bar.committed_text(), "https://example.org/path");
+        assert!(bar.is_composing());
+
+        // Cancel restores the original display and committed value.
+        bar.cancel_composition().unwrap();
+        assert_eq!(bar.text(), "https://example.org/path");
+        assert_eq!(bar.committed_text(), "https://example.org/path");
+        assert!(!bar.is_composing());
+
+        // The next preedit can then be committed independently.
+        bar.update_composition("日本語", 0..9).unwrap();
+        bar.commit_composition("日本語").unwrap();
+        assert_eq!(bar.text(), "日本語");
+        assert_eq!(bar.committed_text(), "日本語");
+        assert!(!bar.is_composing());
+    }
+
+    #[test]
+    fn backward_delete_removes_one_utf8_character_and_reports_no_change_when_empty() {
+        let mut bar = AddressBar::new();
+        bar.set_text("nagi日本").unwrap();
+        assert_eq!(bar.text(), "nagi日本");
+        assert_eq!(bar.committed_text(), "nagi日本");
+
+        assert!(bar.delete_backward().unwrap());
+        assert_eq!(bar.text(), "nagi日");
+        assert_eq!(bar.committed_text(), "nagi日");
+
+        assert!(bar.delete_backward().unwrap());
+        assert_eq!(bar.text(), "nagi");
+        assert_eq!(bar.committed_text(), "nagi");
+
+        let mut empty = AddressBar::new();
+        assert!(!empty.delete_backward().unwrap());
+        assert_eq!(empty.text(), "");
+        assert_eq!(empty.committed_text(), "");
+    }
+
+    #[test]
+    fn empty_backspace_does_not_mark_edited_and_blur_preserves_committed_text() {
+        let mut bar = AddressBar::new();
+        bar.focus();
+        assert!(bar.is_focused());
+        assert!(!bar.is_being_edited());
+
+        assert!(!bar.delete_backward().unwrap());
+        assert_eq!(bar.committed_text(), "");
+        assert!(!bar.is_being_edited());
+
+        bar.insert_text("example.org").unwrap();
+        assert!(bar.is_being_edited());
+        assert_eq!(bar.committed_text(), "example.org");
+
+        bar.blur();
+        assert!(!bar.is_focused());
+        assert!(!bar.is_being_edited());
+        assert_eq!(bar.committed_text(), "example.org");
     }
 }

@@ -541,6 +541,36 @@ mod tests {
     }
 
     #[test]
+    fn interpolation_values_are_plain_text_and_reused_arguments_do_not_require_extras() {
+        let english = Catalog::parse(
+            r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"common.dup":"[{value}] then ({value})","system.message_unavailable":"Unavailable"}}"#,
+        )
+        .unwrap();
+        let localizer = Localizer::new(
+            CatalogSet::new([english]).unwrap(),
+            LocaleContext::new(
+                LocaleId::parse("en-US").unwrap(),
+                LocaleId::parse("en-US").unwrap(),
+            ),
+            super::super::NoopDiagnosticSink,
+        );
+        let id = MessageId::new("common.dup").unwrap();
+        let value = "{{raw}} and {not_an_argument}";
+        let mut args = MessageArgs::new();
+        args.insert("value", value).unwrap();
+
+        assert_eq!(
+            localizer.render(&id, &args).unwrap(),
+            "[{{raw}} and {not_an_argument}] then ({{raw}} and {not_an_argument})"
+        );
+        assert!(localizer
+            .render(&id, &MessageArgs::new())
+            .unwrap_err()
+            .to_string()
+            .contains("argument `value`"));
+    }
+
+    #[test]
     fn display_language_and_region_are_independent_inputs() {
         let context = LocaleContext::new(
             LocaleId::parse("en-US").unwrap(),
@@ -548,5 +578,105 @@ mod tests {
         );
         assert_eq!(context.system_language.as_str(), "en-US");
         assert_eq!(context.region.as_str(), "ja-JP");
+    }
+
+    #[test]
+    fn script_lookup_precedes_language_lookup_and_reports_the_selected_locale() {
+        let save = MessageId::new("common.save").unwrap();
+        let english = Catalog::parse(
+            r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"common.save":"en value","system.message_unavailable":"Unavailable"}}"#,
+        )
+        .unwrap();
+        let zh = Catalog::parse(
+            r#"{"schema_version":1,"locale":"zh","script":"Hani","direction":"ltr","font_fallback_scripts":["Hani"],"messages":{"common.save":"zh value"}}"#,
+        )
+        .unwrap();
+        let zh_hant = Catalog::parse(
+            r#"{"schema_version":1,"locale":"zh-Hant","script":"Hant","direction":"ltr","font_fallback_scripts":["Hant"],"messages":{"common.save":"zh-Hant value"}}"#,
+        )
+        .unwrap();
+
+        let script_sink = RecordingSink::default();
+        let with_script = Localizer::new(
+            CatalogSet::new([english.clone(), zh.clone(), zh_hant]).unwrap(),
+            LocaleContext::new(
+                LocaleId::parse("zh-Hant-TW").unwrap(),
+                LocaleId::parse("zh-Hant-TW").unwrap(),
+            ),
+            script_sink.clone(),
+        );
+        assert_eq!(
+            with_script.render(&save, &MessageArgs::new()).unwrap(),
+            "zh-Hant value"
+        );
+        {
+            let diagnostics = script_sink.0.lock().unwrap();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].kind, DiagnosticKind::FallbackUsed);
+            assert_eq!(
+                diagnostics[0].resolved_locale.as_ref().unwrap().as_str(),
+                "zh-Hant"
+            );
+        }
+
+        let language_sink = RecordingSink::default();
+        let without_script = Localizer::new(
+            CatalogSet::new([english, zh]).unwrap(),
+            LocaleContext::new(
+                LocaleId::parse("zh-Hant-TW").unwrap(),
+                LocaleId::parse("zh-Hant-TW").unwrap(),
+            ),
+            language_sink.clone(),
+        );
+        assert_eq!(
+            without_script.render(&save, &MessageArgs::new()).unwrap(),
+            "zh value"
+        );
+        {
+            let diagnostics = language_sink.0.lock().unwrap();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].kind, DiagnosticKind::FallbackUsed);
+            assert_eq!(
+                diagnostics[0].resolved_locale.as_ref().unwrap().as_str(),
+                "zh"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_locale_match_is_preferred_and_emits_no_fallback_diagnostic() {
+        let save = MessageId::new("common.save").unwrap();
+        let exact = Catalog::parse(
+            r#"{"schema_version":1,"locale":"zh-Hant-TW","script":"Hant","direction":"ltr","font_fallback_scripts":["Hant"],"messages":{"common.save":"zh-Hant-TW value"}}"#,
+        )
+        .unwrap();
+        let script = Catalog::parse(
+            r#"{"schema_version":1,"locale":"zh-Hant","script":"Hant","direction":"ltr","font_fallback_scripts":["Hant"],"messages":{"common.save":"zh-Hant value"}}"#,
+        )
+        .unwrap();
+        let language = Catalog::parse(
+            r#"{"schema_version":1,"locale":"zh","script":"Hani","direction":"ltr","font_fallback_scripts":["Hani"],"messages":{"common.save":"zh value"}}"#,
+        )
+        .unwrap();
+        let english = Catalog::parse(
+            r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"common.save":"en value","system.message_unavailable":"Unavailable"}}"#,
+        )
+        .unwrap();
+
+        let sink = RecordingSink::default();
+        let localizer = Localizer::new(
+            CatalogSet::new([exact, script, language, english]).unwrap(),
+            LocaleContext::new(
+                LocaleId::parse("zh-Hant-TW").unwrap(),
+                LocaleId::parse("zh-Hant-TW").unwrap(),
+            ),
+            sink.clone(),
+        );
+
+        assert_eq!(
+            localizer.render(&save, &MessageArgs::new()).unwrap(),
+            "zh-Hant-TW value"
+        );
+        assert!(sink.0.lock().unwrap().is_empty());
     }
 }
