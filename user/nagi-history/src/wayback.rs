@@ -5257,6 +5257,8 @@ pub mod sandbox {
         fn delegated_restore_authorizes_the_confirmer_and_preserves_agent_provenance() {
             use crate::activity::{AuthorityRef, IntentId, MetadataKey, MetadataValue};
 
+            let confirmer = Actor::new(ActorId(19), ActorKind::User);
+
             struct Review(core::cell::Cell<Option<Actor>>);
             impl RestorePolicy for Review {
                 fn authorize(&self, actor: Actor, plan: &RestorePlan) -> Result<(), FailureCode> {
@@ -5308,7 +5310,7 @@ pub mod sandbox {
             let preview = plan.plan_event_id();
             let policy = Review(core::cell::Cell::new(None));
             let outcome = execute_restore(
-                plan.confirm(USER, true).unwrap(),
+                plan.confirm(confirmer, true).unwrap(),
                 time(3),
                 &policy,
                 &mut checkpoints,
@@ -5316,7 +5318,7 @@ pub mod sandbox {
                 &mut activity,
             )
             .unwrap();
-            assert_eq!(policy.0.get(), Some(USER));
+            assert_eq!(policy.0.get(), Some(confirmer));
             assert_eq!(outcome.result(), EventResult::Succeeded);
             assert_eq!(sandbox.object_bytes(object), Some(b"saved".as_slice()));
 
@@ -5341,7 +5343,7 @@ pub mod sandbox {
                 .metadata()
                 .filter(|entry| entry.key() == MetadataKey::ConfirmedByActor)
                 .map(|entry| entry.value())
-                .eq([MetadataValue::ActorReference(USER.id())]));
+                .eq([MetadataValue::ActorReference(confirmer.id())]));
         }
     }
 }
