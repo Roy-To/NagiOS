@@ -832,6 +832,36 @@ mod tests {
     }
 
     #[test]
+    fn namespace_validation_respects_dot_boundaries_and_only_reports_outsiders() {
+        let catalog = Catalog::parse(
+            r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"app.files.rename":"Rename","app.files.folder.open":"Open folder","app.filesystem.status":"Ready"}}"#,
+        )
+        .unwrap();
+
+        let issues = catalog.validate_namespace("app.files");
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].code, "message_outside_namespace");
+        assert_eq!(
+            issues[0].message_id.as_deref(),
+            Some("app.filesystem.status")
+        );
+
+        assert_eq!(catalog.message_count(), 3);
+        assert_eq!(
+            catalog.message(&MessageId::new("app.files.rename").unwrap()),
+            Some("Rename")
+        );
+        assert_eq!(
+            catalog.message(&MessageId::new("app.files.folder.open").unwrap()),
+            Some("Open folder")
+        );
+        assert_eq!(
+            catalog.message(&MessageId::new("app.filesystem.status").unwrap()),
+            Some("Ready")
+        );
+    }
+
+    #[test]
     fn rejects_invalid_locale_schema_keys_and_placeholders() {
         assert!(Catalog::parse(&VALID.replace("en-US", "en_us")).is_err());
         assert!(
