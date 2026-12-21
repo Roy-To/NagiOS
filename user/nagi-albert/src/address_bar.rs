@@ -302,4 +302,25 @@ mod tests {
         assert_eq!(empty.text(), "");
         assert_eq!(empty.committed_text(), "");
     }
+
+    #[test]
+    fn empty_backspace_does_not_mark_edited_and_blur_preserves_committed_text() {
+        let mut bar = AddressBar::new();
+        bar.focus();
+        assert!(bar.is_focused());
+        assert!(!bar.is_being_edited());
+
+        assert!(!bar.delete_backward().unwrap());
+        assert_eq!(bar.committed_text(), "");
+        assert!(!bar.is_being_edited());
+
+        bar.insert_text("example.org").unwrap();
+        assert!(bar.is_being_edited());
+        assert_eq!(bar.committed_text(), "example.org");
+
+        bar.blur();
+        assert!(!bar.is_focused());
+        assert!(!bar.is_being_edited());
+        assert_eq!(bar.committed_text(), "example.org");
+    }
 }
