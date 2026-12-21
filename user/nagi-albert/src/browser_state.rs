@@ -1417,4 +1417,37 @@ mod tests {
         assert_eq!(browser.history().len(), 1);
         assert_eq!(browser.history()[0], committed);
     }
+
+    #[test]
+    fn closing_the_middle_tab_moves_to_the_right_then_to_the_left_remaining_id() {
+        let mut browser = BrowserState::new();
+
+        let first = browser.active_tab_id().unwrap();
+        let first_visit = browser.navigate(first, "one.example").unwrap();
+        complete(&mut browser, first_visit, "One", 1);
+
+        let second = browser.new_tab().unwrap();
+        let second_visit = browser.navigate(second, "two.example").unwrap();
+        complete(&mut browser, second_visit, "Two", 2);
+
+        let third = browser.new_tab().unwrap();
+        let third_visit = browser.navigate(third, "three.example").unwrap();
+        complete(&mut browser, third_visit, "Three", 3);
+
+        // Selecting the middle tab and closing it makes the right neighbor
+        // foreground and synchronizes the address bar to its URL.
+        browser.select_tab(second).unwrap();
+        assert_eq!(browser.address_bar().text(), "https://two.example/");
+        let after_middle = browser.close_tab(second).unwrap();
+        assert_eq!(after_middle, third);
+        assert_eq!(browser.active_tab_id(), Some(third));
+        assert_eq!(browser.address_bar().text(), "https://three.example/");
+
+        // Closing the rightmost remaining tab moves to the left remaining ID
+        // and synchronizes the address bar to its URL.
+        let after_right = browser.close_tab(third).unwrap();
+        assert_eq!(after_right, first);
+        assert_eq!(browser.active_tab_id(), Some(first));
+        assert_eq!(browser.address_bar().text(), "https://one.example/");
+    }
 }
