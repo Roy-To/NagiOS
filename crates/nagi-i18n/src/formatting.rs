@@ -327,6 +327,30 @@ mod tests {
     }
 
     #[test]
+    fn formats_time_boundaries_for_english_and_japanese() {
+        let cases = [
+            ((0, 0), "12:00 AM", "00:00"),
+            ((12, 0), "12:00 PM", "12:00"),
+            ((23, 59), "11:59 PM", "23:59"),
+        ];
+        for ((hour, minute), expected_en, expected_ja) in cases {
+            let time = Time::new(hour, minute).unwrap();
+            assert_eq!(formatter("en-US").format_time(time), expected_en);
+            assert_eq!(formatter("ja-JP").format_time(time), expected_ja);
+        }
+
+        let date = Date::new(2026, 12, 21).unwrap();
+        assert_eq!(
+            formatter("en-US").format_date_time(DateTime::new(date, Time::new(12, 0).unwrap())),
+            "12/21/2026, 12:00 PM"
+        );
+        assert_eq!(
+            formatter("ja-JP").format_date_time(DateTime::new(date, Time::new(23, 59).unwrap())),
+            "2026年12月21日 23:59"
+        );
+    }
+
+    #[test]
     fn formats_grouped_numbers_percent_and_units_deterministically() {
         let english = formatter("en-US");
         let japanese = formatter("ja-JP");
