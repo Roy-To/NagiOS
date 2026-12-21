@@ -273,4 +273,27 @@ mod tests {
         let tags: Vec<&str> = candidates.iter().map(LocaleId::as_str).collect();
         assert_eq!(tags, ["zh-Hant-TW", "zh-Hant", "zh"]);
     }
+
+    #[test]
+    fn normalizes_variant_tag_and_lists_fallback_candidates_once() {
+        let locale = LocaleId::parse("SL_Latn_SI_ROZAJ_BISKE").unwrap();
+        assert_eq!(locale.as_str(), "sl-Latn-SI-rozaj-biske");
+
+        let candidates = locale.fallback_candidates();
+        let tags: Vec<&str> = candidates.iter().map(LocaleId::as_str).collect();
+        assert_eq!(
+            tags,
+            [
+                "sl-Latn-SI-rozaj-biske",
+                "sl-Latn-SI-rozaj",
+                "sl-Latn-SI",
+                "sl-Latn",
+                "sl"
+            ]
+        );
+
+        let mut dedup = candidates.clone();
+        dedup.dedup();
+        assert_eq!(dedup.len(), tags.len());
+    }
 }
