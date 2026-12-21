@@ -1389,4 +1389,32 @@ mod tests {
             Some("about:blank")
         );
     }
+
+    #[test]
+    fn stopping_a_pending_request_keeps_history_and_ignores_late_completion() {
+        let mut browser = BrowserState::new();
+        let tab = browser.active_tab_id().unwrap();
+
+        let first = browser.navigate(tab, "one.example").unwrap();
+        complete(&mut browser, first, "One", 1);
+        let committed = browser.history()[0].clone();
+        assert_eq!(browser.history().len(), 1);
+
+        let pending = browser.navigate(tab, "two.example").unwrap();
+        assert!(browser.tab(tab).unwrap().is_loading());
+
+        let stop = browser.stop(tab).unwrap().expect("pending navigation");
+        assert_eq!(stop.tab_id, pending.tab_id);
+        assert_eq!(stop.navigation_id, pending.id);
+        assert!(!browser.tab(tab).unwrap().is_loading());
+
+        assert_eq!(
+            browser
+                .complete_navigation(tab, pending.id, "Two", 2)
+                .unwrap(),
+            NavigationEventResult::IgnoredStale
+        );
+        assert_eq!(browser.history().len(), 1);
+        assert_eq!(browser.history()[0], committed);
+    }
 }
