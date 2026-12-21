@@ -600,7 +600,7 @@ fn issue(
 
 #[cfg(test)]
 mod tests {
-    use super::{Catalog, CatalogSet, MessageId};
+    use super::{Catalog, CatalogSet, MessageId, TextDirection};
 
     const VALID: &str = r#"{
       "schema_version": 1,
@@ -609,6 +609,33 @@ mod tests {
       "direction": "ltr",
       "font_fallback_scripts": ["Latn"],
       "messages": {"common.save": "Save {name}"}
+    }"#;
+
+    const AR_RTL: &str = r#"{
+      "schema_version": 1,
+      "locale": "ar",
+      "script": "Arab",
+      "direction": "rtl",
+      "font_fallback_scripts": ["Arab"],
+      "messages": {"common.base": "أساسي"}
+    }"#;
+
+    const AR_ADD_RTL: &str = r#"{
+      "schema_version": 1,
+      "locale": "ar",
+      "script": "Arab",
+      "direction": "rtl",
+      "font_fallback_scripts": ["Arab"],
+      "messages": {"common.extra": "إضافي"}
+    }"#;
+
+    const AR_ADD_LTR: &str = r#"{
+      "schema_version": 1,
+      "locale": "ar",
+      "script": "Arab",
+      "direction": "ltr",
+      "font_fallback_scripts": ["Arab"],
+      "messages": {"common.extra": "إضافي"}
     }"#;
 
     #[test]
@@ -656,6 +683,43 @@ mod tests {
         let id = MessageId::new("common.save").unwrap();
         assert_eq!(english.message(&id), Some("Save {name}"));
         assert_eq!(english.message_count(), 1);
+    }
+
+    #[test]
+    fn rejects_direction_conflicts_and_merges_matching_metadata() {
+        let english = Catalog::parse(VALID).unwrap();
+        let ar_base = Catalog::parse(AR_RTL).unwrap();
+        let ar_addition_ltr = Catalog::parse(AR_ADD_LTR).unwrap();
+        let ar_addition_rtl = Catalog::parse(AR_ADD_RTL).unwrap();
+
+        assert_eq!(ar_base.direction(), TextDirection::Rtl);
+        assert_eq!(ar_addition_ltr.direction(), TextDirection::Ltr);
+        assert_eq!(ar_addition_rtl.direction(), TextDirection::Rtl);
+
+        let catalogs = CatalogSet::new([english, ar_base]).unwrap();
+        let error = catalogs
+            .with_additional_catalogs([ar_addition_ltr])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("catalog metadata conflicts"));
+        assert!(error.contains("locale `ar`"));
+
+        let base_id = MessageId::new("common.base").unwrap();
+        let extra_id = MessageId::new("common.extra").unwrap();
+        let ar = catalogs
+            .get(&super::LocaleId::parse("ar").unwrap())
+            .unwrap();
+        assert_eq!(ar.message(&base_id), Some("أساسي"));
+        assert_eq!(ar.message(&extra_id), None);
+        assert_eq!(ar.message_count(), 1);
+
+        let merged = catalogs
+            .with_additional_catalogs([ar_addition_rtl])
+            .unwrap();
+        let merged_ar = merged.get(&super::LocaleId::parse("ar").unwrap()).unwrap();
+        assert_eq!(merged_ar.message(&base_id), Some("أساسي"));
+        assert_eq!(merged_ar.message(&extra_id), Some("إضافي"));
+        assert_eq!(merged_ar.message_count(), 2);
     }
 
     #[test]
