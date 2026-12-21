@@ -311,4 +311,25 @@ mod tests {
         assert_eq!(entry.text(), "nOSi");
         assert!(!entry.is_composing());
     }
+
+    #[test]
+    fn utf8_ime_commit_at_capacity_preserves_surrounding_text_and_cursor() {
+        let prefix = "a".repeat(2000);
+        let suffix = "b".repeat(2093);
+        let mut entry = TextEntry::new(format!("{prefix}あ{suffix}")).unwrap();
+        assert_eq!(entry.text().len(), MAX_TEXT_BYTES);
+
+        entry.select(2000..2003).unwrap();
+        entry.update_composition("か", 0..3).unwrap();
+        assert!(entry.is_composing());
+
+        entry.commit_composition("か").unwrap();
+
+        let expected = format!("{prefix}か{suffix}");
+        assert_eq!(entry.text().len(), MAX_TEXT_BYTES);
+        assert_eq!(entry.text(), expected.as_str());
+        assert_eq!(entry.selection(), 2003..2003);
+        assert!(entry.text().is_char_boundary(entry.selection().start));
+        assert!(!entry.is_composing());
+    }
 }
