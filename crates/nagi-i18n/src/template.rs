@@ -119,4 +119,27 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn keeps_utf8_literal_around_named_placeholder() {
+        assert_eq!(
+            parse_template("日本{{{name}}}語").unwrap(),
+            [
+                TemplatePart::Literal("日本{".to_owned()),
+                TemplatePart::Argument("name".to_owned()),
+                TemplatePart::Literal("}語".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn reports_utf8_byte_offsets_for_brace_errors() {
+        let unmatched = parse_template("日本}").unwrap_err();
+        assert_eq!(unmatched.byte_offset, 6);
+        assert_eq!(unmatched.reason, "unmatched closing brace");
+
+        let unclosed = parse_template("日本{name").unwrap_err();
+        assert_eq!(unclosed.byte_offset, 6);
+        assert_eq!(unclosed.reason, "unclosed placeholder");
+    }
 }
