@@ -390,6 +390,46 @@ mod tests {
     }
 
     #[test]
+    fn formats_measurement_units_with_explicit_region_and_finite_guard() {
+        let english = formatter("en-US");
+        let japanese = formatter("ja-JP");
+        let one_fraction_digit = NumberOptions::new(1, 1).unwrap();
+
+        assert_eq!(
+            english
+                .format_measurement(1024.0, Unit::Byte, NumberOptions::INTEGER)
+                .unwrap(),
+            "1,024 B"
+        );
+        assert_eq!(
+            japanese
+                .format_measurement(1024.0, Unit::Byte, NumberOptions::INTEGER)
+                .unwrap(),
+            "1,024 B"
+        );
+        assert_eq!(
+            english
+                .format_measurement(-12.5, Unit::Celsius, one_fraction_digit)
+                .unwrap(),
+            "-12.5 °C"
+        );
+        assert_eq!(
+            japanese
+                .format_measurement(-12.5, Unit::Celsius, one_fraction_digit)
+                .unwrap(),
+            "-12.5 °C"
+        );
+        assert!(matches!(
+            english.format_measurement(f64::NAN, Unit::Celsius, NumberOptions::DECIMAL),
+            Err(FormatError::NonFiniteNumber)
+        ));
+        assert!(matches!(
+            japanese.format_measurement(f64::INFINITY, Unit::Byte, NumberOptions::DECIMAL),
+            Err(FormatError::NonFiniteNumber)
+        ));
+    }
+
+    #[test]
     fn validates_calendar_clock_and_numeric_inputs() {
         assert!(Date::new(2025, 2, 29).is_err());
         assert!(Date::new(2024, 2, 29).is_ok());
