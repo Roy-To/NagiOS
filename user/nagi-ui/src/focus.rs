@@ -767,6 +767,15 @@ mod tests {
             Some(SelectAction::Opened(Some(1)))
         );
 
+        // Move to the last enabled edge first so Home must actually change the
+        // active option instead of trivially returning the current one.
+        assert_eq!(
+            select.handle_key(KeyCode::End),
+            Some(SelectAction::Focused(2))
+        );
+        assert_eq!(select.active(), Some(2));
+        assert_eq!(select.selected(), Some(1));
+
         assert_eq!(
             select.handle_key(KeyCode::Home),
             Some(SelectAction::Focused(1))
