@@ -70,9 +70,12 @@ pub(crate) fn tab_strip_layout(view: &BrowserChromeView, width: u32) -> TabStrip
     let mut tab_width = natural_width;
     if visible_count > 0 {
         let slots = visible_count as u32;
+        // Without hidden tabs the overflow badge is not drawn, so the strip
+        // may extend to the New Tab button instead of stopping at the badge.
+        let right_limit = if hidden_count > 0 { badge_x } else { add_x };
         let right_edge = 4 + slots * tab_width + slots.saturating_sub(1) * 3;
-        if right_edge > badge_x {
-            let available = badge_x.saturating_sub(4 + slots.saturating_sub(1) * 3);
+        if right_edge > right_limit {
+            let available = right_limit.saturating_sub(4 + slots.saturating_sub(1) * 3);
             tab_width = (available / slots).max(1);
         }
     }

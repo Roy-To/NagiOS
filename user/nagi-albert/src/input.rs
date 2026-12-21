@@ -247,6 +247,36 @@ mod tests {
     }
 
     #[test]
+    fn narrow_chrome_without_badge_keeps_tabs_selectable_and_new_tab_apart() {
+        let mut view = ui::view(&BrowserState::new());
+        view.tabs = (0..3)
+            .map(|index| crate::ui::TabView {
+                id: TabId(index + 1),
+                title: format!("Tab {index}"),
+                url: String::new(),
+                active: index == 2,
+                loading: false,
+            })
+            .collect();
+        view.active_tab = Some(TabId(3));
+
+        // No tabs are hidden, so no overflow badge is shown. The third tab
+        // keeps its pre-fix clickable range instead of shrinking to make
+        // room for a badge that does not exist.
+        assert_eq!(
+            chrome_action_at(&view, 160, 119, 10),
+            Some(crate::ui::BrowserChromeAction::SelectTab(TabId(3)))
+        );
+        // The gap before New Tab belongs to no tab, and New Tab keeps its
+        // own dedicated region.
+        assert_eq!(chrome_action_at(&view, 160, 135, 10), None);
+        assert_eq!(
+            chrome_action_at(&view, 160, 150, 10),
+            Some(crate::ui::BrowserChromeAction::NewTab)
+        );
+    }
+
+    #[test]
     fn entering_an_address_through_chrome_dispatches_a_typed_navigation() {
         let mut state = BrowserState::new();
         let address_action = chrome_action_at(&ui::view(&state), 320, 100, 30).unwrap();
