@@ -305,7 +305,7 @@ fn is_leap_year(year: i32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Currency, Date, DateTime, Formatter, NumberOptions, Time, Unit};
+    use super::{Currency, Date, DateTime, FormatError, Formatter, NumberOptions, Time, Unit};
     use crate::locale::LocaleId;
 
     fn formatter(region: &str) -> Formatter {
@@ -440,6 +440,41 @@ mod tests {
                 .unwrap(),
             "-1,234.50"
         );
+    }
+
+    #[test]
+    fn formats_negative_percent_and_rejects_non_finite_or_overflowed_ratio() {
+        let english = formatter("en-US");
+        let japanese = formatter("ja-JP");
+        let two_fraction_digits = NumberOptions::new(2, 2).unwrap();
+
+        assert_eq!(
+            english.format_percent(-0.125, two_fraction_digits).unwrap(),
+            "-12.50%"
+        );
+        assert_eq!(
+            japanese
+                .format_percent(-0.125, two_fraction_digits)
+                .unwrap(),
+            "-12.50%"
+        );
+
+        // Multiplying the largest finite ratio by 100 overflows to infinity,
+        // and every non-finite input must be rejected without rendering.
+        assert_eq!(
+            english
+                .format_percent(f64::MAX, two_fraction_digits)
+                .unwrap_err(),
+            FormatError::NonFiniteNumber
+        );
+        for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                english
+                    .format_percent(non_finite, two_fraction_digits)
+                    .unwrap_err(),
+                FormatError::NonFiniteNumber
+            );
+        }
     }
 
     #[test]
