@@ -52,8 +52,8 @@ impl MemoryBackend {
         })))
     }
 
-    fn fail_writes(&self) {
-        self.0.lock().expect("memory state").fail_writes = true;
+    fn set_fail_writes(&self, fail: bool) {
+        self.0.lock().expect("memory state").fail_writes = fail;
     }
 }
 
@@ -235,6 +235,40 @@ fn host_test_path() -> PathBuf {
 }
 
 #[test]
+fn metadata_location_limit_counts_utf8_bytes_and_preserves_the_last_valid_record() {
+    use crate::model::{ModelError, MAX_LOCATION_BYTES};
+
+    let backend = MemoryBackend::default();
+    let mut search = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    let mut record = public_record(1, "Document");
+    let mut location = "a".repeat(MAX_LOCATION_BYTES - '界'.len_utf8());
+    location.push('界');
+    assert_eq!(location.len(), MAX_LOCATION_BYTES);
+    record.location = Some(location);
+    assert_eq!(record.validate(), Ok(()));
+    search.upsert_record(record.clone()).unwrap();
+
+    let mut oversized = record.clone();
+    oversized.location.as_mut().unwrap().push('x');
+    assert_eq!(oversized.validate(), Err(ModelError::LocationTooLong));
+    assert_eq!(
+        search.upsert_record(oversized),
+        Err(MetadataStoreError::InvalidRecord(
+            ModelError::LocationTooLong
+        ))
+    );
+    assert_eq!(
+        search.get_object_ref(access(), record.object_id),
+        Some(&record)
+    );
+    let reopened = SearchService::open(backend, FixtureVisibility::default()).unwrap();
+    assert_eq!(
+        reopened.get_object(access(), record.object_id),
+        Some(record)
+    );
+}
+
+#[test]
 fn existing_stable_object_id_survives_rename_and_file_store_restart() {
     assert_eq!(CURRENT_STORE_VERSION, 1);
     let path = host_test_path();
@@ -380,6 +414,55 @@ fn host_restart_persists_relations_workspace_membership_and_metadata_fields() {
 }
 
 #[test]
+fn workspace_reload_requires_strictly_ordered_members_before_resuming_writes() {
+    let mut backend = MemoryBackend::default();
+    let mut service = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    let saved = public_workspace(5, "confirmed");
+    let id = saved.workspace_id;
+    service.upsert_workspace(saved.clone()).unwrap();
+
+    let session = |n| WorkspaceSession {
+        app_id: AppId(7),
+        session_id: AppSessionId(n),
+    };
+    let ordered = [1, 2, 3];
+    let snapshot = |objects: [u64; 3], sessions: [u64; 3]| {
+        let mut state = StoreState::default();
+        for n in ordered {
+            state.records.insert(ObjectId(n), public_record(n, "file"));
+        }
+        let mut workspace = public_workspace(5, "updated");
+        workspace.objects = objects.map(ObjectId).to_vec();
+        workspace.sessions = sessions.map(session).to_vec();
+        state.workspaces.insert(id, workspace);
+        codec::encode(&state).unwrap()
+    };
+
+    // Keep the checksum valid and the first pair ordered in every case.
+    for bad in [[1, 2, 2], [1, 3, 2]] {
+        for (objects, sessions) in [(bad, ordered), (ordered, bad)] {
+            backend
+                .write_snapshot(&snapshot(objects, sessions))
+                .unwrap();
+            assert_eq!(service.reload(), Err(MetadataStoreError::CorruptSnapshot));
+            assert_eq!(service.get_workspace(access(), id).as_ref(), Some(&saved));
+            assert_eq!(
+                service.link_session(id, session(2)),
+                Err(MetadataStoreError::Backend(BackendError::RecoveryRequired))
+            );
+        }
+    }
+
+    backend.write_snapshot(&snapshot(ordered, ordered)).unwrap();
+    service.reload().unwrap();
+    let restored = service.get_workspace(access(), id).unwrap();
+    assert_eq!(restored.objects, ordered.map(ObjectId));
+    assert_eq!(restored.sessions, ordered.map(session));
+    assert_eq!(service.link_session(id, session(2)), Ok(false));
+    assert_eq!(service.remove_workspace_object(id, ObjectId(2)), Ok(true));
+}
+
+#[test]
 fn snapshot_version_checksum_truncation_and_unknown_version_fail_closed() {
     let mut state = StoreState::default();
     state
@@ -440,13 +523,69 @@ fn snapshot_version_checksum_truncation_and_unknown_version_fail_closed() {
 #[test]
 fn failed_snapshot_write_does_not_publish_in_memory_mutation() {
     let backend = MemoryBackend::default();
-    backend.fail_writes();
+    backend.set_fail_writes(true);
     let mut service = SearchService::open(backend, FixtureVisibility::default()).expect("open");
     assert_eq!(
         service.upsert_record(public_record(5, "not committed")),
         Err(MetadataStoreError::Backend(BackendError::Io))
     );
     assert_eq!(service.get_object(access(), ObjectId(5)), None);
+}
+
+#[test]
+fn failed_delete_preserves_links_and_membership_until_a_durable_retry() {
+    let mut backend = MemoryBackend::default();
+    let mut service = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    let record = public_record(1, "member");
+    let id = record.object_id;
+    let other = ObjectId(2);
+    service.upsert_record(record.clone()).unwrap();
+    service
+        .upsert_record(public_record(other.0, "peer"))
+        .unwrap();
+    service
+        .add_relation(Relation {
+            source: id,
+            target: other,
+            kind: RelationKind::References,
+            provenance: RelationProvenance::Application,
+        })
+        .unwrap();
+    let mut group = public_workspace(3, "group");
+    group.objects = vec![id, other];
+    service.upsert_workspace(group.clone()).unwrap();
+    let saved = backend.load_snapshot().unwrap();
+
+    backend.set_fail_writes(true);
+    assert_eq!(
+        service.remove_record(id, 100),
+        Err(MetadataStoreError::Backend(BackendError::Io))
+    );
+    assert!(!service.requires_reload());
+    assert_eq!(backend.load_snapshot().unwrap(), saved);
+    assert_eq!(service.get_object(access(), id), Some(record));
+    assert_eq!(
+        service.get_workspace(access(), group.workspace_id).as_ref(),
+        Some(&group)
+    );
+    assert_eq!(
+        service.related_objects(access(), id, RelationDirection::Outgoing, 1, 10),
+        Ok(vec![other])
+    );
+
+    backend.set_fail_writes(false);
+    assert_eq!(service.remove_record(id, 200), Ok(true));
+    let persisted = codec::decode(&backend.load_snapshot().unwrap().unwrap()).unwrap();
+    assert_eq!(persisted.records[&id].tombstoned_at, Some(200));
+    assert!(persisted.relations.is_empty());
+    assert_eq!(persisted.workspaces[&group.workspace_id].objects, [other]);
+    let reopened = SearchService::open(backend, FixtureVisibility::default()).unwrap();
+    assert_eq!(reopened.get_object(access(), id), None);
+    group.objects = vec![other];
+    assert_eq!(
+        reopened.get_workspace(access(), group.workspace_id),
+        Some(group)
+    );
 }
 
 #[test]
@@ -517,6 +656,57 @@ fn relations_are_unique_queryable_removable_and_tombstone_cleaned() {
         service.related_objects(access(), ObjectId(2), RelationDirection::Either, 1, 10),
         Ok(Vec::new()),
         "reviving metadata does not silently restore deleted relations"
+    );
+}
+
+#[test]
+fn workspace_limits_apply_before_deduplication_and_preserve_saved_membership() {
+    use crate::model::{ModelError, MAX_WORKSPACE_OBJECTS, MAX_WORKSPACE_SESSIONS};
+
+    let backend = MemoryBackend::default();
+    let mut search = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    search.upsert_record(public_record(1, "Member")).unwrap();
+    let session = WorkspaceSession {
+        app_id: AppId(7),
+        session_id: AppSessionId(70),
+    };
+    let mut saved = public_workspace(5, "Work");
+    saved.sessions.push(session);
+    saved.objects.push(ObjectId(1));
+
+    // Repeated IDs distinguish the input limits from the stored membership count.
+    let mut at_limit = saved.clone();
+    at_limit.sessions.resize(MAX_WORKSPACE_SESSIONS, session);
+    at_limit.objects.resize(MAX_WORKSPACE_OBJECTS, ObjectId(1));
+    assert_eq!(at_limit.validate(), Ok(()));
+    search.upsert_workspace(at_limit).unwrap();
+    assert_eq!(
+        search.get_workspace(access(), saved.workspace_id).as_ref(),
+        Some(&saved)
+    );
+
+    let mut too_many_sessions = public_workspace(5, "Rejected sessions");
+    too_many_sessions.sessions = vec![session; MAX_WORKSPACE_SESSIONS + 1];
+    let mut too_many_objects = public_workspace(5, "Rejected objects");
+    too_many_objects.objects = vec![ObjectId(1); MAX_WORKSPACE_OBJECTS + 1];
+    for (update, error) in [
+        (too_many_sessions, ModelError::TooManySessions),
+        (too_many_objects, ModelError::TooManyWorkspaceObjects),
+    ] {
+        assert_eq!(update.validate(), Err(error));
+        assert_eq!(
+            search.upsert_workspace(update),
+            Err(MetadataStoreError::InvalidRecord(error))
+        );
+        assert_eq!(
+            search.get_workspace(access(), saved.workspace_id).as_ref(),
+            Some(&saved)
+        );
+    }
+    let reopened = SearchService::open(backend, FixtureVisibility::default()).unwrap();
+    assert_eq!(
+        reopened.get_workspace(access(), saved.workspace_id),
+        Some(saved)
     );
 }
 
@@ -941,6 +1131,55 @@ fn workspace_title_search_grouping_and_modified_order_are_deterministic() {
         [WorkspaceId(3), WorkspaceId(9)]
     );
     assert_eq!(groups.workspace_groups[0].object_ids, [ObjectId(6)]);
+}
+
+#[test]
+fn title_sort_projects_visible_limited_results_into_workspace_groups() {
+    let mut service = service();
+    for (id, title) in [(1, "zulu"), (2, "bravo"), (3, "BRAVO"), (4, "alpha")] {
+        service.upsert_record(public_record(id, title)).unwrap();
+    }
+    let mut hidden = public_record(5, "aardvark");
+    hidden.visibility = VisibilityScope::Private;
+    service.upsert_record(hidden).unwrap();
+
+    let mut all = public_workspace(20, "archive");
+    all.objects = (1..=5).map(ObjectId).collect();
+    service.upsert_workspace(all).unwrap();
+    let mut subset = public_workspace(30, "ARCHIVE");
+    subset.objects = vec![ObjectId(1), ObjectId(2), ObjectId(4), ObjectId(5)];
+    service.upsert_workspace(subset).unwrap();
+    let mut excluded = public_workspace(10, "Zulu");
+    excluded.objects = vec![ObjectId(1), ObjectId(5)];
+    service.upsert_workspace(excluded).unwrap();
+
+    let response = service
+        .search(
+            access(),
+            &SearchQuery {
+                sort: SearchSort::TitleAscending,
+                limit: 3,
+                ..SearchQuery::default()
+            },
+        )
+        .unwrap();
+    // The private entry must not consume a slot. Equal folded titles use ID order.
+    let expected = [ObjectId(4), ObjectId(2), ObjectId(3)];
+    assert_eq!(result_ids(&response), expected);
+    assert_eq!(
+        response
+            .workspaces
+            .iter()
+            .map(|hit| hit.workspace_id)
+            .collect::<Vec<_>>(),
+        [WorkspaceId(20), WorkspaceId(30), WorkspaceId(10)]
+    );
+    // Workspace 10 matches as a title, but neither of its members made the cut.
+    assert_eq!(response.workspace_groups.len(), 2);
+    assert_eq!(response.workspace_groups[0].workspace_id, WorkspaceId(20));
+    assert_eq!(response.workspace_groups[0].object_ids, expected);
+    assert_eq!(response.workspace_groups[1].workspace_id, WorkspaceId(30));
+    assert_eq!(response.workspace_groups[1].object_ids, expected[..2]);
 }
 
 #[test]

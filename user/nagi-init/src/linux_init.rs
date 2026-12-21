@@ -13021,11 +13021,12 @@ mod process_lifecycle_tests {
             42,
             exact_reap_signal.clone(),
         );
+        let prior_try_wait_calls = table.os.try_wait_calls.len();
         let wrong_owner = linux_x86_64_process::SealedC3ApplicationProcessIdentity::for_test(
             owner.process_id(),
             owner.process_generation().checked_add(1).unwrap(),
             *owner.launch_record(),
-            exact_reap_signal,
+            exact_reap_signal.clone(),
         );
         assert_eq!(
             table.reap_application_surface_for_release_with_pending_clear(
@@ -13035,6 +13036,24 @@ mod process_lifecycle_tests {
             ),
             Err(BackendError::Revoked)
         );
+        let wrong_record = linux_x86_64_process::SealedC3ApplicationProcessIdentity::for_test(
+            owner.process_id(),
+            owner.process_generation(),
+            99,
+            exact_reap_signal,
+        );
+        assert_eq!(
+            table.reap_application_surface_for_release_with_pending_clear(
+                &wrong_record,
+                |_, _| panic!("mismatched record must not be revoked"),
+                || panic!("mismatched record must not trigger display work"),
+            ),
+            Err(BackendError::Revoked)
+        );
+        assert!(table.os.terminated.is_empty());
+        assert_eq!(table.os.try_wait_calls.len(), prior_try_wait_calls);
+        assert!(table.quarantine.is_empty());
+        assert!(owner.exact_reap_receipt().is_none());
         let mut revocations = 0;
         let receipt = table
             .reap_application_surface_for_release(&owner, |pid, record| {

@@ -202,6 +202,36 @@ fn insert_then_query_returns_hit_with_provenance() {
 }
 
 #[test]
+fn title_substrings_match_hiragana_katakana_and_fullwidth_alphanumerics() {
+    let mut fx = Fixture::new();
+    // Each miss skips a character inside the same title.
+    let cases = [
+        (10, "夏のひまわり畑", "まわ", "まり"),
+        (20, "旅のアルバム整理", "ルバ", "ルム"),
+        (30, "機材ＡＢＣ１２３一覧", "ｂｃ１２", "ｂｃ１３"),
+    ];
+    for (id, title, _, _) in cases {
+        fx.core.upsert(FILES, rev(1), record(id, title)).unwrap();
+    }
+
+    for (id, _, needle, miss) in cases {
+        let response = search(&fx.core, text(needle));
+        assert_eq!(ids(&response), [id], "query {needle}");
+        assert!(
+            response.objects[0]
+                .hit
+                .rationale
+                .contains(&SearchMatch::TitleSubstring),
+            "query {needle}"
+        );
+        assert!(
+            search(&fx.core, text(miss)).objects.is_empty(),
+            "query {miss}"
+        );
+    }
+}
+
+#[test]
 fn identical_replay_is_idempotent_and_does_not_rewrite() {
     let mut fx = Fixture::new();
     fx.core.upsert(FILES, rev(3), record(10, "Plan")).unwrap();
@@ -504,6 +534,51 @@ fn multiple_providers_are_searched_and_scoped() {
         )
         .unwrap();
     assert!(conflicting.objects.is_empty());
+}
+
+#[test]
+fn provider_scope_trims_workspace_members_and_omits_empty_groups() {
+    use nagi_search_core::{nagi_model::WorkspaceId, nagi_search::SearchService};
+
+    let mut fx = Fixture::new();
+    fx.core
+        .upsert(FILES, rev(1), record(10, "Trip map"))
+        .unwrap();
+    fx.core
+        .upsert(NOTES, rev(1), record(20, "Trip plan"))
+        .unwrap();
+
+    // Workspace membership is managed by the canonical metadata service.
+    let mut metadata = SearchService::open(fx.metadata.clone(), fx.policy.clone()).unwrap();
+    let mut shared = Workspace::new(WorkspaceId(1), "Trip");
+    shared.visibility = VisibilityScope::Public;
+    shared.objects = vec![ObjectId(10), ObjectId(20)];
+    metadata.upsert_workspace(shared).unwrap();
+    let mut notes_only = Workspace::new(WorkspaceId(2), "Trip journal");
+    notes_only.visibility = VisibilityScope::Public;
+    notes_only.objects = vec![ObjectId(20)];
+    metadata.upsert_workspace(notes_only).unwrap();
+
+    let core = fx.reopen().unwrap();
+    let all = search(&core, text("trip"));
+    assert_eq!(ids(&all), [10, 20]);
+    assert_eq!(all.workspaces.len(), 2);
+    assert_eq!(all.workspace_groups.len(), 2);
+    assert_eq!(
+        all.workspace_groups[0].object_ids,
+        [ObjectId(10), ObjectId(20)]
+    );
+    assert_eq!(all.workspace_groups[1].object_ids, [ObjectId(20)]);
+
+    let files = core
+        .search(caller(), &ScopedQuery::only(text("trip"), [FILES]))
+        .unwrap();
+    assert_eq!(ids(&files), [10]);
+    assert!(files.workspaces.is_empty());
+    assert_eq!(files.workspace_groups.len(), 1);
+    assert_eq!(files.workspace_groups[0].workspace_id, WorkspaceId(1));
+    assert_eq!(files.workspace_groups[0].object_ids, [ObjectId(10)]);
+    assert_eq!(search(&core, text("trip")), all);
 }
 
 #[test]
