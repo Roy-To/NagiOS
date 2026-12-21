@@ -756,6 +756,50 @@ mod tests {
     }
 
     #[test]
+    fn select_home_end_skip_disabled_edges_and_enter_confirms_active() {
+        use crate::interaction::KeyCode;
+
+        let mut select = SelectModel::new([false, true, true, false], Some(1));
+        assert_eq!(select.selected(), Some(1));
+
+        assert_eq!(
+            select.handle_key(KeyCode::Enter),
+            Some(SelectAction::Opened(Some(1)))
+        );
+
+        // Move to the last enabled edge first so Home must actually change the
+        // active option instead of trivially returning the current one.
+        assert_eq!(
+            select.handle_key(KeyCode::End),
+            Some(SelectAction::Focused(2))
+        );
+        assert_eq!(select.active(), Some(2));
+        assert_eq!(select.selected(), Some(1));
+
+        assert_eq!(
+            select.handle_key(KeyCode::Home),
+            Some(SelectAction::Focused(1))
+        );
+        assert_eq!(select.active(), Some(1));
+        assert_eq!(select.selected(), Some(1));
+
+        assert_eq!(
+            select.handle_key(KeyCode::End),
+            Some(SelectAction::Focused(2))
+        );
+        assert_eq!(select.active(), Some(2));
+        assert_eq!(select.selected(), Some(1));
+
+        assert_eq!(
+            select.handle_key(KeyCode::Enter),
+            Some(SelectAction::Selected(2))
+        );
+        assert!(!select.is_open());
+        assert_eq!(select.selected(), Some(2));
+        assert_eq!(select.active(), Some(2));
+    }
+
+    #[test]
     fn focus_manager_disabling_focus_reaches_both_enabled_endpoints() {
         let targets = [
             FocusTarget::new(10, true),
