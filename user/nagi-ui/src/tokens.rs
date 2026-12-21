@@ -628,4 +628,37 @@ mod tests {
         assert_eq!(focus_treatment().color, ColorRole::Focus);
         assert!(focus_treatment().width_px > 0);
     }
+
+    #[test]
+    fn control_size_and_density_tokens_cover_small_and_large() {
+        let small_compact = control_tokens(ControlSize::Small, Density::Compact);
+        assert_eq!(small_compact.min_height_px, 24);
+        assert_eq!(small_compact.inline_padding_px, 4);
+        assert_eq!(small_compact.icon_gap_px, 6);
+
+        let small_comfortable = control_tokens(ControlSize::Small, Density::Comfortable);
+        assert_eq!(small_comfortable.min_height_px, 32);
+        assert_eq!(small_comfortable.inline_padding_px, 8);
+        assert_eq!(small_comfortable.icon_gap_px, 8);
+
+        let large_compact = control_tokens(ControlSize::Large, Density::Compact);
+        assert_eq!(large_compact.min_height_px, 36);
+        assert_eq!(large_compact.inline_padding_px, 12);
+        assert_eq!(large_compact.icon_gap_px, 6);
+
+        let large_comfortable = control_tokens(ControlSize::Large, Density::Comfortable);
+        assert_eq!(large_comfortable.min_height_px, 44);
+        assert_eq!(large_comfortable.inline_padding_px, 16);
+        assert_eq!(large_comfortable.icon_gap_px, 8);
+
+        // The per-density icon gap does not change with the control size.
+        assert_eq!(
+            control_tokens(ControlSize::Small, Density::Compact).icon_gap_px,
+            control_tokens(ControlSize::Large, Density::Compact).icon_gap_px
+        );
+        assert_eq!(
+            control_tokens(ControlSize::Small, Density::Comfortable).icon_gap_px,
+            control_tokens(ControlSize::Large, Density::Comfortable).icon_gap_px
+        );
+    }
 }
