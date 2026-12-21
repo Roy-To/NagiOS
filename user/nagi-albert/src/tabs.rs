@@ -28,6 +28,7 @@ pub struct Tab {
     pub(crate) history_ids: Vec<HistoryEntryId>,
     pub(crate) history_cursor: Option<usize>,
     pub(crate) pending: Option<PendingNavigation>,
+    pub(crate) failed_navigation: Option<PendingKind>,
 }
 
 impl Tab {
@@ -38,6 +39,7 @@ impl Tab {
             history_ids: Vec::new(),
             history_cursor: None,
             pending: None,
+            failed_navigation: None,
         }
     }
 
@@ -81,6 +83,7 @@ impl Tab {
             history_ids,
             history_cursor,
             pending: None,
+            failed_navigation: None,
         }
     }
 }
