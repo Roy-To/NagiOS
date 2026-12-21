@@ -666,6 +666,22 @@ mod tests {
     }
 
     #[test]
+    fn accepts_reordered_named_placeholders_in_translation() {
+        let english =
+            Catalog::parse(&VALID.replace("Save {name}", "Save {file} to {destination}")).unwrap();
+        let japanese = Catalog::parse(
+            &VALID
+                .replace("en-US", "ja-JP")
+                .replace("Latn", "Jpan")
+                .replace("Save {name}", "{destination}に{file}を保存"),
+        )
+        .unwrap();
+        let catalogs = CatalogSet::new([english, japanese]).unwrap();
+
+        assert!(catalogs.validate_parity().is_empty());
+    }
+
+    #[test]
     fn validates_declared_package_namespaces() {
         let catalog = Catalog::parse(
             r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"app.files.rename":"Rename"}}"#,
