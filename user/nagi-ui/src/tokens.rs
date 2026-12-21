@@ -661,4 +661,22 @@ mod tests {
             control_tokens(ControlSize::Large, Density::Comfortable).icon_gap_px
         );
     }
+
+    #[test]
+    fn surface_elevation_tokens_cover_flat_raised_and_overlay() {
+        let flat = elevation_tokens(ElevationRole::Flat);
+        assert_eq!(flat.surface, ColorRole::Surface);
+        assert_eq!(flat.border, ColorRole::Border);
+        assert_eq!(flat.shadow_step, 0);
+
+        let raised = elevation_tokens(ElevationRole::Raised);
+        assert_eq!(raised.surface, ColorRole::SurfaceRaised);
+        assert_eq!(raised.border, ColorRole::Border);
+        assert_eq!(raised.shadow_step, 1);
+
+        let overlay = elevation_tokens(ElevationRole::Overlay);
+        assert_eq!(overlay.surface, ColorRole::SurfaceRaised);
+        assert_eq!(overlay.border, ColorRole::BorderStrong);
+        assert_eq!(overlay.shadow_step, 2);
+    }
 }
