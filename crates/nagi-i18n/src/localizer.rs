@@ -579,4 +579,67 @@ mod tests {
         assert_eq!(context.system_language.as_str(), "en-US");
         assert_eq!(context.region.as_str(), "ja-JP");
     }
+
+    #[test]
+    fn script_lookup_precedes_language_lookup_and_reports_the_selected_locale() {
+        let save = MessageId::new("common.save").unwrap();
+        let english = Catalog::parse(
+            r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"common.save":"en value","system.message_unavailable":"Unavailable"}}"#,
+        )
+        .unwrap();
+        let zh = Catalog::parse(
+            r#"{"schema_version":1,"locale":"zh","script":"Hani","direction":"ltr","font_fallback_scripts":["Hani"],"messages":{"common.save":"zh value"}}"#,
+        )
+        .unwrap();
+        let zh_hant = Catalog::parse(
+            r#"{"schema_version":1,"locale":"zh-Hant","script":"Hant","direction":"ltr","font_fallback_scripts":["Hant"],"messages":{"common.save":"zh-Hant value"}}"#,
+        )
+        .unwrap();
+
+        let script_sink = RecordingSink::default();
+        let with_script = Localizer::new(
+            CatalogSet::new([english.clone(), zh.clone(), zh_hant]).unwrap(),
+            LocaleContext::new(
+                LocaleId::parse("zh-Hant-TW").unwrap(),
+                LocaleId::parse("zh-Hant-TW").unwrap(),
+            ),
+            script_sink.clone(),
+        );
+        assert_eq!(
+            with_script.render(&save, &MessageArgs::new()).unwrap(),
+            "zh-Hant value"
+        );
+        {
+            let diagnostics = script_sink.0.lock().unwrap();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].kind, DiagnosticKind::FallbackUsed);
+            assert_eq!(
+                diagnostics[0].resolved_locale.as_ref().unwrap().as_str(),
+                "zh-Hant"
+            );
+        }
+
+        let language_sink = RecordingSink::default();
+        let without_script = Localizer::new(
+            CatalogSet::new([english, zh]).unwrap(),
+            LocaleContext::new(
+                LocaleId::parse("zh-Hant-TW").unwrap(),
+                LocaleId::parse("zh-Hant-TW").unwrap(),
+            ),
+            language_sink.clone(),
+        );
+        assert_eq!(
+            without_script.render(&save, &MessageArgs::new()).unwrap(),
+            "zh value"
+        );
+        {
+            let diagnostics = language_sink.0.lock().unwrap();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].kind, DiagnosticKind::FallbackUsed);
+            assert_eq!(
+                diagnostics[0].resolved_locale.as_ref().unwrap().as_str(),
+                "zh"
+            );
+        }
+    }
 }
