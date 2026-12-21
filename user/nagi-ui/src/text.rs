@@ -214,6 +214,24 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum FixtureError {
+        Missing,
+    }
+
+    struct TypedJapaneseResolver;
+
+    impl TextResolver for TypedJapaneseResolver {
+        type Error = FixtureError;
+
+        fn resolve(&self, key: MessageKey) -> Result<&str, Self::Error> {
+            match key.as_str() {
+                "settings.display.title" => Ok("画面とアクセシビリティの設定"),
+                _ => Err(FixtureError::Missing),
+            }
+        }
+    }
+
     struct LocaleWidthLayout;
 
     impl TextLayoutAdapter for LocaleWidthLayout {
@@ -287,6 +305,20 @@ mod tests {
         .unwrap();
         assert_eq!(metrics.line_count, 3);
         assert!(!metrics.truncated);
+    }
+
+    #[test]
+    fn resolve_text_preserves_key_and_value_and_propagates_typed_errors() {
+        let key = MessageKey::new("settings.display.title");
+        let resolved = resolve_text(&TypedJapaneseResolver, key).unwrap();
+        assert_eq!(resolved.key, key);
+        assert_eq!(resolved.value, "画面とアクセシビリティの設定");
+
+        let missing = MessageKey::new("settings.display.brightness");
+        assert_eq!(
+            resolve_text(&TypedJapaneseResolver, missing).unwrap_err(),
+            FixtureError::Missing
+        );
     }
 
     #[test]
