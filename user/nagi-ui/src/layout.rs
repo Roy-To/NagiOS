@@ -450,6 +450,15 @@ mod tests {
     }
 
     #[test]
+    fn progress_percent_handles_u32_max_bounds_without_overflow() {
+        let full = ProgressState::determinate(u32::MAX, u32::MAX).unwrap();
+        assert_eq!(progress_percent(full), Some(100));
+
+        let half = ProgressState::determinate((u32::MAX - 1) / 2, u32::MAX - 1).unwrap();
+        assert_eq!(progress_percent(half), Some(50));
+    }
+
+    #[test]
     fn application_shell_requires_title_and_content_and_names_optional_regions() {
         let mut shell = ApplicationShellSpec::new(
             MessageKey::new("files.title"),
