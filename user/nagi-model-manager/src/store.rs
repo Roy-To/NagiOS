@@ -303,6 +303,29 @@ mod tests {
         record.transition(InstallState::Installed).unwrap();
         assert_eq!(record.installed_version(), Some("4.2.1"));
 
+        let reject_update = |record: &mut ModelStoreRecord, version: &str| {
+            let before = record.clone();
+            assert_eq!(
+                record.publish_update(version),
+                Err(StoreError::InvalidTransition)
+            );
+            assert_eq!(*record, before);
+        };
+        // The manifest still names 4.2 after the first update.
+        reject_update(&mut record, "4.2.1");
+        reject_update(&mut record, "   ");
+        record.publish_update("4.2.2").unwrap();
+        reject_update(&mut record, "4.2.3");
+        record.request_install().unwrap();
+        record.transition(InstallState::Installing).unwrap();
+        record.transition(InstallState::Verifying).unwrap();
+        reject_update(&mut record, "4.2.3");
+        assert_eq!(record.installed_version(), Some("4.2.1"));
+        assert_eq!(record.update_version(), Some("4.2.2"));
+        record.transition(InstallState::Installed).unwrap();
+        assert_eq!(record.installed_version(), Some("4.2.2"));
+        assert_eq!(record.update_version(), None);
+
         record.set_removal_constraint(RemovalEligibility::InUse);
         assert_eq!(record.request_remove(), Err(StoreError::InUse));
         record.set_removal_constraint(RemovalEligibility::SystemRequired);
@@ -325,6 +348,41 @@ mod tests {
             Err(StoreError::InvalidTransition)
         );
         assert_eq!(record.state(), InstallState::NotInstalled);
+    }
+
+    #[test]
+    fn failed_first_install_can_reset_and_retry_without_losing_acknowledged_terms() {
+        use InstallState::*;
+
+        let model = manifest(include_str!("../tests/fixtures/gemma-3-1b.json"));
+        let mut initial = ModelStoreRecord::discovered(model).unwrap();
+        assert!(!initial.license_acknowledged());
+        acknowledge_required_terms(&mut initial);
+
+        // Fail independently at each stage before a first version is installed.
+        let mut progress = initial.clone();
+        for stage in [InstallRequested, Installing, Verifying] {
+            progress.transition(stage).unwrap();
+            let mut record = progress.clone();
+            record.transition(Failed).unwrap();
+            assert_eq!(record.state(), Failed);
+            assert_eq!(record.installed_version(), None);
+            assert_eq!(record.request_remove(), Err(StoreError::NotInstalled));
+            assert_eq!(
+                record.transition(Installed),
+                Err(StoreError::InvalidTransition)
+            );
+            assert_eq!(record.state(), Failed);
+
+            record.transition(NotInstalled).unwrap();
+            assert_eq!(record, initial, "reset after {stage:?}");
+            record.request_install().unwrap();
+            record.transition(Installing).unwrap();
+            record.transition(Verifying).unwrap();
+            record.transition(Installed).unwrap();
+            assert_eq!(record.installed_version(), Some("3"));
+            assert_eq!(record.update_version(), None);
+        }
     }
 
     #[test]
