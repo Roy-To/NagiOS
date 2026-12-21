@@ -843,6 +843,53 @@ mod tests {
     }
 
     #[test]
+    fn background_navigation_completes_without_disturbing_foreground_address_editing() {
+        let mut browser = BrowserState::new();
+        let first = browser.active_tab_id().unwrap();
+
+        let first_visit = browser.navigate(first, "one.example").unwrap();
+        complete(&mut browser, first_visit, "One", 1);
+
+        let second = browser.new_tab().unwrap();
+        let second_visit = browser.navigate(second, "two.example").unwrap();
+        complete(&mut browser, second_visit, "Two", 2);
+
+        // Start the background tab's second navigation, then switch to
+        // address editing in the foreground tab before it completes.
+        let background = browser.navigate(first, "three.example").unwrap();
+        browser.address_bar_mut().focus();
+        browser
+            .address_bar_mut()
+            .set_text("typing.example/path")
+            .unwrap();
+
+        assert_eq!(
+            browser
+                .complete_navigation(first, background.id, "Three", 3)
+                .unwrap(),
+            NavigationEventResult::Applied
+        );
+
+        // The foreground tab, its in-progress edit, and its history cursor are
+        // all preserved while the background navigation completes.
+        assert_eq!(browser.active_tab_id(), Some(second));
+        assert!(browser.address_bar().is_focused());
+        assert_eq!(browser.address_bar().text(), "typing.example/path");
+        assert_eq!(browser.tab(second).unwrap().history_cursor, Some(0));
+        assert_eq!(browser.tab(second).unwrap().history_ids.len(), 1);
+        assert!(!browser.can_go_back(second));
+
+        // Returning to the background tab shows its completed URL, and back
+        // points at that tab's previous entry.
+        browser.select_tab(first).unwrap();
+        assert_eq!(browser.address_bar().text(), "https://three.example/");
+        assert!(browser.can_go_back(first));
+        let back = browser.go_back(first).unwrap();
+        assert_eq!(back.reason, NavigationReason::Back);
+        assert_eq!(back.url, "https://one.example/");
+    }
+
+    #[test]
     fn address_bar_submission_moves_focus_to_the_page() {
         let mut browser = BrowserState::new();
         browser.address_bar_mut().focus();
