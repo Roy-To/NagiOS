@@ -635,4 +635,46 @@ mod tests {
         assert_eq!(select.selected(), None);
         assert!(!select.set_enabled(9, true));
     }
+
+    #[test]
+    fn select_tab_dismissal_and_active_invalidation_preserve_confirmed_value() {
+        use crate::interaction::KeyCode;
+
+        let mut select = SelectModel::new([true, true, true], Some(0));
+        assert_eq!(select.selected(), Some(0));
+
+        assert_eq!(
+            select.handle_key(KeyCode::Enter),
+            Some(SelectAction::Opened(Some(0)))
+        );
+        assert_eq!(
+            select.handle_key(KeyCode::ArrowDown),
+            Some(SelectAction::Focused(1))
+        );
+        assert_eq!(
+            select.handle_key(KeyCode::Tab),
+            Some(SelectAction::Dismissed)
+        );
+        assert!(!select.is_open());
+        assert_eq!(select.selected(), Some(0));
+        assert_eq!(select.active(), Some(0));
+
+        assert_eq!(
+            select.handle_key(KeyCode::Enter),
+            Some(SelectAction::Opened(Some(0)))
+        );
+        assert_eq!(
+            select.handle_key(KeyCode::ArrowDown),
+            Some(SelectAction::Focused(1))
+        );
+        assert!(select.set_enabled(1, false));
+        assert_eq!(select.active(), Some(0));
+        assert_eq!(
+            select.handle_key(KeyCode::Tab),
+            Some(SelectAction::Dismissed)
+        );
+        assert!(!select.is_open());
+        assert_eq!(select.selected(), Some(0));
+        assert_eq!(select.active(), Some(0));
+    }
 }
