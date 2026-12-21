@@ -708,4 +708,25 @@ mod tests {
         assert_eq!(larger.weight, FontWeight::Medium);
         assert_eq!(larger.family, FontFamily::System);
     }
+
+    #[test]
+    fn color_pixel_packing_is_little_endian_rgba_and_rgb_defaults_alpha() {
+        let packed = Color {
+            red: 0x11,
+            green: 0x22,
+            blue: 0x33,
+            alpha: 0x44,
+        };
+        assert_eq!(packed.to_pixel(), 0x4433_2211);
+        assert_eq!(packed.to_pixel().to_le_bytes(), [0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(
+            Color::rgb(0x11, 0x22, 0x33),
+            Color {
+                red: 0x11,
+                green: 0x22,
+                blue: 0x33,
+                alpha: u8::MAX,
+            }
+        );
+    }
 }
