@@ -296,4 +296,16 @@ mod tests {
         dedup.dedup();
         assert_eq!(dedup.len(), tags.len());
     }
+
+    #[test]
+    fn normalizes_variant_case_and_rejects_case_insensitive_duplicates() {
+        let normalized = LocaleId::parse("sl-ROZAJ-biske").unwrap();
+        assert_eq!(normalized.as_str(), "sl-rozaj-biske");
+
+        let error = LocaleId::parse("sl-ROZAJ-rozaj").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid locale `sl-ROZAJ-rozaj`: duplicate variant subtag"
+        );
+    }
 }
