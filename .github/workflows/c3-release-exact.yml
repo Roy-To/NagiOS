@@ -1,0 +1,62 @@
+name: C3 fixed release exact
+
+on:
+  push:
+    branches:
+      - codex/v02-c3-exact-receipt-20261221
+    paths:
+      - .github/workflows/c3-release-exact.yml
+
+permissions:
+  contents: read
+
+jobs:
+  exact:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      CANDIDATE_SHA: a0d5f067ad0efcbe04677306c6cecff8b8a8fb1c
+      CARGO_BUILD_JOBS: '2'
+      RUSTFLAGS: --cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: a0d5f067ad0efcbe04677306c6cecff8b8a8fb1c
+          persist-credentials: false
+      - name: Verify source and install pinned Rust
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup toolchain install nightly-2025-08-01 --profile minimal
+      - name: Run the C3 release selector
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/c3-release-target"
+          selector=linux_init::process_lifecycle_tests::release_surface_reap_waits_for_the_exact_quarantined_record
+          receipt="$RUNNER_TEMP/c3-release-receipt"
+          mkdir -p "$receipt"
+          cargo +nightly-2025-08-01 fetch --manifest-path user/nagi-init/Cargo.toml \
+            --locked --target x86_64-unknown-linux-gnu
+          cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --offline --release --target x86_64-unknown-linux-gnu --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session \
+            --bin nagi-init -- --exact "$selector" --color never 2>&1 | tee "$receipt/test.log"
+          test "$(grep -Fxc 'running 1 test' "$receipt/test.log")" -eq 1
+          test "$(grep -Fxc "test $selector ... ok" "$receipt/test.log")" -eq 1
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$receipt/test.log"
+          {
+            printf 'candidate=%s\nworkflow=%s\nrun_id=%s\nrun_attempt=%s\n' \
+              "$CANDIDATE_SHA" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf 'target=x86_64-unknown-linux-gnu\nprofile=release\nselector=%s\n' "$selector"
+            rustc +nightly-2025-08-01 --version --verbose
+          } > "$receipt/result.txt"
+          cd "$receipt"
+          sha256sum test.log result.txt > SHA256SUMS
+      - name: Upload the fixed-head receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: c3-release-exact-${{ env.CANDIDATE_SHA }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/c3-release-receipt/
+          retention-days: 7
+          if-no-files-found: error
