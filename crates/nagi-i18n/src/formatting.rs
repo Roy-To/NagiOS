@@ -401,6 +401,22 @@ mod tests {
     }
 
     #[test]
+    fn validates_gregorian_century_leap_year_boundaries() {
+        assert_eq!(
+            Date::new(1900, 2, 29).unwrap_err(),
+            FormatError::InvalidDate
+        );
+        assert_eq!(
+            Date::new(2100, 2, 29).unwrap_err(),
+            FormatError::InvalidDate
+        );
+
+        let leap_day = Date::new(2000, 2, 29).unwrap();
+        assert_eq!(formatter("en-US").format_date(leap_day), "2/29/2000");
+        assert_eq!(formatter("ja-JP").format_date(leap_day), "2000年2月29日");
+    }
+
+    #[test]
     fn uses_region_independently_of_system_language_without_process_locale() {
         let english_ui_japanese_region = formatter("ja-JP");
         assert_eq!(
