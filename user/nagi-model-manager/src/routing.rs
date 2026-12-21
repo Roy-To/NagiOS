@@ -960,4 +960,168 @@ mod tests {
             ModelRouteResolution::Fallback(SafeRouteFallback::DeterministicOrManual)
         );
     }
+
+    fn budget_with(cpu_cores: u8, gpu_available: bool) -> ResourceBudget {
+        ResourceBudget {
+            available_ram_bytes: 8 * 1024 * 1024 * 1024,
+            available_storage_bytes: 32 * 1024 * 1024 * 1024,
+            cpu_cores,
+            gpu_available,
+        }
+    }
+
+    fn gpu_required_registry(
+        minimum_cpu_cores: u8,
+        minimum_ram_bytes: u64,
+    ) -> (ModelRegistry, ModelId, ProviderId) {
+        let mut registry = ModelRegistry::new();
+        let mut manifest = ModelManifest::parse_json(
+            include_str!("../tests/fixtures/granite-4.2-3b.json").as_bytes(),
+        )
+        .unwrap();
+        let model_id = model_id("test.gpu-required-model");
+        let provider_id = ProviderId::new("test_gpu_provider").unwrap();
+        manifest.model_id = model_id.clone();
+        manifest.display_name = "Test GPU-required model".to_string();
+        manifest.provider.provider_id = provider_id.clone();
+        manifest.provider.display_name = "Test GPU Provider".to_string();
+        manifest.provider.family = "test-gpu".to_string();
+        manifest.resources.minimum_ram_bytes = minimum_ram_bytes;
+        manifest.resources.minimum_cpu_cores = minimum_cpu_cores;
+        manifest.resources.gpu_required = true;
+        manifest.artifact.size_bytes = Some(1);
+        manifest.artifact.integrity = Some(IntegrityMetadata {
+            algorithm: "sha256".to_string(),
+            digest: "c".repeat(64),
+        });
+        registry
+            .discover(
+                manifest,
+                &PresentArtifact,
+                &[backend()],
+                budget_with(4, true),
+                "x86_64",
+            )
+            .unwrap();
+        (registry, model_id, provider_id)
+    }
+
+    fn generative_request<'a>(
+        capability: &'a CapabilityId,
+        standard: &'a RoleId,
+        resources: ResourceBudget,
+    ) -> SelectionRequest<'a> {
+        SelectionRequest {
+            capability,
+            role: Some(standard),
+            minimum_context_tokens: 1024,
+            resources,
+            target_architecture: "x86_64",
+            offline_only: true,
+            preferred_model_id: None,
+            role_default_model_id: None,
+        }
+    }
+
+    #[test]
+    fn local_cpu_and_gpu_boundaries_are_exact_when_no_alternative_exists() {
+        let (registry, model_id, provider_id) = gpu_required_registry(4, 3 * 1024 * 1024 * 1024);
+        let mut providers = ProviderAvailabilityRegistry::new();
+        providers.set(provider_id.clone(), ProviderHealth::Available);
+        let capability = CapabilityId::new("text.generate").unwrap();
+        let standard = RoleId::new("standard").unwrap();
+
+        let route = ModelRouteRequest {
+            route: RouteKind::Generative,
+            selection: generative_request(&capability, &standard, budget_with(4, true)),
+            provider_availability: &providers,
+            manual_override: None,
+            generative_fallback: None,
+        };
+        let ModelRouteResolution::Selected(plan) = registry.route(&route).unwrap() else {
+            panic!("an exact CPU/GPU match should be selected");
+        };
+        assert_eq!(plan.selected.model_id, model_id);
+        assert_eq!(plan.selected.provider_id, provider_id);
+        assert_eq!(plan.selected_path, SelectedRoutePath::Generative);
+
+        let one_core_short = ModelRouteRequest {
+            route: RouteKind::Generative,
+            selection: generative_request(&capability, &standard, budget_with(3, true)),
+            provider_availability: &providers,
+            manual_override: None,
+            generative_fallback: None,
+        };
+        assert_eq!(
+            registry.route(&one_core_short).unwrap(),
+            ModelRouteResolution::Fallback(SafeRouteFallback::DeterministicOrManual)
+        );
+
+        let gpu_missing = ModelRouteRequest {
+            route: RouteKind::Generative,
+            selection: generative_request(&capability, &standard, budget_with(4, false)),
+            provider_availability: &providers,
+            manual_override: None,
+            generative_fallback: None,
+        };
+        assert_eq!(
+            registry.route(&gpu_missing).unwrap(),
+            ModelRouteResolution::Fallback(SafeRouteFallback::DeterministicOrManual)
+        );
+
+        let mut exact_ram_selection =
+            generative_request(&capability, &standard, budget_with(4, true));
+        exact_ram_selection.resources.available_ram_bytes = 3 * 1024 * 1024 * 1024;
+        let exact_ram = ModelRouteRequest {
+            route: RouteKind::Generative,
+            selection: exact_ram_selection,
+            provider_availability: &providers,
+            manual_override: None,
+            generative_fallback: None,
+        };
+        let ModelRouteResolution::Selected(plan) = registry.route(&exact_ram).unwrap() else {
+            panic!("the exact RAM boundary should remain selectable");
+        };
+        assert_eq!(plan.selected.model_id, model_id);
+
+        let mut below_ram_selection =
+            generative_request(&capability, &standard, budget_with(4, true));
+        below_ram_selection.resources.available_ram_bytes = 3 * 1024 * 1024 * 1024 - 1;
+        let below_ram = ModelRouteRequest {
+            route: RouteKind::Generative,
+            selection: below_ram_selection,
+            provider_availability: &providers,
+            manual_override: None,
+            generative_fallback: None,
+        };
+        assert_eq!(
+            registry.route(&below_ram).unwrap(),
+            ModelRouteResolution::Fallback(SafeRouteFallback::DeterministicOrManual)
+        );
+    }
+
+    #[test]
+    fn manual_pin_rejects_cpu_or_gpu_resource_budget_failure_without_substitution() {
+        let (registry, model_id, provider_id) = gpu_required_registry(4, 1024 * 1024 * 1024);
+        let mut providers = ProviderAvailabilityRegistry::new();
+        providers.set(provider_id, ProviderHealth::Available);
+        let capability = CapabilityId::new("text.generate").unwrap();
+        let standard = RoleId::new("standard").unwrap();
+
+        for resources in [budget_with(3, true), budget_with(4, false)] {
+            let route = ModelRouteRequest {
+                route: RouteKind::Generative,
+                selection: generative_request(&capability, &standard, resources),
+                provider_availability: &providers,
+                manual_override: Some(&model_id),
+                generative_fallback: None,
+            };
+            assert_eq!(
+                registry.route(&route),
+                Err(RoutingError::ManualOverrideUnavailable(
+                    ManualOverrideFailure::ResourceBudget
+                ))
+            );
+        }
+    }
 }
