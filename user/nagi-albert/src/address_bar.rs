@@ -20,6 +20,7 @@ pub struct AddressBar {
     entry: TextEntry,
     focused: bool,
     invalid: bool,
+    edited: bool,
 }
 
 impl AddressBar {
@@ -28,6 +29,7 @@ impl AddressBar {
             entry: TextEntry::default(),
             focused: false,
             invalid: false,
+            edited: false,
         }
     }
 
@@ -41,6 +43,10 @@ impl AddressBar {
 
     pub fn is_focused(&self) -> bool {
         self.focused
+    }
+
+    pub fn is_being_edited(&self) -> bool {
+        self.focused && self.edited
     }
 
     pub fn is_invalid(&self) -> bool {
@@ -60,22 +66,38 @@ impl AddressBar {
     pub fn blur(&mut self) {
         self.focused = false;
         self.invalid = false;
+        self.edited = false;
     }
 
     pub fn set_text(&mut self, text: impl Into<String>) -> Result<(), AddressError> {
         self.entry.set_text(text).map_err(AddressError::Text)?;
+        self.edited = true;
+        self.invalid = false;
+        Ok(())
+    }
+
+    pub(crate) fn set_committed_text(
+        &mut self,
+        text: impl Into<String>,
+    ) -> Result<(), AddressError> {
+        self.entry.set_text(text).map_err(AddressError::Text)?;
+        self.edited = false;
         self.invalid = false;
         Ok(())
     }
 
     pub fn insert_text(&mut self, text: &str) -> Result<(), AddressError> {
         self.entry.insert(text).map_err(AddressError::Text)?;
+        self.edited = true;
         self.invalid = false;
         Ok(())
     }
 
     pub fn delete_backward(&mut self) -> Result<bool, AddressError> {
         let changed = self.entry.delete_backward().map_err(AddressError::Text)?;
+        if changed {
+            self.edited = true;
+        }
         self.invalid = false;
         Ok(changed)
     }
@@ -87,13 +109,17 @@ impl AddressBar {
     ) -> Result<(), AddressError> {
         self.entry
             .update_composition(text, selection)
-            .map_err(AddressError::Text)
+            .map_err(AddressError::Text)?;
+        self.edited = true;
+        Ok(())
     }
 
     pub fn commit_composition(&mut self, text: &str) -> Result<(), AddressError> {
         self.entry
             .commit_composition(text)
-            .map_err(AddressError::Text)
+            .map_err(AddressError::Text)?;
+        self.edited = true;
+        Ok(())
     }
 
     pub fn cancel_composition(&mut self) -> Result<(), AddressError> {
