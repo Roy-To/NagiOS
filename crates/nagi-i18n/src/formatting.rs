@@ -556,4 +556,47 @@ mod tests {
             "￥1,235"
         );
     }
+
+    #[test]
+    fn formats_fixed_fraction_digits_from_public_fields_and_rejects_invalid_limits() {
+        let english = formatter("en-US");
+        let japanese = formatter("ja-JP");
+
+        // A caller may assemble NumberOptions from its public fields and pass
+        // the value straight to format_decimal without going through new().
+        let six_fraction_digits = NumberOptions {
+            minimum_fraction_digits: 6,
+            maximum_fraction_digits: 6,
+        };
+        assert_eq!(
+            english.format_decimal(1.25, six_fraction_digits).unwrap(),
+            "1.250000"
+        );
+        assert_eq!(
+            japanese.format_decimal(1.25, six_fraction_digits).unwrap(),
+            "1.250000"
+        );
+
+        // Limits above the supported six digits, and min > max, must both be
+        // rejected even when the struct is assembled directly.
+        let seven_fraction_digits = NumberOptions {
+            minimum_fraction_digits: 0,
+            maximum_fraction_digits: 7,
+        };
+        assert_eq!(
+            english
+                .format_decimal(1.25, seven_fraction_digits)
+                .unwrap_err(),
+            FormatError::InvalidNumberOptions
+        );
+
+        let inverted_limits = NumberOptions {
+            minimum_fraction_digits: 3,
+            maximum_fraction_digits: 2,
+        };
+        assert_eq!(
+            japanese.format_decimal(1.25, inverted_limits).unwrap_err(),
+            FormatError::InvalidNumberOptions
+        );
+    }
 }
