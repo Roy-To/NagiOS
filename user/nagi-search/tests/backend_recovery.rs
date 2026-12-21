@@ -355,6 +355,52 @@ fn semantic_store_and_direct_backend_block_uncertain_commits() {
 }
 
 #[test]
+fn power_loss_after_uncertain_commit_recovers_only_the_last_durable_generation() {
+    fn restart(files: &Files) -> GuestSnapshotBackend<Files> {
+        // Discard volatile writes without giving the old backend a recovery flush.
+        let mut disk = files.0.lock().unwrap();
+        disk.visible = disk.durable;
+        GuestSnapshotBackend::new(files.clone())
+    }
+
+    let second = vec![2; GUEST_FILE_BYTES + 1];
+    let third = vec![3; 2 * GUEST_FILE_BYTES + 1];
+    for (fault, expected) in [
+        (Fault::ManifestAfter, &second),
+        (Fault::FlushBefore(2), &second),
+        (Fault::FlushAfter(2), &third),
+    ] {
+        let files = Files::new();
+        let mut backend = GuestSnapshotBackend::new(files.clone());
+        backend.write_snapshot(b"first").unwrap();
+        backend.write_snapshot(&second).unwrap();
+        files.arm(fault);
+        assert_eq!(
+            backend.write_snapshot(&third),
+            Err(BackendError::RecoveryRequired),
+            "{fault:?}"
+        );
+        drop(backend);
+
+        let mut recovered = restart(&files);
+        let effects = files.effects();
+        assert_eq!(
+            recovered.load_snapshot().unwrap().as_ref(),
+            Some(expected),
+            "{fault:?}"
+        );
+        assert_eq!(files.effects(), effects);
+        recovered.write_snapshot(b"after restart").unwrap();
+        drop(recovered);
+        assert_eq!(
+            restart(&files).load_snapshot().unwrap(),
+            Some(b"after restart".to_vec()),
+            "{fault:?}"
+        );
+    }
+}
+
+#[test]
 fn pre_manifest_flush_failure_is_retryable_without_publication() {
     let files = Files::new();
     let mut service =
@@ -776,6 +822,39 @@ fn host_size_bound_and_io_errors_remain_distinct() {
     let mut backend = nagi_search::host::HostFileBackend::new(&directory);
     assert_eq!(backend.load_snapshot(), Err(BackendError::Io));
     std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn corrupt_slots_without_a_valid_generation_cannot_be_reinitialized_by_a_write() {
+    // An empty store and one with a surviving generation are both writable.
+    for kind in ["missing", "corrupt-manifest"] {
+        let files = prepared(kind);
+        let mut backend = GuestSnapshotBackend::new(files.clone());
+        backend.write_snapshot(b"candidate").unwrap();
+        let mut reopened = GuestSnapshotBackend::new(files);
+        assert_eq!(
+            reopened.load_snapshot().unwrap(),
+            Some(b"candidate".to_vec())
+        );
+    }
+
+    for missing in [None, Some(0), Some(1)] {
+        let files = prepared("both-corrupt");
+        if let Some(slot) = missing {
+            let mut disk = files.0.lock().unwrap();
+            disk.visible[slot] = [None; 5];
+            disk.durable = disk.visible;
+        }
+        let saved = files.image();
+        let mut backend = GuestSnapshotBackend::new(files.clone());
+        assert_eq!(
+            backend.write_snapshot(b"candidate"),
+            Err(BackendError::Io),
+            "missing slot {missing:?}"
+        );
+        assert_eq!(files.effects(), (0, 0, 0));
+        assert_eq!(files.image(), saved);
+    }
 }
 
 #[test]

@@ -27,16 +27,27 @@ activation or 0.1 acceptance.
 ## Host session
 
 Run `cargo test --locked --features host-session` in this directory on a Unix
-host with libxkbcommon and XKB data for the US layout. If needed, set
-`XKB_CONFIG_ROOT` to the XKB data directory.
+host with libxkbcommon and XKB data for the US layout and its Dvorak variant.
+The keymap test switches between `us` and `us(dvorak)` on the synthetic seat.
+If needed, set `XKB_CONFIG_ROOT` to the XKB data directory.
 
-The tests connect a synthetic Wayland client to Smithay over a private socket
-pair. They cover xdg-shell configure acknowledgements, resizing, independent
+The tests connect each synthetic Wayland client to Smithay over a private
+socket pair. They cover xdg-shell configure acknowledgements, resizing, independent
 toplevels, keyboard focus changes, pointer motion and output scale updates.
 SHM checks cover the owner-bound pixel copy, duplicate hook rejection, buffer
 identity on replacement and release on detach or surface destruction.
 
-### Clipboard scope
+### Compositor-provided clipboard text
+
+The `clipboard::compositor` test first asks the client to send its UTF-8
+selection to the compositor. On the same synthetic seat the compositor then
+offers different text, cancelling the original source once. The client reads
+the new offer through `SelectionHandler::send_selection` and receives an empty
+selection when the compositor clears it. The compositor reads from a private
+socket and serves both a socket and an anonymous pipe after a cancelled paste.
+The test uses fixed text and never accesses the system clipboard.
+
+### Client-provided clipboard text
 
 The [clipboard design note](../../docs/architecture/wayland-clipboard-host-prototype.md)
 describes the seat, selection and offer lifetimes. The tests check UTF-8 text
@@ -45,5 +56,10 @@ check that a client with only pointer focus cannot overwrite the selection
 and gets a fresh offer for the original source when keyboard focus returns.
 Only the synthetic client supplies and receives the bytes. There is no bridge
 to a system clipboard, real input devices, product authorization or storage.
-This single-client test does not establish isolation between clients or
-profiles.
+
+A separate test (`clipboard::peers`) binds two clients on the same seat
+before the sender sets a selection. The background client receives no offer
+and cannot replace the selection. Once it gains keyboard focus, it can
+request the original UTF-8 bytes and clear the selection. The pointer stays
+on the sender, which handles the transfer and receives one cancellation.
+Isolation between processes or profiles remains unverified.

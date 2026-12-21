@@ -1,4 +1,6 @@
 //! A single synthetic client, with no display socket or physical devices.
+#[path = "host_session/captured_keys.rs"]
+mod captured_keys;
 #[path = "host_session/clipboard.rs"]
 mod clipboard;
 #[path = "host_session/shm.rs"]
@@ -11,13 +13,14 @@ use nagi_desktop_surface_contract::SurfaceOwnerBinding;
 use nagi_v02_wayland_surface_buffer_prototype::{
     attach_to_wl_surface, register_wl_surface_commit_hook, SurfaceBufferError, SurfaceCommitOutcome,
 };
+use smithay::input::pointer::CursorImageStatus;
 use smithay::{
-    backend::input::KeyState,
+    backend::input::{ButtonState, KeyState},
     backend::renderer::utils::on_commit_buffer_handler,
     delegate_compositor, delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell,
     input::{
-        keyboard::{FilterResult, KeyboardHandle, Keycode, XkbConfig},
-        pointer::{MotionEvent, PointerHandle},
+        keyboard::{FilterResult, KeyboardHandle, Keycode, SerializedMods, XkbConfig},
+        pointer::{ButtonEvent, MotionEvent, PointerHandle},
         Seat, SeatHandler, SeatState,
     },
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
@@ -62,6 +65,8 @@ mod pending;
 #[derive(Default)]
 struct Peer(CompositorClientState);
 impl ClientData for Peer {}
+#[path = "host_session/keyboard_resync.rs"]
+mod keyboard_resync;
 
 #[path = "host_session/window_geometry.rs"]
 mod window_geometry;
@@ -69,6 +74,8 @@ mod window_geometry;
 struct Host {
     display: DisplayHandle,
     data_device: DataDeviceState,
+    abandoned_selection_writes: usize,
+    cursor: Option<CursorImageStatus>,
     shm: ShmState,
     seats: SeatState<Self>,
     compositor: CompositorState,
@@ -79,6 +86,7 @@ struct Host {
     ack: Option<(WlSurface, Serial)>,
     pong: Option<ShellClient>,
     destroyed: Option<WlSurface>,
+    earlier_destroyed: Vec<WlSurface>,
 }
 
 #[path = "host_session/rotated_damage.rs"]
@@ -92,11 +100,20 @@ impl Host {
     }
 
     fn window(&self, surface: &WlSurface) -> &ToplevelSurface {
+        self.find_window(surface).expect("expected a toplevel")
+    }
+
+    fn find_window(&self, surface: &WlSurface) -> Option<&ToplevelSurface> {
         self.shell
             .toplevel_surfaces()
             .iter()
             .find(|window| window.wl_surface() == surface)
-            .unwrap()
+    }
+
+    fn take_destroyed(&mut self) -> Vec<WlSurface> {
+        let mut retired = std::mem::take(&mut self.earlier_destroyed);
+        retired.extend(self.destroyed.take());
+        retired
     }
 }
 
@@ -133,13 +150,21 @@ impl CompositorHandler for Host {
     }
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
-        let window = self.window(surface);
+        // All surfaces need buffer handling, but only toplevels receive
+        // the initial window configure.
+        let Some(window) = self.find_window(surface) else {
+            return;
+        };
         if !window.is_initial_configure_sent() {
             window.with_pending_state(|state| state.size = Some((2, 2).into()));
             window.send_configure();
         }
     }
 }
+
+#[path = "host_session/cursor.rs"]
+mod cursor;
+
 impl XdgShellHandler for Host {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.shell
@@ -164,10 +189,11 @@ impl XdgShellHandler for Host {
         }
     }
     fn toplevel_destroyed(&mut self, window: ToplevelSurface) {
-        assert!(self
-            .destroyed
-            .replace(window.wl_surface().clone())
-            .is_none());
+        // Both explicit requests and a disconnect may retire multiple windows
+        // in one dispatch. The usual single destroy needs no allocation.
+        if let Some(previous) = self.destroyed.replace(window.wl_surface().clone()) {
+            self.earlier_destroyed.push(previous);
+        }
     }
     fn new_popup(&mut self, _: PopupSurface, _: PositionerState) {
         unreachable!()
@@ -245,10 +271,86 @@ impl SeatHandler for Host {
         &mut self.seats
     }
 
+    fn cursor_image(&mut self, _: &Seat<Self>, image: CursorImageStatus) {
+        self.cursor = Some(image);
+    }
+
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         set_data_device_focus(&self.display, seat, focused.and_then(Resource::client));
     }
 }
+
+#[test]
+fn one_dispatch_can_destroy_two_windows_and_keep_the_third_usable() {
+    let mut session = connect();
+    let first = session.open();
+    let a = session.map(&first);
+    let second = session.open();
+    let b = session.map(&second);
+    let survivor = session.open();
+    let c = session.map(&survivor);
+    session.focus(Some(&survivor), 1);
+
+    // Queue both teardowns before the server processes either request.
+    for window in [&second, &first] {
+        window.toplevel.destroy();
+        window.role.destroy();
+        window.surface.destroy();
+    }
+    session.exchange();
+    assert_eq!(
+        session.host.take_destroyed(),
+        [second.target.clone(), first.target.clone()]
+    );
+    assert_eq!(session.host.shell.toplevel_surfaces().len(), 1);
+    assert!(!first.target.is_alive() && !second.target.is_alive());
+    assert!(session.app.windows[survivor.index].releases.is_empty());
+    session.assert_focus(Some(&survivor));
+
+    session.focus(None, 3);
+    session.destroy(survivor, c);
+    assert_eq!(session.app.windows[first.index].releases, [a.id()]);
+    assert_eq!(session.app.windows[second.index].releases, [b.id()]);
+    a.destroy();
+    b.destroy();
+    session.exchange();
+    assert!(session.host.shell.toplevel_surfaces().is_empty());
+}
+
+#[test]
+fn disconnect_destroys_all_mapped_toplevels_without_client_requests() {
+    use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+
+    let mut session = connect();
+    let first = session.open();
+    let a = session.map(&first);
+    let second = session.open();
+    let b = session.map(&second);
+    let client = first.target.client().unwrap();
+    let buffers = [a, b].map(|buffer| {
+        client
+            .object_from_protocol_id::<WlBuffer>(&session.host.display, buffer.id().protocol_id())
+            .unwrap()
+    });
+    assert!(buffers.iter().all(Resource::is_alive));
+    assert_eq!(session.host.shell.toplevel_surfaces().len(), 2);
+    assert!(first.target.is_alive() && second.target.is_alive());
+
+    // Close the private client socket without sending any destroy requests.
+    // Only dispatch the server now, as no client remains to read events.
+    drop((session.connection, session.queue, session.app));
+    session.display.dispatch_clients(&mut session.host).unwrap();
+    assert!(session.host.shell.toplevel_surfaces().is_empty());
+    assert!(!first.target.is_alive() && !second.target.is_alive());
+    assert!(buffers.iter().all(|buffer| !buffer.is_alive()));
+    let retired = session.host.take_destroyed();
+    assert_eq!(retired.len(), 2);
+    assert!(retired.contains(&first.target));
+    assert!(retired.contains(&second.target));
+    session.display.dispatch_clients(&mut session.host).unwrap();
+    assert!(session.host.take_destroyed().is_empty());
+}
+
 impl OutputHandler for Host {}
 delegate_output!(Host);
 delegate_seat!(Host);
@@ -256,6 +358,15 @@ delegate_compositor!(Host);
 delegate_xdg_shell!(Host);
 #[path = "host_session/deferred_close.rs"]
 mod deferred_close;
+
+#[derive(Debug, PartialEq)]
+enum PointerEvent {
+    Enter(u32, wl_surface::WlSurface, f64, f64),
+    Leave(u32, wl_surface::WlSurface),
+    Motion(f64, f64),
+    Button(u32, u32, wl_pointer::ButtonState),
+    Frame,
+}
 
 #[derive(Default)]
 struct WindowEvents {
@@ -284,20 +395,30 @@ struct PendingConfigure {
 
 #[derive(Default)]
 struct App {
+    pointer_events: Vec<PointerEvent>,
     clipboard: clipboard::Clipboard,
     keyboard_events: Vec<KeyboardEvent>,
     shm: Option<wl_shm::WlShm>,
     pending_configures: std::collections::HashMap<usize, PendingConfigure>,
     compositor: Option<wl_compositor::WlCompositor>,
     shell: Option<xdg_wm_base::XdgWmBase>,
+    keyboard_device: Option<wl_keyboard::WlKeyboard>,
+    pointer_device: Option<wl_pointer::WlPointer>,
     windows: Vec<WindowEvents>,
     output_events: Vec<(ObjectId, wl_output::Event)>,
     keyboard_focus: Option<wl_surface::WlSurface>,
+    modifiers: Vec<(u32, wl_surface::WlSurface, SerializedMods)>,
     pointer_focus: Option<wl_surface::WlSurface>,
+    pointer_focus_changes: usize,
+    pointer_buttons: Vec<(u32, u32, wl_pointer::ButtonState)>,
     motion: Option<(f64, f64)>,
     outputs: Vec<wl_output::WlOutput>,
     surface_outputs: Vec<SurfaceOutput>,
 }
+
+#[path = "host_session/focus_teardown.rs"]
+mod focus_teardown;
+
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
     fn event(
         app: &mut Self,
@@ -334,6 +455,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
         }
     }
 }
+
+#[path = "host_session/pointer_scroll.rs"]
+mod pointer_scroll;
+
 delegate_noop!(App: ignore wl_compositor::WlCompositor);
 
 #[derive(Debug, PartialEq)]
@@ -586,7 +711,7 @@ mod output_reconnect;
 
 impl Dispatch<client_seat::WlSeat, ()> for App {
     fn event(
-        _: &mut Self,
+        app: &mut Self,
         seat: &client_seat::WlSeat,
         event: client_seat::Event,
         _: &(),
@@ -595,14 +720,25 @@ impl Dispatch<client_seat::WlSeat, ()> for App {
     ) {
         if let client_seat::Event::Capabilities { capabilities } = event {
             let caps = capabilities.into_result().unwrap();
-            assert!(
-                caps.contains(client_seat::Capability::Keyboard | client_seat::Capability::Pointer)
-            );
-            seat.get_keyboard(q, ());
-            seat.get_pointer(q, ());
+            // The synthetic seat starts with both devices and keeps its pointer.
+            assert!(caps.contains(client_seat::Capability::Pointer));
+            if app.pointer_device.is_none() {
+                assert!(caps.contains(client_seat::Capability::Keyboard));
+                app.pointer_device = Some(seat.get_pointer(q, ()));
+            }
+            if caps.contains(client_seat::Capability::Keyboard) {
+                app.keyboard_device
+                    .get_or_insert_with(|| seat.get_keyboard(q, ()));
+            } else if let Some(keyboard) = app.keyboard_device.take() {
+                keyboard.release();
+            }
         }
     }
 }
+
+#[path = "host_session/keymap.rs"]
+mod keymap;
+
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
     fn event(
         app: &mut Self,
@@ -613,6 +749,25 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
         _: &QueueHandle<Self>,
     ) {
         match event {
+            wl_keyboard::Event::Modifiers {
+                serial,
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+            } => {
+                let surface = app.keyboard_focus.clone().expect("modifiers before enter");
+                app.modifiers.push((
+                    serial,
+                    surface,
+                    SerializedMods {
+                        depressed: mods_depressed,
+                        latched: mods_latched,
+                        locked: mods_locked,
+                        layout_effective: group,
+                    },
+                ));
+            }
             wl_keyboard::Event::Enter {
                 serial,
                 surface,
@@ -641,6 +796,54 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
         }
     }
 }
+
+#[test]
+fn shift_modifiers_follow_keyboard_focus_and_clear_on_release() {
+    let mut session = connect();
+    let first = session.open();
+    let a = session.map(&first);
+    let second = session.open();
+    let b = session.map(&second);
+
+    let shift = |session: &mut Session, state, serial: u32| {
+        session.keyboard.input(
+            &mut session.host,
+            Keycode::new(42 + 8), // Left Shift, evdev to XKB.
+            state,
+            serial.into(),
+            serial,
+            |_, _, _| FilterResult::<()>::Forward,
+        );
+        session.keyboard.modifier_state()
+    };
+
+    session.focus(Some(&first), 1);
+    let held = shift(&mut session, KeyState::Pressed, 3);
+    assert!(held.shift);
+    assert_ne!(held.serialized.depressed, 0);
+    session.focus(Some(&second), 4);
+    let released = shift(&mut session, KeyState::Released, 6);
+    assert!(!released.shift);
+    let clear = SerializedMods::default();
+    assert_eq!(released.serialized, clear);
+    session.focus(Some(&first), 7);
+    session.focus(None, 9);
+
+    // The recipient is the surface focused when each modifiers event arrives.
+    assert_eq!(
+        session.app.modifiers,
+        [
+            (1, first.surface.clone(), clear),
+            (3, first.surface.clone(), held.serialized),
+            (4, second.surface.clone(), held.serialized),
+            (6, second.surface.clone(), clear),
+            (7, first.surface.clone(), clear),
+        ]
+    );
+    session.destroy(first, a);
+    session.destroy(second, b);
+}
+
 impl Dispatch<wl_pointer::WlPointer, ()> for App {
     fn event(
         app: &mut Self,
@@ -650,12 +853,21 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        match event {
-            wl_pointer::Event::Enter { surface, .. } => {
-                assert!(app.pointer_focus.replace(surface).is_none());
+        let event = match event {
+            wl_pointer::Event::Enter {
+                serial,
+                surface,
+                surface_x,
+                surface_y,
+            } => {
+                assert!(app.pointer_focus.replace(surface.clone()).is_none());
+                app.pointer_focus_changes += 1;
+                PointerEvent::Enter(serial, surface, surface_x, surface_y)
             }
-            wl_pointer::Event::Leave { surface, .. } => {
-                assert_eq!(app.pointer_focus.take(), Some(surface));
+            wl_pointer::Event::Leave { serial, surface } => {
+                assert_eq!(app.pointer_focus.take().as_ref(), Some(&surface));
+                app.pointer_focus_changes += 1;
+                PointerEvent::Leave(serial, surface)
             }
             wl_pointer::Event::Motion {
                 surface_x,
@@ -664,10 +876,105 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
             } => {
                 assert!(app.pointer_focus.is_some());
                 app.motion = Some((surface_x, surface_y));
+                PointerEvent::Motion(surface_x, surface_y)
             }
-            _ => {}
-        }
+            wl_pointer::Event::Button {
+                serial,
+                button,
+                state,
+                ..
+            } => {
+                assert!(app.pointer_focus.is_some());
+                let state = state.into_result().unwrap();
+                app.pointer_buttons.push((serial, button, state));
+                PointerEvent::Button(serial, button, state)
+            }
+            wl_pointer::Event::Frame => PointerEvent::Frame,
+            _ => return,
+        };
+        app.pointer_events.push(event);
     }
+}
+
+#[test]
+fn pointer_grab_keeps_the_original_surface_until_the_last_button_is_released() {
+    use smithay::{backend::input::ButtonState, input::pointer::ButtonEvent};
+    use wl_pointer::ButtonState::{Pressed, Released};
+    use PointerEvent::{Button, Enter, Frame, Leave, Motion};
+
+    const LEFT: u32 = 0x110;
+    const RIGHT: u32 = 0x111;
+    let mut session = connect();
+    let first = session.open();
+    let a = session.map(&first);
+    let second = session.open();
+    let b = session.map(&second);
+    session.focus(Some(&first), 1);
+
+    let button = |session: &mut Session, serial: u32, button, state| {
+        session.pointer.button(
+            &mut session.host,
+            &ButtonEvent {
+                serial: serial.into(),
+                time: serial,
+                button,
+                state,
+            },
+        );
+        session.pointer.frame(&mut session.host);
+    };
+    let over_second = |session: &mut Session, serial: u32| {
+        session.pointer.motion(
+            &mut session.host,
+            Some((second.target.clone(), (2., 0.).into())),
+            &MotionEvent {
+                location: (2.5, 0.5).into(),
+                serial: serial.into(),
+                time: serial,
+            },
+        );
+        session.pointer.frame(&mut session.host);
+    };
+
+    button(&mut session, 3, LEFT, ButtonState::Pressed);
+    button(&mut session, 4, RIGHT, ButtonState::Pressed);
+    button(&mut session, 5, LEFT, ButtonState::Released);
+    over_second(&mut session, 6);
+    session.exchange();
+    assert!(session.pointer.has_grab(3.into()));
+    session.assert_focus(Some(&first));
+
+    button(&mut session, 7, RIGHT, ButtonState::Released);
+    assert!(!session.pointer.is_grabbed());
+    // The next motion uses the second surface's origin. Keyboard focus stays put.
+    over_second(&mut session, 8);
+    session.exchange();
+    assert_eq!(session.app.keyboard_focus.as_ref(), Some(&first.surface));
+    assert_eq!(session.app.pointer_focus.as_ref(), Some(&second.surface));
+    assert_eq!(
+        session.app.pointer_events,
+        [
+            Enter(2, first.surface.clone(), 0.5, 0.5),
+            Frame,
+            Button(3, LEFT, Pressed),
+            Frame,
+            Button(4, RIGHT, Pressed),
+            Frame,
+            Button(5, LEFT, Released),
+            Frame,
+            Motion(2.5, 0.5),
+            Frame,
+            Button(7, RIGHT, Released),
+            Frame,
+            Leave(8, first.surface.clone()),
+            Frame,
+            Enter(8, second.surface.clone(), 0.5, 0.5),
+            Frame,
+        ]
+    );
+    session.focus(None, 9);
+    session.destroy(first, a);
+    session.destroy(second, b);
 }
 
 delegate_noop!(App: ignore wl_shm::WlShm);
@@ -676,6 +983,10 @@ delegate_noop!(App: ignore wl_shm::WlShm);
 mod shm_formats;
 
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
+
+#[path = "host_session/input_region.rs"]
+mod input_region;
+
 impl Dispatch<wl_buffer::WlBuffer, usize> for App {
     fn event(
         app: &mut Self,
@@ -755,6 +1066,17 @@ struct Window {
     target: WlSurface,
 }
 
+fn connect_client(dh: &mut DisplayHandle) -> (Connection, EventQueue<App>) {
+    let (server, client) = UnixStream::pair().unwrap();
+    let _peer = dh.insert_client(server, Arc::new(Peer::default())).unwrap();
+    let connection = Connection::from_socket(client).unwrap();
+    let queue = connection.new_event_queue::<App>();
+    let _registry = connection.display().get_registry(&queue.handle(), ());
+    (connection, queue)
+}
+
+/// Drives one client at a time. The clipboard peer test switches the active
+/// connection, queue and app together while sharing the display and seat.
 struct Session {
     host: Host,
     app: App,
@@ -766,13 +1088,26 @@ struct Session {
     pointer: PointerHandle<Host>,
 }
 
+fn add_keyboard(seat: &mut Seat<Host>) -> KeyboardHandle<Host> {
+    seat.add_keyboard(
+        XkbConfig {
+            layout: "us",
+            ..Default::default()
+        },
+        200,
+        25,
+    )
+    .unwrap()
+}
+
 fn connect() -> Session {
-    let (server, client) = UnixStream::pair().unwrap();
     let display = Display::<Host>::new().unwrap();
     let mut dh = display.handle();
     let mut host = Host {
         display: dh.clone(),
         data_device: DataDeviceState::new::<Host>(&dh),
+        abandoned_selection_writes: 0,
+        cursor: None,
         shm: ShmState::new::<Host>(&dh, []),
         seats: SeatState::new(),
         compositor: CompositorState::new::<Host>(&dh),
@@ -781,23 +1116,12 @@ fn connect() -> Session {
         ack: None,
         pong: None,
         destroyed: None,
+        earlier_destroyed: Vec::new(),
     };
     let mut seat = host.seats.new_wl_seat(&dh, "synthetic");
-    let keyboard = seat
-        .add_keyboard(
-            XkbConfig {
-                layout: "us",
-                ..Default::default()
-            },
-            200,
-            25,
-        )
-        .unwrap();
+    let keyboard = add_keyboard(&mut seat);
     let pointer = seat.add_pointer();
-    let _peer = dh.insert_client(server, Arc::new(Peer::default())).unwrap();
-    let connection = Connection::from_socket(client).unwrap();
-    let queue = connection.new_event_queue::<App>();
-    let _registry = connection.display().get_registry(&queue.handle(), ());
+    let (connection, queue) = connect_client(&mut dh);
     let mut session = Session {
         host,
         app: App::default(),
@@ -810,6 +1134,101 @@ fn connect() -> Session {
     };
     session.exchange();
     session
+}
+
+#[test]
+fn keyboard_reconnect_preserves_the_pointer_and_restores_focus_delivery() {
+    const LEFT_BUTTON: u32 = 0x110;
+    let mut session = connect();
+    let window = session.open();
+    let buffer = session.map(&window);
+    let seat_id = session.app.clipboard.seat.as_ref().unwrap().id();
+    let client = window.target.client().unwrap();
+    let resource = client
+        .object_from_protocol_id::<wl_seat::WlSeat>(&session.host.display, seat_id.protocol_id())
+        .unwrap();
+    let mut seat = Seat::<Host>::from_resource(&resource).unwrap();
+
+    session.focus(Some(&window), 1);
+    session.set_keyboard_focus(None, 3);
+    let move_pointer = |session: &mut Session, serial: u32, location: (f64, f64)| {
+        session.pointer.motion(
+            &mut session.host,
+            Some((window.target.clone(), (0., 0.).into())),
+            &MotionEvent {
+                location: location.into(),
+                serial: serial.into(),
+                time: serial,
+            },
+        );
+    };
+    let button = |session: &mut Session, serial: u32, state| {
+        session.pointer.button(
+            &mut session.host,
+            &ButtonEvent {
+                serial: serial.into(),
+                time: serial,
+                button: LEFT_BUTTON,
+                state,
+            },
+        );
+        session.pointer.frame(&mut session.host);
+        session.exchange();
+    };
+    move_pointer(&mut session, 4, (1., 1.));
+    button(&mut session, 5, ButtonState::Pressed);
+    assert_eq!(session.app.motion.take(), Some((1., 1.)));
+    assert_eq!(
+        session.app.pointer_buttons,
+        [(5, LEFT_BUTTON, wl_pointer::ButtonState::Pressed)]
+    );
+    let original = session.app.keyboard_device.clone().unwrap();
+    let pointer = session.app.pointer_device.clone().unwrap();
+    let check_pointer = |session: &Session| {
+        assert!(pointer.is_alive());
+        assert_eq!(session.app.pointer_device.as_ref(), Some(&pointer));
+        assert_eq!(session.app.pointer_focus.as_ref(), Some(&window.surface));
+        assert_eq!(session.app.pointer_focus_changes, 1);
+    };
+    seat.remove_keyboard();
+    session.exchange();
+    assert!(session.app.keyboard_device.is_none());
+    assert!(!original.is_alive());
+    check_pointer(&session);
+
+    session.keyboard = add_keyboard(&mut seat);
+    session.exchange();
+    session.exchange(); // Bind the replacement keyboard before moving focus.
+    assert_ne!(session.app.keyboard_device.as_ref().unwrap(), &original);
+    check_pointer(&session);
+    move_pointer(&mut session, 6, (1.5, 1.5));
+    button(&mut session, 7, ButtonState::Released);
+    assert_eq!(session.app.motion.take(), Some((1.5, 1.5)));
+    assert_eq!(
+        session.app.pointer_buttons,
+        [
+            (5, LEFT_BUTTON, wl_pointer::ButtonState::Pressed),
+            (7, LEFT_BUTTON, wl_pointer::ButtonState::Released),
+        ]
+    );
+    check_pointer(&session);
+    session.set_keyboard_focus(Some(&window), 8);
+    session.key(30, KeyState::Pressed, 9);
+    session.key(30, KeyState::Released, 10);
+    session.set_keyboard_focus(None, 11);
+    session.exchange();
+    assert_eq!(
+        session.app.keyboard_events,
+        [
+            KeyboardEvent::Enter(1, window.surface.clone(), vec![]),
+            KeyboardEvent::Leave(3, window.surface.clone()),
+            KeyboardEvent::Enter(8, window.surface.clone(), vec![]),
+            KeyboardEvent::Key(9, 30, wl_keyboard::KeyState::Pressed),
+            KeyboardEvent::Key(10, 30, wl_keyboard::KeyState::Released),
+            KeyboardEvent::Leave(11, window.surface.clone()),
+        ]
+    );
+    session.destroy(window, buffer);
 }
 
 impl Session {
@@ -1035,13 +1454,45 @@ impl Session {
         assert_eq!(self.app.windows[window.index].releases.len(), 1);
     }
 
+    fn retire_window_focus(&mut self, window: &Window) {
+        use smithay::utils::SERIAL_COUNTER;
+
+        // A destroyed wl_surface cannot receive leave. Retire its proxy
+        // locally and clear only the matching seat targets on the server.
+        if self.app.keyboard_focus.as_ref() == Some(&window.surface) {
+            self.app.keyboard_focus = None;
+        }
+        if self.app.pointer_focus.as_ref() == Some(&window.surface) {
+            self.app.pointer_focus = None;
+        }
+        if self.keyboard.current_focus().as_ref() == Some(&window.target) {
+            self.keyboard
+                .set_focus(&mut self.host, None, SERIAL_COUNTER.next_serial());
+            // Smithay 0.7 does not call focus_changed on the last leave.
+            set_data_device_focus(&self.host.display, &self.seat, None);
+        }
+        if self.pointer.current_focus().as_ref() == Some(&window.target) {
+            self.pointer.motion(
+                &mut self.host,
+                None,
+                &MotionEvent {
+                    location: self.pointer.current_location(),
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: 0,
+                },
+            );
+        }
+    }
+
     fn destroy(&mut self, window: Window, buffer: wl_buffer::WlBuffer) {
         let index = window.index;
         window.toplevel.destroy();
         window.role.destroy();
         window.surface.destroy();
         self.exchange();
+        self.retire_window_focus(&window);
         assert_eq!(self.host.destroyed.take(), Some(window.target));
+        assert!(self.host.earlier_destroyed.is_empty());
         // Keep the client buffer alive until release, including direct destruction
         // without a NULL attachment. A prior detach must not release it twice.
         assert_eq!(self.app.windows[index].releases, [buffer.id()]);

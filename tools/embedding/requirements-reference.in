@@ -11,9 +11,9 @@ protobuf==7.36.2
 # Transitive via tokenizers -> huggingface-hub:
 huggingface-hub==1.33.0
 anyio==4.15.1
-certifi==2026.7.22
+certifi==2026.10.18
 click==8.5.0
-filelock==4.0.12
+filelock==4.3.0
 fsspec==2026.9.0
 h11==0.16.0
 hf-xet==1.7.0

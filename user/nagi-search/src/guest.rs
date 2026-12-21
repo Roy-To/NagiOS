@@ -416,6 +416,42 @@ mod tests {
     }
 
     #[test]
+    fn returned_file_store_preserves_generations_and_drops_obsolete_chunks() {
+        let mut backend = GuestSnapshotBackend::new(MemoryFiles::default());
+        let first = vec![0x11; super::MAX_GUEST_SNAPSHOT_BYTES];
+        backend.write_snapshot(&first).unwrap();
+        assert_eq!(backend.load_snapshot().unwrap(), Some(first));
+        let mut second = vec![0x22; GUEST_FILE_BYTES];
+        second.push(0x33);
+        backend.write_snapshot(&second).unwrap();
+
+        let mut remounted = GuestSnapshotBackend::new(backend.into_file_store());
+        assert_eq!(remounted.load_snapshot().unwrap().as_ref(), Some(&second));
+        // The third generation reuses A, which previously filled every chunk.
+        let third = b"short";
+        remounted.write_snapshot(third).unwrap();
+        let mut files = remounted.into_file_store();
+        let mut buffer = [0; GUEST_FILE_BYTES];
+        for index in 1..super::MAX_GUEST_CHUNKS {
+            assert_eq!(
+                files.read_file(
+                    SnapshotSlot::A,
+                    SnapshotFile::Chunk(index as u8),
+                    &mut buffer
+                ),
+                Ok(None)
+            );
+        }
+
+        let mut latest = GuestSnapshotBackend::new(files);
+        assert_eq!(latest.load_snapshot().unwrap(), Some(third.to_vec()));
+        let files = latest.into_file_store();
+        files.corrupt(SnapshotSlot::A, 20);
+        let mut recovered = GuestSnapshotBackend::new(files);
+        assert_eq!(recovered.load_snapshot().unwrap(), Some(second));
+    }
+
+    #[test]
     fn failed_manifest_commit_keeps_the_previous_snapshot_recoverable() {
         let files = MemoryFiles::default();
         let mut backend = GuestSnapshotBackend::new(files.clone());
@@ -432,6 +468,33 @@ mod tests {
 
         let mut recovered = GuestSnapshotBackend::new(files);
         assert_eq!(recovered.load_snapshot().unwrap(), Some(second.to_vec()));
+    }
+
+    #[test]
+    fn generation_exhaustion_preserves_both_snapshot_slots() {
+        let mut files = MemoryFiles::default();
+        let mut backend = GuestSnapshotBackend::new(files.clone());
+        let first = b"previous";
+        backend.write_snapshot(first).unwrap();
+        let manifest =
+            super::encode_slot_manifest(SnapshotSlot::A.index(), u64::MAX - 1, first).unwrap();
+        files
+            .write_file(SnapshotSlot::A, SnapshotFile::Manifest, &manifest)
+            .unwrap();
+
+        let last = b"last";
+        backend.write_snapshot(last).unwrap();
+        let before = files.0.lock().unwrap().files.clone();
+        assert_eq!(backend.write_snapshot(b"overflow"), Err(BackendError::Io));
+        assert_eq!(files.0.lock().unwrap().files, before);
+        let mut reopened = GuestSnapshotBackend::new(files.clone());
+        assert_eq!(reopened.load_snapshot().unwrap(), Some(last.to_vec()));
+
+        files.corrupt(SnapshotSlot::B, 20);
+        assert_eq!(
+            GuestSnapshotBackend::new(files).load_snapshot().unwrap(),
+            Some(first.to_vec())
+        );
     }
 
     #[test]
