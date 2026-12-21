@@ -254,4 +254,31 @@ mod tests {
         bar.blur();
         assert!(!bar.is_focused());
     }
+
+    #[test]
+    fn ime_preedit_updates_display_without_committing_and_cancel_restores() {
+        let mut bar = AddressBar::new();
+        bar.set_text("https://example.org/path").unwrap();
+        bar.focus();
+
+        // A Japanese preedit replaces the selected display, while the
+        // committed value stays the original URL.
+        bar.update_composition("に", 0..3).unwrap();
+        assert_eq!(bar.text(), "に");
+        assert_eq!(bar.committed_text(), "https://example.org/path");
+        assert!(bar.is_composing());
+
+        // Cancel restores the original display and committed value.
+        bar.cancel_composition().unwrap();
+        assert_eq!(bar.text(), "https://example.org/path");
+        assert_eq!(bar.committed_text(), "https://example.org/path");
+        assert!(!bar.is_composing());
+
+        // The next preedit can then be committed independently.
+        bar.update_composition("日本語", 0..9).unwrap();
+        bar.commit_composition("日本語").unwrap();
+        assert_eq!(bar.text(), "日本語");
+        assert_eq!(bar.committed_text(), "日本語");
+        assert!(!bar.is_composing());
+    }
 }
