@@ -60,24 +60,59 @@ struct PersistedSession {
     tabs: Vec<PersistedTab>,
 }
 
+/// Saves tabs, history, and bookmarks as one batch. When the full history does
+/// not fit the storage, the oldest visits are left out so that the rest is
+/// still saved. The newest visit is always kept: its ID is what stops a
+/// restored browser from issuing an already published visit ID again (ADR 0067).
 pub fn save(browser: &BrowserState, storage: &mut impl BrowserStorage) -> Result<(), StorageError> {
-    let session = encode_session(browser).map_err(|_| StorageError::Capacity)?;
-    let history = encode_history(browser.history()).map_err(|_| StorageError::Capacity)?;
+    let writes = largest_fitting_batch(browser, storage)?;
+    storage.write_batch(&writes)
+}
+
+fn largest_fitting_batch(
+    browser: &BrowserState,
+    storage: &impl BrowserStorage,
+) -> Result<[StorageWrite; 3], StorageError> {
+    let history = browser.history();
     let bookmarks = encode_bookmarks(browser.bookmarks()).map_err(|_| StorageError::Capacity)?;
-    storage.write_batch(&[
-        StorageWrite {
-            record: StorageRecord::Session,
-            bytes: session,
-        },
-        StorageWrite {
-            record: StorageRecord::History,
-            bytes: history,
-        },
-        StorageWrite {
-            record: StorageRecord::Bookmarks,
-            bytes: bookmarks,
-        },
-    ])
+    let batch = |kept: usize| {
+        let entries = &history[history.len() - kept..];
+        let writes = [
+            StorageWrite {
+                record: StorageRecord::Session,
+                bytes: encode_session_with_history(browser, entries).ok()?,
+            },
+            StorageWrite {
+                record: StorageRecord::History,
+                bytes: encode_history(entries).ok()?,
+            },
+            StorageWrite {
+                record: StorageRecord::Bookmarks,
+                bytes: bookmarks.clone(),
+            },
+        ];
+        storage.fits(&writes).then_some(writes)
+    };
+
+    if let Some(writes) = batch(history.len()) {
+        return Ok(writes);
+    }
+    if history.len() <= 1 {
+        return Err(StorageError::Capacity);
+    }
+    let mut largest = batch(1).ok_or(StorageError::Capacity)?;
+    let (mut fitting, mut too_large) = (1, history.len());
+    while too_large - fitting > 1 {
+        let middle = fitting + (too_large - fitting) / 2;
+        match batch(middle) {
+            Some(writes) => {
+                largest = writes;
+                fitting = middle;
+            }
+            None => too_large = middle,
+        }
+    }
+    Ok(largest)
 }
 
 pub fn restore(storage: &mut impl BrowserStorage) -> RestoredBrowser {
@@ -153,22 +188,10 @@ pub fn restore_bytes(
     let available: HashSet<_> = history_entries.iter().map(|entry| entry.id).collect();
     let mut references_cleared = false;
     for tab in &mut persisted.tabs {
-        let old_len = tab.history_ids.len();
-        let old_cursor = tab.history_cursor;
-        let mut kept = Vec::with_capacity(old_len);
-        let mut new_cursor = None;
-        for (index, id) in tab.history_ids.iter().enumerate() {
-            if available.contains(id) {
-                kept.push(*id);
-                if old_cursor.is_some_and(|cursor| index <= cursor) {
-                    new_cursor = Some(kept.len() - 1);
-                }
-            } else {
-                references_cleared = true;
-            }
-        }
+        let (kept, cursor) = available_references(&tab.history_ids, tab.history_cursor, &available);
+        references_cleared |= kept.len() != tab.history_ids.len();
         tab.history_ids = kept;
-        tab.history_cursor = new_cursor;
+        tab.history_cursor = cursor;
     }
     if references_cleared {
         warnings.push(RestoreWarning::HistoryReferencesCleared);
@@ -214,7 +237,36 @@ pub fn restore_bytes(
     }
 }
 
+/// Keeps a tab's references to available visits. The cursor stays on its visit,
+/// or moves to the nearest earlier one that is still available.
+fn available_references(
+    ids: &[HistoryEntryId],
+    cursor: Option<usize>,
+    available: &HashSet<HistoryEntryId>,
+) -> (Vec<HistoryEntryId>, Option<usize>) {
+    let mut kept = Vec::with_capacity(ids.len());
+    let mut kept_cursor = None;
+    for (index, id) in ids.iter().enumerate() {
+        if available.contains(id) {
+            kept.push(*id);
+            if cursor.is_some_and(|cursor| index <= cursor) {
+                kept_cursor = Some(kept.len() - 1);
+            }
+        }
+    }
+    (kept, kept_cursor)
+}
+
 pub fn encode_session(browser: &BrowserState) -> Result<Vec<u8>, CodecError> {
+    encode_session_with_history(browser, browser.history())
+}
+
+/// Encodes the tabs with references to `history` only.
+fn encode_session_with_history(
+    browser: &BrowserState,
+    history: &[HistoryEntry],
+) -> Result<Vec<u8>, CodecError> {
+    let available: HashSet<_> = history.iter().map(|entry| entry.id).collect();
     let Some(active_tab_id) = browser.active_tab_id else {
         return Err(CodecError::InvalidValue);
     };
@@ -229,14 +281,16 @@ pub fn encode_session(browser: &BrowserState) -> Result<Vec<u8>, CodecError> {
         payload.u64(tab.id.0);
         payload.optional_string(tab.navigation.current_url())?;
         payload.string(tab.navigation.title())?;
-        if tab.history_ids.len() > MAX_SESSION_HISTORY_REFERENCES {
+        let (history_ids, history_cursor) =
+            available_references(&tab.history_ids, tab.history_cursor, &available);
+        if history_ids.len() > MAX_SESSION_HISTORY_REFERENCES {
             return Err(CodecError::TooLarge);
         }
-        payload.u16(tab.history_ids.len() as u16);
-        for id in &tab.history_ids {
+        payload.u16(history_ids.len() as u16);
+        for id in &history_ids {
             payload.u64(id.0);
         }
-        match tab.history_cursor {
+        match history_cursor {
             Some(cursor) if cursor <= u16::MAX as usize => payload.u16(cursor as u16),
             None => payload.u16(u16::MAX),
             Some(_) => return Err(CodecError::TooLarge),
