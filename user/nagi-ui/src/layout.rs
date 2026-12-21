@@ -290,7 +290,7 @@ pub const fn progress_percent(progress: ProgressState) -> Option<u8> {
     match progress {
         ProgressState::Indeterminate => None,
         ProgressState::Determinate { value, maximum } => {
-            if maximum == 0 {
+            if maximum == 0 || value > maximum {
                 None
             } else {
                 Some((((value as u64) * 100) / maximum as u64) as u8)
@@ -407,6 +407,46 @@ mod tests {
         assert_eq!(progress_percent(ProgressState::Indeterminate), None);
         assert_eq!(status_color_role(StatusTone::Danger), ColorRole::Danger);
         assert_eq!(divider_orientation(false), DividerOrientation::Horizontal);
+    }
+
+    #[test]
+    fn progress_percent_rejects_over_limit_and_bounds_valid_values() {
+        assert_eq!(progress_percent(ProgressState::Indeterminate), None);
+        assert_eq!(
+            progress_percent(ProgressState::Determinate {
+                value: 1,
+                maximum: 0
+            }),
+            None
+        );
+        assert_eq!(
+            progress_percent(ProgressState::Determinate {
+                value: 5,
+                maximum: 4
+            }),
+            None
+        );
+        assert_eq!(
+            progress_percent(ProgressState::Determinate {
+                value: 0,
+                maximum: 4
+            }),
+            Some(0)
+        );
+        assert_eq!(
+            progress_percent(ProgressState::Determinate {
+                value: 2,
+                maximum: 4
+            }),
+            Some(50)
+        );
+        assert_eq!(
+            progress_percent(ProgressState::Determinate {
+                value: 4,
+                maximum: 4
+            }),
+            Some(100)
+        );
     }
 
     #[test]
