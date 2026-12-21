@@ -441,4 +441,35 @@ mod tests {
             Err(TextSizeError::ContentExceedsMaximum)
         );
     }
+
+    #[test]
+    fn resolve_text_size_enforces_u16_height_maximum_without_truncation() {
+        // 257 lines at 255 px is exactly u16::MAX (65,535) and must resolve to
+        // the maximum. One more line must be rejected rather than rounded or
+        // truncated back into a success. Width is pinned to a valid range.
+        let width_fixed = TextSizeConstraints::new(0, 40, 0, u16::MAX);
+
+        let at_maximum = TextLayoutMetrics {
+            line_count: 257,
+            max_line_width: 40,
+            truncated: false,
+        };
+        assert_eq!(
+            resolve_text_size(at_maximum, 255, width_fixed),
+            Ok(crate::layout::LogicalSize {
+                width: 40,
+                height: u16::MAX,
+            })
+        );
+
+        let over_maximum = TextLayoutMetrics {
+            line_count: 258,
+            max_line_width: 40,
+            truncated: false,
+        };
+        assert_eq!(
+            resolve_text_size(over_maximum, 255, width_fixed),
+            Err(TextSizeError::ContentExceedsMaximum)
+        );
+    }
 }
