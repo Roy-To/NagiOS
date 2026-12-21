@@ -332,4 +332,31 @@ mod tests {
         assert!(entry.text().is_char_boundary(entry.selection().start));
         assert!(!entry.is_composing());
     }
+
+    #[test]
+    fn split_byte_selection_is_rejected_during_composition_then_clears_preedit() {
+        let mut entry = TextEntry::new("nagi日本語").unwrap();
+        entry.select(0..13).unwrap();
+        entry.update_composition("か", 0..3).unwrap();
+        assert!(entry.is_composing());
+
+        let visible_before = entry.visible_text();
+        let text_before = entry.text().to_owned();
+        let selection_before = entry.selection();
+        let composition_before = entry.composition().cloned().unwrap();
+
+        // Byte 5 sits inside 日 (bytes 4..7), so this outer selection is not
+        // on a UTF-8 character boundary.
+        assert_eq!(entry.select(5..6), Err(TextEditError::InvalidSelection));
+
+        assert_eq!(entry.visible_text(), visible_before);
+        assert_eq!(entry.text(), text_before);
+        assert_eq!(entry.selection(), selection_before);
+        assert_eq!(entry.composition(), Some(&composition_before));
+
+        entry.select(0..4).unwrap();
+        assert_eq!(entry.text(), "nagi日本語");
+        assert_eq!(entry.selection(), 0..4);
+        assert!(!entry.is_composing());
+    }
 }
