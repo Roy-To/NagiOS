@@ -719,6 +719,43 @@ mod tests {
     }
 
     #[test]
+    fn select_choose_rejects_closed_disabled_and_out_of_range_then_commits() {
+        use crate::interaction::KeyCode;
+
+        let mut select = SelectModel::new([true, false, true], Some(0));
+        assert_eq!(select.selected(), Some(0));
+
+        // Closed: choose is rejected and the closed state is preserved.
+        assert_eq!(select.choose(2), None);
+        assert!(!select.is_open());
+        assert_eq!(select.selected(), Some(0));
+        assert_eq!(select.active(), Some(0));
+
+        assert_eq!(
+            select.handle_key(KeyCode::Enter),
+            Some(SelectAction::Opened(Some(0)))
+        );
+
+        // Disabled index is rejected without changing open/confirmed/active.
+        assert_eq!(select.choose(1), None);
+        assert!(select.is_open());
+        assert_eq!(select.selected(), Some(0));
+        assert_eq!(select.active(), Some(0));
+
+        // Out-of-range index is rejected without changing open/confirmed/active.
+        assert_eq!(select.choose(3), None);
+        assert!(select.is_open());
+        assert_eq!(select.selected(), Some(0));
+        assert_eq!(select.active(), Some(0));
+
+        // A valid index while open commits and closes.
+        assert_eq!(select.choose(2), Some(SelectAction::Selected(2)));
+        assert!(!select.is_open());
+        assert_eq!(select.selected(), Some(2));
+        assert_eq!(select.active(), Some(2));
+    }
+
+    #[test]
     fn focus_manager_disabling_focus_reaches_both_enabled_endpoints() {
         let targets = [
             FocusTarget::new(10, true),
