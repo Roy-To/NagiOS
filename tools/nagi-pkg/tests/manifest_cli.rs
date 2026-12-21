@@ -21,3 +21,75 @@ fn validates_hello_sample_from_another_working_directory() {
     assert!(report.starts_with("PASS nagi-pkg manifest validate: "));
     assert!(report.trim_end().ends_with(" sdk=1.0"));
 }
+
+fn run_validate(manifest: &Path) -> (bool, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_nagi-pkg"))
+        .current_dir(std::env::temp_dir())
+        .args(["manifest", "validate"])
+        .arg(manifest)
+        .output()
+        .expect("run manifest validation CLI");
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 validation report");
+    let stderr = String::from_utf8(output.stderr).expect("UTF-8 validation stderr");
+    (output.status.success(), stdout, stderr)
+}
+
+fn app_id_and_sdk(report: &str) -> (String, String) {
+    let app_id = report
+        .split("AppId=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_default()
+        .to_owned();
+    let sdk = report
+        .split("sdk=")
+        .nth(1)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    (app_id, sdk)
+}
+
+#[test]
+fn localized_display_name_does_not_change_app_id() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/rust/fixtures/manifests/notes.json");
+    let original = std::fs::read_to_string(&fixture).expect("read notes fixture");
+
+    let renamed_en = original.replace(
+        "\"en-US\": \"Notes Fixture\"",
+        "\"en-US\": \"Notes Renamed EN\"",
+    );
+    let renamed_ja = original.replace("\"ja-JP\": \"メモ例\"", "\"ja-JP\": \"メモ改名\"");
+    assert_ne!(renamed_en, original);
+    assert_ne!(renamed_ja, original);
+    assert!(renamed_en.contains("\"id\": \"com.nagi.sdk-fixture.notes\""));
+    assert!(renamed_ja.contains("\"id\": \"com.nagi.sdk-fixture.notes\""));
+
+    let dir = std::env::temp_dir().join("nagi-pkg-manifest-cli-localized");
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let en_path = dir.join("notes-renamed-en.json");
+    let ja_path = dir.join("notes-renamed-ja.json");
+    std::fs::write(&en_path, renamed_en).expect("write en fixture");
+    std::fs::write(&ja_path, renamed_ja).expect("write ja fixture");
+
+    let (ok_base, out_base, err_base) = run_validate(&fixture);
+    let (ok_en, out_en, err_en) = run_validate(&en_path);
+    let (ok_ja, out_ja, err_ja) = run_validate(&ja_path);
+
+    for (ok, stderr) in [(ok_base, err_base), (ok_en, err_en), (ok_ja, err_ja)] {
+        assert!(ok);
+        assert!(stderr.is_empty(), "{stderr}");
+    }
+
+    let (base_app, base_sdk) = app_id_and_sdk(&out_base);
+    let (en_app, en_sdk) = app_id_and_sdk(&out_en);
+    let (ja_app, ja_sdk) = app_id_and_sdk(&out_ja);
+
+    assert!(!base_app.is_empty());
+    assert_eq!(base_app, en_app);
+    assert_eq!(base_app, ja_app);
+    assert_eq!(base_sdk, en_sdk);
+    assert_eq!(base_sdk, ja_sdk);
+    assert_eq!(base_sdk, "1.0");
+}
