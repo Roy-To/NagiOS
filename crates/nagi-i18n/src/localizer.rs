@@ -541,6 +541,36 @@ mod tests {
     }
 
     #[test]
+    fn interpolation_values_are_plain_text_and_reused_arguments_do_not_require_extras() {
+        let english = Catalog::parse(
+            r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"common.dup":"[{value}] then ({value})","system.message_unavailable":"Unavailable"}}"#,
+        )
+        .unwrap();
+        let localizer = Localizer::new(
+            CatalogSet::new([english]).unwrap(),
+            LocaleContext::new(
+                LocaleId::parse("en-US").unwrap(),
+                LocaleId::parse("en-US").unwrap(),
+            ),
+            super::super::NoopDiagnosticSink,
+        );
+        let id = MessageId::new("common.dup").unwrap();
+        let value = "{{raw}} and {not_an_argument}";
+        let mut args = MessageArgs::new();
+        args.insert("value", value).unwrap();
+
+        assert_eq!(
+            localizer.render(&id, &args).unwrap(),
+            "[{{raw}} and {not_an_argument}] then ({{raw}} and {not_an_argument})"
+        );
+        assert!(localizer
+            .render(&id, &MessageArgs::new())
+            .unwrap_err()
+            .to_string()
+            .contains("argument `value`"));
+    }
+
+    #[test]
     fn display_language_and_region_are_independent_inputs() {
         let context = LocaleContext::new(
             LocaleId::parse("en-US").unwrap(),
