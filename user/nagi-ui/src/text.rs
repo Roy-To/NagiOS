@@ -175,6 +175,7 @@ pub fn layout_resolved_text<A: TextLayoutAdapter>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::cell::Cell;
 
     struct CharacterCellLayout;
 
@@ -656,5 +657,81 @@ mod tests {
                 height: 66
             })
         );
+    }
+
+    const SETTINGS_DISPLAY_TITLE_JA: &str = "画面とアクセシビリティの設定";
+
+    struct RecordingLayout {
+        role: Cell<TypeRole>,
+        constraints: Cell<TextConstraints>,
+        received_translated_text: Cell<bool>,
+        received_key_text: Cell<bool>,
+    }
+
+    impl RecordingLayout {
+        fn new() -> Self {
+            Self {
+                role: Cell::new(TypeRole::Caption),
+                constraints: Cell::new(TextConstraints {
+                    max_width: 0,
+                    max_lines: 0,
+                    wrap: TextWrap::None,
+                    overflow: TextOverflow::Clip,
+                }),
+                received_translated_text: Cell::new(false),
+                received_key_text: Cell::new(false),
+            }
+        }
+    }
+
+    impl TextLayoutAdapter for RecordingLayout {
+        fn layout(
+            &self,
+            text: &str,
+            role: TypeRole,
+            constraints: TextConstraints,
+        ) -> TextLayoutMetrics {
+            self.role.set(role);
+            self.constraints.set(constraints);
+            self.received_translated_text
+                .set(text == SETTINGS_DISPLAY_TITLE_JA);
+            self.received_key_text.set(text == "settings.display.title");
+            TextLayoutMetrics {
+                line_count: 2,
+                max_line_width: 96,
+                truncated: false,
+            }
+        }
+    }
+
+    #[test]
+    fn localization_aware_layout_passes_translation_and_policy_to_adapter() {
+        let key = MessageKey::new("settings.display.title");
+        let resolved = resolve_text(&JapaneseResolver, key).unwrap();
+        assert_eq!(resolved.key, key);
+        assert_eq!(resolved.value, SETTINGS_DISPLAY_TITLE_JA);
+
+        let adapter = RecordingLayout::new();
+        let constraints = TextConstraints {
+            max_width: 96,
+            max_lines: 3,
+            wrap: TextWrap::AtAvailableLineBreaks,
+            overflow: TextOverflow::Ellipsis,
+        };
+        let metrics =
+            layout_resolved_text(&adapter, resolved, TypeRole::Heading, constraints).unwrap();
+
+        assert_eq!(
+            metrics,
+            TextLayoutMetrics {
+                line_count: 2,
+                max_line_width: 96,
+                truncated: false,
+            }
+        );
+        assert_eq!(adapter.role.get(), TypeRole::Heading);
+        assert_eq!(adapter.constraints.get(), constraints);
+        assert!(adapter.received_translated_text.get());
+        assert!(!adapter.received_key_text.get());
     }
 }
