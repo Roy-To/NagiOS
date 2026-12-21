@@ -2258,7 +2258,8 @@ fn shared_store_compare_and_swap_rejects_a_stale_service_write() {
 
 #[test]
 fn caller_context_keys_are_bound_to_their_principal() {
-    let (mut service, _) = new_service(SharedStore::default(), TestCleaner::default());
+    let store = SharedStore::default();
+    let (mut service, _) = new_service(store.clone(), TestCleaner::default());
     let caller = TestCaller::new("same-context");
     let other_principal = TestCaller::with_principal("same-context", "system.other");
     recover(&mut service, &caller);
@@ -2275,11 +2276,28 @@ fn caller_context_keys_are_bound_to_their_principal() {
         )
         .unwrap();
     let identity = service.resolve_current_identity(&caller).unwrap();
+    let before = store.load_current_state().unwrap();
     assert_eq!(
         service
             .resolve_current_identity(&other_principal)
             .unwrap_err(),
         ResolutionError::NoSession
+    );
+    assert!(matches!(
+        service.interactive_session(&other_principal),
+        Err(nagi_identity_session::InteractiveSessionError::Identity(
+            ResolutionError::NoSession
+        ))
+    ));
+    assert_eq!(store.load_current_state().unwrap(), before);
+    assert_eq!(
+        service
+            .interactive_session(&caller)
+            .unwrap()
+            .identity()
+            .unwrap()
+            .session_id(),
+        identity.session_id()
     );
 
     let backend = MemoryProfileStorage::default();
