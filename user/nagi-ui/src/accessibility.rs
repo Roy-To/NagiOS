@@ -390,4 +390,23 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn surfaces_status_and_error_components_have_semantic_roles() {
+        let cases = [
+            (ComponentKind::Dialog, AccessibleRole::Dialog),
+            (ComponentKind::Sheet, AccessibleRole::Dialog),
+            (ComponentKind::Popover, AccessibleRole::Dialog),
+            (
+                ComponentKind::ProgressIndicator,
+                AccessibleRole::ProgressIndicator,
+            ),
+            (ComponentKind::StatusBadge, AccessibleRole::Status),
+            (ComponentKind::ErrorState, AccessibleRole::Alert),
+        ];
+
+        for (kind, role) in cases {
+            assert_eq!(role_for_component(kind), role);
+        }
+    }
 }
