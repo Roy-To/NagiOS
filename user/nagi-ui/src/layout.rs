@@ -522,4 +522,26 @@ mod tests {
         assert_eq!(error.description.as_str(), "network.error.description");
         assert_eq!(error.action_label.unwrap().as_str(), "common.retry");
     }
+
+    #[test]
+    fn symmetric_insets_apply_distinct_vertical_and_horizontal_roles() {
+        let mixed = Insets::symmetric(SpacingRole::Large, SpacingRole::Small);
+        assert_eq!(mixed.top, spacing(SpacingRole::Large));
+        assert_eq!(mixed.bottom, spacing(SpacingRole::Large));
+        assert_eq!(mixed.left, spacing(SpacingRole::Small));
+        assert_eq!(mixed.right, spacing(SpacingRole::Small));
+        assert_ne!(mixed.top, mixed.left);
+
+        let vertical_zero = Insets::symmetric(SpacingRole::Zero, SpacingRole::XLarge);
+        assert_eq!(vertical_zero.top, 0);
+        assert_eq!(vertical_zero.bottom, 0);
+        assert_eq!(vertical_zero.left, spacing(SpacingRole::XLarge));
+        assert_eq!(vertical_zero.right, spacing(SpacingRole::XLarge));
+
+        let horizontal_zero = Insets::symmetric(SpacingRole::XLarge, SpacingRole::Zero);
+        assert_eq!(horizontal_zero.top, spacing(SpacingRole::XLarge));
+        assert_eq!(horizontal_zero.bottom, spacing(SpacingRole::XLarge));
+        assert_eq!(horizontal_zero.left, 0);
+        assert_eq!(horizontal_zero.right, 0);
+    }
 }
