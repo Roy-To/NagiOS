@@ -579,6 +579,22 @@ mod tests {
     }
 
     #[test]
+    fn full_motion_roles_resolve_to_documented_durations() {
+        assert_eq!(
+            motion_duration_ms(MotionRole::Fast, MotionPreference::Full),
+            120
+        );
+        assert_eq!(
+            motion_duration_ms(MotionRole::Normal, MotionPreference::Full),
+            180
+        );
+        assert_eq!(
+            motion_duration_ms(MotionRole::Slow, MotionPreference::Full),
+            260
+        );
+    }
+
+    #[test]
     fn typography_families_and_accessible_scales_are_typed_and_readable() {
         let roles = [
             TypeRole::Caption,
