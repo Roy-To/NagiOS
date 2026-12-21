@@ -235,4 +235,41 @@ mod tests {
         assert_eq!(entry.updated_at, 20);
         assert_eq!(bookmarks.entries().len(), 1);
     }
+
+    #[test]
+    fn updating_middle_url_preserves_order_ids_and_neighbors() {
+        let mut bookmarks = BookmarkStore::new();
+        let first = bookmarks
+            .add_or_update("first.example", "First", 1)
+            .unwrap();
+        let middle = bookmarks
+            .add_or_update("second.example", "Second", 2)
+            .unwrap();
+        let last = bookmarks
+            .add_or_update("third.example", "Third", 3)
+            .unwrap();
+
+        let before = bookmarks.entries().to_vec();
+
+        let updated = bookmarks
+            .add_or_update("https://second.example/", "Renamed", 40)
+            .unwrap();
+        assert_eq!(updated, middle);
+
+        let entries = bookmarks.entries();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].id, first);
+        assert_eq!(entries[1].id, middle);
+        assert_eq!(entries[2].id, last);
+
+        assert_eq!(entries[0], before[0]);
+        assert_eq!(entries[2], before[2]);
+
+        let middle_entry = &entries[1];
+        assert_eq!(middle_entry.id, before[1].id);
+        assert_eq!(middle_entry.url, before[1].url);
+        assert_eq!(middle_entry.created_at, before[1].created_at);
+        assert_eq!(middle_entry.title, "Renamed");
+        assert_eq!(middle_entry.updated_at, 40);
+    }
 }
