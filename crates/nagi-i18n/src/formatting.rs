@@ -441,6 +441,16 @@ mod tests {
     }
 
     #[test]
+    fn time_validates_minute_and_hour_bounds_independently() {
+        assert!(Time::new(0, 59).is_ok());
+        assert_eq!(Time::new(0, 60).unwrap_err(), FormatError::InvalidTime);
+        assert_eq!(Time::new(0, 255).unwrap_err(), FormatError::InvalidTime);
+
+        assert!(Time::new(23, 0).is_ok());
+        assert_eq!(Time::new(24, 0).unwrap_err(), FormatError::InvalidTime);
+    }
+
+    #[test]
     fn validates_gregorian_century_leap_year_boundaries() {
         assert_eq!(
             Date::new(1900, 2, 29).unwrap_err(),
