@@ -196,6 +196,42 @@ mod tests {
     }
 
     #[test]
+    fn ready_to_ready_update_replaces_query_and_selection() {
+        let old_query = ResolvedText::new(MessageKey::new("command.search"), "設定");
+        let new_query = ResolvedText::new(MessageKey::new("command.search"), "端末");
+        let mut palette = CommandPalette::new(old_query);
+        palette.update(old_query, PaletteStatus::Ready, &COMMANDS);
+
+        assert_eq!(palette.handle_key(KeyCode::ArrowDown), None);
+        assert_eq!(palette.selected_index(), Some(1));
+        assert_eq!(
+            palette.selected_result().map(|result| result.id),
+            Some(CommandId(21))
+        );
+
+        const NEW_RESULTS: [CommandResult; 1] = [CommandResult {
+            id: CommandId(40),
+            label: MessageKey::new("command.open_terminal"),
+            description: None,
+            section: None,
+            shortcut: None,
+        }];
+        palette.update(new_query, PaletteStatus::Ready, &NEW_RESULTS);
+
+        assert_eq!(palette.query().value, "端末");
+        assert_eq!(palette.status(), PaletteStatus::Ready);
+        assert_eq!(palette.selected_index(), Some(0));
+        assert_eq!(
+            palette.selected_result().map(|result| result.id),
+            Some(CommandId(40))
+        );
+        assert_eq!(
+            palette.handle_key(KeyCode::Enter),
+            Some(CommandPaletteAction::Execute(CommandId(40)))
+        );
+    }
+
+    #[test]
     fn status_changes_clear_selection_and_ready_returns_only_new_id() {
         let query = ResolvedText::new(MessageKey::new("command.search"), "nagi");
         let mut palette = CommandPalette::new(query);
