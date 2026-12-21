@@ -673,6 +673,27 @@ mod tests {
     }
 
     #[test]
+    fn read_only_text_field_returns_key_actions_but_rejects_edits() {
+        let mut readonly = TextFieldModel::new(true, true);
+        readonly.set_focused(true);
+        assert!(!readonly.accepts_edits());
+        assert_eq!(
+            readonly.handle_key_down(KeyCode::Enter),
+            Some(TextFieldAction::Submit)
+        );
+        assert_eq!(
+            readonly.handle_key_down(KeyCode::Escape),
+            Some(TextFieldAction::Cancel)
+        );
+
+        let mut disabled = TextFieldModel::new(false, true);
+        disabled.set_focused(true);
+        assert!(!disabled.accepts_edits());
+        assert_eq!(disabled.handle_key_down(KeyCode::Enter), None);
+        assert_eq!(disabled.handle_key_down(KeyCode::Escape), None);
+    }
+
+    #[test]
     fn every_required_visual_primitive_has_a_public_component_kind() {
         for kind in [
             ComponentKind::Button,
