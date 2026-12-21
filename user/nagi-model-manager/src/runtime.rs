@@ -1542,6 +1542,35 @@ mod tests {
     }
 
     #[test]
+    fn resource_report_preserves_missing_and_zero_resident_memory() {
+        for reported in [None, Some(0u64)] {
+            let model = manifest();
+            let mut backend = FakeModelBackend::for_manifest(&model);
+            backend.resident_memory_bytes = reported;
+            let mut runtime = ModelRuntime::new(backend);
+
+            assert_eq!(
+                runtime.resource_report(),
+                RuntimeResourceReport {
+                    loaded_model_sessions: 0,
+                    active_invocations: 0,
+                    max_concurrent_sessions: Some(1),
+                    resident_memory_bytes: reported,
+                }
+            );
+
+            let mut artifact = MemoryArtifactReader::for_manifest(&model, vec![1]);
+            let session = runtime.load(&model, &mut artifact, "x86_64").unwrap();
+            assert_eq!(session.resource_report().loaded_model_sessions, 1);
+            assert_eq!(session.resource_report().resident_memory_bytes, reported);
+
+            session.unload().unwrap();
+            assert_eq!(runtime.resource_report().loaded_model_sessions, 0);
+            assert_eq!(runtime.resource_report().resident_memory_bytes, reported);
+        }
+    }
+
+    #[test]
     fn reports_backend_load_failure_and_repeated_load_unload_cycles() {
         let model = manifest();
         let mut failed_backend = FakeModelBackend::for_manifest(&model);
