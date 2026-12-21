@@ -244,3 +244,49 @@ fn interrupted_first_install_recovers_to_empty_then_accepts_retry() {
         assert_active(&reopened, "1.0.0");
     }
 }
+
+struct CorruptStagedEntry(PathBuf);
+
+impl FailureInjector for CorruptStagedEntry {
+    fn check(&mut self, point: FailurePoint) -> Result<(), String> {
+        if point == FailurePoint::AfterStaging {
+            // Keep the length and executable bit so file integrity must detect the change.
+            assert_eq!(fs::read(&self.0).unwrap(), b"2.0.0");
+            fs::write(&self.0, b"9.0.0").unwrap();
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn corrupted_staged_update_preserves_previous_inventory_and_accepts_retry() {
+    let root = TestRoot::new();
+    let installer = Installer::open(&root.0).unwrap();
+    let previous = installer.install(package("1.0.0").unwrap()).unwrap();
+    let plan = installer.plan_install(package("2.0.0").unwrap()).unwrap();
+    let staged_entry = root
+        .0
+        .join(plan.staged_destination())
+        .join("payload")
+        .join(ENTRY);
+    let candidate_path = root.0.join(plan.active_destination());
+
+    let error = installer
+        .execute_install_with(plan, &mut NoopPolicy, &mut CorruptStagedEntry(staged_entry))
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::StagingFailure);
+    assert!(!candidate_path.try_exists().unwrap());
+
+    drop(installer);
+    let reopened = Installer::open(&root.0).unwrap();
+    assert_eq!(reopened.installed(APP).unwrap(), Some(previous.clone()));
+    reopened.recover().unwrap();
+    assert_eq!(reopened.installed(APP).unwrap(), Some(previous));
+    assert_active(&reopened, "1.0.0");
+    for dir in ["staging", "transactions"] {
+        assert_eq!(fs::read_dir(root.0.join(dir)).unwrap().count(), 0);
+    }
+
+    reopened.install(package("2.0.0").unwrap()).unwrap();
+    assert_active(&reopened, "2.0.0");
+}
