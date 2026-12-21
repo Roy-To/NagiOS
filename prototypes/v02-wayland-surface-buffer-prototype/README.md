@@ -37,7 +37,17 @@ toplevels, keyboard focus changes, pointer motion and output scale updates.
 SHM checks cover the owner-bound pixel copy, duplicate hook rejection, buffer
 identity on replacement and release on detach or surface destruction.
 
-### Clipboard scope
+### Compositor-provided clipboard text
+
+The `clipboard::compositor` test first asks the client to send its UTF-8
+selection to the compositor. On the same synthetic seat the compositor then
+offers different text, cancelling the original source once. The client reads
+the new offer through `SelectionHandler::send_selection` and receives an empty
+selection when the compositor clears it. The compositor reads from a private
+socket and serves both a socket and an anonymous pipe after a cancelled paste.
+The test uses fixed text and never accesses the system clipboard.
+
+### Client-provided clipboard text
 
 The [clipboard design note](../../docs/architecture/wayland-clipboard-host-prototype.md)
 describes the seat, selection and offer lifetimes. The tests check UTF-8 text

@@ -74,6 +74,7 @@ mod window_geometry;
 struct Host {
     display: DisplayHandle,
     data_device: DataDeviceState,
+    abandoned_selection_writes: usize,
     cursor: Option<CursorImageStatus>,
     shm: ShmState,
     seats: SeatState<Self>,
@@ -1105,6 +1106,7 @@ fn connect() -> Session {
     let mut host = Host {
         display: dh.clone(),
         data_device: DataDeviceState::new::<Host>(&dh),
+        abandoned_selection_writes: 0,
         cursor: None,
         shm: ShmState::new::<Host>(&dh, []),
         seats: SeatState::new(),
