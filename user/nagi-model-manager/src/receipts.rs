@@ -950,7 +950,58 @@ mod tests {
                     .err(),
                 Some(ReceiptError::RecoveryRequired)
             );
+            assert_eq!(
+                manager.reopen_receipts(&5, &m, rev, &c),
+                Err(ReceiptError::RecoveryRequired)
+            );
+            drop(manager);
+
+            // The simulated flush error writes nothing. The bad acknowledgement
+            // reports 12 even though the store committed revision 11.
+            assert_eq!(rev, if wrong_ack { 11 } else { 10 });
+            let mut restarted =
+                Manager::new(Authority(s.clone()), Artifacts(s.clone()), Store(s.clone()));
+            let reads = s.borrow().reads;
+            assert_eq!(
+                restarted.reopen_receipts(&5, &m, rev + 1, &c),
+                Err(ReceiptError::Stale)
+            );
+            assert_eq!(s.borrow().reads, reads);
+            let recovered = restarted.reopen_receipts(&5, &m, rev, &c);
+            if wrong_ack {
+                let receipt = recovered.unwrap();
+                assert_eq!(receipt.committed_revision(), rev);
+                assert_eq!(receipt.manifest(), &m);
+                assert!(s.borrow().reads > reads);
+            } else {
+                assert_eq!(recovered, Err(ReceiptError::Missing));
+                assert_eq!(s.borrow().reads, reads);
+            }
+            assert_eq!(s.borrow().writes, usize::from(wrong_ack));
         }
+    }
+    #[test]
+    fn final_store_revision_remains_readable_after_next_capture_overflows() {
+        let (mut manager, state, manifest, cancel) = setup();
+        state.borrow_mut().revision = u64::MAX - 1;
+        let terms = manifest.license.terms_reference.as_deref();
+        let candidate = manager
+            .capture_artifact(&5, &manifest, terms, u64::MAX - 1, &cancel)
+            .unwrap();
+        let receipt = manager
+            .commit_verified_install(&5, &manifest, candidate, &cancel)
+            .unwrap();
+        assert_eq!(receipt.committed_revision(), u64::MAX);
+
+        assert!(matches!(
+            manager.capture_artifact(&5, &manifest, terms, u64::MAX, &cancel),
+            Err(ReceiptError::Capacity)
+        ));
+        assert_eq!(
+            manager.reopen_receipts(&5, &manifest, u64::MAX, &cancel),
+            Ok(receipt)
+        );
+        assert_eq!(state.borrow().writes, 1);
     }
     #[test]
     fn capacity_denial_missing_and_corrupt_reopen_are_failure_atomic() {
@@ -977,6 +1028,50 @@ mod tests {
             manager.reopen_receipts(&5, &m, 11, &c).err(),
             Some(ReceiptError::Corrupt)
         );
+    }
+    #[test]
+    fn reopen_requires_the_current_store_revision_but_accepts_an_older_receipt() {
+        let (mut manager, state, manifest, cancel) = setup();
+        let candidate = capture(&mut manager, &manifest, &cancel);
+        let installed = manager
+            .commit_verified_install(&5, &manifest, candidate, &cancel)
+            .unwrap();
+        let committed = installed.committed_revision();
+        let current = committed + 1;
+
+        // An unrelated store update leaves this model and its receipt unchanged.
+        state.borrow_mut().revision = current;
+        let reads = state.borrow().reads;
+        // The hook cancels if an outdated caller reaches the receipt store.
+        state.borrow_mut().at = At::Reopen;
+        assert_eq!(
+            manager.reopen_receipts(&5, &manifest, committed, &cancel),
+            Err(ReceiptError::Stale)
+        );
+        assert!(!cancel.is_cancelled());
+        state.borrow_mut().at = At::None;
+        assert_eq!(state.borrow().reads, reads);
+
+        let set_receipt_revision = |revision| {
+            let mut store = state.borrow_mut();
+            store.receipt.as_mut().unwrap().committed_revision = revision;
+        };
+        for invalid in [0, current + 1] {
+            set_receipt_revision(invalid);
+            assert_eq!(
+                manager.reopen_receipts(&5, &manifest, current, &cancel),
+                Err(ReceiptError::Corrupt)
+            );
+            assert_eq!(state.borrow().reads, reads);
+        }
+
+        set_receipt_revision(committed);
+        assert_eq!(
+            manager.reopen_receipts(&5, &manifest, current, &cancel),
+            Ok(installed)
+        );
+        assert!(state.borrow().reads > reads);
+        assert_eq!(state.borrow().writes, 1);
     }
     #[test]
     fn reopened_receipt_does_not_trust_persisted_terms_or_artifact() {
