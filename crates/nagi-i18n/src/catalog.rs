@@ -723,6 +723,45 @@ mod tests {
     }
 
     #[test]
+    fn merging_same_locale_catalogs_preserves_ordered_fallback_and_messages() {
+        let original = Catalog::parse(
+            r#"{
+              "schema_version": 1,
+              "locale": "en-US",
+              "script": "Latn",
+              "direction": "ltr",
+              "font_fallback_scripts": ["Latn", "Jpan"],
+              "messages": {"common.save": "Save"}
+            }"#,
+        )
+        .unwrap();
+        let addition = Catalog::parse(
+            r#"{
+              "schema_version": 1,
+              "locale": "en-US",
+              "script": "Latn",
+              "direction": "ltr",
+              "font_fallback_scripts": ["Latn", "Hang", "Jpan"],
+              "messages": {"common.open": "Open"}
+            }"#,
+        )
+        .unwrap();
+
+        let catalogs = CatalogSet::new([original]).unwrap();
+        let merged = catalogs.with_additional_catalogs([addition]).unwrap();
+        let english = merged
+            .get(&super::LocaleId::parse("en-US").unwrap())
+            .unwrap();
+
+        assert_eq!(english.font_fallback_scripts(), ["Latn", "Jpan", "Hang"]);
+        let save = MessageId::new("common.save").unwrap();
+        let open = MessageId::new("common.open").unwrap();
+        assert_eq!(english.message(&save), Some("Save"));
+        assert_eq!(english.message(&open), Some("Open"));
+        assert_eq!(english.message_count(), 2);
+    }
+
+    #[test]
     fn rejects_whitespace_only_message_values() {
         for whitespace in [" \\t\\r\\n", "\u{3000}\u{3000}"] {
             let catalog = VALID.replace("Save {name}", whitespace);
