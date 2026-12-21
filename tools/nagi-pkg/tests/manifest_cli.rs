@@ -66,7 +66,12 @@ fn localized_display_name_does_not_change_app_id() {
     assert!(renamed_en.contains("\"id\": \"com.nagi.sdk-fixture.notes\""));
     assert!(renamed_ja.contains("\"id\": \"com.nagi.sdk-fixture.notes\""));
 
-    let dir = std::env::temp_dir().join("nagi-pkg-manifest-cli-localized");
+    // Keep the scratch directory per-process so concurrent test runs cannot
+    // collide on the same files.
+    let dir = std::env::temp_dir().join(format!(
+        "nagi-pkg-manifest-cli-localized-{}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let en_path = dir.join("notes-renamed-en.json");
     let ja_path = dir.join("notes-renamed-ja.json");
