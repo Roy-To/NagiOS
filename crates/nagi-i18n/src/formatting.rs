@@ -568,6 +568,33 @@ mod tests {
     }
 
     #[test]
+    fn formats_negative_currency_amounts_across_locales_without_conversion() {
+        let english = formatter("en-US");
+        let japanese = formatter("ja-JP");
+        let amount = -1234.75;
+
+        // The sign must never be dropped by the symbol placement, and each
+        // profile keeps its own symbol, grouping, and per-currency fraction
+        // digits for the same finite negative amount.
+        assert_eq!(
+            english.format_currency(amount, Currency::Usd).unwrap(),
+            "$-1,234.75"
+        );
+        assert_eq!(
+            japanese.format_currency(amount, Currency::Usd).unwrap(),
+            "US$-1,234.75"
+        );
+        assert_eq!(
+            english.format_currency(amount, Currency::Jpy).unwrap(),
+            "¥-1,235"
+        );
+        assert_eq!(
+            japanese.format_currency(amount, Currency::Jpy).unwrap(),
+            "￥-1,235"
+        );
+    }
+
+    #[test]
     fn formats_fixed_fraction_digits_from_public_fields_and_rejects_invalid_limits() {
         let english = formatter("en-US");
         let japanese = formatter("ja-JP");
