@@ -9123,7 +9123,23 @@ mod durable_store_failure_tests {
         storage
             .resolve_root(&access, identity.profile_id(), &mut authorizer)
             .unwrap();
+        let context = issuer.interactive_session(&caller).unwrap();
+        let handle = context.revalidation_handle().unwrap();
+        drop(context);
+
+        clock.set(199);
+        assert_eq!(
+            handle.with_live_session_effect(|| "permitted"),
+            Ok("permitted")
+        );
+
         clock.set(200);
+        let mut expired_effect_called = false;
+        assert_eq!(
+            handle.with_live_session_effect(|| expired_effect_called = true),
+            Err(ResolutionError::Expired)
+        );
+        assert!(!expired_effect_called);
 
         assert!(matches!(
             issuer.resolve_current_identity_with_storage(&caller, &mut storage),

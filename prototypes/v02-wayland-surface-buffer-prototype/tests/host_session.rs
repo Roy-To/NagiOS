@@ -1,4 +1,6 @@
 //! A single synthetic client, with no display socket or physical devices.
+#[path = "host_session/captured_keys.rs"]
+mod captured_keys;
 #[path = "host_session/clipboard.rs"]
 mod clipboard;
 #[path = "host_session/shm.rs"]
@@ -12,12 +14,12 @@ use nagi_v02_wayland_surface_buffer_prototype::{
     attach_to_wl_surface, register_wl_surface_commit_hook, SurfaceBufferError, SurfaceCommitOutcome,
 };
 use smithay::{
-    backend::input::KeyState,
+    backend::input::{ButtonState, KeyState},
     backend::renderer::utils::on_commit_buffer_handler,
     delegate_compositor, delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell,
     input::{
-        keyboard::{FilterResult, KeyboardHandle, Keycode, XkbConfig},
-        pointer::{MotionEvent, PointerHandle},
+        keyboard::{FilterResult, KeyboardHandle, Keycode, SerializedMods, XkbConfig},
+        pointer::{ButtonEvent, MotionEvent, PointerHandle},
         Seat, SeatHandler, SeatState,
     },
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
@@ -33,8 +35,8 @@ use smithay::{
         output::OutputHandler,
         selection::data_device::{set_data_device_focus, DataDeviceState},
         shell::xdg::{
-            Configure, PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler,
-            XdgShellState,
+            Configure, PopupSurface, PositionerState, ShellClient, ToplevelSurface,
+            XdgShellHandler, XdgShellState,
         },
     },
     wayland::{
@@ -53,6 +55,8 @@ use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+#[path = "host_session/resize_in_flight.rs"]
+mod resize_in_flight;
 
 #[path = "host_session/pending.rs"]
 mod pending;
@@ -60,6 +64,8 @@ mod pending;
 #[derive(Default)]
 struct Peer(CompositorClientState);
 impl ClientData for Peer {}
+#[path = "host_session/keyboard_resync.rs"]
+mod keyboard_resync;
 
 #[path = "host_session/window_geometry.rs"]
 mod window_geometry;
@@ -71,7 +77,11 @@ struct Host {
     seats: SeatState<Self>,
     compositor: CompositorState,
     shell: XdgShellState,
+    // The common single-window exchange only needs the last ACK. Keep
+    // preceding ACKs from the same dispatch when other windows respond too.
+    earlier_acks: Vec<(WlSurface, Serial)>,
     ack: Option<(WlSurface, Serial)>,
+    pong: Option<ShellClient>,
     destroyed: Option<WlSurface>,
 }
 
@@ -79,6 +89,12 @@ struct Host {
 mod rotated_damage;
 
 impl Host {
+    fn take_acks(&mut self) -> Vec<(WlSurface, Serial)> {
+        let mut acks = std::mem::take(&mut self.earlier_acks);
+        acks.extend(self.ack.take());
+        acks
+    }
+
     fn window(&self, surface: &WlSurface) -> &ToplevelSurface {
         self.shell
             .toplevel_surfaces()
@@ -108,6 +124,10 @@ impl BufferHandler for Host {
     ) {
     }
 }
+
+#[path = "host_session/remap.rs"]
+mod remap;
+
 impl CompositorHandler for Host {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor
@@ -128,12 +148,24 @@ impl XdgShellHandler for Host {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.shell
     }
+    fn client_pong(&mut self, client: ShellClient) {
+        assert!(self.pong.replace(client).is_none());
+    }
     fn new_toplevel(&mut self, _: ToplevelSurface) {}
     fn ack_configure(&mut self, surface: WlSurface, config: Configure) {
         let Configure::Toplevel(config) = config else {
             panic!("expected a toplevel configure")
         };
-        assert!(self.ack.replace((surface, config.serial)).is_none());
+        assert!(
+            self.earlier_acks
+                .iter()
+                .chain(&self.ack)
+                .all(|(target, _)| target != &surface),
+            "duplicate ACK for one surface in the same dispatch"
+        );
+        if let Some(previous) = self.ack.replace((surface, config.serial)) {
+            self.earlier_acks.push(previous);
+        }
     }
     fn toplevel_destroyed(&mut self, window: ToplevelSurface) {
         assert!(self
@@ -151,6 +183,64 @@ impl XdgShellHandler for Host {
         unreachable!()
     }
 }
+
+#[test]
+fn two_windows_acknowledge_resizes_together_and_commit_independently() {
+    let mut session = connect();
+    let first = session.open();
+    let a = session.map(&first);
+    let second = session.open();
+    let b = session.map(&second);
+    let left = session.host.window(&first.target).clone();
+    let right = session.host.window(&second.target).clone();
+    let left_size = (3, 2);
+    let right_size = (2, 4);
+    left.with_pending_state(|state| state.size = Some(left_size.into()));
+    let left_serial = left.send_configure();
+    right.with_pending_state(|state| state.size = Some(right_size.into()));
+    let right_serial = right.send_configure();
+    session.exchange();
+    assert!(session.host.ack.is_none());
+    assert_eq!(
+        session.app.windows[first.index].acked.take(),
+        Some((left_serial, left_size))
+    );
+    assert_eq!(
+        session.app.windows[second.index].acked.take(),
+        Some((right_serial, right_size))
+    );
+
+    session.exchange();
+    // Different windows may return their ACKs in either order.
+    let acks = session.host.take_acks();
+    assert_eq!(acks.len(), 2);
+    assert!(acks.contains(&(first.target.clone(), left_serial)));
+    assert!(acks.contains(&(second.target.clone(), right_serial)));
+    assert_eq!(left.current_state().size, Some((2, 2).into()));
+    assert_eq!(right.current_state().size, Some((2, 2).into()));
+    assert!(session.app.windows[first.index].releases.is_empty());
+    assert!(session.app.windows[second.index].releases.is_empty());
+
+    // Commit the second resize first. The first window must keep its old size and buffer.
+    let next_b = session.map_size(&second, right_size);
+    assert_eq!(session.app.windows[second.index].releases, [b.id()]);
+    assert_eq!(right.current_state().size, Some(right_size.into()));
+    assert_eq!(left.current_state().size, Some((2, 2).into()));
+    assert!(session.app.windows[first.index].releases.is_empty());
+    let next_a = session.map_size(&first, left_size);
+    assert_eq!(left.current_state().size, Some(left_size.into()));
+    assert_eq!(right.current_state().size, Some(right_size.into()));
+    for (window, old) in [(&first, a), (&second, b)] {
+        assert_eq!(
+            std::mem::take(&mut session.app.windows[window.index].releases),
+            [old.id()]
+        );
+        old.destroy();
+    }
+    session.destroy(first, next_a);
+    session.destroy(second, next_b);
+}
+
 impl SeatHandler for Host {
     type KeyboardFocus = WlSurface;
     type PointerFocus = WlSurface;
@@ -168,12 +258,15 @@ delegate_output!(Host);
 delegate_seat!(Host);
 delegate_compositor!(Host);
 delegate_xdg_shell!(Host);
+#[path = "host_session/deferred_close.rs"]
+mod deferred_close;
 
 #[derive(Default)]
 struct WindowEvents {
     pending_size: Option<(i32, i32)>,
     acked: Option<(Serial, (i32, i32))>,
-    closed: bool,
+    // Received xdg_toplevel.close events. The surface may still be mapped.
+    close_requests: usize,
     releases: Vec<ObjectId>,
 }
 
@@ -187,17 +280,29 @@ enum KeyboardEvent {
     Key(u32, u32, wl_keyboard::KeyState),
 }
 
+struct PendingConfigure {
+    surface: xdg_surface::XdgSurface,
+    serial: u32,
+    size: (i32, i32),
+}
+
 #[derive(Default)]
 struct App {
     clipboard: clipboard::Clipboard,
     keyboard_events: Vec<KeyboardEvent>,
     shm: Option<wl_shm::WlShm>,
+    pending_configures: std::collections::HashMap<usize, PendingConfigure>,
     compositor: Option<wl_compositor::WlCompositor>,
     shell: Option<xdg_wm_base::XdgWmBase>,
+    keyboard_device: Option<wl_keyboard::WlKeyboard>,
+    pointer_device: Option<wl_pointer::WlPointer>,
     windows: Vec<WindowEvents>,
     output_events: Vec<(ObjectId, wl_output::Event)>,
     keyboard_focus: Option<wl_surface::WlSurface>,
+    modifiers: Vec<(u32, wl_surface::WlSurface, SerializedMods)>,
     pointer_focus: Option<wl_surface::WlSurface>,
+    pointer_focus_changes: usize,
+    pointer_buttons: Vec<(u32, u32, wl_pointer::ButtonState)>,
     motion: Option<(f64, f64)>,
     outputs: Vec<wl_output::WlOutput>,
     surface_outputs: Vec<SurfaceOutput>,
@@ -277,6 +382,39 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for App {
         }
     }
 }
+
+#[test]
+fn xdg_ping_requires_the_matching_pong_before_another_ping() {
+    use smithay::wayland::shell::PingError;
+
+    let mut session = connect();
+    let window = session.open();
+    let buffer = session.map(&window);
+    let client = session.host.window(&window.target).client();
+
+    let mut previous = None;
+    for serial in [41_u32, 42] {
+        client.send_ping(serial.into()).unwrap();
+        if let Some(stale) = previous {
+            // Replay the first reply before the client sees the second ping.
+            session.app.shell.as_ref().unwrap().pong(stale);
+        }
+        session.exchange();
+        // Dispatch queued the real pong on the client, but it has not been
+        // flushed to the server yet. A stale reply must not clear the ping.
+        assert!(session.host.pong.is_none());
+        assert!(matches!(
+            client.send_ping(43.into()),
+            Err(PingError::PingAlreadyPending(pending)) if pending == serial.into()
+        ));
+
+        session.exchange();
+        assert_eq!(session.host.pong.take().as_ref(), Some(&client));
+        previous = Some(serial);
+    }
+    session.destroy(window, buffer);
+}
+
 impl Dispatch<xdg_surface::XdgSurface, usize> for App {
     fn event(
         app: &mut Self,
@@ -289,11 +427,73 @@ impl Dispatch<xdg_surface::XdgSurface, usize> for App {
         if let xdg_surface::Event::Configure { serial } = event {
             let events = &mut app.windows[index];
             let size = events.pending_size.take().expect("missing toplevel size");
-            surface.ack_configure(serial);
-            assert!(events.acked.replace((serial.into(), size)).is_none());
+            // A later configure for this window supersedes the earlier one
+            // in the same dispatch. Keep its serial and size together.
+            app.pending_configures.insert(
+                index,
+                PendingConfigure {
+                    surface: surface.clone(),
+                    serial,
+                    size,
+                },
+            );
         }
     }
 }
+
+#[test]
+fn resize_burst_acknowledges_only_the_last_configure_before_commit() {
+    use smithay::wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData};
+
+    let mut session = connect();
+    let window = session.open();
+    let first = session.map(&window);
+    let toplevel = session.host.window(&window.target).clone();
+    let pending = || {
+        with_states(&window.target, |states| {
+            let data = states.data_map.get::<XdgToplevelSurfaceData>().unwrap();
+            data.lock()
+                .unwrap()
+                .pending_configures()
+                .iter()
+                .map(|config| config.serial)
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // Queue two different sizes before the client dispatches either event.
+    let last_size = (4, 3);
+    let serials = [(3, 2), last_size].map(|size| {
+        toplevel.with_pending_state(|state| state.size = Some(size.into()));
+        toplevel.send_configure()
+    });
+    session.exchange();
+    assert_eq!(pending(), serials);
+    assert!(session.host.ack.is_none());
+    assert_eq!(
+        session.app.windows[window.index].acked.take(),
+        Some((serials[1], last_size))
+    );
+
+    session.exchange();
+    assert_eq!(
+        session.host.ack.take(),
+        Some((window.target.clone(), serials[1]))
+    );
+    assert!(pending().is_empty());
+    assert_eq!(toplevel.current_state().size, Some((2, 2).into()));
+    assert!(session.app.windows[window.index].releases.is_empty());
+
+    let latest = session.map_size(&window, last_size);
+    assert_eq!(toplevel.current_state().size, Some(last_size.into()));
+    assert_eq!(
+        std::mem::take(&mut session.app.windows[window.index].releases),
+        [first.id()]
+    );
+    first.destroy();
+    session.destroy(window, latest);
+}
+
 impl Dispatch<xdg_toplevel::XdgToplevel, usize> for App {
     fn event(
         app: &mut Self,
@@ -311,8 +511,8 @@ impl Dispatch<xdg_toplevel::XdgToplevel, usize> for App {
                     .is_none());
             }
             xdg_toplevel::Event::Close => {
-                assert!(!app.windows[index].closed);
-                app.windows[index].closed = true;
+                // A second request while the first is pending is harmless.
+                app.windows[index].close_requests += 1;
             }
             _ => {}
         }
@@ -395,7 +595,7 @@ mod output_reconnect;
 
 impl Dispatch<client_seat::WlSeat, ()> for App {
     fn event(
-        _: &mut Self,
+        app: &mut Self,
         seat: &client_seat::WlSeat,
         event: client_seat::Event,
         _: &(),
@@ -404,14 +604,25 @@ impl Dispatch<client_seat::WlSeat, ()> for App {
     ) {
         if let client_seat::Event::Capabilities { capabilities } = event {
             let caps = capabilities.into_result().unwrap();
-            assert!(
-                caps.contains(client_seat::Capability::Keyboard | client_seat::Capability::Pointer)
-            );
-            seat.get_keyboard(q, ());
-            seat.get_pointer(q, ());
+            // The synthetic seat starts with both devices and keeps its pointer.
+            assert!(caps.contains(client_seat::Capability::Pointer));
+            if app.pointer_device.is_none() {
+                assert!(caps.contains(client_seat::Capability::Keyboard));
+                app.pointer_device = Some(seat.get_pointer(q, ()));
+            }
+            if caps.contains(client_seat::Capability::Keyboard) {
+                app.keyboard_device
+                    .get_or_insert_with(|| seat.get_keyboard(q, ()));
+            } else if let Some(keyboard) = app.keyboard_device.take() {
+                keyboard.release();
+            }
         }
     }
 }
+
+#[path = "host_session/keymap.rs"]
+mod keymap;
+
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
     fn event(
         app: &mut Self,
@@ -422,6 +633,25 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
         _: &QueueHandle<Self>,
     ) {
         match event {
+            wl_keyboard::Event::Modifiers {
+                serial,
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+            } => {
+                let surface = app.keyboard_focus.clone().expect("modifiers before enter");
+                app.modifiers.push((
+                    serial,
+                    surface,
+                    SerializedMods {
+                        depressed: mods_depressed,
+                        latched: mods_latched,
+                        locked: mods_locked,
+                        layout_effective: group,
+                    },
+                ));
+            }
             wl_keyboard::Event::Enter {
                 serial,
                 surface,
@@ -450,6 +680,54 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
         }
     }
 }
+
+#[test]
+fn shift_modifiers_follow_keyboard_focus_and_clear_on_release() {
+    let mut session = connect();
+    let first = session.open();
+    let a = session.map(&first);
+    let second = session.open();
+    let b = session.map(&second);
+
+    let shift = |session: &mut Session, state, serial: u32| {
+        session.keyboard.input(
+            &mut session.host,
+            Keycode::new(42 + 8), // Left Shift, evdev to XKB.
+            state,
+            serial.into(),
+            serial,
+            |_, _, _| FilterResult::<()>::Forward,
+        );
+        session.keyboard.modifier_state()
+    };
+
+    session.focus(Some(&first), 1);
+    let held = shift(&mut session, KeyState::Pressed, 3);
+    assert!(held.shift);
+    assert_ne!(held.serialized.depressed, 0);
+    session.focus(Some(&second), 4);
+    let released = shift(&mut session, KeyState::Released, 6);
+    assert!(!released.shift);
+    let clear = SerializedMods::default();
+    assert_eq!(released.serialized, clear);
+    session.focus(Some(&first), 7);
+    session.focus(None, 9);
+
+    // The recipient is the surface focused when each modifiers event arrives.
+    assert_eq!(
+        session.app.modifiers,
+        [
+            (1, first.surface.clone(), clear),
+            (3, first.surface.clone(), held.serialized),
+            (4, second.surface.clone(), held.serialized),
+            (6, second.surface.clone(), clear),
+            (7, first.surface.clone(), clear),
+        ]
+    );
+    session.destroy(first, a);
+    session.destroy(second, b);
+}
+
 impl Dispatch<wl_pointer::WlPointer, ()> for App {
     fn event(
         app: &mut Self,
@@ -462,9 +740,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
         match event {
             wl_pointer::Event::Enter { surface, .. } => {
                 assert!(app.pointer_focus.replace(surface).is_none());
+                app.pointer_focus_changes += 1;
             }
             wl_pointer::Event::Leave { surface, .. } => {
                 assert_eq!(app.pointer_focus.take(), Some(surface));
+                app.pointer_focus_changes += 1;
             }
             wl_pointer::Event::Motion {
                 surface_x,
@@ -473,6 +753,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
             } => {
                 assert!(app.pointer_focus.is_some());
                 app.motion = Some((surface_x, surface_y));
+            }
+            wl_pointer::Event::Button {
+                serial,
+                button,
+                state,
+                ..
+            } => {
+                assert!(app.pointer_focus.is_some());
+                app.pointer_buttons
+                    .push((serial, button, state.into_result().unwrap()));
             }
             _ => {}
         }
@@ -575,6 +865,18 @@ struct Session {
     pointer: PointerHandle<Host>,
 }
 
+fn add_keyboard(seat: &mut Seat<Host>) -> KeyboardHandle<Host> {
+    seat.add_keyboard(
+        XkbConfig {
+            layout: "us",
+            ..Default::default()
+        },
+        200,
+        25,
+    )
+    .unwrap()
+}
+
 fn connect() -> Session {
     let (server, client) = UnixStream::pair().unwrap();
     let display = Display::<Host>::new().unwrap();
@@ -586,20 +888,13 @@ fn connect() -> Session {
         seats: SeatState::new(),
         compositor: CompositorState::new::<Host>(&dh),
         shell: XdgShellState::new::<Host>(&dh),
+        earlier_acks: Vec::new(),
         ack: None,
+        pong: None,
         destroyed: None,
     };
     let mut seat = host.seats.new_wl_seat(&dh, "synthetic");
-    let keyboard = seat
-        .add_keyboard(
-            XkbConfig {
-                layout: "us",
-                ..Default::default()
-            },
-            200,
-            25,
-        )
-        .unwrap();
+    let keyboard = add_keyboard(&mut seat);
     let pointer = seat.add_pointer();
     let _peer = dh.insert_client(server, Arc::new(Peer::default())).unwrap();
     let connection = Connection::from_socket(client).unwrap();
@@ -619,8 +914,107 @@ fn connect() -> Session {
     session
 }
 
+#[test]
+fn keyboard_reconnect_preserves_the_pointer_and_restores_focus_delivery() {
+    const LEFT_BUTTON: u32 = 0x110;
+    let mut session = connect();
+    let window = session.open();
+    let buffer = session.map(&window);
+    let seat_id = session.app.clipboard.seat.as_ref().unwrap().id();
+    let client = window.target.client().unwrap();
+    let resource = client
+        .object_from_protocol_id::<wl_seat::WlSeat>(&session.host.display, seat_id.protocol_id())
+        .unwrap();
+    let mut seat = Seat::<Host>::from_resource(&resource).unwrap();
+
+    session.focus(Some(&window), 1);
+    session.set_keyboard_focus(None, 3);
+    let move_pointer = |session: &mut Session, serial: u32, location: (f64, f64)| {
+        session.pointer.motion(
+            &mut session.host,
+            Some((window.target.clone(), (0., 0.).into())),
+            &MotionEvent {
+                location: location.into(),
+                serial: serial.into(),
+                time: serial,
+            },
+        );
+    };
+    let button = |session: &mut Session, serial: u32, state| {
+        session.pointer.button(
+            &mut session.host,
+            &ButtonEvent {
+                serial: serial.into(),
+                time: serial,
+                button: LEFT_BUTTON,
+                state,
+            },
+        );
+        session.pointer.frame(&mut session.host);
+        session.exchange();
+    };
+    move_pointer(&mut session, 4, (1., 1.));
+    button(&mut session, 5, ButtonState::Pressed);
+    assert_eq!(session.app.motion.take(), Some((1., 1.)));
+    assert_eq!(
+        session.app.pointer_buttons,
+        [(5, LEFT_BUTTON, wl_pointer::ButtonState::Pressed)]
+    );
+    let original = session.app.keyboard_device.clone().unwrap();
+    let pointer = session.app.pointer_device.clone().unwrap();
+    let check_pointer = |session: &Session| {
+        assert!(pointer.is_alive());
+        assert_eq!(session.app.pointer_device.as_ref(), Some(&pointer));
+        assert_eq!(session.app.pointer_focus.as_ref(), Some(&window.surface));
+        assert_eq!(session.app.pointer_focus_changes, 1);
+    };
+    seat.remove_keyboard();
+    session.exchange();
+    assert!(session.app.keyboard_device.is_none());
+    assert!(!original.is_alive());
+    check_pointer(&session);
+
+    session.keyboard = add_keyboard(&mut seat);
+    session.exchange();
+    session.exchange(); // Bind the replacement keyboard before moving focus.
+    assert_ne!(session.app.keyboard_device.as_ref().unwrap(), &original);
+    check_pointer(&session);
+    move_pointer(&mut session, 6, (1.5, 1.5));
+    button(&mut session, 7, ButtonState::Released);
+    assert_eq!(session.app.motion.take(), Some((1.5, 1.5)));
+    assert_eq!(
+        session.app.pointer_buttons,
+        [
+            (5, LEFT_BUTTON, wl_pointer::ButtonState::Pressed),
+            (7, LEFT_BUTTON, wl_pointer::ButtonState::Released),
+        ]
+    );
+    check_pointer(&session);
+    session.set_keyboard_focus(Some(&window), 8);
+    session.key(30, KeyState::Pressed, 9);
+    session.key(30, KeyState::Released, 10);
+    session.set_keyboard_focus(None, 11);
+    session.exchange();
+    assert_eq!(
+        session.app.keyboard_events,
+        [
+            KeyboardEvent::Enter(1, window.surface.clone(), vec![]),
+            KeyboardEvent::Leave(3, window.surface.clone()),
+            KeyboardEvent::Enter(8, window.surface.clone(), vec![]),
+            KeyboardEvent::Key(9, 30, wl_keyboard::KeyState::Pressed),
+            KeyboardEvent::Key(10, 30, wl_keyboard::KeyState::Released),
+            KeyboardEvent::Leave(11, window.surface.clone()),
+        ]
+    );
+    session.destroy(window, buffer);
+}
+
 impl Session {
     fn exchange(&mut self) {
+        assert!(
+            self.host.earlier_acks.is_empty() && self.host.ack.is_none(),
+            "unconsumed configure ACKs"
+        );
         self.connection.flush().unwrap();
         self.display.dispatch_clients(&mut self.host).unwrap();
         self.display.flush_clients().unwrap();
@@ -634,6 +1028,34 @@ impl Session {
             }
         }
         self.queue.dispatch_pending(&mut self.app).unwrap();
+        for (index, config) in self.app.pending_configures.drain() {
+            config.surface.ack_configure(config.serial);
+            let events = &mut self.app.windows[index];
+            assert!(events
+                .acked
+                .replace((config.serial.into(), config.size))
+                .is_none());
+        }
+    }
+
+    fn acknowledge_configure(
+        &mut self,
+        index: usize,
+        expected_size: (i32, i32),
+    ) -> (WlSurface, Serial) {
+        // The client queues ack_configure during dispatch. Only the next
+        // exchange may deliver it to the compositor.
+        self.exchange();
+        let events = &mut self.app.windows[index];
+        let (serial, size) = events.acked.take().expect("missing client configure");
+        assert_eq!(size, expected_size);
+        assert!(events.releases.is_empty());
+        assert!(self.host.ack.is_none());
+        self.exchange();
+        let (target, ack) = self.host.ack.take().expect("missing configure ack");
+        assert_eq!(ack, serial);
+        assert!(self.app.windows[index].releases.is_empty());
+        (target, serial)
     }
 
     fn open(&mut self) -> Window {
@@ -650,16 +1072,10 @@ impl Session {
             .get_xdg_surface(&surface, &q, index);
         let toplevel = role.get_toplevel(&q, index);
         surface.commit();
-        self.exchange();
-        let (serial, size) = self.app.windows[index].acked.take().unwrap();
-        assert_eq!(size, (2, 2));
-        assert!(self.host.ack.is_none());
-        self.exchange();
-        let (target, ack) = self.host.ack.take().unwrap();
-        assert_eq!(ack, serial);
+        let (target, serial) = self.acknowledge_configure(index, (2, 2));
         // Compare the two ends of a live object on this one connection.
         assert_eq!(target.id().protocol_id(), surface.id().protocol_id());
-        assert!(!self.app.windows[index].closed);
+        assert_eq!(self.app.windows[index].close_requests, 0);
         Window {
             index,
             initial_serial: serial,
@@ -791,13 +1207,28 @@ impl Session {
 
     fn close_and_detach(&mut self, window: &Window) {
         assert!(self.app.windows[window.index].releases.is_empty());
-        assert!(!self.app.windows[window.index].closed);
+        assert_eq!(
+            self.app.windows[window.index].close_requests, 0,
+            "close already received before normal teardown"
+        );
         self.host.window(&window.target).send_close();
         self.exchange();
-        assert!(self.app.windows[window.index].closed);
+        self.detach_after_close(window, 1);
+    }
+
+    fn detach_after_close(&mut self, window: &Window, expected_close_requests: usize) {
+        assert_eq!(
+            self.app.windows[window.index].close_requests,
+            expected_close_requests
+        );
+        assert!(self.app.windows[window.index].releases.is_empty());
         window.surface.attach(None, 0, 0);
         window.surface.commit();
         self.exchange();
+        assert_eq!(
+            self.app.windows[window.index].close_requests,
+            expected_close_requests
+        );
         assert_eq!(self.app.windows[window.index].releases.len(), 1);
     }
 
@@ -1140,15 +1571,9 @@ fn mapped_window_acknowledges_resize_before_committing_the_new_size() {
         toplevel.with_pending_state(|state| state.size = Some(size.into()));
         let serial = toplevel.send_configure();
         assert_ne!(serial, last_serial);
-        session.exchange();
-        let events = &mut session.app.windows[window.index];
-        assert_eq!(events.acked.take(), Some((serial, size)));
-        assert!(events.releases.is_empty());
-        assert!(session.host.ack.is_none());
-        session.exchange();
         assert_eq!(
-            session.host.ack.take(),
-            Some((window.target.clone(), serial))
+            session.acknowledge_configure(window.index, size),
+            (window.target.clone(), serial)
         );
         assert_eq!(toplevel.current_state().size, Some(previous.into()));
 
@@ -1207,7 +1632,7 @@ fn two_windows_switch_focus_and_close_independently() {
     session.close_and_detach(&first);
     session.destroy(first, first_buffer);
     assert_eq!(session.host.shell.toplevel_surfaces().len(), 1);
-    assert!(!session.app.windows[second.index].closed);
+    assert_eq!(session.app.windows[second.index].close_requests, 0);
     assert!(session.app.windows[second.index].releases.is_empty());
     session.assert_focus(Some(&second));
 
