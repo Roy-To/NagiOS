@@ -441,4 +441,28 @@ mod tests {
             "-1,234.50"
         );
     }
+
+    #[test]
+    fn formats_currency_across_locales_without_conversion() {
+        let english = formatter("en-US");
+        let japanese = formatter("ja-JP");
+        let amount = 1234.75;
+
+        assert_eq!(
+            english.format_currency(amount, Currency::Usd).unwrap(),
+            "$1,234.75"
+        );
+        assert_eq!(
+            japanese.format_currency(amount, Currency::Usd).unwrap(),
+            "US$1,234.75"
+        );
+        assert_eq!(
+            english.format_currency(amount, Currency::Jpy).unwrap(),
+            "¥1,235"
+        );
+        assert_eq!(
+            japanese.format_currency(amount, Currency::Jpy).unwrap(),
+            "￥1,235"
+        );
+    }
 }
