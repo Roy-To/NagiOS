@@ -121,3 +121,36 @@ fn manifest_validate_handles_resource_uri_names_and_line_endings() {
         );
     }
 }
+
+#[test]
+fn manifest_validate_points_duplicate_intent_ids_at_the_later_item() {
+    let notes: Value = serde_json::from_str(include_str!(
+        "../../../sdk/rust/fixtures/manifests/notes.json"
+    ))
+    .unwrap();
+
+    let mut duplicate = notes.clone();
+    let intents = duplicate["intents"].as_array_mut().unwrap();
+    intents.push(intents[0].clone());
+    let duplicate_index = intents.len() - 1;
+    let output = validate_document(&duplicate, "duplicate-intent");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(output.stdout.is_empty(), "unexpected stdout: {stderr}");
+    assert_eq!(
+        stderr.lines().next().unwrap(),
+        format!("invalid manifest: manifest.intents[{duplicate_index}].id must be unique")
+    );
+
+    let mut distinct = notes;
+    let intents = distinct["intents"].as_array_mut().unwrap();
+    let mut other = intents[0].clone();
+    other["id"] = json!("notes.open-note-archive");
+    intents.push(other);
+    let output = validate_document(&distinct, "distinct-intent");
+    assert!(
+        output.status.success(),
+        "distinct intent: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
