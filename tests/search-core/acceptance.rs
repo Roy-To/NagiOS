@@ -431,6 +431,40 @@ fn delayed_older_upsert_cannot_resurrect_removed_object() {
 }
 
 #[test]
+fn widening_visibility_alone_requires_a_new_revision() {
+    let mut fx = Fixture::new();
+    let public = record(10, "Plan");
+    let mut private = public.clone();
+    private.visibility = VisibilityScope::Private;
+    fx.core.upsert(FILES, rev(1), private.clone()).unwrap();
+    let metadata_writes = fx.metadata.writes();
+    let ledger_writes = fx.ledger.writes();
+
+    assert_eq!(
+        fx.core.upsert(FILES, rev(1), public.clone()),
+        Err(SearchCoreError::RevisionConflict)
+    );
+    assert_eq!(fx.metadata.writes(), metadata_writes);
+    assert_eq!(fx.ledger.writes(), ledger_writes);
+    assert!(search(&fx.core, text("plan")).objects.is_empty());
+
+    let mut reopened = fx.reopen().unwrap();
+    assert_eq!(
+        reopened.get(caller(), &ProviderScope::All, ObjectId(10)),
+        Ok(None)
+    );
+    assert_eq!(
+        reopened.upsert(FILES, rev(1), private),
+        Ok(IngestOutcome::Unchanged)
+    );
+    assert_eq!(
+        reopened.upsert(FILES, rev(2), public),
+        Ok(IngestOutcome::Applied)
+    );
+    assert_eq!(ids(&search(&reopened, text("plan"))), [10]);
+}
+
+#[test]
 fn multiple_providers_are_searched_and_scoped() {
     let mut fx = Fixture::new();
     fx.core
@@ -553,6 +587,36 @@ fn provider_cannot_touch_another_providers_object() {
     assert_eq!(fx.core.revision(FILES, ObjectId(10)), Some(rev(1)));
     assert!(ids(&search(&fx.core, text("hijack"))).is_empty());
     assert_eq!(ids(&search(&fx.core, text("owned"))), vec![10]);
+}
+
+#[test]
+fn unregistering_a_provider_does_not_release_its_object_ids_to_other_providers() {
+    let mut fx = Fixture::new();
+    fx.core.upsert(FILES, rev(1), record(10, "Plan")).unwrap();
+    assert_eq!(fx.core.unregister_provider(FILES, 100), Ok(1));
+
+    let mut reopened = fx.reopen().unwrap();
+    assert_eq!(
+        reopened.upsert(NOTES, rev(9), record(10, "Other plan")),
+        Err(SearchCoreError::ObjectOwnedByOtherProvider)
+    );
+    assert_eq!(
+        reopened.remove(NOTES, ObjectId(10), rev(9), 200),
+        Err(SearchCoreError::UnknownObject)
+    );
+    assert_eq!(reopened.revision(NOTES, ObjectId(10)), None);
+    assert!(search(&reopened, text("plan")).objects.is_empty());
+
+    // The rejected higher revision must not block the original owner's next update.
+    reopened.register_provider(FILES).unwrap();
+    assert_eq!(
+        reopened.upsert(FILES, rev(2), record(10, "Restored plan")),
+        Ok(IngestOutcome::Applied)
+    );
+    let response = search(&reopened, text("plan"));
+    assert_eq!(ids(&response), [10]);
+    assert_eq!(response.objects[0].provider, FILES);
+    assert_eq!(response.objects[0].revision, rev(2));
 }
 
 #[test]
@@ -883,6 +947,47 @@ fn malformed_and_oversized_records_are_rejected_without_side_effects() {
 }
 
 #[test]
+fn provider_capacity_rejection_preserves_registration_and_freed_slots_are_reusable() {
+    let mut fx = Fixture::new();
+    let mut expected = BTreeSet::from([FILES, NOTES]);
+    for id in 1..=MAX_PROVIDERS - expected.len() {
+        let provider = AppId(id as u64);
+        fx.authority.allowed.borrow_mut().insert(provider);
+        fx.core.register_provider(provider).unwrap();
+        expected.insert(provider);
+    }
+    assert_eq!(fx.core.registered_providers().count(), MAX_PROVIDERS);
+    let writes = fx.ledger.writes();
+
+    // ALBERT is authorized but has not yet registered.
+    assert_eq!(
+        fx.core.register_provider(ALBERT),
+        Err(SearchCoreError::ProviderCapacity)
+    );
+    assert!(!fx.core.ledger_dirty());
+    assert_eq!(fx.ledger.writes(), writes);
+    assert_eq!(
+        fx.core.registered_providers().collect::<BTreeSet<_>>(),
+        expected
+    );
+
+    let mut reopened = fx.reopen().unwrap();
+    assert_eq!(
+        reopened.registered_providers().collect::<BTreeSet<_>>(),
+        expected
+    );
+    reopened.unregister_provider(FILES, 1_000).unwrap();
+    reopened.register_provider(ALBERT).unwrap();
+    expected.remove(&FILES);
+    expected.insert(ALBERT);
+    let replaced = fx.reopen().unwrap();
+    assert_eq!(
+        replaced.registered_providers().collect::<BTreeSet<_>>(),
+        expected
+    );
+}
+
+#[test]
 fn invalid_provider_scopes_are_rejected() {
     let fx = Fixture::new();
     assert_eq!(
@@ -894,6 +999,38 @@ fn invalid_provider_scopes_are_rejected() {
     assert_eq!(
         fx.core
             .search(caller(), &ScopedQuery::only(text("a"), too_many)),
+        Err(SearchCoreError::ProviderScopeTooLarge)
+    );
+}
+
+#[test]
+fn scope_limit_counts_distinct_ids_before_filtering_unregistered_providers() {
+    let mut fx = Fixture::new();
+    fx.core.upsert(FILES, rev(1), record(10, "Plan")).unwrap();
+    fx.core.upsert(NOTES, rev(1), record(20, "Plan")).unwrap();
+
+    // The repeated FILES ID does not consume another slot.
+    let unknown = (1..MAX_PROVIDERS as u64).map(|n| AppId(ALBERT.0 + n));
+    let at_limit = ScopedQuery::only(text("plan"), unknown.clone().chain([FILES, FILES]));
+    assert_eq!(ids(&fx.core.search(caller(), &at_limit).unwrap()), [10]);
+    assert!(fx
+        .core
+        .get(caller(), &at_limit.providers, ObjectId(10))
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        fx.core.get(caller(), &at_limit.providers, ObjectId(20)),
+        Ok(None)
+    );
+
+    // ALBERT is unregistered, but still counts toward the requested scope.
+    let over_limit = ScopedQuery::only(text("plan"), unknown.chain([FILES, ALBERT]));
+    assert_eq!(
+        fx.core.search(caller(), &over_limit),
+        Err(SearchCoreError::ProviderScopeTooLarge)
+    );
+    assert_eq!(
+        fx.core.get(caller(), &over_limit.providers, ObjectId(10)),
         Err(SearchCoreError::ProviderScopeTooLarge)
     );
 }
@@ -1049,6 +1186,41 @@ fn out_of_scope_providers_do_not_leak() {
 }
 
 #[test]
+fn replay_after_reopen_distinguishes_tag_and_attribute_boundaries() {
+    let mut fx = Fixture::new();
+    let mut original = record(10, "Plan");
+    original.tags = ["a".into(), "bc".into()].into_iter().collect();
+    original.attributes.insert("ab".into(), "c".into());
+    fx.core.upsert(FILES, rev(4), original.clone()).unwrap();
+    let before = search(&fx.core, text("plan"));
+    assert_eq!(ids(&before), [10]);
+    let metadata_writes = fx.metadata.writes();
+    let ledger_writes = fx.ledger.writes();
+
+    // Each pair still concatenates to "abc". Only the field boundaries change.
+    let mut split_tags = original.clone();
+    split_tags.tags = ["ab".into(), "c".into()].into_iter().collect();
+    let mut split_attribute = original.clone();
+    split_attribute.attributes.clear();
+    split_attribute.attributes.insert("a".into(), "bc".into());
+
+    let mut reopened = fx.reopen().unwrap();
+    for changed in [split_tags, split_attribute] {
+        assert_eq!(
+            reopened.upsert(FILES, rev(4), changed),
+            Err(SearchCoreError::RevisionConflict)
+        );
+    }
+    assert_eq!(
+        reopened.upsert(FILES, rev(4), original),
+        Ok(IngestOutcome::Unchanged)
+    );
+    assert_eq!(search(&reopened, text("plan")), before);
+    assert_eq!(fx.metadata.writes(), metadata_writes);
+    assert_eq!(fx.ledger.writes(), ledger_writes);
+}
+
+#[test]
 fn ledger_survives_reopen_and_keeps_rejecting_stale_updates() {
     let mut fx = Fixture::new();
     fx.core
@@ -1139,6 +1311,37 @@ fn unsupported_ledger_version_is_rejected_not_reinterpreted() {
 }
 
 #[test]
+fn ledger_rejects_duplicate_and_descending_ids_even_with_valid_checksums() {
+    let mut fx = Fixture::new();
+    fx.core.upsert(FILES, rev(1), record(10, "First")).unwrap();
+    fx.core.upsert(FILES, rev(1), record(20, "Second")).unwrap();
+    let valid = fx.ledger.snapshot().unwrap();
+    assert!(fx.reopen().is_ok());
+
+    // Ledger v1 has an 8-byte header and a u32 count before each table.
+    // Move whole entries so each fingerprint stays with its object.
+    let providers = 8 + 4;
+    let entries = providers + 2 * 8 + 4;
+    let entry_size = 8 + 8 + 8 + 1 + 8;
+    for (table, start, width) in [("provider", providers, 8), ("object", entries, entry_size)] {
+        let mut duplicate = valid.clone();
+        duplicate.copy_within(start..start + width, start + width);
+        let mut descending = valid.clone();
+        descending[start..start + 2 * width].rotate_left(width);
+
+        for (order, mut bytes) in [("duplicate", duplicate), ("descending", descending)] {
+            reseal(&mut bytes);
+            fx.ledger.set_snapshot(Some(bytes));
+            assert_eq!(
+                fx.reopen().err(),
+                Some(SearchCoreError::Ledger(LedgerError::Corrupt)),
+                "{order} {table} IDs"
+            );
+        }
+    }
+}
+
+#[test]
 fn corrupt_ledger_snapshots_are_rejected() {
     let mut fx = Fixture::new();
     fx.core.upsert(FILES, rev(1), record(10, "x")).unwrap();
@@ -1190,6 +1393,52 @@ fn corrupt_ledger_snapshots_are_rejected() {
     }
     fx.ledger.set_snapshot(Some(valid));
     assert!(fx.reopen().is_ok());
+}
+
+#[test]
+fn full_ledger_rejects_new_ids_but_allows_owned_tombstone_revival() {
+    use nagi_search_core::MAX_LEDGER_ENTRIES;
+
+    let fx = Fixture::new();
+    // Fill all but one slot in a single v1 snapshot. Persisting the entire
+    // ledger after each individual insertion would make setup quadratic.
+    let mut bytes = fx.ledger.snapshot().unwrap();
+    bytes.truncate(bytes.len() - 4 - 8); // Drop the empty entry count and checksum.
+    let limit = MAX_LEDGER_ENTRIES as u64;
+    bytes.extend_from_slice(&((limit - 1) as u32).to_le_bytes());
+    for id in 1..limit {
+        bytes.extend_from_slice(&id.to_le_bytes());
+        bytes.extend_from_slice(&FILES.0.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes()); // Revision
+        bytes.push(1); // Removed
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // Unused tombstone fingerprint
+    }
+    bytes.extend_from_slice(&fnv1a(&bytes).to_le_bytes());
+    fx.ledger.set_snapshot(Some(bytes));
+
+    let mut core = fx.reopen().unwrap();
+    assert_eq!(
+        core.upsert(NOTES, rev(1), record(limit, "Last slot")),
+        Ok(IngestOutcome::Applied)
+    );
+    let metadata_writes = fx.metadata.writes();
+    let ledger_writes = fx.ledger.writes();
+    assert_eq!(
+        core.upsert(NOTES, rev(1), record(limit + 1, "Overflow")),
+        Err(SearchCoreError::LedgerCapacity)
+    );
+    assert!(!core.ledger_dirty());
+    assert_eq!(fx.metadata.writes(), metadata_writes);
+    assert_eq!(fx.ledger.writes(), ledger_writes);
+
+    assert_eq!(
+        core.upsert(FILES, rev(2), record(1, "Revived")),
+        Ok(IngestOutcome::Applied)
+    );
+    let reopened = fx.reopen().unwrap();
+    assert_eq!(reopened.revision(NOTES, ObjectId(limit + 1)), None);
+    assert_eq!(ids(&search(&reopened, text("last"))), [limit]);
+    assert_eq!(ids(&search(&reopened, text("revived"))), [1]);
 }
 
 #[test]
@@ -1440,6 +1689,32 @@ fn ledger_load_failure_is_reported_on_open() {
         fx.reopen().err(),
         Some(SearchCoreError::LedgerLoad(BackendError::Io))
     );
+}
+
+#[test]
+fn metadata_load_failure_preserves_both_snapshots_for_retry() {
+    let mut fx = Fixture::new();
+    fx.core
+        .upsert(FILES, rev(7), record(10, "Work plan"))
+        .unwrap();
+    let before = search(&fx.core, text("plan"));
+    assert_eq!(ids(&before), [10]);
+    let metadata_writes = fx.metadata.writes();
+    let ledger_writes = fx.ledger.writes();
+
+    fx.metadata.set_fail_loads(true);
+    assert_eq!(
+        fx.reopen().err(),
+        Some(SearchCoreError::Index(MetadataStoreError::Backend(
+            BackendError::Io
+        )))
+    );
+    fx.metadata.set_fail_loads(false);
+
+    let reopened = fx.reopen().unwrap();
+    assert_eq!(search(&reopened, text("plan")), before);
+    assert_eq!(fx.metadata.writes(), metadata_writes);
+    assert_eq!(fx.ledger.writes(), ledger_writes);
 }
 
 fn scripted_run() -> (Vec<u8>, Vec<ScopedSearchResponse>) {
