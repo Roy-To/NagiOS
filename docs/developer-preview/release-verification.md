@@ -28,7 +28,7 @@ release tag and that SHA on every verification. Run the command for both
 `kernel.bzImage` and `linux-6.18.65.config`.
 
 ```text
-gh attestation verify <file> --repo Roy-To/NagiOS \
+gh attestation verify <file> --repo Roy-To/NagiOS --hostname github.com \
   --signer-workflow Roy-To/NagiOS/.github/workflows/release-kernel-provenance.yml \
   --source-ref refs/tags/<release-tag> \
   --source-digest <reviewed-full-commit-sha>
