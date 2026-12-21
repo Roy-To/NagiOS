@@ -339,6 +339,63 @@ mod tests {
     }
 
     #[test]
+    fn resolved_text_boundary_accepts_exact_cells_and_rejects_one_cell_over() {
+        let constraints = TextConstraints {
+            max_width: 64,
+            max_lines: 2,
+            wrap: TextWrap::AtAvailableLineBreaks,
+            overflow: TextOverflow::Reject,
+        };
+
+        // Exactly fills the 8-cells-per-line grid for both locales without
+        // deriving display width from byte length.
+        let english_exact = ResolvedText::new(MessageKey::new("display.title"), "abcdefghijklmnop");
+        let japanese_exact =
+            ResolvedText::new(MessageKey::new("display.title"), "日本語日本語日本");
+        let english_metrics = layout_resolved_text(
+            &LocaleWidthLayout,
+            english_exact,
+            TypeRole::Body,
+            constraints,
+        )
+        .unwrap();
+        let japanese_metrics = layout_resolved_text(
+            &LocaleWidthLayout,
+            japanese_exact,
+            TypeRole::Body,
+            constraints,
+        )
+        .unwrap();
+        assert_eq!(english_metrics.line_count, 2);
+        assert_eq!(english_metrics.max_line_width, 64);
+        assert_eq!(japanese_metrics, english_metrics);
+
+        // One additional ASCII cell (English) or one additional kana character
+        // (Japanese) over the same grid is a typed rejection, not truncation.
+        let english_over = ResolvedText::new(MessageKey::new("display.title"), "abcdefghijklmnopq");
+        let japanese_over =
+            ResolvedText::new(MessageKey::new("display.title"), "日本語日本語日本語");
+        assert_eq!(
+            layout_resolved_text(
+                &LocaleWidthLayout,
+                english_over,
+                TypeRole::Body,
+                constraints
+            ),
+            Err(TextLayoutError::AdapterExceededConstraints)
+        );
+        assert_eq!(
+            layout_resolved_text(
+                &LocaleWidthLayout,
+                japanese_over,
+                TypeRole::Body,
+                constraints
+            ),
+            Err(TextLayoutError::AdapterExceededConstraints)
+        );
+    }
+
+    #[test]
     fn reject_overflow_refuses_truncated_critical_text() {
         let text = ResolvedText::new(MessageKey::new("permission.denied"), "Access denied");
         assert_eq!(
