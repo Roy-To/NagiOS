@@ -254,4 +254,34 @@ mod tests {
         assert_eq!(entry.text(), "日本語");
         assert!(!entry.is_composing());
     }
+
+    #[test]
+    fn rejected_preedit_update_preserves_state_and_accepts_a_valid_followup() {
+        let mut entry = TextEntry::new("https://").unwrap();
+        entry.select(0..8).unwrap();
+        entry.update_composition("に", 0..3).unwrap();
+
+        let error = entry.update_composition("日本語", 1..2).unwrap_err();
+        assert_eq!(error, TextEditError::InvalidSelection);
+
+        assert_eq!(entry.text(), "https://");
+        assert_eq!(entry.selection(), 0..8);
+        assert_eq!(
+            entry.composition(),
+            Some(&Composition {
+                text: "に".to_owned(),
+                selection: 0..3,
+            })
+        );
+
+        entry.update_composition("日本語", 0..9).unwrap();
+        assert_eq!(
+            entry.composition(),
+            Some(&Composition {
+                text: "日本語".to_owned(),
+                selection: 0..9,
+            })
+        );
+        assert!(entry.is_composing());
+    }
 }
