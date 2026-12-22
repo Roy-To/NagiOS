@@ -94,6 +94,17 @@ pub(crate) fn tab_strip_layout(view: &BrowserChromeView, width: u32) -> TabStrip
     }
 }
 
+/// Narrower tabs have no room for a close button beside their title.
+const MIN_CLOSABLE_TAB_WIDTH: u32 = 56;
+const CLOSE_BUTTON_WIDTH: u32 = 14;
+
+/// Left edge of the close button of the active tab, if it has one. Only the
+/// active tab can be closed, so a press meant to select never closes a tab.
+pub(crate) fn tab_close_x(layout: &TabStripLayout, slot: u32) -> Option<u32> {
+    (layout.tab_width >= MIN_CLOSABLE_TAB_WIDTH)
+        .then(|| 4 + slot * (layout.tab_width + 3) + layout.tab_width - CLOSE_BUTTON_WIDTH)
+}
+
 /// Draw browser chrome into a copy of a Servo RGBA frame using guest memory only.
 pub fn render_chrome(
     frame: &mut [u8],
@@ -195,6 +206,13 @@ pub fn render_chrome(
                 ACCENT,
             );
         }
+        let mut title_room = layout.tab_width.saturating_sub(12);
+        if let Some(close) = tab_close_x(&layout, slot as u32).filter(|_| tab.active) {
+            title_room = close.saturating_sub(x + 6 + 2);
+            let (left, right) = (close + 4, close + 10);
+            draw_line(frame, width, height, stride, left, 7, right, 13, ICON);
+            draw_line(frame, width, height, stride, right, 7, left, 13, ICON);
+        }
         draw_title(
             frame,
             width,
@@ -203,7 +221,7 @@ pub fn render_chrome(
             x + 6,
             7,
             &tab.title,
-            layout.tab_width.saturating_sub(12),
+            title_room,
         );
     }
     if layout.hidden_count > 0 {

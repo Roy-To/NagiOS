@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::browser_state::BrowserState;
+use crate::input::chrome_action_at;
 use crate::ui::{self, BrowserChromeAction};
 
 const HEIGHT: u32 = 200;
@@ -48,7 +49,17 @@ fn status_reads(frame: &[u8], width: u32, text: &str) -> bool {
 fn tab_reads(view: &BrowserChromeView, width: u32, slot: u32, text: &str) -> bool {
     let tab_width = tab_strip_layout(view, width).tab_width;
     let x = 4 + slot * (tab_width + 3) + 6;
-    reads(&render(view, width), width, x, 7, tab_width - 12, text)
+    let room = title_room(tab_width);
+    reads(&render(view, width), width, x, 7, room, text)
+}
+
+/// Room for the title of the active tab, left of its close button.
+fn title_room(tab_width: u32) -> u32 {
+    if tab_width >= 56 {
+        tab_width - 22
+    } else {
+        tab_width - 12
+    }
 }
 
 fn status_mark(view: &BrowserChromeView) -> Vec<bool> {
@@ -82,7 +93,7 @@ fn a_page_without_a_title_is_named_by_its_address() {
             assert_eq!(view.page_title, label);
             assert_eq!(view.tabs[0].title, label);
             assert!(status_reads(&render(&view, 320), 320, label));
-            assert!(tab_reads(&view, 320, 0, label));
+            assert!(tab_reads(&view, 640, 0, label));
         }
     }
     let mut state = BrowserState::new();
@@ -139,6 +150,59 @@ fn load_states_have_different_marks() {
 }
 
 #[test]
+fn the_active_tab_closes_where_its_button_is_drawn() {
+    for width in [1024, 640, 320, 240, 200, 160, 110] {
+        for (tabs, active) in [(1, 0), (2, 0), (3, 1), (5, 4), (5, 2)] {
+            let mut state = BrowserState::new();
+            for _ in 1..tabs {
+                ui::dispatch(&mut state, BrowserChromeAction::NewTab, 1).unwrap();
+            }
+            let selected = state.tabs()[active].id();
+            state.select_tab(selected).unwrap();
+            let view = ui::view(&state);
+            let context = format!("{width} {tabs} {active}");
+            let layout = tab_strip_layout(&view, width);
+            let slot = (active - layout.visible_start) as u32;
+            let right = 4 + slot * (layout.tab_width + 3) + layout.tab_width;
+
+            let close = BrowserChromeAction::CloseTab(selected);
+            let columns: Vec<u32> = (0..width)
+                .filter(|&x| chrome_action_at(&view, width, x, 10) == Some(close.clone()))
+                .collect();
+            if layout.tab_width < 56 {
+                assert!(columns.is_empty(), "{context}");
+                continue;
+            }
+            assert_eq!(
+                columns,
+                (right - 14..right).collect::<Vec<_>>(),
+                "{context}"
+            );
+            // A press left of the button still selects the tab.
+            let select = Some(BrowserChromeAction::SelectTab(selected));
+            assert_eq!(chrome_action_at(&view, width, right - 15, 10), select);
+
+            let frame = render(&view, width);
+            let button = Rect {
+                x: right - 14,
+                y: 5,
+                width: 14,
+                height: 11,
+            };
+            let mark = mask(&frame, width, button, ICON);
+            assert_eq!(mark.iter().filter(|&&set| set).count(), 13, "{context}");
+
+            ui::dispatch(&mut state, close, 2).unwrap();
+            assert!(state.tab(selected).is_none(), "{context}");
+            // Closing the last tab leaves a new one.
+            assert_eq!(state.tabs().len(), (tabs - 1).max(1), "{context}");
+            let after = ui::view(&state);
+            assert!(after.tabs.iter().any(|tab| tab.active), "{context}");
+        }
+    }
+}
+
+#[test]
 fn a_tab_loading_in_the_background_is_marked_in_the_strip() {
     let mut state = BrowserState::new();
     let first = state.active_tab_id().unwrap();
@@ -174,7 +238,7 @@ fn a_tab_loading_in_the_background_is_marked_in_the_strip() {
 fn only_a_title_that_does_not_fit_ends_in_an_ellipsis() {
     for width in WIDTHS {
         let view = ui::view(&BrowserState::new());
-        let tab_room = tab_strip_layout(&view, width).tab_width - 12;
+        let tab_room = title_room(tab_strip_layout(&view, width).tab_width);
         for (room, in_tab) in [(tab_room, true), (width - 26, false)] {
             // Cells are 6 pixels wide, the last without its blank column.
             let fits = ((room + 1) / 6) as usize;
@@ -207,7 +271,7 @@ fn a_cut_japanese_title_stays_inside_its_tab() {
     visit(&mut state, "https://a.example/", &"保存".repeat(30));
     let view = ui::view(&state);
     for width in WIDTHS {
-        let room = tab_strip_layout(&view, width).tab_width - 12;
+        let room = title_room(tab_strip_layout(&view, width).tab_width);
         let kept = (room - 5) / 8;
         let shown: String = "保存".chars().cycle().take(kept as usize).collect();
         assert!(tab_reads(&view, width, 0, &format!("{shown}…")), "{width}");
