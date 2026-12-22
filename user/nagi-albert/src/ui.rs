@@ -43,6 +43,13 @@ pub enum BrowserChromeAction {
     SetAddressText(String),
     InsertAddressText(String),
     DeleteAddressBackward,
+    DeleteAddressForward,
+    CutAddressText,
+    MoveAddressCaret {
+        movement: crate::ime::CaretMove,
+        extend: bool,
+    },
+    SelectAddressText,
     UpdateAddressComposition {
         text: String,
         selection: Range<usize>,
@@ -153,6 +160,34 @@ pub fn dispatch(
             state
                 .address_bar_mut()
                 .delete_backward()
+                .map_err(BrowserStateError::Address)?;
+            Ok(BrowserChromeOutcome::Changed)
+        }
+        BrowserChromeAction::DeleteAddressForward => {
+            state
+                .address_bar_mut()
+                .delete_forward()
+                .map_err(BrowserStateError::Address)?;
+            Ok(BrowserChromeOutcome::Changed)
+        }
+        BrowserChromeAction::CutAddressText => {
+            state
+                .address_bar_mut()
+                .cut()
+                .map_err(BrowserStateError::Address)?;
+            Ok(BrowserChromeOutcome::Changed)
+        }
+        BrowserChromeAction::MoveAddressCaret { movement, extend } => {
+            state
+                .address_bar_mut()
+                .move_caret(movement, extend)
+                .map_err(BrowserStateError::Address)?;
+            Ok(BrowserChromeOutcome::Changed)
+        }
+        BrowserChromeAction::SelectAddressText => {
+            state
+                .address_bar_mut()
+                .select_all()
                 .map_err(BrowserStateError::Address)?;
             Ok(BrowserChromeOutcome::Changed)
         }
