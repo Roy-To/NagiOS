@@ -704,7 +704,38 @@ impl Scheduler {
         control: &Arc<RunControl>,
         handler_executed: bool,
     ) -> Result<CompletionResult, SchedulerError> {
-        let result = self.complete(claimed.clone(), outcome.clone(), control);
+        self.complete_with_clock_retention_mode(claimed, outcome, control, handler_executed, false)
+    }
+
+    fn complete_authorization_denied_with_clock_retention(
+        &self,
+        claimed: JobRecord,
+        control: &Arc<RunControl>,
+        handler_executed: bool,
+    ) -> Result<CompletionResult, SchedulerError> {
+        self.complete_with_clock_retention_mode(
+            claimed,
+            HandlerOutcome::Failed(JobFailureCode::PermissionDenied),
+            control,
+            handler_executed,
+            true,
+        )
+    }
+
+    fn complete_with_clock_retention_mode(
+        &self,
+        claimed: JobRecord,
+        outcome: HandlerOutcome,
+        control: &Arc<RunControl>,
+        handler_executed: bool,
+        preserve_authorization_denial: bool,
+    ) -> Result<CompletionResult, SchedulerError> {
+        let result = self.complete(
+            claimed.clone(),
+            outcome.clone(),
+            control,
+            preserve_authorization_denial,
+        );
         if matches!(result, Err(SchedulerError::ClockUnavailable)) {
             self.retain_clock_outcome(claimed, Some(outcome), handler_executed)?;
         }
@@ -1157,12 +1188,8 @@ impl Scheduler {
             .authorize_handler(claimed.owner(), claimed.handler())
             .is_err()
         {
-            let completion = self.complete_with_clock_retention(
-                claimed,
-                HandlerOutcome::Failed(JobFailureCode::PermissionDenied),
-                &control,
-                false,
-            )?;
+            let completion =
+                self.complete_authorization_denied_with_clock_retention(claimed, &control, false)?;
             if completion.applied {
                 self.emit_for_record(
                     completion.record.updated_at(),
@@ -1948,6 +1975,7 @@ impl Scheduler {
         claimed: JobRecord,
         outcome: HandlerOutcome,
         control: &Arc<RunControl>,
+        preserve_authorization_denial: bool,
     ) -> Result<CompletionResult, SchedulerError> {
         let attempt = claimed.attempt_count();
         for _ in 0..MAX_RECORD_CAS_RETRIES {
@@ -2050,7 +2078,10 @@ impl Scheduler {
                             JobState::RecoveryRequired(code)
                         } else {
                             JobState::Failed(
-                                if record.attempt_count() >= record.retry_policy().max_attempts() {
+                                if !preserve_authorization_denial
+                                    && record.attempt_count()
+                                        >= record.retry_policy().max_attempts()
+                                {
                                     JobFailureCode::Permanent
                                 } else {
                                     code
@@ -2087,6 +2118,20 @@ impl Scheduler {
             }
             match self.save_record(record) {
                 Ok(saved) => {
+                    if preserve_authorization_denial
+                        && matches!(
+                            saved.state(),
+                            JobState::Failed(JobFailureCode::PermissionDenied)
+                        )
+                    {
+                        // The caller reports one explicit PermissionDenied event
+                        // after this durable result. No handler ran, so a generic
+                        // HandlerFailed transition would misdescribe the attempt.
+                        return Ok(CompletionResult {
+                            record: saved,
+                            applied: true,
+                        });
+                    }
                     let code = match saved.state() {
                         JobState::Cancelled => JobEventCode::CancellationCompleted,
                         JobState::TimedOut => JobEventCode::TimedOut,

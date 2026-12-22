@@ -1,0 +1,404 @@
+//! Public-API acceptance for starting, cancelling, and resuming jobs.
+//!
+//! Every provider and authorization decision is a deterministic host fake.
+use nagi_job_scheduler::*;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+const ALLOW_RESUME: u8 = 0;
+const DENY_RESUME: u8 = 1;
+const RESUME_UNAVAILABLE: u8 = 2;
+
+struct ToggleAuthority {
+    resume: AtomicU8,
+    deny_handler: AtomicBool,
+}
+
+impl ToggleAuthority {
+    fn new() -> Self {
+        Self {
+            resume: AtomicU8::new(ALLOW_RESUME),
+            deny_handler: AtomicBool::new(false),
+        }
+    }
+}
+
+impl JobAuthorization for ToggleAuthority {
+    fn owner_for(&self, caller: &CallerRef) -> Result<JobOwner, AuthorizationError> {
+        Ok(JobOwner::from_authenticated_adapter(
+            caller.principal().clone(),
+            caller.profile().cloned(),
+        ))
+    }
+
+    fn authorize_user(
+        &self,
+        caller: &CallerRef,
+        owner: &JobOwner,
+        action: JobAction,
+        _: Option<&JobId>,
+    ) -> Result<(), AuthorizationError> {
+        if caller.principal() != owner.principal() {
+            return Err(AuthorizationError::denied());
+        }
+        if action == JobAction::Resume {
+            match self.resume.load(Ordering::SeqCst) {
+                ALLOW_RESUME => return Ok(()),
+                DENY_RESUME => return Err(AuthorizationError::denied()),
+                RESUME_UNAVAILABLE => return Err(AuthorizationError::unavailable()),
+                _ => return Err(AuthorizationError::unavailable()),
+            }
+        }
+        Ok(())
+    }
+
+    fn authorize_priority(
+        &self,
+        _: &CallerRef,
+        _: &JobOwner,
+        _: &HandlerRef,
+        priority: JobPriority,
+    ) -> Result<(), AuthorizationError> {
+        if priority == JobPriority::Normal {
+            Ok(())
+        } else {
+            Err(AuthorizationError::denied())
+        }
+    }
+
+    fn authorize_handler(&self, _: &JobOwner, _: &HandlerRef) -> Result<(), AuthorizationError> {
+        if self.deny_handler.load(Ordering::SeqCst) {
+            Err(AuthorizationError::denied())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct CountingHandler {
+    reference: HandlerRef,
+    supports_pause: bool,
+    calls: AtomicUsize,
+}
+
+impl JobHandler for CountingHandler {
+    fn handler_ref(&self) -> HandlerRef {
+        self.reference.clone()
+    }
+
+    fn supports_pause(&self) -> bool {
+        self.supports_pause
+    }
+
+    fn execute(&self, _: &mut HandlerContext) -> HandlerOutcome {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        HandlerOutcome::Succeeded
+    }
+}
+
+struct Harness {
+    scheduler: Scheduler,
+    clock: Arc<ManualClock>,
+    authority: Arc<ToggleAuthority>,
+    events: Arc<BoundedJobEventRecorder>,
+    provider: Arc<CountingHandler>,
+    caller: CallerRef,
+    handler: HandlerRef,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let clock = Arc::new(ManualClock::default());
+        let authority = Arc::new(ToggleAuthority::new());
+        let events = Arc::new(BoundedJobEventRecorder::new(64));
+        let providers = Arc::new(JobProviderRegistry::new());
+        let handler = HandlerRef::new(
+            OpaqueRef::new("operations").unwrap(),
+            OpaqueRef::new("handler").unwrap(),
+            1,
+        )
+        .unwrap();
+        let provider = Arc::new(CountingHandler {
+            reference: handler.clone(),
+            supports_pause: true,
+            calls: AtomicUsize::new(0),
+        });
+        providers.register(provider.clone()).unwrap();
+        let scheduler = Scheduler::new(
+            Arc::new(InMemoryJobStore::new()),
+            clock.clone(),
+            authority.clone(),
+            events.clone(),
+            providers,
+            SchedulerConfig::new(2, 1, 8).unwrap(),
+        )
+        .unwrap();
+        let caller = CallerRef::from_authenticated_adapter(
+            PrincipalRef::new("synthetic.user").unwrap(),
+            None,
+        );
+        Self {
+            scheduler,
+            clock,
+            authority,
+            events,
+            provider,
+            caller,
+            handler,
+        }
+    }
+
+    fn enqueue(&self, request: JobRequest) -> JobId {
+        self.scheduler
+            .enqueue(&self.caller, request)
+            .unwrap()
+            .record
+            .id()
+            .clone()
+    }
+
+    fn inspect(&self, id: &JobId) -> JobRecord {
+        self.scheduler.inspect(&self.caller, id).unwrap()
+    }
+
+    fn job_events(&self, id: &JobId) -> Vec<JobDiagnosticEvent> {
+        self.events
+            .snapshot()
+            .into_iter()
+            .filter(|event| event.job_id() == Some(id))
+            .collect()
+    }
+}
+
+#[test]
+fn resume_requires_current_authorization_before_dispatch() {
+    let harness = Harness::new();
+    let id = harness.enqueue(JobRequest::new(harness.handler.clone()));
+    assert_eq!(
+        harness
+            .scheduler
+            .pause(&harness.caller, &id)
+            .unwrap()
+            .state(),
+        &JobState::Paused
+    );
+    let paused = harness.inspect(&id);
+    let events = harness.job_events(&id);
+
+    for (decision, expected) in [
+        (DENY_RESUME, AuthorizationErrorCode::Denied),
+        (RESUME_UNAVAILABLE, AuthorizationErrorCode::Unavailable),
+    ] {
+        harness.authority.resume.store(decision, Ordering::SeqCst);
+        let error = harness.scheduler.resume(&harness.caller, &id).unwrap_err();
+        assert!(matches!(
+            error,
+            SchedulerError::Authorization(error) if error.code() == expected
+        ));
+        assert_eq!(harness.inspect(&id), paused);
+        assert_eq!(harness.job_events(&id), events);
+        assert_eq!(
+            harness.scheduler.dispatch_one().unwrap(),
+            DispatchResult::Idle
+        );
+        assert_eq!(harness.provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    harness
+        .authority
+        .resume
+        .store(ALLOW_RESUME, Ordering::SeqCst);
+    assert_eq!(
+        harness
+            .scheduler
+            .resume(&harness.caller, &id)
+            .unwrap()
+            .state(),
+        &JobState::Queued
+    );
+    let DispatchResult::Completed(completed) = harness.scheduler.dispatch_one().unwrap() else {
+        panic!("authorized resume should dispatch the paused job")
+    };
+    assert_eq!(completed.id(), &id);
+    assert_eq!(completed.state(), &JobState::Succeeded);
+    assert_eq!(harness.provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn queued_start_rechecks_handler_authority_without_invoking_provider() {
+    let harness = Harness::new();
+    let id = harness.enqueue(JobRequest::new(harness.handler.clone()));
+    harness.authority.deny_handler.store(true, Ordering::SeqCst);
+
+    let DispatchResult::Completed(completed) = harness.scheduler.dispatch_one().unwrap() else {
+        panic!("the denied start attempt should settle the queued job")
+    };
+    assert_eq!(completed.id(), &id);
+    assert_eq!(
+        completed.state(),
+        &JobState::Failed(JobFailureCode::PermissionDenied)
+    );
+    assert_eq!(completed.attempt_count(), 1);
+    assert_eq!(harness.provider.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        harness
+            .job_events(&id)
+            .into_iter()
+            .map(|event| event.code())
+            .collect::<Vec<_>>(),
+        vec![
+            JobEventCode::EnqueueAccepted,
+            JobEventCode::Started,
+            JobEventCode::PermissionDenied,
+        ]
+    );
+}
+
+#[test]
+fn cancelling_paused_job_is_terminal_idempotent_and_blocks_resume() {
+    let harness = Harness::new();
+    let id = harness.enqueue(JobRequest::new(harness.handler.clone()));
+    harness.scheduler.pause(&harness.caller, &id).unwrap();
+    harness.clock.advance(DurationMillis(5));
+
+    let cancelled = harness.scheduler.cancel(&harness.caller, &id).unwrap();
+    assert_eq!(cancelled.state(), &JobState::Cancelled);
+    assert_eq!(cancelled.finished_at(), Some(TimestampMillis(5)));
+    let events = harness.job_events(&id);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.code() == JobEventCode::CancellationRequested)
+            .count(),
+        1
+    );
+
+    assert_eq!(
+        harness.scheduler.cancel(&harness.caller, &id).unwrap(),
+        cancelled
+    );
+    assert_eq!(harness.job_events(&id), events);
+    assert_eq!(
+        harness.scheduler.resume(&harness.caller, &id).unwrap_err(),
+        SchedulerError::InvalidTransition
+    );
+    harness.clock.advance(DurationMillis(5));
+    assert_eq!(
+        harness.scheduler.dispatch_one().unwrap(),
+        DispatchResult::Idle
+    );
+    assert_eq!(harness.inspect(&id), cancelled);
+    assert_eq!(harness.provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn resuming_after_deadline_cannot_start_provider() {
+    let harness = Harness::new();
+    let id = harness.enqueue(
+        JobRequest::new(harness.handler.clone())
+            .with_constraints(JobConstraints::default().with_deadline(TimestampMillis(10))),
+    );
+    harness.scheduler.pause(&harness.caller, &id).unwrap();
+    harness.clock.set(TimestampMillis(10)).unwrap();
+
+    assert_eq!(
+        harness
+            .scheduler
+            .resume(&harness.caller, &id)
+            .unwrap()
+            .state(),
+        &JobState::Queued
+    );
+    assert_eq!(
+        harness.scheduler.dispatch_one().unwrap(),
+        DispatchResult::Idle
+    );
+    let timed_out = harness.inspect(&id);
+    assert_eq!(timed_out.state(), &JobState::TimedOut);
+    assert_eq!(timed_out.finished_at(), Some(TimestampMillis(10)));
+    assert_eq!(harness.provider.calls.load(Ordering::SeqCst), 0);
+    assert!(harness
+        .job_events(&id)
+        .iter()
+        .all(|event| event.code() != JobEventCode::Started));
+}
+
+#[test]
+fn resuming_keeps_unmet_dependency_from_starting() {
+    let harness = Harness::new();
+    let prerequisite = harness.enqueue(JobRequest::new(harness.handler.clone()).with_constraints(
+        JobConstraints::default().with_network_policy(NetworkPolicy::RequireNetwork),
+    ));
+    let dependent = harness.enqueue(JobRequest::new(harness.handler.clone()).with_dependencies(
+        vec![DependencyRef::success(prerequisite.clone())],
+        DependencyFailurePolicy::Block,
+    ));
+    assert_eq!(
+        harness
+            .scheduler
+            .pause(&harness.caller, &dependent)
+            .unwrap()
+            .state(),
+        &JobState::Paused
+    );
+
+    assert_eq!(
+        harness
+            .scheduler
+            .resume(&harness.caller, &dependent)
+            .unwrap()
+            .state(),
+        &JobState::Queued
+    );
+    assert_eq!(
+        harness.scheduler.dispatch_one().unwrap(),
+        DispatchResult::Idle
+    );
+    assert_eq!(harness.inspect(&prerequisite).state(), &JobState::Queued);
+    assert_eq!(
+        harness.inspect(&dependent).state(),
+        &JobState::WaitingOnDependency
+    );
+    assert_eq!(harness.provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn cancelling_prerequisite_observes_dependent_failure_policies() {
+    let harness = Harness::new();
+    let prerequisite = harness.enqueue(JobRequest::new(harness.handler.clone()).with_constraints(
+        JobConstraints::default().with_network_policy(NetworkPolicy::RequireNetwork),
+    ));
+    let blocked = harness.enqueue(JobRequest::new(harness.handler.clone()).with_dependencies(
+        vec![DependencyRef::success(prerequisite.clone())],
+        DependencyFailurePolicy::Block,
+    ));
+    let cancelled = harness.enqueue(JobRequest::new(harness.handler.clone()).with_dependencies(
+        vec![DependencyRef::success(prerequisite.clone())],
+        DependencyFailurePolicy::CancelDependent,
+    ));
+    let allowed = harness.enqueue(JobRequest::new(harness.handler.clone()).with_dependencies(
+        vec![DependencyRef::success(prerequisite.clone())],
+        DependencyFailurePolicy::AllowFailure,
+    ));
+
+    assert_eq!(
+        harness
+            .scheduler
+            .cancel(&harness.caller, &prerequisite)
+            .unwrap()
+            .state(),
+        &JobState::Cancelled
+    );
+    let DispatchResult::Completed(completed) = harness.scheduler.dispatch_one().unwrap() else {
+        panic!("allow-failure dependent should be released after cancellation")
+    };
+    assert_eq!(completed.id(), &allowed);
+    assert_eq!(completed.state(), &JobState::Succeeded);
+    assert_eq!(harness.inspect(&prerequisite).state(), &JobState::Cancelled);
+    assert_eq!(
+        harness.inspect(&blocked).state(),
+        &JobState::WaitingOnDependency
+    );
+    assert_eq!(harness.inspect(&cancelled).state(), &JobState::Cancelled);
+    assert_eq!(harness.provider.calls.load(Ordering::SeqCst), 1);
+}
