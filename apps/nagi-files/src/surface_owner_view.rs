@@ -326,13 +326,15 @@ impl OwnerView {
         Ok(())
     }
 
+    /// Draws the bottom overlay and returns its top edge, so the caller can
+    /// keep the panes, and the focused row, above it.
     pub(super) fn draw_overlay(
         &self,
         canvas: &mut impl FilesCanvas,
         width: i32,
         height: i32,
         locale: Locale,
-    ) {
+    ) -> i32 {
         let (caption, lines) = if let Some((name, invalid)) = self.keys.name_input() {
             let caption = if invalid {
                 "files.error.invalid_name"
@@ -391,6 +393,7 @@ impl OwnerView {
                 ColorRole::TextSecondary,
             );
         }
+        top
     }
 }
 

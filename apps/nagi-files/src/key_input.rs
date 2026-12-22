@@ -7,7 +7,9 @@ const ESC: u16 = 1;
 const BACKSPACE: u16 = 14;
 const ENTER: u16 = 28;
 const KEYPAD_ENTER: u16 = 96;
+const HOME: u16 = 102;
 const UP: u16 = 103;
+const END: u16 = 107;
 const DOWN: u16 = 108;
 const DELETE: u16 = 111;
 const N: u16 = 49;
@@ -134,6 +136,10 @@ impl FilesKeys {
                     );
                     Redraw
                 }
+                HOME | END if !trash.is_empty() => {
+                    self.trash_row = edge_row(trash.len(), event.code == END);
+                    Redraw
+                }
                 ENTER | KEYPAD_ENTER => self.trash_selection(trash).map_or(Ignored, Restore),
                 _ => Ignored,
             };
@@ -149,6 +155,9 @@ impl FilesKeys {
             UP | DOWN if !state.entries.is_empty() => {
                 let index = move_row(focused, state.entries.len(), event.code == DOWN);
                 Select(state.entries[index].id)
+            }
+            HOME | END if !state.entries.is_empty() => {
+                Select(state.entries[edge_row(state.entries.len(), event.code == END)].id)
             }
             ENTER | KEYPAD_ENTER => match current {
                 Some(entry) if entry.kind == EntryKind::Folder => {
@@ -249,6 +258,14 @@ fn move_row(current: Option<usize>, len: usize, down: bool) -> usize {
         None => 0,
         Some(row) if down => (row + 1).min(len - 1),
         Some(row) => row.saturating_sub(1),
+    }
+}
+
+fn edge_row(len: usize, last: bool) -> usize {
+    if last {
+        len - 1
+    } else {
+        0
     }
 }
 
@@ -365,5 +382,60 @@ mod tests {
             FilesKeyAction::Redraw
         );
         assert_eq!(keys.name_input(), None);
+    }
+
+    #[test]
+    fn home_and_end_select_the_first_and_last_row() {
+        let mut keys = FilesKeys::default();
+        let mut state = state();
+        assert_eq!(
+            keys.on_event(event(107, 1), &state, &[]),
+            FilesKeyAction::Select(ResourceId(3))
+        );
+        state.focused = Some(ResourceId(3));
+        assert_eq!(
+            keys.on_event(event(102, 1), &state, &[]),
+            FilesKeyAction::Select(ResourceId(1))
+        );
+        let empty = FilesViewState::new(Location::root());
+        for code in [102, 107] {
+            assert_eq!(
+                keys.on_event(event(code, 1), &empty, &[]),
+                FilesKeyAction::Ignored
+            );
+        }
+
+        // Name entry keeps the keys away from the list.
+        keys.on_event(event(N, 1), &state, &[]);
+        assert_eq!(
+            keys.on_event(event(107, 1), &state, &[]),
+            FilesKeyAction::Ignored
+        );
+    }
+
+    #[test]
+    fn home_and_end_move_within_the_trash_list() {
+        let trash: Vec<_> = (1..=3)
+            .map(|id| TrashEntry {
+                id: ResourceId(id),
+                original_location: Location::parse(&format!("old-{id}")).unwrap(),
+                kind: EntryKind::File,
+                size_bytes: None,
+                deleted_at: 0,
+            })
+            .collect();
+        let mut keys = FilesKeys::default();
+        let state = state();
+        keys.on_event(event(T, 1), &state, &trash);
+        assert_eq!(
+            keys.on_event(event(107, 1), &state, &trash),
+            FilesKeyAction::Redraw
+        );
+        assert_eq!(keys.trash_selection(&trash), Some(ResourceId(3)));
+        assert_eq!(
+            keys.on_event(event(102, 1), &state, &trash),
+            FilesKeyAction::Redraw
+        );
+        assert_eq!(keys.trash_selection(&trash), Some(ResourceId(1)));
     }
 }

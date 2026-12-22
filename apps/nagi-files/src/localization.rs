@@ -20,7 +20,12 @@ pub fn text(locale: Locale, key: &str) -> Option<&'static str> {
         Locale::EnUs => EN_US,
         Locale::JaJp => JA_JP,
     };
-    lookup(selected, key).or_else(|| lookup(EN_US, key))
+    resolve(selected, EN_US, key)
+}
+
+/// A missing or blank translation uses the English text, never blank text.
+fn resolve(selected: &'static str, english: &'static str, key: &str) -> Option<&'static str> {
+    lookup(selected, key).or_else(|| lookup(english, key))
 }
 
 /// Returns the localized user-facing message used by Files surfaces for an
@@ -67,6 +72,22 @@ pub const JA_JP: &str = include_str!("../locales/ja-JP.properties");
 fn lookup(resource: &'static str, wanted: &str) -> Option<&'static str> {
     resource.lines().find_map(|line| {
         let (key, value) = line.split_once('=')?;
-        (key.trim() == wanted).then_some(value.trim())
+        let value = value.trim();
+        (key.trim() == wanted && !value.is_empty()).then_some(value)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve;
+
+    #[test]
+    fn missing_or_blank_translation_falls_back_to_english() {
+        let english = "a=Alpha\nb=Beta\nc=Gamma\n";
+        let japanese = "a=アルファ\nb=  \n";
+        assert_eq!(resolve(japanese, english, "a"), Some("アルファ"));
+        assert_eq!(resolve(japanese, english, "b"), Some("Beta"));
+        assert_eq!(resolve(japanese, english, "c"), Some("Gamma"));
+        assert_eq!(resolve(japanese, english, "d"), None);
+    }
 }
