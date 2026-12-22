@@ -9,6 +9,10 @@ other first-party app worktrees.
 - `HomeController` projects `WorkspaceId` and `ObjectId` references from the
   shared `nagi-model`; `HomeDataSource` is the integration boundary for a Nagi
   Workspace service. The preview source is explicitly in-memory fixture data.
+  When that source fails, `HomeSnapshot` still lists the apps and sets
+  `workspace_unavailable`, so that a host can tell an unread workspace from
+  having none. The Home app list surface does not show it yet. A snapshot fails
+  only when the apps cannot be listed.
 - `AppRegistry` is data-driven. `PackageRegistryAdapter` reads installed
   manifests from the existing M16 `PackageService`; installed packages remain
   unlaunchable until a user-space app launcher exists. `CompositeAppRegistry`
