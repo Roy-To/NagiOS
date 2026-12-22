@@ -1,0 +1,528 @@
+use super::{
+    agenda, editor_form, event_detail, event_editor, glyph, rgba, unavailable, InitialFrame,
+};
+use crate::owner_channel::{dispatch_request, read_request, write_reply, CalendarOwnerClient};
+use crate::product::CalendarProductRuntime;
+use crate::snapshot_session::{CalendarSnapshotProvider, SnapshotProviderError};
+use nagi_calendar_core::day_view::{list_day, DisplayPolicy};
+use nagi_calendar_core::model::{CalendarId, Event, EventDraft, Schedule};
+use nagi_calendar_core::store::{EventStore, InMemoryStore, SequentialIds};
+use nagi_calendar_core::time::{Date, FixedClock};
+use nagi_calendar_core::AppId;
+use nagi_calendar_input_adapter::{CalendarEditor, CalendarKey};
+use nagi_desktop_surface_contract::{
+    InputSecurityMode, SurfaceClientConfig, SurfaceInputKind, SurfaceOwnerBinding, SurfaceReady,
+    SurfaceServer,
+};
+use nagi_localization::{text, Locale};
+use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, Snapshot};
+use nagi_ui::interaction::KeyCode;
+use nagi_ui::{AccessibleField, AccessibleRole, ColorRole, KeyboardOperation};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+const LOCALES: [Locale; 2] = [Locale::EnUs, Locale::JaJp];
+const LABELS: [&str; 5] = [
+    "calendar.field.title",
+    "calendar.field.start_date",
+    "calendar.field.start_time",
+    "calendar.field.end_date",
+    "calendar.field.end_time",
+];
+
+fn ready(max_width: u16, max_height: u16) -> SurfaceReady {
+    SurfaceReady {
+        surface_id: 19,
+        surface_generation: 7,
+        max_width,
+        max_height,
+    }
+}
+
+fn pixel(frame: &InitialFrame, x: i32, y: i32) -> Option<[u8; 4]> {
+    if x < 0 || y < 0 || x >= i32::from(frame.width) || y >= i32::from(frame.height) {
+        return None;
+    }
+    let offset = (y as usize * usize::from(frame.width) + x as usize) * 4;
+    frame.rgba8[offset..offset + 4].try_into().ok()
+}
+
+/// Whether `value` is completely readable at this position: every glyph pixel
+/// has the text color and everything between the glyphs is one background.
+/// Overlapping text, a covering box and clipping at the edge all fail this.
+fn readable_at(frame: &InitialFrame, value: &str, color: [u8; 4], x: i32, y: i32) -> bool {
+    let mut background = None;
+    let mut left = x;
+    for character in value.chars() {
+        let glyph = glyph(character);
+        for row in 0..9 {
+            for column in 0..i32::from(glyph.advance) {
+                let set = row < i32::from(glyph.height)
+                    && column < i32::from(glyph.width)
+                    && glyph.rows[row as usize] & (1 << (i32::from(glyph.width) - 1 - column)) != 0;
+                let Some(actual) = pixel(frame, left + column, y + row) else {
+                    return false;
+                };
+                if set {
+                    if actual != color {
+                        return false;
+                    }
+                } else if actual == color || *background.get_or_insert(actual) != actual {
+                    return false;
+                }
+            }
+        }
+        left += i32::from(glyph.advance);
+    }
+    true
+}
+
+fn find(frame: &InitialFrame, value: &str, role: ColorRole) -> Option<(i32, i32)> {
+    let color = rgba(role);
+    // Only try positions where the first pixel of the first glyph is drawn.
+    let first = glyph(value.chars().next()?);
+    let row = first.rows.iter().position(|&bits| bits != 0)?;
+    let column = i32::from(first.width) - 1 - first.rows[row].ilog2() as i32;
+    frame
+        .rgba8
+        .chunks_exact(4)
+        .enumerate()
+        .filter(|(_, actual)| *actual == color)
+        .map(|(index, _)| {
+            let width = usize::from(frame.width);
+            (
+                (index % width) as i32 - column,
+                (index / width) as i32 - row as i32,
+            )
+        })
+        .find(|&(x, y)| readable_at(frame, value, color, x, y))
+}
+
+fn assert_hint_readable(frame: &InitialFrame, locale: Locale, key: &str, context: &str) {
+    for part in text(locale, key).split("  ") {
+        assert!(
+            find(frame, part, ColorRole::TextSecondary).is_some(),
+            "hint {part:?} is not readable: {context}"
+        );
+    }
+}
+
+fn editor(title: &str, focused: usize) -> CalendarEditor {
+    let mut editor = CalendarEditor::new(
+        CalendarId::new("cal_1").unwrap(),
+        Date::new(2026, 12, 8).unwrap(),
+    )
+    .unwrap();
+    for character in title.chars() {
+        editor.handle(CalendarKey::Text(character));
+    }
+    for _ in 0..focused {
+        editor.handle(CalendarKey::Navigation(KeyCode::Tab));
+    }
+    assert_eq!(editor.focused(), focused);
+    editor
+}
+
+#[test]
+fn unavailable_frame_uses_the_selected_system_locale() {
+    let english = unavailable(ready(800, 600), Locale::EnUs);
+    let japanese = unavailable(ready(800, 600), Locale::JaJp);
+
+    assert_eq!((english.width, english.height), (320, 200));
+    assert_ne!(english.rgba8, japanese.rgba8);
+}
+
+#[test]
+fn editor_fields_error_and_hint_never_cover_each_other() {
+    for locale in LOCALES {
+        for height in [200, 164] {
+            for invalid in [false, true] {
+                for focused in 0..5 {
+                    let context = format!("{locale:?} {height} invalid={invalid} focus={focused}");
+                    let editor = editor("Plan1", focused);
+                    let frame = event_editor(ready(320, height), locale, &editor, true, invalid);
+
+                    assert!(
+                        find(
+                            &frame,
+                            text(locale, "calendar.create_title"),
+                            ColorRole::TextPrimary
+                        )
+                        .is_some(),
+                        "{context}"
+                    );
+                    for (index, key) in LABELS.into_iter().enumerate() {
+                        let (_, y) = find(&frame, text(locale, key), ColorRole::TextSecondary)
+                            .unwrap_or_else(|| panic!("label {index} unreadable: {context}"));
+                        let value = &editor.fields()[index];
+                        assert!(
+                            (0..320).any(|x| readable_at(
+                                &frame,
+                                value,
+                                rgba(ColorRole::TextPrimary),
+                                x,
+                                y
+                            )),
+                            "value {index} unreadable: {context}"
+                        );
+                        // Only the focused field has the frame around it.
+                        assert_eq!(
+                            pixel(&frame, 8, y) == Some(rgba(ColorRole::Border)),
+                            index == focused,
+                            "focus frame {index}: {context}"
+                        );
+                    }
+                    assert_eq!(
+                        find(
+                            &frame,
+                            text(locale, "calendar.invalid_edit"),
+                            ColorRole::TextSecondary
+                        )
+                        .is_some(),
+                        invalid,
+                        "error: {context}"
+                    );
+                    assert_hint_readable(&frame, locale, "calendar.edit_hint", &context);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn focused_editor_field_stays_visible_when_not_all_fields_fit() {
+    for locale in LOCALES {
+        for (focused, label) in LABELS.into_iter().enumerate() {
+            let context = format!("{locale:?} focus={focused}");
+            let editor = editor("Plan1", focused);
+            let frame = event_editor(ready(320, 112), locale, &editor, true, true);
+            let (_, y) = find(&frame, text(locale, label), ColorRole::TextSecondary)
+                .unwrap_or_else(|| panic!("focused label unreadable: {context}"));
+            assert_eq!(
+                pixel(&frame, 8, y),
+                Some(rgba(ColorRole::Border)),
+                "{context}"
+            );
+            assert!(
+                find(
+                    &frame,
+                    text(locale, "calendar.invalid_edit"),
+                    ColorRole::TextSecondary
+                )
+                .is_some(),
+                "{context}"
+            );
+            assert_hint_readable(&frame, locale, "calendar.edit_hint", &context);
+        }
+    }
+}
+
+#[test]
+fn a_very_low_editor_drops_whole_lines_instead_of_overlapping_them() {
+    // The Desktop contract only rejects a zero size, so every height is valid.
+    // One field needs 18 rows and the error 16 more.
+    for locale in LOCALES {
+        for height in 18..=112 {
+            for invalid in [false, true] {
+                for focused in [0, 4] {
+                    let context = format!("{locale:?} {height} invalid={invalid} focus={focused}");
+                    let editor = editor("Plan1", focused);
+                    let frame = event_editor(ready(320, height), locale, &editor, true, invalid);
+
+                    let label = text(locale, LABELS[focused]);
+                    let (_, y) = find(&frame, label, ColorRole::TextSecondary)
+                        .unwrap_or_else(|| panic!("focused label unreadable: {context}"));
+                    let value = &editor.fields()[focused];
+                    let color = rgba(ColorRole::TextPrimary);
+                    assert!(
+                        (0..320).any(|x| readable_at(&frame, value, color, x, y)),
+                        "focused value unreadable: {context}"
+                    );
+                    // Nothing may be drawn over the frame around the field.
+                    let border = Some(rgba(ColorRole::Border));
+                    assert!(
+                        (8..312).all(|x| pixel(&frame, x, y - 6) == border
+                            && pixel(&frame, x, y + 11) == border),
+                        "focus frame is covered: {context}"
+                    );
+
+                    let error = text(locale, "calendar.invalid_edit");
+                    assert_eq!(
+                        find(&frame, error, ColorRole::TextSecondary).is_some(),
+                        invalid && height >= 34,
+                        "error: {context}"
+                    );
+                    let hint = text(locale, "calendar.edit_hint");
+                    let parts = hint.split("  ").count();
+                    let readable = hint
+                        .split("  ")
+                        .filter(|part| find(&frame, part, ColorRole::TextSecondary).is_some())
+                        .count();
+                    assert!(
+                        readable == parts || (readable == 0 && height < 78),
+                        "{readable} of {parts} hint entries: {context}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_editor_too_small_for_one_field_still_draws_a_frame() {
+    for locale in LOCALES {
+        for (width, height) in [(1, 1), (128, 1), (320, 17), (1, 200), (128, 90)] {
+            for invalid in [false, true] {
+                let editor = editor("Plan1", 4);
+                let frame = event_editor(ready(width, height), locale, &editor, true, invalid);
+                assert_eq!((frame.width, frame.height), (width, height));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_title_shows_its_end_while_typing_and_its_start_otherwise() {
+    let title = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ12";
+    assert_eq!(title.len(), 64);
+    for locale in LOCALES {
+        let typing = event_editor(ready(320, 164), locale, &editor(title, 0), true, false);
+        assert!(find(&typing, &title[48..], ColorRole::TextPrimary).is_some());
+        let elsewhere = event_editor(ready(320, 164), locale, &editor(title, 1), true, false);
+        assert!(find(&elsewhere, &title[..16], ColorRole::TextPrimary).is_some());
+    }
+}
+
+#[test]
+fn editor_metadata_matches_the_drawn_labels_focus_and_form_error() {
+    for locale in LOCALES {
+        for invalid in [false, true] {
+            // The fifth Tab press covers the wrap back to the first field.
+            for tabs in 0..=5 {
+                let mut editor = editor("Plan1", 0);
+                for _ in 0..tabs {
+                    editor.handle(CalendarKey::Navigation(KeyCode::Tab));
+                }
+                let form = editor_form(&editor, invalid);
+                let frame = event_editor(ready(320, 164), locale, &editor, true, invalid);
+                assert_eq!(form.fields.len(), 5);
+                for (index, field) in form.fields.iter().enumerate() {
+                    AccessibleField::new(field.control, field.error_message).unwrap();
+                    assert_eq!(field.control.role, AccessibleRole::TextField);
+                    assert_eq!(field.control.keyboard, KeyboardOperation::EditText);
+                    assert!(field.control.focusable);
+                    assert_eq!(field.control.state.focused, index == tabs % 5);
+                    // The form error does not say which field is wrong.
+                    assert!(!field.control.state.invalid);
+
+                    let label = text(locale, field.control.name.as_str());
+                    assert_eq!(label, text(locale, LABELS[index]));
+                    let (_, y) = find(&frame, label, ColorRole::TextSecondary).unwrap();
+                    assert_eq!(
+                        pixel(&frame, 8, y) == Some(rgba(ColorRole::Border)),
+                        field.control.state.focused
+                    );
+                }
+                assert_eq!(form.error.is_some(), invalid);
+                if let Some(error) = form.error {
+                    assert_eq!(error.role, AccessibleRole::Alert);
+                    let message = text(locale, error.name.as_str());
+                    assert_eq!(message, text(locale, "calendar.invalid_edit"));
+                    assert!(find(&frame, message, ColorRole::TextSecondary).is_some());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn title_only_editor_exposes_and_draws_one_field() {
+    let (_, events) = stored_events();
+    let editor = CalendarEditor::edit(events[0].draft.clone());
+    let form = editor_form(&editor, false);
+    assert_eq!(form.fields.len(), 1);
+    assert!(form.fields[0].control.state.focused);
+    for locale in LOCALES {
+        let frame = event_editor(ready(320, 164), locale, &editor, false, true);
+        assert!(find(&frame, "Synthetic 1", ColorRole::TextPrimary).is_some());
+        assert!(find(&frame, text(locale, LABELS[1]), ColorRole::TextSecondary).is_none());
+    }
+}
+
+struct MemoryOwner(Snapshot);
+
+impl CalendarSnapshotProvider for MemoryOwner {
+    fn read_snapshot(&mut self) -> Result<Option<Snapshot>, SnapshotProviderError> {
+        Ok(Some(self.0.clone()))
+    }
+
+    fn create_initial(&mut self, _: &[u8]) -> ConditionalWriteOutcome<SnapshotProviderError> {
+        panic!("navigation must not create a snapshot")
+    }
+
+    fn replace(&mut self, _: Revision, _: &[u8]) -> ConditionalWriteOutcome<SnapshotProviderError> {
+        panic!("navigation must not write a snapshot")
+    }
+}
+
+/// Five all-day events that are on today's agenda whatever the host clock says.
+fn stored_events() -> (Snapshot, Vec<Event>) {
+    let mut store = InMemoryStore::new(FixedClock(1_000_000), SequentialIds::new(), 16).unwrap();
+    let calendar = store.create_calendar("Synthetic", None).unwrap();
+    for index in 1..=5 {
+        store
+            .create(EventDraft::new(
+                calendar.id.clone(),
+                format!("Synthetic {index}"),
+                Schedule::AllDay {
+                    start: Date::new(2000, 1, 1).unwrap(),
+                    end_exclusive: Date::new(2100, 1, 1).unwrap(),
+                },
+            ))
+            .unwrap();
+    }
+    let events = store.list(&calendar.id, 16).unwrap();
+    let snapshot = Snapshot::new(
+        Revision::new(1).unwrap(),
+        store.snapshot().to_bytes().unwrap(),
+    );
+    (snapshot, events)
+}
+
+fn assert_selected_row_visible(frame: &InitialFrame, event: &Event, context: &str) {
+    let (x, y) = find(frame, &event.draft.title, ColorRole::TextPrimary)
+        .unwrap_or_else(|| panic!("{} is off screen: {context}", event.draft.title));
+    let focus = Some(rgba(ColorRole::Focus));
+    // The whole row is framed: walk down the left border to the closed corner.
+    let left = x - 8;
+    let bottom = (y..i32::from(frame.height))
+        .take_while(|&row| pixel(frame, left, row) == focus)
+        .last()
+        .unwrap_or_else(|| panic!("{} has no focus frame: {context}", event.draft.title));
+    assert_eq!(pixel(frame, left + 100, bottom), focus, "{context}");
+}
+
+#[test]
+fn agenda_draws_the_selected_row_wherever_it_is_in_the_list() {
+    let (_, events) = stored_events();
+    let policy = DisplayPolicy::tokyo().unwrap();
+    let day = Date::new(2026, 12, 8).unwrap();
+    let rows = list_day(&events, day, &policy, 16).unwrap();
+    assert_eq!(rows.len(), 5);
+    for locale in LOCALES {
+        for height in [200, 164] {
+            for event in &rows {
+                let context = format!("{locale:?} {height}");
+                let frame = agenda(
+                    ready(320, height),
+                    locale,
+                    day,
+                    false,
+                    &rows,
+                    Some(&event.id),
+                    &policy,
+                );
+                assert_selected_row_visible(&frame, event, &context);
+                assert!(
+                    find(
+                        &frame,
+                        text(locale, "calendar.agenda_hint"),
+                        ColorRole::TextSecondary
+                    )
+                    .is_some(),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
+/// Drives the real product loop over its Desktop and owner streams.
+#[test]
+fn product_agenda_keeps_the_selection_visible_and_opens_that_event() {
+    const UP: u16 = 103;
+    const DOWN: u16 = 108;
+    const ENTER: u16 = 28;
+    const ESCAPE: u16 = 1;
+
+    for height in [200, 164] {
+        let (snapshot, events) = stored_events();
+        let policy = DisplayPolicy::tokyo().unwrap();
+        let day = Date::new(2026, 12, 8).unwrap();
+        let rows = list_day(&events, day, &policy, 16).unwrap();
+
+        let (owner_client, mut owner_stream) = UnixStream::pair().unwrap();
+        let owner = std::thread::spawn(move || {
+            let mut provider = MemoryOwner(snapshot);
+            while let Ok(request) = read_request(&mut owner_stream) {
+                let reply = dispatch_request(&mut provider, request);
+                write_reply(&mut owner_stream, &reply).unwrap();
+            }
+        });
+
+        let (surface, desktop) = UnixStream::pair().unwrap();
+        desktop
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let ready = ready(320, height);
+        let binding = SurfaceOwnerBinding::new("calendar-session", 44, 5, 19, 7).unwrap();
+        let config = SurfaceClientConfig {
+            app_id: AppId::from_identifier(b"org.nagi.calendar"),
+            desktop_id: AppId::from_identifier(b"org.nagi.desktop"),
+            correlation_id: ready.correlation_id(),
+        };
+        let mut server = SurfaceServer::new(desktop, binding, config, ready).unwrap();
+        server.initialize().unwrap();
+        server.focus(1).unwrap();
+        let app = std::thread::spawn(move || {
+            let mut runtime = CalendarProductRuntime::from_inherited_stream(surface).unwrap();
+            runtime
+                .install_owner_channel(CalendarOwnerClient::new(owner_client))
+                .unwrap();
+            runtime.run_agenda(Locale::EnUs)
+        });
+
+        let mut next_frame = |key: Option<u16>| {
+            if let Some(code) = key {
+                let kind = SurfaceInputKind::Key {
+                    code,
+                    pressed: true,
+                };
+                assert!(server
+                    .dispatch_input(InputSecurityMode::Ordinary, kind)
+                    .unwrap());
+            }
+            while server.receive_frame().unwrap() != Some(true) {}
+            let frame = server.presented_frame().unwrap();
+            InitialFrame {
+                width: frame.width,
+                height: frame.height,
+                rgba8: frame.pixels.clone(),
+            }
+        };
+
+        assert_selected_row_visible(&next_frame(None), &rows[0], "first frame");
+        for event in &rows[1..4] {
+            assert_selected_row_visible(&next_frame(Some(DOWN)), event, "down");
+        }
+        let detail = next_frame(Some(ENTER));
+        let expected = event_detail(ready, Locale::EnUs, &rows[3], day, &policy, false);
+        assert!(detail.rgba8 == expected.rgba8, "Enter opened another event");
+        assert_selected_row_visible(&next_frame(Some(ESCAPE)), &rows[3], "back from detail");
+        for event in rows[..3].iter().rev() {
+            assert_selected_row_visible(&next_frame(Some(UP)), event, "up");
+        }
+
+        server
+            .dispatch_input(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::Key {
+                    code: ESCAPE,
+                    pressed: true,
+                },
+            )
+            .unwrap();
+        app.join().unwrap().unwrap();
+        owner.join().unwrap();
+    }
+}
