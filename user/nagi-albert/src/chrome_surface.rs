@@ -601,6 +601,26 @@ pub fn render_file_picker(
         },
         PROMPT_BG,
     );
+    let room = layout.card_width.saturating_sub(16);
+    let position = picker.selected.map_or(0, |index| index + 1);
+    let count = format!("{position}/{}", picker.entries.len());
+    let count_width = text_pixel_width(&count);
+    if picker.entries.len() > layout.visible_rows()
+        && text_pixel_width(picker.title) + 6 + count_width <= room
+    {
+        // Not every file is on screen: show which one of them is selected.
+        draw_text(
+            frame,
+            width,
+            height,
+            stride,
+            layout.card_x + 8 + room.saturating_sub(count_width),
+            layout.card_y + 7,
+            &count,
+            PROMPT_TEXT,
+            count_width,
+        );
+    }
     draw_text(
         frame,
         width,
@@ -610,17 +630,18 @@ pub fn render_file_picker(
         layout.card_y + 7,
         picker.title,
         PROMPT_TEXT,
-        layout.card_width.saturating_sub(16),
+        room,
     );
-    let visible_rows =
-        (layout.card_y + layout.card_height).saturating_sub(layout.rows_y) / PICKER_ROW_HEIGHT;
-    for (index, entry) in picker
+    let first = layout.first_entry(picker.selected);
+    for (row, (index, entry)) in picker
         .entries
         .iter()
         .enumerate()
-        .take(visible_rows as usize)
+        .skip(first)
+        .take(layout.visible_rows())
+        .enumerate()
     {
-        let row_y = layout.rows_y + index as u32 * PICKER_ROW_HEIGHT;
+        let row_y = layout.rows_y + row as u32 * PICKER_ROW_HEIGHT;
         let selected = picker.selected == Some(index);
         if selected {
             fill(
@@ -638,7 +659,6 @@ pub fn render_file_picker(
             );
         }
         let color = if selected { ADDRESS_BG } else { PROMPT_TEXT };
-        let label = format!("{}  {} B", entry.name, entry.size);
         draw_text(
             frame,
             width,
@@ -646,12 +666,40 @@ pub fn render_file_picker(
             stride,
             layout.card_x + 8,
             row_y + 2,
-            &label,
+            &picker_label(entry, room),
             color,
-            layout.card_width.saturating_sub(16),
+            room,
         );
     }
     Ok(())
+}
+
+/// A file's name and size in at most `room` pixels. A name that is too long
+/// loses its middle, so its start and its extension both stay. The size is
+/// left out where it would take more than half of the row.
+fn picker_label(entry: &crate::file_picker::PickerEntry, room: u32) -> String {
+    let mut size = format!("  {} B", entry.size);
+    if text_pixel_width(&size) > room / 2 {
+        size.clear();
+    }
+    let room = room.saturating_sub(text_pixel_width(&size));
+    let name = entry.name.as_str();
+    if text_pixel_width(name) <= room {
+        return format!("{name}{size}");
+    }
+    let room = room.saturating_sub(text_pixel_width("..."));
+    let end = first_visible_byte(name, name.len(), name.len(), false, room / 2);
+    let mut left = room.saturating_sub(text_pixel_width(&name[end..]));
+    let start: String = name
+        .chars()
+        .take_while(|character| {
+            let cell = glyph_metrics(*character).2;
+            let fits = cell <= left;
+            left = left.saturating_sub(cell);
+            fits
+        })
+        .collect();
+    format!("{start}...{}{size}", &name[end..])
 }
 
 /// Copy a page frame of `width` x `page_height` RGBA pixels into `frame`
@@ -1264,6 +1312,8 @@ mod permission_prompt_tests;
 
 #[cfg(test)]
 mod address_row_tests;
+#[cfg(test)]
+mod file_picker_tests;
 
 #[cfg(test)]
 mod tab_status_tests;
