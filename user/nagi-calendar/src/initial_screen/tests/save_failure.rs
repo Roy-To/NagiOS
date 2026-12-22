@@ -247,7 +247,7 @@ fn the_failure_is_readable_wherever_a_delete_can_be_confirmed() {
 }
 
 #[test]
-fn both_editor_errors_are_drawn_in_the_same_place() {
+fn every_editor_error_is_drawn_in_the_same_place() {
     let editor = editor("Plan", 0);
     for locale in LOCALES {
         for height in [200, 164, 112] {
@@ -256,10 +256,14 @@ fn both_editor_errors_are_drawn_in_the_same_place() {
                 find(&frame, text(locale, key), ColorRole::TextSecondary)
                     .unwrap_or_else(|| panic!("{key}: {locale:?} {height}"))
             };
-            assert_eq!(
-                at(EditorError::NotSaved, "calendar.save_failed"),
-                at(EditorError::InvalidInput, "calendar.invalid_edit"),
-            );
+            let place = at(EditorError::InvalidInput, "calendar.invalid_edit");
+            for (error, key) in [
+                (EditorError::NotSaved, "calendar.save_failed"),
+                (EditorError::EventChanged, "calendar.event_changed"),
+                (EditorError::EventDeleted, "calendar.event_deleted"),
+            ] {
+                assert_eq!(at(error, key), place, "{key}");
+            }
         }
     }
 }
