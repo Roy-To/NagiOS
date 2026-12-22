@@ -97,7 +97,7 @@ mod guest {
 
     use super::{tls_verified, Ordering, HTTPS_PAGES, SERVO_CONFIG_DIR, VERIFIED_HOST_MASK};
     use crate::assistant_context::{page_snapshot, ContextSharingPolicy, NAGI_BAR_APP_ID};
-    use crate::browser_state::{address_log_line, BrowserState, NavigationEventResult};
+    use crate::browser_state::{BrowserState, NavigationEventResult};
     use crate::chrome_surface::{FilePickerView, PAGE_TOP};
     use crate::clipboard::{
         single_line_paste, tab_gesture_scope, BrowserClipboard, ClipboardContext,
@@ -730,7 +730,7 @@ mod guest {
     }
 
     fn report_url(prefix: &str, url: &Url) {
-        let line = address_log_line(prefix, url.as_str());
+        let line = crate::browser_state::address_log_line(prefix, url.as_str());
         let _ = libnagi::console_write(line.as_bytes());
     }
 
