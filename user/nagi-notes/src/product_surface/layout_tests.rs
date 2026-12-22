@@ -5,9 +5,10 @@ use super::{
     ProductInputOutcome, LIGHT_THEME,
 };
 use crate::{
-    Block, BlockKind, InMemoryNoteStore, Locale, NoteDocument, NoteStore, ObjectId, Timestamp,
+    Block, BlockKind, InMemoryNoteStore, Locale, NoteDocument, NoteStore, NoteSummary, ObjectId,
+    StoreError, Timestamp,
 };
-use nagi_abi::{INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB};
+use nagi_abi::{INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB, INPUT_KEY_UP};
 use nagi_desktop_surface_contract::{SurfaceInputEvent, SurfaceInputKind};
 use std::sync::Arc;
 
@@ -42,6 +43,62 @@ fn open(locale: Locale, notes: &[NoteDocument]) -> NotesProductView {
         store.commit(note, 0).unwrap();
     }
     NotesProductView::with_store(locale, Arc::new(store))
+}
+
+type Failure = fn() -> Result<Option<NoteDocument>, StoreError>;
+
+/// Lists every note, but reads the one with `id` as `failure`.
+struct PartlyReadableStore {
+    inner: InMemoryNoteStore,
+    id: ObjectId,
+    failure: Failure,
+}
+
+impl NoteStore for PartlyReadableStore {
+    fn list(&self, include_deleted: bool) -> Result<Vec<NoteSummary>, StoreError> {
+        self.inner.list(include_deleted)
+    }
+
+    fn load(&self, _: ObjectId) -> Result<Option<NoteDocument>, StoreError> {
+        panic!("reading must name a revision")
+    }
+
+    fn load_revision(
+        &self,
+        id: ObjectId,
+        revision: u64,
+    ) -> Result<Option<NoteDocument>, StoreError> {
+        if id == self.id {
+            return (self.failure)();
+        }
+        self.inner.load_revision(id, revision)
+    }
+
+    fn commit(&self, _: &NoteDocument, _: u64) -> Result<NoteDocument, StoreError> {
+        panic!("an unreadable note must not be written")
+    }
+}
+
+/// Opens on the newest note, which reads as `failure`.
+fn open_unreadable(locale: Locale, older_notes: u64, failure: Failure) -> NotesProductView {
+    let inner = InMemoryNoteStore::new();
+    let id = older_notes + 1;
+    for older in 1..id {
+        let mut note = note(older, Some("body"));
+        note.title = format!("Older {older}");
+        inner.commit(&note, 0).unwrap();
+    }
+    inner.commit(&note(id, Some("hidden")), 0).unwrap();
+    let store = PartlyReadableStore {
+        inner,
+        id: ObjectId(id),
+        failure,
+    };
+    NotesProductView::with_store(locale, Arc::new(store))
+}
+
+fn corrupt() -> Result<Option<NoteDocument>, StoreError> {
+    Err(StoreError::Corrupt("synthetic".to_owned()))
 }
 
 fn draw(view: &NotesProductView, width: u16, height: u16) -> NotesProductCanvas {
@@ -223,6 +280,7 @@ fn every_assigned_size_draws_inside_the_card() {
             open(locale, &[note(1, Some("body")), note(2, Some("body"))]),
             title,
             body,
+            open_unreadable(locale, 1, corrupt),
         ];
         for (index, view) in views.iter().enumerate() {
             for (width, height) in (1..=240)
@@ -294,7 +352,7 @@ fn each_state_offers_exactly_the_keys_that_work() {
         ]
     };
     for locale in LOCALES {
-        let states: [(&str, OpenState, &[&str]); 5] = [
+        let states: [(&str, OpenState, &[&str]); 7] = [
             (
                 "unavailable",
                 Box::new(move || NotesProductView::new(locale)),
@@ -320,6 +378,16 @@ fn each_state_offers_exactly_the_keys_that_work() {
                 Box::new(move || open(locale, &[note(1, None)])),
                 &["title", "close"],
             ),
+            (
+                "only note unreadable",
+                Box::new(move || open_unreadable(locale, 0, corrupt)),
+                &["close"],
+            ),
+            (
+                "one of two notes unreadable",
+                Box::new(move || open_unreadable(locale, 1, corrupt)),
+                &["select", "close"],
+            ),
         ];
         for (state, open_state, offered) in states {
             for (width, height) in [(640, 480), (320, 200), (240, 200)] {
@@ -343,6 +411,114 @@ fn each_state_offers_exactly_the_keys_that_work() {
                     assert_eq!(works, expected, "handler: {context}");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn an_unreadable_note_is_named_and_the_others_stay_reachable() {
+    let failures: [Failure; 4] = [
+        corrupt,
+        || Err(StoreError::Io("synthetic".to_owned())),
+        || Ok(None),
+        // Another note than the one asked for.
+        || Ok(Some(note(9, Some("hidden")))),
+    ];
+    for locale in LOCALES {
+        for failure in failures {
+            let mut view = open_unreadable(locale, 2, failure);
+            let notice = view.localizer.text("product.unreadable_notice").to_owned();
+            let position = view.localizer.text("product.note_position").to_owned();
+            let unreadable = draw(&view, 320, 200);
+            assert!(find(&unreadable, &notice, ColorRole::Warning).is_some());
+            assert!(find(&unreadable, "Title", ColorRole::TextPrimary).is_some());
+            let first = format!("{position} 1/3");
+            assert!(find(&unreadable, &first, ColorRole::TextSecondary).is_some());
+            assert!(find(&unreadable, "hidden", ColorRole::TextPrimary).is_none());
+
+            // Nothing can be edited, and no key claims that a save failed.
+            for code in [INPUT_KEY_ENTER, INPUT_KEY_TAB, KEY_A] {
+                assert_eq!(press(&mut view, code), ProductInputOutcome::Unchanged);
+            }
+            assert!(!view.save_rejected && view.selected_document.is_none());
+            assert!(view
+                .fields()
+                .iter()
+                .all(|field| field.control.state.disabled));
+
+            for (code, title) in [
+                (INPUT_KEY_DOWN, "Older 2"),
+                (INPUT_KEY_DOWN, "Older 1"),
+                (INPUT_KEY_DOWN, "Title"),
+                (INPUT_KEY_UP, "Older 1"),
+            ] {
+                assert_eq!(press(&mut view, code), ProductInputOutcome::Refresh);
+                let canvas = draw(&view, 320, 200);
+                assert!(find(&canvas, title, ColorRole::TextPrimary).is_some());
+                let shown = find(&canvas, &notice, ColorRole::Warning).is_some();
+                assert_eq!(shown, title == "Title", "{title}");
+                let body = find(&canvas, "body", ColorRole::TextPrimary).is_some();
+                assert_eq!(body, title != "Title", "{title}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lost_storage_or_session_still_closes_the_whole_list() {
+    let failures: [Failure; 2] = [
+        || Err(StoreError::Unavailable),
+        || Err(StoreError::SessionGateRejected),
+    ];
+    for locale in LOCALES {
+        for failure in failures {
+            let mut view = open_unreadable(locale, 1, failure);
+            let disconnected = draw(&NotesProductView::new(locale), 320, 200);
+            assert!(draw(&view, 320, 200).pixels == disconnected.pixels);
+            for code in [INPUT_KEY_DOWN, INPUT_KEY_UP] {
+                assert_eq!(press(&mut view, code), ProductInputOutcome::Unchanged);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_body_that_goes_on_below_the_screen_is_marked() {
+    let lines: Vec<_> = (10..60).map(|line| format!("line{line}")).collect();
+    let long_line = "abcdefghij".repeat(200);
+    for locale in LOCALES {
+        for (width, height) in [(320, 200), (320, 240), (640, 480)] {
+            let context = format!("{locale:?} {width}x{height}");
+            for body in [&lines.join("\n"), &long_line] {
+                let mut view = open(locale, &[note(1, Some(body))]);
+                let canvas = draw(&view, width, height);
+                assert!(find(&canvas, "\u{2026}", ColorRole::TextPrimary).is_some());
+                assert_inside_card(&canvas, &context);
+                // The mark takes no line away and is gone while editing.
+                let first = &body[..6];
+                assert!(find(&canvas, first, ColorRole::TextPrimary).is_some());
+                press(&mut view, INPUT_KEY_TAB);
+                let editing = draw(&view, width, height);
+                assert!(find(&editing, "\u{2026}", ColorRole::TextPrimary).is_none());
+            }
+            let marked = draw(
+                &open(locale, &[note(1, Some(&lines.join("\n")))]),
+                width,
+                height,
+            );
+            let last = lines
+                .iter()
+                .rfind(|line| find(&marked, line, ColorRole::TextPrimary).is_some())
+                .unwrap();
+            let with_mark = format!("{last}\u{2026}");
+            assert!(find(&marked, &with_mark, ColorRole::TextPrimary).is_some());
+
+            // A body that ends on the last line that fits is complete.
+            let shown = lines.iter().position(|line| line == last).unwrap() + 1;
+            let fitting = lines[..shown].join("\n");
+            let whole = draw(&open(locale, &[note(1, Some(&fitting))]), width, height);
+            assert!(find(&whole, last, ColorRole::TextPrimary).is_some());
+            assert!(find(&whole, "\u{2026}", ColorRole::TextPrimary).is_none());
         }
     }
 }

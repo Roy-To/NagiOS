@@ -37,6 +37,7 @@ const CARD_PADDING: i32 = 16;
 const FOCUS_FRAME: i32 = 5;
 /// The widest glyph and an ellipsis. Narrower text areas stay empty.
 const MIN_TEXT_WIDTH: i32 = 20;
+const ELLIPSIS: &str = "\u{2026}";
 
 /// Runs the product-only Notes surface over the C3-inherited Desktop channel.
 /// Without a canonical provider this stays visibly unavailable and never
@@ -117,6 +118,9 @@ struct NotesProductView {
     body_draft: Option<(ObjectId, String)>,
     save_rejected: bool,
     write_outcome_unknown: bool,
+    /// The storage answered, but not with the selected note. Nothing of the
+    /// note can be shown or edited; the other notes can still be selected.
+    note_unreadable: bool,
 }
 
 impl NotesProductView {
@@ -133,6 +137,7 @@ impl NotesProductView {
             body_draft: None,
             save_rejected: false,
             write_outcome_unknown: false,
+            note_unreadable: false,
         }
     }
 
@@ -149,6 +154,7 @@ impl NotesProductView {
         self.title_draft = None;
         self.body_draft = None;
         self.save_rejected = false;
+        self.note_unreadable = false;
         let Some(store) = self.store.as_ref() else {
             self.storage_state = ProductStorageState::Unavailable;
             return;
@@ -175,6 +181,7 @@ impl NotesProductView {
         self.selected_document = None;
         self.new_note_draft = false;
         self.body_draft = None;
+        self.note_unreadable = false;
         let Some(summary) = self.notes.get(self.selected_index).cloned() else {
             self.storage_state = ProductStorageState::Empty;
             return;
@@ -188,14 +195,21 @@ impl NotesProductView {
                 self.selected_document = Some(note);
                 self.storage_state = ProductStorageState::Ready;
             }
-            _ => self.storage_state = ProductStorageState::Unavailable,
+            // Without storage or a live session no other note can be read either.
+            Err(crate::StoreError::Unavailable | crate::StoreError::SessionGateRejected) => {
+                self.storage_state = ProductStorageState::Unavailable;
+            }
+            _ => {
+                self.storage_state = ProductStorageState::Unavailable;
+                self.note_unreadable = true;
+            }
         }
     }
 
     fn move_selection(&mut self, direction: isize) -> ProductInputOutcome {
         if self.title_draft.is_some()
             || self.body_draft.is_some()
-            || self.storage_state != ProductStorageState::Ready
+            || !(self.storage_state == ProductStorageState::Ready || self.note_unreadable)
             || self.notes.len() < 2
         {
             return ProductInputOutcome::Unchanged;
@@ -229,6 +243,8 @@ impl NotesProductView {
             INPUT_KEY_UP => self.move_selection(-1),
             INPUT_KEY_DOWN => self.move_selection(1),
             INPUT_KEY_TAB => self.begin_body_edit(),
+            // Nothing was typed, so there is no save to reject.
+            INPUT_KEY_ENTER if self.note_unreadable => ProductInputOutcome::Unchanged,
             INPUT_KEY_ENTER => {
                 if self.storage_state == ProductStorageState::Empty && self.store.is_some() {
                     return self.begin_new_note();
@@ -667,6 +683,7 @@ impl<'a> ScreenContent<'a> {
         let editing = focused.is_some();
 
         let (notice, detail) = match view.storage_state {
+            _ if view.note_unreadable => ("product.unreadable_notice", None),
             ProductStorageState::Unavailable => {
                 ("product.storage_notice", Some("product.storage_detail"))
             }
@@ -681,13 +698,13 @@ impl<'a> ScreenContent<'a> {
 
         // Offer only keys that `apply_input` acts on in this state.
         let close = text("product.close_hint");
+        let select = (view.notes.len() > 1).then(|| text("product.selection_hint"));
         let (lead_hint, key_hints) = match view.storage_state {
             _ if editing => (
                 vec![text("product.editing_hint")],
                 vec![text("product.editing_save_hint")],
             ),
             ProductStorageState::Ready => {
-                let select = (view.notes.len() > 1).then(|| text("product.selection_hint"));
                 let edit = text("product.save_hint")
                     .split(HINT_SEPARATOR)
                     .zip([title_field, body_field])
@@ -698,10 +715,16 @@ impl<'a> ScreenContent<'a> {
             ProductStorageState::Empty if view.store.is_some() => {
                 (Vec::new(), vec![text("product.empty_hint"), close])
             }
+            _ if view.note_unreadable => (Vec::new(), select.into_iter().chain([close]).collect()),
             _ => (Vec::new(), vec![close]),
         };
 
         let note = view.selected_document.as_ref();
+        // The list names the note that could not be read.
+        let unreadable = view
+            .notes
+            .get(view.selected_index)
+            .filter(|_| view.note_unreadable);
         let (body, caret) = note.map_or_else(
             || (String::new(), None),
             |note| displayed_body(note, view.body_draft.as_ref()),
@@ -709,11 +732,12 @@ impl<'a> ScreenContent<'a> {
         Self {
             notice: text(notice),
             detail: detail.map_or_else(Vec::new, |key| wrap_text(text(key), text_width)),
-            has_note: note.is_some(),
+            has_note: note.is_some() || unreadable.is_some(),
             title: view
                 .title_draft
                 .as_deref()
                 .or(note.map(|note| note.title.as_str()))
+                .or(unreadable.map(|summary| summary.title.as_str()))
                 .unwrap_or_default(),
             position: match note {
                 Some(_) if view.new_note_draft => text("product.new_note_position").to_owned(),
@@ -723,6 +747,12 @@ impl<'a> ScreenContent<'a> {
                     view.selected_index + 1,
                     view.notes.len(),
                     note.revision
+                ),
+                None if unreadable.is_some() => format!(
+                    "{} {}/{}",
+                    text("product.note_position"),
+                    view.selected_index + 1,
+                    view.notes.len()
                 ),
                 None => String::new(),
             },
@@ -1013,13 +1043,16 @@ impl NotesProductCanvas {
             .enumerate()
         {
             let y = y + row as i32 * LINE_HEIGHT;
-            self.draw_text(
-                x,
-                y,
-                &body[line.clone()],
-                1,
-                rgba(color(LIGHT_THEME, ColorRole::TextPrimary)),
-            );
+            let ink = rgba(color(LIGHT_THEME, ColorRole::TextPrimary));
+            let text = &body[line.clone()];
+            // While reading, mark a body that goes on below the last line.
+            if !focused && row + 1 == visible_lines && first_line + visible_lines < lines.len() {
+                let shown = shortened_line(text, width);
+                self.draw_text(x, y, shown, 1, ink);
+                self.draw_text(x + text_advance(shown), y, ELLIPSIS, 1, ink);
+                continue;
+            }
+            self.draw_text(x, y, text, 1, ink);
             if let Some(caret) = caret.filter(|_| caret_line == Some(first_line + row)) {
                 self.draw_caret(x + text_advance(&body[line.start..caret]), y);
             }
@@ -1230,12 +1263,15 @@ fn wrap_entries(hints: &[&str], max_width: i32) -> Vec<String> {
 /// The start of a line that fits `max_width`, and the ellipsis to draw after it
 /// when the line had to be shortened.
 fn fit_line(text: &str, max_width: i32) -> (&str, &'static str) {
-    const ELLIPSIS: &str = "\u{2026}";
     if text_advance(text) <= max_width {
         return (text, "");
     }
-    let shortened = wrap_lines(text, max_width - text_advance(ELLIPSIS)).swap_remove(0);
-    (&text[shortened], ELLIPSIS)
+    (shortened_line(text, max_width), ELLIPSIS)
+}
+
+/// The start of a line that leaves room for an ellipsis in `max_width`.
+fn shortened_line(text: &str, max_width: i32) -> &str {
+    &text[wrap_lines(text, max_width - text_advance(ELLIPSIS)).swap_remove(0)]
 }
 
 /// The end of a line that fits `max_width`, for a field with its caret at the end.
