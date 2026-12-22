@@ -52,7 +52,8 @@ impl BookmarkStore {
         let url = normalize_address(input_url).map_err(BookmarkError::InvalidAddress)?;
         if let Some(existing) = self.entries.iter_mut().find(|item| item.url == url) {
             existing.title = super::history::bounded_text(title, MAX_BOOKMARK_TITLE_BYTES);
-            existing.updated_at = now;
+            // Ticks start over with each boot; the time never moves back.
+            existing.updated_at = existing.updated_at.max(now);
             return Ok(existing.id);
         }
         if self.entries.len() >= MAX_BOOKMARKS {

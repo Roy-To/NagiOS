@@ -113,7 +113,7 @@ mod guest {
     };
     use crate::nagi_storage::GuestBrowserStorage;
     use crate::permission_prompt::{
-        self, PermissionPromptAction, PermissionPromptLabels, PermissionPromptView,
+        self, PermissionPromptFocus, PermissionPromptLabels, PermissionPromptView, PromptKeyOutcome,
     };
     use crate::permissions::{
         PermissionBrokerState, PermissionKind, PermissionRequestId, UserDecision,
@@ -1318,7 +1318,7 @@ mod guest {
         webview: &WebView,
         surface: &mut NagiSurface,
         browser_state: &BrowserState,
-        prompt: Option<(&str, PermissionKind, Locale)>,
+        prompt: Option<(&str, PermissionKind, Locale, PermissionPromptFocus)>,
         picker: Option<&crate::chrome_surface::FilePickerView<'_>>,
     ) -> bool {
         webview.paint();
@@ -1350,13 +1350,13 @@ mod guest {
         {
             return false;
         }
-        if let Some((origin, kind, locale)) = prompt {
-            let displayed_origin = permission_prompt::bounded_origin(origin);
+        if let Some((origin, kind, locale, focus)) = prompt {
             let feature = PermissionPromptLabels::feature_name(locale, kind);
             let view = PermissionPromptView {
-                origin: &displayed_origin,
+                origin,
                 feature,
                 labels: PermissionPromptLabels::for_locale(locale),
+                focused: focus.focused(),
             };
             if crate::chrome_surface::render_permission_prompt(
                 &mut frame,
@@ -1405,14 +1405,16 @@ mod guest {
         false
     }
 
+    /// Returns whether the focus moved, so the prompt must be drawn again.
     fn route_permission_prompt_input(
         input_capability: u64,
         bridge: &mut InputBridge,
         delegate: &AcceptanceDelegate,
-    ) {
+        focus: &mut PermissionPromptFocus,
+    ) -> bool {
         let mut event = libnagi::InputEvent::default();
         if !libnagi::input_read(input_capability, &mut event) {
-            return;
+            return false;
         }
         match bridge.translate(event) {
             Some(BrowserInput::MouseButton {
@@ -1424,14 +1426,16 @@ mod guest {
                     delegate.resolve_permission(action.decision());
                 }
             }
-            Some(BrowserInput::Key {
-                code,
-                pressed: true,
-            }) if is_escape_key(code) => {
-                delegate.resolve_permission(PermissionPromptAction::Cancel.decision());
-            }
+            Some(BrowserInput::Key { code, pressed }) => match focus.handle_key(code, pressed) {
+                PromptKeyOutcome::Chosen(action) => {
+                    delegate.resolve_permission(action.decision());
+                }
+                PromptKeyOutcome::FocusMoved => return true,
+                PromptKeyOutcome::Ignored => {}
+            },
             _ => {}
         }
+        false
     }
 
     fn wait_for_verified_page(
@@ -1449,6 +1453,7 @@ mod guest {
         let deadline = libnagi::time_ticks().saturating_add(PAGE_TIMEOUT_TICKS);
         let mut diagnostic_turns_remaining = if index > 0 { 64 } else { 0 };
         let mut visible_permission: Option<(TabId, PermissionRequestId)> = None;
+        let mut prompt_focus = PermissionPromptFocus::default();
         loop {
             let trace_turn = diagnostic_turns_remaining > 0;
             if trace_turn {
@@ -1479,6 +1484,7 @@ mod guest {
             if let Some((tab_id, delegate, id, origin, kind, requested_at)) = pending_permission {
                 let permission_key = (tab_id, id);
                 if visible_permission != Some(permission_key) {
+                    prompt_focus = PermissionPromptFocus::default();
                     if input_capability == 0 {
                         delegate.resolve_permission(UserDecision::Deny);
                         let _ = libnagi::console_write(
@@ -1489,7 +1495,7 @@ mod guest {
                         &runtime.webview,
                         surface,
                         browser_state,
-                        Some((&origin, kind, delegate.permission_locale)),
+                        Some((&origin, kind, delegate.permission_locale, prompt_focus)),
                         None,
                     ) {
                         delegate.resolve_permission(UserDecision::Deny);
@@ -1517,8 +1523,23 @@ mod guest {
                     let _ = libnagi::console_write(
                         b"Nagi M18 site permission prompt timed out; denied\r\n",
                     );
-                } else {
-                    route_permission_prompt_input(input_capability, input_bridge, delegate);
+                } else if route_permission_prompt_input(
+                    input_capability,
+                    input_bridge,
+                    delegate,
+                    &mut prompt_focus,
+                ) && !present_browser_surface(
+                    context,
+                    &runtime.webview,
+                    surface,
+                    browser_state,
+                    Some((&origin, kind, delegate.permission_locale, prompt_focus)),
+                    None,
+                ) {
+                    delegate.resolve_permission(UserDecision::Deny);
+                    let _ = libnagi::console_write(
+                        b"Nagi M18 site permission prompt unavailable; denied\r\n",
+                    );
                 }
             } else if visible_permission.take().is_some()
                 && !present_browser_surface(
@@ -2345,25 +2366,52 @@ mod guest {
         );
         let deadline = libnagi::time_ticks().saturating_add(PAGE_TIMEOUT_TICKS);
         let mut prompt_shown = false;
+        let mut visible_request: Option<PermissionRequestId> = None;
+        let mut prompt_focus = PermissionPromptFocus::default();
         loop {
             servo.spin_event_loop();
             pump_frame(runtime);
-            if let Some((_, origin, kind, _)) = runtime.delegate.pending_permission_info() {
-                if !prompt_shown {
-                    if !present_browser_surface(
+            if let Some((id, origin, kind, _)) = runtime.delegate.pending_permission_info() {
+                let new_request = visible_request != Some(id);
+                let focus_moved = if new_request {
+                    prompt_focus = PermissionPromptFocus::default();
+                    false
+                } else {
+                    route_permission_prompt_input(
+                        input_capability,
+                        input_bridge,
+                        &runtime.delegate,
+                        &mut prompt_focus,
+                    )
+                };
+                if (new_request || focus_moved)
+                    && !present_browser_surface(
                         context,
                         &runtime.webview,
                         surface,
                         browser_state,
-                        Some((&origin, kind, runtime.delegate.permission_locale)),
+                        Some((
+                            &origin,
+                            kind,
+                            runtime.delegate.permission_locale,
+                            prompt_focus,
+                        )),
                         None,
-                    ) {
-                        fail(b"permission prompt presentation failed");
+                    )
+                {
+                    fail(b"permission prompt presentation failed");
+                }
+                if new_request {
+                    // Input from before this prompt appeared cannot answer it.
+                    if !drain_permission_input(input_capability, input_bridge) {
+                        fail(b"permission prompt input unavailable");
                     }
+                    visible_request = Some(id);
+                }
+                if !prompt_shown {
                     prompt_shown = true;
                     let _ = libnagi::console_write(b"Nagi M18 permission prompt READY\r\n");
                 }
-                route_permission_prompt_input(input_capability, input_bridge, &runtime.delegate);
             }
             match runtime.webview.page_title().as_deref() {
                 Some("nagi-permission:granted") if prompt_shown => break,

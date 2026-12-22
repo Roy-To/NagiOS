@@ -13,6 +13,7 @@ nagi-history = { path = "../../user/nagi-history" }
 nagi-home-search = { path = "../../user/nagi-home-search" }
 nagi-model = { path = "../../crates/nagi-model" }
 nagi-notes = { path = "../../user/nagi-notes" }
+nagi-ui = { path = "../../user/nagi-ui" }
 
 [[bin]]
 name = "integrated-host-preview"
