@@ -549,4 +549,6 @@ mod home_tests;
 #[cfg(test)]
 mod item_tests;
 #[cfg(test)]
+mod retry_tests;
+#[cfg(test)]
 mod tests;
