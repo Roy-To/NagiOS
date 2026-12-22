@@ -375,7 +375,12 @@ fn a_note_leaves_the_list_only_when_the_storage_confirms_it() {
             }
             assert_eq!(outcome, ProductInputOutcome::SaveRejected, "{case}");
             assert!(shows(&mut view, "product.delete_rejected"), "{case}");
-            assert_eq!(selected_title(&view), Some("Note 2"), "{case}");
+            // The note stays, as the storage has it now.
+            let stored = store.inner.load(ObjectId(2)).unwrap().unwrap();
+            assert_eq!(view.selected_document.as_ref(), Some(&stored), "{case}");
+            let changed = case == "changed elsewhere";
+            let title = if changed { "Changed" } else { "Note 2" };
+            assert_eq!(selected_title(&view), Some(title), "{case}");
             assert_eq!(view.notes.len(), 2, "{case}");
             // The message goes with the next key. Trying again asks again.
             step(&mut view, INPUT_KEY_DELETE);
