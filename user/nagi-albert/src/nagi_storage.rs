@@ -2,6 +2,7 @@
 
 use crate::persistence::{BrowserStorage, StorageError, StorageRecord, StorageWrite};
 use crate::storage_bundle::{self, MAX_STORAGE_BUNDLE_BYTES};
+use std::cell::Cell;
 
 #[cfg(target_os = "nagi")]
 unsafe extern "C" {
@@ -11,14 +12,21 @@ unsafe extern "C" {
 
 #[cfg(all(test, not(target_os = "nagi")))]
 mod test_service {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     // One snapshot per test thread keeps tests independent.
     thread_local! {
         static SNAPSHOT: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+        /// Reads that still succeed, and the status of the ones after them.
+        static READ_FAILURE: Cell<Option<(usize, isize)>> = const { Cell::new(None) };
     }
 
     pub fn read(output: &mut [u8]) -> isize {
+        match READ_FAILURE.get() {
+            Some((0, status)) => return status,
+            Some((left, status)) => READ_FAILURE.set(Some((left - 1, status))),
+            None => {}
+        }
         let Some(snapshot) = SNAPSHOT.with_borrow(Clone::clone) else {
             return 0;
         };
@@ -36,6 +44,23 @@ mod test_service {
 
     pub fn clear() {
         SNAPSHOT.set(None);
+        READ_FAILURE.set(None);
+    }
+
+    pub fn snapshot() -> Option<Vec<u8>> {
+        SNAPSHOT.with_borrow(Clone::clone)
+    }
+
+    pub fn set_snapshot(bytes: Option<Vec<u8>>) {
+        SNAPSHOT.set(bytes);
+    }
+
+    pub fn fail_reads_after(successful: usize, status: isize) {
+        READ_FAILURE.set(Some((successful, status)));
+    }
+
+    pub fn repair_reads() {
+        READ_FAILURE.set(None);
     }
 }
 
@@ -73,26 +98,56 @@ fn write_snapshot(bytes: &[u8]) -> i32 {
     }
 }
 
+thread_local! {
+    /// Whether a read failed and the browser started without what is stored.
+    /// The service has one snapshot per process, used from the browser thread.
+    static STORED_PROFILE_UNREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Forgets a failed read, as a new process does.
+#[cfg(test)]
+fn restart() {
+    STORED_PROFILE_UNREAD.set(false);
+}
+
+/// The stored bundle, or `None` when nothing is stored.
+fn read_bundle() -> Result<Option<Vec<u8>>, StorageError> {
+    let mut bundle = vec![0_u8; MAX_STORAGE_BUNDLE_BYTES];
+    let length = match read_snapshot(&mut bundle) {
+        -2 => return Err(StorageError::Capacity),
+        -3 => return Err(StorageError::Unavailable),
+        length => usize::try_from(length).map_err(|_| StorageError::Io)?,
+    };
+    if length > bundle.len() {
+        return Err(StorageError::Io);
+    }
+    bundle.truncate(length);
+    Ok((length > 0).then_some(bundle))
+}
+
+/// After a failed read, the saved tabs, history, and bookmarks may be intact
+/// while the browser runs without them. Writing is refused until a read shows
+/// that nothing is stored or that no start could restore it.
+fn check_nothing_unread_is_replaced() -> Result<(), StorageError> {
+    if !STORED_PROFILE_UNREAD.get() {
+        return Ok(());
+    }
+    if read_bundle()?.is_some_and(|bundle| storage_bundle::decode(&bundle).is_ok()) {
+        return Err(StorageError::Unavailable);
+    }
+    STORED_PROFILE_UNREAD.set(false);
+    Ok(())
+}
+
 pub(crate) struct GuestBrowserStorage;
 
 impl BrowserStorage for GuestBrowserStorage {
     fn read_record(&mut self, record: StorageRecord) -> Result<Option<Vec<u8>>, StorageError> {
-        let mut bundle = vec![0_u8; MAX_STORAGE_BUNDLE_BYTES];
-        let length = read_snapshot(&mut bundle);
-        if length == -2 {
-            return Err(StorageError::Capacity);
-        }
-        if length == -3 {
-            return Err(StorageError::Unavailable);
-        }
-        if length < 0 {
-            return Err(StorageError::Io);
-        }
-        if length == 0 {
+        let stored = read_bundle().inspect_err(|_| STORED_PROFILE_UNREAD.set(true))?;
+        let Some(bundle) = stored else {
             return Ok(None);
-        }
-        let length = usize::try_from(length).map_err(|_| StorageError::Io)?;
-        let writes = storage_bundle::decode(bundle.get(..length).ok_or(StorageError::Io)?)?;
+        };
+        let writes = storage_bundle::decode(&bundle)?;
         Ok(writes
             .into_iter()
             .find(|write| write.record == record)
@@ -105,6 +160,7 @@ impl BrowserStorage for GuestBrowserStorage {
 
     fn write_batch(&mut self, writes: &[StorageWrite]) -> Result<(), StorageError> {
         let bundle = storage_bundle::encode(writes)?;
+        check_nothing_unread_is_replaced()?;
         let result = write_snapshot(&bundle);
         match result {
             0 => Ok(()),
@@ -407,3 +463,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod unread_tests;
