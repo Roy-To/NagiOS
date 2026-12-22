@@ -1,3 +1,27 @@
+## Notes Search match snippets — 2026-12-23
+
+Status: **PARTIAL for M19; Host regression coverage expanded.** The Notes Search
+provider now builds each 160-character snippet around the normalized query
+matches instead of always taking the paragraph prefix. A late match remains in
+the snippet, and terms that occur far apart are retained as separate fragments
+within the same bound. The displayed text keeps its stored characters, including
+full-width forms. Shared Search ranking can therefore keep matching Notes
+results after provider filtering. Search APIs, permission filtering, manifests,
+wire forms, and saved formats are unchanged.
+
+Three Host regressions failed before implementation: a late body match did not
+survive shared ranking, separated query terms did not survive shared ranking,
+and the provider snippet dropped separated terms after a long prefix. After the
+change, the locked macOS arm64 Host suite passed 89 Notes library, 30 Notes
+acceptance, and 1 Notes session-gate tests, plus all 25 first-party integration
+tests. Strict Notes Clippy stopped on three pre-existing lints in unchanged
+files; after allowing only those three lint names, Notes passed without new
+warnings. The integration package passed strict all-targets Clippy with warnings
+denied. Cargo formatting checks and `git diff --check` passed.
+
+No Linux Host execution, target build, product Linux acceptance, QEMU run, or
+real model execution was performed. M19 remains `PARTIAL`.
+
 ## Background Job start, cancellation, and resume Host contracts — 2026-12-22
 
 Status: **PARTIAL for M13; Host contract gap closed.** The scheduler keeps the

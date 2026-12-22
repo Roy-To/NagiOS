@@ -71,6 +71,36 @@ fn notes_search_uses_the_query_canonical_form_before_provider_filtering() {
 }
 
 #[test]
+fn notes_search_retains_a_late_body_match_after_shared_ranking() {
+    let host = IntegratedHost::new().unwrap();
+    let text = format!("{}needle", "前".repeat(200));
+    let note = create_note(&host, "long note", &text);
+
+    let response = host.search("needle", Locale::EnUs).unwrap();
+
+    assert!(has_provider_identity(
+        &response,
+        "notes",
+        &SearchIdentity::Object(note.id)
+    ));
+}
+
+#[test]
+fn notes_search_retains_separated_terms_after_shared_ranking() {
+    let host = IntegratedHost::new().unwrap();
+    let text = format!("{}alpha{}beta", "前".repeat(200), "間".repeat(200));
+    let note = create_note(&host, "long note", &text);
+
+    let response = host.search("alpha beta", Locale::EnUs).unwrap();
+
+    assert!(has_provider_identity(
+        &response,
+        "notes",
+        &SearchIdentity::Object(note.id)
+    ));
+}
+
+#[test]
 fn files_search_uses_the_query_canonical_form_before_provider_filtering() {
     let host = IntegratedHost::new().unwrap();
     let resource_id = {
