@@ -10,7 +10,8 @@ use crate::settings_store::{
     runtime::{PreferencesPersistence, SettingsRuntime, SettingsSession},
 };
 use libnagi::{
-    InputEvent, INPUT_EVENT_KEY, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB, INPUT_KEY_UP,
+    InputEvent, INPUT_EVENT_KEY, INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE,
+    INPUT_KEY_SPACE, INPUT_KEY_TAB, INPUT_KEY_UP,
 };
 use nagi_localization::{text, Locale};
 use nagi_ui::{ColorRole, ThemeMode, TypeRole};
@@ -64,6 +65,43 @@ pub(crate) enum ProductSettingsInput {
     FocusPrevious,
     Activate,
     Cancel,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProductSettingsKeyInput {
+    Ignored,
+    Apply(ProductSettingsInput),
+}
+
+#[derive(Default)]
+struct ProductSettingsKeyboard {
+    shift: [bool; 2],
+}
+
+impl ProductSettingsKeyboard {
+    fn handle_key(&mut self, code: u16, pressed: bool) -> ProductSettingsKeyInput {
+        let shift = match code {
+            42 => Some(0),
+            54 => Some(1),
+            _ => None,
+        };
+        if let Some(shift) = shift {
+            self.shift[shift] = pressed;
+            return ProductSettingsKeyInput::Ignored;
+        }
+        if !pressed {
+            return ProductSettingsKeyInput::Ignored;
+        }
+        let input = match code {
+            INPUT_KEY_TAB if self.shift.contains(&true) => ProductSettingsInput::FocusPrevious,
+            INPUT_KEY_TAB | INPUT_KEY_DOWN => ProductSettingsInput::FocusNext,
+            INPUT_KEY_UP => ProductSettingsInput::FocusPrevious,
+            INPUT_KEY_ENTER | INPUT_KEY_SPACE => ProductSettingsInput::Activate,
+            INPUT_KEY_ESCAPE => ProductSettingsInput::Cancel,
+            _ => return ProductSettingsKeyInput::Ignored,
+        };
+        ProductSettingsKeyInput::Apply(input)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -383,21 +421,27 @@ fn fit_one_line(value: &str, maximum: i32) -> String {
 }
 
 fn wrap_text(value: &str, maximum: i32) -> Vec<String> {
+    let maximum = maximum.max(1);
     let mut lines = Vec::new();
-    let mut line = String::new();
+    let mut start = 0;
     let mut width = 0;
-    for character in value.chars() {
+    let mut last_space_end = None;
+    for (index, character) in value.char_indices() {
         let next = character_width(character);
-        if !line.is_empty() && width + next > maximum {
-            lines.push(line);
-            line = String::new();
-            width = 0;
+        if width > 0 && width + next > maximum {
+            let end = last_space_end.unwrap_or(index);
+            lines.push(value[start..end].to_owned());
+            start = end;
+            width = value[start..index].chars().map(character_width).sum();
+            last_space_end = None;
         }
-        line.push(character);
         width += next;
+        if character.is_whitespace() {
+            last_space_end = Some(index + character.len_utf8());
+        }
     }
-    if !line.is_empty() {
-        lines.push(line);
+    if start < value.len() {
+        lines.push(value[start..].to_owned());
     }
     lines
 }
@@ -422,10 +466,7 @@ const fn character_width(character: char) -> i32 {
 mod client {
     use std::os::unix::net::UnixStream;
 
-    use libnagi::{
-        INPUT_BUTTON_PRIMARY, INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_SPACE,
-        INPUT_KEY_TAB, INPUT_KEY_UP,
-    };
+    use libnagi::INPUT_BUTTON_PRIMARY;
     use nagi_desktop_surface_contract::{
         SurfaceClient, SurfaceClientError, SurfaceError, SurfaceInputEvent, SurfaceInputKind,
     };
@@ -433,8 +474,8 @@ mod client {
 
     use super::{
         draw_product_settings, ProductCanvasRect, ProductSettings, ProductSettingsAction,
-        ProductSettingsCanvas, ProductSettingsInput, PRODUCT_SETTINGS_HEIGHT,
-        PRODUCT_SETTINGS_WIDTH,
+        ProductSettingsCanvas, ProductSettingsKeyInput, ProductSettingsKeyboard,
+        PRODUCT_SETTINGS_HEIGHT, PRODUCT_SETTINGS_WIDTH,
     };
     use crate::{settings_store::runtime::PreferencesPersistence, ui::Painter};
 
@@ -488,6 +529,7 @@ mod client {
         settings: ProductSettings<'a, P>,
         client: SurfaceClient<UnixStream>,
         frame: Vec<u8>,
+        keyboard: ProductSettingsKeyboard,
     }
 
     impl<'a, P: PreferencesPersistence> ProductSettingsClient<'a, P> {
@@ -506,6 +548,7 @@ mod client {
                 settings: ProductSettings::open(runtime),
                 client,
                 frame: vec![0; RGBA8_BYTES],
+                keyboard: ProductSettingsKeyboard::default(),
             })
         }
 
@@ -546,22 +589,12 @@ mod client {
 
         fn apply_input(&mut self, event: SurfaceInputEvent) -> ProductSettingsAction {
             match event.kind {
-                SurfaceInputKind::Key {
-                    code,
-                    pressed: true,
-                } => match code {
-                    INPUT_KEY_TAB | INPUT_KEY_DOWN => {
-                        self.settings.handle_input(ProductSettingsInput::FocusNext)
+                SurfaceInputKind::Key { code, pressed } => {
+                    match self.keyboard.handle_key(code, pressed) {
+                        ProductSettingsKeyInput::Ignored => ProductSettingsAction::Ignored,
+                        ProductSettingsKeyInput::Apply(input) => self.settings.handle_input(input),
                     }
-                    INPUT_KEY_UP => self
-                        .settings
-                        .handle_input(ProductSettingsInput::FocusPrevious),
-                    INPUT_KEY_ENTER | INPUT_KEY_SPACE => {
-                        self.settings.handle_input(ProductSettingsInput::Activate)
-                    }
-                    INPUT_KEY_ESCAPE => self.settings.handle_input(ProductSettingsInput::Cancel),
-                    _ => ProductSettingsAction::Ignored,
-                },
+                }
                 SurfaceInputKind::PointerMotion { x, y } => {
                     self.settings.handle_pointer_motion(x, y)
                 }

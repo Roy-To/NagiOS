@@ -338,3 +338,34 @@ fn keys_alone_narrow_the_real_results_to_one_category() {
         _ => panic!("the selected note must open"),
     }
 }
+
+#[test]
+fn one_query_finds_an_app_and_a_note_and_only_the_app_asks_for_a_launch() {
+    let host = IntegratedHost::new().unwrap();
+    let note_id = seed_note(&host, "Files to sort");
+    // Typed in English, also where the app has a Japanese name.
+    for (locale, app) in [(Locale::EnUs, "Files"), (Locale::JaJp, "ファイル")] {
+        let mut screen = SearchScreen::new(locale);
+        search(&host, &mut screen, "files");
+        assert!(screen.frame().issues.is_empty());
+
+        select(&mut screen, app);
+        let launch = screen.open_selected().unwrap();
+        let app_id = crate::FILES_APP_ID;
+        assert_eq!(launch, TypedAction::LaunchApp { app_id });
+        // This host opens objects; starting an app is not faked.
+        assert_eq!(
+            host.open(&launch, &host_preview_capabilities()).err(),
+            Some(OpenObjectError::UnsupportedAction)
+        );
+
+        // The helper only moves down, and the note may be above the app.
+        search(&host, &mut screen, "files");
+        select(&mut screen, "Files to sort");
+        let action = screen.open_selected().unwrap();
+        match host.open(&action, &host_preview_capabilities()) {
+            Ok(OpenedObject::Note(note)) => assert_eq!(note.note().id, note_id),
+            _ => panic!("the selected note must open"),
+        }
+    }
+}
