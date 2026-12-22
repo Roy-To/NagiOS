@@ -110,13 +110,17 @@ pub(crate) fn address_label(url: &str) -> &str {
 fn page_bookmark(state: &BrowserState) -> PageBookmark {
     let shown = state.active_tab().and_then(|tab| {
         let navigation = tab.navigation();
+        let title = navigation.title();
         // A bookmark stores the finished page, which must be the named one.
         let url = navigation.current_url()?;
-        (navigation.display_url() == Some(url) && url != NEW_TAB_URL).then_some(url)
+        (navigation.display_url() == Some(url) && url != NEW_TAB_URL).then_some((url, title))
     });
-    match shown.map(|url| state.bookmarks().find(url)) {
-        Some(Ok(Some(id))) => PageBookmark::Saved(id),
-        Some(Ok(None)) if !state.bookmarks().is_full() => PageBookmark::Absent,
+    let Some((url, title)) = shown else {
+        return PageBookmark::Unavailable;
+    };
+    match state.bookmarks().find(url) {
+        Ok(Some(id)) => PageBookmark::Saved(id),
+        Ok(None) if state.bookmarks().can_add(url, title) => PageBookmark::Absent,
         _ => PageBookmark::Unavailable,
     }
 }

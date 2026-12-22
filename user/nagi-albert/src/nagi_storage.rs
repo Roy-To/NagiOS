@@ -146,7 +146,7 @@ mod tests {
         }
     }
 
-    use crate::bookmarks::MAX_BOOKMARKS;
+    use crate::bookmarks::{Bookmark, BookmarkId, BookmarkStore, MAX_BOOKMARK_BYTES};
     use crate::browser_state::BrowserState;
     use crate::session::{encode_bookmarks, encode_history, encode_session, restore, save};
     use crate::tabs::TabId;
@@ -379,6 +379,35 @@ mod tests {
     }
 
     #[test]
+    fn as_many_bookmarks_as_can_be_added_are_saved_with_the_tabs_and_history() {
+        for (address, title) in [(12, 10), (200, 100), (2_000, 500)] {
+            test_service::clear();
+            let mut browser = long_session();
+            let tab = browser.active_tab_id().unwrap();
+            let title = "t".repeat(title);
+            let mut refused = 0;
+            for index in 0..300 {
+                let url = format!("https://b.example/{index}/{}", "x".repeat(address));
+                visit(&mut browser, tab, &url, &title, 1_000 + index);
+                refused += usize::from(browser.add_bookmark(tab, 1_000 + index).is_err());
+            }
+            assert!(refused > 0);
+            // The stored record is what the limit counts, plus its header.
+            let stored = encode_bookmarks(browser.bookmarks()).unwrap().len();
+            let empty = encode_bookmarks(&BookmarkStore::new()).unwrap().len();
+            let entry = 28 + format!("https://b.example/100/{}", "x".repeat(address)).len();
+            assert!(stored - empty <= MAX_BOOKMARK_BYTES);
+            assert!(stored - empty + entry + title.len() > MAX_BOOKMARK_BYTES);
+
+            save(&browser, &mut GuestBrowserStorage).unwrap();
+            let restored = restore(&mut GuestBrowserStorage).browser;
+            assert_eq!(restored.bookmarks(), browser.bookmarks());
+            assert_eq!(restored.tabs().len(), browser.tabs().len());
+            assert_eq!(restored.history().last(), browser.history().last());
+        }
+    }
+
+    #[test]
     fn capacity_error_keeps_the_previous_snapshot_when_trimming_cannot_help() {
         test_service::clear();
         let mut browser = BrowserState::new();
@@ -389,12 +418,16 @@ mod tests {
             .read_record(StorageRecord::History)
             .unwrap();
 
-        // Bookmarks alone exceed the snapshot; they are never dropped silently.
-        for index in 0..(MAX_BOOKMARKS.min(40)) {
-            let url = format!("https://b.example/{index}/{}", "x".repeat(500));
-            visit(&mut browser, tab, &url, "B", 10 + index as u64);
-            browser.add_bookmark(tab, 10 + index as u64).unwrap();
-        }
+        // Bookmarks from before the size limit alone exceed the snapshot; they
+        // are never dropped silently.
+        let entries = (0..40).map(|index| Bookmark {
+            id: BookmarkId(index + 1),
+            url: format!("https://b.example/{index}/{}", "x".repeat(500)),
+            title: "B".to_owned(),
+            created_at: 10 + index,
+            updated_at: 10 + index,
+        });
+        browser.bookmarks = BookmarkStore::from_entries(entries.collect()).unwrap();
         assert_eq!(
             save(&browser, &mut GuestBrowserStorage),
             Err(StorageError::Capacity)

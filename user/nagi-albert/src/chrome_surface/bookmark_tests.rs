@@ -5,7 +5,7 @@ use super::*;
 use crate::bookmark_list::{
     BookmarkList, BookmarkListKey, BookmarkListLayout, BookmarkListOutcome,
 };
-use crate::bookmarks::{BookmarkStore, MAX_BOOKMARKS};
+use crate::bookmarks::BookmarkStore;
 use crate::browser_state::BrowserState;
 use crate::input::{chrome_action_at, opens_bookmark_list};
 use crate::ui::{self, BrowserChromeAction, BrowserChromeOutcome};
@@ -113,10 +113,16 @@ fn the_star_is_off_where_the_shown_address_cannot_be_saved() {
 
     // A full store takes no new page but still shows and removes a saved one.
     let mut state = BrowserState::new();
-    for index in 0..MAX_BOOKMARKS {
+    for index in 100.. {
         visit(&mut state, &format!("https://{index}.example/"), "Page");
+        if ui::view(&state).page_bookmark == PageBookmark::Unavailable {
+            break;
+        }
         ui::dispatch(&mut state, BrowserChromeAction::AddBookmark, 1).unwrap();
     }
+    none(&state);
+    assert!(state.bookmarks().entries().len() > 100);
+    visit(&mut state, "https://100.example/", "Page");
     assert!(matches!(
         ui::view(&state).page_bookmark,
         PageBookmark::Saved(_)
