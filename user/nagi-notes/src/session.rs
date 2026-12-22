@@ -9,6 +9,7 @@ use nagi_model::ObjectId;
 
 use crate::activity::{ActivityEvent, ActivityKind, ActivityOrigin, ActivitySink};
 use crate::domain::{Block, BlockKind, NoteDocument, Timestamp};
+use crate::markdown::encode_stored_checked;
 use crate::references::sanitize_reference_kind;
 use crate::store::{NoteStore, StoreError};
 
@@ -211,16 +212,19 @@ impl NoteSession {
     pub fn append_block_by(
         &self,
         origin: ActivityOrigin,
-        mut block: Block,
+        block: Block,
     ) -> Result<(), SessionError> {
-        sanitize_reference_kind(&mut block.kind);
-        self.mutate(origin, |note| {
-            if note.blocks.iter().any(|existing| existing.id == block.id) {
-                return Err(SessionError::DuplicateBlockId(block.id));
-            }
-            note.blocks.push(block);
-            Ok(true)
-        })
+        self.mutate(origin, append(block))
+    }
+
+    /// Append a block another app or agent sent, or leave the note unchanged
+    /// if it could not be saved with that block.
+    pub(crate) fn append_received_block(
+        &self,
+        origin: ActivityOrigin,
+        block: Block,
+    ) -> Result<(), SessionError> {
+        self.mutate(origin, if_storable(append(block)))
     }
 
     pub fn insert_block(&self, index: usize, block: Block) -> Result<(), SessionError> {
@@ -231,19 +235,19 @@ impl NoteSession {
         &self,
         origin: ActivityOrigin,
         index: usize,
-        mut block: Block,
+        block: Block,
     ) -> Result<(), SessionError> {
-        sanitize_reference_kind(&mut block.kind);
-        self.mutate(origin, |note| {
-            if index > note.blocks.len() {
-                return Err(SessionError::InvalidPosition);
-            }
-            if note.blocks.iter().any(|existing| existing.id == block.id) {
-                return Err(SessionError::DuplicateBlockId(block.id));
-            }
-            note.blocks.insert(index, block);
-            Ok(true)
-        })
+        self.mutate(origin, insert(index, block))
+    }
+
+    /// See [`Self::append_received_block`].
+    pub(crate) fn insert_received_block(
+        &self,
+        origin: ActivityOrigin,
+        index: usize,
+        block: Block,
+    ) -> Result<(), SessionError> {
+        self.mutate(origin, if_storable(insert(index, block)))
     }
 
     pub fn replace_blocks(&self, blocks: Vec<Block>) -> Result<(), SessionError> {
@@ -286,18 +290,19 @@ impl NoteSession {
         &self,
         origin: ActivityOrigin,
         id: ObjectId,
-        mut kind: BlockKind,
+        kind: BlockKind,
     ) -> Result<(), SessionError> {
-        sanitize_reference_kind(&mut kind);
-        self.mutate(origin, |note| {
-            let block = note.block_mut(id).ok_or(SessionError::BlockNotFound(id))?;
-            if block.kind == kind {
-                Ok(false)
-            } else {
-                block.kind = kind;
-                Ok(true)
-            }
-        })
+        self.mutate(origin, update(id, kind))
+    }
+
+    /// See [`Self::append_received_block`].
+    pub(crate) fn update_received_block(
+        &self,
+        origin: ActivityOrigin,
+        id: ObjectId,
+        kind: BlockKind,
+    ) -> Result<(), SessionError> {
+        self.mutate(origin, if_storable(update(id, kind)))
     }
 
     pub fn delete_block(&self, id: ObjectId) -> Result<(), SessionError> {
@@ -559,6 +564,71 @@ impl NoteSession {
         } else {
             Ok(note)
         }
+    }
+}
+
+type Edited = Result<bool, SessionError>;
+
+fn append(mut block: Block) -> impl FnOnce(&mut NoteDocument) -> Edited {
+    sanitize_reference_kind(&mut block.kind);
+    move |note| {
+        if note.blocks.iter().any(|existing| existing.id == block.id) {
+            return Err(SessionError::DuplicateBlockId(block.id));
+        }
+        note.blocks.push(block);
+        Ok(true)
+    }
+}
+
+fn insert(index: usize, mut block: Block) -> impl FnOnce(&mut NoteDocument) -> Edited {
+    sanitize_reference_kind(&mut block.kind);
+    move |note| {
+        if index > note.blocks.len() {
+            return Err(SessionError::InvalidPosition);
+        }
+        if note.blocks.iter().any(|existing| existing.id == block.id) {
+            return Err(SessionError::DuplicateBlockId(block.id));
+        }
+        note.blocks.insert(index, block);
+        Ok(true)
+    }
+}
+
+fn update(id: ObjectId, mut kind: BlockKind) -> impl FnOnce(&mut NoteDocument) -> Edited {
+    sanitize_reference_kind(&mut kind);
+    move |note| {
+        let block = note.block_mut(id).ok_or(SessionError::BlockNotFound(id))?;
+        if block.kind == kind {
+            Ok(false)
+        } else {
+            block.kind = kind;
+            Ok(true)
+        }
+    }
+}
+
+/// Run an edit on a copy and keep it only if the note would read back the same
+/// after a save. A failed save keeps its content for a retry, but content that
+/// can never be saved would also hold back every later edit of the note.
+fn if_storable(
+    edit: impl FnOnce(&mut NoteDocument) -> Edited,
+) -> impl FnOnce(&mut NoteDocument) -> Edited {
+    move |note| {
+        let mut edited = note.clone();
+        if !edit(&mut edited)? {
+            return Ok(false);
+        }
+        let revision = edited.revision;
+        // The stored form has no revision zero; a first save writes one.
+        edited.revision = revision.max(1);
+        encode_stored_checked(&edited).map_err(|reason| {
+            SessionError::SaveFailed(SaveError {
+                source: StoreError::InvalidDocument(reason),
+            })
+        })?;
+        edited.revision = revision;
+        *note = edited;
+        Ok(true)
     }
 }
 
