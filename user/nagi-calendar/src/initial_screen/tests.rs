@@ -21,6 +21,8 @@ use nagi_ui::{AccessibleField, AccessibleRole, ColorRole, KeyboardOperation};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
+mod detail;
+
 const LOCALES: [Locale; 2] = [Locale::EnUs, Locale::JaJp];
 const LABELS: [&str; 5] = [
     "calendar.field.title",

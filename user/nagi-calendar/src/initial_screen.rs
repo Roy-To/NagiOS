@@ -357,6 +357,28 @@ pub(super) fn event_editor(
     }
 }
 
+/// What the detail screen is, drawn as its heading and its key hint. While a
+/// delete waits for confirmation it is a dialog that asks the question.
+///
+/// Location and description have no localized label yet, so the event's own
+/// text is not described here.
+fn detail_screen(confirm_delete: bool) -> AccessibleNode {
+    let (component, hint) = if confirm_delete {
+        (ComponentKind::Dialog, "calendar.delete_hint")
+    } else {
+        (ComponentKind::Panel, "calendar.detail_hint")
+    };
+    AccessibleNode {
+        role: role_for_component(component),
+        name: MessageKey::new("calendar.title"),
+        description: Some(MessageKey::new(hint)),
+        state: AccessibleState::new(),
+        focusable: false,
+        // Enter confirms the delete, so this is not a default-cancel dialog.
+        keyboard: KeyboardOperation::None,
+    }
+}
+
 pub(super) fn event_detail(
     ready: SurfaceReady,
     locale: Locale,
@@ -375,51 +397,139 @@ pub(super) fn event_detail(
         i32::from(height),
         rgba(ColorRole::Canvas),
     );
-    canvas.text(
-        8,
-        8,
-        text(locale, "calendar.title"),
-        rgba(ColorRole::TextPrimary),
-    );
-    canvas.text(12, 34, &event.draft.title, rgba(ColorRole::TextPrimary));
-    canvas.text(
-        12,
-        58,
-        &schedule_label(&event.draft.schedule, day, policy, locale),
-        rgba(ColorRole::TextSecondary),
-    );
-    if !event.draft.location.is_empty() {
-        canvas.text(
-            12,
-            82,
-            &event.draft.location,
-            rgba(ColorRole::TextSecondary),
-        );
-    }
-    if !event.draft.description.is_empty() {
-        canvas.text(
-            12,
-            106,
-            &event.draft.description,
-            rgba(ColorRole::TextSecondary),
-        );
-    }
-    let hint = if confirm_delete {
-        "calendar.delete_hint"
-    } else {
-        "calendar.detail_hint"
+
+    let screen = detail_screen(confirm_delete);
+    let hint = screen
+        .description
+        .map_or("", |key| text(locale, key.as_str()));
+    let hint_width = i32::from(width) - 16;
+    let hint_lines: Vec<String> = wrap_hint(hint, hint_width)
+        .iter()
+        .flat_map(|line| wrap_text(line, hint_width))
+        .collect();
+    let line_pitch = GLYPH_HEIGHT + 2;
+    let hint_y = (i32::from(height) - 18 - (hint_lines.len() as i32 - 1) * line_pitch).max(0);
+
+    let body_width = i32::from(width) - 24;
+    let schedule = schedule_label(&event.draft.schedule, day, policy, locale);
+    let blocks: Vec<Vec<String>> = [
+        event.draft.title.as_str(),
+        &schedule,
+        &event.draft.location,
+        &event.draft.description,
+    ]
+    .into_iter()
+    .enumerate()
+    .filter(|(index, value)| *index < 2 || !value.trim().is_empty())
+    .map(|(_, value)| wrap_text(value, body_width))
+    .collect();
+
+    // The event's text ends above the hint. Tighten the spacing where it does
+    // not fit, then leave out the heading, then blocks from the last one up.
+    let bottom = hint_y - 3;
+    let count = blocks.len() as i32;
+    let line_room = |top: i32, gap: i32, count: i32| {
+        (bottom - top + 2 - gap * (count - 1)).div_euclid(line_pitch)
     };
-    canvas.text(
-        8,
-        i32::from(height.saturating_sub(18)),
-        text(locale, hint),
-        rgba(ColorRole::TextSecondary),
-    );
+    let wanted = blocks.iter().map(Vec::len).sum::<usize>() as i32;
+    let (show_name, top, gap) = if line_room(34, 13, count) >= wanted {
+        (true, 34, 13)
+    } else if line_room(22, 4, count) >= count {
+        (true, 22, 4)
+    } else if line_room(8, 4, 1) >= 1 {
+        (false, 8, 4)
+    } else {
+        (false, 0, 4)
+    };
+    let shown = (1..=count)
+        .rev()
+        .find(|&count| line_room(top, gap, count) >= count)
+        .unwrap_or(0);
+    // With room for one line only, a pending delete keeps its question.
+    let show_hint = shown > 0 || confirm_delete;
+    let shown = if show_hint { shown } else { 1 };
+
+    if show_name {
+        canvas.text(
+            8,
+            8,
+            text(locale, screen.name.as_str()),
+            rgba(ColorRole::TextPrimary),
+        );
+    }
+    // Every shown block has one line; the first ones get the rest.
+    let mut spare = (line_room(top, gap, shown) - shown).max(0) as usize;
+    let mut y = top;
+    for (index, lines) in blocks.iter().take(shown as usize).enumerate() {
+        let extra = (lines.len() - 1).min(spare);
+        spare -= extra;
+        let role = if index == 0 {
+            ColorRole::TextPrimary
+        } else {
+            ColorRole::TextSecondary
+        };
+        for (row, line) in lines.iter().take(1 + extra).enumerate() {
+            if row == extra && lines.len() > 1 + extra {
+                let start = fitting_start(line, body_width - text_width("..."));
+                canvas.text(12, y, &format!("{start}..."), rgba(role));
+            } else {
+                canvas.text(12, y, line, rgba(role));
+            }
+            y += line_pitch;
+        }
+        y += gap;
+    }
+    if show_hint {
+        for (row, line) in hint_lines.iter().enumerate() {
+            canvas.text(
+                8,
+                hint_y + row as i32 * line_pitch,
+                line,
+                rgba(ColorRole::TextSecondary),
+            );
+        }
+    }
     InitialFrame {
         width,
         height,
         rgba8: canvas.rgba8,
     }
+}
+
+/// Break text at its line breaks and wherever a line would run past `width`.
+/// A Latin word moves to the next line whole unless it is wider than a line.
+/// Always returns at least one line.
+fn wrap_text(value: &str, width: i32) -> Vec<String> {
+    let mut lines = Vec::new();
+    for paragraph in value.trim_end().lines() {
+        let mut rest = paragraph;
+        loop {
+            let mut end = fitting_start(rest, width).len();
+            if end == rest.len() {
+                lines.push(rest.to_owned());
+                break;
+            }
+            // Take one character even where none fits, so this always ends.
+            end = end.max(rest.chars().next().map_or(0, char::len_utf8));
+            if rest[end..].starts_with(|next: char| next.is_ascii_graphic()) {
+                let word = rest[..end]
+                    .trim_end_matches(|previous: char| previous.is_ascii_graphic())
+                    .len();
+                if word > 0 {
+                    end = word;
+                }
+            }
+            lines.push(rest[..end].trim_end().to_owned());
+            rest = rest[end..].trim_start();
+            if rest.is_empty() {
+                break;
+            }
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
 }
 
 fn text_width(value: &str) -> i32 {
