@@ -22,6 +22,7 @@ pub(super) const LOCALES: [Locale; 2] = [Locale::EnUs, Locale::JaJp];
 const KEY_A: u16 = 30;
 const KEY_S: u16 = 31;
 const KEY_N: u16 = 49;
+const KEY_T: u16 = 20;
 
 pub(super) fn press(view: &mut NotesProductView, code: u16) -> ProductInputOutcome {
     view.apply_input(SurfaceInputEvent {
@@ -50,6 +51,21 @@ pub(super) fn open(locale: Locale, notes: &[NoteDocument]) -> NotesProductView {
         store.commit(note, 0).unwrap();
     }
     NotesProductView::with_store(locale, Arc::new(store))
+}
+
+fn open_trash(locale: Locale, notes: &[NoteDocument]) -> NotesProductView {
+    let trashed: Vec<_> = notes
+        .iter()
+        .cloned()
+        .map(|note| NoteDocument {
+            deleted: true,
+            ..note
+        })
+        .collect();
+    let mut view = open(locale, &trashed);
+    press(&mut view, KEY_T);
+    assert_eq!(view.notes.len(), notes.len());
+    view
 }
 
 type Failure = fn() -> Result<Option<NoteDocument>, StoreError>;
@@ -296,6 +312,8 @@ fn every_assigned_size_draws_inside_the_card() {
             title,
             body,
             open_unreadable(locale, 1, corrupt),
+            open_trash(locale, &[]),
+            open_trash(locale, &[note(1, Some("body")), note(2, Some("body"))]),
         ];
         for (index, view) in views.iter().enumerate() {
             for (width, height) in (1..=240)
