@@ -383,12 +383,11 @@ fn scrolling_reaches_every_word_and_keeps_the_keys() {
                 (&location, ColorRole::TextSecondary),
                 (&description, ColorRole::TextSecondary),
             ] {
-                for word in words.split(' ') {
-                    assert!(
-                        frames.iter().any(|frame| find(frame, word, role).is_some()),
-                        "{word}: {context}"
-                    );
+                let mut unread: Vec<_> = words.split(' ').collect();
+                for frame in &frames {
+                    unread.retain(|word| find(frame, word, role).is_none());
                 }
+                assert!(unread.is_empty(), "{unread:?}: {context}");
             }
             for frame in &frames {
                 assert_hint_readable(frame, locale, SCROLL_HINT, &context);

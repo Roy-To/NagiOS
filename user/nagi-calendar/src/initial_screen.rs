@@ -38,6 +38,8 @@ const EDITOR_LABELS: [&str; 5] = [
 const EDITOR_VALUE_X: i32 = 142;
 const EDITOR_BOX_HEIGHT: i32 = 18;
 const EDITOR_ROW_PITCH: i32 = 23;
+/// An agenda row with the title only, for a surface too low for a whole row.
+const COMPACT_ROW_HEIGHT: i32 = GLYPH_HEIGHT + 8;
 const DETAIL_LINE_PITCH: i32 = GLYPH_HEIGHT + 2;
 const DETAIL_TIGHT_GAP: i32 = 4;
 
@@ -99,6 +101,23 @@ pub(super) fn unavailable(ready: SurfaceReady, locale: Locale) -> InitialFrame {
     }
 }
 
+pub(super) struct AgendaView {
+    pub frame: InitialFrame,
+    /// Whether the selected event is on the frame. Enter may only open an
+    /// event the user can see is selected.
+    pub shows_selection: bool,
+}
+
+/// The lines around the agenda list, from the most to the fewest.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AgendaLines {
+    All,
+    /// Without the note about the clock.
+    HeadingAndHint,
+    Hint,
+    None,
+}
+
 pub(super) fn agenda(
     ready: SurfaceReady,
     locale: Locale,
@@ -107,81 +126,140 @@ pub(super) fn agenda(
     rows: &[Event],
     selected_event: Option<&EventId>,
     policy: &DisplayPolicy,
-) -> InitialFrame {
+) -> AgendaView {
     let width = ready.max_width.min(DEFAULT_WIDTH);
     let height = ready.max_height.min(DEFAULT_HEIGHT);
-    let mut canvas = Canvas::new(width, height);
-    canvas.fill(
-        0,
-        0,
-        i32::from(width),
-        i32::from(height),
-        rgba(ColorRole::Canvas),
+    let heading = format!(
+        "{} {:04}-{:02}-{:02}",
+        text(locale, "calendar.title"),
+        day.year(),
+        day.month(),
+        day.day()
     );
-    canvas.text(
-        8,
-        8,
-        &format!(
-            "{} {:04}-{:02}-{:02}",
-            text(locale, "calendar.title"),
-            day.year(),
-            day.month(),
-            day.day()
-        ),
-        rgba(ColorRole::TextPrimary),
-    );
-    if clock_missing {
-        canvas.text(
-            8,
-            21,
-            text(locale, "calendar.clock_unavailable"),
-            rgba(ColorRole::TextSecondary),
-        );
-    }
+    let hint_width = i32::from(width) - 16;
+    let hint: Vec<String> = wrap_hint(text(locale, "calendar.agenda_hint"), hint_width)
+        .iter()
+        .flat_map(|line| wrap_text(line, hint_width))
+        .collect();
+    let selected_index =
+        selected_event.and_then(|event_id| rows.iter().position(|event| &event.id == event_id));
 
-    if rows.is_empty() {
-        canvas.text(
-            12,
-            48,
-            text(locale, "calendar.empty"),
-            rgba(ColorRole::TextSecondary),
+    let draw = |(lines, compact): (AgendaLines, bool)| {
+        let mut canvas = Canvas::new(width, height);
+        canvas.fill(
+            0,
+            0,
+            i32::from(width),
+            i32::from(height),
+            rgba(ColorRole::Canvas),
         );
-    } else {
-        let selected_index =
-            selected_event.and_then(|event_id| rows.iter().position(|event| &event.id == event_id));
-        let bounds = AgendaCanvasRect::new(
-            8,
-            32,
-            i32::from(width).saturating_sub(16),
-            i32::from(height).saturating_sub(56),
-        );
-        let mut draw_from = |first: usize| {
-            let mut agenda = AgendaViewModel::new(&rows[first..]);
-            if let Some(event_id) = selected_event {
-                agenda.select_event(event_id);
-            }
-            render_agenda(&mut canvas, bounds, &agenda, ThemeMode::Light, |schedule| {
-                schedule_label(schedule, day, policy, locale)
-            })
+        let top = match lines {
+            AgendaLines::All => 32,
+            AgendaLines::HeadingAndHint => 20,
+            AgendaLines::Hint | AgendaLines::None => 0,
         };
-        // The renderer reports how many rows fit. When the selection is below
-        // them, redraw with the selected row last.
-        let visible = draw_from(0);
-        if let Some(selected) = selected_index.filter(|&index| visible > 0 && index >= visible) {
-            draw_from(selected + 1 - visible);
+        if top > 0 {
+            canvas.text(8, 8, &heading, rgba(ColorRole::TextPrimary));
         }
-    }
-    canvas.text(
-        8,
-        i32::from(height.saturating_sub(14)),
-        text(locale, "calendar.agenda_hint"),
-        rgba(ColorRole::TextSecondary),
-    );
+        if clock_missing && lines == AgendaLines::All {
+            canvas.text(
+                8,
+                21,
+                text(locale, "calendar.clock_unavailable"),
+                rgba(ColorRole::TextSecondary),
+            );
+        }
+        let mut bottom = i32::from(height);
+        if lines != AgendaLines::None {
+            let hint_y = bottom - 14 - (hint.len() as i32 - 1) * (GLYPH_HEIGHT + 2);
+            for (row, line) in hint.iter().enumerate() {
+                canvas.text(
+                    8,
+                    hint_y + row as i32 * (GLYPH_HEIGHT + 2),
+                    line,
+                    rgba(ColorRole::TextSecondary),
+                );
+            }
+            bottom = hint_y - if lines == AgendaLines::All { 10 } else { 3 };
+        }
 
-    InitialFrame {
-        width,
-        height,
-        rgba8: canvas.rgba8,
+        // The number of rows or, for an empty day, of messages that fit.
+        let shown = if rows.is_empty() {
+            let y = (top + 16).min(bottom - GLYPH_HEIGHT);
+            if y >= top {
+                canvas.text(
+                    12,
+                    y,
+                    text(locale, "calendar.empty"),
+                    rgba(ColorRole::TextSecondary),
+                );
+            }
+            usize::from(y >= top)
+        } else if compact {
+            let visible = ((bottom - top) / COMPACT_ROW_HEIGHT).max(0) as usize;
+            let first = selected_index.map_or(0, |index| (index + 1).saturating_sub(visible));
+            let mut row = AgendaCanvasRect::new(8, top, i32::from(width) - 16, COMPACT_ROW_HEIGHT);
+            for (index, event) in rows.iter().enumerate().skip(first).take(visible) {
+                let (surface, border) = if selected_index == Some(index) {
+                    (ColorRole::Selection, ColorRole::Focus)
+                } else {
+                    (ColorRole::Surface, ColorRole::Border)
+                };
+                canvas.fill(row.x, row.y, row.width, row.height, rgba(surface));
+                canvas.frame(row.x, row.y, row.width, row.height, rgba(border));
+                AgendaCanvas::text(
+                    &mut canvas,
+                    AgendaCanvasRect::new(row.x + 8, row.y + 4, row.width - 16, GLYPH_HEIGHT),
+                    &event.draft.title,
+                    color(ThemeMode::Light, ColorRole::TextPrimary),
+                    TypeRole::Body,
+                );
+                row.y += COMPACT_ROW_HEIGHT;
+            }
+            visible
+        } else {
+            let bounds = AgendaCanvasRect::new(8, top, i32::from(width) - 16, bottom - top);
+            let mut draw_from = |first: usize| {
+                let mut agenda = AgendaViewModel::new(&rows[first..]);
+                if let Some(event_id) = selected_event {
+                    agenda.select_event(event_id);
+                }
+                render_agenda(&mut canvas, bounds, &agenda, ThemeMode::Light, |schedule| {
+                    schedule_label(schedule, day, policy, locale)
+                })
+            };
+            // The renderer reports how many rows fit. When the selection is
+            // below them, redraw with the selected row last.
+            let visible = draw_from(0);
+            if let Some(selected) = selected_index.filter(|&index| visible > 0 && index >= visible)
+            {
+                draw_from(selected + 1 - visible);
+            }
+            visible
+        };
+        (canvas, shown)
+    };
+    // Give up lines around the list until something of it fits, then the time
+    // in each row.
+    let (canvas, shown) = [
+        (AgendaLines::All, false),
+        (AgendaLines::HeadingAndHint, false),
+        (AgendaLines::Hint, false),
+        (AgendaLines::HeadingAndHint, true),
+        (AgendaLines::Hint, true),
+    ]
+    .into_iter()
+    .map(draw)
+    .find(|&(_, shown)| shown > 0)
+    .unwrap_or_else(|| draw((AgendaLines::None, true)));
+
+    AgendaView {
+        frame: InitialFrame {
+            width,
+            height,
+            rgba8: canvas.rgba8,
+        },
+        shows_selection: shown > 0 && selected_index.is_some(),
     }
 }
 
@@ -881,8 +959,16 @@ impl AgendaCanvas for Canvas {
         if rect.width <= 0 || rect.height <= 0 {
             return;
         }
-        let clipped = fitting_start(value, rect.width);
-        Canvas::text(self, rect.x, rect.y, clipped, rgba_color(color));
+        let mut x = rect.x;
+        if text_width(value) <= rect.width {
+            Canvas::text(self, x, rect.y, value, rgba_color(color));
+            return;
+        }
+        let start = fitting_start(value, rect.width - text_width("..."));
+        for part in [start, fitting_start("...", rect.width)] {
+            Canvas::text(self, x, rect.y, part, rgba_color(color));
+            x += text_width(part);
+        }
     }
 }
 

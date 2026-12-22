@@ -1,0 +1,181 @@
+//! The agenda on low and narrow surfaces.
+
+use super::*;
+
+const HINT: &str = "calendar.agenda_hint";
+
+fn draw(
+    size: (u16, u16),
+    locale: Locale,
+    clock_missing: bool,
+    rows: &[Event],
+    selected: Option<usize>,
+) -> AgendaView {
+    agenda(
+        ready(size.0, size.1),
+        locale,
+        Date::new(2026, 12, 8).unwrap(),
+        clock_missing,
+        rows,
+        selected.map(|index| &rows[index].id),
+        &DisplayPolicy::tokyo().unwrap(),
+    )
+}
+
+/// The hint entries, or the pieces the Japanese sentence wraps into.
+fn hint_lines(locale: Locale, width: u16) -> Vec<String> {
+    let width = i32::from(width) - 16;
+    wrap_hint(text(locale, HINT), width)
+        .iter()
+        .flat_map(|line| wrap_text(line, width))
+        .collect()
+}
+
+/// The hint is either completely readable or not drawn at all.
+fn assert_hint_whole(frame: &InitialFrame, locale: Locale, context: &str) -> bool {
+    let lines = hint_lines(locale, frame.width);
+    let readable = lines
+        .iter()
+        .filter(|line| find(frame, line, ColorRole::TextSecondary).is_some())
+        .count();
+    assert!(
+        readable == 0 || readable == lines.len(),
+        "{readable} of {} hint lines: {context}",
+        lines.len()
+    );
+    readable > 0
+}
+
+#[test]
+fn the_selected_row_is_visible_on_every_surface_with_room_for_one() {
+    let (_, events) = stored_events();
+    for locale in LOCALES {
+        for clock_missing in [false, true] {
+            for width in [320, 160] {
+                let mut lowest = None;
+                for height in (1..90).chain((90..=200).step_by(11)) {
+                    let context = format!("{locale:?} {width}x{height} {clock_missing}");
+                    let size = (width, height);
+                    let view = draw(size, locale, clock_missing, &events, Some(3));
+                    let hint = assert_hint_whole(&view.frame, locale, &context);
+                    if view.shows_selection {
+                        lowest.get_or_insert(height);
+                        assert_selected_row_visible(&view.frame, &events[3], &context);
+                    } else {
+                        assert_eq!(lowest, None, "{context}");
+                        let title = &events[3].draft.title;
+                        assert!(find(&view.frame, title, ColorRole::TextPrimary).is_none());
+                    }
+                    assert!(hint || height < 57, "{context}");
+                }
+                // One line of text in its focus frame.
+                assert_eq!(lowest, Some(17));
+            }
+        }
+    }
+}
+
+#[test]
+fn an_empty_day_keeps_its_message_clear_of_the_keys() {
+    for locale in LOCALES {
+        for clock_missing in [false, true] {
+            for width in [320, 160] {
+                for height in (9..90).chain((90..=200).step_by(11)) {
+                    let context = format!("{locale:?} {width}x{height} {clock_missing}");
+                    let view = draw((width, height), locale, clock_missing, &[], None);
+                    let message = text(locale, "calendar.empty");
+                    assert!(
+                        find(&view.frame, message, ColorRole::TextSecondary).is_some(),
+                        "{context}"
+                    );
+                    let hint = assert_hint_whole(&view.frame, locale, &context);
+                    assert!(hint || height < 60, "{context}");
+                    assert!(!view.shows_selection);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_full_size_agenda_keeps_its_positions() {
+    let (_, events) = stored_events();
+    for locale in LOCALES {
+        let frame = draw((320, 200), locale, true, &events, Some(0)).frame;
+        let clock = text(locale, "calendar.clock_unavailable");
+        let at = |value: &str, role| find(&frame, value, role);
+        assert_eq!(at(clock, ColorRole::TextSecondary), Some((8, 21)));
+        let hint = text(locale, HINT);
+        assert_eq!(at(hint, ColorRole::TextSecondary), Some((8, 186)));
+        assert_eq!(pixel(&frame, 8, 32), Some(rgba(ColorRole::Focus)));
+        let empty = draw((320, 200), locale, true, &[], None).frame;
+        let message = text(locale, "calendar.empty");
+        let found = find(&empty, message, ColorRole::TextSecondary);
+        assert_eq!(found, Some((12, 48)));
+    }
+}
+
+#[test]
+fn a_title_that_does_not_fit_is_marked() {
+    let (_, mut events) = stored_events();
+    events[0].draft.title = "abcdefghij".repeat(8);
+    let frame = draw((320, 200), Locale::EnUs, false, &events, Some(0)).frame;
+    let shown = format!("{}...", &events[0].draft.title[..38]);
+    assert!(find(&frame, &shown, ColorRole::TextPrimary).is_some());
+    let short = &events[1].draft.title;
+    assert!(find(&frame, short, ColorRole::TextPrimary).is_some());
+}
+
+#[test]
+fn every_assigned_size_draws_an_agenda() {
+    let (_, events) = stored_events();
+    for locale in LOCALES {
+        for rows in [&events[..], &[]] {
+            for width in [1, 7, 16, 17, 30, 60] {
+                for height in [1, 8, 40, 200] {
+                    let selected = (!rows.is_empty()).then_some(0);
+                    let frame = draw((width, height), locale, true, rows, selected).frame;
+                    assert_eq!((frame.width, frame.height), (width, height));
+                }
+            }
+        }
+    }
+}
+
+/// Presses Enter in the real product loop.
+#[test]
+fn product_opens_only_an_event_that_is_on_screen() {
+    const ENTER: u16 = 28;
+    const KEYPAD_ENTER: u16 = 96;
+    const ESCAPE: u16 = 1;
+    for (height, opens) in [(100, true), (40, true), (16, false)] {
+        let (snapshot, events) = stored_events();
+        let size = (320, height);
+        let rows = list_day(
+            &events,
+            Date::new(2026, 12, 8).unwrap(),
+            &DisplayPolicy::tokyo().unwrap(),
+            16,
+        )
+        .unwrap();
+        let shown = draw(size, Locale::EnUs, false, &rows, Some(0)).shows_selection;
+        assert_eq!(shown, opens);
+        let owner = MemoryOwner::new(snapshot);
+        let owner = if opens {
+            run_product(size, owner, |next_frame| {
+                let agenda = next_frame(&[]);
+                let detail = next_frame(&[ENTER]);
+                assert!(find(&detail, &rows[0].draft.title, ColorRole::TextPrimary).is_some());
+                assert!(next_frame(&[ESCAPE]).rgba8 == agenda.rgba8);
+            })
+        } else {
+            // An opened event would draw a frame and need a second Escape.
+            let last = [ENTER, KEYPAD_ENTER, ESCAPE];
+            let first_frame = |next_frame: &mut dyn FnMut(&[u16]) -> InitialFrame| {
+                next_frame(&[]);
+            };
+            run_product_until(size, owner, first_frame, &last)
+        };
+        assert_eq!(owner.writes, 0);
+    }
+}
