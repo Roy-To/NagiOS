@@ -55,12 +55,49 @@ impl Tab {
     }
 
     pub fn can_go_back(&self) -> bool {
-        self.history_cursor.is_some_and(|cursor| cursor > 0)
+        self.back_target().is_some()
     }
 
     pub fn can_go_forward(&self) -> bool {
-        self.history_cursor
-            .is_some_and(|cursor| cursor + 1 < self.history_ids.len())
+        self.forward_target().is_some()
+    }
+
+    /// The visit Back opens.
+    pub(crate) fn back_target(&self) -> Option<HistoryEntryId> {
+        self.visits_around().0
+    }
+
+    /// The visit Forward opens.
+    pub(crate) fn forward_target(&self) -> Option<HistoryEntryId> {
+        self.visits_around().1
+    }
+
+    /// The visits before and after the page the toolbar names. The cursor
+    /// moves only when a page has opened, so a Back or Forward that is under
+    /// way or failed counts from its target, and a new page that failed comes
+    /// after the visit at the cursor.
+    fn visits_around(&self) -> (Option<HistoryEntryId>, Option<HistoryEntryId>) {
+        let Some(cursor) = self.history_cursor else {
+            return (None, None);
+        };
+        let visit = |index: usize| self.history_ids.get(index).copied();
+        let kind = match self.pending.as_ref().map(|pending| pending.kind) {
+            // A reload of a failed page still belongs to that failure.
+            None | Some(PendingKind::Reload) => match self.failed_navigation {
+                Some(PendingKind::NewEntry) => return (visit(cursor), None),
+                failed => failed,
+            },
+            pending => pending,
+        };
+        let at = match kind {
+            Some(PendingKind::Traverse(target)) => self
+                .history_ids
+                .iter()
+                .position(|id| *id == target)
+                .unwrap_or(cursor),
+            _ => cursor,
+        };
+        (at.checked_sub(1).and_then(visit), visit(at + 1))
     }
 
     pub fn is_loading(&self) -> bool {

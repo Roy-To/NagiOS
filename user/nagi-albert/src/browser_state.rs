@@ -242,12 +242,9 @@ impl BrowserState {
 
     pub fn go_back(&mut self, tab_id: TabId) -> Result<NavigationRequest, BrowserStateError> {
         let tab = self.tab(tab_id).ok_or(BrowserStateError::TabNotFound)?;
-        let cursor = tab
-            .history_cursor
-            .filter(|cursor| *cursor > 0)
+        let entry_id = tab
+            .back_target()
             .ok_or(BrowserStateError::HistoryUnavailable)?;
-        let target = cursor - 1;
-        let entry_id = tab.history_ids[target];
         let url = self
             .history_entries
             .iter()
@@ -264,12 +261,9 @@ impl BrowserState {
 
     pub fn go_forward(&mut self, tab_id: TabId) -> Result<NavigationRequest, BrowserStateError> {
         let tab = self.tab(tab_id).ok_or(BrowserStateError::TabNotFound)?;
-        let cursor = tab
-            .history_cursor
-            .filter(|cursor| cursor + 1 < tab.history_ids.len())
+        let entry_id = tab
+            .forward_target()
             .ok_or(BrowserStateError::HistoryUnavailable)?;
-        let target = cursor + 1;
-        let entry_id = tab.history_ids[target];
         let url = self
             .history_entries
             .iter()
@@ -464,7 +458,7 @@ impl BrowserState {
     /// Record a navigation Servo reports for `tab_id` that Albert did not
     /// request. While an Albert-requested navigation is pending, its own
     /// redirect/complete events own the URL and this is ignored, as is a
-    /// report of the URL already shown.
+    /// report of the URL already shown, also when that page failed to open.
     ///
     /// HTTP(S) destinations become history entries like any other visit.
     /// Other schemes (for example `data:`) update the tab's displayed URL and
@@ -485,8 +479,17 @@ impl BrowserState {
             .iter_mut()
             .find(|tab| tab.id == tab_id)
             .ok_or(BrowserStateError::TabNotFound)?;
-        if tab.pending.is_some() || tab.navigation.current_url() == Some(url.as_str()) {
+        if tab.pending.is_some() || tab.navigation.display_url() == Some(url.as_str()) {
             return Ok(NavigationEventResult::IgnoredStale);
+        }
+        if tab.navigation.current_url() == Some(url.as_str()) {
+            // The page from before a failed navigation is on the screen again.
+            tab.navigation.stop();
+            tab.failed_navigation = None;
+            if self.active_tab_id == Some(tab_id) && !self.address_bar.is_being_edited() {
+                self.refresh_address_bar();
+            }
+            return Ok(NavigationEventResult::Applied);
         }
         let web_page = is_history_url(&url);
         let recorded = web_page.then(|| normalize_address(&url).ok()).flatten();
@@ -781,6 +784,9 @@ impl Default for BrowserState {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod traversal_tests;
 
 #[cfg(test)]
 mod tests {
