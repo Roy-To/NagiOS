@@ -26,6 +26,8 @@ use crate::{
 /// Linux input event codes, which the surface passes through unchanged.
 const INPUT_KEY_PAGE_UP: u16 = 104;
 const INPUT_KEY_PAGE_DOWN: u16 = 109;
+const INPUT_KEY_SPACE: u16 = 57;
+const INPUT_KEY_KEYPAD_ENTER: u16 = 96;
 /// The letter that starts a new note while no text is being typed.
 const NEW_NOTE_KEY: u8 = b'n';
 
@@ -286,6 +288,10 @@ impl NotesProductView {
         if !pressed {
             return ProductInputOutcome::Unchanged;
         }
+        let code = match code {
+            INPUT_KEY_KEYPAD_ENTER => INPUT_KEY_ENTER,
+            code => code,
+        };
         if self.title_draft.is_some() {
             return self.apply_title_input(code);
         }
@@ -304,11 +310,11 @@ impl NotesProductView {
                 if self.storage_state == ProductStorageState::Empty && self.store.is_some() {
                     return self.begin_new_note();
                 }
-                if self.storage_state == ProductStorageState::Ready
-                    && self.selected_document.is_some()
-                    && self.store.is_some()
-                {
-                    self.title_draft = Some(String::new());
+                let note = self.selected_document.as_ref().filter(|_| {
+                    self.storage_state == ProductStorageState::Ready && self.store.is_some()
+                });
+                if let Some(note) = note {
+                    self.title_draft = Some(note.title.clone());
                     self.save_rejected = false;
                     ProductInputOutcome::Refresh
                 } else {
@@ -348,7 +354,7 @@ impl NotesProductView {
                 }
             }
             _ => {
-                let Some(character) = key_alphanumeric(code) else {
+                let Some(character) = typed_character(code) else {
                     return ProductInputOutcome::Unchanged;
                 };
                 let Some(draft) = self.title_draft.as_mut() else {
@@ -358,7 +364,7 @@ impl NotesProductView {
                     self.save_rejected = true;
                     return ProductInputOutcome::SaveRejected;
                 }
-                draft.push(character as char);
+                draft.push(character);
                 self.save_rejected = false;
                 ProductInputOutcome::Refresh
             }
@@ -441,7 +447,7 @@ impl NotesProductView {
                 }
             }
             _ => {
-                let Some(character) = key_alphanumeric(code) else {
+                let Some(character) = typed_character(code) else {
                     return ProductInputOutcome::Unchanged;
                 };
                 let Some((_, draft)) = self.body_draft.as_mut() else {
@@ -451,7 +457,7 @@ impl NotesProductView {
                     self.save_rejected = true;
                     return ProductInputOutcome::SaveRejected;
                 }
-                draft.push(character as char);
+                draft.push(character);
                 self.save_rejected = false;
                 ProductInputOutcome::Refresh
             }
@@ -470,9 +476,15 @@ impl NotesProductView {
             self.save_rejected = true;
             return ProductInputOutcome::SaveRejected;
         };
-        if title.is_empty() {
+        if title.trim().is_empty() {
             self.save_rejected = true;
             return ProductInputOutcome::SaveRejected;
+        }
+        if !self.new_note_draft && title == current.title {
+            // Editing starts from the saved title, so nothing was changed.
+            self.title_draft = None;
+            self.save_rejected = false;
+            return ProductInputOutcome::Refresh;
         }
         let mut candidate = current.clone();
         candidate.title = title;
@@ -665,6 +677,14 @@ impl NotesProductView {
             })
             .map(|_| ())
             .map_err(surface_error)
+    }
+}
+
+/// The character a key adds to the title or body.
+fn typed_character(code: u16) -> Option<char> {
+    match code {
+        INPUT_KEY_SPACE => Some(' '),
+        _ => key_alphanumeric(code).map(char::from),
     }
 }
 
@@ -1584,7 +1604,7 @@ fn surface_error(error: NotesSurfaceError) -> io::Error {
 mod tests {
     use super::{
         glyph, lookup_glyph, rgba, NotesProductCanvas, NotesProductView, ProductInputOutcome,
-        ProductStorageState, LIGHT_THEME,
+        ProductStorageState, INPUT_KEY_BACKSPACE, LIGHT_THEME,
     };
     use crate::{
         surface::PRODUCT_NOTES_APP_ID, Block, BlockKind, InMemoryNoteStore, Locale, NoteDocument,
@@ -1814,9 +1834,8 @@ mod tests {
             "保存済みノート",
             "Enter: タイトル編集  Tab: 本文編集",
             "タイトル編集中",
-            "入力 a-z 0-9",
+            "入力 a-z 0-9 スペース",
             "Up/Down: ノート選択",
-            "入力 a-z 0-9",
             "Enter: タイトル編集  Tab: 本文編集",
             "本文編集中",
             "Enter: 保存 Backspace: 削除 Esc: 取消",
@@ -1902,12 +1921,12 @@ mod tests {
             view.apply_input(key(INPUT_KEY_ENTER, true)),
             ProductInputOutcome::Refresh
         );
-        assert_eq!(view.title_draft.as_deref(), Some(""));
+        assert_eq!(view.title_draft.as_deref(), Some("Latest title"));
         assert_eq!(
             view.apply_input(key(30, true)),
             ProductInputOutcome::Refresh
         );
-        assert_eq!(view.title_draft.as_deref(), Some("a"));
+        assert_eq!(view.title_draft.as_deref(), Some("Latest titlea"));
         assert_eq!(
             view.apply_input(key(INPUT_KEY_ESCAPE, true)),
             ProductInputOutcome::Refresh
@@ -1942,8 +1961,7 @@ mod tests {
         );
         assert_eq!(
             view.apply_input(key(57, true)),
-            ProductInputOutcome::Unchanged,
-            "space is outside the approved Notes input map"
+            ProductInputOutcome::Refresh
         );
         assert_eq!(
             view.apply_input(key(30, true)),
@@ -1951,7 +1969,7 @@ mod tests {
         );
         assert_eq!(
             view.body_draft.as_ref().map(|(_, text)| text.as_str()),
-            Some("existing bodya")
+            Some("existing body a")
         );
         assert_eq!(
             view.apply_input(key(INPUT_KEY_ESCAPE, true)),
@@ -2398,7 +2416,7 @@ mod tests {
         assert_ne!(saved_frame, editing_frame);
         assert_eq!(store.commits.load(Ordering::SeqCst), 1);
         let saved = store.inner.load(initial.id).unwrap().unwrap();
-        assert_eq!(saved.title, "as");
+        assert_eq!(saved.title, "Old titleas");
         assert_eq!(saved.revision, initial.revision + 1);
 
         assert!(server
@@ -2545,7 +2563,7 @@ mod tests {
         assert!(rows_with(&canvas, ColorRole::TextPrimary, 600..640).is_empty());
 
         press(&mut view, INPUT_KEY_ENTER);
-        for _ in 0..100 {
+        for _ in 0..7 {
             press(&mut view, 30);
         }
         canvas.render(&view);
@@ -2618,6 +2636,9 @@ mod tests {
             press(&mut view, INPUT_KEY_ENTER);
             assert_eq!(state(&view), [(true, false, false), idle]);
             // Saving an empty title is rejected and reported on that field.
+            for _ in 0.."Title".len() {
+                press(&mut view, INPUT_KEY_BACKSPACE);
+            }
             press(&mut view, INPUT_KEY_ENTER);
             assert_eq!(state(&view), [(true, true, false), idle]);
 

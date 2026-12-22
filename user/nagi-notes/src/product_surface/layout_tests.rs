@@ -2,7 +2,8 @@
 
 use super::{
     color, glyph, rgba, text_advance, wrap_lines, ColorRole, NotesProductCanvas, NotesProductView,
-    ProductInputOutcome, INPUT_KEY_PAGE_DOWN, INPUT_KEY_PAGE_UP, LIGHT_THEME,
+    ProductInputOutcome, INPUT_KEY_BACKSPACE, INPUT_KEY_PAGE_DOWN, INPUT_KEY_PAGE_UP, LIGHT_THEME,
+    MAX_TITLE_INPUT_BYTES,
 };
 use crate::owner_channel::{dispatch, read_request, write_reply, OwnerChannelNoteStore};
 use crate::owner_channel::{Reply, Request};
@@ -803,4 +804,101 @@ fn n_works_from_an_unreadable_note_but_not_without_storage() {
         );
         assert!(!disconnected.save_rejected);
     }
+}
+
+const KEY_SPACE: u16 = 57;
+const KEYPAD_ENTER: u16 = 96;
+
+#[test]
+fn spaces_are_typed_into_the_title_and_the_body() {
+    for locale in LOCALES {
+        let store = Arc::new(InMemoryNoteStore::new());
+        store.commit(&note(1, Some("body")), 0).unwrap();
+        let mut view = NotesProductView::with_store(locale, store.clone());
+        // Outside a field, a space does nothing.
+        assert_eq!(press(&mut view, KEY_SPACE), ProductInputOutcome::Unchanged);
+        for (field, start) in [(INPUT_KEY_ENTER, "Title"), (INPUT_KEY_TAB, "body")] {
+            press(&mut view, field);
+            assert_field_visible(&show(&mut view, (320, 200)), start, "existing text");
+            for code in [KEY_SPACE, KEY_A, KEY_SPACE, KEY_SPACE, KEY_S] {
+                assert_eq!(press(&mut view, code), ProductInputOutcome::Refresh);
+            }
+            let typed = format!("{start} a  s");
+            assert_field_visible(&show(&mut view, (320, 200)), &typed, "typed text");
+            // The caret follows a space at the end.
+            press(&mut view, KEY_SPACE);
+            assert_field_visible(&show(&mut view, (320, 200)), &format!("{typed} "), "space");
+            press(&mut view, INPUT_KEY_BACKSPACE);
+            press(&mut view, INPUT_KEY_ENTER);
+        }
+        let saved = store.load(ObjectId(1)).unwrap().unwrap();
+        assert_eq!(saved.title, "Title a  s");
+        assert_eq!(saved.search_text(), "body a  s");
+        assert_eq!(saved.revision, 3);
+    }
+}
+
+#[test]
+fn the_keypad_enter_key_works_like_enter() {
+    let store = Arc::new(InMemoryNoteStore::new());
+    let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+    // It starts the first note, saves its title and body, and edits the title.
+    for code in [KEYPAD_ENTER, KEY_A, KEYPAD_ENTER, INPUT_KEY_TAB, KEY_S] {
+        assert_eq!(press(&mut view, code), ProductInputOutcome::Refresh);
+    }
+    press(&mut view, KEYPAD_ENTER);
+    assert!(view.title_draft.is_none() && view.body_draft.is_none());
+    press(&mut view, KEYPAD_ENTER);
+    assert_eq!(view.title_draft.as_deref(), Some("a"));
+    let saved = store.list(false).unwrap().remove(0);
+    assert_eq!((saved.title.as_str(), saved.revision), ("a", 2));
+    assert_eq!(
+        press(&mut open_unreadable(Locale::EnUs, 0, corrupt), KEYPAD_ENTER),
+        ProductInputOutcome::Unchanged
+    );
+}
+
+#[test]
+fn a_title_is_edited_from_its_current_text() {
+    for locale in LOCALES {
+        let store = Arc::new(InMemoryNoteStore::new());
+        let mut long = note(1, Some("body"));
+        long.title = "日".repeat(MAX_TITLE_INPUT_BYTES);
+        store.commit(&long, 0).unwrap();
+        let mut view = NotesProductView::with_store(locale, store.clone());
+        let before = show(&mut view, (320, 200));
+
+        // Leaving the title as it was saves nothing.
+        for end in [INPUT_KEY_ESCAPE, INPUT_KEY_ENTER] {
+            press(&mut view, INPUT_KEY_ENTER);
+            assert_eq!(view.title_draft.as_deref(), Some(long.title.as_str()));
+            assert_eq!(press(&mut view, end), ProductInputOutcome::Refresh);
+            assert!(view.title_draft.is_none());
+            assert!(show(&mut view, (320, 200)).pixels == before.pixels);
+        }
+        assert_eq!(store.load(long.id).unwrap().unwrap().revision, 1);
+
+        // A title over the typing limit can be shortened, not extended.
+        press(&mut view, INPUT_KEY_ENTER);
+        assert_eq!(press(&mut view, KEY_A), ProductInputOutcome::SaveRejected);
+        press(&mut view, INPUT_KEY_BACKSPACE);
+        press(&mut view, INPUT_KEY_ENTER);
+        let saved = store.load(long.id).unwrap().unwrap();
+        assert_eq!(saved.title, "日".repeat(MAX_TITLE_INPUT_BYTES - 1));
+    }
+}
+
+#[test]
+fn a_title_of_spaces_only_is_not_saved() {
+    let store = Arc::new(InMemoryNoteStore::new());
+    let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+    for code in [KEY_N, KEY_SPACE, KEY_SPACE] {
+        press(&mut view, code);
+    }
+    assert_eq!(
+        press(&mut view, INPUT_KEY_ENTER),
+        ProductInputOutcome::SaveRejected
+    );
+    assert_eq!(view.title_draft.as_deref(), Some("  "));
+    assert!(store.list(true).unwrap().is_empty());
 }
