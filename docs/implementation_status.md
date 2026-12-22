@@ -1,3 +1,29 @@
+## Albert compatibility operation fixture — 2026-12-23
+
+Status: **PARTIAL for 0.2-M27.01; engine-neutral operation data added.** The
+Albert Servo/WPE compatibility fixture now includes an operations page with
+three fixed in-page-search targets, a loopback-only fixture server whose
+successful delayed navigation completes after 30 seconds, and a real HTTP 404
+route for load-failure notification measurement. The measurement record now
+has separate pass, fail and skipped rules for in-page search, stopping a
+pending navigation, and displaying a load-failure notification.
+
+The existing IME fixture (`index.html`) is byte-for-byte unchanged. The
+operation additions are synthetic browser data and a measurement server; they
+do not add an engine API, select an engine, run Servo or WPE, or claim a
+product result. The Node fixture suite passed 6/6: the original IME and
+profile-isolation cases plus three cases covering the visible search targets,
+delayed-navigation result marker and distinct 404 response.
+The Node suite reads the fixture's sole canonical script element between its
+verified tags, avoiding HTML regular-expression extraction.
+A short loopback probe observed `/operations.html` as 200 with three search
+targets, `/missing.html` as 404 with its distinct body, and
+`/slow-navigation.html` still pending after 300 ms.
+
+No real browser, Servo/WPE build, Linux Albert runtime, product visual
+acceptance, or QEMU run was used. The engine measurements remain unexecuted and
+0.2-M27.01 remains `PARTIAL`.
+
 ## M16 measured-memory admission Host contract — 2026-12-23
 
 Status: **PARTIAL for 0.2-M16; Host admission contract added.** The shared

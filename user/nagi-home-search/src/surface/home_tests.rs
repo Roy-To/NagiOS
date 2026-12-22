@@ -184,6 +184,38 @@ fn a_new_list_keeps_the_selected_app_or_selects_nothing() {
 }
 
 #[test]
+fn a_failed_load_does_not_forget_the_selected_app() {
+    let error = || Err(HomeError::Registry(RegistryError::BackendUnavailable));
+    let mut screen = ready(Locale::EnUs, apps(3));
+    screen.handle_key(KeyCode::End);
+    let chosen = apps(3)[2].descriptor.launch_action.clone();
+    // The second failure follows a reload that failed as well.
+    for _ in 0..2 {
+        screen.receive(error());
+        assert!(screen.frame().rows.is_empty());
+        // Nothing can be started or moved to while no list is shown.
+        assert_eq!(
+            screen.handle_key(KeyCode::ArrowDown),
+            HomeKeyAction::Ignored
+        );
+        assert_eq!(screen.handle_key(KeyCode::Enter), HomeKeyAction::Reload);
+        assert_eq!(screen.handle_key(KeyCode::Enter), HomeKeyAction::Ignored);
+    }
+    let mut moved = apps(3);
+    moved.rotate_left(1);
+    screen.receive(Ok(with_apps(moved)));
+    let expected = HomeKeyAction::Launch(chosen);
+    assert_eq!(screen.handle_key(KeyCode::Enter), expected);
+
+    // An app that is gone after the failure is not selected later either.
+    screen.receive(error());
+    screen.receive(Ok(with_apps(apps(2))));
+    assert_eq!(screen.handle_key(KeyCode::Enter), HomeKeyAction::Ignored);
+    screen.receive(Ok(with_apps(apps(3))));
+    assert_eq!(screen.handle_key(KeyCode::Enter), HomeKeyAction::Ignored);
+}
+
+#[test]
 fn loading_empty_and_failed_lists_each_say_so_and_only_a_failure_reloads() {
     for locale in LOCALES {
         let error = || Err(HomeError::Registry(RegistryError::BackendUnavailable));
@@ -327,6 +359,64 @@ fn the_named_keys_are_the_ones_that_work() {
 }
 
 #[test]
+fn tab_opens_search_whatever_became_of_the_app_list() {
+    let error = Err(HomeError::Registry(RegistryError::BackendUnavailable));
+    for locale in LOCALES {
+        let mut failed = HomeScreen::new(locale);
+        failed.receive(error.clone());
+        let mut refused = ready(locale, apps(1));
+        refused.apps_mut()[0].action_availability = AppAvailability::ComingSoon.action_state();
+        refused.handle_key(KeyCode::ArrowDown);
+        refused.handle_key(KeyCode::Enter);
+        for mut screen in [
+            HomeScreen::new(locale),
+            failed,
+            ready(locale, Vec::new()),
+            ready(locale, apps(3)),
+            refused,
+        ] {
+            let before = screen.frame();
+            let hint = text(locale, "home.key_search");
+            for (width, height) in [(320, 200), (240, 200), (640, 480)] {
+                let image = draw_home(&before, width, height);
+                assert!(find(&image, &hint, ColorRole::TextSecondary).is_some());
+            }
+            let action = screen.handle_key(KeyCode::Tab);
+            assert_eq!(action, HomeKeyAction::OpenSearch(TypedAction::OpenSearch));
+            // Coming back shows Home as it was left.
+            assert_eq!(screen.frame(), before);
+        }
+    }
+}
+
+#[test]
+fn the_search_hint_never_displaces_anything_else() {
+    for locale in LOCALES {
+        let mut screen = ready(locale, apps(3));
+        screen.handle_key(KeyCode::ArrowDown);
+        let frame = screen.frame();
+        let mut named = 0;
+        // Each key hint alone fits a line from the first width on.
+        for width in [120, 160, 240, 320] {
+            for height in 1..=200 {
+                let image = draw_home(&frame, width, height);
+                if find(&image, &frame.search_key, ColorRole::TextSecondary).is_none() {
+                    continue;
+                }
+                named += 1;
+                for key in &frame.keys {
+                    let shown = find(&image, key, ColorRole::TextSecondary).is_some();
+                    assert!(shown, "{key} {width}x{height}");
+                }
+                let title = find(&image, &frame.title, ColorRole::TextPrimary);
+                assert!(title.is_some() && image.shows_selection, "{width}x{height}");
+            }
+        }
+        assert!(named > 0);
+    }
+}
+
+#[test]
 fn small_surfaces_keep_the_row_and_report_when_they_cannot() {
     for locale in LOCALES {
         let mut screen = ready(locale, apps(3));
@@ -420,6 +510,7 @@ fn every_message_home_can_show_has_glyphs() {
                 "home.loading",
                 "home.apps_error",
                 "home.key_reload",
+                "home.key_search",
             ];
             let app = key.starts_with("app.") && !key.ends_with(".description");
             // The shared font has no U+30CA yet, which this one name needs.

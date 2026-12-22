@@ -13,6 +13,11 @@ other first-party app worktrees.
   manifests from the existing M16 `PackageService`; installed packages remain
   unlaunchable until a user-space app launcher exists. `CompositeAppRegistry`
   merges registry sources and rejects duplicate app IDs.
+- `SharedPackageRegistry` gives the same view of a `PackageService` that others
+  install into, and reads it for every request. `AppSearchProvider` searches an
+  `AppRegistry` by the names in both languages and by description, except for the
+  description that all packages share. With the two together, Home and Search
+  show an installed or removed app the next time they ask.
 - `SearchProvider` isolates apps, files, notes, activity, actions, and
   workspaces. `SearchCoordinator` applies provider selection, cancellation,
   deadlines, permission filters, deterministic ranking, identity deduplication,
@@ -54,17 +59,27 @@ and the shared app font at any surface size. Both run without a window, an
 input device or a provider. A host maps physical keys to `SearchKey`, runs the
 search a key press asks for, presents the image, and dispatches the typed action
 with its own permission checks. It must not pass Enter while the image reports
-that the selected row, or any letter of its title, is not on it. No product
-process does this yet.
+that the selected row, or any letter of its title, is not on it. While no row is
+selected the rule does not apply: Enter then opens nothing, and only searches
+again.
+
+When a provider timed out or failed, the status calls the answer incomplete, also
+where the problem itself has no room, and Enter searches again while no row is
+selected. A missing permission does neither, as another search would not change
+it. No product process does this yet.
 
 ## Home app list surface
 
 `home_screen.rs` owns the Home app list and maps key presses to it: Up/Down,
-Home and End select, Enter starts the selected app, Escape closes. It lists what
+Home and End select, Enter starts the selected app, Tab opens Search, Escape
+closes. Tab works in every state, as Search does not need the app list, and
+returns the typed `OpenSearch` action, which the host checks and dispatches; the
+state of Home is kept for the way back. It lists what
 the registry returned. An app that the registry or the permissions do not allow
 to start stays in the list with the reason, and Enter then shows that reason
 instead of returning an action. After a failed load no earlier app stays, and
-Enter asks for a new snapshot. `surface.rs` draws it with the rows of the Search
+Enter asks for a new snapshot; the selected app is selected again if the next
+list has it. `surface.rs` draws it with the rows of the Search
 surface. While apps are listed the same rule applies: a host must not pass Enter
 while the image reports that the selected row is not on it. After a failed load
 there is no row, so the rule does not apply: the host passes Enter, which asks

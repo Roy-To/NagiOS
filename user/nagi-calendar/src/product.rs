@@ -473,7 +473,7 @@ impl CalendarProductRuntime {
                             locale,
                             current_editor.editor(),
                             current_editor.is_create(),
-                            editor_error,
+                            current_editor.outdated(detail.as_ref()).or(editor_error),
                         )
                     } else if let Some(event) = detail.as_ref() {
                         let view = crate::initial_screen::event_detail(
@@ -535,7 +535,11 @@ impl CalendarProductRuntime {
                             events = store
                                 .list(&calendar_id, 1_000)
                                 .map_err(|_| unavailable_store_error())?;
+                            let shown = detail.clone();
                             refresh_detail(store, &mut detail_event_id, &mut detail)?;
+                            if detail_mode == DetailMode::ConfirmDelete && detail != shown {
+                                detail_mode = DetailMode::Read;
+                            }
                             continue;
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -556,12 +560,21 @@ impl CalendarProductRuntime {
                     events = store
                         .list(&calendar_id, 1_000)
                         .map_err(|_| unavailable_store_error())?;
+                    let shown = detail.clone();
                     refresh_detail(store, &mut detail_event_id, &mut detail)?;
-                    if detail_event_id.is_none()
-                        && editor.as_ref().is_some_and(ProductEditor::is_edit)
-                    {
-                        editor = None;
-                        editor_error = None;
+                    // A key that was meant for an event as it was on the screen
+                    // must not act on its newer content, nor on the agenda once
+                    // the event is gone. The next frame shows what there is now.
+                    // An editor stays open with its input and says why it cannot
+                    // save, so its keys keep their meaning.
+                    let mut screen_changed =
+                        shown.is_some() && detail.is_none() && editor.is_none();
+                    if detail_mode == DetailMode::ConfirmDelete && detail != shown {
+                        detail_mode = DetailMode::Read;
+                        screen_changed = true;
+                    }
+                    if screen_changed {
+                        continue;
                     }
 
                     let SurfaceInputKind::Key {
@@ -756,8 +769,15 @@ impl ProductEditor {
         matches!(self, Self::Create(_))
     }
 
-    fn is_edit(&self) -> bool {
-        matches!(self, Self::Edit { .. })
+    /// Why an edit can no longer be saved, given the event as `stored` now.
+    fn outdated(&self, stored: Option<&Event>) -> Option<EditorError> {
+        match (self, stored) {
+            (Self::Create(_), _) => None,
+            (Self::Edit { .. }, None) => Some(EditorError::EventDeleted),
+            (Self::Edit { original, .. }, Some(stored)) => {
+                (stored.revision != original.revision).then_some(EditorError::EventChanged)
+            }
+        }
     }
 
     fn save(&self, store: &mut dyn EventStore, draft: EventDraft) -> Result<Event> {

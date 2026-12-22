@@ -20,12 +20,14 @@ use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, Snapshot};
 use nagi_ui::interaction::KeyCode;
 use nagi_ui::{AccessibleField, AccessibleRole, ColorRole, KeyboardOperation};
 use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
 mod agenda_keys;
 mod agenda_layout;
 mod detail;
 mod save_failure;
+mod stale_key;
 
 const LOCALES: [Locale; 2] = [Locale::EnUs, Locale::JaJp];
 const LABELS: [&str; 5] = [
@@ -397,6 +399,13 @@ struct MemoryOwner {
     writes: usize,
     /// How the next writes go wrong. Later ones are applied.
     failures: std::collections::VecDeque<WriteFailure>,
+    elsewhere: Arc<Elsewhere>,
+}
+
+/// Lets a test replace the snapshot as another writer would.
+struct Elsewhere {
+    next: Mutex<Option<Snapshot>>,
+    reading: Barrier,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -413,6 +422,10 @@ impl MemoryOwner {
             snapshot,
             writes: 0,
             failures: Default::default(),
+            elsewhere: Arc::new(Elsewhere {
+                next: Mutex::new(None),
+                reading: Barrier::new(2),
+            }),
         }
     }
 
@@ -426,6 +439,14 @@ impl MemoryOwner {
 
 impl CalendarSnapshotProvider for MemoryOwner {
     fn read_snapshot(&mut self) -> Result<Option<Snapshot>, SnapshotProviderError> {
+        let next = self.elsewhere.next.lock().unwrap().take();
+        if let Some(next) = next {
+            // This read still answers with the old snapshot, once the test has
+            // sent its key. The product reads the new one with that key.
+            self.elsewhere.reading.wait();
+            self.elsewhere.reading.wait();
+            return Ok(Some(std::mem::replace(&mut self.snapshot, next)));
+        }
         Ok(Some(self.snapshot.clone()))
     }
 
