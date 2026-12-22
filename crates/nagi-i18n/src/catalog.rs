@@ -171,11 +171,20 @@ impl Catalog {
                     "message `{id}` must not be empty"
                 )));
             }
-            parse_template(&value).map_err(|error| {
+            let parts = parse_template(&value).map_err(|error| {
                 CatalogError::new(format!(
                     "message `{id}` has malformed placeholders: {error}"
                 ))
             })?;
+            if id.as_str() == MISSING_MESSAGE_ID
+                && parts
+                    .iter()
+                    .any(|part| matches!(part, TemplatePart::Argument(_)))
+            {
+                return Err(CatalogError::new(format!(
+                    "reserved message `{id}` must not declare named arguments"
+                )));
+            }
             messages.insert(id, value);
         }
 
@@ -591,7 +600,7 @@ fn issue(
 
 #[cfg(test)]
 mod tests {
-    use super::{Catalog, CatalogSet, MessageId};
+    use super::{Catalog, CatalogSet, MessageId, TextDirection};
 
     const VALID: &str = r#"{
       "schema_version": 1,
@@ -600,6 +609,33 @@ mod tests {
       "direction": "ltr",
       "font_fallback_scripts": ["Latn"],
       "messages": {"common.save": "Save {name}"}
+    }"#;
+
+    const AR_RTL: &str = r#"{
+      "schema_version": 1,
+      "locale": "ar",
+      "script": "Arab",
+      "direction": "rtl",
+      "font_fallback_scripts": ["Arab"],
+      "messages": {"common.base": "أساسي"}
+    }"#;
+
+    const AR_ADD_RTL: &str = r#"{
+      "schema_version": 1,
+      "locale": "ar",
+      "script": "Arab",
+      "direction": "rtl",
+      "font_fallback_scripts": ["Arab"],
+      "messages": {"common.extra": "إضافي"}
+    }"#;
+
+    const AR_ADD_LTR: &str = r#"{
+      "schema_version": 1,
+      "locale": "ar",
+      "script": "Arab",
+      "direction": "ltr",
+      "font_fallback_scripts": ["Arab"],
+      "messages": {"common.extra": "إضافي"}
     }"#;
 
     #[test]
@@ -629,6 +665,199 @@ mod tests {
     }
 
     #[test]
+    fn rejects_duplicate_ids_across_additional_catalogs() {
+        let original = Catalog::parse(VALID).unwrap();
+        let addition = Catalog::parse(&VALID.replace("Save {name}", "Overwrite {name}")).unwrap();
+        let catalogs = CatalogSet::new([original]).unwrap();
+        let error = catalogs
+            .with_additional_catalogs([addition])
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("duplicate message ID `common.save`"));
+        assert!(error.contains("locale `en-US`"));
+
+        let english = catalogs
+            .get(&super::LocaleId::parse("en-US").unwrap())
+            .unwrap();
+        let id = MessageId::new("common.save").unwrap();
+        assert_eq!(english.message(&id), Some("Save {name}"));
+        assert_eq!(english.message_count(), 1);
+    }
+
+    #[test]
+    fn rejects_batch_merge_with_duplicate_id_without_partial_changes() {
+        let english = Catalog::parse(VALID).unwrap();
+        let french = Catalog::parse(
+            r#"{
+              "schema_version": 1,
+              "locale": "fr",
+              "script": "Latn",
+              "direction": "ltr",
+              "font_fallback_scripts": ["Latn"],
+              "messages": {"common.open": "Ouvrir"}
+            }"#,
+        )
+        .unwrap();
+        let english_duplicate =
+            Catalog::parse(&VALID.replace("Save {name}", "Overwrite {name}")).unwrap();
+
+        let catalogs = CatalogSet::new([english]).unwrap();
+        let error = catalogs
+            .with_additional_catalogs([french.clone(), english_duplicate])
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("duplicate message ID `common.save`"));
+        assert!(error.contains("locale `en-US`"));
+
+        let save = MessageId::new("common.save").unwrap();
+        assert!(catalogs
+            .get(&super::LocaleId::parse("fr").unwrap())
+            .is_none());
+        let english_after = catalogs
+            .get(&super::LocaleId::parse("en-US").unwrap())
+            .unwrap();
+        assert_eq!(english_after.message(&save), Some("Save {name}"));
+        assert_eq!(english_after.message_count(), 1);
+
+        let merged = catalogs.with_additional_catalogs([french]).unwrap();
+        let french_after = merged.get(&super::LocaleId::parse("fr").unwrap()).unwrap();
+        let open = MessageId::new("common.open").unwrap();
+        assert_eq!(french_after.message(&open), Some("Ouvrir"));
+        assert_eq!(french_after.message_count(), 1);
+    }
+
+    #[test]
+    fn rejects_direction_conflicts_and_merges_matching_metadata() {
+        let english = Catalog::parse(VALID).unwrap();
+        let ar_base = Catalog::parse(AR_RTL).unwrap();
+        let ar_addition_ltr = Catalog::parse(AR_ADD_LTR).unwrap();
+        let ar_addition_rtl = Catalog::parse(AR_ADD_RTL).unwrap();
+
+        assert_eq!(ar_base.direction(), TextDirection::Rtl);
+        assert_eq!(ar_addition_ltr.direction(), TextDirection::Ltr);
+        assert_eq!(ar_addition_rtl.direction(), TextDirection::Rtl);
+
+        let catalogs = CatalogSet::new([english, ar_base]).unwrap();
+        let error = catalogs
+            .with_additional_catalogs([ar_addition_ltr])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("catalog metadata conflicts"));
+        assert!(error.contains("locale `ar`"));
+
+        let base_id = MessageId::new("common.base").unwrap();
+        let extra_id = MessageId::new("common.extra").unwrap();
+        let ar = catalogs
+            .get(&super::LocaleId::parse("ar").unwrap())
+            .unwrap();
+        assert_eq!(ar.message(&base_id), Some("أساسي"));
+        assert_eq!(ar.message(&extra_id), None);
+        assert_eq!(ar.message_count(), 1);
+
+        let merged = catalogs
+            .with_additional_catalogs([ar_addition_rtl])
+            .unwrap();
+        let merged_ar = merged.get(&super::LocaleId::parse("ar").unwrap()).unwrap();
+        assert_eq!(merged_ar.message(&base_id), Some("أساسي"));
+        assert_eq!(merged_ar.message(&extra_id), Some("إضافي"));
+        assert_eq!(merged_ar.message_count(), 2);
+    }
+
+    #[test]
+    fn merging_same_locale_catalogs_preserves_ordered_fallback_and_messages() {
+        let original = Catalog::parse(
+            r#"{
+              "schema_version": 1,
+              "locale": "en-US",
+              "script": "Latn",
+              "direction": "ltr",
+              "font_fallback_scripts": ["Latn", "Jpan"],
+              "messages": {"common.save": "Save"}
+            }"#,
+        )
+        .unwrap();
+        let addition = Catalog::parse(
+            r#"{
+              "schema_version": 1,
+              "locale": "en-US",
+              "script": "Latn",
+              "direction": "ltr",
+              "font_fallback_scripts": ["Latn", "Hang", "Jpan"],
+              "messages": {"common.open": "Open"}
+            }"#,
+        )
+        .unwrap();
+
+        let catalogs = CatalogSet::new([original]).unwrap();
+        let merged = catalogs.with_additional_catalogs([addition]).unwrap();
+        let english = merged
+            .get(&super::LocaleId::parse("en-US").unwrap())
+            .unwrap();
+
+        assert_eq!(english.font_fallback_scripts(), ["Latn", "Jpan", "Hang"]);
+        let save = MessageId::new("common.save").unwrap();
+        let open = MessageId::new("common.open").unwrap();
+        assert_eq!(english.message(&save), Some("Save"));
+        assert_eq!(english.message(&open), Some("Open"));
+        assert_eq!(english.message_count(), 2);
+    }
+
+    #[test]
+    fn rejects_whitespace_only_message_values() {
+        for whitespace in [" \\t\\r\\n", "\u{3000}\u{3000}"] {
+            let catalog = VALID.replace("Save {name}", whitespace);
+            let error = Catalog::parse(&catalog).unwrap_err().to_string();
+            assert!(error.contains("message `common.save` must not be empty"));
+        }
+
+        for whitespace in [" ", "\u{3000}"] {
+            let message = format!("{whitespace}Save {{name}}{whitespace}");
+            let catalog = Catalog::parse(&VALID.replace("Save {name}", &message)).unwrap();
+            let id = MessageId::new("common.save").unwrap();
+            assert_eq!(catalog.message(&id), Some(message.as_str()));
+        }
+    }
+
+    #[test]
+    fn accepts_reordered_named_placeholders_in_translation() {
+        let english =
+            Catalog::parse(&VALID.replace("Save {name}", "Save {file} to {destination}")).unwrap();
+        let japanese = Catalog::parse(
+            &VALID
+                .replace("en-US", "ja-JP")
+                .replace("Latn", "Jpan")
+                .replace("Save {name}", "{destination}に{file}を保存"),
+        )
+        .unwrap();
+        let catalogs = CatalogSet::new([english, japanese]).unwrap();
+
+        assert!(catalogs.validate_parity().is_empty());
+    }
+
+    #[test]
+    fn rejects_named_arguments_on_the_generic_missing_message() {
+        let with_argument = Catalog::parse(
+            r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"system.message_unavailable":"Unavailable {name}"}}"#,
+        );
+        assert!(with_argument.is_err());
+
+        assert!(
+            Catalog::parse(
+                r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"system.message_unavailable":"Unavailable"}}"#,
+            )
+            .is_ok()
+        );
+        assert!(
+            Catalog::parse(
+                r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"common.save":"Save"}}"#,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn validates_declared_package_namespaces() {
         let catalog = Catalog::parse(
             r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"app.files.rename":"Rename"}}"#,
@@ -642,6 +871,36 @@ mod tests {
         assert_eq!(
             catalog.validate_namespace("App Files")[0].code,
             "invalid_translation_namespace"
+        );
+    }
+
+    #[test]
+    fn namespace_validation_respects_dot_boundaries_and_only_reports_outsiders() {
+        let catalog = Catalog::parse(
+            r#"{"schema_version":1,"locale":"en-US","script":"Latn","direction":"ltr","font_fallback_scripts":["Latn"],"messages":{"app.files.rename":"Rename","app.files.folder.open":"Open folder","app.filesystem.status":"Ready"}}"#,
+        )
+        .unwrap();
+
+        let issues = catalog.validate_namespace("app.files");
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].code, "message_outside_namespace");
+        assert_eq!(
+            issues[0].message_id.as_deref(),
+            Some("app.filesystem.status")
+        );
+
+        assert_eq!(catalog.message_count(), 3);
+        assert_eq!(
+            catalog.message(&MessageId::new("app.files.rename").unwrap()),
+            Some("Rename")
+        );
+        assert_eq!(
+            catalog.message(&MessageId::new("app.files.folder.open").unwrap()),
+            Some("Open folder")
+        );
+        assert_eq!(
+            catalog.message(&MessageId::new("app.filesystem.status").unwrap()),
+            Some("Ready")
         );
     }
 
@@ -711,5 +970,33 @@ mod tests {
         ])
         .unwrap_err();
         assert!(error.to_string().contains("duplicate catalog locale"));
+    }
+
+    #[test]
+    fn font_fallback_metadata_preserves_order_and_rejects_duplicates_and_leading_mismatch() {
+        let ordered = VALID.replace(
+            "\"font_fallback_scripts\": [\"Latn\"]",
+            "\"font_fallback_scripts\": [\"Latn\", \"Jpan\"]",
+        );
+        let catalog = Catalog::parse(&ordered).unwrap();
+        assert_eq!(catalog.font_fallback_scripts(), ["Latn", "Jpan"]);
+
+        let duplicate = VALID.replace(
+            "\"font_fallback_scripts\": [\"Latn\"]",
+            "\"font_fallback_scripts\": [\"Latn\", \"Jpan\", \"Jpan\"]",
+        );
+        let duplicate_error = Catalog::parse(&duplicate).unwrap_err().to_string();
+        assert!(duplicate_error.contains("duplicate_font_fallback_script"));
+        assert!(duplicate_error.contains("`Jpan` appears more than once"));
+
+        let leading_mismatch = VALID.replace(
+            "\"font_fallback_scripts\": [\"Latn\"]",
+            "\"font_fallback_scripts\": [\"Jpan\", \"Latn\"]",
+        );
+        let mismatch_error = Catalog::parse(&leading_mismatch).unwrap_err().to_string();
+        assert!(mismatch_error.contains("catalog_script_not_in_fallbacks"));
+        assert!(
+            mismatch_error.contains("catalog script `Latn` must be the first font fallback script")
+        );
     }
 }

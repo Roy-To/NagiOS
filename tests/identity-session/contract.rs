@@ -368,12 +368,14 @@ impl IdentityAuthorizer for TestAuthorizer {
 
 #[derive(Clone, Default)]
 pub(crate) struct TestCleaner {
+    attempts: Arc<Mutex<Vec<ProfileId>>>,
     cleaned: Arc<Mutex<Vec<ProfileId>>>,
     fail: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl GuestProfileCleaner for TestCleaner {
     fn cleanup_guest_profile(&mut self, profile_id: &ProfileId) -> Result<(), GuestCleanupFailure> {
+        self.attempts.lock().unwrap().push(profile_id.clone());
         if self.fail.load(Ordering::SeqCst) {
             return Err(GuestCleanupFailure::Unavailable);
         }
@@ -768,6 +770,101 @@ fn guest_cleanup_only_targets_its_ephemeral_profile() {
         .profiles
         .iter()
         .any(|profile| profile.profile_id == guest_profile));
+}
+
+#[test]
+fn restart_retries_guest_cleanup_without_restoring_session_authority() {
+    use nagi_identity_session::{GuestCleanupStatus, SessionEndReason, SessionLifecycle};
+
+    let store = SharedStore::default();
+    let cleaner = TestCleaner::default();
+    let caller = TestCaller::new("guest-restart");
+    let (mut service, _) = new_service(store.clone(), cleaner.clone());
+    recover(&mut service, &caller);
+    let (user_id, persistent_profile) = service
+        .create_local_user(&caller, metadata("Owner").0, metadata("Home").1)
+        .unwrap();
+    let guest = service
+        .create_guest_session(
+            &caller,
+            None,
+            nagi_identity_session::IdempotencyKey::new("guest-before-restart").unwrap(),
+        )
+        .unwrap();
+    let identity = service.resolve_current_identity(&caller).unwrap();
+    let guest_profile = identity.profile_id().clone();
+    assert_eq!(identity.session_id(), &guest);
+    assert_eq!(identity.check_live(), Ok(()));
+    drop(service);
+
+    cleaner.fail.store(true, Ordering::SeqCst);
+    let (mut restarted, _) = new_service(store.clone(), cleaner.clone());
+    let report = restarted.recover(&caller).unwrap();
+    assert_eq!(report.source, RecoverySource::Current);
+    assert_eq!(report.interrupted_sessions_ended, 1);
+    assert_eq!(report.guest_cleanups_pending, 1);
+    assert_eq!(
+        *cleaner.attempts.lock().unwrap(),
+        vec![guest_profile.clone()]
+    );
+    assert!(cleaner.cleaned.lock().unwrap().is_empty());
+    let durable = IdentitySnapshot::from_json(&store.current().unwrap()).unwrap();
+    let ended = durable
+        .sessions
+        .iter()
+        .find(|row| row.session_id == guest)
+        .unwrap();
+    assert!(matches!(
+        ended.lifecycle,
+        SessionLifecycle::Ended {
+            reason: SessionEndReason::SystemRestart,
+            ..
+        }
+    ));
+    assert_eq!(ended.guest_cleanup, GuestCleanupStatus::Pending);
+    assert_eq!(ended.profile_id, guest_profile);
+    // The dropped issuer rejects its old handle before reading the snapshot.
+    assert_eq!(identity.check_live(), Err(ResolutionError::Unavailable));
+    assert_eq!(
+        restarted.resolve_current_identity(&caller).unwrap_err(),
+        ResolutionError::NoSession
+    );
+    drop(restarted);
+
+    cleaner.fail.store(false, Ordering::SeqCst);
+    let (mut retried, _) = new_service(store.clone(), cleaner.clone());
+    let report = retried.recover(&caller).unwrap();
+    assert_eq!(report.source, RecoverySource::Current);
+    assert_eq!(report.interrupted_sessions_ended, 0);
+    assert_eq!(report.guest_cleanups_pending, 0);
+    assert_eq!(
+        *cleaner.attempts.lock().unwrap(),
+        vec![guest_profile.clone(), guest_profile.clone()]
+    );
+    assert_eq!(
+        *cleaner.cleaned.lock().unwrap(),
+        vec![guest_profile.clone()]
+    );
+    let durable = IdentitySnapshot::from_json(&store.current().unwrap()).unwrap();
+    assert!(!durable
+        .profiles
+        .iter()
+        .any(|row| row.profile_id == guest_profile));
+    assert!(durable
+        .profiles
+        .iter()
+        .any(|row| { row.profile_id == persistent_profile && row.owner_user_id == Some(user_id) }));
+    let ended = durable
+        .sessions
+        .iter()
+        .find(|row| row.session_id == guest)
+        .unwrap();
+    assert_eq!(ended.guest_cleanup, GuestCleanupStatus::Complete);
+    assert_eq!(identity.check_live(), Err(ResolutionError::Unavailable));
+    assert_eq!(
+        retried.resolve_current_identity(&caller).unwrap_err(),
+        ResolutionError::NoSession
+    );
 }
 
 #[test]
@@ -1600,6 +1697,100 @@ fn notes_autosave_and_screen_revalidation_share_storage_admission() {
 }
 
 #[test]
+fn settings_object_is_isolated_between_two_live_profiles_of_one_user() {
+    // Exercise the storage adapter contract with synthetic in-memory profile storage.
+    let (mut service, _) = new_service(SharedStore::default(), TestCleaner::default());
+    let home = TestCaller::new("settings-home");
+    let work = TestCaller::new("settings-work");
+    recover(&mut service, &home);
+    let (user, home_profile) = service
+        .create_local_user(&home, metadata("User").0, metadata("Home").1)
+        .unwrap();
+    let work_profile = service
+        .create_profile(&home, user, metadata("Work").1)
+        .unwrap();
+    for (caller, profile, key) in [
+        (&home, &home_profile, "home-login"),
+        (&work, &work_profile, "work-login"),
+    ] {
+        service
+            .login_local(
+                caller,
+                user,
+                profile.clone(),
+                None,
+                nagi_identity_session::IdempotencyKey::new(key).unwrap(),
+            )
+            .unwrap();
+    }
+    let home_session = service.interactive_session(&home).unwrap();
+    let work_session = service.interactive_session(&work).unwrap();
+    let home_access = IdentityAccessContext::new(home_session.identity().unwrap(), &home);
+    let work_access = IdentityAccessContext::new(work_session.identity().unwrap(), &work);
+    let mut roots = UserStorageRootAdapter::new(MemoryProfileStorage::default());
+    let mut policy = AllowProfileRoot;
+    let home_root = roots
+        .resolve_root(&home_access, &home_profile, &mut policy)
+        .unwrap();
+    let work_root = roots
+        .resolve_root(&work_access, &work_profile, &mut policy)
+        .unwrap();
+
+    // Same synthetic setting and object ID, with no session expiry or policy denial.
+    let setting = ObjectId(9);
+    let profiles = [
+        (
+            &home_access,
+            &home_profile,
+            &home_root,
+            &work_root,
+            &work_profile,
+            b"alerts=on".as_slice(),
+        ),
+        (
+            &work_access,
+            &work_profile,
+            &work_root,
+            &home_root,
+            &home_profile,
+            b"alerts=off".as_slice(),
+        ),
+    ];
+    for (access, profile, own, _, _, value) in profiles {
+        roots
+            .with_live_root_effect(access, own, profile, &mut policy, |io| {
+                io.write_object(setting, value)
+            })
+            .unwrap();
+    }
+    for (access, profile, _, foreign, foreign_profile, _) in profiles {
+        // A foreign root must be rejected even when it matches the requested profile.
+        for requested_profile in [profile, foreign_profile] {
+            assert_eq!(
+                roots.with_live_root_effect(
+                    access,
+                    foreign,
+                    requested_profile,
+                    &mut policy,
+                    |_| -> Result<(), _> {
+                        panic!("foreign Settings root reached the write callback")
+                    }
+                ),
+                Err(StorageRootFailure::CrossProfile)
+            );
+        }
+    }
+    for (access, profile, own, _, _, value) in profiles {
+        let stored = roots
+            .with_live_root_effect(access, own, profile, &mut policy, |io| {
+                io.read_object(setting)
+            })
+            .unwrap();
+        assert_eq!(stored, value);
+    }
+}
+
+#[test]
 fn storage_handle_is_profile_and_session_scoped_and_stale_use_is_denied() {
     let store = SharedStore::default();
     let (mut service, _) = new_service(store, TestCleaner::default());
@@ -2164,7 +2355,8 @@ fn shared_store_compare_and_swap_rejects_a_stale_service_write() {
 
 #[test]
 fn caller_context_keys_are_bound_to_their_principal() {
-    let (mut service, _) = new_service(SharedStore::default(), TestCleaner::default());
+    let store = SharedStore::default();
+    let (mut service, _) = new_service(store.clone(), TestCleaner::default());
     let caller = TestCaller::new("same-context");
     let other_principal = TestCaller::with_principal("same-context", "system.other");
     recover(&mut service, &caller);
@@ -2181,11 +2373,28 @@ fn caller_context_keys_are_bound_to_their_principal() {
         )
         .unwrap();
     let identity = service.resolve_current_identity(&caller).unwrap();
+    let before = store.load_current_state().unwrap();
     assert_eq!(
         service
             .resolve_current_identity(&other_principal)
             .unwrap_err(),
         ResolutionError::NoSession
+    );
+    assert!(matches!(
+        service.interactive_session(&other_principal),
+        Err(nagi_identity_session::InteractiveSessionError::Identity(
+            ResolutionError::NoSession
+        ))
+    ));
+    assert_eq!(store.load_current_state().unwrap(), before);
+    assert_eq!(
+        service
+            .interactive_session(&caller)
+            .unwrap()
+            .identity()
+            .unwrap()
+            .session_id(),
+        identity.session_id()
     );
 
     let backend = MemoryProfileStorage::default();

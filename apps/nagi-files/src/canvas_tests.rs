@@ -160,3 +160,99 @@ fn resource_hit_test_matches_drawn_row_bounds_and_ignores_adjacent_pixels() {
         None
     );
 }
+
+fn text_file(id: u128, name: &str) -> FileEntry {
+    FileEntry {
+        id: ResourceId(id),
+        name: FileName::parse(name).unwrap(),
+        location: Location::root(),
+        kind: EntryKind::File,
+        size_bytes: Some(1),
+        created_at: None,
+        modified_at: None,
+        tags: Vec::new(),
+        availability: EntryAvailability::Available,
+    }
+}
+
+fn draw(state: &FilesViewState, bounds: FilesCanvasRect, locale: Locale) -> RecordingCanvas {
+    let mut canvas = RecordingCanvas::default();
+    draw_three_pane(&mut canvas, bounds, &state.layout(), "", locale);
+    canvas
+}
+
+fn row_bounds(canvas: &RecordingCanvas, label: &str) -> Option<FilesCanvasRect> {
+    canvas.commands.iter().find_map(|command| match command {
+        DrawCommand::Text(bounds, value, _, _) if value == label => Some(*bounds),
+        _ => None,
+    })
+}
+
+#[test]
+fn focused_row_stays_visible_and_hit_testable_in_a_list_longer_than_the_pane() {
+    let bounds = FilesCanvasRect::new(0, 0, 320, 200);
+    let mut state = FilesViewState::new(Location::root());
+    for index in 0..40 {
+        state
+            .entries
+            .push(text_file(index + 1, &format!("item-{index:02}")));
+    }
+
+    let top = draw(&state, bounds, Locale::EnUs);
+    assert!(row_bounds(&top, "F: item-00").is_some());
+    assert!(row_bounds(&top, "F: item-39").is_none());
+
+    for index in [39_u128, 20, 0] {
+        let id = ResourceId(index + 1);
+        state.select(id, false).unwrap();
+        let canvas = draw(&state, bounds, Locale::EnUs);
+        let row = row_bounds(&canvas, &format!("F: item-{index:02}"))
+            .expect("the focused row must be drawn");
+        assert_eq!(
+            hit_test_resource(bounds, &state.layout(), row.x, row.y),
+            Some(id)
+        );
+    }
+}
+
+#[test]
+fn focus_frame_marks_only_the_focused_row_of_a_multiple_selection() {
+    let mut state = FilesViewState::new(Location::root());
+    state.entries = vec![text_file(1, "first"), text_file(2, "second")];
+    state.select(ResourceId(1), false).unwrap();
+    state.select(ResourceId(2), true).unwrap();
+    let canvas = draw(&state, FilesCanvasRect::new(0, 0, 320, 200), Locale::EnUs);
+
+    let selected = canvas
+        .commands
+        .iter()
+        .filter(|command| matches!(command, DrawCommand::Fill(_, ColorRole::Selection)))
+        .count();
+    let framed: Vec<_> = canvas
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            DrawCommand::Frame(bounds, ColorRole::Focus) => Some(*bounds),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(selected, 2);
+    assert_eq!(framed.len(), 1);
+    assert_eq!(
+        framed[0].y,
+        row_bounds(&canvas, "F: second").expect("second row").y
+    );
+}
+
+#[test]
+fn breadcrumb_root_follows_the_locale_and_folder_names_stay_as_stored() {
+    let state = FilesViewState::new(Location::parse("Home/資料").unwrap());
+    let bounds = FilesCanvasRect::new(0, 0, 320, 200);
+    for (locale, expected) in [
+        (Locale::EnUs, "Home - Home - 資料"),
+        (Locale::JaJp, "ホーム - Home - 資料"),
+    ] {
+        let canvas = draw(&state, bounds, locale);
+        assert!(row_bounds(&canvas, expected).is_some(), "{expected}");
+    }
+}

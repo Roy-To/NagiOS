@@ -312,6 +312,76 @@ pub mod sandbox {
             Timestamp::new(seconds, 0).unwrap()
         }
 
+        #[test]
+        fn confirmed_conditional_undo_forwards_each_declared_inverse_exactly_once() {
+            use crate::activity::InverseKind;
+
+            // A revision-only sandbox cannot distinguish a move from a deletion.
+            struct Recorder(Option<(ObjectId, UndoDescriptor)>);
+            impl UndoBackend for Recorder {
+                fn current_revision(&self, object: ObjectId) -> Option<RevisionId> {
+                    assert_eq!(object, ObjectId(7));
+                    Some(RevisionId(17))
+                }
+
+                fn apply_inverse(
+                    &mut self,
+                    object: ObjectId,
+                    descriptor: UndoDescriptor,
+                ) -> Result<(), FailureCode> {
+                    assert!(self.0.is_none());
+                    assert_eq!(
+                        self.current_revision(object),
+                        Some(descriptor.expected_current())
+                    );
+                    self.0 = Some((object, descriptor));
+                    Ok(())
+                }
+            }
+
+            let mut activity = ActivityLedger::new();
+            for (action, inverse) in [
+                (ActionKind::ObjectCreated, InverseKind::RemoveCreatedObject),
+                (
+                    ActionKind::ObjectChanged,
+                    InverseKind::RestoreObjectRevision,
+                ),
+                (ActionKind::ObjectMoved, InverseKind::MoveToPreviousLocation),
+                (ActionKind::ObjectDeleted, InverseKind::RestoreDeletedObject),
+            ] {
+                // The target is deliberately not the previous revision number.
+                let descriptor = UndoDescriptor::new(inverse, RevisionId(17), RevisionId(4));
+                let source = activity
+                    .append(
+                        ActivityDraft::new(time(1), USER, CONTEXT, action)
+                            .with_target(ObjectId(7))
+                            .unwrap()
+                            .with_result(EventResult::Succeeded)
+                            .with_reversibility(Reversibility::ConditionallyReversible(descriptor)),
+                    )
+                    .unwrap();
+                let plan = plan_undo(activity.get(source).unwrap(), UndoPlanId(1)).unwrap();
+                assert!(plan.is_conditional());
+                let mut backend = Recorder(None);
+                let outcome = execute_undo(
+                    plan.confirm(true).unwrap(),
+                    USER,
+                    DIRECT,
+                    time(2),
+                    &Allow,
+                    &mut backend,
+                    &mut activity,
+                )
+                .unwrap();
+                assert_eq!(outcome.result(), EventResult::Succeeded);
+                assert_eq!(backend.0, Some((ObjectId(7), descriptor)), "{action:?}");
+                let event = activity.get(outcome.event_id()).unwrap();
+                assert_eq!(event.causal_parent(), Some(CausalParent(source)));
+                assert_eq!(event.transaction_id(), None);
+                assert_eq!(event.correlation_id(), None);
+            }
+        }
+
         fn reversible_event(activity: &mut ActivityLedger, current: u64) -> EventId {
             activity
                 .append(
@@ -331,11 +401,100 @@ pub mod sandbox {
         }
 
         #[test]
+        fn undo_requires_a_recordable_attempt_before_changing_any_revision() {
+            use crate::activity::{AuthorityRef, IntentId};
+
+            struct UnexpectedPolicy;
+            impl UndoPolicy for UnexpectedPolicy {
+                fn authorize(&self, _: Actor, _: &UndoPlan) -> Result<(), FailureCode> {
+                    panic!("an unrecordable attempt reached authorization")
+                }
+            }
+
+            let mut activity = ActivityLedger::new();
+            let earlier = reversible_event(&mut activity, 2);
+            let latest = reversible_event(&mut activity, 3);
+            while activity.remaining_capacity() > 1 {
+                activity
+                    .append(
+                        ActivityDraft::new(time(1), USER, CONTEXT, ActionKind::ObjectAccessed)
+                            .with_result(EventResult::Succeeded),
+                    )
+                    .unwrap();
+            }
+            let mut sandbox = InMemoryUndoSandbox::new();
+            let object = ObjectId(7);
+            sandbox.insert(object, RevisionId(3)).unwrap();
+            let agent = Actor::new(ActorId(2), ActorKind::Agent);
+            let delegated = Provenance::Delegated {
+                requested_by: USER,
+                originating_intent: IntentId(1),
+                delegated_authority: AuthorityRef(1),
+            };
+            let mut attempt = |source, id, provenance, policy: &dyn UndoPolicy| {
+                let plan = plan_undo(activity.get(source).unwrap(), UndoPlanId(id)).unwrap();
+                let result = execute_undo(
+                    plan.confirm(true).unwrap(),
+                    agent,
+                    provenance,
+                    time(id as i64 + 1),
+                    policy,
+                    &mut sandbox,
+                    &mut activity,
+                );
+                (
+                    result,
+                    activity.remaining_capacity(),
+                    sandbox.current_revision(object),
+                )
+            };
+
+            // A missing delegation must not consume the only free entry.
+            let (result, free, revision) = attempt(latest, 1, DIRECT, &UnexpectedPolicy);
+            assert_eq!(
+                result,
+                Err(UndoError::Activity(
+                    ActivityError::MissingDelegationProvenance
+                ))
+            );
+            assert_eq!((free, revision), (1, Some(RevisionId(3))));
+
+            let (result, free, revision) = attempt(latest, 2, delegated, &Allow);
+            let outcome = result.unwrap();
+            assert_eq!(outcome.result(), EventResult::Succeeded);
+            assert_eq!((free, revision), (0, Some(RevisionId(2))));
+
+            // Revision 2 now matches the earlier plan, but there is no audit slot.
+            let (result, free, revision) = attempt(earlier, 3, delegated, &UnexpectedPolicy);
+            assert_eq!(result, Err(UndoError::Capacity));
+            assert_eq!((free, revision), (0, Some(RevisionId(2))));
+
+            let last = activity.get(outcome.event_id()).unwrap();
+            assert_eq!(last.actor(), agent);
+            assert_eq!(last.provenance(), delegated);
+            assert_eq!(last.causal_parent(), Some(CausalParent(latest)));
+        }
+
+        #[test]
         fn undo_success_applies_inverse_and_records_causal_transaction_activity() {
             let mut activity = ActivityLedger::new();
-            let source = reversible_event(&mut activity, 2);
-            let plan = plan_undo(activity.get(source).unwrap(), UndoPlanId(1)).unwrap();
             let mut sandbox = InMemoryUndoSandbox::new();
+            let (source, result) = apply_undo(&mut activity, &mut sandbox, UndoPlanId(1));
+            assert_eq!(sandbox.current_revision(ObjectId(7)), Some(RevisionId(1)));
+            let event = activity.get(result.event_id()).unwrap();
+            assert_eq!(event.action(), ActionKind::UndoApplied);
+            assert_eq!(event.causal_parent(), Some(CausalParent(source)));
+            assert_eq!(event.transaction_id(), Some(TransactionId(9)));
+            assert_eq!(event.correlation_id(), Some(CorrelationId(10)));
+        }
+
+        fn apply_undo(
+            activity: &mut ActivityLedger,
+            sandbox: &mut InMemoryUndoSandbox,
+            id: UndoPlanId,
+        ) -> (EventId, UndoOutcome) {
+            let source = reversible_event(activity, 2);
+            let plan = plan_undo(activity.get(source).unwrap(), id).unwrap();
             sandbox.insert(ObjectId(7), RevisionId(2)).unwrap();
             let result = execute_undo(
                 plan.confirm(true).unwrap(),
@@ -343,17 +502,107 @@ pub mod sandbox {
                 DIRECT,
                 time(2),
                 &Allow,
+                sandbox,
+                activity,
+            )
+            .unwrap();
+            assert_eq!(result.result(), EventResult::Succeeded);
+            (source, result)
+        }
+
+        #[test]
+        fn automation_mid_run_failure_limits_undo_to_reversible_successes_in_this_transaction() {
+            let mut activity = ActivityLedger::new();
+            let mut sandbox = InMemoryUndoSandbox::new();
+            let automation = Actor::new(ActorId(8), ActorKind::Automation);
+            let run = TransactionId(21);
+            let reversible = Reversibility::Reversible(UndoDescriptor::new(
+                crate::activity::InverseKind::RestoreObjectRevision,
+                RevisionId(2),
+                RevisionId(1),
+            ));
+            // The same automation also completed an unrelated transaction.
+            // No Activity was emitted for the skipped tail.
+            let edit = ObjectId(1);
+            let published = ObjectId(2);
+            let failed = ObjectId(3);
+            let skipped = ObjectId(4);
+            let unrelated = ObjectId(5);
+            for object in [edit, published, failed, skipped, unrelated] {
+                sandbox.insert(object, RevisionId(2)).unwrap();
+            }
+            let mut record = |seconds, transaction, object, result, reversibility| {
+                activity
+                    .append(
+                        ActivityDraft::new(
+                            time(seconds),
+                            automation,
+                            CONTEXT,
+                            ActionKind::ObjectChanged,
+                        )
+                        .with_transaction(transaction)
+                        .with_target(object)
+                        .unwrap()
+                        .with_result(result)
+                        .with_reversibility(reversibility),
+                    )
+                    .unwrap()
+            };
+            let source = record(1, run, edit, EventResult::Succeeded, reversible);
+            record(
+                2,
+                TransactionId(22),
+                unrelated,
+                EventResult::Succeeded,
+                reversible,
+            );
+            record(
+                3,
+                run,
+                published,
+                EventResult::Succeeded,
+                Reversibility::Irreversible,
+            );
+            record(
+                4,
+                run,
+                failed,
+                EventResult::Failed(FailureCode::BackendFailure),
+                reversible,
+            );
+
+            // A run failure grants no blanket undo. Plan from the recorded
+            // actions and explicitly confirm the eligible inverse.
+            let mut plans = activity
+                .query(ActivityQuery::default().transaction(run))
+                .map(|event| plan_undo(event, UndoPlanId(event.id().get())));
+            let plan = plans.next().unwrap().unwrap();
+            assert_eq!(plan.source_event(), source);
+            assert_eq!(plan.object(), edit);
+            assert_eq!(plans.next(), Some(Err(UndoError::NotReversible)));
+            assert_eq!(
+                plans.next(),
+                Some(Err(UndoError::SourceActionDidNotSucceed))
+            );
+            assert_eq!(plans.next(), None);
+            let outcome = execute_undo(
+                plan.confirm(true).unwrap(),
+                USER,
+                DIRECT,
+                time(5),
+                &Allow,
                 &mut sandbox,
                 &mut activity,
             )
             .unwrap();
-            assert_eq!(result.result(), EventResult::Succeeded);
-            assert_eq!(sandbox.current_revision(ObjectId(7)), Some(RevisionId(1)));
-            let event = activity.get(result.event_id()).unwrap();
-            assert_eq!(event.action(), ActionKind::UndoApplied);
-            assert_eq!(event.causal_parent(), Some(CausalParent(source)));
-            assert_eq!(event.transaction_id(), Some(TransactionId(9)));
-            assert_eq!(event.correlation_id(), Some(CorrelationId(10)));
+            assert_eq!(outcome.result(), EventResult::Succeeded);
+            assert_eq!(sandbox.current_revision(edit), Some(RevisionId(1)));
+            for untouched in [published, failed, skipped, unrelated] {
+                assert_eq!(sandbox.current_revision(untouched), Some(RevisionId(2)));
+            }
+            let inverse = activity.get(outcome.event_id()).unwrap();
+            assert_eq!(inverse.transaction_id(), Some(run));
+            assert_eq!(inverse.causal_parent(), Some(CausalParent(source)));
         }
 
         #[test]
@@ -385,6 +634,71 @@ pub mod sandbox {
         }
 
         #[test]
+        fn undo_rechecks_the_revision_if_an_edit_lands_after_preflight() {
+            struct ConcurrentEdit {
+                sandbox: InMemoryUndoSandbox,
+                preflight: core::cell::Cell<Option<ObjectId>>,
+            }
+
+            impl UndoBackend for ConcurrentEdit {
+                fn current_revision(&self, object: ObjectId) -> Option<RevisionId> {
+                    self.preflight.set(Some(object));
+                    self.sandbox.current_revision(object)
+                }
+
+                fn apply_inverse(
+                    &mut self,
+                    object: ObjectId,
+                    descriptor: UndoDescriptor,
+                ) -> Result<(), FailureCode> {
+                    // Preflight saw revision 2. Interleave the other edit here
+                    // and let the sandbox perform the actual mutation check.
+                    assert_eq!(self.preflight.get(), Some(object));
+                    assert_eq!(self.sandbox.current_revision(object), Some(RevisionId(2)));
+                    self.sandbox.insert(object, RevisionId(3))?;
+                    self.sandbox.apply_inverse(object, descriptor)
+                }
+            }
+
+            let mut activity = ActivityLedger::new();
+            let source = reversible_event(&mut activity, 2);
+            let plan = plan_undo(activity.get(source).unwrap(), UndoPlanId(7)).unwrap();
+            let object = plan.object();
+            let mut backend = ConcurrentEdit {
+                sandbox: InMemoryUndoSandbox::new(),
+                preflight: core::cell::Cell::new(None),
+            };
+            backend.sandbox.insert(object, RevisionId(2)).unwrap();
+            let result = execute_undo(
+                plan.confirm(true).unwrap(),
+                USER,
+                DIRECT,
+                time(2),
+                &Allow,
+                &mut backend,
+                &mut activity,
+            )
+            .unwrap();
+
+            assert_eq!(
+                result.result(),
+                EventResult::Failed(FailureCode::StaleState)
+            );
+            assert_eq!(
+                backend.sandbox.current_revision(object),
+                Some(RevisionId(3))
+            );
+            assert_eq!(activity.len(), 2);
+            let failure = activity.get(result.event_id()).unwrap();
+            assert_eq!(failure.action(), ActionKind::OperationFailed);
+            assert_eq!(failure.result(), result.result());
+            assert_eq!(failure.causal_parent(), Some(CausalParent(source)));
+            assert_eq!(failure.transaction_id(), Some(TransactionId(9)));
+            assert_eq!(failure.correlation_id(), Some(CorrelationId(10)));
+            assert!(failure.targets().eq([object]));
+        }
+
+        #[test]
         fn irreversible_unknown_failed_and_conditional_actions_do_not_offer_unsafe_undo() {
             let mut activity = ActivityLedger::new();
             let irreversible = activity
@@ -397,35 +711,60 @@ pub mod sandbox {
                 plan_undo(activity.get(irreversible).unwrap(), UndoPlanId(3)),
                 Err(UndoError::NotReversible)
             );
+            let descriptor = UndoDescriptor::new(
+                crate::activity::InverseKind::RestoreObjectRevision,
+                RevisionId(2),
+                RevisionId(1),
+            );
             let failed = activity
                 .append(
                     ActivityDraft::new(time(2), USER, CONTEXT, ActionKind::OperationFailed)
                         .with_result(EventResult::Failed(FailureCode::BackendFailure))
-                        .with_reversibility(Reversibility::Reversible(UndoDescriptor::new(
-                            crate::activity::InverseKind::RestoreObjectRevision,
-                            RevisionId(2),
-                            RevisionId(1),
-                        ))),
+                        .with_reversibility(Reversibility::Reversible(descriptor)),
                 )
                 .unwrap();
             assert_eq!(
                 plan_undo(activity.get(failed).unwrap(), UndoPlanId(4)),
                 Err(UndoError::SourceActionDidNotSucceed)
             );
+            // Keep a valid single target so only the source result and reversibility vary.
+            let change = |result, reversibility| {
+                ActivityDraft::new(time(3), USER, CONTEXT, ActionKind::ObjectChanged)
+                    .with_result(result)
+                    .with_target(ObjectId(7))
+                    .unwrap()
+                    .with_reversibility(reversibility)
+            };
+            for kind in [Reversibility::Unknown, Reversibility::Irreversible] {
+                let source = activity
+                    .append(change(EventResult::Succeeded, kind))
+                    .unwrap();
+                assert_eq!(
+                    plan_undo(activity.get(source).unwrap(), UndoPlanId(5)),
+                    Err(UndoError::NotReversible),
+                    "{kind:?}"
+                );
+            }
+            let conditional_kind = Reversibility::ConditionallyReversible(descriptor);
+            for kind in [Reversibility::Reversible(descriptor), conditional_kind] {
+                for result in [
+                    EventResult::Pending,
+                    EventResult::Partial {
+                        succeeded: 1,
+                        failed: 1,
+                    },
+                    EventResult::Failed(FailureCode::BackendFailure),
+                ] {
+                    let source = activity.append(change(result, kind)).unwrap();
+                    assert_eq!(
+                        plan_undo(activity.get(source).unwrap(), UndoPlanId(5)),
+                        Err(UndoError::SourceActionDidNotSucceed),
+                        "{kind:?} / {result:?}"
+                    );
+                }
+            }
             let conditional = activity
-                .append(
-                    ActivityDraft::new(time(3), USER, CONTEXT, ActionKind::ObjectChanged)
-                        .with_result(EventResult::Succeeded)
-                        .with_target(ObjectId(7))
-                        .unwrap()
-                        .with_reversibility(Reversibility::ConditionallyReversible(
-                            UndoDescriptor::new(
-                                crate::activity::InverseKind::RestoreObjectRevision,
-                                RevisionId(2),
-                                RevisionId(1),
-                            ),
-                        )),
-                )
+                .append(change(EventResult::Succeeded, conditional_kind))
                 .unwrap();
             let plan = plan_undo(activity.get(conditional).unwrap(), UndoPlanId(5)).unwrap();
             assert!(plan.is_conditional());
@@ -435,28 +774,153 @@ pub mod sandbox {
         }
 
         #[test]
-        fn undo_query_can_find_original_and_inverse_in_one_transaction() {
+        fn undo_retries_record_each_attempt_and_apply_the_inverse_only_once() {
+            use ActionKind::{OperationFailed, UndoApplied};
+            use EventResult::{Failed, Succeeded};
+            use FailureCode::{BackendFailure, MissingObject, PermissionDenied, StaleState};
+
+            struct Deny;
+            impl UndoPolicy for Deny {
+                fn authorize(&self, _: Actor, _: &UndoPlan) -> Result<(), FailureCode> {
+                    Err(PermissionDenied)
+                }
+            }
+
             let mut activity = ActivityLedger::new();
             let source = reversible_event(&mut activity, 2);
-            let plan = plan_undo(activity.get(source).unwrap(), UndoPlanId(6)).unwrap();
             let mut sandbox = InMemoryUndoSandbox::new();
-            sandbox.insert(ObjectId(7), RevisionId(2)).unwrap();
-            execute_undo(
-                plan.confirm(true).unwrap(),
-                USER,
-                DIRECT,
-                time(2),
-                &Allow,
+            // Preflight failures must leave this fault for the first actual write.
+            sandbox.fail_next(BackendFailure);
+            let object = ObjectId(7);
+            let mut attempt =
+                |sandbox: &mut InMemoryUndoSandbox, policy: &dyn UndoPolicy, expected, action| {
+                    let before = activity.len();
+                    let plan = plan_undo(activity.get(source).unwrap(), UndoPlanId(before as u64))
+                        .unwrap();
+                    let at = time(before as i64 + 1);
+                    let outcome = execute_undo(
+                        plan.confirm(true).unwrap(),
+                        USER,
+                        DIRECT,
+                        at,
+                        policy,
+                        sandbox,
+                        &mut activity,
+                    )
+                    .unwrap();
+                    assert_eq!(outcome.result(), expected);
+                    assert_eq!(activity.len(), before + 1);
+                    let event = activity.get(outcome.event_id()).unwrap();
+                    assert_eq!(event.occurred_at(), at);
+                    assert_eq!(event.action(), action);
+                    assert_eq!(event.result(), expected);
+                    assert_eq!(event.causal_parent(), Some(CausalParent(source)));
+                    assert_eq!(event.transaction_id(), Some(TransactionId(9)));
+                    assert_eq!(event.correlation_id(), Some(CorrelationId(10)));
+                    assert!(event.targets().eq([object]));
+                };
+
+            attempt(
                 &mut sandbox,
-                &mut activity,
-            )
-            .unwrap();
-            assert_eq!(
-                activity
-                    .query(ActivityQuery::default().transaction(TransactionId(9)))
-                    .count(),
-                2
+                &Deny,
+                Failed(PermissionDenied),
+                OperationFailed,
             );
+            attempt(&mut sandbox, &Allow, Failed(MissingObject), OperationFailed);
+            assert_eq!(sandbox.current_revision(object), None);
+            sandbox.insert(object, RevisionId(2)).unwrap();
+            attempt(
+                &mut sandbox,
+                &Allow,
+                Failed(BackendFailure),
+                OperationFailed,
+            );
+            assert_eq!(sandbox.current_revision(object), Some(RevisionId(2)));
+            attempt(&mut sandbox, &Allow, Succeeded, UndoApplied);
+            assert_eq!(sandbox.current_revision(object), Some(RevisionId(1)));
+            attempt(&mut sandbox, &Allow, Failed(StaleState), OperationFailed);
+            assert_eq!(sandbox.current_revision(object), Some(RevisionId(1)));
+        }
+
+        #[test]
+        fn undo_query_can_find_original_and_inverse_in_one_transaction() {
+            let mut activity = ActivityLedger::new();
+            // A different transaction shares the same correlation ID and timestamp.
+            activity
+                .append(
+                    ActivityDraft::new(time(1), USER, CONTEXT, ActionKind::ObjectChanged)
+                        .with_transaction(TransactionId(8))
+                        .with_correlation(CorrelationId(10)),
+                )
+                .unwrap();
+            let mut sandbox = InMemoryUndoSandbox::new();
+            let (source, result) = apply_undo(&mut activity, &mut sandbox, UndoPlanId(6));
+            assert!(activity
+                .query(ActivityQuery::default().transaction(TransactionId(9)))
+                .map(ActivityEvent::id)
+                .eq([source, result.event_id()]));
+        }
+
+        #[test]
+        fn undo_requires_one_distinct_target_and_never_uses_a_source_as_the_target() {
+            let descriptor = UndoDescriptor::new(
+                crate::activity::InverseKind::RestoreObjectRevision,
+                RevisionId(2),
+                RevisionId(1),
+            );
+            let source = ObjectId(3);
+            let target = ObjectId(7);
+            for reversibility in [
+                Reversibility::Reversible(descriptor),
+                Reversibility::ConditionallyReversible(descriptor),
+            ] {
+                let mut activity = ActivityLedger::new();
+                let draft = ActivityDraft::new(time(1), USER, CONTEXT, ActionKind::ObjectChanged)
+                    .with_result(EventResult::Succeeded)
+                    .with_reversibility(reversibility)
+                    .with_source(source)
+                    .unwrap();
+                let single = draft.with_target(target).unwrap();
+                let multiple = single.with_target(ObjectId(8)).unwrap();
+                for invalid in [draft, multiple] {
+                    let event = activity.append(invalid).unwrap();
+                    assert_eq!(
+                        plan_undo(activity.get(event).unwrap(), UndoPlanId(event.get())),
+                        Err(UndoError::RequiresSingleObject)
+                    );
+                }
+
+                // Repeating the same target still describes one object. Give the
+                // source the same revision so a wrong target would also pass preflight.
+                let event = activity
+                    .append(single.with_target(target).unwrap())
+                    .unwrap();
+                let plan =
+                    plan_undo(activity.get(event).unwrap(), UndoPlanId(event.get())).unwrap();
+                assert_eq!(plan.object(), target);
+                let mut sandbox = InMemoryUndoSandbox::new();
+                for object in [source, target] {
+                    sandbox.insert(object, RevisionId(2)).unwrap();
+                }
+                let outcome = execute_undo(
+                    plan.confirm(true).unwrap(),
+                    USER,
+                    DIRECT,
+                    time(2),
+                    &Allow,
+                    &mut sandbox,
+                    &mut activity,
+                )
+                .unwrap();
+                assert_eq!(outcome.result(), EventResult::Succeeded);
+                assert_eq!(sandbox.current_revision(source), Some(RevisionId(2)));
+                assert_eq!(sandbox.current_revision(target), Some(RevisionId(1)));
+                assert!(activity
+                    .get(outcome.event_id())
+                    .unwrap()
+                    .targets()
+                    .eq([target]));
+            }
         }
     }
 }

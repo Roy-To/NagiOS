@@ -1,3 +1,9 @@
+## Model Runtime and Search host tests — 2026-12-12
+
+Three [focused host tests](testing/model-runtime-search-host.md) passed on Linux x86-64.
+They cover retrying model unload, routing after provider removal, and rejecting an oversized
+UTF-8 location without replacing the saved Search record. No guest or release acceptance was run.
+
 ## Linux development-target acceptance — 2026-11-16 13:16 JST (04:16 UTC)
 
 Status: **PASS for the bounded development-target scenario only; PARTIAL for production Linux integration.**

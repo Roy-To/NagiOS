@@ -167,7 +167,8 @@ generated += "];\n\npub(super) const JAPANESE_GLYPHS: &[(u32, [u16; 9])] = &[\n"
 for scalar in japaneseScalars.sorted() {
     let bitmap = bitmap(for: scalar, font: japaneseFont, width: 9, height: 9)
     let character = String(UnicodeScalar(scalar)!)
-    let rowValues = bitmap.map { String(format: "0x%03x", $0) }.joined(separator: ", ")
+    // As with small ASCII, emit the raster top row first for Painter.
+    let rowValues = bitmap.reversed().map { String(format: "0x%03x", $0) }.joined(separator: ", ")
     generated += String(
         format: "    (\n        0x%04x,\n        [\n            %@,\n        ],\n    ), // %@\n",
         scalar,

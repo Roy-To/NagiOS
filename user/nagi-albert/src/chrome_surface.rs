@@ -13,6 +13,7 @@ const ACTIVE_TAB: [u8; 3] = [43, 60, 75];
 const TOOLBAR_BG: [u8; 3] = [31, 44, 58];
 const ADDRESS_BG: [u8; 3] = [245, 248, 249];
 const ADDRESS_TEXT: [u8; 3] = [24, 39, 48];
+const SELECTION_BG: [u8; 3] = [158, 219, 207];
 const ICON: [u8; 3] = [214, 226, 230];
 const ACCENT: [u8; 3] = [49, 180, 154];
 const INVALID: [u8; 3] = [202, 62, 73];
@@ -38,6 +39,56 @@ struct Rect {
     y: u32,
     width: u32,
     height: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TabStripLayout {
+    pub(crate) visible_start: usize,
+    pub(crate) visible_count: usize,
+    pub(crate) hidden_count: usize,
+    pub(crate) tab_width: u32,
+    pub(crate) badge_x: u32,
+    pub(crate) add_x: u32,
+}
+
+/// Shared placement rule for the tab strip, overflow badge, and New Tab
+/// button. Rendering and hit-testing must agree on these rectangles.
+pub(crate) fn tab_strip_layout(view: &BrowserChromeView, width: u32) -> TabStripLayout {
+    let active_index = view
+        .tabs
+        .iter()
+        .position(|tab| tab.active)
+        .unwrap_or_default();
+    let visible_start = active_index.saturating_sub(2);
+    let visible_end = visible_start.saturating_add(3).min(view.tabs.len());
+    let visible_count = visible_end.saturating_sub(visible_start);
+    let hidden_count = view.tabs.len().saturating_sub(visible_count);
+
+    let badge_x = width.saturating_sub(52);
+    let add_x = width.saturating_sub(20);
+    let tab_area_width = width.saturating_sub(56);
+    let natural_width = (tab_area_width.saturating_sub(8) / 3).clamp(40, 170);
+    let mut tab_width = natural_width;
+    if visible_count > 0 {
+        let slots = visible_count as u32;
+        // Without hidden tabs the overflow badge is not drawn, so the strip
+        // may extend to the New Tab button instead of stopping at the badge.
+        let right_limit = if hidden_count > 0 { badge_x } else { add_x };
+        let right_edge = 4 + slots * tab_width + slots.saturating_sub(1) * 3;
+        if right_edge > right_limit {
+            let available = right_limit.saturating_sub(4 + slots.saturating_sub(1) * 3);
+            tab_width = (available / slots).max(1);
+        }
+    }
+
+    TabStripLayout {
+        visible_start,
+        visible_count,
+        hidden_count,
+        tab_width,
+        badge_x,
+        add_x,
+    }
 }
 
 /// Draw browser chrome into a copy of a Servo RGBA frame using guest memory only.
@@ -91,25 +142,15 @@ pub fn render_chrome(
         TOOLBAR_BG,
     );
 
-    let active_index = view
-        .tabs
-        .iter()
-        .position(|tab| tab.active)
-        .unwrap_or_default();
-    let visible_start = active_index.saturating_sub(2);
-    let visible_end = visible_start.saturating_add(3).min(view.tabs.len());
-    let visible_count = visible_end.saturating_sub(visible_start);
-    let hidden_count = view.tabs.len().saturating_sub(visible_count);
-    let tab_area_width = width.saturating_sub(56);
-    let tab_width = (tab_area_width.saturating_sub(8) / 3).clamp(40, 170);
+    let layout = tab_strip_layout(view, width);
     for (slot, tab) in view
         .tabs
         .iter()
-        .skip(visible_start)
-        .take(visible_count)
+        .skip(layout.visible_start)
+        .take(layout.visible_count)
         .enumerate()
     {
-        let x = 4 + slot as u32 * (tab_width + 3);
+        let x = 4 + slot as u32 * (layout.tab_width + 3);
         fill(
             frame,
             width,
@@ -118,7 +159,7 @@ pub fn render_chrome(
             Rect {
                 x,
                 y: 2,
-                width: tab_width,
+                width: layout.tab_width,
                 height: 17,
             },
             if tab.active { ACTIVE_TAB } else { TOOLBAR_BG },
@@ -131,7 +172,7 @@ pub fn render_chrome(
             Rect {
                 x,
                 y: 2,
-                width: tab_width,
+                width: layout.tab_width,
                 height: 17,
             },
             BORDER,
@@ -145,11 +186,11 @@ pub fn render_chrome(
             7,
             &tab.title,
             ICON,
-            tab_width.saturating_sub(12),
+            layout.tab_width.saturating_sub(12),
         );
     }
-    if hidden_count > 0 {
-        let badge = width.saturating_sub(52);
+    if layout.hidden_count > 0 {
+        let badge = layout.badge_x;
         fill(
             frame,
             width,
@@ -170,12 +211,12 @@ pub fn render_chrome(
             stride,
             badge + 3,
             7,
-            &format!("+{hidden_count}"),
+            &format!("+{}", layout.hidden_count),
             ICON,
             16,
         );
     }
-    let add_x = width.saturating_sub(20);
+    let add_x = layout.add_x;
     draw_line(
         frame,
         width,
@@ -202,12 +243,7 @@ pub fn render_chrome(
     draw_back_icon(frame, width, height, stride, 12, 31, view.can_go_back);
     draw_forward_icon(frame, width, height, stride, 37, 31, view.can_go_forward);
     draw_reload_icon(frame, width, height, stride, 62, 31, view.loading);
-    let address = Rect {
-        x: 79,
-        y: 23,
-        width: width.saturating_sub(84),
-        height: 20,
-    };
+    let address = address_rect(width);
     fill(frame, width, height, stride, address, ADDRESS_BG);
     stroke(
         frame,
@@ -221,17 +257,7 @@ pub fn render_chrome(
             (false, false) => BORDER,
         },
     );
-    draw_text(
-        frame,
-        width,
-        height,
-        stride,
-        address.x + 5,
-        address.y + 6,
-        &view.address_text,
-        ADDRESS_TEXT,
-        address.width.saturating_sub(10),
-    );
+    draw_address_text(frame, width, height, stride, address, view);
     if view.loading {
         fill(
             frame,
@@ -547,6 +573,118 @@ pub fn place_page(
         frame[start..start + row_bytes].copy_from_slice(source);
     }
     Ok(())
+}
+
+/// The address field. Drawing and hit testing share this rectangle.
+fn address_rect(width: u32) -> Rect {
+    Rect {
+        x: 79,
+        y: 23,
+        width: width.saturating_sub(84),
+        height: 20,
+    }
+}
+
+/// Whether a surface point lies on the drawn address field.
+pub(crate) fn address_field_contains(width: u32, x: u32, y: u32) -> bool {
+    let field = address_rect(width);
+    (field.x..field.x + field.width).contains(&x) && (field.y..field.y + field.height).contains(&y)
+}
+
+/// Draw the address and, while it is being edited, its selection or caret.
+/// Text wider than the field is scrolled by whole characters to show them.
+fn draw_address_text(
+    frame: &mut [u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    field: Rect,
+    view: &BrowserChromeView,
+) {
+    let text = view.address_text.as_str();
+    let left = field.x + 5;
+    let room = field.width.saturating_sub(10);
+    let editing = view.address_focused && room > 0;
+    let end = char_boundary(text, view.address_selection.end);
+    let start = char_boundary(text, view.address_selection.start).min(end);
+    let first = if editing {
+        first_visible_byte(text, start, end, view.address_composing, room)
+    } else {
+        0
+    };
+    let end_offset = text_pixel_width(&text[first..end]).min(room);
+    if editing && start < end {
+        let start_offset = text_pixel_width(&text[first..start.max(first)]);
+        fill(
+            frame,
+            width,
+            height,
+            stride,
+            Rect {
+                x: left + start_offset,
+                y: field.y + 4,
+                width: end_offset.saturating_sub(start_offset),
+                height: 12,
+            },
+            SELECTION_BG,
+        );
+    } else if editing {
+        // The last column of a character cell is blank, so a caret there
+        // covers neither neighbor.
+        fill(
+            frame,
+            width,
+            height,
+            stride,
+            Rect {
+                x: left + end_offset - 1,
+                y: field.y + 4,
+                width: 1,
+                height: 12,
+            },
+            ADDRESS_TEXT,
+        );
+    }
+    draw_text(
+        frame,
+        width,
+        height,
+        stride,
+        left,
+        field.y + 6,
+        &text[first..],
+        ADDRESS_TEXT,
+        room,
+    );
+}
+
+/// First byte to draw so that the text before `end` fits in `room` pixels.
+/// A selection wider than that shows its start; a composition shows its end,
+/// where the user is typing.
+fn first_visible_byte(text: &str, start: usize, end: usize, composing: bool, room: u32) -> usize {
+    let mut first = end;
+    let mut used = 0;
+    for (index, character) in text[..end].char_indices().rev() {
+        used += glyph_metrics(character).2;
+        if used > room {
+            break;
+        }
+        first = index;
+    }
+    if composing {
+        first
+    } else {
+        first.min(start)
+    }
+}
+
+/// Largest character boundary of `text` that is not past `index`.
+fn char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }
 
 fn validate_frame(
@@ -976,6 +1114,9 @@ fn japanese_glyph(character: char) -> Option<[u8; 7]> {
 }
 
 #[cfg(test)]
+mod address_row_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::browser_state::BrowserState;
@@ -1047,6 +1188,38 @@ mod tests {
         assert_eq!(&frame[status_pixel..status_pixel + 3], &INVALID);
         let title_glyph_pixel = (52 * width + 21) * 4;
         assert_eq!(&frame[title_glyph_pixel..title_glyph_pixel + 3], &ICON);
+    }
+
+    #[test]
+    fn narrow_chrome_keeps_tabs_clear_of_the_overflow_badge() {
+        let mut chrome = view(&BrowserState::new());
+        chrome.tabs = (0..4)
+            .map(|index| crate::ui::TabView {
+                id: crate::tabs::TabId(index + 1),
+                title: format!("Tab {index}"),
+                url: String::new(),
+                active: index == 3,
+                loading: false,
+            })
+            .collect();
+        chrome.active_tab = Some(crate::tabs::TabId(4));
+
+        let width = 160_usize;
+        let height = 200_usize;
+        let mut frame = vec![0; width * height * 4];
+        render_chrome(&mut frame, width as u32, height as u32, width * 4, &chrome).unwrap();
+
+        // The selected tab is still drawn.
+        assert_eq!(
+            &frame[(3 * width + 100) * 4..(3 * width + 100) * 4 + 3],
+            &ACTIVE_TAB
+        );
+        // The gap between the last tab and the overflow badge is chrome
+        // background, not a tab bleeding underneath the badge.
+        assert_eq!(
+            &frame[(3 * width + 107) * 4..(3 * width + 107) * 4 + 3],
+            &TAB_BG
+        );
     }
 
     #[test]

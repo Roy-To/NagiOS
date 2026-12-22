@@ -693,6 +693,42 @@ mod tests {
     const PLAN_SCHEMA: &[u8] = include_bytes!("../../../schemas/NagiPlan@1.json");
 
     #[test]
+    fn schema_document_and_validation_use_decoded_unicode_scalars() {
+        let schema = StructuredOutputSchema::parse_json(
+            br#"{
+                "type":"object",
+                "required":["\u540d"],
+                "properties":{"\u540d":{"type":"string","minLength":2,"maxLength":2}}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            schema.document(),
+            &serde_json::json!({
+                "type": "object",
+                "required": ["名"],
+                "properties": {"名": {"type": "string", "minLength": 2, "maxLength": 2}}
+            })
+        );
+
+        // A supplementary character counts once, even when encoded as a surrogate pair.
+        for output in [
+            r#"{"名":"海🌊"}"#,
+            r#"{"\u540d":"\u6d77\ud83c\udf0a"}"#,
+            r#"{"名":"e\u0301"}"#,
+        ] {
+            assert_eq!(schema.validate_json(output.as_bytes()), Ok(()), "{output}");
+        }
+        for output in [r#"{"名":"🌊"}"#, r#"{"名":"海🌊波"}"#] {
+            assert_eq!(
+                schema.validate_json(output.as_bytes()),
+                Err(StructuredOutputError::OutputRejected),
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
     fn validates_nagi_plan_schema_subset_without_replacing_the_plan_validator() {
         let schema = StructuredOutputSchema::parse_json(PLAN_SCHEMA).expect("plan schema");
         schema
@@ -737,6 +773,33 @@ mod tests {
     }
 
     #[test]
+    fn mixed_integer_bounds_are_inclusive_and_preserve_unit_precision() {
+        // Both out-of-range neighbors are still representable JSON integers.
+        // In f64 each bound and its neighbor would compare equal.
+        let low = i128::from(i64::MIN) + 1;
+        let high = i128::from(i64::MAX) + 1;
+        let parse_range = |min, max| {
+            let json = format!(r#"{{"type":"integer","minimum":{min},"maximum":{max}}}"#);
+            StructuredOutputSchema::parse_json(json.as_bytes())
+        };
+        let schema = parse_range(low, high).unwrap();
+        for value in [low, 0, high] {
+            assert_eq!(schema.validate_json(format!("{value}").as_bytes()), Ok(()));
+        }
+        for value in [low - 1, high + 1] {
+            assert_eq!(
+                schema.validate_json(format!("{value}").as_bytes()),
+                Err(StructuredOutputError::OutputRejected),
+                "accepted {value}"
+            );
+        }
+        assert_eq!(
+            parse_range(high, low),
+            Err(StructuredOutputError::InvalidSchema)
+        );
+    }
+
+    #[test]
     fn rejects_duplicate_keys_in_schema_and_generated_json() {
         assert_eq!(
             StructuredOutputSchema::parse_json(br#"{"type":"object","type":"string"}"#),
@@ -752,6 +815,22 @@ mod tests {
     }
 
     #[test]
+    fn escaped_duplicate_keys_are_rejected_inside_arrays_before_schema_validation() {
+        assert_eq!(
+            StructuredOutputSchema::parse_json(
+                br#"{"type":"array","items":{"type":"integer","t\u0079pe":"string"}}"#
+            ),
+            Err(StructuredOutputError::MalformedSchema)
+        );
+        let schema = StructuredOutputSchema::parse_json(br#"{"type":"array"}"#).unwrap();
+        assert_eq!(
+            schema.validate_json(br#"[{"id":1,"\u0069d":2}]"#),
+            Err(StructuredOutputError::MalformedOutput)
+        );
+        assert_eq!(schema.validate_json(br#"[{"id":1},{"\u0069d":2}]"#), Ok(()));
+    }
+
+    #[test]
     fn output_and_containers_are_bounded_before_acceptance() {
         let schema = StructuredOutputSchema::parse_json(
             br#"{"type":"array","maxItems":1,"items":{"type":"string"}}"#,
@@ -764,6 +843,39 @@ mod tests {
         assert_eq!(
             schema.validate_json(&vec![b' '; MAX_STRUCTURED_OUTPUT_BYTES + 1]),
             Err(StructuredOutputError::OutputTooLarge)
+        );
+    }
+
+    #[test]
+    fn schema_node_limit_is_shared_by_properties_and_additional_properties() {
+        let mut document = serde_json::json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": true
+        });
+        let parse = |value: &serde_json::Value| {
+            StructuredOutputSchema::parse_json(&serde_json::to_vec(value).unwrap())
+        };
+
+        // The root counts once. A boolean flag adds no schema node.
+        for index in 0..super::MAX_SCHEMA_NODES - 1 {
+            document["properties"][format!("p{index}")] = serde_json::json!({});
+        }
+        parse(&document).expect("exactly the schema node limit");
+
+        document["additionalProperties"] = serde_json::json!({"type": "boolean"});
+        assert_eq!(
+            parse(&document),
+            Err(StructuredOutputError::ComplexityLimit)
+        );
+
+        // Make room for the extra schema and verify it governs the removed key.
+        document["properties"].as_object_mut().unwrap().remove("p0");
+        let schema = parse(&document).expect("one fewer named property");
+        assert_eq!(schema.validate_json(br#"{"p0":true}"#), Ok(()));
+        assert_eq!(
+            schema.validate_json(br#"{"p0":1}"#),
+            Err(StructuredOutputError::OutputRejected)
         );
     }
 
@@ -799,6 +911,35 @@ mod tests {
         many_nodes.push_str("]}");
         assert_eq!(
             schema.validate_json(many_nodes.as_bytes()),
+            Err(StructuredOutputError::ComplexityLimit)
+        );
+    }
+
+    #[test]
+    fn not_propagates_validation_exhaustion_instead_of_accepting_the_value() {
+        let schema = StructuredOutputSchema::parse_json(
+            br#"{"type":"array","items":{"type":"array","items":{"not":{"const":1}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            schema.validate_json(b"[[1]]"),
+            Err(StructuredOutputError::OutputRejected)
+        );
+
+        // One root, 15 rows and two checks per scalar (not and const).
+        let mut rows = vec![vec![0; 136]; 15];
+        let checks = 1 + rows.iter().map(|row| 1 + 2 * row.len()).sum::<usize>();
+        assert_eq!(checks, super::MAX_OUTPUT_NODES);
+        assert_eq!(
+            schema.validate_json(&serde_json::to_vec(&rows).unwrap()),
+            Ok(())
+        );
+
+        // The extra row shifts the last const check past the limit. The JSON
+        // tree itself still has only 2,057 nodes, well within the input bound.
+        rows.insert(0, vec![]);
+        assert_eq!(
+            schema.validate_json(&serde_json::to_vec(&rows).unwrap()),
             Err(StructuredOutputError::ComplexityLimit)
         );
     }

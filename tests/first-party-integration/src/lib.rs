@@ -9,9 +9,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use nagi_files::{
     ActivityEvent as FilesActivityEvent, ActivityOutcome as FilesActivityOutcome,
     ActivitySink as FilesActivitySink, Actor as FilesActor, CapabilityAuthorizer, CapabilityGrant,
-    CapabilityRight, CapabilitySet, CheckpointHook, CheckpointSnapshot, FilesSearchProvider,
-    FilesService, FilesystemProvider, InMemoryProvider, Location, OperationResult, ResourceId,
-    SearchRecord as FilesSearchRecord, WaybackCheckpointRequest,
+    CapabilityRight, CapabilitySet, CheckpointHook, CheckpointSnapshot, EntryKind, FileEntry,
+    FilesError, FilesErrorKind, FilesSearchProvider, FilesService, FilesystemProvider,
+    InMemoryProvider, Location, OperationResult, ResourceId, SearchRecord as FilesSearchRecord,
+    WaybackCheckpointRequest,
 };
 use nagi_history::activity::{
     ActionKind, ActivityAccessPolicy, ActivityDraft, ActivityEvent, ActivityLedger, ActivityQuery,
@@ -40,8 +41,8 @@ use nagi_home_search::{
 use nagi_model::{AppId, ObjectId, TransactionId, WorkspaceId};
 use nagi_notes::{
     ActionPolicyError, ActionPrincipal, ActivityEvent as NotesActivityEvent,
-    ActivityKind as NotesActivityKind, ActivityOrigin, ActivitySink as NotesActivitySink,
-    NoteStore, NotesActionKind, NotesActionPolicy, NotesApp, NotesSearchProvider,
+    ActivityKind as NotesActivityKind, ActivityOrigin, ActivitySink as NotesActivitySink, AppError,
+    NoteStore, NotesActionKind, NotesActionPolicy, NotesApp, NotesSearchProvider, OpenDocument,
     SearchProvider as NotesSearchProviderContract,
 };
 
@@ -761,13 +762,13 @@ where
         if query.cancellation.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
-        let service = self
+        let mut service = self
             .service
             .lock()
             .map_err(|_| ProviderError::Unavailable)?;
         let records = self
             .provider
-            .search(&*service, &self.start, &query.raw_query, 64)
+            .search(&mut *service, &self.start, &query.raw_query, 64)
             .map_err(|error| match error.kind {
                 nagi_files::FilesErrorKind::PermissionDenied
                 | nagi_files::FilesErrorKind::PermissionRequired
@@ -1093,6 +1094,59 @@ impl IntegratedHost {
             .map_err(|error| format!("Search failed: {error:?}"))
     }
 
+    /// Opens the object named by a typed Search action through the owning app's
+    /// existing entry point. Permission is checked again here because a result
+    /// may be older than the current grants.
+    pub fn open(
+        &self,
+        action: &TypedAction,
+        capabilities: &CapabilityContext,
+    ) -> Result<OpenedObject, OpenObjectError> {
+        let TypedAction::OpenObject { object_id, app_id } = action else {
+            return Err(OpenObjectError::UnsupportedAction);
+        };
+        let require = |name: &str| {
+            if capabilities.allows(Some(&capability(name))) {
+                Ok(())
+            } else {
+                Err(OpenObjectError::PermissionDenied)
+            }
+        };
+        if *app_id == nagi_notes::APP_ID {
+            require(NOTES_OPEN_CAPABILITY)?;
+            HostUserNotesPolicy
+                .authorize(
+                    ActionPrincipal::User,
+                    NotesActionKind::Open,
+                    Some(*object_id),
+                )
+                .map_err(|_| OpenObjectError::PermissionDenied)?;
+            self.notes
+                .open_note_by(ActivityOrigin::User, *object_id)
+                .map(OpenedObject::Note)
+                .map_err(|error| match error {
+                    AppError::NotFound(_) | AppError::Deleted(_) => OpenObjectError::NotFound,
+                    _ => OpenObjectError::Failed,
+                })
+        } else if *app_id == FILES_APP_ID {
+            require(FILES_OPEN_CAPABILITY)?;
+            let resource_id = self
+                .files_objects
+                .resource_id(*object_id)
+                .map_err(|_| OpenObjectError::Failed)?
+                .ok_or(OpenObjectError::NotFound)?;
+            let mut files = self.files.lock().map_err(|_| OpenObjectError::Failed)?;
+            let entry = find_file(&mut files, resource_id)?;
+            if entry.kind == EntryKind::Folder {
+                return Ok(OpenedObject::Folder(entry));
+            }
+            let (contents, _) = files.open_file(&entry, FilesActor::User)?;
+            Ok(OpenedObject::File { entry, contents })
+        } else {
+            Err(OpenObjectError::UnsupportedAction)
+        }
+    }
+
     pub fn home_apps(&self, locale: Locale) -> Result<Vec<String>, HomeError> {
         let snapshot = self.home.snapshot(locale, host_preview_capabilities())?;
         Ok(snapshot
@@ -1104,6 +1158,59 @@ impl IntegratedHost {
             })
             .collect())
     }
+}
+
+pub enum OpenedObject {
+    Note(OpenDocument),
+    File { entry: FileEntry, contents: Vec<u8> },
+    Folder(FileEntry),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenObjectError {
+    UnsupportedAction,
+    PermissionDenied,
+    NotFound,
+    Failed,
+}
+
+impl From<FilesError> for OpenObjectError {
+    fn from(error: FilesError) -> Self {
+        match error.kind {
+            FilesErrorKind::PermissionDenied
+            | FilesErrorKind::PermissionRequired
+            | FilesErrorKind::CapabilityUnavailable => Self::PermissionDenied,
+            FilesErrorKind::NotFound => Self::NotFound,
+            _ => Self::Failed,
+        }
+    }
+}
+
+/// Finds a file by identity, not by the name or place Search last saw, so a
+/// rename or a new file under the old name cannot redirect Open. Folders the
+/// user cannot list are skipped, exactly as Search skips them.
+fn find_file<P: FilesystemProvider, A: CapabilityAuthorizer>(
+    files: &mut FilesService<P, A>,
+    resource_id: ResourceId,
+) -> Result<FileEntry, OpenObjectError> {
+    let max_depth = FilesSearchProvider::default().max_depth;
+    let mut pending = vec![(Location::root(), 0)];
+    while let Some((location, depth)) = pending.pop() {
+        let entries = match files.list(&location).map_err(OpenObjectError::from) {
+            Ok(entries) => entries,
+            Err(OpenObjectError::PermissionDenied) => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            if entry.id == resource_id {
+                return Ok(entry);
+            }
+            if entry.kind == EntryKind::Folder && depth < max_depth {
+                pending.push((entry.child_location(), depth + 1));
+            }
+        }
+    }
+    Err(OpenObjectError::NotFound)
 }
 
 struct EmptyHomeSource;
@@ -1319,5 +1426,7 @@ pub fn operation_completed(result: &OperationResult) -> bool {
     result.activity == nagi_files::HookStatus::Recorded
 }
 
+#[cfg(test)]
+mod search_screen_tests;
 #[cfg(test)]
 mod tests;

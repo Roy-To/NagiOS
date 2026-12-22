@@ -109,7 +109,9 @@ pub(crate) fn hit_test_resource(
         return None;
     }
     let row_index = ((y - rows_top) / ROW_HEIGHT) as usize;
-    let entry = layout.resources.get(row_index)?;
+    let entry = layout
+        .resources
+        .get(first_visible_resource(resources, layout) + row_index)?;
     let row = resource_row_bounds(resources, row_index)?;
     (x >= row.x && x < row.x + row.width && y >= row.y && y < row.y + row.height)
         .then_some(entry.id)
@@ -141,10 +143,23 @@ fn pane_bounds(bounds: FilesCanvasRect) -> [FilesCanvasRect; 3] {
     ]
 }
 
+fn visible_row_count(bounds: FilesCanvasRect) -> usize {
+    ((bounds.height - PANE_TITLE_HEIGHT).max(0) / ROW_HEIGHT) as usize
+}
+
+/// Index of the first drawn resource. A list longer than the pane scrolls just
+/// far enough to keep the focused row visible.
+fn first_visible_resource(bounds: FilesCanvasRect, layout: &FilesLayout) -> usize {
+    layout
+        .focused
+        .and_then(|id| layout.resources.iter().position(|entry| entry.id == id))
+        .map_or(0, |row| (row + 1).saturating_sub(visible_row_count(bounds)))
+}
+
+/// Bounds of the drawn row `index`, counted from the first visible resource.
 fn resource_row_bounds(bounds: FilesCanvasRect, index: usize) -> Option<FilesCanvasRect> {
     let rows_top = bounds.y + PANE_TITLE_HEIGHT;
-    let visible_rows = ((bounds.y + bounds.height - rows_top).max(0) / ROW_HEIGHT) as usize;
-    if index >= visible_rows {
+    if index >= visible_row_count(bounds) {
         return None;
     }
     Some(FilesCanvasRect::new(
@@ -196,7 +211,6 @@ fn draw_resources(
     empty_message: &str,
 ) {
     let rows_top = bounds.y + PANE_TITLE_HEIGHT;
-    let visible_rows = ((bounds.y + bounds.height - rows_top).max(0) / ROW_HEIGHT) as usize;
     if layout.resources.is_empty() {
         let empty = FilesCanvasRect::new(
             bounds.x + 6,
@@ -216,13 +230,21 @@ fn draw_resources(
         return;
     }
 
-    for (index, entry) in layout.resources.iter().take(visible_rows).enumerate() {
+    for (index, entry) in layout
+        .resources
+        .iter()
+        .skip(first_visible_resource(bounds, layout))
+        .take(visible_row_count(bounds))
+        .enumerate()
+    {
         let Some(row) = resource_row_bounds(bounds, index) else {
             continue;
         };
         let selected = layout.selected.contains(&entry.id);
         if selected {
             canvas.fill_rect(row, ColorRole::Selection);
+        }
+        if layout.focused == Some(entry.id) {
             canvas.frame_rect(row, ColorRole::Focus);
         }
         let value = format!("{} {}", kind_marker(entry.kind), entry.name);
@@ -376,7 +398,13 @@ fn breadcrumb_text(layout: &FilesLayout, locale: Locale) -> String {
     layout
         .breadcrumbs
         .iter()
-        .map(|item| item.label.as_str())
+        .map(|item| {
+            if item.location.is_root() {
+                localized(locale, "files.sidebar.home")
+            } else {
+                item.label.as_str()
+            }
+        })
         .collect::<Vec<_>>()
         .join(" - ")
 }

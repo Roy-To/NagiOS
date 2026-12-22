@@ -367,17 +367,14 @@ pub fn summarize_run(
         if result.approval_run_ref != *approval_run_ref {
             return Err(SummaryError::WrongApprovalRunRef { index });
         }
-        if !expected_steps.contains(&result.step_id) {
-            return Err(SummaryError::UnregisteredStep { index });
-        }
-        if results[..index]
-            .iter()
-            .any(|previous| previous.step_id == result.step_id)
-        {
-            return Err(SummaryError::DuplicateStepResult { index });
-        }
         if expected_steps.get(index) != Some(&result.step_id) {
-            return Err(SummaryError::OutOfOrderStepResult { index });
+            // Expected IDs are unique, so an earlier position means a repeated result.
+            let position = expected_steps.iter().position(|id| id == &result.step_id);
+            return Err(match position {
+                None => SummaryError::UnregisteredStep { index },
+                Some(pos) if pos < index => SummaryError::DuplicateStepResult { index },
+                Some(_) => SummaryError::OutOfOrderStepResult { index },
+            });
         }
     }
 

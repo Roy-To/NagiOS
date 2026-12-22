@@ -15,7 +15,12 @@ use crate::{
     },
 };
 
-type ScopeCell = Rc<RefCell<Option<BTreeSet<AppId>>>>;
+enum Scope {
+    Read(BTreeSet<AppId>),
+    Replay(ObjectId),
+}
+
+type ScopeCell = Rc<RefCell<Option<Scope>>>;
 
 /// Wraps the caller's canonical `VisibilityFilter` with the provider scope of
 /// the operation in progress. Outside a scoped operation the scope is `None`
@@ -23,16 +28,38 @@ type ScopeCell = Rc<RefCell<Option<BTreeSet<AppId>>>>;
 struct ScopedVisibility<V> {
     inner: V,
     scope: ScopeCell,
+    ledger: Rc<RefCell<Ledger>>,
 }
 
 impl<V: VisibilityFilter> VisibilityFilter for ScopedVisibility<V> {
     fn can_read_object(&self, access: AccessContext, record: &MetadataRecord) -> bool {
-        let in_scope = match (&*self.scope.borrow(), record.source_app) {
-            (Some(scope), Some(provider)) => scope.contains(&provider),
-            _ => false,
+        let Some(provider) = record.source_app else {
+            return false;
         };
-        // Scope is checked first; the caller policy still decides visibility.
-        in_scope && self.inner.can_read_object(access, record)
+        let in_scope = match self.scope.borrow().as_ref() {
+            Some(Scope::Read(providers)) => {
+                providers.contains(&provider) && self.inner.can_read_object(access, record)
+            }
+            // A publisher may reconcile this object after the ownership check.
+            // The lookup stays internal and only determines the write outcome.
+            Some(Scope::Replay(object_id)) => *object_id == record.object_id,
+            None => false,
+        };
+        if !in_scope {
+            return false;
+        }
+
+        // The canonical snapshot can be newer than the ledger after a
+        // write failure and reopen. Withhold that record before ranking.
+        self.ledger
+            .borrow()
+            .entries
+            .get(&record.object_id)
+            .is_some_and(|entry| {
+                !entry.removed
+                    && entry.provider == provider
+                    && entry.fingerprint == record_fingerprint(record)
+            })
     }
 
     fn can_read_workspace(&self, access: AccessContext, workspace: &Workspace) -> bool {
@@ -54,7 +81,7 @@ impl<V: VisibilityFilter> VisibilityFilter for ScopedVisibility<V> {
 struct ScopeGuard<'a>(&'a ScopeCell);
 
 impl<'a> ScopeGuard<'a> {
-    fn enter(cell: &'a ScopeCell, scope: BTreeSet<AppId>) -> Self {
+    fn enter(cell: &'a ScopeCell, scope: Scope) -> Self {
         *cell.borrow_mut() = Some(scope);
         Self(cell)
     }
@@ -76,7 +103,7 @@ impl Drop for ScopeGuard<'_> {
 pub struct SearchCore<MB, LB, V, A> {
     service: SearchService<MB, ScopedVisibility<V>>,
     scope: ScopeCell,
-    ledger: Ledger,
+    ledger: Rc<RefCell<Ledger>>,
     ledger_backend: LB,
     ledger_dirty: bool,
     authority: A,
@@ -102,12 +129,14 @@ where
             Some(bytes) => Ledger::decode(&bytes).map_err(SearchCoreError::Ledger)?,
             None => Ledger::default(),
         };
+        let ledger = Rc::new(RefCell::new(ledger));
         let scope: ScopeCell = Rc::new(RefCell::new(None));
         let service = SearchService::open(
             metadata_backend,
             ScopedVisibility {
                 inner: visibility,
                 scope: Rc::clone(&scope),
+                ledger: Rc::clone(&ledger),
             },
         )
         .map_err(SearchCoreError::Index)?;
@@ -122,18 +151,24 @@ where
     }
 
     pub fn registered_providers(&self) -> impl Iterator<Item = AppId> + '_ {
-        self.ledger.providers.iter().copied()
+        self.ledger
+            .borrow()
+            .providers
+            .iter()
+            .copied()
+            .collect::<Vec<_>>()
+            .into_iter()
     }
 
     pub fn register_provider(&mut self, provider: AppId) -> Result<(), SearchCoreError> {
         self.authorize(provider)?;
-        if self.ledger.providers.contains(&provider) {
+        if self.ledger.borrow().providers.contains(&provider) {
             return Err(SearchCoreError::ProviderAlreadyRegistered);
         }
-        if self.ledger.providers.len() >= MAX_PROVIDERS {
+        if self.ledger.borrow().providers.len() >= MAX_PROVIDERS {
             return Err(SearchCoreError::ProviderCapacity);
         }
-        self.ledger.providers.insert(provider);
+        self.ledger.borrow_mut().providers.insert(provider);
         self.ledger_dirty = true;
         self.persist_ledger()
     }
@@ -148,11 +183,12 @@ where
         provider: AppId,
         removed_at: i64,
     ) -> Result<usize, SearchCoreError> {
-        if !self.ledger.providers.contains(&provider) {
+        if !self.ledger.borrow().providers.contains(&provider) {
             return Err(SearchCoreError::UnknownProvider);
         }
         let owned: Vec<ObjectId> = self
             .ledger
+            .borrow()
             .entries
             .iter()
             .filter(|(_, entry)| entry.provider == provider && !entry.removed)
@@ -163,13 +199,13 @@ where
             self.service
                 .remove_record(object_id, removed_at)
                 .map_err(SearchCoreError::Index)?;
-            if let Some(entry) = self.ledger.entries.get_mut(&object_id) {
+            if let Some(entry) = self.ledger.borrow_mut().entries.get_mut(&object_id) {
                 entry.removed = true;
             }
             self.ledger_dirty = true;
             removed += 1;
         }
-        self.ledger.providers.remove(&provider);
+        self.ledger.borrow_mut().providers.remove(&provider);
         self.ledger_dirty = true;
         self.persist_ledger()?;
         Ok(removed)
@@ -194,20 +230,31 @@ where
         let fingerprint = record_fingerprint(&record);
         let object_id = record.object_id;
 
-        match self.ledger.entries.get(&object_id) {
+        let entry = self.ledger.borrow().entries.get(&object_id).copied();
+        match entry {
             Some(entry) if entry.provider != provider => {
                 return Err(SearchCoreError::ObjectOwnedByOtherProvider)
             }
             Some(entry) if revision < entry.revision => return Err(SearchCoreError::StaleRevision),
             Some(entry) if revision == entry.revision => {
                 if !entry.removed && entry.fingerprint == fingerprint {
+                    let matches = {
+                        let _guard = ScopeGuard::enter(&self.scope, Scope::Replay(object_id));
+                        self.service
+                            .get_object(AccessContext::anonymous(), object_id)
+                            .as_ref()
+                            == Some(&record)
+                    };
+                    if !matches {
+                        return Err(SearchCoreError::RevisionConflict);
+                    }
                     self.persist_ledger()?;
                     return Ok(IngestOutcome::Unchanged);
                 }
                 return Err(SearchCoreError::RevisionConflict);
             }
             Some(_) => {}
-            None if self.ledger.entries.len() >= MAX_LEDGER_ENTRIES => {
+            None if self.ledger.borrow().entries.len() >= MAX_LEDGER_ENTRIES => {
                 return Err(SearchCoreError::LedgerCapacity)
             }
             None => {}
@@ -218,7 +265,7 @@ where
         self.service
             .upsert_record(record)
             .map_err(SearchCoreError::Index)?;
-        self.ledger.entries.insert(
+        self.ledger.borrow_mut().entries.insert(
             object_id,
             LedgerEntry {
                 provider,
@@ -242,7 +289,7 @@ where
         removed_at: i64,
     ) -> Result<RemoveOutcome, SearchCoreError> {
         self.check_provider(provider)?;
-        let entry = match self.ledger.entries.get(&object_id) {
+        let entry = match self.ledger.borrow().entries.get(&object_id) {
             Some(entry) if entry.provider == provider => *entry,
             // Unknown and foreign objects are indistinguishable here.
             _ => return Err(SearchCoreError::UnknownObject),
@@ -264,7 +311,7 @@ where
                 .remove_record(object_id, removed_at)
                 .map_err(SearchCoreError::Index)?;
         }
-        self.ledger.entries.insert(
+        self.ledger.borrow_mut().entries.insert(
             object_id,
             LedgerEntry {
                 revision,
@@ -281,6 +328,7 @@ where
     /// and foreign objects both return `None`.
     pub fn revision(&self, provider: AppId, object_id: ObjectId) -> Option<DocumentRevision> {
         self.ledger
+            .borrow()
             .entries
             .get(&object_id)
             .filter(|entry| entry.provider == provider)
@@ -296,7 +344,7 @@ where
         if !self.ledger_dirty {
             return Ok(());
         }
-        let bytes = self.ledger.encode();
+        let bytes = self.ledger.borrow().encode();
         self.ledger_backend
             .write_snapshot(&bytes)
             .map_err(SearchCoreError::LedgerPersist)?;
@@ -315,15 +363,15 @@ where
     ) -> Result<ScopedSearchResponse, SearchCoreError> {
         let scope = self.resolve_scope(&query.providers)?;
         let response = {
-            let _guard = ScopeGuard::enter(&self.scope, scope);
+            let _guard = ScopeGuard::enter(&self.scope, Scope::Read(scope));
             self.service
                 .search(access, &query.query)
                 .map_err(SearchCoreError::Search)?
         };
         let mut objects = Vec::with_capacity(response.objects.len());
+        let ledger = self.ledger.borrow();
         for hit in response.objects {
-            let entry = self
-                .ledger
+            let entry = ledger
                 .entries
                 .get(&hit.record.object_id)
                 .filter(|entry| !entry.removed && Some(entry.provider) == hit.record.source_app);
@@ -337,13 +385,15 @@ where
                 });
             }
         }
-        let returned: BTreeSet<ObjectId> =
-            objects.iter().map(|hit| hit.hit.record.object_id).collect();
         let mut workspace_groups = response.workspace_groups;
-        for group in &mut workspace_groups {
-            group.object_ids.retain(|id| returned.contains(id));
+        if !workspace_groups.is_empty() {
+            let returned: BTreeSet<ObjectId> =
+                objects.iter().map(|hit| hit.hit.record.object_id).collect();
+            for group in &mut workspace_groups {
+                group.object_ids.retain(|id| returned.contains(id));
+            }
+            workspace_groups.retain(|group| !group.object_ids.is_empty());
         }
-        workspace_groups.retain(|group| !group.object_ids.is_empty());
         let workspaces = match query.providers {
             ProviderScope::All => response.workspaces,
             ProviderScope::Only(_) => Vec::new(),
@@ -365,7 +415,7 @@ where
     ) -> Result<Option<ProviderHit>, SearchCoreError> {
         let resolved = self.resolve_scope(scope)?;
         let record = {
-            let _guard = ScopeGuard::enter(&self.scope, resolved);
+            let _guard = ScopeGuard::enter(&self.scope, Scope::Read(resolved));
             self.service.get_object(access, object_id)
         };
         let Some(record) = record else {
@@ -373,6 +423,7 @@ where
         };
         Ok(self
             .ledger
+            .borrow()
             .entries
             .get(&object_id)
             .filter(|entry| !entry.removed && Some(entry.provider) == record.source_app)
@@ -388,7 +439,7 @@ where
 
     fn resolve_scope(&self, scope: &ProviderScope) -> Result<BTreeSet<AppId>, SearchCoreError> {
         match scope {
-            ProviderScope::All => Ok(self.ledger.providers.clone()),
+            ProviderScope::All => Ok(self.ledger.borrow().providers.clone()),
             ProviderScope::Only(providers) if providers.is_empty() => {
                 Err(SearchCoreError::EmptyProviderScope)
             }
@@ -396,7 +447,7 @@ where
                 Err(SearchCoreError::ProviderScopeTooLarge)
             }
             ProviderScope::Only(providers) => Ok(providers
-                .intersection(&self.ledger.providers)
+                .intersection(&self.ledger.borrow().providers)
                 .copied()
                 .collect()),
         }
@@ -412,7 +463,7 @@ where
 
     fn check_provider(&self, provider: AppId) -> Result<(), SearchCoreError> {
         self.authorize(provider)?;
-        if !self.ledger.providers.contains(&provider) {
+        if !self.ledger.borrow().providers.contains(&provider) {
             return Err(SearchCoreError::UnknownProvider);
         }
         Ok(())

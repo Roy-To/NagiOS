@@ -54,12 +54,19 @@ struct ProductRealtimeClock;
 #[cfg(unix)]
 impl RealtimeSource for ProductRealtimeClock {
     fn realtime_ns(&self) -> Result<u64> {
-        let nanos = SystemTime::now()
+        let elapsed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|_| Error::ClockUnavailable)?
-            .as_nanos();
-        u64::try_from(nanos).map_err(|_| Error::Overflow)
+            .map_err(|_| Error::ClockUnavailable)?;
+        product_clock_ns(elapsed)
     }
+}
+
+#[cfg(unix)]
+fn product_clock_ns(elapsed: Duration) -> Result<u64> {
+    // Sample the product clock at the store's whole-microsecond resolution.
+    // Keep the RealtimeSource unit in nanoseconds and reject out-of-range clocks.
+    let ns = u64::try_from(elapsed.as_nanos()).map_err(|_| Error::Overflow)?;
+    Ok(ns - ns % 1_000)
 }
 
 /// Integration contract for a provider built from C1's attached Session and
@@ -823,7 +830,8 @@ mod editor_flow_tests {
 
     #[test]
     fn product_editor_create_then_edit_keeps_event_id_and_advances_revision() {
-        let mut store = store();
+        let ns = super::product_clock_ns(std::time::Duration::from_nanos(1_000_789)).unwrap();
+        let mut store = InMemoryStore::new(FixedClock(ns), SequentialIds::new(), 8).unwrap();
         let calendar = store.create_calendar("Calendar editor test", None).unwrap();
         let mut create = ProductEditor::Create(
             CalendarEditor::new(calendar.id.clone(), Date::new(2026, 12, 8).unwrap()).unwrap(),
@@ -834,6 +842,7 @@ mod editor_flow_tests {
         create.editor_mut().handle(CalendarKey::Text('1'));
         let create_draft = create.editor().draft().unwrap();
         let created = create.save(&mut store, create_draft).unwrap();
+        assert_eq!(created.created_at, Instant(1_000));
         assert_eq!(created.draft.title, "A 1");
         assert_eq!(created.revision.get(), 1);
 

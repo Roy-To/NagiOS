@@ -95,6 +95,16 @@ pub enum OwnerAccountSaveError {
     PublicationUnknown(io::Error),
 }
 
+/// Result of saving the first-run locale before publishing the owner account.
+/// The locale is intentionally retained if account publication later fails.
+#[derive(Debug)]
+pub enum OwnerRegistrationSaveError {
+    /// The write may have reached storage before an I/O error was reported;
+    /// no owner-account publication is attempted after this error.
+    Locale(io::Error),
+    Account(OwnerAccountSaveError),
+}
+
 #[derive(Debug)]
 pub enum CredentialChangeError {
     Unavailable,
@@ -208,6 +218,27 @@ impl LinuxAccountVerifier {
         }
         self.directory.sync_all().map_err(PublicationUnknown)?;
         Ok(())
+    }
+
+    /// Save the canonical locale selected during first-owner registration,
+    /// then publish the owner account. The caller must invoke this only after
+    /// C1 mapping provisioning and its exact C3 receipt have succeeded.
+    ///
+    /// A locale write error prevents account publication. If account
+    /// publication fails after the locale is stored, the locale is retained
+    /// for strict readback on the next boot.
+    pub fn publish_first_owner_with_locale(
+        &self,
+        binding: OwnerAccountBinding,
+        credential: AccountRecord,
+        locale: &str,
+    ) -> Result<(), OwnerRegistrationSaveError> {
+        self.require_unprovisioned_private_directory()
+            .map_err(OwnerRegistrationSaveError::Account)?;
+        self.store_system_locale(locale)
+            .map_err(OwnerRegistrationSaveError::Locale)?;
+        self.publish_first_owner(binding, credential)
+            .map_err(OwnerRegistrationSaveError::Account)
     }
 
     fn from_owner_directory(
@@ -598,6 +629,70 @@ mod tests {
         fs::write(&target, b"NAGI-SYSLOCALE-1\nen-US\n").unwrap();
         std::os::unix::fs::symlink(&target, &record).unwrap();
         assert_eq!(verifier.load_system_locale(), None);
+    }
+
+    #[test]
+    fn first_owner_registration_saves_locale_before_account_and_reopens_it() {
+        let dir = TestAccountDirectory::new("first-owner-locale-success");
+        let verifier = dir.verifier();
+        let credential =
+            Credential::derive(b"first-password", [0x71; SALT_BYTES], MIN_ITERATIONS).unwrap();
+        let account = AccountRecord::new(b"owner", credential).unwrap();
+
+        verifier
+            .publish_first_owner_with_locale(test_owner_binding(), account, "ja-JP")
+            .unwrap();
+
+        let reopened = dir.verifier();
+        assert_eq!(reopened.load_system_locale(), Some("ja-JP"));
+        assert_eq!(reopened.owner_login_name().unwrap(), b"owner");
+    }
+
+    #[test]
+    fn first_owner_registration_locale_failure_prevents_account_publication() {
+        let dir = TestAccountDirectory::new("first-owner-locale-failure");
+        let verifier = dir.verifier();
+        fs::create_dir(dir.0.join(SYSTEM_LOCALE_FILE)).unwrap();
+        let credential =
+            Credential::derive(b"first-password", [0x72; SALT_BYTES], MIN_ITERATIONS).unwrap();
+        let account = AccountRecord::new(b"owner", credential).unwrap();
+
+        assert!(matches!(
+            verifier.publish_first_owner_with_locale(test_owner_binding(), account, "ja-JP"),
+            Err(OwnerRegistrationSaveError::Locale(_))
+        ));
+        assert!(matches!(
+            verifier.owner_login_name(),
+            Err(AccountAuthenticationError::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn first_owner_publication_failure_retains_the_saved_locale() {
+        let dir = TestAccountDirectory::new("first-owner-locale-invalid-binding");
+        let verifier = dir.verifier();
+        let credential =
+            Credential::derive(b"first-password", [0x73; SALT_BYTES], MIN_ITERATIONS).unwrap();
+        let account = AccountRecord::new(b"owner", credential).unwrap();
+        let mut invalid_binding = test_owner_binding();
+        invalid_binding.profile_id.clear();
+
+        assert!(matches!(
+            verifier.publish_first_owner_with_locale(invalid_binding, account, "ja-JP"),
+            Err(OwnerRegistrationSaveError::Account(
+                OwnerAccountSaveError::InvalidBinding
+            ))
+        ));
+        assert_eq!(dir.verifier().load_system_locale(), Some("ja-JP"));
+    }
+
+    fn test_owner_binding() -> OwnerAccountBinding {
+        OwnerAccountBinding {
+            account_id: NonZeroU64::new(11).unwrap(),
+            user_id: NonZeroU64::new(29).unwrap(),
+            profile_id: "profile_owner".into(),
+            principal_id: serde_json::from_str(r#""user:canonical-owner""#).unwrap(),
+        }
     }
 
     #[test]

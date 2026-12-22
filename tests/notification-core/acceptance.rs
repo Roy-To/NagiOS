@@ -337,13 +337,36 @@ impl NotificationClock for FakeClock {
     }
 }
 
-struct SequenceIds(u128);
+struct SequenceIds {
+    next: u128,
+    first_pair: Option<[u128; 2]>,
+}
+
+impl SequenceIds {
+    fn increasing(next: u128) -> Self {
+        Self {
+            next,
+            first_pair: None,
+        }
+    }
+
+    fn with_reversed_first_pair() -> Self {
+        Self {
+            next: 1,
+            first_pair: Some([2, 1]),
+        }
+    }
+}
 
 impl NotificationIdGenerator for SequenceIds {
     fn next_id(&mut self) -> Result<NotificationId, AdapterFailure> {
-        let id = NotificationId::new(self.0.to_be_bytes()).map_err(|_| AdapterFailure::Rejected)?;
-        self.0 += 1;
-        Ok(id)
+        let value = match (self.first_pair, self.next) {
+            (Some([first, _]), 1) => first,
+            (Some([_, second]), 2) => second,
+            _ => self.next,
+        };
+        self.next += 1;
+        NotificationId::new(value.to_be_bytes()).map_err(|_| AdapterFailure::Rejected)
     }
 }
 
@@ -468,6 +491,21 @@ fn service_with(
     StoreControl,
     DiagnosticsControl,
 ) {
+    service_with_ids(quota, failure_mode, store, SequenceIds::increasing(1))
+}
+
+fn service_with_ids(
+    quota: StoreQuota,
+    failure_mode: PolicyFailureMode,
+    store: TestStore,
+    ids: SequenceIds,
+) -> (
+    TestService,
+    Shared,
+    FakeClock,
+    StoreControl,
+    DiagnosticsControl,
+) {
     let shared = Shared::new();
     let clock = FakeClock::new(100);
     let store_control = store.control.clone();
@@ -479,7 +517,7 @@ fn service_with(
         MockAdapters(shared.clone()),
         store,
         clock.clone(),
-        SequenceIds(1),
+        ids,
         TestDiagnostics(diagnostics_control.clone()),
         quota,
         failure_mode,
@@ -636,6 +674,49 @@ fn localized_title_and_body_use_shared_message_ids_and_selected_locale_adapter()
 }
 
 #[test]
+fn query_applies_source_group_and_read_state_before_the_limit() {
+    let (mut service, _, _, _, _) = make_service(StoreQuota::default());
+    let mut send = |source: &str, group: &str, priority| {
+        publish(
+            &mut service,
+            "A",
+            request(
+                source,
+                public_text("title"),
+                public_text("body"),
+                priority,
+                None,
+                Some(GroupingKey::new(group).unwrap()),
+                Vec::new(),
+            ),
+        )
+    };
+    // Each urgent notification misses exactly one filter and would otherwise rank first.
+    send("app.mail", "thread.b", Priority::Urgent);
+    send("app.notes", "thread.a", Priority::Urgent);
+    let read = send("app.notes", "thread.b", Priority::Urgent);
+    let low = send("app.notes", "thread.b", Priority::Low);
+    let normal = send("app.notes", "thread.b", Priority::Normal);
+
+    let caller = caller("A");
+    service.mark_read(&caller, read).unwrap();
+    let query = NotificationQuery {
+        source: Some("app.notes".into()),
+        grouping_key: Some(GroupingKey::new("thread.b").unwrap()),
+        read_state: Some(ReadState::Unread),
+        limit: 1,
+        ..NotificationQuery::default()
+    };
+    for expected in [normal, low] {
+        let results = service.query(&caller, query.clone()).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, expected);
+        service.mark_read(&caller, expected).unwrap();
+    }
+    assert!(service.query(&caller, query).unwrap().is_empty());
+}
+
+#[test]
 fn query_order_is_deterministic_by_group_then_priority_then_time_and_id() {
     let (mut service, _, clock, _, _) = make_service(StoreQuota::default());
     let z_group = GroupingKey::new("thread.z").unwrap();
@@ -687,6 +768,87 @@ fn query_order_is_deterministic_by_group_then_priority_then_time_and_id() {
         .map(|item| item.id)
         .collect();
     assert_eq!(ids, [a_urgent, a_normal, z]);
+}
+
+#[test]
+fn a_thousand_unread_notifications_follow_query_order_and_quotas() {
+    use std::cmp::Reverse;
+
+    let full_batch = StoreQuota {
+        max_notifications_per_profile: 1_000,
+        max_query_results: 1_000,
+        ..StoreQuota::default()
+    };
+    let priorities = [
+        Priority::Urgent,
+        Priority::High,
+        Priority::Normal,
+        Priority::Low,
+    ];
+    for quota in [StoreQuota::default(), full_batch] {
+        let (mut service, _, clock, store, _) = service_with_ids(
+            quota,
+            PolicyFailureMode::Reject,
+            TestStore::new(quota),
+            SequenceIds::with_reversed_first_pair(),
+        );
+        let mut expected = Vec::new();
+        for i in 0..=1_000 {
+            // Each tick covers three groups and four priorities, with two IDs per tie.
+            let group = [Some("thread.z"), Some("thread.a"), None][(i / 2) % 3];
+            let priority_order = (i / 6) % priorities.len();
+            let time = 100 + (i / 24) as u64;
+            clock.set(time);
+            let req = request(
+                "app.notes",
+                public_text("title"),
+                public_text("body"),
+                priorities[priority_order],
+                None,
+                group.map(|name| GroupingKey::new(name).unwrap()),
+                Vec::new(),
+            );
+            let result = service.publish(&caller("A"), req);
+            if i >= quota.max_notifications_per_profile {
+                assert_eq!(
+                    result,
+                    Err(NotificationError::CapacityRejected),
+                    "index {i}"
+                );
+                continue;
+            }
+            let id = result.unwrap().id;
+            expected.push((group, priority_order, Reverse(time), id));
+        }
+
+        let snapshot = store.snapshot("A").unwrap();
+        assert_eq!(
+            snapshot.records().len(),
+            quota.max_notifications_per_profile
+        );
+        let stored: BTreeSet<_> = snapshot.records().iter().map(|item| item.id()).collect();
+        assert_eq!(stored, expected.iter().map(|entry| entry.3).collect());
+
+        // The first two entries tie on all preceding keys and were inserted in descending ID order.
+        assert!(expected[0] > expected[1]);
+        expected.sort_unstable();
+        let query = |limit| NotificationQuery {
+            limit,
+            ..NotificationQuery::default()
+        };
+        let limit = quota.max_query_results;
+        let results = service.query(&caller("A"), query(limit)).unwrap();
+        assert_eq!(results.len(), limit);
+        for (index, result) in results.iter().enumerate() {
+            assert_eq!(result.id, expected[index].3, "index {index}");
+        }
+        assert_eq!(
+            service.query(&caller("A"), query(limit + 1)),
+            Err(NotificationError::Validation(
+                ValidationError::InvalidQueryLimit
+            ))
+        );
+    }
 }
 
 #[test]
@@ -802,45 +964,122 @@ fn expiry_uses_injected_clock_and_excludes_and_cleans_at_the_boundary() {
 }
 
 #[test]
+fn expiry_cleanup_drains_bounded_batches_without_removing_live_records() {
+    let quota = StoreQuota {
+        max_notifications_per_profile: MAX_CLEANUP_BATCH + 2,
+        ..StoreQuota::default()
+    };
+    let (mut service, _, clock, store, _) = make_service(quota);
+    let caller = caller("A");
+    let mut publish_at = |expiry| {
+        publish(
+            &mut service,
+            "A",
+            request(
+                "app.notes",
+                public_text("title"),
+                public_text("body"),
+                Priority::Normal,
+                Some(Timestamp(expiry)),
+                None,
+                Vec::new(),
+            ),
+        )
+    };
+    let live = publish_at(111);
+    let expired: BTreeSet<_> = (0..=MAX_CLEANUP_BATCH).map(|_| publish_at(110)).collect();
+    clock.set(110);
+    let initial = store.snapshot("A").unwrap();
+
+    let first = service.cleanup_expired(&caller).unwrap().expired;
+    assert_eq!(first.len(), MAX_CLEANUP_BATCH);
+    let first: BTreeSet<_> = first.into_iter().collect();
+    assert_eq!(first.len(), MAX_CLEANUP_BATCH);
+    assert!(first.is_subset(&expired));
+    let remaining: Vec<_> = expired.difference(&first).copied().collect();
+
+    let halfway = store.snapshot("A").unwrap();
+    assert_eq!(halfway.generation(), initial.generation() + 1);
+    assert_eq!(
+        halfway
+            .records()
+            .iter()
+            .map(|record| record.id())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([live, remaining[0]])
+    );
+
+    assert_eq!(service.cleanup_expired(&caller).unwrap().expired, remaining);
+    let drained = store.snapshot("A").unwrap();
+    assert_eq!(drained.generation(), halfway.generation() + 1);
+    assert_eq!(drained.records().len(), 1);
+    assert_eq!(drained.records()[0].id(), live);
+
+    let attempts = store.commit_attempts.get();
+    assert!(service.cleanup_expired(&caller).unwrap().expired.is_empty());
+    assert_eq!(store.commit_attempts.get(), attempts);
+    assert_eq!(store.snapshot("A").unwrap(), drained);
+}
+
+#[test]
 fn publish_evicts_expired_items_before_considering_read_or_unread_capacity() {
     let quota = StoreQuota {
         max_notifications_per_profile: 1,
         max_query_results: 1,
         ..StoreQuota::default()
     };
-    let (mut service, _, clock, store_control, _) = make_service(quota);
-    let expired = publish(
-        &mut service,
-        "A",
-        request(
-            "app.notes",
-            public_text("old"),
-            public_text("body"),
-            Priority::Normal,
-            Some(Timestamp(101)),
-            None,
-            Vec::new(),
-        ),
-    );
+    let (mut service, _, clock, store, _) = make_service(quota);
+    let expired = publish(&mut service, "A", expiry_request(Some(Timestamp(101))));
     clock.set(101);
-    let next = publish(
-        &mut service,
-        "A",
-        request(
-            "app.notes",
-            public_text("new"),
-            public_text("body"),
-            Priority::Normal,
-            None,
-            None,
-            Vec::new(),
-        ),
-    );
-    let snapshot = store_control.snapshot("A").unwrap();
-    let records = snapshot.records();
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].id(), next);
-    assert_ne!(records[0].id(), expired);
+    let next = publish(&mut service, "A", expiry_request(None));
+    let snapshot = store.snapshot("A").unwrap();
+    assert_eq!(snapshot.records().len(), 1);
+    assert_eq!(snapshot.records()[0].id(), next);
+    assert_ne!(next, expired);
+}
+
+fn expiry_request(expires_at: Option<Timestamp>) -> PublishRequest<String> {
+    request(
+        "app.notes",
+        public_text("title"),
+        public_text("body"),
+        Priority::Normal,
+        expires_at,
+        None,
+        Vec::new(),
+    )
+}
+
+#[test]
+fn publish_counts_expiry_and_retention_deadlines_without_evicting_live_records() {
+    let quota = StoreQuota {
+        max_notifications_per_profile: 3,
+        max_query_results: 1,
+        ..StoreQuota::default()
+    };
+    let (mut service, shared, clock, store, diagnostics) = make_service(quota);
+    let deadline = Timestamp(101);
+    publish(&mut service, "A", expiry_request(Some(deadline)));
+    let live = publish(&mut service, "A", expiry_request(None));
+    shared.0.borrow_mut().policy = Ok(PolicyDecision::SuppressWithRetention(deadline));
+    publish(&mut service, "A", expiry_request(None));
+    shared.0.borrow_mut().policy = Ok(PolicyDecision::Permit);
+
+    // Both the explicit expiry and the end of suppression free space before eviction.
+    clock.set(deadline.0);
+    let next = service.publish(&caller("A"), expiry_request(None)).unwrap();
+    assert!(next.evicted.is_empty());
+    let snapshot = store.snapshot("A").unwrap();
+    let ids: Vec<_> = snapshot.records().iter().map(|item| item.id()).collect();
+    assert_eq!(ids, [live, next.id]);
+    let expired_counts: Vec<_> = diagnostics
+        .events
+        .borrow()
+        .iter()
+        .filter(|event| event.code == NotificationEventCode::Expired)
+        .map(|event| event.count)
+        .collect();
+    assert_eq!(expired_counts, [2]);
 }
 
 #[test]
@@ -860,6 +1099,14 @@ fn profiles_are_isolated_for_query_update_and_action() {
         ),
     );
     assert!(query_active(&mut service, "profile.b").is_empty());
+    assert_eq!(
+        service.ui_view(&caller("profile.b"), id, &locale()),
+        Err(NotificationError::NotFound)
+    );
+    assert_eq!(
+        service.export(&caller("profile.b"), id),
+        Err(NotificationError::NotFound)
+    );
     assert_eq!(
         service.dismiss(&caller("profile.b"), id),
         Err(NotificationError::NotFound)
@@ -903,10 +1150,16 @@ fn action_resolution_revalidates_source_and_permission_without_executing_payload
             Priority::Normal,
             None,
             None,
-            vec![action("notes.open")],
+            vec![action("notes.archive"), action("notes.open")],
         ),
     );
     let action_id = ActionId::new("notes.open").unwrap();
+
+    assert_eq!(
+        service.activate_action(&caller("A"), id, &ActionId::new("notes.missing").unwrap()),
+        Err(NotificationError::ActionUnavailable)
+    );
+    assert_eq!(shared.0.borrow().action_provider_calls, 0);
 
     shared
         .0
@@ -935,11 +1188,12 @@ fn action_resolution_revalidates_source_and_permission_without_executing_payload
     );
     shared.0.borrow_mut().action_available = ActionAvailability::Available;
     assert_eq!(
-        service
-            .activate_action(&caller("A"), id, &action_id)
-            .unwrap()
-            .availability,
-        ActionAvailability::Available
+        service.activate_action(&caller("A"), id, &action_id),
+        Ok(ActionResolution {
+            notification_id: id,
+            action_id,
+            availability: ActionAvailability::Available,
+        })
     );
     assert_eq!(shared.0.borrow().action_provider_calls, 2);
 }
@@ -1007,36 +1261,61 @@ fn quiet_focus_policy_permit_defer_suppress_and_provider_failure_are_explicit() 
         ),
         Err(NotificationError::PolicyUnavailable)
     );
+}
 
+#[test]
+fn policy_failure_defers_only_when_the_deadline_fits() {
     let quota = StoreQuota::default();
-    let (mut defer_service, defer_shared, defer_clock, defer_store_control, _) = service_with(
+    let (mut service, shared, clock, store, _) = service_with(
         quota,
         PolicyFailureMode::DeferForMillis(25),
         TestStore::new(quota),
     );
-    defer_shared.0.borrow_mut().policy = Err(AdapterFailure::Unavailable);
-    let id = publish(
-        &mut defer_service,
-        "A",
-        request(
-            "app.notes",
-            public_text("retry later"),
-            public_text("body"),
-            Priority::Normal,
-            None,
-            None,
-            Vec::new(),
-        ),
+    shared.0.borrow_mut().policy = Err(AdapterFailure::Unavailable);
+    let retry = request(
+        "app.notes",
+        public_text("retry later"),
+        public_text("body"),
+        Priority::Normal,
+        None,
+        None,
+        Vec::new(),
     );
+    let id = publish(&mut service, "A", retry.clone());
     assert_eq!(
-        defer_store_control.snapshot("A").unwrap().records()[0].delivery(),
+        store.snapshot("A").unwrap().records()[0].delivery(),
         DeliveryState::Deferred {
             until: Timestamp(125)
         }
     );
-    assert!(query_active(&mut defer_service, "A").is_empty());
-    defer_clock.set(125);
-    assert_eq!(query_active(&mut defer_service, "A")[0].id, id);
+    assert!(query_active(&mut service, "A").is_empty());
+    clock.set(125);
+    assert_eq!(query_active(&mut service, "A")[0].id, id);
+
+    clock.set(u64::MAX - 25);
+    let last = service.publish(&caller("A"), retry.clone()).unwrap();
+    assert_eq!(
+        last.delivery,
+        DeliveryState::Deferred {
+            until: Timestamp(u64::MAX)
+        }
+    );
+    let before = store.snapshot("A").unwrap();
+    let attempts = store.commit_attempts.get();
+    clock.set(u64::MAX - 24);
+    assert_eq!(
+        service.publish(&caller("A"), retry),
+        Err(NotificationError::PolicyUnavailable)
+    );
+    assert_eq!(store.commit_attempts.get(), attempts);
+    assert_eq!(store.snapshot("A").unwrap(), before);
+    assert!(!query_active(&mut service, "A")
+        .iter()
+        .any(|item| item.id == last.id));
+    clock.set(u64::MAX);
+    assert!(query_active(&mut service, "A")
+        .iter()
+        .any(|item| item.id == last.id));
 }
 
 #[test]
@@ -1098,10 +1377,12 @@ fn sensitive_content_is_redacted_before_storage_query_ui_export_and_diagnostics(
         .query(&caller("A"), NotificationQuery::default())
         .unwrap();
     assert_eq!(queried[0].body, NotificationContent::Redacted);
+    assert_eq!(queried[0].actions, record.actions());
     let ui = service.ui_view(&caller("A"), id, &locale()).unwrap();
     assert_eq!(ui.body, "redacted@ja-JP");
     let exported = service.export(&caller("A"), id).unwrap();
     assert_eq!(exported.body, NotificationContent::Redacted);
+    assert_eq!(exported.actions, record.actions());
     let event_log = format!("{:?}", diagnostics.events.borrow());
     assert!(!event_log.contains(secret));
 }
@@ -1148,6 +1429,12 @@ fn every_non_public_sensitivity_class_is_redacted_before_storage() {
 #[test]
 fn redaction_policy_can_only_restrict_query_ui_and_export_views() {
     let (mut service, shared, _, _, _) = make_service(StoreQuota::default());
+    let open = ActionDescriptor::new(
+        ActionId::new("notes.open").unwrap(),
+        None,
+        vec![ActionParameter::new("page", ActionValue::Unsigned(2), Sensitivity::Public).unwrap()],
+    )
+    .unwrap();
     let id = publish(
         &mut service,
         "A",
@@ -1158,16 +1445,21 @@ fn redaction_policy_can_only_restrict_query_ui_and_export_views() {
             Priority::Normal,
             None,
             None,
-            Vec::new(),
+            vec![open.clone()],
         ),
     );
     shared.0.borrow_mut().redact_boundary = Some(RedactionBoundary::Query);
+    let queried = service
+        .query(&caller("A"), NotificationQuery::default())
+        .unwrap();
+    assert_eq!(queried[0].body, NotificationContent::Redacted);
     assert_eq!(
-        service
-            .query(&caller("A"), NotificationQuery::default())
-            .unwrap()[0]
-            .body,
-        NotificationContent::Redacted
+        queried[0].actions[0].parameters()[0].value(),
+        &ActionValue::Redacted
+    );
+    assert_eq!(
+        service.export(&caller("A"), id).unwrap().actions,
+        std::slice::from_ref(&open)
     );
     shared.0.borrow_mut().redact_boundary = Some(RedactionBoundary::Ui);
     assert_eq!(
@@ -1175,10 +1467,13 @@ fn redaction_policy_can_only_restrict_query_ui_and_export_views() {
         "redacted@ja-JP"
     );
     shared.0.borrow_mut().redact_boundary = Some(RedactionBoundary::Export);
+    let exported = service.export(&caller("A"), id).unwrap();
+    assert_eq!(exported.body, NotificationContent::Redacted);
     assert_eq!(
-        service.export(&caller("A"), id).unwrap().body,
-        NotificationContent::Redacted
+        exported.actions[0].parameters()[0].value(),
+        &ActionValue::Redacted
     );
+    assert_eq!(query_active(&mut service, "A")[0].actions, [open]);
 }
 
 #[test]
@@ -1234,7 +1529,18 @@ fn denied_capability_fails_closed_for_publish_list_read_and_dismiss() {
         .denied
         .push(NotificationOperation::Read);
     assert!(query_active(&mut service, "A").is_empty());
+    assert_eq!(
+        service.ui_view(&caller("A"), id, &locale()),
+        Err(NotificationError::PermissionDenied)
+    );
+    shared.0.borrow_mut().denied = vec![NotificationOperation::Export];
+    assert_eq!(service.ui_view(&caller("A"), id, &locale()).unwrap().id, id);
+    assert_eq!(
+        service.export(&caller("A"), id),
+        Err(NotificationError::PermissionDenied)
+    );
     shared.0.borrow_mut().denied.clear();
+    assert_eq!(service.export(&caller("A"), id).unwrap().id, id);
     shared
         .0
         .borrow_mut()
@@ -1270,6 +1576,35 @@ fn failed_atomic_update_preserves_previous_snapshot_and_operation_result() {
     let record = store_control.snapshot("A").unwrap().records()[0].clone();
     assert_eq!(record.lifecycle(), LifecycleState::Active);
     assert_eq!(record.read_state(), ReadState::Unread);
+}
+
+#[test]
+fn atomic_commit_rejects_stale_writers_and_nonconsecutive_generations() {
+    let mut store = InMemoryNotificationPersistence::new(StoreQuota::default()).unwrap();
+    let profile = "A";
+    let version = NOTIFICATION_STORE_SCHEMA_VERSION;
+    let saved = snapshot_fixture(1, SnapshotGrouping::None, version);
+    store.commit_atomic(&profile, 0, saved.clone()).unwrap();
+    let usage = store.usage();
+    assert!(usage.total_bytes > 0);
+
+    // A stale writer, a repeated generation and a skipped generation must
+    // all leave the saved notification intact.
+    let empty = |generation| NotificationSnapshot::from_parts(version, generation, Vec::new());
+    for (expected, next) in [(0, 1), (1, 1), (1, 3)] {
+        assert_eq!(
+            store.commit_atomic(&profile, expected, empty(next)),
+            Err(PersistenceError::Conflict),
+            "expected generation {expected}, proposed {next}"
+        );
+        assert_eq!(store.snapshot(&profile), Some(&saved));
+        assert_eq!(store.usage(), usage);
+    }
+
+    store.commit_atomic(&profile, 1, empty(2)).unwrap();
+    assert_eq!(store.load(&profile), Ok(StoreLoad::Snapshot(empty(2))));
+    assert_eq!(store.usage().profile_count, 1);
+    assert_eq!(store.usage().total_bytes, 0);
 }
 
 #[test]
@@ -1334,6 +1669,53 @@ fn version_zero_snapshot_migrates_atomically_and_unknown_version_fails_closed() 
         service.query(&caller("B"), NotificationQuery::default()),
         Err(NotificationError::RecoveryReadOnly)
     );
+}
+
+#[test]
+fn failed_migration_commit_preserves_the_old_snapshot_and_isolates_recovery() {
+    let quota = StoreQuota::default();
+    let original = snapshot_fixture(2, SnapshotGrouping::Shared, 0);
+    let mut store = TestStore::new(quota);
+    for profile in ["A", "B"] {
+        store
+            .inner
+            .inject_snapshot(profile.into(), original.clone());
+    }
+    let (mut service, _, _, control, diagnostics) =
+        service_with(quota, PolicyFailureMode::Reject, store);
+    control.fail_next_commit.set(true);
+
+    assert_eq!(
+        query_snapshot(&mut service),
+        Err(NotificationError::PersistenceUnavailable)
+    );
+    assert_eq!(
+        query_snapshot(&mut service),
+        Err(NotificationError::RecoveryReadOnly)
+    );
+    assert_eq!(control.commit_attempts.get(), 1);
+    assert_eq!(control.snapshot("A").as_ref(), Some(&original));
+    {
+        let events = diagnostics.events.borrow();
+        assert!(events
+            .iter()
+            .any(|event| event.code == NotificationEventCode::StoreFailure
+                && event.reason == Some(NotificationReasonCode::PersistenceUnavailable)));
+        assert!(!events
+            .iter()
+            .any(|event| event.code == NotificationEventCode::MigrationApplied));
+    }
+
+    // The same legacy data can still migrate in a different profile.
+    assert_eq!(
+        query_active(&mut service, "B").len(),
+        original.records().len()
+    );
+    let migrated = control.snapshot("B").unwrap();
+    assert_eq!(migrated.schema_version(), NOTIFICATION_STORE_SCHEMA_VERSION);
+    assert_eq!(migrated.generation(), original.generation() + 1);
+    assert_eq!(migrated.records(), original.records());
+    assert_eq!(control.snapshot("A"), Some(original));
 }
 
 #[test]
@@ -1518,6 +1900,18 @@ fn capacity_never_evicts_unread_and_evicts_oldest_read_after_terminal_items() {
     assert_eq!(result.evicted, [acknowledged]);
 }
 
+fn notes_quota_request() -> PublishRequest<String> {
+    request(
+        "app.notes",
+        public_text("a"),
+        public_text("b"),
+        Priority::Normal,
+        None,
+        None,
+        Vec::new(),
+    )
+}
+
 #[test]
 fn group_byte_profile_and_query_quotas_are_bounded_and_report_rejection() {
     let group_quota = StoreQuota {
@@ -1560,18 +1954,7 @@ fn group_byte_profile_and_query_quotas_are_bounded_and_report_rejection() {
     };
     let (mut item_service, _, _, _, _) = make_service(item_quota);
     assert_eq!(
-        item_service.publish(
-            &caller("A"),
-            request(
-                "app.notes",
-                public_text("a"),
-                public_text("b"),
-                Priority::Normal,
-                None,
-                None,
-                Vec::new()
-            )
-        ),
+        item_service.publish(&caller("A"), notes_quota_request()),
         Err(NotificationError::CapacityRejected)
     );
 
@@ -1581,18 +1964,7 @@ fn group_byte_profile_and_query_quotas_are_bounded_and_report_rejection() {
     };
     let (mut store_service, _, _, _, _) = make_service(store_quota);
     assert_eq!(
-        store_service.publish(
-            &caller("A"),
-            request(
-                "app.notes",
-                public_text("a"),
-                public_text("b"),
-                Priority::Normal,
-                None,
-                None,
-                Vec::new()
-            )
-        ),
+        store_service.publish(&caller("A"), notes_quota_request()),
         Err(NotificationError::CapacityRejected)
     );
 
@@ -1624,19 +1996,7 @@ fn group_byte_profile_and_query_quotas_are_bounded_and_report_rejection() {
         ..StoreQuota::default()
     };
     let (mut profile_service, _, _, _, _) = make_service(profile_quota);
-    publish(
-        &mut profile_service,
-        "A",
-        request(
-            "app.notes",
-            public_text("a"),
-            public_text("b"),
-            Priority::Normal,
-            None,
-            None,
-            Vec::new(),
-        ),
-    );
+    publish(&mut profile_service, "A", notes_quota_request());
     assert_eq!(
         profile_service.publish(
             &caller("B"),
@@ -1679,19 +2039,7 @@ fn total_store_bytes_are_bounded_without_eviction_across_profiles() {
         ..StoreQuota::default()
     };
     let (mut service, _, _, store_control, _) = make_service(quota);
-    publish(
-        &mut service,
-        "A",
-        request(
-            "app.notes",
-            public_text("a"),
-            public_text("b"),
-            Priority::Normal,
-            None,
-            None,
-            Vec::new(),
-        ),
-    );
+    publish(&mut service, "A", notes_quota_request());
     assert_eq!(
         service.publish(
             &caller("B"),
@@ -1709,6 +2057,56 @@ fn total_store_bytes_are_bounded_without_eviction_across_profiles() {
     );
     assert!(store_control.snapshot("A").is_some());
     assert!(store_control.snapshot("B").is_none());
+}
+
+#[test]
+fn total_byte_quota_allows_only_local_eviction_at_the_exact_limit() {
+    let note = |body: &str| {
+        request(
+            "app.notes",
+            public_text("title"),
+            public_text(body),
+            Priority::Normal,
+            None,
+            None,
+            Vec::new(),
+        )
+    };
+    let single = snapshot_fixture(1, SnapshotGrouping::None, NOTIFICATION_STORE_SCHEMA_VERSION);
+    let quota = StoreQuota {
+        max_total_store_bytes: 2 * single.estimated_bytes(),
+        ..StoreQuota::default()
+    };
+    let (mut service, _, _, store, _) = make_service(quota);
+    let a = publish(&mut service, "A", note("body"));
+    let b = publish(&mut service, "B", note("body"));
+    service.mark_read(&caller("A"), a).unwrap();
+    service.mark_read(&caller("B"), b).unwrap();
+    let before_a = store.snapshot("A").unwrap();
+    let before_b = store.snapshot("B").unwrap();
+    assert_eq!(
+        before_a.estimated_bytes() + before_b.estimated_bytes(),
+        quota.max_total_store_bytes
+    );
+    let attempts = store.commit_attempts.get();
+
+    // Even after evicting A's read item, one extra byte would require space from B.
+    assert_eq!(
+        service.publish(&caller("A"), note("extra")),
+        Err(NotificationError::CapacityRejected)
+    );
+    assert_eq!(store.commit_attempts.get(), attempts);
+    assert_eq!(store.snapshot("A").unwrap(), before_a);
+    assert_eq!(store.snapshot("B").unwrap(), before_b);
+
+    let replacement = service.publish(&caller("A"), note("next")).unwrap();
+    assert_eq!(replacement.evicted, [a]);
+    assert_eq!(store.commit_attempts.get(), attempts + 1);
+    let after_a = store.snapshot("A").unwrap();
+    assert_eq!(after_a.records().len(), 1);
+    assert_eq!(after_a.records()[0].id(), replacement.id);
+    assert_eq!(after_a.estimated_bytes(), before_a.estimated_bytes());
+    assert_eq!(store.snapshot("B").unwrap(), before_b);
 }
 
 #[test]
@@ -1783,6 +2181,67 @@ fn diagnostics_events_are_rate_limited_to_a_bounded_window() {
 }
 
 #[test]
+fn failed_rate_limit_notice_is_retried_once_after_sink_recovery() {
+    let (mut service, _, clock, store, diagnostics) = make_service(StoreQuota::default());
+    // An invalid source produces one diagnostic per call without storing a notification.
+    let invalid = request(
+        "invalid",
+        public_text("title"),
+        public_text("body"),
+        Priority::Normal,
+        None,
+        None,
+        Vec::new(),
+    );
+    let reject = |service: &mut TestService| {
+        assert_eq!(
+            service.publish(&caller("A"), invalid.clone()),
+            Err(NotificationError::SourceRejected)
+        );
+    };
+    for _ in 0..MAX_DIAGNOSTIC_EVENTS_PER_WINDOW + 3 {
+        reject(&mut service);
+    }
+    assert_eq!(
+        diagnostics.events.borrow().len(),
+        MAX_DIAGNOSTIC_EVENTS_PER_WINDOW as usize
+    );
+    diagnostics.events.borrow_mut().clear();
+
+    clock.set(100 + DIAGNOSTIC_WINDOW_MILLIS);
+    diagnostics.fail.set(true);
+    reject(&mut service);
+    assert_eq!(service.diagnostics_failures(), 2);
+    diagnostics.fail.set(false);
+    reject(&mut service);
+    reject(&mut service);
+
+    let events = diagnostics.events.borrow();
+    let reports: Vec<_> = events
+        .iter()
+        .map(|event| (event.code, event.count))
+        .collect();
+    assert_eq!(
+        reports,
+        [
+            (NotificationEventCode::DiagnosticsSinkFailure, 1),
+            (NotificationEventCode::DiagnosticsRateLimited, 3),
+            (NotificationEventCode::PublishRejected, 1),
+            (NotificationEventCode::PublishRejected, 1),
+        ]
+    );
+    assert_eq!(
+        events[1].profile_correlation,
+        SafeProfileCorrelation::new([0; 16])
+    );
+    assert_eq!(
+        events[1].reason,
+        Some(NotificationReasonCode::CapacityExceeded)
+    );
+    assert_eq!(store.commit_attempts.get(), 0);
+}
+
+#[test]
 fn generated_id_collision_preserves_snapshot_and_emits_no_publish_success() {
     struct RepeatedId;
     impl NotificationIdGenerator for RepeatedId {
@@ -1837,6 +2296,68 @@ fn generated_id_collision_preserves_snapshot_and_emits_no_publish_success() {
 }
 
 #[test]
+fn failed_publish_preserves_eviction_candidate_until_retry_commits() {
+    let quota = StoreQuota {
+        max_notifications_per_profile: 2,
+        max_query_results: 2,
+        ..StoreQuota::default()
+    };
+    let (mut service, _, _, store, diagnostics) = make_service(quota);
+    let note = |title: &str| {
+        request(
+            "app.notes",
+            public_text(title),
+            public_text("body"),
+            Priority::Normal,
+            None,
+            None,
+            Vec::new(),
+        )
+    };
+    let read = publish(&mut service, "A", note("read"));
+    let unread = publish(&mut service, "A", note("unread"));
+    let caller = caller("A");
+    service.mark_read(&caller, read).unwrap();
+    let before = store.snapshot("A").unwrap();
+    diagnostics.events.borrow_mut().clear();
+    let events_for = |code| {
+        diagnostics
+            .events
+            .borrow()
+            .iter()
+            .filter(|event| event.code == code)
+            .map(|event| (event.notification_id, event.count))
+            .collect::<Vec<_>>()
+    };
+
+    store.fail_next_commit.set(true);
+    assert_eq!(
+        service.publish(&caller, note("new")),
+        Err(NotificationError::PersistenceUnavailable)
+    );
+    assert_eq!(store.snapshot("A").unwrap(), before);
+    assert!(events_for(NotificationEventCode::Evicted).is_empty());
+    assert!(events_for(NotificationEventCode::Published).is_empty());
+
+    let retry = service.publish(&caller, note("new")).unwrap();
+    assert_eq!(retry.evicted, [read]);
+    let committed = store.snapshot("A").unwrap();
+    assert_eq!(committed.generation(), before.generation() + 1);
+    let ids: Vec<_> = committed
+        .records()
+        .iter()
+        .map(|record| record.id())
+        .collect();
+    assert_eq!(ids, [unread, retry.id]);
+    for code in [
+        NotificationEventCode::Evicted,
+        NotificationEventCode::Published,
+    ] {
+        assert_eq!(events_for(code), [(Some(retry.id), 1)]);
+    }
+}
+
+#[test]
 fn failed_expiry_cleanup_retries_atomically_and_emits_success_once() {
     let (mut service, _, clock, store, diagnostics) = make_service(StoreQuota::default());
     let id = publish(
@@ -1886,6 +2407,47 @@ fn failed_expiry_cleanup_retries_atomically_and_emits_success_once() {
 }
 
 #[test]
+fn cleanup_batches_expired_ids_without_dropping_live_records() {
+    let quota = StoreQuota {
+        max_notifications_per_profile: MAX_CLEANUP_BATCH + 2,
+        ..StoreQuota::default()
+    };
+    let (mut service, _, clock, store, _) = make_service(quota);
+    let mut publish_until = |deadline| {
+        let note = request(
+            "app.notes",
+            public_text("title"),
+            public_text("body"),
+            Priority::Normal,
+            Some(Timestamp(deadline)),
+            None,
+            Vec::new(),
+        );
+        publish(&mut service, "A", note)
+    };
+    // The live record must not consume a slot in the first cleanup batch.
+    let mut expired = vec![publish_until(110)];
+    let live = publish_until(111);
+    expired.extend((0..MAX_CLEANUP_BATCH).map(|_| publish_until(110)));
+    let attempts = store.commit_attempts.get();
+    clock.set(110);
+
+    let caller = caller("A");
+    let (first, rest) = expired.split_at(MAX_CLEANUP_BATCH);
+    assert_eq!(service.cleanup_expired(&caller).unwrap().expired, first);
+    let pending = store.snapshot("A").unwrap();
+    let ids: Vec<_> = pending.records().iter().map(|record| record.id()).collect();
+    assert_eq!(ids, [live, rest[0]]);
+
+    assert_eq!(service.cleanup_expired(&caller).unwrap().expired, rest);
+    assert!(service.cleanup_expired(&caller).unwrap().expired.is_empty());
+    assert_eq!(store.commit_attempts.get(), attempts + 2);
+    let final_snapshot = store.snapshot("A").unwrap();
+    assert_eq!(final_snapshot.records().len(), 1);
+    assert_eq!(final_snapshot.records()[0].id(), live);
+}
+
+#[test]
 fn dismissed_record_retries_do_not_commit_emit_or_reactivate_actions() {
     let (mut service, shared, _, store, diagnostics) = make_service(StoreQuota::default());
     let action_id = ActionId::new("notes.open").unwrap();
@@ -1929,8 +2491,7 @@ fn dismissed_record_retries_do_not_commit_emit_or_reactivate_actions() {
     assert!(query_active(&mut service, "A").is_empty());
 }
 
-#[test]
-fn defer_at_expiry_never_becomes_visible_or_resolves_an_action() {
+fn assert_deferred_visibility(expires_at: u64, timeline: &[(u64, bool)]) {
     let (mut service, shared, clock, store, _) = make_service(StoreQuota::default());
     shared.0.borrow_mut().policy = Ok(PolicyDecision::DeferUntil(Timestamp(110)));
     let id = publish(
@@ -1941,26 +2502,54 @@ fn defer_at_expiry_never_becomes_visible_or_resolves_an_action() {
             public_text("title"),
             public_text("body"),
             Priority::Normal,
-            Some(Timestamp(110)),
+            Some(Timestamp(expires_at)),
             None,
             vec![action("notes.open")],
         ),
     );
-    for now in [109, 110, 111] {
+    let action_id = ActionId::new("notes.open").unwrap();
+    let mut expected_calls = 0;
+    for &(now, visible) in timeline {
         clock.set(now);
-        assert!(query_active(&mut service, "A").is_empty());
+        let active = query_active(&mut service, "A");
+        let view = service.ui_view(&caller("A"), id, &locale());
+        let resolution = service.activate_action(&caller("A"), id, &action_id);
+        if visible {
+            assert_eq!(active.len(), 1, "time {now}");
+            assert_eq!(active[0].id, id);
+            assert_eq!(view.unwrap().id, id);
+            assert_eq!(
+                resolution,
+                Ok(ActionResolution {
+                    notification_id: id,
+                    action_id: action_id.clone(),
+                    availability: ActionAvailability::Available,
+                })
+            );
+            expected_calls += 1;
+        } else {
+            assert!(active.is_empty(), "time {now}");
+            assert_eq!(view, Err(NotificationError::Expired));
+            assert_eq!(resolution, Err(NotificationError::Expired));
+        }
         assert_eq!(
-            service.ui_view(&caller("A"), id, &locale()),
-            Err(NotificationError::Expired)
-        );
-        assert_eq!(
-            service.activate_action(&caller("A"), id, &ActionId::new("notes.open").unwrap()),
-            Err(NotificationError::Expired)
+            shared.0.borrow().action_provider_calls,
+            expected_calls,
+            "time {now}"
         );
     }
-    assert_eq!(shared.0.borrow().action_provider_calls, 0);
     assert_eq!(store.snapshot("A").unwrap().records().len(), 1);
     assert_eq!(service.cleanup_expired(&caller("A")).unwrap().expired, [id]);
+}
+
+#[test]
+fn defer_at_expiry_never_becomes_visible_or_resolves_an_action() {
+    assert_deferred_visibility(110, &[(109, false), (110, false), (111, false)]);
+}
+
+#[test]
+fn deferred_notification_is_visible_and_actionable_only_from_release_until_expiry() {
+    assert_deferred_visibility(120, &[(109, false), (110, true), (119, true), (120, false)]);
 }
 
 #[test]
@@ -2004,28 +2593,7 @@ fn migrated_snapshots_enforce_group_quota() {
 
 fn assert_snapshot_group_quota(version: u16) {
     for groups in [1, 2] {
-        let (mut seed, _, _, seed_store, _) = make_service(StoreQuota::default());
-        for index in 0..groups {
-            publish(
-                &mut seed,
-                "A",
-                request(
-                    "app.notes",
-                    public_text("title"),
-                    public_text("body"),
-                    Priority::Normal,
-                    None,
-                    Some(GroupingKey::new(format!("group-{index}")).unwrap()),
-                    Vec::new(),
-                ),
-            );
-        }
-        let original = seed_store.snapshot("A").unwrap();
-        let snapshot = NotificationSnapshot::from_parts(
-            version,
-            original.generation(),
-            original.records().to_vec(),
-        );
+        let snapshot = snapshot_fixture(groups, SnapshotGrouping::Unique, version);
         let quota = StoreQuota {
             max_groups_per_profile: 1,
             ..StoreQuota::default()
@@ -2278,7 +2846,7 @@ fn rejected_snapshot_allocation_profile(
         MockAdapters(Shared::new()),
         MoveOnlySnapshotStore(Some(snapshot)),
         FakeClock::new(100),
-        SequenceIds(1000),
+        SequenceIds::increasing(1000),
         NullNotificationDiagnostics,
         quota,
         PolicyFailureMode::Reject,
@@ -2387,14 +2955,20 @@ fn restored_and_migrated_group_quota_counts_unique_keys_and_ignores_missing_keys
     }
 }
 
-fn grouped_allocation_fixture(grouping: SnapshotGrouping) -> NotificationSnapshot<String> {
-    snapshot_fixture(128, grouping, NOTIFICATION_STORE_SCHEMA_VERSION)
+fn grouped_allocation_fixtures() -> [NotificationSnapshot<String>; 2] {
+    use std::sync::LazyLock;
+
+    // Share only the immutable inputs. Each test owns its copies before tracking starts.
+    static FIXTURES: LazyLock<[NotificationSnapshot<String>; 2]> = LazyLock::new(|| {
+        [SnapshotGrouping::Unique, SnapshotGrouping::None]
+            .map(|grouping| snapshot_fixture(128, grouping, NOTIFICATION_STORE_SCHEMA_VERSION))
+    });
+    FIXTURES.clone()
 }
 
 #[test]
 fn item_quota_rejects_before_group_workspace_allocation() {
-    let grouped = grouped_allocation_fixture(SnapshotGrouping::Unique);
-    let without_groups = grouped_allocation_fixture(SnapshotGrouping::None);
+    let [grouped, without_groups] = grouped_allocation_fixtures();
     let quota = StoreQuota {
         max_notifications_per_profile: 127,
         max_groups_per_profile: 128,
@@ -2411,8 +2985,7 @@ fn item_quota_rejects_before_group_workspace_allocation() {
 
 #[test]
 fn profile_byte_quota_rejects_before_group_workspace_allocation() {
-    let grouped = grouped_allocation_fixture(SnapshotGrouping::Unique);
-    let without_groups = grouped_allocation_fixture(SnapshotGrouping::None);
+    let [grouped, without_groups] = grouped_allocation_fixtures();
     let byte_limit = without_groups.estimated_bytes() - 1;
     assert!(grouped.estimated_bytes() > byte_limit);
 

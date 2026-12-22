@@ -659,6 +659,7 @@ mod tests {
     struct Source {
         id: ArtifactId,
         reads: Rc<Cell<usize>>,
+        declared_len: u64,
         bytes: Vec<u8>,
     }
     impl ModelArtifactReader for Source {
@@ -669,7 +670,7 @@ mod tests {
             None
         }
         fn len(&self) -> u64 {
-            self.bytes.len() as u64
+            self.declared_len
         }
         fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, ArtifactReadError> {
             self.reads.set(self.reads.get() + 1);
@@ -695,7 +696,13 @@ mod tests {
         revoke: Option<AuthenticatedSnapshotStage>,
         epoch: Option<AuthenticatedSnapshotStage>,
     ) -> (Result<Snapshot, ReceiptError>, Rc<State>, Rc<Cell<usize>>) {
-        let bytes = vec![17; 100];
+        capture_bytes(vec![17; 100], revoke, epoch)
+    }
+    fn capture_bytes(
+        bytes: Vec<u8>,
+        revoke: Option<AuthenticatedSnapshotStage>,
+        epoch: Option<AuthenticatedSnapshotStage>,
+    ) -> (Result<Snapshot, ReceiptError>, Rc<State>, Rc<Cell<usize>>) {
         let mut manifest =
             ModelManifest::parse_json(include_bytes!("../tests/fixtures/granite-4.2-3b.json"))
                 .unwrap();
@@ -704,6 +711,14 @@ mod tests {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
+        capture_source(manifest, bytes, revoke, epoch)
+    }
+    fn capture_source(
+        manifest: ModelManifest,
+        bytes: Vec<u8>,
+        revoke: Option<AuthenticatedSnapshotStage>,
+        epoch: Option<AuthenticatedSnapshotStage>,
+    ) -> (Result<Snapshot, ReceiptError>, Rc<State>, Rc<Cell<usize>>) {
         let state = Rc::new(State {
             alive: Cell::new(true),
             epoch: Cell::new(1),
@@ -715,6 +730,7 @@ mod tests {
         let source = Source {
             id: ArtifactId::new("ibm.granite-4.2-3b").unwrap(),
             reads: reads.clone(),
+            declared_len: manifest.artifact.size_bytes.unwrap(),
             bytes,
         };
         let result = Snapshot::capture_verified(
@@ -725,7 +741,46 @@ mod tests {
             Cancel,
             &manifest,
         );
+        if let Ok(snapshot) = &result {
+            assert_eq!(snapshot.manifest(), &manifest);
+        }
         (result, state, reads)
+    }
+    #[test]
+    fn sealed_table_includes_a_partial_chunk_only_when_needed() {
+        for (length, chunks, table_bytes) in [
+            (SEALED_CHUNK_BYTES - 1, 1, 32),
+            (SEALED_CHUNK_BYTES, 1, 32),
+            (SEALED_CHUNK_BYTES + 1, 2, 64),
+        ] {
+            let mut bytes = vec![17; length];
+            bytes[length - 1] = 42;
+            let (snapshot, _, reads) = capture_bytes(bytes, None, None);
+            let mut snapshot = snapshot.unwrap();
+            let before = reads.get();
+            assert_eq!(snapshot.chunk_count(), chunks);
+            assert_eq!(snapshot.sealed_table_bytes(), table_bytes);
+            assert_eq!(reads.get(), before);
+            let mut tail = [0xcc; 3];
+            assert_eq!(snapshot.read_at((length - 2) as u64, &mut tail), Ok(2));
+            assert_eq!(tail, [17, 42, 0]);
+        }
+    }
+    #[test]
+    fn corrupt_partial_chunk_clears_the_entire_cross_chunk_read() {
+        let (snapshot, _, _) = capture_bytes(vec![17; SEALED_CHUNK_BYTES + 1], None, None);
+        let mut snapshot = snapshot.unwrap();
+        snapshot.source.bytes[SEALED_CHUNK_BYTES] ^= 1;
+        let mut tail = [0xcc; 3];
+        assert_eq!(
+            snapshot.read_at((SEALED_CHUNK_BYTES - 1) as u64, &mut tail),
+            Err(ArtifactReadError::Unavailable)
+        );
+        assert_eq!(tail, [0; 3]);
+        assert_eq!(
+            snapshot.validate_lease(),
+            Err(ReceiptError::Artifact(RuntimeError::IntegrityMismatch))
+        );
     }
     #[test]
     fn non_copy_session_and_same_authenticated_view_move_preserve_cache_and_lease() {
@@ -746,6 +801,34 @@ mod tests {
         assert!(moved.read_at(0, &mut out).is_err());
         assert_eq!(out, [0; 7]);
         assert_eq!(moved.validate_lease(), Err(ReceiptError::Stale));
+    }
+    #[test]
+    fn sealed_table_budget_rejects_oversized_sources_before_reading() {
+        // Each chunk needs one SHA-256 digest. An empty backing buffer stops
+        // the in-budget case at its first read without allocating a large file.
+        let max_bytes = (MAX_SEALED_TABLE_BYTES / 32) as u64 * SEALED_CHUNK_BYTES as u64;
+        let capture_length = |length| {
+            let mut manifest =
+                ModelManifest::parse_json(include_bytes!("../tests/fixtures/granite-4.2-3b.json"))
+                    .unwrap();
+            manifest.artifact.size_bytes = Some(length);
+            let (result, _, reads) = capture_source(manifest, Vec::new(), None, None);
+            (result.err(), reads.get())
+        };
+        assert_eq!(
+            capture_length(max_bytes),
+            (
+                Some(ReceiptError::Artifact(RuntimeError::ArtifactUnavailable)),
+                1
+            )
+        );
+        for length in [max_bytes + 1, u64::MAX] {
+            assert_eq!(
+                capture_length(length),
+                (Some(ReceiptError::Capacity), 0),
+                "declared length {length}"
+            );
+        }
     }
     #[test]
     fn every_capture_diagnostic_callback_revalidates_live_and_pinned_epoch() {

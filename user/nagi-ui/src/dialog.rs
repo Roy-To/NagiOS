@@ -84,4 +84,40 @@ mod tests {
         );
         assert_eq!(dismissible.handle_key_down(KeyCode::Escape), None);
     }
+
+    #[test]
+    fn enter_without_a_default_and_unrelated_keys_keep_the_dialog_open() {
+        let mut dialog = DialogModel::new(None, Some(ActionId(7)));
+        assert!(dialog.is_open());
+        assert_eq!(dialog.handle_key_down(KeyCode::Enter), None);
+        assert_eq!(dialog.handle_key_down(KeyCode::Tab), None);
+        assert!(dialog.is_open());
+        assert_eq!(
+            dialog.handle_key_down(KeyCode::Escape),
+            Some(DialogAction::Cancel(ActionId(7)))
+        );
+        assert!(!dialog.is_open());
+        assert_eq!(dialog.handle_key_down(KeyCode::Escape), None);
+    }
+
+    #[test]
+    fn closing_with_one_key_keeps_the_other_action_inert() {
+        let mut enter_first = DialogModel::new(Some(ActionId(3)), Some(ActionId(4)));
+        assert_eq!(
+            enter_first.handle_key_down(KeyCode::Enter),
+            Some(DialogAction::Default(ActionId(3)))
+        );
+        assert!(!enter_first.is_open());
+        assert_eq!(enter_first.handle_key_down(KeyCode::Escape), None);
+        assert!(!enter_first.is_open());
+
+        let mut escape_first = DialogModel::new(Some(ActionId(3)), Some(ActionId(4)));
+        assert_eq!(
+            escape_first.handle_key_down(KeyCode::Escape),
+            Some(DialogAction::Cancel(ActionId(4)))
+        );
+        assert!(!escape_first.is_open());
+        assert_eq!(escape_first.handle_key_down(KeyCode::Enter), None);
+        assert!(!escape_first.is_open());
+    }
 }

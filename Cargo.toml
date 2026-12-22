@@ -45,6 +45,7 @@ exclude = [
     "crates/nagi-calendar-input-adapter",
     "crates/nagi-identity-session",
     "crates/nagi-init-spawn-contract",
+    "crates/nagi-peer-authenticated-connection",
     "crates/nagi-system-principal-contract",
     "crates/nagi-system-service-launch",
     "crates/nagi-service-contract",

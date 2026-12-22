@@ -779,6 +779,56 @@ mod tests {
     }
 
     #[test]
+    fn checksummed_chunk_gap_blocks_reload_until_the_snapshot_is_repaired() {
+        let mut backend = MemoryBackend::default();
+        let mut index = open_index(backend.clone());
+        let id = ObjectId(1);
+        index
+            .replace_object(
+                id,
+                &[
+                    indexed(id, 0, 0, 4, vec![1.0, 0.0], SPACE_A),
+                    indexed(id, 1, 4, 8, vec![0.0, 1.0], SPACE_A),
+                ],
+            )
+            .unwrap();
+        let saved = backend.load_snapshot().unwrap().unwrap();
+        let query = Embedding::try_from_values_in_space(vec![0.0, 1.0], SPACE_A).unwrap();
+        let expected = index.search(&query, &[id], 1).unwrap();
+        assert_eq!(expected[0].start_byte, 4);
+
+        // Re-encode so the checksum is valid despite the missing byte between chunks.
+        let mut broken = index.state.clone();
+        broken.objects.get_mut(&id).unwrap()[1].start_byte = 5;
+        let bytes = encode_snapshot(&broken).unwrap();
+        backend.write_snapshot(&bytes).unwrap();
+        assert_eq!(
+            PersistentVectorIndex::open(backend.clone()).err(),
+            Some(PersistentVectorIndexError::CorruptSnapshot)
+        );
+        assert_eq!(
+            index.reload(),
+            Err(PersistentVectorIndexError::CorruptSnapshot)
+        );
+        assert!(index.requires_reload());
+        assert_eq!(index.search(&query, &[id], 1).unwrap(), expected);
+        assert_eq!(
+            index.remove_object(id),
+            Err(VectorIndexError::RecoveryRequired)
+        );
+        assert_eq!(backend.load_snapshot().unwrap(), Some(bytes));
+
+        backend.write_snapshot(&saved).unwrap();
+        index.reload().unwrap();
+        assert!(!index.requires_reload());
+        index.remove_object(id).unwrap();
+        assert!(open_index(backend)
+            .search(&query, &[id], 1)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn failed_snapshot_write_keeps_previous_in_memory_and_durable_state() {
         let backend = MemoryBackend::default();
         let mut index = open_index(backend.clone());
@@ -802,6 +852,67 @@ mod tests {
         backend.shared.lock().expect("lock").fail_write = false;
         let reopened = open_index(backend);
         assert_eq!(reopened.state.objects.len(), 1);
+    }
+
+    #[test]
+    fn replacing_the_last_object_switches_embedding_space_only_after_commit() {
+        let backend = MemoryBackend::default();
+        let mut index = open_index(backend.clone());
+        let id = ObjectId(1);
+        let peer = ObjectId(2);
+        let old = indexed(id, 0, 0, 4, vec![1.0, 0.0], SPACE_A);
+        let replacement = [
+            indexed(id, 0, 0, 3, vec![0.0, 1.0, 0.0], SPACE_B),
+            indexed(id, 1, 3, 8, vec![0.0, 0.0, 1.0], SPACE_B),
+        ];
+        index
+            .replace_object(id, core::slice::from_ref(&old))
+            .unwrap();
+        index
+            .replace_object(peer, &[indexed(peer, 0, 0, 2, vec![0.0, 1.0], SPACE_A)])
+            .unwrap();
+        assert_eq!(
+            index.replace_object(id, &replacement),
+            Err(VectorIndexError::EmbeddingSpaceMismatch)
+        );
+        index.remove_object(peer).unwrap();
+
+        let check_view = |view: &PersistentVectorIndex<MemoryBackend>,
+                          best: &IndexedChunk,
+                          other_space| {
+            assert_eq!(view.dimensions(), Some(best.embedding.dimensions()));
+            assert_eq!(
+                view.search(&best.embedding, &[id], 1).unwrap(),
+                [VectorMatch {
+                    object_id: id,
+                    chunk_ordinal: best.chunk.ordinal,
+                    start_byte: best.chunk.start_byte,
+                    end_byte: best.chunk.end_byte,
+                    similarity: 1.0,
+                }]
+            );
+            // Keep the dimensions identical so only the space ID can reject the query.
+            let incompatible =
+                Embedding::try_from_values_in_space(best.embedding.values().to_vec(), other_space)
+                    .unwrap();
+            assert_eq!(
+                view.search(&incompatible, &[id], 1),
+                Err(VectorIndexError::EmbeddingSpaceMismatch)
+            );
+        };
+        backend.shared.lock().unwrap().fail_write = true;
+        assert_eq!(
+            index.replace_object(id, &replacement),
+            Err(VectorIndexError::Unavailable)
+        );
+        assert!(!index.requires_reload());
+        check_view(&index, &old, SPACE_B);
+        check_view(&open_index(backend.clone()), &old, SPACE_B);
+
+        backend.shared.lock().unwrap().fail_write = false;
+        index.replace_object(id, &replacement).unwrap();
+        check_view(&index, &replacement[1], SPACE_A);
+        check_view(&open_index(backend), &replacement[1], SPACE_A);
     }
 
     #[test]
@@ -1029,11 +1140,17 @@ mod tests {
         for values in [vec![1.0, 0.0], vec![0.0, -1.0], vec![-1.0, -1.0]] {
             let query = Embedding::try_from_values_in_space(values, SPACE_A).unwrap();
             for permitted in &allowlists {
+                // The reference truncates only after sorting. Every smaller
+                // limit therefore selects a prefix of this same ranking.
+                let ranked =
+                    legacy_search(&index, &query, permitted, MAX_SEMANTIC_RESULTS).unwrap();
                 for limit in 1..=MAX_SEMANTIC_RESULTS {
                     let actual = index.search(&query, permitted, limit).unwrap();
                     assert_eq!(
-                        actual,
-                        legacy_search(&index, &query, permitted, limit).unwrap()
+                        actual.as_slice(),
+                        &ranked[..limit.min(ranked.len())],
+                        "limit={limit}, allowlist length={}",
+                        permitted.len()
                     );
                     assert!(
                         actual.capacity()
@@ -1069,6 +1186,50 @@ mod tests {
                 Err(VectorIndexError::InvalidLimit)
             );
         }
+    }
+
+    #[test]
+    fn full_index_retries_a_larger_replacement_after_another_object_shrinks() {
+        let mut index = ranking_fixture(MAX_INDEXED_CHUNKS / 4);
+        index.commit(index.state.clone()).unwrap();
+        let mut backend = index.backend.clone();
+        let snapshot = backend.load_snapshot().unwrap().unwrap();
+        let ids = [ObjectId(1), ObjectId(2)];
+        let query = Embedding::try_from_values_in_space(vec![1.0, 0.0], SPACE_A).unwrap();
+        let before = index.search(&query, &ids, 2).unwrap();
+        let chunks = |id, count: u16| {
+            (0..count)
+                .map(|ordinal| {
+                    let start = u32::from(ordinal);
+                    let values = if ordinal == 4 {
+                        vec![1.0, 0.0]
+                    } else {
+                        vec![0.0, 1.0]
+                    };
+                    indexed(id, ordinal, start, start + 1, values, SPACE_A)
+                })
+                .collect::<Vec<_>>()
+        };
+        let larger = chunks(ids[0], 5);
+        assert_eq!(
+            index.replace_object(ids[0], &larger),
+            Err(VectorIndexError::Capacity)
+        );
+        assert_eq!(index.search(&query, &ids, 2).unwrap(), before);
+        assert_eq!(backend.load_snapshot().unwrap(), Some(snapshot));
+
+        // Both objects started with four chunks. Free exactly one slot.
+        index.replace_object(ids[1], &chunks(ids[1], 3)).unwrap();
+        assert_eq!(index.state.chunk_count, MAX_INDEXED_CHUNKS - 1);
+        index.replace_object(ids[0], &larger).unwrap();
+        let reopened = open_index(backend);
+        assert_eq!(reopened.state.chunk_count, MAX_INDEXED_CHUNKS);
+        assert_eq!(reopened.state.objects[&ids[0]].len(), 5);
+        assert_eq!(reopened.state.objects[&ids[1]].len(), 3);
+        let hits = reopened.search(&query, &ids, 2).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].object_id, ids[0]);
+        assert_eq!(hits[0].chunk_ordinal, 4);
     }
 
     // Frozen 0328d68 search for same-input timing and result comparisons.

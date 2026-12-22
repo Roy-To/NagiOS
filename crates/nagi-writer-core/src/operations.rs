@@ -1,4 +1,4 @@
-use crate::model::{block_bytes, table_bytes, valid_revision};
+use crate::model::{block_bytes, table_bytes, valid_id, valid_revision};
 use crate::*;
 use std::ops::Range;
 
@@ -82,6 +82,30 @@ impl Operation {
                 | Self::SetSettings(_)
         )
     }
+
+    // A proposal can create its own targets or outlive a deleted target.
+    // Only the reserved values are invalid independently of the base revision.
+    pub(crate) fn validate_stored_ids(&self) -> Result<(), Error> {
+        match self {
+            Self::InsertSection { id, .. } => valid_id(*id),
+            Self::InsertBlock { section, block, .. } => {
+                valid_id(*section)?;
+                valid_id(block.id)
+            }
+            Self::ReplaceText { object, .. }
+            | Self::ReplaceTable { object, .. }
+            | Self::DeleteObject { object }
+            | Self::ApplyStyle { object, .. } => valid_id(*object),
+            Self::MoveObject {
+                object, section, ..
+            } => {
+                valid_id(*object)?;
+                section.map_or(Ok(()), valid_id)
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn payload_bytes(&self) -> usize {
         match self {
             Self::InsertSection { title, .. } => title.len(),
@@ -136,6 +160,10 @@ pub struct Revision {
 /// has no effects. Saving/reopening history is the injected provider's duty.
 pub struct Engine {
     revisions: Vec<Revision>,
+    // Indices of original table transactions in the append-only history.
+    // Entries at and after the cursor are available for redo.
+    table_edits: Vec<usize>,
+    table_cursor: usize,
     limits: Limits,
 }
 impl Engine {
@@ -149,6 +177,8 @@ impl Engine {
                 document,
                 changes: None,
             }],
+            table_edits: Vec::new(),
+            table_cursor: 0,
             limits,
         })
     }
@@ -163,6 +193,15 @@ impl Engine {
         expected: RevisionId,
         operations: &[Operation],
         provenance: &Provenance,
+    ) -> Result<Revision, Error> {
+        self.preview_inner(expected, operations, provenance, true)
+    }
+    fn preview_inner(
+        &self,
+        expected: RevisionId,
+        operations: &[Operation],
+        provenance: &Provenance,
+        record_changes: bool,
     ) -> Result<Revision, Error> {
         let current = self.document();
         if expected != current.revision {
@@ -191,23 +230,87 @@ impl Engine {
         validate_payload_budget(operations, self.limits)?;
         let next = RevisionId(expected.0.checked_add(1).ok_or(Error::LimitExceeded)?);
         valid_revision(next)?;
+        // Suggest owns a separate batch. Validate its shape before inspecting
+        // payloads so nested reviews never reach the trial or snapshot clone.
+        if let [Operation::Suggest { operations, .. }] = operations {
+            if operations.is_empty()
+                || operations.len() > self.limits.max_operations
+                || operations.iter().any(|o| !o.is_content())
+            {
+                return Err(Error::InvalidReview);
+            }
+            validate_payload_budget(operations, self.limits)?;
+        }
+
+        // A decision is always the only top-level operation. Resolve it on the
+        // immutable snapshot before copying the document. Accepted edits can
+        // borrow their original operations and provenance from that snapshot.
+        let (edits, source, decision) = match operations {
+            [op @ (Operation::Accept { change } | Operation::Reject { change })] => {
+                let (index, proposal) = self.pending_review(*change)?;
+                if matches!(op, Operation::Accept { .. }) {
+                    if proposal.base != current.revision {
+                        return Err(Error::Conflict {
+                            expected: proposal.base,
+                            actual: current.revision,
+                        });
+                    }
+                    (
+                        proposal.operations.as_slice(),
+                        &proposal.provenance,
+                        Some((index, ReviewStatus::Accepted, op)),
+                    )
+                } else {
+                    (
+                        &[][..],
+                        provenance,
+                        Some((index, ReviewStatus::Rejected, op)),
+                    )
+                }
+            }
+            _ => (operations, provenance, None),
+        };
         let mut document = current.clone();
-        let mut changes = vec![];
-        for op in operations {
+        document.revision = next;
+        let mut changes = record_changes.then(Vec::new);
+        let mut validated_bytes: Option<usize> = None;
+        for op in edits {
             apply(
                 &mut document,
                 op,
-                provenance,
+                source,
                 next,
                 self.limits,
-                &mut changes,
+                changes.as_mut(),
             )?;
-            document.validate(self.limits)?;
+            // After a full check, a successful ReplaceText can only change
+            // the UTF-8 byte count. Check the limit at every intermediate
+            // step, even if a later edit would shrink the document again.
+            validated_bytes = Some(match (validated_bytes, op) {
+                (Some(bytes), Operation::ReplaceText { range, text, .. }) => bytes
+                    .checked_sub(range.len())
+                    .and_then(|n| n.checked_add(text.len()))
+                    .filter(|&n| n <= self.limits.max_bytes)
+                    .ok_or(Error::LimitExceeded)?,
+                _ => document.validated_bytes(self.limits)?,
+            });
         }
-        document.revision = next;
+        if let Some((index, status, op)) = decision {
+            // Content edits cannot reorder proposals. Changing the status
+            // alone consumes no document budget and introduces no new IDs.
+            let proposal = &mut document.tracked_changes[index];
+            proposal.status = status;
+            if let Some(changes) = changes.as_mut() {
+                changes.push(Change {
+                    kind: ChangeKind::Review,
+                    object: Some(proposal.id),
+                    operation: op.clone(),
+                });
+            }
+        }
         Ok(Revision {
             document,
-            changes: Some(ChangeSet {
+            changes: changes.map(|changes| ChangeSet {
                 document: current.id,
                 from: expected,
                 to: next,
@@ -223,26 +326,129 @@ impl Engine {
         provenance: Provenance,
     ) -> Result<&ChangeSet, Error> {
         let revision = self.preview(expected, operations, &provenance)?;
+        if operations
+            .iter()
+            .all(|op| matches!(op, Operation::ReplaceTable { .. }))
+        {
+            self.table_edits.truncate(self.table_cursor);
+            self.table_edits.push(self.revisions.len());
+        } else {
+            self.table_edits.clear();
+        }
+        self.table_cursor = self.table_edits.len();
+        Ok(self.commit_revision(revision))
+    }
+
+    /// Reverse the last table-only transaction in this session as a new revision.
+    /// A committed non-table operation ends the undo window.
+    pub fn undo_table_edit(
+        &mut self,
+        expected: RevisionId,
+        provenance: Provenance,
+    ) -> Result<&ChangeSet, Error> {
+        self.replay_table_edit(expected, provenance, true)
+    }
+
+    /// Reapply an undone table transaction. A new edit discards pending redos.
+    pub fn redo_table_edit(
+        &mut self,
+        expected: RevisionId,
+        provenance: Provenance,
+    ) -> Result<&ChangeSet, Error> {
+        self.replay_table_edit(expected, provenance, false)
+    }
+
+    fn replay_table_edit(
+        &mut self,
+        expected: RevisionId,
+        provenance: Provenance,
+        undo: bool,
+    ) -> Result<&ChangeSet, Error> {
+        let actual = self.document().revision;
+        if expected != actual {
+            return Err(Error::Conflict { expected, actual });
+        }
+        let cursor = if undo {
+            self.table_cursor.checked_sub(1).ok_or(Error::Unavailable)?
+        } else {
+            self.table_cursor
+        };
+        let &index = self.table_edits.get(cursor).ok_or(Error::Unavailable)?;
+        let edit = self.revisions[index].changes.as_ref().expect("table edit");
+        let operations: Vec<_> = if undo {
+            // Restore each table once. Shrink before growing because preview
+            // checks the document byte limit after each operation in a batch.
+            let before = &self.revisions[index - 1].document;
+            let mut seen = std::collections::BTreeSet::new();
+            let mut shrinking = Vec::new();
+            let mut growing = Vec::new();
+            for change in edit.changes.iter().rev() {
+                let Operation::ReplaceTable {
+                    object,
+                    table: after,
+                } = &change.operation
+                else {
+                    return Err(Error::InvalidStructure);
+                };
+                if !seen.insert(*object) {
+                    continue;
+                }
+                let block = before.block(*object).ok_or(Error::MissingObject(*object))?;
+                let BlockKind::Table(table) = &block.kind else {
+                    return Err(Error::InvalidStructure);
+                };
+                let inverse = Operation::ReplaceTable {
+                    object: *object,
+                    table: table.clone(),
+                };
+                if table_bytes(table) <= table_bytes(after) {
+                    shrinking.push(inverse);
+                } else {
+                    growing.push(inverse);
+                }
+            }
+            shrinking.extend(growing);
+            shrinking
+        } else {
+            edit.changes
+                .iter()
+                .map(|change| change.operation.clone())
+                .collect()
+        };
+        let revision = self.preview(expected, &operations, &provenance)?;
+        self.table_cursor = if undo { cursor } else { cursor + 1 };
+        Ok(self.commit_revision(revision))
+    }
+
+    fn commit_revision(&mut self, revision: Revision) -> &ChangeSet {
         self.revisions.push(revision);
-        Ok(self
-            .revisions
+        self.revisions
             .last()
             .expect("committed revision")
             .changes
             .as_ref()
-            .expect("edit changes"))
+            .expect("edit changes")
     }
-    pub fn preview_suggestion(&self, change: ObjectId) -> Result<Document, Error> {
-        let t = self
+    fn pending_review(&self, change: ObjectId) -> Result<(usize, &TrackedChange), Error> {
+        let (index, t) = self
             .document()
             .tracked_changes
             .iter()
-            .find(|t| t.id == change)
+            .enumerate()
+            .find(|(_, t)| t.id == change)
             .ok_or(Error::MissingObject(change))?;
         if t.status != ReviewStatus::Pending {
             return Err(Error::InvalidReview);
         }
-        Ok(self.preview(t.base, &t.operations, &t.provenance)?.document)
+        Ok((index, t))
+    }
+    pub fn preview_suggestion(&self, change: ObjectId) -> Result<Document, Error> {
+        let (_, t) = self.pending_review(change)?;
+        // Only the candidate document escapes. Avoid cloning the full proposal
+        // into a second, immediately discarded change set.
+        Ok(self
+            .preview_inner(t.base, &t.operations, &t.provenance, false)?
+            .document)
     }
 }
 fn position(document: &Document, id: ObjectId) -> Result<(usize, usize), Error> {
@@ -259,6 +465,19 @@ fn position(document: &Document, id: ObjectId) -> Result<(usize, usize), Error> 
         })
         .ok_or(Error::MissingObject(id))
 }
+// The destination is the final index, including when moving forward.
+// Only move the affected span, not the whole suffix twice.
+fn move_within<T>(items: &mut [T], from: usize, to: usize) -> Result<(), Error> {
+    if to >= items.len() {
+        return Err(Error::InvalidIndex);
+    }
+    if from < to {
+        items[from..=to].rotate_left(1);
+    } else if from > to {
+        items[to..=from].rotate_right(1);
+    }
+    Ok(())
+}
 fn comment_mut(document: &mut Document, id: ObjectId) -> Result<&mut Comment, Error> {
     document
         .comments
@@ -272,9 +491,13 @@ fn apply(
     provenance: &Provenance,
     next: RevisionId,
     limits: Limits,
-    changes: &mut Vec<Change>,
+    changes: Option<&mut Vec<Change>>,
 ) -> Result<(), Error> {
-    if op.payload_bytes() > limits.max_bytes || changes.len() >= limits.max_operations {
+    if op.payload_bytes() > limits.max_bytes
+        || changes
+            .as_ref()
+            .is_some_and(|c| c.len() >= limits.max_operations)
+    {
         return Err(Error::LimitExceeded);
     }
     let (kind, object) = match op {
@@ -356,23 +579,21 @@ fn apply(
                 if section.is_some() {
                     return Err(Error::InvalidParent);
                 }
-                if *index >= document.sections.len() {
-                    return Err(Error::InvalidIndex);
-                }
-                let s = document.sections.remove(source);
-                document.sections.insert(*index, s);
+                move_within(&mut document.sections, source, *index)?;
             } else {
                 let (source, b) = position(document, *object)?;
                 let target = section
                     .and_then(|id| document.sections.iter().position(|s| s.id == id))
                     .ok_or(Error::InvalidParent)?;
-                let target_len =
-                    document.sections[target].blocks.len() - usize::from(source == target);
-                if *index > target_len {
-                    return Err(Error::InvalidIndex);
+                if source == target {
+                    move_within(&mut document.sections[source].blocks, b, *index)?;
+                } else {
+                    if *index > document.sections[target].blocks.len() {
+                        return Err(Error::InvalidIndex);
+                    }
+                    let block = document.sections[source].blocks.remove(b);
+                    document.sections[target].blocks.insert(*index, block);
                 }
-                let block = document.sections[source].blocks.remove(b);
-                document.sections[target].blocks.insert(*index, block);
             }
             (ChangeKind::Move, Some(*object))
         }
@@ -433,25 +654,10 @@ fn apply(
             (ChangeKind::Comment, Some(*comment))
         }
         Operation::Suggest { id, operations } => {
-            if operations.is_empty()
-                || operations.len() > limits.max_operations
-                || operations.iter().any(|o| !o.is_content())
-            {
-                return Err(Error::InvalidReview);
-            }
-            validate_payload_budget(operations, limits)?;
             let mut trial = document.clone();
             trial.issue(*id)?;
-            let mut trial_changes = vec![];
             for operation in operations {
-                apply(
-                    &mut trial,
-                    operation,
-                    provenance,
-                    next,
-                    limits,
-                    &mut trial_changes,
-                )?;
+                apply(&mut trial, operation, provenance, next, limits, None)?;
                 trial.validate(limits)?;
             }
             document.issue(*id)?;
@@ -464,39 +670,15 @@ fn apply(
             });
             (ChangeKind::Review, Some(*id))
         }
-        Operation::Accept { change } | Operation::Reject { change } => {
-            let index = document
-                .tracked_changes
-                .iter()
-                .position(|t| t.id == *change)
-                .ok_or(Error::MissingObject(*change))?;
-            let t = document.tracked_changes[index].clone();
-            if t.status != ReviewStatus::Pending {
-                return Err(Error::InvalidReview);
-            }
-            if matches!(op, Operation::Accept { .. }) {
-                if t.base != document.revision {
-                    return Err(Error::Conflict {
-                        expected: t.base,
-                        actual: document.revision,
-                    });
-                }
-                for operation in &t.operations {
-                    apply(document, operation, &t.provenance, next, limits, changes)?;
-                    document.validate(limits)?;
-                }
-                document.tracked_changes[index].status = ReviewStatus::Accepted;
-            } else {
-                document.tracked_changes[index].status = ReviewStatus::Rejected;
-            }
-            (ChangeKind::Review, Some(*change))
-        }
+        Operation::Accept { .. } | Operation::Reject { .. } => return Err(Error::InvalidReview),
     };
-    changes.push(Change {
-        kind,
-        object,
-        operation: op.clone(),
-    });
+    if let Some(changes) = changes {
+        changes.push(Change {
+            kind,
+            object,
+            operation: op.clone(),
+        });
+    }
     Ok(())
 }
 

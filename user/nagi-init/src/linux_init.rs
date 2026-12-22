@@ -9227,6 +9227,7 @@ fn app_receives_system_locale_argument(app_id: &nagi_model::AppId) -> bool {
     app_id == &nagi_model::AppId::from_identifier(b"org.nagi.files")
         || app_id == &nagi_model::AppId::from_identifier(b"org.nagi.notes")
         || app_id == &nagi_model::AppId::from_identifier(b"org.nagi.calendar")
+        || app_id == &nagi_model::AppId::from_identifier(b"org.nagi.settings")
 }
 
 /// Spawn a package through the existing Supervisor registry. The caller must
@@ -13020,11 +13021,12 @@ mod process_lifecycle_tests {
             42,
             exact_reap_signal.clone(),
         );
+        let prior_try_wait_calls = table.os.try_wait_calls.len();
         let wrong_owner = linux_x86_64_process::SealedC3ApplicationProcessIdentity::for_test(
             owner.process_id(),
             owner.process_generation().checked_add(1).unwrap(),
             *owner.launch_record(),
-            exact_reap_signal,
+            exact_reap_signal.clone(),
         );
         assert_eq!(
             table.reap_application_surface_for_release_with_pending_clear(
@@ -13034,6 +13036,24 @@ mod process_lifecycle_tests {
             ),
             Err(BackendError::Revoked)
         );
+        let wrong_record = linux_x86_64_process::SealedC3ApplicationProcessIdentity::for_test(
+            owner.process_id(),
+            owner.process_generation(),
+            99,
+            exact_reap_signal,
+        );
+        assert_eq!(
+            table.reap_application_surface_for_release_with_pending_clear(
+                &wrong_record,
+                |_, _| panic!("mismatched record must not be revoked"),
+                || panic!("mismatched record must not trigger display work"),
+            ),
+            Err(BackendError::Revoked)
+        );
+        assert!(table.os.terminated.is_empty());
+        assert_eq!(table.os.try_wait_calls.len(), prior_try_wait_calls);
+        assert!(table.quarantine.is_empty());
+        assert!(owner.exact_reap_receipt().is_none());
         let mut revocations = 0;
         let receipt = table
             .reap_application_surface_for_release(&owner, |pid, record| {
@@ -15193,12 +15213,16 @@ mod tests {
         let files = AppId::from_identifier(b"org.nagi.files");
         let calendar = AppId::from_identifier(b"org.nagi.calendar");
         let notes = AppId::from_identifier(b"org.nagi.notes");
+        let settings = AppId::from_identifier(b"org.nagi.settings");
+        let other_settings = AppId::from_identifier(b"com.nagi.settings");
         let identity = AppId::from_identifier(b"org.nagi.identity");
 
         assert!(app_receives_system_locale_argument(&files));
         assert!(app_receives_system_locale_argument(&calendar));
         assert!(app_receives_system_locale_argument(&notes));
+        assert!(app_receives_system_locale_argument(&settings));
         assert!(!app_receives_system_locale_argument(&identity));
+        assert!(!app_receives_system_locale_argument(&other_settings));
     }
 
     #[test]

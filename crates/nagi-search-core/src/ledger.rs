@@ -47,8 +47,8 @@ pub struct LedgerEntry {
     pub provider: AppId,
     pub revision: DocumentRevision,
     pub removed: bool,
-    /// Content fingerprint of the applied record, used only to distinguish an
-    /// idempotent replay from a conflicting payload at the same revision.
+    /// Content fingerprint of the applied record, used to check metadata
+    /// consistency and distinguish replays from same-revision conflicts.
     pub fingerprint: u64,
 }
 
@@ -207,7 +207,10 @@ const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash = FNV_OFFSET;
+    extend_fnv1a(FNV_OFFSET, bytes)
+}
+
+fn extend_fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
     for byte in bytes {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(FNV_PRIME);
@@ -218,50 +221,45 @@ pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
 /// Deterministic, length-prefixed content fingerprint of a record as it will
 /// be indexed. `tombstoned_at` is excluded because ingestion rejects it.
 pub(crate) fn record_fingerprint(record: &MetadataRecord) -> u64 {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&record.object_id.0.to_le_bytes());
-    buf.push(record.kind as u8);
-    put_str(&mut buf, &record.title);
-    put_opt_str(&mut buf, record.location.as_deref());
-    put_opt_u64(&mut buf, record.source_app.map(|id| id.0));
-    put_opt_u64(&mut buf, record.source_session.map(|id| id.0));
-    for time in [record.created_at, record.modified_at, record.observed_at] {
-        put_opt_u64(&mut buf, time.map(|value| value as u64));
+    let mut fingerprint = FNV_OFFSET;
+    let mut write = |bytes: &[u8]| fingerprint = extend_fnv1a(fingerprint, bytes);
+    write(&record.object_id.0.to_le_bytes());
+    write(&[record.kind as u8]);
+    hash_str(&mut write, &record.title);
+    if let Some(location) = record.location.as_deref() {
+        write(&[1]);
+        hash_str(&mut write, location);
+    } else {
+        write(&[0]);
     }
-    buf.extend_from_slice(&(record.tags.len() as u64).to_le_bytes());
+    for value in [
+        record.source_app.map(|id| id.0),
+        record.source_session.map(|id| id.0),
+        record.created_at.map(|time| time as u64),
+        record.modified_at.map(|time| time as u64),
+        record.observed_at.map(|time| time as u64),
+    ] {
+        if let Some(value) = value {
+            write(&[1]);
+            write(&value.to_le_bytes());
+        } else {
+            write(&[0]);
+        }
+    }
+    write(&(record.tags.len() as u64).to_le_bytes());
     for tag in &record.tags {
-        put_str(&mut buf, tag);
+        hash_str(&mut write, tag);
     }
-    buf.extend_from_slice(&(record.attributes.len() as u64).to_le_bytes());
+    write(&(record.attributes.len() as u64).to_le_bytes());
     for (key, value) in &record.attributes {
-        put_str(&mut buf, key);
-        put_str(&mut buf, value);
+        hash_str(&mut write, key);
+        hash_str(&mut write, value);
     }
-    buf.push(record.visibility as u8);
-    fnv1a(&buf)
+    write(&[record.visibility as u8]);
+    fingerprint
 }
 
-fn put_str(buf: &mut Vec<u8>, value: &str) {
-    buf.extend_from_slice(&(value.len() as u64).to_le_bytes());
-    buf.extend_from_slice(value.as_bytes());
-}
-
-fn put_opt_str(buf: &mut Vec<u8>, value: Option<&str>) {
-    match value {
-        Some(value) => {
-            buf.push(1);
-            put_str(buf, value);
-        }
-        None => buf.push(0),
-    }
-}
-
-fn put_opt_u64(buf: &mut Vec<u8>, value: Option<u64>) {
-    match value {
-        Some(value) => {
-            buf.push(1);
-            buf.extend_from_slice(&value.to_le_bytes());
-        }
-        None => buf.push(0),
-    }
+fn hash_str(write: &mut impl FnMut(&[u8]), value: &str) {
+    write(&(value.len() as u64).to_le_bytes());
+    write(value.as_bytes());
 }

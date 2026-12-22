@@ -1,0 +1,120 @@
+# Mozc OSS dictionary source inventory.
+# Only this manifest and the required notices are tracked in Nagi.
+repository = "https://github.com/google/mozc"
+tag = "2.29.5160.102"
+oss_version = "2.29.5160"
+revision = "f14a3f49cb56adb4386cb264133a01b32929dfb7"
+archive_url = "https://codeload.github.com/google/mozc/tar.gz/f14a3f49cb56adb4386cb264133a01b32929dfb7"
+archive_size = 38321945
+archive_sha256 = "e2e4e043a03b2ecbba115aa9c483cab9fd99bb02d7307203529fc8152d76b5ca"
+dictionary_root = "src/data/dictionary_oss"
+
+[[files]]
+path = "LICENSE"
+size = 5734
+sha256 = "44cdd923b91ea9199293abecc2762c70c87dbf1e581c027a94c416368d1a648c"
+
+[[files]]
+path = "src/data/dictionary_oss/BUILD.bazel"
+size = 4322
+sha256 = "801a6ea6db33a5e6000a77cb232bc9dc620d6a4240a7da250bcdbd99a5c343f6"
+
+[[files]]
+path = "src/data/dictionary_oss/README.txt"
+size = 5750
+sha256 = "6b1de66bc6fa30e0b45dc45b8c8f6c57bd78aff923c261a3efffac8eb86f7bac"
+
+[[files]]
+path = "src/data/dictionary_oss/collocation.txt"
+size = 353
+sha256 = "6255976a3b2b0c98fb15d9cac6cbb2cf1274dea288445df395d71a073b432eba"
+
+[[files]]
+path = "src/data/dictionary_oss/collocation_suppression.txt"
+size = 20
+sha256 = "678d1b9627d7ed39bc269b6379ccc924e2bea27e3270e62b010dababd77fb300"
+
+[[files]]
+path = "src/data/dictionary_oss/connection_single_column.txt"
+size = 36129091
+sha256 = "3fed212e632509ceb9a4df29f406933da03f42ea2b1138e426ac778188b09ff0"
+
+[[files]]
+path = "src/data/dictionary_oss/dictionary00.txt"
+size = 7181638
+sha256 = "87cd99f38fd2795f9dd1fdaddc903363992ac21f9a2ab49b0b159a2d7d77c4dc"
+
+[[files]]
+path = "src/data/dictionary_oss/dictionary01.txt"
+size = 6494999
+sha256 = "e96a5b6998180b4bcad15701b2aa48883c0d197dea331ee77fe8a1d91d3bc892"
+
+[[files]]
+path = "src/data/dictionary_oss/dictionary02.txt"
+size = 6774975
+sha256 = "0d9eaacb6424912458cc1acad11698af36bdd9a22fadae5d432f621174264bf5"
+
+[[files]]
+path = "src/data/dictionary_oss/dictionary03.txt"
+size = 7608198
+sha256 = "9ca715aa5faa77537ef6d8937d986bfa20ea999dad1ae26485c1ed8ef9ef5dc9"
+
+[[files]]
+path = "src/data/dictionary_oss/dictionary04.txt"
+size = 7474755
+sha256 = "10bc61b0fcadee087db85bb11bb86d4f8fb97813428da85540e20b314e402b0e"
+
+[[files]]
+path = "src/data/dictionary_oss/dictionary05.txt"
+size = 5553938
+sha256 = "dc9c44c11db1452dd7510a067eb8b3c73d01c90e138200a8822507a6ce65c75b"
+
+[[files]]
+path = "src/data/dictionary_oss/dictionary06.txt"
+size = 5543831
+sha256 = "d77f52dfc706e33ea2b75384c8ec86ff90b66e2bc5dd8f7f35fd41ccec3e4a60"
+
+[[files]]
+path = "src/data/dictionary_oss/dictionary07.txt"
+size = 5394412
+sha256 = "ba15c080e91d24b905be612cc7bfa28357bf2f83cdadb5f35c9003d1530aae73"
+
+[[files]]
+path = "src/data/dictionary_oss/dictionary08.txt"
+size = 5673218
+sha256 = "8f81295b84a62e7ae2be9a55a5cfe84b68878c0daadd11f9f5b3a7cba9725b13"
+
+[[files]]
+path = "src/data/dictionary_oss/dictionary09.txt"
+size = 7164308
+sha256 = "1a5bbc618bc7b7889485a8160db7d1aadf62546515a03095926e9d5b2a7fbcf7"
+
+[[files]]
+path = "src/data/dictionary_oss/evaluation.tsv"
+size = 30854
+sha256 = "77ac93d8ae91355b172dacf8b63c2e832022eb5f79e34246097de4efb756064e"
+
+[[files]]
+path = "src/data/dictionary_oss/id.def"
+size = 151374
+sha256 = "e19cf04ce6b9c4b5c326141fcfde927182784acaa2c9eaf852e9802e00eb2b73"
+
+[[files]]
+path = "src/data/dictionary_oss/reading_correction.tsv"
+size = 28879
+sha256 = "49198367a419b16aab4c55c1a40e1ef75c997c6d960ddefa45c5cf4fba856176"
+
+[[files]]
+path = "src/data/dictionary_oss/suffix.txt"
+size = 63658
+sha256 = "05e8f06a287d97f81d2abf238774912de59b86ac99205dba5482c5bf00bf8345"
+
+[[files]]
+path = "src/data/dictionary_oss/suggestion_filter.txt"
+size = 118
+sha256 = "2c8fccb65be739cadfa3524921584e84914c96b9977bd1d42834d79700eaa6b5"
+
+[[files]]
+path = "src/data/version/mozc_version_template.bzl"
+size = 2596
+sha256 = "83269014f4c56faa5a0de3108fab4af9de6d6006af92ffb742020288cc7892c8"

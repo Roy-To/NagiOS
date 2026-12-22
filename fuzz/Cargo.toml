@@ -1,0 +1,30 @@
+[package]
+name = "nagi-parser-regressions"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.10"
+nagi-history = { path = "../user/nagi-history" }
+nagi-sheets-core = { path = "../crates/nagi-sheets-core" }
+nagi-writer-core = { path = "../crates/nagi-writer-core" }
+
+[[bin]]
+name = "writer_markdown"
+path = "fuzz_targets/writer_markdown.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "sheets_formula"
+path = "fuzz_targets/sheets_formula.rs"
+test = false
+doc = false
+
+[workspace]
+members = ["."]
+resolver = "2"

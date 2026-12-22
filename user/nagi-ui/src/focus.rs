@@ -526,6 +526,46 @@ mod tests {
     }
 
     #[test]
+    fn navigation_invalidation_preserves_then_releases_selection() {
+        use crate::interaction::KeyCode;
+
+        let mut navigation = NavigationModel::new(
+            [true, true, true],
+            Some(0),
+            NavigationBehavior::ActivateSelection,
+        );
+
+        assert_eq!(
+            navigation.handle_key(KeyCode::Enter),
+            Some(NavigationAction::Selected(0))
+        );
+        assert_eq!(navigation.selected(), Some(0));
+        assert_eq!(
+            navigation.handle_key(KeyCode::ArrowDown),
+            Some(NavigationAction::Focused(1))
+        );
+
+        assert!(navigation.set_enabled(1, false));
+        assert_eq!(navigation.active(), None);
+        assert_eq!(navigation.selected(), Some(0));
+        assert_eq!(navigation.handle_key(KeyCode::Enter), None);
+        assert_eq!(navigation.selected(), Some(0));
+
+        assert!(navigation.set_enabled(0, false));
+        assert_eq!(navigation.selected(), None);
+
+        assert_eq!(
+            navigation.handle_key(KeyCode::ArrowDown),
+            Some(NavigationAction::Focused(2))
+        );
+        assert_eq!(
+            navigation.handle_key(KeyCode::Enter),
+            Some(NavigationAction::Selected(2))
+        );
+        assert_eq!(navigation.selected(), Some(2));
+    }
+
+    #[test]
     fn modal_focus_scope_contains_tab_traversal_and_restores_the_opener() {
         let mut scope = FocusScope::new(
             [
@@ -544,6 +584,34 @@ mod tests {
         assert_eq!(scope.close(), Some(99));
         assert_eq!(scope.focused(), None);
         assert_eq!(scope.close(), None);
+    }
+
+    #[test]
+    fn modal_focus_scope_handles_disabled_initial_and_all_disabled_targets() {
+        // A disabled initial focus falls back to the first enabled target.
+        let fallback = FocusScope::new(
+            [FocusTarget::new(30, false), FocusTarget::new(31, true)],
+            Some(9),
+            Some(30),
+        );
+        assert_eq!(fallback.focused(), Some(31));
+
+        // With every target disabled, Tab/Shift+Tab never select anything,
+        // outside IDs are rejected, and close returns the opener exactly once.
+        let mut empty = FocusScope::new(
+            [FocusTarget::new(40, false), FocusTarget::new(41, false)],
+            Some(8),
+            None,
+        );
+        assert_eq!(empty.focused(), None);
+        assert_eq!(empty.handle_tab(false), None);
+        assert_eq!(empty.handle_tab(true), None);
+        assert!(!empty.focus(41));
+        assert!(!empty.focus(99));
+        assert_eq!(empty.close(), Some(8));
+        assert_eq!(empty.close(), None);
+        assert_eq!(empty.handle_tab(false), None);
+        assert!(!empty.focus(40));
     }
 
     #[test]
@@ -606,5 +674,155 @@ mod tests {
         assert!(select.set_enabled(1, false));
         assert_eq!(select.selected(), None);
         assert!(!select.set_enabled(9, true));
+    }
+
+    #[test]
+    fn select_tab_dismissal_and_active_invalidation_preserve_confirmed_value() {
+        use crate::interaction::KeyCode;
+
+        let mut select = SelectModel::new([true, true, true], Some(0));
+        assert_eq!(select.selected(), Some(0));
+
+        assert_eq!(
+            select.handle_key(KeyCode::Enter),
+            Some(SelectAction::Opened(Some(0)))
+        );
+        assert_eq!(
+            select.handle_key(KeyCode::ArrowDown),
+            Some(SelectAction::Focused(1))
+        );
+        assert_eq!(
+            select.handle_key(KeyCode::Tab),
+            Some(SelectAction::Dismissed)
+        );
+        assert!(!select.is_open());
+        assert_eq!(select.selected(), Some(0));
+        assert_eq!(select.active(), Some(0));
+
+        assert_eq!(
+            select.handle_key(KeyCode::Enter),
+            Some(SelectAction::Opened(Some(0)))
+        );
+        assert_eq!(
+            select.handle_key(KeyCode::ArrowDown),
+            Some(SelectAction::Focused(1))
+        );
+        assert!(select.set_enabled(1, false));
+        assert_eq!(select.active(), Some(0));
+        assert_eq!(
+            select.handle_key(KeyCode::Tab),
+            Some(SelectAction::Dismissed)
+        );
+        assert!(!select.is_open());
+        assert_eq!(select.selected(), Some(0));
+        assert_eq!(select.active(), Some(0));
+    }
+
+    #[test]
+    fn select_choose_rejects_closed_disabled_and_out_of_range_then_commits() {
+        use crate::interaction::KeyCode;
+
+        let mut select = SelectModel::new([true, false, true], Some(0));
+        assert_eq!(select.selected(), Some(0));
+
+        // Closed: choose is rejected and the closed state is preserved.
+        assert_eq!(select.choose(2), None);
+        assert!(!select.is_open());
+        assert_eq!(select.selected(), Some(0));
+        assert_eq!(select.active(), Some(0));
+
+        assert_eq!(
+            select.handle_key(KeyCode::Enter),
+            Some(SelectAction::Opened(Some(0)))
+        );
+
+        // Disabled index is rejected without changing open/confirmed/active.
+        assert_eq!(select.choose(1), None);
+        assert!(select.is_open());
+        assert_eq!(select.selected(), Some(0));
+        assert_eq!(select.active(), Some(0));
+
+        // Out-of-range index is rejected without changing open/confirmed/active.
+        assert_eq!(select.choose(3), None);
+        assert!(select.is_open());
+        assert_eq!(select.selected(), Some(0));
+        assert_eq!(select.active(), Some(0));
+
+        // A valid index while open commits and closes.
+        assert_eq!(select.choose(2), Some(SelectAction::Selected(2)));
+        assert!(!select.is_open());
+        assert_eq!(select.selected(), Some(2));
+        assert_eq!(select.active(), Some(2));
+    }
+
+    #[test]
+    fn select_home_end_skip_disabled_edges_and_enter_confirms_active() {
+        use crate::interaction::KeyCode;
+
+        let mut select = SelectModel::new([false, true, true, false], Some(1));
+        assert_eq!(select.selected(), Some(1));
+
+        assert_eq!(
+            select.handle_key(KeyCode::Enter),
+            Some(SelectAction::Opened(Some(1)))
+        );
+
+        // Move to the last enabled edge first so Home must actually change the
+        // active option instead of trivially returning the current one.
+        assert_eq!(
+            select.handle_key(KeyCode::End),
+            Some(SelectAction::Focused(2))
+        );
+        assert_eq!(select.active(), Some(2));
+        assert_eq!(select.selected(), Some(1));
+
+        assert_eq!(
+            select.handle_key(KeyCode::Home),
+            Some(SelectAction::Focused(1))
+        );
+        assert_eq!(select.active(), Some(1));
+        assert_eq!(select.selected(), Some(1));
+
+        assert_eq!(
+            select.handle_key(KeyCode::End),
+            Some(SelectAction::Focused(2))
+        );
+        assert_eq!(select.active(), Some(2));
+        assert_eq!(select.selected(), Some(1));
+
+        assert_eq!(
+            select.handle_key(KeyCode::Enter),
+            Some(SelectAction::Selected(2))
+        );
+        assert!(!select.is_open());
+        assert_eq!(select.selected(), Some(2));
+        assert_eq!(select.active(), Some(2));
+    }
+
+    #[test]
+    fn focus_manager_disabling_focus_reaches_both_enabled_endpoints() {
+        let targets = [
+            FocusTarget::new(10, true),
+            FocusTarget::new(20, true),
+            FocusTarget::new(30, true),
+        ];
+
+        let mut forward = FocusManager::new(targets);
+        assert!(forward.focus(20));
+        assert!(forward.set_enabled(20, false));
+        assert_eq!(forward.focused(), None);
+        assert_eq!(forward.advance(FocusDirection::Forward), Some(10));
+
+        let mut backward = FocusManager::new(targets);
+        assert!(backward.focus(20));
+        assert!(backward.set_enabled(20, false));
+        assert_eq!(backward.focused(), None);
+        assert_eq!(backward.advance(FocusDirection::Backward), Some(30));
+
+        // Re-enabling the middle target restores the normal traversal order.
+        assert!(forward.set_enabled(20, true));
+        assert_eq!(forward.advance(FocusDirection::Forward), Some(20));
+        assert!(backward.set_enabled(20, true));
+        assert_eq!(backward.advance(FocusDirection::Backward), Some(20));
     }
 }

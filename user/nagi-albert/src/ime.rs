@@ -254,4 +254,109 @@ mod tests {
         assert_eq!(entry.text(), "日本語");
         assert!(!entry.is_composing());
     }
+
+    #[test]
+    fn rejected_preedit_update_preserves_state_and_accepts_a_valid_followup() {
+        let mut entry = TextEntry::new("https://").unwrap();
+        entry.select(0..8).unwrap();
+        entry.update_composition("に", 0..3).unwrap();
+
+        let error = entry.update_composition("日本語", 1..2).unwrap_err();
+        assert_eq!(error, TextEditError::InvalidSelection);
+
+        assert_eq!(entry.text(), "https://");
+        assert_eq!(entry.selection(), 0..8);
+        assert_eq!(
+            entry.composition(),
+            Some(&Composition {
+                text: "に".to_owned(),
+                selection: 0..3,
+            })
+        );
+
+        entry.update_composition("日本語", 0..9).unwrap();
+        assert_eq!(
+            entry.composition(),
+            Some(&Composition {
+                text: "日本語".to_owned(),
+                selection: 0..9,
+            })
+        );
+        assert!(entry.is_composing());
+    }
+
+    #[test]
+    fn normal_edits_are_rejected_during_composition_and_recover_after_cancel() {
+        let mut entry = TextEntry::new("nagi").unwrap();
+        entry.select(1..3).unwrap();
+        entry.update_composition("日本語", 0..9).unwrap();
+
+        assert_eq!(entry.insert("X"), Err(TextEditError::CompositionActive));
+        assert_eq!(
+            entry.delete_backward(),
+            Err(TextEditError::CompositionActive)
+        );
+        assert_eq!(entry.text(), "nagi");
+        assert_eq!(entry.selection(), 1..3);
+        assert_eq!(
+            entry.composition(),
+            Some(&Composition {
+                text: "日本語".to_owned(),
+                selection: 0..9,
+            })
+        );
+
+        entry.cancel_composition().unwrap();
+        entry.insert("OS").unwrap();
+        assert_eq!(entry.text(), "nOSi");
+        assert!(!entry.is_composing());
+    }
+
+    #[test]
+    fn utf8_ime_commit_at_capacity_preserves_surrounding_text_and_cursor() {
+        let prefix = "a".repeat(2000);
+        let suffix = "b".repeat(2093);
+        let mut entry = TextEntry::new(format!("{prefix}あ{suffix}")).unwrap();
+        assert_eq!(entry.text().len(), MAX_TEXT_BYTES);
+
+        entry.select(2000..2003).unwrap();
+        entry.update_composition("か", 0..3).unwrap();
+        assert!(entry.is_composing());
+
+        entry.commit_composition("か").unwrap();
+
+        let expected = format!("{prefix}か{suffix}");
+        assert_eq!(entry.text().len(), MAX_TEXT_BYTES);
+        assert_eq!(entry.text(), expected.as_str());
+        assert_eq!(entry.selection(), 2003..2003);
+        assert!(entry.text().is_char_boundary(entry.selection().start));
+        assert!(!entry.is_composing());
+    }
+
+    #[test]
+    fn split_byte_selection_is_rejected_during_composition_then_clears_preedit() {
+        let mut entry = TextEntry::new("nagi日本語").unwrap();
+        entry.select(0..13).unwrap();
+        entry.update_composition("か", 0..3).unwrap();
+        assert!(entry.is_composing());
+
+        let visible_before = entry.visible_text();
+        let text_before = entry.text().to_owned();
+        let selection_before = entry.selection();
+        let composition_before = entry.composition().cloned().unwrap();
+
+        // Byte 5 sits inside 日 (bytes 4..7), so this outer selection is not
+        // on a UTF-8 character boundary.
+        assert_eq!(entry.select(5..6), Err(TextEditError::InvalidSelection));
+
+        assert_eq!(entry.visible_text(), visible_before);
+        assert_eq!(entry.text(), text_before);
+        assert_eq!(entry.selection(), selection_before);
+        assert_eq!(entry.composition(), Some(&composition_before));
+
+        entry.select(0..4).unwrap();
+        assert_eq!(entry.text(), "nagi日本語");
+        assert_eq!(entry.selection(), 0..4);
+        assert!(!entry.is_composing());
+    }
 }

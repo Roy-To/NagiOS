@@ -20,6 +20,12 @@ fn object(id: u64) -> Object {
         target: None,
     }
 }
+fn shape(id: u64, name: &str, z_order: i32) -> Object {
+    let mut shape = object(id);
+    shape.content = Content::Shape(name.into());
+    shape.geometry.z_order = z_order;
+    shape
+}
 fn slide(id: u64, objects: Vec<Object>) -> Slide {
     Slide {
         id: ObjectId(id),
@@ -191,6 +197,39 @@ fn references_follow_identity_and_deletion_requires_atomic_repair() {
         Error::DuplicateId(ObjectId(20)),
     );
 }
+
+#[test]
+fn references_require_the_right_kind_and_allow_forward_targets() {
+    let mut p = populated();
+    for id in [1, 2, 3] {
+        let mut link = object(11);
+        link.target = Some(ObjectId(id));
+        unchanged(&mut p, &[Edit::SetObject(link)], Error::InvalidReference);
+    }
+    for id in [1, 2, 10, 11, 20, 21] {
+        unchanged(
+            &mut p,
+            &[Edit::SetLayout {
+                slide: ObjectId(20),
+                layout: ObjectId(id),
+            }],
+            Error::InvalidReference,
+        );
+    }
+
+    // Both targets are declared later in the presentation.
+    let limits = Limits::default();
+    for id in [20, 21] {
+        let mut link = object(11);
+        link.target = Some(ObjectId(id));
+        apply(&mut p, &[Edit::SetObject(link)]).unwrap();
+        let bytes = native::encode(&p, limits).unwrap();
+        let reopened = native::decode(&bytes, limits).unwrap();
+        assert_eq!(reopened.slides()[0].objects[0].target, Some(ObjectId(id)));
+        assert_eq!(reopened, p);
+    }
+}
+
 #[test]
 fn object_delete_and_add_are_transactional_and_ids_never_reused() {
     let mut p = populated();
@@ -315,6 +354,76 @@ fn valid_negative_geometry_is_logical_and_roundtrips() {
         p
     );
 }
+
+fn overlapping_shapes() -> Presentation {
+    // All shapes overlap. Stored order differs from both ID and z order.
+    let shapes = vec![
+        shape(14, "ellipse", 0),
+        shape(12, "triangle", i32::MAX),
+        shape(11, "rectangle", 0),
+        shape(13, "diamond", i32::MIN),
+    ];
+    let mut p = presentation();
+    apply(
+        &mut p,
+        &[Edit::AddSlide {
+            index: 0,
+            slide: slide(10, shapes),
+        }],
+    )
+    .unwrap();
+    p
+}
+
+#[test]
+fn native_roundtrip_preserves_overlapping_shape_z_order_and_ties() {
+    let p = overlapping_shapes();
+    let limits = Limits::default();
+    let bytes = native::encode(&p, limits).unwrap();
+    let reopened = native::decode(&bytes, limits).unwrap();
+    let objects = &reopened.slides()[0].objects;
+    assert_eq!(objects, &p.slides()[0].objects);
+    assert_eq!(native::encode(&reopened, limits).unwrap(), bytes);
+
+    // Stable sorting keeps 14 before 11 at the same z, even though 11 has a lower ID.
+    let mut stack: Vec<_> = objects.iter().collect();
+    stack.sort_by_key(|o| o.geometry.z_order);
+    assert_eq!(
+        stack.iter().map(|o| o.id.0).collect::<Vec<_>>(),
+        [13, 14, 11, 12]
+    );
+}
+
+#[test]
+fn duplicate_after_reopen_maps_new_ids_in_stored_shape_order() {
+    let limits = Limits::default();
+    let bytes = native::encode(&overlapping_shapes(), limits).unwrap();
+    let mut reopened = native::decode(&bytes, limits).unwrap();
+    apply(
+        &mut reopened,
+        &[
+            // Lower the triangle into the tie between the ellipse and rectangle.
+            Edit::SetObject(shape(12, "triangle", 0)),
+            Edit::DuplicateSlide {
+                slide: ObjectId(10),
+                index: 1,
+                id: ObjectId(20),
+                object_ids: vec![ObjectId(23), ObjectId(21), ObjectId(24), ObjectId(22)],
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        reopened.slides()[1].objects,
+        [
+            shape(23, "ellipse", 0),
+            shape(21, "triangle", 0),
+            shape(24, "rectangle", 0),
+            shape(22, "diamond", i32::MIN),
+        ]
+    );
+}
+
 #[test]
 fn malformed_ids_indices_and_duplicate_mapping_leave_state_unchanged() {
     let mut p = populated();
@@ -357,6 +466,60 @@ fn malformed_ids_indices_and_duplicate_mapping_leave_state_unchanged() {
         Error::DuplicateId(ObjectId(30)),
     );
 }
+
+#[test]
+fn layout_changes_survive_native_reopen_for_every_v1_kind() {
+    // IDs are independent of both declaration order and the native v1 tag.
+    let cases = [
+        (8, 1, LayoutKind::SectionHeader, "見出し"),
+        (7, 4, LayoutKind::Custom, "自由 / Custom"),
+        (4, 3, LayoutKind::Blank, "空白"),
+        (6, 2, LayoutKind::TitleOnly, "タイトル"),
+        (3, 0, LayoutKind::TitleContent, "Title + 内容"),
+    ];
+    let layouts = cases
+        .iter()
+        .map(|&(id, _, kind, name)| Layout {
+            id: ObjectId(id),
+            kind,
+            name: name.into(),
+        })
+        .collect();
+    let base = populated();
+    let limits = Limits::default();
+    let mut p = Presentation::new(base.id(), base.theme().clone(), layouts, limits).unwrap();
+    for (index, slide) in base.slides().iter().enumerate() {
+        apply(
+            &mut p,
+            &[Edit::AddSlide {
+                index,
+                slide: slide.clone(),
+            }],
+        )
+        .unwrap();
+    }
+
+    let mut expected = base.slides().to_vec();
+    for (id, tag, _, name) in cases {
+        apply(
+            &mut p,
+            &[Edit::SetLayout {
+                slide: ObjectId(20),
+                layout: ObjectId(id),
+            }],
+        )
+        .unwrap();
+        let bytes = native::encode(&p, limits).unwrap();
+        let record = [le(&[id]), vec![tag], wire_text(name)].concat();
+        find_unique(&bytes, &record);
+        let reopened = native::decode(&bytes, limits).unwrap();
+        assert_eq!(reopened, p);
+        expected[1].layout = ObjectId(id);
+        assert_eq!(reopened.slides(), expected);
+        p = reopened;
+    }
+}
+
 #[test]
 fn theme_layout_references_validate_atomically() {
     let mut p = populated();
@@ -378,6 +541,57 @@ fn theme_layout_references_validate_atomically() {
     o.theme_token = Some("missing".into());
     unchanged(&mut p, &[Edit::SetObject(o)], Error::InvalidTheme);
 }
+
+#[test]
+fn theme_token_counts_accept_exact_limits_and_reject_one_more() {
+    let mut p = populated();
+    let mut theme = p.theme().clone();
+    for i in 1..64 {
+        theme.fonts.insert(format!("font{i}"), "Noto Sans".into());
+    }
+    for i in 1..256 {
+        theme.colors.insert(format!("color{i}"), i);
+    }
+    assert_eq!((theme.fonts.len(), theme.colors.len()), (64, 256));
+    apply(&mut p, &[Edit::SetTheme(theme.clone())]).unwrap();
+    assert_eq!(p.theme(), &theme);
+    let limits = Limits::default();
+    let bytes = native::encode(&p, limits).unwrap();
+    assert_eq!(native::decode(&bytes, limits).unwrap(), p);
+
+    let mut extra_font = theme.clone();
+    extra_font.fonts.insert("extra".into(), "Noto Sans".into());
+    let mut extra_color = theme;
+    extra_color.colors.insert("extra".into(), 0);
+    for oversized in [extra_font, extra_color] {
+        assert_eq!(
+            Presentation::new(p.id(), oversized.clone(), p.layouts().to_vec(), limits),
+            Err(Error::InvalidTheme)
+        );
+        unchanged(
+            &mut p,
+            &[Edit::SetTitle("rollback".into()), Edit::SetTheme(oversized)],
+            Error::LimitExceeded,
+        );
+    }
+    for (count, first_key, value) in [
+        (64u32, "body", wire_text("Noto Sans")),
+        (256, "accent", 0u32.to_le_bytes().to_vec()),
+    ] {
+        let header = [count.to_le_bytes().to_vec(), wire_text(first_key)].concat();
+        let at = find_unique(&bytes, &header);
+        rejects_mutant(
+            &bytes,
+            |b| {
+                // Add a complete, correctly sorted entry so later fields stay aligned.
+                b[at..at + 4].copy_from_slice(&(count + 1).to_le_bytes());
+                b.splice(at + 4..at + 4, [wire_text("a"), value].concat());
+            },
+            Error::LimitExceeded,
+        );
+    }
+}
+
 #[test]
 fn count_byte_and_text_bounds_preserve_snapshot() {
     let mut p = populated();
@@ -539,6 +753,26 @@ fn hostile_native_lengths_and_invalid_utf8_rejected() {
         Err(Error::MalformedNative)
     );
 }
+
+#[test]
+fn native_order_check_follows_validation_but_duplicates_fail_during_parsing() {
+    let bytes = native::encode(&populated(), Limits::default()).unwrap();
+    let ids = find_unique(&bytes, &le(&[10, 11]));
+    for (pair, error) in [
+        ([11, 10], Error::InvalidRevision),
+        ([10, 10], Error::MalformedNative),
+    ] {
+        rejects_mutant(
+            &bytes,
+            |b| {
+                b[18..26].fill(0); // Invalid presentation revision.
+                b[ids..ids + 16].copy_from_slice(&le(&pair));
+            },
+            error,
+        );
+    }
+}
+
 #[test]
 fn invalid_native_revision_and_revision_overflow_are_rejected() {
     let bytes = native::encode(&populated(), Limits::default()).unwrap();
@@ -634,6 +868,73 @@ fn embedded_reference_roundtrips_and_missing_metadata_rejects() {
     );
 }
 
+fn byte_limits(max_bytes: usize) -> Limits {
+    Limits {
+        max_bytes,
+        max_text_bytes: 128,
+        ..Limits::default()
+    }
+}
+
+fn duplicate_slide_10_as(id: u64) -> Edit {
+    Edit::DuplicateSlide {
+        slide: ObjectId(10),
+        index: 2,
+        id: ObjectId(id),
+        object_ids: vec![ObjectId(id + 1)],
+    }
+}
+
+fn duplicate_delete_cycles(count: usize) -> Vec<Edit> {
+    (0..count as u64)
+        .flat_map(|i| {
+            let id = 30 + 2 * i;
+            [duplicate_slide_10_as(id), Edit::DeleteSlide(ObjectId(id))]
+        })
+        .collect()
+}
+
+#[test]
+fn slide_and_shape_additions_must_fit_before_same_batch_deletion() {
+    let base = populated();
+    for (add, delete) in [
+        (
+            Edit::AddSlide {
+                index: 2,
+                slide: slide(30, vec![shape(32, "ellipse", 0), shape(31, "triangle", 0)]),
+            },
+            Edit::DeleteSlide(ObjectId(30)),
+        ),
+        (
+            Edit::AddObject {
+                slide: ObjectId(10),
+                index: 0,
+                object: shape(12, "ellipse", 3),
+            },
+            Edit::DeleteObject(ObjectId(12)),
+        ),
+    ] {
+        let mut peak = base.clone();
+        apply(&mut peak, std::slice::from_ref(&add)).unwrap();
+        let exact = native::encode(&peak, Limits::default()).unwrap().len();
+
+        let batch = [add, delete];
+        let mut p = base.clone();
+        assert_eq!(
+            p.apply(p.revision(), &batch, byte_limits(exact - 1)),
+            Err(Error::LimitExceeded)
+        );
+        assert_eq!(p, base);
+        assert_eq!(
+            p.apply(p.revision(), &batch, byte_limits(exact)),
+            Ok(RevisionId(3))
+        );
+        assert_eq!(p.slides(), base.slides());
+        // The final state alone would pass even at the rejected limit.
+        native::encode(&p, byte_limits(exact - 1)).unwrap();
+    }
+}
+
 #[test]
 fn duplicate_cannot_exceed_intermediate_bytes_even_if_deleted_in_same_batch() {
     let mut p = populated();
@@ -641,39 +942,14 @@ fn duplicate_cannot_exceed_intermediate_bytes_even_if_deleted_in_same_batch() {
     let base_bytes = native::encode(&p, Limits::default()).unwrap().len();
     // The final state would fit exactly: only two 8-byte ID tombstones remain.
     // Its intermediate live duplicate must be rejected before copying content.
-    let limits = Limits {
-        max_bytes: base_bytes + 16,
-        max_text_bytes: 128,
-        ..Limits::default()
-    };
+    let limits = byte_limits(base_bytes + 16);
     assert_eq!(
-        p.apply(
-            p.revision(),
-            &[
-                Edit::DuplicateSlide {
-                    slide: ObjectId(10),
-                    index: 2,
-                    id: ObjectId(30),
-                    object_ids: vec![ObjectId(31)]
-                },
-                Edit::DeleteSlide(ObjectId(30)),
-            ],
-            limits
-        ),
+        p.apply(p.revision(), &duplicate_delete_cycles(1), limits),
         Err(Error::LimitExceeded)
     );
     assert_eq!(p, before);
     // Failed accounting must not consume supplied IDs.
-    apply(
-        &mut p,
-        &[Edit::DuplicateSlide {
-            slide: ObjectId(10),
-            index: 2,
-            id: ObjectId(30),
-            object_ids: vec![ObjectId(31)],
-        }],
-    )
-    .unwrap();
+    apply(&mut p, &[duplicate_slide_10_as(30)]).unwrap();
 }
 
 #[test]
@@ -681,38 +957,14 @@ fn repeated_duplicate_delete_charges_cumulative_copied_bytes() {
     let mut p = populated();
     let before = p.clone();
     let mut once = p.clone();
-    apply(
-        &mut once,
-        &[Edit::DuplicateSlide {
-            slide: ObjectId(10),
-            index: 2,
-            id: ObjectId(30),
-            object_ids: vec![ObjectId(31)],
-        }],
-    )
-    .unwrap();
+    apply(&mut once, &[duplicate_slide_10_as(30)]).unwrap();
     let once_bytes = native::encode(&once, Limits::default()).unwrap().len();
     // Every intermediate snapshot can fit, including the eight pairs of
     // tombstones. Repeated copying still exhausts the separate batch budget.
-    let limits = Limits {
-        max_bytes: once_bytes + 7 * 16,
-        max_text_bytes: 128,
-        ..Limits::default()
-    };
+    let limits = byte_limits(once_bytes + 7 * 16);
     assert!(limits.max_bytes < 2048);
-    let mut edits = vec![];
-    for i in 0..8 {
-        let id = 30 + 2 * i;
-        edits.push(Edit::DuplicateSlide {
-            slide: ObjectId(10),
-            index: 2,
-            id: ObjectId(id),
-            object_ids: vec![ObjectId(id + 1)],
-        });
-        edits.push(Edit::DeleteSlide(ObjectId(id)));
-    }
     assert_eq!(
-        p.apply(p.revision(), &edits, limits),
+        p.apply(p.revision(), &duplicate_delete_cycles(8), limits),
         Err(Error::LimitExceeded)
     );
     assert_eq!(p, before);
@@ -721,36 +973,19 @@ fn repeated_duplicate_delete_charges_cumulative_copied_bytes() {
 #[test]
 fn duplicate_accepts_exact_wire_budget_and_rejects_one_byte_less() {
     let p = populated();
-    let edit = Edit::DuplicateSlide {
-        slide: ObjectId(10),
-        index: 2,
-        id: ObjectId(30),
-        object_ids: vec![ObjectId(31)],
-    };
+    let edit = [duplicate_slide_10_as(30)];
     let mut expected = p.clone();
-    apply(&mut expected, std::slice::from_ref(&edit)).unwrap();
+    apply(&mut expected, &edit).unwrap();
     let exact = native::encode(&expected, Limits::default()).unwrap().len();
     let mut failed = p.clone();
-    let limits = Limits {
-        max_bytes: exact - 1,
-        max_text_bytes: 128,
-        ..Limits::default()
-    };
     assert_eq!(
-        failed.apply(failed.revision(), std::slice::from_ref(&edit), limits),
+        failed.apply(failed.revision(), &edit, byte_limits(exact - 1)),
         Err(Error::LimitExceeded)
     );
     assert_eq!(failed, p);
     let mut accepted = p;
     accepted
-        .apply(
-            accepted.revision(),
-            &[edit],
-            Limits {
-                max_bytes: exact,
-                ..limits
-            },
-        )
+        .apply(accepted.revision(), &edit, byte_limits(exact))
         .unwrap();
     assert_eq!(accepted, expected);
 }
@@ -807,24 +1042,6 @@ fn object_head(id: u64) -> Vec<u8> {
         le(&[id]),
         1000i64.to_le_bytes().to_vec(),
         2000i64.to_le_bytes().to_vec(),
-    ]
-    .concat()
-}
-fn fonts_wire() -> Vec<u8> {
-    [
-        wire_text("body"),
-        wire_text("Noto Sans"),
-        wire_text("head"),
-        wire_text("Noto Sans"),
-    ]
-    .concat()
-}
-fn colors_wire() -> Vec<u8> {
-    [
-        wire_text("accent"),
-        0x1234_56ffu32.to_le_bytes().to_vec(),
-        wire_text("border"),
-        0xabcd_ef80u32.to_le_bytes().to_vec(),
     ]
     .concat()
 }
@@ -905,67 +1122,45 @@ fn rich_native_save_load_save_is_byte_stable_and_reopened_state_edits_identicall
     );
 }
 
-#[test]
-fn native_rejects_noncanonical_issued_font_and_color_order() {
+// Mutate only the keys. Keep the values in place and the entry lengths unchanged.
+fn rejects_native_key_change(change: impl Fn(&mut [u8], &mut [u8])) {
+    let check = |bytes: &[u8], key1: &[u8], value1: &[u8], key2: &[u8], value2: &[u8]| {
+        assert_eq!(key1.len(), key2.len());
+        let at = find_unique(bytes, &[key1, value1, key2, value2].concat());
+        rejects_mutant(
+            bytes,
+            |b| {
+                let (first, second) = b[at..].split_at_mut(key1.len() + value1.len());
+                change(&mut first[..key1.len()], &mut second[..key2.len()]);
+            },
+            Error::MalformedNative,
+        );
+    };
+
     let plain = native::encode(&populated(), Limits::default()).unwrap();
-    rejects_mutant(
-        &plain,
-        |b| {
-            let at = find_unique(b, &le(&[10, 11]));
-            b[at..at + 16].copy_from_slice(&le(&[11, 10]));
-        },
-        Error::MalformedNative,
-    );
+    // Issued IDs are a set, so there are no values between the keys.
+    check(&plain, &le(&[10]), &[], &le(&[11]), &[]);
     let rich = native::encode(&rich(), Limits::default()).unwrap();
-    rejects_mutant(
+    let font = wire_text("Noto Sans");
+    check(&rich, &wire_text("body"), &font, &wire_text("head"), &font);
+    check(
         &rich,
-        |b| {
-            let at = find_unique(b, &fonts_wire());
-            b[at + 4..at + 8].copy_from_slice(b"head");
-            b[at + 25..at + 29].copy_from_slice(b"body");
-        },
-        Error::MalformedNative,
-    );
-    rejects_mutant(
-        &rich,
-        |b| {
-            let at = find_unique(b, &colors_wire());
-            b[at + 4..at + 10].copy_from_slice(b"border");
-            b[at + 18..at + 24].copy_from_slice(b"accent");
-        },
-        Error::MalformedNative,
+        &wire_text("accent"),
+        &0x1234_56ffu32.to_le_bytes(),
+        &wire_text("border"),
+        &0xabcd_ef80u32.to_le_bytes(),
     );
 }
 
 #[test]
+fn native_rejects_noncanonical_issued_font_and_color_order() {
+    rejects_native_key_change(|first, second| first.swap_with_slice(second));
+}
+
+#[test]
 fn native_rejects_duplicate_issued_font_and_color_entries() {
-    let plain = native::encode(&populated(), Limits::default()).unwrap();
     // Without the duplicate check, set dedup would surface InvalidReference.
-    rejects_mutant(
-        &plain,
-        |b| {
-            let at = find_unique(b, &le(&[10, 11]));
-            b[at + 8..at + 16].copy_from_slice(&le(&[10]));
-        },
-        Error::MalformedNative,
-    );
-    let rich = native::encode(&rich(), Limits::default()).unwrap();
-    rejects_mutant(
-        &rich,
-        |b| {
-            let at = find_unique(b, &fonts_wire());
-            b[at + 25..at + 29].copy_from_slice(b"body");
-        },
-        Error::MalformedNative,
-    );
-    rejects_mutant(
-        &rich,
-        |b| {
-            let at = find_unique(b, &colors_wire());
-            b[at + 18..at + 24].copy_from_slice(b"accent");
-        },
-        Error::MalformedNative,
-    );
+    rejects_native_key_change(|first, second| second.copy_from_slice(first));
 }
 
 #[test]
@@ -995,15 +1190,75 @@ fn native_rejects_unknown_enum_and_presence_tags() {
         Error::MalformedNative,
     );
     let rich = native::encode(&rich(), Limits::default()).unwrap();
-    rejects_mutant(
-        &rich,
-        |b| {
-            let source = [vec![1], le(&[1001, 5])].concat();
-            let at = find_unique(b, &source);
-            b[at + 17] = 6;
-        },
-        Error::MalformedNative,
-    );
+    let kind = source_header(&rich).end;
+    rejects_mutant(&rich, |b| b[kind] = 6, Error::MalformedNative);
+}
+
+// Resource ID, optional object ID (present), and baseline revision from reference().
+fn source_header(bytes: &[u8]) -> std::ops::Range<usize> {
+    let header = [le(&[11]), vec![1], le(&[1001, 5])].concat();
+    let start = find_unique(bytes, &header);
+    start..start + header.len()
+}
+
+#[test]
+fn native_source_kinds_use_the_v1_tags() {
+    let limits = Limits::default();
+    let bytes = native::encode(&rich(), limits).unwrap();
+    let at = source_header(&bytes).end;
+    assert_eq!(bytes[at], 0);
+    for (tag, kind) in [
+        (0, SourceKind::SheetsChart),
+        (1, SourceKind::SheetsTable),
+        (2, SourceKind::Writer),
+        (3, SourceKind::Notes),
+        (4, SourceKind::Albert),
+        (5, SourceKind::Other),
+    ] {
+        let mut input = bytes.clone();
+        input[at] = tag;
+        let reopened = native::decode(&input, limits).unwrap();
+        assert_eq!(
+            reopened.slides()[0].objects[0].source,
+            Some(SourceReference {
+                kind,
+                ..reference()
+            })
+        );
+        assert_eq!(native::encode(&reopened, limits).unwrap(), input);
+    }
+}
+
+#[test]
+fn native_source_rejects_invalid_metadata() {
+    let bytes = native::encode(&rich(), Limits::default()).unwrap();
+    let resource = source_header(&bytes).start;
+    let object = resource + 8 + 1;
+    let revision = object + 8;
+    for invalid in [0, u64::MAX] {
+        for (at, error) in [
+            (resource, Error::InvalidId),
+            (object, Error::InvalidId),
+            (revision, Error::InvalidRevision),
+        ] {
+            rejects_mutant(
+                &bytes,
+                |b| b[at..at + 8].copy_from_slice(&invalid.to_le_bytes()),
+                error,
+            );
+        }
+    }
+    let locator = find_unique(&bytes, &wire_text("sheet:売上!A1"));
+    for at in [object - 1, locator - 1] {
+        rejects_mutant(&bytes, |b| b[at] = 2, Error::MalformedNative);
+    }
+    // Replace ASCII so the strings remain valid UTF-8 but contain a NUL.
+    for at in [
+        find_unique(&bytes, b"Sales"),
+        find_unique(&bytes, b"sheet:"),
+    ] {
+        rejects_mutant(&bytes, |b| b[at] = 0, Error::InvalidText);
+    }
 }
 
 #[test]
@@ -1207,12 +1462,7 @@ fn duplicate_exhausting_id_budget_midway_leaks_no_ids_or_revision() {
 fn second_duplicate_over_capacity_rolls_back_first_duplicate() {
     let mut p = populated();
     let batch = [
-        Edit::DuplicateSlide {
-            slide: ObjectId(10),
-            index: 2,
-            id: ObjectId(30),
-            object_ids: vec![ObjectId(31)],
-        },
+        duplicate_slide_10_as(30),
         Edit::DuplicateSlide {
             slide: ObjectId(30),
             index: 3,
@@ -1223,20 +1473,15 @@ fn second_duplicate_over_capacity_rolls_back_first_duplicate() {
     let mut twice = p.clone();
     apply(&mut twice, &batch).unwrap();
     let twice_bytes = native::encode(&twice, Limits::default()).unwrap().len();
-    let bytes = |max_bytes| Limits {
-        max_bytes,
-        max_text_bytes: 128,
-        ..Limits::default()
-    };
     let before = p.clone();
     assert_eq!(
-        p.apply(p.revision(), &batch, bytes(twice_bytes - 1)),
+        p.apply(p.revision(), &batch, byte_limits(twice_bytes - 1)),
         Err(Error::LimitExceeded)
     );
     assert_eq!(p, before);
     let mut exact = p.clone();
     assert_eq!(
-        exact.apply(exact.revision(), &batch, bytes(twice_bytes)),
+        exact.apply(exact.revision(), &batch, byte_limits(twice_bytes)),
         Ok(RevisionId(3))
     );
     assert_eq!(exact, twice);
@@ -1295,21 +1540,39 @@ fn duplicate_over_slide_limit_after_earlier_add_rolls_back_both() {
     );
 }
 
-fn duplicate_delete_cycles(count: usize) -> Vec<Edit> {
-    (0..count as u64)
-        .flat_map(|i| {
-            let id = 30 + 2 * i;
-            [
-                Edit::DuplicateSlide {
-                    slide: ObjectId(10),
-                    index: 2,
-                    id: ObjectId(id),
-                    object_ids: vec![ObjectId(id + 1)],
-                },
-                Edit::DeleteSlide(ObjectId(id)),
-            ]
-        })
-        .collect()
+#[test]
+fn copy_budget_counts_edited_slide_and_explicit_text_to_the_byte() {
+    const COPIES: usize = 8;
+    let mut p = populated();
+    let before = p.clone();
+    let notes = "更新".repeat(12);
+    let mut batch = vec![Edit::SetNotes {
+        slide: ObjectId(10),
+        notes: notes.clone(),
+    }];
+    let mut edited = p.clone();
+    apply(&mut edited, &batch).unwrap();
+
+    // Deletion retains issued IDs, so the difference measures only the edited slide.
+    let edited_bytes = native::encode(&edited, Limits::default()).unwrap().len();
+    let mut without = edited.clone();
+    apply(&mut without, &[Edit::DeleteSlide(ObjectId(10))]).unwrap();
+    let slide_bytes = edited_bytes - native::encode(&without, Limits::default()).unwrap().len();
+    let exact = notes.len() + COPIES * slide_bytes;
+    // Even the largest intermediate snapshot fits one byte below this budget.
+    assert!(edited_bytes + COPIES * 16 + slide_bytes < exact);
+
+    batch.extend(duplicate_delete_cycles(COPIES));
+    assert_eq!(
+        p.apply(p.revision(), &batch, byte_limits(exact - 1)),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(p, before);
+    assert_eq!(
+        p.apply(p.revision(), &batch, byte_limits(exact)),
+        Ok(RevisionId(3))
+    );
+    assert_eq!(p.slides(), edited.slides());
 }
 
 #[test]
@@ -1317,7 +1580,7 @@ fn copy_budget_accepts_last_fitting_cycle_and_rejects_next_without_id_leak() {
     let base = populated();
     let base_bytes = native::encode(&base, Limits::default()).unwrap().len();
     let mut once = base.clone();
-    apply(&mut once, &duplicate_delete_cycles(1)[..1]).unwrap();
+    apply(&mut once, &[duplicate_slide_10_as(30)]).unwrap();
     // Copied slide size, excluding its two 8-byte issued-ID tombstones.
     let slide_bytes = native::encode(&once, Limits::default()).unwrap().len() - base_bytes - 16;
     // Smallest n whose cumulative copies exceed base + 16n + slide, which is
@@ -1331,11 +1594,7 @@ fn copy_budget_accepts_last_fitting_cycle_and_rejects_next_without_id_leak() {
         );
         n += 1;
     }
-    let limits = Limits {
-        max_bytes: base_bytes + 16 * n + slide_bytes,
-        max_text_bytes: 128,
-        ..Limits::default()
-    };
+    let limits = byte_limits(base_bytes + 16 * n + slide_bytes);
     let mut p = base.clone();
     assert_eq!(
         p.apply(p.revision(), &duplicate_delete_cycles(n), limits),

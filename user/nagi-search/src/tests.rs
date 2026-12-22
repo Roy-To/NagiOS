@@ -52,8 +52,8 @@ impl MemoryBackend {
         })))
     }
 
-    fn fail_writes(&self) {
-        self.0.lock().expect("memory state").fail_writes = true;
+    fn set_fail_writes(&self, fail: bool) {
+        self.0.lock().expect("memory state").fail_writes = fail;
     }
 }
 
@@ -115,7 +115,7 @@ struct FixedEmbeddingProvider;
 
 impl EmbeddingProvider for FixedEmbeddingProvider {
     fn embed(&self, _purpose: EmbeddingPurpose, _text: &str) -> Result<Embedding, SemanticError> {
-        Embedding::try_from_values(vec![1.0, 0.0])
+        Embedding::try_from_values_in_space(vec![1.0, 0.0], crate::EmbeddingSpaceId([1; 32]))
     }
 }
 
@@ -125,6 +125,7 @@ struct FixtureVectorIndex {
     dimensions: Option<usize>,
     permitted_seen: RefCell<Vec<ObjectId>>,
     ignore_allowlist: bool,
+    before_return: Option<alloc::boxed::Box<dyn Fn()>>,
 }
 
 impl VectorIndex for FixtureVectorIndex {
@@ -194,6 +195,9 @@ impl VectorIndex for FixtureVectorIndex {
         if !self.ignore_allowlist {
             matches.truncate(limit);
         }
+        if let Some(before_return) = &self.before_return {
+            before_return();
+        }
         Ok(matches)
     }
 }
@@ -232,6 +236,40 @@ fn host_test_path() -> PathBuf {
         "nagi-search-test-{}-{sequence}.snapshot",
         std::process::id()
     ))
+}
+
+#[test]
+fn metadata_location_limit_counts_utf8_bytes_and_preserves_the_last_valid_record() {
+    use crate::model::{ModelError, MAX_LOCATION_BYTES};
+
+    let backend = MemoryBackend::default();
+    let mut search = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    let mut record = public_record(1, "Document");
+    let mut location = "a".repeat(MAX_LOCATION_BYTES - '界'.len_utf8());
+    location.push('界');
+    assert_eq!(location.len(), MAX_LOCATION_BYTES);
+    record.location = Some(location);
+    assert_eq!(record.validate(), Ok(()));
+    search.upsert_record(record.clone()).unwrap();
+
+    let mut oversized = record.clone();
+    oversized.location.as_mut().unwrap().push('x');
+    assert_eq!(oversized.validate(), Err(ModelError::LocationTooLong));
+    assert_eq!(
+        search.upsert_record(oversized),
+        Err(MetadataStoreError::InvalidRecord(
+            ModelError::LocationTooLong
+        ))
+    );
+    assert_eq!(
+        search.get_object_ref(access(), record.object_id),
+        Some(&record)
+    );
+    let reopened = SearchService::open(backend, FixtureVisibility::default()).unwrap();
+    assert_eq!(
+        reopened.get_object(access(), record.object_id),
+        Some(record)
+    );
 }
 
 #[test]
@@ -284,6 +322,30 @@ fn existing_stable_object_id_survives_rename_and_file_store_restart() {
         .expect("search old title");
     assert!(old_name.objects.is_empty());
     std::fs::remove_file(&path).expect("remove test snapshot");
+}
+
+#[test]
+fn host_failed_rename_cleans_up_and_retries_the_configured_path() {
+    let directory = host_test_path();
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("index.snapshot");
+    let mut backend = HostFileBackend::new(&path);
+    assert_eq!(backend.path(), path);
+
+    // A directory at the destination lets the temporary write finish but blocks rename.
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(backend.write_snapshot(b"rejected"), Err(BackendError::Io));
+    assert!(path.is_dir());
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+    assert_eq!(backend.path(), path);
+
+    std::fs::remove_dir(&path).unwrap();
+    assert_eq!(backend.load_snapshot(), Ok(None));
+    backend.write_snapshot(b"retry").unwrap();
+    let mut reopened = HostFileBackend::new(&path);
+    assert_eq!(reopened.load_snapshot(), Ok(Some(b"retry".to_vec())));
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(directory).unwrap();
 }
 
 #[test]
@@ -356,6 +418,55 @@ fn host_restart_persists_relations_workspace_membership_and_metadata_fields() {
 }
 
 #[test]
+fn workspace_reload_requires_strictly_ordered_members_before_resuming_writes() {
+    let mut backend = MemoryBackend::default();
+    let mut service = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    let saved = public_workspace(5, "confirmed");
+    let id = saved.workspace_id;
+    service.upsert_workspace(saved.clone()).unwrap();
+
+    let session = |n| WorkspaceSession {
+        app_id: AppId(7),
+        session_id: AppSessionId(n),
+    };
+    let ordered = [1, 2, 3];
+    let snapshot = |objects: [u64; 3], sessions: [u64; 3]| {
+        let mut state = StoreState::default();
+        for n in ordered {
+            state.records.insert(ObjectId(n), public_record(n, "file"));
+        }
+        let mut workspace = public_workspace(5, "updated");
+        workspace.objects = objects.map(ObjectId).to_vec();
+        workspace.sessions = sessions.map(session).to_vec();
+        state.workspaces.insert(id, workspace);
+        codec::encode(&state).unwrap()
+    };
+
+    // Keep the checksum valid and the first pair ordered in every case.
+    for bad in [[1, 2, 2], [1, 3, 2]] {
+        for (objects, sessions) in [(bad, ordered), (ordered, bad)] {
+            backend
+                .write_snapshot(&snapshot(objects, sessions))
+                .unwrap();
+            assert_eq!(service.reload(), Err(MetadataStoreError::CorruptSnapshot));
+            assert_eq!(service.get_workspace(access(), id).as_ref(), Some(&saved));
+            assert_eq!(
+                service.link_session(id, session(2)),
+                Err(MetadataStoreError::Backend(BackendError::RecoveryRequired))
+            );
+        }
+    }
+
+    backend.write_snapshot(&snapshot(ordered, ordered)).unwrap();
+    service.reload().unwrap();
+    let restored = service.get_workspace(access(), id).unwrap();
+    assert_eq!(restored.objects, ordered.map(ObjectId));
+    assert_eq!(restored.sessions, ordered.map(session));
+    assert_eq!(service.link_session(id, session(2)), Ok(false));
+    assert_eq!(service.remove_workspace_object(id, ObjectId(2)), Ok(true));
+}
+
+#[test]
 fn snapshot_version_checksum_truncation_and_unknown_version_fail_closed() {
     let mut state = StoreState::default();
     state
@@ -416,13 +527,69 @@ fn snapshot_version_checksum_truncation_and_unknown_version_fail_closed() {
 #[test]
 fn failed_snapshot_write_does_not_publish_in_memory_mutation() {
     let backend = MemoryBackend::default();
-    backend.fail_writes();
+    backend.set_fail_writes(true);
     let mut service = SearchService::open(backend, FixtureVisibility::default()).expect("open");
     assert_eq!(
         service.upsert_record(public_record(5, "not committed")),
         Err(MetadataStoreError::Backend(BackendError::Io))
     );
     assert_eq!(service.get_object(access(), ObjectId(5)), None);
+}
+
+#[test]
+fn failed_delete_preserves_links_and_membership_until_a_durable_retry() {
+    let mut backend = MemoryBackend::default();
+    let mut service = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    let record = public_record(1, "member");
+    let id = record.object_id;
+    let other = ObjectId(2);
+    service.upsert_record(record.clone()).unwrap();
+    service
+        .upsert_record(public_record(other.0, "peer"))
+        .unwrap();
+    service
+        .add_relation(Relation {
+            source: id,
+            target: other,
+            kind: RelationKind::References,
+            provenance: RelationProvenance::Application,
+        })
+        .unwrap();
+    let mut group = public_workspace(3, "group");
+    group.objects = vec![id, other];
+    service.upsert_workspace(group.clone()).unwrap();
+    let saved = backend.load_snapshot().unwrap();
+
+    backend.set_fail_writes(true);
+    assert_eq!(
+        service.remove_record(id, 100),
+        Err(MetadataStoreError::Backend(BackendError::Io))
+    );
+    assert!(!service.requires_reload());
+    assert_eq!(backend.load_snapshot().unwrap(), saved);
+    assert_eq!(service.get_object(access(), id), Some(record));
+    assert_eq!(
+        service.get_workspace(access(), group.workspace_id).as_ref(),
+        Some(&group)
+    );
+    assert_eq!(
+        service.related_objects(access(), id, RelationDirection::Outgoing, 1, 10),
+        Ok(vec![other])
+    );
+
+    backend.set_fail_writes(false);
+    assert_eq!(service.remove_record(id, 200), Ok(true));
+    let persisted = codec::decode(&backend.load_snapshot().unwrap().unwrap()).unwrap();
+    assert_eq!(persisted.records[&id].tombstoned_at, Some(200));
+    assert!(persisted.relations.is_empty());
+    assert_eq!(persisted.workspaces[&group.workspace_id].objects, [other]);
+    let reopened = SearchService::open(backend, FixtureVisibility::default()).unwrap();
+    assert_eq!(reopened.get_object(access(), id), None);
+    group.objects = vec![other];
+    assert_eq!(
+        reopened.get_workspace(access(), group.workspace_id),
+        Some(group)
+    );
 }
 
 #[test]
@@ -493,6 +660,57 @@ fn relations_are_unique_queryable_removable_and_tombstone_cleaned() {
         service.related_objects(access(), ObjectId(2), RelationDirection::Either, 1, 10),
         Ok(Vec::new()),
         "reviving metadata does not silently restore deleted relations"
+    );
+}
+
+#[test]
+fn workspace_limits_apply_before_deduplication_and_preserve_saved_membership() {
+    use crate::model::{ModelError, MAX_WORKSPACE_OBJECTS, MAX_WORKSPACE_SESSIONS};
+
+    let backend = MemoryBackend::default();
+    let mut search = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    search.upsert_record(public_record(1, "Member")).unwrap();
+    let session = WorkspaceSession {
+        app_id: AppId(7),
+        session_id: AppSessionId(70),
+    };
+    let mut saved = public_workspace(5, "Work");
+    saved.sessions.push(session);
+    saved.objects.push(ObjectId(1));
+
+    // Repeated IDs distinguish the input limits from the stored membership count.
+    let mut at_limit = saved.clone();
+    at_limit.sessions.resize(MAX_WORKSPACE_SESSIONS, session);
+    at_limit.objects.resize(MAX_WORKSPACE_OBJECTS, ObjectId(1));
+    assert_eq!(at_limit.validate(), Ok(()));
+    search.upsert_workspace(at_limit).unwrap();
+    assert_eq!(
+        search.get_workspace(access(), saved.workspace_id).as_ref(),
+        Some(&saved)
+    );
+
+    let mut too_many_sessions = public_workspace(5, "Rejected sessions");
+    too_many_sessions.sessions = vec![session; MAX_WORKSPACE_SESSIONS + 1];
+    let mut too_many_objects = public_workspace(5, "Rejected objects");
+    too_many_objects.objects = vec![ObjectId(1); MAX_WORKSPACE_OBJECTS + 1];
+    for (update, error) in [
+        (too_many_sessions, ModelError::TooManySessions),
+        (too_many_objects, ModelError::TooManyWorkspaceObjects),
+    ] {
+        assert_eq!(update.validate(), Err(error));
+        assert_eq!(
+            search.upsert_workspace(update),
+            Err(MetadataStoreError::InvalidRecord(error))
+        );
+        assert_eq!(
+            search.get_workspace(access(), saved.workspace_id).as_ref(),
+            Some(&saved)
+        );
+    }
+    let reopened = SearchService::open(backend, FixtureVisibility::default()).unwrap();
+    assert_eq!(
+        reopened.get_workspace(access(), saved.workspace_id),
+        Some(saved)
     );
 }
 
@@ -741,6 +959,39 @@ fn metadata_filters_are_conjunctive_and_report_the_reason() {
 }
 
 #[test]
+fn signed_timestamp_extremes_remain_distinct_from_missing_after_reopen() {
+    let backend = MemoryBackend::default();
+    let mut service = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    for (id, time) in [
+        (1, None),
+        (2, Some(i64::MIN)),
+        (3, Some(i64::MAX)),
+        (4, Some(0)),
+    ] {
+        let mut record = public_record(id, "timestamp");
+        record.modified_at = time;
+        service.upsert_record(record).unwrap();
+    }
+    drop(service);
+    let service = SearchService::open(backend, FixtureVisibility::default()).unwrap();
+    let mut query = SearchQuery {
+        sort: SearchSort::ModifiedNewest,
+        ..SearchQuery::default()
+    };
+    assert_eq!(
+        result_ids(&service.search(access(), &query).unwrap()),
+        [ObjectId(3), ObjectId(4), ObjectId(2), ObjectId(1)]
+    );
+    for (time, id) in [(i64::MIN, 2), (0, 4), (i64::MAX, 3)] {
+        query.modified = Some(SearchTimeRange::new(Some(time), Some(time)));
+        assert_eq!(
+            result_ids(&service.search(access(), &query).unwrap()),
+            [ObjectId(id)]
+        );
+    }
+}
+
+#[test]
 fn time_ranges_are_inclusive_and_missing_times_do_not_match() {
     let mut service = service();
     let mut boundary = public_record(1, "created boundary");
@@ -887,6 +1138,55 @@ fn workspace_title_search_grouping_and_modified_order_are_deterministic() {
 }
 
 #[test]
+fn title_sort_projects_visible_limited_results_into_workspace_groups() {
+    let mut service = service();
+    for (id, title) in [(1, "zulu"), (2, "bravo"), (3, "BRAVO"), (4, "alpha")] {
+        service.upsert_record(public_record(id, title)).unwrap();
+    }
+    let mut hidden = public_record(5, "aardvark");
+    hidden.visibility = VisibilityScope::Private;
+    service.upsert_record(hidden).unwrap();
+
+    let mut all = public_workspace(20, "archive");
+    all.objects = (1..=5).map(ObjectId).collect();
+    service.upsert_workspace(all).unwrap();
+    let mut subset = public_workspace(30, "ARCHIVE");
+    subset.objects = vec![ObjectId(1), ObjectId(2), ObjectId(4), ObjectId(5)];
+    service.upsert_workspace(subset).unwrap();
+    let mut excluded = public_workspace(10, "Zulu");
+    excluded.objects = vec![ObjectId(1), ObjectId(5)];
+    service.upsert_workspace(excluded).unwrap();
+
+    let response = service
+        .search(
+            access(),
+            &SearchQuery {
+                sort: SearchSort::TitleAscending,
+                limit: 3,
+                ..SearchQuery::default()
+            },
+        )
+        .unwrap();
+    // The private entry must not consume a slot. Equal folded titles use ID order.
+    let expected = [ObjectId(4), ObjectId(2), ObjectId(3)];
+    assert_eq!(result_ids(&response), expected);
+    assert_eq!(
+        response
+            .workspaces
+            .iter()
+            .map(|hit| hit.workspace_id)
+            .collect::<Vec<_>>(),
+        [WorkspaceId(20), WorkspaceId(30), WorkspaceId(10)]
+    );
+    // Workspace 10 matches as a title, but neither of its members made the cut.
+    assert_eq!(response.workspace_groups.len(), 2);
+    assert_eq!(response.workspace_groups[0].workspace_id, WorkspaceId(20));
+    assert_eq!(response.workspace_groups[0].object_ids, expected);
+    assert_eq!(response.workspace_groups[1].workspace_id, WorkspaceId(30));
+    assert_eq!(response.workspace_groups[1].object_ids, expected[..2]);
+}
+
+#[test]
 fn denied_metadata_ids_counts_groups_rationales_and_relations_are_hidden() {
     let backend = MemoryBackend::default();
     let mut writer = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
@@ -998,6 +1298,53 @@ fn denied_metadata_ids_counts_groups_rationales_and_relations_are_hidden() {
 }
 
 #[test]
+fn relation_traversal_never_uses_a_hidden_object_as_a_bridge() {
+    let mut service = service();
+    for id in 1..=5 {
+        let mut record = public_record(id, &format!("object {id}"));
+        if id == 2 {
+            record.source_app = Some(AppId(7));
+            record.visibility = VisibilityScope::SourceApplication;
+        }
+        service.upsert_record(record).unwrap();
+    }
+    // Both leaves are public. Only the source app can follow 1 -> 2 -> 4.
+    for (source, target) in [(1, 2), (2, 4), (1, 3), (3, 5)] {
+        service
+            .add_relation(Relation {
+                source: ObjectId(source),
+                target: ObjectId(target),
+                kind: RelationKind::References,
+                provenance: RelationProvenance::Application,
+            })
+            .unwrap();
+    }
+    let traverse = |caller, start, limit| {
+        service
+            .related_objects(
+                caller,
+                ObjectId(start),
+                RelationDirection::Outgoing,
+                2,
+                limit,
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        traverse(access(), 1, 4),
+        [ObjectId(2), ObjectId(3), ObjectId(4), ObjectId(5)]
+    );
+    let anonymous = AccessContext::anonymous();
+    assert!(service.get_object(anonymous, ObjectId(4)).is_some());
+    assert!(traverse(anonymous, 2, 4).is_empty());
+    assert_eq!(traverse(anonymous, 1, 4), [ObjectId(3), ObjectId(5)]);
+
+    // A hidden first neighbor must not consume the only result slot.
+    assert_eq!(traverse(access(), 1, 1), [ObjectId(2)]);
+    assert_eq!(traverse(anonymous, 1, 1), [ObjectId(3)]);
+}
+
+#[test]
 fn ai_relation_provenance_survives_storage_and_match_rationale() {
     let mut service = service();
     service.upsert_record(public_record(1, "origin")).unwrap();
@@ -1028,6 +1375,71 @@ fn ai_relation_provenance_survives_storage_and_match_rationale() {
             kind: RelationKind::RelatedTo,
             provenance: RelationProvenance::AiSuggestion,
         }));
+}
+
+#[test]
+fn relation_search_keeps_only_the_requested_direction_and_its_provenance() {
+    let mut service = service();
+    for id in 1..=3 {
+        service.upsert_record(public_record(id, "object")).unwrap();
+    }
+    let mut link = |source, target, kind, provenance| {
+        service
+            .add_relation(Relation {
+                source: ObjectId(source),
+                target: ObjectId(target),
+                kind,
+                provenance,
+            })
+            .unwrap();
+        SearchMatch::Relation { kind, provenance }
+    };
+    let user = link(1, 2, RelationKind::References, RelationProvenance::User);
+    let suggestion = link(
+        2,
+        1,
+        RelationKind::RelatedTo,
+        RelationProvenance::AiSuggestion,
+    );
+    let app = link(
+        3,
+        1,
+        RelationKind::References,
+        RelationProvenance::Application,
+    );
+
+    let search = |relation_direction| {
+        service
+            .search(
+                access(),
+                &SearchQuery {
+                    related_to: Some(ObjectId(1)),
+                    relation_direction,
+                    sort: SearchSort::ObjectIdAscending,
+                    ..SearchQuery::default()
+                },
+            )
+            .unwrap()
+    };
+    let outgoing = search(RelationDirection::Outgoing);
+    assert_eq!(result_ids(&outgoing), [ObjectId(2)]);
+    assert_eq!(outgoing.objects[0].rationale, core::slice::from_ref(&user));
+
+    let incoming = search(RelationDirection::Incoming);
+    assert_eq!(result_ids(&incoming), [ObjectId(2), ObjectId(3)]);
+    assert_eq!(
+        incoming.objects[0].rationale,
+        core::slice::from_ref(&suggestion)
+    );
+    assert_eq!(incoming.objects[1].rationale, core::slice::from_ref(&app));
+
+    let either = search(RelationDirection::Either);
+    assert_eq!(result_ids(&either), [ObjectId(2), ObjectId(3)]);
+    let reasons = &either.objects[0].rationale;
+    assert_eq!(reasons.len(), 2);
+    assert!(reasons.contains(&user));
+    assert!(reasons.contains(&suggestion));
+    assert_eq!(either.objects[1].rationale, [app]);
 }
 
 #[test]
@@ -1164,6 +1576,53 @@ fn files_pages_and_workspace_producer_fixtures_index_and_search() {
 }
 
 #[test]
+fn empty_reindex_removes_only_the_target_chunks_after_a_durable_retry() {
+    let mut service = service();
+    let target = public_record(1, "Draft");
+    service.upsert_record(target.clone()).unwrap();
+    service.upsert_record(public_record(2, "Other")).unwrap();
+    let backend = MemoryBackend::default();
+    let reopen = || crate::PersistentVectorIndex::open(backend.clone()).unwrap();
+    let mut index = reopen();
+    let provider = FixedEmbeddingProvider;
+    let text = "x".repeat(crate::DEFAULT_SEMANTIC_CHUNK_BYTES + 1);
+    assert_eq!(
+        service.index_semantic_text(access(), target.object_id, &text, &provider, &mut index),
+        Ok(2)
+    );
+    assert_eq!(
+        service.index_semantic_text(access(), ObjectId(2), "other", &provider, &mut index),
+        Ok(1)
+    );
+    let hits = |index: &crate::PersistentVectorIndex<MemoryBackend>| {
+        service
+            .semantic_search(access(), "query", &provider, index, 2)
+            .unwrap()
+    };
+    let before = hits(&index);
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[0].record.object_id, target.object_id);
+    assert_eq!(before[1].record.object_id, ObjectId(2));
+
+    backend.0.lock().unwrap().fail_writes = true;
+    assert_eq!(
+        service.index_semantic_text(access(), target.object_id, "", &provider, &mut index),
+        Err(SemanticError::IndexUnavailable)
+    );
+    assert_eq!(hits(&index), before);
+    assert_eq!(hits(&reopen()), before);
+
+    backend.0.lock().unwrap().fail_writes = false;
+    assert_eq!(
+        service.index_semantic_text(access(), target.object_id, "", &provider, &mut index),
+        Ok(0)
+    );
+    assert_eq!(hits(&index), before[1..]);
+    assert_eq!(hits(&reopen()), before[1..]);
+    assert_eq!(service.get_object(access(), target.object_id), Some(target));
+}
+
+#[test]
 fn producer_key_restores_its_object_id_after_tombstone_and_reopen() {
     const PRODUCER: &str = "org.nagi.albert.history";
     const KEY: &str = "profile-77:visit-12";
@@ -1236,6 +1695,42 @@ fn producer_key_restores_its_object_id_after_tombstone_and_reopen() {
         ),
         [ObjectId(300)]
     );
+}
+
+#[test]
+fn object_id_exhaustion_survives_deletion_and_reopen_without_blocking_updates() {
+    let backend = MemoryBackend::default();
+    let mut service = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    let existing = ObjectId(u64::MAX - 1);
+    service
+        .upsert_record(public_record(existing.0, "Draft"))
+        .unwrap();
+    let last = service.next_object_id().unwrap();
+    assert_eq!(last, ObjectId(u64::MAX));
+    service
+        .upsert_record(public_record(last.0, "Last"))
+        .unwrap();
+    assert_eq!(service.next_object_id(), None);
+
+    assert!(service.remove_record(last, 10).unwrap());
+    assert_eq!(service.next_object_id(), None);
+    drop(service);
+
+    let mut service = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    assert_eq!(service.get_object(access(), last), None);
+    assert_eq!(service.next_object_id(), None);
+    assert_eq!(
+        service.get_object(access(), existing),
+        Some(public_record(existing.0, "Draft"))
+    );
+    let updated = public_record(existing.0, "Final");
+    service.upsert_record(updated.clone()).unwrap();
+    drop(service);
+
+    let service = SearchService::open(backend, FixtureVisibility::default()).unwrap();
+    assert_eq!(service.get_object(access(), existing), Some(updated));
+    assert_eq!(service.get_object(access(), last), None);
+    assert_eq!(service.next_object_id(), None);
 }
 
 #[test]
@@ -1401,6 +1896,83 @@ fn m19_acceptance_indexes_filters_restarts_and_researches_stable_objects() {
 }
 
 #[test]
+fn semantic_search_validates_only_visible_matches_before_grouping_by_object() {
+    use crate::semantic::{MAX_SEMANTIC_CHUNKS_PER_OBJECT, MAX_SEMANTIC_SOURCE_BYTES};
+
+    let mut service = service();
+    service.upsert_record(public_record(1, "Visible")).unwrap();
+    let mut hidden = public_record(2, "Hidden");
+    hidden.visibility = VisibilityScope::Private;
+    service.upsert_record(hidden).unwrap();
+    let search = |entries, limit| {
+        let index = FixtureVectorIndex {
+            entries,
+            ignore_allowlist: true,
+            ..FixtureVectorIndex::default()
+        };
+        service.semantic_search(access(), "query", &FixedEmbeddingProvider, &index, limit)
+    };
+    let valid = VectorMatch {
+        object_id: ObjectId(1),
+        chunk_ordinal: MAX_SEMANTIC_CHUNKS_PER_OBJECT as u16 - 1,
+        start_byte: MAX_SEMANTIC_SOURCE_BYTES as u32 - 1,
+        end_byte: MAX_SEMANTIC_SOURCE_BYTES as u32,
+        similarity: 1.0,
+    };
+    let expected = search(vec![valid], 1).unwrap();
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0].record.object_id, valid.object_id);
+
+    // Two visible matches exceed the limit even if they would collapse to one hit.
+    assert_eq!(
+        search(vec![valid, valid], 1),
+        Err(SemanticError::InvalidIndexResult)
+    );
+    for invalid in [
+        VectorMatch {
+            similarity: f32::NAN,
+            ..valid
+        },
+        VectorMatch {
+            similarity: 1.1,
+            ..valid
+        },
+        VectorMatch {
+            similarity: -1.1,
+            ..valid
+        },
+        VectorMatch {
+            chunk_ordinal: valid.chunk_ordinal + 1,
+            ..valid
+        },
+        VectorMatch {
+            start_byte: valid.end_byte,
+            ..valid
+        },
+        VectorMatch {
+            end_byte: valid.end_byte + 1,
+            ..valid
+        },
+    ] {
+        // Allow two results so only the malformed field can reject this response.
+        assert_eq!(
+            search(vec![valid, invalid], 2),
+            Err(SemanticError::InvalidIndexResult),
+            "{invalid:?}"
+        );
+        let private = VectorMatch {
+            object_id: ObjectId(2),
+            ..invalid
+        };
+        assert_eq!(
+            search(vec![valid, private], 1).unwrap(),
+            expected,
+            "{invalid:?}"
+        );
+    }
+}
+
+#[test]
 fn semantic_search_passes_only_visible_ids_and_filters_untrusted_index_results() {
     let visible_id = ObjectId(0x2401);
     let hidden_id = ObjectId(0x2402);
@@ -1468,4 +2040,59 @@ fn semantic_search_passes_only_visible_ids_and_filters_untrusted_index_results()
         service.semantic_search(access(), "  ", &provider, &index, 10),
         Err(SemanticError::EmptyText)
     );
+}
+
+#[test]
+fn semantic_search_rechecks_visibility_after_the_index_ranks_matches() {
+    use alloc::{boxed::Box, rc::Rc};
+    use core::cell::Cell;
+
+    struct Visibility(Rc<Cell<Option<ObjectId>>>);
+    impl VisibilityFilter for Visibility {
+        fn can_read_object(&self, _: AccessContext, record: &MetadataRecord) -> bool {
+            self.0.get() != Some(record.object_id)
+        }
+        fn can_read_workspace(&self, _: AccessContext, _: &Workspace) -> bool {
+            false
+        }
+    }
+
+    let denied = Rc::new(Cell::new(None));
+    let mut service =
+        SearchService::open(MemoryBackend::default(), Visibility(denied.clone())).unwrap();
+    let first = public_record(1, "top match");
+    let second = public_record(2, "other match");
+    service.upsert_record(first.clone()).unwrap();
+    service.upsert_record(second.clone()).unwrap();
+    let candidate = |object_id, similarity| VectorMatch {
+        object_id,
+        chunk_ordinal: 0,
+        start_byte: 0,
+        end_byte: 4,
+        similarity,
+    };
+    let revoked = first.object_id;
+    let policy = denied.clone();
+    let mut index = FixtureVectorIndex {
+        entries: vec![candidate(revoked, 0.99), candidate(second.object_id, 0.75)],
+        before_return: Some(Box::new(move || policy.set(Some(revoked)))),
+        ..FixtureVectorIndex::default()
+    };
+    let search = |index: &FixtureVectorIndex| {
+        service
+            .semantic_search(access(), "match", &FixedEmbeddingProvider, index, 2)
+            .unwrap()
+    };
+    let hits = search(&index);
+    assert_eq!(*index.permitted_seen.borrow(), [revoked, second.object_id]);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].record, second);
+    assert_eq!(hits[0].similarity, 0.75);
+
+    index.before_return = None;
+    denied.set(None);
+    let restored = search(&index);
+    assert_eq!(restored.len(), 2);
+    assert_eq!(restored[0].record, first);
+    assert_eq!(restored[1].record, second);
 }

@@ -750,16 +750,15 @@ impl Scheduler {
             .deadline()
             .is_some_and(|deadline| deadline <= now)
         {
-            self.emit(
+            self.emit_event(JobDiagnosticEvent::new(
                 now,
                 JobEventCode::EnqueueRejected,
-                None,
-                Some(request.handler().clone()),
-                None,
-                None,
-                Some(JobEventReason::DeadlineExceeded),
-                None,
-            );
+                JobDiagnosticDetails {
+                    handler: Some(request.handler().clone()),
+                    reason: Some(JobEventReason::DeadlineExceeded),
+                    ..JobDiagnosticDetails::default()
+                },
+            ));
             return Err(SchedulerError::DeadlineAlreadyPassed);
         }
 
@@ -833,16 +832,15 @@ impl Scheduler {
                 })
             }
             Err(JobStoreError::Capacity) => {
-                self.emit(
+                self.emit_event(JobDiagnosticEvent::new(
                     now,
                     JobEventCode::QueueSaturated,
-                    None,
-                    Some(request.handler().clone()),
-                    None,
-                    None,
-                    Some(JobEventReason::QueueCapacity),
-                    None,
-                );
+                    JobDiagnosticDetails {
+                        handler: Some(request.handler().clone()),
+                        reason: Some(JobEventReason::QueueCapacity),
+                        ..JobDiagnosticDetails::default()
+                    },
+                ));
                 Err(SchedulerError::QueueFull)
             }
             Err(JobStoreError::DuplicateId) => Err(SchedulerError::DuplicateJobId),
@@ -1609,22 +1607,21 @@ impl Scheduler {
         let records = self.store.list().map_err(SchedulerError::Store)?;
         if has_dependency_cycle(&records) {
             if let Ok(now) = self.sample_time() {
-                self.emit_deferred(
+                self.enqueue_diagnostic(JobDiagnosticEvent::new(
                     now,
                     JobEventCode::StoreCorruption,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(JobEventReason::CorruptRecord),
-                    None,
-                );
+                    JobDiagnosticDetails {
+                        reason: Some(JobEventReason::CorruptRecord),
+                        ..JobDiagnosticDetails::default()
+                    },
+                ));
             }
             return Err(SchedulerError::DependencyCycle);
         }
-        let by_id = records
+        // All dependencies in this pass see the states from the initial store snapshot.
+        let states_by_id = records
             .iter()
-            .map(|record| (record.id().clone(), record.clone()))
+            .map(|record| (record.id().clone(), record.state().clone()))
             .collect::<HashMap<_, _>>();
         let now = self.sample_time()?;
         for mut record in records {
@@ -1721,7 +1718,7 @@ impl Scheduler {
                 record = saved;
                 self.emit_for_record_deferred(now, JobEventCode::StateTransition, &record, None);
             }
-            let dep_result = dependency_result(&record, &by_id);
+            let dep_result = dependency_result(&record, &states_by_id);
             match dep_result {
                 DependencyResult::Ready
                     if matches!(record.state(), JobState::WaitingOnDependency) =>
@@ -2179,16 +2176,7 @@ impl Scheduler {
         record: &JobRecord,
         reason: Option<JobEventReason>,
     ) {
-        self.emit(
-            now,
-            code,
-            Some(record.id().clone()),
-            Some(record.handler().clone()),
-            Some(record.attempt_count()),
-            correlation_id(record),
-            reason,
-            record.progress().cloned(),
-        );
+        self.emit_event(record_event(now, code, record, reason));
     }
 
     fn emit_for_record_deferred(
@@ -2198,96 +2186,12 @@ impl Scheduler {
         record: &JobRecord,
         reason: Option<JobEventReason>,
     ) {
-        self.emit_deferred(
-            now,
-            code,
-            Some(record.id().clone()),
-            Some(record.handler().clone()),
-            Some(record.attempt_count()),
-            correlation_id(record),
-            reason,
-            record.progress().cloned(),
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit(
-        &self,
-        now: TimestampMillis,
-        code: JobEventCode,
-        job_id: Option<JobId>,
-        handler: Option<HandlerRef>,
-        attempt: Option<u8>,
-        correlation: Option<JobId>,
-        reason: Option<JobEventReason>,
-        progress: Option<ProgressSummary>,
-    ) {
-        self.enqueue_diagnostic(self.diagnostic_event(
-            now,
-            code,
-            job_id,
-            handler,
-            attempt,
-            correlation,
-            reason,
-            progress,
-        ));
-        self.drain_diagnostics();
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_deferred(
-        &self,
-        now: TimestampMillis,
-        code: JobEventCode,
-        job_id: Option<JobId>,
-        handler: Option<HandlerRef>,
-        attempt: Option<u8>,
-        correlation: Option<JobId>,
-        reason: Option<JobEventReason>,
-        progress: Option<ProgressSummary>,
-    ) {
-        self.enqueue_diagnostic(self.diagnostic_event(
-            now,
-            code,
-            job_id,
-            handler,
-            attempt,
-            correlation,
-            reason,
-            progress,
-        ));
+        self.enqueue_diagnostic(record_event(now, code, record, reason));
     }
 
     fn emit_event(&self, event: JobDiagnosticEvent) {
         self.enqueue_diagnostic(event);
         self.drain_diagnostics();
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn diagnostic_event(
-        &self,
-        now: TimestampMillis,
-        code: JobEventCode,
-        job_id: Option<JobId>,
-        handler: Option<HandlerRef>,
-        attempt: Option<u8>,
-        correlation: Option<JobId>,
-        reason: Option<JobEventReason>,
-        progress: Option<ProgressSummary>,
-    ) -> JobDiagnosticEvent {
-        JobDiagnosticEvent::new(
-            now,
-            code,
-            JobDiagnosticDetails {
-                job_id,
-                handler,
-                attempt,
-                correlation,
-                reason,
-                progress,
-            },
-        )
     }
 
     fn enqueue_diagnostic(&self, event: JobDiagnosticEvent) {
@@ -2373,19 +2277,20 @@ fn record_timed_out(record: &JobRecord, now: TimestampMillis) -> bool {
             .is_some_and(|deadline| now >= deadline)
 }
 
-fn dependency_result(record: &JobRecord, records: &HashMap<JobId, JobRecord>) -> DependencyResult {
+fn dependency_result(
+    record: &JobRecord,
+    states_by_id: &HashMap<JobId, JobState>,
+) -> DependencyResult {
     let mut pending = false;
     let mut failed = false;
     for dependency in record.dependencies() {
-        let Some(prerequisite) = records.get(dependency.prerequisite()) else {
+        let Some(state) = states_by_id.get(dependency.prerequisite()) else {
             failed = true;
             continue;
         };
-        if !prerequisite.state().is_terminal() {
+        if !state.is_terminal() {
             pending = true;
-        } else if dependency.requires_success()
-            && !matches!(prerequisite.state(), JobState::Succeeded)
-        {
+        } else if dependency.requires_success() && !matches!(state, JobState::Succeeded) {
             failed = true;
         }
     }
@@ -2398,42 +2303,36 @@ fn dependency_result(record: &JobRecord, records: &HashMap<JobId, JobRecord>) ->
 }
 
 fn has_dependency_cycle(records: &[JobRecord]) -> bool {
-    let ids = records
-        .iter()
-        .map(|record| record.id().clone())
-        .collect::<std::collections::HashSet<_>>();
-    if ids.len() != records.len() {
-        return true;
-    }
-    let mut remaining = HashMap::<JobId, usize>::new();
-    let mut dependents = HashMap::<JobId, Vec<JobId>>::new();
-    for record in records {
-        let prerequisites = record
-            .dependencies()
-            .iter()
-            .filter(|dependency| ids.contains(dependency.prerequisite()))
-            .collect::<Vec<_>>();
-        remaining.insert(record.id().clone(), prerequisites.len());
-        for dependency in prerequisites {
-            dependents
-                .entry(dependency.prerequisite().clone())
-                .or_default()
-                .push(record.id().clone());
+    let mut indices = HashMap::with_capacity(records.len());
+    for (index, record) in records.iter().enumerate() {
+        if indices.insert(record.id(), index).is_some() {
+            return true;
         }
     }
-    let mut ready = std::collections::VecDeque::from_iter(
-        remaining
-            .iter()
-            .filter_map(|(id, count)| (*count == 0).then_some(id.clone())),
-    );
+
+    let mut remaining = vec![0usize; records.len()];
+    let mut dependents = vec![Vec::new(); records.len()];
+    let mut ready = VecDeque::new();
+    for (index, record) in records.iter().enumerate() {
+        for dependency in record.dependencies() {
+            // Only edges within this snapshot can form a cycle.
+            if let Some(&prerequisite) = indices.get(dependency.prerequisite()) {
+                remaining[index] += 1;
+                dependents[prerequisite].push(index);
+            }
+        }
+        if remaining[index] == 0 {
+            ready.push_back(index);
+        }
+    }
+
     let mut removed = 0usize;
     while let Some(prerequisite) = ready.pop_front() {
         removed += 1;
-        for dependent in dependents.get(&prerequisite).into_iter().flatten() {
-            let count = remaining.get_mut(dependent).expect("known dependent node");
-            *count -= 1;
-            if *count == 0 {
-                ready.push_back(dependent.clone());
+        for &dependent in &dependents[prerequisite] {
+            remaining[dependent] -= 1;
+            if remaining[dependent] == 0 {
+                ready.push_back(dependent);
             }
         }
     }
@@ -2447,6 +2346,26 @@ fn effective_priority(record: &JobRecord, now: TimestampMillis, interval: Durati
         .rank()
         .saturating_add((waited / interval.0.max(1)).min(3) as u8)
         .min(JobPriority::Urgent.rank())
+}
+
+fn record_event(
+    now: TimestampMillis,
+    code: JobEventCode,
+    record: &JobRecord,
+    reason: Option<JobEventReason>,
+) -> JobDiagnosticEvent {
+    JobDiagnosticEvent::new(
+        now,
+        code,
+        JobDiagnosticDetails {
+            job_id: Some(record.id().clone()),
+            handler: Some(record.handler().clone()),
+            attempt: Some(record.attempt_count()),
+            correlation: correlation_id(record),
+            reason,
+            progress: record.progress().cloned(),
+        },
+    )
 }
 
 fn correlation_id(record: &JobRecord) -> Option<JobId> {

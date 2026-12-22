@@ -154,7 +154,8 @@ impl FilesCanvas for FilesSurfaceCanvas {
         let scale = if tokens.size_px >= 20 { 2 } else { 1 };
         let mut cursor_x = bounds.x;
         let rgba = rgba(role);
-        for character in value.chars() {
+        let (shown, ellipsis) = fit_line(value, bounds.width / scale);
+        for character in shown.chars().chain(ellipsis) {
             let glyph = glyph(character);
             if cursor_x >= bounds.x.saturating_add(bounds.width) {
                 break;
@@ -173,6 +174,32 @@ impl FilesRgba8Canvas for FilesSurfaceCanvas {
     fn rgba8_pixels(&self) -> &[u8] {
         &self.pixels
     }
+}
+
+const ELLIPSIS: char = '\u{2026}';
+
+/// Returns the part of `value` that fits `max_width` unscaled pixels, and the
+/// ellipsis to draw after it when the line had to be shortened. A box too
+/// narrow for an ellipsis keeps the clipped text.
+fn fit_line(value: &str, max_width: i32) -> (&str, Option<char>) {
+    let ellipsis_width = i32::from(glyph(ELLIPSIS).width);
+    let mut used = 0;
+    let mut shortened = 0;
+    for (index, character) in value.char_indices() {
+        if used + ellipsis_width <= max_width {
+            shortened = index;
+        }
+        let glyph = glyph(character);
+        if used + i32::from(glyph.width) > max_width {
+            return if ellipsis_width <= max_width {
+                (&value[..shortened], Some(ELLIPSIS))
+            } else {
+                (value, None)
+            };
+        }
+        used += i32::from(glyph.advance);
+    }
+    (value, None)
 }
 
 #[derive(Clone, Copy)]
@@ -249,5 +276,37 @@ mod tests {
         });
         assert!(inside_has_ink);
         assert!(!outside_has_ink);
+    }
+
+    #[test]
+    fn text_wider_than_its_box_ends_with_an_ellipsis_in_both_languages() {
+        // Forty pixels hold four Japanese cells or five ASCII cells.
+        for (value, shown) in [
+            ("保存した書類", "保存し…"),
+            ("quarterly-plan.md", "quar…"),
+            ("保存した", "保存した"),
+            ("notes", "notes"),
+        ] {
+            assert_eq!(rendered(value), rendered_unclipped(shown), "{value}");
+        }
+    }
+
+    fn rendered(value: &str) -> Vec<u8> {
+        paint(value, 40)
+    }
+
+    fn rendered_unclipped(value: &str) -> Vec<u8> {
+        paint(value, 100)
+    }
+
+    fn paint(value: &str, width: i32) -> Vec<u8> {
+        let mut canvas = FilesSurfaceCanvas::for_assignment(100, 12).unwrap();
+        canvas.text(
+            FilesCanvasRect::new(0, 0, width, 12),
+            value,
+            TypeRole::Caption,
+            ColorRole::TextPrimary,
+        );
+        canvas.rgba8_pixels().to_vec()
     }
 }

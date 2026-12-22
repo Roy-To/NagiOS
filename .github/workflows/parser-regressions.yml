@@ -1,0 +1,59 @@
+name: Nagi synthetic parser regressions
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/parser-regressions.yml
+      - .clusterfuzzlite/**
+      - fuzz/**
+      - rust-toolchain.toml
+      - crates/nagi-model/**
+      - user/nagi-history/**
+      - crates/nagi-writer-core/**
+      - crates/nagi-sheets-core/**
+  schedule:
+    - cron: '20 18 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nagi-synthetic-parsers-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Build bounded parser regression targets
+        uses: google/clusterfuzzlite/actions/build_fuzzers@52ecc61cb587ee99c26825a112a21abf19c7448c
+        env:
+          CFL_EXTRA_NAGI_EXPECTED_SHA: ${{ github.sha }}
+        with:
+          language: rust
+          sanitizer: address
+          upload-build: false
+          keep-unaffected-fuzz-targets: true
+          bad-build-check: false
+      - name: Run synthetic examples
+        shell: bash
+        env:
+          SECONDS_PER_TARGET: ${{ github.event_name == 'schedule' && '120' || '10' }}
+        run: |
+          # Each byte selects a bounded synthetic example. Keep all libFuzzer
+          # output and inputs off the public logs and artifact service.
+          scratch=$(mktemp -d "$RUNNER_TEMP/nagi-parser-XXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+          cd "$scratch"
+          for target in writer_markdown sheets_formula; do
+            binary="$GITHUB_WORKSPACE/build-out/$target"
+            test -x "$binary"
+            if ! timeout --kill-after=5s "$((SECONDS_PER_TARGET + 15))s" \
+                "$binary" -max_len=1 -seed=1 -max_total_time="$SECONDS_PER_TARGET" \
+                -artifact_prefix="$scratch/" > /dev/null 2>&1; then
+              printf 'Synthetic format regression failed: %s\n' "$target" >&2
+              exit 1
+            fi
+            printf 'Synthetic format regression passed: %s\n' "$target"
+          done

@@ -420,54 +420,77 @@ mod tests {
     }
 
     #[test]
+    fn asymmetric_kana_have_their_wide_stroke_at_the_top() {
+        // Ignore padding. Only ウ has a short vertical stroke above the bar.
+        for (kana, expected) in [('フ', 0), ('ウ', 1), ('ワ', 0)] {
+            let mut surface = vec![0; SURFACE_WIDTH as usize * SURFACE_HEIGHT as usize];
+            let mut bytes = [0; 4];
+            draw_utf8(
+                &mut surface,
+                0,
+                0,
+                kana.encode_utf8(&mut bytes).as_bytes(),
+                INK,
+            );
+            let bar = surface
+                .chunks_exact(SURFACE_WIDTH as usize)
+                .take(9)
+                .map(|row| row[..9].iter().filter(|&&pixel| pixel == INK).count())
+                .filter(|&width| width > 0)
+                .position(|width| width >= 7);
+            assert_eq!(bar, Some(expected), "wide stroke in {kana}");
+        }
+    }
+
+    #[test]
     fn representative_japanese_glyphs_match_noto_rasters() {
         let samples: [(char, [u16; 9]); 8] = [
             (
                 '日',
                 [
-                    0x0fe, 0x082, 0x082, 0x0fe, 0x082, 0x082, 0x0fe, 0x000, 0x000,
+                    0x000, 0x000, 0x0fe, 0x082, 0x082, 0x0fe, 0x082, 0x082, 0x0fe,
                 ],
             ),
             (
                 '本',
                 [
-                    0x010, 0x1ff, 0x054, 0x038, 0x038, 0x0fe, 0x010, 0x010, 0x000,
+                    0x000, 0x010, 0x010, 0x0fe, 0x038, 0x038, 0x054, 0x1ff, 0x010,
                 ],
             ),
             (
                 '語',
                 [
-                    0x0f2, 0x0f2, 0x0de, 0x0ff, 0x0ca, 0x1fe, 0x0de, 0x000, 0x000,
+                    0x000, 0x000, 0x0de, 0x1fe, 0x0ca, 0x0ff, 0x0de, 0x0f2, 0x0f2,
                 ],
             ),
             (
                 '設',
                 [
-                    0x0ee, 0x0ec, 0x0da, 0x0fe, 0x0f3, 0x1f5, 0x0dc, 0x000, 0x000,
+                    0x000, 0x000, 0x0dc, 0x1f5, 0x0f3, 0x0fe, 0x0da, 0x0ec, 0x0ee,
                 ],
             ),
             (
                 '定',
                 [
-                    0x0b0, 0x0d0, 0x05c, 0x010, 0x07e, 0x082, 0x0fe, 0x010, 0x000,
+                    0x000, 0x010, 0x0fe, 0x082, 0x07e, 0x010, 0x05c, 0x0d0, 0x0b0,
                 ],
             ),
             (
                 '選',
                 [
-                    0x0e2, 0x0b6, 0x0fe, 0x1be, 0x036, 0x03e, 0x0be, 0x000, 0x000,
+                    0x000, 0x000, 0x0be, 0x03e, 0x036, 0x1be, 0x0fe, 0x0b6, 0x0e2,
                 ],
             ),
             (
                 '択',
                 [
-                    0x062, 0x054, 0x1d4, 0x07e, 0x052, 0x1f2, 0x05e, 0x000, 0x000,
+                    0x000, 0x000, 0x05e, 0x1f2, 0x052, 0x07e, 0x1d4, 0x054, 0x062,
                 ],
             ),
             (
                 '中',
                 [
-                    0x010, 0x010, 0x0fe, 0x092, 0x092, 0x0fe, 0x010, 0x010, 0x000,
+                    0x000, 0x010, 0x010, 0x0fe, 0x092, 0x092, 0x0fe, 0x010, 0x010,
                 ],
             ),
         ];

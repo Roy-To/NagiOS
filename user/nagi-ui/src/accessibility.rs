@@ -269,4 +269,159 @@ mod tests {
             Err(AccessibleFieldError::NotAnInput)
         );
     }
+
+    #[test]
+    fn search_box_and_combo_box_error_relations_follow_the_field_contract() {
+        let cases = [
+            (
+                AccessibleRole::SearchBox,
+                "search.query",
+                "search.query.invalid",
+            ),
+            (AccessibleRole::ComboBox, "view.sort", "view.sort.invalid"),
+        ];
+
+        for (role, name_key, error_key_text) in cases {
+            let error_key = MessageKey::new(error_key_text);
+
+            let valid_control = AccessibleNode {
+                role,
+                name: MessageKey::new(name_key),
+                description: None,
+                state: AccessibleState::new(),
+                focusable: true,
+                keyboard: KeyboardOperation::EditText,
+            };
+
+            // valid + no error succeeds
+            let valid = AccessibleField::new(valid_control, None).unwrap();
+            assert_eq!(valid.control.role, role);
+            assert_eq!(valid.error_message, None);
+
+            // invalid + error key succeeds and preserves the stable message key
+            let mut invalid_state = AccessibleState::new();
+            invalid_state.invalid = true;
+            let invalid_control = AccessibleNode {
+                state: invalid_state,
+                ..valid_control
+            };
+            let invalid = AccessibleField::new(invalid_control, Some(error_key)).unwrap();
+            assert_eq!(invalid.error_message, Some(error_key));
+            assert_eq!(invalid.error_message.unwrap().as_str(), error_key_text);
+
+            // invalid + no error is rejected
+            assert_eq!(
+                AccessibleField::new(invalid_control, None),
+                Err(AccessibleFieldError::InvalidStateNeedsMessage)
+            );
+
+            // valid + error key is rejected
+            assert_eq!(
+                AccessibleField::new(valid_control, Some(error_key)),
+                Err(AccessibleFieldError::ValidStateHasErrorMessage)
+            );
+        }
+    }
+
+    #[test]
+    fn toggle_roles_and_checked_state_follow_the_field_contract() {
+        let cases = [
+            (
+                ComponentKind::Checkbox,
+                AccessibleRole::Checkbox,
+                "settings.notifications.enabled",
+                "settings.notifications.invalid",
+                CheckedState::Unchecked,
+            ),
+            (
+                ComponentKind::Radio,
+                AccessibleRole::RadioButton,
+                "settings.theme.dark",
+                "settings.theme.invalid",
+                CheckedState::Checked,
+            ),
+            (
+                ComponentKind::Switch,
+                AccessibleRole::Switch,
+                "settings.wifi.enabled",
+                "settings.wifi.invalid",
+                CheckedState::Checked,
+            ),
+        ];
+
+        for (kind, role, name_key, error_key_text, checked) in cases {
+            assert_eq!(role_for_component(kind), role);
+
+            let error_key = MessageKey::new(error_key_text);
+            let valid_control = AccessibleNode {
+                role,
+                name: MessageKey::new(name_key),
+                description: None,
+                state: AccessibleState {
+                    checked,
+                    ..AccessibleState::new()
+                },
+                focusable: true,
+                keyboard: KeyboardOperation::ActivateEnterOrSpace,
+            };
+
+            // valid + no error succeeds and preserves the checked state
+            let valid = AccessibleField::new(valid_control, None).unwrap();
+            assert_eq!(valid.control.role, role);
+            assert_eq!(valid.control.state.checked, checked);
+            assert_eq!(valid.error_message, None);
+
+            // invalid + error key succeeds and preserves the key and checked state
+            let mut invalid_state = valid_control.state;
+            invalid_state.invalid = true;
+            let invalid_control = AccessibleNode {
+                state: invalid_state,
+                ..valid_control
+            };
+            let invalid = AccessibleField::new(invalid_control, Some(error_key)).unwrap();
+            assert_eq!(invalid.control.state.checked, checked);
+            assert_eq!(invalid.error_message, Some(error_key));
+            assert_eq!(invalid.error_message.unwrap().as_str(), error_key_text);
+
+            // invalid + no error is rejected
+            assert_eq!(
+                AccessibleField::new(invalid_control, None),
+                Err(AccessibleFieldError::InvalidStateNeedsMessage)
+            );
+        }
+    }
+
+    #[test]
+    fn surfaces_status_and_error_components_have_semantic_roles() {
+        let cases = [
+            (ComponentKind::Dialog, AccessibleRole::Dialog),
+            (ComponentKind::Sheet, AccessibleRole::Dialog),
+            (ComponentKind::Popover, AccessibleRole::Dialog),
+            (
+                ComponentKind::ProgressIndicator,
+                AccessibleRole::ProgressIndicator,
+            ),
+            (ComponentKind::StatusBadge, AccessibleRole::Status),
+            (ComponentKind::ErrorState, AccessibleRole::Alert),
+        ];
+
+        for (kind, role) in cases {
+            assert_eq!(role_for_component(kind), role);
+        }
+    }
+
+    #[test]
+    fn navigation_components_have_semantic_roles() {
+        let cases = [
+            (ComponentKind::Sidebar, AccessibleRole::Navigation),
+            (ComponentKind::Toolbar, AccessibleRole::Toolbar),
+            (ComponentKind::List, AccessibleRole::List),
+            (ComponentKind::ListItem, AccessibleRole::ListItem),
+            (ComponentKind::TabSegment, AccessibleRole::Tab),
+        ];
+
+        for (kind, role) in cases {
+            assert_eq!(role_for_component(kind), role);
+        }
+    }
 }

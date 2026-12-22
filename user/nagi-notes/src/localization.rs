@@ -34,10 +34,14 @@ pub struct Localizer {
 
 impl Localizer {
     pub fn new(locale: Locale) -> Self {
+        Self::from_catalogs(locale, EN_US, JA_JP)
+    }
+
+    fn from_catalogs(locale: Locale, en_us: &'static str, ja_jp: &'static str) -> Self {
         Self {
             locale,
-            en_us: parse_catalog(EN_US),
-            ja_jp: parse_catalog(JA_JP),
+            en_us: parse_catalog(en_us),
+            ja_jp: parse_catalog(ja_jp),
         }
     }
 
@@ -106,11 +110,18 @@ impl Localizer {
             "product.read_only_notice",
             "product.read_only_detail",
             "product.note_position",
+            "product.editing_notice",
+            "product.editing_detail",
             "product.editing_body_notice",
             "product.selection_hint",
+            "product.editing_hint",
             "product.save_rejected",
             "product.save_hint",
+            "product.editing_save_hint",
+            "product.cancel_hint",
             "product.close_hint",
+            "product.title_field",
+            "product.body_field",
         ]
     }
 
@@ -136,6 +147,33 @@ fn parse_catalog(input: &'static str) -> BTreeMap<&'static str, &'static str> {
             }
             line.split_once('=')
                 .map(|(key, value)| (key.trim(), value.trim()))
+                // A blank value counts as missing, so lookup falls back to en-US.
+                .filter(|(_, value)| !value.is_empty())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_blank_translation_falls_back_to_english() {
+        let localizer =
+            Localizer::from_catalogs(Locale::JaJp, "a=Alpha\nb=Beta\nc=Gamma", "a=アルファ\nb= ");
+        assert_eq!(localizer.text("a"), "アルファ");
+        assert_eq!(localizer.text("b"), "Beta");
+        assert_eq!(localizer.text("c"), "Gamma");
+        assert_eq!(localizer.text("d"), "表示できません");
+    }
+
+    #[test]
+    fn both_catalogs_define_the_same_keys_and_require_every_product_key() {
+        let english = parse_catalog(EN_US);
+        let japanese = parse_catalog(JA_JP);
+        assert!(english.keys().eq(japanese.keys()));
+        for key in english.keys().filter(|key| key.starts_with("product.")) {
+            assert!(Localizer::required_keys().contains(key), "{key}");
+        }
+    }
 }

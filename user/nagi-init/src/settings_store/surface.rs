@@ -76,7 +76,10 @@ pub(crate) struct SettingsSurface<'a, S: PreferencesPersistence> {
 
 impl<'a, S: PreferencesPersistence> SettingsSurface<'a, S> {
     pub(crate) fn open(runtime: SettingsRuntime<'a, S>) -> Self {
-        let session = SettingsSession::open(runtime);
+        // Keep the Desktop language for an unavailable owner. The session
+        // remains read-only until a successful reload.
+        let locale = runtime.pre_login_locale;
+        let session = SettingsSession::open_with_unavailable_locale(runtime, locale);
         let panel = session.panel();
         Self { session, panel }
     }
