@@ -7,8 +7,10 @@ on:
       - .github/workflows/home-search-host.yml
       - rust-toolchain.toml
       - apps/nagi-files/**
+      - crates/nagi-abi/**
       - crates/nagi-model/**
       - tests/first-party-integration/**
+      - user/libnagi/**
       - user/nagi-history/**
       - user/nagi-home-search/**
       - user/nagi-notes/**
@@ -20,8 +22,10 @@ on:
       - .github/workflows/home-search-host.yml
       - rust-toolchain.toml
       - apps/nagi-files/**
+      - crates/nagi-abi/**
       - crates/nagi-model/**
       - tests/first-party-integration/**
+      - user/libnagi/**
       - user/nagi-history/**
       - user/nagi-home-search/**
       - user/nagi-notes/**
