@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
+import { responseFor, SLOW_NAVIGATION_MS } from "./server.mjs";
 
 const page = readFileSync(new URL("./index.html", import.meta.url), "utf8");
 const script = page.match(/<script>([\s\S]*?)<\/script>/)[1];
@@ -83,4 +84,35 @@ test("editing after submission clears the receipt and requires a new IME commit"
   view.submit();
   assert.equal(view.read().imeCommitMatched, true);
   assert.equal(fixture(view.storage, "reload").read().restoredAfterReload, true);
+});
+
+test("operation data carries three visible in-page find targets", () => {
+  const response = responseFor("/operations.html");
+  const html = response.body.toString("utf8");
+
+  assert.equal(response.status, 200);
+  assert.equal((html.match(/>検索対象</g) ?? []).length, 3);
+  assert.equal((html.match(/data-find-target/g) ?? []).length, 3);
+  assert.match(html, /data-operation="load-stop"/);
+  assert.match(html, /data-operation="load-failure-notification"/);
+});
+
+test("slow navigation stays pending until its stop-test result marker", () => {
+  const slow = responseFor("/slow-navigation.html");
+  const normal = responseFor("/index.html");
+
+  assert.equal(slow.status, 200);
+  assert.equal(slow.delayMs, SLOW_NAVIGATION_MS);
+  assert.match(slow.body.toString("utf8"), /data-slow-navigation-result/);
+  assert.equal(normal.status, 200);
+  assert.equal(normal.delayMs, 0);
+});
+
+test("the failure route is a real 404 distinct from a normal fixture page", () => {
+  const missing = responseFor("/missing.html");
+  const normal = responseFor("/operations.html");
+
+  assert.equal(missing.status, 404);
+  assert.match(missing.body.toString("utf8"), /data-fixture-missing/);
+  assert.equal(normal.status, 200);
 });

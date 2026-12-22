@@ -12,13 +12,13 @@ Sources [Nagi Servo pin](../../docs/decisions/0017-servo-pin-and-adapter-boundar
 
 ## Local fixture
 
-Serve this directory from an isolated loopback HTTP endpoint, for example
-`python3 -m http.server 8765 --bind 127.0.0.1` and
-`http://127.0.0.1:8765/index.html`. Use a fresh test profile per engine. Open the
-same fixture bytes and follow the Japanese input instructions. Save the JSON
-after submitting and reload once to check that the session marker returns.
-The fixture emits booleans and event counts. It records neither typed text
-nor account information.
+Serve the fixture from its isolated loopback endpoint with
+`node prototypes/v02-albert-compatibility/server.mjs`. The server listens only
+on `127.0.0.1:8765` and exposes fixed fixture routes. Use a fresh test profile
+per engine. Open `http://127.0.0.1:8765/index.html` for the Japanese input
+test. Save the JSON after submitting and reload once to check that the session
+marker returns. The fixture emits booleans and event counts. It records neither
+typed text nor account information.
 
 Expect visible layout and focus, `grid=true`, a positive matched pair of
 composition counts, `submitted=true`, and `imeCommitMatched=true`. The
@@ -28,9 +28,18 @@ on the first reload. Check visually that focus reaches the submit button by Tab.
 If you edit the submitted field before reloading, commit the phrase with the
 IME and submit again to create a fresh marker.
 
+Open `http://127.0.0.1:8765/operations.html` for the engine operation checks.
+The page contains three visible copies of the fixed in-page-search target. Its
+links start `/slow-navigation.html`, whose successful response is delayed by
+30 seconds, and `/missing.html`, which returns a real HTTP 404. Stop the slow
+navigation while it is pending and confirm the operations page remains. Then
+confirm normal navigation recovers and that the missing page produces a
+visible engine failure notification distinct from the returned 404 body.
+
 Run `node --test prototypes/v02-albert-compatibility/test.mjs` from the
-repository root to check the fixture's result and marker logic with simulated
-events. This test requires no browser, network or dependencies.
+repository root to check the IME receipt logic, the three search targets, the
+delayed navigation marker and the 404 route with simulated events. This test
+requires no browser, network or dependencies.
 
 ## Representative HTTPS measurements
 
