@@ -180,7 +180,22 @@ pub fn render_chrome(
             },
             BORDER,
         );
-        draw_text(
+        if tab.loading {
+            fill(
+                frame,
+                width,
+                height,
+                stride,
+                Rect {
+                    x: x + 1,
+                    y: 16,
+                    width: layout.tab_width.saturating_sub(2),
+                    height: 2,
+                },
+                ACCENT,
+            );
+        }
+        draw_title(
             frame,
             width,
             height,
@@ -188,7 +203,6 @@ pub fn render_chrome(
             x + 6,
             7,
             &tab.title,
-            ICON,
             layout.tab_width.saturating_sub(12),
         );
     }
@@ -289,26 +303,30 @@ pub fn render_chrome(
         },
         TAB_BG,
     );
-    let status_color = match view.page_status.as_str() {
-        "browser.status.loading" => ACCENT,
-        "browser.status.complete" => [60, 158, 117],
-        "browser.status.failed" => INVALID,
-        _ => ICON,
+    // The states differ in shape as well as color: a frame while loading, a
+    // cross after a failure, and a filled square otherwise.
+    let mark = Rect {
+        x: 8,
+        y: TOOLBAR_HEIGHT + 4,
+        width: 6,
+        height: 6,
     };
-    fill(
-        frame,
-        width,
-        height,
-        stride,
-        Rect {
-            x: 8,
-            y: TOOLBAR_HEIGHT + 4,
-            width: 6,
-            height: 6,
-        },
-        status_color,
-    );
-    draw_text(
+    match view.page_status.as_str() {
+        "browser.status.loading" => stroke(frame, width, height, stride, mark, ACCENT),
+        "browser.status.failed" => {
+            let (left, top) = (mark.x, mark.y);
+            let (right, bottom) = (left + 5, top + 5);
+            draw_line(
+                frame, width, height, stride, left, top, right, bottom, INVALID,
+            );
+            draw_line(
+                frame, width, height, stride, right, top, left, bottom, INVALID,
+            );
+        }
+        "browser.status.complete" => fill(frame, width, height, stride, mark, [60, 158, 117]),
+        _ => fill(frame, width, height, stride, mark, ICON),
+    }
+    draw_title(
         frame,
         width,
         height,
@@ -316,7 +334,6 @@ pub fn render_chrome(
         20,
         TOOLBAR_HEIGHT + 4,
         &view.page_title,
-        ICON,
         width.saturating_sub(26),
     );
     Ok(())
@@ -891,6 +908,43 @@ fn draw_text(
     }
 }
 
+/// Draw a page title, ending it in an ellipsis when it does not fit.
+#[allow(clippy::too_many_arguments)] // Same explicit frame bounds as `draw_text`.
+fn draw_title(
+    frame: &mut [u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    x: u32,
+    y: u32,
+    title: &str,
+    room: u32,
+) {
+    let ellipsis = glyph_metrics('…').1;
+    let mut cursor = 0;
+    // Where to cut, should a later character turn out not to fit.
+    let mut cut = (0, 0);
+    let mut end = title.len();
+    for (index, character) in title.char_indices() {
+        if cursor + ellipsis <= room {
+            cut = (index, cursor);
+        }
+        let (_, glyph_width, cell_width) = glyph_metrics(character);
+        if cursor + glyph_width > room {
+            end = cut.0;
+            break;
+        }
+        cursor += cell_width;
+    }
+    let shown = &title[..end];
+    draw_text(frame, width, height, stride, x, y, shown, ICON, room);
+    if end < title.len() {
+        let left = x + cut.1;
+        let room = room.saturating_sub(cut.1);
+        draw_text(frame, width, height, stride, left, y, "…", ICON, room);
+    }
+}
+
 fn glyph_metrics(character: char) -> ([u8; 7], u32, u32) {
     if let Some(bitmap) = japanese_glyph(character) {
         (bitmap, 7, 8)
@@ -1113,6 +1167,7 @@ fn ascii_glyph(character: char) -> [u8; 7] {
         '*' => [0x00, 0x04, 0x15, 0x0e, 0x15, 0x04, 0x00],
         '$' => [0x04, 0x0f, 0x14, 0x0e, 0x05, 0x1e, 0x04],
         ' ' => [0; 7],
+        '…' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15],
         _ => MISSING_GLYPH,
     }
 }
@@ -1191,6 +1246,9 @@ mod permission_prompt_tests;
 
 #[cfg(test)]
 mod address_row_tests;
+
+#[cfg(test)]
+mod tab_status_tests;
 
 #[cfg(test)]
 mod tests {
