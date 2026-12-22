@@ -591,7 +591,7 @@ mod tests {
         );
         assert_eq!(
             LocalizationCatalog.resolve("availability.coming_soon", Locale::JaJp),
-            "開発予定"
+            "対応予定"
         );
     }
 
