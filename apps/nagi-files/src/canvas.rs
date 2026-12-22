@@ -8,7 +8,7 @@ use nagi_ui::{ColorRole, TypeRole};
 
 use crate::{
     localization::{self, Locale},
-    EntryKind, FilesLayout, InspectorTab, ResourceId,
+    EntryKind, FileEntry, FilesLayout, InspectorTab, ResourceId,
 };
 
 const OUTER_INSET: i32 = 5;
@@ -67,18 +67,21 @@ pub fn draw_three_pane(
 
     canvas.fill_rect(bounds, ColorRole::Canvas);
 
+    let breadcrumb_top = 2.min(bounds.height);
     let breadcrumb = FilesCanvasRect::new(
-        bounds.x + OUTER_INSET,
-        bounds.y + 2,
+        bounds.x + OUTER_INSET.min(bounds.width),
+        bounds.y.saturating_add(breadcrumb_top),
         (bounds.width - OUTER_INSET * 2).max(0),
-        (BREADCRUMB_HEIGHT - 2).min(bounds.height),
+        (BREADCRUMB_HEIGHT - 2).min(bounds.height - breadcrumb_top),
     );
-    canvas.text(
-        breadcrumb,
-        &breadcrumb_text(layout, locale),
-        TypeRole::Caption,
-        ColorRole::TextSecondary,
-    );
+    if breadcrumb.width > 0 && breadcrumb.height > 0 {
+        canvas.text(
+            breadcrumb,
+            &breadcrumb_text(layout, locale),
+            TypeRole::Caption,
+            ColorRole::TextSecondary,
+        );
+    }
 
     let [sidebar, resources, inspector] = pane_bounds(bounds);
 
@@ -118,10 +121,13 @@ pub(crate) fn hit_test_resource(
 }
 
 fn pane_bounds(bounds: FilesCanvasRect) -> [FilesCanvasRect; 3] {
-    let content_x = bounds.x + OUTER_INSET;
-    let content_y = bounds.y + BREADCRUMB_HEIGHT;
+    let content_x = bounds.x + OUTER_INSET.min(bounds.width);
+    let content_top = BREADCRUMB_HEIGHT.min(bounds.height);
+    let content_y = bounds.y.saturating_add(content_top);
     let content_width = (bounds.width - OUTER_INSET * 2 - PANE_GAP * 2).max(0);
-    let content_height = (bounds.height - BREADCRUMB_HEIGHT - OUTER_INSET).max(0);
+    let content_height = (bounds.height - OUTER_INSET)
+        .max(content_top)
+        .saturating_sub(content_top);
     let sidebar_width = content_width * 26 / 100;
     let resources_width = content_width * 44 / 100;
     let inspector_width = content_width - sidebar_width - resources_width;
@@ -171,13 +177,19 @@ fn resource_row_bounds(bounds: FilesCanvasRect, index: usize) -> Option<FilesCan
 }
 
 fn draw_pane(canvas: &mut impl FilesCanvas, bounds: FilesCanvasRect, title: &str) {
+    if bounds.width <= 0 || bounds.height <= 0 {
+        return;
+    }
     canvas.fill_rect(bounds, ColorRole::Surface);
     canvas.frame_rect(bounds, ColorRole::Border);
+    if bounds.width <= 8 || bounds.height <= 1 {
+        return;
+    }
     let title_bounds = FilesCanvasRect::new(
         bounds.x + 4,
         bounds.y + 1,
         (bounds.width - 8).max(0),
-        (PANE_TITLE_HEIGHT - 2).min(bounds.height),
+        (PANE_TITLE_HEIGHT - 2).min(bounds.height - 1),
     );
     canvas.text(title_bounds, title, TypeRole::Label, ColorRole::TextPrimary);
 }
@@ -188,6 +200,9 @@ fn draw_sidebar(
     layout: &FilesLayout,
     locale: Locale,
 ) {
+    if bounds.width <= 8 || bounds.height <= 1 {
+        return;
+    }
     let mut row_y = bounds.y + PANE_TITLE_HEIGHT;
     for item in &layout.sidebar {
         if row_y + ROW_HEIGHT > bounds.y + bounds.height {
@@ -210,6 +225,9 @@ fn draw_resources(
     layout: &FilesLayout,
     empty_message: &str,
 ) {
+    if bounds.width <= 12 || bounds.height <= 1 {
+        return;
+    }
     let rows_top = bounds.y + PANE_TITLE_HEIGHT;
     if layout.resources.is_empty() {
         let empty = FilesCanvasRect::new(
@@ -263,6 +281,9 @@ fn draw_inspector(
     layout: &FilesLayout,
     locale: Locale,
 ) {
+    if bounds.width <= 12 || bounds.height <= 1 {
+        return;
+    }
     let Some(entry) = layout.inspector.as_ref() else {
         let value = localized(locale, "files.inspector.no_selection");
         draw_inspector_text(
@@ -322,53 +343,56 @@ fn draw_inspector(
     let size = entry
         .size_bytes
         .map_or_else(|| "—".to_owned(), |bytes| format!("{bytes} B"));
-    if !draw_inspector_text(
+    if !draw_inspector_pair(
         canvas,
         bounds,
         row_y,
         localized(locale, "files.inspector.size"),
-        TypeRole::Caption,
-        ColorRole::TextSecondary,
-    ) {
-        return;
-    }
-    row_y += ROW_HEIGHT;
-    if !draw_inspector_text(
-        canvas,
-        bounds,
-        row_y,
         &size,
-        TypeRole::Caption,
-        ColorRole::TextPrimary,
     ) {
         return;
     }
-    row_y += ROW_HEIGHT;
+    row_y += ROW_HEIGHT * 2;
 
-    let location = if entry.location.is_root() {
-        localized(locale, "files.sidebar.home").to_owned()
-    } else {
-        entry.location.as_str().replace('/', " - ")
-    };
-    if !draw_inspector_text(
+    let location = inspector_location(entry, locale);
+    draw_inspector_pair(
         canvas,
         bounds,
         row_y,
         localized(locale, "files.inspector.location"),
+        &location,
+    );
+}
+
+fn draw_inspector_pair(
+    canvas: &mut impl FilesCanvas,
+    bounds: FilesCanvasRect,
+    row_y: i32,
+    label: &str,
+    value: &str,
+) -> bool {
+    let value_y = row_y.saturating_add(ROW_HEIGHT);
+    if !inspector_row_fits(bounds, row_y) || !inspector_row_fits(bounds, value_y) {
+        return false;
+    }
+    let width = (bounds.width - 12).max(0);
+    canvas.text(
+        FilesCanvasRect::new(bounds.x + 6, row_y, width, ROW_HEIGHT),
+        label,
         TypeRole::Caption,
         ColorRole::TextSecondary,
-    ) {
-        return;
-    }
-    row_y += ROW_HEIGHT;
-    draw_inspector_text(
-        canvas,
-        bounds,
-        row_y,
-        &location,
+    );
+    canvas.text(
+        FilesCanvasRect::new(bounds.x + 6, value_y, width, ROW_HEIGHT),
+        value,
         TypeRole::Caption,
         ColorRole::TextPrimary,
     );
+    true
+}
+
+fn inspector_row_fits(bounds: FilesCanvasRect, row_y: i32) -> bool {
+    row_y >= bounds.y && row_y.saturating_add(ROW_HEIGHT) <= bounds.y.saturating_add(bounds.height)
 }
 
 fn draw_inspector_text(
@@ -379,7 +403,7 @@ fn draw_inspector_text(
     typography: TypeRole,
     color: ColorRole,
 ) -> bool {
-    if row_y < bounds.y || row_y + ROW_HEIGHT > bounds.y + bounds.height {
+    if !inspector_row_fits(bounds, row_y) {
         return false;
     }
     canvas.text(
@@ -395,7 +419,7 @@ fn breadcrumb_text(layout: &FilesLayout, locale: Locale) -> String {
     if layout.breadcrumbs.is_empty() {
         return localized(locale, "files.title").to_owned();
     }
-    layout
+    let labels = layout
         .breadcrumbs
         .iter()
         .map(|item| {
@@ -405,8 +429,39 @@ fn breadcrumb_text(layout: &FilesLayout, locale: Locale) -> String {
                 item.label.as_str()
             }
         })
-        .collect::<Vec<_>>()
-        .join(" - ")
+        .collect::<Vec<_>>();
+    if labels.len() <= 3 {
+        return labels.join(" - ");
+    }
+    [
+        labels[0],
+        "…",
+        labels[labels.len() - 2],
+        labels[labels.len() - 1],
+    ]
+    .join(" - ")
+}
+
+fn inspector_location(entry: &FileEntry, locale: Locale) -> String {
+    if entry.location.is_root() {
+        return localized(locale, "files.sidebar.home").to_owned();
+    }
+    let components: Vec<_> = entry
+        .location
+        .as_str()
+        .split('/')
+        .filter(|component| !component.is_empty())
+        .collect();
+    match components.as_slice() {
+        [] => localized(locale, "files.sidebar.home").to_owned(),
+        [value] => (*value).to_owned(),
+        values if values.len() <= 3 => values.join(" - "),
+        values => format!(
+            "… - {} - {}",
+            values[values.len() - 2],
+            values[values.len() - 1]
+        ),
+    }
 }
 
 fn localized<'a>(locale: Locale, key: &'a str) -> &'a str {
