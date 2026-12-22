@@ -488,8 +488,9 @@ impl BrowserState {
         let web_page = is_history_url(&url);
         // An address too long to keep is shown as its site, so the front page
         // of that site is a new page even though its address is on the screen.
-        let same_page = tab.navigation.current_url() == Some(url.as_str())
-            && !(web_page && tab.shows_unrecorded_page);
+        // Unless opening it just failed: then the report names that attempt.
+        let new_page = web_page && tab.shows_unrecorded_page && tab.failed_navigation.is_none();
+        let same_page = !new_page && tab.navigation.current_url() == Some(url.as_str());
         if tab.pending.is_some() || same_page {
             return Ok(NavigationEventResult::IgnoredStale);
         }
@@ -1365,6 +1366,24 @@ mod tests {
             NavigationEventResult::IgnoredStale
         );
         assert_eq!(browser.history().len(), 2);
+    }
+
+    #[test]
+    fn a_front_page_that_failed_to_open_is_no_visit_after_a_link_too_long_to_keep() {
+        let (mut browser, tab) = browser_on_a_known_site();
+        let long = "a".repeat(crate::ime::MAX_TEXT_BYTES);
+        let front = "https://other.example/";
+        browser
+            .content_navigated(tab, &format!("{front}{long}"), "Long", 2)
+            .unwrap();
+        let failed = browser.navigate(tab, front).unwrap();
+        browser.fail_navigation(tab, failed.id, "offline").unwrap();
+        // The engine names the page that did not open.
+        assert_eq!(
+            browser.content_navigated(tab, front, "", 3).unwrap(),
+            NavigationEventResult::IgnoredStale
+        );
+        assert_eq!(browser.history().len(), 1);
     }
 
     #[test]
