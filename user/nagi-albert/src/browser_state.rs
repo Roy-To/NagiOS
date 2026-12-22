@@ -44,15 +44,28 @@ fn is_history_url(url: &str) -> bool {
 /// Typed addresses with them are refused, but a link or redirect can open
 /// one, and the page on the screen must be named by its own site.
 fn opened_address(url: &str) -> String {
-    let mut address = url.to_owned();
-    if is_history_url(url) {
-        if let Ok(mut parsed) = Url::parse(url) {
-            if parsed.set_username("").is_ok() && parsed.set_password(None).is_ok() {
-                address = parsed.into();
-            }
+    if let Ok(mut parsed) = Url::parse(url) {
+        let signs_in = !parsed.username().is_empty() || parsed.password().is_some();
+        if (signs_in || is_history_url(url))
+            && parsed.set_username("").is_ok()
+            && parsed.set_password(None).is_ok()
+        {
+            return parsed.into();
         }
     }
-    address
+    url.to_owned()
+}
+
+/// Longest part of an address that is written to the serial console.
+#[cfg(any(test, all(feature = "m18-acceptance", target_os = "nagi")))]
+const MAX_LOGGED_ADDRESS_BYTES: usize = 180;
+
+/// One serial console line for an address the engine reported. Like the
+/// address on the screen, it never has the user name and password.
+#[cfg(any(test, all(feature = "m18-acceptance", target_os = "nagi")))]
+pub(crate) fn address_log_line(prefix: &str, url: &str) -> String {
+    let address = bounded_text(&opened_address(url), MAX_LOGGED_ADDRESS_BYTES);
+    format!("{prefix}{address}\r\n")
 }
 
 /// The site of a web page whose whole address cannot be kept.
@@ -1288,6 +1301,56 @@ mod tests {
             NavigationEventResult::IgnoredStale
         );
         assert_eq!(browser.history().len(), 2);
+    }
+
+    #[test]
+    fn sign_in_details_reach_neither_the_screen_nor_the_history_nor_the_log() {
+        for (link, address) in [
+            (
+                "https://someone:secret@other.example/login?next=1",
+                "https://other.example/login?next=1",
+            ),
+            ("http://someone@other.example/", "http://other.example/"),
+            ("https://:secret@other.example/", "https://other.example/"),
+            (
+                "ftp://someone:secret@other.example/",
+                "ftp://other.example/",
+            ),
+        ] {
+            let (mut browser, tab) = browser_on_a_known_site();
+            assert_eq!(
+                browser.content_navigated(tab, link, "Page", 2).unwrap(),
+                NavigationEventResult::Applied
+            );
+            assert_eq!(browser.address_bar().text(), address);
+            let shown = browser.active_tab().unwrap().navigation();
+            assert_eq!(shown.current_url(), Some(address));
+            assert_eq!(
+                address_log_line("opened url=", link),
+                format!("opened url={address}\r\n")
+            );
+            let everything = format!("{browser:?}");
+            for detail in ["someone", "secret"] {
+                assert!(!everything.contains(detail), "{link}: {detail}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_logged_address_is_cut_after_its_sign_in_details_are_removed() {
+        let long = "a".repeat(MAX_LOGGED_ADDRESS_BYTES);
+        let link = format!("https://someone:{long}@other.example/{long}");
+        let line = address_log_line("url=", &link);
+        assert!(line.starts_with("url=https://other.example/aaa"), "{line}");
+        assert_eq!(line.len(), "url=\r\n".len() + MAX_LOGGED_ADDRESS_BYTES);
+        // Other addresses are logged as they are.
+        for url in [
+            "https://other.example/a@b",
+            "about:blank",
+            "data:text/html,<p>a b",
+        ] {
+            assert_eq!(address_log_line("", url), format!("{url}\r\n"));
+        }
     }
 
     #[test]
