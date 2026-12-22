@@ -33,6 +33,8 @@ recovery hint. Human and JSON sinks serialize the same safe event view. Every
 field carries a privacy class. `SENSITIVE` and `SECRET` values are redacted;
 secret-looking field names and common inline credential forms are redacted as
 well. Dynamic values belong in classified fields, not message templates.
+`JsonLinesSink` emits one compact JSON object per line. A writer error is
+returned to the caller without panicking.
 
 Failure classes use DF-01's accepted stable vocabulary:
 `SOURCE`, `BUILD`, `LINK`, `ABI`, `RUNTIME`, `BOOT`, `DEVICE`, `STORAGE`,
@@ -43,7 +45,9 @@ Reports are versioned by
 [`diagnostic-report.schema.json`](diagnostic-report.schema.json). The runtime
 validator also enforces unique check IDs and requires the overall outcome to
 match the executed check evidence. A malformed report cannot be accepted as
-`PASS` by deserialization.
+`PASS` by deserialization. Bundle, report, and crash-record validators enforce
+the schema's string and collection bounds, while outbound safe views apply the
+same bounds before writing.
 
 ## Fatal-event boundary
 
