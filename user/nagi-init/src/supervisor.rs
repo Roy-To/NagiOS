@@ -32,7 +32,14 @@ use libnagi::launch::{
 };
 #[cfg(feature = "consent-dialog")]
 use libnagi::launch::{DecisionStoreError, MAX_ENCODED_DECISIONS};
-use libnagi::security::{AccountStore, Role, Session};
+use libnagi::security::Session;
+#[cfg(any(
+    test,
+    feature = "consent-dialog-acceptance",
+    feature = "isolated-process-acceptance",
+    feature = "m19-search-ipc"
+))]
+use libnagi::security::{AccountStore, Role};
 #[cfg(target_os = "nagi")]
 use libnagi::{
     channel_create_pair, channel_send, handle_close, process_spawn, process_wait,
@@ -400,17 +407,27 @@ pub fn restore_decisions(user: &Session, bytes: &[u8]) -> Result<usize, Decision
         .unwrap_or(Err(DecisionStoreError::Malformed))
 }
 
-/// The acceptance user's authenticated session. The desktop has no login
-/// UI yet, so acceptance scenarios use this fixture account as the
-/// signed-in user. Its decisions come either from explicit acceptance
-/// inputs (`record_user_decision`) or, with ADR 0060, from real input on
-/// the OS-owned consent dialog.
+/// Supplies the synthetic account only for explicitly enabled acceptance scenarios.
+#[cfg(any(
+    feature = "consent-dialog-acceptance",
+    feature = "isolated-process-acceptance",
+    feature = "m19-search-ipc"
+))]
 pub fn acceptance_user() -> Option<Session> {
     let mut accounts = AccountStore::new();
     accounts
         .add_account(b"user", Role::Standard, b"acceptance-user")
         .ok()?;
     accounts.authenticate(b"user", b"acceptance-user").ok()
+}
+
+#[cfg(not(any(
+    feature = "consent-dialog-acceptance",
+    feature = "isolated-process-acceptance",
+    feature = "m19-search-ipc"
+)))]
+pub fn acceptance_user() -> Option<Session> {
+    None
 }
 
 /// The M19/M21/M22 acceptance user's decisions: allow each acceptance
@@ -475,6 +492,18 @@ pub fn exited_cleanly(status: &ProcessExitStatus) -> bool {
 mod tests {
     use super::*;
     use libnagi::launch::GrantCheck;
+
+    #[test]
+    fn acceptance_session_requires_an_explicit_acceptance_feature() {
+        assert_eq!(
+            acceptance_user().is_some(),
+            cfg!(any(
+                feature = "consent-dialog-acceptance",
+                feature = "isolated-process-acceptance",
+                feature = "m19-search-ipc"
+            ))
+        );
+    }
     use nagi_model::{AppSessionId, NodeId, WorkspaceId};
 
     const PLACEMENT: LaunchPlacement = LaunchPlacement {
