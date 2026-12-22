@@ -299,7 +299,12 @@ impl SearchScreen {
         if self.can_search() {
             keys.push(text("search.key_search"));
         }
-        if !rows.is_empty() {
+        // An arrow does nothing on the only row, once chosen, unless it clears a refusal.
+        let arrows_work = match self.selected {
+            Some(_) => rows.len() > 1 || self.refusal.is_some(),
+            None => !rows.is_empty(),
+        };
+        if arrows_work {
             keys.push(text("search.key_select"));
         }
         if rows.iter().any(|row| row.selected && row.can_open) {
@@ -635,6 +640,34 @@ mod tests {
         // Down on the last row moves nothing but still clears the message.
         assert_eq!(screen.handle_key(DOWN), SearchKeyAction::Redraw);
         assert_eq!(screen.frame().status, "2 results");
+    }
+
+    #[test]
+    fn the_select_hint_is_shown_only_while_an_arrow_does_something() {
+        let hint = "Up/Down select".to_owned();
+        let mut without_action = note(1);
+        without_action.action = None;
+        for (rows, enter) in [
+            (vec![note(1)], false),
+            (vec![note(1), note(2)], false),
+            // A refused Enter leaves a message that either arrow clears.
+            (vec![without_action], true),
+        ] {
+            let count = rows.len();
+            let mut screen = SearchScreen::new(Locale::EnUs);
+            begin(&mut screen, "a", 1);
+            screen.receive(SearchRequestId(1), response(1, rows));
+            assert!(screen.frame().keys.contains(&hint));
+            assert_eq!(screen.handle_key(DOWN), SearchKeyAction::Redraw);
+            if enter {
+                assert_eq!(screen.handle_key(ENTER), SearchKeyAction::Redraw);
+                assert!(screen.frame().keys.contains(&hint));
+                assert_eq!(screen.handle_key(UP), SearchKeyAction::Redraw);
+            }
+            assert_eq!(screen.frame().keys.contains(&hint), count > 1);
+            let moved = [screen.handle_key(UP), screen.handle_key(DOWN)];
+            assert_eq!(moved.contains(&SearchKeyAction::Redraw), count > 1);
+        }
     }
 
     #[test]
