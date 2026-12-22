@@ -311,6 +311,7 @@ dependencies = [
  "nagi-home-search",
  "nagi-model",
  "nagi-notes",
+ "nagi-ui",
 ]
 
 [[package]]
@@ -328,6 +329,7 @@ dependencies = [
  "nagi-history",
  "nagi-model",
  "nagi-package",
+ "nagi-ui",
  "serde",
  "serde_json",
 ]

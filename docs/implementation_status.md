@@ -1,3 +1,27 @@
+## Files and Notes Search Host normalization — 2026-12-22
+
+Status: **PARTIAL for M19; Host regression coverage expanded.** The Files and
+Notes Search providers now apply the shared query canonical form to stored
+text as well as the query, so full-width ASCII, case, and repeated whitespace
+match consistently while displayed text and stored values remain unchanged.
+The first-party Host adapter passes every visible Files match to the shared
+ranking path before applying its 100-result limit. Permission filtering,
+public APIs, manifests, wire forms, and saved formats are unchanged.
+
+Three added regression tests failed before implementation: stored full-width
+Notes text was not found, stored full-width and repeated-whitespace Files names
+were not found, and a prefix-ranked Files result disappeared among 101 matches.
+After implementation, macOS arm64 Host with the pinned nightly toolchain passed
+`nagi-notes` 95 tests, `nagi-files` 134 tests, and `nagi-first-party-integration`
+21 tests. The integration package passed Clippy with warnings denied. Notes and
+Files passed after temporarily allowing only pre-existing unrelated lints in
+unchanged files. The changed Files source, Notes package, and integration
+package passed formatting checks; `git diff --check` passed. The full Files
+format check still reports pre-existing unrelated drift.
+
+No Linux Host test, target build, product Linux acceptance, QEMU run, or real
+model execution was performed for this change. M19 remains `PARTIAL`.
+
 ## Model Runtime and Search host tests — 2026-12-12
 
 Three [focused host tests](testing/model-runtime-search-host.md) passed on Linux x86-64.
