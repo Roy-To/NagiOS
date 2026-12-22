@@ -1,0 +1,468 @@
+//! Search screen state shared by any surface that shows Search.
+//!
+//! The screen owns the typed query, the one request it is waiting for, the
+//! visible rows and the selection. It never talks to a provider and never opens
+//! anything: the host runs the [`SearchQuery`] and dispatches the typed action.
+
+use crate::actions::{ActionAvailability, CapabilityContext, TypedAction};
+use crate::localization::{Locale, LocalizationCatalog, MESSAGE_KEYS};
+use crate::search::{
+    CancellationToken, ProviderIssue, ProviderIssueKind, SearchCategory, SearchContext,
+    SearchError, SearchQuery, SearchRequestId, SearchResponse, SearchResult,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SearchPhase {
+    /// Nothing has been searched for the current text.
+    Idle,
+    Loading,
+    Ready,
+    Failed,
+}
+
+/// Why the selected row could not be opened.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OpenRefusal {
+    NothingSelected,
+    NoAction,
+    NotAvailable(ActionAvailability),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SearchRow {
+    pub result_id: u64,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub category_label: String,
+    pub match_label: String,
+    pub availability_label: Option<String>,
+    pub can_open: bool,
+    pub selected: bool,
+}
+
+/// Localized text for one drawing of the screen.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SearchFrame {
+    pub title: String,
+    pub query: String,
+    pub placeholder: String,
+    pub status: String,
+    pub rows: Vec<SearchRow>,
+    pub issues: Vec<String>,
+}
+
+pub struct SearchScreen {
+    locale: Locale,
+    query: String,
+    category: Option<SearchCategory>,
+    phase: SearchPhase,
+    pending: Option<(SearchRequestId, CancellationToken)>,
+    results: Vec<SearchResult>,
+    issues: Vec<ProviderIssue>,
+    selected: Option<usize>,
+}
+
+impl SearchScreen {
+    pub fn new(locale: Locale) -> Self {
+        Self {
+            locale,
+            query: String::new(),
+            category: None,
+            phase: SearchPhase::Idle,
+            pending: None,
+            results: Vec::new(),
+            issues: Vec::new(),
+            selected: None,
+        }
+    }
+
+    pub fn phase(&self) -> SearchPhase {
+        self.phase
+    }
+
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// Replaces the typed text. Rows for the previous text are removed at once,
+    /// so Enter can never open a result the current text did not produce.
+    pub fn set_query(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        if text == self.query {
+            return;
+        }
+        self.query = text;
+        self.reset(SearchPhase::Idle);
+    }
+
+    /// Starts a request for the current text, cancelling the previous one.
+    /// Blank text clears the screen and starts nothing.
+    pub fn begin(
+        &mut self,
+        request_id: SearchRequestId,
+        context: SearchContext,
+        capabilities: CapabilityContext,
+    ) -> Option<SearchQuery> {
+        self.reset(SearchPhase::Idle);
+        let query = SearchQuery::new(
+            self.query.clone(),
+            request_id,
+            context,
+            capabilities,
+            self.locale,
+        );
+        if query.normalized_query.is_empty() {
+            return None;
+        }
+        self.pending = Some((request_id, query.cancellation.clone()));
+        self.phase = SearchPhase::Loading;
+        Some(query)
+    }
+
+    /// Applies an outcome only when it belongs to the request being waited for.
+    /// Returns whether the screen changed.
+    pub fn receive(
+        &mut self,
+        request_id: SearchRequestId,
+        outcome: Result<SearchResponse, SearchError>,
+    ) -> bool {
+        if self.pending.as_ref().map(|(id, _)| *id) != Some(request_id) {
+            return false;
+        }
+        match outcome {
+            Ok(response) if response.request_id != request_id => return false,
+            Ok(response) => {
+                self.results = response.results;
+                self.issues = response.provider_issues;
+                self.phase = SearchPhase::Ready;
+            }
+            // The screen still wanted this answer, so it must not keep loading.
+            Err(SearchError::StaleRequest | SearchError::Cancelled) => {
+                self.phase = SearchPhase::Failed;
+            }
+        }
+        self.pending = None;
+        true
+    }
+
+    /// `None` shows every category.
+    pub fn set_category(&mut self, category: Option<SearchCategory>) {
+        if self.category != category {
+            self.category = category;
+            self.selected = None;
+        }
+    }
+
+    pub fn select_next(&mut self) {
+        let count = self.visible().count();
+        self.selected = match self.selected {
+            _ if count == 0 => None,
+            Some(index) => Some((index + 1).min(count - 1)),
+            None => Some(0),
+        };
+    }
+
+    pub fn select_previous(&mut self) {
+        let count = self.visible().count();
+        self.selected = match self.selected {
+            _ if count == 0 => None,
+            index => Some(index.unwrap_or(0).saturating_sub(1)),
+        };
+    }
+
+    pub fn selected_result(&self) -> Option<&SearchResult> {
+        self.selected.and_then(|index| self.visible().nth(index))
+    }
+
+    /// Returns the typed action of the selected row. The host that dispatches
+    /// it repeats its own permission checks; this is not an authorization.
+    pub fn open_selected(&self) -> Result<TypedAction, OpenRefusal> {
+        let result = self.selected_result().ok_or(OpenRefusal::NothingSelected)?;
+        let action = result.action.clone().ok_or(OpenRefusal::NoAction)?;
+        match &result.action_availability {
+            Some(availability) if availability.is_enabled() => Ok(action),
+            Some(availability) => Err(OpenRefusal::NotAvailable(availability.clone())),
+            None => Err(OpenRefusal::NoAction),
+        }
+    }
+
+    pub fn frame(&self) -> SearchFrame {
+        let text = |key: &str| LocalizationCatalog.resolve(key, self.locale);
+        let rows: Vec<_> = self
+            .visible()
+            .enumerate()
+            .map(|(index, result)| SearchRow {
+                result_id: result.result_id,
+                title: result.title.clone(),
+                subtitle: result.subtitle.clone(),
+                category_label: text(result.category.localization_key()),
+                match_label: text(result.match_reason.localization_key()),
+                availability_label: result
+                    .action_availability
+                    .as_ref()
+                    .map(|availability| text(availability.localization_key())),
+                can_open: result.action.is_some()
+                    && result
+                        .action_availability
+                        .as_ref()
+                        .is_some_and(ActionAvailability::is_enabled),
+                selected: self.selected == Some(index),
+            })
+            .collect();
+        let status = match self.phase {
+            SearchPhase::Idle => text("search.empty_prompt"),
+            SearchPhase::Loading => text("search.loading"),
+            SearchPhase::Failed => text("search.error"),
+            SearchPhase::Ready if rows.is_empty() => text("search.no_results"),
+            SearchPhase::Ready => format!("{} {}", rows.len(), text("search.result_count")),
+        };
+        SearchFrame {
+            title: text("search.title"),
+            query: self.query.clone(),
+            placeholder: text("search.search_placeholder"),
+            status,
+            rows,
+            issues: self.issues.iter().map(|issue| self.issue(issue)).collect(),
+        }
+    }
+
+    fn issue(&self, issue: &ProviderIssue) -> String {
+        let message = match &issue.kind {
+            ProviderIssueKind::TimedOut => "search.provider_timeout",
+            ProviderIssueKind::PermissionDenied
+            | ProviderIssueKind::Failed(crate::search::ProviderError::PermissionDenied) => {
+                "search.provider_denied"
+            }
+            ProviderIssueKind::Failed(_)
+            | ProviderIssueKind::StartFailed
+            | ProviderIssueKind::DuplicateProvider => "search.provider_failed",
+        };
+        // Providers named after a category use its translated name.
+        let category = format!("search.category.{}", issue.provider_id.as_str());
+        let name = if MESSAGE_KEYS.contains(&category.as_str()) {
+            LocalizationCatalog.resolve(&category, self.locale)
+        } else {
+            issue.provider_id.as_str().to_owned()
+        };
+        format!(
+            "{name}: {}",
+            LocalizationCatalog.resolve(message, self.locale)
+        )
+    }
+
+    fn visible(&self) -> impl Iterator<Item = &SearchResult> {
+        self.results.iter().filter(|result| {
+            self.category
+                .is_none_or(|category| category == result.category)
+        })
+    }
+
+    fn reset(&mut self, phase: SearchPhase) {
+        if let Some((_, cancellation)) = self.pending.take() {
+            cancellation.cancel();
+        }
+        self.results.clear();
+        self.issues.clear();
+        self.selected = None;
+        self.phase = phase;
+    }
+}
+
+impl Drop for SearchScreen {
+    /// Closing the screen stops the work it was waiting for.
+    fn drop(&mut self) {
+        self.reset(SearchPhase::Idle);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nagi_model::{AppId, ObjectId};
+
+    use super::*;
+    use crate::actions::CapabilityId;
+    use crate::search::{MatchReason, ProviderError, ProviderId, SearchIdentity};
+
+    fn result(id: u64, category: SearchCategory, availability: ActionAvailability) -> SearchResult {
+        SearchResult {
+            result_id: id,
+            provider_id: ProviderId::new("notes").unwrap(),
+            identity: SearchIdentity::Object(ObjectId(id)),
+            category,
+            title: format!("Result {id}"),
+            subtitle: None,
+            score: 1,
+            match_reason: MatchReason::TitlePrefix,
+            action: Some(TypedAction::OpenObject {
+                object_id: ObjectId(id),
+                app_id: AppId(7),
+            }),
+            action_availability: Some(availability),
+            preview: None,
+            is_fixture: false,
+        }
+    }
+
+    fn response(id: u64, results: Vec<SearchResult>) -> Result<SearchResponse, SearchError> {
+        Ok(SearchResponse {
+            request_id: SearchRequestId(id),
+            results,
+            provider_issues: Vec::new(),
+        })
+    }
+
+    fn begin(screen: &mut SearchScreen, text: &str, id: u64) -> SearchQuery {
+        screen.set_query(text);
+        screen
+            .begin(
+                SearchRequestId(id),
+                SearchContext::default(),
+                CapabilityContext::default(),
+            )
+            .expect("non-blank text starts a request")
+    }
+
+    fn note(id: u64) -> SearchResult {
+        result(id, SearchCategory::Notes, ActionAvailability::Ready)
+    }
+
+    #[test]
+    fn a_late_response_never_replaces_the_newer_one() {
+        let mut screen = SearchScreen::new(Locale::EnUs);
+        let first = begin(&mut screen, "old", 1);
+        begin(&mut screen, "new", 2);
+        assert!(first.cancellation.is_cancelled());
+
+        // Late before and after the newer answer, as a success and as an error.
+        assert!(!screen.receive(SearchRequestId(1), response(1, vec![note(1)])));
+        assert_eq!(screen.phase(), SearchPhase::Loading);
+        assert!(screen.receive(SearchRequestId(2), response(2, vec![note(2)])));
+        assert!(!screen.receive(SearchRequestId(1), response(1, vec![note(1)])));
+        assert!(!screen.receive(SearchRequestId(1), Err(SearchError::StaleRequest)));
+        assert_eq!(screen.frame().rows[0].result_id, 2);
+        assert_eq!(screen.phase(), SearchPhase::Ready);
+    }
+
+    #[test]
+    fn a_mislabelled_response_is_ignored() {
+        let mut screen = SearchScreen::new(Locale::EnUs);
+        begin(&mut screen, "new", 2);
+        assert!(!screen.receive(SearchRequestId(2), response(1, vec![note(1)])));
+        assert_eq!(screen.phase(), SearchPhase::Loading);
+    }
+
+    #[test]
+    fn editing_removes_old_rows_so_enter_cannot_open_them() {
+        let mut screen = SearchScreen::new(Locale::EnUs);
+        begin(&mut screen, "a", 1);
+        screen.receive(SearchRequestId(1), response(1, vec![note(1)]));
+        screen.select_next();
+        assert!(screen.open_selected().is_ok());
+
+        screen.set_query("ab");
+        assert_eq!(screen.open_selected(), Err(OpenRefusal::NothingSelected));
+        assert!(screen.frame().rows.is_empty());
+    }
+
+    #[test]
+    fn blank_text_starts_nothing_and_closing_cancels() {
+        let mut screen = SearchScreen::new(Locale::JaJp);
+        let query = begin(&mut screen, "a", 1);
+        screen.set_query(" \u{3000}");
+        assert!(query.cancellation.is_cancelled());
+        assert!(screen
+            .begin(
+                SearchRequestId(2),
+                SearchContext::default(),
+                CapabilityContext::default()
+            )
+            .is_none());
+        assert_eq!(screen.phase(), SearchPhase::Idle);
+
+        let open = begin(&mut screen, "b", 3);
+        drop(screen);
+        assert!(open.cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn selection_stays_inside_the_visible_category() {
+        let mut screen = SearchScreen::new(Locale::EnUs);
+        begin(&mut screen, "a", 1);
+        let file = result(2, SearchCategory::Files, ActionAvailability::Ready);
+        screen.receive(
+            SearchRequestId(1),
+            response(1, vec![note(1), file, note(3)]),
+        );
+        screen.set_category(Some(SearchCategory::Notes));
+        for _ in 0..5 {
+            screen.select_next();
+        }
+        assert_eq!(screen.selected_result().unwrap().result_id, 3);
+        for _ in 0..5 {
+            screen.select_previous();
+        }
+        assert_eq!(screen.selected_result().unwrap().result_id, 1);
+        screen.set_category(Some(SearchCategory::Files));
+        assert!(screen.selected_result().is_none());
+        screen.select_next();
+        assert_eq!(screen.selected_result().unwrap().result_id, 2);
+    }
+
+    #[test]
+    fn a_row_without_permission_is_shown_but_not_opened() {
+        let denied = ActionAvailability::PermissionRequired {
+            capability: CapabilityId::new("notes.open").unwrap(),
+        };
+        let mut screen = SearchScreen::new(Locale::JaJp);
+        begin(&mut screen, "a", 1);
+        let row = result(1, SearchCategory::Notes, denied.clone());
+        screen.receive(SearchRequestId(1), response(1, vec![row]));
+        screen.select_next();
+        assert_eq!(
+            screen.open_selected(),
+            Err(OpenRefusal::NotAvailable(denied))
+        );
+        let frame = screen.frame();
+        assert!(!frame.rows[0].can_open);
+        assert_eq!(
+            frame.rows[0].availability_label.as_deref(),
+            Some("権限が必要です")
+        );
+    }
+
+    #[test]
+    fn status_and_provider_problems_use_the_selected_language() {
+        let issue = |kind| ProviderIssue {
+            provider_id: ProviderId::new("files").unwrap(),
+            kind,
+        };
+        for (locale, none, name) in [
+            (Locale::EnUs, "No matching results.", "Files: "),
+            (Locale::JaJp, "一致する結果はありません。", "ファイル: "),
+        ] {
+            let mut screen = SearchScreen::new(locale);
+            begin(&mut screen, "a", 1);
+            let outcome = SearchResponse {
+                request_id: SearchRequestId(1),
+                results: Vec::new(),
+                provider_issues: vec![
+                    issue(ProviderIssueKind::TimedOut),
+                    issue(ProviderIssueKind::Failed(ProviderError::PermissionDenied)),
+                ],
+            };
+            screen.receive(SearchRequestId(1), Ok(outcome));
+            let frame = screen.frame();
+            assert_eq!(frame.status, none);
+            assert!(frame.issues.iter().all(|text| text.starts_with(name)));
+            assert_ne!(frame.issues[0], frame.issues[1]);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_current_request_does_not_load_forever() {
+        let mut screen = SearchScreen::new(Locale::EnUs);
+        begin(&mut screen, "a", 1);
+        assert!(screen.receive(SearchRequestId(1), Err(SearchError::StaleRequest)));
+        assert_eq!(screen.phase(), SearchPhase::Failed);
+    }
+}

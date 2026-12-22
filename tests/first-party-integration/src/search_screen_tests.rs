@@ -1,0 +1,246 @@
+//! Search screen acceptance: typed text, the shared coordinator, the real Notes
+//! and Files providers, and the typed Open action, without any AI provider.
+
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+use nagi_files::{Actor as FilesActor, FileName, Location};
+use nagi_home_search::search::{SearchCandidate, SearchCoordinator};
+use nagi_home_search::{
+    CapabilityContext, HomeController, Locale, ProviderDescriptor, ProviderError, SearchCategory,
+    SearchContext, SearchError, SearchPhase, SearchProvider, SearchQuery, SearchScreen,
+    TypedAction,
+};
+use nagi_model::{AppId, ObjectId};
+
+use crate::{
+    first_party_registry, host_preview_capabilities, insert_preview_file, EmptyHomeSource,
+    IntegratedHost, NotesSearchAdapter, OpenObjectError, OpenedObject,
+};
+
+fn search(host: &IntegratedHost, screen: &mut SearchScreen, text: &str) {
+    screen.set_query(text);
+    let query = screen
+        .begin(
+            host.home.allocate_search_request_id(),
+            SearchContext::default(),
+            host_preview_capabilities(),
+        )
+        .unwrap();
+    let request_id = query.request_id;
+    assert!(screen.receive(request_id, host.home.search(query)));
+}
+
+/// Moves with the keyboard entry point until the wanted title is selected.
+fn select(screen: &mut SearchScreen, title: &str) {
+    for _ in 0..screen.frame().rows.len() {
+        screen.select_next();
+        if screen.selected_result().unwrap().title == title {
+            return;
+        }
+    }
+    panic!("{title} is not on the screen: {:?}", screen.frame());
+}
+
+fn seed_file(host: &IntegratedHost, path: &str, bytes: &[u8]) {
+    insert_preview_file(host.files.lock().unwrap().provider_mut(), path, bytes).unwrap();
+}
+
+fn seed_note(host: &IntegratedHost, title: &str) -> ObjectId {
+    let note = host.notes.create_note(title).unwrap();
+    note.flush().unwrap().id
+}
+
+#[test]
+fn one_query_finds_a_file_and_a_note_and_opens_the_selected_one() {
+    let host = IntegratedHost::new().unwrap();
+    seed_note(&host, "旅行 other");
+    let note_id = seed_note(&host, "旅行 plan");
+    seed_file(&host, "旅行 budget.txt", b"budget");
+    seed_file(&host, "旅行 tickets.txt", b"tickets");
+
+    let mut screen = SearchScreen::new(Locale::JaJp);
+    search(&host, &mut screen, "旅行");
+    let frame = screen.frame();
+    assert!(frame.issues.is_empty(), "{:?}", frame.issues);
+    for (title, category) in [("旅行 plan", "ノート"), ("旅行 tickets.txt", "ファイル")]
+    {
+        let row = frame.rows.iter().find(|row| row.title == title).unwrap();
+        assert_eq!(row.category_label, category);
+        assert!(row.can_open);
+    }
+
+    select(&mut screen, "旅行 plan");
+    let action = screen.open_selected().unwrap();
+    match host.open(&action, &host_preview_capabilities()) {
+        Ok(OpenedObject::Note(note)) => assert_eq!(note.note().id, note_id),
+        _ => panic!("the selected note must open"),
+    }
+
+    screen.set_category(Some(SearchCategory::Files));
+    select(&mut screen, "旅行 tickets.txt");
+    let action = screen.open_selected().unwrap();
+    match host.open(&action, &host_preview_capabilities()) {
+        Ok(OpenedObject::File { entry, contents }) => {
+            assert_eq!(entry.name.as_str(), "旅行 tickets.txt");
+            assert_eq!(contents, b"tickets");
+        }
+        _ => panic!("the selected file must open"),
+    }
+}
+
+#[test]
+fn open_follows_the_file_identity_after_a_rename() {
+    let host = IntegratedHost::new().unwrap();
+    seed_file(&host, "report.txt", b"original");
+    let mut screen = SearchScreen::new(Locale::EnUs);
+    search(&host, &mut screen, "report");
+    select(&mut screen, "report.txt");
+    let action = screen.open_selected().unwrap();
+
+    {
+        let mut files = host.files.lock().unwrap();
+        let entry = files
+            .metadata(&Location::parse("report.txt").unwrap())
+            .unwrap();
+        files
+            .rename(
+                &entry,
+                &FileName::parse("renamed.txt").unwrap(),
+                FilesActor::User,
+            )
+            .unwrap();
+    }
+    seed_file(&host, "report.txt", b"a different file");
+
+    match host.open(&action, &host_preview_capabilities()) {
+        Ok(OpenedObject::File { entry, contents }) => {
+            assert_eq!(entry.name.as_str(), "renamed.txt");
+            assert_eq!(contents, b"original");
+        }
+        _ => panic!("the renamed file must open"),
+    }
+}
+
+#[test]
+fn open_rechecks_permission_and_rejects_unknown_targets() {
+    let host = IntegratedHost::new().unwrap();
+    seed_note(&host, "Private plan");
+    seed_file(&host, "Private file.txt", b"secret");
+    let mut screen = SearchScreen::new(Locale::EnUs);
+    search(&host, &mut screen, "Private");
+    for (category, title) in [
+        (SearchCategory::Notes, "Private plan"),
+        (SearchCategory::Files, "Private file.txt"),
+    ] {
+        screen.set_category(Some(category));
+        select(&mut screen, title);
+        let action = screen.open_selected().unwrap();
+        assert_eq!(
+            host.open(&action, &CapabilityContext::default()).err(),
+            Some(OpenObjectError::PermissionDenied)
+        );
+    }
+
+    let all = host_preview_capabilities();
+    let missing = |app_id| TypedAction::OpenObject {
+        object_id: ObjectId(1),
+        app_id,
+    };
+    assert_eq!(
+        host.open(&missing(nagi_notes::APP_ID), &all).err(),
+        Some(OpenObjectError::NotFound)
+    );
+    assert_eq!(
+        host.open(&missing(crate::FILES_APP_ID), &all).err(),
+        Some(OpenObjectError::NotFound)
+    );
+    assert_eq!(
+        host.open(&missing(AppId(1)), &all).err(),
+        Some(OpenObjectError::UnsupportedAction)
+    );
+    assert_eq!(
+        host.open(&TypedAction::OpenSearch, &all).err(),
+        Some(OpenObjectError::UnsupportedAction)
+    );
+}
+
+/// The real Notes provider, held back for the text "slow" until released.
+struct HeldNotes {
+    inner: NotesSearchAdapter,
+    started: Mutex<mpsc::Sender<()>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl SearchProvider for HeldNotes {
+    fn descriptor(&self) -> ProviderDescriptor {
+        self.inner.descriptor()
+    }
+
+    fn search(&self, query: &SearchQuery) -> Result<Vec<SearchCandidate>, ProviderError> {
+        if query.raw_query == "slow" {
+            self.started.lock().unwrap().send(()).unwrap();
+            let _ = self.release.lock().unwrap().recv();
+        }
+        self.inner.search(query)
+    }
+}
+
+#[test]
+fn a_slow_older_search_does_not_replace_the_newer_rows() {
+    let host = IntegratedHost::new().unwrap();
+    seed_note(&host, "slow note");
+    seed_note(&host, "quick note");
+    let (started_tx, started) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let held = HeldNotes {
+        inner: NotesSearchAdapter::new(
+            Arc::clone(&host.notes),
+            Arc::new(crate::HostUserNotesPolicy),
+        ),
+        started: Mutex::new(started_tx),
+        release: Mutex::new(release_rx),
+    };
+    let home = Arc::new(HomeController::new(
+        Arc::new(first_party_registry().unwrap()),
+        Arc::new(EmptyHomeSource),
+        Arc::new(SearchCoordinator::new(Duration::from_secs(30), 100)),
+        vec![Arc::new(held)],
+        false,
+    ));
+    let mut screen = SearchScreen::new(Locale::EnUs);
+    let mut begin = |text: &str| {
+        screen.set_query(text);
+        screen
+            .begin(
+                home.allocate_search_request_id(),
+                SearchContext::default(),
+                host_preview_capabilities(),
+            )
+            .unwrap()
+    };
+
+    let slow = begin("slow");
+    let slow_id = slow.request_id;
+    let worker = std::thread::spawn({
+        let home = Arc::clone(&home);
+        move || home.search(slow)
+    });
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    let quick = begin("quick");
+    let quick_id = quick.request_id;
+    assert!(screen.receive(quick_id, home.search(quick)));
+    release.send(()).unwrap();
+    let late = worker.join().unwrap();
+    assert!(matches!(
+        late,
+        Err(SearchError::StaleRequest | SearchError::Cancelled)
+    ));
+
+    assert!(!screen.receive(slow_id, late));
+    assert_eq!(screen.phase(), SearchPhase::Ready);
+    let rows = screen.frame().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].title, "quick note");
+}

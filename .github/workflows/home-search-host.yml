@@ -1,0 +1,60 @@
+name: Home Search host contracts
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/home-search-host.yml
+      - rust-toolchain.toml
+      - apps/nagi-files/**
+      - crates/nagi-model/**
+      - tests/first-party-integration/**
+      - user/nagi-history/**
+      - user/nagi-home-search/**
+      - user/nagi-notes/**
+      - user/nagi-package/**
+      - user/nagi-ui/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/home-search-host.yml
+      - rust-toolchain.toml
+      - apps/nagi-files/**
+      - crates/nagi-model/**
+      - tests/first-party-integration/**
+      - user/nagi-history/**
+      - user/nagi-home-search/**
+      - user/nagi-notes/**
+      - user/nagi-package/**
+      - user/nagi-ui/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: home-search-host-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: 2
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest:
+          - user/nagi-home-search/Cargo.toml
+          - tests/first-party-integration/Cargo.toml
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned host toolchain
+        run: rustup toolchain install nightly-2025-08-01 --profile minimal
+      - name: Test locked host manifest
+        env:
+          MANIFEST: ${{ matrix.manifest }}
+        run: rustup run nightly-2025-08-01 cargo test --locked --all-targets --manifest-path "$MANIFEST"
