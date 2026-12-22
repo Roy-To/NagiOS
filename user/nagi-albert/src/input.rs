@@ -1,5 +1,6 @@
 //! Bounded pointer hit testing and evdev key translation for Albert chrome.
 
+use crate::chrome_surface::address_field_contains;
 use crate::ui::{BrowserChromeAction, BrowserChromeView};
 
 pub const CHROME_HEIGHT: u32 = 48;
@@ -35,11 +36,12 @@ pub fn chrome_action_at(
 
     if (23..43).contains(&y) {
         return match x {
-            0..26 => Some(BrowserChromeAction::Back),
-            26..51 => Some(BrowserChromeAction::Forward),
+            0..26 => view.can_go_back.then_some(BrowserChromeAction::Back),
+            26..51 => view.can_go_forward.then_some(BrowserChromeAction::Forward),
             51..77 => Some(BrowserChromeAction::Reload),
-            79.. => Some(BrowserChromeAction::FocusAddressBar),
-            _ => None,
+            _ => {
+                address_field_contains(width, x, y).then_some(BrowserChromeAction::FocusAddressBar)
+            }
         };
     }
 
@@ -204,8 +206,8 @@ mod tests {
         let state = BrowserState::new();
         let view = ui::view(&state);
         assert_eq!(
-            chrome_action_at(&view, 320, 12, 31),
-            Some(BrowserChromeAction::Back)
+            chrome_action_at(&view, 320, 62, 31),
+            Some(BrowserChromeAction::Reload)
         );
         assert_eq!(
             chrome_action_at(&view, 320, 100, 30),

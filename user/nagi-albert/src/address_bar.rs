@@ -1,5 +1,7 @@
 //! Browser address-bar editing and deterministic URL normalization.
 
+use core::ops::Range;
+
 use url::Url;
 
 use crate::ime::{TextEditError, TextEntry};
@@ -39,6 +41,19 @@ impl AddressBar {
 
     pub fn committed_text(&self) -> &str {
         self.entry.text()
+    }
+
+    /// Selected byte range of [`Self::text`]; empty at the insertion point.
+    /// During composition this is the input method's selection in the preedit.
+    pub fn selection(&self) -> Range<usize> {
+        let selection = self.entry.selection();
+        match self.entry.composition() {
+            Some(composition) => {
+                selection.start + composition.selection.start
+                    ..selection.start + composition.selection.end
+            }
+            None => selection,
+        }
     }
 
     pub fn is_focused(&self) -> bool {

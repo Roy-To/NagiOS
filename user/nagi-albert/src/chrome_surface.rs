@@ -13,6 +13,7 @@ const ACTIVE_TAB: [u8; 3] = [43, 60, 75];
 const TOOLBAR_BG: [u8; 3] = [31, 44, 58];
 const ADDRESS_BG: [u8; 3] = [245, 248, 249];
 const ADDRESS_TEXT: [u8; 3] = [24, 39, 48];
+const SELECTION_BG: [u8; 3] = [158, 219, 207];
 const ICON: [u8; 3] = [214, 226, 230];
 const ACCENT: [u8; 3] = [49, 180, 154];
 const INVALID: [u8; 3] = [202, 62, 73];
@@ -242,12 +243,7 @@ pub fn render_chrome(
     draw_back_icon(frame, width, height, stride, 12, 31, view.can_go_back);
     draw_forward_icon(frame, width, height, stride, 37, 31, view.can_go_forward);
     draw_reload_icon(frame, width, height, stride, 62, 31, view.loading);
-    let address = Rect {
-        x: 79,
-        y: 23,
-        width: width.saturating_sub(84),
-        height: 20,
-    };
+    let address = address_rect(width);
     fill(frame, width, height, stride, address, ADDRESS_BG);
     stroke(
         frame,
@@ -261,17 +257,7 @@ pub fn render_chrome(
             (false, false) => BORDER,
         },
     );
-    draw_text(
-        frame,
-        width,
-        height,
-        stride,
-        address.x + 5,
-        address.y + 6,
-        &view.address_text,
-        ADDRESS_TEXT,
-        address.width.saturating_sub(10),
-    );
+    draw_address_text(frame, width, height, stride, address, view);
     if view.loading {
         fill(
             frame,
@@ -587,6 +573,118 @@ pub fn place_page(
         frame[start..start + row_bytes].copy_from_slice(source);
     }
     Ok(())
+}
+
+/// The address field. Drawing and hit testing share this rectangle.
+fn address_rect(width: u32) -> Rect {
+    Rect {
+        x: 79,
+        y: 23,
+        width: width.saturating_sub(84),
+        height: 20,
+    }
+}
+
+/// Whether a surface point lies on the drawn address field.
+pub(crate) fn address_field_contains(width: u32, x: u32, y: u32) -> bool {
+    let field = address_rect(width);
+    (field.x..field.x + field.width).contains(&x) && (field.y..field.y + field.height).contains(&y)
+}
+
+/// Draw the address and, while it is being edited, its selection or caret.
+/// Text wider than the field is scrolled by whole characters to show them.
+fn draw_address_text(
+    frame: &mut [u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    field: Rect,
+    view: &BrowserChromeView,
+) {
+    let text = view.address_text.as_str();
+    let left = field.x + 5;
+    let room = field.width.saturating_sub(10);
+    let editing = view.address_focused && room > 0;
+    let end = char_boundary(text, view.address_selection.end);
+    let start = char_boundary(text, view.address_selection.start).min(end);
+    let first = if editing {
+        first_visible_byte(text, start, end, view.address_composing, room)
+    } else {
+        0
+    };
+    let end_offset = text_pixel_width(&text[first..end]).min(room);
+    if editing && start < end {
+        let start_offset = text_pixel_width(&text[first..start.max(first)]);
+        fill(
+            frame,
+            width,
+            height,
+            stride,
+            Rect {
+                x: left + start_offset,
+                y: field.y + 4,
+                width: end_offset.saturating_sub(start_offset),
+                height: 12,
+            },
+            SELECTION_BG,
+        );
+    } else if editing {
+        // The last column of a character cell is blank, so a caret there
+        // covers neither neighbor.
+        fill(
+            frame,
+            width,
+            height,
+            stride,
+            Rect {
+                x: left + end_offset - 1,
+                y: field.y + 4,
+                width: 1,
+                height: 12,
+            },
+            ADDRESS_TEXT,
+        );
+    }
+    draw_text(
+        frame,
+        width,
+        height,
+        stride,
+        left,
+        field.y + 6,
+        &text[first..],
+        ADDRESS_TEXT,
+        room,
+    );
+}
+
+/// First byte to draw so that the text before `end` fits in `room` pixels.
+/// A selection wider than that shows its start; a composition shows its end,
+/// where the user is typing.
+fn first_visible_byte(text: &str, start: usize, end: usize, composing: bool, room: u32) -> usize {
+    let mut first = end;
+    let mut used = 0;
+    for (index, character) in text[..end].char_indices().rev() {
+        used += glyph_metrics(character).2;
+        if used > room {
+            break;
+        }
+        first = index;
+    }
+    if composing {
+        first
+    } else {
+        first.min(start)
+    }
+}
+
+/// Largest character boundary of `text` that is not past `index`.
+fn char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }
 
 fn validate_frame(
@@ -1014,6 +1112,9 @@ fn japanese_glyph(character: char) -> Option<[u8; 7]> {
         _ => return None,
     })
 }
+
+#[cfg(test)]
+mod address_row_tests;
 
 #[cfg(test)]
 mod tests {

@@ -20,6 +20,8 @@ pub struct BrowserChromeView {
     pub tabs: Vec<TabView>,
     pub active_tab: Option<TabId>,
     pub address_text: String,
+    /// Byte range of `address_text`, shown only while the field is focused.
+    pub address_selection: Range<usize>,
     pub address_invalid: bool,
     pub address_focused: bool,
     pub address_composing: bool,
@@ -90,6 +92,7 @@ pub fn view(state: &BrowserState) -> BrowserChromeView {
         tabs,
         active_tab: state.active_tab_id(),
         address_text: state.address_bar().text(),
+        address_selection: state.address_bar().selection(),
         address_invalid: state.address_bar().is_invalid(),
         address_focused: state.address_bar().is_focused(),
         address_composing: state.address_bar().is_composing(),
