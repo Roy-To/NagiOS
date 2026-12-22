@@ -51,24 +51,63 @@ impl ContextSharingPolicy {
     }
 }
 
+/// One reading of one document. Its fields must never come from different
+/// documents, even when both have the same address.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PageReading {
+    /// Address the document itself reports.
+    pub url: Option<String>,
+    pub title: Option<String>,
+    pub selected_text: Option<String>,
+    pub visible_text: Option<String>,
+}
+
+impl PageReading {
+    /// The script that reads a document in a single evaluation. A document
+    /// cannot be replaced while its script runs, so the fields belong
+    /// together. Text that was not asked for is not read.
+    pub fn script(include_selected: bool, include_visible: bool) -> String {
+        let selected = if include_selected {
+            "String(window.getSelection ? window.getSelection() : '')"
+        } else {
+            "null"
+        };
+        let visible = if include_visible {
+            "document.body ? document.body.innerText : ''"
+        } else {
+            "null"
+        };
+        format!("[location.href, document.title, {selected}, {visible}]")
+    }
+
+    /// The result of [`Self::script`], with `None` for every non-string.
+    pub fn from_script_result(
+        [url, title, selected_text, visible_text]: [Option<String>; 4],
+    ) -> Self {
+        Self {
+            url,
+            title,
+            selected_text,
+            visible_text,
+        }
+    }
+}
+
 /// What Albert can read about its active page from the engine.
 pub trait PageSource {
     fn tab_id(&self) -> u64;
-    /// Address of the loaded page, or `None` when there is no page.
+    /// Address the engine gives for the page, or `None` without a page.
     fn url(&mut self) -> Option<String>;
-    fn title(&mut self) -> Option<String>;
-    /// `None` when the engine did not answer.
-    fn selected_text(&mut self) -> Option<String>;
-    /// `None` when the engine did not answer.
-    fn visible_text(&mut self) -> Option<String>;
+    /// Read one document. `None` when the engine did not answer.
+    fn read(&mut self, include_selected: bool, include_visible: bool) -> Option<PageReading>;
 }
 
 /// Answer a public Browser Context request from the active page.
 ///
 /// Nothing is read from the page before `policy` allows the caller. Reading
-/// text lets the engine run, so the page can be replaced meanwhile; the
-/// request is then `Unavailable` rather than one page's text under another
-/// page's address.
+/// lets the engine run, so the page can be replaced meanwhile. The request is
+/// `Unavailable` unless the document that was read has the address the engine
+/// gave before and after, so no text appears under another page's address.
 pub fn read_current_page(
     policy: &ContextSharingPolicy,
     request: BrowserContextRequest,
@@ -80,21 +119,22 @@ pub fn read_current_page(
     };
     let include_selected = request.includes_selected_text();
     let include_visible = request.includes_visible_text();
-    let selected = include_selected.then(|| page.selected_text()).flatten();
-    let visible = include_visible.then(|| page.visible_text()).flatten();
-    if include_visible && visible.is_none() {
+    let reading = page
+        .read(include_selected, include_visible)
+        .ok_or(BrowserContextApiError::Unavailable)?;
+    if include_visible && reading.visible_text.is_none() {
         return Err(BrowserContextApiError::Unavailable);
     }
-    let title = page.title();
-    if !page.url().is_some_and(|now| is_same_page(&url, &now)) {
+    let same_page = |other: Option<String>| other.is_some_and(|other| is_same_page(&url, &other));
+    if !same_page(reading.url) || !same_page(page.url()) {
         return Err(BrowserContextApiError::Unavailable);
     }
     Ok(Some(page_snapshot(
         page.tab_id(),
         Some(url),
-        title,
-        selected,
-        visible,
+        reading.title,
+        reading.selected_text,
+        reading.visible_text,
         include_selected,
         include_visible,
     )))
@@ -175,27 +215,45 @@ mod tests {
         }
     }
 
+    /// Every access to the engine may find the next document in its place.
     struct FakePage {
-        urls: Vec<Option<&'static str>>,
-        title: Option<String>,
-        selected: Option<String>,
-        visible: Option<String>,
-        reads: usize,
+        /// Address the engine gives, and the document that answers a reading.
+        steps: Vec<(Option<&'static str>, Option<PageReading>)>,
+        accesses: usize,
+    }
+
+    fn document(url: &str, title: &str, selected: &str, visible: &str) -> PageReading {
+        PageReading::from_script_result([url, title, selected, visible].map(|v| Some(v.to_owned())))
     }
 
     impl FakePage {
         fn new(url: &'static str, visible: &str) -> Self {
+            Self::of(document(url, "Example Domain", "   ", visible), url)
+        }
+
+        fn of(document: PageReading, url: &'static str) -> Self {
             Self {
-                urls: vec![Some(url)],
-                title: Some("Example Domain".to_owned()),
-                selected: Some("   ".to_owned()),
-                visible: Some(visible.to_owned()),
-                reads: 0,
+                steps: vec![(Some(url), Some(document))],
+                accesses: 0,
             }
         }
 
         fn example() -> Self {
             Self::new("https://example.net/", "Example Domain body")
+        }
+
+        fn document(&mut self) -> &mut PageReading {
+            self.steps[0].1.as_mut().expect("document")
+        }
+
+        /// Each access moves on to the next step and stays on the last one.
+        fn step(&mut self) -> (Option<&'static str>, Option<PageReading>) {
+            self.accesses += 1;
+            if self.steps.len() > 1 {
+                self.steps.remove(0)
+            } else {
+                self.steps[0].clone()
+            }
         }
     }
 
@@ -204,29 +262,15 @@ mod tests {
             7
         }
 
-        /// Each read moves on to the next address and stays on the last one.
         fn url(&mut self) -> Option<String> {
-            self.reads += 1;
-            let url = self.urls[0];
-            if self.urls.len() > 1 {
-                self.urls.remove(0);
-            }
-            url.map(str::to_owned)
+            self.step().0.map(str::to_owned)
         }
 
-        fn title(&mut self) -> Option<String> {
-            self.reads += 1;
-            self.title.clone()
-        }
-
-        fn selected_text(&mut self) -> Option<String> {
-            self.reads += 1;
-            self.selected.clone()
-        }
-
-        fn visible_text(&mut self) -> Option<String> {
-            self.reads += 1;
-            self.visible.clone()
+        fn read(&mut self, include_selected: bool, include_visible: bool) -> Option<PageReading> {
+            let mut reading = self.step().1?;
+            reading.selected_text = reading.selected_text.filter(|_| include_selected);
+            reading.visible_text = reading.visible_text.filter(|_| include_visible);
+            Some(reading)
         }
     }
 
@@ -331,7 +375,7 @@ mod tests {
         enabled.enable_by_user();
         let other_app = AppId::from_identifier(b"org.example.notes");
         assert!(resolve_page(other_app, enabled, &mut page).is_err());
-        assert_eq!(page.reads, 0);
+        assert_eq!(page.accesses, 0);
     }
 
     #[test]
@@ -372,27 +416,85 @@ mod tests {
 
     #[test]
     fn a_page_that_changes_while_it_is_read_is_not_shared() {
-        for next in [Some("https://other.example/"), None] {
-            let mut page = FakePage::example();
-            page.urls.push(next);
+        const FIRST: &str = "https://example.net/";
+        const OTHER: &str = "https://other.example/";
+        let first = || (Some(FIRST), Some(document(FIRST, "First", "", "first")));
+        let other = || (Some(OTHER), Some(document(OTHER, "Other", "", "other")));
+        for steps in [
+            // Replaced before the reading, after it, and only during it.
+            vec![first(), other()],
+            vec![first(), first(), other()],
+            vec![first(), other(), first()],
+            // The engine already gives the next address, but the document
+            // that answers is still the previous one.
+            vec![(Some(OTHER), first().1)],
+            // The page is gone.
+            vec![first(), first(), (None, None)],
+        ] {
+            let mut page = FakePage { steps, accesses: 0 };
             assert_eq!(
                 shared(&mut page).err(),
                 Some(BrowserContextError::ApiUnavailable),
-                "{next:?}"
+                "{:?}",
+                page.steps
             );
-            // The next request describes the page that is there now.
-            let retried = shared(&mut page);
-            match next {
-                Some(url) => assert_eq!(retried.expect("new page").url(), Some(url)),
-                None => assert_eq!(retried.err(), Some(BrowserContextError::NoActivePage)),
-            }
+        }
+    }
+
+    #[test]
+    fn a_request_after_the_page_changed_describes_the_new_page() {
+        let mut page = FakePage::new("https://other.example/", "other");
+        assert_eq!(
+            shared(&mut page).expect("new page").url(),
+            Some("https://other.example/")
+        );
+        page.steps = vec![(None, None)];
+        assert_eq!(
+            shared(&mut page).err(),
+            Some(BrowserContextError::NoActivePage)
+        );
+    }
+
+    #[test]
+    fn documents_with_the_same_address_are_never_mixed() {
+        const URL: &str = "https://example.net/";
+        let generation = |name: &str| {
+            let text = |part: &str| format!("{name} {part}");
+            let reading = document(URL, &text("title"), &text("selection"), &text("body"));
+            (Some(URL), Some(reading))
+        };
+        // The document is reloaded at each possible moment of the request.
+        for steps in [
+            vec![generation("old"), generation("new")],
+            vec![generation("old"), generation("old"), generation("new")],
+            vec![generation("a"), generation("b"), generation("c")],
+        ] {
+            let mut page = FakePage { steps, accesses: 0 };
+            let context = shared(&mut page).expect("one document");
+            let name = context.title().unwrap().strip_suffix(" title").unwrap();
+            assert_eq!(context.selected_text(), Some(&*format!("{name} selection")));
+            assert_eq!(context.visible_text(), Some(&*format!("{name} body")));
+            assert_eq!(page.accesses, 3, "address, one reading, address");
+        }
+    }
+
+    #[test]
+    fn the_script_reads_only_what_was_asked_for() {
+        for (selected, visible) in [(false, false), (true, false), (false, true), (true, true)] {
+            let script = PageReading::script(selected, visible);
+            assert!(script.starts_with("[location.href, document.title, "));
+            assert_eq!(script.contains("getSelection"), selected);
+            assert_eq!(script.contains("innerText"), visible);
         }
     }
 
     #[test]
     fn moving_within_the_page_does_not_refuse_the_request() {
         let mut page = FakePage::example();
-        page.urls.push(Some("https://example.net/#section-2"));
+        page.steps.push((
+            Some("https://example.net/#section-2"),
+            Some(document("https://example.net/#section-2", "", "", "body")),
+        ));
         assert_eq!(
             shared(&mut page).expect("same page").url(),
             Some("https://example.net/")
@@ -403,8 +505,8 @@ mod tests {
     fn leading_blank_space_does_not_push_the_text_past_the_limit() {
         let blank = "\n ".repeat(nagi_ai::MAX_BROWSER_VISIBLE_TEXT_BYTES);
         let mut page = FakePage::new("https://example.net/", &format!("{blank}本文\n"));
-        page.selected = Some(format!("{blank}選択"));
-        page.title = Some(" \n".to_owned());
+        page.document().selected_text = Some(format!("{blank}選択"));
+        page.document().title = Some(" \n".to_owned());
         let context = shared(&mut page).expect("page with text");
         assert_eq!(context.visible_text(), Some("本文"));
         assert_eq!(context.selected_text(), Some("選択"));
@@ -414,12 +516,18 @@ mod tests {
     #[test]
     fn unreadable_page_text_is_unavailable_but_a_missing_selection_is_not() {
         let mut page = FakePage::example();
-        page.selected = None;
+        page.document().selected_text = None;
         assert_eq!(shared(&mut page).expect("page").selected_text(), None);
-        page.visible = None;
+        page.document().visible_text = None;
         assert_eq!(
             shared(&mut page).err(),
             Some(BrowserContextError::ApiUnavailable)
+        );
+        page.steps[0].1 = None;
+        assert_eq!(
+            shared(&mut page).err(),
+            Some(BrowserContextError::ApiUnavailable),
+            "the engine did not answer"
         );
     }
 }
