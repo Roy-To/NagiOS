@@ -108,8 +108,8 @@ mod guest {
         picker_title, FilePickerState, PickerEntry, PickerKey, PickerOutcome, PICKER_DIRECTORY,
     };
     use crate::input::{
-        chrome_action_at, clipboard_shortcut, evdev_character, ime_key, is_backspace_key,
-        is_control_key, is_enter_key, is_escape_key, is_shift_key, ClipboardShortcut,
+        address_key_action, chrome_action_at, clipboard_shortcut, evdev_character, ime_key,
+        is_control_key, is_shift_key, ClipboardShortcut,
     };
     use crate::nagi_storage::GuestBrowserStorage;
     use crate::permission_prompt::{
@@ -1049,10 +1049,8 @@ mod guest {
                     address_bar_clipboard(browser_state, services, shortcut);
                     return None;
                 }
-                if modifiers.control {
-                    return None;
-                }
-                if is_enter_key(code) {
+                let action = address_key_action(code, modifiers.control, modifiers.shift)?;
+                if action == BrowserChromeAction::SubmitAddress {
                     return dispatch_chrome_action(
                         servo,
                         context,
@@ -1061,28 +1059,10 @@ mod guest {
                         runtimes,
                         permission_locale,
                         services,
-                        BrowserChromeAction::SubmitAddress,
+                        action,
                     );
                 }
-                if is_backspace_key(code) {
-                    let _ = ui::dispatch(
-                        browser_state,
-                        BrowserChromeAction::DeleteAddressBackward,
-                        libnagi::time_ticks(),
-                    );
-                } else if is_escape_key(code) {
-                    let _ = ui::dispatch(
-                        browser_state,
-                        BrowserChromeAction::BlurAddressBar,
-                        libnagi::time_ticks(),
-                    );
-                } else if let Some(character) = evdev_character(code, modifiers.shift) {
-                    let _ = ui::dispatch(
-                        browser_state,
-                        BrowserChromeAction::InsertAddressText(character.to_string()),
-                        libnagi::time_ticks(),
-                    );
-                }
+                let _ = ui::dispatch(browser_state, action, libnagi::time_ticks());
                 None
             }
             BrowserInput::Key { code, pressed } => {
@@ -1222,13 +1202,13 @@ mod guest {
         let mut chrome = services.chrome.borrow_mut();
         match shortcut {
             ClipboardShortcut::Copy | ClipboardShortcut::Cut => {
-                let text = browser_state.address_bar().text();
+                let text = browser_state.address_bar().clipboard_text();
                 if chrome.copy(&mut runtime, &context, &text).is_ok()
                     && shortcut == ClipboardShortcut::Cut
                 {
                     let _ = ui::dispatch(
                         browser_state,
-                        BrowserChromeAction::SetAddressText(String::new()),
+                        BrowserChromeAction::CutAddressText,
                         libnagi::time_ticks(),
                     );
                 }
