@@ -1,0 +1,60 @@
+name: Calendar product host tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/calendar-product-host.yml
+      - rust-toolchain.toml
+      - crates/nagi-abi/**
+      - crates/nagi-calendar-canvas-adapter/**
+      - crates/nagi-calendar-core/**
+      - crates/nagi-calendar-input-adapter/**
+      - crates/nagi-desktop-surface-contract/**
+      - crates/nagi-persistence-contract/**
+      - user/libnagi/**
+      - user/nagi-calendar/**
+      - user/nagi-init/src/font_japanese_generated.rs
+      - user/nagi-localization/**
+      - user/nagi-ui/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/calendar-product-host.yml
+      - rust-toolchain.toml
+      - crates/nagi-abi/**
+      - crates/nagi-calendar-canvas-adapter/**
+      - crates/nagi-calendar-core/**
+      - crates/nagi-calendar-input-adapter/**
+      - crates/nagi-desktop-surface-contract/**
+      - crates/nagi-persistence-contract/**
+      - user/libnagi/**
+      - user/nagi-calendar/**
+      - user/nagi-init/src/font_japanese_generated.rs
+      - user/nagi-localization/**
+      - user/nagi-ui/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: calendar-product-host-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  calendar-product-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned host toolchain
+        run: rustup toolchain install nightly-2025-08-01 --profile minimal
+      - name: Test Calendar product on Linux host
+        run: >-
+          rustup run nightly-2025-08-01 cargo test --locked --all-targets
+          --manifest-path user/nagi-calendar/Cargo.toml
+          --features linux-product-entry
