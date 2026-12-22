@@ -1,5 +1,6 @@
 use super::{
-    agenda, editor_form, event_detail, event_editor, glyph, rgba, unavailable, InitialFrame,
+    agenda, editor_form, event_detail, event_editor, glyph, rgba, unavailable, wrap_hint,
+    wrap_text, AgendaView, InitialFrame,
 };
 use crate::owner_channel::{dispatch_request, read_request, write_reply, CalendarOwnerClient};
 use crate::product::CalendarProductRuntime;
@@ -12,7 +13,7 @@ use nagi_calendar_core::AppId;
 use nagi_calendar_input_adapter::{CalendarEditor, CalendarKey};
 use nagi_desktop_surface_contract::{
     InputSecurityMode, SurfaceClientConfig, SurfaceInputKind, SurfaceOwnerBinding, SurfaceReady,
-    SurfaceServer,
+    SurfaceServer, SurfaceServerError,
 };
 use nagi_localization::{text, Locale};
 use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, Snapshot};
@@ -21,6 +22,7 @@ use nagi_ui::{AccessibleField, AccessibleRole, ColorRole, KeyboardOperation};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
+mod agenda_layout;
 mod detail;
 
 const LOCALES: [Locale; 2] = [Locale::EnUs, Locale::JaJp];
@@ -448,7 +450,8 @@ fn agenda_draws_the_selected_row_wherever_it_is_in_the_list() {
                     &rows,
                     Some(&event.id),
                     &policy,
-                );
+                )
+                .frame;
                 assert_selected_row_visible(&frame, event, &context);
                 assert!(
                     find(
@@ -471,6 +474,17 @@ fn run_product(
     size: (u16, u16),
     owner: MemoryOwner,
     drive: impl FnOnce(&mut dyn FnMut(&[u16]) -> InitialFrame),
+) -> MemoryOwner {
+    const ESCAPE: u16 = 1;
+    run_product_until(size, owner, drive, &[ESCAPE])
+}
+
+/// The `last` keys must close the product without another frame.
+fn run_product_until(
+    size: (u16, u16),
+    owner: MemoryOwner,
+    drive: impl FnOnce(&mut dyn FnMut(&[u16]) -> InitialFrame),
+    last: &[u16],
 ) -> MemoryOwner {
     let (owner_client, mut owner_stream) = UnixStream::pair().unwrap();
     let owner_thread = std::thread::spawn(move || {
@@ -524,15 +538,22 @@ fn run_product(
     };
     drive(&mut next_frame);
 
-    server
-        .dispatch_input(
-            InputSecurityMode::Ordinary,
-            SurfaceInputKind::Key {
-                code: 1,
-                pressed: true,
-            },
-        )
-        .unwrap();
+    for &code in last {
+        let kind = SurfaceInputKind::Key {
+            code,
+            pressed: true,
+        };
+        server
+            .dispatch_input(InputSecurityMode::Ordinary, kind)
+            .unwrap();
+    }
+    loop {
+        match server.receive_frame() {
+            Ok(None) | Err(SurfaceServerError::PeerClosed) => break,
+            Ok(Some(committed)) => assert!(!committed, "{last:?} changed the screen"),
+            Err(error) => panic!("{last:?} did not close the product: {error:?}"),
+        }
+    }
     app.join().unwrap().unwrap();
     owner_thread.join().unwrap()
 }

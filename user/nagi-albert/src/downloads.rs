@@ -2,6 +2,7 @@
 
 use crate::history::bounded_text;
 
+/// Listed downloads. A new one replaces the oldest that is no longer running.
 pub const MAX_DOWNLOADS: usize = 256;
 pub const MAX_DOWNLOAD_FILENAME_BYTES: usize = 255;
 
@@ -83,14 +84,22 @@ impl DownloadsState {
         if !source_url.starts_with("http://") && !source_url.starts_with("https://") {
             return Err(DownloadError::InvalidSource);
         }
-        if self.items.len() >= MAX_DOWNLOADS {
-            return Err(DownloadError::CapacityReached);
-        }
         let id = DownloadId(self.next_id);
-        self.next_id = self
+        let next_id = self
             .next_id
             .checked_add(1)
             .ok_or(DownloadError::IdsExhausted)?;
+        if self.items.len() >= MAX_DOWNLOADS {
+            let finished = self
+                .items
+                .iter()
+                .position(|item| {
+                    !matches!(item.phase, DownloadPhase::Pending | DownloadPhase::Active)
+                })
+                .ok_or(DownloadError::CapacityReached)?;
+            self.items.remove(finished);
+        }
+        self.next_id = next_id;
         let filename = safe_filename(suggested_filename);
         let request = DownloadRequest {
             id,
@@ -199,7 +208,6 @@ impl Default for DownloadsState {
     }
 }
 
-/// Strip path syntax and control characters; the file service selects a destination.
 /// Folder downloads are saved to.
 pub const DOWNLOAD_DIRECTORY: &str = "/Downloads";
 
@@ -212,41 +220,73 @@ pub fn download_file_name(
     max_name_bytes: usize,
     exists: impl Fn(&str) -> bool,
 ) -> Option<String> {
-    let safe = safe_filename(suggested);
-    let (stem, extension) = match safe.rfind('.') {
-        Some(dot) if dot > 0 && safe.len() - dot <= 8 => (&safe[..dot], &safe[dot..]),
-        _ => (safe.as_str(), ""),
-    };
-    let fit = |stem: &str, suffix: &str| -> Option<String> {
-        let budget = max_name_bytes.checked_sub(suffix.len() + extension.len())?;
-        let mut end = stem.len().min(budget);
-        while !stem.is_char_boundary(end) {
-            end -= 1;
-        }
-        let stem = stem[..end].trim_end();
-        (!stem.is_empty()).then(|| format!("{stem}{suffix}{extension}"))
-    };
+    let safe = sanitized(suggested);
     (0..10).find_map(|attempt| {
         let suffix = if attempt == 0 {
             String::new()
         } else {
             format!(" ({attempt})")
         };
-        fit(stem, &suffix).filter(|name| !exists(name))
+        shortened(&safe, &suffix, max_name_bytes).filter(|name| !exists(name))
     })
 }
 
+/// Strip path syntax and characters that hide or reorder a name; the file
+/// service selects a destination.
 pub fn safe_filename(suggested: &str) -> String {
+    let safe = sanitized(suggested);
+    shortened(&safe, "", MAX_DOWNLOAD_FILENAME_BYTES)
+        .unwrap_or_else(|| bounded_text(&safe, MAX_DOWNLOAD_FILENAME_BYTES))
+}
+
+/// Insert `suffix` before the extension and cut the text before it, so that
+/// the name has at most `max_bytes`. An extension that leaves no room for any
+/// of that text is cut like the rest of the name. `None` when nothing fits.
+fn shortened(name: &str, suffix: &str, max_bytes: usize) -> Option<String> {
+    let fit = |stem: &str, extension: &str| {
+        let budget = max_bytes.checked_sub(suffix.len() + extension.len())?;
+        let stem = bounded_text(stem, budget);
+        let mut stem = stem.trim_end();
+        if extension.is_empty() {
+            stem = stem.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+        }
+        (!stem.is_empty()).then(|| format!("{stem}{suffix}{extension}"))
+    };
+    // Text with spaces after a dot is a sentence, not an extension.
+    name.rfind('.')
+        .filter(|&dot| dot > 0 && !name[dot..].contains(char::is_whitespace))
+        .and_then(|dot| fit(&name[..dot], &name[dot..]))
+        .or_else(|| fit(name, ""))
+}
+
+/// Direction controls can make `exe.txt` out of `txt.exe`; the others are
+/// invisible. Joiners stay because some languages spell words with them.
+fn is_deceptive(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061c}'
+            | '\u{200b}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+    )
+}
+
+fn sanitized(suggested: &str) -> String {
     let leaf = suggested.rsplit(['/', '\\']).next().unwrap_or_default();
     let safe: String = leaf
         .chars()
-        .filter(|character| !character.is_control() && *character != ':')
+        .filter(|character| {
+            !character.is_control() && *character != ':' && !is_deceptive(*character)
+        })
         .collect();
-    let safe = safe.trim().trim_matches('.');
+    let safe = safe.trim_matches(|character: char| character.is_whitespace() || character == '.');
     if safe.is_empty() {
         "download".to_owned()
     } else {
-        bounded_text(safe, MAX_DOWNLOAD_FILENAME_BYTES)
+        safe.to_owned()
     }
 }
 
@@ -308,6 +348,115 @@ mod tests {
         assert_eq!(runtime.canceled, vec![DownloadTicket(101)]);
         assert_eq!(downloads.items()[0].phase, DownloadPhase::Canceled);
         assert_eq!(downloads.items()[0].display_filename, "file.bin");
+    }
+
+    #[test]
+    fn a_long_name_keeps_its_extension_at_any_length() {
+        for length in [200, 251, 252, 300, 5000] {
+            for stem in ["x".repeat(length), "日".repeat(length)] {
+                let suggested = format!("{stem}.pdf");
+                let shown = safe_filename(&suggested);
+                assert!(shown.len() <= MAX_DOWNLOAD_FILENAME_BYTES);
+                assert!(shown.ends_with(".pdf"), "{length} {shown}");
+                let saved = download_file_name(&suggested, 32, |_| false).unwrap();
+                assert!(saved.len() <= 32 && saved.ends_with(".pdf"), "{saved}");
+            }
+        }
+        let no_extension = safe_filename(&"x".repeat(300));
+        assert_eq!(no_extension, "x".repeat(MAX_DOWNLOAD_FILENAME_BYTES));
+    }
+
+    #[test]
+    fn a_long_extension_is_kept_when_the_name_is_cut_or_numbered() {
+        for extension in [".markdown", ".torrent", ".sqlite3-journal", ".日本語"] {
+            for stem in ["x".repeat(300), "日".repeat(100), "é".repeat(20)] {
+                let suggested = format!("{stem}{extension}");
+                assert!(safe_filename(&suggested).ends_with(extension));
+                for limit in [32, MAX_DOWNLOAD_FILENAME_BYTES] {
+                    let first = download_file_name(&suggested, limit, |_| false).unwrap();
+                    let second = download_file_name(&suggested, limit, |name| name == first);
+                    let second = second.unwrap();
+                    for (name, end) in [
+                        (&first, extension.to_owned()),
+                        (&second, format!(" (1){extension}")),
+                    ] {
+                        assert!(name.len() <= limit, "{limit} {name}");
+                        let kept = name.strip_suffix(&end).unwrap_or_else(|| panic!("{name}"));
+                        assert!(!kept.is_empty() && stem.starts_with(kept), "{name}");
+                    }
+                }
+            }
+        }
+        let numbered = download_file_name("readme.markdown", 32, |name| name == "readme.markdown");
+        assert_eq!(numbered.as_deref(), Some("readme (1).markdown"));
+    }
+
+    #[test]
+    fn text_after_a_dot_that_is_no_extension_is_cut_like_the_rest() {
+        let sentence = "Dr. Smith on growing tomatoes";
+        let numbered = download_file_name(sentence, 64, |name| name == sentence);
+        assert_eq!(numbered, Some(format!("{sentence} (1)")));
+        // No room for the text before the dot, the dot and all that follows.
+        let endless = format!("a.{}", "y".repeat(300));
+        let name = download_file_name(&endless, 32, |_| false);
+        assert_eq!(name.as_deref(), Some(&endless[..32]));
+        // A cut right after the dot does not leave the dot at the end.
+        let cut_at_dot = format!("{}.{}", "x".repeat(31), "日".repeat(20));
+        let name = download_file_name(&cut_at_dot, 32, |_| false);
+        assert_eq!(name, Some("x".repeat(31)));
+    }
+
+    #[test]
+    fn a_name_cannot_hide_or_reorder_its_extension() {
+        for (suggested, name) in [
+            ("invoice\u{202e}fdp.exe", "invoicefdp.exe"),
+            ("\u{2066}report\u{2069}.t\u{200b}xt", "report.txt"),
+            ("\u{feff}\u{200f}notes.md", "notes.md"),
+            ("report.pdf\u{200e} . ", "report.pdf"),
+            (" . .config", "config"),
+            ("\u{202e}", "download"),
+            ("旅行の予定.txt", "旅行の予定.txt"),
+            // A joiner inside a word belongs to its spelling.
+            ("می\u{200c}خواهم.txt", "می\u{200c}خواهم.txt"),
+        ] {
+            assert_eq!(safe_filename(suggested), name);
+            let saved = download_file_name(suggested, 64, |_| false);
+            assert_eq!(saved.as_deref(), Some(name));
+        }
+    }
+
+    #[test]
+    fn finished_downloads_make_room_and_running_ones_are_kept() {
+        let mut runtime = TestRuntime {
+            canceled: Vec::new(),
+        };
+        let mut downloads = DownloadsState::new();
+        let mut add = |downloads: &mut DownloadsState| {
+            downloads.request(&mut runtime, "https://example.test/file", "file")
+        };
+        let ids: Vec<_> = (0..MAX_DOWNLOADS)
+            .map(|_| add(&mut downloads).unwrap())
+            .collect();
+        let before = downloads.clone();
+        assert_eq!(add(&mut downloads), Err(DownloadError::CapacityReached));
+        assert_eq!(downloads, before);
+
+        let ticket = |index: usize| before.items()[index].ticket.unwrap();
+        downloads.fail(ticket(5), "offline").unwrap();
+        downloads.complete(ticket(2)).unwrap();
+        for gone in [ids[2], ids[5]] {
+            let new = add(&mut downloads).unwrap();
+            assert_eq!(downloads.items().len(), MAX_DOWNLOADS);
+            assert!(downloads.items().iter().all(|item| item.id != gone));
+            assert_eq!(downloads.items().last().unwrap().id, new);
+        }
+        assert_eq!(add(&mut downloads), Err(DownloadError::CapacityReached));
+        // The remaining downloads still answer to their tickets.
+        downloads.complete(ticket(0)).unwrap();
+        // A request that is refused anyway removes nothing.
+        let refused = downloads.request(&mut runtime, "file:///etc/passwd", "file");
+        assert_eq!(refused, Err(DownloadError::InvalidSource));
+        assert_eq!(downloads.items()[0].id, ids[0]);
     }
 
     #[test]
