@@ -77,7 +77,11 @@ fn run_surface(stream: UnixStream, locale: Locale, owner: Option<UnixStream>) ->
         Some(owner) => owner.refresh(&mut app, Location::root()),
         None => Ok(()),
     };
-    let message = if owner.is_some() { "" } else { &unavailable };
+    let message = if owner.is_some() {
+        localization::text(locale, "files.empty").unwrap_or_default()
+    } else {
+        &unavailable
+    };
     if result.is_ok() {
         result = redraw(
             &app,
@@ -140,16 +144,17 @@ fn redraw(
     presenter
         .render_and_present(canvas, |canvas| {
             let (width, height) = canvas.raster_size();
+            let (width, height) = (i32::from(width), i32::from(height));
+            let panes_height = owner.map_or(height, |owner| {
+                owner.draw_overlay(canvas, width, height, locale)
+            });
             draw_three_pane(
                 canvas,
-                FilesCanvasRect::new(0, 0, i32::from(width), i32::from(height)),
+                FilesCanvasRect::new(0, 0, width, panes_height),
                 &layout,
                 empty_message,
                 locale,
             );
-            if let Some(owner) = owner {
-                owner.draw_overlay(canvas, i32::from(width), i32::from(height), locale);
-            }
         })
         .map(|_| ())
         .map_err(surface_error)
@@ -493,5 +498,144 @@ mod tests {
             apply_focused_input(&mut app, key_input(7, INPUT_KEY_ESCAPE, true)),
             InputDisposition::Close
         );
+    }
+
+    /// Runs the product entry against an in-memory owner and returns the first
+    /// frame plus one frame per pressed key.
+    fn brokered_frames(
+        files: &[(String, &[u8])],
+        locale: Locale,
+        keys: &[u16],
+    ) -> io::Result<Vec<Vec<u8>>> {
+        use crate::owner_channel::{
+            dispatch, encode_message, read_message, MAX_REPLY, MAX_REQUEST,
+        };
+        use crate::{
+            CapabilityGrant, CapabilityRight, CapabilitySet, FilesService, InMemoryProvider,
+        };
+        use std::io::Write;
+
+        let mut provider = InMemoryProvider::new();
+        for (name, contents) in files {
+            provider
+                .insert_file(&Location::parse(name).unwrap(), contents)
+                .unwrap();
+        }
+        let rights = CapabilitySet::from_grants(
+            [CapabilityRight::Enumerate, CapabilityRight::Read]
+                .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let (owner_client, mut owner) = UnixStream::pair()?;
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            while let Ok(request) = read_message(&mut owner, MAX_REQUEST) {
+                let reply = dispatch(&mut service, request);
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+        });
+
+        let (mut desktop, surface) = UnixStream::pair()?;
+        desktop.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let ready = surface_ready();
+        let payload = ready.encode_payload().unwrap();
+        write_frame(
+            &mut desktop,
+            &routed_event(
+                AppId::from_identifier(DESKTOP_ID.as_bytes()),
+                AppId::from_identifier(FILES_ID.as_bytes()),
+                ready.correlation_id(),
+                SURFACE_READY_PAYLOAD_TYPE,
+                &payload,
+                1,
+            ),
+        )
+        .unwrap();
+        let child = thread::spawn(move || {
+            super::run_brokered_files_surface_session(surface, locale, owner_client)
+        });
+
+        let mut frames = vec![read_committed_frame(&mut desktop)?];
+        let mut sequence = 0;
+        for code in keys {
+            sequence += 1;
+            write_input(&mut desktop, sequence, *code, true);
+            frames.push(read_committed_frame(&mut desktop)?);
+        }
+        write_input(&mut desktop, sequence + 1, INPUT_KEY_ESCAPE, true);
+        // Escape first leaves an open name editor, so also close the surface.
+        drop(desktop);
+        let _ = child.join().unwrap();
+        server.join().unwrap();
+        Ok(frames)
+    }
+
+    fn read_committed_frame(desktop: &mut UnixStream) -> io::Result<Vec<u8>> {
+        let mut pixels = Vec::new();
+        loop {
+            let wire = read_frame(desktop)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?
+                .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+            let envelope = IpcEnvelope::decode(&wire).unwrap();
+            match decode_frame_message(&envelope).unwrap() {
+                SurfaceFrameMessage::Begin(_) => pixels.clear(),
+                SurfaceFrameMessage::Chunk(chunk) => pixels.extend_from_slice(chunk.pixels),
+                SurfaceFrameMessage::Commit(_) => return Ok(pixels),
+            }
+        }
+    }
+
+    fn pixel_is(frame: &[u8], x: usize, y: usize, role: nagi_ui::ColorRole) -> bool {
+        let color = nagi_ui::color(nagi_ui::ThemeMode::Light, role);
+        let offset = (y * 640 + x) * 4;
+        frame[offset..offset + 4] == [color.red, color.green, color.blue, color.alpha]
+    }
+
+    /// Rows of the frame where the selected resource row is highlighted,
+    /// sampled between the row's frame and its text.
+    fn highlighted_lines(frame: &[u8]) -> Vec<usize> {
+        (0..480)
+            .filter(|y| pixel_is(frame, 175, *y, nagi_ui::ColorRole::Selection))
+            .collect()
+    }
+
+    #[test]
+    fn product_surface_keeps_the_selected_row_visible_while_overlays_are_open() -> io::Result<()> {
+        const KEY_R: u16 = 19;
+        const KEY_ENTER: u16 = 28;
+        const KEY_END: u16 = 107;
+        let files: Vec<_> = (0..40)
+            .map(|index| {
+                (
+                    format!("item-{index:02}"),
+                    b"1\n2\n3\n4\n5\n6\n7\n".as_slice(),
+                )
+            })
+            .collect();
+        let frames = brokered_frames(&files, Locale::JaJp, &[KEY_END, KEY_ENTER, KEY_R])?;
+        assert!(highlighted_lines(&frames[0]).is_empty());
+        for (frame, screen) in frames[1..].iter().zip(["list", "preview", "rename"]) {
+            let lines = highlighted_lines(frame);
+            assert_eq!(lines.len(), 16, "{screen}: whole row, inside its frame");
+            assert_eq!(lines[15] - lines[0], 15, "{screen}: one contiguous row");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn product_surface_explains_an_empty_folder() -> io::Result<()> {
+        let mut messages = Vec::new();
+        for locale in [Locale::EnUs, Locale::JaJp] {
+            let frames = brokered_frames(&[], locale, &[])?;
+            let message: Vec<_> = (44..64)
+                .flat_map(|y| (172..440).map(move |x| (x, y)))
+                .filter(|(x, y)| pixel_is(&frames[0], *x, *y, nagi_ui::ColorRole::TextSecondary))
+                .collect();
+            assert!(!message.is_empty(), "{locale:?}");
+            messages.push(message);
+        }
+        assert_ne!(messages[0], messages[1]);
+        Ok(())
     }
 }

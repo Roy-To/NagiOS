@@ -529,15 +529,7 @@ fn availability_label(
     availability: &ActionAvailability,
     locale: Locale,
 ) -> String {
-    let key = match availability {
-        ActionAvailability::Ready => "availability.available",
-        ActionAvailability::HostPreviewOnly => "availability.host_preview",
-        ActionAvailability::ComingSoon { .. } => "availability.coming_soon",
-        ActionAvailability::Unavailable { .. } => "availability.unavailable",
-        ActionAvailability::PermissionRequired { .. } => "availability.permission_required",
-        ActionAvailability::Unlaunchable { .. } => "availability.unlaunchable",
-    };
-    catalog.resolve(key, locale)
+    catalog.resolve(availability.localization_key(), locale)
 }
 
 fn json_response<T: Serialize>(value: &T) -> (u16, String) {

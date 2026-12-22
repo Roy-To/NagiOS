@@ -129,7 +129,7 @@ pub fn dispatch(
             Ok(BrowserChromeOutcome::Changed)
         }
         BrowserChromeAction::BlurAddressBar => {
-            state.address_bar_mut().blur();
+            state.blur_address_bar();
             Ok(BrowserChromeOutcome::Changed)
         }
         BrowserChromeAction::SetAddressText(text) => {

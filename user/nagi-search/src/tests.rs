@@ -115,7 +115,7 @@ struct FixedEmbeddingProvider;
 
 impl EmbeddingProvider for FixedEmbeddingProvider {
     fn embed(&self, _purpose: EmbeddingPurpose, _text: &str) -> Result<Embedding, SemanticError> {
-        Embedding::try_from_values(vec![1.0, 0.0])
+        Embedding::try_from_values_in_space(vec![1.0, 0.0], crate::EmbeddingSpaceId([1; 32]))
     }
 }
 
@@ -125,6 +125,7 @@ struct FixtureVectorIndex {
     dimensions: Option<usize>,
     permitted_seen: RefCell<Vec<ObjectId>>,
     ignore_allowlist: bool,
+    before_return: Option<alloc::boxed::Box<dyn Fn()>>,
 }
 
 impl VectorIndex for FixtureVectorIndex {
@@ -193,6 +194,9 @@ impl VectorIndex for FixtureVectorIndex {
         });
         if !self.ignore_allowlist {
             matches.truncate(limit);
+        }
+        if let Some(before_return) = &self.before_return {
+            before_return();
         }
         Ok(matches)
     }
@@ -1294,6 +1298,53 @@ fn denied_metadata_ids_counts_groups_rationales_and_relations_are_hidden() {
 }
 
 #[test]
+fn relation_traversal_never_uses_a_hidden_object_as_a_bridge() {
+    let mut service = service();
+    for id in 1..=5 {
+        let mut record = public_record(id, &format!("object {id}"));
+        if id == 2 {
+            record.source_app = Some(AppId(7));
+            record.visibility = VisibilityScope::SourceApplication;
+        }
+        service.upsert_record(record).unwrap();
+    }
+    // Both leaves are public. Only the source app can follow 1 -> 2 -> 4.
+    for (source, target) in [(1, 2), (2, 4), (1, 3), (3, 5)] {
+        service
+            .add_relation(Relation {
+                source: ObjectId(source),
+                target: ObjectId(target),
+                kind: RelationKind::References,
+                provenance: RelationProvenance::Application,
+            })
+            .unwrap();
+    }
+    let traverse = |caller, start, limit| {
+        service
+            .related_objects(
+                caller,
+                ObjectId(start),
+                RelationDirection::Outgoing,
+                2,
+                limit,
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        traverse(access(), 1, 4),
+        [ObjectId(2), ObjectId(3), ObjectId(4), ObjectId(5)]
+    );
+    let anonymous = AccessContext::anonymous();
+    assert!(service.get_object(anonymous, ObjectId(4)).is_some());
+    assert!(traverse(anonymous, 2, 4).is_empty());
+    assert_eq!(traverse(anonymous, 1, 4), [ObjectId(3), ObjectId(5)]);
+
+    // A hidden first neighbor must not consume the only result slot.
+    assert_eq!(traverse(access(), 1, 1), [ObjectId(2)]);
+    assert_eq!(traverse(anonymous, 1, 1), [ObjectId(3)]);
+}
+
+#[test]
 fn ai_relation_provenance_survives_storage_and_match_rationale() {
     let mut service = service();
     service.upsert_record(public_record(1, "origin")).unwrap();
@@ -1522,6 +1573,53 @@ fn files_pages_and_workspace_producer_fixtures_index_and_search() {
         all_results.workspace_groups[0].object_ids,
         [ObjectId(101), ObjectId(100)]
     );
+}
+
+#[test]
+fn empty_reindex_removes_only_the_target_chunks_after_a_durable_retry() {
+    let mut service = service();
+    let target = public_record(1, "Draft");
+    service.upsert_record(target.clone()).unwrap();
+    service.upsert_record(public_record(2, "Other")).unwrap();
+    let backend = MemoryBackend::default();
+    let reopen = || crate::PersistentVectorIndex::open(backend.clone()).unwrap();
+    let mut index = reopen();
+    let provider = FixedEmbeddingProvider;
+    let text = "x".repeat(crate::DEFAULT_SEMANTIC_CHUNK_BYTES + 1);
+    assert_eq!(
+        service.index_semantic_text(access(), target.object_id, &text, &provider, &mut index),
+        Ok(2)
+    );
+    assert_eq!(
+        service.index_semantic_text(access(), ObjectId(2), "other", &provider, &mut index),
+        Ok(1)
+    );
+    let hits = |index: &crate::PersistentVectorIndex<MemoryBackend>| {
+        service
+            .semantic_search(access(), "query", &provider, index, 2)
+            .unwrap()
+    };
+    let before = hits(&index);
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[0].record.object_id, target.object_id);
+    assert_eq!(before[1].record.object_id, ObjectId(2));
+
+    backend.0.lock().unwrap().fail_writes = true;
+    assert_eq!(
+        service.index_semantic_text(access(), target.object_id, "", &provider, &mut index),
+        Err(SemanticError::IndexUnavailable)
+    );
+    assert_eq!(hits(&index), before);
+    assert_eq!(hits(&reopen()), before);
+
+    backend.0.lock().unwrap().fail_writes = false;
+    assert_eq!(
+        service.index_semantic_text(access(), target.object_id, "", &provider, &mut index),
+        Ok(0)
+    );
+    assert_eq!(hits(&index), before[1..]);
+    assert_eq!(hits(&reopen()), before[1..]);
+    assert_eq!(service.get_object(access(), target.object_id), Some(target));
 }
 
 #[test]
@@ -1942,4 +2040,59 @@ fn semantic_search_passes_only_visible_ids_and_filters_untrusted_index_results()
         service.semantic_search(access(), "  ", &provider, &index, 10),
         Err(SemanticError::EmptyText)
     );
+}
+
+#[test]
+fn semantic_search_rechecks_visibility_after_the_index_ranks_matches() {
+    use alloc::{boxed::Box, rc::Rc};
+    use core::cell::Cell;
+
+    struct Visibility(Rc<Cell<Option<ObjectId>>>);
+    impl VisibilityFilter for Visibility {
+        fn can_read_object(&self, _: AccessContext, record: &MetadataRecord) -> bool {
+            self.0.get() != Some(record.object_id)
+        }
+        fn can_read_workspace(&self, _: AccessContext, _: &Workspace) -> bool {
+            false
+        }
+    }
+
+    let denied = Rc::new(Cell::new(None));
+    let mut service =
+        SearchService::open(MemoryBackend::default(), Visibility(denied.clone())).unwrap();
+    let first = public_record(1, "top match");
+    let second = public_record(2, "other match");
+    service.upsert_record(first.clone()).unwrap();
+    service.upsert_record(second.clone()).unwrap();
+    let candidate = |object_id, similarity| VectorMatch {
+        object_id,
+        chunk_ordinal: 0,
+        start_byte: 0,
+        end_byte: 4,
+        similarity,
+    };
+    let revoked = first.object_id;
+    let policy = denied.clone();
+    let mut index = FixtureVectorIndex {
+        entries: vec![candidate(revoked, 0.99), candidate(second.object_id, 0.75)],
+        before_return: Some(Box::new(move || policy.set(Some(revoked)))),
+        ..FixtureVectorIndex::default()
+    };
+    let search = |index: &FixtureVectorIndex| {
+        service
+            .semantic_search(access(), "match", &FixedEmbeddingProvider, index, 2)
+            .unwrap()
+    };
+    let hits = search(&index);
+    assert_eq!(*index.permitted_seen.borrow(), [revoked, second.object_id]);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].record, second);
+    assert_eq!(hits[0].similarity, 0.75);
+
+    index.before_return = None;
+    denied.set(None);
+    let restored = search(&index);
+    assert_eq!(restored.len(), 2);
+    assert_eq!(restored[0].record, first);
+    assert_eq!(restored[1].record, second);
 }

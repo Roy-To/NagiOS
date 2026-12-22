@@ -305,7 +305,7 @@ fn is_leap_year(year: i32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Currency, Date, DateTime, Formatter, NumberOptions, Time, Unit};
+    use super::{Currency, Date, DateTime, FormatError, Formatter, NumberOptions, Time, Unit};
     use crate::locale::LocaleId;
 
     fn formatter(region: &str) -> Formatter {
@@ -390,6 +390,46 @@ mod tests {
     }
 
     #[test]
+    fn formats_measurement_units_with_explicit_region_and_finite_guard() {
+        let english = formatter("en-US");
+        let japanese = formatter("ja-JP");
+        let one_fraction_digit = NumberOptions::new(1, 1).unwrap();
+
+        assert_eq!(
+            english
+                .format_measurement(1024.0, Unit::Byte, NumberOptions::INTEGER)
+                .unwrap(),
+            "1,024 B"
+        );
+        assert_eq!(
+            japanese
+                .format_measurement(1024.0, Unit::Byte, NumberOptions::INTEGER)
+                .unwrap(),
+            "1,024 B"
+        );
+        assert_eq!(
+            english
+                .format_measurement(-12.5, Unit::Celsius, one_fraction_digit)
+                .unwrap(),
+            "-12.5 °C"
+        );
+        assert_eq!(
+            japanese
+                .format_measurement(-12.5, Unit::Celsius, one_fraction_digit)
+                .unwrap(),
+            "-12.5 °C"
+        );
+        assert!(matches!(
+            english.format_measurement(f64::NAN, Unit::Celsius, NumberOptions::DECIMAL),
+            Err(FormatError::NonFiniteNumber)
+        ));
+        assert!(matches!(
+            japanese.format_measurement(f64::INFINITY, Unit::Byte, NumberOptions::DECIMAL),
+            Err(FormatError::NonFiniteNumber)
+        ));
+    }
+
+    #[test]
     fn validates_calendar_clock_and_numeric_inputs() {
         assert!(Date::new(2025, 2, 29).is_err());
         assert!(Date::new(2024, 2, 29).is_ok());
@@ -401,11 +441,227 @@ mod tests {
     }
 
     #[test]
+    fn time_validates_minute_and_hour_bounds_independently() {
+        assert!(Time::new(0, 59).is_ok());
+        assert_eq!(Time::new(0, 60).unwrap_err(), FormatError::InvalidTime);
+        assert_eq!(Time::new(0, 255).unwrap_err(), FormatError::InvalidTime);
+
+        assert!(Time::new(23, 0).is_ok());
+        assert_eq!(Time::new(24, 0).unwrap_err(), FormatError::InvalidTime);
+    }
+
+    #[test]
+    fn validates_gregorian_century_leap_year_boundaries() {
+        assert_eq!(
+            Date::new(1900, 2, 29).unwrap_err(),
+            FormatError::InvalidDate
+        );
+        assert_eq!(
+            Date::new(2100, 2, 29).unwrap_err(),
+            FormatError::InvalidDate
+        );
+
+        let leap_day = Date::new(2000, 2, 29).unwrap();
+        assert_eq!(formatter("en-US").format_date(leap_day), "2/29/2000");
+        assert_eq!(formatter("ja-JP").format_date(leap_day), "2000年2月29日");
+    }
+
+    #[test]
     fn uses_region_independently_of_system_language_without_process_locale() {
         let english_ui_japanese_region = formatter("ja-JP");
         assert_eq!(
             english_ui_japanese_region.format_date(Date::new(2026, 9, 26).unwrap()),
             "2026年9月26日"
+        );
+    }
+
+    #[test]
+    fn formats_negative_number_boundaries_with_fixed_fraction_digits() {
+        let english = formatter("en-US");
+        let japanese = formatter("ja-JP");
+
+        // i64::MIN must render without negating its magnitude (which would
+        // overflow) and with the same grouping in both initial profiles.
+        assert_eq!(
+            english.format_integer(i64::MIN),
+            "-9,223,372,036,854,775,808"
+        );
+        assert_eq!(
+            japanese.format_integer(i64::MIN),
+            "-9,223,372,036,854,775,808"
+        );
+
+        // A two-fraction-digit request keeps both trailing zeros for a
+        // negative value, with grouping applied after the sign.
+        let two_fraction_digits = NumberOptions::new(2, 2).unwrap();
+        assert_eq!(
+            english
+                .format_decimal(-1234.5, two_fraction_digits)
+                .unwrap(),
+            "-1,234.50"
+        );
+        assert_eq!(
+            japanese
+                .format_decimal(-1234.5, two_fraction_digits)
+                .unwrap(),
+            "-1,234.50"
+        );
+    }
+
+    #[test]
+    fn formats_negative_percent_and_rejects_non_finite_or_overflowed_ratio() {
+        let english = formatter("en-US");
+        let japanese = formatter("ja-JP");
+        let two_fraction_digits = NumberOptions::new(2, 2).unwrap();
+
+        assert_eq!(
+            english.format_percent(-0.125, two_fraction_digits).unwrap(),
+            "-12.50%"
+        );
+        assert_eq!(
+            japanese
+                .format_percent(-0.125, two_fraction_digits)
+                .unwrap(),
+            "-12.50%"
+        );
+
+        // Multiplying the largest finite ratio by 100 overflows to infinity,
+        // and every non-finite input must be rejected without rendering.
+        assert_eq!(
+            english
+                .format_percent(f64::MAX, two_fraction_digits)
+                .unwrap_err(),
+            FormatError::NonFiniteNumber
+        );
+        for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                english
+                    .format_percent(non_finite, two_fraction_digits)
+                    .unwrap_err(),
+                FormatError::NonFiniteNumber
+            );
+        }
+    }
+
+    #[test]
+    fn formats_currency_across_locales_without_conversion() {
+        let english = formatter("en-US");
+        let japanese = formatter("ja-JP");
+        let amount = 1234.75;
+
+        assert_eq!(
+            english.format_currency(amount, Currency::Usd).unwrap(),
+            "$1,234.75"
+        );
+        assert_eq!(
+            japanese.format_currency(amount, Currency::Usd).unwrap(),
+            "US$1,234.75"
+        );
+        assert_eq!(
+            english.format_currency(amount, Currency::Jpy).unwrap(),
+            "¥1,235"
+        );
+        assert_eq!(
+            japanese.format_currency(amount, Currency::Jpy).unwrap(),
+            "￥1,235"
+        );
+    }
+
+    #[test]
+    fn formats_negative_currency_amounts_across_locales_without_conversion() {
+        let english = formatter("en-US");
+        let japanese = formatter("ja-JP");
+        let amount = -1234.75;
+
+        // The sign must never be dropped by the symbol placement, and each
+        // profile keeps its own symbol, grouping, and per-currency fraction
+        // digits for the same finite negative amount.
+        assert_eq!(
+            english.format_currency(amount, Currency::Usd).unwrap(),
+            "$-1,234.75"
+        );
+        assert_eq!(
+            japanese.format_currency(amount, Currency::Usd).unwrap(),
+            "US$-1,234.75"
+        );
+        assert_eq!(
+            english.format_currency(amount, Currency::Jpy).unwrap(),
+            "¥-1,235"
+        );
+        assert_eq!(
+            japanese.format_currency(amount, Currency::Jpy).unwrap(),
+            "￥-1,235"
+        );
+    }
+
+    #[test]
+    fn formats_fixed_fraction_digits_from_public_fields_and_rejects_invalid_limits() {
+        let english = formatter("en-US");
+        let japanese = formatter("ja-JP");
+
+        // A caller may assemble NumberOptions from its public fields and pass
+        // the value straight to format_decimal without going through new().
+        let six_fraction_digits = NumberOptions {
+            minimum_fraction_digits: 6,
+            maximum_fraction_digits: 6,
+        };
+        assert_eq!(
+            english.format_decimal(1.25, six_fraction_digits).unwrap(),
+            "1.250000"
+        );
+        assert_eq!(
+            japanese.format_decimal(1.25, six_fraction_digits).unwrap(),
+            "1.250000"
+        );
+
+        // Limits above the supported six digits, and min > max, must both be
+        // rejected even when the struct is assembled directly.
+        let seven_fraction_digits = NumberOptions {
+            minimum_fraction_digits: 0,
+            maximum_fraction_digits: 7,
+        };
+        assert_eq!(
+            english
+                .format_decimal(1.25, seven_fraction_digits)
+                .unwrap_err(),
+            FormatError::InvalidNumberOptions
+        );
+
+        let inverted_limits = NumberOptions {
+            minimum_fraction_digits: 3,
+            maximum_fraction_digits: 2,
+        };
+        assert_eq!(
+            japanese.format_decimal(1.25, inverted_limits).unwrap_err(),
+            FormatError::InvalidNumberOptions
+        );
+    }
+
+    #[test]
+    fn rounds_carry_across_grouping_boundary_with_explicit_region_digits() {
+        let english = formatter("en-US");
+        let japanese = formatter("ja-JP");
+        let fixed_two_digits = NumberOptions::new(2, 2).unwrap();
+
+        assert_eq!(
+            english.format_decimal(999.999, fixed_two_digits).unwrap(),
+            "1,000.00"
+        );
+        assert_eq!(
+            japanese.format_decimal(999.999, fixed_two_digits).unwrap(),
+            "1,000.00"
+        );
+        assert_eq!(
+            english
+                .format_decimal(999.999, NumberOptions::DECIMAL)
+                .unwrap(),
+            "1,000"
+        );
+        assert_eq!(
+            japanese
+                .format_decimal(999.999, NumberOptions::DECIMAL)
+                .unwrap(),
+            "1,000"
         );
     }
 }

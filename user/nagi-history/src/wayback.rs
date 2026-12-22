@@ -2901,6 +2901,69 @@ pub mod sandbox {
             }
         }
 
+        #[test]
+        fn delegated_revisions_are_filtered_by_actor_not_requester_or_viewer() {
+            use crate::activity::{AuthorityRef, IntentId};
+
+            struct ReadableBy(Actor);
+            impl RevisionAccessPolicy for ReadableBy {
+                fn can_read(&self, viewer: Actor, _: &RevisionRecord) -> bool {
+                    viewer == self.0
+                }
+            }
+
+            let mut store = RevisionStore::new();
+            let draft = |actor, n, transaction| {
+                RevisionDraft::new(
+                    ObjectId(3),
+                    None,
+                    time(1),
+                    actor,
+                    CONTEXT,
+                    SnapshotBackendRef(n),
+                )
+                .with_transaction(transaction)
+            };
+            let transaction = TransactionId(4);
+            let direct = store.append(draft(USER, 1, transaction)).unwrap();
+            let pending = draft(AGENT, 2, transaction);
+            assert_eq!(
+                store.append(pending),
+                Err(RevisionError::MissingDelegationProvenance)
+            );
+            assert_eq!(store.len(), 1);
+
+            let delegation = Provenance::Delegated {
+                requested_by: USER,
+                originating_intent: IntentId(5),
+                delegated_authority: AuthorityRef(6),
+            };
+            let delegated = store.append(pending.with_provenance(delegation)).unwrap();
+            assert_eq!(delegated, RevisionId(2));
+            // Same agent, object and timestamp, but outside the requested transaction.
+            store
+                .append(draft(AGENT, 3, TransactionId(7)).with_provenance(delegation))
+                .unwrap();
+
+            let viewer = Actor::new(ActorId(10), ActorKind::User);
+            let policy = ReadableBy(viewer);
+            let query = RevisionQuery::default().transaction(transaction);
+            let mut agents = store.query_visible(query.actor(AGENT), viewer, &policy);
+            let record = agents.next().unwrap();
+            assert_eq!(record.id(), delegated);
+            assert_eq!(record.actor(), AGENT);
+            assert_eq!(record.provenance(), delegation);
+            assert!(agents.next().is_none());
+            assert!(store
+                .query_visible(query.actor(USER), viewer, &policy)
+                .map(RevisionRecord::id)
+                .eq([direct]));
+            assert!(store
+                .query_visible(query.actor(AGENT), USER, &policy)
+                .next()
+                .is_none());
+        }
+
         fn pin_request(
             checkpoint_id: CheckpointId,
             pinned: bool,
@@ -3032,6 +3095,89 @@ pub mod sandbox {
                     .unwrap();
             }
             id
+        }
+
+        #[test]
+        fn partial_restore_keeps_the_recovery_checkpoint_in_the_original_transaction() {
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            let mut store = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let ids = [ObjectId(4), ObjectId(5)];
+            let scope = CheckpointScope::Transaction;
+            let transaction = TransactionId(17);
+            for id in ids {
+                sandbox
+                    .register_object(id, RevisionId(1), b"saved")
+                    .unwrap();
+            }
+            let objects = ids.map(|id| CheckpointObject::new(id, RevisionId(1)));
+            let reference = sandbox.capture(scope, &objects).unwrap();
+            let draft = CheckpointDraft::new(
+                time(1),
+                USER,
+                CONTEXT,
+                scope,
+                CheckpointOrigin::User,
+                CheckpointReason::TransactionBoundary,
+                reference,
+            )
+            .with_object(objects[0])
+            .unwrap()
+            .with_object(objects[1])
+            .unwrap();
+            let (original, _) = store
+                .create(draft.with_transaction(transaction), &mut activity)
+                .unwrap();
+            // A different transaction covers the same objects at the same time.
+            store
+                .create(draft.with_transaction(TransactionId(18)), &mut activity)
+                .unwrap();
+            for id in ids {
+                sandbox.update_object(id, RevisionId(2), b"live").unwrap();
+            }
+            let plan = build_plan(
+                store.get(original).unwrap(),
+                &mut activity,
+                RestoreMode::InPlace,
+                &ids[1..],
+                &ids.map(|id| CurrentObjectRevision::new(id, RevisionId(2))),
+            );
+            let outcome = execute_restore(
+                plan.confirm(USER, true).unwrap(),
+                time(13),
+                &AllowRestore,
+                &mut store,
+                &mut sandbox,
+                &mut activity,
+            )
+            .unwrap();
+            assert_eq!(outcome.result(), EventResult::Succeeded);
+            let recovery = outcome.recovery_checkpoint().unwrap();
+            let before = store.get(recovery).unwrap();
+            assert_eq!(before.scope(), scope);
+            assert_eq!(before.transaction_id(), Some(transaction));
+            assert!(before
+                .objects()
+                .eq([CheckpointObject::new(ids[1], RevisionId(2))]));
+            assert_eq!(sandbox.object_bytes(ids[0]), Some(b"live".as_slice()));
+            assert_eq!(sandbox.object_bytes(ids[1]), Some(b"saved".as_slice()));
+
+            let query = CheckpointQuery::default().transaction(transaction);
+            assert!(store
+                .query(query)
+                .map(CheckpointRecord::id)
+                .eq([original, recovery]));
+            assert!(store
+                .query(query.object(ids[0]))
+                .map(CheckpointRecord::id)
+                .eq([original]));
+            let created = ActivityQuery::default()
+                .transaction(transaction)
+                .action(ActionKind::CheckpointCreated);
+            assert!(activity
+                .query(created)
+                .map(|event| event.checkpoint_after())
+                .eq([Some(original), Some(recovery)]));
         }
 
         fn build_plan(
@@ -3434,32 +3580,25 @@ pub mod sandbox {
 
         #[test]
         fn opening_a_checkpoint_version_requires_visibility_and_object_authority() {
-            struct Visible;
-            impl CheckpointAccessPolicy for Visible {
-                fn can_read(&self, _viewer: Actor, _checkpoint: &CheckpointRecord) -> bool {
-                    true
+            struct UserOnly;
+            impl CheckpointAccessPolicy for UserOnly {
+                fn can_read(&self, viewer: Actor, _checkpoint: &CheckpointRecord) -> bool {
+                    viewer == USER
                 }
             }
-            struct AllowOpen;
-            impl CheckpointVersionOpenPolicy for AllowOpen {
+            struct OpenPolicy(Result<(), FailureCode>);
+            impl CheckpointVersionOpenPolicy for OpenPolicy {
                 fn authorize_open(
                     &self,
-                    _actor: Actor,
-                    _checkpoint: &CheckpointRecord,
-                    _object: ObjectId,
+                    actor: Actor,
+                    checkpoint: &CheckpointRecord,
+                    object: ObjectId,
                 ) -> Result<(), FailureCode> {
-                    Ok(())
-                }
-            }
-            struct DenyOpen;
-            impl CheckpointVersionOpenPolicy for DenyOpen {
-                fn authorize_open(
-                    &self,
-                    _actor: Actor,
-                    _checkpoint: &CheckpointRecord,
-                    _object: ObjectId,
-                ) -> Result<(), FailureCode> {
-                    Err(FailureCode::PermissionDenied)
+                    // Object authorization must only see visible members.
+                    assert_eq!(actor, USER);
+                    assert_eq!(object, ObjectId(12));
+                    assert!(checkpoint.object(object).is_some());
+                    self.0
                 }
             }
             #[derive(Default)]
@@ -3489,14 +3628,35 @@ pub mod sandbox {
                 1,
             );
             let mut opener = RecordingOpener::default();
+            let allow = OpenPolicy(Ok(()));
+            // A hidden checkpoint reveals neither its existence nor its membership.
+            for (id, object) in [
+                (checkpoint, ObjectId(12)),
+                (checkpoint, ObjectId(13)),
+                (CheckpointId(checkpoint.0 + 1), ObjectId(12)),
+            ] {
+                assert_eq!(
+                    open_checkpoint_version(
+                        &store,
+                        id,
+                        object,
+                        AGENT,
+                        &UserOnly,
+                        &allow,
+                        &mut opener,
+                    ),
+                    Err(CheckpointVersionOpenError::CheckpointUnavailable)
+                );
+                assert_eq!(opener.0, None);
+            }
             assert_eq!(
                 open_checkpoint_version(
                     &store,
                     checkpoint,
                     ObjectId(12),
                     USER,
-                    &Visible,
-                    &DenyOpen,
+                    &UserOnly,
+                    &OpenPolicy(Err(FailureCode::PermissionDenied)),
                     &mut opener,
                 ),
                 Err(CheckpointVersionOpenError::Denied(
@@ -3509,12 +3669,14 @@ pub mod sandbox {
                 checkpoint,
                 ObjectId(12),
                 USER,
-                &Visible,
-                &AllowOpen,
+                &UserOnly,
+                &allow,
                 &mut opener,
             )
             .unwrap();
-            let request = opener.0.unwrap();
+            let request = opener.0.take().unwrap();
+            assert_eq!(request.opened_by(), USER);
+            assert_eq!(request.context(), CONTEXT);
             assert_eq!(request.checkpoint_id(), checkpoint);
             assert_eq!(request.object_id(), ObjectId(12));
             assert_eq!(request.revision_id(), RevisionId(1));
@@ -3525,12 +3687,13 @@ pub mod sandbox {
                     checkpoint,
                     ObjectId(13),
                     USER,
-                    &Visible,
-                    &AllowOpen,
+                    &UserOnly,
+                    &allow,
                     &mut opener,
                 ),
                 Err(CheckpointVersionOpenError::ObjectNotInCheckpoint)
             );
+            assert_eq!(opener.0, None);
         }
 
         #[test]
@@ -3660,6 +3823,76 @@ pub mod sandbox {
                 )),
                 Err(RevisionError::ParentObjectMismatch)
             );
+        }
+
+        #[test]
+        fn visible_queries_recheck_access_without_rewinding_the_time_cursor() {
+            struct Hidden(core::cell::Cell<SnapshotBackendRef>);
+            impl RevisionAccessPolicy for Hidden {
+                fn can_read(&self, viewer: Actor, record: &RevisionRecord) -> bool {
+                    assert_eq!(viewer, AGENT);
+                    record.backend_ref() != self.0.get()
+                }
+            }
+            impl CheckpointAccessPolicy for Hidden {
+                fn can_read(&self, viewer: Actor, record: &CheckpointRecord) -> bool {
+                    assert_eq!(viewer, AGENT);
+                    record.backend_ref() != self.0.get()
+                }
+            }
+
+            let mut revisions = RevisionStore::new();
+            let mut checkpoints = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let object = ObjectId(8);
+            // Both indexes have the same timeline, deliberately out of insertion order.
+            for (id, seconds) in [(1, 12), (2, 10), (3, 10), (4, 11), (5, 9), (6, 13)] {
+                let backend = SnapshotBackendRef(id);
+                let revision = revisions
+                    .append(RevisionDraft::new(
+                        object,
+                        None,
+                        time(seconds),
+                        USER,
+                        CONTEXT,
+                        backend,
+                    ))
+                    .unwrap();
+                let draft = CheckpointDraft::new(
+                    time(seconds),
+                    USER,
+                    CONTEXT,
+                    CheckpointScope::Document,
+                    CheckpointOrigin::User,
+                    CheckpointReason::UserRequested,
+                    backend,
+                )
+                .with_object(CheckpointObject::new(object, revision))
+                .unwrap();
+                checkpoints.create(draft, &mut activity).unwrap();
+            }
+
+            let range = ActivityTimeRange::new(time(10), time(13)).unwrap();
+            let hidden = Hidden(core::cell::Cell::new(SnapshotBackendRef(3)));
+            let mut versions = revisions
+                .query_visible(RevisionQuery::default().time_range(range), AGENT, &hidden)
+                .map(RevisionRecord::backend_ref);
+            let mut points = checkpoints
+                .query_visible(CheckpointQuery::default().time_range(range), AGENT, &hidden)
+                .map(CheckpointRecord::backend_ref);
+
+            assert_eq!(versions.next(), Some(SnapshotBackendRef(2)));
+            assert_eq!(points.next(), Some(SnapshotBackendRef(2)));
+            // Grant the other record at time 10 and revoke the one at time 11.
+            hidden.0.set(SnapshotBackendRef(4));
+            for expected in [SnapshotBackendRef(3), SnapshotBackendRef(1)] {
+                assert_eq!(versions.next(), Some(expected));
+                assert_eq!(points.next(), Some(expected));
+            }
+            // Restoring access to an earlier record must not move either cursor back.
+            hidden.0.set(SnapshotBackendRef(3));
+            assert_eq!(versions.next(), None);
+            assert_eq!(points.next(), None);
         }
 
         #[test]
@@ -4678,34 +4911,47 @@ pub mod sandbox {
             );
 
             let current = [CurrentObjectRevision::new(ObjectId(4), RevisionId(3))];
-            let denied_plan = build_plan(
-                checkpoints.get(id).unwrap(),
-                &mut activity,
-                RestoreMode::InPlace,
-                &[ObjectId(4)],
-                &current,
-            );
-            let denied = execute_restore(
-                denied_plan.confirm(USER, true).unwrap(),
-                time(14),
-                &DenyRestore,
-                &mut checkpoints,
-                &mut sandbox,
-                &mut activity,
-            )
-            .unwrap();
-            assert_eq!(
-                denied.result(),
-                EventResult::Failed(FailureCode::PermissionDenied)
-            );
-            assert_eq!(
-                sandbox.object_bytes(ObjectId(4)),
-                Some(b"changed again".as_slice())
-            );
-            assert_eq!(
-                activity.get(denied.event_id()).unwrap().action(),
-                ActionKind::RestoreFailed
-            );
+            let snapshots = sandbox.snapshots.iter().flatten().count();
+            let saved = checkpoints.len();
+            for mode in [RestoreMode::InPlace, RestoreMode::AsCopy] {
+                let denied_plan = build_plan(
+                    checkpoints.get(id).unwrap(),
+                    &mut activity,
+                    mode,
+                    &[ObjectId(4)],
+                    &current,
+                );
+                let events = activity.len();
+                let denied = execute_restore(
+                    denied_plan.confirm(USER, true).unwrap(),
+                    time(14),
+                    &DenyRestore,
+                    &mut checkpoints,
+                    &mut sandbox,
+                    &mut activity,
+                )
+                .unwrap();
+                assert_eq!(
+                    denied.result(),
+                    EventResult::Failed(FailureCode::PermissionDenied)
+                );
+                assert!(!denied.backend_executed());
+                assert_eq!(denied.recovery_checkpoint(), None);
+                assert_eq!(denied.created_objects().next(), None);
+                assert_eq!(sandbox.snapshots.iter().flatten().count(), snapshots);
+                assert_eq!(checkpoints.len(), saved);
+                assert_eq!(sandbox.object_count(), 1);
+                assert_eq!(sandbox.current_revision(ObjectId(4)), Some(RevisionId(3)));
+                assert_eq!(
+                    sandbox.object_bytes(ObjectId(4)),
+                    Some(b"changed again".as_slice())
+                );
+                assert_eq!(activity.len(), events + 1);
+                let event = activity.get(denied.event_id()).unwrap();
+                assert_eq!(event.action(), ActionKind::RestoreFailed);
+                assert_eq!(event.result(), denied.result());
+                assert_eq!(event.checkpoint_before(), None);
+            }
         }
 
         #[test]
@@ -5005,6 +5251,99 @@ pub mod sandbox {
             assert_eq!(outcome.result(), EventResult::Failed(FailureCode::Capacity));
             assert_eq!(sandbox.object_count(), before);
             assert_eq!(outcome.created_objects().count(), 0);
+        }
+
+        #[test]
+        fn delegated_restore_authorizes_the_confirmer_and_preserves_agent_provenance() {
+            use crate::activity::{AuthorityRef, IntentId, MetadataKey, MetadataValue};
+
+            let confirmer = Actor::new(ActorId(19), ActorKind::User);
+
+            struct Review(core::cell::Cell<Option<Actor>>);
+            impl RestorePolicy for Review {
+                fn authorize(&self, actor: Actor, plan: &RestorePlan) -> Result<(), FailureCode> {
+                    assert_eq!(plan.actor(), AGENT);
+                    assert_eq!(self.0.replace(Some(actor)), None);
+                    Ok(())
+                }
+            }
+
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            let mut checkpoints = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let object = ObjectId(9);
+            sandbox
+                .register_object(object, RevisionId(1), b"saved")
+                .unwrap();
+            let id = add_checkpoint(
+                &mut sandbox,
+                &mut checkpoints,
+                &mut activity,
+                &[object],
+                false,
+                1,
+            );
+            sandbox
+                .update_object(object, RevisionId(2), b"current")
+                .unwrap();
+            let provenance = Provenance::Delegated {
+                requested_by: USER,
+                originating_intent: IntentId(4),
+                delegated_authority: AuthorityRef(7),
+            };
+            let plan = prepare_restore_plan(
+                RestorePlanRequest {
+                    id: RestorePlanId(5),
+                    checkpoint: checkpoints.get(id).unwrap(),
+                    actor: AGENT,
+                    provenance,
+                    context: CONTEXT,
+                    created_at: time(2),
+                    mode: RestoreMode::InPlace,
+                    selected_objects: &[object],
+                    current: &[CurrentObjectRevision::new(object, RevisionId(2))],
+                    correlation: CorrelationId(77),
+                },
+                &mut activity,
+            )
+            .unwrap();
+            let preview = plan.plan_event_id();
+            let policy = Review(core::cell::Cell::new(None));
+            let outcome = execute_restore(
+                plan.confirm(confirmer, true).unwrap(),
+                time(3),
+                &policy,
+                &mut checkpoints,
+                &mut sandbox,
+                &mut activity,
+            )
+            .unwrap();
+            assert_eq!(policy.0.get(), Some(confirmer));
+            assert_eq!(outcome.result(), EventResult::Succeeded);
+            assert_eq!(sandbox.object_bytes(object), Some(b"saved".as_slice()));
+
+            let recovery = checkpoints
+                .get(outcome.recovery_checkpoint().unwrap())
+                .unwrap();
+            assert_eq!(recovery.actor(), AGENT);
+            assert_eq!(recovery.provenance(), provenance);
+            assert_eq!(
+                recovery.object(object).unwrap().revision_id(),
+                RevisionId(2)
+            );
+            let applied = activity.get(outcome.event_id()).unwrap();
+            for event in [activity.get(preview).unwrap(), applied] {
+                assert_eq!(event.actor(), AGENT);
+                assert_eq!(event.provenance(), provenance);
+                assert_eq!(event.correlation_id(), Some(CorrelationId(77)));
+            }
+            assert_eq!(applied.causal_parent(), Some(CausalParent(preview)));
+            assert_eq!(applied.checkpoint_before(), Some(recovery.id()));
+            assert!(applied
+                .metadata()
+                .filter(|entry| entry.key() == MetadataKey::ConfirmedByActor)
+                .map(|entry| entry.value())
+                .eq([MetadataValue::ActorReference(confirmer.id())]));
         }
     }
 }

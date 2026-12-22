@@ -138,4 +138,138 @@ mod tests {
         assert_eq!(bookmarks.remove(id).unwrap().id, id);
         assert_eq!(bookmarks.open_url(id), Err(BookmarkError::NotFound));
     }
+
+    #[test]
+    fn readding_a_removed_url_uses_a_fresh_id_without_reusing_the_old_one() {
+        let mut bookmarks = BookmarkStore::new();
+        let first = bookmarks
+            .add_or_update("first.example", "First", 1)
+            .unwrap();
+        let second = bookmarks
+            .add_or_update("second.example", "Second", 2)
+            .unwrap();
+        assert_ne!(first, second);
+
+        assert_eq!(bookmarks.remove(first).unwrap().id, first);
+        assert_eq!(bookmarks.open_url(first), Err(BookmarkError::NotFound));
+
+        let readded = bookmarks
+            .add_or_update("first.example", "First again", 3)
+            .unwrap();
+        assert_ne!(readded, first);
+        assert_eq!(bookmarks.open_url(first), Err(BookmarkError::NotFound));
+        assert_eq!(bookmarks.open_url(readded), Ok("https://first.example/"));
+
+        assert_eq!(bookmarks.get(second).unwrap().id, second);
+        assert_eq!(bookmarks.open_url(second), Ok("https://second.example/"));
+        assert_eq!(bookmarks.entries().len(), 2);
+    }
+
+    #[test]
+    fn full_store_updates_existing_url_but_rejects_a_new_one() {
+        let mut bookmarks = BookmarkStore::new();
+        for index in 0..MAX_BOOKMARKS {
+            bookmarks
+                .add_or_update(
+                    &format!("https://{index}.example/"),
+                    "Original",
+                    (index + 1) as u64,
+                )
+                .unwrap();
+        }
+        let first_id = bookmarks.entries()[0].id;
+        let first_created_at = bookmarks.entries()[0].created_at;
+
+        let updated = bookmarks
+            .add_or_update("https://0.example/", "Renamed", 1000)
+            .unwrap();
+        assert_eq!(updated, first_id);
+        assert_eq!(bookmarks.entries().len(), MAX_BOOKMARKS);
+        let entry = bookmarks.get(first_id).unwrap();
+        assert_eq!(entry.created_at, first_created_at);
+        assert_eq!(entry.title, "Renamed");
+        assert_eq!(entry.updated_at, 1000);
+
+        let entries_before = bookmarks.entries().to_vec();
+        assert_eq!(
+            bookmarks.add_or_update("https://overflow.example/", "Overflow", 1001),
+            Err(BookmarkError::CapacityReached)
+        );
+        assert_eq!(bookmarks.entries(), entries_before.as_slice());
+    }
+
+    #[test]
+    fn title_limit_keeps_utf8_prefix_and_stable_id_on_add_and_update() {
+        let mut bookmarks = BookmarkStore::new();
+
+        // 511 ASCII bytes plus a 3-byte Japanese character puts the byte
+        // limit inside the character, so the split character must be dropped
+        // rather than producing invalid UTF-8.
+        let add_title = format!("{}あ", "x".repeat(MAX_BOOKMARK_TITLE_BYTES - 1));
+        let id = bookmarks
+            .add_or_update("example.jp", &add_title, 10)
+            .unwrap();
+
+        let entry = bookmarks.get(id).unwrap();
+        assert_eq!(
+            entry.title,
+            "x".repeat(MAX_BOOKMARK_TITLE_BYTES - 1).as_str()
+        );
+        assert!(entry.title.len() <= MAX_BOOKMARK_TITLE_BYTES);
+        assert_eq!(entry.created_at, 10);
+        assert_eq!(entry.updated_at, 10);
+
+        let update_title = format!("{}日", "y".repeat(MAX_BOOKMARK_TITLE_BYTES - 1));
+        let updated = bookmarks
+            .add_or_update("https://example.jp/", &update_title, 20)
+            .unwrap();
+        assert_eq!(updated, id);
+
+        let entry = bookmarks.get(id).unwrap();
+        assert_eq!(
+            entry.title,
+            "y".repeat(MAX_BOOKMARK_TITLE_BYTES - 1).as_str()
+        );
+        assert!(entry.title.len() <= MAX_BOOKMARK_TITLE_BYTES);
+        assert_eq!(entry.created_at, 10);
+        assert_eq!(entry.updated_at, 20);
+        assert_eq!(bookmarks.entries().len(), 1);
+    }
+
+    #[test]
+    fn updating_middle_url_preserves_order_ids_and_neighbors() {
+        let mut bookmarks = BookmarkStore::new();
+        let first = bookmarks
+            .add_or_update("first.example", "First", 1)
+            .unwrap();
+        let middle = bookmarks
+            .add_or_update("second.example", "Second", 2)
+            .unwrap();
+        let last = bookmarks
+            .add_or_update("third.example", "Third", 3)
+            .unwrap();
+
+        let before = bookmarks.entries().to_vec();
+
+        let updated = bookmarks
+            .add_or_update("https://second.example/", "Renamed", 40)
+            .unwrap();
+        assert_eq!(updated, middle);
+
+        let entries = bookmarks.entries();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].id, first);
+        assert_eq!(entries[1].id, middle);
+        assert_eq!(entries[2].id, last);
+
+        assert_eq!(entries[0], before[0]);
+        assert_eq!(entries[2], before[2]);
+
+        let middle_entry = &entries[1];
+        assert_eq!(middle_entry.id, before[1].id);
+        assert_eq!(middle_entry.url, before[1].url);
+        assert_eq!(middle_entry.created_at, before[1].created_at);
+        assert_eq!(middle_entry.title, "Renamed");
+        assert_eq!(middle_entry.updated_at, 40);
+    }
 }
