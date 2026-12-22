@@ -237,10 +237,12 @@ fn installed_apps(packages: &PackageService) -> Result<Vec<AppDescriptor>, Regis
 fn descriptor_from_manifest(manifest: PackageManifest) -> Result<AppDescriptor, RegistryError> {
     let id = std::str::from_utf8(manifest.id())
         .map_err(|_| RegistryError::InvalidDescriptor("manifest app ID is not UTF-8"))?;
+    // The Package Service does not require readable text. One such package must
+    // not take every other app out of the list, so its identifier names it.
     let name = std::str::from_utf8(manifest.name())
-        .map_err(|_| RegistryError::InvalidDescriptor("manifest app name is not UTF-8"))?;
-    let _version = std::str::from_utf8(manifest.version())
-        .map_err(|_| RegistryError::InvalidDescriptor("manifest version is not UTF-8"))?;
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(id);
     let glyph = name.chars().next().unwrap_or('?');
     let hash = manifest.app_id().0;
     let color = [

@@ -42,10 +42,22 @@ impl Host {
     }
 
     fn install(&self, id: &str, name: &str) {
-        let manifest = format!("id={id}\nname={name}\nversion=1.0\nentry=main\nsurfaces=compact\n");
+        self.install_raw(id, name.as_bytes(), b"1.0");
+    }
+
+    fn install_raw(&self, id: &str, name: &[u8], version: &[u8]) {
+        let manifest = [
+            b"id=".as_slice(),
+            id.as_bytes(),
+            b"\nname=",
+            name,
+            b"\nversion=",
+            version,
+            b"\nentry=main\nsurfaces=compact\n",
+        ]
+        .concat();
         let mut bytes = vec![0; MAX_PACKAGE_BYTES];
-        let manifest = manifest.as_bytes();
-        let length = build_xapp(manifest, b"payload", &[], &[], &[], &[], &mut bytes).unwrap();
+        let length = build_xapp(&manifest, b"payload", &[], &[], &[], &[], &mut bytes).unwrap();
         let policy = InstallPolicy {
             developer_mode: true,
             require_signature: false,
@@ -213,4 +225,32 @@ fn a_package_service_that_broke_while_it_changed_is_not_read() {
         response.provider_issues[0].kind,
         ProviderIssueKind::Failed(ProviderError::Unavailable)
     );
+}
+
+#[test]
+fn a_package_without_readable_text_hides_no_other_app() {
+    // The Package Service installs all of these: it does not require UTF-8.
+    let unreadable: [(&str, &[u8], &[u8]); 3] = [
+        ("com.example.legacy-name", b"\x83\x79\x83\x43", b"1.0"),
+        ("com.example.blank-name", b"  ", b"1.0"),
+        ("com.example.legacy-version", b"Old Version", b"\xff\xfe"),
+    ];
+    let host = Host::new();
+    host.install("com.example.paint", "Paint Box");
+    for (id, name, version) in unreadable {
+        host.install_raw(id, name, version);
+    }
+    for locale in [Locale::EnUs, Locale::JaJp] {
+        assert_eq!(host.titles("paint", locale), ["Paint Box"]);
+        assert!(!host.titles("home", locale).is_empty());
+        // Without a readable name, the identifier says which package it is.
+        for id in ["com.example.legacy-name", "com.example.blank-name"] {
+            assert_eq!(host.titles(id, locale), [id]);
+        }
+        assert_eq!(host.titles("old version", locale), ["Old Version"]);
+    }
+    for (id, _, _) in unreadable {
+        assert!(host.home_has(id));
+    }
+    assert!(host.home_has("com.example.paint"));
 }
