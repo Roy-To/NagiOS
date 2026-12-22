@@ -2,7 +2,7 @@ use super::tests::{answered, find, issue, loading, pixel, result, text, DOWN, LO
 use super::*;
 use crate::actions::ActionAvailability;
 use crate::localization::Locale;
-use crate::screen::{SearchKey, SearchScreen};
+use crate::screen::{SearchKey, SearchKeyAction, SearchScreen};
 use crate::search::{ProviderIssueKind, SearchCategory, SearchResult};
 use nagi_ui::interaction::KeyCode;
 use nagi_ui::AccessibleRole;
@@ -231,6 +231,128 @@ fn roles_names_and_focus_match_the_drawn_strip() {
             assert_eq!(node.state.selected, tab.selected);
             assert_eq!(node.state.focused, tab.selected);
             assert_eq!(node.focusable, tab.selected);
+        }
+    }
+}
+
+/// Checks that the keys, the hint, the nodes and the image agree on whether the
+/// strip is there, and returns that.
+fn strip_is_consistent(screen: &SearchScreen, width: u16, height: u16, context: &str) -> bool {
+    let locale_keys = |key| LOCALES.map(|locale| text(locale, key));
+    let frame = screen.frame();
+    let shown = !frame.categories.is_empty();
+    let names = |key| locale_keys(key).iter().any(|key| frame.keys.contains(key));
+    assert_eq!(category_list_node(&frame).is_some(), shown, "{context}");
+    assert_eq!(
+        names("search.key_categories") || names("search.key_category"),
+        shown,
+        "{context}"
+    );
+    assert!(shown || !frame.categories_focused, "{context}");
+    // Exactly one node has the focus, and the image frames the same one.
+    let nodes = category_nodes(&frame);
+    let tabs = nodes.iter().filter(|node| node.state.focused).count();
+    let field = field_node(&frame).state.focused;
+    assert_eq!(tabs + usize::from(field), 1, "{context}");
+    let image = draw(&frame, width, height);
+    let framed = [5, 25].map(|y| pixel(&image, 8, y) == Some(rgba(ColorRole::Focus)));
+    assert_eq!(framed.contains(&true), field, "{context}");
+    shown
+}
+
+#[test]
+fn categories_that_do_not_fit_the_surface_take_neither_focus_nor_keys() {
+    let row_ids = |screen: &SearchScreen| -> Vec<u64> {
+        let rows = screen.frame().rows;
+        rows.iter().map(|row| row.result_id).collect()
+    };
+    for locale in LOCALES {
+        for (width, height, fits) in [
+            (320, 76, true),
+            (320, 75, false),
+            (76, 200, true),
+            (75, 200, false),
+            (1, 1, false),
+        ] {
+            let context = format!("{locale:?} {width}x{height}");
+            let mut screen = mixed(locale);
+            screen.set_surface(width, height);
+            let check =
+                |screen: &SearchScreen| strip_is_consistent(screen, width, height, &context);
+            // Nothing is framed on a surface of one pixel.
+            if width == 1 {
+                assert!(screen.frame().categories.is_empty());
+                assert_eq!(screen.handle_key(TAB), SearchKeyAction::Ignored);
+                continue;
+            }
+            assert_eq!(check(&screen), fits, "{context}");
+            let moved = if fits {
+                SearchKeyAction::Redraw
+            } else {
+                SearchKeyAction::Ignored
+            };
+            assert_eq!(screen.handle_key(TAB), moved, "{context}");
+            assert_eq!(check(&screen), fits, "{context}");
+            assert_eq!(screen.handle_key(RIGHT), moved, "{context}");
+            assert_eq!(check(&screen), fits, "{context}");
+            assert_eq!(row_ids(&screen), if fits { vec![1] } else { vec![0, 1, 2] });
+            // Enter opens the row that is shown and selected.
+            screen.handle_key(DOWN);
+            let SearchKeyAction::Open(action) =
+                screen.handle_key(SearchKey::Navigation(KeyCode::Enter))
+            else {
+                panic!("{context}");
+            };
+            let id = nagi_model::ObjectId(if fits { 1 } else { 0 });
+            let app_id = nagi_model::AppId(7);
+            let expected = crate::actions::TypedAction::OpenObject {
+                object_id: id,
+                app_id,
+            };
+            assert_eq!(action, expected, "{context}");
+        }
+    }
+}
+
+#[test]
+fn a_surface_that_shrinks_gives_the_focus_back_and_keeps_the_filter_named() {
+    for locale in LOCALES {
+        let mut screen = mixed(locale);
+        screen.handle_key(TAB);
+        screen.handle_key(RIGHT);
+        assert!(screen.frame().categories_focused);
+        let status = screen.frame().status;
+        for (width, height) in [(320, 75), (75, 200)] {
+            screen.set_surface(width, height);
+            assert!(!strip_is_consistent(&screen, width, height, "shrunk"));
+            assert_eq!(screen.handle_key(RIGHT), SearchKeyAction::Ignored);
+            assert_eq!(screen.frame().status, status);
+            // The strip comes back with the room, still on the same category.
+            screen.set_surface(320, 200);
+            assert!(strip_is_consistent(&screen, 320, 200, "grown"));
+            assert!(field_node(&screen.frame()).state.focused);
+            assert!(screen.frame().categories[1].selected);
+            screen.handle_key(TAB);
+        }
+    }
+}
+
+#[test]
+fn choosing_a_category_never_takes_the_strip_away() {
+    for locale in LOCALES {
+        for width in 76..=200 {
+            for height in 60..=130 {
+                let mut screen = answered(locale, of(&ALL), Vec::new());
+                screen.set_surface(width, height);
+                if screen.frame().categories.is_empty() {
+                    continue;
+                }
+                for category in ALL {
+                    screen.set_category(Some(category));
+                    let shown = !screen.frame().categories.is_empty();
+                    assert!(shown, "{locale:?} {width}x{height} {category:?}");
+                }
+            }
         }
     }
 }

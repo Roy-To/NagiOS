@@ -10,6 +10,7 @@ use crate::search::{
     normalize_search_text, CancellationToken, ProviderIssue, ProviderIssueKind, SearchCategory,
     SearchContext, SearchError, SearchQuery, SearchRequestId, SearchResponse, SearchResult,
 };
+use crate::surface;
 use nagi_ui::interaction::KeyCode;
 
 /// One key press, already mapped from the physical key by the host.
@@ -70,6 +71,8 @@ pub struct CategoryTab {
     pub label: String,
     pub count: usize,
     pub selected: bool,
+    /// What the status says while this category is chosen.
+    pub(crate) status: String,
 }
 
 /// Localized text for one drawing of the screen.
@@ -79,7 +82,7 @@ pub struct SearchFrame {
     pub query: String,
     pub placeholder: String,
     pub status: String,
-    /// Empty while there is nothing to choose between.
+    /// Empty while there is nothing to choose between or no room to show it.
     pub categories: Vec<CategoryTab>,
     /// The category strip has the keyboard focus instead of the text field.
     pub categories_focused: bool,
@@ -97,6 +100,8 @@ pub struct SearchScreen {
     query: String,
     category: Option<SearchCategory>,
     categories_focused: bool,
+    /// Width and height of the surface the screen is drawn on.
+    surface: Option<(u16, u16)>,
     phase: SearchPhase,
     pending: Option<(SearchRequestId, CancellationToken)>,
     results: Vec<SearchResult>,
@@ -113,6 +118,7 @@ impl SearchScreen {
             query: String::new(),
             category: None,
             categories_focused: false,
+            surface: None,
             phase: SearchPhase::Idle,
             pending: None,
             results: Vec::new(),
@@ -188,7 +194,22 @@ impl SearchScreen {
             }
         }
         self.pending = None;
+        self.settle_focus();
         true
+    }
+
+    /// Tells the size the next frame is drawn at. Categories are only offered
+    /// where they can be seen, so none are before the first call.
+    pub fn set_surface(&mut self, width: u16, height: u16) {
+        self.surface = Some((width, height));
+        self.settle_focus();
+    }
+
+    /// Gives the focus back to the text field once the strip is not shown.
+    fn settle_focus(&mut self) {
+        if self.categories_focused && self.category_tabs().is_empty() {
+            self.categories_focused = false;
+        }
     }
 
     /// `None` shows every category.
@@ -198,9 +219,7 @@ impl SearchScreen {
             self.selected = None;
             self.refusal = None;
             // Leaving a category without results can leave nothing to choose.
-            if self.choices().is_empty() {
-                self.categories_focused = false;
-            }
+            self.settle_focus();
         }
     }
 
@@ -219,6 +238,57 @@ impl SearchScreen {
             choices.clear();
         }
         choices
+    }
+
+    /// The strip as it is shown: empty where the surface has no room for it.
+    fn category_tabs(&self) -> Vec<CategoryTab> {
+        let tab = |category: Option<SearchCategory>| {
+            let key = category.map_or(EVERYTHING, SearchCategory::localization_key);
+            let count = self.count(category);
+            CategoryTab {
+                category,
+                label: format!("{} {count}", self.text(key)),
+                count,
+                selected: category == self.category,
+                status: self.answer_status(category),
+            }
+        };
+        let tabs: Vec<_> = self.choices().into_iter().map(tab).collect();
+        let shown = self.surface.is_some_and(|(width, height)| {
+            surface::strip_fits(&tabs, &self.status(), width, height)
+        });
+        if shown {
+            tabs
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn text(&self, key: &str) -> String {
+        LocalizationCatalog.resolve(key, self.locale)
+    }
+
+    fn status(&self) -> String {
+        match self.phase {
+            _ if self.refusal.is_some() => self.text(self.refusal.unwrap_or_default()),
+            SearchPhase::Idle => self.text("search.empty_prompt"),
+            SearchPhase::Loading => self.text("search.loading"),
+            SearchPhase::Failed => self.text("search.error"),
+            SearchPhase::Ready => self.answer_status(self.category),
+        }
+    }
+
+    /// The status of an answer while `category` is chosen. It says that rows are
+    /// filtered even where the strip has no room.
+    fn answer_status(&self, category: Option<SearchCategory>) -> String {
+        let status = match self.count(category) {
+            0 => self.text("search.no_results"),
+            count => format!("{count} {}", self.text("search.result_count")),
+        };
+        match category {
+            Some(category) => format!("{}: {status}", self.text(category.localization_key())),
+            None => status,
+        }
     }
 
     fn count(&self, category: Option<SearchCategory>) -> usize {
@@ -247,8 +317,16 @@ impl SearchScreen {
     }
 
     /// Applies one key press. Tab moves the focus between the text field and the
-    /// category strip; Shift+Tab does the same, as there are only two. Typing removes the rows of the previous text.
+    /// category strip; Shift+Tab does the same, as there are only two. Typing
+    /// removes the rows of the previous text.
     pub fn handle_key(&mut self, key: SearchKey) -> SearchKeyAction {
+        let action = self.apply_key(key);
+        // The new status may need the room of the strip.
+        self.settle_focus();
+        action
+    }
+
+    fn apply_key(&mut self, key: SearchKey) -> SearchKeyAction {
         match key {
             SearchKey::Text(character) if !character.is_control() => {
                 self.set_query(format!("{}{character}", self.query));
@@ -274,7 +352,7 @@ impl SearchScreen {
                     SearchKeyAction::Redraw
                 }
             }
-            SearchKey::Navigation(KeyCode::Tab) if !self.choices().is_empty() => {
+            SearchKey::Navigation(KeyCode::Tab) if !self.category_tabs().is_empty() => {
                 self.categories_focused = !self.categories_focused;
                 SearchKeyAction::Redraw
             }
@@ -339,7 +417,7 @@ impl SearchScreen {
     }
 
     pub fn frame(&self) -> SearchFrame {
-        let text = |key: &str| LocalizationCatalog.resolve(key, self.locale);
+        let text = |key: &str| self.text(key);
         let rows: Vec<_> = self
             .visible()
             .enumerate()
@@ -361,35 +439,7 @@ impl SearchScreen {
                 selected: self.selected == Some(index),
             })
             .collect();
-        let status = match self.phase {
-            _ if self.refusal.is_some() => text(self.refusal.unwrap_or_default()),
-            SearchPhase::Idle => text("search.empty_prompt"),
-            SearchPhase::Loading => text("search.loading"),
-            SearchPhase::Failed => text("search.error"),
-            SearchPhase::Ready if rows.is_empty() => text("search.no_results"),
-            SearchPhase::Ready => format!("{} {}", rows.len(), text("search.result_count")),
-        };
-        // Say that rows are filtered even where the strip has no room.
-        let status = match self.category {
-            Some(category) if self.phase == SearchPhase::Ready && self.refusal.is_none() => {
-                format!("{}: {status}", text(category.localization_key()))
-            }
-            _ => status,
-        };
-        let categories: Vec<_> = self
-            .choices()
-            .into_iter()
-            .map(|category| {
-                let key = category.map_or(EVERYTHING, SearchCategory::localization_key);
-                let count = self.count(category);
-                CategoryTab {
-                    category,
-                    label: format!("{} {count}", text(key)),
-                    count,
-                    selected: category == self.category,
-                }
-            })
-            .collect();
+        let categories = self.category_tabs();
         let mut keys = Vec::new();
         if self.can_search() {
             keys.push(text("search.key_search"));
@@ -415,7 +465,7 @@ impl SearchScreen {
             title: text("search.title"),
             query: self.query.clone(),
             placeholder: text("search.search_placeholder"),
-            status,
+            status: self.status(),
             categories,
             categories_focused: self.categories_focused,
             rows,
@@ -797,6 +847,7 @@ mod tests {
 
     fn mixed(locale: Locale) -> SearchScreen {
         let mut screen = SearchScreen::new(locale);
+        screen.set_surface(320, 200);
         begin(&mut screen, "a", 1);
         let file = result(2, SearchCategory::Files, ActionAvailability::Ready);
         screen.receive(
@@ -915,6 +966,7 @@ mod tests {
     #[test]
     fn one_category_needs_no_choice() {
         let mut screen = SearchScreen::new(Locale::EnUs);
+        screen.set_surface(320, 200);
         begin(&mut screen, "a", 1);
         screen.receive(SearchRequestId(1), response(1, vec![note(1), note(2)]));
         assert!(screen.frame().categories.is_empty());
