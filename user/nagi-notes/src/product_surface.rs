@@ -159,6 +159,8 @@ struct NotesProductView {
     body_scroll: usize,
     /// How the body was last drawn. The keys page through what is on screen.
     body_extent: BodyExtent,
+    /// The selected note was last drawn with what tells it from the others.
+    named_on_screen: bool,
 }
 
 /// How a body that is being read lies on the screen.
@@ -190,6 +192,7 @@ impl NotesProductView {
             outdated: false,
             body_scroll: 0,
             body_extent: BodyExtent::default(),
+            named_on_screen: false,
         }
     }
 
@@ -261,6 +264,7 @@ impl NotesProductView {
         self.note_unreadable = false;
         self.body_scroll = 0;
         self.body_extent = BodyExtent::default();
+        self.named_on_screen = false;
         let Some(summary) = self.notes.get(self.selected_index).cloned() else {
             self.storage_state = ProductStorageState::Empty;
             return;
@@ -443,9 +447,10 @@ impl NotesProductView {
         !self.trash && self.reads_saved_note()
     }
 
-    /// Whether a deleted note is being read, so that it can be moved back.
+    /// Whether a deleted note is being read, so that it can be moved back. The
+    /// screen has to say which one, as this is not asked about.
     fn can_restore(&self) -> bool {
-        self.trash && self.reads_saved_note()
+        self.trash && self.reads_saved_note() && self.named_on_screen
     }
 
     fn reads_saved_note(&self) -> bool {
@@ -853,6 +858,7 @@ impl NotesProductView {
     fn draw(&mut self, canvas: &mut NotesProductCanvas) {
         let shown = canvas.render(self);
         self.body_extent = shown.body;
+        self.named_on_screen = shown.names_note;
         if self.delete == DeleteState::Asked && shown.delete_question {
             self.delete = DeleteState::Shown;
         }
@@ -964,6 +970,8 @@ struct ScreenContent<'a> {
     cancel_hint: Vec<String>,
     /// The error is the question whether to delete the note.
     asking: bool,
+    /// The key hints offer to move the note back out of the trash.
+    offers_restore: bool,
     /// The field being edited.
     focused: Option<Part>,
 }
@@ -1121,6 +1129,7 @@ impl<'a> ScreenContent<'a> {
                 Vec::new()
             },
             asking,
+            offers_restore: view.trash && view.storage_state == ProductStorageState::Ready,
             focused,
         }
     }
@@ -1149,26 +1158,25 @@ impl<'a> ScreenContent<'a> {
     }
 
     fn drop_next(&self, parts: &mut Vec<Part>) -> bool {
-        // A question needs what names the note more than its body.
+        // A question needs what names the note more than its body, and the
+        // offer to move it back is of no use without.
         let names_note = |part| match part {
             Part::Title => true,
             Part::Position => !self.title_names_note,
             _ => false,
         };
-        let asks_about_body = self.asking && parts.contains(&Part::Body);
+        let keeps_name = self.asking && parts.contains(&Part::Body)
+            || self.offers_restore && parts.contains(&Part::KeyHints);
         let next = DROP_ORDER.into_iter().find(|&part| {
-            parts.contains(&part)
-                && self.focused != Some(part)
-                && !(asks_about_body && names_note(part))
+            parts.contains(&part) && self.focused != Some(part) && !(keeps_name && names_note(part))
         });
         parts.retain(|part| Some(*part) != next);
         next.is_some()
     }
 
-    /// Whether these parts ask about a note that can be told from the others.
-    fn asks_about_named_note(&self, parts: &[Part]) -> bool {
-        self.asking
-            && parts.contains(&Part::Error)
+    /// Whether these parts tell the note from the others.
+    fn names_note(&self, parts: &[Part]) -> bool {
+        self.has_note
             && ((self.title_names_note && parts.contains(&Part::Title))
                 || (self.position_names_note && parts.contains(&Part::Position)))
     }
@@ -1285,7 +1293,9 @@ impl BodyLines {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Shown {
     body: BodyExtent,
-    /// The question and what names the note are on the screen.
+    /// What names the note is on the screen.
+    names_note: bool,
+    /// So is the question whether to delete it.
     delete_question: bool,
 }
 
@@ -1379,6 +1389,11 @@ impl NotesProductCanvas {
         let mut parts = content.parts();
         let mut layout = Layout::new(&content, &parts, margin, height);
         while !layout.fits && content.drop_next(&mut parts) {
+            layout = Layout::new(&content, &parts, margin, height);
+        }
+        if content.offers_restore && !content.names_note(&parts) {
+            // `can_restore` refuses it.
+            parts.retain(|part| *part != Part::KeyHints);
             layout = Layout::new(&content, &parts, margin, height);
         }
         let body = if layout.fits && text_width >= MIN_TEXT_WIDTH && parts.contains(&Part::Body) {
@@ -1500,9 +1515,11 @@ impl NotesProductCanvas {
                 Part::Heading => {}
             }
         }
+        let names_note = content.names_note(&parts);
         Shown {
             body: body.extent,
-            delete_question: content.asks_about_named_note(&parts),
+            names_note,
+            delete_question: names_note && content.asking && parts.contains(&Part::Error),
         }
     }
 

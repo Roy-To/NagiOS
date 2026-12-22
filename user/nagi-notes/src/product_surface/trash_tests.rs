@@ -145,6 +145,104 @@ fn enter_moves_the_note_back_with_its_content_and_history() {
     }
 }
 
+/// Enter moves back only a note that the screen tells apart from the others,
+/// and is offered only then.
+#[test]
+fn a_surface_too_small_to_name_the_note_never_moves_it_back() {
+    for locale in LOCALES {
+        for title in ["Note 1", " "] {
+            let mut moved_at = Vec::new();
+            let heights = (20..=480).step_by(4).map(|height| (320, height));
+            let widths = (20..=640).step_by(20).map(|width| (width, 200));
+            for size in heights.chain(widths) {
+                let store = InMemoryNoteStore::new();
+                let mut only = note(1, Some("body"));
+                only.title = title.into();
+                store.commit(&only, 0).unwrap();
+                set_deleted(&store, 1, true);
+                let store = Arc::new(store);
+                let mut view = NotesProductView::with_store(locale, store.clone());
+                show(&mut view, size);
+                press(&mut view, KEY_T);
+                let canvas = show(&mut view, size);
+                let context = format!("{locale:?} {title:?} {size:?}");
+
+                let position = format!("{} 1/1 r2", text(&view, "product.note_position"));
+                let named = find(&canvas, "N", ColorRole::TextPrimary).is_some()
+                    || find(&canvas, &position, ColorRole::TextSecondary).is_some();
+                let offered = has_hint(&canvas, view.localizer.text("product.restore_hint"));
+                assert!(named || !offered, "{context}");
+
+                let outcome = press(&mut view, INPUT_KEY_ENTER);
+                let after = store.load(ObjectId(1)).unwrap().unwrap();
+                let expected = if named {
+                    (ProductInputOutcome::Refresh, 3, false)
+                } else {
+                    (ProductInputOutcome::Unchanged, 2, true)
+                };
+                assert_eq!(
+                    (outcome, after.revision, after.deleted),
+                    expected,
+                    "{context}"
+                );
+                if named {
+                    moved_at.push(size);
+                } else {
+                    // The way back still works.
+                    assert_eq!(press(&mut view, KEY_T), ProductInputOutcome::Refresh);
+                }
+            }
+            // At a height of 68 the body and the hint give way to the name.
+            for size in [(320, 200), (240, 200), (320, 480), (640, 200), (320, 68)] {
+                assert!(moved_at.contains(&size), "{locale:?} {title:?} {size:?}");
+            }
+            assert!(!moved_at.contains(&(320, 20)) && !moved_at.contains(&(20, 200)));
+        }
+    }
+}
+
+#[test]
+fn the_offer_to_move_a_note_back_is_never_shown_without_its_name() {
+    for locale in LOCALES {
+        let store = stored(1, &[1]);
+        let mut unnamed = store.load(ObjectId(1)).unwrap().unwrap();
+        unnamed.title = " ".into();
+        store.commit(&unnamed, unnamed.revision).unwrap();
+        let mut view = NotesProductView::with_store(locale, store);
+        step(&mut view, KEY_T);
+        let mut offered = Vec::new();
+        for text_width in 20..=200 {
+            for height in [100, 200, 480] {
+                let chosen = NotesProductCanvas::arrange(&view, text_width, 12, height);
+                let offers = chosen.parts.contains(&super::Part::KeyHints);
+                let named = chosen.content.names_note(&chosen.parts);
+                assert!(named || !offers, "{locale:?} {text_width}x{height}");
+                offered.push(offers);
+            }
+        }
+        assert!(offered.contains(&true) && offered.contains(&false));
+    }
+}
+
+#[test]
+fn a_note_is_not_moved_back_before_it_was_drawn() {
+    let store = stored(3, &[1, 2]);
+    let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+    step(&mut view, KEY_T);
+    assert_eq!(
+        press(&mut view, INPUT_KEY_ENTER),
+        ProductInputOutcome::Unchanged
+    );
+    step(&mut view, INPUT_KEY_DOWN);
+    assert_eq!(
+        press(&mut view, INPUT_KEY_ENTER),
+        ProductInputOutcome::Unchanged
+    );
+    assert_eq!(store.list(false).unwrap().len(), 1);
+    step(&mut view, INPUT_KEY_ENTER);
+    assert_eq!(store.list(false).unwrap().len(), 2);
+}
+
 #[test]
 fn a_note_deleted_on_this_screen_can_be_fetched_back() {
     for locale in LOCALES {
