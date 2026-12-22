@@ -513,14 +513,14 @@ pub(super) fn event_detail(
         wrap_text(&event.draft.title, body_width),
         wrap_text(&schedule, body_width),
     ];
-    for (label, value) in [
+    let mut fields = vec![
         ("calendar.field.location", &event.draft.location),
         ("calendar.field.description", &event.draft.description),
-    ] {
-        if !value.trim().is_empty() {
-            let labeled = format!("{}: {value}", text(locale, label));
-            blocks.push(wrap_text(&labeled, body_width));
-        }
+    ];
+    fields.retain(|(_, value)| !value.trim().is_empty());
+    for (label, value) in &fields {
+        let labeled = format!("{}: {value}", text(locale, label));
+        blocks.push(wrap_text(&labeled, body_width));
     }
 
     // The event's text ends above the hint. Tighten the spacing where it does
@@ -539,7 +539,19 @@ pub(super) fn event_detail(
     let line_room = |top: i32, gap: i32, count: i32| {
         (bottom - top + 2 - gap * (count - 1)).div_euclid(line_pitch)
     };
-    let wanted = blocks.iter().map(Vec::len).sum::<usize>() as i32;
+    let line_count = |blocks: &[Vec<String>]| blocks.iter().map(Vec::len).sum::<usize>() as i32;
+    // A pending delete does not scroll. Where it cannot show everything, a
+    // field name that takes a line of its own gives way to the field's text.
+    if confirm_delete && line_room(22, DETAIL_TIGHT_GAP, count) < line_count(&blocks) {
+        for (block, (label, value)) in blocks[2..].iter_mut().zip(&fields) {
+            let first = fitting_start(&block[0], body_width - text_width("..."));
+            let label_length = text(locale, label).chars().count() + 1;
+            if block.len() > 1 && first.trim_end().chars().count() <= label_length {
+                *block = wrap_text(value.trim_start(), body_width);
+            }
+        }
+    }
+    let wanted = line_count(&blocks);
     let (show_name, top, gap) = if line_room(34, 13, count) >= wanted {
         (true, 34, 13)
     } else if line_room(22, 4, count) >= count {
