@@ -113,6 +113,7 @@ impl Localizer {
             "product.read_only_notice",
             "product.read_only_detail",
             "product.note_position",
+            "product.untitled",
             "product.editing_notice",
             "product.editing_detail",
             "product.editing_body_notice",
@@ -123,6 +124,9 @@ impl Localizer {
             "product.editing_save_hint",
             "product.cancel_hint",
             "product.close_hint",
+            "product.delete_hint",
+            "product.delete_confirm",
+            "product.delete_rejected",
             "product.title_field",
             "product.body_field",
         ]
