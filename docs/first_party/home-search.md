@@ -13,6 +13,11 @@ other first-party app worktrees.
   manifests from the existing M16 `PackageService`; installed packages remain
   unlaunchable until a user-space app launcher exists. `CompositeAppRegistry`
   merges registry sources and rejects duplicate app IDs.
+- `SharedPackageRegistry` gives the same view of a `PackageService` that others
+  install into, and reads it for every request. `AppSearchProvider` searches an
+  `AppRegistry` by the names in both languages and by description, except for the
+  description that all packages share. With the two together, Home and Search
+  show an installed or removed app the next time they ask.
 - `SearchProvider` isolates apps, files, notes, activity, actions, and
   workspaces. `SearchCoordinator` applies provider selection, cancellation,
   deadlines, permission filters, deterministic ranking, identity deduplication,
