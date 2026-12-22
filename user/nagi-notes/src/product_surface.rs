@@ -845,8 +845,14 @@ struct ScreenContent<'a> {
     notice: &'a str,
     detail: Vec<String>,
     has_note: bool,
+    /// The title as saved or typed or, for a note without one, a name for it.
     title: &'a str,
+    untitled: bool,
     position: String,
+    /// The drawn part of the title, or else the place in the list, tells
+    /// which note this is.
+    title_names_note: bool,
+    position_names_note: bool,
     body: String,
     caret: Option<usize>,
     error: Vec<String>,
@@ -934,33 +940,46 @@ impl<'a> ScreenContent<'a> {
             || (String::new(), None),
             |note| displayed_body(note, view.body_draft.as_ref()),
         );
+        let mut title = view
+            .title_draft
+            .as_deref()
+            .or(note.map(|note| note.title.as_str()))
+            .or(unreadable.map(|summary| summary.title.as_str()))
+            .unwrap_or_default();
+        let mut untitled = false;
+        if focused != Some(Part::Title) {
+            title = title.trim();
+            untitled = title.is_empty();
+            if untitled {
+                title = text("product.untitled");
+            }
+        }
+        let position = match note {
+            Some(_) if view.new_note_draft => text("product.new_note_position").to_owned(),
+            Some(note) => format!(
+                "{} {}/{} r{}",
+                text("product.note_position"),
+                view.selected_index + 1,
+                view.notes.len(),
+                note.revision
+            ),
+            None if unreadable.is_some() => format!(
+                "{} {}/{}",
+                text("product.note_position"),
+                view.selected_index + 1,
+                view.notes.len()
+            ),
+            None => String::new(),
+        };
         Self {
             notice: text(notice),
             detail: detail.map_or_else(Vec::new, |key| wrap_text(text(key), text_width)),
             has_note: note.is_some() || unreadable.is_some(),
-            title: view
-                .title_draft
-                .as_deref()
-                .or(note.map(|note| note.title.as_str()))
-                .or(unreadable.map(|summary| summary.title.as_str()))
-                .unwrap_or_default(),
-            position: match note {
-                Some(_) if view.new_note_draft => text("product.new_note_position").to_owned(),
-                Some(note) => format!(
-                    "{} {}/{} r{}",
-                    text("product.note_position"),
-                    view.selected_index + 1,
-                    view.notes.len(),
-                    note.revision
-                ),
-                None if unreadable.is_some() => format!(
-                    "{} {}/{}",
-                    text("product.note_position"),
-                    view.selected_index + 1,
-                    view.notes.len()
-                ),
-                None => String::new(),
-            },
+            title,
+            untitled,
+            title_names_note: !untitled && has_readable_glyph(fit_line(title, text_width).0),
+            position_names_note: text_advance(&position) <= text_width,
+            position,
             body,
             caret,
             error: match view.delete {
@@ -1005,16 +1024,28 @@ impl<'a> ScreenContent<'a> {
     }
 
     fn drop_next(&self, parts: &mut Vec<Part>) -> bool {
-        let next = DROP_ORDER
-            .into_iter()
-            .find(|part| parts.contains(part) && self.focused != Some(*part));
-        // A question needs the name of the note more than its body.
-        let next = match next {
-            Some(Part::Title) if self.asking && parts.contains(&Part::Body) => Some(Part::Body),
-            next => next,
+        // A question needs what names the note more than its body.
+        let names_note = |part| match part {
+            Part::Title => true,
+            Part::Position => !self.title_names_note,
+            _ => false,
         };
+        let asks_about_body = self.asking && parts.contains(&Part::Body);
+        let next = DROP_ORDER.into_iter().find(|&part| {
+            parts.contains(&part)
+                && self.focused != Some(part)
+                && !(asks_about_body && names_note(part))
+        });
         parts.retain(|part| Some(*part) != next);
         next.is_some()
+    }
+
+    /// Whether these parts ask about a note that can be told from the others.
+    fn asks_about_named_note(&self, parts: &[Part]) -> bool {
+        self.asking
+            && parts.contains(&Part::Error)
+            && ((self.title_names_note && parts.contains(&Part::Title))
+                || (self.position_names_note && parts.contains(&Part::Position)))
     }
 
     fn hint(&self, part: Part) -> &[String] {
@@ -1129,7 +1160,7 @@ impl BodyLines {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Shown {
     body: BodyExtent,
-    /// The question and the title of the note are on the screen.
+    /// The question and what names the note are on the screen.
     delete_question: bool,
 }
 
@@ -1298,7 +1329,10 @@ impl NotesProductCanvas {
                     self.draw_caret(line_x + text_advance(shown), y);
                     self.draw_focus_frame(line_x, y, text_width, GLYPH_HEIGHT);
                 }
-                Part::Title => self.draw_line(line_x, y, content.title, text_width, 1, primary),
+                Part::Title => {
+                    let ink = if content.untitled { secondary } else { primary };
+                    self.draw_line(line_x, y, content.title, text_width, 1, ink)
+                }
                 Part::Position => {
                     self.draw_line(line_x, y, &content.position, text_width, 1, secondary)
                 }
@@ -1327,9 +1361,7 @@ impl NotesProductCanvas {
         }
         Shown {
             body: body.extent,
-            delete_question: content.asking
-                && parts.contains(&Part::Title)
-                && parts.contains(&Part::Error),
+            delete_question: content.asks_about_named_note(&parts),
         }
     }
 
@@ -1689,6 +1721,14 @@ fn glyph(character: char) -> Glyph {
         height: 7,
         advance: 7,
     })
+}
+
+/// Whether any character is drawn as itself, not blank or as the box that
+/// stands for a missing glyph.
+fn has_readable_glyph(text: &str) -> bool {
+    text.chars()
+        .filter_map(lookup_glyph)
+        .any(|glyph| glyph.rows.iter().any(|&row| row != 0))
 }
 
 fn lookup_glyph(character: char) -> Option<Glyph> {

@@ -411,3 +411,104 @@ fn the_owner_channel_carries_the_delete_without_a_new_request() {
     assert!(store.load(ObjectId(2)).unwrap().unwrap().deleted);
     assert_eq!(store.list(false).unwrap().len(), 1);
 }
+
+/// Titles of which nothing identifies the note on the screen: none at all, only
+/// spaces, and characters the font has no glyph for.
+const NAMELESS: [&str; 5] = ["", "   ", "\u{3000}\t ", "\n", "\u{200b}\u{e000}"];
+
+fn open_nameless(locale: Locale, title: &str) -> (NotesProductView, Arc<InMemoryNoteStore>) {
+    let store = Arc::new(InMemoryNoteStore::new());
+    for id in 1..=3 {
+        let mut note = titled(id);
+        if id > 1 {
+            note.title = title.to_owned();
+        }
+        store.commit(&note, 0).unwrap();
+    }
+    (NotesProductView::with_store(locale, store.clone()), store)
+}
+
+#[test]
+fn a_blank_title_is_shown_as_untitled_until_it_is_edited() {
+    for locale in LOCALES {
+        for title in &NAMELESS[..4] {
+            let (mut view, store) = open_nameless(locale, title);
+            let untitled = view.localizer.text("product.untitled").to_owned();
+            let shown = |view: &mut NotesProductView| {
+                find(&show(view, SIZE), &untitled, ColorRole::TextSecondary).is_some()
+            };
+            assert!(shown(&mut view), "{locale:?} {title:?}");
+            step(&mut view, INPUT_KEY_DELETE);
+            assert!(shown(&mut view), "{locale:?} {title:?}");
+            step(&mut view, INPUT_KEY_ESCAPE);
+            // The name is only drawn. Editing starts from the saved title.
+            step(&mut view, INPUT_KEY_ENTER);
+            assert_eq!(view.title_draft.as_deref(), Some(*title));
+            let editing = show(&mut view, SIZE);
+            for ink in [ColorRole::TextPrimary, ColorRole::TextSecondary] {
+                assert!(
+                    find(&editing, &untitled, ink).is_none(),
+                    "{locale:?} {title:?}"
+                );
+            }
+            step(&mut view, INPUT_KEY_ESCAPE);
+            assert_eq!(store.load(ObjectId(3)).unwrap().unwrap().title, *title);
+        }
+        // Spaces before a title do not hide it.
+        let (mut view, _) = open_nameless(locale, &format!("{}Plan", " ".repeat(80)));
+        let canvas = show(&mut view, SIZE);
+        assert!(find(&canvas, "Plan", ColorRole::TextPrimary).is_some());
+    }
+}
+
+/// Without a readable title, the place in the list has to be on screen, whole,
+/// together with the question.
+#[test]
+fn a_note_without_a_readable_title_is_deleted_only_by_its_place_in_the_list() {
+    for locale in LOCALES {
+        // Blank, line break and missing glyphs. The other blanks draw the same.
+        for title in [NAMELESS[1], NAMELESS[3], NAMELESS[4]] {
+            let mut deleted_at = Vec::new();
+            let sizes = (20..=480)
+                .step_by(8)
+                .chain([164, 480])
+                .map(|height| (320, height));
+            for (width, height) in sizes.chain((20..=640).step_by(10).map(|width| (width, 200))) {
+                let (mut view, store) = open_nameless(locale, title);
+                show(&mut view, (width, height));
+                press(&mut view, INPUT_KEY_DOWN);
+                show(&mut view, (width, height));
+                press(&mut view, INPUT_KEY_DELETE);
+                let canvas = show(&mut view, (width, height));
+                press(&mut view, INPUT_KEY_DELETE);
+                let left: Vec<_> = view.notes.iter().map(|note| note.id.0).collect();
+                let deleted = store.list(false).unwrap().len() == 2;
+                assert_eq!(left == [3, 1], deleted);
+
+                let margin = (i32::from(width.min(height)) / 16).clamp(8, 24);
+                let room = i32::from(width) - 2 * (margin + super::CARD_PADDING);
+                let place = format!("{} 2/3 r1", view.localizer.text("product.note_position"));
+                let question = view.localizer.text("product.delete_confirm");
+                let readable = room >= super::MIN_TEXT_WIDTH
+                    && find(&canvas, &place, ColorRole::TextSecondary).is_some()
+                    && super::wrap_text(question, room)
+                        .iter()
+                        .all(|line| find(&canvas, line.trim_start(), ColorRole::Danger).is_some());
+                let context = format!("{locale:?} {title:?} {width}x{height}");
+                assert_eq!(deleted, readable, "{context}");
+                if deleted {
+                    deleted_at.push((width, height));
+                    let untitled = view.localizer.text("product.untitled");
+                    let named = find(&canvas, untitled, ColorRole::TextSecondary).is_some();
+                    assert_eq!(named, title.trim().is_empty(), "{context}");
+                }
+            }
+            for size in [(320, 200), (320, 164), (240, 200), (320, 480), (640, 200)] {
+                assert!(
+                    deleted_at.contains(&size),
+                    "{locale:?} {title:?} {size:?} {deleted_at:?}"
+                );
+            }
+        }
+    }
+}

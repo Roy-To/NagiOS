@@ -113,6 +113,7 @@ impl Localizer {
             "product.read_only_notice",
             "product.read_only_detail",
             "product.note_position",
+            "product.untitled",
             "product.editing_notice",
             "product.editing_detail",
             "product.editing_body_notice",
