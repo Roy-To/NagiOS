@@ -5,7 +5,12 @@ import { runInNewContext } from "node:vm";
 import { responseFor, SLOW_NAVIGATION_MS } from "./server.mjs";
 
 const page = readFileSync(new URL("./index.html", import.meta.url), "utf8");
-const script = page.match(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/i)[1];
+const scriptOpen = page.indexOf("<script>");
+const scriptClose = page.indexOf("</script>", scriptOpen + "<script>".length);
+assert.notEqual(scriptOpen, -1, "fixture must have one canonical script start tag");
+assert.notEqual(scriptClose, -1, "fixture must have one canonical script end tag");
+assert.equal(page.indexOf("<script", scriptOpen + 1), -1, "fixture must have one script");
+const script = page.slice(scriptOpen + "<script>".length, scriptClose);
 const expected = "日本語入力";
 
 function fixture(storage = new Map(), navigation = "navigate") {

@@ -14,6 +14,8 @@ do not add an engine API, select an engine, run Servo or WPE, or claim a
 product result. The Node fixture suite passed 6/6: the original IME and
 profile-isolation cases plus three cases covering the visible search targets,
 delayed-navigation result marker and distinct 404 response.
+The Node suite reads the fixture's sole canonical script element between its
+verified tags, avoiding HTML regular-expression extraction.
 A short loopback probe observed `/operations.html` as 200 with three search
 targets, `/missing.html` as 404 with its distinct body, and
 `/slow-navigation.html` still pending after 300 ms.
