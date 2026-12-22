@@ -90,7 +90,22 @@ pub fn category_nodes(frame: &SearchFrame) -> Vec<AccessibleNode> {
     frame.categories.iter().map(node).collect()
 }
 
-/// Draws one frame at any size. Lines that do not fit are left out whole: the
+/// Whether a surface of this size shows the strip along with a result. The
+/// answer does not depend on which category is chosen, so choosing one cannot
+/// take away the strip that leads back.
+pub(crate) fn strip_fits(tabs: &[CategoryTab], status: &str, width: u16, height: u16) -> bool {
+    let text_width = i32::from(width) - 2 * MARGIN;
+    if tabs.is_empty() || text_width < STRIP_MIN_WIDTH {
+        return false;
+    }
+    let statuses = tabs.iter().map(|tab| tab.status.as_str()).chain([status]);
+    let lines = statuses.map(|status| wrap(status, text_width).len()).max();
+    let status_height = lines.unwrap_or(0) as i32 * LINE_PITCH;
+    FIELD_HEIGHT + 4 + status_height + ROW_HEIGHT + STRIP_HEIGHT <= i32::from(height)
+}
+
+/// Draws one frame at any size, which the screen should know from
+/// [`set_surface`](crate::SearchScreen::set_surface). Lines that do not fit are left out whole: the
 /// title first, then the keys, then the categories. The text field and the
 /// status stay longest; the status names the chosen category.
 pub fn draw(frame: &SearchFrame, width: u16, height: u16) -> SearchImage {
@@ -105,9 +120,7 @@ pub fn draw(frame: &SearchFrame, width: u16, height: u16) -> SearchImage {
     let keys_height = keys.len() as i32 * LINE_PITCH + 5;
     let list_height = if frame.rows.is_empty() { 0 } else { ROW_HEIGHT };
     let needed = FIELD_HEIGHT + 4 + status_height + list_height;
-    let show_strip = !frame.categories.is_empty()
-        && text_width >= STRIP_MIN_WIDTH
-        && needed + STRIP_HEIGHT <= surface_height;
+    let show_strip = strip_fits(&frame.categories, &frame.status, width, height);
     let needed = needed + if show_strip { STRIP_HEIGHT } else { 0 };
     let (show_title, show_keys) = if 20 + needed + keys_height <= surface_height {
         (true, true)

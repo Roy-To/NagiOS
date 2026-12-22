@@ -310,6 +310,7 @@ fn keys_alone_narrow_the_real_results_to_one_category() {
 
     let key = |code| SearchKey::Navigation(code);
     let mut screen = SearchScreen::new(Locale::EnUs);
+    screen.set_surface(320, 200);
     for character in "Trip".chars() {
         press(&host, &mut screen, SearchKey::Text(character));
     }

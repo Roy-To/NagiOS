@@ -104,6 +104,7 @@ pub(super) fn issue(provider: &str, kind: ProviderIssueKind) -> ProviderIssue {
 
 pub(super) fn loading(locale: Locale, query: &str) -> SearchScreen {
     let mut screen = SearchScreen::new(locale);
+    screen.set_surface(320, 200);
     screen.set_query(query);
     let id = SearchRequestId(1);
     screen
