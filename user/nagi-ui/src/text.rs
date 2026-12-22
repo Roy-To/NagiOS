@@ -734,4 +734,81 @@ mod tests {
         assert!(adapter.received_translated_text.get());
         assert!(!adapter.received_key_text.get());
     }
+
+    struct CallCountingLayout {
+        calls: Cell<u32>,
+    }
+
+    impl CallCountingLayout {
+        fn new() -> Self {
+            Self {
+                calls: Cell::new(0),
+            }
+        }
+    }
+
+    impl TextLayoutAdapter for CallCountingLayout {
+        fn layout(
+            &self,
+            _text: &str,
+            _role: TypeRole,
+            _constraints: TextConstraints,
+        ) -> TextLayoutMetrics {
+            self.calls.set(self.calls.get() + 1);
+            TextLayoutMetrics {
+                line_count: 2,
+                max_line_width: 96,
+                truncated: false,
+            }
+        }
+    }
+
+    #[test]
+    fn layout_skips_adapter_for_zero_constraints_and_calls_once_when_valid() {
+        let text = ResolvedText::new(MessageKey::new("common.title"), "Nagi");
+
+        let no_width = TextConstraints {
+            max_width: 0,
+            max_lines: 1,
+            wrap: TextWrap::None,
+            overflow: TextOverflow::Clip,
+        };
+        let adapter = CallCountingLayout::new();
+        assert_eq!(
+            layout_resolved_text(&adapter, text, TypeRole::Body, no_width),
+            Err(TextLayoutError::ZeroWidth)
+        );
+        assert_eq!(adapter.calls.get(), 0);
+
+        let no_lines = TextConstraints {
+            max_width: 40,
+            max_lines: 0,
+            wrap: TextWrap::None,
+            overflow: TextOverflow::Clip,
+        };
+        let adapter = CallCountingLayout::new();
+        assert_eq!(
+            layout_resolved_text(&adapter, text, TypeRole::Body, no_lines),
+            Err(TextLayoutError::ZeroLines)
+        );
+        assert_eq!(adapter.calls.get(), 0);
+
+        let valid = TextConstraints {
+            max_width: 96,
+            max_lines: 3,
+            wrap: TextWrap::None,
+            overflow: TextOverflow::Clip,
+        };
+        let adapter = CallCountingLayout::new();
+        let metrics = layout_resolved_text(&adapter, text, TypeRole::Body, valid).unwrap();
+        assert_eq!(
+            metrics,
+            TextLayoutMetrics {
+                line_count: 2,
+                max_line_width: 96,
+                truncated: false,
+            }
+        );
+        assert_eq!(adapter.calls.get(), 1);
+    }
 }
