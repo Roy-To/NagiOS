@@ -4,7 +4,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::ser::SerializeStruct;
+use serde::ser::{Error as _, SerializeStruct};
 use serde::{Deserialize, Serialize};
 
 pub const DIAGNOSTIC_EVENT_SCHEMA_VERSION: u32 = 1;
@@ -234,22 +234,12 @@ impl Serialize for SafeDiagnosticEvent {
     where
         S: serde::Serializer,
     {
-        let subsystem = bounded_text(&self.subsystem, MAX_IDENTIFIER_BYTES);
-        let event_code = bounded_text(&self.event_code, MAX_IDENTIFIER_BYTES);
-        let operation_id = self
-            .operation_id
-            .as_deref()
-            .map(|operation_id| bounded_text(operation_id, MAX_IDENTIFIER_BYTES));
-        let source = self.source.as_ref().map(|source| SafeSourceLocation {
-            file: bounded_text(&source.file, MAX_IDENTIFIER_BYTES * 4),
-            line: source.line,
-        });
+        validate_safe_event(self).map_err(S::Error::custom)?;
         let fields = self
             .fields
             .iter()
-            .take(MAX_FIELD_COUNT)
             .map(|field| SafeDiagnosticField {
-                key: bounded_text(&field.key, MAX_IDENTIFIER_BYTES),
+                key: field.key.clone(),
                 value: safe_classified_value(&field.key, &field.value, field.privacy),
                 privacy: field.privacy,
             })
@@ -257,10 +247,9 @@ impl Serialize for SafeDiagnosticEvent {
         let error_chain = self
             .error_chain
             .iter()
-            .take(MAX_ERROR_CHAIN)
             .map(|cause| SafeErrorCause {
                 class: cause.class,
-                code: bounded_text(&cause.code, MAX_IDENTIFIER_BYTES),
+                code: cause.code.clone(),
                 safe_message: redact_inline_secrets(&cause.safe_message),
             })
             .collect::<Vec<_>>();
@@ -273,12 +262,12 @@ impl Serialize for SafeDiagnosticEvent {
         state.serialize_field("schema_version", &self.schema_version)?;
         state.serialize_field("timestamp_unix_ms", &self.timestamp_unix_ms)?;
         state.serialize_field("severity", &self.severity)?;
-        state.serialize_field("subsystem", &subsystem)?;
-        state.serialize_field("event_code", &event_code)?;
+        state.serialize_field("subsystem", &self.subsystem)?;
+        state.serialize_field("event_code", &self.event_code)?;
         state.serialize_field("message_template", &message_template)?;
-        state.serialize_field("operation_id", &operation_id)?;
+        state.serialize_field("operation_id", &self.operation_id)?;
         state.serialize_field("error_class", &self.error_class)?;
-        state.serialize_field("source", &source)?;
+        state.serialize_field("source", &self.source)?;
         state.serialize_field("fields", &fields)?;
         state.serialize_field("error_chain", &error_chain)?;
         state.serialize_field("recovery_hint", &recovery_hint)?;
@@ -1759,8 +1748,7 @@ impl Serialize for VerificationCheckResult {
     where
         S: serde::Serializer,
     {
-        let id = bounded_text(&self.id, MAX_IDENTIFIER_BYTES);
-        let scope = bounded_text(&self.scope, MAX_IDENTIFIER_BYTES);
+        validate_verification_check(self).map_err(S::Error::custom)?;
         let title = bounded_text(
             &redact_inline_secrets(&self.title),
             MAX_IDENTIFIER_BYTES * 2,
@@ -1769,12 +1757,11 @@ impl Serialize for VerificationCheckResult {
         let evidence = self
             .evidence
             .iter()
-            .take(MAX_FIELD_COUNT)
             .map(|item| bounded_text(&redact_inline_secrets(item), MAX_FIELD_VALUE_BYTES))
             .collect::<Vec<_>>();
         let mut state = serializer.serialize_struct("VerificationCheckResult", 8)?;
-        state.serialize_field("id", &id)?;
-        state.serialize_field("scope", &scope)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("scope", &self.scope)?;
         state.serialize_field("title", &title)?;
         state.serialize_field("status", &self.status)?;
         state.serialize_field("evidence_kind", &self.evidence_kind)?;
@@ -4417,56 +4404,55 @@ mod tests {
     }
 
     #[test]
-    fn safe_event_serialization_enforces_limits_before_writing() {
-        let secret = "serialized-event-synthetic-secret";
-        let mut event =
-            DiagnosticEvent::new(Severity::Error, "network", "NETWORK.AUTH_FAILED", "bounded")
-                .unwrap()
-                .safe_view();
-        event.subsystem = "S".repeat(MAX_IDENTIFIER_BYTES + 1);
-        event.event_code = "E".repeat(MAX_IDENTIFIER_BYTES + 1);
-        event.operation_id = Some("O".repeat(MAX_IDENTIFIER_BYTES + 1));
-        event.message_template = format!(
-            "Authorization: Bearer {secret}\n{}",
-            "x".repeat(MAX_MESSAGE_BYTES * 2)
-        );
-        event.source = Some(SafeSourceLocation {
-            file: "p".repeat(MAX_IDENTIFIER_BYTES * 4 + 1),
-            line: 1,
-        });
-        event.fields = (0..=MAX_FIELD_COUNT)
-            .map(|index| SafeDiagnosticField {
-                key: "k".repeat(MAX_IDENTIFIER_BYTES + 1) + &index.to_string(),
-                value: "v".repeat(MAX_FIELD_VALUE_BYTES + 1),
-                privacy: PrivacyClass::Public,
-            })
-            .collect();
-        event.error_chain = (0..=MAX_ERROR_CHAIN)
-            .map(|index| SafeErrorCause {
-                class: FailureClass::Runtime,
-                code: format!("{}.{index}", "E".repeat(MAX_IDENTIFIER_BYTES)),
-                safe_message: "m".repeat(MAX_MESSAGE_BYTES + 1),
-            })
-            .collect();
+    fn safe_record_serializers_reject_invalid_values_before_writing() {
+        let base = DiagnosticEvent::new(Severity::Error, "network", "NETWORK.AUTH_FAILED", "ok")
+            .unwrap()
+            .safe_view();
+        let duplicate_fields = SafeDiagnosticField {
+            key: "duplicate".into(),
+            value: "first".into(),
+            privacy: PrivacyClass::Public,
+        };
+        let mut invalid_events = Vec::new();
 
-        let json = serde_json::to_string(&event).unwrap();
-        assert!(!json.contains(secret));
-        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert!(value["message_template"].as_str().unwrap().len() <= MAX_MESSAGE_BYTES);
-        assert!(value["subsystem"].as_str().unwrap().len() <= MAX_IDENTIFIER_BYTES);
-        assert!(value["event_code"].as_str().unwrap().len() <= MAX_IDENTIFIER_BYTES);
-        assert!(value["operation_id"].as_str().unwrap().len() <= MAX_IDENTIFIER_BYTES);
-        assert!(value["source"]["file"].as_str().unwrap().len() <= MAX_IDENTIFIER_BYTES * 4);
-        assert!(value["fields"].as_array().unwrap().len() <= MAX_FIELD_COUNT);
-        assert!(value["error_chain"].as_array().unwrap().len() <= MAX_ERROR_CHAIN);
-        for field in value["fields"].as_array().unwrap() {
-            assert!(field["key"].as_str().unwrap().len() <= MAX_IDENTIFIER_BYTES);
-            assert!(field["value"].as_str().unwrap().len() <= MAX_FIELD_VALUE_BYTES);
+        let mut event = base.clone();
+        event.subsystem = "S".repeat(MAX_IDENTIFIER_BYTES + 1);
+        invalid_events.push(event);
+
+        let mut event = base.clone();
+        event.message_template = "x".repeat(MAX_MESSAGE_BYTES + 1);
+        invalid_events.push(event);
+
+        let mut event = base.clone();
+        event.fields = vec![duplicate_fields.clone(), duplicate_fields];
+        invalid_events.push(event);
+
+        let mut event = base;
+        event.fields = vec![SafeDiagnosticField {
+            key: "k".repeat(MAX_IDENTIFIER_BYTES + 1),
+            value: "value".into(),
+            privacy: PrivacyClass::Public,
+        }];
+        invalid_events.push(event);
+
+        for event in invalid_events {
+            let mut output = Vec::new();
+            assert!(serde_json::to_writer(&mut output, &event).is_err());
+            assert!(output.is_empty());
         }
-        for cause in value["error_chain"].as_array().unwrap() {
-            assert!(cause["code"].as_str().unwrap().len() <= MAX_IDENTIFIER_BYTES);
-            assert!(cause["safe_message"].as_str().unwrap().len() <= MAX_MESSAGE_BYTES);
-        }
+
+        let mut check = VerificationCheckResult::pass(
+            "check",
+            "diagnostics",
+            "title",
+            EvidenceKind::Host,
+            "summary",
+            Vec::new(),
+        );
+        check.id = "I".repeat(MAX_IDENTIFIER_BYTES + 1);
+        let mut output = Vec::new();
+        assert!(serde_json::to_writer(&mut output, &check).is_err());
+        assert!(output.is_empty());
     }
 
     #[test]
