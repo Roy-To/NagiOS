@@ -56,7 +56,7 @@ impl BookmarkStore {
             existing.updated_at = existing.updated_at.max(now);
             return Ok(existing.id);
         }
-        if self.entries.len() >= MAX_BOOKMARKS {
+        if self.is_full() {
             return Err(BookmarkError::CapacityReached);
         }
         let id = BookmarkId(self.next_id);
@@ -85,6 +85,17 @@ impl BookmarkStore {
 
     pub fn get(&self, id: BookmarkId) -> Option<&Bookmark> {
         self.entries.iter().find(|item| item.id == id)
+    }
+
+    /// The bookmark of a page, whichever way its address is written.
+    pub fn find(&self, input_url: &str) -> Result<Option<BookmarkId>, BookmarkError> {
+        let url = normalize_address(input_url).map_err(BookmarkError::InvalidAddress)?;
+        let saved = self.entries.iter().find(|item| item.url == url);
+        Ok(saved.map(|bookmark| bookmark.id))
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.entries.len() >= MAX_BOOKMARKS
     }
 
     pub fn open_url(&self, id: BookmarkId) -> Result<&str, BookmarkError> {

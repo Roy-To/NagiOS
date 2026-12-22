@@ -1,8 +1,10 @@
 //! Bounded pointer hit testing and evdev key translation for Albert chrome.
 
-use crate::chrome_surface::address_field_contains;
+use crate::chrome_surface::{
+    address_field_contains, bookmark_button_x, bookmark_list_button_x, TOOLBAR_BUTTON_WIDTH,
+};
 use crate::ime::CaretMove;
-use crate::ui::{BrowserChromeAction, BrowserChromeView};
+use crate::ui::{BrowserChromeAction, BrowserChromeView, PageBookmark};
 
 pub const CHROME_HEIGHT: u32 = 48;
 
@@ -46,13 +48,27 @@ pub fn chrome_action_at(
             0..26 => view.can_go_back.then_some(BrowserChromeAction::Back),
             26..51 => view.can_go_forward.then_some(BrowserChromeAction::Forward),
             51..77 => Some(BrowserChromeAction::Reload),
-            _ => {
-                address_field_contains(width, x, y).then_some(BrowserChromeAction::FocusAddressBar)
-            }
+            _ if on_button(bookmark_button_x(view, width), x) => match view.page_bookmark {
+                PageBookmark::Unavailable => None,
+                PageBookmark::Absent => Some(BrowserChromeAction::AddBookmark),
+                PageBookmark::Saved(id) => Some(BrowserChromeAction::RemoveBookmark(id)),
+            },
+            _ => address_field_contains(view, width, x, y)
+                .then_some(BrowserChromeAction::FocusAddressBar),
         };
     }
 
     None
+}
+
+/// Whether a press opens the list of saved pages. The host asks this first and
+/// keeps the open list itself, as it does for the file picker.
+pub fn opens_bookmark_list(view: &BrowserChromeView, width: u32, x: u32, y: u32) -> bool {
+    (23..43).contains(&y) && on_button(bookmark_list_button_x(view, width), x)
+}
+
+fn on_button(left: Option<u32>, x: u32) -> bool {
+    left.is_some_and(|left| (left..left + TOOLBAR_BUTTON_WIDTH).contains(&x))
 }
 
 /// Translate the small US-layout evdev subset needed to enter web addresses.

@@ -4,11 +4,14 @@ use crate::permission_prompt::{
     PermissionPromptAction, PermissionPromptView, PromptLayout, MAX_PROMPT_ORIGIN_BYTES,
     PROMPT_ACTIONS,
 };
-use crate::ui::BrowserChromeView;
+use crate::ui::{BrowserChromeView, PageBookmark};
 
 #[path = "../../nagi-init/src/font_japanese_generated.rs"]
 #[allow(dead_code)] // The browser uses only the Japanese table.
 mod generated_font;
+
+mod bookmark_list;
+pub use bookmark_list::render_bookmark_list;
 
 const TOOLBAR_HEIGHT: u32 = 48;
 /// Status strip (load status dot and page title) below the toolbar.
@@ -22,6 +25,7 @@ const ADDRESS_BG: [u8; 3] = [245, 248, 249];
 const ADDRESS_TEXT: [u8; 3] = [24, 39, 48];
 const SELECTION_BG: [u8; 3] = [158, 219, 207];
 const ICON: [u8; 3] = [214, 226, 230];
+const DISABLED_ICON: [u8; 3] = [84, 102, 116];
 const ACCENT: [u8; 3] = [49, 180, 154];
 const INVALID: [u8; 3] = [202, 62, 73];
 const BORDER: [u8; 3] = [70, 88, 102];
@@ -282,7 +286,8 @@ pub fn render_chrome(
     draw_back_icon(frame, width, height, stride, 12, 31, view.can_go_back);
     draw_forward_icon(frame, width, height, stride, 37, 31, view.can_go_forward);
     draw_reload_icon(frame, width, height, stride, 62, 31, view.loading);
-    let address = address_rect(width);
+    bookmark_list::draw_bookmark_buttons(frame, width, height, stride, view);
+    let address = address_rect(view, width);
     fill(frame, width, height, stride, address, ADDRESS_BG);
     stroke(
         frame,
@@ -736,18 +741,39 @@ pub fn place_page(
 }
 
 /// The address field. Drawing and hit testing share this rectangle.
-fn address_rect(width: u32) -> Rect {
+fn address_rect(view: &BrowserChromeView, width: u32) -> Rect {
+    let buttons = [
+        bookmark_button_x(view, width),
+        bookmark_list_button_x(view, width),
+    ];
+    let right = buttons.into_iter().flatten().min().unwrap_or(width);
     Rect {
         x: 79,
         y: 23,
-        width: width.saturating_sub(84),
+        width: right.saturating_sub(84),
         height: 20,
     }
 }
 
+pub(crate) const TOOLBAR_BUTTON_WIDTH: u32 = 18;
+/// Narrower toolbars keep their room for the address.
+const MIN_BOOKMARK_TOOLBAR_WIDTH: u32 = 200;
+
+/// Left edge of the button that saves the page or takes it out again.
+pub(crate) fn bookmark_button_x(view: &BrowserChromeView, width: u32) -> Option<u32> {
+    let buttons = 1 + u32::from(view.offers_bookmark_list);
+    (width >= MIN_BOOKMARK_TOOLBAR_WIDTH).then(|| width - 2 - buttons * TOOLBAR_BUTTON_WIDTH)
+}
+
+/// Left edge of the button that opens the list of saved pages.
+pub(crate) fn bookmark_list_button_x(view: &BrowserChromeView, width: u32) -> Option<u32> {
+    (view.offers_bookmark_list && width >= MIN_BOOKMARK_TOOLBAR_WIDTH)
+        .then(|| width - 2 - TOOLBAR_BUTTON_WIDTH)
+}
+
 /// Whether a surface point lies on the drawn address field.
-pub(crate) fn address_field_contains(width: u32, x: u32, y: u32) -> bool {
-    let field = address_rect(width);
+pub(crate) fn address_field_contains(view: &BrowserChromeView, width: u32, x: u32, y: u32) -> bool {
+    let field = address_rect(view, width);
     (field.x..field.x + field.width).contains(&x) && (field.y..field.y + field.height).contains(&y)
 }
 
@@ -1247,10 +1273,6 @@ fn ascii_glyph(character: char) -> [u8; 7] {
     }
 }
 
-/// Seven-pixel glyphs used by the first-party Japanese permission prompt.
-/// The glyph set is intentionally local to this UI surface and covers every
-/// Japanese label rendered by that prompt.
-
 #[cfg(test)]
 mod permission_prompt_tests;
 
@@ -1259,6 +1281,8 @@ mod address_row_tests;
 #[cfg(test)]
 mod file_picker_tests;
 
+#[cfg(test)]
+mod bookmark_tests;
 #[cfg(test)]
 mod japanese_text_tests;
 #[cfg(test)]
@@ -1288,7 +1312,7 @@ mod tests {
         );
         assert_eq!(&frame[0..4], &[TAB_BG[0], TAB_BG[1], TAB_BG[2], 255]);
         assert_eq!(
-            &frame[(30 * width + 300) * 4..(30 * width + 300) * 4 + 4],
+            &frame[(30 * width + 280) * 4..(30 * width + 280) * 4 + 4],
             &[ADDRESS_BG[0], ADDRESS_BG[1], ADDRESS_BG[2], 255]
         );
         // The chrome owns rows above PAGE_TOP and never draws page rows.
