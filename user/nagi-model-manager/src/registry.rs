@@ -998,6 +998,50 @@ mod tests {
     }
 
     #[test]
+    fn model_list_preserves_discovery_order_availability_and_stable_removal() {
+        let mut registry = ModelRegistry::new();
+        let granite = manifest(include_str!("../tests/fixtures/granite-4.2-3b.json"));
+        let qwen = manifest(include_str!("../tests/fixtures/qwen3-4b.json"));
+        let gemma = manifest(include_str!("../tests/fixtures/gemma-3-1b.json"));
+        let granite_id = granite.model_id.clone();
+        let qwen_id = qwen.model_id.clone();
+        let gemma_id = gemma.model_id.clone();
+
+        assert_eq!(
+            registry.discover(granite, &MissingArtifact, &[backend()], budget(), "x86_64",),
+            Ok(AvailabilityState::MissingArtifact)
+        );
+        assert_eq!(
+            registry.discover(qwen, &PresentArtifact, &[backend()], budget(), "x86_64",),
+            Ok(AvailabilityState::Available)
+        );
+        assert_eq!(
+            registry.discover(gemma, &PresentArtifact, &[backend()], budget(), "x86_64",),
+            Ok(AvailabilityState::Available)
+        );
+
+        assert_eq!(registry.entries().len(), 3);
+        assert_eq!(registry.entries()[0].manifest.model_id, granite_id);
+        assert_eq!(
+            registry.entries()[0].availability,
+            AvailabilityState::MissingArtifact
+        );
+        assert_eq!(registry.entries()[1].manifest.model_id, qwen_id);
+        assert_eq!(registry.entries()[2].manifest.model_id, gemma_id);
+        assert_eq!(
+            registry.get(&granite_id).unwrap().availability,
+            AvailabilityState::MissingArtifact
+        );
+
+        let removed = registry.unregister(&qwen_id).unwrap();
+        assert_eq!(removed.manifest.model_id, qwen_id);
+        assert!(registry.get(&qwen_id).is_none());
+        assert_eq!(registry.entries().len(), 2);
+        assert_eq!(registry.entries()[0].manifest.model_id, granite_id);
+        assert_eq!(registry.entries()[1].manifest.model_id, gemma_id);
+    }
+
+    #[test]
     fn refuses_to_unregister_models_with_active_or_transitional_lifecycles() {
         for lifecycle in [
             LifecycleState::Loading,

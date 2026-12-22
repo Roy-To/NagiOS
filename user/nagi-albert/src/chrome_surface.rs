@@ -1,7 +1,10 @@
 //! Bounded guest-side Albert chrome renderer for Servo RGBA frames.
 
+use crate::permission_prompt::{
+    PermissionPromptAction, PermissionPromptView, PromptLayout, MAX_PROMPT_ORIGIN_BYTES,
+    PROMPT_ACTIONS,
+};
 use crate::ui::BrowserChromeView;
-use crate::{permission_prompt::PermissionPromptView, permission_prompt::PromptLayout};
 
 const TOOLBAR_HEIGHT: u32 = 48;
 /// Status strip (load status dot and page title) below the toolbar.
@@ -332,9 +335,7 @@ pub fn render_permission_prompt(
         return Err(ChromeRenderError::InvalidDimensions);
     };
     validate_frame(frame, width, height, stride)?;
-    if text_pixel_width(prompt.origin) > layout.card.2.saturating_sub(70) {
-        return Err(ChromeRenderError::TextTooWide);
-    }
+    let copy = PromptCopy::new(&layout, prompt).ok_or(ChromeRenderError::TextTooWide)?;
     fill(
         frame,
         width,
@@ -374,52 +375,56 @@ pub fn render_permission_prompt(
         height,
         stride,
         card_x + 8,
-        card_y + 34,
+        card_y + PROMPT_ORIGIN_Y,
         prompt.labels.origin,
         BORDER,
         48,
     );
-    draw_text(
-        frame,
-        width,
-        height,
-        stride,
-        card_x + 62,
-        card_y + 34,
-        prompt.origin,
-        PROMPT_TEXT,
-        card_width.saturating_sub(70),
-    );
+    for (row, line) in copy.origin.iter().enumerate() {
+        draw_text(
+            frame,
+            width,
+            height,
+            stride,
+            card_x + 62,
+            card_y + PROMPT_ORIGIN_Y + row as u32 * PROMPT_LINE_PITCH,
+            line,
+            PROMPT_TEXT,
+            card_width.saturating_sub(70),
+        );
+    }
     draw_text(
         frame,
         width,
         height,
         stride,
         card_x + 8,
-        card_y + 57,
+        card_y + copy.feature_y,
         prompt.labels.feature,
         BORDER,
         72,
     );
-    draw_text(
-        frame,
-        width,
-        height,
-        stride,
-        card_x + 86,
-        card_y + 57,
-        prompt.feature,
-        PROMPT_TEXT,
-        card_width.saturating_sub(94),
-    );
+    for (row, line) in copy.feature.iter().enumerate() {
+        draw_text(
+            frame,
+            width,
+            height,
+            stride,
+            card_x + 86,
+            card_y + copy.feature_y + row as u32 * PROMPT_LINE_PITCH,
+            line,
+            PROMPT_TEXT,
+            card_width.saturating_sub(94),
+        );
+    }
 
     let button_y = layout.buttons_y;
-    let buttons = [
-        (prompt.labels.cancel, PROMPT_CANCEL),
-        (prompt.labels.deny, PROMPT_DENY),
-        (prompt.labels.allow, PROMPT_ALLOW),
-    ];
-    for (slot, (label, color)) in buttons.into_iter().enumerate() {
+    let buttons = PROMPT_ACTIONS.map(|action| match action {
+        PermissionPromptAction::Cancel => (action, prompt.labels.cancel, PROMPT_CANCEL),
+        PermissionPromptAction::Deny => (action, prompt.labels.deny, PROMPT_DENY),
+        PermissionPromptAction::Allow => (action, prompt.labels.allow, PROMPT_ALLOW),
+    });
+    for (slot, (action, label, color)) in buttons.into_iter().enumerate() {
         let x = layout.buttons_x + slot as u32 * (layout.button_width + layout.button_gap);
         let button = Rect {
             x,
@@ -428,6 +433,15 @@ pub fn render_permission_prompt(
             height: layout.buttons_bottom - button_y,
         };
         fill(frame, width, height, stride, button, color);
+        if action == prompt.focused {
+            let ring = Rect {
+                x: button.x - 2,
+                y: button.y - 2,
+                width: button.width + 4,
+                height: button.height + 4,
+            };
+            stroke(frame, width, height, stride, ring, PROMPT_TEXT);
+        }
         let label_width = text_pixel_width(label);
         let text_x = x + layout.button_width.saturating_sub(label_width) / 2;
         draw_text(
@@ -443,6 +457,65 @@ pub fn render_permission_prompt(
         );
     }
     Ok(())
+}
+
+const PROMPT_ORIGIN_Y: u32 = 34;
+const PROMPT_FEATURE_Y: u32 = 57;
+const PROMPT_LINE_PITCH: u32 = 10;
+
+/// The site and feature names, broken into the rows the card has room for.
+struct PromptCopy<'a> {
+    origin: Vec<&'a str>,
+    feature: Vec<&'a str>,
+    feature_y: u32,
+}
+
+impl<'a> PromptCopy<'a> {
+    /// `None` when either name cannot be shown in full: a decision must never
+    /// rest on part of a site name or of what the site asks for.
+    fn new(layout: &PromptLayout, prompt: &PermissionPromptView<'a>) -> Option<Self> {
+        if prompt.origin.len() > MAX_PROMPT_ORIGIN_BYTES {
+            return None;
+        }
+        let (_, card_y, card_width, _) = layout.card;
+        let origin = wrap_text(prompt.origin, card_width.saturating_sub(70));
+        let feature = wrap_text(prompt.feature, card_width.saturating_sub(94));
+        let feature_y =
+            PROMPT_FEATURE_Y.max(PROMPT_ORIGIN_Y + origin.len() as u32 * PROMPT_LINE_PITCH + 3);
+        let bottom = feature_y + feature.len() as u32 * PROMPT_LINE_PITCH;
+        // Rows end in three empty pixels, which keeps the focus ring clear.
+        (card_y + bottom <= layout.buttons_y).then_some(Self {
+            origin,
+            feature,
+            feature_y,
+        })
+    }
+}
+
+/// Break `text` into rows of at most `room` pixels, at a space where a row has
+/// one. Only the spaces at a break are left out.
+fn wrap_text(text: &str, room: u32) -> Vec<&str> {
+    let mut rows = Vec::new();
+    let mut rest = text;
+    while text_pixel_width(rest) > room {
+        let mut used = 0;
+        let fits = rest
+            .char_indices()
+            .find(|(_, character)| {
+                used += glyph_metrics(*character).2;
+                used > room
+            })
+            .map_or(rest.len(), |(index, _)| index)
+            .max(rest.chars().next().map_or(0, char::len_utf8));
+        let end = match rest[..fits].rfind(' ') {
+            Some(space) if space > 0 && !rest[fits..].starts_with(' ') => space,
+            _ => fits,
+        };
+        rows.push(rest[..end].trim_end_matches(' '));
+        rest = rest[end..].trim_start_matches(' ');
+    }
+    rows.push(rest);
+    rows
 }
 
 /// Content of Albert's trusted file picker.
@@ -493,6 +566,26 @@ pub fn render_file_picker(
         },
         PROMPT_BG,
     );
+    let room = layout.card_width.saturating_sub(16);
+    let position = picker.selected.map_or(0, |index| index + 1);
+    let count = format!("{position}/{}", picker.entries.len());
+    let count_width = text_pixel_width(&count);
+    if picker.entries.len() > layout.visible_rows()
+        && text_pixel_width(picker.title) + 6 + count_width <= room
+    {
+        // Not every file is on screen: show which one of them is selected.
+        draw_text(
+            frame,
+            width,
+            height,
+            stride,
+            layout.card_x + 8 + room.saturating_sub(count_width),
+            layout.card_y + 7,
+            &count,
+            PROMPT_TEXT,
+            count_width,
+        );
+    }
     draw_text(
         frame,
         width,
@@ -502,17 +595,18 @@ pub fn render_file_picker(
         layout.card_y + 7,
         picker.title,
         PROMPT_TEXT,
-        layout.card_width.saturating_sub(16),
+        room,
     );
-    let visible_rows =
-        (layout.card_y + layout.card_height).saturating_sub(layout.rows_y) / PICKER_ROW_HEIGHT;
-    for (index, entry) in picker
+    let first = layout.first_entry(picker.selected);
+    for (row, (index, entry)) in picker
         .entries
         .iter()
         .enumerate()
-        .take(visible_rows as usize)
+        .skip(first)
+        .take(layout.visible_rows())
+        .enumerate()
     {
-        let row_y = layout.rows_y + index as u32 * PICKER_ROW_HEIGHT;
+        let row_y = layout.rows_y + row as u32 * PICKER_ROW_HEIGHT;
         let selected = picker.selected == Some(index);
         if selected {
             fill(
@@ -530,7 +624,6 @@ pub fn render_file_picker(
             );
         }
         let color = if selected { ADDRESS_BG } else { PROMPT_TEXT };
-        let label = format!("{}  {} B", entry.name, entry.size);
         draw_text(
             frame,
             width,
@@ -538,12 +631,40 @@ pub fn render_file_picker(
             stride,
             layout.card_x + 8,
             row_y + 2,
-            &label,
+            &picker_label(entry, room),
             color,
-            layout.card_width.saturating_sub(16),
+            room,
         );
     }
     Ok(())
+}
+
+/// A file's name and size in at most `room` pixels. A name that is too long
+/// loses its middle, so its start and its extension both stay. The size is
+/// left out where it would take more than half of the row.
+fn picker_label(entry: &crate::file_picker::PickerEntry, room: u32) -> String {
+    let mut size = format!("  {} B", entry.size);
+    if text_pixel_width(&size) > room / 2 {
+        size.clear();
+    }
+    let room = room.saturating_sub(text_pixel_width(&size));
+    let name = entry.name.as_str();
+    if text_pixel_width(name) <= room {
+        return format!("{name}{size}");
+    }
+    let room = room.saturating_sub(text_pixel_width("..."));
+    let end = first_visible_byte(name, name.len(), name.len(), false, room / 2);
+    let mut left = room.saturating_sub(text_pixel_width(&name[end..]));
+    let start: String = name
+        .chars()
+        .take_while(|character| {
+            let cell = glyph_metrics(*character).2;
+            let fits = cell <= left;
+            left = left.saturating_sub(cell);
+            fits
+        })
+        .collect();
+    format!("{start}...{}{size}", &name[end..])
 }
 
 /// Copy a page frame of `width` x `page_height` RGBA pixels into `frame`
@@ -1114,7 +1235,12 @@ fn japanese_glyph(character: char) -> Option<[u8; 7]> {
 }
 
 #[cfg(test)]
+mod permission_prompt_tests;
+
+#[cfg(test)]
 mod address_row_tests;
+#[cfg(test)]
+mod file_picker_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1317,6 +1443,7 @@ mod tests {
             labels: crate::permission_prompt::PermissionPromptLabels::for_locale(
                 nagi_localization::Locale::EnUs,
             ),
+            focused: PermissionPromptAction::Cancel,
         };
         render_permission_prompt(&mut frame, 320, 200, width * 4, &prompt).unwrap();
         let layout = PromptLayout::new(320, 200).unwrap();
@@ -1343,6 +1470,7 @@ mod tests {
                 crate::permissions::PermissionKind::Camera,
             ),
             labels: PermissionPromptLabels::for_locale(nagi_localization::Locale::JaJp),
+            focused: PermissionPromptAction::Cancel,
         };
         assert_eq!(
             render_permission_prompt(&mut frame, 320, 200, 320 * 4, &prompt),
@@ -1358,6 +1486,7 @@ mod tests {
             labels: crate::permission_prompt::PermissionPromptLabels::for_locale(
                 nagi_localization::Locale::EnUs,
             ),
+            focused: PermissionPromptAction::Cancel,
         };
         assert_eq!(
             render_permission_prompt(&mut [0; 8], 320, 200, 1280, &prompt),
@@ -1372,13 +1501,14 @@ mod tests {
     #[test]
     fn permission_prompt_refuses_to_truncate_the_requesting_origin() {
         let mut frame = vec![0; 320 * 200 * 4];
-        let origin = format!("https://{}.example", "long-subdomain-".repeat(5));
+        let origin = format!("https://{}.example", "long-subdomain-".repeat(13));
         let prompt = PermissionPromptView {
             origin: &origin,
             feature: "Camera",
             labels: crate::permission_prompt::PermissionPromptLabels::for_locale(
                 nagi_localization::Locale::EnUs,
             ),
+            focused: PermissionPromptAction::Cancel,
         };
         assert_eq!(
             render_permission_prompt(&mut frame, 320, 200, 320 * 4, &prompt),
