@@ -92,6 +92,12 @@ fn japanese_selected_state_and_focus_are_drawn_with_localized_text() {
     assert!(texts.iter().any(|(_, value, _)| *value == "Minagi 設定"));
     assert!(texts.iter().any(|(_, value, _)| *value == "パスワード設定"));
     assert!(texts.iter().any(|(_, value, _)| *value == "選択中"));
+    assert!(texts.iter().any(|(_, value, _)| *value == "ライトテーマ"));
+    assert!(texts.iter().any(|(_, value, _)| *value == "ダークテーマ"));
+    assert!(texts.iter().any(|(_, value, _)| *value == "閉じる"));
+    assert!(!texts
+        .iter()
+        .any(|(_, value, _)| matches!(*value, "Light" | "Dark" | "Esc")));
     for (bounds, value, _) in &texts {
         assert!(bounds.x >= 0 && bounds.y >= 0);
         assert!(bounds.x + display_width(value) <= PRODUCT_SETTINGS_WIDTH);
@@ -120,6 +126,12 @@ fn long_english_status_wraps_inside_the_surface_without_overlapping_rows() {
     let expected = text(Locale::EnUs, "settings.preferences.locale-sync-failed");
 
     assert!(status_lines.len() >= 2);
+    for (_, line, _) in &status_lines[..status_lines.len() - 1] {
+        assert!(
+            line.ends_with(' '),
+            "an English status must wrap between words: {line}"
+        );
+    }
     assert_eq!(
         status_lines
             .iter()
@@ -140,6 +152,35 @@ fn long_english_status_wraps_inside_the_surface_without_overlapping_rows() {
         })
         .expect("focused row is drawn");
     assert!(focused_row.y + focused_row.height <= STATUS_TOP);
+}
+
+#[test]
+fn japanese_long_status_stays_complete_within_the_three_line_area() {
+    let canvas = draw(presentation(
+        Locale::JaJp,
+        ThemeMode::Dark,
+        6,
+        SettingsStatus::LocaleSyncFailed,
+    ));
+    let status_lines: Vec<_> = text_commands(&canvas)
+        .into_iter()
+        .filter(|(_, _, color)| *color == ColorRole::Danger)
+        .collect();
+    let expected = text(Locale::JaJp, "settings.preferences.locale-sync-failed");
+
+    assert!((1..=3).contains(&status_lines.len()));
+    assert_eq!(
+        status_lines
+            .iter()
+            .map(|(_, value, _)| *value)
+            .collect::<String>(),
+        expected
+    );
+    for (bounds, value, _) in status_lines {
+        assert!(bounds.y >= STATUS_TOP);
+        assert!(bounds.y + bounds.height <= PRODUCT_SETTINGS_HEIGHT);
+        assert!(display_width(value) <= bounds.width);
+    }
 }
 
 struct RejectedStore;
@@ -257,4 +298,77 @@ fn direct_pointer_press_redraws_a_focus_change_while_reload_is_required() {
     );
     assert_eq!(settings.presentation().focus(), 1);
     assert_eq!(writes.get(), 0);
+}
+
+#[test]
+fn shift_tab_moves_focus_backward_and_tracks_both_shift_keys() {
+    let mut keyboard = ProductSettingsKeyboard::default();
+    assert_eq!(
+        keyboard.handle_key(42, true),
+        ProductSettingsKeyInput::Ignored
+    );
+    assert_eq!(
+        keyboard.handle_key(42, false),
+        ProductSettingsKeyInput::Ignored
+    );
+    assert_eq!(
+        keyboard.handle_key(INPUT_KEY_TAB, true),
+        ProductSettingsKeyInput::Apply(ProductSettingsInput::FocusNext)
+    );
+
+    for shift in [42, 54] {
+        assert_eq!(
+            keyboard.handle_key(shift, true),
+            ProductSettingsKeyInput::Ignored
+        );
+    }
+    assert_eq!(
+        keyboard.handle_key(42, false),
+        ProductSettingsKeyInput::Ignored
+    );
+    assert_eq!(
+        keyboard.handle_key(INPUT_KEY_TAB, true),
+        ProductSettingsKeyInput::Apply(ProductSettingsInput::FocusPrevious)
+    );
+    assert_eq!(
+        keyboard.handle_key(54, false),
+        ProductSettingsKeyInput::Ignored
+    );
+    assert_eq!(
+        keyboard.handle_key(INPUT_KEY_TAB, true),
+        ProductSettingsKeyInput::Apply(ProductSettingsInput::FocusNext)
+    );
+    assert_eq!(
+        keyboard.handle_key(INPUT_KEY_TAB, false),
+        ProductSettingsKeyInput::Ignored
+    );
+
+    let mut open = || Ok(RejectedStore);
+    let mut mirror = |_locale| Ok(());
+    let mut change_password = |_current: &[u8], _next: &[u8]| PasswordResult::Unavailable;
+    let runtime = SettingsRuntime {
+        pre_login_locale: Locale::EnUs,
+        open: &mut open,
+        mirror_locale: &mut mirror,
+        change_password: &mut change_password,
+    };
+    let mut settings = ProductSettings::open(runtime);
+    assert_eq!(
+        keyboard.handle_key(42, true),
+        ProductSettingsKeyInput::Ignored
+    );
+    let ProductSettingsKeyInput::Apply(input) = keyboard.handle_key(INPUT_KEY_TAB, true) else {
+        panic!("Shift+Tab must be a focus input");
+    };
+    assert_eq!(
+        settings.handle_input(input),
+        ProductSettingsAction::Redraw(settings.preferences())
+    );
+    assert_eq!(settings.presentation().focus(), 6);
+    let canvas = draw(settings.presentation());
+    assert!(canvas.commands.iter().any(|command| matches!(
+        command,
+        DrawCommand::Frame(bounds, ColorRole::Focus)
+            if bounds.y == ROWS_TOP + 6 * ROW_STEP
+    )));
 }
