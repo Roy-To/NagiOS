@@ -30,6 +30,29 @@ Linux Host execution, product Linux acceptance, QEMU, durable production Job
 storage, Identity authorization adapters, the App Supervisor, and app launch
 permissions were not exercised or changed. M13 remains `PARTIAL`.
 
+## Activity and Wayback Host presentation — 2026-12-22
+
+Status: **PARTIAL for M18 and M25; Host presentation regression coverage expanded.**
+Activity timelines and details now use "You" only when the acting User identity
+matches the viewer; other Users retain the neutral User label. Wayback checkpoint
+details show the creator, checkpoint reason, and transaction when present. Restore
+previews identify the source checkpoint, scope, requester, and checkpoint
+transaction, and the Japanese copy-mode row states that each selected object is a
+copy. Timeline and detail renderers now reject a time formatter that reports more
+bytes than the supplied buffer instead of overflowing the offset.
+
+Four focused regression tests were added and all four failed before
+implementation. After implementation, macOS arm64 Host with the pinned nightly
+toolchain passed `nagi-history --lib` 88/88, warning-free Clippy for all targets
+and features, the sandbox Activity/Wayback preview example,
+`nagi-first-party-integration` 22/22, and the `x86_64-unknown-uefi` library
+check with default features off. Changed-file rustfmt and `git diff --check`
+passed. Activity/Wayback public signatures, permission policies, manifests,
+wire forms, and saved formats are unchanged.
+
+No Linux Host test, product Linux acceptance, QEMU run, or real target restore
+was performed. M18 and M25 remain `PARTIAL`.
+
 ## Files and Notes Search Host normalization — 2026-12-22
 
 Status: **PARTIAL for M19; Host regression coverage expanded.** The Files and

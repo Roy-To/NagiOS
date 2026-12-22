@@ -22,6 +22,7 @@ use nagi_ui::{AccessibleField, AccessibleRole, ColorRole, KeyboardOperation};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
+mod agenda_keys;
 mod agenda_layout;
 mod detail;
 
@@ -396,9 +397,13 @@ fn stored_events() -> (Snapshot, Vec<Event>) {
 }
 
 fn stored_events_with(description: &str) -> (Snapshot, Vec<Event>) {
+    stored(5, description)
+}
+
+fn stored(count: usize, description: &str) -> (Snapshot, Vec<Event>) {
     let mut store = InMemoryStore::new(FixedClock(1_000_000), SequentialIds::new(), 16).unwrap();
     let calendar = store.create_calendar("Synthetic", None).unwrap();
-    for index in 1..=5 {
+    for index in 1..=count {
         let mut draft = EventDraft::new(
             calendar.id.clone(),
             format!("Synthetic {index}"),
@@ -453,15 +458,10 @@ fn agenda_draws_the_selected_row_wherever_it_is_in_the_list() {
                 )
                 .frame;
                 assert_selected_row_visible(&frame, event, &context);
-                assert!(
-                    find(
-                        &frame,
-                        text(locale, "calendar.agenda_hint"),
-                        ColorRole::TextSecondary
-                    )
-                    .is_some(),
-                    "{context}"
-                );
+                for key in ["day", "select", "open", "new", "close"] {
+                    let key = format!("calendar.agenda_key.{key}");
+                    assert_hint_readable(&frame, locale, &key, &context);
+                }
             }
         }
     }

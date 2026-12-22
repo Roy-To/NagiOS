@@ -2049,24 +2049,74 @@ pub fn render_restore_plan(
     let mut offset = 0;
     offset = append_text(output, offset, header)?;
     offset = append_text(output, offset, b"\n")?;
+    offset = match locale {
+        crate::activity::UserLocale::EnUs => append_text(output, offset, b"Checkpoint: #")?,
+        crate::activity::UserLocale::JaJp => {
+            append_text(output, offset, "チェックポイント: #".as_bytes())?
+        }
+    };
+    offset = append_decimal(output, offset, plan.checkpoint_id.0)?;
+    offset = append_text(output, offset, b"\n")?;
+    let (scope_label_en, scope_label_ja): (&[u8], &[u8]) = match plan.checkpoint_scope {
+        CheckpointScope::Document => (b"Document", "ドキュメント".as_bytes()),
+        CheckpointScope::Workspace => (b"Workspace", "ワークスペース".as_bytes()),
+        CheckpointScope::Transaction => (b"Transaction", "トランザクション".as_bytes()),
+        CheckpointScope::System => (b"System", "システム".as_bytes()),
+    };
+    offset = match locale {
+        crate::activity::UserLocale::EnUs => append_text(output, offset, b"Scope: ")?,
+        crate::activity::UserLocale::JaJp => append_text(output, offset, "範囲: ".as_bytes())?,
+    };
+    offset = append_text(
+        output,
+        offset,
+        match locale {
+            crate::activity::UserLocale::EnUs => scope_label_en,
+            crate::activity::UserLocale::JaJp => scope_label_ja,
+        },
+    )?;
+    offset = append_text(output, offset, b"\n")?;
+    offset = match locale {
+        crate::activity::UserLocale::EnUs => append_text(output, offset, b"Requested by: ")?,
+        crate::activity::UserLocale::JaJp => {
+            append_text(output, offset, "復元を依頼した実行者: ".as_bytes())?
+        }
+    };
+    offset += crate::activity::render_actor(plan.actor, locale, &mut output[offset..])?;
+    offset = append_text(output, offset, b" #")?;
+    offset = append_decimal(output, offset, plan.actor.id().0)?;
+    offset = append_text(output, offset, b"\n")?;
+    if let Some(transaction) = plan.checkpoint_transaction_id {
+        offset = match locale {
+            crate::activity::UserLocale::EnUs => append_text(output, offset, b"Transaction: #")?,
+            crate::activity::UserLocale::JaJp => {
+                append_text(output, offset, "トランザクション: #".as_bytes())?
+            }
+        };
+        offset = append_decimal(output, offset, transaction.0)?;
+        offset = append_text(output, offset, b"\n")?;
+    }
     offset = append_text(output, offset, backend_label)?;
     offset = append_text(output, offset, b"\n")?;
     offset = append_text(output, offset, affected_label)?;
     offset = append_decimal(output, offset, plan.item_count as u64)?;
     offset = append_text(output, offset, b"\n")?;
     for item in plan.items() {
-        offset = match (locale, plan.mode) {
-            (crate::activity::UserLocale::EnUs, RestoreMode::InPlace) => {
-                append_text(output, offset, b"Object #")?
+        offset = if plan.mode == RestoreMode::InPlace {
+            match locale {
+                crate::activity::UserLocale::EnUs => append_text(output, offset, b"Object #")?,
+                crate::activity::UserLocale::JaJp => {
+                    append_text(output, offset, "オブジェクト #".as_bytes())?
+                }
             }
-            (crate::activity::UserLocale::JaJp, RestoreMode::InPlace) => {
-                append_text(output, offset, "オブジェクト #".as_bytes())?
-            }
-            (crate::activity::UserLocale::EnUs, RestoreMode::AsCopy) => {
-                append_text(output, offset, b"Copy of object #")?
-            }
-            (crate::activity::UserLocale::JaJp, RestoreMode::AsCopy) => {
-                append_text(output, offset, "オブジェクト #".as_bytes())?
+        } else {
+            match locale {
+                crate::activity::UserLocale::EnUs => {
+                    append_text(output, offset, b"Copy of object #")?
+                }
+                crate::activity::UserLocale::JaJp => {
+                    append_text(output, offset, "オブジェクト #".as_bytes())?
+                }
             }
         };
         offset = append_decimal(output, offset, item.object_id.0)?;
@@ -2096,17 +2146,21 @@ pub fn render_restore_plan(
                     append_text(output, offset, " -> checkpoint revision ".as_bytes())?
                 }
             };
+            offset = append_decimal(output, offset, item.target_revision.0)?;
         } else {
             offset = match locale {
                 crate::activity::UserLocale::EnUs => {
                     append_text(output, offset, b" from checkpoint revision ")?
                 }
                 crate::activity::UserLocale::JaJp => {
-                    append_text(output, offset, " をcheckpoint revision ".as_bytes())?
+                    append_text(output, offset, " のコピー（checkpoint revision ".as_bytes())?
                 }
             };
+            offset = append_decimal(output, offset, item.target_revision.0)?;
+            if locale == crate::activity::UserLocale::JaJp {
+                offset = append_text(output, offset, "）".as_bytes())?;
+            }
         }
-        offset = append_decimal(output, offset, item.target_revision.0)?;
         offset = append_text(output, offset, b"\n")?;
     }
     if plan.mode == RestoreMode::InPlace {
@@ -4546,6 +4600,82 @@ pub mod sandbox {
         }
 
         #[test]
+        fn restore_preview_identifies_checkpoint_scope_requester_and_transaction() {
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            sandbox
+                .register_object(ObjectId(7), RevisionId(1), b"saved")
+                .unwrap();
+            let snapshot = sandbox
+                .capture(
+                    CheckpointScope::Transaction,
+                    &[CheckpointObject::new(ObjectId(7), RevisionId(1))],
+                )
+                .unwrap();
+            let mut checkpoints = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let draft = CheckpointDraft::new(
+                time(11),
+                USER,
+                CONTEXT,
+                CheckpointScope::Transaction,
+                CheckpointOrigin::User,
+                CheckpointReason::TransactionBoundary,
+                snapshot,
+            )
+            .with_object(CheckpointObject::new(ObjectId(7), RevisionId(1)))
+            .unwrap()
+            .with_transaction(TransactionId(55));
+            let checkpoint_id = checkpoints.create(draft, &mut activity).unwrap().0;
+            let plan = prepare_restore_plan(
+                RestorePlanRequest {
+                    id: RestorePlanId(5),
+                    checkpoint: checkpoints.get(checkpoint_id).unwrap(),
+                    actor: USER,
+                    provenance: Provenance::Direct {
+                        originating_intent: None,
+                    },
+                    context: CONTEXT,
+                    created_at: time(12),
+                    mode: RestoreMode::AsCopy,
+                    selected_objects: &[ObjectId(7)],
+                    current: &[CurrentObjectRevision::new(ObjectId(7), RevisionId(2))],
+                    correlation: CorrelationId(77),
+                },
+                &mut activity,
+            )
+            .unwrap();
+
+            let mut en = [0; 1024];
+            let length = render_restore_plan(
+                &plan,
+                UserLocale::EnUs,
+                RestoreBackendAvailability::NagiTarget,
+                &mut en,
+            )
+            .unwrap();
+            let en = core::str::from_utf8(&en[..length]).unwrap();
+            assert!(en.contains("Checkpoint: #1\n"));
+            assert!(en.contains("Scope: Transaction\n"));
+            assert!(en.contains("Requested by: User #8\n"));
+            assert!(en.contains("Transaction: #55\n"));
+
+            let mut ja = [0; 1024];
+            let length = render_restore_plan(
+                &plan,
+                UserLocale::JaJp,
+                RestoreBackendAvailability::NagiTarget,
+                &mut ja,
+            )
+            .unwrap();
+            let ja = core::str::from_utf8(&ja[..length]).unwrap();
+            assert!(ja.contains("チェックポイント: #1\n"));
+            assert!(ja.contains("範囲: トランザクション\n"));
+            assert!(ja.contains("復元を依頼した実行者: ユーザー #8\n"));
+            assert!(ja.contains("トランザクション: #55\n"));
+            assert!(ja.contains("オブジェクト #7 のコピー（checkpoint revision 1）\n"));
+        }
+
+        #[test]
         fn restore_preview_matches_execution_for_every_nonempty_selection() {
             let ids = [ObjectId(7), ObjectId(42), ObjectId(3), ObjectId(19)];
             for mode in [RestoreMode::InPlace, RestoreMode::AsCopy] {
@@ -4617,7 +4747,9 @@ pub mod sandbox {
             }
             let items: std::vec::Vec<_> = plan.items().collect();
             assert_eq!(items.len(), selected.len());
-            let mut rows = preview.lines().filter(|line| line.contains('#'));
+            let mut rows = preview.lines().filter(|line| {
+                line.starts_with("Object #") || line.starts_with("Copy of object #")
+            });
             for (item, &id) in items.iter().zip(selected) {
                 let i = ids.iter().position(|&object| object == id).unwrap();
                 assert_eq!(item.object_id(), id);

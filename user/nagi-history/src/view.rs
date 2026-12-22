@@ -16,6 +16,8 @@ use crate::wayback::{
 use crate::{ActivityContext, ObjectId};
 
 pub trait ActivityTimeFormatter {
+    /// Write a formatted timestamp and return the number of bytes written.
+    /// The returned length must not exceed the supplied output buffer.
     fn format(
         &self,
         timestamp: Timestamp,
@@ -227,7 +229,7 @@ pub fn render_event_detail<S: ActivityReadStore>(
         .ok_or(ViewError::EventNotFound)?;
     let mut offset = 0;
     offset = append_label(locale, b"Actor: ", "実行者: ".as_bytes(), output, offset)?;
-    let length = render_actor(event.actor(), locale, &mut output[offset..])?;
+    let length = render_actor_for_viewer(event.actor(), viewer, locale, &mut output[offset..])?;
     offset += length;
     offset = append_text(output, offset, b" #")?;
     offset = append_decimal(output, offset, event.actor().id().0)?;
@@ -236,7 +238,7 @@ pub fn render_event_detail<S: ActivityReadStore>(
     offset = append_context(event.context(), event.device_id(), locale, output, offset)?;
 
     offset = append_label(locale, b"Time: ", "時刻: ".as_bytes(), output, offset)?;
-    offset += time_formatter.format(event.occurred_at(), locale, &mut output[offset..])?;
+    offset = format_time(time_formatter, event.occurred_at(), locale, output, offset)?;
     offset = append_text(output, offset, b"\n")?;
 
     offset = append_label(locale, b"Action: ", "操作: ".as_bytes(), output, offset)?;
@@ -542,8 +544,39 @@ pub fn render_checkpoint_detail(
     let mut offset = crate::wayback::render_checkpoint_marker(checkpoint, locale, output)?;
     offset = append_text(output, offset, b"\n").map_err(ViewError::from)?;
     offset = append_label(locale, b"Time: ", "時刻: ".as_bytes(), output, offset)?;
-    offset += time_formatter.format(checkpoint.created_at(), locale, &mut output[offset..])?;
+    offset = format_time(
+        time_formatter,
+        checkpoint.created_at(),
+        locale,
+        output,
+        offset,
+    )?;
     offset = append_text(output, offset, b"\n").map_err(ViewError::from)?;
+    offset = append_label(
+        locale,
+        b"Created by: ",
+        "作成者: ".as_bytes(),
+        output,
+        offset,
+    )?;
+    offset += render_actor_for_viewer(checkpoint.actor(), viewer, locale, &mut output[offset..])?;
+    offset = append_text(output, offset, b" #").map_err(ViewError::from)?;
+    offset = append_decimal(output, offset, checkpoint.actor().id().0)?;
+    offset = append_text(output, offset, b"\n").map_err(ViewError::from)?;
+    offset = append_label(locale, b"Reason: ", "理由: ".as_bytes(), output, offset)?;
+    offset = append_checkpoint_reason(checkpoint, locale, output, offset)?;
+    offset = append_text(output, offset, b"\n").map_err(ViewError::from)?;
+    if let Some(transaction) = checkpoint.transaction_id() {
+        offset = append_label(
+            locale,
+            b"Transaction: #",
+            "トランザクション: #".as_bytes(),
+            output,
+            offset,
+        )?;
+        offset = append_decimal(output, offset, transaction.0)?;
+        offset = append_text(output, offset, b"\n").map_err(ViewError::from)?;
+    }
     offset = append_label(locale, b"Scope: ", "範囲: ".as_bytes(), output, offset)?;
     offset = append_scope(checkpoint, locale, output, offset)?;
     offset = append_text(output, offset, b"\n").map_err(ViewError::from)?;
@@ -610,6 +643,7 @@ fn render_timeline_at<S: ActivityReadStore>(
     {
         offset = render_event_row(
             event,
+            request.viewer,
             request.time_formatter,
             request.locale,
             output,
@@ -625,14 +659,15 @@ fn render_timeline_at<S: ActivityReadStore>(
 
 fn render_event_row(
     event: &ActivityEvent,
+    viewer: Actor,
     time_formatter: &dyn ActivityTimeFormatter,
     locale: UserLocale,
     output: &mut [u8],
     mut offset: usize,
 ) -> Result<usize, ViewError> {
-    offset += time_formatter.format(event.occurred_at(), locale, &mut output[offset..])?;
+    offset = format_time(time_formatter, event.occurred_at(), locale, output, offset)?;
     offset = append_text(output, offset, b" | ").map_err(ViewError::from)?;
-    offset += render_actor(event.actor(), locale, &mut output[offset..])?;
+    offset = format_actor_for_viewer(event.actor(), viewer, locale, output, offset)?;
     offset = append_text(output, offset, b" | ").map_err(ViewError::from)?;
     offset += render_summary(event, locale, &mut output[offset..])?;
     offset = append_text(output, offset, b" | ").map_err(ViewError::from)?;
@@ -659,7 +694,13 @@ fn render_checkpoint_row(
     output: &mut [u8],
     mut offset: usize,
 ) -> Result<usize, ViewError> {
-    offset += time_formatter.format(checkpoint.created_at(), locale, &mut output[offset..])?;
+    offset = format_time(
+        time_formatter,
+        checkpoint.created_at(),
+        locale,
+        output,
+        offset,
+    )?;
     offset = append_text(output, offset, b" | ").map_err(ViewError::from)?;
     offset += crate::wayback::render_checkpoint_marker(checkpoint, locale, &mut output[offset..])?;
     offset = append_text(output, offset, b" #").map_err(ViewError::from)?;
@@ -1036,6 +1077,82 @@ fn append_checkpoint_status(
         crate::wayback::CheckpointValidity::Corrupt => (b"Invalid".as_slice(), "無効".as_bytes()),
     };
     append_localized(locale, en, ja, output, offset).map_err(Into::into)
+}
+
+fn append_checkpoint_reason(
+    checkpoint: &CheckpointRecord,
+    locale: UserLocale,
+    output: &mut [u8],
+    offset: usize,
+) -> Result<usize, ViewError> {
+    let (en, ja) = match checkpoint.reason() {
+        crate::wayback::CheckpointReason::UserRequested => {
+            (b"User requested".as_slice(), "ユーザーの依頼".as_bytes())
+        }
+        crate::wayback::CheckpointReason::BeforeAgentChange => (
+            b"Before AI change".as_slice(),
+            "AIによる変更の前".as_bytes(),
+        ),
+        crate::wayback::CheckpointReason::TransactionBoundary => (
+            b"Transaction boundary".as_slice(),
+            "トランザクションの区切り".as_bytes(),
+        ),
+        crate::wayback::CheckpointReason::AutomaticHistory => {
+            (b"Automatic history".as_slice(), "自動履歴".as_bytes())
+        }
+        crate::wayback::CheckpointReason::SystemMaintenance => {
+            (b"System maintenance".as_slice(), "システム保守".as_bytes())
+        }
+    };
+    append_localized(locale, en, ja, output, offset).map_err(Into::into)
+}
+
+fn render_actor_for_viewer(
+    actor: Actor,
+    viewer: Actor,
+    locale: UserLocale,
+    output: &mut [u8],
+) -> Result<usize, RenderError> {
+    if actor == viewer && actor.kind() == crate::activity::ActorKind::User {
+        let text: &[u8] = match locale {
+            UserLocale::EnUs => b"You",
+            UserLocale::JaJp => "あなた".as_bytes(),
+        };
+        return copy_text(output, 0, text);
+    }
+    render_actor(actor, locale, output)
+}
+
+fn format_actor_for_viewer(
+    actor: Actor,
+    viewer: Actor,
+    locale: UserLocale,
+    output: &mut [u8],
+    offset: usize,
+) -> Result<usize, ViewError> {
+    if offset > output.len() {
+        return Err(ViewError::BufferTooSmall);
+    }
+    let length = render_actor_for_viewer(actor, viewer, locale, &mut output[offset..])?;
+    offset.checked_add(length).ok_or(ViewError::BufferTooSmall)
+}
+
+fn format_time(
+    formatter: &dyn ActivityTimeFormatter,
+    timestamp: Timestamp,
+    locale: UserLocale,
+    output: &mut [u8],
+    offset: usize,
+) -> Result<usize, ViewError> {
+    if offset > output.len() {
+        return Err(ViewError::BufferTooSmall);
+    }
+    let remaining = output.len() - offset;
+    let length = formatter.format(timestamp, locale, &mut output[offset..])?;
+    if length > remaining {
+        return Err(ViewError::BufferTooSmall);
+    }
+    offset.checked_add(length).ok_or(ViewError::BufferTooSmall)
 }
 
 fn append_label(
@@ -1543,6 +1660,201 @@ mod tests {
                 &mut [0; 3]
             ),
             Err(RenderError::BufferTooSmall)
+        );
+    }
+
+    #[test]
+    fn activity_views_only_label_the_viewing_user_as_you() {
+        let other_user = Actor::new(ActorId(2), ActorKind::User);
+        let mut label = [0; 32];
+        let length = render_actor(other_user, UserLocale::EnUs, &mut label).unwrap();
+        assert_eq!(&label[..length], b"User");
+
+        let mut ledger = ActivityLedger::new();
+        ledger
+            .append(ActivityDraft::new(
+                time(1),
+                USER,
+                CONTEXT,
+                crate::activity::ActionKind::ObjectAccessed,
+            ))
+            .unwrap();
+        let other_event = ledger
+            .append(ActivityDraft::new(
+                time(2),
+                other_user,
+                CONTEXT,
+                crate::activity::ActionKind::ObjectChanged,
+            ))
+            .unwrap();
+
+        let mut timeline = [0; 256];
+        let length = render_timeline(
+            &ledger,
+            ActivityQuery::default(),
+            USER,
+            &Visible,
+            &EpochTimeFormatter,
+            UserLocale::EnUs,
+            &mut timeline,
+        )
+        .unwrap();
+        let timeline = core::str::from_utf8(&timeline[..length]).unwrap();
+        assert!(timeline.contains("t=1.0 | You |"));
+        assert!(timeline.contains("t=2.0 | User |"));
+        assert!(!timeline.contains("t=2.0 | You |"));
+
+        let mut detail = [0; 512];
+        let length = render_event_detail(
+            &ledger,
+            other_event,
+            USER,
+            &Visible,
+            &EpochTimeFormatter,
+            UserLocale::EnUs,
+            &mut detail,
+        )
+        .unwrap();
+        let detail = core::str::from_utf8(&detail[..length]).unwrap();
+        assert!(detail.contains("Actor: User #2\n"));
+    }
+
+    #[test]
+    fn checkpoint_detail_shows_creator_reason_and_transaction() {
+        let mut store = CheckpointStore::new();
+        let mut activity = ActivityLedger::new();
+        let other_user = Actor::new(ActorId(2), ActorKind::User);
+        let draft = crate::wayback::CheckpointDraft::new(
+            time(31),
+            other_user,
+            CONTEXT,
+            CheckpointScope::Transaction,
+            CheckpointOrigin::Agent,
+            CheckpointReason::AutomaticHistory,
+            SnapshotBackendRef(11),
+        )
+        .with_object(CheckpointObject::new(ObjectId(17), RevisionId(3)))
+        .unwrap()
+        .with_transaction(TransactionId(9));
+        let (checkpoint_id, _) = store.create(draft, &mut activity).unwrap();
+        let checkpoint = store.get(checkpoint_id).unwrap();
+
+        let mut en = [0; 768];
+        let length = render_checkpoint_detail(
+            checkpoint,
+            USER,
+            &Visible,
+            &EpochTimeFormatter,
+            UserLocale::EnUs,
+            &mut en,
+        )
+        .unwrap();
+        let en = core::str::from_utf8(&en[..length]).unwrap();
+        assert!(en.contains("Created by: User #2\n"));
+        assert!(en.contains("Reason: Automatic history\n"));
+        assert!(en.contains("Transaction: #9\n"));
+
+        let mut ja = [0; 768];
+        let length = render_checkpoint_detail(
+            checkpoint,
+            USER,
+            &Visible,
+            &EpochTimeFormatter,
+            UserLocale::JaJp,
+            &mut ja,
+        )
+        .unwrap();
+        let ja = core::str::from_utf8(&ja[..length]).unwrap();
+        assert!(ja.contains("作成者: ユーザー #2\n"));
+        assert!(ja.contains("理由: 自動履歴\n"));
+        assert!(ja.contains("トランザクション: #9\n"));
+    }
+
+    #[test]
+    fn overreported_time_lengths_are_rejected_without_panicking() {
+        struct OverreportLength;
+        impl ActivityTimeFormatter for OverreportLength {
+            fn format(
+                &self,
+                _timestamp: crate::activity::Timestamp,
+                _locale: UserLocale,
+                _output: &mut [u8],
+            ) -> Result<usize, RenderError> {
+                Ok(usize::MAX)
+            }
+        }
+
+        let mut ledger = ActivityLedger::new();
+        let event = ledger
+            .append(ActivityDraft::new(
+                time(1),
+                USER,
+                CONTEXT,
+                crate::activity::ActionKind::ObjectAccessed,
+            ))
+            .unwrap();
+        let mut store = CheckpointStore::new();
+        let draft = crate::wayback::CheckpointDraft::new(
+            time(1),
+            USER,
+            CONTEXT,
+            CheckpointScope::Document,
+            CheckpointOrigin::User,
+            CheckpointReason::UserRequested,
+            SnapshotBackendRef(1),
+        )
+        .with_object(CheckpointObject::new(ObjectId(7), RevisionId(1)))
+        .unwrap();
+        let (checkpoint_id, _) = store.create(draft, &mut ledger).unwrap();
+        let checkpoint = store.get(checkpoint_id).unwrap();
+        let mut output = [0; 64];
+
+        assert_eq!(
+            render_timeline(
+                &ledger,
+                ActivityQuery::default(),
+                USER,
+                &Visible,
+                &OverreportLength,
+                UserLocale::EnUs,
+                &mut output,
+            ),
+            Err(ViewError::BufferTooSmall)
+        );
+        assert_eq!(
+            render_event_detail(
+                &ledger,
+                event,
+                USER,
+                &Visible,
+                &OverreportLength,
+                UserLocale::EnUs,
+                &mut output,
+            ),
+            Err(ViewError::BufferTooSmall)
+        );
+        assert_eq!(
+            render_checkpoint_timeline(
+                &store,
+                CheckpointQuery::default(),
+                USER,
+                &Visible,
+                &OverreportLength,
+                UserLocale::EnUs,
+                &mut output,
+            ),
+            Err(ViewError::BufferTooSmall)
+        );
+        assert_eq!(
+            render_checkpoint_detail(
+                checkpoint,
+                USER,
+                &Visible,
+                &OverreportLength,
+                UserLocale::EnUs,
+                &mut output,
+            ),
+            Err(ViewError::BufferTooSmall)
         );
     }
 }
