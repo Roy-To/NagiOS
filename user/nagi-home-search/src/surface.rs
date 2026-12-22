@@ -28,8 +28,9 @@ pub struct SearchImage {
     pub width: u16,
     pub height: u16,
     pub rgba8: Vec<u8>,
-    /// Whether the selected row is on the image. A surface may be too small
-    /// for any row; the host then must not pass Enter for this selection.
+    /// Whether the selected row and at least the start of its title are on the
+    /// image. A surface may be too small for that; the host then must not pass
+    /// Enter for this selection.
     pub shows_selection: bool,
 }
 
@@ -117,7 +118,7 @@ pub fn draw(frame: &SearchFrame, width: u16, height: u16) -> SearchImage {
     }
     let shows_selection = visible > 0
         && selected.is_some_and(|index| {
-            !fitting_start(&frame.rows[index].title, row_text_width(text_width)).is_empty()
+            visible_title(&frame.rows[index].title, row_text_width(text_width)).is_some()
         });
     SearchImage {
         width,
@@ -161,7 +162,9 @@ fn draw_row(canvas: &mut Canvas, row: &SearchRow, y: i32, width: i32) {
     } else {
         ColorRole::TextSecondary
     };
-    canvas.text(x, y + 3, &shortened(&row.title, room), title_role);
+    if let Some(title) = visible_title(&row.title, room) {
+        canvas.text(x, y + 3, &title, title_role);
+    }
     let mut detail = row.category_label.clone();
     // Say why a row cannot be opened before anything that may be cut off.
     let reason = row.availability_label.as_ref().filter(|_| !row.can_open);
@@ -208,6 +211,17 @@ fn wrap_keys(keys: &[String], width: i32) -> Vec<String> {
         }
     }
     lines
+}
+
+/// The title as a row shows it. `None` when no letter of it would be drawn.
+fn visible_title(title: &str, width: i32) -> Option<String> {
+    let whole = width_of(title) <= width;
+    let start = if whole {
+        title
+    } else {
+        fitting_start(title, width - width_of("..."))
+    };
+    (!start.trim().is_empty()).then(|| shortened(title, width))
 }
 
 fn shortened(value: &str, width: i32) -> String {
