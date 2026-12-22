@@ -182,6 +182,17 @@ pub enum SearchCategory {
 }
 
 impl SearchCategory {
+    /// Every category, in the order a surface lists them.
+    pub const ALL: [Self; 7] = [
+        Self::Apps,
+        Self::Files,
+        Self::Notes,
+        Self::Activity,
+        Self::Actions,
+        Self::Workspaces,
+        Self::Settings,
+    ];
+
     pub const fn localization_key(self) -> &'static str {
         match self {
             Self::Apps => "search.category.apps",

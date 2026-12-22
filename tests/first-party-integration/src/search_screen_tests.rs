@@ -301,3 +301,40 @@ fn keys_alone_find_and_open_a_note_and_a_file() {
     opened.sort_unstable();
     assert_eq!(opened, ["file", "note"]);
 }
+
+#[test]
+fn keys_alone_narrow_the_real_results_to_one_category() {
+    let host = IntegratedHost::new().unwrap();
+    let note_id = seed_note(&host, "Trip plan");
+    seed_file(&host, "Trip tickets.txt", b"tickets");
+
+    let key = |code| SearchKey::Navigation(code);
+    let mut screen = SearchScreen::new(Locale::EnUs);
+    screen.set_surface(320, 200);
+    for character in "Trip".chars() {
+        press(&host, &mut screen, SearchKey::Text(character));
+    }
+    assert_eq!(screen.frame().rows.len(), 2);
+    press(&host, &mut screen, key(KeyCode::Tab));
+    press(&host, &mut screen, key(KeyCode::ArrowRight));
+    let titles = |screen: &SearchScreen| -> Vec<String> {
+        let rows = screen.frame().rows;
+        rows.into_iter().map(|row| row.title).collect()
+    };
+    assert_eq!(titles(&screen), ["Trip tickets.txt"]);
+    press(&host, &mut screen, key(KeyCode::ArrowRight));
+    assert_eq!(titles(&screen), ["Trip plan"]);
+    assert_eq!(screen.frame().status, "Notes: 1 results");
+
+    // The filter stays for the next text, and Enter opens a row it shows.
+    press(&host, &mut screen, SearchKey::Text(' '));
+    assert_eq!(titles(&screen), ["Trip plan"]);
+    press(&host, &mut screen, key(KeyCode::ArrowDown));
+    let SearchKeyAction::Open(action) = press(&host, &mut screen, key(KeyCode::Enter)) else {
+        panic!("Enter must open the selected row");
+    };
+    match host.open(&action, &host_preview_capabilities()) {
+        Ok(OpenedObject::Note(note)) => assert_eq!(note.note().id, note_id),
+        _ => panic!("the selected note must open"),
+    }
+}
