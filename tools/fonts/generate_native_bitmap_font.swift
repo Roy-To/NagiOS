@@ -1,8 +1,8 @@
 #!/usr/bin/env swift
 // Generate the native bitmap subset used by nagi-init's software Painter.
 // Source: Noto Sans JP Regular from third_party/fonts.lock (OFL-1.1).
-// The generated table is limited to the Japanese 0.1 UI catalogs plus the
-// dynamic Calendar date/time examples covered by font.rs host regressions.
+// The generated table covers the Japanese UI catalogs and fixed examples
+// for dynamic Calendar and Japanese text input.
 
 import CoreGraphics
 import CoreText
@@ -68,6 +68,10 @@ textValues += [
     "-23:00-01:00 event b edited", "< Previous", "Next >",
     "表示できません",
 ]
+
+// Current romaji and punctuation output plus the Notes and Files
+// acceptance examples that are not already covered by the UI catalogs.
+textValues.append("「」〜ぁぃぅぇえぉぎぐけげざずぜそぞちぢづぬねばぱひびぴふぶぷべぺほぼぽむゃやゅゆょよらろゎわゔ告幅換料資超長！")
 
 let japaneseScalars = Set(textValues.flatMap { $0.unicodeScalars.map(\.value) }
     .filter { $0 > 0x7f })
