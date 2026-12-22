@@ -224,6 +224,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
+name = "libnagi"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "nagi-abi",
+ "nagi-account-credential",
+ "nagi-model",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -244,6 +254,13 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "nagi-abi"
 version = "0.1.0"
+
+[[package]]
+name = "nagi-account-credential"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
 
 [[package]]
 name = "nagi-capability"
@@ -346,8 +363,14 @@ dependencies = [
 name = "nagi-notes"
 version = "0.1.0"
 dependencies = [
+ "libnagi",
+ "nagi-abi",
  "nagi-desktop-surface-contract",
  "nagi-model",
+ "nagi-ui",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
