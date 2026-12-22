@@ -135,3 +135,44 @@ fn a_damaged_profile_that_was_read_is_still_replaced_at_start() {
     assert_eq!(again.warnings, []);
     assert_eq!(again.browser.history_namespace_id(), 0x2222);
 }
+
+/// The stored profile as a version with another bundle layout would leave it.
+fn profile_of_another_version(version: u16) -> Vec<u8> {
+    let mut bundle = stored_profile();
+    bundle[4..6].copy_from_slice(&version.to_le_bytes());
+    bundle
+}
+
+#[test]
+fn a_profile_of_another_version_is_kept_whether_or_not_the_first_read_fails() {
+    for version in [0, 2, u16::MAX] {
+        let whole = profile_of_another_version(version);
+        // The other layout may be longer or shorter than this one, too.
+        let longer = [&whole[..], &[0; 40]].concat();
+        let shorter = whole[..8].to_vec();
+        for stored in [whole, longer, shorter] {
+            for first_read_fails in [false, true] {
+                restart();
+                test_service::set_snapshot(Some(stored.clone()));
+                if first_read_fails {
+                    test_service::fail_reads_after(0, -1);
+                }
+                let (mut restored, first_save) = start();
+                assert!(first_save.is_err(), "{version} {first_read_fails}");
+                assert_eq!(restored.warnings.len(), 1);
+                assert_eq!(test_service::snapshot().as_ref(), Some(&stored));
+
+                test_service::repair_reads();
+                visit(&mut restored.browser, "https://new.example/", 3);
+                for _ in 0..2 {
+                    assert_eq!(
+                        save(&restored.browser, &mut GuestBrowserStorage),
+                        Err(StorageError::Unavailable),
+                        "{version} {first_read_fails}"
+                    );
+                    assert_eq!(test_service::snapshot().as_ref(), Some(&stored));
+                }
+            }
+        }
+    }
+}

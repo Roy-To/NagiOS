@@ -99,7 +99,8 @@ fn write_snapshot(bytes: &[u8]) -> i32 {
 }
 
 thread_local! {
-    /// Whether a read failed and the browser started without what is stored.
+    /// Whether the browser started without a stored profile that may be intact,
+    /// because a read failed or another version wrote it.
     /// The service has one snapshot per process, used from the browser thread.
     static STORED_PROFILE_UNREAD: Cell<bool> = const { Cell::new(false) };
 }
@@ -127,12 +128,15 @@ fn read_bundle() -> Result<Option<Vec<u8>>, StorageError> {
 
 /// After a failed read, the saved tabs, history, and bookmarks may be intact
 /// while the browser runs without them. Writing is refused until a read shows
-/// that nothing is stored or that no start could restore it.
+/// that nothing is stored or that this version's own bundle is damaged. A
+/// bundle of another version is kept for the version that can read it.
 fn check_nothing_unread_is_replaced() -> Result<(), StorageError> {
     if !STORED_PROFILE_UNREAD.get() {
         return Ok(());
     }
-    if read_bundle()?.is_some_and(|bundle| storage_bundle::decode(&bundle).is_ok()) {
+    if read_bundle()?.is_some_and(|bundle| {
+        storage_bundle::is_other_version(&bundle) || storage_bundle::decode(&bundle).is_ok()
+    }) {
         return Err(StorageError::Unavailable);
     }
     STORED_PROFILE_UNREAD.set(false);
@@ -147,6 +151,9 @@ impl BrowserStorage for GuestBrowserStorage {
         let Some(bundle) = stored else {
             return Ok(None);
         };
+        if storage_bundle::is_other_version(&bundle) {
+            STORED_PROFILE_UNREAD.set(true);
+        }
         let writes = storage_bundle::decode(&bundle)?;
         Ok(writes
             .into_iter()
