@@ -24,6 +24,43 @@ No real browser, Servo/WPE build, Linux Albert runtime, product visual
 acceptance, or QEMU run was used. The engine measurements remain unexecuted and
 0.2-M27.01 remains `PARTIAL`.
 
+## Notes Search match snippets — 2026-12-23
+
+Status: **PARTIAL for M19; Host regression coverage expanded.** The Notes Search
+provider now builds each 160-character snippet around the normalized query
+matches instead of always taking the paragraph prefix. A late match remains in
+the snippet, and terms that occur far apart are retained as separate fragments
+within the same bound. The displayed text keeps its stored characters, including
+full-width forms. Shared Search ranking can therefore keep matching Notes
+results after provider filtering. The first-party Notes adapter now gives shared
+ranking the full matching block and keeps the bounded provider snippet as the
+display preview, so a result remains visible even when its display text cannot
+contain every matching term. The adapter reads each note at most once within a
+search and skips only a note that becomes busy or disappears before its match
+content can be read, leaving unrelated Notes candidates available. Search APIs,
+permission filtering, manifests, wire forms, and saved formats are unchanged.
+
+Five Host regressions failed before implementation: a late body match did not
+survive shared ranking, separated query terms did not survive shared ranking,
+the provider snippet dropped separated terms after a long prefix, and a body
+match disappeared when its display snippet could not fit every term. A fifth
+regression also verified that one note becoming busy before its content read
+did not fail the other matching note. After the change, the locked macOS arm64
+Host first-party integration suite passed 28 tests. The earlier provider-only
+checks in this change passed 89 Notes library, 30 Notes acceptance, and 1 Notes
+session-gate tests; this adapter correction does not alter Notes package code.
+Strict integration all-targets Clippy with warnings denied, package formatting,
+and `git diff --check` passed.
+
+No Linux Host execution, target build, product Linux acceptance, QEMU run, or
+real model execution was performed. M19 remains `PARTIAL`.
+
+After merging main `aa30da6298e1640571ded434515f7be89b706aec`, the repository-
+pinned arm64 `nightly-2025-08-01` toolchain passed 98 Notes library tests,
+30 Notes acceptance tests, the Notes session-gate test, and all 28 first-party
+integration tests. Formatting and `git diff --check` also passed. The Files
+package and other workstreams were not changed.
+
 ## Settings product localization and navigation — 2026-12-23
 
 Status: **PARTIAL for M06 and M07; four product-screen gaps closed.** The

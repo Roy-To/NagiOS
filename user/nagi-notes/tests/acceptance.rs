@@ -707,6 +707,30 @@ fn search_provider_normalizes_stored_full_width_text() {
 }
 
 #[test]
+fn search_provider_snippet_keeps_separated_terms_after_a_long_prefix() {
+    let store = Arc::new(InMemoryNoteStore::new());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let session = app.create_note("long paragraph").unwrap();
+    let text = format!("{}alpha{}beta", "前".repeat(200), "間".repeat(200));
+    session
+        .append_block(Block::new(app.new_block_id(), BlockKind::Paragraph(text)))
+        .unwrap();
+    session.flush().unwrap();
+    let provider = NotesSearchProvider::new(store);
+
+    let hits = provider.search("alpha beta").unwrap();
+
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].snippet.contains("alpha"));
+    assert!(hits[0].snippet.contains("beta"));
+    assert!(hits[0].snippet.chars().count() <= 160);
+}
+
+#[test]
 fn app_bound_search_includes_unsaved_edits_and_stable_block_ids() {
     let store = Arc::new(InMemoryNoteStore::new());
     let app = Arc::new(make_app(
