@@ -77,7 +77,7 @@ pub fn draw_three_pane(
     if breadcrumb.width > 0 && breadcrumb.height > 0 {
         canvas.text(
             breadcrumb,
-            &breadcrumb_text(layout, locale),
+            &breadcrumb_text(layout, locale, breadcrumb.width),
             TypeRole::Caption,
             ColorRole::TextSecondary,
         );
@@ -164,6 +164,9 @@ fn first_visible_resource(bounds: FilesCanvasRect, layout: &FilesLayout) -> usiz
 
 /// Bounds of the drawn row `index`, counted from the first visible resource.
 fn resource_row_bounds(bounds: FilesCanvasRect, index: usize) -> Option<FilesCanvasRect> {
+    if !resource_rows_are_drawn(bounds) {
+        return None;
+    }
     let rows_top = bounds.y + PANE_TITLE_HEIGHT;
     if index >= visible_row_count(bounds) {
         return None;
@@ -174,6 +177,10 @@ fn resource_row_bounds(bounds: FilesCanvasRect, index: usize) -> Option<FilesCan
         (bounds.width - 6).max(0),
         ROW_HEIGHT,
     ))
+}
+
+fn resource_rows_are_drawn(bounds: FilesCanvasRect) -> bool {
+    bounds.width > 12 && bounds.height > 1
 }
 
 fn draw_pane(canvas: &mut impl FilesCanvas, bounds: FilesCanvasRect, title: &str) {
@@ -225,7 +232,7 @@ fn draw_resources(
     layout: &FilesLayout,
     empty_message: &str,
 ) {
-    if bounds.width <= 12 || bounds.height <= 1 {
+    if !resource_rows_are_drawn(bounds) {
         return;
     }
     let rows_top = bounds.y + PANE_TITLE_HEIGHT;
@@ -415,31 +422,78 @@ fn draw_inspector_text(
     true
 }
 
-fn breadcrumb_text(layout: &FilesLayout, locale: Locale) -> String {
-    if layout.breadcrumbs.is_empty() {
-        return localized(locale, "files.title").to_owned();
+pub(crate) fn breadcrumb_text(layout: &FilesLayout, locale: Locale, max_width: i32) -> String {
+    let value = if layout.breadcrumbs.is_empty() {
+        localized(locale, "files.title").to_owned()
+    } else {
+        let labels = layout
+            .breadcrumbs
+            .iter()
+            .map(|item| {
+                if item.location.is_root() {
+                    localized(locale, "files.sidebar.home")
+                } else {
+                    item.label.as_str()
+                }
+            })
+            .collect::<Vec<_>>();
+        if labels.len() <= 3 {
+            labels.join(" - ")
+        } else {
+            [
+                labels[0],
+                "…",
+                labels[labels.len() - 2],
+                labels[labels.len() - 1],
+            ]
+            .join(" - ")
+        }
+    };
+    fit_caption_tail(&value, max_width)
+}
+
+const ELLIPSIS: char = '…';
+
+fn fit_caption_tail(value: &str, max_width: i32) -> String {
+    if caption_width(value) <= max_width {
+        return value.to_owned();
     }
-    let labels = layout
-        .breadcrumbs
-        .iter()
-        .map(|item| {
-            if item.location.is_root() {
-                localized(locale, "files.sidebar.home")
-            } else {
-                item.label.as_str()
-            }
-        })
-        .collect::<Vec<_>>();
-    if labels.len() <= 3 {
-        return labels.join(" - ");
+    let ellipsis_width = caption_advance(ELLIPSIS);
+    if max_width < ellipsis_width {
+        return String::new();
     }
-    [
-        labels[0],
-        "…",
-        labels[labels.len() - 2],
-        labels[labels.len() - 1],
-    ]
-    .join(" - ")
+
+    let mut used = ellipsis_width;
+    let mut start = value.len();
+    for (index, character) in value.char_indices().rev() {
+        let advance = caption_advance(character);
+        if used.saturating_add(advance) > max_width {
+            break;
+        }
+        used += advance;
+        start = index;
+    }
+
+    let mut fitted = String::with_capacity(1 + value.len() - start);
+    fitted.push(ELLIPSIS);
+    fitted.push_str(&value[start..]);
+    fitted
+}
+
+fn caption_width(value: &str) -> i32 {
+    value.chars().map(caption_advance).sum()
+}
+
+fn caption_advance(character: char) -> i32 {
+    // These advances match the Files Caption glyph table closely enough to
+    // keep the tail visible in the actual RGBA8 painter. Unknown non-ASCII
+    // glyphs fall back to a narrower glyph, so charging them the Japanese
+    // advance is conservative.
+    if character.is_ascii() {
+        7
+    } else {
+        10
+    }
 }
 
 fn inspector_location(entry: &FileEntry, locale: Locale) -> String {

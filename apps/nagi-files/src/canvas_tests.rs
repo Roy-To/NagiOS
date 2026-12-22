@@ -336,6 +336,76 @@ fn deep_breadcrumbs_keep_the_current_folder_at_the_end() {
     }
 }
 
+fn caption_width_without_renderer(value: &str) -> i32 {
+    value
+        .chars()
+        .map(|character| if character.is_ascii() { 7 } else { 10 })
+        .sum()
+}
+
+#[test]
+fn long_breadcrumbs_fit_the_drawn_width_while_keeping_the_current_name() {
+    for (locale, location, current) in [
+        (
+            Locale::EnUs,
+            "archive/2031/planning/reports/quarterly-operations-review/final-report.txt",
+            "final-report.txt",
+        ),
+        (
+            Locale::JaJp,
+            "資料/2031/計画/報告/四半期運営レビューと将来計画/最終報告書",
+            "最終報告書",
+        ),
+    ] {
+        let state = FilesViewState::new(Location::parse(location).unwrap());
+        let canvas = draw(&state, FilesCanvasRect::new(0, 0, 320, 200), locale);
+        let (breadcrumb, value) = canvas
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                DrawCommand::Text(bounds, value, _, _) if bounds.y == 2 => Some((*bounds, value)),
+                _ => None,
+            })
+            .expect("breadcrumb is drawn");
+
+        assert!(value.ends_with(current), "{value}");
+        assert!(caption_width_without_renderer(value) <= breadcrumb.width);
+    }
+}
+
+#[test]
+fn hidden_resource_rows_do_not_accept_pointer_hits_at_the_pane_cutoff() {
+    let id = ResourceId(44);
+    let mut state = FilesViewState::new(Location::root());
+    state.entries.push(text_file(44, "report.txt"));
+    state.select(id, false).unwrap();
+    let layout = state.layout();
+
+    for width in [44, 47] {
+        let bounds = FilesCanvasRect::new(0, 0, width, 200);
+        let canvas = draw(&state, bounds, Locale::EnUs);
+        assert!(!canvas.commands.iter().any(|command| matches!(
+            command,
+            DrawCommand::Text(_, value, _, _) if value.contains("report.txt")
+        )));
+        let resources = pane_bounds(bounds)[1];
+        assert_eq!(
+            hit_test_resource(
+                bounds,
+                &layout,
+                resources.x + 3,
+                resources.y + PANE_TITLE_HEIGHT,
+            ),
+            None
+        );
+    }
+
+    let bounds = FilesCanvasRect::new(0, 0, 48, 200);
+    let canvas = draw(&state, bounds, Locale::EnUs);
+    let row = row_bounds(&canvas, "F: report.txt").expect("the row is visible at width 48");
+    assert_eq!(hit_test_resource(bounds, &layout, row.x, row.y), Some(id));
+}
+
 #[test]
 fn long_inspector_locations_keep_the_deepest_segments_visible() {
     let mut state = FilesViewState::new(Location::root());
