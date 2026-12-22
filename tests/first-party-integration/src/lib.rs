@@ -59,6 +59,7 @@ pub const WAYBACK_SEARCH_CAPABILITY: &str = "wayback.search";
 pub const WAYBACK_READ_CAPABILITY: &str = "wayback.read";
 
 const HOST_OBJECT_PREFIX: u64 = 0xf000_0000_0000_0000;
+const HOST_SEARCH_RESULT_LIMIT: usize = 100;
 const PREVIEW_USER: Actor = Actor::new(ActorId(1), ActorKind::User);
 
 /// A single host-preview allocator is shared by Notes and Files so their
@@ -672,7 +673,7 @@ impl SearchProvider for NotesSearchAdapter {
         }
         let hits = self
             .provider
-            .search(&query.raw_query)
+            .search(&query.normalized_query)
             .map_err(|_| ProviderError::Failed)?;
         let mut results = Vec::new();
         for hit in hits {
@@ -768,7 +769,12 @@ where
             .map_err(|_| ProviderError::Unavailable)?;
         let records = self
             .provider
-            .search(&mut *service, &self.start, &query.raw_query, 64)
+            .search(
+                &mut *service,
+                &self.start,
+                &query.normalized_query,
+                HOST_SEARCH_RESULT_LIMIT,
+            )
             .map_err(|error| match error.kind {
                 nagi_files::FilesErrorKind::PermissionDenied
                 | nagi_files::FilesErrorKind::PermissionRequired
@@ -1063,7 +1069,10 @@ impl IntegratedHost {
         let home = HomeController::new(
             registry,
             Arc::new(EmptyHomeSource),
-            Arc::new(SearchCoordinator::new(Duration::from_millis(500), 100)),
+            Arc::new(SearchCoordinator::new(
+                Duration::from_millis(500),
+                HOST_SEARCH_RESULT_LIMIT,
+            )),
             providers,
             false,
         );

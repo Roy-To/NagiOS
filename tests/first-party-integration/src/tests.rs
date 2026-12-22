@@ -14,7 +14,9 @@ use nagi_history::wayback::{
 };
 use nagi_history::{ActivityContext, AppSessionId, NodeId, SurfaceId};
 use nagi_home_search::actions::ActionAvailability;
-use nagi_home_search::search::{SearchContext, SearchProvider, SearchQuery, SearchRequestId};
+use nagi_home_search::search::{
+    SearchContext, SearchIdentity, SearchProvider, SearchQuery, SearchRequestId, SearchResponse,
+};
 use nagi_home_search::{Locale, TypedAction};
 use nagi_model::ObjectId;
 use nagi_notes::{
@@ -39,6 +41,186 @@ fn create_note(host: &IntegratedHost, title: &str, text: &str) -> nagi_notes::No
         ))
         .expect("append searchable paragraph");
     session.flush().expect("persist note revision")
+}
+
+fn has_provider_identity(
+    response: &SearchResponse,
+    provider: &str,
+    identity: &SearchIdentity,
+) -> bool {
+    response
+        .results
+        .iter()
+        .any(|result| result.provider_id.as_str() == provider && &result.identity == identity)
+}
+
+#[test]
+fn notes_search_uses_the_query_canonical_form_before_provider_filtering() {
+    let host = IntegratedHost::new().unwrap();
+    let note = create_note(&host, "Quarterly plan", "canonical query fixture");
+
+    let response = host
+        .search("ＱＵＡＲＴＥＲＬＹ　ＰＬＡＮ", Locale::EnUs)
+        .unwrap();
+
+    assert!(has_provider_identity(
+        &response,
+        "notes",
+        &SearchIdentity::Object(note.id)
+    ));
+}
+
+#[test]
+fn files_search_uses_the_query_canonical_form_before_provider_filtering() {
+    let host = IntegratedHost::new().unwrap();
+    let resource_id = {
+        let mut files = host.files.lock().unwrap();
+        insert_preview_file(
+            files.provider_mut(),
+            "Quarterly report.txt",
+            b"canonical query fixture",
+        )
+        .unwrap()
+    };
+    let object_id = host.files_objects.resolve(resource_id).unwrap();
+
+    let response = host
+        .search("ＱＵＡＲＴＥＲＬＹ　ＲＥＰＯＲＴ", Locale::EnUs)
+        .unwrap();
+
+    assert!(has_provider_identity(
+        &response,
+        "files",
+        &SearchIdentity::Object(object_id)
+    ));
+}
+
+#[test]
+fn files_search_returns_every_candidate_before_the_shared_result_limit() {
+    let host = IntegratedHost::new().unwrap();
+    let mut expected = Vec::new();
+    {
+        let mut files = host.files.lock().unwrap();
+        for index in 0..65 {
+            let resource_id = insert_preview_file(
+                files.provider_mut(),
+                &format!("batch-{index:02}.txt"),
+                b"bounded shared result fixture",
+            )
+            .unwrap();
+            expected.push(host.files_objects.resolve(resource_id).unwrap().0);
+        }
+    }
+    expected.sort_unstable();
+
+    let response = host.search("batch-", Locale::EnUs).unwrap();
+    let mut found = response
+        .results
+        .iter()
+        .filter(|result| result.provider_id.as_str() == "files")
+        .filter_map(|result| match &result.identity {
+            SearchIdentity::Object(object_id) => Some(object_id.0),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    found.sort_unstable();
+
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn notes_update_and_delete_replace_search_candidates() {
+    let host = IntegratedHost::new().unwrap();
+    let note = create_note(&host, "Editable note", "oldneedle content");
+    let identity = SearchIdentity::Object(note.id);
+    assert!(has_provider_identity(
+        &host.search("oldneedle", Locale::EnUs).unwrap(),
+        "notes",
+        &identity
+    ));
+
+    let block_id = note.blocks[0].id;
+    let session = host.notes.open_note(note.id).unwrap();
+    session
+        .update_block(
+            block_id,
+            BlockKind::Paragraph("new-needle content".to_owned()),
+        )
+        .unwrap();
+    session.flush().unwrap();
+
+    assert!(!has_provider_identity(
+        &host.search("oldneedle", Locale::EnUs).unwrap(),
+        "notes",
+        &identity
+    ));
+    assert!(has_provider_identity(
+        &host.search("new-needle", Locale::EnUs).unwrap(),
+        "notes",
+        &identity
+    ));
+
+    host.notes.delete_note(note.id).unwrap();
+    assert!(!has_provider_identity(
+        &host.search("new-needle", Locale::EnUs).unwrap(),
+        "notes",
+        &identity
+    ));
+}
+
+#[test]
+fn files_rename_trash_and_restore_replace_search_candidates() {
+    let host = IntegratedHost::new().unwrap();
+    let original = Location::parse("Editable report.txt").unwrap();
+    let resource_id = {
+        let mut files = host.files.lock().unwrap();
+        insert_preview_file(files.provider_mut(), original.as_str(), b"file content").unwrap()
+    };
+    let object_id = host.files_objects.resolve(resource_id).unwrap();
+    let identity = SearchIdentity::Object(object_id);
+
+    let renamed = {
+        let mut files = host.files.lock().unwrap();
+        let entry = files.metadata(&original).unwrap();
+        files
+            .rename(
+                &entry,
+                &FileName::parse("Renamed report.txt").unwrap(),
+                FilesActor::User,
+            )
+            .unwrap()
+            .0
+    };
+    assert!(!has_provider_identity(
+        &host.search("Editable", Locale::EnUs).unwrap(),
+        "files",
+        &identity
+    ));
+    assert!(has_provider_identity(
+        &host.search("Renamed", Locale::EnUs).unwrap(),
+        "files",
+        &identity
+    ));
+
+    let trashed = {
+        let mut files = host.files.lock().unwrap();
+        files.trash(&renamed, FilesActor::User).unwrap().0
+    };
+    assert!(!has_provider_identity(
+        &host.search("Renamed", Locale::EnUs).unwrap(),
+        "files",
+        &identity
+    ));
+
+    {
+        let mut files = host.files.lock().unwrap();
+        files.restore(trashed.id, FilesActor::User).unwrap();
+    }
+    assert!(has_provider_identity(
+        &host.search("Renamed", Locale::EnUs).unwrap(),
+        "files",
+        &identity
+    ));
 }
 
 #[test]
