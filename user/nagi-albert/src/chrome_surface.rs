@@ -1,7 +1,10 @@
 //! Bounded guest-side Albert chrome renderer for Servo RGBA frames.
 
+use crate::permission_prompt::{
+    PermissionPromptAction, PermissionPromptView, PromptLayout, MAX_PROMPT_ORIGIN_BYTES,
+    PROMPT_ACTIONS,
+};
 use crate::ui::BrowserChromeView;
-use crate::{permission_prompt::PermissionPromptView, permission_prompt::PromptLayout};
 
 const TOOLBAR_HEIGHT: u32 = 48;
 /// Status strip (load status dot and page title) below the toolbar.
@@ -91,6 +94,17 @@ pub(crate) fn tab_strip_layout(view: &BrowserChromeView, width: u32) -> TabStrip
     }
 }
 
+/// Narrower tabs have no room for a close button beside their title.
+const MIN_CLOSABLE_TAB_WIDTH: u32 = 56;
+const CLOSE_BUTTON_WIDTH: u32 = 14;
+
+/// Left edge of the close button of the active tab, if it has one. Only the
+/// active tab can be closed, so a press meant to select never closes a tab.
+pub(crate) fn tab_close_x(layout: &TabStripLayout, slot: u32) -> Option<u32> {
+    (layout.tab_width >= MIN_CLOSABLE_TAB_WIDTH)
+        .then(|| 4 + slot * (layout.tab_width + 3) + layout.tab_width - CLOSE_BUTTON_WIDTH)
+}
+
 /// Draw browser chrome into a copy of a Servo RGBA frame using guest memory only.
 pub fn render_chrome(
     frame: &mut [u8],
@@ -177,7 +191,29 @@ pub fn render_chrome(
             },
             BORDER,
         );
-        draw_text(
+        if tab.loading {
+            fill(
+                frame,
+                width,
+                height,
+                stride,
+                Rect {
+                    x: x + 1,
+                    y: 16,
+                    width: layout.tab_width.saturating_sub(2),
+                    height: 2,
+                },
+                ACCENT,
+            );
+        }
+        let mut title_room = layout.tab_width.saturating_sub(12);
+        if let Some(close) = tab_close_x(&layout, slot as u32).filter(|_| tab.active) {
+            title_room = close.saturating_sub(x + 6 + 2);
+            let (left, right) = (close + 4, close + 10);
+            draw_line(frame, width, height, stride, left, 7, right, 13, ICON);
+            draw_line(frame, width, height, stride, right, 7, left, 13, ICON);
+        }
+        draw_title(
             frame,
             width,
             height,
@@ -185,8 +221,7 @@ pub fn render_chrome(
             x + 6,
             7,
             &tab.title,
-            ICON,
-            layout.tab_width.saturating_sub(12),
+            title_room,
         );
     }
     if layout.hidden_count > 0 {
@@ -286,26 +321,30 @@ pub fn render_chrome(
         },
         TAB_BG,
     );
-    let status_color = match view.page_status.as_str() {
-        "browser.status.loading" => ACCENT,
-        "browser.status.complete" => [60, 158, 117],
-        "browser.status.failed" => INVALID,
-        _ => ICON,
+    // The states differ in shape as well as color: a frame while loading, a
+    // cross after a failure, and a filled square otherwise.
+    let mark = Rect {
+        x: 8,
+        y: TOOLBAR_HEIGHT + 4,
+        width: 6,
+        height: 6,
     };
-    fill(
-        frame,
-        width,
-        height,
-        stride,
-        Rect {
-            x: 8,
-            y: TOOLBAR_HEIGHT + 4,
-            width: 6,
-            height: 6,
-        },
-        status_color,
-    );
-    draw_text(
+    match view.page_status.as_str() {
+        "browser.status.loading" => stroke(frame, width, height, stride, mark, ACCENT),
+        "browser.status.failed" => {
+            let (left, top) = (mark.x, mark.y);
+            let (right, bottom) = (left + 5, top + 5);
+            draw_line(
+                frame, width, height, stride, left, top, right, bottom, INVALID,
+            );
+            draw_line(
+                frame, width, height, stride, right, top, left, bottom, INVALID,
+            );
+        }
+        "browser.status.complete" => fill(frame, width, height, stride, mark, [60, 158, 117]),
+        _ => fill(frame, width, height, stride, mark, ICON),
+    }
+    draw_title(
         frame,
         width,
         height,
@@ -313,7 +352,6 @@ pub fn render_chrome(
         20,
         TOOLBAR_HEIGHT + 4,
         &view.page_title,
-        ICON,
         width.saturating_sub(26),
     );
     Ok(())
@@ -332,9 +370,7 @@ pub fn render_permission_prompt(
         return Err(ChromeRenderError::InvalidDimensions);
     };
     validate_frame(frame, width, height, stride)?;
-    if text_pixel_width(prompt.origin) > layout.card.2.saturating_sub(70) {
-        return Err(ChromeRenderError::TextTooWide);
-    }
+    let copy = PromptCopy::new(&layout, prompt).ok_or(ChromeRenderError::TextTooWide)?;
     fill(
         frame,
         width,
@@ -374,52 +410,56 @@ pub fn render_permission_prompt(
         height,
         stride,
         card_x + 8,
-        card_y + 34,
+        card_y + PROMPT_ORIGIN_Y,
         prompt.labels.origin,
         BORDER,
         48,
     );
-    draw_text(
-        frame,
-        width,
-        height,
-        stride,
-        card_x + 62,
-        card_y + 34,
-        prompt.origin,
-        PROMPT_TEXT,
-        card_width.saturating_sub(70),
-    );
+    for (row, line) in copy.origin.iter().enumerate() {
+        draw_text(
+            frame,
+            width,
+            height,
+            stride,
+            card_x + 62,
+            card_y + PROMPT_ORIGIN_Y + row as u32 * PROMPT_LINE_PITCH,
+            line,
+            PROMPT_TEXT,
+            card_width.saturating_sub(70),
+        );
+    }
     draw_text(
         frame,
         width,
         height,
         stride,
         card_x + 8,
-        card_y + 57,
+        card_y + copy.feature_y,
         prompt.labels.feature,
         BORDER,
         72,
     );
-    draw_text(
-        frame,
-        width,
-        height,
-        stride,
-        card_x + 86,
-        card_y + 57,
-        prompt.feature,
-        PROMPT_TEXT,
-        card_width.saturating_sub(94),
-    );
+    for (row, line) in copy.feature.iter().enumerate() {
+        draw_text(
+            frame,
+            width,
+            height,
+            stride,
+            card_x + 86,
+            card_y + copy.feature_y + row as u32 * PROMPT_LINE_PITCH,
+            line,
+            PROMPT_TEXT,
+            card_width.saturating_sub(94),
+        );
+    }
 
     let button_y = layout.buttons_y;
-    let buttons = [
-        (prompt.labels.cancel, PROMPT_CANCEL),
-        (prompt.labels.deny, PROMPT_DENY),
-        (prompt.labels.allow, PROMPT_ALLOW),
-    ];
-    for (slot, (label, color)) in buttons.into_iter().enumerate() {
+    let buttons = PROMPT_ACTIONS.map(|action| match action {
+        PermissionPromptAction::Cancel => (action, prompt.labels.cancel, PROMPT_CANCEL),
+        PermissionPromptAction::Deny => (action, prompt.labels.deny, PROMPT_DENY),
+        PermissionPromptAction::Allow => (action, prompt.labels.allow, PROMPT_ALLOW),
+    });
+    for (slot, (action, label, color)) in buttons.into_iter().enumerate() {
         let x = layout.buttons_x + slot as u32 * (layout.button_width + layout.button_gap);
         let button = Rect {
             x,
@@ -428,6 +468,15 @@ pub fn render_permission_prompt(
             height: layout.buttons_bottom - button_y,
         };
         fill(frame, width, height, stride, button, color);
+        if action == prompt.focused {
+            let ring = Rect {
+                x: button.x - 2,
+                y: button.y - 2,
+                width: button.width + 4,
+                height: button.height + 4,
+            };
+            stroke(frame, width, height, stride, ring, PROMPT_TEXT);
+        }
         let label_width = text_pixel_width(label);
         let text_x = x + layout.button_width.saturating_sub(label_width) / 2;
         draw_text(
@@ -443,6 +492,65 @@ pub fn render_permission_prompt(
         );
     }
     Ok(())
+}
+
+const PROMPT_ORIGIN_Y: u32 = 34;
+const PROMPT_FEATURE_Y: u32 = 57;
+const PROMPT_LINE_PITCH: u32 = 10;
+
+/// The site and feature names, broken into the rows the card has room for.
+struct PromptCopy<'a> {
+    origin: Vec<&'a str>,
+    feature: Vec<&'a str>,
+    feature_y: u32,
+}
+
+impl<'a> PromptCopy<'a> {
+    /// `None` when either name cannot be shown in full: a decision must never
+    /// rest on part of a site name or of what the site asks for.
+    fn new(layout: &PromptLayout, prompt: &PermissionPromptView<'a>) -> Option<Self> {
+        if prompt.origin.len() > MAX_PROMPT_ORIGIN_BYTES {
+            return None;
+        }
+        let (_, card_y, card_width, _) = layout.card;
+        let origin = wrap_text(prompt.origin, card_width.saturating_sub(70));
+        let feature = wrap_text(prompt.feature, card_width.saturating_sub(94));
+        let feature_y =
+            PROMPT_FEATURE_Y.max(PROMPT_ORIGIN_Y + origin.len() as u32 * PROMPT_LINE_PITCH + 3);
+        let bottom = feature_y + feature.len() as u32 * PROMPT_LINE_PITCH;
+        // Rows end in three empty pixels, which keeps the focus ring clear.
+        (card_y + bottom <= layout.buttons_y).then_some(Self {
+            origin,
+            feature,
+            feature_y,
+        })
+    }
+}
+
+/// Break `text` into rows of at most `room` pixels, at a space where a row has
+/// one. Only the spaces at a break are left out.
+fn wrap_text(text: &str, room: u32) -> Vec<&str> {
+    let mut rows = Vec::new();
+    let mut rest = text;
+    while text_pixel_width(rest) > room {
+        let mut used = 0;
+        let fits = rest
+            .char_indices()
+            .find(|(_, character)| {
+                used += glyph_metrics(*character).2;
+                used > room
+            })
+            .map_or(rest.len(), |(index, _)| index)
+            .max(rest.chars().next().map_or(0, char::len_utf8));
+        let end = match rest[..fits].rfind(' ') {
+            Some(space) if space > 0 && !rest[fits..].starts_with(' ') => space,
+            _ => fits,
+        };
+        rows.push(rest[..end].trim_end_matches(' '));
+        rest = rest[end..].trim_start_matches(' ');
+    }
+    rows.push(rest);
+    rows
 }
 
 /// Content of Albert's trusted file picker.
@@ -866,6 +974,43 @@ fn draw_text(
     }
 }
 
+/// Draw a page title, ending it in an ellipsis when it does not fit.
+#[allow(clippy::too_many_arguments)] // Same explicit frame bounds as `draw_text`.
+fn draw_title(
+    frame: &mut [u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    x: u32,
+    y: u32,
+    title: &str,
+    room: u32,
+) {
+    let ellipsis = glyph_metrics('…').1;
+    let mut cursor = 0;
+    // Where to cut, should a later character turn out not to fit.
+    let mut cut = (0, 0);
+    let mut end = title.len();
+    for (index, character) in title.char_indices() {
+        if cursor + ellipsis <= room {
+            cut = (index, cursor);
+        }
+        let (_, glyph_width, cell_width) = glyph_metrics(character);
+        if cursor + glyph_width > room {
+            end = cut.0;
+            break;
+        }
+        cursor += cell_width;
+    }
+    let shown = &title[..end];
+    draw_text(frame, width, height, stride, x, y, shown, ICON, room);
+    if end < title.len() {
+        let left = x + cut.1;
+        let room = room.saturating_sub(cut.1);
+        draw_text(frame, width, height, stride, left, y, "…", ICON, room);
+    }
+}
+
 fn glyph_metrics(character: char) -> ([u8; 7], u32, u32) {
     if let Some(bitmap) = japanese_glyph(character) {
         (bitmap, 7, 8)
@@ -1088,6 +1233,7 @@ fn ascii_glyph(character: char) -> [u8; 7] {
         '*' => [0x00, 0x04, 0x15, 0x0e, 0x15, 0x04, 0x00],
         '$' => [0x04, 0x0f, 0x14, 0x0e, 0x05, 0x1e, 0x04],
         ' ' => [0; 7],
+        '…' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15],
         _ => MISSING_GLYPH,
     }
 }
@@ -1162,9 +1308,15 @@ fn japanese_glyph(character: char) -> Option<[u8; 7]> {
 }
 
 #[cfg(test)]
+mod permission_prompt_tests;
+
+#[cfg(test)]
 mod address_row_tests;
 #[cfg(test)]
 mod file_picker_tests;
+
+#[cfg(test)]
+mod tab_status_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1367,6 +1519,7 @@ mod tests {
             labels: crate::permission_prompt::PermissionPromptLabels::for_locale(
                 nagi_localization::Locale::EnUs,
             ),
+            focused: PermissionPromptAction::Cancel,
         };
         render_permission_prompt(&mut frame, 320, 200, width * 4, &prompt).unwrap();
         let layout = PromptLayout::new(320, 200).unwrap();
@@ -1393,6 +1546,7 @@ mod tests {
                 crate::permissions::PermissionKind::Camera,
             ),
             labels: PermissionPromptLabels::for_locale(nagi_localization::Locale::JaJp),
+            focused: PermissionPromptAction::Cancel,
         };
         assert_eq!(
             render_permission_prompt(&mut frame, 320, 200, 320 * 4, &prompt),
@@ -1408,6 +1562,7 @@ mod tests {
             labels: crate::permission_prompt::PermissionPromptLabels::for_locale(
                 nagi_localization::Locale::EnUs,
             ),
+            focused: PermissionPromptAction::Cancel,
         };
         assert_eq!(
             render_permission_prompt(&mut [0; 8], 320, 200, 1280, &prompt),
@@ -1422,13 +1577,14 @@ mod tests {
     #[test]
     fn permission_prompt_refuses_to_truncate_the_requesting_origin() {
         let mut frame = vec![0; 320 * 200 * 4];
-        let origin = format!("https://{}.example", "long-subdomain-".repeat(5));
+        let origin = format!("https://{}.example", "long-subdomain-".repeat(13));
         let prompt = PermissionPromptView {
             origin: &origin,
             feature: "Camera",
             labels: crate::permission_prompt::PermissionPromptLabels::for_locale(
                 nagi_localization::Locale::EnUs,
             ),
+            focused: PermissionPromptAction::Cancel,
         };
         assert_eq!(
             render_permission_prompt(&mut frame, 320, 200, 320 * 4, &prompt),

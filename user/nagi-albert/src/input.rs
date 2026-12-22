@@ -29,8 +29,14 @@ pub fn chrome_action_at(
             .enumerate()
             .find_map(|(slot, tab)| {
                 let left = 4 + slot as u32 * (layout.tab_width + 3);
-                (x >= left && x < left.saturating_add(layout.tab_width))
-                    .then_some(BrowserChromeAction::SelectTab(tab.id))
+                let close = crate::chrome_surface::tab_close_x(&layout, slot as u32);
+                (x >= left && x < left.saturating_add(layout.tab_width)).then_some(
+                    if tab.active && close.is_some_and(|close| x >= close) {
+                        BrowserChromeAction::CloseTab(tab.id)
+                    } else {
+                        BrowserChromeAction::SelectTab(tab.id)
+                    },
+                )
             });
     }
 
