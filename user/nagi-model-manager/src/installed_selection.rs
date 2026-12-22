@@ -1081,6 +1081,7 @@ mod tests {
         inner: FakeModelBackend,
         active_invocations: Cell<u32>,
         fail_load: Rc<Cell<bool>>,
+        fail_inference: Rc<Cell<bool>>,
         fail_unload: Rc<Cell<bool>>,
         peak: u32,
         live: Rc<Cell<u32>>,
@@ -1122,6 +1123,9 @@ mod tests {
             r: &ModelRequest<'_>,
             c: &dyn CancellationToken,
         ) -> Result<BackendResponse, RuntimeError> {
+            if self.fail_inference.replace(false) {
+                return Err(RuntimeError::InferenceFailed);
+            }
             self.inner.infer(&mut s.inner, r, c)
         }
         fn infer_stream(
@@ -1169,6 +1173,7 @@ mod tests {
             inner: FakeModelBackend::for_manifest(&a),
             active_invocations: Cell::new(0),
             fail_load: Rc::new(Cell::new(false)),
+            fail_inference: Rc::new(Cell::new(false)),
             fail_unload: Rc::new(Cell::new(false)),
             peak: 0,
             live: Rc::new(Cell::new(0)),
@@ -1828,10 +1833,30 @@ mod tests {
             (service, state, cap, id)
         }
         fn setup_with_models(models: Models) -> (Service, Rc<State>) {
+            setup_with_limits_and_backend(
+                models,
+                |_| {},
+                ModelServiceLimits {
+                    max_input_bytes: 256,
+                    max_output_bytes: 256,
+                    max_output_tokens: 16,
+                    max_request_millis: 1000,
+                },
+            )
+            .unwrap()
+        }
+        fn setup_with_limits_and_backend(
+            models: Models,
+            configure: impl FnOnce(&mut FakeModelBackend),
+            limits: ModelServiceLimits,
+        ) -> Result<(Service, Rc<State>), InstalledSelectionError> {
+            let mut inner = FakeModelBackend::for_manifest(&models.manifests[0]);
+            configure(&mut inner);
             let backend = Backend {
-                inner: FakeModelBackend::for_manifest(&models.manifests[0]),
+                inner,
                 active_invocations: Cell::new(0),
                 fail_load: Rc::new(Cell::new(false)),
+                fail_inference: Rc::new(Cell::new(false)),
                 fail_unload: Rc::new(Cell::new(false)),
                 peak: 0,
                 live: Rc::new(Cell::new(0)),
@@ -1869,15 +1894,9 @@ mod tests {
                     state: state.clone(),
                     now: Cell::new(0),
                 },
-                ModelServiceLimits {
-                    max_input_bytes: 256,
-                    max_output_bytes: 256,
-                    max_output_tokens: 16,
-                    max_request_millis: 1000,
-                },
-            )
-            .unwrap();
-            (service, state)
+                limits,
+            )?;
+            Ok((service, state))
         }
         fn selected(service: &mut Service, cap: &CapabilityId, id: &ModelId) {
             service
@@ -2434,6 +2453,157 @@ mod tests {
             );
             assert_eq!(service.backend().inner.infer_count, 1);
             assert_eq!(service.backend().live.get(), 0);
+        }
+        #[test]
+        fn zero_admission_limits_are_rejected_before_a_service_can_load_a_model() {
+            let valid = ModelServiceLimits {
+                max_input_bytes: 256,
+                max_output_bytes: 256,
+                max_output_tokens: 16,
+                max_request_millis: 1000,
+            };
+            for (name, limits) in [
+                (
+                    "input bytes",
+                    ModelServiceLimits {
+                        max_input_bytes: 0,
+                        ..valid
+                    },
+                ),
+                (
+                    "output bytes",
+                    ModelServiceLimits {
+                        max_output_bytes: 0,
+                        ..valid
+                    },
+                ),
+                (
+                    "output tokens",
+                    ModelServiceLimits {
+                        max_output_tokens: 0,
+                        ..valid
+                    },
+                ),
+                (
+                    "request milliseconds",
+                    ModelServiceLimits {
+                        max_request_millis: 0,
+                        ..valid
+                    },
+                ),
+            ] {
+                let (_unused, models, _authority, _capability) = fixture();
+                assert_eq!(
+                    setup_with_limits_and_backend(models, |_| {}, limits).err(),
+                    Some(InstalledSelectionError::AdmissionRejected),
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
+        fn pre_cancelled_request_unloads_without_inference_and_requires_explicit_reselection() {
+            let (mut service, _state, cap, id) = setup();
+            selected(&mut service, &cap, &id);
+
+            assert_eq!(
+                service.generate(1, &1, &generation(&cap, 1), &Cell::new(true)),
+                Err(InstalledSelectionError::Owner(ReceiptError::Cancelled))
+            );
+            assert_eq!(service.backend().inner.infer_count, 0);
+            assert_eq!(service.backend().inner.unload_count, 1);
+            assert_eq!(service.backend().live.get(), 0);
+            assert!(service.model_id().is_none());
+            assert!(!service.is_quarantined());
+
+            // Cancellation did not consume the request pair or perform an
+            // implicit model reload. The caller must open a fresh session.
+            assert_eq!(
+                service
+                    .generate(1, &1, &generation(&cap, 1), &NeverCancel)
+                    .err(),
+                Some(InstalledSelectionError::Unavailable)
+            );
+            assert_eq!(service.backend().inner.load_count, 1);
+            assert_eq!(service.backend().inner.infer_count, 0);
+
+            selected(&mut service, &cap, &id);
+            let response = service
+                .generate(1, &1, &generation(&cap, 1), &NeverCancel)
+                .unwrap();
+            assert_eq!(response.request_id, 1);
+            assert_eq!(response.model_id, id);
+            assert_eq!(service.backend().inner.load_count, 2);
+            assert_eq!(service.backend().inner.unload_count, 1);
+            assert_eq!(service.backend().inner.infer_count, 1);
+            assert_eq!(service.backend().live.get(), 1);
+        }
+
+        #[test]
+        fn output_byte_limit_discards_and_unloads_a_completed_backend_response() {
+            let (_unused, models, _authority, cap) = fixture();
+            let id = models.manifests[0].model_id.clone();
+            let limits = ModelServiceLimits {
+                max_input_bytes: 256,
+                max_output_bytes: 256,
+                max_output_tokens: 16,
+                max_request_millis: 1000,
+            };
+            let (mut service, _state) = setup_with_limits_and_backend(
+                models,
+                |backend| backend.response_text = Some("x".repeat(257)),
+                limits,
+            )
+            .unwrap();
+            selected(&mut service, &cap, &id);
+
+            assert_eq!(
+                service.generate(1, &1, &generation(&cap, 1), &NeverCancel),
+                Err(InstalledSelectionError::Runtime(
+                    RuntimeError::InvalidBackendResponse
+                ))
+            );
+            assert_eq!(service.backend().inner.infer_count, 1);
+            assert_eq!(service.backend().inner.unload_count, 1);
+            assert_eq!(service.backend().live.get(), 0);
+            assert!(service.model_id().is_none());
+        }
+
+        #[test]
+        fn inference_failure_requires_reselection_and_retry_loads_a_fresh_session() {
+            let (mut service, state, cap, id) = setup();
+            let fail_next_inference = service.backend().fail_inference.clone();
+            fail_next_inference.set(true);
+            selected(&mut service, &cap, &id);
+
+            assert_eq!(
+                service.generate(1, &1, &generation(&cap, 1), &NeverCancel),
+                Err(InstalledSelectionError::Runtime(
+                    RuntimeError::InferenceFailed
+                ))
+            );
+            assert!(service.model_id().is_none());
+            assert_eq!(service.backend().inner.unload_count, 1);
+            assert_eq!(service.backend().live.get(), 0);
+
+            state.epoch.set(2);
+            assert_eq!(
+                service
+                    .generate(2, &1, &generation(&cap, 2), &NeverCancel)
+                    .err(),
+                Some(InstalledSelectionError::Unavailable)
+            );
+            assert_eq!(service.backend().inner.load_count, 1);
+
+            selected(&mut service, &cap, &id);
+            let response = service
+                .generate(2, &1, &generation(&cap, 2), &NeverCancel)
+                .unwrap();
+            assert_eq!(response.request_id, 2);
+            assert_eq!(service.backend().inner.load_count, 2);
+            assert_eq!(service.backend().inner.unload_count, 1);
+            assert_eq!(service.backend().inner.infer_count, 1);
+            assert_eq!(service.backend().live.get(), 1);
         }
     }
 }

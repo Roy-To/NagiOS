@@ -2,8 +2,10 @@
 
 use nagi_localization::{text, Locale};
 
+use crate::input::{is_enter_key, is_escape_key, is_shift_key};
 use crate::permissions::{PermissionKind, UserDecision};
 
+/// Longest site name the prompt shows. Longer names are refused, never cut.
 pub const MAX_PROMPT_ORIGIN_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,6 +25,65 @@ impl PermissionPromptAction {
     }
 }
 
+/// The prompt's buttons from left to right, which is also the Tab order.
+pub(crate) const PROMPT_ACTIONS: [PermissionPromptAction; 3] = [
+    PermissionPromptAction::Cancel,
+    PermissionPromptAction::Deny,
+    PermissionPromptAction::Allow,
+];
+
+const TAB_KEY: u16 = 15;
+const RIGHT_SHIFT_KEY: u16 = 54;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PromptKeyOutcome {
+    Ignored,
+    /// Another button has the focus; the prompt must be drawn again.
+    FocusMoved,
+    Chosen(PermissionPromptAction),
+}
+
+/// Keyboard state of one prompt. Every new request needs a new value, so that
+/// Enter grants nothing unless the user has moved to Allow for that request.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PermissionPromptFocus {
+    slot: usize,
+    /// Left and right Shift; releasing one leaves the other held.
+    shift: [bool; 2],
+}
+
+impl PermissionPromptFocus {
+    pub fn focused(self) -> PermissionPromptAction {
+        PROMPT_ACTIONS[self.slot]
+    }
+
+    /// Handle one evdev key event.
+    pub fn handle_key(&mut self, code: u16, pressed: bool) -> PromptKeyOutcome {
+        if is_shift_key(code) {
+            self.shift[usize::from(code == RIGHT_SHIFT_KEY)] = pressed;
+            return PromptKeyOutcome::Ignored;
+        }
+        if !pressed {
+            return PromptKeyOutcome::Ignored;
+        }
+        if is_escape_key(code) {
+            PromptKeyOutcome::Chosen(PermissionPromptAction::Cancel)
+        } else if is_enter_key(code) {
+            PromptKeyOutcome::Chosen(self.focused())
+        } else if code == TAB_KEY {
+            let step = if self.shift.contains(&true) {
+                PROMPT_ACTIONS.len() - 1
+            } else {
+                1
+            };
+            self.slot = (self.slot + step) % PROMPT_ACTIONS.len();
+            PromptKeyOutcome::FocusMoved
+        } else {
+            PromptKeyOutcome::Ignored
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PermissionPromptLabels {
     pub title: &'static str,
@@ -38,6 +99,7 @@ pub struct PermissionPromptView<'a> {
     pub origin: &'a str,
     pub feature: &'a str,
     pub labels: PermissionPromptLabels,
+    pub focused: PermissionPromptAction,
 }
 
 impl PermissionPromptLabels {
@@ -74,15 +136,6 @@ impl PermissionPromptLabels {
         };
         text(locale, key)
     }
-}
-
-/// Return a bounded display copy; the original origin remains the authority key.
-pub fn bounded_origin(origin: &str) -> String {
-    let mut end = origin.len().min(MAX_PROMPT_ORIGIN_BYTES);
-    while !origin.is_char_boundary(end) {
-        end -= 1;
-    }
-    origin[..end].to_owned()
 }
 
 /// Hit-test the three visible controls. Only a primary-button press should be
@@ -255,12 +308,66 @@ mod tests {
     }
 
     #[test]
-    fn displayed_origin_is_utf8_bounded_without_changing_the_authority_value() {
-        let origin = format!("https://{}.example", "あ".repeat(100));
-        let bounded = bounded_origin(&origin);
-        assert!(bounded.len() <= MAX_PROMPT_ORIGIN_BYTES);
-        assert!(origin.starts_with(&bounded));
-        assert!(bounded.is_char_boundary(bounded.len()));
+    fn a_new_prompt_never_grants_on_enter() {
+        let mut focus = PermissionPromptFocus::default();
+        assert_eq!(
+            focus.handle_key(28, true),
+            PromptKeyOutcome::Chosen(PermissionPromptAction::Cancel)
+        );
+    }
+
+    #[test]
+    fn tab_and_shift_tab_walk_the_buttons_and_enter_chooses_the_focused_one() {
+        use PermissionPromptAction::{Allow, Cancel, Deny};
+        let mut focus = PermissionPromptFocus::default();
+        for expected in [Deny, Allow, Cancel, Deny] {
+            assert_eq!(focus.handle_key(15, true), PromptKeyOutcome::FocusMoved);
+            assert_eq!(focus.handle_key(15, false), PromptKeyOutcome::Ignored);
+            assert_eq!(focus.focused(), expected);
+        }
+        assert_eq!(focus.handle_key(42, true), PromptKeyOutcome::Ignored);
+        for expected in [Cancel, Allow] {
+            assert_eq!(focus.handle_key(15, true), PromptKeyOutcome::FocusMoved);
+            assert_eq!(focus.focused(), expected);
+        }
+        assert_eq!(focus.handle_key(42, false), PromptKeyOutcome::Ignored);
+        assert_eq!(focus.handle_key(28, false), PromptKeyOutcome::Ignored);
+        assert_eq!(focus.handle_key(28, true), PromptKeyOutcome::Chosen(Allow));
+        focus.handle_key(15, true);
+        assert_eq!(focus.focused(), Cancel);
+    }
+
+    #[test]
+    fn releasing_one_shift_key_leaves_the_other_one_held() {
+        for (first, second) in [(42, 54), (54, 42)] {
+            let mut focus = PermissionPromptFocus::default();
+            focus.handle_key(first, true);
+            focus.handle_key(second, true);
+            focus.handle_key(first, false);
+            focus.handle_key(15, true);
+            assert_eq!(focus.focused(), PermissionPromptAction::Allow);
+            focus.handle_key(second, false);
+            focus.handle_key(15, true);
+            assert_eq!(focus.focused(), PermissionPromptAction::Cancel);
+        }
+    }
+
+    #[test]
+    fn escape_cancels_from_any_button_and_other_keys_do_nothing() {
+        let mut focus = PermissionPromptFocus::default();
+        for _ in 0..3 {
+            let before = focus.focused();
+            // Space, A and the right arrow.
+            for code in [57, 30, 106] {
+                assert_eq!(focus.handle_key(code, true), PromptKeyOutcome::Ignored);
+            }
+            assert_eq!(focus.focused(), before);
+            assert_eq!(
+                focus.handle_key(1, true),
+                PromptKeyOutcome::Chosen(PermissionPromptAction::Cancel)
+            );
+            focus.handle_key(15, true);
+        }
     }
 
     #[test]
