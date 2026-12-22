@@ -1,12 +1,13 @@
 ## M16 measured-memory admission Host contract — 2026-12-23
 
 Status: **PARTIAL for 0.2-M16; Host admission contract added.** The shared
-`nagi-memory-admission` contract records a fresh OS memory measurement only as
-available or unavailable, accounts for Resource Manager pending reservations
-and an injected foreground reserve, and releases a reservation when allocation
-commits or is cancelled. `LazyModelService` now has an additive measured-budget
-path that admits equality, refuses one byte less before artifact I/O, preserves
-the existing `ResourceBudget` and `ResourceLimit` meanings for other resources,
+`nagi_model::memory_admission` contract records a fresh OS memory measurement
+only as available or unavailable, accounts for Resource Manager pending
+reservations and an injected foreground reserve, and releases a reservation when
+allocation commits or is cancelled. `LazyModelService` now has an additive
+measured-budget path that admits equality, refuses one byte less before
+artifact I/O, preserves the existing `ResourceBudget` and `ResourceLimit`
+meanings for other resources,
 and distinguishes measured insufficiency from an unavailable measurement. An
 unknown measurement refuses admission without unloading a resident model.
 

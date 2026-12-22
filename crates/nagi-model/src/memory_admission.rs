@@ -1,5 +1,3 @@
-#![no_std]
-
 //! Shared Host contract for measured-memory admission.
 //!
 //! The Resource Manager owns measurement, pending reservations, and the

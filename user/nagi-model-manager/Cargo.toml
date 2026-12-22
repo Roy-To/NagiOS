@@ -10,7 +10,6 @@ private-installed-acceptance-diagnostics = []
 
 [dependencies]
 nagi-model = { path = "../../crates/nagi-model" }
-nagi-memory-admission = { path = "../../crates/nagi-memory-admission" }
 serde = { version = "=1.0.229", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "=1.0.151", default-features = false, features = ["alloc"] }
 sha2 = { version = "=0.10.9", default-features = false }

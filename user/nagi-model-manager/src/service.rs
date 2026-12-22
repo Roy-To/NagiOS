@@ -11,7 +11,7 @@ use crate::{
     ResidentModelRuntime, ResourceBudget, RoleId, RuntimeError, RuntimeResourceReport, StoreError,
     TextChunkSink,
 };
-use nagi_memory_admission::{MeasuredMemory, MeasuredResourceBudget, MemoryAdmissionError};
+use nagi_model::{MeasuredMemory, MeasuredResourceBudget, MemoryAdmissionError};
 
 /// Opens only the configured model-store artifact; no model-selected path is
 /// accepted. Opening and integrity verification happen at the first request.

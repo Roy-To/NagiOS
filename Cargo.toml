@@ -5,7 +5,6 @@ members = [
     "tools/nagi-idl",
     "crates/nagi-abi",
     "crates/nagi-model",
-    "crates/nagi-memory-admission",
     "crates/nagi-account-credential",
     "crates/nagi-i18n",
     "crates/nagi-action-ipc",

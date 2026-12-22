@@ -4,7 +4,7 @@ use crate::testing::{FakeModelBackend, FakeSession, MemoryArtifactReader, NeverC
 use crate::{BackendDescriptor, BackendHealth, BackendResponse, GenerationOptions, TokenUsage};
 use alloc::{format, rc::Rc, vec, vec::Vec};
 use core::cell::Cell;
-use nagi_memory_admission::{MeasuredMemory, MeasuredResourceBudget, MemoryAdmissionError};
+use nagi_model::{MeasuredMemory, MeasuredResourceBudget, MemoryAdmissionError};
 use sha2::{Digest, Sha256};
 
 struct Artifacts {

@@ -710,10 +710,6 @@ name = "nagi-localization"
 version = "0.1.0"
 
 [[package]]
-name = "nagi-memory-admission"
-version = "0.1.0"
-
-[[package]]
 name = "nagi-model"
 version = "0.1.0"
 
@@ -721,7 +717,6 @@ version = "0.1.0"
 name = "nagi-model-manager"
 version = "0.1.0"
 dependencies = [
- "nagi-memory-admission",
  "nagi-model",
  "serde",
  "serde_json",

@@ -1,5 +1,5 @@
 use core::cell::Cell;
-use nagi_memory_admission::{
+use nagi_model::memory_admission::{
     MeasuredMemory, MemoryAdmissionAccount, MemoryAdmissionError, MemoryMeasurement,
 };
 use std::rc::Rc;
