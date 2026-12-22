@@ -217,14 +217,15 @@ impl NotesProductView {
                 self.selected_document = Some(note);
                 self.storage_state = ProductStorageState::Ready;
             }
-            // Without storage or a live session no other note can be read either.
-            Err(crate::StoreError::Unavailable | crate::StoreError::SessionGateRejected) => {
-                self.storage_state = ProductStorageState::Unavailable;
-            }
-            _ => {
+            // Only this note is missing, damaged or at another revision.
+            Ok(_)
+            | Err(crate::StoreError::Corrupt(_) | crate::StoreError::RevisionConflict { .. }) => {
                 self.storage_state = ProductStorageState::Unavailable;
                 self.note_unreadable = true;
             }
+            // Anything else may have ended the connection to the storage, so
+            // the other notes are not offered.
+            Err(_) => self.storage_state = ProductStorageState::Unavailable,
         }
     }
 
