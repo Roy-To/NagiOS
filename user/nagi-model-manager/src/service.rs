@@ -319,6 +319,7 @@ impl<B: ModelBackend, A: ModelArtifactSource, C: ModelServiceClock> LazyModelSer
                 }
             }
             ServiceResources::Measured(resources) => {
+                let resident = self.runtime.model_id().is_some();
                 let other = ResourceBudget {
                     available_ram_bytes: u64::MAX,
                     available_storage_bytes: resources.available_storage_bytes,
@@ -328,12 +329,18 @@ impl<B: ModelBackend, A: ModelArtifactSource, C: ModelServiceClock> LazyModelSer
                 if !resources_fit(manifest, other) {
                     return Err(ModelServiceError::ResourceLimit);
                 }
+                // A resident model does not need its manifest minimum a second
+                // time. Its pages already reduce the fresh measurement; only a
+                // measured zero calls for pressure unload. An unloaded model
+                // still compares the fresh measurement with its load minimum.
                 match resources.memory {
                     MeasuredMemory::Unavailable => Err(ModelServiceError::MemoryAdmission(
                         MemoryAdmissionError::Unavailable,
                     )),
                     MeasuredMemory::Available { available_bytes }
-                        if available_bytes < manifest.resources.minimum_ram_bytes =>
+                        if (resident && available_bytes == 0)
+                            || (!resident
+                                && available_bytes < manifest.resources.minimum_ram_bytes) =>
                     {
                         Err(ModelServiceError::MemoryAdmission(
                             MemoryAdmissionError::Insufficient {

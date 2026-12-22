@@ -9,20 +9,25 @@ measured-budget path that admits equality, refuses one byte less before
 artifact I/O, preserves the existing `ResourceBudget` and `ResourceLimit`
 meanings for other resources,
 and distinguishes measured insufficiency from an unavailable measurement. An
-unknown measurement refuses admission without unloading a resident model.
+unknown measurement refuses admission without unloading a resident model. Once
+a model is resident, positive remaining memory permits reuse without comparing
+it with a second load minimum; a fresh measurement of zero unloads the model as
+pressure, while an unloaded model still requires its full minimum before load.
 
-Six new Resource Manager accounting tests and four new Model Manager service
+Six new Resource Manager accounting tests and five new Model Manager service
 regressions were added before the implementation. The accounting tests check
 the exact boundary, pending reservations, cancellation, commit followed by a
 fresh measurement containing the resident model, no second foreground-use
 deduction, unknown measurement, pressure, and recovery. The service tests check
-before-I/O refusal, resident-model preservation on unknown measurement, safe
-unload and recovery on known pressure, and precedence of known non-memory
-shortage. The first test pass failed because the new contract did not exist;
+before-I/O refusal, reuse after the resident allocation reduces the next
+measurement below another load minimum, resident-model preservation on unknown
+measurement, zero-memory pressure unload and recovery, and precedence of known
+non-memory shortage. The first test pass failed because the new contract did not
+exist;
 the Model Manager regression run then failed on the missing measured-budget API.
 
 The locked nightly `aarch64-apple-darwin` Host run passed 6 admission-account
-tests, 195 `nagi-model-manager` library tests, 3 manifest-schema tests, and 1
+tests, 196 `nagi-model-manager` library tests, 3 manifest-schema tests, and 1
 store API test with all features. All-targets/all-features Clippy with warnings
 denied, formatting, and `git diff --check` passed. Compilation-only checks for
 `aarch64-unknown-none` and `x86_64-unknown-linux-gnu` passed.

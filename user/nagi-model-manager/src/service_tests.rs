@@ -407,6 +407,41 @@ fn measured_memory_admits_the_exact_minimum_and_rejects_one_byte_less_before_io(
 }
 
 #[test]
+fn resident_model_reuses_when_remaining_memory_cannot_fit_a_second_load() {
+    let cap = capability();
+    let mut service = service();
+    let minimum = service.model.manifest().resources.minimum_ram_bytes;
+    let remaining = minimum / 2;
+    service
+        .set_measured_resource_budget(measured_budget(MeasuredMemory::Available {
+            available_bytes: minimum + remaining,
+        }))
+        .unwrap();
+    service.generate(&request(&cap), &NeverCancel).unwrap();
+
+    // Loading consumes the manifest minimum. The next OS measurement therefore
+    // reports only the memory that remains available for other allocations.
+    service
+        .set_measured_resource_budget(measured_budget(MeasuredMemory::Available {
+            available_bytes: remaining,
+        }))
+        .unwrap();
+    service
+        .generate(
+            &ModelRequest {
+                request_id: 2,
+                ..request(&cap)
+            },
+            &NeverCancel,
+        )
+        .unwrap();
+
+    assert_eq!(service.backend().fake.unload_count, 0);
+    assert_eq!(service.backend().fake.load_count, 1);
+    assert_eq!(service.backend().fake.infer_count, 2);
+}
+
+#[test]
 fn an_unknown_memory_measurement_does_not_unload_a_resident_model_or_claim_pressure() {
     let mut service = service();
     let cap = capability();
@@ -461,7 +496,7 @@ fn measured_pressure_unloads_and_recovery_permits_a_new_load() {
 
     service
         .set_measured_resource_budget(measured_budget(MeasuredMemory::Available {
-            available_bytes: 1,
+            available_bytes: 0,
         }))
         .unwrap();
     assert_eq!(service.backend().fake.unload_count, 1);
@@ -477,7 +512,7 @@ fn measured_pressure_unloads_and_recovery_permits_a_new_load() {
         Err(ModelServiceError::MemoryAdmission(
             MemoryAdmissionError::Insufficient {
                 required_bytes: minimum,
-                available_bytes: 1,
+                available_bytes: 0,
             }
         ))
     );
