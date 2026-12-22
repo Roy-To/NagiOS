@@ -535,7 +535,11 @@ impl CalendarProductRuntime {
                             events = store
                                 .list(&calendar_id, 1_000)
                                 .map_err(|_| unavailable_store_error())?;
+                            let shown = detail.clone();
                             refresh_detail(store, &mut detail_event_id, &mut detail)?;
+                            if detail_mode == DetailMode::ConfirmDelete && detail != shown {
+                                detail_mode = DetailMode::Read;
+                            }
                             continue;
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -556,12 +560,25 @@ impl CalendarProductRuntime {
                     events = store
                         .list(&calendar_id, 1_000)
                         .map_err(|_| unavailable_store_error())?;
+                    let shown = detail.clone();
                     refresh_detail(store, &mut detail_event_id, &mut detail)?;
+                    // A key that was meant for an event as it was on the screen
+                    // must not act on its newer content, nor on the agenda once
+                    // the event is gone. The next frame shows what there is now.
+                    let mut screen_changed = shown.is_some() && detail.is_none();
+                    if detail_mode == DetailMode::ConfirmDelete && detail != shown {
+                        detail_mode = DetailMode::Read;
+                        screen_changed = true;
+                    }
                     if detail_event_id.is_none()
                         && editor.as_ref().is_some_and(ProductEditor::is_edit)
                     {
                         editor = None;
                         editor_error = None;
+                        screen_changed = true;
+                    }
+                    if screen_changed {
+                        continue;
                     }
 
                     let SurfaceInputKind::Key {
