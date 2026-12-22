@@ -1,8 +1,8 @@
 //! Layout of the product screen on small surfaces, and the key hints per state.
 
 use super::{
-    color, glyph, rgba, wrap_lines, ColorRole, NotesProductCanvas, NotesProductView,
-    ProductInputOutcome, LIGHT_THEME,
+    color, glyph, rgba, text_advance, wrap_lines, ColorRole, NotesProductCanvas, NotesProductView,
+    ProductInputOutcome, INPUT_KEY_PAGE_DOWN, INPUT_KEY_PAGE_UP, LIGHT_THEME,
 };
 use crate::{
     Block, BlockKind, InMemoryNoteStore, Locale, NoteDocument, NoteStore, NoteSummary, ObjectId,
@@ -15,6 +15,7 @@ use std::sync::Arc;
 const LOCALES: [Locale; 2] = [Locale::EnUs, Locale::JaJp];
 const KEY_A: u16 = 30;
 const KEY_S: u16 = 31;
+const KEY_N: u16 = 49;
 
 fn press(view: &mut NotesProductView, code: u16) -> ProductInputOutcome {
     view.apply_input(SurfaceInputEvent {
@@ -104,6 +105,13 @@ fn corrupt() -> Result<Option<NoteDocument>, StoreError> {
 fn draw(view: &NotesProductView, width: u16, height: u16) -> NotesProductCanvas {
     let mut canvas = NotesProductCanvas::for_assignment(width, height).unwrap();
     canvas.render(view);
+    canvas
+}
+
+/// Draws as the product loop does, so that the next key sees what is on screen.
+fn show(view: &mut NotesProductView, (width, height): (u16, u16)) -> NotesProductCanvas {
+    let mut canvas = NotesProductCanvas::for_assignment(width, height).unwrap();
+    view.draw(&mut canvas);
     canvas
 }
 
@@ -278,6 +286,7 @@ fn every_assigned_size_draws_inside_the_card() {
             NotesProductView::new(locale),
             open(locale, &[]),
             open(locale, &[note(1, Some("body")), note(2, Some("body"))]),
+            open(locale, &[note(1, Some(&"abcdefghij".repeat(200)))]),
             title,
             body,
             open_unreadable(locale, 1, corrupt),
@@ -347,6 +356,7 @@ fn each_state_offers_exactly_the_keys_that_work() {
             ("new", INPUT_KEY_ENTER, text("product.empty_hint")),
             ("title", INPUT_KEY_ENTER, edit[0].clone()),
             ("body", INPUT_KEY_TAB, edit[1].clone()),
+            ("another", KEY_N, text("product.new_note_hint")),
             ("select", INPUT_KEY_DOWN, text("product.selection_hint")),
             ("close", INPUT_KEY_ESCAPE, text("product.close_hint")),
         ]
@@ -361,32 +371,32 @@ fn each_state_offers_exactly_the_keys_that_work() {
             (
                 "empty",
                 Box::new(move || open(locale, &[])),
-                &["new", "close"],
+                &["new", "another", "close"],
             ),
             (
                 "one note",
                 Box::new(move || open(locale, &[note(1, Some("body"))])),
-                &["title", "body", "close"],
+                &["title", "body", "another", "close"],
             ),
             (
                 "two notes",
                 Box::new(move || open(locale, &[note(1, Some("body")), note(2, Some("body"))])),
-                &["title", "body", "select", "close"],
+                &["title", "body", "another", "select", "close"],
             ),
             (
                 "note without a paragraph",
                 Box::new(move || open(locale, &[note(1, None)])),
-                &["title", "close"],
+                &["title", "another", "close"],
             ),
             (
                 "only note unreadable",
                 Box::new(move || open_unreadable(locale, 0, corrupt)),
-                &["close"],
+                &["another", "close"],
             ),
             (
                 "one of two notes unreadable",
                 Box::new(move || open_unreadable(locale, 1, corrupt)),
-                &["select", "close"],
+                &["another", "select", "close"],
             ),
         ];
         for (state, open_state, offered) in states {
@@ -402,7 +412,7 @@ fn each_state_offers_exactly_the_keys_that_work() {
                     let selected = view.selected_index;
                     let outcome = press(&mut view, code);
                     let works = match action {
-                        "new" => view.new_note_draft,
+                        "new" | "another" => view.new_note_draft,
                         "title" => view.title_draft.is_some() && !view.new_note_draft,
                         "body" => view.body_draft.is_some(),
                         "select" => view.selected_index != selected,
@@ -520,5 +530,196 @@ fn a_body_that_goes_on_below_the_screen_is_marked() {
             assert!(find(&whole, last, ColorRole::TextPrimary).is_some());
             assert!(find(&whole, "\u{2026}", ColorRole::TextPrimary).is_none());
         }
+    }
+}
+
+const SIZES: [(u16, u16); 4] = [(640, 480), (320, 200), (240, 200), (320, 164)];
+
+fn numbered_lines() -> String {
+    (10..60)
+        .map(|line| format!("line{line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn paging_reaches_every_line_of_a_long_body_and_comes_back() {
+    let unbroken: String = (100..1000).map(|part| part.to_string()).collect();
+    for locale in LOCALES {
+        for size in SIZES {
+            for body in [&numbered_lines(), &unbroken] {
+                let context = format!("{locale:?} {size:?}");
+                let mut view = open(locale, &[note(1, Some(body)), note(2, Some("other"))]);
+                press(&mut view, INPUT_KEY_DOWN);
+                let first = show(&mut view, size);
+                let hint = view.localizer.text("product.scroll_hint").to_owned();
+                if size.1 >= 200 {
+                    assert!(has_hint(&first, &hint), "{context}");
+                }
+                assert_eq!(
+                    press(&mut view, INPUT_KEY_PAGE_UP),
+                    ProductInputOutcome::Unchanged
+                );
+
+                let text_width = i32::from(size.0) - margin(size.0, size.1) * 2 - 32;
+                let mut unread: Vec<_> = wrap_lines(body, text_width - text_advance("\u{2026}"))
+                    .into_iter()
+                    .map(|line| &body[line])
+                    .rev()
+                    .collect();
+                let mut pages = 0;
+                let mut canvas = show(&mut view, size);
+                loop {
+                    assert_inside_card(&canvas, &context);
+                    // Pages follow each other without leaving out a line.
+                    while unread
+                        .pop_if(|line| find(&canvas, line, ColorRole::TextPrimary).is_some())
+                        .is_some()
+                    {}
+                    let more = find(&canvas, "\u{2026}", ColorRole::TextPrimary).is_some();
+                    let outcome = press(&mut view, INPUT_KEY_PAGE_DOWN);
+                    assert_eq!(outcome == ProductInputOutcome::Refresh, more, "{context}");
+                    if !more {
+                        break;
+                    }
+                    pages += 1;
+                    canvas = show(&mut view, size);
+                }
+                assert!(unread.is_empty(), "never shown: {unread:?} {context}");
+
+                for _ in 0..pages {
+                    assert_eq!(
+                        press(&mut view, INPUT_KEY_PAGE_UP),
+                        ProductInputOutcome::Refresh
+                    );
+                    canvas = show(&mut view, size);
+                }
+                assert!(canvas.pixels == first.pixels, "back at the top: {context}");
+            }
+        }
+    }
+}
+
+#[test]
+fn paging_is_offered_only_where_it_moves_the_body() {
+    for locale in LOCALES {
+        for (width, height) in (44..=480)
+            .step_by(4)
+            .map(|height| (320, height))
+            .chain((60..=640).step_by(20).map(|width| (width, 200)))
+        {
+            for body in ["", "body", &numbered_lines()] {
+                let context = format!("{locale:?} {width}x{height} {}", body.len());
+                let mut view = open(locale, &[note(1, Some(body))]);
+                let canvas = show(&mut view, (width, height));
+                let hint = view.localizer.text("product.scroll_hint").to_owned();
+                let offered = has_hint(&canvas, &hint);
+                let moved = press(&mut view, INPUT_KEY_PAGE_DOWN) == ProductInputOutcome::Refresh;
+                assert!(moved || !offered, "{context}");
+                if moved {
+                    assert!(show(&mut view, (width, height)).pixels != canvas.pixels);
+                }
+                assert!(!moved || body.len() > 4, "{context}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_scroll_position_belongs_to_the_note_being_read() {
+    let body = numbered_lines();
+    let size = (320, 200);
+    for locale in LOCALES {
+        let mut view = open(locale, &[note(1, Some(&body)), note(2, Some(&body))]);
+        let top = show(&mut view, size);
+        press(&mut view, INPUT_KEY_PAGE_DOWN);
+        let scrolled = show(&mut view, size);
+        assert!(scrolled.pixels != top.pixels);
+
+        // Looking at the title or body editor, or at a new note, loses nothing.
+        for code in [INPUT_KEY_ENTER, INPUT_KEY_TAB, KEY_N] {
+            press(&mut view, code);
+            let editing = show(&mut view, size);
+            for page in [INPUT_KEY_PAGE_DOWN, INPUT_KEY_PAGE_UP] {
+                assert_eq!(press(&mut view, page), ProductInputOutcome::Unchanged);
+            }
+            assert!(show(&mut view, size).pixels == editing.pixels);
+            press(&mut view, INPUT_KEY_ESCAPE);
+            assert!(show(&mut view, size).pixels == scrolled.pixels, "{code}");
+        }
+
+        // Another note starts at its first line, and so does coming back.
+        press(&mut view, INPUT_KEY_DOWN);
+        let other = show(&mut view, size);
+        assert!(find(&other, "line10", ColorRole::TextPrimary).is_some());
+        press(&mut view, INPUT_KEY_UP);
+        assert!(show(&mut view, size).pixels == top.pixels);
+    }
+}
+
+#[test]
+fn n_starts_another_note_and_cancelling_returns_to_the_one_before() {
+    for locale in LOCALES {
+        let store = Arc::new(InMemoryNoteStore::new());
+        for id in [1, 2] {
+            store.commit(&note(id, Some("body")), 0).unwrap();
+        }
+        let mut view = NotesProductView::with_store(locale, store.clone());
+        press(&mut view, INPUT_KEY_DOWN);
+        let before = show(&mut view, (320, 200));
+
+        assert_eq!(press(&mut view, KEY_N), ProductInputOutcome::Refresh);
+        press(&mut view, KEY_A);
+        let draft = show(&mut view, (320, 200));
+        assert_field_visible(&draft, "a", "new title");
+        assert!(find(&draft, "body", ColorRole::TextPrimary).is_none());
+        press(&mut view, INPUT_KEY_ESCAPE);
+        assert!(show(&mut view, (320, 200)).pixels == before.pixels);
+        assert_eq!(store.list(true).unwrap().len(), 2);
+
+        // While a title or body is typed, `n` is a letter.
+        press(&mut view, KEY_N);
+        press(&mut view, KEY_N);
+        assert_eq!(view.title_draft.as_deref(), Some("n"));
+        assert_eq!(
+            press(&mut view, INPUT_KEY_ENTER),
+            ProductInputOutcome::Refresh
+        );
+        press(&mut view, INPUT_KEY_TAB);
+        press(&mut view, KEY_N);
+        press(&mut view, INPUT_KEY_ENTER);
+
+        // The new note is saved next to the others and stays selected.
+        let saved = view.selected_document.clone().unwrap();
+        assert_eq!((saved.title.as_str(), saved.revision), ("n", 2));
+        assert_eq!(saved.search_text(), "n");
+        assert_eq!(view.notes[view.selected_index].id, saved.id);
+        assert_eq!(view.notes.len(), 3);
+        assert_eq!(store.list(false).unwrap().len(), 3);
+        for id in [1, 2] {
+            let kept = store.load(ObjectId(id)).unwrap().unwrap();
+            assert_eq!((kept.revision, kept.search_text().as_str()), (1, "body"));
+        }
+    }
+}
+
+#[test]
+fn n_works_from_an_unreadable_note_but_not_without_storage() {
+    for locale in LOCALES {
+        let mut view = open_unreadable(locale, 1, corrupt);
+        let before = show(&mut view, (320, 200));
+        assert_eq!(press(&mut view, KEY_N), ProductInputOutcome::Refresh);
+        let notice = view.localizer.text("product.unreadable_notice").to_owned();
+        let draft = show(&mut view, (320, 200));
+        assert!(find(&draft, &notice, ColorRole::Warning).is_none());
+        press(&mut view, INPUT_KEY_ESCAPE);
+        assert!(show(&mut view, (320, 200)).pixels == before.pixels);
+
+        let mut disconnected = NotesProductView::new(locale);
+        assert_eq!(
+            press(&mut disconnected, KEY_N),
+            ProductInputOutcome::Unchanged
+        );
+        assert!(!disconnected.save_rejected);
     }
 }

@@ -23,6 +23,12 @@ use crate::{
     SystemClock,
 };
 
+/// Linux input event codes, which the surface passes through unchanged.
+const INPUT_KEY_PAGE_UP: u16 = 104;
+const INPUT_KEY_PAGE_DOWN: u16 = 109;
+/// The letter that starts a new note while no text is being typed.
+const NEW_NOTE_KEY: u8 = b'n';
+
 const DEFAULT_WIDTH: u16 = 640;
 const DEFAULT_HEIGHT: u16 = 480;
 const MAX_TITLE_INPUT_BYTES: usize = 128;
@@ -121,6 +127,18 @@ struct NotesProductView {
     /// The storage answered, but not with the selected note. Nothing of the
     /// note can be shown or edited; the other notes can still be selected.
     note_unreadable: bool,
+    /// How many lines of the note being read are above the screen.
+    body_scroll: usize,
+    /// How the body was last drawn. The keys page through what is on screen.
+    body_extent: BodyExtent,
+}
+
+/// How a body that is being read lies on the screen.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct BodyExtent {
+    visible_lines: usize,
+    /// The last useful scroll position; zero when the whole body is shown.
+    max_scroll: usize,
 }
 
 impl NotesProductView {
@@ -138,6 +156,8 @@ impl NotesProductView {
             save_rejected: false,
             write_outcome_unknown: false,
             note_unreadable: false,
+            body_scroll: 0,
+            body_extent: BodyExtent::default(),
         }
     }
 
@@ -182,6 +202,8 @@ impl NotesProductView {
         self.new_note_draft = false;
         self.body_draft = None;
         self.note_unreadable = false;
+        self.body_scroll = 0;
+        self.body_extent = BodyExtent::default();
         let Some(summary) = self.notes.get(self.selected_index).cloned() else {
             self.storage_state = ProductStorageState::Empty;
             return;
@@ -225,6 +247,37 @@ impl NotesProductView {
         ProductInputOutcome::Refresh
     }
 
+    /// Pages through the body, keeping one line in view as a point of reference.
+    fn scroll_body(&mut self, code: u16) -> ProductInputOutcome {
+        let BodyExtent {
+            visible_lines,
+            max_scroll,
+        } = self.body_extent;
+        let page = visible_lines.saturating_sub(1).max(1);
+        let current = self.body_scroll.min(max_scroll);
+        let next = if code == INPUT_KEY_PAGE_UP {
+            current.saturating_sub(page)
+        } else {
+            (current + page).min(max_scroll)
+        };
+        if next == current {
+            return ProductInputOutcome::Unchanged;
+        }
+        self.body_scroll = next;
+        ProductInputOutcome::Refresh
+    }
+
+    /// Whether a new note can be started: the storage lists the notes, even if
+    /// there are none or the selected one cannot be read.
+    fn can_start_note(&self) -> bool {
+        self.store.is_some()
+            && (self.note_unreadable
+                || matches!(
+                    self.storage_state,
+                    ProductStorageState::Empty | ProductStorageState::Ready
+                ))
+    }
+
     fn apply_input(&mut self, event: SurfaceInputEvent) -> ProductInputOutcome {
         let SurfaceInputKind::Key { code, pressed } = event.kind else {
             return ProductInputOutcome::Unchanged;
@@ -242,6 +295,7 @@ impl NotesProductView {
             INPUT_KEY_ESCAPE => ProductInputOutcome::Close,
             INPUT_KEY_UP => self.move_selection(-1),
             INPUT_KEY_DOWN => self.move_selection(1),
+            INPUT_KEY_PAGE_UP | INPUT_KEY_PAGE_DOWN => self.scroll_body(code),
             INPUT_KEY_TAB => self.begin_body_edit(),
             // Nothing was typed, so there is no save to reject.
             INPUT_KEY_ENTER if self.note_unreadable => ProductInputOutcome::Unchanged,
@@ -261,6 +315,7 @@ impl NotesProductView {
                     ProductInputOutcome::SaveRejected
                 }
             }
+            _ if key_alphanumeric(code) == Some(NEW_NOTE_KEY) => self.begin_new_note(),
             _ => ProductInputOutcome::Unchanged,
         }
     }
@@ -270,9 +325,10 @@ impl NotesProductView {
             INPUT_KEY_ESCAPE => {
                 self.title_draft = None;
                 if self.new_note_draft {
-                    self.selected_document = None;
-                    self.storage_state = ProductStorageState::Empty;
-                    self.new_note_draft = false;
+                    // Back to the note that was selected before, if any.
+                    let scroll = self.body_scroll;
+                    self.load_selected_revision();
+                    self.body_scroll = scroll;
                 }
                 self.save_rejected = false;
                 ProductInputOutcome::Refresh
@@ -332,7 +388,7 @@ impl NotesProductView {
     }
 
     fn begin_new_note(&mut self) -> ProductInputOutcome {
-        if self.storage_state != ProductStorageState::Empty || self.store.is_none() {
+        if !self.can_start_note() {
             return ProductInputOutcome::Unchanged;
         }
         let Some(note_id) = next_product_object_id() else {
@@ -354,7 +410,7 @@ impl NotesProductView {
             BlockKind::Paragraph(String::new()),
         ));
         self.selected_document = Some(note);
-        self.selected_index = 0;
+        self.note_unreadable = false;
         self.storage_state = ProductStorageState::NewDraft;
         self.new_note_draft = true;
         self.title_draft = Some(String::new());
@@ -537,6 +593,9 @@ impl NotesProductView {
             .position(|summary| summary.id == saved.id)
             .unwrap_or(self.selected_index);
         self.selected_document = Some(saved);
+        if self.new_note_draft {
+            self.body_scroll = 0;
+        }
         self.new_note_draft = false;
         self.storage_state = ProductStorageState::Ready;
         Some(())
@@ -587,12 +646,16 @@ impl NotesProductView {
         }
     }
 
+    fn draw(&mut self, canvas: &mut NotesProductCanvas) {
+        self.body_extent = canvas.render(self);
+    }
+
     fn render_and_present(
-        &self,
+        &mut self,
         canvas: &mut NotesProductCanvas,
         presenter: &mut crate::surface::NotesSurfaceFrameWriter,
     ) -> io::Result<()> {
-        canvas.render(self);
+        self.draw(canvas);
         presenter
             .present_frame(NotesRgbaFrame {
                 width: canvas.width,
@@ -611,6 +674,7 @@ fn product_key_alphanumeric(code: u16) -> Option<u8> {
     match code {
         30 => Some(b'a'),
         31 => Some(b's'),
+        49 => Some(b'n'),
         2 => Some(b'1'),
         _ => None,
     }
@@ -651,6 +715,15 @@ const DROP_ORDER: [Part; 10] = [
     Part::Error,
 ];
 
+/// Hints beyond those for selecting, closing and editing. On a low surface
+/// they give way first.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd)]
+enum OptionalHints {
+    None,
+    NewNote,
+    NewNoteAndScroll,
+}
+
 /// The text to show for the current state, wrapped to the card.
 struct ScreenContent<'a> {
     notice: &'a str,
@@ -670,7 +743,7 @@ struct ScreenContent<'a> {
 }
 
 impl<'a> ScreenContent<'a> {
-    fn new(view: &'a NotesProductView, text_width: i32) -> Self {
+    fn new(view: &'a NotesProductView, text_width: i32, optional: OptionalHints) -> Self {
         let text = |key| view.localizer.text(key);
         let [title_field, body_field] = view.fields();
         let focused = if title_field.control.state.focused {
@@ -699,6 +772,10 @@ impl<'a> ScreenContent<'a> {
         // Offer only keys that `apply_input` acts on in this state.
         let close = text("product.close_hint");
         let select = (view.notes.len() > 1).then(|| text("product.selection_hint"));
+        let new_note = (optional >= OptionalHints::NewNote && view.can_start_note())
+            .then(|| text("product.new_note_hint"));
+        let scroll =
+            (optional == OptionalHints::NewNoteAndScroll).then(|| text("product.scroll_hint"));
         let (lead_hint, key_hints) = match view.storage_state {
             _ if editing => (
                 vec![text("product.editing_hint")],
@@ -710,12 +787,16 @@ impl<'a> ScreenContent<'a> {
                     .zip([title_field, body_field])
                     .filter(|(_, field)| field.control.focusable)
                     .map(|(hint, _)| hint);
-                (select.into_iter().chain([close]).collect(), edit.collect())
+                let lead = select.into_iter().chain([close]);
+                (lead.chain(new_note).chain(scroll).collect(), edit.collect())
             }
             ProductStorageState::Empty if view.store.is_some() => {
                 (Vec::new(), vec![text("product.empty_hint"), close])
             }
-            _ if view.note_unreadable => (Vec::new(), select.into_iter().chain([close]).collect()),
+            _ if view.note_unreadable => {
+                let keys = select.into_iter().chain([close]).chain(new_note);
+                (Vec::new(), keys.collect())
+            }
             _ => (Vec::new(), vec![close]),
         };
 
@@ -886,6 +967,41 @@ impl Layout {
     }
 }
 
+/// The body wrapped into lines, and how many of them are on screen.
+#[derive(Default)]
+struct BodyLines {
+    lines: Vec<Range<usize>>,
+    extent: BodyExtent,
+}
+
+impl BodyLines {
+    fn new(content: &ScreenContent, width: i32, visible_lines: usize) -> Self {
+        let mut lines = wrap_lines(&content.body, width);
+        let mut max_scroll = 0;
+        // An edited body follows its caret instead.
+        if content.focused != Some(Part::Body) && lines.len() > visible_lines {
+            // Narrower lines leave room for the mark that the body goes on.
+            lines = wrap_lines(&content.body, width - text_advance(ELLIPSIS));
+            max_scroll = lines.len() - visible_lines;
+        }
+        Self {
+            lines,
+            extent: BodyExtent {
+                visible_lines,
+                max_scroll,
+            },
+        }
+    }
+}
+
+/// What is drawn, and where.
+struct Arrangement<'a> {
+    content: ScreenContent<'a>,
+    parts: Vec<Part>,
+    layout: Layout,
+    body: BodyLines,
+}
+
 struct NotesProductCanvas {
     width: u16,
     height: u16,
@@ -909,7 +1025,55 @@ impl NotesProductCanvas {
         })
     }
 
-    fn render(&mut self, view: &NotesProductView) {
+    /// Chooses what fits: the hint for paging only where paging does something,
+    /// and extra hints only where they do not push out the basic ones.
+    fn arrange<'a>(
+        view: &'a NotesProductView,
+        text_width: i32,
+        margin: i32,
+        height: i32,
+    ) -> Arrangement<'a> {
+        let arrange = |optional| {
+            let content = ScreenContent::new(view, text_width, optional);
+            let mut parts = content.parts();
+            let mut layout = Layout::new(&content, &parts, margin, height);
+            while !layout.fits && content.drop_next(&mut parts) {
+                layout = Layout::new(&content, &parts, margin, height);
+            }
+            let body = if layout.fits && text_width >= MIN_TEXT_WIDTH && parts.contains(&Part::Body)
+            {
+                BodyLines::new(&content, text_width, layout.body_lines)
+            } else {
+                BodyLines::default()
+            };
+            Arrangement {
+                content,
+                parts,
+                layout,
+                body,
+            }
+        };
+        let basic = arrange(OptionalHints::None);
+        let keeps_hints = |arrangement: &Arrangement| {
+            [Part::LeadHint, Part::KeyHints]
+                .iter()
+                .all(|part| arrangement.parts.contains(part) || !basic.parts.contains(part))
+        };
+        let with_new_note = arrange(OptionalHints::NewNote);
+        if !keeps_hints(&with_new_note) {
+            return basic;
+        }
+        if with_new_note.body.extent.max_scroll > 0 {
+            let with_scroll = arrange(OptionalHints::NewNoteAndScroll);
+            if keeps_hints(&with_scroll) && with_scroll.body.extent.max_scroll > 0 {
+                return with_scroll;
+            }
+        }
+        with_new_note
+    }
+
+    /// Draws the screen and returns how its body can be paged through.
+    fn render(&mut self, view: &NotesProductView) -> BodyExtent {
         let width = i32::from(self.width);
         let height = i32::from(self.height);
         let margin = (width.min(height) / 16).clamp(8, 24);
@@ -918,12 +1082,12 @@ impl NotesProductCanvas {
 
         let card_width = width - margin * 2;
         let text_width = card_width - CARD_PADDING * 2;
-        let content = ScreenContent::new(view, text_width);
-        let mut parts = content.parts();
-        let mut layout = Layout::new(&content, &parts, margin, height);
-        while !layout.fits && content.drop_next(&mut parts) {
-            layout = Layout::new(&content, &parts, margin, height);
-        }
+        let Arrangement {
+            content,
+            parts,
+            layout,
+            body,
+        } = Self::arrange(view, text_width, margin, height);
 
         if layout.fits && parts.contains(&Part::Heading) {
             let title_tokens = nagi_ui::typography(TypeRole::Title);
@@ -943,7 +1107,7 @@ impl NotesProductCanvas {
         }
         let card_height = layout.card_bottom - layout.card_y;
         if card_width <= 0 || card_height <= 0 {
-            return;
+            return BodyExtent::default();
         }
         self.fill_rect(
             margin,
@@ -960,13 +1124,13 @@ impl NotesProductCanvas {
             rgba(color(LIGHT_THEME, ColorRole::Border)),
         );
         if !layout.fits || text_width < MIN_TEXT_WIDTH {
-            return;
+            return BodyExtent::default();
         }
 
         let line_x = margin + CARD_PADDING;
         let primary = rgba(color(LIGHT_THEME, ColorRole::TextPrimary));
         let secondary = rgba(color(LIGHT_THEME, ColorRole::TextSecondary));
-        let [title_field, body_field] = view.fields();
+        let [title_field, _] = view.fields();
         for &(part, y) in &layout.rows {
             match part {
                 Part::Notice => self.draw_line(
@@ -988,14 +1152,9 @@ impl NotesProductCanvas {
                 Part::Position => {
                     self.draw_line(line_x, y, &content.position, text_width, 1, secondary)
                 }
-                Part::Body => self.draw_body(
-                    line_x,
-                    y,
-                    text_width,
-                    layout.body_lines,
-                    &content,
-                    body_field.control.state.focused,
-                ),
+                Part::Body => {
+                    self.draw_body(line_x, y, text_width, &content, &body, view.body_scroll)
+                }
                 Part::Error => self.draw_lines(
                     line_x,
                     y,
@@ -1016,6 +1175,7 @@ impl NotesProductCanvas {
                 Part::Heading => {}
             }
         }
+        body.extent
     }
 
     fn draw_body(
@@ -1023,44 +1183,70 @@ impl NotesProductCanvas {
         x: i32,
         y: i32,
         width: i32,
-        visible_lines: usize,
         content: &ScreenContent,
-        focused: bool,
+        body: &BodyLines,
+        scroll: usize,
     ) {
-        let (body, caret) = (&content.body, content.caret);
-        let lines = wrap_lines(body, width);
-        let caret_line = caret.and_then(|caret| {
-            lines
+        let BodyExtent {
+            visible_lines,
+            max_scroll,
+        } = body.extent;
+        let ink = rgba(color(LIGHT_THEME, ColorRole::TextPrimary));
+        let editing = content.focused == Some(Part::Body);
+        let caret_line = content.caret.and_then(|caret| {
+            body.lines
                 .iter()
                 .position(|line| line.start <= caret && caret <= line.end)
         });
-        // Scroll just far enough to keep the caret visible.
-        let first_line = caret_line.map_or(0, |line| (line + 1).saturating_sub(visible_lines));
-        for (row, line) in lines
-            .iter()
-            .skip(first_line)
-            .take(visible_lines)
-            .enumerate()
-        {
+        let first_line = match caret_line {
+            // Scroll just far enough to keep the caret visible.
+            Some(line) => (line + 1).saturating_sub(visible_lines),
+            None => scroll.min(max_scroll),
+        };
+        let shown = body.lines.iter().skip(first_line).take(visible_lines);
+        for (row, line) in shown.enumerate() {
             let y = y + row as i32 * LINE_HEIGHT;
-            let ink = rgba(color(LIGHT_THEME, ColorRole::TextPrimary));
-            let text = &body[line.clone()];
-            // While reading, mark a body that goes on below the last line.
-            if !focused && row + 1 == visible_lines && first_line + visible_lines < lines.len() {
-                let shown = shortened_line(text, width);
-                self.draw_text(x, y, shown, 1, ink);
-                self.draw_text(x + text_advance(shown), y, ELLIPSIS, 1, ink);
-                continue;
-            }
+            let text = &content.body[line.clone()];
             self.draw_text(x, y, text, 1, ink);
-            if let Some(caret) = caret.filter(|_| caret_line == Some(first_line + row)) {
-                self.draw_caret(x + text_advance(&body[line.start..caret]), y);
+            // While reading, mark a body that goes on below the last line.
+            if row + 1 == visible_lines && first_line < max_scroll {
+                self.draw_text(x + text_advance(text), y, ELLIPSIS, 1, ink);
+            }
+            if let Some(caret) = content
+                .caret
+                .filter(|_| caret_line == Some(first_line + row))
+            {
+                self.draw_caret(x + text_advance(&content.body[line.start..caret]), y);
             }
         }
-        if focused && visible_lines > 0 {
-            let height = visible_lines as i32 * LINE_HEIGHT - (LINE_HEIGHT - GLYPH_HEIGHT);
+        let height = visible_lines as i32 * LINE_HEIGHT - (LINE_HEIGHT - GLYPH_HEIGHT);
+        if editing && visible_lines > 0 {
             self.draw_focus_frame(x, y, width, height);
         }
+        if max_scroll > 0 {
+            self.draw_scroll_bar(x + width + 2, y, height, first_line, body);
+        }
+    }
+
+    /// Shows which part of the body is on screen, in the card's right padding.
+    fn draw_scroll_bar(
+        &mut self,
+        x: i32,
+        y: i32,
+        height: i32,
+        first_line: usize,
+        body: &BodyLines,
+    ) {
+        let extent = body.extent;
+        let share = |lines: usize, of: usize, length: i32| {
+            (i64::from(length) * lines as i64 / of.max(1) as i64) as i32
+        };
+        let bar = share(extent.visible_lines, body.lines.len(), height).clamp(4, height.max(4));
+        let offset = share(first_line, extent.max_scroll, height - bar);
+        let track = rgba(color(LIGHT_THEME, ColorRole::Border));
+        let thumb = rgba(color(LIGHT_THEME, ColorRole::TextSecondary));
+        self.fill_rect(x, y, 2, height, track);
+        self.fill_rect(x, y + offset, 2, bar, thumb);
     }
 
     fn fill_rect(&mut self, x: i32, y: i32, width: i32, height: i32, color: [u8; 4]) {
@@ -1620,7 +1806,9 @@ mod tests {
             "ノートは保存できません",
             "保存済みノートはありません",
             "Enter: 新規ノート作成  a-z 0-9",
-            "Enter: 新規ノート",
+            "Enter/n: 新規ノート",
+            "n: 新規ノート",
+            "PageUp/PageDown: スクロール",
             "新規ノート編集中",
             "保存済みノート",
             "Enter: タイトル編集  Tab: 本文編集",
