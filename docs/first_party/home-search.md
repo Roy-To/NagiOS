@@ -43,7 +43,11 @@ and typed action inspection.
 ## Search surface
 
 `screen.rs` owns the Search state and maps key presses to it: typing, Backspace,
-Up/Down, Enter and Escape. `surface.rs` draws that state with the shared colors
+Up/Down, Enter and Escape. When the results have more than one category, Tab
+moves the focus to a strip that counts them, and Left/Right, Home and End choose
+one; the status then names it. The choice filters the received results only: it
+does not ask a provider for more, and a coordinator's result limit applies
+before it. `surface.rs` draws that state with the shared colors
 and the shared app font at any surface size. Both run without a window, an
 input device or a provider. A host maps physical keys to `SearchKey`, runs the
 search a key press asks for, presents the image, and dispatches the typed action

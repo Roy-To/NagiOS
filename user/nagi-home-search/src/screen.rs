@@ -61,6 +61,17 @@ pub struct SearchRow {
     pub selected: bool,
 }
 
+/// One choice in the category strip.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CategoryTab {
+    /// `None` shows every category.
+    pub category: Option<SearchCategory>,
+    /// The name and the number of results.
+    pub label: String,
+    pub count: usize,
+    pub selected: bool,
+}
+
 /// Localized text for one drawing of the screen.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SearchFrame {
@@ -68,16 +79,24 @@ pub struct SearchFrame {
     pub query: String,
     pub placeholder: String,
     pub status: String,
+    /// Empty while there is nothing to choose between.
+    pub categories: Vec<CategoryTab>,
+    /// The category strip has the keyboard focus instead of the text field.
+    pub categories_focused: bool,
     pub rows: Vec<SearchRow>,
     pub issues: Vec<String>,
     /// The keys that do something in this state.
     pub keys: Vec<String>,
 }
 
+/// Message key for the choice that shows every category.
+pub(crate) const EVERYTHING: &str = "search.category.everything";
+
 pub struct SearchScreen {
     locale: Locale,
     query: String,
     category: Option<SearchCategory>,
+    categories_focused: bool,
     phase: SearchPhase,
     pending: Option<(SearchRequestId, CancellationToken)>,
     results: Vec<SearchResult>,
@@ -93,6 +112,7 @@ impl SearchScreen {
             locale,
             query: String::new(),
             category: None,
+            categories_focused: false,
             phase: SearchPhase::Idle,
             pending: None,
             results: Vec::new(),
@@ -180,7 +200,50 @@ impl SearchScreen {
         }
     }
 
-    /// Applies one key press. Typing removes the rows of the previous text.
+    /// The categories to choose between: every one with a result, and the chosen
+    /// one even without. Empty when all rows are shown and share one category.
+    fn choices(&self) -> Vec<Option<SearchCategory>> {
+        if self.results.is_empty() {
+            return Vec::new();
+        }
+        let listed = |category: &SearchCategory| {
+            self.category == Some(*category) || self.count(Some(*category)) > 0
+        };
+        let mut choices = vec![None];
+        choices.extend(SearchCategory::ALL.into_iter().filter(listed).map(Some));
+        if choices.len() < 3 && self.category.is_none() {
+            choices.clear();
+        }
+        choices
+    }
+
+    fn count(&self, category: Option<SearchCategory>) -> usize {
+        let results = self.results.iter();
+        results.filter(|result| shows(category, result)).count()
+    }
+
+    /// Moves along the category strip, which stops at both ends.
+    fn move_category(&mut self, code: KeyCode) -> SearchKeyAction {
+        let choices = self.choices();
+        let current = choices.iter().position(|choice| *choice == self.category);
+        let current = current.unwrap_or(0);
+        let target = match code {
+            KeyCode::ArrowLeft => current.saturating_sub(1),
+            KeyCode::ArrowRight => current + 1,
+            KeyCode::Home => 0,
+            _ => choices.len().saturating_sub(1),
+        };
+        match choices.get(target) {
+            Some(&category) if target != current => {
+                self.set_category(category);
+                SearchKeyAction::Redraw
+            }
+            _ => SearchKeyAction::Ignored,
+        }
+    }
+
+    /// Applies one key press. Tab moves the focus between the text field and the
+    /// category strip; Shift+Tab does the same, as there are only two. Typing removes the rows of the previous text.
     pub fn handle_key(&mut self, key: SearchKey) -> SearchKeyAction {
         match key {
             SearchKey::Text(character) if !character.is_control() => {
@@ -207,6 +270,13 @@ impl SearchScreen {
                     SearchKeyAction::Redraw
                 }
             }
+            SearchKey::Navigation(KeyCode::Tab) if !self.choices().is_empty() => {
+                self.categories_focused = !self.categories_focused;
+                SearchKeyAction::Redraw
+            }
+            SearchKey::Navigation(
+                code @ (KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::Home | KeyCode::End),
+            ) if self.categories_focused => self.move_category(code),
             SearchKey::Navigation(KeyCode::Enter) if self.can_search() => SearchKeyAction::Search,
             SearchKey::Navigation(KeyCode::Enter) => match self.open_selected() {
                 Ok(action) => SearchKeyAction::Open(action),
@@ -295,6 +365,27 @@ impl SearchScreen {
             SearchPhase::Ready if rows.is_empty() => text("search.no_results"),
             SearchPhase::Ready => format!("{} {}", rows.len(), text("search.result_count")),
         };
+        // Say that rows are filtered even where the strip has no room.
+        let status = match self.category {
+            Some(category) if self.phase == SearchPhase::Ready && self.refusal.is_none() => {
+                format!("{}: {status}", text(category.localization_key()))
+            }
+            _ => status,
+        };
+        let categories: Vec<_> = self
+            .choices()
+            .into_iter()
+            .map(|category| {
+                let key = category.map_or(EVERYTHING, SearchCategory::localization_key);
+                let count = self.count(category);
+                CategoryTab {
+                    category,
+                    label: format!("{} {count}", text(key)),
+                    count,
+                    selected: category == self.category,
+                }
+            })
+            .collect();
         let mut keys = Vec::new();
         if self.can_search() {
             keys.push(text("search.key_search"));
@@ -305,12 +396,19 @@ impl SearchScreen {
         if rows.iter().any(|row| row.selected && row.can_open) {
             keys.push(text("search.key_open"));
         }
+        if self.categories_focused {
+            keys.push(text("search.key_category"));
+        } else if !categories.is_empty() {
+            keys.push(text("search.key_categories"));
+        }
         keys.push(text("search.key_close"));
         SearchFrame {
             title: text("search.title"),
             query: self.query.clone(),
             placeholder: text("search.search_placeholder"),
             status,
+            categories,
+            categories_focused: self.categories_focused,
             rows,
             issues: self.issues.iter().map(|issue| self.issue(issue)).collect(),
             keys,
@@ -342,10 +440,9 @@ impl SearchScreen {
     }
 
     fn visible(&self) -> impl Iterator<Item = &SearchResult> {
-        self.results.iter().filter(|result| {
-            self.category
-                .is_none_or(|category| category == result.category)
-        })
+        let category = self.category;
+        let results = self.results.iter();
+        results.filter(move |result| shows(category, result))
     }
 
     fn reset(&mut self, phase: SearchPhase) {
@@ -354,10 +451,15 @@ impl SearchScreen {
         }
         self.results.clear();
         self.issues.clear();
+        self.categories_focused = false;
         self.selected = None;
         self.refusal = None;
         self.phase = phase;
     }
+}
+
+fn shows(category: Option<SearchCategory>, result: &SearchResult) -> bool {
+    category.is_none_or(|category| category == result.category)
 }
 
 impl Drop for SearchScreen {
@@ -648,5 +750,117 @@ mod tests {
         screen.set_query("  ");
         assert_eq!(screen.handle_key(ENTER), SearchKeyAction::Ignored);
         assert_eq!(screen.frame().keys, ["Esc close"]);
+    }
+
+    const TAB: SearchKey = SearchKey::Navigation(KeyCode::Tab);
+    const LEFT: SearchKey = SearchKey::Navigation(KeyCode::ArrowLeft);
+    const RIGHT: SearchKey = SearchKey::Navigation(KeyCode::ArrowRight);
+    const HOME: SearchKey = SearchKey::Navigation(KeyCode::Home);
+    const END: SearchKey = SearchKey::Navigation(KeyCode::End);
+
+    fn mixed(locale: Locale) -> SearchScreen {
+        let mut screen = SearchScreen::new(locale);
+        begin(&mut screen, "a", 1);
+        let file = result(2, SearchCategory::Files, ActionAvailability::Ready);
+        screen.receive(
+            SearchRequestId(1),
+            response(1, vec![note(1), file, note(3)]),
+        );
+        screen
+    }
+
+    fn row_ids(screen: &SearchScreen) -> Vec<u64> {
+        let rows = screen.frame().rows;
+        rows.iter().map(|row| row.result_id).collect()
+    }
+
+    #[test]
+    fn categories_are_reached_with_tab_and_chosen_with_the_arrows() {
+        let mut screen = mixed(Locale::EnUs);
+        // In the field the arrows belong to the text, not to the categories.
+        for key in [LEFT, RIGHT, HOME, END] {
+            assert_eq!(screen.handle_key(key), SearchKeyAction::Ignored);
+        }
+        assert!(screen.frame().keys.contains(&"Tab categories".to_owned()));
+        assert_eq!(screen.handle_key(TAB), SearchKeyAction::Redraw);
+        assert!(screen.frame().categories_focused);
+        assert!(screen
+            .frame()
+            .keys
+            .contains(&"Left/Right category".to_owned()));
+
+        assert_eq!(screen.handle_key(LEFT), SearchKeyAction::Ignored);
+        assert_eq!(screen.handle_key(RIGHT), SearchKeyAction::Redraw);
+        assert_eq!(row_ids(&screen), [2]);
+        assert_eq!(screen.handle_key(RIGHT), SearchKeyAction::Redraw);
+        assert_eq!(row_ids(&screen), [1, 3]);
+        assert_eq!(screen.handle_key(RIGHT), SearchKeyAction::Ignored);
+        assert_eq!(screen.handle_key(HOME), SearchKeyAction::Redraw);
+        assert_eq!(row_ids(&screen), [1, 2, 3]);
+        assert_eq!(screen.handle_key(END), SearchKeyAction::Redraw);
+        assert_eq!(row_ids(&screen), [1, 3]);
+
+        assert_eq!(screen.handle_key(TAB), SearchKeyAction::Redraw);
+        assert!(!screen.frame().categories_focused);
+        assert_eq!(row_ids(&screen), [1, 3]);
+    }
+
+    #[test]
+    fn enter_never_opens_a_row_the_category_hides() {
+        let mut screen = mixed(Locale::EnUs);
+        screen.handle_key(DOWN);
+        screen.handle_key(TAB);
+        screen.handle_key(RIGHT);
+        assert_eq!(screen.handle_key(ENTER), SearchKeyAction::Ignored);
+        // Up and Down keep working while the categories have the focus.
+        assert_eq!(screen.handle_key(DOWN), SearchKeyAction::Redraw);
+        assert_eq!(
+            screen.handle_key(ENTER),
+            SearchKeyAction::Open(TypedAction::OpenObject {
+                object_id: ObjectId(2),
+                app_id: AppId(7),
+            })
+        );
+    }
+
+    #[test]
+    fn a_kept_category_is_named_and_can_be_left_when_it_has_no_result() {
+        for (locale, status) in [
+            (Locale::EnUs, "Files: No matching results."),
+            (Locale::JaJp, "ファイル: 一致する結果はありません。"),
+        ] {
+            let mut screen = mixed(locale);
+            screen.handle_key(TAB);
+            screen.handle_key(RIGHT);
+            assert_eq!(
+                screen.handle_key(SearchKey::Text('b')),
+                SearchKeyAction::Search
+            );
+            let frame = screen.frame();
+            assert!(frame.categories.is_empty() && !frame.categories_focused);
+            assert_eq!(screen.handle_key(TAB), SearchKeyAction::Ignored);
+
+            begin(&mut screen, "ab", 2);
+            screen.receive(SearchRequestId(2), response(2, vec![note(1)]));
+            let frame = screen.frame();
+            assert!(frame.rows.is_empty());
+            assert_eq!(frame.status, status);
+            // The strip shows where the results are, and leads there.
+            let counts: Vec<_> = frame.categories.iter().map(|tab| tab.count).collect();
+            assert_eq!(counts, [1, 0, 1]);
+            screen.handle_key(TAB);
+            screen.handle_key(HOME);
+            assert_eq!(row_ids(&screen), [1]);
+        }
+    }
+
+    #[test]
+    fn one_category_needs_no_choice() {
+        let mut screen = SearchScreen::new(Locale::EnUs);
+        begin(&mut screen, "a", 1);
+        screen.receive(SearchRequestId(1), response(1, vec![note(1), note(2)]));
+        assert!(screen.frame().categories.is_empty());
+        assert_eq!(screen.handle_key(TAB), SearchKeyAction::Ignored);
+        assert_eq!(screen.frame().status, "2 results");
     }
 }
