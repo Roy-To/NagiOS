@@ -55,11 +55,20 @@ pub struct SearchRow {
     pub result_id: u64,
     pub title: String,
     pub subtitle: Option<String>,
+    pub category: SearchCategory,
     pub category_label: String,
     pub match_label: String,
     pub availability_label: Option<String>,
     pub can_open: bool,
     pub selected: bool,
+}
+
+/// A provider whose results are missing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SearchIssue {
+    pub message_key: &'static str,
+    /// The provider and the message.
+    pub text: String,
 }
 
 /// One choice in the category strip.
@@ -81,13 +90,18 @@ pub struct SearchFrame {
     pub title: String,
     pub query: String,
     pub placeholder: String,
+    pub phase: SearchPhase,
+    /// The message the status is made of.
+    pub status_key: &'static str,
     pub status: String,
+    /// The status says why Enter could not open the selected row.
+    pub refused: bool,
     /// Empty while there is nothing to choose between or no room to show it.
     pub categories: Vec<CategoryTab>,
     /// The category strip has the keyboard focus instead of the text field.
     pub categories_focused: bool,
     pub rows: Vec<SearchRow>,
-    pub issues: Vec<String>,
+    pub issues: Vec<SearchIssue>,
     /// The keys that do something in this state.
     pub keys: Vec<String>,
 }
@@ -268,13 +282,22 @@ impl SearchScreen {
         LocalizationCatalog.resolve(key, self.locale)
     }
 
+    fn status_key(&self) -> &'static str {
+        match (self.refusal, self.phase) {
+            (Some(refusal), _) => refusal,
+            (None, SearchPhase::Idle) => "search.empty_prompt",
+            (None, SearchPhase::Loading) => "search.loading",
+            (None, SearchPhase::Failed) => "search.error",
+            (None, SearchPhase::Ready) if self.count(self.category) == 0 => "search.no_results",
+            (None, SearchPhase::Ready) => "search.result_count",
+        }
+    }
+
     fn status(&self) -> String {
-        match self.phase {
-            _ if self.refusal.is_some() => self.text(self.refusal.unwrap_or_default()),
-            SearchPhase::Idle => self.text("search.empty_prompt"),
-            SearchPhase::Loading => self.text("search.loading"),
-            SearchPhase::Failed => self.text("search.error"),
-            SearchPhase::Ready => self.answer_status(self.category),
+        if self.refusal.is_none() && self.phase == SearchPhase::Ready {
+            self.answer_status(self.category)
+        } else {
+            self.text(self.status_key())
         }
     }
 
@@ -425,6 +448,7 @@ impl SearchScreen {
                 result_id: result.result_id,
                 title: result.title.clone(),
                 subtitle: result.subtitle.clone(),
+                category: result.category,
                 category_label: text(result.category.localization_key()),
                 match_label: text(result.match_reason.localization_key()),
                 availability_label: result
@@ -465,7 +489,10 @@ impl SearchScreen {
             title: text("search.title"),
             query: self.query.clone(),
             placeholder: text("search.search_placeholder"),
+            phase: self.phase,
+            status_key: self.status_key(),
             status: self.status(),
+            refused: self.refusal.is_some(),
             categories,
             categories_focused: self.categories_focused,
             rows,
@@ -474,8 +501,8 @@ impl SearchScreen {
         }
     }
 
-    fn issue(&self, issue: &ProviderIssue) -> String {
-        let message = match &issue.kind {
+    fn issue(&self, issue: &ProviderIssue) -> SearchIssue {
+        let message_key = match &issue.kind {
             ProviderIssueKind::TimedOut => "search.provider_timeout",
             ProviderIssueKind::PermissionDenied
             | ProviderIssueKind::Failed(crate::search::ProviderError::PermissionDenied) => {
@@ -492,10 +519,10 @@ impl SearchScreen {
         } else {
             issue.provider_id.as_str().to_owned()
         };
-        format!(
-            "{name}: {}",
-            LocalizationCatalog.resolve(message, self.locale)
-        )
+        SearchIssue {
+            message_key,
+            text: format!("{name}: {}", self.text(message_key)),
+        }
     }
 
     fn visible(&self) -> impl Iterator<Item = &SearchResult> {
@@ -706,8 +733,11 @@ mod tests {
             screen.receive(SearchRequestId(1), Ok(outcome));
             let frame = screen.frame();
             assert_eq!(frame.status, none);
-            assert!(frame.issues.iter().all(|text| text.starts_with(name)));
-            assert_ne!(frame.issues[0], frame.issues[1]);
+            assert!(frame
+                .issues
+                .iter()
+                .all(|issue| issue.text.starts_with(name)));
+            assert_ne!(frame.issues[0].text, frame.issues[1].text);
         }
     }
 

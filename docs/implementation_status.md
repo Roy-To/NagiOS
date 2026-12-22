@@ -38,6 +38,33 @@ Linux product acceptance, QEMU run, real model load, or inference occurred.
 The 0.2-M16 milestone remains `PARTIAL` pending the required measured QEMU
 policy and product integration.
 
+## Settings product localization and navigation — 2026-12-23
+
+Status: **PARTIAL for M06 and M07; four product-screen gaps closed.** The
+Japanese Settings surface now labels Light/Dark as `ライトテーマ`／
+`ダークテーマ` and the close row as `閉じる`. English status text wraps at
+word boundaries while text without spaces continues to wrap by character.
+The product input adapter tracks left and right Shift independently, so
+Shift+Tab moves focus to the previous row and releasing either Shift keeps
+the other one effective.
+
+The Settings surface is fixed at 320×200. All seven rows and their focus
+frames remain above the status area, and the Japanese locale-sync message
+stays complete within the three-line status area; those checks found no
+further low-screen or focus-display defect. Existing focus regressions cover
+keyboard, pointer motion, and a direct pointer focus change that must redraw
+while reload is required.
+
+The new localization, word-wrap, and Shift+Tab regressions failed before
+their fixes. The Japanese long-status and low-screen regression already
+passed and records the audited contract. Pinned macOS x86_64 Host passed the
+`nagi-settings` library suite (37 tests), and Host arm64 passed the
+`nagi-localization` suite (8 tests). Host all-target Clippy with warnings
+denied, Linux all-target check, Linux product-feature library Clippy with
+warnings denied, and the x86_64 Linux musl product binary check passed.
+Changed-language glyph coverage found no missing Japanese glyph. Product
+Linux execution, visual acceptance, and QEMU were not run.
+
 ## Background Job start, cancellation, and resume Host contracts — 2026-12-22
 
 Status: **PARTIAL for M13; Host contract gap closed.** The scheduler keeps the
