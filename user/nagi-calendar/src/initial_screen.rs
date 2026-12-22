@@ -38,6 +38,8 @@ const EDITOR_LABELS: [&str; 5] = [
 const EDITOR_VALUE_X: i32 = 142;
 const EDITOR_BOX_HEIGHT: i32 = 18;
 const EDITOR_ROW_PITCH: i32 = 23;
+const DETAIL_LINE_PITCH: i32 = GLYPH_HEIGHT + 2;
+const DETAIL_TIGHT_GAP: i32 = 4;
 
 pub(super) struct InitialFrame {
     pub width: u16,
@@ -359,14 +361,15 @@ pub(super) fn event_editor(
 
 /// What the detail screen is, drawn as its heading and its key hint. While a
 /// delete waits for confirmation it is a dialog that asks the question.
-///
-/// Location and description have no localized label yet, so the event's own
-/// text is not described here.
-fn detail_screen(confirm_delete: bool) -> AccessibleNode {
-    let (component, hint) = if confirm_delete {
-        (ComponentKind::Dialog, "calendar.delete_hint")
-    } else {
-        (ComponentKind::Panel, "calendar.detail_hint")
+/// `scrolls` is set when the text runs past the screen.
+fn detail_screen(confirm_delete: bool, scrolls: bool) -> AccessibleNode {
+    let (component, hint) = match (confirm_delete, scrolls) {
+        (true, _) => (ComponentKind::Dialog, "calendar.delete_hint"),
+        (false, false) => (ComponentKind::Panel, "calendar.detail_hint"),
+        (false, true) => (
+            ComponentKind::ScrollContainer,
+            "calendar.detail_scroll_hint",
+        ),
     };
     AccessibleNode {
         role: role_for_component(component),
@@ -379,8 +382,27 @@ fn detail_screen(confirm_delete: bool) -> AccessibleNode {
     }
 }
 
-/// The second value tells whether the frame shows both the event's title and
-/// the whole key hint. A delete may only be confirmed on such a frame.
+fn detail_hint_lines(screen: &AccessibleNode, locale: Locale, width: i32) -> Vec<String> {
+    let hint = screen
+        .description
+        .map_or("", |key| text(locale, key.as_str()));
+    wrap_hint(hint, width)
+        .iter()
+        .flat_map(|line| wrap_text(line, width))
+        .collect()
+}
+
+pub(super) struct DetailView {
+    pub frame: InitialFrame,
+    /// Whether the frame shows both the event's title and the whole delete
+    /// question. A delete may only be confirmed on such a frame.
+    pub names_event: bool,
+    /// The last useful `scroll`; zero when there is nothing to scroll.
+    pub max_scroll: usize,
+}
+
+/// `scroll` counts the lines of the event's text above the screen. A pending
+/// delete always shows the start.
 pub(super) fn event_detail(
     ready: SurfaceReady,
     locale: Locale,
@@ -388,7 +410,8 @@ pub(super) fn event_detail(
     day: Date,
     policy: &DisplayPolicy,
     confirm_delete: bool,
-) -> (InitialFrame, bool) {
+    scroll: usize,
+) -> DetailView {
     let width = ready.max_width.min(DEFAULT_WIDTH);
     let height = ready.max_height.min(DEFAULT_HEIGHT);
     let mut canvas = Canvas::new(width, height);
@@ -400,31 +423,27 @@ pub(super) fn event_detail(
         rgba(ColorRole::Canvas),
     );
 
-    let screen = detail_screen(confirm_delete);
-    let hint = screen
-        .description
-        .map_or("", |key| text(locale, key.as_str()));
+    let screen = detail_screen(confirm_delete, false);
     let hint_width = i32::from(width) - 16;
-    let hint_lines: Vec<String> = wrap_hint(hint, hint_width)
-        .iter()
-        .flat_map(|line| wrap_text(line, hint_width))
-        .collect();
-    let line_pitch = GLYPH_HEIGHT + 2;
+    let hint_lines = detail_hint_lines(&screen, locale, hint_width);
+    let line_pitch = DETAIL_LINE_PITCH;
     let mut hint_y = (i32::from(height) - 18 - (hint_lines.len() as i32 - 1) * line_pitch).max(0);
 
     let body_width = i32::from(width) - 24;
     let schedule = schedule_label(&event.draft.schedule, day, policy, locale);
-    let blocks: Vec<Vec<String>> = [
-        event.draft.title.as_str(),
-        &schedule,
-        &event.draft.location,
-        &event.draft.description,
-    ]
-    .into_iter()
-    .enumerate()
-    .filter(|(index, value)| *index < 2 || !value.trim().is_empty())
-    .map(|(_, value)| wrap_text(value, body_width))
-    .collect();
+    let mut blocks = vec![
+        wrap_text(&event.draft.title, body_width),
+        wrap_text(&schedule, body_width),
+    ];
+    let mut fields = vec![
+        ("calendar.field.location", &event.draft.location),
+        ("calendar.field.description", &event.draft.description),
+    ];
+    fields.retain(|(_, value)| !value.trim().is_empty());
+    for (label, value) in &fields {
+        let labeled = format!("{}: {value}", text(locale, label));
+        blocks.push(wrap_text(&labeled, body_width));
+    }
 
     // The event's text ends above the hint. Tighten the spacing where it does
     // not fit, then leave out the heading, then blocks from the last one up.
@@ -442,20 +461,45 @@ pub(super) fn event_detail(
     let line_room = |top: i32, gap: i32, count: i32| {
         (bottom - top + 2 - gap * (count - 1)).div_euclid(line_pitch)
     };
-    let wanted = blocks.iter().map(Vec::len).sum::<usize>() as i32;
+    let line_count = |blocks: &[Vec<String>]| blocks.iter().map(Vec::len).sum::<usize>() as i32;
+    // A pending delete does not scroll. Where it cannot show everything, a
+    // field name that takes a line of its own gives way to the field's text.
+    if confirm_delete && line_room(22, DETAIL_TIGHT_GAP, count) < line_count(&blocks) {
+        for (block, (label, value)) in blocks[2..].iter_mut().zip(&fields) {
+            let first = fitting_start(&block[0], body_width - text_width("..."));
+            let label_length = text(locale, label).chars().count() + 1;
+            if block.len() > 1 && first.trim_end().chars().count() <= label_length {
+                *block = wrap_text(value.trim_start(), body_width);
+            }
+        }
+    }
+    let wanted = line_count(&blocks);
     let (show_name, top, gap) = if line_room(34, 13, count) >= wanted {
         (true, 34, 13)
     } else if line_room(22, 4, count) >= count {
-        (true, 22, 4)
-    } else if line_room(8, 4, 1) >= 1 {
-        (false, 8, 4)
+        (true, 22, DETAIL_TIGHT_GAP)
+    } else if line_room(8, DETAIL_TIGHT_GAP, 1) >= 1 {
+        (false, 8, DETAIL_TIGHT_GAP)
     } else {
-        (false, 0, 4)
+        (false, 0, DETAIL_TIGHT_GAP)
     };
     let shown = (1..=count)
         .rev()
         .find(|&count| line_room(top, gap, count) >= count)
         .unwrap_or(0);
+    let complete = shown == count && line_room(top, gap, count) >= wanted;
+    if !confirm_delete && !complete {
+        let max_scroll = scrolled_detail(&mut canvas, locale, &blocks, scroll);
+        return DetailView {
+            frame: InitialFrame {
+                width,
+                height,
+                rgba8: canvas.rgba8,
+            },
+            names_event: false,
+            max_scroll,
+        };
+    }
     // With room for one line only, a pending delete keeps its question.
     let show_hint = shown > 0 || confirm_delete;
     let shown = if show_hint { shown } else { 1 };
@@ -510,7 +554,143 @@ pub(super) fn event_detail(
         height,
         rgba8: canvas.rgba8,
     };
-    (frame, names_event && show_hint && hint_fits)
+    DetailView {
+        frame,
+        names_event: names_event && show_hint && hint_fits,
+        max_scroll: 0,
+    }
+}
+
+/// Where the key hint and the scrolled text go.
+struct ScrolledLayout {
+    screen: AccessibleNode,
+    hint: Vec<String>,
+    hint_y: i32,
+    show_name: bool,
+    top: i32,
+    bottom: i32,
+    max_scroll: usize,
+}
+
+/// Draw the event's text as one column from line `scroll` on, for a surface
+/// too small to show all of it. Returns the last useful `scroll`.
+fn scrolled_detail(
+    canvas: &mut Canvas,
+    locale: Locale,
+    blocks: &[Vec<String>],
+    scroll: usize,
+) -> usize {
+    let (width, height) = (i32::from(canvas.width), i32::from(canvas.height));
+    // Each line with its color and the space above it.
+    let rows: Vec<(&str, ColorRole, i32)> = blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(block, lines)| {
+            let role = if block == 0 {
+                ColorRole::TextPrimary
+            } else {
+                ColorRole::TextSecondary
+            };
+            lines.iter().enumerate().map(move |(line, value)| {
+                let gap = if line == 0 { DETAIL_TIGHT_GAP } else { 0 };
+                (value.as_str(), role, gap)
+            })
+        })
+        .collect();
+    // The rows from `first` that fit, at least one, with their positions.
+    let placed = |first: usize, top: i32, bottom: i32| {
+        let mut y = top;
+        rows[first..]
+            .iter()
+            .enumerate()
+            .map(move |(index, &(value, role, gap))| {
+                if index > 0 {
+                    y += DETAIL_LINE_PITCH + gap;
+                }
+                (y, value, role)
+            })
+            .take_while(move |&(y, _, _)| y == top || y + GLYPH_HEIGHT <= bottom)
+    };
+    let layout = |screen: AccessibleNode, hint: Vec<String>, hint_y: i32, bottom: i32| {
+        let show_name = bottom - 22 >= 3 * DETAIL_LINE_PITCH;
+        let top = match show_name {
+            true => 22,
+            false if 8 + GLYPH_HEIGHT <= bottom => 8,
+            false => 0,
+        };
+        let mut max_scroll = rows.len() - 1;
+        while max_scroll > 0
+            && max_scroll - 1 + placed(max_scroll - 1, top, bottom).count() == rows.len()
+        {
+            max_scroll -= 1;
+        }
+        ScrolledLayout {
+            screen,
+            hint,
+            hint_y,
+            show_name,
+            top,
+            bottom,
+            max_scroll,
+        }
+    };
+    // Place the hint below at least one line, without its margins if needed.
+    let with_hint = |scrolls: bool| {
+        let screen = detail_screen(false, scrolls);
+        let hint = detail_hint_lines(&screen, locale, width - 16);
+        let hint_height = hint.len() as i32 * DETAIL_LINE_PITCH;
+        let (hint_y, bottom) = [
+            (height - hint_height - 7, height - hint_height - 10),
+            (height - hint_height + 2, height - hint_height),
+        ]
+        .into_iter()
+        .find(|&(_, bottom)| bottom >= GLYPH_HEIGHT)?;
+        Some(layout(screen, hint, hint_y, bottom))
+    };
+    // Offer the arrows only where they do something. Where even the plain keys
+    // leave no line for the text, give it the whole surface.
+    let layout = match with_hint(false) {
+        Some(plain) if plain.max_scroll == 0 => plain,
+        plain => with_hint(true)
+            .or(plain)
+            .unwrap_or_else(|| layout(detail_screen(false, true), Vec::new(), height, height)),
+    };
+
+    if layout.show_name {
+        let name = text(locale, layout.screen.name.as_str());
+        canvas.text(8, 8, name, rgba(ColorRole::TextPrimary));
+    }
+    let first = scroll.min(layout.max_scroll);
+    for (y, value, role) in placed(first, layout.top, layout.bottom) {
+        canvas.text(12, y, value, rgba(role));
+    }
+    for (row, line) in layout.hint.iter().enumerate() {
+        canvas.text(
+            8,
+            layout.hint_y + row as i32 * DETAIL_LINE_PITCH,
+            line,
+            rgba(ColorRole::TextSecondary),
+        );
+    }
+    if layout.max_scroll > 0 {
+        // Mark the position beside the text. Its length must not depend on how
+        // many lines happen to fit at one position.
+        let track = i64::from(layout.bottom - layout.top);
+        let total = rows.len() as i64;
+        let length =
+            (track * (total - layout.max_scroll as i64) / total).clamp(4.min(track), track);
+        let offset = (track - length) * first as i64 / layout.max_scroll as i64;
+        let x = width - 7;
+        canvas.fill(x, layout.top, 3, track as i32, rgba(ColorRole::Border));
+        canvas.fill(
+            x,
+            layout.top + offset as i32,
+            3,
+            length as i32,
+            rgba(ColorRole::TextSecondary),
+        );
+    }
+    layout.max_scroll
 }
 
 /// Break text at its line breaks and wherever a line would run past `width`.

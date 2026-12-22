@@ -390,19 +390,23 @@ impl CalendarSnapshotProvider for MemoryOwner {
 
 /// Five all-day events that are on today's agenda whatever the host clock says.
 fn stored_events() -> (Snapshot, Vec<Event>) {
+    stored_events_with("")
+}
+
+fn stored_events_with(description: &str) -> (Snapshot, Vec<Event>) {
     let mut store = InMemoryStore::new(FixedClock(1_000_000), SequentialIds::new(), 16).unwrap();
     let calendar = store.create_calendar("Synthetic", None).unwrap();
     for index in 1..=5 {
-        store
-            .create(EventDraft::new(
-                calendar.id.clone(),
-                format!("Synthetic {index}"),
-                Schedule::AllDay {
-                    start: Date::new(2000, 1, 1).unwrap(),
-                    end_exclusive: Date::new(2100, 1, 1).unwrap(),
-                },
-            ))
-            .unwrap();
+        let mut draft = EventDraft::new(
+            calendar.id.clone(),
+            format!("Synthetic {index}"),
+            Schedule::AllDay {
+                start: Date::new(2000, 1, 1).unwrap(),
+                end_exclusive: Date::new(2100, 1, 1).unwrap(),
+            },
+        );
+        draft.description = description.to_owned();
+        store.create(draft).unwrap();
     }
     let events = store.list(&calendar.id, 16).unwrap();
     let snapshot = Snapshot::new(
@@ -553,8 +557,11 @@ fn product_agenda_keeps_the_selection_visible_and_opens_that_event() {
                 assert_selected_row_visible(&next_frame(&[DOWN]), event, "down");
             }
             let detail = next_frame(&[ENTER]);
-            let (expected, _) = event_detail(ready, Locale::EnUs, &rows[3], day, &policy, false);
-            assert!(detail.rgba8 == expected.rgba8, "Enter opened another event");
+            let expected = event_detail(ready, Locale::EnUs, &rows[3], day, &policy, false, 0);
+            assert!(
+                detail.rgba8 == expected.frame.rgba8,
+                "Enter opened another event"
+            );
             assert_selected_row_visible(&next_frame(&[ESCAPE]), &rows[3], "back from detail");
             for event in rows[..3].iter().rev() {
                 assert_selected_row_visible(&next_frame(&[UP]), event, "up");
