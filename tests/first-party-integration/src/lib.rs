@@ -1,7 +1,7 @@
 //! Real package-to-package adapters for the explicitly host-only first-party
 //! integration preview. Nothing in this module is a Nagi target service.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -678,6 +678,8 @@ impl SearchProvider for NotesSearchAdapter {
             .provider
             .search(&query.normalized_query)
             .map_err(|_| ProviderError::Failed)?;
+        let mut loaded_notes = HashMap::new();
+        let mut unavailable_notes = HashSet::new();
         let mut results = Vec::new();
         for hit in hits {
             match self.policy.authorize(
@@ -693,10 +695,25 @@ impl SearchProvider for NotesSearchAdapter {
             }
             let content = match hit.block_id {
                 Some(block_id) => {
-                    let note = self
-                        .app
-                        .get_note(hit.object_id)
-                        .map_err(|_| ProviderError::Failed)?;
+                    if unavailable_notes.contains(&hit.object_id) {
+                        continue;
+                    }
+                    let note = if let Some(note) = loaded_notes.get(&hit.object_id) {
+                        note
+                    } else {
+                        match self.app.get_note(hit.object_id) {
+                            Ok(note) => loaded_notes.entry(hit.object_id).or_insert(note),
+                            Err(
+                                AppError::DocumentBusy(_)
+                                | AppError::NotFound(_)
+                                | AppError::Deleted(_),
+                            ) => {
+                                unavailable_notes.insert(hit.object_id);
+                                continue;
+                            }
+                            Err(_) => return Err(ProviderError::Failed),
+                        }
+                    };
                     note.block(block_id).map(|block| block.search_text())
                 }
                 None => None,
