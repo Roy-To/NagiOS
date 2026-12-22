@@ -810,6 +810,50 @@ mod tests {
     }
 
     #[test]
+    fn new_visit_after_back_drops_forward_history_and_keeps_back_on_previous() {
+        let mut browser = BrowserState::new();
+        let tab = browser.active_tab_id().unwrap();
+
+        let first = browser.navigate(tab, "one.example").unwrap();
+        complete(&mut browser, first, "One", 1);
+        let first_id = browser.history()[0].id;
+        let second = browser.navigate(tab, "two.example").unwrap();
+        complete(&mut browser, second, "Two", 2);
+        let second_id = browser.history()[1].id;
+
+        // Back lands on A and leaves B as a forward target.
+        let back = browser.go_back(tab).unwrap();
+        assert_eq!(back.url, "https://one.example/");
+        complete(&mut browser, back, "One", 3);
+        assert!(browser.can_go_forward(tab));
+        assert_eq!(
+            browser.tab(tab).unwrap().history_ids,
+            vec![first_id, second_id]
+        );
+
+        // A new visit from that position drops the forward branch: C becomes
+        // current, Back points at A, and Forward is no longer available.
+        let third = browser.navigate(tab, "three.example").unwrap();
+        complete(&mut browser, third, "Three", 4);
+
+        let tab_state = browser.tab(tab).unwrap();
+        assert_eq!(tab_state.history_ids.len(), 2);
+        assert_eq!(tab_state.history_ids[0], first_id);
+        let third_id = tab_state.history_ids[1];
+        assert_ne!(third_id, second_id);
+        assert_eq!(tab_state.history_cursor, Some(1));
+        assert!(!browser.can_go_forward(tab));
+        assert!(browser.can_go_back(tab));
+        assert_eq!(
+            browser.tab(tab).unwrap().navigation().current_url(),
+            Some("https://three.example/")
+        );
+
+        let back_again = browser.go_back(tab).unwrap();
+        assert_eq!(back_again.url, "https://one.example/");
+    }
+
+    #[test]
     fn reloading_a_failed_navigation_retries_the_displayed_request_url() {
         let mut browser = BrowserState::new();
         let tab = browser.active_tab_id().unwrap();
