@@ -127,6 +127,12 @@ impl Localizer {
             "product.delete_hint",
             "product.delete_confirm",
             "product.delete_rejected",
+            "product.trash_hint",
+            "product.trash_notice",
+            "product.trash_empty_notice",
+            "product.trash_back_hint",
+            "product.restore_hint",
+            "product.restore_rejected",
             "product.title_field",
             "product.body_field",
         ]
