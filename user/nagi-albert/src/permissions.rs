@@ -5,6 +5,8 @@ use url::Url;
 use crate::tabs::TabId;
 
 pub const MAX_PERMISSION_REQUESTS: usize = 256;
+/// From this many denials on, a tab may not ask for anything new. Forgetting
+/// one instead would ask the user again.
 const MAX_REMEMBERED_DENIALS: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -63,6 +65,8 @@ pub enum PermissionError {
     CapacityReached,
     /// The user denied this kind to this site in this tab before.
     DeniedEarlier,
+    /// The user denied so much in this tab that it may not ask for more.
+    TooManyDenials,
     IdsExhausted,
     RequestNotFound,
     AlreadyResolved,
@@ -72,8 +76,8 @@ pub enum PermissionError {
 pub struct PermissionBrokerState {
     requests: Vec<PermissionRequest>,
     next_id: u64,
-    /// What the user denied, oldest first. Kept apart from the requests, as
-    /// those make room for newer ones, and never stored.
+    /// What the user denied, until the tab is closed. Kept apart from the
+    /// requests, as those make room for newer ones, and never stored.
     denials: Vec<Subject>,
 }
 
@@ -115,6 +119,10 @@ impl PermissionBrokerState {
         };
         if self.denials.contains(&subject) {
             return Err(PermissionError::DeniedEarlier);
+        }
+        let denials = self.denials.iter().filter(|denial| denial.tab_id == tab_id);
+        if denials.count() >= MAX_REMEMBERED_DENIALS {
+            return Err(PermissionError::TooManyDenials);
         }
         self.add(subject, requested_at)
     }
@@ -165,10 +173,9 @@ impl PermissionBrokerState {
                 origin: request.origin.clone(),
                 kind: request.kind,
             };
+            // Requests that were open already may exceed the limit, by no more
+            // than the number of requests the broker holds.
             if !self.denials.contains(&subject) {
-                if self.denials.len() >= MAX_REMEMBERED_DENIALS {
-                    self.denials.remove(0);
-                }
                 self.denials.push(subject);
             }
         }
@@ -461,19 +468,73 @@ mod tests {
         );
     }
 
+    fn site(index: usize) -> String {
+        format!("https://s{index}.example/")
+    }
+
     #[test]
-    fn remembered_denials_are_bounded_and_the_oldest_is_asked_again() {
+    fn a_tab_full_of_denials_keeps_them_all_and_asks_nothing_new() {
         let mut broker = PermissionBrokerState::new();
-        let site = |index: usize| format!("https://s{index}.example/");
-        for index in 0..=MAX_REMEMBERED_DENIALS {
+        for index in 0..MAX_REMEMBERED_DENIALS {
             answer(&mut broker, &site(index), UserDecision::Deny);
         }
-        assert_eq!(broker.denials.len(), MAX_REMEMBERED_DENIALS);
-        assert_eq!(
-            broker.request(TabId(1), &site(1), CAMERA, 0),
-            Err(PermissionError::DeniedEarlier)
-        );
-        assert!(broker.request(TabId(1), &site(0), CAMERA, 0).is_ok());
+        let before = broker.clone();
+        for index in 0..MAX_REMEMBERED_DENIALS {
+            assert_eq!(
+                broker.request(TabId(1), &site(index), CAMERA, 0),
+                Err(PermissionError::DeniedEarlier),
+                "{index}"
+            );
+        }
+        for url in [SITE, "null"] {
+            assert_eq!(
+                broker.request(TabId(1), url, CAMERA, 0),
+                Err(PermissionError::TooManyDenials)
+            );
+        }
+        assert_eq!(broker, before);
+
+        // Another tab still asks, and closing the full one starts it afresh.
+        assert!(broker.request(TabId(2), &site(0), CAMERA, 0).is_ok());
+        broker.close_tab(TabId(1));
+        for url in [SITE, &site(0)] {
+            assert!(broker.request(TabId(1), url, CAMERA, 0).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_tab_asks_until_its_denials_are_full() {
+        let mut broker = PermissionBrokerState::new();
+        for index in 1..MAX_REMEMBERED_DENIALS {
+            answer(&mut broker, &site(index), UserDecision::Deny);
+        }
+        // Neither these answers nor another tab's denial use up the last place.
+        answer(&mut broker, SITE, UserDecision::Allow);
+        answer(&mut broker, SITE, UserDecision::Dismiss);
+        let other = broker.request(TabId(2), SITE, CAMERA, 0).unwrap();
+        broker.respond(other, UserDecision::Deny).unwrap();
+        assert!(broker.request(TabId(1), SITE, CAMERA, 0).is_ok());
+    }
+
+    #[test]
+    fn prompts_open_before_the_denials_were_full_can_still_be_answered() {
+        let mut broker = PermissionBrokerState::new();
+        let [denied, allowed] = ["https://x.example/", "https://y.example/"]
+            .map(|url| broker.request(TabId(1), url, CAMERA, 0).unwrap());
+        for index in 0..MAX_REMEMBERED_DENIALS {
+            answer(&mut broker, &site(index), UserDecision::Deny);
+        }
+        assert_eq!(broker.pending().count(), 2);
+        broker.respond(denied, UserDecision::Deny).unwrap();
+        let request = broker.respond(allowed, UserDecision::Allow).unwrap();
+        assert_eq!(request.status, PermissionStatus::Allowed);
+        for url in ["https://x.example/", &site(0)] {
+            assert_eq!(
+                broker.request(TabId(1), url, CAMERA, 0),
+                Err(PermissionError::DeniedEarlier),
+                "{url}"
+            );
+        }
     }
 
     #[test]
