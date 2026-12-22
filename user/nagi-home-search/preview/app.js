@@ -188,10 +188,11 @@
     const homeGrid = element("section", "home-grid");
     homeGrid.setAttribute("aria-label", catalog("home.workspace_section"));
     const workspace = state.home.currentWorkspace;
+    const absent = (key) => catalog(state.home.workspaceUnavailable ? "home.workspace_unavailable" : key);
     const workspaceCard = element("article", "surface workspace-card");
     const workspaceTop = element("div", "workspace-top");
     workspaceTop.append(element("p", "workspace-label", catalog("home.workspace_section")));
-    workspaceTop.append(element("span", "small-pill", workspace ? `${catalog("home.workspace_id")} · ${workspace.workspaceId}` : catalog("home.no_workspace")));
+    workspaceTop.append(element("span", "small-pill", workspace ? `${catalog("home.workspace_id")} · ${workspace.workspaceId}` : absent("home.no_workspace")));
     workspaceCard.append(workspaceTop);
     if (workspace) {
       workspaceCard.append(element("h2", "workspace-title", workspace.title));
@@ -206,7 +207,7 @@
       bottom.append(badge);
       workspaceCard.append(bottom);
     } else {
-      workspaceCard.append(element("p", "workspace-meta", catalog("home.no_workspace")));
+      workspaceCard.append(element("p", "workspace-meta", absent("home.no_workspace")));
     }
     homeGrid.append(workspaceCard);
 
@@ -229,7 +230,7 @@
       row.append(action);
       continueList.append(row);
     }
-    if (!state.home.continuations.length) continueList.append(element("p", "workspace-meta", catalog("home.no_continuations")));
+    if (!state.home.continuations.length) continueList.append(element("p", "workspace-meta", absent("home.no_continuations")));
     continueCard.append(continueList);
     homeGrid.append(continueCard);
     app.append(homeGrid);

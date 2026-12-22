@@ -71,6 +71,9 @@ pub struct HomeApp {
 pub struct HomeSnapshot {
     pub current_workspace: Option<WorkspaceReference>,
     pub continuations: Vec<ContinuationReference>,
+    /// The workspace and the continuations could not be read, so that both are
+    /// unknown rather than absent. The apps come from another source.
+    pub workspace_unavailable: bool,
     pub apps: Vec<HomeApp>,
     pub quick_actions: Vec<HomeQuickAction>,
     pub search_action: TypedAction,
@@ -106,15 +109,16 @@ impl HomeController {
         }
     }
 
+    /// Fails only when the apps cannot be listed. Without the workspace, the
+    /// apps can still be started and searched.
     pub fn snapshot(
         &self,
         locale: Locale,
         capabilities: CapabilityContext,
     ) -> Result<HomeSnapshot, HomeError> {
-        let data = self
-            .data_source
-            .snapshot(&capabilities)
-            .map_err(|_| HomeError::DataSourceUnavailable)?;
+        let data = self.data_source.snapshot(&capabilities);
+        let workspace_unavailable = data.is_err();
+        let data = data.unwrap_or_default();
         let current_workspace = data
             .current_workspace
             .filter(|workspace| capabilities.allows(workspace.visibility_capability.as_ref()));
@@ -181,7 +185,12 @@ impl HomeController {
                     }
                 } else {
                     ActionAvailability::Unavailable {
-                        reason_key: "home.no_workspace".to_owned(),
+                        reason_key: if workspace_unavailable {
+                            "home.workspace_unavailable"
+                        } else {
+                            "home.no_workspace"
+                        }
+                        .to_owned(),
                     }
                 },
             },
@@ -197,6 +206,7 @@ impl HomeController {
         Ok(HomeSnapshot {
             current_workspace,
             continuations,
+            workspace_unavailable,
             apps,
             quick_actions,
             search_action: TypedAction::OpenSearch,
@@ -232,11 +242,14 @@ mod tests {
 
     use nagi_model::{AppId, WorkspaceId};
 
-    use crate::fixtures::{demo_app_registry, demo_home_source, demo_search_providers};
+    use crate::fixtures::{
+        demo_app_registry, demo_home_source, demo_search_providers, FixtureHomeSource,
+    };
+    use crate::registry::{AppDescriptor, AppRegistry, RegistryError};
     use crate::search::{SearchContext, SearchCoordinator, SearchQuery, SearchRequestId};
     use crate::{CapabilityContext, CapabilityId};
 
-    use super::HomeController;
+    use super::{HomeController, HomeError};
 
     fn controller() -> HomeController {
         let providers = demo_search_providers();
@@ -260,6 +273,94 @@ mod tests {
         );
         assert_eq!(snapshot.apps.len(), 8);
         assert!(snapshot.source_is_fixture);
+    }
+
+    fn home_with(source: FixtureHomeSource, registry: Arc<dyn AppRegistry>) -> HomeController {
+        HomeController::new(
+            registry,
+            Arc::new(source),
+            Arc::new(SearchCoordinator::new(Duration::from_millis(100), 200)),
+            Vec::new(),
+            true,
+        )
+    }
+
+    #[test]
+    fn apps_are_listed_as_before_when_the_workspace_cannot_be_read() {
+        // With and without the right to start apps.
+        for capabilities in [
+            crate::fixtures::demo_capabilities(),
+            CapabilityContext::default(),
+        ] {
+            let read = |source| {
+                home_with(source, Arc::new(demo_app_registry()))
+                    .snapshot(crate::Locale::JaJp, capabilities.clone())
+                    .unwrap()
+            };
+            let expected = read(FixtureHomeSource::new(super::HomeData::default()));
+            let actual = read(FixtureHomeSource::failing());
+            assert_eq!(actual.apps.len(), 8);
+            assert_eq!(actual.apps, expected.apps);
+            assert_eq!(actual.search_action, crate::TypedAction::OpenSearch);
+            assert!(actual.current_workspace.is_none() && actual.continuations.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_workspace_that_cannot_be_read_is_not_reported_as_absent() {
+        for (source, unavailable, reason) in [
+            (
+                FixtureHomeSource::failing(),
+                true,
+                "home.workspace_unavailable",
+            ),
+            (
+                FixtureHomeSource::new(super::HomeData::default()),
+                false,
+                "home.no_workspace",
+            ),
+        ] {
+            let snapshot = home_with(source, Arc::new(demo_app_registry()))
+                .snapshot(crate::Locale::EnUs, crate::fixtures::demo_capabilities())
+                .unwrap();
+            assert_eq!(snapshot.workspace_unavailable, unavailable);
+            let open = &snapshot.quick_actions[0];
+            assert_eq!(open.localization_key, "home.open_workspace");
+            assert_eq!(open.action, None);
+            assert_eq!(
+                open.availability,
+                crate::ActionAvailability::Unavailable {
+                    reason_key: reason.to_owned()
+                }
+            );
+        }
+        // One the user may not see is not named as a failure either.
+        let hidden = controller()
+            .snapshot(crate::Locale::EnUs, CapabilityContext::default())
+            .unwrap();
+        assert!(hidden.current_workspace.is_none() && !hidden.workspace_unavailable);
+    }
+
+    struct FailingRegistry;
+
+    impl AppRegistry for FailingRegistry {
+        fn list(&self) -> Result<Vec<AppDescriptor>, RegistryError> {
+            Err(RegistryError::BackendUnavailable)
+        }
+    }
+
+    #[test]
+    fn a_failed_app_list_is_reported_whether_or_not_the_workspace_was_read() {
+        for source in [
+            FixtureHomeSource::failing(),
+            FixtureHomeSource::new(super::HomeData::default()),
+        ] {
+            assert_eq!(
+                home_with(source, Arc::new(FailingRegistry))
+                    .snapshot(crate::Locale::EnUs, crate::fixtures::demo_capabilities()),
+                Err(HomeError::Registry(RegistryError::BackendUnavailable))
+            );
+        }
     }
 
     #[test]
