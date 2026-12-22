@@ -21,6 +21,8 @@ use nagi_ui::{AccessibleField, AccessibleRole, ColorRole, KeyboardOperation};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
+mod detail;
+
 const LOCALES: [Locale; 2] = [Locale::EnUs, Locale::JaJp];
 const LABELS: [&str; 5] = [
     "calendar.field.title",
@@ -349,19 +351,40 @@ fn title_only_editor_exposes_and_draws_one_field() {
     }
 }
 
-struct MemoryOwner(Snapshot);
+/// Holds one snapshot and counts the writes the product asked for.
+struct MemoryOwner {
+    snapshot: Snapshot,
+    writes: usize,
+}
+
+impl MemoryOwner {
+    fn new(snapshot: Snapshot) -> Self {
+        Self {
+            snapshot,
+            writes: 0,
+        }
+    }
+}
 
 impl CalendarSnapshotProvider for MemoryOwner {
     fn read_snapshot(&mut self) -> Result<Option<Snapshot>, SnapshotProviderError> {
-        Ok(Some(self.0.clone()))
+        Ok(Some(self.snapshot.clone()))
     }
 
     fn create_initial(&mut self, _: &[u8]) -> ConditionalWriteOutcome<SnapshotProviderError> {
         panic!("navigation must not create a snapshot")
     }
 
-    fn replace(&mut self, _: Revision, _: &[u8]) -> ConditionalWriteOutcome<SnapshotProviderError> {
-        panic!("navigation must not write a snapshot")
+    fn replace(
+        &mut self,
+        expected: Revision,
+        bytes: &[u8],
+    ) -> ConditionalWriteOutcome<SnapshotProviderError> {
+        assert_eq!(expected, self.snapshot.revision);
+        let revision = Revision::new(expected.get() + 1).unwrap();
+        self.snapshot = Snapshot::new(revision, bytes.to_vec());
+        self.writes += 1;
+        ConditionalWriteOutcome::Applied { revision }
     }
 }
 
@@ -437,7 +460,79 @@ fn agenda_draws_the_selected_row_wherever_it_is_in_the_list() {
     }
 }
 
-/// Drives the real product loop over its Desktop and owner streams.
+/// Drives the real product loop over its Desktop and owner streams. `drive`
+/// presses keys and gets the next presented frame. It ends on the agenda,
+/// where Escape closes the product. Returns the owner with what it stores.
+fn run_product(
+    size: (u16, u16),
+    owner: MemoryOwner,
+    drive: impl FnOnce(&mut dyn FnMut(&[u16]) -> InitialFrame),
+) -> MemoryOwner {
+    let (owner_client, mut owner_stream) = UnixStream::pair().unwrap();
+    let owner_thread = std::thread::spawn(move || {
+        let mut provider = owner;
+        while let Ok(request) = read_request(&mut owner_stream) {
+            let reply = dispatch_request(&mut provider, request);
+            write_reply(&mut owner_stream, &reply).unwrap();
+        }
+        provider
+    });
+
+    let (surface, desktop) = UnixStream::pair().unwrap();
+    desktop
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let ready = ready(size.0, size.1);
+    let binding = SurfaceOwnerBinding::new("calendar-session", 44, 5, 19, 7).unwrap();
+    let config = SurfaceClientConfig {
+        app_id: AppId::from_identifier(b"org.nagi.calendar"),
+        desktop_id: AppId::from_identifier(b"org.nagi.desktop"),
+        correlation_id: ready.correlation_id(),
+    };
+    let mut server = SurfaceServer::new(desktop, binding, config, ready).unwrap();
+    server.initialize().unwrap();
+    server.focus(1).unwrap();
+    let app = std::thread::spawn(move || {
+        let mut runtime = CalendarProductRuntime::from_inherited_stream(surface).unwrap();
+        runtime
+            .install_owner_channel(CalendarOwnerClient::new(owner_client))
+            .unwrap();
+        runtime.run_agenda(Locale::EnUs)
+    });
+
+    let mut next_frame = |keys: &[u16]| {
+        for &code in keys {
+            let kind = SurfaceInputKind::Key {
+                code,
+                pressed: true,
+            };
+            assert!(server
+                .dispatch_input(InputSecurityMode::Ordinary, kind)
+                .unwrap());
+        }
+        while server.receive_frame().unwrap() != Some(true) {}
+        let frame = server.presented_frame().unwrap();
+        InitialFrame {
+            width: frame.width,
+            height: frame.height,
+            rgba8: frame.pixels.clone(),
+        }
+    };
+    drive(&mut next_frame);
+
+    server
+        .dispatch_input(
+            InputSecurityMode::Ordinary,
+            SurfaceInputKind::Key {
+                code: 1,
+                pressed: true,
+            },
+        )
+        .unwrap();
+    app.join().unwrap().unwrap();
+    owner_thread.join().unwrap()
+}
+
 #[test]
 fn product_agenda_keeps_the_selection_visible_and_opens_that_event() {
     const UP: u16 = 103;
@@ -451,78 +546,20 @@ fn product_agenda_keeps_the_selection_visible_and_opens_that_event() {
         let day = Date::new(2026, 12, 8).unwrap();
         let rows = list_day(&events, day, &policy, 16).unwrap();
 
-        let (owner_client, mut owner_stream) = UnixStream::pair().unwrap();
-        let owner = std::thread::spawn(move || {
-            let mut provider = MemoryOwner(snapshot);
-            while let Ok(request) = read_request(&mut owner_stream) {
-                let reply = dispatch_request(&mut provider, request);
-                write_reply(&mut owner_stream, &reply).unwrap();
-            }
-        });
-
-        let (surface, desktop) = UnixStream::pair().unwrap();
-        desktop
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
         let ready = ready(320, height);
-        let binding = SurfaceOwnerBinding::new("calendar-session", 44, 5, 19, 7).unwrap();
-        let config = SurfaceClientConfig {
-            app_id: AppId::from_identifier(b"org.nagi.calendar"),
-            desktop_id: AppId::from_identifier(b"org.nagi.desktop"),
-            correlation_id: ready.correlation_id(),
-        };
-        let mut server = SurfaceServer::new(desktop, binding, config, ready).unwrap();
-        server.initialize().unwrap();
-        server.focus(1).unwrap();
-        let app = std::thread::spawn(move || {
-            let mut runtime = CalendarProductRuntime::from_inherited_stream(surface).unwrap();
-            runtime
-                .install_owner_channel(CalendarOwnerClient::new(owner_client))
-                .unwrap();
-            runtime.run_agenda(Locale::EnUs)
+        let owner = run_product((320, height), MemoryOwner::new(snapshot), |next_frame| {
+            assert_selected_row_visible(&next_frame(&[]), &rows[0], "first frame");
+            for event in &rows[1..4] {
+                assert_selected_row_visible(&next_frame(&[DOWN]), event, "down");
+            }
+            let detail = next_frame(&[ENTER]);
+            let (expected, _) = event_detail(ready, Locale::EnUs, &rows[3], day, &policy, false);
+            assert!(detail.rgba8 == expected.rgba8, "Enter opened another event");
+            assert_selected_row_visible(&next_frame(&[ESCAPE]), &rows[3], "back from detail");
+            for event in rows[..3].iter().rev() {
+                assert_selected_row_visible(&next_frame(&[UP]), event, "up");
+            }
         });
-
-        let mut next_frame = |key: Option<u16>| {
-            if let Some(code) = key {
-                let kind = SurfaceInputKind::Key {
-                    code,
-                    pressed: true,
-                };
-                assert!(server
-                    .dispatch_input(InputSecurityMode::Ordinary, kind)
-                    .unwrap());
-            }
-            while server.receive_frame().unwrap() != Some(true) {}
-            let frame = server.presented_frame().unwrap();
-            InitialFrame {
-                width: frame.width,
-                height: frame.height,
-                rgba8: frame.pixels.clone(),
-            }
-        };
-
-        assert_selected_row_visible(&next_frame(None), &rows[0], "first frame");
-        for event in &rows[1..4] {
-            assert_selected_row_visible(&next_frame(Some(DOWN)), event, "down");
-        }
-        let detail = next_frame(Some(ENTER));
-        let expected = event_detail(ready, Locale::EnUs, &rows[3], day, &policy, false);
-        assert!(detail.rgba8 == expected.rgba8, "Enter opened another event");
-        assert_selected_row_visible(&next_frame(Some(ESCAPE)), &rows[3], "back from detail");
-        for event in rows[..3].iter().rev() {
-            assert_selected_row_visible(&next_frame(Some(UP)), event, "up");
-        }
-
-        server
-            .dispatch_input(
-                InputSecurityMode::Ordinary,
-                SurfaceInputKind::Key {
-                    code: ESCAPE,
-                    pressed: true,
-                },
-            )
-            .unwrap();
-        app.join().unwrap().unwrap();
-        owner.join().unwrap();
+        assert_eq!(owner.writes, 0, "navigation must not write a snapshot");
     }
 }
