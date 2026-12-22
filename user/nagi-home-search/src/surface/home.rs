@@ -1,54 +1,39 @@
 //! Draws the Home app list with the rows, keys and text of the Search surface.
 
 use nagi_ui::interaction::ComponentKind;
-use nagi_ui::text::MessageKey;
-use nagi_ui::{role_for_component, AccessibleNode, AccessibleState, ColorRole, KeyboardOperation};
+use nagi_ui::{ColorRole, KeyboardOperation};
 
+use super::items::{plain_node, ScreenItem};
 use super::{
     draw_keys, draw_lines, draw_rows, wrap, wrap_keys, Canvas, ListRow, SearchImage, LINE_PITCH,
     MARGIN, ROW_HEIGHT,
 };
 use crate::home_screen::{HomeFrame, HomePhase, HomeRow};
 
-/// Shared metadata plus the text that is not a catalog message.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HomeItem {
-    pub node: AccessibleNode,
-    /// The name of an app and how it can be started, or why it cannot.
-    pub text: Option<String>,
-}
-
 /// The state of the list, then the list and each app in the drawn order. Apps
-/// that cannot be started stay reachable, so their reason can be read.
-pub fn home_items(frame: &HomeFrame) -> Vec<HomeItem> {
-    let node = |kind, name| AccessibleNode {
-        role: role_for_component(kind),
-        name: MessageKey::new(name),
-        description: None,
-        state: AccessibleState::new(),
-        focusable: false,
-        keyboard: KeyboardOperation::None,
-    };
+/// that cannot be started stay reachable, so their reason can be read. The text
+/// of an app is its name and how it can be started, or why it cannot.
+pub fn home_items(frame: &HomeFrame) -> Vec<ScreenItem> {
     let (kind, name) = match frame.phase {
         HomePhase::Loading => (ComponentKind::ProgressIndicator, "home.loading"),
         HomePhase::Failed => (ComponentKind::ErrorState, "home.apps_error"),
         HomePhase::Ready if frame.rows.is_empty() => (ComponentKind::EmptyState, "home.no_apps"),
         HomePhase::Ready => (ComponentKind::List, "home.apps_section"),
     };
-    let mut state = node(kind, name);
+    let mut state = plain_node(kind, name);
     state.state.busy = frame.phase == HomePhase::Loading;
-    let mut items = vec![HomeItem {
+    let mut items = vec![ScreenItem {
         node: state,
         text: None,
     }];
     for row in &frame.rows {
-        let mut app = node(ComponentKind::ListItem, "home.app_item");
+        let mut app = plain_node(ComponentKind::ListItem, "home.app_item");
         app.focusable = true;
         app.keyboard = KeyboardOperation::NavigateAndActivate;
         app.state.disabled = !row.can_launch;
         app.state.selected = row.selected;
         app.state.focused = row.selected;
-        items.push(HomeItem {
+        items.push(ScreenItem {
             node: app,
             text: Some(format!("{}: {}", row.name, row.availability)),
         });

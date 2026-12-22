@@ -28,7 +28,7 @@ use nagi_history::{ActivityContext, AppSessionId, NodeId, SurfaceId};
 use nagi_home_search::actions::ActionAvailability;
 use nagi_home_search::home::HomeData;
 use nagi_home_search::registry::{
-    AppAvailability, AppDescriptor, AppRegistry, IconMetadata, RegistrySnapshot,
+    AppAvailability, AppDescriptor, AppRegistry, AppSearchProvider, IconMetadata, RegistrySnapshot,
 };
 use nagi_home_search::search::{
     ProviderDescriptor, ProviderError, ProviderId, SearchAction, SearchCandidate, SearchCategory,
@@ -1057,16 +1057,19 @@ impl IntegratedHost {
             Arc::new(ActivitySearchAdapter::new(history.clone()));
         let wayback_provider: Arc<dyn SearchProvider> =
             Arc::new(WaybackSearchAdapter::new(history.clone()));
+        let registry: Arc<dyn AppRegistry> = Arc::new(
+            first_party_registry()
+                .map_err(|error| format!("invalid first-party registry: {error:?}"))?,
+        );
+        let apps_provider: Arc<dyn SearchProvider> =
+            Arc::new(AppSearchProvider::new(Arc::clone(&registry), false));
         let providers = vec![
+            apps_provider,
             notes_provider,
             files_provider,
             activity_provider,
             wayback_provider,
         ];
-        let registry: Arc<dyn AppRegistry> = Arc::new(
-            first_party_registry()
-                .map_err(|error| format!("invalid first-party registry: {error:?}"))?,
-        );
         let home = HomeController::new(
             registry,
             Arc::new(EmptyHomeSource),
@@ -1286,6 +1289,7 @@ fn app_descriptor(
 pub fn host_preview_capabilities() -> CapabilityContext {
     CapabilityContext::from_visible_grants(
         [
+            "apps.discover",
             "apps.launch",
             NOTES_SEARCH_CAPABILITY,
             NOTES_METADATA_CAPABILITY,
