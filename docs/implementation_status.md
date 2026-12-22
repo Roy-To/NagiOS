@@ -25,6 +25,16 @@ warnings denied, package formatting, and `git diff --check` passed.
 No Linux Host execution, target build, product Linux acceptance, QEMU run, or
 real model execution was performed. M19 remains `PARTIAL`.
 
+After merging main `aa30da6298e1640571ded434515f7be89b706aec`, the repository-
+pinned arm64 `nightly-2025-08-01` toolchain passed 98 Notes library tests,
+30 Notes acceptance tests, and the Notes session-gate test. Formatting and
+`git diff --check` also passed. A fresh first-party integration run could not
+reach the tests: the merged main revision requires `unsigned_is_multiple_of`
+at `apps/nagi-files/src/sandbox.rs:1730`, which is unstable under the pinned
+toolchain and the other arm64 toolchains available locally. That Files file is
+outside this workstream and was not changed. The integration suite must be run
+again after the Files owner resolves the main-branch compiler mismatch.
+
 ## Settings product localization and navigation — 2026-12-23
 
 Status: **PARTIAL for M06 and M07; four product-screen gaps closed.** The
