@@ -1,6 +1,6 @@
 //! Bounded pointer hit testing and evdev key translation for Albert chrome.
 
-use crate::chrome_surface::address_field_contains;
+use crate::chrome_surface::{address_field_contains, tab_close_contains};
 use crate::ui::{BrowserChromeAction, BrowserChromeView};
 
 pub const CHROME_HEIGHT: u32 = 48;
@@ -29,8 +29,13 @@ pub fn chrome_action_at(
             .enumerate()
             .find_map(|(slot, tab)| {
                 let left = 4 + slot as u32 * (layout.tab_width + 3);
-                (x >= left && x < left.saturating_add(layout.tab_width))
-                    .then_some(BrowserChromeAction::SelectTab(tab.id))
+                (x >= left && x < left.saturating_add(layout.tab_width)).then_some(
+                    if tab.active && tab_close_contains(&layout, slot as u32, x, y) {
+                        BrowserChromeAction::CloseTab(tab.id)
+                    } else {
+                        BrowserChromeAction::SelectTab(tab.id)
+                    },
+                )
             });
     }
 

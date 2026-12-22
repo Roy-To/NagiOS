@@ -142,6 +142,7 @@ dependencies = [
  "nagi-history",
  "nagi-model",
  "nagi-package",
+ "nagi-ui",
  "serde",
  "serde_json",
 ]
@@ -157,6 +158,10 @@ dependencies = [
  "ed25519-dalek",
  "nagi-model",
 ]
+
+[[package]]
+name = "nagi-ui"
+version = "0.1.0"
 
 [[package]]
 name = "proc-macro2"

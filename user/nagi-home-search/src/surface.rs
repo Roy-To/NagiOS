@@ -1,0 +1,548 @@
+//! Draws the Search screen with the shared colors and the shared app font.
+//!
+//! This only turns a [`SearchFrame`] into pixels. It opens no window, reads no
+//! input device and calls no provider; a host presents the image and passes
+//! key presses to [`SearchScreen::handle_key`](crate::SearchScreen::handle_key).
+
+use nagi_ui::interaction::ComponentKind;
+use nagi_ui::text::MessageKey;
+use nagi_ui::{
+    color, role_for_component, AccessibleNode, AccessibleState, ColorRole, KeyboardOperation,
+    ThemeMode,
+};
+
+use crate::screen::{CategoryTab, SearchFrame, SearchRow, EVERYTHING};
+use crate::search::SearchCategory;
+
+mod home;
+pub use home::{draw_home, home_items, HomeItem};
+
+#[path = "../../nagi-init/src/font_japanese_generated.rs"]
+mod generated_font;
+
+const GLYPH_HEIGHT: i32 = 9;
+const LINE_PITCH: i32 = GLYPH_HEIGHT + 2;
+const MARGIN: i32 = 8;
+const FIELD_HEIGHT: i32 = 18;
+/// Two lines of text inside the selection frame.
+const ROW_HEIGHT: i32 = 26;
+/// One line of text inside the frame of the selected category.
+const STRIP_HEIGHT: i32 = 17;
+/// Room for both marks and a shortened name.
+const STRIP_MIN_WIDTH: i32 = 60;
+/// Space between a category name and its frame.
+const TAB_PADDING: i32 = 4;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SearchImage {
+    pub width: u16,
+    pub height: u16,
+    pub rgba8: Vec<u8>,
+    /// Whether the selected row and at least the start of its title are on the
+    /// image. A surface may be too small for that; the host then must not pass
+    /// Enter for this selection.
+    pub shows_selection: bool,
+}
+
+/// The text field. Up and Down move the selection in the list below it without
+/// taking its focus. The name is a key of this crate's catalog.
+pub fn field_node(frame: &SearchFrame) -> AccessibleNode {
+    AccessibleNode {
+        role: role_for_component(ComponentKind::SearchField),
+        name: MessageKey::new("search.search_placeholder"),
+        description: Some(MessageKey::new("search.empty_prompt")),
+        state: AccessibleState {
+            focused: !frame.categories_focused,
+            ..AccessibleState::new()
+        },
+        focusable: true,
+        keyboard: KeyboardOperation::EditText,
+    }
+}
+
+/// The category strip, or `None` while there is nothing to choose between.
+pub fn category_list_node(frame: &SearchFrame) -> Option<AccessibleNode> {
+    (!frame.categories.is_empty()).then(|| AccessibleNode {
+        role: role_for_component(ComponentKind::Tabs),
+        name: MessageKey::new("search.category_list_label"),
+        description: None,
+        state: AccessibleState::new(),
+        focusable: false,
+        keyboard: KeyboardOperation::RovingFocus,
+    })
+}
+
+/// One node per category of the strip, in the drawn order. Only the selected
+/// one takes the focus.
+pub fn category_nodes(frame: &SearchFrame) -> Vec<AccessibleNode> {
+    let node = |tab: &CategoryTab| AccessibleNode {
+        role: role_for_component(ComponentKind::TabSegment),
+        name: MessageKey::new(
+            tab.category
+                .map_or(EVERYTHING, SearchCategory::localization_key),
+        ),
+        description: None,
+        state: AccessibleState {
+            selected: tab.selected,
+            focused: tab.selected && frame.categories_focused,
+            ..AccessibleState::new()
+        },
+        focusable: tab.selected,
+        keyboard: KeyboardOperation::RovingFocus,
+    };
+    frame.categories.iter().map(node).collect()
+}
+
+/// Whether a surface of this size shows the strip along with a result. The
+/// answer does not depend on which category is chosen, so choosing one cannot
+/// take away the strip that leads back.
+pub(crate) fn strip_fits(tabs: &[CategoryTab], status: &str, width: u16, height: u16) -> bool {
+    let text_width = i32::from(width) - 2 * MARGIN;
+    if tabs.is_empty() || text_width < STRIP_MIN_WIDTH {
+        return false;
+    }
+    let statuses = tabs.iter().map(|tab| tab.status.as_str()).chain([status]);
+    let lines = statuses.map(|status| wrap(status, text_width).len()).max();
+    let status_height = lines.unwrap_or(0) as i32 * LINE_PITCH;
+    FIELD_HEIGHT + 4 + status_height + ROW_HEIGHT + STRIP_HEIGHT <= i32::from(height)
+}
+
+/// Draws one frame at any size, which the screen should know from
+/// [`set_surface`](crate::SearchScreen::set_surface). Lines that do not fit are left out whole: the
+/// title first, then the keys, then the categories. The text field and the
+/// status stay longest; the status names the chosen category.
+pub fn draw(frame: &SearchFrame, width: u16, height: u16) -> SearchImage {
+    let mut canvas = Canvas::new(width, height);
+    let (surface_width, surface_height) = (i32::from(width), i32::from(height));
+    canvas.fill(0, 0, surface_width, surface_height, ColorRole::Canvas);
+    let text_width = surface_width - 2 * MARGIN;
+
+    let status = wrap(&frame.status, text_width);
+    let keys = wrap_keys(&frame.keys, text_width);
+    let status_height = status.len() as i32 * LINE_PITCH;
+    let keys_height = keys.len() as i32 * LINE_PITCH + 5;
+    let list_height = if frame.rows.is_empty() { 0 } else { ROW_HEIGHT };
+    let needed = FIELD_HEIGHT + 4 + status_height + list_height;
+    let show_strip = strip_fits(&frame.categories, &frame.status, width, height);
+    let needed = needed + if show_strip { STRIP_HEIGHT } else { 0 };
+    let (show_title, show_keys) = if 20 + needed + keys_height <= surface_height {
+        (true, true)
+    } else {
+        (false, needed + keys_height <= surface_height)
+    };
+
+    if show_title {
+        canvas.text(MARGIN, 7, &frame.title, ColorRole::TextPrimary);
+    }
+    let field_y = if show_title { 20 } else { 0 };
+    // Typing goes to the field from anywhere, so without a strip on the image
+    // the field keeps the focus frame.
+    let strip_focused = show_strip && frame.categories_focused;
+    draw_field(&mut canvas, frame, field_y, text_width, !strip_focused);
+
+    let mut bottom = surface_height;
+    if show_keys {
+        bottom -= keys_height;
+        draw_keys(&mut canvas, &keys, bottom);
+    }
+
+    let mut y = field_y + FIELD_HEIGHT + 4;
+    for line in &status {
+        if y + GLYPH_HEIGHT <= bottom {
+            canvas.text(MARGIN, y, line, ColorRole::TextSecondary);
+            y += LINE_PITCH;
+        }
+    }
+    if show_strip {
+        draw_strip(&mut canvas, frame, y, text_width);
+        y += STRIP_HEIGHT;
+    }
+    // Problems go above the results but leave room for one of them.
+    let issues: Vec<String> = frame
+        .issues
+        .iter()
+        .flat_map(|issue| wrap(issue, text_width))
+        .collect();
+    let list_top = bottom - list_height;
+    y = draw_lines(
+        &mut canvas,
+        &issues,
+        y,
+        list_top,
+        text_width,
+        ColorRole::Danger,
+    );
+    let rows: Vec<_> = frame.rows.iter().map(list_row).collect();
+    let shows_selection = draw_rows(&mut canvas, &rows, y, bottom, text_width);
+    SearchImage {
+        width,
+        height,
+        rgba8: canvas.rgba8,
+        shows_selection,
+    }
+}
+
+fn draw_field(canvas: &mut Canvas, frame: &SearchFrame, y: i32, width: i32, focused: bool) {
+    canvas.fill(MARGIN, y, width, FIELD_HEIGHT, ColorRole::Surface);
+    let border = if focused {
+        ColorRole::Focus
+    } else {
+        ColorRole::Border
+    };
+    canvas.frame(MARGIN, y, width, FIELD_HEIGHT, border);
+    let (x, room) = (MARGIN + 5, width - 12);
+    let text_y = y + 5;
+    // Typing appends, so keep the end of a long text and the caret in view.
+    let typed = fitting_end(&frame.query, room);
+    canvas.text(x, text_y, typed, ColorRole::TextPrimary);
+    if frame.query.is_empty() {
+        let placeholder = fitting_start(&frame.placeholder, room - 3);
+        canvas.text(x + 3, text_y, placeholder, ColorRole::TextSecondary);
+    }
+    if focused && room > 0 {
+        let caret = x + width_of(typed);
+        canvas.fill(caret, y + 4, 1, FIELD_HEIGHT - 8, ColorRole::TextPrimary);
+    }
+}
+
+/// Draws the categories on one line. Where they do not all fit, the line starts
+/// late enough to show the selected one, and marks tell where the others are.
+fn draw_strip(canvas: &mut Canvas, frame: &SearchFrame, y: i32, width: i32) {
+    let tabs = &frame.categories;
+    let tab_width = |tab: &CategoryTab| width_of(&tab.label) + 2 * TAB_PADDING;
+    let selected = tabs.iter().position(|tab| tab.selected).unwrap_or(0);
+    let total: i32 = tabs.iter().map(tab_width).sum();
+    let (mut left, mut room, mut first) = (MARGIN, width, 0);
+    if total > width {
+        let mark = width_of("<") + 2;
+        left += mark;
+        room -= 2 * mark;
+        let mut used = tab_width(&tabs[selected]);
+        first = selected;
+        while first > 0 && used + tab_width(&tabs[first - 1]) <= room {
+            first -= 1;
+            used += tab_width(&tabs[first]);
+        }
+    }
+    let text_y = y + 3;
+    if first > 0 {
+        canvas.text(MARGIN, text_y, "<", ColorRole::TextSecondary);
+    }
+    let end = left + room;
+    let mut x = left;
+    for (index, tab) in tabs.iter().enumerate().skip(first) {
+        if x + tab_width(tab) > end && index != selected {
+            canvas.text(end + 2, text_y, ">", ColorRole::TextSecondary);
+            break;
+        }
+        let label = shortened(&tab.label, room - 2 * TAB_PADDING);
+        let label_width = width_of(&label) + 2 * TAB_PADDING;
+        let mut color = ColorRole::TextSecondary;
+        if tab.selected {
+            color = ColorRole::TextPrimary;
+            let border = if frame.categories_focused {
+                ColorRole::Focus
+            } else {
+                ColorRole::Border
+            };
+            canvas.fill(x, y, label_width, STRIP_HEIGHT - 2, ColorRole::Surface);
+            canvas.frame(x, y, label_width, STRIP_HEIGHT - 2, border);
+        }
+        canvas.text(x + TAB_PADDING, text_y, &label, color);
+        x += label_width;
+    }
+}
+
+fn draw_keys(canvas: &mut Canvas, lines: &[String], top: i32) {
+    for (index, line) in (0..).zip(lines) {
+        let y = top + 2 + index * LINE_PITCH;
+        canvas.text(MARGIN, y, line, ColorRole::TextSecondary);
+    }
+}
+
+/// Draws the lines that fit above `bottom` and marks the last one if there are
+/// more. Returns where the next thing goes.
+fn draw_lines(
+    canvas: &mut Canvas,
+    lines: &[String],
+    mut y: i32,
+    bottom: i32,
+    width: i32,
+    role: ColorRole,
+) -> i32 {
+    let room = ((bottom - y) / LINE_PITCH).max(0) as usize;
+    for (index, line) in lines.iter().take(room).enumerate() {
+        if index + 1 == room && lines.len() > room {
+            let line = format!("{}...", fitting_start(line, width - width_of("...")));
+            canvas.text(MARGIN, y, &line, role);
+        } else {
+            canvas.text(MARGIN, y, line, role);
+        }
+        y += LINE_PITCH;
+    }
+    y
+}
+
+/// One row of a list: a title and one line of detail.
+struct ListRow<'a> {
+    title: &'a str,
+    detail: String,
+    enabled: bool,
+    selected: bool,
+}
+
+fn list_row(row: &SearchRow) -> ListRow<'_> {
+    let mut detail = row.category_label.clone();
+    // Say why a row cannot be opened before anything that may be cut off.
+    let reason = row.availability_label.as_ref().filter(|_| !row.can_open);
+    for part in reason.into_iter().chain(&row.subtitle) {
+        detail.push_str("  ");
+        detail.push_str(part);
+    }
+    ListRow {
+        title: &row.title,
+        detail,
+        enabled: row.can_open,
+        selected: row.selected,
+    }
+}
+
+/// Draws the rows that fit, late enough to show the selected one. Returns
+/// whether that row and at least the start of its title are on the image.
+fn draw_rows(canvas: &mut Canvas, rows: &[ListRow], y: i32, bottom: i32, width: i32) -> bool {
+    let visible = ((bottom - y) / ROW_HEIGHT).max(0) as usize;
+    let selected = rows.iter().position(|row| row.selected);
+    let first = selected.map_or(0, |index| (index + 1).saturating_sub(visible));
+    for (index, row) in (0..).zip(rows.iter().skip(first).take(visible)) {
+        draw_row(canvas, row, y + index * ROW_HEIGHT, width);
+    }
+    visible > 0
+        && selected
+            .is_some_and(|index| visible_title(rows[index].title, row_text_width(width)).is_some())
+}
+
+/// Room for text inside the selection frame of a row.
+fn row_text_width(width: i32) -> i32 {
+    width - 10
+}
+
+fn draw_row(canvas: &mut Canvas, row: &ListRow, y: i32, width: i32) {
+    if row.selected {
+        canvas.fill(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Surface);
+        canvas.frame(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Focus);
+    }
+    let (x, room) = (MARGIN + 5, row_text_width(width));
+    let title_role = if row.enabled {
+        ColorRole::TextPrimary
+    } else {
+        ColorRole::TextSecondary
+    };
+    if let Some(title) = visible_title(row.title, room) {
+        canvas.text(x, y + 3, &title, title_role);
+    }
+    let detail = shortened(&row.detail, room);
+    canvas.text(x, y + 14, &detail, ColorRole::TextSecondary);
+}
+
+/// Break text at spaces, or anywhere in text without them.
+fn wrap(value: &str, width: i32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut rest = value.trim();
+    while !rest.is_empty() {
+        let mut end = fitting_start(rest, width).len();
+        if end < rest.len() {
+            // Take one character even where none fits, so this always ends.
+            end = end.max(rest.chars().next().map_or(0, char::len_utf8));
+            if rest[end..].starts_with(|next: char| next.is_ascii_graphic()) {
+                let word = rest[..end].trim_end_matches(|c: char| c.is_ascii_graphic());
+                if !word.is_empty() {
+                    end = word.len();
+                }
+            }
+        }
+        lines.push(rest[..end].trim_end().to_owned());
+        rest = rest[end..].trim_start();
+    }
+    lines
+}
+
+/// Put as many keys on a line as fit, without breaking one of them.
+fn wrap_keys(keys: &[String], width: i32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for key in keys {
+        match lines.last_mut() {
+            Some(line) if width_of(line) + width_of("  ") + width_of(key) <= width => {
+                line.push_str("  ");
+                line.push_str(key);
+            }
+            _ => lines.push(key.clone()),
+        }
+    }
+    lines
+}
+
+/// The title as a row shows it. `None` when no letter of it would be drawn.
+fn visible_title(title: &str, width: i32) -> Option<String> {
+    let whole = width_of(title) <= width;
+    let start = if whole {
+        title
+    } else {
+        fitting_start(title, width - width_of("..."))
+    };
+    (!start.trim().is_empty()).then(|| shortened(title, width))
+}
+
+fn shortened(value: &str, width: i32) -> String {
+    if width_of(value) <= width {
+        return value.to_owned();
+    }
+    format!("{}...", fitting_start(value, width - width_of("...")))
+}
+
+fn width_of(value: &str) -> i32 {
+    value
+        .chars()
+        .map(|character| glyph(character).advance)
+        .sum()
+}
+
+/// The longest start of `value` that fits in `width`.
+fn fitting_start(value: &str, width: i32) -> &str {
+    let mut used = 0;
+    for (offset, character) in value.char_indices() {
+        used += glyph(character).advance;
+        if used > width {
+            return &value[..offset];
+        }
+    }
+    value
+}
+
+/// The longest end of `value` that fits in `width`.
+fn fitting_end(value: &str, width: i32) -> &str {
+    let mut used = 0;
+    for (offset, character) in value.char_indices().rev() {
+        used += glyph(character).advance;
+        if used > width {
+            return &value[offset + character.len_utf8()..];
+        }
+    }
+    value
+}
+
+struct Canvas {
+    width: i32,
+    height: i32,
+    rgba8: Vec<u8>,
+}
+
+impl Canvas {
+    fn new(width: u16, height: u16) -> Self {
+        Self {
+            width: i32::from(width),
+            height: i32::from(height),
+            rgba8: vec![0; usize::from(width) * usize::from(height) * 4],
+        }
+    }
+
+    /// Everything is drawn through this, so nothing lands outside the image.
+    fn fill(&mut self, x: i32, y: i32, width: i32, height: i32, role: ColorRole) {
+        let color = rgba(role);
+        for row in y.max(0)..(y + height).min(self.height) {
+            for column in x.max(0)..(x + width).min(self.width) {
+                let offset = (row * self.width + column) as usize * 4;
+                self.rgba8[offset..offset + 4].copy_from_slice(&color);
+            }
+        }
+    }
+
+    fn frame(&mut self, x: i32, y: i32, width: i32, height: i32, role: ColorRole) {
+        self.fill(x, y, width, 1, role);
+        self.fill(x, y + height - 1, width, 1, role);
+        if width > 0 {
+            self.fill(x, y, 1, height, role);
+            self.fill(x + width - 1, y, 1, height, role);
+        }
+    }
+
+    fn text(&mut self, mut x: i32, y: i32, value: &str, role: ColorRole) {
+        for character in value.chars() {
+            if x >= self.width {
+                break;
+            }
+            let glyph = glyph(character);
+            for (row, bits) in (0..).zip(glyph.rows) {
+                for column in (0..glyph.width).filter(|&column| glyph.is_set(bits, column)) {
+                    self.fill(x + column, y + row, 1, 1, role);
+                }
+            }
+            x += glyph.advance;
+        }
+    }
+}
+
+fn rgba(role: ColorRole) -> [u8; 4] {
+    let color = color(ThemeMode::Light, role);
+    [color.red, color.green, color.blue, color.alpha]
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Glyph {
+    rows: [u16; 9],
+    width: i32,
+    advance: i32,
+}
+
+impl Glyph {
+    fn is_set(&self, bits: u16, column: i32) -> bool {
+        bits & (1 << (self.width - 1 - column)) != 0
+    }
+}
+
+/// The same tables and spacing as the other first-party app surfaces.
+fn glyph(character: char) -> Glyph {
+    let code = character as u32;
+    let byte = u8::try_from(character).ok().filter(u8::is_ascii);
+    if let Some(byte) = byte {
+        let latin = &generated_font::APP_SMALL_ASCII_GLYPHS_7X9;
+        if let Ok(index) = latin.binary_search_by_key(&byte, |(value, _)| *value) {
+            return Glyph {
+                rows: latin[index].1,
+                width: 7,
+                advance: 7,
+            };
+        }
+        let fallback = &generated_font::ASCII_FALLBACK_GLYPHS;
+        if let Ok(index) = fallback.binary_search_by_key(&byte, |(value, _)| *value) {
+            let bitmap = fallback[index].1;
+            return Glyph {
+                rows: std::array::from_fn(|row| bitmap.get(row).copied().unwrap_or(0).into()),
+                width: 6,
+                advance: 7,
+            };
+        }
+    }
+    let japanese = generated_font::JAPANESE_GLYPHS;
+    if let Ok(index) = japanese.binary_search_by_key(&code, |(value, _)| *value) {
+        return Glyph {
+            rows: japanese[index].1,
+            width: 9,
+            advance: 10,
+        };
+    }
+    MISSING_GLYPH
+}
+
+/// A box for a character the shared font does not have.
+const MISSING_GLYPH: Glyph = Glyph {
+    rows: [0x1f, 0x11, 0x15, 0x11, 0x15, 0x11, 0x1f, 0, 0],
+    width: 5,
+    advance: 7,
+};
+
+#[cfg(test)]
+mod category_tests;
+#[cfg(test)]
+mod home_tests;
+#[cfg(test)]
+mod tests;

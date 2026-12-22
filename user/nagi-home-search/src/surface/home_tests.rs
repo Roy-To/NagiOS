@@ -1,0 +1,433 @@
+//! Home app list acceptance: the real package registry, the shared controller,
+//! the drawn image and the keys.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use nagi_model::AppId;
+use nagi_package::{build_xapp, InstallPolicy, PackageService, PackageView, MAX_PACKAGE_BYTES};
+use nagi_ui::interaction::KeyCode;
+use nagi_ui::AccessibleRole;
+
+use super::tests::{find, pixel, readable_at, text, LOCALES};
+use super::*;
+use crate::fixtures::{demo_app_registry, demo_capabilities, FixtureHomeSource};
+use crate::home::{HomeData, HomeSnapshot};
+use crate::search::SearchCoordinator;
+use crate::{
+    ActionAvailability, AppAvailability, AppRegistry, CapabilityContext, CompositeAppRegistry,
+    HomeApp, HomeController, HomeError, HomeKeyAction, HomePhase, HomeScreen, Locale,
+    LocalizationCatalog, PackageRegistryAdapter, RegistryError, RegistrySnapshot, TypedAction,
+};
+
+fn snapshot(registry: RegistrySnapshot, capabilities: CapabilityContext) -> HomeSnapshot {
+    let home = HomeController::new(
+        Arc::new(registry),
+        Arc::new(FixtureHomeSource::new(HomeData::default())),
+        Arc::new(SearchCoordinator::new(Duration::from_millis(100), 10)),
+        Vec::new(),
+        true,
+    );
+    home.snapshot(Locale::EnUs, capabilities).unwrap()
+}
+
+fn ready(locale: Locale, apps: Vec<HomeApp>) -> HomeScreen {
+    let mut screen = HomeScreen::new(locale);
+    screen.receive(Ok(with_apps(apps)));
+    screen
+}
+
+fn with_apps(apps: Vec<HomeApp>) -> HomeSnapshot {
+    let mut snapshot = snapshot(RegistrySnapshot::default(), demo_capabilities());
+    snapshot.apps = apps;
+    snapshot
+}
+
+/// Apps named "App 10" and up, all of which can be started.
+fn apps(count: usize) -> Vec<HomeApp> {
+    let template = snapshot(demo_app_registry(), demo_capabilities())
+        .apps
+        .remove(0);
+    let app = |index: usize| {
+        let mut app = template.clone();
+        let name = format!("App {}", 10 + index);
+        app.descriptor.app_id = AppId::from_identifier(name.as_bytes());
+        app.descriptor.launch_action = TypedAction::LaunchApp {
+            app_id: app.descriptor.app_id,
+        };
+        app.descriptor.manifest_name_fallback = Some(name);
+        app.action_availability = ActionAvailability::Ready;
+        app
+    };
+    (0..count).map(app).collect()
+}
+
+fn install(packages: &mut PackageService, id: &str, name: &str) {
+    let manifest = format!("id={id}\nname={name}\nversion=1.0\nentry=main\nsurfaces=compact\n");
+    let mut bytes = vec![0; MAX_PACKAGE_BYTES];
+    let manifest = manifest.as_bytes();
+    let length = build_xapp(manifest, b"payload", &[], &[], &[], &[], &mut bytes).unwrap();
+    let policy = InstallPolicy {
+        developer_mode: true,
+        require_signature: false,
+    };
+    let package = PackageView::parse(&bytes[..length]).unwrap();
+    packages.install(&package, policy).unwrap();
+}
+
+#[test]
+fn installed_packages_are_listed_and_never_offered_as_launchable() {
+    let mut packages = PackageService::new();
+    install(&mut packages, "com.example.calendar", "Calendar");
+    install(&mut packages, "com.example.paint", "Paint");
+    let installed = PackageRegistryAdapter::new(&packages);
+    let first_party = demo_app_registry();
+    let all = CompositeAppRegistry::new(vec![&first_party, &installed]);
+    let registry = RegistrySnapshot::new(all.list().unwrap()).unwrap();
+    for locale in LOCALES {
+        let mut screen = HomeScreen::new(locale);
+        screen.receive(Ok(snapshot(registry.clone(), demo_capabilities())));
+        assert_eq!(screen.frame().rows.len(), 10);
+        let reason = text(locale, "app.package.launcher_unavailable");
+        for name in ["Calendar", "Paint"] {
+            while !screen
+                .frame()
+                .rows
+                .iter()
+                .any(|row| row.selected && row.name == name)
+            {
+                assert_eq!(screen.handle_key(KeyCode::ArrowDown), HomeKeyAction::Redraw);
+            }
+            let image = draw_home(&screen.frame(), 320, 200);
+            let (x, y) = find(&image, name, ColorRole::TextSecondary).unwrap();
+            let color = rgba(ColorRole::TextSecondary);
+            assert!(readable_at(&image, &reason, color, x, y + 11), "{name}");
+            let open = text(locale, "search.key_open");
+            assert!(!screen.frame().keys.contains(&open));
+
+            assert_eq!(screen.handle_key(KeyCode::Enter), HomeKeyAction::Redraw);
+            assert_eq!(screen.frame().status, reason);
+            assert_eq!(screen.handle_key(KeyCode::Enter), HomeKeyAction::Ignored);
+        }
+        // Moving on takes the reason out of the status line.
+        screen.handle_key(KeyCode::ArrowUp);
+        assert_ne!(screen.frame().status, reason);
+    }
+}
+
+#[test]
+fn enter_starts_exactly_the_apps_the_registry_and_the_permissions_allow() {
+    for capabilities in [demo_capabilities(), CapabilityContext::default()] {
+        let allowed = capabilities != CapabilityContext::default();
+        let registered = demo_app_registry().list().unwrap();
+        let mut screen = HomeScreen::new(Locale::EnUs);
+        screen.receive(Ok(snapshot(demo_app_registry(), capabilities)));
+        assert_eq!(screen.handle_key(KeyCode::Enter), HomeKeyAction::Ignored);
+        for app in registered {
+            screen.handle_key(KeyCode::ArrowDown);
+            let frame = screen.frame();
+            let row = frame.rows.iter().find(|row| row.selected).unwrap();
+            assert_eq!(row.app_id, app.app_id);
+            let launches = allowed && app.availability == AppAvailability::HostPreview;
+            assert_eq!(row.can_launch, launches, "{}", row.name);
+            let preview = text(Locale::EnUs, "availability.host_preview");
+            assert_eq!(row.availability == preview, launches, "{}", row.name);
+            let open = text(Locale::EnUs, "search.key_open");
+            assert_eq!(frame.keys.contains(&open), launches);
+            let expected = if launches {
+                HomeKeyAction::Launch(TypedAction::LaunchApp { app_id: app.app_id })
+            } else {
+                HomeKeyAction::Redraw
+            };
+            assert_eq!(screen.handle_key(KeyCode::Enter), expected, "{}", row.name);
+        }
+        if !allowed {
+            let denied = text(Locale::EnUs, "availability.permission_required");
+            let rows = screen.frame().rows;
+            assert!(rows.iter().all(|row| row.availability == denied));
+        }
+    }
+}
+
+#[test]
+fn an_action_for_another_app_is_refused() {
+    let mut list = apps(2);
+    list[0].descriptor.launch_action = list[1].descriptor.launch_action.clone();
+    let mut screen = ready(Locale::EnUs, list);
+    screen.handle_key(KeyCode::ArrowDown);
+    assert_eq!(screen.handle_key(KeyCode::Enter), HomeKeyAction::Redraw);
+    let unavailable = text(Locale::EnUs, "availability.unavailable");
+    assert_eq!(screen.frame().status, unavailable);
+}
+
+#[test]
+fn a_new_list_keeps_the_selected_app_or_selects_nothing() {
+    let mut screen = ready(Locale::EnUs, apps(3));
+    screen.handle_key(KeyCode::ArrowDown);
+    screen.handle_key(KeyCode::ArrowDown);
+    let chosen = apps(3)[1].descriptor.launch_action.clone();
+
+    let mut moved = apps(3);
+    moved.rotate_left(1);
+    screen.receive(Ok(with_apps(moved)));
+    let expected = HomeKeyAction::Launch(chosen);
+    assert_eq!(screen.handle_key(KeyCode::Enter), expected);
+
+    let mut removed = apps(3);
+    removed.remove(1);
+    screen.receive(Ok(with_apps(removed)));
+    assert!(screen.frame().rows.iter().all(|row| !row.selected));
+    assert_eq!(screen.handle_key(KeyCode::Enter), HomeKeyAction::Ignored);
+    // The app is not selected again when it comes back.
+    screen.receive(Ok(with_apps(apps(3))));
+    assert_eq!(screen.handle_key(KeyCode::Enter), HomeKeyAction::Ignored);
+}
+
+#[test]
+fn loading_empty_and_failed_lists_each_say_so_and_only_a_failure_reloads() {
+    for locale in LOCALES {
+        let error = || Err(HomeError::Registry(RegistryError::BackendUnavailable));
+        let mut failed = ready(locale, apps(3));
+        failed.handle_key(KeyCode::ArrowDown);
+        failed.receive(error());
+        for (screen, message, role, reload) in [
+            (
+                HomeScreen::new(locale),
+                "home.loading",
+                AccessibleRole::ProgressIndicator,
+                false,
+            ),
+            (
+                ready(locale, Vec::new()),
+                "home.no_apps",
+                AccessibleRole::Status,
+                false,
+            ),
+            (failed, "home.apps_error", AccessibleRole::Alert, true),
+        ] {
+            let mut screen = screen;
+            let frame = screen.frame();
+            let image = draw_home(&frame, 320, 200);
+            let color = if reload {
+                ColorRole::Danger
+            } else {
+                ColorRole::TextSecondary
+            };
+            assert!(
+                find(&image, &text(locale, message), color).is_some(),
+                "{message}"
+            );
+            assert!(find(&image, &text(locale, "home.title"), ColorRole::TextPrimary).is_some());
+            assert!(!image.shows_selection && frame.rows.is_empty());
+            let items = home_items(&frame);
+            assert_eq!(items.len(), 1);
+            assert_eq!(
+                (items[0].node.role, items[0].node.name.as_str()),
+                (role, message)
+            );
+
+            for (key, shown) in [
+                ("home.key_reload", reload),
+                ("search.key_select", false),
+                ("search.key_open", false),
+                ("search.key_close", true),
+            ] {
+                let label = find(&image, &text(locale, key), ColorRole::TextSecondary);
+                assert_eq!(label.is_some(), shown, "{message} {key}");
+            }
+            for key in [
+                KeyCode::ArrowDown,
+                KeyCode::ArrowUp,
+                KeyCode::Home,
+                KeyCode::End,
+            ] {
+                assert_eq!(screen.handle_key(key), HomeKeyAction::Ignored);
+            }
+            assert_eq!(screen.handle_key(KeyCode::Escape), HomeKeyAction::Close);
+            let action = screen.handle_key(KeyCode::Enter);
+            assert_eq!(action == HomeKeyAction::Reload, reload, "{message}");
+            if reload {
+                assert_eq!(screen.phase(), HomePhase::Loading);
+                assert_eq!(screen.handle_key(KeyCode::Enter), HomeKeyAction::Ignored);
+                screen.receive(Ok(with_apps(apps(2))));
+                assert_eq!(screen.frame().rows.len(), 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn arrows_and_ends_move_the_framed_row_and_keep_it_in_view() {
+    for locale in LOCALES {
+        for height in [200, 90, 60] {
+            let mut screen = ready(locale, apps(12));
+            let shown = |screen: &HomeScreen, index: usize| {
+                let image = draw_home(&screen.frame(), 320, height);
+                let name = format!("App {}", 10 + index);
+                let (_, y) = find(&image, &name, ColorRole::TextPrimary)
+                    .unwrap_or_else(|| panic!("{name} is off screen at {height}"));
+                assert_eq!(pixel(&image, 8, y), Some(rgba(ColorRole::Focus)), "{name}");
+                assert!(image.shows_selection);
+            };
+            for index in 0..12 {
+                assert_eq!(screen.handle_key(KeyCode::ArrowDown), HomeKeyAction::Redraw);
+                shown(&screen, index);
+            }
+            assert_eq!(
+                screen.handle_key(KeyCode::ArrowDown),
+                HomeKeyAction::Ignored
+            );
+            assert_eq!(screen.handle_key(KeyCode::End), HomeKeyAction::Ignored);
+            screen.handle_key(KeyCode::ArrowUp);
+            shown(&screen, 10);
+            screen.handle_key(KeyCode::Home);
+            shown(&screen, 0);
+            assert_eq!(screen.handle_key(KeyCode::ArrowUp), HomeKeyAction::Ignored);
+            screen.handle_key(KeyCode::End);
+            shown(&screen, 11);
+        }
+    }
+}
+
+/// A key is named exactly when pressing it in that state does something.
+#[test]
+fn the_named_keys_are_the_ones_that_work() {
+    for locale in LOCALES {
+        for count in 0..3 {
+            for first_works in [true, false] {
+                for presses in [
+                    &[][..],
+                    &[KeyCode::ArrowDown],
+                    &[KeyCode::ArrowDown, KeyCode::Enter],
+                ] {
+                    let build = || {
+                        let mut list = apps(count);
+                        if let (Some(app), false) = (list.first_mut(), first_works) {
+                            app.action_availability = AppAvailability::ComingSoon.action_state();
+                        }
+                        let mut screen = ready(locale, list);
+                        for &key in presses {
+                            screen.handle_key(key);
+                        }
+                        screen
+                    };
+                    let does = |key| build().handle_key(key) != HomeKeyAction::Ignored;
+                    let opens =
+                        matches!(build().handle_key(KeyCode::Enter), HomeKeyAction::Launch(_));
+                    let keys = build().frame().keys;
+                    let named = |key| keys.contains(&text(locale, key));
+                    let context = format!("{count} {first_works} {presses:?}");
+                    let moves = does(KeyCode::ArrowDown) || does(KeyCode::ArrowUp);
+                    assert_eq!(named("search.key_select"), moves, "{context}");
+                    assert_eq!(named("search.key_open"), opens, "{context}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn small_surfaces_keep_the_row_and_report_when_they_cannot() {
+    for locale in LOCALES {
+        let mut screen = ready(locale, apps(3));
+        screen.handle_key(KeyCode::ArrowDown);
+        let frame = screen.frame();
+        for height in 1..=120 {
+            let image = draw_home(&frame, 320, height);
+            let visible = |value: &str, role| find(&image, value, role).is_some();
+            let row = visible("App 10", ColorRole::TextPrimary);
+            assert_eq!(image.shows_selection, row, "{height}");
+            assert_eq!(row, height >= 28, "row at {height}");
+            assert_eq!(
+                visible(&frame.status, ColorRole::TextSecondary),
+                height >= 39
+            );
+            assert_eq!(
+                visible(&frame.keys[0], ColorRole::TextSecondary),
+                height >= 55
+            );
+            assert_eq!(visible(&frame.title, ColorRole::TextPrimary), height >= 73);
+        }
+        for width in [0, 1, 16, 17, 30, 60, 140] {
+            let image = draw_home(&frame, width, 200);
+            assert_eq!(image.rgba8.len(), usize::from(width) * 200 * 4);
+            assert_eq!(image.shows_selection, width >= 60, "{width}");
+        }
+    }
+}
+
+#[test]
+fn a_long_reason_never_pushes_the_selected_app_off_the_image() {
+    for locale in LOCALES {
+        let mut list = apps(3);
+        list[0].action_availability = ActionAvailability::Unlaunchable {
+            reason_key: "app.package.launcher_unavailable".to_owned(),
+        };
+        let mut screen = ready(locale, list);
+        screen.handle_key(KeyCode::ArrowDown);
+        screen.handle_key(KeyCode::Enter);
+        for height in 28..=120 {
+            let image = draw_home(&screen.frame(), 90, height);
+            assert!(image.shows_selection, "{locale:?} {height}");
+        }
+    }
+}
+
+#[test]
+fn an_unknown_reason_uses_the_general_text() {
+    for locale in LOCALES {
+        let mut list = apps(1);
+        list[0].action_availability = ActionAvailability::Unavailable {
+            reason_key: "app.not.in.the.catalog".to_owned(),
+        };
+        let row = ready(locale, list).frame().rows.remove(0);
+        assert!(!row.can_launch);
+        assert_eq!(row.availability, text(locale, "availability.unavailable"));
+    }
+}
+
+#[test]
+fn each_app_has_a_role_a_name_and_its_reason() {
+    for locale in LOCALES {
+        let mut list = apps(2);
+        list[1].action_availability = AppAvailability::ComingSoon.action_state();
+        let mut screen = ready(locale, list);
+        screen.handle_key(KeyCode::End);
+        let items = home_items(&screen.frame());
+        assert_eq!(items[0].node.role, AccessibleRole::List);
+        let works = text(locale, "availability.available");
+        let reason = text(locale, "availability.coming_soon");
+        let expected = [format!("App 10: {works}"), format!("App 11: {reason}")];
+        for (index, (item, name)) in items[1..].iter().zip(&expected).enumerate() {
+            let state = item.node.state;
+            assert_eq!(item.node.role, AccessibleRole::ListItem);
+            assert_eq!(item.text.as_ref(), Some(name));
+            assert!(item.node.focusable);
+            assert_eq!((state.focused, state.selected), (index == 1, index == 1));
+            assert_eq!(state.disabled, index == 1);
+        }
+    }
+}
+
+#[test]
+fn every_message_home_can_show_has_glyphs() {
+    for locale in LOCALES {
+        for (key, message) in LocalizationCatalog.all_strings(locale) {
+            let own = [
+                "home.title",
+                "home.apps_section",
+                "home.no_apps",
+                "home.loading",
+                "home.apps_error",
+                "home.key_reload",
+            ];
+            let app = key.starts_with("app.") && !key.ends_with(".description");
+            // The shared font has no U+30CA yet, which this one name needs.
+            let known = locale == Locale::JaJp && key == "app.terminal";
+            let drawn = own.contains(&key) || (app && !known);
+            let missing = |character: &char| drawn && glyph(*character) == MISSING_GLYPH;
+            let missing: String = message.chars().filter(missing).collect();
+            assert!(missing.is_empty(), "{key}: {missing:?} in {message:?}");
+        }
+    }
+}
