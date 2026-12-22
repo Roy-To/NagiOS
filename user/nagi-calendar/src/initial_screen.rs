@@ -105,9 +105,52 @@ pub(super) fn unavailable(ready: SurfaceReady, locale: Locale) -> InitialFrame {
 
 pub(super) struct AgendaView {
     pub frame: InitialFrame,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub screen: AccessibleNode,
     /// Whether the selected event and at least the start of its title are on
     /// the frame. Enter may only open an event the user can see is selected.
     pub shows_selection: bool,
+}
+
+/// What the agenda is. Its heading and the message of an empty day are drawn
+/// from this.
+fn agenda_screen(empty: bool) -> AccessibleNode {
+    AccessibleNode {
+        role: role_for_component(if empty {
+            ComponentKind::EmptyState
+        } else {
+            ComponentKind::List
+        }),
+        name: MessageKey::new("calendar.title"),
+        description: empty.then_some(MessageKey::new("calendar.empty")),
+        state: AccessibleState {
+            focused: !empty,
+            ..AccessibleState::new()
+        },
+        focusable: !empty,
+        keyboard: if empty {
+            KeyboardOperation::None
+        } else {
+            KeyboardOperation::NavigateAndActivate
+        },
+    }
+}
+
+/// The keys that do something on the agenda. `opens` tells whether Enter may
+/// open the selected event.
+fn agenda_hint(locale: Locale, events: usize, opens: bool) -> String {
+    [
+        ("calendar.agenda_key.day", true),
+        ("calendar.agenda_key.select", events > 1),
+        ("calendar.agenda_key.open", opens),
+        ("calendar.agenda_key.new", true),
+        ("calendar.agenda_key.close", true),
+    ]
+    .into_iter()
+    .filter(|&(_, works)| works)
+    .map(|(key, _)| text(locale, key))
+    .collect::<Vec<_>>()
+    .join("  ")
 }
 
 /// The lines around the agenda list, from the most to the fewest.
@@ -131,20 +174,31 @@ pub(super) fn agenda(
 ) -> AgendaView {
     let width = ready.max_width.min(DEFAULT_WIDTH);
     let height = ready.max_height.min(DEFAULT_HEIGHT);
+    let screen = agenda_screen(rows.is_empty());
     let heading = format!(
         "{} {:04}-{:02}-{:02}",
-        text(locale, "calendar.title"),
+        text(locale, screen.name.as_str()),
         day.year(),
         day.month(),
         day.day()
     );
-    let hint_width = i32::from(width) - 16;
-    let hint: Vec<String> = wrap_hint(text(locale, "calendar.agenda_hint"), hint_width)
-        .iter()
-        .flat_map(|line| wrap_text(line, hint_width))
-        .collect();
     let selected_index =
         selected_event.and_then(|event_id| rows.iter().position(|event| &event.id == event_id));
+    let names_selection = selected_index.is_some_and(|index| {
+        let room = i32::from(width) - 2 * (8 + ROW_PADDING);
+        !shown_start(&rows[index].draft.title, room)
+            .trim()
+            .is_empty()
+    });
+    let hint_width = i32::from(width) - 16;
+    // The hint is only drawn along with the selected row, never alone.
+    let hint: Vec<String> = wrap_hint(
+        &agenda_hint(locale, rows.len(), names_selection),
+        hint_width,
+    )
+    .iter()
+    .flat_map(|line| wrap_text(line, hint_width))
+    .collect();
 
     let draw = |(lines, compact): (AgendaLines, bool)| {
         let mut canvas = Canvas::new(width, height);
@@ -186,13 +240,13 @@ pub(super) fn agenda(
         }
 
         // The number of rows or, for an empty day, of messages that fit.
-        let shown = if rows.is_empty() {
+        let shown = if let Some(message) = screen.description {
             let y = (top + 16).min(bottom - GLYPH_HEIGHT);
             if y >= top {
                 canvas.text(
                     12,
                     y,
-                    text(locale, "calendar.empty"),
+                    text(locale, message.as_str()),
                     rgba(ColorRole::TextSecondary),
                 );
             }
@@ -267,13 +321,8 @@ pub(super) fn agenda(
             height,
             rgba8: canvas.rgba8,
         },
-        shows_selection: shown > 0
-            && selected_index.is_some_and(|index| {
-                let room = i32::from(width) - 2 * (8 + ROW_PADDING);
-                !shown_start(&rows[index].draft.title, room)
-                    .trim()
-                    .is_empty()
-            }),
+        screen,
+        shows_selection: shown > 0 && names_selection,
     }
 }
 

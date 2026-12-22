@@ -106,6 +106,8 @@ impl Localizer {
             "product.empty_notice",
             "product.empty_detail",
             "product.empty_hint",
+            "product.new_note_hint",
+            "product.scroll_hint",
             "product.new_note_position",
             "product.unreadable_notice",
             "product.read_only_notice",

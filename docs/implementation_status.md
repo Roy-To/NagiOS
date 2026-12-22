@@ -1,3 +1,61 @@
+## Background Job start, cancellation, and resume Host contracts — 2026-12-22
+
+Status: **PARTIAL for M13; Host contract gap closed.** The scheduler keeps the
+specific `PermissionDenied` result when fresh handler authorization denies an
+attempt before provider execution. At an exhausted attempt bound whose
+configured action is `RecoveryRequired`, it retains
+`RecoveryRequired(PermissionDenied)`, so dependent jobs keep waiting and an
+authorized operator can repair authority and retry the same ID. The scheduler
+emits one `PermissionDenied` diagnostic for the denial, including when no
+handler ran. If a timeout or cancellation wins completion, only the diagnostic
+for that final state is emitted. Ordinary handler failures still follow their
+configured retry and exhaustion action. Public types, authorization decisions,
+saved data, provider execution, and recovery boundaries are unchanged.
+
+Eight public-API Host acceptance tests cover resume authorization and
+unavailable-authority handling, the first-dispatch handler check, idempotent
+cancellation from paused state, deadlines after resume, resumed dependency
+gating, cancellation propagation to dependent failure policies, and a denied
+start with a recovery-required exhaustion policy followed by repair and retry.
+The strengthened recovery test and the timeout-winner regression failed before
+this correction because the denied start settled as `Failed(PermissionDenied)`
+instead of `RecoveryRequired(PermissionDenied)`, and because timeout and denial
+diagnostics were both emitted. After the change, the locked macOS arm64 Host
+package suite passed 77 unit, 30 interruption-contract, and 8 job-operations
+tests (115 total, with no doc tests). The all-features macOS arm64 Host suite
+passed 91 unit, 30 interruption-contract, and 8 job-operations tests (129 total,
+with no doc tests). Package Clippy with default and all features, warnings
+denied, changed-file formatting, and `git diff --check` passed. A locked
+`x86_64-unknown-linux-gnu` all-targets/all-features check passed as compilation
+only.
+
+Linux Host execution, product Linux acceptance, QEMU, durable production Job
+storage, Identity authorization adapters, the App Supervisor, and app launch
+permissions were not exercised or changed. M13 remains `PARTIAL`.
+
+## Activity and Wayback Host presentation — 2026-12-22
+
+Status: **PARTIAL for M18 and M25; Host presentation regression coverage expanded.**
+Activity timelines and details now use "You" only when the acting User identity
+matches the viewer; other Users retain the neutral User label. Wayback checkpoint
+details show the creator, checkpoint reason, and transaction when present. Restore
+previews identify the source checkpoint, scope, requester, and checkpoint
+transaction, and the Japanese copy-mode row states that each selected object is a
+copy. Timeline and detail renderers now reject a time formatter that reports more
+bytes than the supplied buffer instead of overflowing the offset.
+
+Four focused regression tests were added and all four failed before
+implementation. After implementation, macOS arm64 Host with the pinned nightly
+toolchain passed `nagi-history --lib` 88/88, warning-free Clippy for all targets
+and features, the sandbox Activity/Wayback preview example,
+`nagi-first-party-integration` 22/22, and the `x86_64-unknown-uefi` library
+check with default features off. Changed-file rustfmt and `git diff --check`
+passed. Activity/Wayback public signatures, permission policies, manifests,
+wire forms, and saved formats are unchanged.
+
+No Linux Host test, product Linux acceptance, QEMU run, or real target restore
+was performed. M18 and M25 remain `PARTIAL`.
+
 ## Files and Notes Search Host normalization — 2026-12-22
 
 Status: **PARTIAL for M19; Host regression coverage expanded.** The Files and
