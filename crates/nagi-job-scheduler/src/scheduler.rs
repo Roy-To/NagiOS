@@ -2071,7 +2071,11 @@ impl Scheduler {
                                 Err(SchedulerError::Store(JobStoreError::Conflict)) => continue,
                                 Err(error) => return Err(error),
                             }
-                        } else if record.attempt_count() >= record.retry_policy().max_attempts()
+                        // A fresh handler denial happens before provider work, so
+                        // exhaustion cannot require recovery. The caller reports
+                        // the sole PermissionDenied event after this failure is saved.
+                        } else if !preserve_authorization_denial
+                            && record.attempt_count() >= record.retry_policy().max_attempts()
                             && record.retry_policy().exhausted_action()
                                 == RetryTerminalAction::RecoveryRequired
                         {

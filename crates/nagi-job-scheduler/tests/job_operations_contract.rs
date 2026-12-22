@@ -255,6 +255,45 @@ fn queued_start_rechecks_handler_authority_without_invoking_provider() {
 }
 
 #[test]
+fn denied_start_does_not_request_recovery_when_retry_exhaustion_does() {
+    let harness = Harness::new();
+    let policy = RetryPolicy::new(
+        1,
+        DurationMillis(0),
+        DurationMillis(0),
+        1_000,
+        [JobFailureCode::Transient],
+        RetryTerminalAction::RecoveryRequired,
+    )
+    .unwrap();
+    let id = harness.enqueue(JobRequest::new(harness.handler.clone()).with_retry_policy(policy));
+    harness.authority.deny_handler.store(true, Ordering::SeqCst);
+
+    let DispatchResult::Completed(completed) = harness.scheduler.dispatch_one().unwrap() else {
+        panic!("the denied start attempt should settle the queued job")
+    };
+    assert_eq!(completed.id(), &id);
+    assert_eq!(
+        completed.state(),
+        &JobState::Failed(JobFailureCode::PermissionDenied)
+    );
+    assert_eq!(completed.attempt_count(), 1);
+    assert_eq!(harness.provider.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        harness
+            .job_events(&id)
+            .into_iter()
+            .map(|event| event.code())
+            .collect::<Vec<_>>(),
+        vec![
+            JobEventCode::EnqueueAccepted,
+            JobEventCode::Started,
+            JobEventCode::PermissionDenied,
+        ]
+    );
+}
+
+#[test]
 fn cancelling_paused_job_is_terminal_idempotent_and_blocks_resume() {
     let harness = Harness::new();
     let id = harness.enqueue(JobRequest::new(harness.handler.clone()));

@@ -2,27 +2,29 @@
 
 Status: **PARTIAL for M13; Host contract gap closed.** The scheduler now keeps
 the specific `Failed(PermissionDenied)` result when fresh handler authorization
-denies a first attempt, even when the request has no retry allowance. It also
-emits only the explicit `PermissionDenied` diagnostic for that path instead of
-preceding it with a generic `HandlerFailed` event when no handler ran. Retry
-policy, public types, the state machine, authorization decisions, saved data,
-and provider execution are unchanged.
+denies an attempt before provider execution. This includes first attempts with
+no retry allowance and policies whose ordinary retry exhaustion would request
+recovery. The scheduler emits only the explicit `PermissionDenied` diagnostic
+for that path instead of preceding it with a generic `HandlerFailed` or
+`RecoveryRequired` event when no handler ran. Ordinary handler failures still
+follow their configured retry and exhaustion action. Public types, authorization
+decisions, saved data, and provider execution are unchanged.
 
-Six public-API Host acceptance tests cover resume authorization and
+Seven public-API Host acceptance tests cover resume authorization and
 unavailable-authority handling, the first-dispatch handler check, idempotent
 cancellation from paused state, deadlines after resume, resumed dependency
-gating, and cancellation propagation to dependent failure policies. Before the
-implementation, five passed against existing behavior and the first-dispatch
-authorization test failed: the record was `Failed(Permanent)` instead of
-`Failed(PermissionDenied)`, and the event stream contained both `HandlerFailed`
-and `PermissionDenied`. After the targeted change, all six tests passed. The
-locked macOS arm64 Host package suite passed 77 unit, 30 interruption-contract,
-and 6 job-operations tests (113 total, with no doc tests). The all-features
-macOS arm64 Host suite passed 91 unit, 30 interruption-contract, and 6
-job-operations tests (127 total, with no doc tests). Package Clippy with all
-features and warnings denied, package formatting, and `git diff --check`
-passed. A locked `x86_64-unknown-linux-gnu` all-targets check passed as
-compilation only.
+gating, cancellation propagation to dependent failure policies, and a denied
+start with a recovery-required exhaustion policy. The new regression test failed
+before the targeted change because the job settled as
+`RecoveryRequired(PermissionDenied)` instead of `Failed(PermissionDenied)`. After
+the change, the locked macOS arm64 Host package suite passed 77 unit, 30
+interruption-contract, and 7 job-operations tests (114 total, with no doc
+tests). The all-features macOS arm64 Host suite passed 91 unit, 30
+interruption-contract, and 7 job-operations tests (128 total, with no doc
+tests). Package Clippy with default and all features, warnings denied, package
+formatting, and `git diff --check` passed. A locked
+`x86_64-unknown-linux-gnu` all-targets/all-features check passed as compilation
+only.
 
 Linux Host execution, product Linux acceptance, QEMU, durable production Job
 storage, Identity authorization adapters, the App Supervisor, and app launch
