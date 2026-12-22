@@ -220,6 +220,32 @@ fn the_selected_row_is_framed_and_stays_in_view() {
 }
 
 #[test]
+fn the_image_says_whether_the_selected_row_is_on_it() {
+    for locale in LOCALES {
+        let mut screen = answered(locale, notes(6), Vec::new());
+        assert!(!draw(&screen.frame(), 320, 200).shows_selection);
+        for _ in 0..4 {
+            screen.handle_key(DOWN);
+        }
+        for width in [20, 26, 160, 320] {
+            let mut lowest = None;
+            for height in (1..=90).chain([200]) {
+                let image = draw(&screen.frame(), width, height);
+                if width > 26 {
+                    let title = find(&image, "Plan 13", ColorRole::TextPrimary);
+                    let context = format!("{locale:?} {width}x{height}");
+                    assert_eq!(image.shows_selection, title.is_some(), "{context}");
+                }
+                if image.shows_selection {
+                    lowest.get_or_insert(height);
+                }
+            }
+            assert_eq!(lowest.is_some(), width > 26, "{locale:?} {width}");
+        }
+    }
+}
+
+#[test]
 fn a_row_that_cannot_be_opened_says_why() {
     let denied = ActionAvailability::PermissionRequired {
         capability: CapabilityId::new("notes.open").unwrap(),

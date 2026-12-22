@@ -47,7 +47,8 @@ Up/Down, Enter and Escape. `surface.rs` draws that state with the shared colors
 and the shared app font at any surface size. Both run without a window, an
 input device or a provider. A host maps physical keys to `SearchKey`, runs the
 search a key press asks for, presents the image, and dispatches the typed action
-with its own permission checks. No product process does this yet.
+with its own permission checks. It must not pass Enter while the image reports
+that the selected row is not on it. No product process does this yet.
 
 ## Verification and remaining runtime integration
 

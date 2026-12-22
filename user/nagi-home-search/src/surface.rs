@@ -28,6 +28,9 @@ pub struct SearchImage {
     pub width: u16,
     pub height: u16,
     pub rgba8: Vec<u8>,
+    /// Whether the selected row is on the image. A surface may be too small
+    /// for any row; the host then must not pass Enter for this selection.
+    pub shows_selection: bool,
 }
 
 /// The text field, which keeps the keyboard focus while the arrows move the
@@ -112,10 +115,15 @@ pub fn draw(frame: &SearchFrame, width: u16, height: u16) -> SearchImage {
         draw_row(&mut canvas, row, y, text_width);
         y += ROW_HEIGHT;
     }
+    let shows_selection = visible > 0
+        && selected.is_some_and(|index| {
+            !fitting_start(&frame.rows[index].title, row_text_width(text_width)).is_empty()
+        });
     SearchImage {
         width,
         height,
         rgba8: canvas.rgba8,
+        shows_selection,
     }
 }
 
@@ -137,12 +145,17 @@ fn draw_field(canvas: &mut Canvas, frame: &SearchFrame, y: i32, width: i32) {
     }
 }
 
+/// Room for text inside the selection frame of a row.
+fn row_text_width(width: i32) -> i32 {
+    width - 10
+}
+
 fn draw_row(canvas: &mut Canvas, row: &SearchRow, y: i32, width: i32) {
     if row.selected {
         canvas.fill(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Surface);
         canvas.frame(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Focus);
     }
-    let (x, room) = (MARGIN + 5, width - 10);
+    let (x, room) = (MARGIN + 5, row_text_width(width));
     let title_role = if row.can_open {
         ColorRole::TextPrimary
     } else {
