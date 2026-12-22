@@ -28,7 +28,13 @@ pub(super) fn pixel(image: &SearchImage, x: i32, y: i32) -> Option<[u8; 4]> {
 
 /// Whether every glyph pixel has the text color and everything around the
 /// glyphs is one background. Overlap and clipping both fail this.
-fn readable_at(image: &SearchImage, value: &str, color: [u8; 4], x: i32, y: i32) -> bool {
+pub(super) fn readable_at(
+    image: &SearchImage,
+    value: &str,
+    color: [u8; 4],
+    x: i32,
+    y: i32,
+) -> bool {
     let mut background = None;
     let mut left = x;
     for character in value.chars() {

@@ -14,6 +14,9 @@ use nagi_ui::{
 use crate::screen::{CategoryTab, SearchFrame, SearchRow, EVERYTHING};
 use crate::search::SearchCategory;
 
+mod home;
+pub use home::{draw_home, home_items, HomeItem};
+
 #[path = "../../nagi-init/src/font_japanese_generated.rs"]
 mod generated_font;
 
@@ -140,10 +143,7 @@ pub fn draw(frame: &SearchFrame, width: u16, height: u16) -> SearchImage {
     let mut bottom = surface_height;
     if show_keys {
         bottom -= keys_height;
-        for (index, line) in keys.iter().enumerate() {
-            let y = bottom + 2 + index as i32 * LINE_PITCH;
-            canvas.text(MARGIN, y, line, ColorRole::TextSecondary);
-        }
+        draw_keys(&mut canvas, &keys, bottom);
     }
 
     let mut y = field_y + FIELD_HEIGHT + 4;
@@ -163,28 +163,17 @@ pub fn draw(frame: &SearchFrame, width: u16, height: u16) -> SearchImage {
         .iter()
         .flat_map(|issue| wrap(issue, text_width))
         .collect();
-    let room = ((bottom - list_height - y) / LINE_PITCH).max(0) as usize;
-    for (index, line) in issues.iter().take(room).enumerate() {
-        if index + 1 == room && issues.len() > room {
-            let line = format!("{}...", fitting_start(line, text_width - width_of("...")));
-            canvas.text(MARGIN, y, &line, ColorRole::Danger);
-        } else {
-            canvas.text(MARGIN, y, line, ColorRole::Danger);
-        }
-        y += LINE_PITCH;
-    }
-
-    let visible = ((bottom - y) / ROW_HEIGHT).max(0) as usize;
-    let selected = frame.rows.iter().position(|row| row.selected);
-    let first = selected.map_or(0, |index| (index + 1).saturating_sub(visible));
-    for row in frame.rows.iter().skip(first).take(visible) {
-        draw_row(&mut canvas, row, y, text_width);
-        y += ROW_HEIGHT;
-    }
-    let shows_selection = visible > 0
-        && selected.is_some_and(|index| {
-            visible_title(&frame.rows[index].title, row_text_width(text_width)).is_some()
-        });
+    let list_top = bottom - list_height;
+    y = draw_lines(
+        &mut canvas,
+        &issues,
+        y,
+        list_top,
+        text_width,
+        ColorRole::Danger,
+    );
+    let rows: Vec<_> = frame.rows.iter().map(list_row).collect();
+    let shows_selection = draw_rows(&mut canvas, &rows, y, bottom, text_width);
     SearchImage {
         width,
         height,
@@ -264,25 +253,45 @@ fn draw_strip(canvas: &mut Canvas, frame: &SearchFrame, y: i32, width: i32) {
     }
 }
 
-/// Room for text inside the selection frame of a row.
-fn row_text_width(width: i32) -> i32 {
-    width - 10
+fn draw_keys(canvas: &mut Canvas, lines: &[String], top: i32) {
+    for (index, line) in (0..).zip(lines) {
+        let y = top + 2 + index * LINE_PITCH;
+        canvas.text(MARGIN, y, line, ColorRole::TextSecondary);
+    }
 }
 
-fn draw_row(canvas: &mut Canvas, row: &SearchRow, y: i32, width: i32) {
-    if row.selected {
-        canvas.fill(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Surface);
-        canvas.frame(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Focus);
+/// Draws the lines that fit above `bottom` and marks the last one if there are
+/// more. Returns where the next thing goes.
+fn draw_lines(
+    canvas: &mut Canvas,
+    lines: &[String],
+    mut y: i32,
+    bottom: i32,
+    width: i32,
+    role: ColorRole,
+) -> i32 {
+    let room = ((bottom - y) / LINE_PITCH).max(0) as usize;
+    for (index, line) in lines.iter().take(room).enumerate() {
+        if index + 1 == room && lines.len() > room {
+            let line = format!("{}...", fitting_start(line, width - width_of("...")));
+            canvas.text(MARGIN, y, &line, role);
+        } else {
+            canvas.text(MARGIN, y, line, role);
+        }
+        y += LINE_PITCH;
     }
-    let (x, room) = (MARGIN + 5, row_text_width(width));
-    let title_role = if row.can_open {
-        ColorRole::TextPrimary
-    } else {
-        ColorRole::TextSecondary
-    };
-    if let Some(title) = visible_title(&row.title, room) {
-        canvas.text(x, y + 3, &title, title_role);
-    }
+    y
+}
+
+/// One row of a list: a title and one line of detail.
+struct ListRow<'a> {
+    title: &'a str,
+    detail: String,
+    enabled: bool,
+    selected: bool,
+}
+
+fn list_row(row: &SearchRow) -> ListRow<'_> {
     let mut detail = row.category_label.clone();
     // Say why a row cannot be opened before anything that may be cut off.
     let reason = row.availability_label.as_ref().filter(|_| !row.can_open);
@@ -290,7 +299,48 @@ fn draw_row(canvas: &mut Canvas, row: &SearchRow, y: i32, width: i32) {
         detail.push_str("  ");
         detail.push_str(part);
     }
-    let detail = shortened(&detail, room);
+    ListRow {
+        title: &row.title,
+        detail,
+        enabled: row.can_open,
+        selected: row.selected,
+    }
+}
+
+/// Draws the rows that fit, late enough to show the selected one. Returns
+/// whether that row and at least the start of its title are on the image.
+fn draw_rows(canvas: &mut Canvas, rows: &[ListRow], y: i32, bottom: i32, width: i32) -> bool {
+    let visible = ((bottom - y) / ROW_HEIGHT).max(0) as usize;
+    let selected = rows.iter().position(|row| row.selected);
+    let first = selected.map_or(0, |index| (index + 1).saturating_sub(visible));
+    for (index, row) in (0..).zip(rows.iter().skip(first).take(visible)) {
+        draw_row(canvas, row, y + index * ROW_HEIGHT, width);
+    }
+    visible > 0
+        && selected
+            .is_some_and(|index| visible_title(rows[index].title, row_text_width(width)).is_some())
+}
+
+/// Room for text inside the selection frame of a row.
+fn row_text_width(width: i32) -> i32 {
+    width - 10
+}
+
+fn draw_row(canvas: &mut Canvas, row: &ListRow, y: i32, width: i32) {
+    if row.selected {
+        canvas.fill(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Surface);
+        canvas.frame(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Focus);
+    }
+    let (x, room) = (MARGIN + 5, row_text_width(width));
+    let title_role = if row.enabled {
+        ColorRole::TextPrimary
+    } else {
+        ColorRole::TextSecondary
+    };
+    if let Some(title) = visible_title(row.title, room) {
+        canvas.text(x, y + 3, &title, title_role);
+    }
+    let detail = shortened(&row.detail, room);
     canvas.text(x, y + 14, &detail, ColorRole::TextSecondary);
 }
 
@@ -492,5 +542,7 @@ const MISSING_GLYPH: Glyph = Glyph {
 
 #[cfg(test)]
 mod category_tests;
+#[cfg(test)]
+mod home_tests;
 #[cfg(test)]
 mod tests;
