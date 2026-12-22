@@ -361,11 +361,16 @@ impl BrowserState {
             tab.pending = Some(pending);
             return Ok(NavigationEventResult::IgnoredStale);
         }
-        let failed_kind = tab.failed_navigation;
+        // A page without a visit gets one when a reload opens an address that
+        // can be kept, instead of taking over the visit before it.
+        let failed_kind = tab
+            .failed_navigation
+            .or(tab.shows_unrecorded_page.then_some(PendingKind::NewEntry));
         tab.failed_navigation = None;
         let url = tab
             .navigation
             .complete(bounded_text(title, MAX_HISTORY_TITLE_BYTES));
+        let recordable = is_history_url(&url);
         match pending.kind {
             PendingKind::NewEntry => {
                 Self::record_history_entry(
@@ -396,7 +401,7 @@ impl BrowserState {
                 // example `about:blank`) belongs to the display-only branch
                 // and must not update or append history. The cursor still
                 // points at the last real visit.
-                if is_history_url(&url) {
+                if recordable {
                     match failed_kind {
                         Some(PendingKind::NewEntry) => {
                             Self::record_history_entry(
@@ -443,6 +448,9 @@ impl BrowserState {
             }
         }
         tab.pending = None;
+        if pending.kind != PendingKind::Reload || recordable {
+            tab.shows_unrecorded_page = false;
+        }
         while self.history_entries.len() > MAX_HISTORY_ENTRIES {
             let removed = self.history_entries.remove(0).id;
             self.remove_history_reference(removed);
@@ -506,6 +514,7 @@ impl BrowserState {
         tab.navigation
             .complete(bounded_text(title, MAX_HISTORY_TITLE_BYTES));
         tab.failed_navigation = None;
+        tab.shows_unrecorded_page = true;
         if self.active_tab_id == Some(tab_id) && !self.address_bar.is_being_edited() {
             self.refresh_address_bar();
         }
@@ -1274,6 +1283,35 @@ mod tests {
             NavigationEventResult::IgnoredStale
         );
         assert_eq!(browser.history().len(), 2);
+    }
+
+    #[test]
+    fn reloading_a_link_too_long_to_keep_leaves_the_previous_visit_alone() {
+        let (mut browser, tab) = browser_on_a_known_site();
+        let long = "a".repeat(crate::ime::MAX_TEXT_BYTES);
+        browser
+            .content_navigated(tab, &format!("https://other.example/{long}"), "Long", 2)
+            .unwrap();
+        // Only the site is known, so that is what a reload opens.
+        let failed = browser.reload(tab).unwrap();
+        assert_eq!(failed.url, "https://other.example/");
+        browser.fail_navigation(tab, failed.id, "offline").unwrap();
+        let reload = browser.reload(tab).unwrap();
+        complete(&mut browser, reload, "Other", 3);
+        let urls: Vec<_> = browser.history().iter().map(|e| e.url.as_str()).collect();
+        assert_eq!(urls, ["https://bank.example/", "https://other.example/"]);
+        assert_eq!(browser.history()[0].title, "Bank");
+        let back = browser.go_back(tab).unwrap();
+        assert_eq!(back.url, "https://bank.example/");
+        complete(&mut browser, back, "Bank", 4);
+
+        // From now on a reload updates the visit it belongs to.
+        let forward = browser.go_forward(tab).unwrap();
+        complete(&mut browser, forward, "Other", 5);
+        let reload = browser.reload(tab).unwrap();
+        complete(&mut browser, reload, "Other, renamed", 6);
+        assert_eq!(browser.history().len(), 2);
+        assert_eq!(browser.history()[1].title, "Other, renamed");
     }
 
     #[test]
