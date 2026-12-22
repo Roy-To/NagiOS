@@ -15,7 +15,9 @@ use crate::screen::{CategoryTab, SearchFrame, SearchRow, EVERYTHING};
 use crate::search::SearchCategory;
 
 mod home;
-pub use home::{draw_home, home_items, HomeItem};
+mod items;
+pub use home::{draw_home, home_items};
+pub use items::{search_items, ScreenItem};
 
 #[path = "../../nagi-init/src/font_japanese_generated.rs"]
 mod generated_font;
@@ -161,7 +163,7 @@ pub fn draw(frame: &SearchFrame, width: u16, height: u16) -> SearchImage {
     let issues: Vec<String> = frame
         .issues
         .iter()
-        .flat_map(|issue| wrap(issue, text_width))
+        .flat_map(|issue| wrap(&issue.text, text_width))
         .collect();
     let list_top = bottom - list_height;
     y = draw_lines(
@@ -544,5 +546,7 @@ const MISSING_GLYPH: Glyph = Glyph {
 mod category_tests;
 #[cfg(test)]
 mod home_tests;
+#[cfg(test)]
+mod item_tests;
 #[cfg(test)]
 mod tests;
