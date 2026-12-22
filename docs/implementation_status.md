@@ -1,28 +1,31 @@
 ## Background Job start, cancellation, and resume Host contracts — 2026-12-22
 
-Status: **PARTIAL for M13; Host contract gap closed.** The scheduler now keeps
-the specific `Failed(PermissionDenied)` result when fresh handler authorization
-denies an attempt before provider execution. This includes first attempts with
-no retry allowance and policies whose ordinary retry exhaustion would request
-recovery. The scheduler emits only the explicit `PermissionDenied` diagnostic
-for that path instead of preceding it with a generic `HandlerFailed` or
-`RecoveryRequired` event when no handler ran. Ordinary handler failures still
-follow their configured retry and exhaustion action. Public types, authorization
-decisions, saved data, and provider execution are unchanged.
+Status: **PARTIAL for M13; Host contract gap closed.** The scheduler keeps the
+specific `PermissionDenied` result when fresh handler authorization denies an
+attempt before provider execution. At an exhausted attempt bound whose
+configured action is `RecoveryRequired`, it retains
+`RecoveryRequired(PermissionDenied)`, so dependent jobs keep waiting and an
+authorized operator can repair authority and retry the same ID. The scheduler
+emits one `PermissionDenied` diagnostic for the denial, including when no
+handler ran. If a timeout or cancellation wins completion, only the diagnostic
+for that final state is emitted. Ordinary handler failures still follow their
+configured retry and exhaustion action. Public types, authorization decisions,
+saved data, provider execution, and recovery boundaries are unchanged.
 
-Seven public-API Host acceptance tests cover resume authorization and
+Eight public-API Host acceptance tests cover resume authorization and
 unavailable-authority handling, the first-dispatch handler check, idempotent
 cancellation from paused state, deadlines after resume, resumed dependency
 gating, cancellation propagation to dependent failure policies, and a denied
-start with a recovery-required exhaustion policy. The new regression test failed
-before the targeted change because the job settled as
-`RecoveryRequired(PermissionDenied)` instead of `Failed(PermissionDenied)`. After
-the change, the locked macOS arm64 Host package suite passed 77 unit, 30
-interruption-contract, and 7 job-operations tests (114 total, with no doc
-tests). The all-features macOS arm64 Host suite passed 91 unit, 30
-interruption-contract, and 7 job-operations tests (128 total, with no doc
-tests). Package Clippy with default and all features, warnings denied, package
-formatting, and `git diff --check` passed. A locked
+start with a recovery-required exhaustion policy followed by repair and retry.
+The strengthened recovery test and the timeout-winner regression failed before
+this correction because the denied start settled as `Failed(PermissionDenied)`
+instead of `RecoveryRequired(PermissionDenied)`, and because timeout and denial
+diagnostics were both emitted. After the change, the locked macOS arm64 Host
+package suite passed 77 unit, 30 interruption-contract, and 8 job-operations
+tests (115 total, with no doc tests). The all-features macOS arm64 Host suite
+passed 91 unit, 30 interruption-contract, and 8 job-operations tests (129 total,
+with no doc tests). Package Clippy with default and all features, warnings
+denied, changed-file formatting, and `git diff --check` passed. A locked
 `x86_64-unknown-linux-gnu` all-targets/all-features check passed as compilation
 only.
 

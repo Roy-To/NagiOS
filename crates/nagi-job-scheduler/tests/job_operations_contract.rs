@@ -2,8 +2,8 @@
 //!
 //! Every provider and authorization decision is a deterministic host fake.
 use nagi_job_scheduler::*;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 const ALLOW_RESUME: u8 = 0;
 const DENY_RESUME: u8 = 1;
@@ -72,6 +72,44 @@ impl JobAuthorization for ToggleAuthority {
         } else {
             Ok(())
         }
+    }
+}
+
+struct DeadlineDenyingAuthority {
+    clock: Arc<ManualClock>,
+}
+
+impl JobAuthorization for DeadlineDenyingAuthority {
+    fn owner_for(&self, caller: &CallerRef) -> Result<JobOwner, AuthorizationError> {
+        Ok(JobOwner::from_authenticated_adapter(
+            caller.principal().clone(),
+            caller.profile().cloned(),
+        ))
+    }
+
+    fn authorize_user(
+        &self,
+        _: &CallerRef,
+        _: &JobOwner,
+        _: JobAction,
+        _: Option<&JobId>,
+    ) -> Result<(), AuthorizationError> {
+        Ok(())
+    }
+
+    fn authorize_priority(
+        &self,
+        _: &CallerRef,
+        _: &JobOwner,
+        _: &HandlerRef,
+        _: JobPriority,
+    ) -> Result<(), AuthorizationError> {
+        Ok(())
+    }
+
+    fn authorize_handler(&self, _: &JobOwner, _: &HandlerRef) -> Result<(), AuthorizationError> {
+        self.clock.set(TimestampMillis(10)).unwrap();
+        Err(AuthorizationError::denied())
     }
 }
 
@@ -255,7 +293,7 @@ fn queued_start_rechecks_handler_authority_without_invoking_provider() {
 }
 
 #[test]
-fn denied_start_does_not_request_recovery_when_retry_exhaustion_does() {
+fn denied_start_preserves_recovery_and_dependent_wait_for_repair() {
     let harness = Harness::new();
     let policy = RetryPolicy::new(
         1,
@@ -266,22 +304,31 @@ fn denied_start_does_not_request_recovery_when_retry_exhaustion_does() {
         RetryTerminalAction::RecoveryRequired,
     )
     .unwrap();
-    let id = harness.enqueue(JobRequest::new(harness.handler.clone()).with_retry_policy(policy));
+    let prerequisite =
+        harness.enqueue(JobRequest::new(harness.handler.clone()).with_retry_policy(policy));
+    let dependent = harness.enqueue(JobRequest::new(harness.handler.clone()).with_dependencies(
+        vec![DependencyRef::success(prerequisite.clone())],
+        DependencyFailurePolicy::Block,
+    ));
     harness.authority.deny_handler.store(true, Ordering::SeqCst);
 
     let DispatchResult::Completed(completed) = harness.scheduler.dispatch_one().unwrap() else {
         panic!("the denied start attempt should settle the queued job")
     };
-    assert_eq!(completed.id(), &id);
+    assert_eq!(completed.id(), &prerequisite);
     assert_eq!(
         completed.state(),
-        &JobState::Failed(JobFailureCode::PermissionDenied)
+        &JobState::RecoveryRequired(JobFailureCode::PermissionDenied)
     );
     assert_eq!(completed.attempt_count(), 1);
+    assert_eq!(
+        harness.inspect(&dependent).state(),
+        &JobState::WaitingOnDependency
+    );
     assert_eq!(harness.provider.calls.load(Ordering::SeqCst), 0);
     assert_eq!(
         harness
-            .job_events(&id)
+            .job_events(&prerequisite)
             .into_iter()
             .map(|event| event.code())
             .collect::<Vec<_>>(),
@@ -289,6 +336,99 @@ fn denied_start_does_not_request_recovery_when_retry_exhaustion_does() {
             JobEventCode::EnqueueAccepted,
             JobEventCode::Started,
             JobEventCode::PermissionDenied,
+        ]
+    );
+
+    harness
+        .authority
+        .deny_handler
+        .store(false, Ordering::SeqCst);
+    assert_eq!(
+        harness
+            .scheduler
+            .retry_recovery(&harness.caller, &prerequisite)
+            .unwrap()
+            .state(),
+        &JobState::Queued
+    );
+    let DispatchResult::Completed(prerequisite_completed) =
+        harness.scheduler.dispatch_one().unwrap()
+    else {
+        panic!("the repaired prerequisite should resume")
+    };
+    assert_eq!(prerequisite_completed.id(), &prerequisite);
+    assert_eq!(prerequisite_completed.state(), &JobState::Succeeded);
+    assert_eq!(harness.provider.calls.load(Ordering::SeqCst), 1);
+    let DispatchResult::Completed(dependent_completed) = harness.scheduler.dispatch_one().unwrap()
+    else {
+        panic!("the dependent should run after the repaired prerequisite succeeds")
+    };
+    assert_eq!(dependent_completed.id(), &dependent);
+    assert_eq!(dependent_completed.state(), &JobState::Succeeded);
+    assert_eq!(harness.provider.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn denied_start_reports_only_the_stop_that_wins_completion() {
+    let clock = Arc::new(ManualClock::default());
+    let authority = Arc::new(DeadlineDenyingAuthority {
+        clock: clock.clone(),
+    });
+    let events = Arc::new(BoundedJobEventRecorder::new(32));
+    let providers = Arc::new(JobProviderRegistry::new());
+    let handler = HandlerRef::new(
+        OpaqueRef::new("deadline-denial").unwrap(),
+        OpaqueRef::new("handler").unwrap(),
+        1,
+    )
+    .unwrap();
+    let provider = Arc::new(CountingHandler {
+        reference: handler.clone(),
+        supports_pause: false,
+        calls: AtomicUsize::new(0),
+    });
+    providers.register(provider.clone()).unwrap();
+    let scheduler = Scheduler::new(
+        Arc::new(InMemoryJobStore::new()),
+        clock,
+        authority,
+        events.clone(),
+        providers,
+        SchedulerConfig::new(1, 1, 4).unwrap(),
+    )
+    .unwrap();
+    let caller = CallerRef::from_authenticated_adapter(
+        PrincipalRef::new("synthetic.deadline").unwrap(),
+        None,
+    );
+    let id = scheduler
+        .enqueue(
+            &caller,
+            JobRequest::new(handler)
+                .with_constraints(JobConstraints::default().with_deadline(TimestampMillis(10))),
+        )
+        .unwrap()
+        .record
+        .id()
+        .clone();
+
+    let DispatchResult::Completed(completed) = scheduler.dispatch_one().unwrap() else {
+        panic!("the deadline should win during denied completion")
+    };
+    assert_eq!(completed.id(), &id);
+    assert_eq!(completed.state(), &JobState::TimedOut);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        events
+            .snapshot()
+            .into_iter()
+            .filter(|event| event.job_id() == Some(&id))
+            .map(|event| event.code())
+            .collect::<Vec<_>>(),
+        vec![
+            JobEventCode::EnqueueAccepted,
+            JobEventCode::Started,
+            JobEventCode::TimedOut,
         ]
     );
 }
@@ -356,10 +496,12 @@ fn resuming_after_deadline_cannot_start_provider() {
     assert_eq!(timed_out.state(), &JobState::TimedOut);
     assert_eq!(timed_out.finished_at(), Some(TimestampMillis(10)));
     assert_eq!(harness.provider.calls.load(Ordering::SeqCst), 0);
-    assert!(harness
-        .job_events(&id)
-        .iter()
-        .all(|event| event.code() != JobEventCode::Started));
+    assert!(
+        harness
+            .job_events(&id)
+            .iter()
+            .all(|event| event.code() != JobEventCode::Started)
+    );
 }
 
 #[test]
