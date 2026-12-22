@@ -5,10 +5,13 @@ use std::process::Command;
 use serde_json::{json, Value};
 
 fn validate_document(document: &Value, suffix: &str) -> std::process::Output {
+    validate_json(&serde_json::to_vec(document).unwrap(), suffix)
+}
+
+fn validate_json(document: &[u8], suffix: &str) -> std::process::Output {
     let path = std::env::temp_dir().join(format!("nagi-cli-{suffix}-{}.json", std::process::id()));
     let mut file = File::create_new(&path).unwrap();
-    file.write_all(&serde_json::to_vec(document).unwrap())
-        .unwrap();
+    file.write_all(document).unwrap();
     drop(file);
     let output = Command::new(env!("CARGO_BIN_EXE_nagi-pkg"))
         .args(["manifest", "validate"])
@@ -153,4 +156,61 @@ fn manifest_validate_points_duplicate_intent_ids_at_the_later_item() {
         "distinct intent: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn canonical_notes_json() -> String {
+    let notes: Value = serde_json::from_str(include_str!(
+        "../../../sdk/rust/fixtures/manifests/notes.json"
+    ))
+    .unwrap();
+    serde_json::to_string(&notes).unwrap()
+}
+
+fn assert_duplicate_json_rejected(canonical: &str, duplicate: String, suffix: &str) {
+    assert_ne!(duplicate, canonical, "{suffix}: mutation was not applied");
+    let output = validate_json(duplicate.as_bytes(), suffix);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(2), "{suffix}: {stderr}");
+    assert!(output.stdout.is_empty(), "{suffix}: unexpected stdout");
+    let first = stderr.lines().next().unwrap();
+    assert!(
+        first.starts_with("invalid manifest: manifest is not valid JSON at line 1, column "),
+        "{suffix}: {first}"
+    );
+    assert!(
+        stderr.contains("manifest validate <manifest.json>"),
+        "{suffix}: {stderr}"
+    );
+}
+
+#[test]
+fn manifest_validate_rejects_duplicate_root_members_before_last_value_wins() {
+    let canonical = canonical_notes_json();
+    let duplicate = canonical.replacen('{', "{\"schemaVersion\":99,", 1);
+    assert_duplicate_json_rejected(&canonical, duplicate, "duplicate-root");
+}
+
+#[test]
+fn manifest_validate_rejects_duplicate_nested_object_and_array_members() {
+    let canonical = canonical_notes_json();
+    let nested = canonical.replacen(
+        r#""sdkContractVersion":{"major":1"#,
+        r#""sdkContractVersion":{"major":99,"major":1"#,
+        1,
+    );
+    assert_duplicate_json_rejected(&canonical, nested, "duplicate-nested");
+
+    let array_member = canonical.replacen(
+        r#""intents":[{"id":"notes.open-note""#,
+        r#""intents":[{"id":false,"id":"notes.open-note""#,
+        1,
+    );
+    assert_duplicate_json_rejected(&canonical, array_member, "duplicate-array-member");
+}
+
+#[test]
+fn manifest_validate_rejects_escaped_keys_equivalent_to_existing_members() {
+    let canonical = canonical_notes_json();
+    let duplicate = canonical.replacen('{', r#"{"schema\u0056ersion":99,"#, 1);
+    assert_duplicate_json_rejected(&canonical, duplicate, "duplicate-escaped-key");
 }
