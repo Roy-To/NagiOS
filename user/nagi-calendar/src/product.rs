@@ -451,6 +451,7 @@ impl CalendarProductRuntime {
                     if detail_event_id.is_none() {
                         confirm_delete = false;
                     }
+                    let mut names_event = false;
                     let frame = if let Some(current_editor) = editor.as_ref() {
                         crate::initial_screen::event_editor(
                             ready,
@@ -460,14 +461,16 @@ impl CalendarProductRuntime {
                             invalid_editor,
                         )
                     } else if let Some(event) = detail.as_ref() {
-                        crate::initial_screen::event_detail(
+                        let (frame, named) = crate::initial_screen::event_detail(
                             ready,
                             locale,
                             event,
                             day,
                             &policy,
                             confirm_delete,
-                        )
+                        );
+                        names_event = named;
+                        frame
                     } else {
                         let rows = day_view::list_day(&events, day, &policy, 1_000)
                             .map_err(calendar_ui_error)?;
@@ -591,7 +594,7 @@ impl CalendarProductRuntime {
                             invalid_editor = false;
                             continue;
                         }
-                        match detail_key_action(code, confirm_delete) {
+                        match detail_key_action(code, confirm_delete, names_event) {
                             DetailKeyAction::CancelDelete => confirm_delete = false,
                             DetailKeyAction::PromptDelete => confirm_delete = true,
                             DetailKeyAction::ConfirmDelete => {
@@ -759,7 +762,9 @@ enum DetailKeyAction {
     ConfirmDelete,
 }
 
-fn detail_key_action(code: u16, confirming_delete: bool) -> DetailKeyAction {
+/// `names_event` tells whether the frame on screen shows which event a pending
+/// delete is about. Without that the delete can only be cancelled.
+fn detail_key_action(code: u16, confirming_delete: bool, names_event: bool) -> DetailKeyAction {
     if code == 1 {
         return if confirming_delete {
             DetailKeyAction::CancelDelete
@@ -768,7 +773,7 @@ fn detail_key_action(code: u16, confirming_delete: bool) -> DetailKeyAction {
         };
     }
     if confirming_delete {
-        return if code == 21 || code == 28 || code == 96 {
+        return if names_event && matches!(code, 21 | 28 | 96) {
             DetailKeyAction::ConfirmDelete
         } else {
             DetailKeyAction::Ignore
@@ -787,12 +792,38 @@ mod detail_key_tests {
 
     #[test]
     fn deleting_from_detail_requires_a_separate_confirmation() {
-        assert_eq!(detail_key_action(32, false), DetailKeyAction::PromptDelete);
-        assert_eq!(detail_key_action(21, false), DetailKeyAction::Ignore);
-        assert_eq!(detail_key_action(1, true), DetailKeyAction::CancelDelete);
-        assert_eq!(detail_key_action(21, true), DetailKeyAction::ConfirmDelete);
-        assert_eq!(detail_key_action(28, true), DetailKeyAction::ConfirmDelete);
-        assert_eq!(detail_key_action(28, false), DetailKeyAction::Back);
+        assert_eq!(
+            detail_key_action(32, false, true),
+            DetailKeyAction::PromptDelete
+        );
+        assert_eq!(detail_key_action(21, false, true), DetailKeyAction::Ignore);
+        assert_eq!(
+            detail_key_action(1, true, true),
+            DetailKeyAction::CancelDelete
+        );
+        assert_eq!(
+            detail_key_action(21, true, true),
+            DetailKeyAction::ConfirmDelete
+        );
+        assert_eq!(
+            detail_key_action(28, true, true),
+            DetailKeyAction::ConfirmDelete
+        );
+        assert_eq!(detail_key_action(28, false, true), DetailKeyAction::Back);
+    }
+
+    #[test]
+    fn a_delete_whose_event_is_not_shown_can_only_be_cancelled() {
+        for code in [21, 28, 96] {
+            assert_eq!(
+                detail_key_action(code, true, false),
+                DetailKeyAction::Ignore
+            );
+        }
+        assert_eq!(
+            detail_key_action(1, true, false),
+            DetailKeyAction::CancelDelete
+        );
     }
 }
 

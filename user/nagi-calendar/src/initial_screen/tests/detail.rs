@@ -22,6 +22,15 @@ fn words(prefix: &str, count: usize) -> String {
 }
 
 fn draw(size: (u16, u16), locale: Locale, event: &Event, confirm: bool) -> InitialFrame {
+    draw_named(size, locale, event, confirm).0
+}
+
+fn draw_named(
+    size: (u16, u16),
+    locale: Locale,
+    event: &Event,
+    confirm: bool,
+) -> (InitialFrame, bool) {
     event_detail(
         ready(size.0, size.1),
         locale,
@@ -255,5 +264,75 @@ fn screen_metadata_matches_the_drawn_heading_and_keys() {
             assert!(find(&frame, name, ColorRole::TextPrimary).is_some());
             assert_hint_readable(&frame, locale, description, "metadata");
         }
+    }
+}
+
+/// The parts of the delete question that a 128 pixel wide surface keeps whole.
+fn question_parts(locale: Locale) -> &'static [&'static str] {
+    match locale {
+        Locale::EnUs => &["Delete? y/Enter", "confirm, Esc", "cancel"],
+        Locale::JaJp => &["削除しますか", "y/Enter", "確定", "Esc", "取消"],
+    }
+}
+
+#[test]
+fn a_pending_delete_names_its_event_or_cannot_be_confirmed() {
+    let short = event("Plan", "Room", "Bring notes");
+    let long = event(&words("Title", 40), "Room", "Bring notes");
+    for locale in LOCALES {
+        for (event, name) in [(&short, "Plan"), (&long, "Title10")] {
+            for height in 1..=200 {
+                let context = format!("{locale:?} {name} {height}");
+                let (frame, named) = draw_named((128, height), locale, event, true);
+                let readable = find(&frame, name, ColorRole::TextPrimary).is_some()
+                    && question_parts(locale)
+                        .iter()
+                        .all(|part| find(&frame, part, ColorRole::TextSecondary).is_some());
+                assert_eq!(named, readable, "{context}");
+                assert!(named || height < 45, "{context}");
+            }
+            // One line holds the question here, or not even that.
+            assert!(draw_named((320, 20), locale, event, true).1);
+            assert!(!draw_named((320, 19), locale, event, true).1);
+            assert!(!draw_named((24, 200), locale, event, true).1);
+        }
+    }
+}
+
+/// Presses the keys in the real product loop.
+#[test]
+fn product_deletes_only_an_event_the_confirmation_names() {
+    const D: u16 = 32;
+    const Y: u16 = 21;
+    const ENTER: u16 = 28;
+    const KEYPAD_ENTER: u16 = 96;
+    const ESCAPE: u16 = 1;
+
+    for (size, confirmable) in [
+        ((320, 200), true),
+        ((128, 45), true),
+        ((128, 40), false),
+        ((320, 19), false),
+    ] {
+        let (snapshot, events) = stored_events();
+        let policy = DisplayPolicy::tokyo().unwrap();
+        let day = Date::new(2026, 12, 8).unwrap();
+        let rows = list_day(&events, day, &policy, 16).unwrap();
+        let screen = |confirm| draw(size, Locale::EnUs, &rows[0], confirm).rgba8;
+        let owner = run_product(size, MemoryOwner::new(snapshot), |next_frame| {
+            next_frame(&[]);
+            assert!(next_frame(&[ENTER]).rgba8 == screen(false), "{size:?}");
+            assert!(next_frame(&[D]).rgba8 == screen(true), "{size:?}");
+            if confirmable {
+                // The next frame is the agenda without the event.
+                next_frame(&[Y]);
+            } else {
+                // Refused keys present nothing, so Escape has the next frame.
+                let frame = next_frame(&[Y, ENTER, KEYPAD_ENTER, ESCAPE]);
+                assert!(frame.rgba8 == screen(false), "{size:?}");
+                next_frame(&[ESCAPE]);
+            }
+        });
+        assert_eq!(owner.writes, usize::from(confirmable), "{size:?}");
     }
 }

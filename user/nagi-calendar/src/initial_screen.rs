@@ -379,6 +379,8 @@ fn detail_screen(confirm_delete: bool) -> AccessibleNode {
     }
 }
 
+/// The second value tells whether the frame shows both the event's title and
+/// the whole key hint. A delete may only be confirmed on such a frame.
 pub(super) fn event_detail(
     ready: SurfaceReady,
     locale: Locale,
@@ -386,7 +388,7 @@ pub(super) fn event_detail(
     day: Date,
     policy: &DisplayPolicy,
     confirm_delete: bool,
-) -> InitialFrame {
+) -> (InitialFrame, bool) {
     let width = ready.max_width.min(DEFAULT_WIDTH);
     let height = ready.max_height.min(DEFAULT_HEIGHT);
     let mut canvas = Canvas::new(width, height);
@@ -408,7 +410,7 @@ pub(super) fn event_detail(
         .flat_map(|line| wrap_text(line, hint_width))
         .collect();
     let line_pitch = GLYPH_HEIGHT + 2;
-    let hint_y = (i32::from(height) - 18 - (hint_lines.len() as i32 - 1) * line_pitch).max(0);
+    let mut hint_y = (i32::from(height) - 18 - (hint_lines.len() as i32 - 1) * line_pitch).max(0);
 
     let body_width = i32::from(width) - 24;
     let schedule = schedule_label(&event.draft.schedule, day, policy, locale);
@@ -426,7 +428,16 @@ pub(super) fn event_detail(
 
     // The event's text ends above the hint. Tighten the spacing where it does
     // not fit, then leave out the heading, then blocks from the last one up.
-    let bottom = hint_y - 3;
+    let mut bottom = hint_y - 3;
+    // A pending delete names its event: where no line is left above the
+    // question, give up the margins around it.
+    if confirm_delete && bottom + 2 < line_pitch {
+        let low = i32::from(height) - hint_lines.len() as i32 * line_pitch + 2;
+        if low >= line_pitch {
+            hint_y = low;
+            bottom = low - 2;
+        }
+    }
     let count = blocks.len() as i32;
     let line_room = |top: i32, gap: i32, count: i32| {
         (bottom - top + 2 - gap * (count - 1)).div_euclid(line_pitch)
@@ -460,6 +471,7 @@ pub(super) fn event_detail(
     // Every shown block has one line; the first ones get the rest.
     let mut spare = (line_room(top, gap, shown) - shown).max(0) as usize;
     let mut y = top;
+    let mut names_event = false;
     for (index, lines) in blocks.iter().take(shown as usize).enumerate() {
         let extra = (lines.len() - 1).min(spare);
         spare -= extra;
@@ -469,12 +481,15 @@ pub(super) fn event_detail(
             ColorRole::TextSecondary
         };
         for (row, line) in lines.iter().take(1 + extra).enumerate() {
-            if row == extra && lines.len() > 1 + extra {
+            let readable = if row == extra && lines.len() > 1 + extra {
                 let start = fitting_start(line, body_width - text_width("..."));
                 canvas.text(12, y, &format!("{start}..."), rgba(role));
+                start
             } else {
                 canvas.text(12, y, line, rgba(role));
-            }
+                fitting_start(line, body_width)
+            };
+            names_event |= index == 0 && !readable.trim().is_empty();
             y += line_pitch;
         }
         y += gap;
@@ -489,11 +504,13 @@ pub(super) fn event_detail(
             );
         }
     }
-    InitialFrame {
+    let hint_fits = hint_lines.iter().all(|line| text_width(line) <= hint_width);
+    let frame = InitialFrame {
         width,
         height,
         rgba8: canvas.rgba8,
-    }
+    };
+    (frame, names_event && show_hint && hint_fits)
 }
 
 /// Break text at its line breaks and wherever a line would run past `width`.
