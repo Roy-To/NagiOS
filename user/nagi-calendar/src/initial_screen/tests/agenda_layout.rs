@@ -1,6 +1,7 @@
 //! The agenda on low and narrow surfaces.
 
 use super::*;
+use crate::initial_screen::text_width;
 
 const HINT: &str = "calendar.agenda_hint";
 
@@ -127,6 +128,39 @@ fn a_title_that_does_not_fit_is_marked() {
 }
 
 #[test]
+fn a_row_is_selectable_only_while_part_of_its_title_can_be_read() {
+    let (_, mut events) = stored_events();
+    for locale in LOCALES {
+        for title in ["Weekly plan", "旅行の予定と持ち物"] {
+            events[0].draft.title = title.to_owned();
+            // A whole row, and a row without its time.
+            for height in [200, 20] {
+                let mut shown = Vec::new();
+                for width in 1..=130 {
+                    let view = draw((width, height), locale, false, &events, Some(0));
+                    let reads =
+                        |value: &str| find(&view.frame, value, ColorRole::TextPrimary).is_some();
+                    let readable = reads(title)
+                        || title
+                            .char_indices()
+                            .skip(1)
+                            .any(|(end, _)| reads(&format!("{}...", &title[..end])));
+                    let context = format!("{locale:?} {title} {width}x{height}");
+                    assert_eq!(view.shows_selection, readable, "{context}");
+                    if view.shows_selection {
+                        shown.push(width);
+                    }
+                }
+                // 32 pixels around the text, then the first letter and "...".
+                let first = &title[..title.chars().next().unwrap().len_utf8()];
+                let lowest = (32 + text_width(first) + text_width("...")) as u16;
+                assert_eq!(shown, (lowest..=130).collect::<Vec<_>>());
+            }
+        }
+    }
+}
+
+#[test]
 fn every_assigned_size_draws_an_agenda() {
     let (_, events) = stored_events();
     for locale in LOCALES {
@@ -148,9 +182,14 @@ fn product_opens_only_an_event_that_is_on_screen() {
     const ENTER: u16 = 28;
     const KEYPAD_ENTER: u16 = 96;
     const ESCAPE: u16 = 1;
-    for (height, opens) in [(100, true), (40, true), (16, false)] {
+    for (width, height, opens) in [
+        (320, 100, true),
+        (320, 40, true),
+        (320, 16, false),
+        (54, 200, false),
+    ] {
         let (snapshot, events) = stored_events();
-        let size = (320, height);
+        let size = (width, height);
         let rows = list_day(
             &events,
             Date::new(2026, 12, 8).unwrap(),

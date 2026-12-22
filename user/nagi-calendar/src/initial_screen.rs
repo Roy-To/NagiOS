@@ -40,6 +40,8 @@ const EDITOR_BOX_HEIGHT: i32 = 18;
 const EDITOR_ROW_PITCH: i32 = 23;
 /// An agenda row with the title only, for a surface too low for a whole row.
 const COMPACT_ROW_HEIGHT: i32 = GLYPH_HEIGHT + 8;
+/// Between the frame of an agenda row and its text, as in `render_agenda`.
+const ROW_PADDING: i32 = 8;
 const DETAIL_LINE_PITCH: i32 = GLYPH_HEIGHT + 2;
 const DETAIL_TIGHT_GAP: i32 = 4;
 
@@ -103,8 +105,8 @@ pub(super) fn unavailable(ready: SurfaceReady, locale: Locale) -> InitialFrame {
 
 pub(super) struct AgendaView {
     pub frame: InitialFrame,
-    /// Whether the selected event is on the frame. Enter may only open an
-    /// event the user can see is selected.
+    /// Whether the selected event and at least the start of its title are on
+    /// the frame. Enter may only open an event the user can see is selected.
     pub shows_selection: bool,
 }
 
@@ -209,7 +211,12 @@ pub(super) fn agenda(
                 canvas.frame(row.x, row.y, row.width, row.height, rgba(border));
                 AgendaCanvas::text(
                     &mut canvas,
-                    AgendaCanvasRect::new(row.x + 8, row.y + 4, row.width - 16, GLYPH_HEIGHT),
+                    AgendaCanvasRect::new(
+                        row.x + ROW_PADDING,
+                        row.y + 4,
+                        row.width - 2 * ROW_PADDING,
+                        GLYPH_HEIGHT,
+                    ),
                     &event.draft.title,
                     color(ThemeMode::Light, ColorRole::TextPrimary),
                     TypeRole::Body,
@@ -259,7 +266,13 @@ pub(super) fn agenda(
             height,
             rgba8: canvas.rgba8,
         },
-        shows_selection: shown > 0 && selected_index.is_some(),
+        shows_selection: shown > 0
+            && selected_index.is_some_and(|index| {
+                let room = i32::from(width) - 2 * (8 + ROW_PADDING);
+                !shown_start(&rows[index].draft.title, room)
+                    .trim()
+                    .is_empty()
+            }),
     }
 }
 
@@ -814,6 +827,14 @@ fn text_width(value: &str) -> i32 {
         .sum()
 }
 
+/// The part of `value` a row shows: all of it, or the start before "...".
+fn shown_start(value: &str, width: i32) -> &str {
+    if text_width(value) <= width {
+        return value;
+    }
+    fitting_start(value, width - text_width("..."))
+}
+
 /// The longest start of `value` that fits in `width`.
 fn fitting_start(value: &str, width: i32) -> &str {
     let mut used = 0;
@@ -972,12 +993,9 @@ impl AgendaCanvas for Canvas {
             return;
         }
         let mut x = rect.x;
-        if text_width(value) <= rect.width {
-            Canvas::text(self, x, rect.y, value, rgba_color(color));
-            return;
-        }
-        let start = fitting_start(value, rect.width - text_width("..."));
-        for part in [start, fitting_start("...", rect.width)] {
+        let start = shown_start(value, rect.width);
+        let mark = if start.len() < value.len() { "..." } else { "" };
+        for part in [start, fitting_start(mark, rect.width)] {
             Canvas::text(self, x, rect.y, part, rgba_color(color));
             x += text_width(part);
         }
