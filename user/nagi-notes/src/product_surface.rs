@@ -145,6 +145,9 @@ struct NotesProductView {
     /// The storage answered, but not with the selected note. Nothing of the
     /// note can be shown or edited; the other notes can still be selected.
     note_unreadable: bool,
+    /// A write was refused because the storage has another version of the
+    /// selected note than the one on the screen.
+    outdated: bool,
     /// How many lines of the note being read are above the screen.
     body_scroll: usize,
     /// How the body was last drawn. The keys page through what is on screen.
@@ -175,6 +178,7 @@ impl NotesProductView {
             write_outcome_unknown: false,
             delete: DeleteState::Idle,
             note_unreadable: false,
+            outdated: false,
             body_scroll: 0,
             body_extent: BodyExtent::default(),
         }
@@ -183,17 +187,20 @@ impl NotesProductView {
     fn with_store(locale: Locale, store: Arc<dyn NoteStore>) -> Self {
         let mut view = Self::new(locale);
         view.store = Some(store);
-        view.reload_notes();
+        view.reload_notes(None);
         view
     }
 
-    fn reload_notes(&mut self) {
+    /// Reads the list and selects the note with `wanted`. If there is none, the
+    /// selection keeps its place in the list.
+    fn reload_notes(&mut self, wanted: Option<ObjectId>) {
         self.selected_document = None;
         self.new_note_draft = false;
         self.title_draft = None;
         self.body_draft = None;
         self.save_rejected = false;
         self.note_unreadable = false;
+        self.outdated = false;
         let Some(store) = self.store.as_ref() else {
             self.storage_state = ProductStorageState::Unavailable;
             return;
@@ -201,7 +208,11 @@ impl NotesProductView {
         match store.list(false) {
             Ok(notes) => {
                 self.notes = notes;
-                self.selected_index = 0;
+                self.selected_index = self
+                    .notes
+                    .iter()
+                    .position(|summary| Some(summary.id) == wanted)
+                    .unwrap_or(self.selected_index.min(self.notes.len().saturating_sub(1)));
                 if self.notes.is_empty() {
                     self.storage_state = ProductStorageState::Empty;
                 } else {
@@ -214,6 +225,23 @@ impl NotesProductView {
                 self.storage_state = ProductStorageState::Unavailable;
             }
         }
+    }
+
+    /// Shows the version the storage has once no draft depends on the old one,
+    /// as every later write to the old one would be refused too.
+    fn reload_if_outdated(&mut self) {
+        if self.outdated {
+            self.reload_notes(self.selected_document.as_ref().map(|note| note.id));
+        }
+    }
+
+    /// Leaves the field being edited without keeping its draft.
+    fn end_edit(&mut self) -> ProductInputOutcome {
+        self.title_draft = None;
+        self.body_draft = None;
+        self.save_rejected = false;
+        self.reload_if_outdated();
+        ProductInputOutcome::Refresh
     }
 
     fn load_selected_revision(&mut self) {
@@ -378,6 +406,13 @@ impl NotesProductView {
         match before {
             DeleteState::Shown if self.delete_selected().is_some() => ProductInputOutcome::Refresh,
             DeleteState::Shown => {
+                let id = self.selected_document.as_ref().map(|note| note.id);
+                self.reload_if_outdated();
+                let listed = self.notes.iter().any(|summary| Some(summary.id) == id);
+                if self.can_start_note() && !listed {
+                    // It was deleted elsewhere, which is what was asked for.
+                    return ProductInputOutcome::Refresh;
+                }
                 self.delete = DeleteState::Rejected;
                 ProductInputOutcome::SaveRejected
             }
@@ -410,15 +445,13 @@ impl NotesProductView {
     fn apply_title_input(&mut self, code: u16) -> ProductInputOutcome {
         match code {
             INPUT_KEY_ESCAPE => {
-                self.title_draft = None;
                 if self.new_note_draft {
                     // Back to the note that was selected before, if any.
                     let scroll = self.body_scroll;
                     self.load_selected_revision();
                     self.body_scroll = scroll;
                 }
-                self.save_rejected = false;
-                ProductInputOutcome::Refresh
+                self.end_edit()
             }
             INPUT_KEY_ENTER => self.commit_title_draft(),
             INPUT_KEY_BACKSPACE => {
@@ -508,11 +541,7 @@ impl NotesProductView {
 
     fn apply_body_input(&mut self, code: u16) -> ProductInputOutcome {
         match code {
-            INPUT_KEY_ESCAPE => {
-                self.body_draft = None;
-                self.save_rejected = false;
-                ProductInputOutcome::Refresh
-            }
+            INPUT_KEY_ESCAPE => self.end_edit(),
             INPUT_KEY_ENTER => self.commit_body_draft(),
             INPUT_KEY_BACKSPACE => {
                 let changed = self
@@ -562,9 +591,7 @@ impl NotesProductView {
         }
         if !self.new_note_draft && title == current.title {
             // Editing starts from the saved title, so nothing was changed.
-            self.title_draft = None;
-            self.save_rejected = false;
-            return ProductInputOutcome::Refresh;
+            return self.end_edit();
         }
         let mut candidate = current.clone();
         candidate.title = title;
@@ -605,6 +632,10 @@ impl NotesProductView {
             self.save_rejected = true;
             return ProductInputOutcome::SaveRejected;
         };
+        if *text == body {
+            // A new version would only move the note to the top of the list.
+            return self.end_edit();
+        }
         *text = body;
         if self
             .finish_revisioned_edit(&store, &current, candidate)
@@ -695,12 +726,15 @@ impl NotesProductView {
             }
             Ok(_) | Err(_) => match store.load(candidate.id) {
                 Ok(Some(readback)) if readback == expected_readback => Some(readback),
-                _ => {
-                    // A failed commit response may follow a durable write.
-                    // Read the same ObjectId once; keep the draft unless the
-                    // exact next revision and content are confirmed.
+                // A failed commit response may follow a durable write.
+                // Read the same ObjectId once; keep the draft unless the
+                // exact next revision and content are confirmed.
+                Ok(stored) => {
+                    let revision = stored.map_or(0, |note| note.revision);
+                    self.outdated = revision != current.revision;
                     None
                 }
+                Err(_) => None,
             },
         }
     }
@@ -1713,6 +1747,8 @@ mod generated_font;
 mod delete_tests;
 #[cfg(test)]
 mod layout_tests;
+#[cfg(test)]
+mod reload_tests;
 
 fn glyph(character: char) -> Glyph {
     lookup_glyph(character).unwrap_or(Glyph {

@@ -325,7 +325,8 @@ fn provider_problems_are_shown_with_and_without_results() {
             let screen = answered(locale, notes(count), issues);
             let image = draw(&screen.frame(), 320, 200);
             assert_eq!(screen.frame().issues.len(), 3);
-            for line in &screen.frame().issues {
+            for issue in &screen.frame().issues {
+                let line = &issue.text;
                 assert!(find(&image, line, ColorRole::Danger).is_some(), "{line}");
             }
             let first = find(&image, "Plan 10", ColorRole::TextPrimary);

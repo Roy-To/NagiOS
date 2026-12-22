@@ -9,7 +9,7 @@ use crate::actions::{ActionAvailability, CapabilityContext, CapabilityId, TypedA
 use crate::home::{ContinuationReference, HomeData, HomeDataSource, HomeError, WorkspaceReference};
 use crate::localization::{Locale, LocalizationCatalog};
 use crate::registry::{
-    AppAvailability, AppDescriptor, AppRegistry, IconMetadata, RegistryError, RegistrySnapshot,
+    AppAvailability, AppDescriptor, AppRegistry, AppSearchProvider, IconMetadata, RegistrySnapshot,
 };
 use crate::search::{
     normalize_search_text, ProviderDescriptor, ProviderError, ProviderId, SearchAction,
@@ -226,9 +226,8 @@ pub fn demo_search_providers() -> Vec<Arc<dyn SearchProvider>> {
 pub fn demo_search_providers_for_registry(
     registry: Arc<dyn AppRegistry>,
 ) -> Vec<Arc<dyn SearchProvider>> {
-    let catalog = LocalizationCatalog;
     vec![
-        Arc::new(AppSearchProvider { registry, catalog }),
+        Arc::new(AppSearchProvider::new(registry, true)),
         fixture_provider(
             "files",
             20,
@@ -400,58 +399,6 @@ pub fn create_preview_controller() -> Arc<HomeController> {
         providers,
         true,
     ))
-}
-
-pub struct AppSearchProvider {
-    registry: Arc<dyn AppRegistry>,
-    catalog: LocalizationCatalog,
-}
-
-impl SearchProvider for AppSearchProvider {
-    fn descriptor(&self) -> ProviderDescriptor {
-        ProviderDescriptor {
-            id: ProviderId::new("apps").expect("static provider id is valid"),
-            priority: 30,
-            required_capability: Some(
-                CapabilityId::new("apps.discover").expect("static capability is valid"),
-            ),
-        }
-    }
-
-    fn search(&self, query: &SearchQuery) -> Result<Vec<SearchCandidate>, ProviderError> {
-        if query.cancellation.is_cancelled() {
-            return Err(ProviderError::Cancelled);
-        }
-        let entries = self.registry.list().map_err(|error| match error {
-            RegistryError::BackendUnavailable => ProviderError::Unavailable,
-            RegistryError::DuplicateAppId(_) | RegistryError::InvalidDescriptor(_) => {
-                ProviderError::InvalidData
-            }
-        })?;
-        Ok(entries
-            .into_iter()
-            .map(|app| SearchCandidate {
-                identity: SearchIdentity::App(app.app_id),
-                category: SearchCategory::Apps,
-                text: SearchText {
-                    title: app.display_name(&self.catalog, query.locale),
-                    subtitle: Some(app.description(&self.catalog, query.locale)),
-                    content: None,
-                    tags: Vec::new(),
-                },
-                modified_at_unix_seconds: None,
-                workspace_ids: Vec::new(),
-                visibility_capability: None,
-                action: Some(SearchAction {
-                    action: app.launch_action,
-                    required_capability: app.launch_capability.clone(),
-                    availability: app.availability.action_state(),
-                }),
-                preview: None,
-                is_fixture: true,
-            })
-            .collect())
-    }
 }
 
 struct FixtureSearchProvider {

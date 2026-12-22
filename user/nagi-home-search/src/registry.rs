@@ -1,10 +1,14 @@
 use std::collections::BTreeSet;
+use std::sync::{Arc, RwLock};
 
 use nagi_model::AppId;
 use nagi_package::{InstalledPackage, PackageManifest, PackageService, MAX_SLOTS};
 
 use crate::actions::{ActionAvailability, CapabilityId, TypedAction};
 use crate::localization::{Locale, LocalizationCatalog};
+
+mod app_search;
+pub use app_search::AppSearchProvider;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IconMetadata {
@@ -96,6 +100,18 @@ pub trait AppRegistry: Send + Sync {
     fn list(&self) -> Result<Vec<AppDescriptor>, RegistryError>;
 }
 
+impl<T: AppRegistry + ?Sized> AppRegistry for &T {
+    fn list(&self) -> Result<Vec<AppDescriptor>, RegistryError> {
+        (**self).list()
+    }
+}
+
+impl<T: AppRegistry + ?Sized> AppRegistry for Arc<T> {
+    fn list(&self) -> Result<Vec<AppDescriptor>, RegistryError> {
+        (**self).list()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RegistryError {
     DuplicateAppId(AppId),
@@ -168,37 +184,65 @@ impl<'a> PackageRegistryAdapter<'a> {
 
 impl AppRegistry for PackageRegistryAdapter<'_> {
     fn list(&self) -> Result<Vec<AppDescriptor>, RegistryError> {
-        // PackageService exposes a bounded caller-provided output buffer. A
-        // parsed sentinel initializes it safely; only the returned count is
-        // read, so an empty package slot can never appear in the app list.
-        let sentinel = PackageManifest::parse(
-            b"id=com.nagi.registry-sentinel\nname=Registry Sentinel\nversion=0\nentry=sentinel\nsurfaces=compact\n",
-        )
-        .map_err(|_| RegistryError::BackendUnavailable)?;
-        let placeholder = InstalledPackage {
-            manifest: sentinel,
-            generation: 0,
-        };
-        let mut installed = [placeholder; MAX_SLOTS];
-        let count = self
-            .packages
-            .list(&mut installed)
-            .map_err(|_| RegistryError::BackendUnavailable)?;
-        let mut entries = Vec::with_capacity(count);
-        for package in installed.into_iter().take(count) {
-            entries.push(descriptor_from_manifest(package.manifest)?);
-        }
-        RegistrySnapshot::new(entries)?.list()
+        installed_apps(self.packages)
     }
+}
+
+/// The same view of a Package Service that others install into and remove from
+/// while Home and Search hold the registry. Each call lists what is installed
+/// at that time.
+pub struct SharedPackageRegistry {
+    packages: Arc<RwLock<PackageService>>,
+}
+
+impl SharedPackageRegistry {
+    pub const fn new(packages: Arc<RwLock<PackageService>>) -> Self {
+        Self { packages }
+    }
+}
+
+impl AppRegistry for SharedPackageRegistry {
+    fn list(&self) -> Result<Vec<AppDescriptor>, RegistryError> {
+        let packages = self
+            .packages
+            .read()
+            .map_err(|_| RegistryError::BackendUnavailable)?;
+        installed_apps(&packages)
+    }
+}
+
+fn installed_apps(packages: &PackageService) -> Result<Vec<AppDescriptor>, RegistryError> {
+    // PackageService exposes a bounded caller-provided output buffer. A
+    // parsed sentinel initializes it safely; only the returned count is
+    // read, so an empty package slot can never appear in the app list.
+    let sentinel = PackageManifest::parse(
+        b"id=com.nagi.registry-sentinel\nname=Registry Sentinel\nversion=0\nentry=sentinel\nsurfaces=compact\n",
+    )
+    .map_err(|_| RegistryError::BackendUnavailable)?;
+    let placeholder = InstalledPackage {
+        manifest: sentinel,
+        generation: 0,
+    };
+    let mut installed = [placeholder; MAX_SLOTS];
+    let count = packages
+        .list(&mut installed)
+        .map_err(|_| RegistryError::BackendUnavailable)?;
+    let mut entries = Vec::with_capacity(count);
+    for package in installed.into_iter().take(count) {
+        entries.push(descriptor_from_manifest(package.manifest)?);
+    }
+    RegistrySnapshot::new(entries)?.list()
 }
 
 fn descriptor_from_manifest(manifest: PackageManifest) -> Result<AppDescriptor, RegistryError> {
     let id = std::str::from_utf8(manifest.id())
         .map_err(|_| RegistryError::InvalidDescriptor("manifest app ID is not UTF-8"))?;
+    // The Package Service does not require readable text. One such package must
+    // not take every other app out of the list, so its identifier names it.
     let name = std::str::from_utf8(manifest.name())
-        .map_err(|_| RegistryError::InvalidDescriptor("manifest app name is not UTF-8"))?;
-    let _version = std::str::from_utf8(manifest.version())
-        .map_err(|_| RegistryError::InvalidDescriptor("manifest version is not UTF-8"))?;
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(id);
     let glyph = name.chars().next().unwrap_or('?');
     let hash = manifest.app_id().0;
     let color = [
@@ -241,12 +285,25 @@ impl AppRegistry for RegistrySnapshot {
 /// composite validates the merged result so duplicate app identities fail
 /// closed instead of producing ambiguous launch targets.
 pub struct CompositeAppRegistry<'a> {
-    sources: Vec<&'a dyn AppRegistry>,
+    sources: Vec<Box<dyn AppRegistry + 'a>>,
 }
 
 impl<'a> CompositeAppRegistry<'a> {
     pub fn new(sources: Vec<&'a dyn AppRegistry>) -> Self {
-        Self { sources }
+        let boxed = |source| Box::new(source) as Box<dyn AppRegistry + 'a>;
+        Self {
+            sources: sources.into_iter().map(boxed).collect(),
+        }
+    }
+}
+
+impl CompositeAppRegistry<'static> {
+    /// A catalog that owns its sources, as Home and Search providers need.
+    pub fn shared(sources: Vec<Arc<dyn AppRegistry>>) -> Self {
+        let boxed = |source| Box::new(source) as Box<dyn AppRegistry>;
+        Self {
+            sources: sources.into_iter().map(boxed).collect(),
+        }
     }
 }
 

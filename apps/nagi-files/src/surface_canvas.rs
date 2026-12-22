@@ -251,8 +251,11 @@ fn rgba(role: ColorRole) -> [u8; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::FilesSurfaceCanvas;
-    use crate::{FilesCanvas, FilesCanvasRect, FilesRgba8Canvas};
+    use super::{fit_line, FilesSurfaceCanvas};
+    use crate::{
+        draw_three_pane, localization::Locale, EntryAvailability, EntryKind, FileEntry, FileName,
+        FilesCanvas, FilesCanvasRect, FilesRgba8Canvas, FilesViewState, Location, ResourceId,
+    };
     use nagi_ui::{ColorRole, TypeRole};
 
     #[test]
@@ -288,6 +291,134 @@ mod tests {
             ("notes", "notes"),
         ] {
             assert_eq!(rendered(value), rendered_unclipped(shown), "{value}");
+        }
+    }
+
+    #[test]
+    fn rendered_breadcrumb_keeps_the_tail_of_a_long_current_name() {
+        for (locale, location, suffix) in [
+            (
+                Locale::EnUs,
+                "archive/2031/planning/reports/quarterly-operations-review/final-report.txt",
+                "final-report.txt",
+            ),
+            (
+                Locale::JaJp,
+                "資料/2031/計画/報告/四半期運営レビューと将来計画/最終報告書",
+                "最終報告書",
+            ),
+        ] {
+            let state = FilesViewState::new(Location::parse(location).unwrap());
+            let fitted = crate::canvas::breadcrumb_text(&state.layout(), locale, 310);
+            assert!(fitted.ends_with(suffix), "{fitted}");
+            assert_eq!(fit_line(&fitted, 310), (fitted.as_str(), None));
+            let mut actual = FilesSurfaceCanvas::for_assignment(320, 200).unwrap();
+            draw_three_pane(
+                &mut actual,
+                FilesCanvasRect::new(0, 0, 320, 200),
+                &state.layout(),
+                "",
+                locale,
+            );
+
+            let reference_width: i32 = suffix
+                .chars()
+                .map(|character| if character.is_ascii() { 7 } else { 10 })
+                .sum();
+            let mut reference = FilesSurfaceCanvas::for_assignment(320, 22).unwrap();
+            reference.fill_rect(
+                FilesCanvasRect::new(0, 0, reference_width, 22),
+                ColorRole::Canvas,
+            );
+            reference.text(
+                FilesCanvasRect::new(0, 2, reference_width, 20),
+                suffix,
+                TypeRole::Caption,
+                ColorRole::TextSecondary,
+            );
+
+            let matches = (5..=315 - reference_width).any(|x| {
+                (2..22).all(|y| {
+                    (0..reference_width).all(|dx| {
+                        let actual_offset = (y * 320 + x + dx) as usize * 4;
+                        let reference_offset = (y * 320 + dx) as usize * 4;
+                        actual.rgba8_pixels()[actual_offset..actual_offset + 4]
+                            == reference.rgba8_pixels()[reference_offset..reference_offset + 4]
+                    })
+                })
+            });
+            assert!(matches, "the rendered breadcrumb must end in {suffix}");
+        }
+    }
+
+    #[test]
+    fn rendered_inspector_location_keeps_its_terminal_text_at_standard_and_narrow_widths() {
+        for (locale, location, terminal, terminal_width) in [
+            (
+                Locale::EnUs,
+                "archive/2031/planning/reports/final-report.txt",
+                "t.txt",
+                35_i32,
+            ),
+            (
+                Locale::JaJp,
+                "資料/2031/計画/報告/四半期運営レビューと将来計画/最終報告書",
+                "報告書",
+                30_i32,
+            ),
+        ] {
+            for (width, value_x, value_width) in [(240, 173, 56), (320, 232, 81)] {
+                let id = ResourceId(75);
+                let mut state = FilesViewState::new(Location::root());
+                state.entries.push(FileEntry {
+                    id,
+                    name: FileName::parse("final-report.txt").unwrap(),
+                    location: Location::parse(location).unwrap(),
+                    kind: EntryKind::File,
+                    size_bytes: Some(42),
+                    created_at: None,
+                    modified_at: None,
+                    tags: Vec::new(),
+                    availability: EntryAvailability::Available,
+                });
+                state.select(id, false).unwrap();
+                let mut actual = FilesSurfaceCanvas::for_assignment(width, 200).unwrap();
+                draw_three_pane(
+                    &mut actual,
+                    FilesCanvasRect::new(0, 0, i32::from(width), 200),
+                    &state.layout(),
+                    "",
+                    locale,
+                );
+
+                let mut reference =
+                    FilesSurfaceCanvas::for_assignment(terminal_width as u16, 18).unwrap();
+                reference.fill_rect(
+                    FilesCanvasRect::new(0, 0, terminal_width, 18),
+                    ColorRole::Surface,
+                );
+                reference.text(
+                    FilesCanvasRect::new(0, 0, terminal_width, 18),
+                    terminal,
+                    TypeRole::Caption,
+                    ColorRole::TextPrimary,
+                );
+
+                let matches = (value_x..=value_x + value_width - terminal_width).any(|x| {
+                    (156..174).all(|y| {
+                        (0..terminal_width).all(|dx| {
+                            let actual_offset = (y * i32::from(width) + x + dx) as usize * 4;
+                            let reference_offset = ((y - 156) * terminal_width + dx) as usize * 4;
+                            actual.rgba8_pixels()[actual_offset..actual_offset + 4]
+                                == reference.rgba8_pixels()[reference_offset..reference_offset + 4]
+                        })
+                    })
+                });
+                assert!(
+                    matches,
+                    "{locale:?} inspector location must render {terminal} at width {width}"
+                );
+            }
         }
     }
 
