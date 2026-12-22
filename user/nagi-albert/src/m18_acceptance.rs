@@ -96,7 +96,9 @@ mod guest {
     use url::Url;
 
     use super::{tls_verified, Ordering, HTTPS_PAGES, SERVO_CONFIG_DIR, VERIFIED_HOST_MASK};
-    use crate::assistant_context::{page_snapshot, ContextSharingPolicy, NAGI_BAR_APP_ID};
+    use crate::assistant_context::{
+        read_current_page, ContextSharingPolicy, PageSource, NAGI_BAR_APP_ID,
+    };
     use crate::browser_state::{BrowserState, NavigationEventResult};
     use crate::chrome_surface::{FilePickerView, PAGE_TOP};
     use crate::clipboard::{
@@ -2479,44 +2481,51 @@ mod guest {
             &mut self,
             request: nagi_ai::BrowserContextRequest,
         ) -> Result<Option<nagi_ai::BrowserPageSnapshot>, nagi_ai::BrowserContextApiError> {
-            self.policy.check(request.caller())?;
-            let webview = &self.runtime.webview;
-            let Some(url) = webview.url() else {
-                return Ok(None);
+            let mut page = LivePage {
+                servo: self.servo,
+                signal: self.signal,
+                runtime: self.runtime,
             };
-            let selected = if request.includes_selected_text() {
-                evaluate_page_string(
-                    self.servo,
-                    self.signal,
-                    webview,
-                    "String(window.getSelection ? window.getSelection() : '')",
-                )
-            } else {
-                None
-            };
-            let visible = if request.includes_visible_text() {
-                let text = evaluate_page_string(
-                    self.servo,
-                    self.signal,
-                    webview,
-                    "document.body ? document.body.innerText : ''",
-                );
-                if text.is_none() {
-                    return Err(nagi_ai::BrowserContextApiError::Unavailable);
-                }
-                text
-            } else {
-                None
-            };
-            Ok(Some(page_snapshot(
-                self.runtime.id.0,
-                Some(url.to_string()),
-                webview.page_title(),
-                selected,
-                visible,
-                request.includes_selected_text(),
-                request.includes_visible_text(),
-            )))
+            read_current_page(&self.policy, request, &mut page)
+        }
+    }
+
+    /// The active WebView as the page the public API reads.
+    struct LivePage<'a> {
+        servo: &'a Servo,
+        signal: &'a Arc<EventLoopSignal>,
+        runtime: &'a TabRuntime,
+    }
+
+    impl PageSource for LivePage<'_> {
+        fn tab_id(&self) -> u64 {
+            self.runtime.id.0
+        }
+
+        fn url(&mut self) -> Option<String> {
+            self.runtime.webview.url().map(|url| url.to_string())
+        }
+
+        fn title(&mut self) -> Option<String> {
+            self.runtime.webview.page_title()
+        }
+
+        fn selected_text(&mut self) -> Option<String> {
+            evaluate_page_string(
+                self.servo,
+                self.signal,
+                &self.runtime.webview,
+                "String(window.getSelection ? window.getSelection() : '')",
+            )
+        }
+
+        fn visible_text(&mut self) -> Option<String> {
+            evaluate_page_string(
+                self.servo,
+                self.signal,
+                &self.runtime.webview,
+                "document.body ? document.body.innerText : ''",
+            )
         }
     }
 
