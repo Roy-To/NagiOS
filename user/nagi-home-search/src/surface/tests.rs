@@ -1,7 +1,7 @@
 use super::*;
 use crate::actions::{ActionAvailability, CapabilityContext, CapabilityId, TypedAction};
 use crate::localization::{Locale, LocalizationCatalog};
-use crate::screen::{SearchKey, SearchScreen};
+use crate::screen::{SearchKey, SearchKeyAction, SearchScreen};
 use crate::search::{
     MatchReason, ProviderError, ProviderId, ProviderIssue, ProviderIssueKind, SearchCategory,
     SearchContext, SearchError, SearchIdentity, SearchRequestId, SearchResponse, SearchResult,
@@ -241,6 +241,42 @@ fn the_image_says_whether_the_selected_row_is_on_it() {
                 }
             }
             assert_eq!(lowest.is_some(), width > 26, "{locale:?} {width}");
+        }
+    }
+}
+
+/// A host passes Enter only while the image shows the selection.
+#[test]
+fn a_row_opens_only_while_part_of_its_title_can_be_read() {
+    let enter = SearchKey::Navigation(KeyCode::Enter);
+    for locale in LOCALES {
+        for title in ["Weekly plan", "旅行の予定と持ち物", " x wide title"] {
+            let mut opens = Vec::new();
+            for width in 27..=120 {
+                let row = result(1, title, ActionAvailability::Ready);
+                let mut screen = answered(locale, vec![row], Vec::new());
+                screen.handle_key(DOWN);
+                let image = draw(&screen.frame(), width, 200);
+                let readable = title.char_indices().skip(1).any(|(end, _)| {
+                    let start = &title[..end];
+                    let line = format!("{}...", start.trim_start());
+                    !start.trim().is_empty()
+                        && find(&image, &line, ColorRole::TextPrimary).is_some()
+                }) || find(&image, title.trim_start(), ColorRole::TextPrimary)
+                    .is_some();
+                let opened = image.shows_selection
+                    && matches!(screen.handle_key(enter), SearchKeyAction::Open(_));
+                assert_eq!(opened, readable, "{locale:?} {title} {width}");
+                if opened {
+                    opens.push(width);
+                }
+            }
+            // 26 pixels around the text, then the first letter and "...".
+            let blank = title.len() - title.trim_start().len();
+            let first = title.trim_start().chars().next().unwrap();
+            let needed = width_of(&title[..blank]) + glyph(first).advance + width_of("...");
+            assert_eq!(opens, (26 + needed as u16..=120).collect::<Vec<_>>());
+            assert!(!opens.contains(&47), "{locale:?} {title}");
         }
     }
 }
