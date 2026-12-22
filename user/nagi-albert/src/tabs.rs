@@ -74,27 +74,27 @@ impl Tab {
 
     /// The visits before and after the page the toolbar names. The cursor
     /// moves only when a page has opened, so a Back or Forward that is under
-    /// way or failed counts from its target, and a new page that failed comes
-    /// after the visit at the cursor.
+    /// way or failed counts from its target. A new page that failed, and a
+    /// page without a visit, come after the visit at the cursor.
     fn visits_around(&self) -> (Option<HistoryEntryId>, Option<HistoryEntryId>) {
         let Some(cursor) = self.history_cursor else {
             return (None, None);
         };
         let visit = |index: usize| self.history_ids.get(index).copied();
-        let kind = match self.pending.as_ref().map(|pending| pending.kind) {
+        let pending = self.pending.as_ref().map(|pending| pending.kind);
+        let kind = match pending {
             // A reload of a failed page still belongs to that failure.
-            None | Some(PendingKind::Reload) => match self.failed_navigation {
-                Some(PendingKind::NewEntry) => return (visit(cursor), None),
-                failed => failed,
-            },
+            None | Some(PendingKind::Reload) => self.failed_navigation,
             pending => pending,
         };
+        let new_page_failed = kind == Some(PendingKind::NewEntry) && pending != kind;
         let at = match kind {
             Some(PendingKind::Traverse(target)) => self
                 .history_ids
                 .iter()
                 .position(|id| *id == target)
                 .unwrap_or(cursor),
+            _ if new_page_failed || self.shows_unrecorded_page => return (visit(cursor), None),
             _ => cursor,
         };
         (at.checked_sub(1).and_then(visit), visit(at + 1))

@@ -1549,7 +1549,7 @@ mod tests {
         assert!(browser.can_go_back(tab));
 
         let back = browser.go_back(tab).unwrap();
-        assert_eq!(back.url, "https://one.example/");
+        assert_eq!(back.url, "https://two.example/");
     }
 
     #[test]
@@ -1578,11 +1578,12 @@ mod tests {
         assert_eq!(browser.history()[0].id, first_id);
         assert_eq!(browser.history()[0].url, "https://one.example/");
         assert_eq!(browser.tab(tab).unwrap().history_cursor, Some(0));
-        assert!(!browser.can_go_back(tab));
         assert_eq!(
             browser.tab(tab).unwrap().navigation().current_url(),
             Some("about:blank")
         );
+        let back = browser.go_back(tab).unwrap();
+        assert_eq!(back.url, "https://one.example/");
     }
 
     #[test]

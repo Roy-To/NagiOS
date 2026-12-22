@@ -205,3 +205,99 @@ fn a_report_of_the_page_before_the_failure_shows_that_page_again() {
     state.content_navigated(tab, TWO, "Two", 3).unwrap();
     assert_eq!(state.address_bar().text(), "typing");
 }
+
+/// Pages that are shown without a visit of their own.
+fn unrecorded_pages() -> [String; 3] {
+    let long = "a".repeat(crate::ime::MAX_TEXT_BYTES);
+    [
+        "data:text/html,hi".to_owned(),
+        "about:blank".to_owned(),
+        format!("https://long.example/{long}"),
+    ]
+}
+
+fn show_unrecorded(state: &mut BrowserState, tab: TabId, page: &str) {
+    let visits = state.history().len();
+    let report = state.content_navigated(tab, page, "Unrecorded", 2);
+    assert_eq!(report, Ok(NavigationEventResult::Applied));
+    assert_eq!(state.history().len(), visits);
+}
+
+#[test]
+fn back_from_a_page_without_a_visit_returns_to_the_page_before_it() {
+    for page in unrecorded_pages() {
+        let (mut state, tab) = visited(&[ONE, TWO]);
+        show_unrecorded(&mut state, tab, &page);
+        assert_eq!(url(forward(&mut state)), None);
+        let request = back(&mut state).unwrap();
+        assert_eq!(request.url, TWO);
+        finish(&mut state, &request);
+        assert_eq!(state.address_bar().text(), TWO);
+        assert_eq!(history_urls(&state), [ONE, TWO]);
+        assert_eq!(url(back(&mut state)).as_deref(), Some(ONE));
+
+        // The first page of a tab has nothing before it.
+        let (mut state, tab) = visited(&[]);
+        if page != "about:blank" {
+            show_unrecorded(&mut state, tab, &page);
+        }
+        assert_eq!(url(back(&mut state)), None);
+        assert_eq!(url(forward(&mut state)), None);
+    }
+}
+
+#[test]
+fn a_page_without_a_visit_does_not_cost_the_forward_pages() {
+    let (mut state, tab) = visited(&[ONE, TWO]);
+    let request = back(&mut state).unwrap();
+    finish(&mut state, &request);
+    show_unrecorded(&mut state, tab, "data:text/html,hi");
+    let request = back(&mut state).unwrap();
+    assert_eq!(request.url, ONE);
+    finish(&mut state, &request);
+    assert_eq!(url(forward(&mut state)).as_deref(), Some(TWO));
+}
+
+#[test]
+fn loading_from_a_page_without_a_visit_keeps_back_on_the_page_before_it() {
+    let (mut state, tab) = visited(&[ONE, TWO]);
+    show_unrecorded(&mut state, tab, "data:text/html,hi");
+    // Another page is on its way, is stopped, or does not open.
+    state.navigate(tab, THREE).unwrap();
+    assert_eq!(url(back(&mut state)).as_deref(), Some(TWO));
+    state.stop(tab).unwrap();
+    assert_eq!(state.address_bar().text(), "data:text/html,hi");
+    failed_visit(&mut state, tab);
+    assert_eq!(url(back(&mut state)).as_deref(), Some(TWO));
+    // Pressed again before that page opens.
+    assert_eq!(url(back(&mut state)).as_deref(), Some(ONE));
+    state.stop(tab).unwrap();
+    // A page that opens afterwards follows the last visit.
+    let request = state.navigate(tab, THREE).unwrap();
+    finish(&mut state, &request);
+    assert_eq!(history_urls(&state), [ONE, TWO, THREE]);
+    assert_eq!(url(back(&mut state)).as_deref(), Some(TWO));
+}
+
+#[test]
+fn a_page_without_a_visit_does_not_replace_one_after_a_restart() {
+    for page in unrecorded_pages() {
+        let (mut state, tab) = visited(&[ONE, TWO]);
+        show_unrecorded(&mut state, tab, &page);
+        let session = crate::session::encode_session(&state).unwrap();
+        let history = crate::session::encode_history(state.history()).unwrap();
+        let restored = crate::session::restore_bytes(Some(&session), Some(&history), None);
+        let mut state = restored.browser;
+        for request in state.restored_navigation_requests() {
+            finish(&mut state, &request);
+        }
+        assert_eq!(
+            history_urls(&state),
+            [ONE, TWO],
+            "{}",
+            &page[..12.min(page.len())]
+        );
+        assert_eq!(state.address_bar().text(), TWO);
+        assert_eq!(url(back(&mut state)).as_deref(), Some(ONE));
+    }
+}
