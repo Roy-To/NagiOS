@@ -272,7 +272,8 @@ fn a_cut_japanese_title_stays_inside_its_tab() {
     let view = ui::view(&state);
     for width in WIDTHS {
         let room = title_room(tab_strip_layout(&view, width).tab_width);
-        let kept = (room - 5) / 8;
+        // Five pixels for the mark, ten for each character.
+        let kept = (room - 5) / 10;
         let shown: String = "保存".chars().cycle().take(kept as usize).collect();
         assert!(tab_reads(&view, width, 0, &format!("{shown}…")), "{width}");
     }
