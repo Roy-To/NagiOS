@@ -61,6 +61,10 @@ pub const MESSAGE_KEYS: &[&str] = &[
     "home.no_workspace",
     "home.no_continuations",
     "home.no_apps",
+    "home.loading",
+    "home.apps_error",
+    "home.key_reload",
+    "home.app_item",
     "home.preview_notice",
     "home.eyebrow",
     "home.workspace_id",
@@ -138,6 +142,7 @@ pub const MESSAGE_KEYS: &[&str] = &[
     "app.home",
     "app.home.description",
     "app.package.description",
+    "app.package.launcher_unavailable",
 ];
 
 fn english(key: &str) -> Option<&'static str> {
@@ -153,6 +158,10 @@ fn english(key: &str) -> Option<&'static str> {
         "home.no_workspace" => "No workspace is available yet.",
         "home.no_continuations" => "Nothing to continue yet.",
         "home.no_apps" => "No apps are registered.",
+        "home.loading" => "Loading…",
+        "home.apps_error" => "The app list could not be loaded.",
+        "home.key_reload" => "Enter reload",
+        "home.app_item" => "App",
         "home.preview_notice" => "Host preview. Demo fixtures are in-memory and are not Nagi user data.",
         "home.eyebrow" => "NAGI OS · HOME",
         "home.workspace_id" => "Workspace",
@@ -230,6 +239,7 @@ fn english(key: &str) -> Option<&'static str> {
         "app.home" => "Home",
         "app.home.description" => "Continue work from shared workspace context.",
         "app.package.description" => "Installed package. Launch support is not available in this preview.",
+        "app.package.launcher_unavailable" => "Installed, but cannot be started yet.",
         _ => return None,
     })
 }
@@ -246,7 +256,11 @@ fn japanese(key: &str) -> Option<&'static str> {
         "home.intent_entry" => "やりたいことを入力",
         "home.no_workspace" => "利用できるワークスペースはありません。",
         "home.no_continuations" => "続きから再開できる項目はありません。",
-        "home.no_apps" => "登録されたアプリはありません。",
+        "home.no_apps" => "アプリはまだありません。",
+        "home.loading" => "読み込み中…",
+        "home.apps_error" => "アプリの一覧を読み込めませんでした。",
+        "home.key_reload" => "Enter 再読み込み",
+        "home.app_item" => "アプリ",
         "home.preview_notice" => "ホストプレビューです。デモ用データはメモリ内の fixture で、Nagi のユーザーデータではありません。",
         "home.eyebrow" => "NAGI OS · ホーム",
         "home.workspace_id" => "ワークスペース",
@@ -324,6 +338,7 @@ fn japanese(key: &str) -> Option<&'static str> {
         "app.home" => "ホーム",
         "app.home.description" => "共有ワークスペースの情報から作業を再開します。",
         "app.package.description" => "インストール済みパッケージです。このプレビューでは起動できません。",
+        "app.package.launcher_unavailable" => "インストール済みですが、まだ利用できません。",
         _ => return None,
     })
 }
