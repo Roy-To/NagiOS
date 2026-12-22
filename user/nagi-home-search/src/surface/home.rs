@@ -42,8 +42,8 @@ pub fn home_items(frame: &HomeFrame) -> Vec<ScreenItem> {
 }
 
 /// Draws one frame at any size. Lines that do not fit are left out whole: the
-/// title first, then the keys, then the status. A row, which has its own reason
-/// text, stays longest.
+/// key for Search first, then the title, the other keys and the status. A row,
+/// which has its own reason text, stays longest.
 pub fn draw_home(frame: &HomeFrame, width: u16, height: u16) -> SearchImage {
     let mut canvas = Canvas::new(width, height);
     let (surface_width, surface_height) = (i32::from(width), i32::from(height));
@@ -51,10 +51,21 @@ pub fn draw_home(frame: &HomeFrame, width: u16, height: u16) -> SearchImage {
     let text_width = surface_width - 2 * MARGIN;
 
     let status = wrap(&frame.status, text_width);
-    let keys = wrap_keys(&frame.keys, text_width);
-    let keys_height = keys.len() as i32 * LINE_PITCH + 5;
+    let mut keys = wrap_keys(&frame.keys, text_width);
+    let height_of = |keys: &[String]| keys.len() as i32 * LINE_PITCH + 5;
     let list_height = if frame.rows.is_empty() { 0 } else { ROW_HEIGHT };
     let needed = 2 + status.len() as i32 * LINE_PITCH + list_height;
+    let all_keys: Vec<_> = frame
+        .keys
+        .iter()
+        .chain([&frame.search_key])
+        .cloned()
+        .collect();
+    let all_keys = wrap_keys(&all_keys, text_width);
+    if 18 + needed + height_of(&all_keys) <= surface_height {
+        keys = all_keys;
+    }
+    let keys_height = height_of(&keys);
     let show_title = 18 + needed + keys_height <= surface_height;
     let show_keys = needed + keys_height <= surface_height;
 

@@ -7,8 +7,9 @@
 use crate::actions::{ActionAvailability, CapabilityContext, TypedAction};
 use crate::localization::{Locale, LocalizationCatalog, MESSAGE_KEYS};
 use crate::search::{
-    normalize_search_text, CancellationToken, ProviderIssue, ProviderIssueKind, SearchCategory,
-    SearchContext, SearchError, SearchQuery, SearchRequestId, SearchResponse, SearchResult,
+    normalize_search_text, CancellationToken, ProviderError, ProviderIssue, ProviderIssueKind,
+    SearchCategory, SearchContext, SearchError, SearchQuery, SearchRequestId, SearchResponse,
+    SearchResult,
 };
 use crate::surface;
 use nagi_ui::interaction::KeyCode;
@@ -308,9 +309,15 @@ impl SearchScreen {
             0 => self.text("search.no_results"),
             count => format!("{count} {}", self.text("search.result_count")),
         };
-        match category {
+        let status = match category {
             Some(category) => format!("{}: {status}", self.text(category.localization_key())),
             None => status,
+        };
+        if self.is_incomplete() {
+            // The problem itself may have no room on a low surface.
+            format!("{status} {}", self.text("search.incomplete"))
+        } else {
+            status
         }
     }
 
@@ -398,10 +405,25 @@ impl SearchScreen {
         }
     }
 
-    /// Whether Enter searches: there is text, but no answer or request for it.
+    /// Whether Enter searches: there is text, but no answer or request for it, or
+    /// the answer is incomplete and there is no selected row for Enter to open.
     fn can_search(&self) -> bool {
-        matches!(self.phase, SearchPhase::Idle | SearchPhase::Failed)
-            && !normalize_search_text(&self.query).is_empty()
+        let unanswered = match self.phase {
+            SearchPhase::Idle | SearchPhase::Failed => true,
+            SearchPhase::Loading => false,
+            SearchPhase::Ready => self.selected.is_none() && self.is_incomplete(),
+        };
+        unanswered && !normalize_search_text(&self.query).is_empty()
+    }
+
+    /// Whether a provider gave no results for a reason that may pass. A missing
+    /// permission or a provider listed twice stays the same in the next search.
+    fn is_incomplete(&self) -> bool {
+        self.issues.iter().any(|issue| match &issue.kind {
+            ProviderIssueKind::TimedOut | ProviderIssueKind::StartFailed => true,
+            ProviderIssueKind::Failed(error) => *error != ProviderError::PermissionDenied,
+            ProviderIssueKind::PermissionDenied | ProviderIssueKind::DuplicateProvider => false,
+        })
     }
 
     pub fn select_next(&mut self) {
@@ -505,7 +527,7 @@ impl SearchScreen {
         let message_key = match &issue.kind {
             ProviderIssueKind::TimedOut => "search.provider_timeout",
             ProviderIssueKind::PermissionDenied
-            | ProviderIssueKind::Failed(crate::search::ProviderError::PermissionDenied) => {
+            | ProviderIssueKind::Failed(ProviderError::PermissionDenied) => {
                 "search.provider_denied"
             }
             ProviderIssueKind::Failed(_)
@@ -561,7 +583,7 @@ mod tests {
 
     use super::*;
     use crate::actions::CapabilityId;
-    use crate::search::{MatchReason, ProviderError, ProviderId, SearchIdentity};
+    use crate::search::{MatchReason, ProviderId, SearchIdentity};
 
     fn result(id: u64, category: SearchCategory, availability: ActionAvailability) -> SearchResult {
         SearchResult {
@@ -717,8 +739,12 @@ mod tests {
             kind,
         };
         for (locale, none, name) in [
-            (Locale::EnUs, "No matching results.", "Files: "),
-            (Locale::JaJp, "一致する結果はありません。", "ファイル: "),
+            (Locale::EnUs, "No matching results. (incomplete)", "Files: "),
+            (
+                Locale::JaJp,
+                "一致する結果はありません。 (未完了)",
+                "ファイル: ",
+            ),
         ] {
             let mut screen = SearchScreen::new(locale);
             begin(&mut screen, "a", 1);
