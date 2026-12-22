@@ -54,8 +54,14 @@ and the shared app font at any surface size. Both run without a window, an
 input device or a provider. A host maps physical keys to `SearchKey`, runs the
 search a key press asks for, presents the image, and dispatches the typed action
 with its own permission checks. It must not pass Enter while the image reports
-that the selected row, or any letter of its title, is not on it. No product
-process does this yet.
+that the selected row, or any letter of its title, is not on it. While no row is
+selected the rule does not apply: Enter then opens nothing, and only searches
+again.
+
+When a provider timed out or failed, the status calls the answer incomplete, also
+where the problem itself has no room, and Enter searches again while no row is
+selected. A missing permission does neither, as another search would not change
+it. No product process does this yet.
 
 ## Home app list surface
 
@@ -64,7 +70,8 @@ Home and End select, Enter starts the selected app, Escape closes. It lists what
 the registry returned. An app that the registry or the permissions do not allow
 to start stays in the list with the reason, and Enter then shows that reason
 instead of returning an action. After a failed load no earlier app stays, and
-Enter asks for a new snapshot. `surface.rs` draws it with the rows of the Search
+Enter asks for a new snapshot; the selected app is selected again if the next
+list has it. `surface.rs` draws it with the rows of the Search
 surface. While apps are listed the same rule applies: a host must not pass Enter
 while the image reports that the selected row is not on it. After a failed load
 there is no row, so the rule does not apply: the host passes Enter, which asks

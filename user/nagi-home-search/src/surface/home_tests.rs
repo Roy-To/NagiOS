@@ -184,6 +184,38 @@ fn a_new_list_keeps_the_selected_app_or_selects_nothing() {
 }
 
 #[test]
+fn a_failed_load_does_not_forget_the_selected_app() {
+    let error = || Err(HomeError::Registry(RegistryError::BackendUnavailable));
+    let mut screen = ready(Locale::EnUs, apps(3));
+    screen.handle_key(KeyCode::End);
+    let chosen = apps(3)[2].descriptor.launch_action.clone();
+    // The second failure follows a reload that failed as well.
+    for _ in 0..2 {
+        screen.receive(error());
+        assert!(screen.frame().rows.is_empty());
+        // Nothing can be started or moved to while no list is shown.
+        assert_eq!(
+            screen.handle_key(KeyCode::ArrowDown),
+            HomeKeyAction::Ignored
+        );
+        assert_eq!(screen.handle_key(KeyCode::Enter), HomeKeyAction::Reload);
+        assert_eq!(screen.handle_key(KeyCode::Enter), HomeKeyAction::Ignored);
+    }
+    let mut moved = apps(3);
+    moved.rotate_left(1);
+    screen.receive(Ok(with_apps(moved)));
+    let expected = HomeKeyAction::Launch(chosen);
+    assert_eq!(screen.handle_key(KeyCode::Enter), expected);
+
+    // An app that is gone after the failure is not selected later either.
+    screen.receive(error());
+    screen.receive(Ok(with_apps(apps(2))));
+    assert_eq!(screen.handle_key(KeyCode::Enter), HomeKeyAction::Ignored);
+    screen.receive(Ok(with_apps(apps(3))));
+    assert_eq!(screen.handle_key(KeyCode::Enter), HomeKeyAction::Ignored);
+}
+
+#[test]
 fn loading_empty_and_failed_lists_each_say_so_and_only_a_failure_reloads() {
     for locale in LOCALES {
         let error = || Err(HomeError::Registry(RegistryError::BackendUnavailable));

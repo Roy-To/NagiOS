@@ -79,14 +79,15 @@ impl HomeScreen {
     }
 
     /// Replaces the list. After an error no app of the earlier list stays, as
-    /// it may be gone or no longer allowed to start.
+    /// it may be gone or no longer allowed to start. The selection is kept for
+    /// the next list; until then no app is listed, so none can be started.
     pub fn receive(&mut self, outcome: Result<HomeSnapshot, HomeError>) {
         self.refused = false;
         (self.phase, self.apps) = match outcome {
             Ok(snapshot) => (HomePhase::Ready, snapshot.apps),
             Err(_) => (HomePhase::Failed, Vec::new()),
         };
-        if self.selected_index().is_none() {
+        if self.phase == HomePhase::Ready && self.selected_index().is_none() {
             self.selected = None;
         }
     }
