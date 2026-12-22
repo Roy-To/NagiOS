@@ -101,6 +101,30 @@ fn notes_search_retains_separated_terms_after_shared_ranking() {
 }
 
 #[test]
+fn notes_search_ranks_against_the_body_when_its_snippet_cannot_fit_every_term() {
+    let host = IntegratedHost::new().unwrap();
+    let first = "a".repeat(90);
+    let second = "b".repeat(90);
+    let text = format!("{}{first}{}{second}", "前".repeat(200), "間".repeat(200));
+    let note = create_note(&host, "long note", &text);
+
+    let response = host
+        .search(format!("{first} {second}"), Locale::EnUs)
+        .unwrap();
+
+    let result = response
+        .results
+        .iter()
+        .find(|result| {
+            result.provider_id.as_str() == "notes"
+                && result.identity == SearchIdentity::Object(note.id)
+        })
+        .expect("a body match whose display snippet cannot fit every term must remain visible");
+    let preview = result.preview.as_deref().expect("Notes result preview");
+    assert!(preview.chars().count() <= 160);
+}
+
+#[test]
 fn files_search_uses_the_query_canonical_form_before_provider_filtering() {
     let host = IntegratedHost::new().unwrap();
     let resource_id = {

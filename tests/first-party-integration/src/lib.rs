@@ -646,13 +646,16 @@ impl NotesActionPolicy for HostUserNotesPolicy {
 
 pub struct NotesSearchAdapter {
     provider: NotesSearchProvider,
+    app: Arc<NotesApp>,
     policy: Arc<dyn NotesActionPolicy>,
 }
 
 impl NotesSearchAdapter {
     pub fn new(app: Arc<NotesApp>, policy: Arc<dyn NotesActionPolicy>) -> Self {
+        let provider = NotesSearchProvider::for_app(Arc::clone(&app));
         Self {
-            provider: NotesSearchProvider::for_app(app),
+            provider,
+            app,
             policy,
         }
     }
@@ -688,6 +691,16 @@ impl SearchProvider for NotesSearchAdapter {
                     return Err(ProviderError::Unavailable);
                 }
             }
+            let content = match hit.block_id {
+                Some(block_id) => {
+                    let note = self
+                        .app
+                        .get_note(hit.object_id)
+                        .map_err(|_| ProviderError::Failed)?;
+                    note.block(block_id).map(|block| block.search_text())
+                }
+                None => None,
+            };
             let open_capability = capability(NOTES_OPEN_CAPABILITY);
             let availability = if query.capabilities.allows(Some(&open_capability)) {
                 ActionAvailability::HostPreviewOnly
@@ -702,7 +715,7 @@ impl SearchProvider for NotesSearchAdapter {
                 text: SearchText {
                     title: hit.title,
                     subtitle: hit.tags.first().cloned(),
-                    content: Some(hit.snippet.clone()),
+                    content,
                     tags: hit.tags,
                 },
                 modified_at_unix_seconds: Some(hit.modified_at.0 / 1_000),
@@ -716,7 +729,7 @@ impl SearchProvider for NotesSearchAdapter {
                     required_capability: Some(open_capability),
                     availability,
                 }),
-                preview: None,
+                preview: Some(hit.snippet),
                 is_fixture: false,
             });
         }
