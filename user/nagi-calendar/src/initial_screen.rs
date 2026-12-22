@@ -183,9 +183,9 @@ pub(super) fn agenda(
     }
 }
 
-/// The fields and form error shown by the editor. The renderer draws labels,
-/// the focus frame and the error from this, so the screen and its metadata
-/// cannot disagree.
+/// The fields and form error of the editor. The renderer draws labels, the
+/// focus frame and the error from this, so what is on screen matches the
+/// metadata. A surface too low for every line shows only part of it.
 struct EditorForm {
     fields: Vec<AccessibleField>,
     /// The editor only knows that the form was rejected, not which field, so
@@ -246,25 +246,42 @@ pub(super) fn event_editor(
     } else {
         "calendar.edit_title"
     };
-    canvas.text(8, 8, text(locale, title), rgba(ColorRole::TextPrimary));
 
     // Lay out from the bottom: hint, then a line kept free for the error, then
     // the fields in what remains, so none of them can cover another.
     let hint_lines = wrap_hint(text(locale, "calendar.edit_hint"), i32::from(width) - 16);
     let line_pitch = GLYPH_HEIGHT + 2;
-    let hint_y = i32::from(height) - 14 - (hint_lines.len() as i32 - 1) * line_pitch;
-    let error_y = hint_y - GLYPH_HEIGHT - 4;
-    let fields_bottom = error_y - 2;
+    let bottom = i32::from(height);
+    let hint_y = bottom - 14 - (hint_lines.len() as i32 - 1) * line_pitch;
+    let error_above_hint = hint_y - GLYPH_HEIGHT - 4;
+    let error_at_bottom = bottom - 14;
+    let bottom_without_hint = if invalid { error_at_bottom - 2 } else { bottom };
+    // The Desktop may assign any nonzero size. Where one field does not fit,
+    // leave out the hint, then the title, then the error.
+    let field_fits = |top: i32, limit: i32| top + EDITOR_BOX_HEIGHT <= limit;
+    let (show_title, show_hint, error_y, fields_bottom) = if field_fits(20, error_above_hint - 2) {
+        (true, true, Some(error_above_hint), error_above_hint - 2)
+    } else if field_fits(20, bottom_without_hint) {
+        (true, false, Some(error_at_bottom), bottom_without_hint)
+    } else if field_fits(0, bottom_without_hint) {
+        (false, false, Some(error_at_bottom), bottom_without_hint)
+    } else {
+        (false, false, None, bottom)
+    };
+    if show_title {
+        canvas.text(8, 8, text(locale, title), rgba(ColorRole::TextPrimary));
+    }
 
     let form = editor_form(editor, invalid);
     let gaps = form.fields.len() as i32 - 1;
     let fits = |top: i32, pitch: i32| top + gaps * pitch + EDITOR_BOX_HEIGHT <= fields_bottom;
-    let (top, pitch) = if fits(32, EDITOR_ROW_PITCH) {
+    let (top, pitch) = if show_title && fits(32, EDITOR_ROW_PITCH) {
         (32, EDITOR_ROW_PITCH)
     } else {
-        let room = fields_bottom - 20 - EDITOR_BOX_HEIGHT;
+        let top = if show_title { 20 } else { 0 };
+        let room = fields_bottom - top - EDITOR_BOX_HEIGHT;
         let pitch = (room / gaps.max(1)).clamp(EDITOR_BOX_HEIGHT, EDITOR_ROW_PITCH);
-        (20, pitch)
+        (top, pitch)
     };
     // On a surface too low for every field, scroll to the focused one.
     let visible = ((fields_bottom - top - EDITOR_BOX_HEIGHT) / pitch + 1).max(1) as usize;
@@ -317,7 +334,7 @@ pub(super) fn event_editor(
             rgba(ColorRole::TextPrimary),
         );
     }
-    if let Some(error) = &form.error {
+    if let (Some(error), Some(error_y)) = (&form.error, error_y) {
         canvas.text(
             12,
             error_y,
@@ -325,7 +342,7 @@ pub(super) fn event_editor(
             rgba(ColorRole::TextSecondary),
         );
     }
-    for (line, hint) in hint_lines.iter().enumerate() {
+    for (line, hint) in hint_lines.iter().enumerate().filter(|_| show_hint) {
         canvas.text(
             8,
             hint_y + line as i32 * line_pitch,

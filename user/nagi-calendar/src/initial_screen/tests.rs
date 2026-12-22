@@ -218,6 +218,70 @@ fn focused_editor_field_stays_visible_when_not_all_fields_fit() {
 }
 
 #[test]
+fn a_very_low_editor_drops_whole_lines_instead_of_overlapping_them() {
+    // The Desktop contract only rejects a zero size, so every height is valid.
+    // One field needs 18 rows and the error 16 more.
+    for locale in LOCALES {
+        for height in 18..=112 {
+            for invalid in [false, true] {
+                for focused in [0, 4] {
+                    let context = format!("{locale:?} {height} invalid={invalid} focus={focused}");
+                    let editor = editor("Plan1", focused);
+                    let frame = event_editor(ready(320, height), locale, &editor, true, invalid);
+
+                    let label = text(locale, LABELS[focused]);
+                    let (_, y) = find(&frame, label, ColorRole::TextSecondary)
+                        .unwrap_or_else(|| panic!("focused label unreadable: {context}"));
+                    let value = &editor.fields()[focused];
+                    let color = rgba(ColorRole::TextPrimary);
+                    assert!(
+                        (0..320).any(|x| readable_at(&frame, value, color, x, y)),
+                        "focused value unreadable: {context}"
+                    );
+                    // Nothing may be drawn over the frame around the field.
+                    let border = Some(rgba(ColorRole::Border));
+                    assert!(
+                        (8..312).all(|x| pixel(&frame, x, y - 6) == border
+                            && pixel(&frame, x, y + 11) == border),
+                        "focus frame is covered: {context}"
+                    );
+
+                    let error = text(locale, "calendar.invalid_edit");
+                    assert_eq!(
+                        find(&frame, error, ColorRole::TextSecondary).is_some(),
+                        invalid && height >= 34,
+                        "error: {context}"
+                    );
+                    let hint = text(locale, "calendar.edit_hint");
+                    let parts = hint.split("  ").count();
+                    let readable = hint
+                        .split("  ")
+                        .filter(|part| find(&frame, part, ColorRole::TextSecondary).is_some())
+                        .count();
+                    assert!(
+                        readable == parts || (readable == 0 && height < 78),
+                        "{readable} of {parts} hint entries: {context}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_editor_too_small_for_one_field_still_draws_a_frame() {
+    for locale in LOCALES {
+        for (width, height) in [(1, 1), (128, 1), (320, 17), (1, 200), (128, 90)] {
+            for invalid in [false, true] {
+                let editor = editor("Plan1", 4);
+                let frame = event_editor(ready(width, height), locale, &editor, true, invalid);
+                assert_eq!((frame.width, frame.height), (width, height));
+            }
+        }
+    }
+}
+
+#[test]
 fn a_long_title_shows_its_end_while_typing_and_its_start_otherwise() {
     let title = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ12";
     assert_eq!(title.len(), 64);
