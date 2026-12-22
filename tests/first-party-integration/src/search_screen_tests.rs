@@ -6,12 +6,14 @@ use std::time::Duration;
 
 use nagi_files::{Actor as FilesActor, FileName, Location};
 use nagi_home_search::search::{SearchCandidate, SearchCoordinator};
+use nagi_home_search::surface::draw;
 use nagi_home_search::{
     CapabilityContext, HomeController, Locale, ProviderDescriptor, ProviderError, SearchCategory,
-    SearchContext, SearchError, SearchPhase, SearchProvider, SearchQuery, SearchScreen,
-    TypedAction,
+    SearchContext, SearchError, SearchKey, SearchKeyAction, SearchPhase, SearchProvider,
+    SearchQuery, SearchScreen, TypedAction,
 };
 use nagi_model::{AppId, ObjectId};
+use nagi_ui::interaction::KeyCode;
 
 use crate::{
     first_party_registry, host_preview_capabilities, insert_preview_file, EmptyHomeSource,
@@ -243,4 +245,59 @@ fn a_slow_older_search_does_not_replace_the_newer_rows() {
     let rows = screen.frame().rows;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].title, "quick note");
+}
+
+/// The host side of the screen: run what a key press asks for.
+fn press(host: &IntegratedHost, screen: &mut SearchScreen, key: SearchKey) -> SearchKeyAction {
+    let action = screen.handle_key(key);
+    if action == SearchKeyAction::Search {
+        let text = screen.query().to_owned();
+        search(host, screen, &text);
+    }
+    action
+}
+
+#[test]
+fn keys_alone_find_and_open_a_note_and_a_file() {
+    let host = IntegratedHost::new().unwrap();
+    let note_id = seed_note(&host, "Trip plan");
+    seed_file(&host, "Trip tickets.txt", b"tickets");
+
+    let mut opened = Vec::new();
+    for steps in 1..=2 {
+        let mut screen = SearchScreen::new(Locale::EnUs);
+        for character in "Tripx".chars() {
+            press(&host, &mut screen, SearchKey::Text(character));
+        }
+        assert_eq!(screen.frame().status, "No matching results.");
+        press(&host, &mut screen, SearchKey::Backspace);
+        assert_eq!(screen.frame().rows.len(), 2, "{:?}", screen.frame());
+
+        let before = draw(&screen.frame(), 320, 200);
+        for _ in 0..steps {
+            press(
+                &host,
+                &mut screen,
+                SearchKey::Navigation(KeyCode::ArrowDown),
+            );
+        }
+        assert_ne!(draw(&screen.frame(), 320, 200), before);
+        let enter = SearchKey::Navigation(KeyCode::Enter);
+        let SearchKeyAction::Open(action) = press(&host, &mut screen, enter) else {
+            panic!("Enter must open the selected row");
+        };
+        match host.open(&action, &host_preview_capabilities()) {
+            Ok(OpenedObject::Note(note)) => {
+                assert_eq!(note.note().id, note_id);
+                opened.push("note");
+            }
+            Ok(OpenedObject::File { contents, .. }) => {
+                assert_eq!(contents, b"tickets");
+                opened.push("file");
+            }
+            _ => panic!("the selected row must open"),
+        }
+    }
+    opened.sort_unstable();
+    assert_eq!(opened, ["file", "note"]);
 }

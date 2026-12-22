@@ -688,6 +688,25 @@ fn search_provider_emits_note_and_block_metadata_without_owning_an_index() {
 }
 
 #[test]
+fn search_provider_normalizes_stored_full_width_text() {
+    let store = Arc::new(InMemoryNoteStore::new());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let session = app.create_note("ＰＬＡＮ").unwrap();
+    session.flush().unwrap();
+    let provider = NotesSearchProvider::new(store);
+
+    let hits = provider.search("plan").unwrap();
+
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].object_id, session.note().id);
+    assert_eq!(hits[0].block_id, None);
+}
+
+#[test]
 fn app_bound_search_includes_unsaved_edits_and_stable_block_ids() {
     let store = Arc::new(InMemoryNoteStore::new());
     let app = Arc::new(make_app(
