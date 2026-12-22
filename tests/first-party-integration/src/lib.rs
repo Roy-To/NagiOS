@@ -1,7 +1,7 @@
 //! Real package-to-package adapters for the explicitly host-only first-party
 //! integration preview. Nothing in this module is a Nagi target service.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -646,13 +646,16 @@ impl NotesActionPolicy for HostUserNotesPolicy {
 
 pub struct NotesSearchAdapter {
     provider: NotesSearchProvider,
+    app: Arc<NotesApp>,
     policy: Arc<dyn NotesActionPolicy>,
 }
 
 impl NotesSearchAdapter {
     pub fn new(app: Arc<NotesApp>, policy: Arc<dyn NotesActionPolicy>) -> Self {
+        let provider = NotesSearchProvider::for_app(Arc::clone(&app));
         Self {
-            provider: NotesSearchProvider::for_app(app),
+            provider,
+            app,
             policy,
         }
     }
@@ -675,6 +678,8 @@ impl SearchProvider for NotesSearchAdapter {
             .provider
             .search(&query.normalized_query)
             .map_err(|_| ProviderError::Failed)?;
+        let mut loaded_notes = HashMap::new();
+        let mut unavailable_notes = HashSet::new();
         let mut results = Vec::new();
         for hit in hits {
             match self.policy.authorize(
@@ -688,6 +693,31 @@ impl SearchProvider for NotesSearchAdapter {
                     return Err(ProviderError::Unavailable);
                 }
             }
+            let content = match hit.block_id {
+                Some(block_id) => {
+                    if unavailable_notes.contains(&hit.object_id) {
+                        continue;
+                    }
+                    let note = if let Some(note) = loaded_notes.get(&hit.object_id) {
+                        note
+                    } else {
+                        match self.app.get_note(hit.object_id) {
+                            Ok(note) => loaded_notes.entry(hit.object_id).or_insert(note),
+                            Err(
+                                AppError::DocumentBusy(_)
+                                | AppError::NotFound(_)
+                                | AppError::Deleted(_),
+                            ) => {
+                                unavailable_notes.insert(hit.object_id);
+                                continue;
+                            }
+                            Err(_) => return Err(ProviderError::Failed),
+                        }
+                    };
+                    note.block(block_id).map(|block| block.search_text())
+                }
+                None => None,
+            };
             let open_capability = capability(NOTES_OPEN_CAPABILITY);
             let availability = if query.capabilities.allows(Some(&open_capability)) {
                 ActionAvailability::HostPreviewOnly
@@ -702,7 +732,7 @@ impl SearchProvider for NotesSearchAdapter {
                 text: SearchText {
                     title: hit.title,
                     subtitle: hit.tags.first().cloned(),
-                    content: Some(hit.snippet.clone()),
+                    content,
                     tags: hit.tags,
                 },
                 modified_at_unix_seconds: Some(hit.modified_at.0 / 1_000),
@@ -716,7 +746,7 @@ impl SearchProvider for NotesSearchAdapter {
                     required_capability: Some(open_capability),
                     availability,
                 }),
-                preview: None,
+                preview: Some(hit.snippet),
                 is_fixture: false,
             });
         }

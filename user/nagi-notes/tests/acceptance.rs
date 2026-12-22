@@ -707,6 +707,30 @@ fn search_provider_normalizes_stored_full_width_text() {
 }
 
 #[test]
+fn search_provider_snippet_keeps_separated_terms_after_a_long_prefix() {
+    let store = Arc::new(InMemoryNoteStore::new());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let session = app.create_note("long paragraph").unwrap();
+    let text = format!("{}alpha{}beta", "前".repeat(200), "間".repeat(200));
+    session
+        .append_block(Block::new(app.new_block_id(), BlockKind::Paragraph(text)))
+        .unwrap();
+    session.flush().unwrap();
+    let provider = NotesSearchProvider::new(store);
+
+    let hits = provider.search("alpha beta").unwrap();
+
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].snippet.contains("alpha"));
+    assert!(hits[0].snippet.contains("beta"));
+    assert!(hits[0].snippet.chars().count() <= 160);
+}
+
+#[test]
 fn app_bound_search_includes_unsaved_edits_and_stable_block_ids() {
     let store = Arc::new(InMemoryNoteStore::new());
     let app = Arc::new(make_app(
@@ -1125,6 +1149,132 @@ fn reference_actions_reject_unsafe_urls_and_non_reference_blocks() {
         executor.execute(ActionPrincipal::User, accepted),
         Ok(ActionResult::Document(_))
     ));
+}
+
+#[test]
+fn received_reference_titles_stay_safe_while_their_addresses_round_trip() {
+    let sandbox = TempDirectory::new();
+    let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let session = app.create_note("received references").unwrap();
+    let web_url = "https://example.invalid/original?x=1&y=2";
+    let albert_url = "https://example.invalid/design#notes";
+    app.add_web_reference(
+        &session,
+        "News\n[source](https://other.invalid/redirect)",
+        web_url,
+    )
+    .unwrap();
+    app.add_albert_reference(
+        &session,
+        AlbertReference {
+            page_id: ObjectId(0xabc),
+            title: "Albert\r\n[source](https://other.invalid/redirect)".to_owned(),
+            url: albert_url.to_owned(),
+            selection: None,
+        },
+    )
+    .unwrap();
+    let note_id = session.flush().unwrap().id;
+    let exported = app.export_note(note_id).unwrap();
+    app.close_note(note_id).unwrap();
+
+    let reopened = app.open_note(note_id).unwrap();
+    let reopened_note = reopened.note();
+    let references = reopened_note
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.kind {
+            BlockKind::WebReference { title, url } => Some(("web", title.as_str(), url.as_str())),
+            BlockKind::AlbertReference(reference) => {
+                Some(("albert", reference.title.as_str(), reference.url.as_str()))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        references,
+        [
+            (
+                "web",
+                "News (source)(https://other.invalid/redirect)",
+                web_url,
+            ),
+            (
+                "albert",
+                "Albert (source)(https://other.invalid/redirect)",
+                albert_url,
+            ),
+        ]
+    );
+    app.close_note(note_id).unwrap();
+
+    let imported = nagi_notes::import_markdown(
+        ObjectId(73),
+        &exported,
+        &SequenceIds::new(1_000),
+        Timestamp(1),
+    );
+    let addresses = imported
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.kind {
+            BlockKind::WebReference { url, .. } => Some(url.as_str()),
+            BlockKind::AlbertReference(reference) => Some(reference.url.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(addresses, [web_url, albert_url]);
+}
+
+#[test]
+fn reference_actions_sanitize_link_text_before_storage() {
+    let store = Arc::new(InMemoryNoteStore::new());
+    let app = Arc::new(make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    ));
+    let note = app
+        .create_note("action references")
+        .unwrap()
+        .flush()
+        .unwrap();
+    let executor = NotesActionExecutor::new(
+        app,
+        Arc::new(NotesSearchProvider::new(store)),
+        Arc::new(SelectivePolicy {
+            denied_note: None,
+            deny_writes: false,
+        }),
+    );
+    let result = executor.execute(
+        ActionPrincipal::User,
+        NotesAction::AddReference {
+            note_id: note.id,
+            block: Block::new(
+                ObjectId(905),
+                BlockKind::WebReference {
+                    title: "Action\t[source](https://other.invalid/redirect)".to_owned(),
+                    url: "https://example.invalid/action".to_owned(),
+                },
+            ),
+        },
+    );
+    let ActionResult::Document(document) = result.unwrap() else {
+        panic!("adding a reference must return the edited document");
+    };
+    assert_eq!(
+        document.blocks[0].kind,
+        BlockKind::WebReference {
+            title: "Action (source)(https://other.invalid/redirect)".to_owned(),
+            url: "https://example.invalid/action".to_owned(),
+        }
+    );
 }
 
 #[test]

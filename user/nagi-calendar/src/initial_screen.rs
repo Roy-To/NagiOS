@@ -326,12 +326,17 @@ pub(super) fn agenda(
     }
 }
 
-/// Why the editor is still open after Enter.
+/// Why the editor cannot save the event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum EditorError {
     InvalidInput,
     /// The input is fine, but the store refused the event.
     NotSaved,
+    /// Another writer changed the event since the editor opened, so saving
+    /// would undo that change.
+    EventChanged,
+    /// Another writer deleted the event since the editor opened.
+    EventDeleted,
 }
 
 /// The fields and form error of the editor. The renderer draws labels, the
@@ -369,6 +374,8 @@ fn editor_form(editor: &CalendarEditor, error: Option<EditorError>) -> EditorFor
         name: MessageKey::new(match error {
             EditorError::InvalidInput => "calendar.invalid_edit",
             EditorError::NotSaved => "calendar.save_failed",
+            EditorError::EventChanged => "calendar.event_changed",
+            EditorError::EventDeleted => "calendar.event_deleted",
         }),
         description: None,
         state: AccessibleState::new(),
