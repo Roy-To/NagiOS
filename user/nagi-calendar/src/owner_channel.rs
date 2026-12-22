@@ -494,11 +494,31 @@ mod tests {
             },
         ] {
             let frame = encode_frame(&request).unwrap();
+            let decoded = read_request(&mut frame.as_slice()).unwrap();
+            assert_eq!(encode_frame(&decoded).unwrap(), frame);
+            for end in 0..frame.len() {
+                assert_eq!(
+                    read_request(&mut &frame[..end]).unwrap_err().kind(),
+                    io::ErrorKind::UnexpectedEof,
+                    "prefix length {end}"
+                );
+            }
             let json = std::str::from_utf8(&frame[4..]).unwrap();
             assert!(!json.contains("object_id"));
             assert!(!json.contains("profile"));
             assert!(!json.contains("path"));
         }
+        let wrong_type = serde_json::json!({"operation": "create_initial", "bytes": false});
+        let frame = encode_frame(&wrong_type).unwrap();
+        assert_eq!(
+            read_request(&mut frame.as_slice()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let oversized = ((MAX_FRAME_BYTES - 3) as u32).to_be_bytes();
+        assert_eq!(
+            read_request(&mut oversized.as_slice()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

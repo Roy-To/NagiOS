@@ -8,7 +8,7 @@ use crate::browser_state::BrowserState;
 use crate::clipboard::BrowserClipboard;
 use crate::downloads::DownloadsState;
 use crate::history::{HistoryEntry, HistoryEntryId, MAX_HISTORY_ENTRIES, MAX_HISTORY_TITLE_BYTES};
-use crate::navigation::NavigationRequest;
+use crate::navigation::{NavigationRequest, NEW_TAB_TITLE, NEW_TAB_URL};
 use crate::permissions::PermissionBrokerState;
 use crate::persistence::{
     decode_record, decode_record_version, encode_record, encode_record_version, BrowserStorage,
@@ -58,6 +58,24 @@ struct PersistedSession {
     active_tab_id: TabId,
     history_namespace_id: u64,
     tabs: Vec<PersistedTab>,
+}
+
+impl PersistedSession {
+    /// The one blank tab of a new browser, without a history namespace.
+    fn new_tab() -> Self {
+        let id = TabId(1);
+        Self {
+            active_tab_id: id,
+            history_namespace_id: 0,
+            tabs: vec![PersistedTab {
+                id,
+                current_url: Some(NEW_TAB_URL.to_owned()),
+                title: NEW_TAB_TITLE.to_owned(),
+                history_ids: Vec::new(),
+                history_cursor: None,
+            }],
+        }
+    }
 }
 
 /// Saves tabs, history, and bookmarks as one batch. When the full history does
@@ -175,31 +193,30 @@ pub fn restore_bytes(
     bookmarks: Option<&[u8]>,
 ) -> RestoredBrowser {
     let mut warnings = Vec::new();
-    let Some(session) = session else {
-        warnings.push(RestoreWarning::MissingSession);
-        let mut restored = fresh();
-        restored.warnings = warnings;
-        return restored;
-    };
-    let mut persisted = match decode_session(session) {
-        Ok(session) => session,
-        Err(error) => {
+    // Without a readable session the browser starts with one new tab, but the
+    // other records are still used: the host saves soon after start, so what
+    // is dropped here is erased.
+    let mut persisted = match session.map(decode_session) {
+        Some(Ok(session)) => session,
+        Some(Err(error)) => {
             warnings.push(RestoreWarning::CorruptSession(error));
-            let mut restored = fresh();
-            restored.warnings = warnings;
-            return restored;
+            PersistedSession::new_tab()
+        }
+        None => {
+            warnings.push(RestoreWarning::MissingSession);
+            PersistedSession::new_tab()
         }
     };
-    let history_entries = match history {
-        Some(bytes) => match decode_history(bytes) {
-            Ok(entries) => entries,
-            Err(error) => {
-                warnings.push(RestoreWarning::CorruptHistory(error));
-                Vec::new()
-            }
-        },
-        None => {
-            warnings.push(RestoreWarning::MissingHistory);
+    let history_entries = match history.map(decode_history) {
+        Some(Ok(entries)) => entries,
+        lost => {
+            warnings.push(match lost {
+                Some(Err(error)) => RestoreWarning::CorruptHistory(error),
+                _ => RestoreWarning::MissingHistory,
+            });
+            // Visit IDs start over, so the profile needs a new namespace to
+            // not issue a published visit identity again (ADR 0067).
+            persisted.history_namespace_id = 0;
             Vec::new()
         }
     };
@@ -310,8 +327,9 @@ fn encode_session_with_history(
     payload.u16(browser.tabs.len() as u16);
     for tab in &browser.tabs {
         payload.u64(tab.id.0);
-        payload.optional_string(tab.navigation.current_url())?;
-        payload.string(tab.navigation.title())?;
+        let (url, title) = storable_page(browser, tab);
+        payload.optional_string(url)?;
+        payload.string(title)?;
         let (mut history_ids, history_cursor) =
             available_references(&tab.history_ids, tab.history_cursor, &available);
         if tab.history_cursor.is_some() && history_cursor.is_none() {
@@ -333,6 +351,22 @@ fn encode_session_with_history(
         }
     }
     encode_record_version(RecordKind::Session, payload.finish(), 2)
+}
+
+/// The URL and title to save for a tab. Restoring rejects the URL of a
+/// display-only page such as `data:`, so the visit at the tab's Back and
+/// Forward position is saved instead, or a new tab when there is none.
+fn storable_page<'a>(browser: &'a BrowserState, tab: &'a Tab) -> (Option<&'a str>, &'a str) {
+    let shown = tab.navigation.current_url();
+    if shown.is_none_or(is_storable_url) {
+        return (shown, tab.navigation.title());
+    }
+    tab.history_cursor
+        .and_then(|at| tab.history_ids.get(at))
+        .and_then(|id| browser.history().iter().find(|entry| entry.id == *id))
+        .map_or((Some(NEW_TAB_URL), NEW_TAB_TITLE), |entry| {
+            (Some(&entry.url), &entry.title)
+        })
 }
 
 pub fn encode_history(entries: &[HistoryEntry]) -> Result<Vec<u8>, CodecError> {
@@ -474,10 +508,9 @@ fn decode_bookmarks(bytes: &[u8]) -> Result<Vec<Bookmark>, CodecError> {
         }
         let title = bounded_title(decoder.string()?);
         let created_at = decoder.u64()?;
-        let updated_at = decoder.u64()?;
-        if updated_at < created_at {
-            return Err(CodecError::InvalidValue);
-        }
+        // Ticks start over with each boot, and earlier versions stored the
+        // later boot's smaller tick.
+        let updated_at = decoder.u64()?.max(created_at);
         entries.push(Bookmark {
             id,
             url,
@@ -495,11 +528,14 @@ fn validate_optional_url(url: Option<String>) -> Result<Option<String>, CodecErr
 }
 
 fn validate_url(url: String) -> Result<String, CodecError> {
-    let normalized = normalize_address(&url).map_err(|_| CodecError::InvalidValue)?;
-    if normalized != url {
+    if !is_storable_url(&url) {
         return Err(CodecError::InvalidValue);
     }
     Ok(url)
+}
+
+fn is_storable_url(url: &str) -> bool {
+    normalize_address(url).is_ok_and(|normalized| normalized == url)
 }
 
 fn bounded_title(title: String) -> String {
@@ -517,6 +553,9 @@ fn fresh() -> RestoredBrowser {
         warnings: Vec::new(),
     }
 }
+
+#[cfg(test)]
+mod recovery_tests;
 
 #[cfg(test)]
 mod tests {

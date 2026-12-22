@@ -426,6 +426,7 @@ impl CalendarProductRuntime {
         let mut editor: Option<ProductEditor> = None;
         let mut invalid_editor = false;
         let mut confirm_delete = false;
+        let mut detail_scroll = 0;
         let (frame_writer, input_receiver, cancel) = (
             &mut self.ports.frame_writer,
             &mut self.ports.input_receiver,
@@ -451,6 +452,7 @@ impl CalendarProductRuntime {
                     if detail_event_id.is_none() {
                         confirm_delete = false;
                     }
+                    let mut names_event = false;
                     let frame = if let Some(current_editor) = editor.as_ref() {
                         crate::initial_screen::event_editor(
                             ready,
@@ -460,14 +462,21 @@ impl CalendarProductRuntime {
                             invalid_editor,
                         )
                     } else if let Some(event) = detail.as_ref() {
-                        crate::initial_screen::event_detail(
+                        let view = crate::initial_screen::event_detail(
                             ready,
                             locale,
                             event,
                             day,
                             &policy,
                             confirm_delete,
-                        )
+                            detail_scroll,
+                        );
+                        names_event = view.names_event;
+                        if !confirm_delete {
+                            // The text may have become shorter since.
+                            detail_scroll = detail_scroll.min(view.max_scroll);
+                        }
+                        view.frame
                     } else {
                         let rows = day_view::list_day(&events, day, &policy, 1_000)
                             .map_err(calendar_ui_error)?;
@@ -570,6 +579,7 @@ impl CalendarProductRuntime {
                                     selected_event = Some(saved.id.clone());
                                     detail_event_id = Some(saved.id.clone());
                                     detail = Some(saved);
+                                    detail_scroll = 0;
                                     confirm_delete = false;
                                     invalid_editor = false;
                                     events = store
@@ -591,7 +601,7 @@ impl CalendarProductRuntime {
                             invalid_editor = false;
                             continue;
                         }
-                        match detail_key_action(code, confirm_delete) {
+                        match detail_key_action(code, confirm_delete, names_event) {
                             DetailKeyAction::CancelDelete => confirm_delete = false,
                             DetailKeyAction::PromptDelete => confirm_delete = true,
                             DetailKeyAction::ConfirmDelete => {
@@ -610,6 +620,11 @@ impl CalendarProductRuntime {
                             DetailKeyAction::Back => {
                                 detail_event_id = None;
                                 detail = None;
+                            }
+                            // Drawing the next frame limits this to the text.
+                            DetailKeyAction::ScrollDown => detail_scroll += 1,
+                            DetailKeyAction::ScrollUp => {
+                                detail_scroll = detail_scroll.saturating_sub(1);
                             }
                             DetailKeyAction::Ignore => {}
                         }
@@ -653,6 +668,7 @@ impl CalendarProductRuntime {
                                             .map_err(|_| unavailable_store_error())?,
                                     );
                                     detail_event_id = Some(event_id.clone());
+                                    detail_scroll = 0;
                                     selected_event = Some(event_id);
                                 }
                                 None => {}
@@ -754,12 +770,16 @@ fn calendar_alphanumeric_character_from_byte(byte: Option<u8>) -> Option<Calenda
 enum DetailKeyAction {
     Ignore,
     Back,
+    ScrollUp,
+    ScrollDown,
     PromptDelete,
     CancelDelete,
     ConfirmDelete,
 }
 
-fn detail_key_action(code: u16, confirming_delete: bool) -> DetailKeyAction {
+/// `names_event` tells whether the frame on screen shows which event a pending
+/// delete is about. Without that the delete can only be cancelled.
+fn detail_key_action(code: u16, confirming_delete: bool, names_event: bool) -> DetailKeyAction {
     if code == 1 {
         return if confirming_delete {
             DetailKeyAction::CancelDelete
@@ -768,7 +788,7 @@ fn detail_key_action(code: u16, confirming_delete: bool) -> DetailKeyAction {
         };
     }
     if confirming_delete {
-        return if code == 21 || code == 28 || code == 96 {
+        return if names_event && matches!(code, 21 | 28 | 96) {
             DetailKeyAction::ConfirmDelete
         } else {
             DetailKeyAction::Ignore
@@ -777,6 +797,8 @@ fn detail_key_action(code: u16, confirming_delete: bool) -> DetailKeyAction {
     match code {
         32 => DetailKeyAction::PromptDelete,
         28 | 96 => DetailKeyAction::Back,
+        103 => DetailKeyAction::ScrollUp,
+        108 => DetailKeyAction::ScrollDown,
         _ => DetailKeyAction::Ignore,
     }
 }
@@ -787,12 +809,54 @@ mod detail_key_tests {
 
     #[test]
     fn deleting_from_detail_requires_a_separate_confirmation() {
-        assert_eq!(detail_key_action(32, false), DetailKeyAction::PromptDelete);
-        assert_eq!(detail_key_action(21, false), DetailKeyAction::Ignore);
-        assert_eq!(detail_key_action(1, true), DetailKeyAction::CancelDelete);
-        assert_eq!(detail_key_action(21, true), DetailKeyAction::ConfirmDelete);
-        assert_eq!(detail_key_action(28, true), DetailKeyAction::ConfirmDelete);
-        assert_eq!(detail_key_action(28, false), DetailKeyAction::Back);
+        assert_eq!(
+            detail_key_action(32, false, true),
+            DetailKeyAction::PromptDelete
+        );
+        assert_eq!(detail_key_action(21, false, true), DetailKeyAction::Ignore);
+        assert_eq!(
+            detail_key_action(1, true, true),
+            DetailKeyAction::CancelDelete
+        );
+        assert_eq!(
+            detail_key_action(21, true, true),
+            DetailKeyAction::ConfirmDelete
+        );
+        assert_eq!(
+            detail_key_action(28, true, true),
+            DetailKeyAction::ConfirmDelete
+        );
+        assert_eq!(detail_key_action(28, false, true), DetailKeyAction::Back);
+    }
+
+    #[test]
+    fn arrows_scroll_the_detail_but_not_a_pending_delete() {
+        for (code, action) in [
+            (103, DetailKeyAction::ScrollUp),
+            (108, DetailKeyAction::ScrollDown),
+        ] {
+            assert_eq!(detail_key_action(code, false, false), action);
+            for names_event in [false, true] {
+                assert_eq!(
+                    detail_key_action(code, true, names_event),
+                    DetailKeyAction::Ignore
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_delete_whose_event_is_not_shown_can_only_be_cancelled() {
+        for code in [21, 28, 96] {
+            assert_eq!(
+                detail_key_action(code, true, false),
+                DetailKeyAction::Ignore
+            );
+        }
+        assert_eq!(
+            detail_key_action(1, true, false),
+            DetailKeyAction::CancelDelete
+        );
     }
 }
 

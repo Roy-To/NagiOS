@@ -2,7 +2,7 @@
 
 use crate::bookmarks::BookmarkId;
 use crate::browser_state::{BrowserState, BrowserStateError, StopRequest};
-use crate::navigation::{NavigationPhase, NavigationRequest};
+use crate::navigation::{NavigationPhase, NavigationRequest, NavigationState};
 use crate::tabs::TabId;
 use core::ops::Range;
 
@@ -71,13 +71,29 @@ pub enum BrowserChromeOutcome {
     Stop(StopRequest),
 }
 
+/// Name of the page whose address is displayed. The stored title belongs to
+/// the last page that finished loading, so another address, and a page without
+/// a title, is named by the address itself.
+fn page_label(navigation: &NavigationState) -> String {
+    let url = navigation.display_url().unwrap_or_default();
+    let title = navigation.title();
+    if navigation.current_url() == Some(url) && !title.trim().is_empty() {
+        return title.to_owned();
+    }
+    let address = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    address.strip_suffix('/').unwrap_or(address).to_owned()
+}
+
 pub fn view(state: &BrowserState) -> BrowserChromeView {
     let tabs = state
         .tabs()
         .iter()
         .map(|tab| TabView {
             id: tab.id(),
-            title: tab.navigation().title().to_owned(),
+            title: page_label(tab.navigation()),
             url: tab
                 .navigation()
                 .display_url()
@@ -107,7 +123,7 @@ pub fn view(state: &BrowserState) -> BrowserChromeView {
         can_go_forward: active.is_some_and(|tab| tab.can_go_forward()),
         loading: active.is_some_and(|tab| tab.is_loading()),
         page_title: active
-            .map(|tab| tab.navigation().title().to_owned())
+            .map(|tab| page_label(tab.navigation()))
             .unwrap_or_default(),
         page_status: page_status.to_owned(),
     }

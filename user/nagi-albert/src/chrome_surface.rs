@@ -94,6 +94,17 @@ pub(crate) fn tab_strip_layout(view: &BrowserChromeView, width: u32) -> TabStrip
     }
 }
 
+/// Narrower tabs have no room for a close button beside their title.
+const MIN_CLOSABLE_TAB_WIDTH: u32 = 56;
+const CLOSE_BUTTON_WIDTH: u32 = 14;
+
+/// Left edge of the close button of the active tab, if it has one. Only the
+/// active tab can be closed, so a press meant to select never closes a tab.
+pub(crate) fn tab_close_x(layout: &TabStripLayout, slot: u32) -> Option<u32> {
+    (layout.tab_width >= MIN_CLOSABLE_TAB_WIDTH)
+        .then(|| 4 + slot * (layout.tab_width + 3) + layout.tab_width - CLOSE_BUTTON_WIDTH)
+}
+
 /// Draw browser chrome into a copy of a Servo RGBA frame using guest memory only.
 pub fn render_chrome(
     frame: &mut [u8],
@@ -180,7 +191,29 @@ pub fn render_chrome(
             },
             BORDER,
         );
-        draw_text(
+        if tab.loading {
+            fill(
+                frame,
+                width,
+                height,
+                stride,
+                Rect {
+                    x: x + 1,
+                    y: 16,
+                    width: layout.tab_width.saturating_sub(2),
+                    height: 2,
+                },
+                ACCENT,
+            );
+        }
+        let mut title_room = layout.tab_width.saturating_sub(12);
+        if let Some(close) = tab_close_x(&layout, slot as u32).filter(|_| tab.active) {
+            title_room = close.saturating_sub(x + 6 + 2);
+            let (left, right) = (close + 4, close + 10);
+            draw_line(frame, width, height, stride, left, 7, right, 13, ICON);
+            draw_line(frame, width, height, stride, right, 7, left, 13, ICON);
+        }
+        draw_title(
             frame,
             width,
             height,
@@ -188,8 +221,7 @@ pub fn render_chrome(
             x + 6,
             7,
             &tab.title,
-            ICON,
-            layout.tab_width.saturating_sub(12),
+            title_room,
         );
     }
     if layout.hidden_count > 0 {
@@ -289,26 +321,30 @@ pub fn render_chrome(
         },
         TAB_BG,
     );
-    let status_color = match view.page_status.as_str() {
-        "browser.status.loading" => ACCENT,
-        "browser.status.complete" => [60, 158, 117],
-        "browser.status.failed" => INVALID,
-        _ => ICON,
+    // The states differ in shape as well as color: a frame while loading, a
+    // cross after a failure, and a filled square otherwise.
+    let mark = Rect {
+        x: 8,
+        y: TOOLBAR_HEIGHT + 4,
+        width: 6,
+        height: 6,
     };
-    fill(
-        frame,
-        width,
-        height,
-        stride,
-        Rect {
-            x: 8,
-            y: TOOLBAR_HEIGHT + 4,
-            width: 6,
-            height: 6,
-        },
-        status_color,
-    );
-    draw_text(
+    match view.page_status.as_str() {
+        "browser.status.loading" => stroke(frame, width, height, stride, mark, ACCENT),
+        "browser.status.failed" => {
+            let (left, top) = (mark.x, mark.y);
+            let (right, bottom) = (left + 5, top + 5);
+            draw_line(
+                frame, width, height, stride, left, top, right, bottom, INVALID,
+            );
+            draw_line(
+                frame, width, height, stride, right, top, left, bottom, INVALID,
+            );
+        }
+        "browser.status.complete" => fill(frame, width, height, stride, mark, [60, 158, 117]),
+        _ => fill(frame, width, height, stride, mark, ICON),
+    }
+    draw_title(
         frame,
         width,
         height,
@@ -316,7 +352,6 @@ pub fn render_chrome(
         20,
         TOOLBAR_HEIGHT + 4,
         &view.page_title,
-        ICON,
         width.saturating_sub(26),
     );
     Ok(())
@@ -566,6 +601,26 @@ pub fn render_file_picker(
         },
         PROMPT_BG,
     );
+    let room = layout.card_width.saturating_sub(16);
+    let position = picker.selected.map_or(0, |index| index + 1);
+    let count = format!("{position}/{}", picker.entries.len());
+    let count_width = text_pixel_width(&count);
+    if picker.entries.len() > layout.visible_rows()
+        && text_pixel_width(picker.title) + 6 + count_width <= room
+    {
+        // Not every file is on screen: show which one of them is selected.
+        draw_text(
+            frame,
+            width,
+            height,
+            stride,
+            layout.card_x + 8 + room.saturating_sub(count_width),
+            layout.card_y + 7,
+            &count,
+            PROMPT_TEXT,
+            count_width,
+        );
+    }
     draw_text(
         frame,
         width,
@@ -575,17 +630,18 @@ pub fn render_file_picker(
         layout.card_y + 7,
         picker.title,
         PROMPT_TEXT,
-        layout.card_width.saturating_sub(16),
+        room,
     );
-    let visible_rows =
-        (layout.card_y + layout.card_height).saturating_sub(layout.rows_y) / PICKER_ROW_HEIGHT;
-    for (index, entry) in picker
+    let first = layout.first_entry(picker.selected);
+    for (row, (index, entry)) in picker
         .entries
         .iter()
         .enumerate()
-        .take(visible_rows as usize)
+        .skip(first)
+        .take(layout.visible_rows())
+        .enumerate()
     {
-        let row_y = layout.rows_y + index as u32 * PICKER_ROW_HEIGHT;
+        let row_y = layout.rows_y + row as u32 * PICKER_ROW_HEIGHT;
         let selected = picker.selected == Some(index);
         if selected {
             fill(
@@ -603,7 +659,6 @@ pub fn render_file_picker(
             );
         }
         let color = if selected { ADDRESS_BG } else { PROMPT_TEXT };
-        let label = format!("{}  {} B", entry.name, entry.size);
         draw_text(
             frame,
             width,
@@ -611,12 +666,40 @@ pub fn render_file_picker(
             stride,
             layout.card_x + 8,
             row_y + 2,
-            &label,
+            &picker_label(entry, room),
             color,
-            layout.card_width.saturating_sub(16),
+            room,
         );
     }
     Ok(())
+}
+
+/// A file's name and size in at most `room` pixels. A name that is too long
+/// loses its middle, so its start and its extension both stay. The size is
+/// left out where it would take more than half of the row.
+fn picker_label(entry: &crate::file_picker::PickerEntry, room: u32) -> String {
+    let mut size = format!("  {} B", entry.size);
+    if text_pixel_width(&size) > room / 2 {
+        size.clear();
+    }
+    let room = room.saturating_sub(text_pixel_width(&size));
+    let name = entry.name.as_str();
+    if text_pixel_width(name) <= room {
+        return format!("{name}{size}");
+    }
+    let room = room.saturating_sub(text_pixel_width("..."));
+    let end = first_visible_byte(name, name.len(), name.len(), false, room / 2);
+    let mut left = room.saturating_sub(text_pixel_width(&name[end..]));
+    let start: String = name
+        .chars()
+        .take_while(|character| {
+            let cell = glyph_metrics(*character).2;
+            let fits = cell <= left;
+            left = left.saturating_sub(cell);
+            fits
+        })
+        .collect();
+    format!("{start}...{}{size}", &name[end..])
 }
 
 /// Copy a page frame of `width` x `page_height` RGBA pixels into `frame`
@@ -891,6 +974,43 @@ fn draw_text(
     }
 }
 
+/// Draw a page title, ending it in an ellipsis when it does not fit.
+#[allow(clippy::too_many_arguments)] // Same explicit frame bounds as `draw_text`.
+fn draw_title(
+    frame: &mut [u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    x: u32,
+    y: u32,
+    title: &str,
+    room: u32,
+) {
+    let ellipsis = glyph_metrics('…').1;
+    let mut cursor = 0;
+    // Where to cut, should a later character turn out not to fit.
+    let mut cut = (0, 0);
+    let mut end = title.len();
+    for (index, character) in title.char_indices() {
+        if cursor + ellipsis <= room {
+            cut = (index, cursor);
+        }
+        let (_, glyph_width, cell_width) = glyph_metrics(character);
+        if cursor + glyph_width > room {
+            end = cut.0;
+            break;
+        }
+        cursor += cell_width;
+    }
+    let shown = &title[..end];
+    draw_text(frame, width, height, stride, x, y, shown, ICON, room);
+    if end < title.len() {
+        let left = x + cut.1;
+        let room = room.saturating_sub(cut.1);
+        draw_text(frame, width, height, stride, left, y, "…", ICON, room);
+    }
+}
+
 fn glyph_metrics(character: char) -> ([u8; 7], u32, u32) {
     if let Some(bitmap) = japanese_glyph(character) {
         (bitmap, 7, 8)
@@ -1113,6 +1233,7 @@ fn ascii_glyph(character: char) -> [u8; 7] {
         '*' => [0x00, 0x04, 0x15, 0x0e, 0x15, 0x04, 0x00],
         '$' => [0x04, 0x0f, 0x14, 0x0e, 0x05, 0x1e, 0x04],
         ' ' => [0; 7],
+        '…' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15],
         _ => MISSING_GLYPH,
     }
 }
@@ -1191,6 +1312,11 @@ mod permission_prompt_tests;
 
 #[cfg(test)]
 mod address_row_tests;
+#[cfg(test)]
+mod file_picker_tests;
+
+#[cfg(test)]
+mod tab_status_tests;
 
 #[cfg(test)]
 mod tests {
