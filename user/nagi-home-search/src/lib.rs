@@ -19,7 +19,8 @@ pub use registry::{
     PackageRegistryAdapter, RegistryError, RegistrySnapshot,
 };
 pub use screen::{
-    OpenRefusal, SearchFrame, SearchKey, SearchKeyAction, SearchPhase, SearchRow, SearchScreen,
+    CategoryTab, OpenRefusal, SearchFrame, SearchKey, SearchKeyAction, SearchPhase, SearchRow,
+    SearchScreen,
 };
 pub use search::{
     CancellationToken, MatchReason, ProviderDescriptor, ProviderError, ProviderId,
