@@ -316,7 +316,7 @@ fn low_inspector_never_draws_a_label_without_its_value() {
         );
         assert_eq!(
             texts.contains(&"Location"),
-            texts.contains(&"reports - current"),
+            texts.iter().any(|value| value.ends_with("current")),
             "orphan Location pair at height {height}"
         );
     }
@@ -417,7 +417,7 @@ fn long_inspector_locations_keep_the_deepest_segments_visible() {
     let mut canvas = RecordingCanvas::default();
     draw_inspector(
         &mut canvas,
-        FilesCanvasRect::new(0, 0, 180, 300),
+        FilesCanvasRect::new(0, 0, 260, 300),
         &layout,
         Locale::EnUs,
     );
@@ -427,4 +427,49 @@ fn long_inspector_locations_keep_the_deepest_segments_visible() {
         DrawCommand::Text(_, value, _, _)
             if value == "… - reports - final-report.txt"
     )));
+}
+
+#[test]
+fn long_inspector_locations_fit_the_value_width_and_keep_their_terminal_text() {
+    for (locale, location, terminal) in [
+        (
+            Locale::EnUs,
+            "archive/2031/planning/reports/final-report.txt",
+            "t.txt",
+        ),
+        (
+            Locale::JaJp,
+            "資料/2031/計画/報告/四半期運営レビューと将来計画/最終報告書",
+            "報告書",
+        ),
+    ] {
+        for width in [240, 320] {
+            let mut state = FilesViewState::new(Location::root());
+            let mut entry = text_file(44, "final-report.txt");
+            entry.location = Location::parse(location).unwrap();
+            state.entries.push(entry);
+            state.select(ResourceId(44), false).unwrap();
+
+            let canvas = draw(&state, FilesCanvasRect::new(0, 0, width, 200), locale);
+            let (bounds, value) = canvas
+                .commands
+                .iter()
+                .find_map(|command| match command {
+                    DrawCommand::Text(bounds, value, TypeRole::Caption, ColorRole::TextPrimary)
+                        if value.starts_with('…') =>
+                    {
+                        Some((*bounds, value))
+                    }
+                    _ => None,
+                })
+                .expect("the abbreviated inspector location is drawn");
+
+            assert!(value.ends_with(terminal), "{value}");
+            assert!(
+                caption_width_without_renderer(value) <= bounds.width,
+                "{value} does not fit {} pixels",
+                bounds.width
+            );
+        }
+    }
 }

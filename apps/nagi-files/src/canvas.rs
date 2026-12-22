@@ -361,7 +361,10 @@ fn draw_inspector(
     }
     row_y += ROW_HEIGHT * 2;
 
-    let location = inspector_location(entry, locale);
+    let location = fit_caption_tail(
+        &inspector_location(entry, locale),
+        (bounds.width - 12).max(0),
+    );
     draw_inspector_pair(
         canvas,
         bounds,
