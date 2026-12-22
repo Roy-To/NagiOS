@@ -6,6 +6,7 @@ use crate::settings_store::{
     preferences::{PreferencesError, ReadPreferences},
     runtime::{PasswordResult, PreferencesPersistence},
 };
+use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum DrawCommand {
@@ -194,4 +195,66 @@ fn keyboard_and_pointer_focus_match_the_drawn_rows_and_keep_session_actions() {
         settings.handle_input(ProductSettingsInput::Cancel),
         ProductSettingsAction::Close
     );
+}
+
+struct ReloadRequiredStore {
+    writes: Rc<Cell<usize>>,
+}
+
+impl PreferencesPersistence for ReloadRequiredStore {
+    fn reload(&mut self) -> Result<ReadPreferences, PreferencesError> {
+        Err(PreferencesError::Conflict)
+    }
+
+    fn save(
+        &mut self,
+        _preferences: Preferences,
+    ) -> Result<nagi_persistence_contract::Revision, PreferencesError> {
+        self.writes.set(self.writes.get() + 1);
+        Err(PreferencesError::Unavailable)
+    }
+}
+
+#[test]
+fn direct_pointer_press_redraws_a_focus_change_while_reload_is_required() {
+    let writes = Rc::new(Cell::new(0));
+    let mut open = || {
+        Ok(ReloadRequiredStore {
+            writes: Rc::clone(&writes),
+        })
+    };
+    let mut mirror = |_locale| Ok(());
+    let mut change_password = |_current: &[u8], _next: &[u8]| PasswordResult::Unavailable;
+    let runtime = SettingsRuntime {
+        pre_login_locale: Locale::EnUs,
+        open: &mut open,
+        mirror_locale: &mut mirror,
+        change_password: &mut change_password,
+    };
+    let mut settings = ProductSettings::open(runtime);
+
+    assert_eq!(
+        settings.presentation().status,
+        SettingsStatus::ReloadRequired
+    );
+    assert_eq!(settings.presentation().focus(), 0);
+    let x = (ROW_LEFT + 4) as u16;
+    let y = (ROWS_TOP + ROW_STEP + 2) as u16;
+    assert_eq!(
+        settings.handle_pointer_button(x, y),
+        ProductSettingsAction::Redraw(settings.preferences())
+    );
+    assert_eq!(settings.presentation().focus(), 1);
+    assert_eq!(
+        settings.presentation().status,
+        SettingsStatus::ReloadRequired
+    );
+    assert_eq!(writes.get(), 0);
+
+    assert_eq!(
+        settings.handle_pointer_button(x, y),
+        ProductSettingsAction::Ignored
+    );
+    assert_eq!(settings.presentation().focus(), 1);
+    assert_eq!(writes.get(), 0);
 }
