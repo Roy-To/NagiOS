@@ -43,13 +43,32 @@ and typed action inspection.
 ## Search surface
 
 `screen.rs` owns the Search state and maps key presses to it: typing, Backspace,
-Up/Down, Enter and Escape. `surface.rs` draws that state with the shared colors
+Up/Down, Enter and Escape. When the results have more than one category, Tab
+moves the focus to a strip that counts them, and Left/Right, Home and End choose
+one; the status then names it. The host tells the screen the size it draws at
+with `set_surface`; without room for the strip, no key, hint or accessibility
+node refers to it. The choice filters the received results only: it
+does not ask a provider for more, and a coordinator's result limit applies
+before it. `surface.rs` draws that state with the shared colors
 and the shared app font at any surface size. Both run without a window, an
 input device or a provider. A host maps physical keys to `SearchKey`, runs the
 search a key press asks for, presents the image, and dispatches the typed action
 with its own permission checks. It must not pass Enter while the image reports
 that the selected row, or any letter of its title, is not on it. No product
 process does this yet.
+
+## Home app list surface
+
+`home_screen.rs` owns the Home app list and maps key presses to it: Up/Down,
+Home and End select, Enter starts the selected app, Escape closes. It lists what
+the registry returned. An app that the registry or the permissions do not allow
+to start stays in the list with the reason, and Enter then shows that reason
+instead of returning an action. After a failed load no earlier app stays, and
+Enter asks for a new snapshot. `surface.rs` draws it with the rows of the Search
+surface, and the same rule applies: a host must not pass Enter while the image
+reports that the selected row is not on it. App descriptions are written for the
+browser preview and are not drawn. The shared font has no U+30CA yet, so the
+Japanese name of Terminal shows one box. No product process does this yet.
 
 ## Verification and remaining runtime integration
 
