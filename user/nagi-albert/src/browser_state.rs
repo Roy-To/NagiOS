@@ -482,6 +482,7 @@ impl BrowserState {
         let web_page = is_history_url(&url);
         // An address too long to keep is shown as its site, so the front page
         // of that site is a new page even though its address is on the screen.
+        // Unless opening it just failed: then the report names that attempt.
         let new_page = web_page && tab.shows_unrecorded_page;
         if tab.pending.is_some()
             || ((!new_page || tab.failed_navigation.is_some())
