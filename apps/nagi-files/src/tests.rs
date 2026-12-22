@@ -4190,6 +4190,32 @@ fn search_finds_filename_and_location_metadata_without_reading_content() {
 }
 
 #[test]
+fn search_normalizes_full_width_and_collapsed_whitespace_in_stored_names() {
+    let mut provider = InMemoryProvider::new();
+    provider
+        .insert_file(&Location::parse("ＰＬＡＮ.txt").unwrap(), b"")
+        .unwrap();
+    provider
+        .insert_file(&Location::parse("Quarterly   Plan.txt").unwrap(), b"")
+        .unwrap();
+    let mut service = FilesService::new(provider, full_capabilities());
+
+    let full_width = FilesSearchProvider::default()
+        .search(&mut service, &Location::root(), "plan", 10)
+        .unwrap();
+    let collapsed = FilesSearchProvider::default()
+        .search(&mut service, &Location::root(), "quarterly plan", 10)
+        .unwrap();
+
+    assert!(full_width
+        .iter()
+        .any(|record| record.title == "ＰＬＡＮ.txt"));
+    assert!(collapsed
+        .iter()
+        .any(|record| record.title == "Quarterly   Plan.txt"));
+}
+
+#[test]
 fn search_matches_changed_tags_on_the_selected_refreshed_row_without_indexing_file_contents() {
     let mut service = memory_service();
     let source = service

@@ -134,9 +134,9 @@ impl SearchProvider for NotesSearchProvider {
     }
 
     fn search(&self, query: &str) -> Result<Vec<SearchHit>, SearchError> {
-        let terms = query
+        let terms = normalize_search_text(query)
             .split_whitespace()
-            .map(str::to_lowercase)
+            .map(str::to_owned)
             .collect::<Vec<_>>();
         if terms.is_empty() {
             return Ok(Vec::new());
@@ -203,8 +203,39 @@ impl SearchProvider for NotesSearchProvider {
 }
 
 fn contains_terms(text: &str, terms: &[String]) -> bool {
-    let text = text.to_lowercase();
+    let text = normalize_search_text(text);
     terms.iter().all(|term| text.contains(term))
+}
+
+/// Match the shared Search query canonical form without retaining normalized
+/// user text. Japanese and all other non-ASCII-width scripts remain intact.
+fn normalize_search_text(value: &str) -> String {
+    let mut normalized = String::with_capacity(value.len());
+    let mut prior_space = true;
+    for character in value.chars() {
+        let character = if character == '\u{3000}' {
+            ' '
+        } else if ('\u{ff01}'..='\u{ff5e}').contains(&character) {
+            char::from_u32(character as u32 - 0xfee0).unwrap_or(character)
+        } else {
+            character
+        };
+        if character.is_whitespace() {
+            if !prior_space {
+                normalized.push(' ');
+            }
+            prior_space = true;
+        } else {
+            for folded in character.to_lowercase() {
+                normalized.push(folded);
+            }
+            prior_space = false;
+        }
+    }
+    if normalized.ends_with(' ') {
+        normalized.pop();
+    }
+    normalized
 }
 
 fn bounded_snippet(text: &str, limit: usize) -> String {

@@ -453,6 +453,7 @@ impl CalendarProductRuntime {
                         confirm_delete = false;
                     }
                     let mut names_event = false;
+                    let mut shows_selection = false;
                     let frame = if let Some(current_editor) = editor.as_ref() {
                         crate::initial_screen::event_editor(
                             ready,
@@ -486,7 +487,7 @@ impl CalendarProductRuntime {
                         {
                             selected_event = rows.first().map(|event| event.id.clone());
                         }
-                        crate::initial_screen::agenda(
+                        let view = crate::initial_screen::agenda(
                             ready,
                             locale,
                             day,
@@ -494,7 +495,9 @@ impl CalendarProductRuntime {
                             &rows,
                             selected_event.as_ref(),
                             &policy,
-                        )
+                        );
+                        shows_selection = view.shows_selection;
+                        view.frame
                     };
                     let frame_changed = last_frame.as_ref().is_none_or(|previous| {
                         previous.width != frame.width
@@ -642,6 +645,7 @@ impl CalendarProductRuntime {
                         continue;
                     }
                     match code {
+                        28 | 96 if !shows_selection => {}
                         105 => day = day.add_days(-1).map_err(calendar_ui_error)?,
                         106 => day = day.add_days(1).map_err(calendar_ui_error)?,
                         103 | 108 | 28 | 96 => {
