@@ -240,16 +240,23 @@ pub fn safe_filename(suggested: &str) -> String {
 }
 
 /// Insert `suffix` before the extension and cut the text before it, so that
-/// the name has at most `max_bytes`. `None` when nothing of that text is left.
+/// the name has at most `max_bytes`. An extension that leaves no room for any
+/// of that text is cut like the rest of the name. `None` when nothing fits.
 fn shortened(name: &str, suffix: &str, max_bytes: usize) -> Option<String> {
-    let (stem, extension) = match name.rfind('.') {
-        Some(dot) if dot > 0 && name.len() - dot <= 8 => name.split_at(dot),
-        _ => (name, ""),
+    let fit = |stem: &str, extension: &str| {
+        let budget = max_bytes.checked_sub(suffix.len() + extension.len())?;
+        let stem = bounded_text(stem, budget);
+        let mut stem = stem.trim_end();
+        if extension.is_empty() {
+            stem = stem.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+        }
+        (!stem.is_empty()).then(|| format!("{stem}{suffix}{extension}"))
     };
-    let budget = max_bytes.checked_sub(suffix.len() + extension.len())?;
-    let stem = bounded_text(stem, budget);
-    let stem = stem.trim_end();
-    (!stem.is_empty()).then(|| format!("{stem}{suffix}{extension}"))
+    // Text with spaces after a dot is a sentence, not an extension.
+    name.rfind('.')
+        .filter(|&dot| dot > 0 && !name[dot..].contains(char::is_whitespace))
+        .and_then(|dot| fit(&name[..dot], &name[dot..]))
+        .or_else(|| fit(name, ""))
 }
 
 /// Direction controls can make `exe.txt` out of `txt.exe`; the others are
@@ -357,6 +364,46 @@ mod tests {
         }
         let no_extension = safe_filename(&"x".repeat(300));
         assert_eq!(no_extension, "x".repeat(MAX_DOWNLOAD_FILENAME_BYTES));
+    }
+
+    #[test]
+    fn a_long_extension_is_kept_when_the_name_is_cut_or_numbered() {
+        for extension in [".markdown", ".torrent", ".sqlite3-journal", ".日本語"] {
+            for stem in ["x".repeat(300), "日".repeat(100), "é".repeat(20)] {
+                let suggested = format!("{stem}{extension}");
+                assert!(safe_filename(&suggested).ends_with(extension));
+                for limit in [32, MAX_DOWNLOAD_FILENAME_BYTES] {
+                    let first = download_file_name(&suggested, limit, |_| false).unwrap();
+                    let second = download_file_name(&suggested, limit, |name| name == first);
+                    let second = second.unwrap();
+                    for (name, end) in [
+                        (&first, extension.to_owned()),
+                        (&second, format!(" (1){extension}")),
+                    ] {
+                        assert!(name.len() <= limit, "{limit} {name}");
+                        let kept = name.strip_suffix(&end).unwrap_or_else(|| panic!("{name}"));
+                        assert!(!kept.is_empty() && stem.starts_with(kept), "{name}");
+                    }
+                }
+            }
+        }
+        let numbered = download_file_name("readme.markdown", 32, |name| name == "readme.markdown");
+        assert_eq!(numbered.as_deref(), Some("readme (1).markdown"));
+    }
+
+    #[test]
+    fn text_after_a_dot_that_is_no_extension_is_cut_like_the_rest() {
+        let sentence = "Dr. Smith on growing tomatoes";
+        let numbered = download_file_name(sentence, 64, |name| name == sentence);
+        assert_eq!(numbered, Some(format!("{sentence} (1)")));
+        // No room for the text before the dot, the dot and all that follows.
+        let endless = format!("a.{}", "y".repeat(300));
+        let name = download_file_name(&endless, 32, |_| false);
+        assert_eq!(name.as_deref(), Some(&endless[..32]));
+        // A cut right after the dot does not leave the dot at the end.
+        let cut_at_dot = format!("{}.{}", "x".repeat(31), "日".repeat(20));
+        let name = download_file_name(&cut_at_dot, 32, |_| false);
+        assert_eq!(name, Some("x".repeat(31)));
     }
 
     #[test]
