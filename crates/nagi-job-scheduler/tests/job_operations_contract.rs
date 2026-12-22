@@ -2,8 +2,8 @@
 //!
 //! Every provider and authorization decision is a deterministic host fake.
 use nagi_job_scheduler::*;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 const ALLOW_RESUME: u8 = 0;
 const DENY_RESUME: u8 = 1;
@@ -496,12 +496,10 @@ fn resuming_after_deadline_cannot_start_provider() {
     assert_eq!(timed_out.state(), &JobState::TimedOut);
     assert_eq!(timed_out.finished_at(), Some(TimestampMillis(10)));
     assert_eq!(harness.provider.calls.load(Ordering::SeqCst), 0);
-    assert!(
-        harness
-            .job_events(&id)
-            .iter()
-            .all(|event| event.code() != JobEventCode::Started)
-    );
+    assert!(harness
+        .job_events(&id)
+        .iter()
+        .all(|event| event.code() != JobEventCode::Started));
 }
 
 #[test]
