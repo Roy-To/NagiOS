@@ -1202,13 +1202,13 @@ pub fn render_actor(
     output: &mut [u8],
 ) -> Result<usize, RenderError> {
     let text: &[u8] = match (locale, actor.kind) {
-        (UserLocale::EnUs, ActorKind::User) => b"You",
+        (UserLocale::EnUs, ActorKind::User) => b"User",
         (UserLocale::EnUs, ActorKind::Agent) => b"AI assistant",
         (UserLocale::EnUs, ActorKind::App) => b"Application",
         (UserLocale::EnUs, ActorKind::System) => b"Nagi",
         (UserLocale::EnUs, ActorKind::Automation) => b"Automation",
         (UserLocale::EnUs, ActorKind::RemoteDevice) => b"Remote device",
-        (UserLocale::JaJp, ActorKind::User) => "あなた".as_bytes(),
+        (UserLocale::JaJp, ActorKind::User) => "ユーザー".as_bytes(),
         (UserLocale::JaJp, ActorKind::Agent) => "AIアシスタント".as_bytes(),
         (UserLocale::JaJp, ActorKind::App) => "アプリケーション".as_bytes(),
         (UserLocale::JaJp, ActorKind::System) => "Nagi".as_bytes(),
