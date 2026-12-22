@@ -56,8 +56,14 @@ impl Tab {
     }
 
     pub fn can_go_forward(&self) -> bool {
-        self.history_cursor
-            .is_some_and(|cursor| cursor + 1 < self.history_ids.len())
+        self.forward_index().is_some()
+    }
+
+    /// Where Forward goes. A tab without a cursor shows a page older than every
+    /// page it still lists, so Forward starts at the first one.
+    pub(crate) fn forward_index(&self) -> Option<usize> {
+        let index = self.history_cursor.map_or(0, |cursor| cursor + 1);
+        (index < self.history_ids.len()).then_some(index)
     }
 
     pub fn is_loading(&self) -> bool {

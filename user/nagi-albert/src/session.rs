@@ -61,9 +61,12 @@ struct PersistedSession {
 }
 
 /// Saves tabs, history, and bookmarks as one batch. When the full history does
-/// not fit the storage, the oldest visits are left out so that the rest is
-/// still saved. The newest visit is always kept: its ID is what stops a
-/// restored browser from issuing an already published visit ID again (ADR 0067).
+/// not fit the storage, visits are left out so that the rest is still saved.
+///
+/// The newest visit is always kept: its ID is what stops a restored browser
+/// from issuing an already published visit ID again (ADR 0067). The visit each
+/// tab is showing comes next, active tab first, so that Back and Forward still
+/// work from it. The remaining space goes to the most recent visits.
 pub fn save(browser: &BrowserState, storage: &mut impl BrowserStorage) -> Result<(), StorageError> {
     let writes = largest_fitting_batch(browser, storage)?;
     storage.write_batch(&writes)
@@ -75,8 +78,7 @@ fn largest_fitting_batch(
 ) -> Result<[StorageWrite; 3], StorageError> {
     let history = browser.history();
     let bookmarks = encode_bookmarks(browser.bookmarks()).map_err(|_| StorageError::Capacity)?;
-    let batch = |kept: usize| {
-        let entries = &history[history.len() - kept..];
+    let batch = |entries: &[HistoryEntry]| {
         let writes = [
             StorageWrite {
                 record: StorageRecord::Session,
@@ -93,18 +95,47 @@ fn largest_fitting_batch(
         ];
         storage.fits(&writes).then_some(writes)
     };
-
-    if let Some(writes) = batch(history.len()) {
+    if let Some(writes) = batch(history) {
         return Ok(writes);
     }
-    if history.len() <= 1 {
-        return Err(StorageError::Capacity);
+
+    let newest = history.last().ok_or(StorageError::Capacity)?;
+    // Keeps the stored order: `recent` newest visits plus the `pinned` ones.
+    let select = |pinned: &HashSet<HistoryEntryId>, recent: usize| {
+        let first_recent = history.len() - recent;
+        history
+            .iter()
+            .enumerate()
+            .filter(|(index, entry)| *index >= first_recent || pinned.contains(&entry.id))
+            .map(|(_, entry)| entry.clone())
+            .collect::<Vec<_>>()
+    };
+    let mut pinned = HashSet::from([newest.id]);
+    let mut largest = batch(&select(&pinned, 1)).ok_or(StorageError::Capacity)?;
+    let is_active = |tab: &&Tab| Some(tab.id) == browser.active_tab_id;
+    let active_first = browser
+        .tabs
+        .iter()
+        .filter(is_active)
+        .chain(browser.tabs.iter().filter(|tab| !is_active(tab)));
+    for tab in active_first {
+        let Some(shown) = tab.history_cursor.and_then(|at| tab.history_ids.get(at)) else {
+            continue;
+        };
+        if pinned.insert(*shown) {
+            match batch(&select(&pinned, 1)) {
+                Some(writes) => largest = writes,
+                None => {
+                    pinned.remove(shown);
+                }
+            }
+        }
     }
-    let mut largest = batch(1).ok_or(StorageError::Capacity)?;
+
     let (mut fitting, mut too_large) = (1, history.len());
     while too_large - fitting > 1 {
         let middle = fitting + (too_large - fitting) / 2;
-        match batch(middle) {
+        match batch(&select(&pinned, middle)) {
             Some(writes) => {
                 largest = writes;
                 fitting = middle;
@@ -238,7 +269,8 @@ pub fn restore_bytes(
 }
 
 /// Keeps a tab's references to available visits. The cursor stays on its visit,
-/// or moves to the nearest earlier one that is still available.
+/// or moves to the nearest earlier one that is still available. Without one it
+/// is `None`: every page left is a Forward page.
 fn available_references(
     ids: &[HistoryEntryId],
     cursor: Option<usize>,

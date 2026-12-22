@@ -183,9 +183,12 @@ mod tests {
         assert!(restored.warnings.is_empty(), "{:?}", restored.warnings);
         let kept = restored.browser.history().len();
         assert!(kept > 100, "{kept}");
+        // The page the background tab shows, then the newest visits without gaps.
+        let history = browser.history();
+        assert_eq!(restored.browser.history()[0], history[0]);
         assert_eq!(
-            restored.browser.history(),
-            &browser.history()[browser.history().len() - kept..]
+            restored.browser.history()[1..],
+            history[history.len() - (kept - 1)..]
         );
         assert_eq!(
             restored.browser.bookmarks().entries(),
@@ -204,6 +207,133 @@ mod tests {
             restored.browser.go_back(active).unwrap().url,
             "https://site.example/598"
         );
+    }
+
+    fn go_back(browser: &mut BrowserState, tab: TabId, steps: usize) {
+        for _ in 0..steps {
+            let request = browser.go_back(tab).unwrap();
+            browser
+                .complete_navigation(tab, request.id, "ページ", 9_000)
+                .unwrap();
+        }
+    }
+
+    /// The guest storage with a smaller limit, in record bytes.
+    struct SmallStorage(usize);
+
+    impl BrowserStorage for SmallStorage {
+        fn read_record(&mut self, record: StorageRecord) -> Result<Option<Vec<u8>>, StorageError> {
+            GuestBrowserStorage.read_record(record)
+        }
+
+        fn fits(&self, writes: &[StorageWrite]) -> bool {
+            writes.iter().map(|write| write.bytes.len()).sum::<usize>() <= self.0
+        }
+
+        fn write_batch(&mut self, writes: &[StorageWrite]) -> Result<(), StorageError> {
+            GuestBrowserStorage.write_batch(writes)
+        }
+    }
+
+    /// Completes the reload that restoring a tab starts, as the engine does.
+    fn finish_restore(restored: &mut crate::session::RestoredBrowser) {
+        for request in std::mem::take(&mut restored.navigation_requests) {
+            restored
+                .browser
+                .complete_navigation(request.tab_id, request.id, "ページ", 9_500)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn old_current_pages_keep_their_forward_pages_after_a_trimmed_restart() {
+        test_service::clear();
+        let mut browser = long_session();
+        let background = browser.tabs()[0].id();
+        let active = browser.active_tab_id().unwrap();
+        go_back(&mut browser, active, 199);
+        assert_eq!(
+            browser.tab(active).unwrap().navigation().current_url(),
+            Some("https://site.example/400")
+        );
+        // Newer visits elsewhere push the current page out of the newest ones.
+        for index in 0..400 {
+            let url = format!("https://other.example/{index}");
+            visit(&mut browser, background, &url, "ページ", 700 + index);
+        }
+        go_back(&mut browser, background, 199);
+        let newest = browser.history().last().unwrap().id;
+        save(&browser, &mut GuestBrowserStorage).unwrap();
+
+        let mut restored = restore(&mut GuestBrowserStorage);
+        assert!(restored.warnings.is_empty(), "{:?}", restored.warnings);
+        finish_restore(&mut restored);
+        let restored = &mut restored.browser;
+        assert_eq!(restored.history().last().unwrap().id, newest);
+        assert!(restored
+            .history()
+            .windows(2)
+            .all(|pair| pair[0].id < pair[1].id));
+        assert!(restored
+            .history()
+            .iter()
+            .any(|entry| entry.url == "https://site.example/400"));
+        assert_eq!(
+            restored.tab(active).unwrap().navigation().current_url(),
+            Some("https://site.example/400")
+        );
+
+        let first_left = restored
+            .history()
+            .iter()
+            .find(|entry| {
+                entry
+                    .url
+                    .strip_prefix("https://other.example/")
+                    .is_some_and(|index| index.parse::<u32>().unwrap() > 200)
+            })
+            .unwrap()
+            .url
+            .clone();
+        assert_eq!(
+            restored.tab(background).unwrap().navigation().current_url(),
+            Some("https://other.example/200")
+        );
+        assert_eq!(restored.go_forward(background).unwrap().url, first_left);
+    }
+
+    #[test]
+    fn forward_starts_at_the_first_page_left_when_the_current_page_cannot_be_kept() {
+        test_service::clear();
+        let mut browser = BrowserState::new();
+        let tab = browser.active_tab_id().unwrap();
+        // The tab stores this address once; its history entry would not fit too.
+        let mut storage = SmallStorage(2_400);
+        let long = format!("https://long.example/{}", "x".repeat(1_500));
+        visit(&mut browser, tab, &long, "Long", 1);
+        visit(&mut browser, tab, "https://two.example/", "Two", 2);
+        visit(&mut browser, tab, "https://three.example/", "Three", 3);
+        go_back(&mut browser, tab, 2);
+        save(&browser, &mut storage).unwrap();
+
+        let mut restored = restore(&mut storage);
+        finish_restore(&mut restored);
+        let restored = &mut restored.browser;
+        assert_eq!(restored.history().len(), 2);
+        assert_eq!(
+            restored.tab(tab).unwrap().navigation().current_url(),
+            Some(long.as_str())
+        );
+        assert!(!restored.can_go_back(tab));
+        assert!(restored.can_go_forward(tab));
+        for url in ["https://two.example/", "https://three.example/"] {
+            let request = restored.go_forward(tab).unwrap();
+            assert_eq!(request.url, url);
+            restored
+                .complete_navigation(tab, request.id, "Next", 9_600)
+                .unwrap();
+        }
+        assert!(!restored.can_go_forward(tab));
     }
 
     #[test]

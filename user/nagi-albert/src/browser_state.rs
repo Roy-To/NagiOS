@@ -240,11 +240,9 @@ impl BrowserState {
 
     pub fn go_forward(&mut self, tab_id: TabId) -> Result<NavigationRequest, BrowserStateError> {
         let tab = self.tab(tab_id).ok_or(BrowserStateError::TabNotFound)?;
-        let cursor = tab
-            .history_cursor
-            .filter(|cursor| cursor + 1 < tab.history_ids.len())
+        let target = tab
+            .forward_index()
             .ok_or(BrowserStateError::HistoryUnavailable)?;
-        let target = cursor + 1;
         let entry_id = tab.history_ids[target];
         let url = self
             .history_entries
@@ -363,6 +361,8 @@ impl BrowserState {
                         entry.title = bounded_text(title, MAX_HISTORY_TITLE_BYTES);
                     }
                 } else {
+                    // The position is unknown, so nothing is Back or Forward.
+                    tab.history_ids.clear();
                     tab.history_cursor = None;
                 }
             }
@@ -397,6 +397,8 @@ impl BrowserState {
                                     entry.title = bounded_text(title, MAX_HISTORY_TITLE_BYTES);
                                 }
                             } else {
+                                // The position is unknown, so nothing is Back or Forward.
+                                tab.history_ids.clear();
                                 tab.history_cursor = None;
                             }
                         }
