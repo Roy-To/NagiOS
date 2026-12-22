@@ -222,6 +222,36 @@ fn a_pending_delete_marks_text_that_does_not_fit_and_keeps_the_other_fields() {
 }
 
 #[test]
+fn a_pending_delete_never_shows_a_field_name_without_its_text() {
+    let role = ColorRole::TextSecondary;
+    for locale in LOCALES {
+        for title in ["Title", &words("Title", 40)] {
+            let event = event(title, "Room", "Note10 Note11");
+            for width in [100, 128, 160, 200, 320] {
+                for height in (40..=200).step_by(8) {
+                    let frame = draw((width, height), locale, &event, true);
+                    let shows = |value: &str| find(&frame, value, role).is_some();
+                    for (label, start) in [
+                        ("calendar.field.location", "Room"),
+                        ("calendar.field.description", "Note10"),
+                    ] {
+                        let label = format!("{}:", text(locale, label));
+                        // The text may be cut after its first character.
+                        let labeled = format!("{label} {}", &start[..1]);
+                        assert!(
+                            !shows(&label) || shows(&labeled) || shows(start),
+                            "{label} {locale:?} {width}x{height}"
+                        );
+                    }
+                }
+            }
+            let frame = draw((128, 120), locale, &event, true);
+            assert!(find(&frame, "Note10", role).is_some(), "{locale:?} {title}");
+        }
+    }
+}
+
+#[test]
 fn keys_wrap_on_a_narrow_surface() {
     let event = event("Plan", "Room", "");
     for locale in LOCALES {
