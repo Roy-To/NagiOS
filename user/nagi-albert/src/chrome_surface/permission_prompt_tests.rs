@@ -128,27 +128,35 @@ fn the_prompt_refuses_a_site_name_it_cannot_show_in_full() {
 }
 
 #[test]
-fn wrapped_text_stays_between_the_title_and_the_buttons() {
-    for (width, height) in [(208, 128), (240, 160), (320, 200), (640, 480)] {
+fn site_names_that_fit_are_drawn_clear_of_the_buttons_and_longer_ones_refused() {
+    // Rows a site name may take next to "Camera" and "Push notifications".
+    for (width, height, site_rows) in [
+        (208, 128, [3, 2]),
+        (240, 160, [5, 5]),
+        (320, 200, [5, 5]),
+        (640, 480, [5, 5]),
+    ] {
         let layout = PromptLayout::new(width, height).unwrap();
         let (card_x, card_y, card_width, _) = layout.card;
-        // Site names of every row count, on both sides of each row's end.
+        let right = card_x + card_width;
         let row = ((card_width - 70) / glyph_metrics('m').2) as usize;
-        for length in (1..=6).flat_map(|rows| [rows * row, rows * row + 1]) {
-            let origin = "m".repeat(length);
-            for feature in ["Camera", "Push notifications"] {
-                let Ok(frame) = draw(width, height, &origin, feature, Locale::EnUs) else {
-                    continue;
-                };
+        for (feature, most) in ["Camera", "Push notifications"].into_iter().zip(site_rows) {
+            let too_long = "m".repeat(most * row + 1);
+            assert_eq!(
+                draw(width, height, &too_long, feature, Locale::EnUs),
+                Err(ChromeRenderError::TextTooWide)
+            );
+            for rows in 1..=most {
+                let origin = "m".repeat(rows * row);
+                let frame = draw(width, height, &origin, feature, Locale::EnUs).unwrap();
+                assert_eq!(rows_showing(&frame, width, height, &origin).len(), rows);
                 let ink = |x: u32, y: u32| {
                     let at = ((y * width + x) * 4) as usize;
                     frame[at..at + 3] == PROMPT_TEXT
                 };
-                let right = card_x + card_width;
-                assert!((layout.buttons_y - 3..layout.buttons_y - 2)
-                    .all(|y| (card_x..right).all(|x| !ink(x, y))));
-                assert!((card_y + 1..layout.buttons_y - 2)
-                    .all(|y| (right - 8..right).all(|x| !ink(x, y))));
+                let above_ring = layout.buttons_y - 3;
+                assert!((card_x..right).all(|x| !ink(x, above_ring)));
+                assert!((card_y + 1..=above_ring).all(|y| (right - 8..right).all(|x| !ink(x, y))));
             }
         }
     }

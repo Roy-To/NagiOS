@@ -33,6 +33,7 @@ pub(crate) const PROMPT_ACTIONS: [PermissionPromptAction; 3] = [
 ];
 
 const TAB_KEY: u16 = 15;
+const RIGHT_SHIFT_KEY: u16 = 54;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PromptKeyOutcome {
@@ -47,7 +48,8 @@ pub enum PromptKeyOutcome {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PermissionPromptFocus {
     slot: usize,
-    shift: bool,
+    /// Left and right Shift; releasing one leaves the other held.
+    shift: [bool; 2],
 }
 
 impl PermissionPromptFocus {
@@ -58,7 +60,7 @@ impl PermissionPromptFocus {
     /// Handle one evdev key event.
     pub fn handle_key(&mut self, code: u16, pressed: bool) -> PromptKeyOutcome {
         if is_shift_key(code) {
-            self.shift = pressed;
+            self.shift[usize::from(code == RIGHT_SHIFT_KEY)] = pressed;
             return PromptKeyOutcome::Ignored;
         }
         if !pressed {
@@ -69,7 +71,7 @@ impl PermissionPromptFocus {
         } else if is_enter_key(code) {
             PromptKeyOutcome::Chosen(self.focused())
         } else if code == TAB_KEY {
-            let step = if self.shift {
+            let step = if self.shift.contains(&true) {
                 PROMPT_ACTIONS.len() - 1
             } else {
                 1
@@ -333,6 +335,21 @@ mod tests {
         assert_eq!(focus.handle_key(28, true), PromptKeyOutcome::Chosen(Allow));
         focus.handle_key(15, true);
         assert_eq!(focus.focused(), Cancel);
+    }
+
+    #[test]
+    fn releasing_one_shift_key_leaves_the_other_one_held() {
+        for (first, second) in [(42, 54), (54, 42)] {
+            let mut focus = PermissionPromptFocus::default();
+            focus.handle_key(first, true);
+            focus.handle_key(second, true);
+            focus.handle_key(first, false);
+            focus.handle_key(15, true);
+            assert_eq!(focus.focused(), PermissionPromptAction::Allow);
+            focus.handle_key(second, false);
+            focus.handle_key(15, true);
+            assert_eq!(focus.focused(), PermissionPromptAction::Cancel);
+        }
     }
 
     #[test]

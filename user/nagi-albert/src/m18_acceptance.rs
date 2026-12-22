@@ -2366,20 +2366,26 @@ mod guest {
         );
         let deadline = libnagi::time_ticks().saturating_add(PAGE_TIMEOUT_TICKS);
         let mut prompt_shown = false;
+        let mut visible_request: Option<PermissionRequestId> = None;
         let mut prompt_focus = PermissionPromptFocus::default();
         loop {
             servo.spin_event_loop();
             pump_frame(runtime);
-            if let Some((_, origin, kind, _)) = runtime.delegate.pending_permission_info() {
-                let focus_moved = prompt_shown
-                    && route_permission_prompt_input(
+            if let Some((id, origin, kind, _)) = runtime.delegate.pending_permission_info() {
+                let new_request = visible_request != Some(id);
+                let focus_moved = if new_request {
+                    prompt_focus = PermissionPromptFocus::default();
+                    false
+                } else {
+                    route_permission_prompt_input(
                         input_capability,
                         input_bridge,
                         &runtime.delegate,
                         &mut prompt_focus,
-                    );
-                if !prompt_shown || focus_moved {
-                    if !present_browser_surface(
+                    )
+                };
+                if (new_request || focus_moved)
+                    && !present_browser_surface(
                         context,
                         &runtime.webview,
                         surface,
@@ -2391,9 +2397,16 @@ mod guest {
                             prompt_focus,
                         )),
                         None,
-                    ) {
-                        fail(b"permission prompt presentation failed");
+                    )
+                {
+                    fail(b"permission prompt presentation failed");
+                }
+                if new_request {
+                    // Input from before this prompt appeared cannot answer it.
+                    if !drain_permission_input(input_capability, input_bridge) {
+                        fail(b"permission prompt input unavailable");
                     }
+                    visible_request = Some(id);
                 }
                 if !prompt_shown {
                     prompt_shown = true;
