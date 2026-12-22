@@ -1,5 +1,7 @@
 //! Deterministic browser orchestration independent of Servo and remote transport.
 
+use url::{Position, Url};
+
 use crate::address_bar::{normalize_address, AddressBar, AddressError};
 use crate::bookmarks::{BookmarkError, BookmarkId, BookmarkStore};
 use crate::history::{
@@ -35,6 +37,28 @@ pub struct StopRequest {
 fn is_history_url(url: &str) -> bool {
     let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
     lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+/// The address of a page the engine opened, without user name and password.
+///
+/// Typed addresses with them are refused, but a link or redirect can open
+/// one, and the page on the screen must be named by its own site.
+fn opened_address(url: &str) -> String {
+    let mut address = url.to_owned();
+    if is_history_url(url) {
+        if let Ok(mut parsed) = Url::parse(url) {
+            if parsed.set_username("").is_ok() && parsed.set_password(None).is_ok() {
+                address = parsed.into();
+            }
+        }
+    }
+    address
+}
+
+/// The site of a web page whose whole address cannot be kept.
+fn site_address(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    normalize_address(&parsed[..Position::BeforePath]).ok()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -297,7 +321,8 @@ impl BrowserState {
         navigation_id: NavigationId,
         url: &str,
     ) -> Result<NavigationEventResult, BrowserStateError> {
-        let normalized = normalize_address(url).map_err(BrowserStateError::Address)?;
+        let normalized =
+            normalize_address(&opened_address(url)).map_err(BrowserStateError::Address)?;
         let tab = self
             .tabs
             .iter_mut()
@@ -436,6 +461,9 @@ impl BrowserState {
     /// HTTP(S) destinations become history entries like any other visit.
     /// Other schemes (for example `data:`) update the tab's displayed URL and
     /// title only, so they are neither persisted nor offered for traversal.
+    /// The same holds for an HTTP(S) address over the size limit, which is
+    /// shown as its site: keeping the previous page's address would present
+    /// one site's page as another's.
     pub fn content_navigated(
         &mut self,
         tab_id: TabId,
@@ -443,18 +471,18 @@ impl BrowserState {
         title: &str,
         visited_at: u64,
     ) -> Result<NavigationEventResult, BrowserStateError> {
+        let url = opened_address(url);
         let tab = self
             .tabs
             .iter_mut()
             .find(|tab| tab.id == tab_id)
             .ok_or(BrowserStateError::TabNotFound)?;
-        if tab.pending.is_some() || tab.navigation.current_url() == Some(url) {
+        if tab.pending.is_some() || tab.navigation.current_url() == Some(url.as_str()) {
             return Ok(NavigationEventResult::IgnoredStale);
         }
-        if is_history_url(url) {
-            let Ok(normalized) = normalize_address(url) else {
-                return Ok(NavigationEventResult::IgnoredStale);
-            };
+        let web_page = is_history_url(&url);
+        let recorded = web_page.then(|| normalize_address(&url).ok()).flatten();
+        if let Some(normalized) = recorded {
             // Keep an address the user is editing.
             let editing = self
                 .address_bar
@@ -472,7 +500,8 @@ impl BrowserState {
             }
             return result;
         }
-        let shown = bounded_text(url, crate::ime::MAX_TEXT_BYTES);
+        let site = web_page.then(|| site_address(&url)).flatten();
+        let shown = site.unwrap_or_else(|| bounded_text(&url, crate::ime::MAX_TEXT_BYTES));
         tab.navigation.begin(shown);
         tab.navigation
             .complete(bounded_text(title, MAX_HISTORY_TITLE_BYTES));
@@ -1212,6 +1241,84 @@ mod tests {
             NavigationEventResult::IgnoredStale
         );
         assert_eq!(browser.history().len(), 2);
+    }
+
+    /// A tab showing a completed visit to `https://bank.example/`.
+    fn browser_on_a_known_site() -> (BrowserState, TabId) {
+        let mut browser = BrowserState::new();
+        let tab = browser.active_tab_id().unwrap();
+        let visit = browser.navigate(tab, "https://bank.example/").unwrap();
+        complete(&mut browser, visit, "Bank", 1);
+        (browser, tab)
+    }
+
+    #[test]
+    fn a_link_with_sign_in_details_shows_and_records_the_site_it_opened() {
+        let (mut browser, tab) = browser_on_a_known_site();
+        let link = "https://bank.example:secret@other.example/login";
+        assert_eq!(
+            browser.content_navigated(tab, link, "Sign in", 2).unwrap(),
+            NavigationEventResult::Applied
+        );
+        assert_eq!(browser.address_bar().text(), "https://other.example/login");
+        let shown = browser.active_tab().unwrap().navigation();
+        assert_eq!(shown.current_url(), Some("https://other.example/login"));
+        assert_eq!(shown.title(), "Sign in");
+        assert_eq!(
+            browser.history().last().unwrap().url,
+            "https://other.example/login"
+        );
+        // The engine reports the same page again with the details in place.
+        assert_eq!(
+            browser.content_navigated(tab, link, "Sign in", 3).unwrap(),
+            NavigationEventResult::IgnoredStale
+        );
+        assert_eq!(browser.history().len(), 2);
+    }
+
+    #[test]
+    fn a_link_too_long_to_keep_shows_its_site_instead_of_the_previous_one() {
+        let (mut browser, tab) = browser_on_a_known_site();
+        let long = "a".repeat(crate::ime::MAX_TEXT_BYTES);
+        for site in ["https://other.example/", "http://third.example:8080/"] {
+            assert_eq!(
+                browser
+                    .content_navigated(tab, &format!("{site}{long}"), "Long", 2)
+                    .unwrap(),
+                NavigationEventResult::Applied
+            );
+            assert_eq!(browser.address_bar().text(), site);
+            assert_eq!(browser.active_tab().unwrap().navigation().title(), "Long");
+        }
+        assert_eq!(browser.history().len(), 1, "only whole addresses are kept");
+
+        // Not even the site fits.
+        browser
+            .content_navigated(tab, &format!("https://{long}.example/"), "Host", 3)
+            .unwrap();
+        let shown = browser.address_bar().text();
+        assert!(shown.starts_with("https://aaa"), "{shown}");
+        assert_eq!(browser.history().len(), 1);
+    }
+
+    #[test]
+    fn a_redirect_with_sign_in_details_is_followed_without_them() {
+        let mut browser = BrowserState::new();
+        let tab = browser.active_tab_id().unwrap();
+        let visit = browser.navigate(tab, "https://one.example/").unwrap();
+        assert_eq!(
+            browser
+                .redirect(tab, visit.id, "https://user:secret@two.example/")
+                .unwrap(),
+            NavigationEventResult::Applied
+        );
+        complete(&mut browser, visit, "Two", 1);
+        assert_eq!(browser.address_bar().text(), "https://two.example/");
+        assert_eq!(browser.history()[0].url, "https://two.example/");
+        // Typing such an address is still refused.
+        assert!(browser
+            .navigate(tab, "https://user:secret@two.example/")
+            .is_err());
     }
 
     #[test]
