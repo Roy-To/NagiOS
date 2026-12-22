@@ -2,7 +2,7 @@
 //! Product startup may omit the provider until C3's inherited owner-channel
 //! adapter is integrated; that state remains visibly unavailable and fail-closed.
 
-use std::{io, os::unix::net::UnixStream, sync::Arc};
+use std::{io, ops::Range, os::unix::net::UnixStream, sync::Arc};
 
 #[cfg(not(target_os = "linux"))]
 use self::product_key_alphanumeric as key_alphanumeric;
@@ -12,7 +12,10 @@ use libnagi::{keyboard::key_alphanumeric, login::INPUT_KEY_BACKSPACE};
 const INPUT_KEY_BACKSPACE: u16 = 14;
 use nagi_abi::{INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB, INPUT_KEY_UP};
 use nagi_desktop_surface_contract::{SurfaceInputEvent, SurfaceInputKind, MAX_FRAME_BYTES};
-use nagi_ui::{color, ColorRole, ThemeMode, TypeRole};
+use nagi_ui::{
+    color, role_for_component, AccessibleField, AccessibleNode, AccessibleState, ColorRole,
+    ComponentKind, KeyboardOperation, MessageKey, ThemeMode, TypeRole,
+};
 
 use crate::{
     surface::{NotesRgbaFrame, NotesSurfaceAdapter, NotesSurfaceError},
@@ -25,6 +28,8 @@ const DEFAULT_HEIGHT: u16 = 480;
 const MAX_TITLE_INPUT_BYTES: usize = 128;
 const MAX_BODY_INPUT_BYTES: usize = 4096;
 const LIGHT_THEME: ThemeMode = ThemeMode::Light;
+const LINE_HEIGHT: i32 = 14;
+const GLYPH_HEIGHT: i32 = 9;
 
 /// Runs the product-only Notes surface over the C3-inherited Desktop channel.
 /// Without a canonical provider this stays visibly unavailable and never
@@ -514,6 +519,51 @@ impl NotesProductView {
         Some(())
     }
 
+    /// The title and body fields, in screen order. The renderer draws the focus
+    /// frame and caret from this state, so it cannot disagree with the metadata.
+    fn fields(&self) -> [AccessibleField; 2] {
+        let note = self.selected_document.as_ref().filter(|_| {
+            self.store.is_some()
+                && matches!(
+                    self.storage_state,
+                    ProductStorageState::Ready | ProductStorageState::NewDraft
+                )
+        });
+        let has_body = note.is_some_and(|note| {
+            note.blocks
+                .iter()
+                .any(|block| matches!(block.kind, BlockKind::Paragraph(_)))
+        });
+        [
+            self.field(
+                "product.title_field",
+                note.is_some(),
+                self.title_draft.is_some(),
+            ),
+            self.field("product.body_field", has_body, self.body_draft.is_some()),
+        ]
+    }
+
+    fn field(&self, name: &'static str, enabled: bool, focused: bool) -> AccessibleField {
+        let invalid = focused && self.save_rejected;
+        AccessibleField {
+            control: AccessibleNode {
+                role: role_for_component(ComponentKind::TextField),
+                name: MessageKey::new(name),
+                description: None,
+                state: AccessibleState {
+                    disabled: !enabled,
+                    focused,
+                    invalid,
+                    ..AccessibleState::new()
+                },
+                focusable: enabled,
+                keyboard: KeyboardOperation::EditText,
+            },
+            error_message: invalid.then_some(MessageKey::new("product.save_rejected")),
+        }
+    }
+
     fn render_and_present(
         &self,
         canvas: &mut NotesProductCanvas,
@@ -660,14 +710,28 @@ impl NotesProductCanvas {
             } else {
                 (card_y + card_height - 50).max(first_y + 42)
             };
+            let text_width = (card_width - 32).max(0);
+            let [title_field, body_field] = view.fields();
             if let Some(note) = view.selected_document.as_ref() {
-                self.draw_text(
-                    line_x,
-                    first_y + if compact_saved_note { 20 } else { 42 },
-                    view.title_draft.as_deref().unwrap_or(&note.title),
-                    1,
-                    rgba(color(LIGHT_THEME, ColorRole::TextPrimary)),
-                );
+                let title_y = first_y + if compact_saved_note { 20 } else { 42 };
+                let title = view.title_draft.as_deref().unwrap_or(&note.title);
+                let text_color = rgba(color(LIGHT_THEME, ColorRole::TextPrimary));
+                if title_field.control.state.focused {
+                    let shown = visible_end(title, text_width);
+                    self.draw_text(line_x, title_y, shown, 1, text_color);
+                    self.draw_caret(line_x + text_advance(shown), title_y);
+                    self.draw_focus_frame(line_x, title_y, text_width, GLYPH_HEIGHT);
+                } else {
+                    let (shown, ellipsis) = fit_line(title, text_width);
+                    self.draw_text(line_x, title_y, shown, 1, text_color);
+                    self.draw_text(
+                        line_x + text_advance(shown),
+                        title_y,
+                        ellipsis,
+                        1,
+                        text_color,
+                    );
+                }
                 let position = if view.new_note_draft {
                     view.localizer.text("product.new_note_position").to_owned()
                 } else {
@@ -687,20 +751,41 @@ impl NotesProductCanvas {
                     rgba(color(LIGHT_THEME, ColorRole::TextSecondary)),
                 );
                 let body_y = first_y + if compact_saved_note { 52 } else { 84 };
-                let body_max_height = if compact_saved_note {
-                    (footer_y - 18 - body_y).max(0)
+                let body_bottom = if view.save_rejected {
+                    // Leave room for the error line and the focus frame.
+                    footer_y - 26
+                } else if compact_saved_note {
+                    footer_y - 18
                 } else {
-                    (card_y + card_height - 58 - body_y).max(0)
+                    card_y + card_height - 58
                 };
-                let body_lines = (body_max_height / 14) as usize;
-                self.draw_wrapped_text(
-                    line_x,
-                    body_y,
-                    &displayed_body(note, view.body_draft.as_ref()),
-                    (card_width - 32).max(0),
-                    body_lines,
-                    rgba(color(LIGHT_THEME, ColorRole::TextPrimary)),
-                );
+                let visible_lines = ((body_bottom - body_y).max(0) / LINE_HEIGHT) as usize;
+                let (body, caret) = displayed_body(note, view.body_draft.as_ref());
+                let lines = wrap_lines(&body, text_width);
+                let caret_line = caret.and_then(|caret| {
+                    lines
+                        .iter()
+                        .position(|line| line.start <= caret && caret <= line.end)
+                });
+                // Scroll just far enough to keep the caret visible.
+                let first_line =
+                    caret_line.map_or(0, |line| (line + 1).saturating_sub(visible_lines));
+                for (row, line) in lines
+                    .iter()
+                    .skip(first_line)
+                    .take(visible_lines)
+                    .enumerate()
+                {
+                    let y = body_y + row as i32 * LINE_HEIGHT;
+                    self.draw_text(line_x, y, &body[line.clone()], 1, text_color);
+                    if let Some(caret) = caret.filter(|_| caret_line == Some(first_line + row)) {
+                        self.draw_caret(line_x + text_advance(&body[line.start..caret]), y);
+                    }
+                }
+                if body_field.control.state.focused && visible_lines > 0 {
+                    let height = visible_lines as i32 * LINE_HEIGHT - (LINE_HEIGHT - GLYPH_HEIGHT);
+                    self.draw_focus_frame(line_x, body_y, text_width, height);
+                }
             }
             if view.save_rejected {
                 self.draw_text(
@@ -752,11 +837,13 @@ impl NotesProductCanvas {
                 self.draw_text(
                     line_x,
                     footer_y + 32,
-                    view.localizer.text(if view.title_draft.is_some() {
-                        "product.cancel_hint"
-                    } else {
-                        "product.close_hint"
-                    }),
+                    view.localizer.text(
+                        if view.title_draft.is_some() || view.body_draft.is_some() {
+                            "product.cancel_hint"
+                        } else {
+                            "product.close_hint"
+                        },
+                    ),
                     1,
                     rgba(color(LIGHT_THEME, ColorRole::TextSecondary)),
                 );
@@ -810,35 +897,34 @@ impl NotesProductCanvas {
         max_lines: usize,
         color: [u8; 4],
     ) {
-        if max_width <= 0 || max_lines == 0 {
+        if max_width <= 0 {
             return;
         }
-        let right = x.saturating_add(max_width);
-        let mut cursor_x = x;
-        let mut cursor_y = y;
-        let mut line = 0;
-        for character in text.chars() {
-            if character == '\n' {
-                line += 1;
-                if line >= max_lines {
-                    break;
-                }
-                cursor_x = x;
-                cursor_y += 14;
-                continue;
-            }
-            let current = glyph(character);
-            let advance = i32::from(current.advance);
-            if cursor_x > x && cursor_x.saturating_add(advance) > right {
-                line += 1;
-                if line >= max_lines {
-                    break;
-                }
-                cursor_x = x;
-                cursor_y += 14;
-            }
-            self.draw_glyph(cursor_x, cursor_y, current, 1, color);
-            cursor_x = cursor_x.saturating_add(advance);
+        let lines = wrap_lines(text, max_width);
+        for (row, line) in lines.into_iter().take(max_lines).enumerate() {
+            self.draw_text(x, y + row as i32 * LINE_HEIGHT, &text[line], 1, color);
+        }
+    }
+
+    fn draw_caret(&mut self, x: i32, y: i32) {
+        let focus = rgba(color(LIGHT_THEME, ColorRole::Focus));
+        self.fill_rect(x, y - 1, 1, GLYPH_HEIGHT + 2, focus);
+    }
+
+    /// Frames a field's content with the shared focus treatment.
+    fn draw_focus_frame(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        let treatment = nagi_ui::focus_treatment();
+        let focus = rgba(color(LIGHT_THEME, treatment.color));
+        let offset = i32::from(treatment.offset_px);
+        for inset in 0..i32::from(treatment.width_px) {
+            let grow = offset + 1 + inset;
+            self.frame_rect(
+                x - grow,
+                y - grow,
+                width + grow * 2,
+                height + grow * 2,
+                focus,
+            );
         }
     }
 
@@ -874,21 +960,82 @@ impl NotesProductCanvas {
     }
 }
 
-fn displayed_body(note: &NoteDocument, draft: Option<&(ObjectId, String)>) -> String {
-    let Some((block_id, text)) = draft else {
-        return note.search_text();
-    };
-    let mut preview = note.clone();
-    if let Some(block) = preview
-        .blocks
-        .iter_mut()
-        .find(|block| block.id == *block_id)
-    {
-        if let BlockKind::Paragraph(body) = &mut block.kind {
-            *body = text.clone();
+/// The note text to draw and, while a paragraph is edited, the byte offset of
+/// the caret at the end of its draft.
+fn displayed_body(
+    note: &NoteDocument,
+    draft: Option<&(ObjectId, String)>,
+) -> (String, Option<usize>) {
+    let mut blocks = Vec::new();
+    let mut caret = None;
+    let mut length = 0;
+    for block in &note.blocks {
+        let edited = draft.filter(|(block_id, _)| *block_id == block.id);
+        let text = edited.map_or_else(|| block.search_text(), |(_, draft)| draft.clone());
+        // An empty draft keeps its line so that the caret has a place.
+        if text.is_empty() && edited.is_none() {
+            continue;
+        }
+        length += text.len() + usize::from(!blocks.is_empty());
+        if edited.is_some() {
+            caret = Some(length);
+        }
+        blocks.push(text);
+    }
+    (blocks.join("\n"), caret)
+}
+
+/// Splits text into drawn lines at newlines and at the last glyph that fits.
+fn wrap_lines(text: &str, max_width: i32) -> Vec<Range<usize>> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    for (index, character) in text.char_indices() {
+        if character == '\n' {
+            lines.push(start..index);
+            start = index + 1;
+            used = 0;
+            continue;
+        }
+        let advance = i32::from(glyph(character).advance);
+        if index > start && used + advance > max_width {
+            lines.push(start..index);
+            start = index;
+            used = 0;
+        }
+        used += advance;
+    }
+    lines.push(start..text.len());
+    lines
+}
+
+fn text_advance(text: &str) -> i32 {
+    text.chars()
+        .map(|character| i32::from(glyph(character).advance))
+        .sum()
+}
+
+/// The start of a line that fits `max_width`, and the ellipsis to draw after it
+/// when the line had to be shortened.
+fn fit_line(text: &str, max_width: i32) -> (&str, &'static str) {
+    const ELLIPSIS: &str = "\u{2026}";
+    if text_advance(text) <= max_width {
+        return (text, "");
+    }
+    let shortened = wrap_lines(text, max_width - text_advance(ELLIPSIS)).swap_remove(0);
+    (&text[shortened], ELLIPSIS)
+}
+
+/// The end of a line that fits `max_width`, for a field with its caret at the end.
+fn visible_end(text: &str, max_width: i32) -> &str {
+    let mut used = 0;
+    for (index, character) in text.char_indices().rev() {
+        used += i32::from(glyph(character).advance);
+        if used > max_width {
+            return &text[index + character.len_utf8()..];
         }
     }
-    preview.search_text()
+    text
 }
 
 #[cfg(all(not(test), target_os = "linux", feature = "linux-product"))]
@@ -1012,7 +1159,7 @@ mod tests {
         InputSecurityMode, SurfaceClientConfig, SurfaceInputEvent, SurfaceInputKind,
         SurfaceOwnerBinding, SurfaceReady, SurfaceServer,
     };
-    use nagi_ui::{color, ColorRole};
+    use nagi_ui::{color, AccessibleField, AccessibleRole, ColorRole};
     use std::{
         os::unix::net::UnixStream,
         sync::{
@@ -1862,5 +2009,187 @@ mod tests {
             )
             .unwrap());
         assert!(client.join().unwrap().is_ok());
+    }
+
+    /// One saved note, shown on the default product surface size.
+    fn open_note(
+        locale: Locale,
+        title: &str,
+        body: &str,
+    ) -> (NotesProductView, NotesProductCanvas) {
+        let store = InMemoryNoteStore::new();
+        let mut note = NoteDocument::new(ObjectId(0x500), title, Timestamp(1));
+        note.blocks.push(Block::new(
+            ObjectId(0x501),
+            BlockKind::Paragraph(body.to_owned()),
+        ));
+        store.commit(&note, 0).unwrap();
+        (
+            NotesProductView::with_store(locale, Arc::new(store)),
+            NotesProductCanvas::for_assignment(640, 480).unwrap(),
+        )
+    }
+
+    fn press(view: &mut NotesProductView, code: u16) {
+        assert_ne!(
+            view.apply_input(key(code, true)),
+            ProductInputOutcome::Unchanged
+        );
+    }
+
+    /// Rows that contain a pixel of `role` between the two columns.
+    fn rows_with(
+        canvas: &NotesProductCanvas,
+        role: ColorRole,
+        columns: std::ops::Range<usize>,
+    ) -> Vec<usize> {
+        let wanted = rgba(color(LIGHT_THEME, role));
+        let width = usize::from(canvas.width);
+        (0..usize::from(canvas.height))
+            .filter(|y| {
+                columns.clone().any(|x| {
+                    let offset = (y * width + x) * 4;
+                    canvas.pixels[offset..offset + 4] == wanted
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn product_shows_each_character_typed_at_the_end_of_a_long_body() {
+        for (locale, body) in [
+            (Locale::EnUs, "word ".repeat(600)),
+            (Locale::JaJp, "保存した本文\n".repeat(60)),
+        ] {
+            let (mut view, mut canvas) = open_note(locale, "Title", &body);
+            press(&mut view, INPUT_KEY_TAB);
+            canvas.render(&view);
+            for code in [30, 31, 14] {
+                let before = canvas.pixels.clone();
+                press(&mut view, code);
+                canvas.render(&view);
+                assert_ne!(
+                    canvas.pixels, before,
+                    "{locale:?}: key {code} had no effect"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn product_marks_the_field_being_edited() {
+        let (mut view, mut canvas) = open_note(Locale::JaJp, "Title", "body");
+        canvas.render(&view);
+        assert!(rows_with(&canvas, ColorRole::Focus, 0..640).is_empty());
+
+        press(&mut view, INPUT_KEY_ENTER);
+        canvas.render(&view);
+        let title = rows_with(&canvas, ColorRole::Focus, 0..640);
+        press(&mut view, INPUT_KEY_ESCAPE);
+        press(&mut view, INPUT_KEY_TAB);
+        canvas.render(&view);
+        let body = rows_with(&canvas, ColorRole::Focus, 0..640);
+        assert!(!title.is_empty() && !body.is_empty());
+        assert!(title.last() < body.first(), "{title:?} {body:?}");
+
+        press(&mut view, INPUT_KEY_ESCAPE);
+        canvas.render(&view);
+        assert!(rows_with(&canvas, ColorRole::Focus, 0..640).is_empty());
+    }
+
+    #[test]
+    fn product_keeps_a_long_title_inside_the_card() {
+        let (mut view, mut canvas) = open_note(Locale::EnUs, &"m".repeat(120), "body");
+        canvas.render(&view);
+        // The card spans columns 24..616; its padding starts at column 600.
+        assert!(rows_with(&canvas, ColorRole::TextPrimary, 600..640).is_empty());
+
+        press(&mut view, INPUT_KEY_ENTER);
+        for _ in 0..100 {
+            press(&mut view, 30);
+        }
+        canvas.render(&view);
+        assert!(rows_with(&canvas, ColorRole::TextPrimary, 600..640).is_empty());
+        let before = canvas.pixels.clone();
+        press(&mut view, 31);
+        canvas.render(&view);
+        assert_ne!(canvas.pixels, before, "typed title text must stay visible");
+    }
+
+    #[test]
+    fn product_keeps_body_text_clear_of_the_save_error() {
+        let (mut view, mut canvas) = open_note(Locale::EnUs, "Title", &"m".repeat(4000));
+        for editing in [false, true] {
+            if editing {
+                press(&mut view, INPUT_KEY_TAB);
+            }
+            view.save_rejected = true;
+            canvas.render(&view);
+            let error = rows_with(&canvas, ColorRole::Danger, 40..600);
+            assert!(!error.is_empty());
+            let text = rows_with(&canvas, ColorRole::TextPrimary, 40..600);
+            assert!(
+                error.iter().all(|row| !text.contains(row)),
+                "editing={editing}"
+            );
+        }
+    }
+
+    #[test]
+    fn product_offers_cancel_while_either_field_is_edited() {
+        let (mut view, mut canvas) = open_note(Locale::JaJp, "Title", "body");
+        // The last hint line of the card.
+        let hint =
+            |canvas: &NotesProductCanvas| canvas.pixels[436 * 640 * 4..450 * 640 * 4].to_vec();
+        press(&mut view, INPUT_KEY_ENTER);
+        canvas.render(&view);
+        let title_hint = hint(&canvas);
+        press(&mut view, INPUT_KEY_ESCAPE);
+        press(&mut view, INPUT_KEY_TAB);
+        canvas.render(&view);
+        assert!(
+            hint(&canvas) == title_hint,
+            "Escape cancels a body edit too"
+        );
+    }
+
+    #[test]
+    fn product_fields_expose_role_label_focus_and_error() {
+        for (locale, labels) in [
+            (Locale::EnUs, ["Title", "Body"]),
+            (Locale::JaJp, ["タイトル", "本文"]),
+        ] {
+            let (mut view, _) = open_note(locale, "Title", "body");
+            let state = |view: &NotesProductView| {
+                view.fields().map(|field| {
+                    // The shared contract rejects inconsistent metadata.
+                    AccessibleField::new(field.control, field.error_message).unwrap();
+                    assert_eq!(field.control.role, AccessibleRole::TextField);
+                    let state = field.control.state;
+                    (state.focused, state.invalid, state.disabled)
+                })
+            };
+            for (field, label) in view.fields().iter().zip(labels) {
+                assert_eq!(view.localizer.text(field.control.name.as_str()), label);
+            }
+            let idle = (false, false, false);
+            assert_eq!(state(&view), [idle, idle]);
+
+            press(&mut view, INPUT_KEY_ENTER);
+            assert_eq!(state(&view), [(true, false, false), idle]);
+            // Saving an empty title is rejected and reported on that field.
+            press(&mut view, INPUT_KEY_ENTER);
+            assert_eq!(state(&view), [(true, true, false), idle]);
+
+            press(&mut view, INPUT_KEY_ESCAPE);
+            press(&mut view, INPUT_KEY_TAB);
+            assert_eq!(state(&view), [idle, (true, false, false)]);
+        }
+
+        let unavailable = NotesProductView::new(Locale::EnUs);
+        assert!(unavailable
+            .fields()
+            .iter()
+            .all(|field| field.control.state.disabled && !field.control.focusable));
     }
 }
