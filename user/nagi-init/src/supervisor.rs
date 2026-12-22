@@ -36,8 +36,7 @@ use libnagi::security::Session;
 #[cfg(any(
     test,
     feature = "consent-dialog-acceptance",
-    feature = "isolated-process-acceptance",
-    feature = "m19-search-ipc"
+    feature = "isolated-process-acceptance"
 ))]
 use libnagi::security::{AccountStore, Role};
 #[cfg(target_os = "nagi")]
@@ -410,8 +409,7 @@ pub fn restore_decisions(user: &Session, bytes: &[u8]) -> Result<usize, Decision
 /// Supplies the synthetic account only for explicitly enabled acceptance scenarios.
 #[cfg(any(
     feature = "consent-dialog-acceptance",
-    feature = "isolated-process-acceptance",
-    feature = "m19-search-ipc"
+    feature = "isolated-process-acceptance"
 ))]
 pub fn acceptance_user() -> Option<Session> {
     let mut accounts = AccountStore::new();
@@ -423,8 +421,7 @@ pub fn acceptance_user() -> Option<Session> {
 
 #[cfg(not(any(
     feature = "consent-dialog-acceptance",
-    feature = "isolated-process-acceptance",
-    feature = "m19-search-ipc"
+    feature = "isolated-process-acceptance"
 )))]
 pub fn acceptance_user() -> Option<Session> {
     None
@@ -499,8 +496,7 @@ mod tests {
             acceptance_user().is_some(),
             cfg!(any(
                 feature = "consent-dialog-acceptance",
-                feature = "isolated-process-acceptance",
-                feature = "m19-search-ipc"
+                feature = "isolated-process-acceptance"
             ))
         );
     }
