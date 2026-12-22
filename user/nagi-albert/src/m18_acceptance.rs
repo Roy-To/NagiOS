@@ -2130,8 +2130,8 @@ mod guest {
                         }) => {
                             let (x, y) = input_bridge.position();
                             crate::file_picker::PickerLayout::new(WIDTH, HEIGHT)
-                                .and_then(|layout| layout.row_at(x, y))
-                                .map(|row| state.choose(row))
+                                .and_then(|layout| state.entry_at(&layout, x, y))
+                                .map(|index| state.choose(index))
                         }
                         _ => None,
                     }
