@@ -40,6 +40,56 @@ struct Rect {
     height: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TabStripLayout {
+    pub(crate) visible_start: usize,
+    pub(crate) visible_count: usize,
+    pub(crate) hidden_count: usize,
+    pub(crate) tab_width: u32,
+    pub(crate) badge_x: u32,
+    pub(crate) add_x: u32,
+}
+
+/// Shared placement rule for the tab strip, overflow badge, and New Tab
+/// button. Rendering and hit-testing must agree on these rectangles.
+pub(crate) fn tab_strip_layout(view: &BrowserChromeView, width: u32) -> TabStripLayout {
+    let active_index = view
+        .tabs
+        .iter()
+        .position(|tab| tab.active)
+        .unwrap_or_default();
+    let visible_start = active_index.saturating_sub(2);
+    let visible_end = visible_start.saturating_add(3).min(view.tabs.len());
+    let visible_count = visible_end.saturating_sub(visible_start);
+    let hidden_count = view.tabs.len().saturating_sub(visible_count);
+
+    let badge_x = width.saturating_sub(52);
+    let add_x = width.saturating_sub(20);
+    let tab_area_width = width.saturating_sub(56);
+    let natural_width = (tab_area_width.saturating_sub(8) / 3).clamp(40, 170);
+    let mut tab_width = natural_width;
+    if visible_count > 0 {
+        let slots = visible_count as u32;
+        // Without hidden tabs the overflow badge is not drawn, so the strip
+        // may extend to the New Tab button instead of stopping at the badge.
+        let right_limit = if hidden_count > 0 { badge_x } else { add_x };
+        let right_edge = 4 + slots * tab_width + slots.saturating_sub(1) * 3;
+        if right_edge > right_limit {
+            let available = right_limit.saturating_sub(4 + slots.saturating_sub(1) * 3);
+            tab_width = (available / slots).max(1);
+        }
+    }
+
+    TabStripLayout {
+        visible_start,
+        visible_count,
+        hidden_count,
+        tab_width,
+        badge_x,
+        add_x,
+    }
+}
+
 /// Draw browser chrome into a copy of a Servo RGBA frame using guest memory only.
 pub fn render_chrome(
     frame: &mut [u8],
@@ -91,25 +141,15 @@ pub fn render_chrome(
         TOOLBAR_BG,
     );
 
-    let active_index = view
-        .tabs
-        .iter()
-        .position(|tab| tab.active)
-        .unwrap_or_default();
-    let visible_start = active_index.saturating_sub(2);
-    let visible_end = visible_start.saturating_add(3).min(view.tabs.len());
-    let visible_count = visible_end.saturating_sub(visible_start);
-    let hidden_count = view.tabs.len().saturating_sub(visible_count);
-    let tab_area_width = width.saturating_sub(56);
-    let tab_width = (tab_area_width.saturating_sub(8) / 3).clamp(40, 170);
+    let layout = tab_strip_layout(view, width);
     for (slot, tab) in view
         .tabs
         .iter()
-        .skip(visible_start)
-        .take(visible_count)
+        .skip(layout.visible_start)
+        .take(layout.visible_count)
         .enumerate()
     {
-        let x = 4 + slot as u32 * (tab_width + 3);
+        let x = 4 + slot as u32 * (layout.tab_width + 3);
         fill(
             frame,
             width,
@@ -118,7 +158,7 @@ pub fn render_chrome(
             Rect {
                 x,
                 y: 2,
-                width: tab_width,
+                width: layout.tab_width,
                 height: 17,
             },
             if tab.active { ACTIVE_TAB } else { TOOLBAR_BG },
@@ -131,7 +171,7 @@ pub fn render_chrome(
             Rect {
                 x,
                 y: 2,
-                width: tab_width,
+                width: layout.tab_width,
                 height: 17,
             },
             BORDER,
@@ -145,11 +185,11 @@ pub fn render_chrome(
             7,
             &tab.title,
             ICON,
-            tab_width.saturating_sub(12),
+            layout.tab_width.saturating_sub(12),
         );
     }
-    if hidden_count > 0 {
-        let badge = width.saturating_sub(52);
+    if layout.hidden_count > 0 {
+        let badge = layout.badge_x;
         fill(
             frame,
             width,
@@ -170,12 +210,12 @@ pub fn render_chrome(
             stride,
             badge + 3,
             7,
-            &format!("+{hidden_count}"),
+            &format!("+{}", layout.hidden_count),
             ICON,
             16,
         );
     }
-    let add_x = width.saturating_sub(20);
+    let add_x = layout.add_x;
     draw_line(
         frame,
         width,
@@ -1047,6 +1087,38 @@ mod tests {
         assert_eq!(&frame[status_pixel..status_pixel + 3], &INVALID);
         let title_glyph_pixel = (52 * width + 21) * 4;
         assert_eq!(&frame[title_glyph_pixel..title_glyph_pixel + 3], &ICON);
+    }
+
+    #[test]
+    fn narrow_chrome_keeps_tabs_clear_of_the_overflow_badge() {
+        let mut chrome = view(&BrowserState::new());
+        chrome.tabs = (0..4)
+            .map(|index| crate::ui::TabView {
+                id: crate::tabs::TabId(index + 1),
+                title: format!("Tab {index}"),
+                url: String::new(),
+                active: index == 3,
+                loading: false,
+            })
+            .collect();
+        chrome.active_tab = Some(crate::tabs::TabId(4));
+
+        let width = 160_usize;
+        let height = 200_usize;
+        let mut frame = vec![0; width * height * 4];
+        render_chrome(&mut frame, width as u32, height as u32, width * 4, &chrome).unwrap();
+
+        // The selected tab is still drawn.
+        assert_eq!(
+            &frame[(3 * width + 100) * 4..(3 * width + 100) * 4 + 3],
+            &ACTIVE_TAB
+        );
+        // The gap between the last tab and the overflow badge is chrome
+        // background, not a tab bleeding underneath the badge.
+        assert_eq!(
+            &frame[(3 * width + 107) * 4..(3 * width + 107) * 4 + 3],
+            &TAB_BG
+        );
     }
 
     #[test]

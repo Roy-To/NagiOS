@@ -16,30 +16,19 @@ pub fn chrome_action_at(
     }
 
     if y < 20 {
-        if x >= width.saturating_sub(20) {
+        let layout = crate::chrome_surface::tab_strip_layout(view, width);
+        if x >= layout.add_x {
             return Some(BrowserChromeAction::NewTab);
         }
-        let active_index = view
-            .tabs
-            .iter()
-            .position(|tab| tab.active)
-            .unwrap_or_default();
-        let visible_start = active_index.saturating_sub(2);
-        let visible_end = visible_start.saturating_add(3).min(view.tabs.len());
-        let tab_area_width = width.saturating_sub(56);
-        let tab_width = tab_area_width
-            .saturating_sub(8)
-            .div_euclid(3)
-            .clamp(40, 170);
         return view
             .tabs
             .iter()
-            .skip(visible_start)
-            .take(visible_end.saturating_sub(visible_start))
+            .skip(layout.visible_start)
+            .take(layout.visible_count)
             .enumerate()
             .find_map(|(slot, tab)| {
-                let left = 4 + slot as u32 * (tab_width + 3);
-                (x >= left && x < left.saturating_add(tab_width))
+                let left = 4 + slot as u32 * (layout.tab_width + 3);
+                (x >= left && x < left.saturating_add(layout.tab_width))
                     .then_some(BrowserChromeAction::SelectTab(tab.id))
             });
     }
@@ -227,6 +216,64 @@ mod tests {
             Some(BrowserChromeAction::NewTab)
         );
         assert_eq!(chrome_action_at(&view, 320, 100, CHROME_HEIGHT), None);
+    }
+
+    #[test]
+    fn narrow_chrome_keeps_tabs_badge_and_new_tab_disjoint() {
+        let mut view = ui::view(&BrowserState::new());
+        view.tabs = (0..4)
+            .map(|index| crate::ui::TabView {
+                id: TabId(index + 1),
+                title: format!("Tab {index}"),
+                url: String::new(),
+                active: index == 3,
+                loading: false,
+            })
+            .collect();
+        view.active_tab = Some(TabId(4));
+
+        // The selected (active) tab stays visible and clickable.
+        assert_eq!(
+            chrome_action_at(&view, 160, 100, 10),
+            Some(crate::ui::BrowserChromeAction::SelectTab(TabId(4)))
+        );
+        // The overflow label region selects no tab underneath it.
+        assert_eq!(chrome_action_at(&view, 160, 113, 10), None);
+        // NewTab keeps its own dedicated region.
+        assert_eq!(
+            chrome_action_at(&view, 160, 150, 10),
+            Some(crate::ui::BrowserChromeAction::NewTab)
+        );
+    }
+
+    #[test]
+    fn narrow_chrome_without_badge_keeps_tabs_selectable_and_new_tab_apart() {
+        let mut view = ui::view(&BrowserState::new());
+        view.tabs = (0..3)
+            .map(|index| crate::ui::TabView {
+                id: TabId(index + 1),
+                title: format!("Tab {index}"),
+                url: String::new(),
+                active: index == 2,
+                loading: false,
+            })
+            .collect();
+        view.active_tab = Some(TabId(3));
+
+        // No tabs are hidden, so no overflow badge is shown. The third tab
+        // keeps its pre-fix clickable range instead of shrinking to make
+        // room for a badge that does not exist.
+        assert_eq!(
+            chrome_action_at(&view, 160, 119, 10),
+            Some(crate::ui::BrowserChromeAction::SelectTab(TabId(3)))
+        );
+        // The gap before New Tab belongs to no tab, and New Tab keeps its
+        // own dedicated region.
+        assert_eq!(chrome_action_at(&view, 160, 135, 10), None);
+        assert_eq!(
+            chrome_action_at(&view, 160, 150, 10),
+            Some(crate::ui::BrowserChromeAction::NewTab)
+        );
     }
 
     #[test]
