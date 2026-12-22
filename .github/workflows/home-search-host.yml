@@ -57,4 +57,4 @@ jobs:
       - name: Test locked host manifest
         env:
           MANIFEST: ${{ matrix.manifest }}
-        run: cargo +nightly-2025-08-01 test --locked --all-targets --manifest-path "$MANIFEST"
+        run: rustup run nightly-2025-08-01 cargo test --locked --all-targets --manifest-path "$MANIFEST"
