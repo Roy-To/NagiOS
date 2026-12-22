@@ -1,6 +1,6 @@
 use super::{
     agenda, editor_form, event_detail, event_editor, glyph, rgba, unavailable, wrap_hint,
-    wrap_text, AgendaView, InitialFrame,
+    wrap_text, AgendaView, DetailMode, EditorError, InitialFrame,
 };
 use crate::owner_channel::{dispatch_request, read_request, write_reply, CalendarOwnerClient};
 use crate::product::CalendarProductRuntime;
@@ -25,6 +25,7 @@ use std::time::Duration;
 mod agenda_keys;
 mod agenda_layout;
 mod detail;
+mod save_failure;
 
 const LOCALES: [Locale; 2] = [Locale::EnUs, Locale::JaJp];
 const LABELS: [&str; 5] = [
@@ -145,7 +146,13 @@ fn editor_fields_error_and_hint_never_cover_each_other() {
                 for focused in 0..5 {
                     let context = format!("{locale:?} {height} invalid={invalid} focus={focused}");
                     let editor = editor("Plan1", focused);
-                    let frame = event_editor(ready(320, height), locale, &editor, true, invalid);
+                    let frame = event_editor(
+                        ready(320, height),
+                        locale,
+                        &editor,
+                        true,
+                        invalid.then_some(EditorError::InvalidInput),
+                    );
 
                     assert!(
                         find(
@@ -200,7 +207,13 @@ fn focused_editor_field_stays_visible_when_not_all_fields_fit() {
         for (focused, label) in LABELS.into_iter().enumerate() {
             let context = format!("{locale:?} focus={focused}");
             let editor = editor("Plan1", focused);
-            let frame = event_editor(ready(320, 112), locale, &editor, true, true);
+            let frame = event_editor(
+                ready(320, 112),
+                locale,
+                &editor,
+                true,
+                Some(EditorError::InvalidInput),
+            );
             let (_, y) = find(&frame, text(locale, label), ColorRole::TextSecondary)
                 .unwrap_or_else(|| panic!("focused label unreadable: {context}"));
             assert_eq!(
@@ -232,7 +245,13 @@ fn a_very_low_editor_drops_whole_lines_instead_of_overlapping_them() {
                 for focused in [0, 4] {
                     let context = format!("{locale:?} {height} invalid={invalid} focus={focused}");
                     let editor = editor("Plan1", focused);
-                    let frame = event_editor(ready(320, height), locale, &editor, true, invalid);
+                    let frame = event_editor(
+                        ready(320, height),
+                        locale,
+                        &editor,
+                        true,
+                        invalid.then_some(EditorError::InvalidInput),
+                    );
 
                     let label = text(locale, LABELS[focused]);
                     let (_, y) = find(&frame, label, ColorRole::TextSecondary)
@@ -279,7 +298,13 @@ fn an_editor_too_small_for_one_field_still_draws_a_frame() {
         for (width, height) in [(1, 1), (128, 1), (320, 17), (1, 200), (128, 90)] {
             for invalid in [false, true] {
                 let editor = editor("Plan1", 4);
-                let frame = event_editor(ready(width, height), locale, &editor, true, invalid);
+                let frame = event_editor(
+                    ready(width, height),
+                    locale,
+                    &editor,
+                    true,
+                    invalid.then_some(EditorError::InvalidInput),
+                );
                 assert_eq!((frame.width, frame.height), (width, height));
             }
         }
@@ -291,9 +316,9 @@ fn a_long_title_shows_its_end_while_typing_and_its_start_otherwise() {
     let title = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ12";
     assert_eq!(title.len(), 64);
     for locale in LOCALES {
-        let typing = event_editor(ready(320, 164), locale, &editor(title, 0), true, false);
+        let typing = event_editor(ready(320, 164), locale, &editor(title, 0), true, None);
         assert!(find(&typing, &title[48..], ColorRole::TextPrimary).is_some());
-        let elsewhere = event_editor(ready(320, 164), locale, &editor(title, 1), true, false);
+        let elsewhere = event_editor(ready(320, 164), locale, &editor(title, 1), true, None);
         assert!(find(&elsewhere, &title[..16], ColorRole::TextPrimary).is_some());
     }
 }
@@ -308,8 +333,14 @@ fn editor_metadata_matches_the_drawn_labels_focus_and_form_error() {
                 for _ in 0..tabs {
                     editor.handle(CalendarKey::Navigation(KeyCode::Tab));
                 }
-                let form = editor_form(&editor, invalid);
-                let frame = event_editor(ready(320, 164), locale, &editor, true, invalid);
+                let form = editor_form(&editor, invalid.then_some(EditorError::InvalidInput));
+                let frame = event_editor(
+                    ready(320, 164),
+                    locale,
+                    &editor,
+                    true,
+                    invalid.then_some(EditorError::InvalidInput),
+                );
                 assert_eq!(form.fields.len(), 5);
                 for (index, field) in form.fields.iter().enumerate() {
                     AccessibleField::new(field.control, field.error_message).unwrap();
@@ -344,11 +375,17 @@ fn editor_metadata_matches_the_drawn_labels_focus_and_form_error() {
 fn title_only_editor_exposes_and_draws_one_field() {
     let (_, events) = stored_events();
     let editor = CalendarEditor::edit(events[0].draft.clone());
-    let form = editor_form(&editor, false);
+    let form = editor_form(&editor, None);
     assert_eq!(form.fields.len(), 1);
     assert!(form.fields[0].control.state.focused);
     for locale in LOCALES {
-        let frame = event_editor(ready(320, 164), locale, &editor, false, true);
+        let frame = event_editor(
+            ready(320, 164),
+            locale,
+            &editor,
+            false,
+            Some(EditorError::InvalidInput),
+        );
         assert!(find(&frame, "Synthetic 1", ColorRole::TextPrimary).is_some());
         assert!(find(&frame, text(locale, LABELS[1]), ColorRole::TextSecondary).is_none());
     }
@@ -358,6 +395,16 @@ fn title_only_editor_exposes_and_draws_one_field() {
 struct MemoryOwner {
     snapshot: Snapshot,
     writes: usize,
+    /// How the next writes go wrong. Later ones are applied.
+    failures: std::collections::VecDeque<WriteFailure>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WriteFailure {
+    NotApplied,
+    Conflict,
+    /// The write is applied, but its caller is not told.
+    Unknown,
 }
 
 impl MemoryOwner {
@@ -365,6 +412,14 @@ impl MemoryOwner {
         Self {
             snapshot,
             writes: 0,
+            failures: Default::default(),
+        }
+    }
+
+    fn failing(snapshot: Snapshot, failures: &[WriteFailure]) -> Self {
+        Self {
+            failures: failures.iter().copied().collect(),
+            ..Self::new(snapshot)
         }
     }
 }
@@ -384,9 +439,23 @@ impl CalendarSnapshotProvider for MemoryOwner {
         bytes: &[u8],
     ) -> ConditionalWriteOutcome<SnapshotProviderError> {
         assert_eq!(expected, self.snapshot.revision);
+        self.writes += 1;
+        let error = SnapshotProviderError::Unavailable;
+        let failure = self.failures.pop_front();
+        match failure {
+            Some(WriteFailure::NotApplied) => return ConditionalWriteOutcome::NotApplied { error },
+            Some(WriteFailure::Conflict) => {
+                return ConditionalWriteOutcome::Conflict {
+                    current_revision: Some(expected),
+                }
+            }
+            Some(WriteFailure::Unknown) | None => {}
+        }
         let revision = Revision::new(expected.get() + 1).unwrap();
         self.snapshot = Snapshot::new(revision, bytes.to_vec());
-        self.writes += 1;
+        if failure.is_some() {
+            return ConditionalWriteOutcome::OutcomeUnknown { error };
+        }
         ConditionalWriteOutcome::Applied { revision }
     }
 }
@@ -486,6 +555,18 @@ fn run_product_until(
     drive: impl FnOnce(&mut dyn FnMut(&[u16]) -> InitialFrame),
     last: &[u16],
 ) -> MemoryOwner {
+    let (owner, ended) = run_product_to_its_end(size, owner, drive, last);
+    ended.unwrap();
+    owner
+}
+
+/// Also returns how the product ended.
+fn run_product_to_its_end(
+    size: (u16, u16),
+    owner: MemoryOwner,
+    drive: impl FnOnce(&mut dyn FnMut(&[u16]) -> InitialFrame),
+    last: &[u16],
+) -> (MemoryOwner, std::io::Result<()>) {
     let (owner_client, mut owner_stream) = UnixStream::pair().unwrap();
     let owner_thread = std::thread::spawn(move || {
         let mut provider = owner;
@@ -554,8 +635,8 @@ fn run_product_until(
             Err(error) => panic!("{last:?} did not close the product: {error:?}"),
         }
     }
-    app.join().unwrap().unwrap();
-    owner_thread.join().unwrap()
+    let ended = app.join().unwrap();
+    (owner_thread.join().unwrap(), ended)
 }
 
 #[test]
@@ -578,7 +659,15 @@ fn product_agenda_keeps_the_selection_visible_and_opens_that_event() {
                 assert_selected_row_visible(&next_frame(&[DOWN]), event, "down");
             }
             let detail = next_frame(&[ENTER]);
-            let expected = event_detail(ready, Locale::EnUs, &rows[3], day, &policy, false, 0);
+            let expected = event_detail(
+                ready,
+                Locale::EnUs,
+                &rows[3],
+                day,
+                &policy,
+                DetailMode::Read,
+                0,
+            );
             assert!(
                 detail.rgba8 == expected.frame.rgba8,
                 "Enter opened another event"
