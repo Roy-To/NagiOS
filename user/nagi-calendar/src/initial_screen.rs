@@ -247,7 +247,8 @@ pub(super) fn agenda(
         (canvas, shown)
     };
     // Give up lines around the list until something of it fits, then the time
-    // in each row.
+    // in each row. The key hint goes last: the detail also shows the time, but
+    // nothing else names the keys.
     let (canvas, shown) = [
         (AgendaLines::All, false),
         (AgendaLines::HeadingAndHint, false),
