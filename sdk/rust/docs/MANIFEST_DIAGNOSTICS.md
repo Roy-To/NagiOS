@@ -27,6 +27,9 @@ on the first line, without the `invalid manifest: ` prefix.
 
 The [host loader](../../../tools/nagi-pkg/src/app_manifest.rs) supplies the
 operating system error for I/O failures and the parser position for JSON errors.
+Object member names must be unique at every nesting level after JSON string
+decoding. A duplicate member is reported as invalid JSON through the same parser
+position message; the later value does not replace the earlier declaration.
 
 | Message | 修正方法 |
 | --- | --- |
