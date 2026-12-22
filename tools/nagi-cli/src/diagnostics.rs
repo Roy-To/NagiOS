@@ -240,7 +240,10 @@ impl Serialize for SafeDiagnosticEvent {
             .iter()
             .map(|field| SafeDiagnosticField {
                 key: field.key.clone(),
-                value: safe_classified_value(&field.key, &field.value, field.privacy),
+                value: bounded_text(
+                    &safe_classified_value(&field.key, &field.value, field.privacy),
+                    MAX_FIELD_VALUE_BYTES,
+                ),
                 privacy: field.privacy,
             })
             .collect::<Vec<_>>();
@@ -250,14 +253,24 @@ impl Serialize for SafeDiagnosticEvent {
             .map(|cause| SafeErrorCause {
                 class: cause.class,
                 code: cause.code.clone(),
-                safe_message: redact_inline_secrets(&cause.safe_message),
+                safe_message: bounded_text(
+                    &redact_inline_secrets(&cause.safe_message),
+                    MAX_MESSAGE_BYTES,
+                ),
             })
             .collect::<Vec<_>>();
-        let message_template = redact_inline_secrets(&self.message_template);
+        let message_template = bounded_text(
+            &redact_inline_secrets(&self.message_template),
+            MAX_MESSAGE_BYTES,
+        );
+        let source = self.source.as_ref().map(|source| SafeSourceLocation {
+            file: bounded_text(&source.file, MAX_IDENTIFIER_BYTES * 4),
+            line: source.line,
+        });
         let recovery_hint = self
             .recovery_hint
             .as_ref()
-            .map(|hint| redact_inline_secrets(hint));
+            .map(|hint| bounded_text(&redact_inline_secrets(hint), MAX_MESSAGE_BYTES));
         let mut state = serializer.serialize_struct("SafeDiagnosticEvent", 12)?;
         state.serialize_field("schema_version", &self.schema_version)?;
         state.serialize_field("timestamp_unix_ms", &self.timestamp_unix_ms)?;
@@ -267,7 +280,7 @@ impl Serialize for SafeDiagnosticEvent {
         state.serialize_field("message_template", &message_template)?;
         state.serialize_field("operation_id", &self.operation_id)?;
         state.serialize_field("error_class", &self.error_class)?;
-        state.serialize_field("source", &self.source)?;
+        state.serialize_field("source", &source)?;
         state.serialize_field("fields", &fields)?;
         state.serialize_field("error_chain", &error_chain)?;
         state.serialize_field("recovery_hint", &recovery_hint)?;
@@ -470,10 +483,10 @@ impl DiagnosticEvent {
             severity: record.severity,
             subsystem: record.subsystem,
             event_code: record.event_code,
-            message_template: redact_inline_secrets(&bounded_text(
-                &record.message_template,
+            message_template: bounded_text(
+                &redact_inline_secrets(&bounded_text(&record.message_template, MAX_MESSAGE_BYTES)),
                 MAX_MESSAGE_BYTES,
-            )),
+            ),
             operation_id: record.operation_id,
             error_class: record.error_class,
             source: record.source.map(|source| SourceLocation {
@@ -485,10 +498,13 @@ impl DiagnosticEvent {
                 .into_iter()
                 .map(|field| DiagnosticField {
                     key: bounded_text(&field.key, MAX_IDENTIFIER_BYTES),
-                    value: safe_classified_value(
-                        &field.key,
-                        &bounded_text(&field.value, MAX_FIELD_VALUE_BYTES),
-                        field.privacy,
+                    value: bounded_text(
+                        &safe_classified_value(
+                            &field.key,
+                            &bounded_text(&field.value, MAX_FIELD_VALUE_BYTES),
+                            field.privacy,
+                        ),
+                        MAX_FIELD_VALUE_BYTES,
                     ),
                     privacy: field.privacy,
                 })
@@ -499,15 +515,21 @@ impl DiagnosticEvent {
                 .map(|cause| ErrorCause {
                     class: cause.class,
                     code: bounded_text(&cause.code, MAX_IDENTIFIER_BYTES),
-                    safe_message: redact_inline_secrets(&bounded_text(
-                        &cause.safe_message,
+                    safe_message: bounded_text(
+                        &redact_inline_secrets(&bounded_text(
+                            &cause.safe_message,
+                            MAX_MESSAGE_BYTES,
+                        )),
                         MAX_MESSAGE_BYTES,
-                    )),
+                    ),
                 })
                 .collect(),
-            recovery_hint: record
-                .recovery_hint
-                .map(|hint| redact_inline_secrets(&bounded_text(&hint, MAX_MESSAGE_BYTES))),
+            recovery_hint: record.recovery_hint.map(|hint| {
+                bounded_text(
+                    &redact_inline_secrets(&bounded_text(&hint, MAX_MESSAGE_BYTES)),
+                    MAX_MESSAGE_BYTES,
+                )
+            }),
         })
     }
 
@@ -546,7 +568,10 @@ impl DiagnosticEvent {
             severity: self.severity,
             subsystem: bounded_text(&self.subsystem, MAX_IDENTIFIER_BYTES),
             event_code: bounded_text(&self.event_code, MAX_IDENTIFIER_BYTES),
-            message_template: redact_inline_secrets(&self.message_template),
+            message_template: bounded_text(
+                &redact_inline_secrets(&self.message_template),
+                MAX_MESSAGE_BYTES,
+            ),
             operation_id: self
                 .operation_id
                 .as_deref()
@@ -562,7 +587,7 @@ impl DiagnosticEvent {
                 .take(MAX_FIELD_COUNT)
                 .map(|field| SafeDiagnosticField {
                     key: bounded_text(&field.key, MAX_IDENTIFIER_BYTES),
-                    value: safe_field_value(field),
+                    value: bounded_text(&safe_field_value(field), MAX_FIELD_VALUE_BYTES),
                     privacy: field.privacy,
                 })
                 .collect(),
@@ -573,13 +598,16 @@ impl DiagnosticEvent {
                 .map(|cause| SafeErrorCause {
                     class: cause.class,
                     code: bounded_text(&cause.code, MAX_IDENTIFIER_BYTES),
-                    safe_message: redact_inline_secrets(&cause.safe_message),
+                    safe_message: bounded_text(
+                        &redact_inline_secrets(&cause.safe_message),
+                        MAX_MESSAGE_BYTES,
+                    ),
                 })
                 .collect(),
             recovery_hint: self
                 .recovery_hint
                 .as_ref()
-                .map(|hint| redact_inline_secrets(hint)),
+                .map(|hint| bounded_text(&redact_inline_secrets(hint), MAX_MESSAGE_BYTES)),
         }
     }
 }
@@ -595,16 +623,25 @@ fn sanitized_event(event: &SafeDiagnosticEvent) -> SafeDiagnosticEvent {
         severity: event.severity,
         subsystem: event.subsystem.clone(),
         event_code: event.event_code.clone(),
-        message_template: redact_inline_secrets(&event.message_template),
+        message_template: bounded_text(
+            &redact_inline_secrets(&event.message_template),
+            MAX_MESSAGE_BYTES,
+        ),
         operation_id: event.operation_id.clone(),
         error_class: event.error_class,
-        source: event.source.clone(),
+        source: event.source.as_ref().map(|source| SafeSourceLocation {
+            file: bounded_text(&source.file, MAX_IDENTIFIER_BYTES * 4),
+            line: source.line,
+        }),
         fields: event
             .fields
             .iter()
             .map(|field| SafeDiagnosticField {
                 key: field.key.clone(),
-                value: safe_classified_value(&field.key, &field.value, field.privacy),
+                value: bounded_text(
+                    &safe_classified_value(&field.key, &field.value, field.privacy),
+                    MAX_FIELD_VALUE_BYTES,
+                ),
                 privacy: field.privacy,
             })
             .collect(),
@@ -614,13 +651,16 @@ fn sanitized_event(event: &SafeDiagnosticEvent) -> SafeDiagnosticEvent {
             .map(|cause| SafeErrorCause {
                 class: cause.class,
                 code: cause.code.clone(),
-                safe_message: redact_inline_secrets(&cause.safe_message),
+                safe_message: bounded_text(
+                    &redact_inline_secrets(&cause.safe_message),
+                    MAX_MESSAGE_BYTES,
+                ),
             })
             .collect(),
         recovery_hint: event
             .recovery_hint
             .as_ref()
-            .map(|hint| redact_inline_secrets(hint)),
+            .map(|hint| bounded_text(&redact_inline_secrets(hint), MAX_MESSAGE_BYTES)),
     }
 }
 
@@ -1595,6 +1635,19 @@ fn validate_identifier(value: &str, uppercase: bool, label: &str) -> Result<(), 
     Ok(())
 }
 
+fn validate_character_limit(
+    value: &str,
+    max_characters: usize,
+    label: &str,
+) -> Result<(), DiagnosticError> {
+    if value.chars().count() > max_characters {
+        return Err(DiagnosticError(format!(
+            "{label} exceeds its schema character limit"
+        )));
+    }
+    Ok(())
+}
+
 fn bounded_text(value: &str, max_bytes: usize) -> String {
     if value.len() <= max_bytes {
         return value.to_owned();
@@ -1891,19 +1944,17 @@ fn validate_safe_event(event: &SafeDiagnosticEvent) -> Result<(), DiagnosticErro
     if let Some(operation_id) = &event.operation_id {
         validate_identifier(operation_id, false, "operation id")?;
     }
-    if event.message_template.len() > MAX_MESSAGE_BYTES {
-        return Err(DiagnosticError(
-            "diagnostic message exceeds its byte limit".into(),
-        ));
-    }
-    if event
-        .source
-        .as_ref()
-        .is_some_and(|source| source.file.len() > MAX_IDENTIFIER_BYTES * 4)
-    {
-        return Err(DiagnosticError(
-            "diagnostic source path exceeds its byte limit".into(),
-        ));
+    validate_character_limit(
+        &event.message_template,
+        MAX_MESSAGE_BYTES,
+        "diagnostic message",
+    )?;
+    if let Some(source) = &event.source {
+        validate_character_limit(
+            &source.file,
+            MAX_IDENTIFIER_BYTES * 4,
+            "diagnostic source path",
+        )?;
     }
     if event.fields.len() > MAX_FIELD_COUNT || event.error_chain.len() > MAX_ERROR_CHAIN {
         return Err(DiagnosticError(
@@ -1913,11 +1964,11 @@ fn validate_safe_event(event: &SafeDiagnosticEvent) -> Result<(), DiagnosticErro
     let mut field_keys = BTreeSet::new();
     for field in &event.fields {
         validate_identifier(&field.key, false, "field key")?;
-        if field.value.len() > MAX_FIELD_VALUE_BYTES {
-            return Err(DiagnosticError(
-                "diagnostic field value exceeds its byte limit".into(),
-            ));
-        }
+        validate_character_limit(
+            &field.value,
+            MAX_FIELD_VALUE_BYTES,
+            "diagnostic field value",
+        )?;
         if !field_keys.insert(field.key.as_str()) {
             return Err(DiagnosticError(format!(
                 "duplicate diagnostic field key `{}`",
@@ -1927,20 +1978,14 @@ fn validate_safe_event(event: &SafeDiagnosticEvent) -> Result<(), DiagnosticErro
     }
     for cause in &event.error_chain {
         validate_identifier(&cause.code, true, "error cause code")?;
-        if cause.safe_message.len() > MAX_MESSAGE_BYTES {
-            return Err(DiagnosticError(
-                "diagnostic error cause message exceeds its byte limit".into(),
-            ));
-        }
+        validate_character_limit(
+            &cause.safe_message,
+            MAX_MESSAGE_BYTES,
+            "diagnostic error cause message",
+        )?;
     }
-    if event
-        .recovery_hint
-        .as_ref()
-        .is_some_and(|hint| hint.len() > MAX_MESSAGE_BYTES)
-    {
-        return Err(DiagnosticError(
-            "diagnostic recovery hint exceeds its byte limit".into(),
-        ));
+    if let Some(hint) = &event.recovery_hint {
+        validate_character_limit(hint, MAX_MESSAGE_BYTES, "diagnostic recovery hint")?;
     }
     Ok(())
 }
@@ -1948,29 +1993,32 @@ fn validate_safe_event(event: &SafeDiagnosticEvent) -> Result<(), DiagnosticErro
 fn validate_verification_check(check: &VerificationCheckResult) -> Result<(), DiagnosticError> {
     validate_identifier(&check.id, false, "check id")?;
     validate_identifier(&check.scope, false, "check scope")?;
-    if check.title.len() > MAX_IDENTIFIER_BYTES * 2 {
+    if check.title.is_empty() {
         return Err(DiagnosticError(
-            "verification check title exceeds its byte limit".into(),
+            "verification check title must not be empty".into(),
         ));
     }
-    if check.summary.len() > MAX_MESSAGE_BYTES {
-        return Err(DiagnosticError(
-            "verification check summary exceeds its byte limit".into(),
-        ));
-    }
+    validate_character_limit(
+        &check.title,
+        MAX_IDENTIFIER_BYTES * 2,
+        "verification check title",
+    )?;
+    validate_character_limit(
+        &check.summary,
+        MAX_MESSAGE_BYTES,
+        "verification check summary",
+    )?;
     if check.evidence.len() > MAX_FIELD_COUNT {
         return Err(DiagnosticError(
             "verification check evidence exceeds its item limit".into(),
         ));
     }
-    if check
-        .evidence
-        .iter()
-        .any(|item| item.len() > MAX_FIELD_VALUE_BYTES)
-    {
-        return Err(DiagnosticError(
-            "verification check evidence item exceeds its byte limit".into(),
-        ));
+    for item in &check.evidence {
+        validate_character_limit(
+            item,
+            MAX_FIELD_VALUE_BYTES,
+            "verification check evidence item",
+        )?;
     }
     Ok(())
 }
@@ -2299,7 +2347,7 @@ where
 {
     value
         .as_deref()
-        .map(redact_inline_secrets)
+        .map(|hint| bounded_text(&redact_inline_secrets(hint), MAX_MESSAGE_BYTES))
         .serialize(serializer)
 }
 
@@ -2329,14 +2377,8 @@ impl CrashRecord {
         for event in &self.recent_context {
             validate_safe_event(event)?;
         }
-        if self
-            .recovery_hint
-            .as_ref()
-            .is_some_and(|hint| hint.len() > MAX_MESSAGE_BYTES)
-        {
-            return Err(DiagnosticError(
-                "crash recovery hint exceeds its byte limit".into(),
-            ));
+        if let Some(hint) = &self.recovery_hint {
+            validate_character_limit(hint, MAX_MESSAGE_BYTES, "crash recovery hint")?;
         }
         Ok(())
     }
@@ -2349,7 +2391,7 @@ impl CrashRecord {
         safe.recovery_hint = safe
             .recovery_hint
             .take()
-            .map(|hint| redact_inline_secrets(&hint));
+            .map(|hint| bounded_text(&redact_inline_secrets(&hint), MAX_MESSAGE_BYTES));
         serde_json::to_string_pretty(&safe)
             .map_err(|error| DiagnosticError(format!("serialize crash record: {error}")))
     }
@@ -2369,7 +2411,7 @@ impl CrashRecord {
         record.recovery_hint = record
             .recovery_hint
             .take()
-            .map(|hint| redact_inline_secrets(&hint));
+            .map(|hint| bounded_text(&redact_inline_secrets(&hint), MAX_MESSAGE_BYTES));
         Ok(record)
     }
 
@@ -4334,6 +4376,190 @@ mod tests {
     }
 
     #[test]
+    fn verification_report_text_limits_follow_schema_characters() {
+        fn report_json(title: &str, summary: &str, evidence: &str) -> String {
+            serde_json::json!({
+                "schema_version": VERIFICATION_REPORT_SCHEMA_VERSION,
+                "generated_at_unix_ms": 1,
+                "source_commit": null,
+                "requested_scope": null,
+                "outcome": "PASS",
+                "checks": [{
+                    "id": "unicode-limits",
+                    "scope": "diagnostics",
+                    "title": title,
+                    "status": "PASS",
+                    "evidence_kind": "HOST",
+                    "failure_class": null,
+                    "summary": summary,
+                    "evidence": [evidence]
+                }]
+            })
+            .to_string()
+        }
+
+        let japanese_title = "日".repeat(MAX_IDENTIFIER_BYTES * 2);
+        let english_title = "x".repeat(MAX_IDENTIFIER_BYTES * 2);
+        let japanese_summary = "検".repeat(MAX_MESSAGE_BYTES);
+        let japanese_evidence = "証".repeat(MAX_FIELD_VALUE_BYTES);
+        for title in [&japanese_title, &english_title] {
+            let report = VerificationReport::from_json(&report_json(
+                title,
+                &japanese_summary,
+                &japanese_evidence,
+            ))
+            .unwrap();
+            let output: serde_json::Value =
+                serde_json::from_str(&report.to_json().unwrap()).unwrap();
+            let serialized_title = output["checks"][0]["title"].as_str().unwrap();
+            assert!(!serialized_title.is_empty());
+            assert!(
+                serialized_title.len() <= MAX_IDENTIFIER_BYTES * 2,
+                "safe output must retain its byte bound"
+            );
+            assert!(
+                serialized_title.chars().count() <= MAX_IDENTIFIER_BYTES * 2,
+                "safe output must also satisfy the schema character bound"
+            );
+            assert!(output["checks"][0]["summary"].as_str().unwrap().len() <= MAX_MESSAGE_BYTES);
+            assert!(
+                output["checks"][0]["evidence"][0].as_str().unwrap().len() <= MAX_FIELD_VALUE_BYTES
+            );
+        }
+
+        let mut direct = VerificationCheckResult::pass(
+            "unicode-limits",
+            "diagnostics",
+            "title",
+            EvidenceKind::Host,
+            "summary",
+            vec!["evidence".into()],
+        );
+        direct.title = japanese_title;
+        direct.summary = japanese_summary.clone();
+        direct.evidence = vec![japanese_evidence.clone()];
+        let serialized = serde_json::to_value(&direct).unwrap();
+        assert!(serialized["title"].as_str().unwrap().len() <= MAX_IDENTIFIER_BYTES * 2);
+        assert!(serialized["summary"].as_str().unwrap().len() <= MAX_MESSAGE_BYTES);
+        assert!(serialized["evidence"][0].as_str().unwrap().len() <= MAX_FIELD_VALUE_BYTES);
+
+        assert!(VerificationReport::from_json(&report_json(
+            "",
+            &japanese_summary,
+            &japanese_evidence
+        ))
+        .is_err());
+        assert!(VerificationReport::from_json(&report_json(
+            &"日".repeat(MAX_IDENTIFIER_BYTES * 2 + 1),
+            &japanese_summary,
+            &japanese_evidence,
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn diagnostic_event_text_limits_follow_schema_characters() {
+        let max_message = "日".repeat(MAX_MESSAGE_BYTES);
+        let raw = serde_json::json!({
+            "schema_version": DIAGNOSTIC_BUNDLE_SCHEMA_VERSION,
+            "generated_at_unix_ms": 1,
+            "source_commit": null,
+            "host_os": "linux",
+            "host_arch": "x86_64",
+            "verification": {
+                "schema_version": VERIFICATION_REPORT_SCHEMA_VERSION,
+                "generated_at_unix_ms": 1,
+                "source_commit": null,
+                "requested_scope": null,
+                "outcome": "NOT_RUN",
+                "checks": []
+            },
+            "events": [{
+                "schema_version": DIAGNOSTIC_EVENT_SCHEMA_VERSION,
+                "timestamp_unix_ms": 1,
+                "severity": "INFO",
+                "subsystem": "diagnostics",
+                "event_code": "DIAGNOSTICS.UNICODE",
+                "message_template": max_message,
+                "operation_id": null,
+                "error_class": null,
+                "source": null,
+                "fields": [{
+                    "key": "value",
+                    "value": max_message,
+                    "privacy": "PUBLIC"
+                }],
+                "error_chain": [{
+                    "class": "RUNTIME",
+                    "code": "ERROR.UNICODE",
+                    "safe_message": max_message
+                }],
+                "recovery_hint": max_message
+            }]
+        });
+
+        let bundle = DiagnosticsBundle::from_json(&raw.to_string()).unwrap();
+        let output: serde_json::Value = serde_json::from_str(&bundle.to_json().unwrap()).unwrap();
+        assert!(
+            output["events"][0]["message_template"]
+                .as_str()
+                .unwrap()
+                .len()
+                <= MAX_MESSAGE_BYTES
+        );
+        assert!(
+            output["events"][0]["fields"][0]["value"]
+                .as_str()
+                .unwrap()
+                .len()
+                <= MAX_FIELD_VALUE_BYTES
+        );
+        assert!(
+            output["events"][0]["error_chain"][0]["safe_message"]
+                .as_str()
+                .unwrap()
+                .len()
+                <= MAX_MESSAGE_BYTES
+        );
+        assert!(output["events"][0]["recovery_hint"].as_str().unwrap().len() <= MAX_MESSAGE_BYTES);
+
+        let mut oversized = raw.clone();
+        oversized["events"][0]["message_template"] =
+            serde_json::Value::String("日".repeat(MAX_MESSAGE_BYTES + 1));
+        assert!(DiagnosticsBundle::from_json(&oversized.to_string()).is_err());
+
+        let crash = serde_json::json!({
+            "schema_version": DIAGNOSTIC_BUNDLE_SCHEMA_VERSION,
+            "timestamp_unix_ms": 1,
+            "component": "kernel",
+            "build_id": null,
+            "fatal_event": {
+                "schema_version": DIAGNOSTIC_EVENT_SCHEMA_VERSION,
+                "timestamp_unix_ms": 1,
+                "severity": "FATAL",
+                "subsystem": "kernel",
+                "event_code": "KERNEL.PANIC",
+                "message_template": "panic",
+                "operation_id": null,
+                "error_class": null,
+                "source": null,
+                "fields": [],
+                "error_chain": [],
+                "recovery_hint": null
+            },
+            "recent_context": [],
+            "recovery_hint": max_message
+        });
+        let crash = CrashRecord::from_json(&crash.to_string()).unwrap();
+        let output: serde_json::Value = serde_json::from_str(&crash.to_json().unwrap()).unwrap();
+        assert!(output["recovery_hint"].as_str().unwrap().len() <= MAX_MESSAGE_BYTES);
+
+        let mut raw_crash = serde_json::to_value(&crash).unwrap();
+        raw_crash["recovery_hint"] = serde_json::Value::String("日".repeat(MAX_MESSAGE_BYTES + 1));
+        assert!(CrashRecord::from_json(&raw_crash.to_string()).is_err());
+    }
+
+    #[test]
     fn diagnostics_bundle_from_json_rejects_oversize_before_scrubbing() {
         let event =
             DiagnosticEvent::new(Severity::Info, "diagnostics", "DIAGNOSTICS.TEST", "bounded")
@@ -4355,7 +4581,7 @@ mod tests {
         let raw = serde_json::to_string(&raw).unwrap();
 
         let error = DiagnosticsBundle::from_json(&raw).unwrap_err();
-        assert!(error.to_string().contains("byte limit"), "{error}");
+        assert!(error.to_string().contains("character limit"), "{error}");
     }
 
     #[test]

@@ -46,8 +46,9 @@ Reports are versioned by
 validator also enforces unique check IDs and requires the overall outcome to
 match the executed check evidence. A malformed report cannot be accepted as
 `PASS` by deserialization. Bundle, report, and crash-record validators enforce
-the schema's string and collection bounds, while outbound safe views apply the
-same bounds before writing.
+the schema's character and collection bounds. Outbound safe views then redact
+and apply the internal byte limits before writing, so a valid Unicode report is
+accepted but its exported text remains bounded.
 
 ## Fatal-event boundary
 
