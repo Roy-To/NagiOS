@@ -129,6 +129,38 @@ fn files_search_returns_every_candidate_before_the_shared_result_limit() {
 }
 
 #[test]
+fn files_search_ranks_all_candidates_before_the_shared_result_limit() {
+    let host = IntegratedHost::new().unwrap();
+    let prefix_id = {
+        let mut files = host.files.lock().unwrap();
+        for index in 0..100 {
+            insert_preview_file(
+                files.provider_mut(),
+                &format!("b-{index:03}-report.txt"),
+                b"bounded shared ranking fixture",
+            )
+            .unwrap();
+        }
+        let resource_id = insert_preview_file(
+            files.provider_mut(),
+            "report-prefix.txt",
+            b"bounded shared ranking fixture",
+        )
+        .unwrap();
+        host.files_objects.resolve(resource_id).unwrap()
+    };
+
+    let response = host.search("report", Locale::EnUs).unwrap();
+
+    assert_eq!(response.results.len(), 100);
+    assert!(has_provider_identity(
+        &response,
+        "files",
+        &SearchIdentity::Object(prefix_id)
+    ));
+}
+
+#[test]
 fn notes_update_and_delete_replace_search_candidates() {
     let host = IntegratedHost::new().unwrap();
     let note = create_note(&host, "Editable note", "oldneedle content");

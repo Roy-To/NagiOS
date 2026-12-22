@@ -773,7 +773,8 @@ where
                 &mut *service,
                 &self.start,
                 &query.normalized_query,
-                HOST_SEARCH_RESULT_LIMIT,
+                // Rank every visible Files match before applying the shared result limit.
+                usize::MAX,
             )
             .map_err(|error| match error.kind {
                 nagi_files::FilesErrorKind::PermissionDenied
