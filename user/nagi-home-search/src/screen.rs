@@ -197,6 +197,10 @@ impl SearchScreen {
             self.category = category;
             self.selected = None;
             self.refusal = None;
+            // Leaving a category without results can leave nothing to choose.
+            if self.choices().is_empty() {
+                self.categories_focused = false;
+            }
         }
     }
 
@@ -885,6 +889,27 @@ mod tests {
             screen.handle_key(HOME);
             assert_eq!(row_ids(&screen), [1]);
         }
+    }
+
+    #[test]
+    fn leaving_an_empty_category_returns_the_focus_when_no_choice_is_left() {
+        let mut screen = mixed(Locale::EnUs);
+        screen.handle_key(TAB);
+        screen.handle_key(RIGHT);
+        screen.handle_key(SearchKey::Text('b'));
+        begin(&mut screen, "ab", 2);
+        screen.receive(SearchRequestId(2), response(2, vec![note(1)]));
+        screen.handle_key(TAB);
+        assert!(screen.frame().categories_focused);
+
+        // Only Notes has results, so showing everything removes the strip.
+        assert_eq!(screen.handle_key(HOME), SearchKeyAction::Redraw);
+        let frame = screen.frame();
+        assert!(frame.categories.is_empty());
+        assert!(!frame.categories_focused);
+        assert!(crate::surface::field_node(&frame).state.focused);
+        assert_eq!(frame.keys, ["Up/Down select", "Esc close"]);
+        assert_eq!(screen.handle_key(RIGHT), SearchKeyAction::Ignored);
     }
 
     #[test]
