@@ -1,7 +1,9 @@
 # Product Settings process
 
-`nagi-settings` reuses the existing Settings panel, surface adapter, and
-session callback interfaces. C3 launches it as `org.nagi.settings` and passes
+`nagi-settings` reuses the existing Settings session and callback interfaces.
+Its product renderer keeps localized labels, selection, focus and status inside
+the C2 surface while reusing the existing Settings session semantics. C3
+launches it as `org.nagi.settings` and passes
 the connected C2 AF_UNIX surface stream on inherited FD 3. The app uses the
 shared `DESKTOP_SURFACE_APP_ID` routing constant, which the release Desktop
 also supplies. C2 remains responsible for authenticating the channel owner;
