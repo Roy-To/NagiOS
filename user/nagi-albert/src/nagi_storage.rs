@@ -303,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn forward_starts_at_the_first_page_left_when_the_current_page_cannot_be_kept() {
+    fn a_shown_page_that_cannot_be_kept_leaves_no_unreachable_pages() {
         test_service::clear();
         let mut browser = BrowserState::new();
         let tab = browser.active_tab_id().unwrap();
@@ -324,15 +324,9 @@ mod tests {
             restored.tab(tab).unwrap().navigation().current_url(),
             Some(long.as_str())
         );
+        // Where the shown page belongs among the pages left is not known.
+        assert!(restored.tab(tab).unwrap().history_ids.is_empty());
         assert!(!restored.can_go_back(tab));
-        assert!(restored.can_go_forward(tab));
-        for url in ["https://two.example/", "https://three.example/"] {
-            let request = restored.go_forward(tab).unwrap();
-            assert_eq!(request.url, url);
-            restored
-                .complete_navigation(tab, request.id, "Next", 9_600)
-                .unwrap();
-        }
         assert!(!restored.can_go_forward(tab));
     }
 

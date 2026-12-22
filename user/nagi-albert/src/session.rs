@@ -269,8 +269,7 @@ pub fn restore_bytes(
 }
 
 /// Keeps a tab's references to available visits. The cursor stays on its visit,
-/// or moves to the nearest earlier one that is still available. Without one it
-/// is `None`: every page left is a Forward page.
+/// or moves to the nearest earlier one that is still available.
 fn available_references(
     ids: &[HistoryEntryId],
     cursor: Option<usize>,
@@ -313,8 +312,13 @@ fn encode_session_with_history(
         payload.u64(tab.id.0);
         payload.optional_string(tab.navigation.current_url())?;
         payload.string(tab.navigation.title())?;
-        let (history_ids, history_cursor) =
+        let (mut history_ids, history_cursor) =
             available_references(&tab.history_ids, tab.history_cursor, &available);
+        if tab.history_cursor.is_some() && history_cursor.is_none() {
+            // The shown page and all before it were left out. The format cannot
+            // place the tab before the pages left, so they are not offered.
+            history_ids.clear();
+        }
         if history_ids.len() > MAX_SESSION_HISTORY_REFERENCES {
             return Err(CodecError::TooLarge);
         }
@@ -727,6 +731,22 @@ mod tests {
             .warnings
             .contains(&RestoreWarning::HistoryReferencesCleared));
         assert!(!restored.browser.active_tab().unwrap().can_go_back());
+    }
+
+    #[test]
+    fn a_saved_unknown_position_never_offers_forward() {
+        // Earlier versions could save references without a cursor.
+        let mut browser = populated_browser();
+        browser.tabs[0].history_cursor = None;
+        let session = encode_session(&browser).unwrap();
+        let history = encode_history(browser.history()).unwrap();
+        let bookmarks = encode_bookmarks(browser.bookmarks()).unwrap();
+        let mut restored = restore_bytes(Some(&session), Some(&history), Some(&bookmarks)).browser;
+        let tab = restored.active_tab_id().unwrap();
+        assert_eq!(restored.tab(tab).unwrap().history_ids.len(), 2);
+        assert!(!restored.can_go_back(tab));
+        assert!(!restored.can_go_forward(tab));
+        assert!(restored.go_forward(tab).is_err());
     }
 
     #[test]
