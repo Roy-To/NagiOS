@@ -14,13 +14,30 @@ use nagi_calendar_core::time::{Date, DAY, SECOND};
 use nagi_calendar_input_adapter::CalendarEditor;
 use nagi_desktop_surface_contract::SurfaceReady;
 use nagi_localization::{text, Locale};
-use nagi_ui::{color, Color, ColorRole, ThemeMode, TypeRole};
+use nagi_ui::interaction::ComponentKind;
+use nagi_ui::text::MessageKey;
+use nagi_ui::{
+    color, role_for_component, AccessibleField, AccessibleNode, AccessibleState, Color, ColorRole,
+    KeyboardOperation, ThemeMode, TypeRole,
+};
 
 #[path = "../../nagi-init/src/font_japanese_generated.rs"]
 mod generated_font;
 
 const DEFAULT_WIDTH: u16 = 320;
 const DEFAULT_HEIGHT: u16 = 200;
+
+const GLYPH_HEIGHT: i32 = 9;
+const EDITOR_LABELS: [&str; 5] = [
+    "calendar.field.title",
+    "calendar.field.start_date",
+    "calendar.field.start_time",
+    "calendar.field.end_date",
+    "calendar.field.end_time",
+];
+const EDITOR_VALUE_X: i32 = 142;
+const EDITOR_BOX_HEIGHT: i32 = 18;
+const EDITOR_ROW_PITCH: i32 = 23;
 
 pub(super) struct InitialFrame {
     pub width: u16,
@@ -128,19 +145,29 @@ pub(super) fn agenda(
             rgba(ColorRole::TextSecondary),
         );
     } else {
-        let mut agenda = AgendaViewModel::new(rows);
-        if let Some(event_id) = selected_event {
-            agenda.select_event(event_id);
-        }
+        let selected_index =
+            selected_event.and_then(|event_id| rows.iter().position(|event| &event.id == event_id));
         let bounds = AgendaCanvasRect::new(
             8,
             32,
             i32::from(width).saturating_sub(16),
             i32::from(height).saturating_sub(56),
         );
-        render_agenda(&mut canvas, bounds, &agenda, ThemeMode::Light, |schedule| {
-            schedule_label(schedule, day, policy, locale)
-        });
+        let mut draw_from = |first: usize| {
+            let mut agenda = AgendaViewModel::new(&rows[first..]);
+            if let Some(event_id) = selected_event {
+                agenda.select_event(event_id);
+            }
+            render_agenda(&mut canvas, bounds, &agenda, ThemeMode::Light, |schedule| {
+                schedule_label(schedule, day, policy, locale)
+            })
+        };
+        // The renderer reports how many rows fit. When the selection is below
+        // them, redraw with the selected row last.
+        let visible = draw_from(0);
+        if let Some(selected) = selected_index.filter(|&index| visible > 0 && index >= visible) {
+            draw_from(selected + 1 - visible);
+        }
     }
     canvas.text(
         8,
@@ -154,6 +181,47 @@ pub(super) fn agenda(
         height,
         rgba8: canvas.rgba8,
     }
+}
+
+/// The fields and form error shown by the editor. The renderer draws labels,
+/// the focus frame and the error from this, so the screen and its metadata
+/// cannot disagree.
+struct EditorForm {
+    fields: Vec<AccessibleField>,
+    /// The editor only knows that the form was rejected, not which field, so
+    /// the error belongs to the form and no field is marked invalid.
+    error: Option<AccessibleNode>,
+}
+
+fn editor_form(editor: &CalendarEditor, invalid: bool) -> EditorForm {
+    let fields = EDITOR_LABELS
+        .iter()
+        .take(editor.field_count())
+        .enumerate()
+        .map(|(index, label)| AccessibleField {
+            control: AccessibleNode {
+                role: role_for_component(ComponentKind::TextField),
+                name: MessageKey::new(label),
+                description: None,
+                state: AccessibleState {
+                    focused: editor.focused() == index,
+                    ..AccessibleState::new()
+                },
+                focusable: true,
+                keyboard: KeyboardOperation::EditText,
+            },
+            error_message: None,
+        })
+        .collect();
+    let error = invalid.then(|| AccessibleNode {
+        role: role_for_component(ComponentKind::ErrorState),
+        name: MessageKey::new("calendar.invalid_edit"),
+        description: None,
+        state: AccessibleState::new(),
+        focusable: false,
+        keyboard: KeyboardOperation::None,
+    });
+    EditorForm { fields, error }
 }
 
 pub(super) fn event_editor(
@@ -180,58 +248,91 @@ pub(super) fn event_editor(
     };
     canvas.text(8, 8, text(locale, title), rgba(ColorRole::TextPrimary));
 
-    let labels = [
-        "calendar.field.title",
-        "calendar.field.start_date",
-        "calendar.field.start_time",
-        "calendar.field.end_date",
-        "calendar.field.end_time",
-    ];
-    for index in 0..editor.field_count() {
-        let y = 38 + index as i32 * 23;
-        if editor.focused() == index {
+    // Lay out from the bottom: hint, then a line kept free for the error, then
+    // the fields in what remains, so none of them can cover another.
+    let hint_lines = wrap_hint(text(locale, "calendar.edit_hint"), i32::from(width) - 16);
+    let line_pitch = GLYPH_HEIGHT + 2;
+    let hint_y = i32::from(height) - 14 - (hint_lines.len() as i32 - 1) * line_pitch;
+    let error_y = hint_y - GLYPH_HEIGHT - 4;
+    let fields_bottom = error_y - 2;
+
+    let form = editor_form(editor, invalid);
+    let gaps = form.fields.len() as i32 - 1;
+    let fits = |top: i32, pitch: i32| top + gaps * pitch + EDITOR_BOX_HEIGHT <= fields_bottom;
+    let (top, pitch) = if fits(32, EDITOR_ROW_PITCH) {
+        (32, EDITOR_ROW_PITCH)
+    } else {
+        let room = fields_bottom - 20 - EDITOR_BOX_HEIGHT;
+        let pitch = (room / gaps.max(1)).clamp(EDITOR_BOX_HEIGHT, EDITOR_ROW_PITCH);
+        (20, pitch)
+    };
+    // On a surface too low for every field, scroll to the focused one.
+    let visible = ((fields_bottom - top - EDITOR_BOX_HEIGHT) / pitch + 1).max(1) as usize;
+    let first = (editor.focused() + 1).saturating_sub(visible);
+
+    let box_width = i32::from(width).saturating_sub(16);
+    let value_width = 8 + box_width - 4 - EDITOR_VALUE_X;
+    for (row, (field, value)) in form
+        .fields
+        .iter()
+        .zip(editor.fields())
+        .skip(first)
+        .take(visible)
+        .enumerate()
+    {
+        let box_y = top + row as i32 * pitch;
+        let focused = field.control.state.focused;
+        if focused {
             canvas.fill(
                 8,
-                y - 6,
-                i32::from(width).saturating_sub(16),
-                18,
+                box_y,
+                box_width,
+                EDITOR_BOX_HEIGHT,
                 rgba(ColorRole::Surface),
             );
             canvas.frame(
                 8,
-                y - 6,
-                i32::from(width).saturating_sub(16),
-                18,
+                box_y,
+                box_width,
+                EDITOR_BOX_HEIGHT,
                 rgba(ColorRole::Border),
             );
         }
         canvas.text(
             12,
-            y,
-            text(locale, labels[index]),
+            box_y + 6,
+            text(locale, field.control.name.as_str()),
             rgba(ColorRole::TextSecondary),
         );
+        // Typing appends to the value, so keep its end in view while focused.
+        let shown = if focused {
+            fitting_end(value, value_width)
+        } else {
+            fitting_start(value, value_width)
+        };
         canvas.text(
-            142,
-            y,
-            &editor.fields()[index],
+            EDITOR_VALUE_X,
+            box_y + 6,
+            shown,
             rgba(ColorRole::TextPrimary),
         );
     }
-    if invalid {
+    if let Some(error) = &form.error {
         canvas.text(
             12,
-            i32::from(height.saturating_sub(34)),
-            text(locale, "calendar.invalid_edit"),
+            error_y,
+            text(locale, error.name.as_str()),
             rgba(ColorRole::TextSecondary),
         );
     }
-    canvas.text(
-        8,
-        i32::from(height.saturating_sub(14)),
-        text(locale, "calendar.edit_hint"),
-        rgba(ColorRole::TextSecondary),
-    );
+    for (line, hint) in hint_lines.iter().enumerate() {
+        canvas.text(
+            8,
+            hint_y + line as i32 * line_pitch,
+            hint,
+            rgba(ColorRole::TextSecondary),
+        );
+    }
     InitialFrame {
         width,
         height,
@@ -302,6 +403,54 @@ pub(super) fn event_detail(
         height,
         rgba8: canvas.rgba8,
     }
+}
+
+fn text_width(value: &str) -> i32 {
+    value
+        .chars()
+        .map(|character| i32::from(glyph(character).advance))
+        .sum()
+}
+
+/// The longest start of `value` that fits in `width`.
+fn fitting_start(value: &str, width: i32) -> &str {
+    let mut used = 0;
+    for (offset, character) in value.char_indices() {
+        used += i32::from(glyph(character).advance);
+        if used > width {
+            return &value[..offset];
+        }
+    }
+    value
+}
+
+/// The longest end of `value` that fits in `width`.
+fn fitting_end(value: &str, width: i32) -> &str {
+    let mut used = 0;
+    for (offset, character) in value.char_indices().rev() {
+        used += i32::from(glyph(character).advance);
+        if used > width {
+            return &value[offset + character.len_utf8()..];
+        }
+    }
+    value
+}
+
+/// Break a key hint between its double-space separated entries where one line
+/// would run past `width`.
+fn wrap_hint(hint: &str, width: i32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for entry in hint.split("  ") {
+        if let Some(line) = lines.last_mut() {
+            if text_width(line) + text_width("  ") + text_width(entry) <= width {
+                line.push_str("  ");
+                line.push_str(entry);
+                continue;
+            }
+        }
+        lines.push(entry.to_owned());
+    }
+    lines
 }
 
 fn schedule_label(
@@ -420,17 +569,8 @@ impl AgendaCanvas for Canvas {
         if rect.width <= 0 || rect.height <= 0 {
             return;
         }
-        let mut clipped = String::new();
-        let mut used_width = 0i32;
-        for character in value.chars() {
-            let advance = i32::from(glyph(character).advance);
-            if used_width.saturating_add(advance) > rect.width {
-                break;
-            }
-            clipped.push(character);
-            used_width += advance;
-        }
-        Canvas::text(self, rect.x, rect.y, &clipped, rgba_color(color));
+        let clipped = fitting_start(value, rect.width);
+        Canvas::text(self, rect.x, rect.y, clipped, rgba_color(color));
     }
 }
 
@@ -496,23 +636,4 @@ fn rgba_color(color: Color) -> [u8; 4] {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::unavailable;
-    use nagi_desktop_surface_contract::SurfaceReady;
-    use nagi_localization::Locale;
-
-    #[test]
-    fn unavailable_frame_uses_the_selected_system_locale() {
-        let ready = SurfaceReady {
-            surface_id: 19,
-            surface_generation: 7,
-            max_width: 800,
-            max_height: 600,
-        };
-        let english = unavailable(ready, Locale::EnUs);
-        let japanese = unavailable(ready, Locale::JaJp);
-
-        assert_eq!((english.width, english.height), (320, 200));
-        assert_ne!(english.rgba8, japanese.rgba8);
-    }
-}
+mod tests;
