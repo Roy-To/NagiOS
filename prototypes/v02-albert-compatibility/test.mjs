@@ -5,7 +5,7 @@ import { runInNewContext } from "node:vm";
 import { responseFor, SLOW_NAVIGATION_MS } from "./server.mjs";
 
 const page = readFileSync(new URL("./index.html", import.meta.url), "utf8");
-const script = page.match(/<script>([\s\S]*?)<\/script>/)[1];
+const script = page.match(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/i)[1];
 const expected = "日本語入力";
 
 function fixture(storage = new Map(), navigation = "navigate") {
