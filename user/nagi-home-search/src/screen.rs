@@ -7,9 +7,30 @@
 use crate::actions::{ActionAvailability, CapabilityContext, TypedAction};
 use crate::localization::{Locale, LocalizationCatalog, MESSAGE_KEYS};
 use crate::search::{
-    CancellationToken, ProviderIssue, ProviderIssueKind, SearchCategory, SearchContext,
-    SearchError, SearchQuery, SearchRequestId, SearchResponse, SearchResult,
+    normalize_search_text, CancellationToken, ProviderIssue, ProviderIssueKind, SearchCategory,
+    SearchContext, SearchError, SearchQuery, SearchRequestId, SearchResponse, SearchResult,
 };
+use nagi_ui::interaction::KeyCode;
+
+/// One key press, already mapped from the physical key by the host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SearchKey {
+    Text(char),
+    Backspace,
+    Navigation(KeyCode),
+}
+
+/// What the host does after a key press.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SearchKeyAction {
+    Ignored,
+    Redraw,
+    /// Call [`SearchScreen::begin`] for the current text and draw.
+    Search,
+    /// Dispatch the action of the selected row with the host's own checks.
+    Open(TypedAction),
+    Close,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SearchPhase {
@@ -49,6 +70,8 @@ pub struct SearchFrame {
     pub status: String,
     pub rows: Vec<SearchRow>,
     pub issues: Vec<String>,
+    /// The keys that do something in this state.
+    pub keys: Vec<String>,
 }
 
 pub struct SearchScreen {
@@ -60,6 +83,8 @@ pub struct SearchScreen {
     results: Vec<SearchResult>,
     issues: Vec<ProviderIssue>,
     selected: Option<usize>,
+    /// Message key for an Enter that could not open the selected row.
+    refusal: Option<&'static str>,
 }
 
 impl SearchScreen {
@@ -73,6 +98,7 @@ impl SearchScreen {
             results: Vec::new(),
             issues: Vec::new(),
             selected: None,
+            refusal: None,
         }
     }
 
@@ -150,10 +176,61 @@ impl SearchScreen {
         if self.category != category {
             self.category = category;
             self.selected = None;
+            self.refusal = None;
         }
     }
 
+    /// Applies one key press. Typing removes the rows of the previous text.
+    pub fn handle_key(&mut self, key: SearchKey) -> SearchKeyAction {
+        match key {
+            SearchKey::Text(character) if !character.is_control() => {
+                self.set_query(format!("{}{character}", self.query));
+                SearchKeyAction::Search
+            }
+            SearchKey::Backspace if !self.query.is_empty() => {
+                let mut text = self.query.clone();
+                text.pop();
+                self.set_query(text);
+                SearchKeyAction::Search
+            }
+            SearchKey::Navigation(KeyCode::Escape) => SearchKeyAction::Close,
+            SearchKey::Navigation(code @ (KeyCode::ArrowDown | KeyCode::ArrowUp)) => {
+                let before = (self.selected, self.refusal);
+                if code == KeyCode::ArrowDown {
+                    self.select_next();
+                } else {
+                    self.select_previous();
+                }
+                if before == (self.selected, self.refusal) {
+                    SearchKeyAction::Ignored
+                } else {
+                    SearchKeyAction::Redraw
+                }
+            }
+            SearchKey::Navigation(KeyCode::Enter) if self.can_search() => SearchKeyAction::Search,
+            SearchKey::Navigation(KeyCode::Enter) => match self.open_selected() {
+                Ok(action) => SearchKeyAction::Open(action),
+                Err(OpenRefusal::NothingSelected) => SearchKeyAction::Ignored,
+                Err(refusal) => {
+                    self.refusal = Some(match refusal {
+                        OpenRefusal::NotAvailable(availability) => availability.localization_key(),
+                        _ => "search.cannot_open",
+                    });
+                    SearchKeyAction::Redraw
+                }
+            },
+            _ => SearchKeyAction::Ignored,
+        }
+    }
+
+    /// Whether Enter searches: there is text, but no answer or request for it.
+    fn can_search(&self) -> bool {
+        matches!(self.phase, SearchPhase::Idle | SearchPhase::Failed)
+            && !normalize_search_text(&self.query).is_empty()
+    }
+
     pub fn select_next(&mut self) {
+        self.refusal = None;
         let count = self.visible().count();
         self.selected = match self.selected {
             _ if count == 0 => None,
@@ -163,6 +240,7 @@ impl SearchScreen {
     }
 
     pub fn select_previous(&mut self) {
+        self.refusal = None;
         let count = self.visible().count();
         self.selected = match self.selected {
             _ if count == 0 => None,
@@ -210,12 +288,24 @@ impl SearchScreen {
             })
             .collect();
         let status = match self.phase {
+            _ if self.refusal.is_some() => text(self.refusal.unwrap_or_default()),
             SearchPhase::Idle => text("search.empty_prompt"),
             SearchPhase::Loading => text("search.loading"),
             SearchPhase::Failed => text("search.error"),
             SearchPhase::Ready if rows.is_empty() => text("search.no_results"),
             SearchPhase::Ready => format!("{} {}", rows.len(), text("search.result_count")),
         };
+        let mut keys = Vec::new();
+        if self.can_search() {
+            keys.push(text("search.key_search"));
+        }
+        if !rows.is_empty() {
+            keys.push(text("search.key_select"));
+        }
+        if rows.iter().any(|row| row.selected && row.can_open) {
+            keys.push(text("search.key_open"));
+        }
+        keys.push(text("search.key_close"));
         SearchFrame {
             title: text("search.title"),
             query: self.query.clone(),
@@ -223,6 +313,7 @@ impl SearchScreen {
             status,
             rows,
             issues: self.issues.iter().map(|issue| self.issue(issue)).collect(),
+            keys,
         }
     }
 
@@ -264,6 +355,7 @@ impl SearchScreen {
         self.results.clear();
         self.issues.clear();
         self.selected = None;
+        self.refusal = None;
         self.phase = phase;
     }
 }
@@ -426,7 +518,7 @@ mod tests {
         assert!(!frame.rows[0].can_open);
         assert_eq!(
             frame.rows[0].availability_label.as_deref(),
-            Some("権限が必要です")
+            Some("権限がありません")
         );
     }
 
@@ -464,5 +556,97 @@ mod tests {
         begin(&mut screen, "a", 1);
         assert!(screen.receive(SearchRequestId(1), Err(SearchError::StaleRequest)));
         assert_eq!(screen.phase(), SearchPhase::Failed);
+    }
+
+    const ENTER: SearchKey = SearchKey::Navigation(KeyCode::Enter);
+    const DOWN: SearchKey = SearchKey::Navigation(KeyCode::ArrowDown);
+    const UP: SearchKey = SearchKey::Navigation(KeyCode::ArrowUp);
+
+    #[test]
+    fn typing_and_deleting_ask_for_a_search_of_the_new_text() {
+        let mut screen = SearchScreen::new(Locale::JaJp);
+        assert_eq!(
+            screen.handle_key(SearchKey::Backspace),
+            SearchKeyAction::Ignored
+        );
+        for character in ['旅', 'a'] {
+            let action = screen.handle_key(SearchKey::Text(character));
+            assert_eq!(action, SearchKeyAction::Search);
+        }
+        assert_eq!(screen.query(), "旅a");
+        assert_eq!(
+            screen.handle_key(SearchKey::Text('\n')),
+            SearchKeyAction::Ignored
+        );
+
+        begin(&mut screen, "旅a", 1);
+        screen.receive(SearchRequestId(1), response(1, vec![note(1)]));
+        screen.handle_key(DOWN);
+        let action = screen.handle_key(SearchKey::Backspace);
+        assert_eq!(action, SearchKeyAction::Search);
+        assert_eq!(screen.query(), "旅");
+        // Before the new answer Enter searches; it cannot open the old row.
+        assert!(screen.frame().rows.is_empty());
+        assert_eq!(screen.handle_key(ENTER), SearchKeyAction::Search);
+    }
+
+    #[test]
+    fn enter_opens_only_the_selected_row() {
+        let mut screen = SearchScreen::new(Locale::EnUs);
+        begin(&mut screen, "a", 1);
+        assert_eq!(screen.handle_key(ENTER), SearchKeyAction::Ignored);
+        screen.receive(SearchRequestId(1), response(1, vec![note(1), note(2)]));
+        assert_eq!(screen.handle_key(ENTER), SearchKeyAction::Ignored);
+        assert_eq!(screen.handle_key(DOWN), SearchKeyAction::Redraw);
+        assert_eq!(screen.handle_key(DOWN), SearchKeyAction::Redraw);
+        assert_eq!(screen.handle_key(DOWN), SearchKeyAction::Ignored);
+        let open = |id| {
+            SearchKeyAction::Open(TypedAction::OpenObject {
+                object_id: ObjectId(id),
+                app_id: AppId(7),
+            })
+        };
+        assert_eq!(screen.handle_key(ENTER), open(2));
+        assert_eq!(screen.handle_key(UP), SearchKeyAction::Redraw);
+        assert_eq!(screen.handle_key(ENTER), open(1));
+        let escape = SearchKey::Navigation(KeyCode::Escape);
+        assert_eq!(screen.handle_key(escape), SearchKeyAction::Close);
+    }
+
+    #[test]
+    fn a_refused_enter_says_why_until_the_selection_moves() {
+        let denied = ActionAvailability::PermissionRequired {
+            capability: CapabilityId::new("notes.open").unwrap(),
+        };
+        let mut without_action = note(2);
+        without_action.action = None;
+        without_action.action_availability = None;
+        let mut screen = SearchScreen::new(Locale::EnUs);
+        begin(&mut screen, "a", 1);
+        let rows = vec![result(1, SearchCategory::Notes, denied), without_action];
+        screen.receive(SearchRequestId(1), response(1, rows));
+        for reason in ["Permission required", "This result cannot be opened."] {
+            screen.handle_key(DOWN);
+            assert_eq!(screen.frame().status, "2 results");
+            assert!(!screen.frame().keys.contains(&"Enter open".to_owned()));
+            assert_eq!(screen.handle_key(ENTER), SearchKeyAction::Redraw);
+            assert_eq!(screen.frame().status, reason);
+        }
+        // Down on the last row moves nothing but still clears the message.
+        assert_eq!(screen.handle_key(DOWN), SearchKeyAction::Redraw);
+        assert_eq!(screen.frame().status, "2 results");
+    }
+
+    #[test]
+    fn a_failed_search_can_be_repeated_with_enter() {
+        let mut screen = SearchScreen::new(Locale::EnUs);
+        begin(&mut screen, "a", 1);
+        assert_eq!(screen.frame().keys, ["Esc close"]);
+        screen.receive(SearchRequestId(1), Err(SearchError::Cancelled));
+        assert_eq!(screen.frame().keys, ["Enter search", "Esc close"]);
+        assert_eq!(screen.handle_key(ENTER), SearchKeyAction::Search);
+        screen.set_query("  ");
+        assert_eq!(screen.handle_key(ENTER), SearchKeyAction::Ignored);
+        assert_eq!(screen.frame().keys, ["Esc close"]);
     }
 }
