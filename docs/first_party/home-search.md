@@ -66,7 +66,10 @@ it. No product process does this yet.
 ## Home app list surface
 
 `home_screen.rs` owns the Home app list and maps key presses to it: Up/Down,
-Home and End select, Enter starts the selected app, Escape closes. It lists what
+Home and End select, Enter starts the selected app, Tab opens Search, Escape
+closes. Tab works in every state, as Search does not need the app list, and
+returns the typed `OpenSearch` action, which the host checks and dispatches; the
+state of Home is kept for the way back. It lists what
 the registry returned. An app that the registry or the permissions do not allow
 to start stays in the list with the reason, and Enter then shows that reason
 instead of returning an action. After a failed load no earlier app stays, and

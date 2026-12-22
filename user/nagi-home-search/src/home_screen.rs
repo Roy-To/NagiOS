@@ -20,6 +20,8 @@ pub enum HomeKeyAction {
     Reload,
     /// Dispatch the action of the selected app with the host's own checks.
     Launch(TypedAction),
+    /// Dispatch the action the same way. Home stays as it is for the way back.
+    OpenSearch(TypedAction),
     Close,
 }
 
@@ -51,6 +53,8 @@ pub struct HomeFrame {
     pub rows: Vec<HomeRow>,
     /// The keys that do something in this state.
     pub keys: Vec<String>,
+    /// The key that opens Search. It gives way first where room is short.
+    pub search_key: String,
 }
 
 pub struct HomeScreen {
@@ -74,6 +78,11 @@ impl HomeScreen {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn apps_mut(&mut self) -> &mut [HomeApp] {
+        &mut self.apps
+    }
+
     pub fn phase(&self) -> HomePhase {
         self.phase
     }
@@ -95,6 +104,8 @@ impl HomeScreen {
     pub fn handle_key(&mut self, key: KeyCode) -> HomeKeyAction {
         match key {
             KeyCode::Escape => HomeKeyAction::Close,
+            // Search does not depend on the app list, so this always works.
+            KeyCode::Tab => HomeKeyAction::OpenSearch(TypedAction::OpenSearch),
             KeyCode::ArrowDown | KeyCode::ArrowUp | KeyCode::Home | KeyCode::End => {
                 self.move_to(key)
             }
@@ -196,6 +207,7 @@ impl HomeScreen {
             status,
             rows,
             keys,
+            search_key: text("home.key_search"),
         }
     }
 }
