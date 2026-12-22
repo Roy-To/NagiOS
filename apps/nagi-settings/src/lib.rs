@@ -1,10 +1,14 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+#[cfg(target_os = "linux")]
 #[path = "../../../user/nagi-init/src/font.rs"]
 #[allow(dead_code)]
 mod font;
 #[allow(dead_code)]
+mod product_surface;
+#[allow(dead_code)]
 mod settings_store;
+#[cfg(target_os = "linux")]
 #[path = "../../../user/nagi-init/src/ui.rs"]
 #[allow(dead_code)]
 mod ui;
@@ -15,11 +19,7 @@ use nagi_desktop_surface_contract::DESKTOP_SURFACE_APP_ID;
 use nagi_localization::Locale;
 use nagi_sdk::AppId;
 
-use settings_store::{
-    preferences::PreferencesError,
-    runtime::{PasswordResult, PreferencesPersistence, SettingsRuntime},
-    surface::{SettingsSurfaceAction, SettingsSurfaceClient},
-};
+use settings_store::{preferences::PreferencesError, runtime::PreferencesPersistence};
 
 /// Fixed product identity signed into `org.nagi.settings.manifest`.
 const PRODUCT_SETTINGS_APP_IDENTIFIER: &[u8] = b"org.nagi.settings";
@@ -29,6 +29,7 @@ pub const PRODUCT_SETTINGS_APP_ID: AppId = AppId::from_identifier(PRODUCT_SETTIN
 /// channel owner; this value is routing metadata and grants no authority.
 pub const PRODUCT_DESKTOP_APP_ID: AppId = DESKTOP_SURFACE_APP_ID;
 
+#[allow(dead_code)]
 struct UnavailableSettingsProvider;
 
 impl PreferencesPersistence for UnavailableSettingsProvider {
@@ -46,6 +47,7 @@ impl PreferencesPersistence for UnavailableSettingsProvider {
 
 /// Parse optional display metadata supplied by the Desktop.
 #[cfg(unix)]
+#[allow(dead_code)]
 fn product_locale_from_args(
     arguments: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> Result<Locale, String> {
@@ -75,7 +77,12 @@ fn product_locale_from_args(
 /// FD 3. Until C1 supplies the Settings root and same-live-Session callbacks,
 /// the visible panel is read/write unavailable: no path, raw FD, environment
 /// value, development Session, or libnagi Session is used as a fallback.
-#[cfg(unix)]
+#[cfg(all(
+    unix,
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "m10-desktop"
+))]
 pub fn run_product() -> Result<(), String> {
     let locale = product_locale_from_args(std::env::args_os().skip(1))?;
     let stream = take_inherited_surface_stream(3).map_err(|error| error.to_string())?;
@@ -86,10 +93,11 @@ pub fn run_product() -> Result<(), String> {
             "C1 Settings locale callback is not installed",
         ))
     };
-    let mut change_password = |_current: &[u8], _next: &[u8]| PasswordResult::Unavailable;
+    let mut change_password =
+        |_current: &[u8], _next: &[u8]| settings_store::runtime::PasswordResult::Unavailable;
     // C3's canonical --locale is display input only. Without it, preserve the
     // established En-US fallback; neither value creates a Settings write path.
-    let runtime = SettingsRuntime {
+    let runtime = settings_store::runtime::SettingsRuntime {
         pre_login_locale: locale,
         open: &mut open,
         mirror_locale: &mut mirror_locale,
@@ -98,15 +106,20 @@ pub fn run_product() -> Result<(), String> {
     run_with_settings_runtime(stream, runtime)
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    unix,
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "m10-desktop"
+))]
 fn run_with_settings_runtime<S>(
     stream: UnixStream,
-    runtime: SettingsRuntime<'_, S>,
+    runtime: settings_store::runtime::SettingsRuntime<'_, S>,
 ) -> Result<(), String>
 where
     S: PreferencesPersistence,
 {
-    let mut surface = SettingsSurfaceClient::connect_from_inherited(
+    let mut surface = product_surface::ProductSettingsClient::connect_from_inherited(
         runtime,
         stream,
         PRODUCT_SETTINGS_APP_IDENTIFIER,
@@ -121,23 +134,24 @@ where
             .receive_input()
             .map_err(|error| format!("Settings input failed: {error:?}"))?
         {
-            None | Some(SettingsSurfaceAction::Close) => return Ok(()),
-            Some(SettingsSurfaceAction::Redraw(_)) => {
+            None | Some(product_surface::ProductSettingsAction::Close) => return Ok(()),
+            Some(product_surface::ProductSettingsAction::Redraw(_)) => {
                 surface
                     .present_frame()
                     .map_err(|error| format!("Settings frame failed: {error:?}"))?;
             }
-            Some(SettingsSurfaceAction::PasswordChangeRequested) => {
+            Some(product_surface::ProductSettingsAction::PasswordChangeRequested) => {
                 // The C2 surface has no secure/text input event. Keep the
                 // credential form and verifier entirely on the C1 path.
                 return Err("C1 secure password-change route is not installed".into());
             }
-            Some(SettingsSurfaceAction::Ignored) => {}
+            Some(product_surface::ProductSettingsAction::Ignored) => {}
         }
     }
 }
 
 #[cfg(unix)]
+#[allow(dead_code)]
 fn take_inherited_surface_stream(fd: RawFd) -> io::Result<UnixStream> {
     validate_connected_unix_stream(fd)?;
     // SAFETY: validation above established that `fd` is an open, connected
@@ -147,6 +161,7 @@ fn take_inherited_surface_stream(fd: RawFd) -> io::Result<UnixStream> {
 }
 
 #[cfg(unix)]
+#[allow(dead_code)]
 fn validate_connected_unix_stream(fd: RawFd) -> io::Result<()> {
     let mut socket_type: libc::c_int = 0;
     let mut option_length = std::mem::size_of_val(&socket_type) as libc::socklen_t;
@@ -198,10 +213,10 @@ fn validate_connected_unix_stream(fd: RawFd) -> io::Result<()> {
 mod tests {
     use std::{cell::Cell, os::fd::AsRawFd, os::unix::net::UnixStream, rc::Rc};
 
+    use crate::product_surface::{ProductSettings, ProductSettingsAction, ProductSettingsInput};
     use crate::settings_store::{
         preferences::{Preferences, PreferencesError, ReadPreferences},
         runtime::{PasswordResult, PreferencesPersistence, SettingsRuntime},
-        surface::{SettingsSurface, SettingsSurfaceAction, SettingsSurfaceInput},
     };
     use nagi_localization::Locale;
     use nagi_persistence_contract::Revision;
@@ -321,31 +336,31 @@ mod tests {
             change_password: &mut change_password,
         };
 
-        let mut surface = SettingsSurface::open(runtime);
-        assert_eq!(surface.preferences().locale, Locale::EnUs);
+        let mut settings = ProductSettings::open(runtime);
+        assert_eq!(settings.preferences().locale, Locale::EnUs);
         assert_eq!(opens.get(), 1);
         assert_eq!(reads.get(), 1);
 
         assert!(matches!(
-            surface.handle_focused_input(SettingsSurfaceInput::FocusNext),
-            SettingsSurfaceAction::Redraw(_)
+            settings.handle_input(ProductSettingsInput::FocusNext),
+            ProductSettingsAction::Redraw(_)
         ));
         // ReloadRequired blocks language changes but leaves the C1 request available.
         assert_eq!(
-            surface.handle_focused_input(SettingsSurfaceInput::Activate),
-            SettingsSurfaceAction::Ignored
+            settings.handle_input(ProductSettingsInput::Activate),
+            ProductSettingsAction::Ignored
         );
-        assert_eq!(surface.preferences().locale, Locale::EnUs);
+        assert_eq!(settings.preferences().locale, Locale::EnUs);
         // Japanese -> Light -> Dark -> Password.
         for _ in 0..3 {
             assert!(matches!(
-                surface.handle_focused_input(SettingsSurfaceInput::FocusNext),
-                SettingsSurfaceAction::Redraw(_)
+                settings.handle_input(ProductSettingsInput::FocusNext),
+                ProductSettingsAction::Redraw(_)
             ));
         }
         assert_eq!(
-            surface.handle_focused_input(SettingsSurfaceInput::Activate),
-            SettingsSurfaceAction::PasswordChangeRequested
+            settings.handle_input(ProductSettingsInput::Activate),
+            ProductSettingsAction::PasswordChangeRequested
         );
         assert_eq!(writes.get(), 0);
         assert_eq!(locale_mirrors.get(), 0);
@@ -385,13 +400,13 @@ mod tests {
             change_password: &mut change_password,
         };
 
-        let mut surface = SettingsSurface::open(runtime);
-        assert_eq!(surface.preferences().locale, Locale::JaJp);
+        let mut settings = ProductSettings::open(runtime);
+        assert_eq!(settings.preferences().locale, Locale::JaJp);
         assert_eq!(
-            surface.handle_focused_input(SettingsSurfaceInput::Activate),
-            SettingsSurfaceAction::Ignored
+            settings.handle_input(ProductSettingsInput::Activate),
+            ProductSettingsAction::Ignored
         );
-        assert_eq!(surface.preferences().locale, Locale::JaJp);
+        assert_eq!(settings.preferences().locale, Locale::JaJp);
         assert_eq!(reads.get(), 1);
         assert_eq!(writes.get(), 0);
     }

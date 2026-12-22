@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::browser_state::BrowserState;
-use crate::input::chrome_action_at;
+use crate::input::{chrome_action_at, CHROME_HEIGHT};
 use crate::ui::{self, BrowserChromeAction};
 
 const HEIGHT: u32 = 200;
@@ -189,6 +189,21 @@ fn the_active_tab_closes_where_its_button_is_drawn() {
                 width: 14,
                 height: 11,
             };
+            // Only the drawn button closes: not the strip above or below it, nor
+            // any point of a tab that is not selected.
+            for y in 0..CHROME_HEIGHT {
+                for x in 0..width {
+                    let closes = matches!(
+                        chrome_action_at(&view, width, x, y),
+                        Some(BrowserChromeAction::CloseTab(_))
+                    );
+                    let on_button = (right - 14..right).contains(&x) && (3..17).contains(&y);
+                    assert_eq!(closes, on_button, "{context} {x},{y}");
+                }
+            }
+            for y in [0, 2, 17, 19] {
+                assert_eq!(chrome_action_at(&view, width, right - 7, y), select);
+            }
             let mark = mask(&frame, width, button, ICON);
             assert_eq!(mark.iter().filter(|&&set| set).count(), 13, "{context}");
 
