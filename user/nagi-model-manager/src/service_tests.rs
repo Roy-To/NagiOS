@@ -4,6 +4,7 @@ use crate::testing::{FakeModelBackend, FakeSession, MemoryArtifactReader, NeverC
 use crate::{BackendDescriptor, BackendHealth, BackendResponse, GenerationOptions, TokenUsage};
 use alloc::{format, rc::Rc, vec, vec::Vec};
 use core::cell::Cell;
+use nagi_memory_admission::{MeasuredMemory, MeasuredResourceBudget, MemoryAdmissionError};
 use sha2::{Digest, Sha256};
 
 struct Artifacts {
@@ -120,6 +121,15 @@ type Service = LazyModelService<ProbeBackend, Artifacts, TestClock>;
 fn budget() -> ResourceBudget {
     ResourceBudget {
         available_ram_bytes: 4 * 1024 * 1024 * 1024,
+        available_storage_bytes: 4 * 1024 * 1024 * 1024,
+        cpu_cores: 1,
+        gpu_available: false,
+    }
+}
+
+fn measured_budget(memory: MeasuredMemory) -> MeasuredResourceBudget {
+    MeasuredResourceBudget {
+        memory,
         available_storage_bytes: 4 * 1024 * 1024 * 1024,
         cpu_cores: 1,
         gpu_available: false,
@@ -361,6 +371,153 @@ fn low_resource_budget_unloads_and_prevents_reload_until_resources_recover() {
     service.set_resource_budget(budget()).unwrap();
     service.generate(&request(&cap), &NeverCancel).unwrap();
     assert_eq!(service.backend().fake.load_count, 2);
+}
+
+#[test]
+fn measured_memory_admits_the_exact_minimum_and_rejects_one_byte_less_before_io() {
+    let cap = capability();
+    let mut exact = service();
+    let minimum = exact.model.manifest().resources.minimum_ram_bytes;
+    exact
+        .set_measured_resource_budget(measured_budget(MeasuredMemory::Available {
+            available_bytes: minimum,
+        }))
+        .unwrap();
+    exact.generate(&request(&cap), &NeverCancel).unwrap();
+    assert_eq!(exact.backend().fake.load_count, 1);
+
+    let mut short = service();
+    short
+        .set_measured_resource_budget(measured_budget(MeasuredMemory::Available {
+            available_bytes: minimum - 1,
+        }))
+        .unwrap();
+    assert_eq!(
+        short.generate(&request(&cap), &NeverCancel),
+        Err(ModelServiceError::MemoryAdmission(
+            MemoryAdmissionError::Insufficient {
+                required_bytes: minimum,
+                available_bytes: minimum - 1,
+            }
+        ))
+    );
+    assert_eq!(short.artifacts.opens.get(), 0);
+    assert_eq!(short.backend().fake.load_count, 0);
+    assert_eq!(short.backend().fake.infer_count, 0);
+}
+
+#[test]
+fn an_unknown_memory_measurement_does_not_unload_a_resident_model_or_claim_pressure() {
+    let mut service = service();
+    let cap = capability();
+    service.generate(&request(&cap), &NeverCancel).unwrap();
+
+    service
+        .set_measured_resource_budget(measured_budget(MeasuredMemory::Unavailable))
+        .unwrap();
+    assert_eq!(
+        service.generate(
+            &ModelRequest {
+                request_id: 2,
+                ..request(&cap)
+            },
+            &NeverCancel
+        ),
+        Err(ModelServiceError::MemoryAdmission(
+            MemoryAdmissionError::Unavailable
+        ))
+    );
+    assert_eq!(service.resource_report().loaded_model_sessions, 1);
+    assert_eq!(service.backend().fake.unload_count, 0);
+    assert_eq!(service.artifacts.opens.get(), 1);
+    assert_eq!(service.backend().fake.load_count, 1);
+    assert_eq!(service.backend().fake.infer_count, 1);
+
+    let minimum = service.model.manifest().resources.minimum_ram_bytes;
+    service
+        .set_measured_resource_budget(measured_budget(MeasuredMemory::Available {
+            available_bytes: minimum,
+        }))
+        .unwrap();
+    service
+        .generate(
+            &ModelRequest {
+                request_id: 3,
+                ..request(&cap)
+            },
+            &NeverCancel,
+        )
+        .unwrap();
+    assert_eq!(service.backend().fake.load_count, 1);
+    assert_eq!(service.backend().fake.infer_count, 2);
+}
+
+#[test]
+fn measured_pressure_unloads_and_recovery_permits_a_new_load() {
+    let mut service = service();
+    let cap = capability();
+    let minimum = service.model.manifest().resources.minimum_ram_bytes;
+    service.generate(&request(&cap), &NeverCancel).unwrap();
+
+    service
+        .set_measured_resource_budget(measured_budget(MeasuredMemory::Available {
+            available_bytes: 1,
+        }))
+        .unwrap();
+    assert_eq!(service.backend().fake.unload_count, 1);
+    assert_eq!(service.resource_report().loaded_model_sessions, 0);
+    assert_eq!(
+        service.generate(
+            &ModelRequest {
+                request_id: 2,
+                ..request(&cap)
+            },
+            &NeverCancel
+        ),
+        Err(ModelServiceError::MemoryAdmission(
+            MemoryAdmissionError::Insufficient {
+                required_bytes: minimum,
+                available_bytes: 1,
+            }
+        ))
+    );
+    assert_eq!(service.backend().fake.load_count, 1);
+
+    service
+        .set_measured_resource_budget(measured_budget(MeasuredMemory::Available {
+            available_bytes: minimum,
+        }))
+        .unwrap();
+    service
+        .generate(
+            &ModelRequest {
+                request_id: 3,
+                ..request(&cap)
+            },
+            &NeverCancel,
+        )
+        .unwrap();
+    assert_eq!(service.backend().fake.load_count, 2);
+}
+
+#[test]
+fn a_known_non_memory_shortage_keeps_the_existing_resource_limit() {
+    let mut service = service();
+    let minimum = service.model.manifest().resources.minimum_ram_bytes;
+    service
+        .set_measured_resource_budget(MeasuredResourceBudget {
+            memory: MeasuredMemory::Unavailable,
+            available_storage_bytes: 0,
+            cpu_cores: 1,
+            gpu_available: false,
+        })
+        .unwrap();
+    assert_eq!(
+        service.generate(&request(&capability()), &NeverCancel),
+        Err(ModelServiceError::ResourceLimit)
+    );
+    assert_eq!(service.artifacts.opens.get(), 0);
+    assert!(minimum > 0);
 }
 
 #[test]
