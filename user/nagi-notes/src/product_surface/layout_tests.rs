@@ -4,13 +4,18 @@ use super::{
     color, glyph, rgba, wrap_lines, ColorRole, NotesProductCanvas, NotesProductView,
     ProductInputOutcome, LIGHT_THEME,
 };
+use crate::owner_channel::{dispatch, read_request, write_reply, OwnerChannelNoteStore};
+use crate::owner_channel::{Reply, Request};
 use crate::{
     Block, BlockKind, InMemoryNoteStore, Locale, NoteDocument, NoteStore, NoteSummary, ObjectId,
     StoreError, Timestamp,
 };
 use nagi_abi::{INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB, INPUT_KEY_UP};
 use nagi_desktop_surface_contract::{SurfaceInputEvent, SurfaceInputKind};
+use std::io::Write;
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::thread;
 
 const LOCALES: [Locale; 2] = [Locale::EnUs, Locale::JaJp];
 const KEY_A: u16 = 30;
@@ -419,7 +424,12 @@ fn each_state_offers_exactly_the_keys_that_work() {
 fn an_unreadable_note_is_named_and_the_others_stay_reachable() {
     let failures: [Failure; 4] = [
         corrupt,
-        || Err(StoreError::Io("synthetic".to_owned())),
+        || {
+            Err(StoreError::RevisionConflict {
+                expected: 1,
+                actual: 2,
+            })
+        },
         || Ok(None),
         // Another note than the one asked for.
         || Ok(Some(note(9, Some("hidden")))),
@@ -466,8 +476,11 @@ fn an_unreadable_note_is_named_and_the_others_stay_reachable() {
 
 #[test]
 fn lost_storage_or_session_still_closes_the_whole_list() {
-    let failures: [Failure; 2] = [
+    let failures: [Failure; 5] = [
         || Err(StoreError::Unavailable),
+        || Err(StoreError::Io("synthetic".to_owned())),
+        || Err(StoreError::OutcomeUnknown),
+        || Err(StoreError::SandboxViolation("synthetic".to_owned())),
         || Err(StoreError::SessionGateRejected),
     ];
     for locale in LOCALES {
@@ -479,6 +492,74 @@ fn lost_storage_or_session_still_closes_the_whole_list() {
                 assert_eq!(press(&mut view, code), ProductInputOutcome::Unchanged);
             }
         }
+    }
+}
+
+/// Opens three notes through an owner that answers the first read of a note,
+/// the newest one, with `answer`.
+fn open_through_owner(
+    locale: Locale,
+    answer: fn(&mut UnixStream),
+) -> (NotesProductView, thread::JoinHandle<()>) {
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    let owner = thread::spawn(move || {
+        let store = InMemoryNoteStore::new();
+        for id in 1..=3 {
+            store.commit(&note(id, Some("body")), 0).unwrap();
+        }
+        let mut answer = Some(answer);
+        while let Ok(request) = read_request(&mut peer) {
+            let is_read = matches!(request, Request::LoadRevision { .. });
+            match answer.take_if(|_| is_read) {
+                Some(answer) => answer(&mut peer),
+                None => write_reply(&mut peer, &dispatch(&store, request)).unwrap(),
+            }
+        }
+    });
+    let store = Arc::new(OwnerChannelNoteStore::new(client).unwrap());
+    (NotesProductView::with_store(locale, store), owner)
+}
+
+#[test]
+fn a_broken_owner_connection_does_not_offer_the_other_notes() {
+    let answers: [fn(&mut UnixStream); 2] = [
+        // Not a message.
+        |peer| peer.write_all(&[0, 0, 0, 2, b'{', b'{']).unwrap(),
+        // A valid message that does not answer the request.
+        |peer| write_reply(peer, &Reply::Listed { notes: Vec::new() }).unwrap(),
+    ];
+    for locale in LOCALES {
+        for answer in answers {
+            let (mut view, owner) = open_through_owner(locale, answer);
+            // The client has closed the connection.
+            owner.join().unwrap();
+            assert!(!view.note_unreadable);
+            let disconnected = draw(&NotesProductView::new(locale), 320, 200);
+            assert!(draw(&view, 320, 200).pixels == disconnected.pixels);
+            for code in [INPUT_KEY_DOWN, INPUT_KEY_UP] {
+                assert_eq!(press(&mut view, code), ProductInputOutcome::Unchanged);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_damaged_note_from_the_owner_leaves_the_others_reachable() {
+    for locale in LOCALES {
+        let (mut view, owner) = open_through_owner(locale, |peer| {
+            let document = Some("damaged".to_owned());
+            write_reply(peer, &Reply::Loaded { document }).unwrap();
+        });
+        assert!(view.note_unreadable && view.selected_document.is_none());
+        assert_eq!(
+            press(&mut view, INPUT_KEY_DOWN),
+            ProductInputOutcome::Refresh
+        );
+        let selected = view.selected_document.as_ref().map(|note| note.id);
+        assert_eq!(selected, Some(ObjectId(2)));
+        assert!(find(&draw(&view, 320, 200), "body", ColorRole::TextPrimary).is_some());
+        drop(view);
+        owner.join().unwrap();
     }
 }
 
