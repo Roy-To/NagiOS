@@ -26,6 +26,7 @@ use std::time::Duration;
 mod agenda_keys;
 mod agenda_layout;
 mod dates;
+mod delete_time;
 mod detail;
 mod editor_focus;
 mod field_errors;
