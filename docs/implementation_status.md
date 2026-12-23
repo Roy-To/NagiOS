@@ -1,3 +1,28 @@
+## Files unused trash listing — 2026-12-23
+
+Status: **PARTIAL for 0.2-M07; owner-scoped Files regression added.** The
+product Files trash view now treats a user profile with no internal Files
+storage as an empty trash instead of passing a missing-directory error to the
+permission response. Listing does not create `.nagi-files`, `trash`, or an
+index. Existing internal storage and trash directories are still verified,
+and a non-directory at either location is still rejected with
+`SandboxEscape`.
+
+The product path is `surface_owner_view::refresh_trash` -> owner-channel
+`Request::List { trash: true }` -> `FilesService::list_trash` ->
+`OwnerScopedSandboxProvider::list_trash`. The change is in that final
+provider path; no UI strings, permissions, public types, or saved formats
+changed.
+
+Three Linux/root provider regressions were added for a fresh profile, an
+internal directory without a trash directory, and non-directory internal or
+trash entries. They compile into the Linux x86-64 musl test binary. They were
+not executed on this macOS arm64 Host because the C1 Linux fixture requires a
+Linux root runner; product Linux execution and QEMU were not run. The pinned
+macOS arm64 Host Files suite passed 140 tests, changed-file rustfmt and
+`git diff --check` passed, Linux musl test type-check passed, and Clippy passed
+after allowing only pre-existing warnings in four unchanged tests/sources.
+
 ## Diagnostics report output paths — 2026-12-23
 
 Status: **PARTIAL for 0.2-M04; command notices use the existing safe renderer.**
