@@ -108,6 +108,14 @@ impl FilesKeys {
             .map(|edit| (edit.text.as_str(), edit.invalid))
     }
 
+    /// Whether an open name editor takes this key without submitting it.
+    pub(crate) fn only_edits_name(&self, code: u16) -> bool {
+        self.name.is_some()
+            && (code == BACKSPACE
+                || matches!(code, 42 | 54)
+                || name_char(code, self.left_shift || self.right_shift).is_some())
+    }
+
     pub fn begin_restore_as(&mut self, id: ResourceId, parent: Location, name: &FileName) {
         self.edit_name(Purpose::RestoreAs(id, parent), name.as_str());
     }
