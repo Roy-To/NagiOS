@@ -6,7 +6,7 @@
 
 [Linux 0.2 受入対応表](../Nagi_OS_0.2_Linux_Acceptance_Crosswalk.md)の M00〜M30 の受入項目（`Mxx.nn`）を、1項目ずつ今の `main` と照合しました。
 
-- 照合した `main`: `1f475406604feb9a3fac940e1d866faec981f771`（2026-12-23）
+- 照合した `main`: `8632e770f1d1805c10e0afc2b6ba1748707ff3cb`（2026-12-23 12:00 JST）。最初は `1f475406604feb9a3fac940e1d866faec981f771` で照合し、その後に入った #1033、#1035、#1044 の分を見直しました。
 - 照合の方法: 実装とテストのファイルを読み、テスト名と中身から各項目に当たる試験を探しました。対応表が挙げる根拠リンクは、すべて `main` に存在しました。
 - `docs/implementation_status.md` は読んでいません（AGENTS.md の指示どおり、全体は読まない）。
 
@@ -30,7 +30,7 @@
 
 ## 2. 今回実行した試験
 
-この点検のために、次のコマンドを `main` の上で実行しました。
+この点検のために、次のコマンドを実行しました。`tools/nagi-cli`、`user/nagi-albert-linux-tests`、`./nagi dev verify` は 8632e77 で、それ以外は 1f47540 で実行しました。1f47540 から 8632e77 までの変更は `tools/nagi-cli/src/diagnostics.rs`、`user/nagi-albert/src` の3ファイル、`docs/testing/diagnostics-and-verification.md` だけです。
 
 ```sh
 cargo test --manifest-path <クレート>/Cargo.toml
@@ -39,8 +39,8 @@ cargo test --manifest-path <クレート>/Cargo.toml
 
 | 対象 | 結果 | 関係する項目 |
 | --- | --- | --- |
-| `./nagi dev verify` | PASS（登録 32 件、状態ファイル 25 件を検証） | M00.01, M01 |
-| `tools/nagi-cli` | 168 通過、2 失敗（下の注1） | M01, M02, M04 |
+| `./nagi dev verify` | PASS（登録 32 件、状態ファイル 25 件を検証。1f47540 と 8632e77 の両方） | M00.01, M01 |
+| `tools/nagi-cli` | 8632e77 で 184 通過（1f47540 では 168 通過、2 失敗。下の注1） | M01, M02, M04 |
 | `tools/legal` | 32 通過 | M03 |
 | `crates/nagi-i18n` | 58 通過 | M06 |
 | `user/nagi-localization` | 8 通過 | M06 |
@@ -71,11 +71,11 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | `apps/nagi-files` | 150 通過、1 無視 | M17, M23 |
 | `user/nagi-notes` | 151 通過 | M17, M24 |
 | `user/nagi-home-search` | 116 通過 | M26 |
-| `user/nagi-albert-linux-tests` | 193 通過 | M27 |
+| `user/nagi-albert-linux-tests` | 8632e77 で 212 通過（1f47540 では 193 通過） | M27 |
 | `user/nagi-init-linux-tests` | 293 通過、1 失敗、2 無視（下の注2） | M07, M09, M13 ほか |
 | `crates/nagi-service-contract`, `crates/nagi-persistence-contract` | 試験 0 件 | M10, M15 |
 
-- 注1: `tools/nagi-cli` の失敗 2 件（`legal_delegation_preserves_json_and_error_exit_status`、`delegated_legal_outputs_are_deterministic_and_notice_remains_a_candidate`）は、`tools/legal` をオフラインで呼ぶ前の準備がこの環境になく、依存クレートを取れずに止まったものです。CI には事前準備の手順（`ci.yml` の「Prepare and verify standalone Legal before offline CLI delegation」）があります。製品の不具合かどうかは、今回の実行では確かめられていません。
+- 注1: `tools/nagi-cli` の失敗 2 件（`legal_delegation_preserves_json_and_error_exit_status`、`delegated_legal_outputs_are_deterministic_and_notice_remains_a_candidate`）は、`tools/legal` をオフラインで呼ぶ前の準備がこの環境になく、依存クレートを取れずに止まったものです。CI には事前準備の手順（`ci.yml` の「Prepare and verify standalone Legal before offline CLI delegation」）があります。`tools/legal` の試験で依存クレートを取ったあと、8632e77 で再実行すると、この2件も通りました。環境の準備不足による失敗だったと見ています。
 - 注2: `user/nagi-init-linux-tests` の `fifo_bootstrap_markers_are_rejected_without_blocking` は、全体を並列で実行したときに `No child processes` で失敗し、単独で2回実行すると通りました。並列実行で子プロセスの回収がぶつかる不安定な試験の可能性があります（推測）。直していません。
 - `crates/nagi-c1-session-runtime` には単独の `Cargo.toml` がなく、単独では実行していません。
 - Host の試験しか実行していません。Linux ゲスト（QEMU）の受入試験は実行していません。
@@ -85,12 +85,12 @@ cargo test --manifest-path <クレート>/Cargo.toml
 
 | 判定 | 項目数 |
 | --- | --- |
-| ある | 44 |
-| 一部 | 125 |
+| ある | 45 |
+| 一部 | 124 |
 | ない | 34 |
 | 合計 | 203 |
 
-「推測」と書いた項目は 26 件で、上の数に含まれます。「ある」のうち 15 件は、項目の文面が target を求めていないと判断し、Host の試験だけで「ある」としたものです（表では「なし（Host のみ）」と書いています）。
+「推測」と書いた項目は 26 件で、上の数に含まれます。「ある」のうち 16 件は、項目の文面が target を求めていないと判断し、Host の試験だけで「ある」としたものです（表では「なし（Host のみ）」と書いています）。
 
 大きく足りないところ:
 
@@ -151,8 +151,8 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
 | M04.01 | ある | `tools/nagi-cli/src/diagnostics.rs` の秘匿化の試験多数 | なし |
-| M04.02 | 一部 | `crates/nagi-job-scheduler/src/tests.rs`、`crates/nagi-notification-core` に送り先の失敗の試験 | 共通の診断経路で送り先が壊れても止まらないことの試験 |
-| M04.03 | 一部 | `crash_capture_keeps_only_bounded_recent_context_and_requires_fatal_event`、通知の `diagnostics_events_are_rate_limited_to_a_bounded_window` | 共通の診断経路での保存量と頻度の上限 |
+| M04.02 | ある | `tools/nagi-cli/src/diagnostics.rs` の `json_lines_sink_propagates_writer_failures_without_panicking`（#1044）、`crates/nagi-job-scheduler/src/tests.rs` | なし（Host のみ） |
+| M04.03 | 一部 | `crash_record_validation_enforces_event_and_recovery_bounds`、`json_lines_sink_writes_one_bounded_redacted_record_per_event`（#1044）、通知の `diagnostics_events_are_rate_limited_to_a_bounded_window` | 共通の診断経路での頻度の上限（記録の大きさの上限は #1044 で入った） |
 | M04.04 | 一部 | 上の crash capture の試験。`diagnostics/state.json` は PARTIAL | Linux 上で実際にクラッシュ / 健康状態のスナップショットを作る |
 | M04.05 | 一部（推測） | `development.rs` の `diagnostic_report_hashes_logs_and_records_artifact_metadata` | 報告にソースとビルドの指紋が入ることを確かめる試験 |
 | M04.06 | ない（推測） | 該当する試験が見つからない | 診断の記録が Activity に混ざらないことの試験 |
@@ -336,7 +336,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | M20.01 | 一部 | `apps/nagi-files` の `selected_context_snapshot_is_published_through_a_typed_boundary`、`user/nagi-albert/src/assistant_context.rs` | 共通の Context 契約を作る |
 | M20.02 | ない（推測） | 点検する試験が見つからない | 中核がアプリのメモリを読まないことの確認 |
 | M20.03 | ない | 論理 Session を再起動で保つ契約が見つからない | 論理 Session の契約と試験 |
-| M20.04 | 一部（推測） | Albert の `only_the_assistant_receives_the_page_as_untrusted_context` | Context の取得に権限の絞り込みをかける |
+| M20.04 | 一部（推測） | Albert の `only_the_assistant_receives_the_page_as_untrusted_context`、`a_refused_request_reads_nothing_from_the_page`（#1033） | Context の取得に権限の絞り込みをかける |
 | M20.05 | 一部 | `crates/nagi-desktop-surface-contract`（24 試験、未実行） | 将来の機器の種類を契約に埋め込まないことの確認 |
 
 ### M21 SDK / アプリの生態系
@@ -418,7 +418,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
 | M27.01 | ない | 現在の Linux target で実際の HTTPS サイトを描画した記録がない（旧ゲスト経路は引き継がない） | Servo を固定し、Linux で実サイトを描画する |
-| M27.02 | 一部 | `user/nagi-albert/src/assistant_context.rs`、Draft #1033 | target での確認 |
+| M27.02 | 一部 | `user/nagi-albert/src/assistant_context.rs` の `a_page_that_changes_while_it_is_read_is_not_shared`、`sign_in_details_in_the_address_are_not_shared`（#1033） | target での確認 |
 | M27.03 | 一部 | `bookmarking_a_page_again_after_a_restart_keeps_every_bookmark`、`a_page_that_cannot_be_stored_does_not_spoil_the_saved_session` | target での確認 |
 | M27.04 | 一部 | `user/nagi-notes` の `albert_page_and_selection_reference_survives_host_persistence` | target で公開契約を通して受け渡す |
 | M27.05 | ない | Terminal の実装がない。設計書は Draft #1068 | 設計書7章に沿って実装する（別タスクで着手） |
@@ -470,5 +470,5 @@ cargo test --manifest-path <クレート>/Cargo.toml
 
 - テスト名と中身の一部から判定しました。試験が項目の条件をすべて満たしているかは、一つずつ深くは読んでいません。
 - 「ない」は「今回の探し方では見つからなかった」という意味です。別の名前で実装がある可能性があります。
-- Draft の PR（#1068、#1033、#1035、#785 など）の中身は判定に入れていません。
+- 開いている PR（#1068、#1070〜#1073、#785 など）の中身は判定に入れていません。
 - 対応表自体が REVIEW NOTE / PROVISIONAL です。対応表が変われば判定も変わります。
