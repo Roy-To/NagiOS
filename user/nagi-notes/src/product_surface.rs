@@ -1100,6 +1100,17 @@ fn typed_character(code: u16, shift: bool) -> Option<char> {
         51 => (',', '<'),
         52 => ('.', '>'),
         53 => ('/', '?'),
+        // Num Lock is not followed: the digit keys of the keypad type digits.
+        71 => ('7', '7'),
+        72 => ('8', '8'),
+        73 => ('9', '9'),
+        75 => ('4', '4'),
+        76 => ('5', '5'),
+        77 => ('6', '6'),
+        79 => ('1', '1'),
+        80 => ('2', '2'),
+        81 => ('3', '3'),
+        82 => ('0', '0'),
         _ => {
             let letter = char::from(key_alphanumeric(code)?);
             (letter, letter.to_ascii_uppercase())

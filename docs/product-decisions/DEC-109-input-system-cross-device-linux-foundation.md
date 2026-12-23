@@ -76,6 +76,7 @@ Wayland／Smithayのsurface/input transportはLinux 0.2の対象とする。具�
 **CONFIRMED（0.2）:** Notesのタイトル・本文とCalendarの件名などの文字欄で、ASCIIの英大文字と半角記号も入力できるようにする。2026-12-08の「英小文字と数字だけ」「英数字だけ」の限定は、0.1の範囲の記録として残す。
 
 - 既存のfocus中Surfaceの物理キーイベントと、Login共通のUS配列の対応表をそのまま使う。Shiftの押し・離しは各アプリの中で扱う。
+- テンキーの数字キーは、常に数字を入力する。Num Lockの状態は持たず、テンキーの記号キーは含めない。
 - Surface wire、libnagiの公開API、nagi-init、保存形式、権限、Session、秘密入力のC1経路は変更しない。
 - Caps Lock、US以外の配列、日本語入力（IME）とその他のUnicode文字は含めない。日本語入力は別に設計する。
 

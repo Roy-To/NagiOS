@@ -22,6 +22,8 @@ const SIGN_KEYS: [u16; 21] = [
 ];
 const PLAIN: &str = "`1234567890-=[]\\;',./";
 const SHIFTED: &str = "~!@#$%^&*()_+{}|:\"<>?";
+/// The digits of the keypad, from 0 to 9.
+const KEYPAD_DIGITS: [u16; 10] = [82, 79, 80, 81, 75, 76, 77, 71, 72, 73];
 
 fn hold(view: &mut NotesProductView, code: u16, pressed: bool) -> ProductInputOutcome {
     view.apply_input(SurfaceInputEvent {
@@ -53,6 +55,34 @@ fn every_sign_is_typed_saved_and_read_back() {
             assert_eq!(saved.blocks[0].search_text(), expected);
             assert_eq!(view.selected_document, Some(saved));
         });
+    }
+}
+
+#[test]
+fn the_keypad_types_digits_with_and_without_shift() {
+    for shift in [false, true] {
+        through_owner(Locale::JaJp, &[note(1, Some(""))], |view, store| {
+            hold(view, LEFT_SHIFT, shift);
+            let title = view.selected_document.as_ref().unwrap().title.clone();
+            for (enter, before) in [(INPUT_KEY_ENTER, title.as_str()), (INPUT_KEY_TAB, "")] {
+                press(view, enter);
+                press_all(view, &KEYPAD_DIGITS);
+                assert_eq!(draft(view), format!("{before}0123456789"));
+                assert_eq!(press(view, INPUT_KEY_ENTER), ProductInputOutcome::Refresh);
+            }
+            let saved = store.load(ObjectId(1)).unwrap().unwrap();
+            assert_eq!(saved.title, format!("{title}0123456789"));
+            assert_eq!(saved.blocks[0].search_text(), "0123456789");
+        });
+    }
+}
+
+/// Without a lock state they are digits only: they never move the selection.
+#[test]
+fn the_keypad_does_nothing_outside_a_field() {
+    let mut view = open(Locale::EnUs, &[note(1, Some("")), note(2, Some(""))]);
+    for code in KEYPAD_DIGITS {
+        assert_eq!(press(&mut view, code), ProductInputOutcome::Unchanged);
     }
 }
 
@@ -133,7 +163,7 @@ fn text_that_would_not_read_back_is_kept_in_the_field() {
 fn the_keys_type_every_printable_character_once() {
     let typed: Vec<_> = (0..256u16)
         .flat_map(|code| [false, true].map(|shift| (code, typed_character(code, shift))))
-        .filter(|(code, _)| *code != 57)
+        .filter(|(code, _)| *code != 57 && !KEYPAD_DIGITS.contains(code))
         .filter_map(|(_, character)| character)
         .collect();
     let distinct: BTreeSet<_> = typed.iter().copied().collect();
@@ -148,7 +178,9 @@ fn keys_without_a_character_type_nothing() {
         .flat_map(|&code| [false, true].map(|shift| typed_character(code, shift).unwrap()))
         .collect();
     assert_eq!(typed, PLAIN.chars().chain(SHIFTED.chars()).collect());
-    for code in [0, 1, 14, 15, 28, 29, 42, 54, 56, 58, 96, 102, 105, 125, 700] {
+    for code in [
+        0, 1, 14, 15, 28, 29, 42, 54, 55, 56, 58, 69, 74, 78, 83, 96, 98, 102, 105, 125, 700,
+    ] {
         for shift in [false, true] {
             assert_eq!(typed_character(code, shift), None, "{code}");
         }
