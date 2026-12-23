@@ -1023,8 +1023,8 @@ where
         })
     }
 
-    /// Revalidates the source and rechecks notification capability at the
-    /// moment a UI activates a descriptor. It only resolves descriptor
+    /// Revalidates the source and rechecks the caller's current Read and
+    /// ResolveAction capability at the moment a UI activates a descriptor. It only resolves descriptor
     /// availability; the source provider remains responsible for executing
     /// its operation under its own fresh capability checks.
     pub fn activate_action(
@@ -1059,6 +1059,24 @@ where
                 1,
             );
             return Err(NotificationError::SourceRejected);
+        }
+        // The caller must still be allowed to see this notification now. A
+        // missing Read is recorded like other read denials, separately from a
+        // missing ResolveAction; the caller gets the same answer for both.
+        if !self
+            .adapters
+            .authorize(caller, &profile, Some(source), NotificationOperation::Read)
+            .allowed
+        {
+            self.emit(
+                &profile,
+                Some(id),
+                Some(source),
+                NotificationEventCode::CapabilityDenied,
+                Some(NotificationReasonCode::PermissionDenied),
+                1,
+            );
+            return Err(NotificationError::PermissionDenied);
         }
         if !self
             .adapters

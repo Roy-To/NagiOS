@@ -3279,6 +3279,67 @@ fn m14_04_persistence_policy_may_add_redaction_to_public_values() {
     }));
 }
 
+fn assert_activation_denial_is_recorded_as(
+    denied: NotificationOperation,
+    expected: NotificationEventCode,
+    other: NotificationEventCode,
+) {
+    let (mut service, shared, _, _, diagnostics) = make_service(StoreQuota::default());
+    let id = publish(
+        &mut service,
+        "A",
+        request(
+            "app.notes",
+            public_text("title"),
+            public_text("body"),
+            Priority::Normal,
+            None,
+            None,
+            vec![action("notes.open")],
+        ),
+    );
+    let open = ActionId::new("notes.open").unwrap();
+    diagnostics.events.borrow_mut().clear();
+    shared.0.borrow_mut().denied = vec![denied];
+    // The caller sees the same answer whichever permission is missing.
+    assert_eq!(
+        service.activate_action(&caller("A"), id, &open),
+        Err(NotificationError::PermissionDenied)
+    );
+    assert_eq!(shared.0.borrow().action_provider_calls, 0);
+    let events = diagnostics.events.borrow().clone();
+    let denial = |code| {
+        events.iter().any(|event: &NotificationDiagnosticEvent| {
+            event.code == code
+                && event.notification_id == Some(id)
+                && event.reason == Some(NotificationReasonCode::PermissionDenied)
+        })
+    };
+    assert!(denial(expected), "{denied:?}: {events:?}");
+    assert!(!denial(other), "{denied:?}: {events:?}");
+    shared.0.borrow_mut().denied.clear();
+    assert!(service.activate_action(&caller("A"), id, &open).is_ok());
+    assert_eq!(shared.0.borrow().action_provider_calls, 1);
+}
+
+#[test]
+fn m14_05_activation_requires_current_read_and_records_it_as_a_capability_denial() {
+    assert_activation_denial_is_recorded_as(
+        NotificationOperation::Read,
+        NotificationEventCode::CapabilityDenied,
+        NotificationEventCode::ActionDenied,
+    );
+}
+
+#[test]
+fn m14_05_missing_resolve_action_is_recorded_as_an_action_denial() {
+    assert_activation_denial_is_recorded_as(
+        NotificationOperation::ResolveAction,
+        NotificationEventCode::ActionDenied,
+        NotificationEventCode::CapabilityDenied,
+    );
+}
+
 #[test]
 fn m14_05_provider_sees_only_the_stored_descriptor_and_its_failure_fails_closed() {
     let (mut service, shared, _, _, diagnostics) = make_service(StoreQuota::default());
