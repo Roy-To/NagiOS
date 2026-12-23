@@ -9,10 +9,19 @@ other first-party app worktrees.
 - `HomeController` projects `WorkspaceId` and `ObjectId` references from the
   shared `nagi-model`; `HomeDataSource` is the integration boundary for a Nagi
   Workspace service. The preview source is explicitly in-memory fixture data.
+  When that source fails, `HomeSnapshot` still lists the apps and sets
+  `workspace_unavailable`, so that a host can tell an unread workspace from
+  having none. The Home app list surface does not show it yet. A snapshot fails
+  only when the apps cannot be listed.
 - `AppRegistry` is data-driven. `PackageRegistryAdapter` reads installed
   manifests from the existing M16 `PackageService`; installed packages remain
   unlaunchable until a user-space app launcher exists. `CompositeAppRegistry`
   merges registry sources and rejects duplicate app IDs.
+- `SharedPackageRegistry` gives the same view of a `PackageService` that others
+  install into, and reads it for every request. `AppSearchProvider` searches an
+  `AppRegistry` by the names in both languages and by description, except for the
+  description that all packages share. With the two together, Home and Search
+  show an installed or removed app the next time they ask.
 - `SearchProvider` isolates apps, files, notes, activity, actions, and
   workspaces. `SearchCoordinator` applies provider selection, cancellation,
   deadlines, permission filters, deterministic ranking, identity deduplication,
@@ -43,13 +52,44 @@ and typed action inspection.
 ## Search surface
 
 `screen.rs` owns the Search state and maps key presses to it: typing, Backspace,
-Up/Down, Enter and Escape. `surface.rs` draws that state with the shared colors
+Up/Down, Enter and Escape. When the results have more than one category, Tab
+moves the focus to a strip that counts them, and Left/Right, Home and End choose
+one; the status then names it. The host tells the screen the size it draws at
+with `set_surface`; without room for the strip, no key, hint or accessibility
+node refers to it. The choice filters the received results only: it
+does not ask a provider for more, and a coordinator's result limit applies
+before it. `surface.rs` draws that state with the shared colors
 and the shared app font at any surface size. Both run without a window, an
 input device or a provider. A host maps physical keys to `SearchKey`, runs the
 search a key press asks for, presents the image, and dispatches the typed action
 with its own permission checks. It must not pass Enter while the image reports
-that the selected row, or any letter of its title, is not on it. No product
-process does this yet.
+that the selected row, or any letter of its title, is not on it. While no row is
+selected the rule does not apply: Enter then opens nothing, and only searches
+again.
+
+When a provider timed out or failed, the status calls the answer incomplete, also
+where the problem itself has no room, and Enter searches again while no row is
+selected. A missing permission does neither, as another search would not change
+it. No product process does this yet.
+
+## Home app list surface
+
+`home_screen.rs` owns the Home app list and maps key presses to it: Up/Down,
+Home and End select, Enter starts the selected app, Tab opens Search, Escape
+closes. Tab works in every state, as Search does not need the app list, and
+returns the typed `OpenSearch` action, which the host checks and dispatches; the
+state of Home is kept for the way back. It lists what
+the registry returned. An app that the registry or the permissions do not allow
+to start stays in the list with the reason, and Enter then shows that reason
+instead of returning an action. After a failed load no earlier app stays, and
+Enter asks for a new snapshot; the selected app is selected again if the next
+list has it. `surface.rs` draws it with the rows of the Search
+surface. While apps are listed the same rule applies: a host must not pass Enter
+while the image reports that the selected row is not on it. After a failed load
+there is no row, so the rule does not apply: the host passes Enter, which asks
+for the list again and starts nothing. App descriptions are written for the
+browser preview and are not drawn. The shared font has no U+30CA yet, so the
+Japanese name of Terminal shows one box. No product process does this yet.
 
 ## Verification and remaining runtime integration
 

@@ -48,9 +48,17 @@ fn draw_at(
         event,
         Date::new(2026, 12, 8).unwrap(),
         &DisplayPolicy::tokyo().unwrap(),
-        confirm,
+        mode(confirm),
         scroll,
     )
+}
+
+fn mode(confirm: bool) -> DetailMode {
+    if confirm {
+        DetailMode::ConfirmDelete
+    } else {
+        DetailMode::Read
+    }
 }
 
 #[test]
@@ -296,7 +304,7 @@ fn screen_metadata_matches_the_drawn_heading_and_keys() {
     let event = event("Plan", "Room", "");
     for locale in LOCALES {
         for (confirm, hint) in HINTS {
-            let screen = detail_screen(confirm, false);
+            let screen = detail_screen(mode(confirm), false);
             let role = if confirm {
                 AccessibleRole::Dialog
             } else {
@@ -536,7 +544,7 @@ fn new_texts_have_a_glyph_for_every_character() {
 
 #[test]
 fn scrolling_metadata_matches_the_drawn_keys() {
-    let screen = detail_screen(false, true);
+    let screen = detail_screen(DetailMode::Read, true);
     assert_eq!(screen.role, AccessibleRole::ScrollArea);
     let hint = screen.description.unwrap().as_str();
     let event = event("Plan", "Room", &words("Note", 80));

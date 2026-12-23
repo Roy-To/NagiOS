@@ -704,7 +704,38 @@ impl Scheduler {
         control: &Arc<RunControl>,
         handler_executed: bool,
     ) -> Result<CompletionResult, SchedulerError> {
-        let result = self.complete(claimed.clone(), outcome.clone(), control);
+        self.complete_with_clock_retention_mode(claimed, outcome, control, handler_executed, false)
+    }
+
+    fn complete_authorization_denied_with_clock_retention(
+        &self,
+        claimed: JobRecord,
+        control: &Arc<RunControl>,
+        handler_executed: bool,
+    ) -> Result<CompletionResult, SchedulerError> {
+        self.complete_with_clock_retention_mode(
+            claimed,
+            HandlerOutcome::Failed(JobFailureCode::PermissionDenied),
+            control,
+            handler_executed,
+            true,
+        )
+    }
+
+    fn complete_with_clock_retention_mode(
+        &self,
+        claimed: JobRecord,
+        outcome: HandlerOutcome,
+        control: &Arc<RunControl>,
+        handler_executed: bool,
+        preserve_authorization_denial: bool,
+    ) -> Result<CompletionResult, SchedulerError> {
+        let result = self.complete(
+            claimed.clone(),
+            outcome.clone(),
+            control,
+            preserve_authorization_denial,
+        );
         if matches!(result, Err(SchedulerError::ClockUnavailable)) {
             self.retain_clock_outcome(claimed, Some(outcome), handler_executed)?;
         }
@@ -1157,20 +1188,8 @@ impl Scheduler {
             .authorize_handler(claimed.owner(), claimed.handler())
             .is_err()
         {
-            let completion = self.complete_with_clock_retention(
-                claimed,
-                HandlerOutcome::Failed(JobFailureCode::PermissionDenied),
-                &control,
-                false,
-            )?;
-            if completion.applied {
-                self.emit_for_record(
-                    completion.record.updated_at(),
-                    JobEventCode::PermissionDenied,
-                    &completion.record,
-                    Some(JobEventReason::PermissionDenied),
-                );
-            }
+            let completion =
+                self.complete_authorization_denied_with_clock_retention(claimed, &control, false)?;
             return Ok(completion.into_dispatch_result(attempted_attempt));
         }
 
@@ -1430,10 +1449,10 @@ impl Scheduler {
     ) -> Result<JobState, SchedulerError> {
         match record.stop_reason() {
             Some(StopReason::TimedOut) => {
-                return self.stopped_recovery_target(record, JobState::TimedOut)
+                return self.stopped_recovery_target(record, JobState::TimedOut);
             }
             Some(StopReason::Cancelled) => {
-                return self.stopped_recovery_target(record, JobState::Cancelled)
+                return self.stopped_recovery_target(record, JobState::Cancelled);
             }
             None => {}
         }
@@ -1948,6 +1967,7 @@ impl Scheduler {
         claimed: JobRecord,
         outcome: HandlerOutcome,
         control: &Arc<RunControl>,
+        preserve_authorization_denial: bool,
     ) -> Result<CompletionResult, SchedulerError> {
         let attempt = claimed.attempt_count();
         for _ in 0..MAX_RECORD_CAS_RETRIES {
@@ -2012,6 +2032,8 @@ impl Scheduler {
                         }
                     }
                     HandlerOutcome::Failed(code) => {
+                        let attempts_exhausted =
+                            record.attempt_count() >= record.retry_policy().max_attempts();
                         let retryable = record.retry_policy().retryable().contains(&code)
                             && record.attempt_count() < record.retry_policy().max_attempts()
                             && !deadline_passed;
@@ -2043,14 +2065,14 @@ impl Scheduler {
                                 Err(SchedulerError::Store(JobStoreError::Conflict)) => continue,
                                 Err(error) => return Err(error),
                             }
-                        } else if record.attempt_count() >= record.retry_policy().max_attempts()
+                        } else if attempts_exhausted
                             && record.retry_policy().exhausted_action()
                                 == RetryTerminalAction::RecoveryRequired
                         {
                             JobState::RecoveryRequired(code)
                         } else {
                             JobState::Failed(
-                                if record.attempt_count() >= record.retry_policy().max_attempts() {
+                                if !preserve_authorization_denial && attempts_exhausted {
                                     JobFailureCode::Permanent
                                 } else {
                                     code
@@ -2087,14 +2109,29 @@ impl Scheduler {
             }
             match self.save_record(record) {
                 Ok(saved) => {
-                    let code = match saved.state() {
-                        JobState::Cancelled => JobEventCode::CancellationCompleted,
-                        JobState::TimedOut => JobEventCode::TimedOut,
-                        JobState::Failed(_) => JobEventCode::HandlerFailed,
-                        JobState::RecoveryRequired(_) => JobEventCode::RecoveryRequired,
-                        _ => JobEventCode::StateTransition,
+                    let (code, reason) = if preserve_authorization_denial
+                        && matches!(
+                            saved.state(),
+                            JobState::Failed(JobFailureCode::PermissionDenied)
+                                | JobState::RecoveryRequired(JobFailureCode::PermissionDenied)
+                        ) {
+                        // No handler ran. Keep the recovery decision in the
+                        // state while reporting its cause once.
+                        (
+                            JobEventCode::PermissionDenied,
+                            Some(JobEventReason::PermissionDenied),
+                        )
+                    } else {
+                        let code = match saved.state() {
+                            JobState::Cancelled => JobEventCode::CancellationCompleted,
+                            JobState::TimedOut => JobEventCode::TimedOut,
+                            JobState::Failed(_) => JobEventCode::HandlerFailed,
+                            JobState::RecoveryRequired(_) => JobEventCode::RecoveryRequired,
+                            _ => JobEventCode::StateTransition,
+                        };
+                        (code, None)
                     };
-                    self.emit_for_record(now, code, &saved, None);
+                    self.emit_for_record(now, code, &saved, reason);
                     return Ok(CompletionResult {
                         record: saved,
                         applied: true,

@@ -1,9 +1,7 @@
 //! The agenda on low and narrow surfaces.
 
 use super::*;
-use crate::initial_screen::text_width;
-
-const HINT: &str = "calendar.agenda_hint";
+use crate::initial_screen::{agenda_hint, text_width};
 
 fn draw(
     size: (u16, u16),
@@ -23,18 +21,18 @@ fn draw(
     )
 }
 
-/// The hint entries, or the pieces the Japanese sentence wraps into.
-fn hint_lines(locale: Locale, width: u16) -> Vec<String> {
+/// The lines of key names under a list of `events` with readable titles.
+fn hint_lines(locale: Locale, width: u16, events: usize) -> Vec<String> {
     let width = i32::from(width) - 16;
-    wrap_hint(text(locale, HINT), width)
+    wrap_hint(&agenda_hint(locale, events, events > 0), width)
         .iter()
         .flat_map(|line| wrap_text(line, width))
         .collect()
 }
 
 /// The hint is either completely readable or not drawn at all.
-fn assert_hint_whole(frame: &InitialFrame, locale: Locale, context: &str) -> bool {
-    let lines = hint_lines(locale, frame.width);
+fn assert_hint_whole(frame: &InitialFrame, locale: Locale, events: usize, context: &str) -> bool {
+    let lines = hint_lines(locale, frame.width, events);
     let readable = lines
         .iter()
         .filter(|line| find(frame, line, ColorRole::TextSecondary).is_some())
@@ -58,7 +56,7 @@ fn the_selected_row_is_visible_on_every_surface_with_room_for_one() {
                     let context = format!("{locale:?} {width}x{height} {clock_missing}");
                     let size = (width, height);
                     let view = draw(size, locale, clock_missing, &events, Some(3));
-                    let hint = assert_hint_whole(&view.frame, locale, &context);
+                    let hint = assert_hint_whole(&view.frame, locale, 5, &context);
                     if view.shows_selection {
                         lowest.get_or_insert(height);
                         assert_selected_row_visible(&view.frame, &events[3], &context);
@@ -67,7 +65,10 @@ fn the_selected_row_is_visible_on_every_surface_with_room_for_one() {
                         let title = &events[3].draft.title;
                         assert!(find(&view.frame, title, ColorRole::TextPrimary).is_none());
                     }
-                    assert!(hint || height < 57, "{context}");
+                    assert!(
+                        hint || height < if width == 320 { 45 } else { 67 },
+                        "{context}"
+                    );
                 }
                 // One line of text in its focus frame.
                 assert_eq!(lowest, Some(17));
@@ -89,8 +90,11 @@ fn an_empty_day_keeps_its_message_clear_of_the_keys() {
                         find(&view.frame, message, ColorRole::TextSecondary).is_some(),
                         "{context}"
                     );
-                    let hint = assert_hint_whole(&view.frame, locale, &context);
-                    assert!(hint || height < 60, "{context}");
+                    let hint = assert_hint_whole(&view.frame, locale, 0, &context);
+                    assert!(
+                        hint || height < if width == 320 { 26 } else { 37 },
+                        "{context}"
+                    );
                     assert!(!view.shows_selection);
                 }
             }
@@ -106,8 +110,12 @@ fn a_full_size_agenda_keeps_its_positions() {
         let clock = text(locale, "calendar.clock_unavailable");
         let at = |value: &str, role| find(&frame, value, role);
         assert_eq!(at(clock, ColorRole::TextSecondary), Some((8, 21)));
-        let hint = text(locale, HINT);
-        assert_eq!(at(hint, ColorRole::TextSecondary), Some((8, 186)));
+        // The last line of keys keeps its place; English has one more above.
+        let hint = hint_lines(locale, 320, events.len());
+        assert_eq!(hint.len(), if locale == Locale::EnUs { 2 } else { 1 });
+        for (line, y) in hint.iter().rev().zip([186, 175]) {
+            assert_eq!(at(line, ColorRole::TextSecondary), Some((8, y)));
+        }
         assert_eq!(pixel(&frame, 8, 32), Some(rgba(ColorRole::Focus)));
         let empty = draw((320, 200), locale, true, &[], None).frame;
         let message = text(locale, "calendar.empty");

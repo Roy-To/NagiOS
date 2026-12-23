@@ -1,0 +1,268 @@
+//! Why typed text was not taken or saved, and what happens to it.
+
+use super::layout_tests::{find, note, press, show, LOCALES};
+use super::{
+    wrap_lines, ColorRole, NotesProductCanvas, NotesProductView, ProductInputOutcome,
+    INPUT_KEY_BACKSPACE, INPUT_KEY_SPACE, MAX_BODY_INPUT_BYTES, MAX_TITLE_INPUT_BYTES,
+};
+use crate::owner_channel::{dispatch, read_request, write_reply, OwnerChannelNoteStore};
+use crate::{
+    Block, BlockKind, InMemoryNoteStore, Locale, NoteDocument, NoteStore, NoteSummary, ObjectId,
+    StoreError,
+};
+use nagi_abi::{INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB};
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::thread;
+
+const KEY_A: u16 = 30;
+const KEY_N: u16 = 49;
+const SIZES: [(u16, u16); 3] = [(640, 480), (320, 200), (240, 200)];
+
+const REASONS: [&str; 4] = [
+    "product.save_rejected",
+    "error.title_required",
+    "product.input_full",
+    "product.save_unsupported",
+];
+
+/// Runs `test` on the screen as the product connects it, so that every write
+/// passes the stored form. The store is what the owner has.
+fn through_owner(
+    locale: Locale,
+    notes: &[NoteDocument],
+    test: impl FnOnce(&mut NotesProductView, &InMemoryNoteStore),
+) {
+    let store = Arc::new(InMemoryNoteStore::new());
+    for note in notes {
+        store.commit(note, 0).unwrap();
+    }
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    let owned = store.clone();
+    let owner = thread::spawn(move || {
+        while let Ok(request) = read_request(&mut peer) {
+            write_reply(&mut peer, &dispatch(&*owned, request)).unwrap();
+        }
+    });
+    let channel = Arc::new(OwnerChannelNoteStore::new(client).unwrap());
+    let mut view = NotesProductView::with_store(locale, channel);
+    test(&mut view, &store);
+    drop(view);
+    owner.join().unwrap();
+}
+
+/// A heading and a paragraph. The stored form has no way to keep the
+/// paragraph once it is empty.
+fn heading_and_paragraph() -> NoteDocument {
+    let mut note = note(1, Some("a"));
+    note.blocks.insert(
+        0,
+        Block::new(
+            ObjectId(0x2000),
+            BlockKind::Heading {
+                level: 2,
+                text: "Heading".to_owned(),
+            },
+        ),
+    );
+    note
+}
+
+fn shows(view: &NotesProductView, canvas: &NotesProductCanvas, key: &str) -> bool {
+    let width = i32::from(canvas.width);
+    let margin = (width.min(i32::from(canvas.height)) / 16).clamp(8, 24);
+    let text = view.localizer.text(key);
+    wrap_lines(text, width - margin * 2 - 32)
+        .into_iter()
+        .all(|line| find(canvas, text[line].trim(), ColorRole::Danger).is_some())
+}
+
+/// The reason is readable, no other reason is, and the field reports the same.
+fn assert_reason(view: &mut NotesProductView, reason: Option<&str>) {
+    for size in SIZES {
+        let canvas = show(view, size);
+        for key in REASONS {
+            assert_eq!(
+                shows(view, &canvas, key),
+                Some(key) == reason,
+                "{size:?} {key} {reason:?}"
+            );
+        }
+    }
+    let reported = view
+        .fields()
+        .into_iter()
+        .find_map(|field| field.error_message);
+    assert_eq!(reported.as_ref().map(|key| key.as_str()), reason);
+}
+
+fn revision_and_text(store: &InMemoryNoteStore, id: u64) -> (u64, String) {
+    let note = store.load(ObjectId(id)).unwrap().unwrap();
+    (note.revision, note.search_text())
+}
+
+#[test]
+fn a_body_of_only_spaces_is_saved_as_an_empty_body() {
+    through_owner(Locale::EnUs, &[note(1, Some("a"))], |view, store| {
+        for key in [
+            INPUT_KEY_TAB,
+            INPUT_KEY_BACKSPACE,
+            INPUT_KEY_SPACE,
+            INPUT_KEY_SPACE,
+        ] {
+            press(view, key);
+        }
+        assert_eq!(press(view, INPUT_KEY_ENTER), ProductInputOutcome::Refresh);
+        assert_reason(view, None);
+        assert_eq!(revision_and_text(store, 1), (2, String::new()));
+
+        // The body is already empty, so more spaces change nothing.
+        press(view, INPUT_KEY_TAB);
+        press(view, INPUT_KEY_SPACE);
+        assert_eq!(press(view, INPUT_KEY_ENTER), ProductInputOutcome::Refresh);
+        assert!(view.body_draft.is_none());
+        assert_eq!(revision_and_text(store, 1), (2, String::new()));
+
+        // Spaces next to a word are text.
+        for key in [INPUT_KEY_TAB, INPUT_KEY_SPACE, KEY_A, INPUT_KEY_SPACE] {
+            press(view, key);
+        }
+        assert_eq!(press(view, INPUT_KEY_ENTER), ProductInputOutcome::Refresh);
+        assert_eq!(revision_and_text(store, 1), (3, " a ".to_owned()));
+    });
+}
+
+#[test]
+fn a_blank_title_asks_for_a_title() {
+    for locale in LOCALES {
+        for new_note in [false, true] {
+            for spaces in [0, 2] {
+                through_owner(locale, &[note(1, Some("a"))], |view, store| {
+                    if new_note {
+                        press(view, KEY_N);
+                    } else {
+                        press(view, INPUT_KEY_ENTER);
+                        for _ in 0.."Title".len() {
+                            press(view, INPUT_KEY_BACKSPACE);
+                        }
+                    }
+                    for _ in 0..spaces {
+                        press(view, INPUT_KEY_SPACE);
+                    }
+                    assert_eq!(
+                        press(view, INPUT_KEY_ENTER),
+                        ProductInputOutcome::SaveRejected
+                    );
+                    assert_reason(view, Some("error.title_required"));
+                    assert_eq!(store.list(true).unwrap().len(), 1);
+                    assert_eq!(revision_and_text(store, 1).0, 1);
+
+                    press(view, KEY_A);
+                    assert_reason(view, None);
+                    assert_eq!(press(view, INPUT_KEY_ENTER), ProductInputOutcome::Refresh);
+                    assert_eq!(store.list(true).unwrap().len(), 1 + usize::from(new_note));
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn text_beyond_the_limit_is_named_as_such_and_the_rest_can_be_saved() {
+    for locale in LOCALES {
+        for (field, limit) in [
+            (INPUT_KEY_ENTER, MAX_TITLE_INPUT_BYTES),
+            (INPUT_KEY_TAB, MAX_BODY_INPUT_BYTES),
+        ] {
+            let mut full = note(1, Some(&"a".repeat(MAX_BODY_INPUT_BYTES - 1)));
+            full.title = "a".repeat(MAX_TITLE_INPUT_BYTES - 1);
+            through_owner(locale, &[full], |view, store| {
+                press(view, field);
+                assert_eq!(press(view, KEY_A), ProductInputOutcome::Refresh);
+                assert_eq!(press(view, KEY_A), ProductInputOutcome::SaveRejected);
+                assert_reason(view, Some("product.input_full"));
+
+                assert_eq!(press(view, INPUT_KEY_ENTER), ProductInputOutcome::Refresh);
+                assert_reason(view, None);
+                let saved = store.load(ObjectId(1)).unwrap().unwrap();
+                let length = if field == INPUT_KEY_ENTER {
+                    saved.title.len()
+                } else {
+                    saved.search_text().len()
+                };
+                assert_eq!((saved.revision, length), (2, limit));
+            });
+        }
+    }
+}
+
+#[test]
+fn text_the_stored_form_cannot_keep_is_named_as_such_and_stays_on_screen() {
+    for locale in LOCALES {
+        through_owner(locale, &[heading_and_paragraph()], |view, store| {
+            let before = store.load(ObjectId(1)).unwrap();
+            press(view, INPUT_KEY_TAB);
+            press(view, INPUT_KEY_BACKSPACE);
+            for _ in 0..2 {
+                assert_eq!(
+                    press(view, INPUT_KEY_ENTER),
+                    ProductInputOutcome::SaveRejected
+                );
+                assert_reason(view, Some("product.save_unsupported"));
+                assert!(view.body_draft.is_some());
+                assert_eq!(store.load(ObjectId(1)).unwrap(), before);
+            }
+
+            // Typing something else is enough to save it.
+            press(view, INPUT_KEY_SPACE);
+            press(view, KEY_A);
+            assert_reason(view, None);
+            assert_eq!(press(view, INPUT_KEY_ENTER), ProductInputOutcome::Refresh);
+            assert_eq!(revision_and_text(store, 1), (2, "Heading\n a".to_owned()));
+        });
+    }
+}
+
+struct FullStore(InMemoryNoteStore);
+
+impl NoteStore for FullStore {
+    fn list(&self, include_deleted: bool) -> Result<Vec<NoteSummary>, StoreError> {
+        self.0.list(include_deleted)
+    }
+
+    fn load(&self, id: ObjectId) -> Result<Option<NoteDocument>, StoreError> {
+        self.0.load(id)
+    }
+
+    fn load_revision(
+        &self,
+        id: ObjectId,
+        revision: u64,
+    ) -> Result<Option<NoteDocument>, StoreError> {
+        self.0.load_revision(id, revision)
+    }
+
+    fn commit(&self, _: &NoteDocument, _: u64) -> Result<NoteDocument, StoreError> {
+        Err(StoreError::Io("full".to_owned()))
+    }
+}
+
+#[test]
+fn a_storage_failure_is_still_reported_as_unconfirmed() {
+    for locale in LOCALES {
+        for field in [INPUT_KEY_ENTER, INPUT_KEY_TAB] {
+            let store = InMemoryNoteStore::new();
+            store.commit(&note(1, Some("a")), 0).unwrap();
+            let mut view = NotesProductView::with_store(locale, Arc::new(FullStore(store)));
+            press(&mut view, field);
+            press(&mut view, KEY_A);
+            assert_eq!(
+                press(&mut view, INPUT_KEY_ENTER),
+                ProductInputOutcome::SaveRejected
+            );
+            assert_reason(&mut view, Some("product.save_rejected"));
+            press(&mut view, INPUT_KEY_ESCAPE);
+            assert_reason(&mut view, None);
+        }
+    }
+}
