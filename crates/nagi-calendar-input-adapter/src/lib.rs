@@ -11,7 +11,7 @@ use nagi_calendar_core::Result;
 use nagi_ui::interaction::KeyCode;
 
 mod editor;
-pub use editor::{CalendarEditor, CalendarKey, EditorAction};
+pub use editor::{CalendarEditor, CalendarKey, EditorAction, EditorProblem};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AgendaKeyboardAction {
