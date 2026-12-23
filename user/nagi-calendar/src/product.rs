@@ -648,7 +648,8 @@ impl CalendarProductRuntime {
                         if !confirm_delete && calendar_key(code) == Some(CalendarKey::Text('e')) {
                             let event = detail.as_ref().ok_or_else(unavailable_store_error)?;
                             editor = Some(ProductEditor::Edit {
-                                editor: CalendarEditor::edit(event.draft.clone()),
+                                editor: CalendarEditor::edit(event.draft.clone())
+                                    .with_end_following_start(),
                                 original: event.clone(),
                             });
                             editor_error = None;
@@ -696,7 +697,8 @@ impl CalendarProductRuntime {
                     if calendar_key(code) == Some(CalendarKey::Text('n')) {
                         editor = Some(ProductEditor::Create(
                             CalendarEditor::new(calendar_id.clone(), day)
-                                .map_err(calendar_ui_error)?,
+                                .map_err(calendar_ui_error)?
+                                .with_end_following_start(),
                         ));
                         editor_error = None;
                         continue;

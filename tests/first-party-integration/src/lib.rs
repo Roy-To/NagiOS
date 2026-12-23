@@ -693,30 +693,33 @@ impl SearchProvider for NotesSearchAdapter {
                     return Err(ProviderError::Unavailable);
                 }
             }
-            let content = match hit.block_id {
-                Some(block_id) => {
-                    if unavailable_notes.contains(&hit.object_id) {
+            if unavailable_notes.contains(&hit.object_id) {
+                continue;
+            }
+            let note = if let Some(note) = loaded_notes.get(&hit.object_id) {
+                note
+            } else {
+                match self.app.get_note(hit.object_id) {
+                    Ok(note) if note.deleted => {
+                        unavailable_notes.insert(hit.object_id);
                         continue;
                     }
-                    let note = if let Some(note) = loaded_notes.get(&hit.object_id) {
-                        note
-                    } else {
-                        match self.app.get_note(hit.object_id) {
-                            Ok(note) => loaded_notes.entry(hit.object_id).or_insert(note),
-                            Err(
-                                AppError::DocumentBusy(_)
-                                | AppError::NotFound(_)
-                                | AppError::Deleted(_),
-                            ) => {
-                                unavailable_notes.insert(hit.object_id);
-                                continue;
-                            }
-                            Err(_) => return Err(ProviderError::Failed),
-                        }
-                    };
-                    note.block(block_id).map(|block| block.search_text())
+                    Ok(note) => loaded_notes.entry(hit.object_id).or_insert(note),
+                    Err(
+                        AppError::DocumentBusy(_) | AppError::NotFound(_) | AppError::Deleted(_),
+                    ) => {
+                        unavailable_notes.insert(hit.object_id);
+                        continue;
+                    }
+                    Err(_) => return Err(ProviderError::Failed),
                 }
-                None => None,
+            };
+            let content = match hit.block_id {
+                Some(block_id) => match note.block(block_id) {
+                    Some(block) => block.search_text(),
+                    None => continue,
+                },
+                None => notes_search_text(note),
             };
             let open_capability = capability(NOTES_OPEN_CAPABILITY);
             let availability = if query.capabilities.allows(Some(&open_capability)) {
@@ -732,7 +735,7 @@ impl SearchProvider for NotesSearchAdapter {
                 text: SearchText {
                     title: hit.title,
                     subtitle: hit.tags.first().cloned(),
-                    content,
+                    content: Some(content),
                     tags: hit.tags,
                 },
                 modified_at_unix_seconds: Some(hit.modified_at.0 / 1_000),
@@ -752,6 +755,16 @@ impl SearchProvider for NotesSearchAdapter {
         }
         Ok(results)
     }
+}
+
+fn notes_search_text(note: &nagi_notes::NoteDocument) -> String {
+    let body = note.search_text();
+    let tags = note.tags.join(" ");
+    [note.title.as_str(), tags.as_str(), body.as_str()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub struct FilesSearchAdapter<P, A> {

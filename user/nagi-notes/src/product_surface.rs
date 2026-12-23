@@ -52,6 +52,8 @@ const CARD_PADDING: i32 = 16;
 const FOCUS_FRAME: i32 = 5;
 /// The widest glyph and an ellipsis. Narrower text areas stay empty.
 const MIN_TEXT_WIDTH: i32 = 20;
+/// The lines of an edited body to make room for: the caret's and those around it.
+const EDITED_BODY_LINES: usize = 3;
 const ELLIPSIS: &str = "\u{2026}";
 
 /// Runs the product-only Notes surface over the C3-inherited Desktop channel.
@@ -1020,6 +1022,17 @@ const DROP_ORDER: [Part; 10] = [
     Part::Error,
 ];
 
+/// What makes room for the lines of a body being edited, first to last. The
+/// other parts name the note and the keys, or say what went wrong. The focus
+/// frame and the key hints show without the notice what is being edited.
+const BODY_EDIT_DROP_ORDER: [Part; 5] = [
+    Part::CancelHint,
+    Part::Detail,
+    Part::Position,
+    Part::Heading,
+    Part::Notice,
+];
+
 /// Hints beyond those for selecting, closing and editing. On a low surface
 /// they give way first.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1496,6 +1509,16 @@ impl NotesProductCanvas {
         while !layout.fits && content.drop_next(&mut parts) {
             layout = Layout::new(&content, &parts, margin, height);
         }
+        if content.focused == Some(Part::Body) {
+            // The room does not depend on the text, so typing moves nothing.
+            for part in BODY_EDIT_DROP_ORDER {
+                if layout.body_lines >= EDITED_BODY_LINES {
+                    break;
+                }
+                parts.retain(|shown| *shown != part);
+                layout = Layout::new(&content, &parts, margin, height);
+            }
+        }
         if content.offers_restore && !content.names_note(&parts) {
             // `can_restore` refuses it.
             parts.retain(|part| *part != Part::KeyHints);
@@ -1664,10 +1687,13 @@ impl NotesProductCanvas {
             self.draw_text(x, y, text, 1, ink);
             // While reading, mark a body that goes on below the last line.
             if row + 1 == visible_lines && first_line < max_scroll {
-                self.draw_text(x + text_advance(text), y, ELLIPSIS, 1, ink);
+                let end = text_advance(text.trim_end_matches(' '));
+                self.draw_text(x + end, y, ELLIPSIS, 1, ink);
             }
             if let Some((caret, _)) = caret.filter(|&(_, line)| line == first_line + row) {
-                self.draw_caret(x + text_advance(&content.body[line.start..caret]), y);
+                // After the space that ends a full line it stays in the field.
+                let before = text_advance(&content.body[line.start..caret]);
+                self.draw_caret(x + before.min(width), y);
             }
         }
         let height = visible_lines as i32 * LINE_HEIGHT - (LINE_HEIGHT - GLYPH_HEIGHT);
@@ -1842,23 +1868,45 @@ fn displayed_body(
     (blocks.join("\n"), caret)
 }
 
-/// Splits text into drawn lines at newlines and at the last glyph that fits.
+/// Whether a line does not end between this and another such character: Latin
+/// letters with and without accents, digits and the signs used with them.
+fn is_latin(character: char) -> bool {
+    character.is_ascii_graphic()
+        || matches!(character, '\u{c0}'..='\u{24f}' | '\u{300}'..='\u{36f}'
+            | '\u{1e00}'..='\u{1eff}' | '\u{2019}')
+}
+
+/// Splits text into drawn lines at newlines and where a line is full. A Latin
+/// word goes to the next line whole unless it is wider than a line. The space
+/// before it stays on the full line, where it may be past `max_width`.
 fn wrap_lines(text: &str, max_width: i32) -> Vec<Range<usize>> {
     let mut lines = Vec::new();
     let mut start = 0;
     let mut used = 0;
+    // The last place in the line that does not divide a word.
+    let mut word = 0;
+    let mut previous = '\n';
     for (index, character) in text.char_indices() {
         if character == '\n' {
             lines.push(start..index);
             start = index + 1;
             used = 0;
+            previous = character;
             continue;
         }
+        if !(is_latin(previous) && is_latin(character)) {
+            word = index;
+        }
+        previous = character;
         let advance = i32::from(glyph(character).advance);
-        if index > start && used + advance > max_width {
-            lines.push(start..index);
-            start = index;
-            used = 0;
+        let ends_line = character == ' ' && used <= max_width;
+        // No Latin character is wider than what may be before the word, so the
+        // word with this one fits the next line.
+        if index > start && used + advance > max_width && !ends_line {
+            let end = if word > start { word } else { index };
+            lines.push(start..end);
+            start = end;
+            used = text_advance(&text[start..index]);
         }
         used += advance;
     }
@@ -1910,7 +1958,10 @@ fn fit_line(text: &str, max_width: i32) -> (&str, &'static str) {
 
 /// The start of a line that leaves room for an ellipsis in `max_width`.
 fn shortened_line(text: &str, max_width: i32) -> &str {
-    &text[wrap_lines(text, max_width - text_advance(ELLIPSIS)).swap_remove(0)]
+    let line = text.split('\n').next().unwrap_or_default();
+    let first = line.chars().next().map_or(0, char::len_utf8);
+    let end = fitting(line.chars(), max_width - text_advance(ELLIPSIS));
+    &line[..end.max(first)]
 }
 
 /// The line the caret is drawn in. Between two lines of a wrapped text it is
@@ -2017,6 +2068,8 @@ mod caret_tests;
 #[cfg(test)]
 mod delete_tests;
 #[cfg(test)]
+mod edit_rows_tests;
+#[cfg(test)]
 mod layout_tests;
 #[cfg(test)]
 mod refusal_tests;
@@ -2024,6 +2077,8 @@ mod refusal_tests;
 mod reload_tests;
 #[cfg(test)]
 mod trash_tests;
+#[cfg(test)]
+mod wrap_tests;
 
 fn glyph(character: char) -> Glyph {
     lookup_glyph(character).unwrap_or(Glyph {
