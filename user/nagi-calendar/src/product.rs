@@ -24,7 +24,13 @@ use crate::initial_screen::{DetailMode, EditorError};
 #[cfg(unix)]
 use nagi_calendar_core::agenda::AgendaViewModel;
 #[cfg(unix)]
-use nagi_calendar_core::time::Date;
+use nagi_calendar_core::model::ZoneContext;
+#[cfg(unix)]
+use nagi_calendar_core::recurrence::{self, ExpansionLimits};
+#[cfg(unix)]
+use nagi_calendar_core::time::{
+    Date, FixedOffsetResolver, ResolveChoice, TimeZoneResolver, ZoneId,
+};
 #[cfg(unix)]
 use nagi_calendar_input_adapter::{
     AgendaKeyboardAction, AgendaKeyboardAdapter, CalendarEditor, CalendarKey, EditorAction,
@@ -46,6 +52,11 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PRODUCT_CALENDAR_IDENTIFIER: &[u8] = b"org.nagi.calendar";
+
+#[cfg(unix)]
+const AGENDA_LIMIT: usize = 1_000;
+#[cfg(unix)]
+const RECURRENCE_SCAN_LIMIT: usize = 65_536;
 
 /// C1 rejects an operation because the exact Session-bound Calendar provider
 /// is no longer live or could not be resolved.
@@ -426,6 +437,11 @@ impl CalendarProductRuntime {
             return self.wait_until_closed();
         };
         let policy = DisplayPolicy::tokyo().map_err(calendar_ui_error)?;
+        let recurrence_resolver = FixedOffsetResolver::new(
+            ZoneId::new("Asia/Tokyo").map_err(calendar_ui_error)?,
+            9 * 3_600,
+        )
+        .map_err(calendar_ui_error)?;
         self.refresh_session()
             .map_err(|_| unavailable_store_error())?;
         let events = self
@@ -494,7 +510,7 @@ impl CalendarProductRuntime {
                         }
                         view.frame
                     } else {
-                        let rows = day_view::list_day(&events, day, &policy, 1_000)
+                        let rows = agenda_rows(&events, day, &policy, &recurrence_resolver)
                             .map_err(calendar_ui_error)?;
                         if !selected_event
                             .as_ref()
@@ -706,7 +722,7 @@ impl CalendarProductRuntime {
                         105 => day = day.add_days(-1).map_err(calendar_ui_error)?,
                         106 => day = day.add_days(1).map_err(calendar_ui_error)?,
                         103 | 108 | 28 | 96 => {
-                            let rows = day_view::list_day(&events, day, &policy, 1_000)
+                            let rows = agenda_rows(&events, day, &policy, &recurrence_resolver)
                                 .map_err(calendar_ui_error)?;
                             let mut agenda = AgendaViewModel::new(&rows);
                             if let Some(event_id) = selected_event.as_ref() {
@@ -751,6 +767,47 @@ impl CalendarProductRuntime {
     pub(crate) fn event_store(&mut self) -> &mut dyn EventStore {
         &mut self.store
     }
+}
+
+/// Project the original stored events onto one display day without changing
+/// the stored drafts. Recurrence expansion supplies each occurrence's shifted
+/// schedule; the row keeps the series EventId so opening it still resolves the
+/// canonical event through the owner store.
+#[cfg(unix)]
+fn agenda_rows(
+    events: &[Event],
+    day: Date,
+    policy: &DisplayPolicy,
+    resolver: &dyn TimeZoneResolver,
+) -> nagi_calendar_core::Result<Vec<Event>> {
+    let window = policy.day_bounds(day)?;
+    let context = ZoneContext {
+        zone: ZoneId::new("Asia/Tokyo")?,
+        choice: ResolveChoice::Reject,
+    };
+    let mut projected = Vec::new();
+    for event in events {
+        let remaining = AGENDA_LIMIT - projected.len();
+        let occurrences = recurrence::expand(
+            &event.draft,
+            window,
+            resolver,
+            Some(&context),
+            ExpansionLimits {
+                max_scan: RECURRENCE_SCAN_LIMIT,
+                max_output: remaining.max(1),
+            },
+        )?;
+        if occurrences.len() > remaining {
+            return Err(Error::OutputLimitExceeded);
+        }
+        projected.extend(occurrences.into_iter().map(|occurrence| {
+            let mut row = event.clone();
+            row.draft.schedule = occurrence.schedule;
+            row
+        }));
+    }
+    day_view::list_day(&projected, day, policy, AGENDA_LIMIT)
 }
 
 #[cfg(unix)]
@@ -1297,4 +1354,250 @@ fn surface_bootstrap_error(error: SurfaceClientError) -> io::Error {
         io::ErrorKind::InvalidData,
         format!("Calendar surface: {error:?}"),
     )
+}
+
+#[cfg(all(test, unix))]
+mod recurrence_display_tests {
+    use super::agenda_rows;
+    use nagi_calendar_core::day_view::DisplayPolicy;
+    use nagi_calendar_core::model::{
+        CalendarId, Event, EventDraft, EventId, EventRevision, Interval, OccurrenceKey, Schedule,
+    };
+    use nagi_calendar_core::recurrence::{Frequency, Recurrence, RecurrenceBound};
+    use nagi_calendar_core::time::{
+        Date, FixedOffsetResolver, Instant, LocalDateTime, ZoneId, DAY, SECOND,
+    };
+    use std::collections::BTreeSet;
+
+    fn date(day: u8) -> Date {
+        Date::new(2026, 12, day).unwrap()
+    }
+
+    fn local(day: Date, hour: u8) -> LocalDateTime {
+        LocalDateTime::new(day, hour, 0, 0, 0).unwrap()
+    }
+
+    fn projection() -> (DisplayPolicy, FixedOffsetResolver) {
+        let policy = DisplayPolicy::tokyo().unwrap();
+        let resolver =
+            FixedOffsetResolver::new(ZoneId::new("Asia/Tokyo").unwrap(), 9 * 3600).unwrap();
+        (policy, resolver)
+    }
+
+    fn event(day: Date, recurrence: Recurrence) -> Event {
+        let mut draft = EventDraft::new(
+            CalendarId::new("cal_1").unwrap(),
+            "Repeated plan",
+            Schedule::Floating {
+                start: local(day, 9),
+                end: local(day, 10),
+            },
+        );
+        draft.recurrence = Some(recurrence);
+        Event {
+            id: EventId::new("event_repeated").unwrap(),
+            revision: EventRevision::new(7).unwrap(),
+            created_at: Instant(1),
+            modified_at: Instant(2),
+            draft,
+        }
+    }
+
+    fn local_hour(row: &Event, policy: &DisplayPolicy) -> u8 {
+        let start = policy
+            .display_interval(&row.draft.schedule)
+            .unwrap()
+            .start();
+        let local = policy.local_time(start).unwrap();
+        u8::try_from((local.naive_micros() - local.date().epoch_days() * DAY) / (3_600 * SECOND))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_daily_series_is_projected_onto_each_day_until_its_count() {
+        let (policy, resolver) = projection();
+        let first = date(21);
+        let event = event(
+            first,
+            Recurrence {
+                frequency: Frequency::Daily,
+                interval: 1,
+                bound: RecurrenceBound::Count(3),
+            },
+        );
+
+        for day in [date(21), date(22), date(23)] {
+            let rows = agenda_rows(std::slice::from_ref(&event), day, &policy, &resolver).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, event.id);
+            assert_eq!(rows[0].revision, event.revision);
+            assert_eq!(local_hour(&rows[0], &policy), 9);
+            assert_eq!(
+                policy
+                    .display_interval(&rows[0].draft.schedule)
+                    .unwrap()
+                    .start()
+                    .0,
+                policy.day_bounds(day).unwrap().start().0 + 9 * 3600 * SECOND
+            );
+        }
+        assert!(
+            agenda_rows(std::slice::from_ref(&event), date(24), &policy, &resolver)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_weekly_series_uses_the_declared_weekdays() {
+        let (policy, resolver) = projection();
+        let event = event(
+            date(21),
+            Recurrence {
+                frequency: Frequency::Weekly {
+                    weekdays: BTreeSet::from([0, 2]),
+                },
+                interval: 1,
+                bound: RecurrenceBound::Count(3),
+            },
+        );
+
+        assert_eq!(
+            agenda_rows(std::slice::from_ref(&event), date(21), &policy, &resolver)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            agenda_rows(std::slice::from_ref(&event), date(22), &policy, &resolver)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            agenda_rows(std::slice::from_ref(&event), date(23), &policy, &resolver)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            agenda_rows(std::slice::from_ref(&event), date(28), &policy, &resolver)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(agenda_rows(&[event], date(30), &policy, &resolver)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn an_exdate_hides_only_that_occurrence_from_the_agenda() {
+        let (policy, resolver) = projection();
+        let first = date(21);
+        let mut event = event(
+            first,
+            Recurrence {
+                frequency: Frequency::Daily,
+                interval: 1,
+                bound: RecurrenceBound::Count(3),
+            },
+        );
+        event
+            .draft
+            .exdates
+            .insert(OccurrenceKey::Local(local(date(22), 9)));
+
+        assert_eq!(
+            agenda_rows(std::slice::from_ref(&event), date(21), &policy, &resolver)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            agenda_rows(std::slice::from_ref(&event), date(22), &policy, &resolver)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            agenda_rows(&[event], date(23), &policy, &resolver)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_override_replaces_only_the_selected_occurrence_schedule() {
+        let (policy, resolver) = projection();
+        let first = date(21);
+        let mut event = event(
+            first,
+            Recurrence {
+                frequency: Frequency::Daily,
+                interval: 1,
+                bound: RecurrenceBound::Count(3),
+            },
+        );
+        event.draft.overrides.insert(
+            OccurrenceKey::Local(local(date(22), 9)),
+            Schedule::Floating {
+                start: local(date(22), 14),
+                end: local(date(22), 15),
+            },
+        );
+
+        let rows = agenda_rows(std::slice::from_ref(&event), date(22), &policy, &resolver).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(local_hour(&rows[0], &policy), 14);
+        let before =
+            agenda_rows(std::slice::from_ref(&event), date(21), &policy, &resolver).unwrap();
+        assert_eq!(local_hour(&before[0], &policy), 9);
+        let after = agenda_rows(&[event], date(23), &policy, &resolver).unwrap();
+        assert_eq!(local_hour(&after[0], &policy), 9);
+    }
+
+    #[test]
+    fn an_inclusive_until_keeps_its_matching_occurrence_and_stops_after_it() {
+        let (policy, resolver) = projection();
+        let event = event(
+            date(21),
+            Recurrence {
+                frequency: Frequency::Daily,
+                interval: 1,
+                bound: RecurrenceBound::Until(OccurrenceKey::Local(local(date(23), 9))),
+            },
+        );
+
+        assert_eq!(
+            agenda_rows(std::slice::from_ref(&event), date(23), &policy, &resolver)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(agenda_rows(&[event], date(24), &policy, &resolver)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_day_above_the_agenda_limit_is_never_returned_as_a_truncated_list() {
+        let (policy, resolver) = projection();
+        let day = date(21);
+        let start = policy.day_bounds(day).unwrap().start();
+        let mut event = event(
+            day,
+            Recurrence {
+                frequency: Frequency::InstantEvery { micros: SECOND },
+                interval: 1,
+                bound: RecurrenceBound::Count(1_001),
+            },
+        );
+        event.draft.schedule =
+            Schedule::Instant(Interval::new(start, start.checked_add(SECOND).unwrap()).unwrap());
+
+        assert_eq!(
+            agenda_rows(std::slice::from_ref(&event), day, &policy, &resolver),
+            Err(nagi_calendar_core::Error::OutputLimitExceeded)
+        );
+    }
 }
