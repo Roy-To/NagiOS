@@ -192,7 +192,7 @@ PID 1 側で変える場所（別の担当、§6 の P4・P5）:
 | P4b | 試験用の入口。§8 の Q8 で決めた形で、Terminal を開いている間にセッションを終わらせる入口と、Terminal の領域の「終わり」だけを失敗させる入口を、試験用の構成だけに足す（製品として出すイメージには入れない） | `user/nagi-init/src/linux_release_desktop.rs` の `launch`（表示の繰り返し）、`user/nagi-init/src/profile_volume_notes_owner.rs` の `AppStorageOwners::end_session_for_release_unlock`、`user/nagi-init/build.rs` の構成の決まり | P4、P3 | **別の担当**（`user/nagi-init`） | **あり**（試験用の構成だけ。製品の構成に入らないことを試験で確かめる） | 200 |
 | P5 | デスクトップのタイルと選ぶ順番、タイルの名前の文言 | `user/nagi-init/src/desktop_shell_model.rs` の `ShellModel::on_key`・`render`・タイルの定数とその試験（Calendar がある配置と無い配置の両方）、`user/nagi-localization/locales/*.lang` | P4 | **別の担当**（`user/nagi-init`。文言の表は §8 の Q5） | 小さい | 150 |
 | P6 | パッケージとイメージ。マニフェスト、製品版の導入一覧、試験用イメージの一覧と PID 1 の機能 | 新しいマニフェスト `org.nagi.terminal.manifest`（置き場所は P6 の担当が決める。今は `user/nagi-init/manifests/`・`apps/nagi-settings/manifests/`・`user/nagi-isolated-app/manifests/` に分かれている）、`user/nagi-init/src/linux_task24_endpoint_launch.rs` の `RELEASE_SYSTEM_PACKAGES`、`tools/linux-boot/build_main_image.py` の `APPS`・`PID1_FEATURES` | P4、P5 | **別の担当**（署名・イメージ。12/26 より後） | **あり**（署名済みパッケージの一覧） | 100 |
-| P7 | Q 試験（§7）を起動試験に足す | 起動試験のスクリプト（`tools/linux-boot/`）。ワークフローを変えるなら 12/26 より後 | P6 | 起動試験の作業 | なし | 300 |
+| P7 | Q 試験（§7）を起動試験に足す。Q-試験用のイメージを作る構成（P4b の構成の印を足したもの）も、ここで分けて作る | 起動試験のスクリプト（`tools/linux-boot/`、`build_main_image.py` の `PID1_CFGS` とは別の一覧）。ワークフローを変えるなら 12/26 より後 | P6、P4b | 起動試験の作業 | なし | 300 |
 
 進め方:
 
