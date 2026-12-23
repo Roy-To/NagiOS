@@ -43,6 +43,12 @@ fn with_apps(apps: Vec<HomeApp>) -> HomeSnapshot {
     snapshot
 }
 
+fn incomplete(apps: Vec<HomeApp>) -> HomeSnapshot {
+    let mut snapshot = with_apps(apps);
+    snapshot.apps_incomplete = true;
+    snapshot
+}
+
 /// Apps named "App 10" and up, all of which can be started.
 fn apps(count: usize) -> Vec<HomeApp> {
     let template = snapshot(demo_app_registry(), demo_capabilities())
@@ -321,6 +327,67 @@ fn arrows_and_ends_move_the_framed_row_and_keep_it_in_view() {
     }
 }
 
+#[test]
+fn a_list_with_missing_apps_says_so_and_can_be_loaded_again() {
+    for locale in LOCALES {
+        let warning = text(locale, "home.apps_incomplete");
+        let reload = text(locale, "home.key_reload");
+        for count in [0, 2] {
+            let mut screen = HomeScreen::new(locale);
+            screen.receive(Ok(incomplete(apps(count))));
+            let frame = screen.frame();
+            assert!(frame.status.ends_with(&warning), "{}", frame.status);
+            assert_eq!(frame.rows.len(), count);
+            let image = draw_home(&frame, 320, 200);
+            for shown in [&frame.status, &reload] {
+                let found = find(&image, shown, ColorRole::TextSecondary);
+                assert!(found.is_some(), "{shown}");
+            }
+            let items = home_items(&frame);
+            let alerts = items
+                .iter()
+                .filter(|item| item.node.role == AccessibleRole::Alert);
+            let names: Vec<_> = alerts.map(|item| item.node.name.as_str()).collect();
+            assert_eq!(names, ["home.apps_incomplete"]);
+            assert_eq!(items.len(), if count == 0 { 1 } else { 2 + count });
+
+            assert_eq!(screen.handle_key(KeyCode::Enter), HomeKeyAction::Reload);
+            // Until the answer nothing is listed, and Enter asks only once.
+            assert_eq!(screen.phase(), HomePhase::Loading);
+            assert!(screen.frame().rows.is_empty() && !screen.frame().incomplete);
+            assert_eq!(screen.handle_key(KeyCode::Enter), HomeKeyAction::Ignored);
+            screen.receive(Ok(with_apps(apps(3))));
+            let frame = screen.frame();
+            assert!(!frame.status.contains(&warning) && !frame.keys.contains(&reload));
+            assert_eq!(screen.handle_key(KeyCode::Enter), HomeKeyAction::Ignored);
+        }
+    }
+}
+
+#[test]
+fn a_selected_app_starts_from_a_list_with_missing_apps() {
+    let mut screen = HomeScreen::new(Locale::EnUs);
+    screen.receive(Ok(incomplete(apps(2))));
+    screen.handle_key(KeyCode::ArrowDown);
+    let reload = text(Locale::EnUs, "home.key_reload");
+    assert!(!screen.frame().keys.contains(&reload));
+    let chosen = HomeKeyAction::Launch(apps(1)[0].descriptor.launch_action.clone());
+    assert_eq!(screen.handle_key(KeyCode::Enter), chosen);
+}
+
+#[test]
+fn a_selected_app_that_could_not_be_read_is_selected_when_it_is_back() {
+    let chosen = HomeKeyAction::Launch(apps(3)[2].descriptor.launch_action.clone());
+    let mut screen = ready(Locale::EnUs, apps(3));
+    screen.handle_key(KeyCode::End);
+    screen.receive(Ok(incomplete(apps(2))));
+    // Enter never starts another app in its place.
+    assert!(screen.frame().rows.iter().all(|row| !row.selected));
+    assert_eq!(screen.handle_key(KeyCode::Enter), HomeKeyAction::Reload);
+    screen.receive(Ok(with_apps(apps(3))));
+    assert_eq!(screen.handle_key(KeyCode::Enter), chosen);
+}
+
 /// A key is named exactly when pressing it in that state does something.
 #[test]
 fn the_named_keys_are_the_ones_that_work() {
@@ -509,6 +576,7 @@ fn every_message_home_can_show_has_glyphs() {
                 "home.no_apps",
                 "home.loading",
                 "home.apps_error",
+                "home.apps_incomplete",
                 "home.key_reload",
                 "home.key_search",
             ];

@@ -1046,13 +1046,26 @@ fn is_table_start(lines: &[&str], index: usize) -> bool {
         })
 }
 
+/// Splits a row at each `|`, except those that `render_table_row` marked as text
+/// with a backslash. It marks nothing else, so other backslashes stay.
 fn parse_table_row(line: &str) -> Vec<String> {
-    line.trim()
-        .trim_start_matches('|')
-        .trim_end_matches('|')
-        .split('|')
-        .map(|cell| cell.replace("\\|", "|").trim().to_owned())
-        .collect()
+    let mut cells = vec![String::new()];
+    for character in line.trim().trim_start_matches('|').chars() {
+        let cell = cells.last_mut().expect("a row has a cell");
+        if character != '|' {
+            cell.push(character);
+        } else if cell.ends_with('\\') {
+            cell.pop();
+            cell.push('|');
+        } else {
+            cells.push(String::new());
+        }
+    }
+    // The bars that close the row start no cells.
+    while cells.len() > 1 && cells.last().is_some_and(String::is_empty) {
+        cells.pop();
+    }
+    cells.iter().map(|cell| cell.trim().to_owned()).collect()
 }
 
 fn image_reference(line: &str) -> Option<(String, String)> {

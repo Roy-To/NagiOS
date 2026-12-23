@@ -1,5 +1,25 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+struct TempDirectory(PathBuf);
+
+impl TempDirectory {
+    fn new(prefix: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("create temp directory");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 #[test]
 fn validates_hello_sample_from_another_working_directory() {
@@ -20,6 +40,37 @@ fn validates_hello_sample_from_another_working_directory() {
     let report = String::from_utf8(output.stdout).expect("UTF-8 manifest validation report");
     assert!(report.starts_with("PASS nagi-pkg manifest validate: "));
     assert!(report.trim_end().ends_with(" sdk=1.0"));
+}
+
+#[cfg(unix)]
+#[test]
+fn manifest_validation_report_escapes_controls_in_the_input_path() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/hello-nagi/manifest-v1.json");
+    let manifest = std::fs::read(&fixture).expect("read hello manifest");
+    let directory = TempDirectory::new("nagi-pkg-manifest-cli-controls");
+    let manifest_path = directory
+        .path()
+        .join("manifest\nPASS-\u{1b}[2J-\u{2028}.json");
+    std::fs::write(&manifest_path, manifest).expect("write controls fixture");
+
+    let (ok, stdout, stderr) = run_validate(&manifest_path);
+
+    assert!(ok, "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    let line = stdout
+        .strip_suffix('\n')
+        .expect("validation report ends with one line break");
+    assert!(!line.contains('\n'));
+    assert!(!line.contains('\r'));
+    assert!(!line
+        .chars()
+        .any(|character| character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')));
+    assert!(line.contains("manifest\\nPASS-\\u{1b}[2J-\\u{2028}.json"));
+
+    let directory_path = directory.path().to_owned();
+    drop(directory);
+    assert!(!directory_path.exists());
 }
 
 fn run_validate(manifest: &Path) -> (bool, String, String) {
@@ -67,14 +118,10 @@ fn localized_display_name_does_not_change_app_id() {
     assert!(renamed_ja.contains("\"id\": \"com.nagi.sdk-fixture.notes\""));
 
     // Keep the scratch directory per-process so concurrent test runs cannot
-    // collide on the same files.
-    let dir = std::env::temp_dir().join(format!(
-        "nagi-pkg-manifest-cli-localized-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    let en_path = dir.join("notes-renamed-en.json");
-    let ja_path = dir.join("notes-renamed-ja.json");
+    // collide on the same files, and remove it when the test ends.
+    let dir = TempDirectory::new("nagi-pkg-manifest-cli-localized");
+    let en_path = dir.path().join("notes-renamed-en.json");
+    let ja_path = dir.path().join("notes-renamed-ja.json");
     std::fs::write(&en_path, renamed_en).expect("write en fixture");
     std::fs::write(&ja_path, renamed_ja).expect("write ja fixture");
 

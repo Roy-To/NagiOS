@@ -50,6 +50,8 @@ pub struct HomeFrame {
     pub phase: HomePhase,
     pub title: String,
     pub status: String,
+    /// Some apps could not be read and are not in `rows`.
+    pub incomplete: bool,
     pub rows: Vec<HomeRow>,
     /// The keys that do something in this state.
     pub keys: Vec<String>,
@@ -61,6 +63,8 @@ pub struct HomeScreen {
     locale: Locale,
     phase: HomePhase,
     apps: Vec<HomeApp>,
+    /// The last list lacks apps that could not be read.
+    incomplete: bool,
     /// Kept by identity, so a new list can never move it to another app.
     selected: Option<AppId>,
     /// Enter was pressed on the selected app, which cannot be started.
@@ -73,6 +77,7 @@ impl HomeScreen {
             locale,
             phase: HomePhase::Loading,
             apps: Vec::new(),
+            incomplete: false,
             selected: None,
             refused: false,
         }
@@ -92,11 +97,13 @@ impl HomeScreen {
     /// the next list; until then no app is listed, so none can be started.
     pub fn receive(&mut self, outcome: Result<HomeSnapshot, HomeError>) {
         self.refused = false;
-        (self.phase, self.apps) = match outcome {
-            Ok(snapshot) => (HomePhase::Ready, snapshot.apps),
-            Err(_) => (HomePhase::Failed, Vec::new()),
+        (self.phase, self.apps, self.incomplete) = match outcome {
+            Ok(snapshot) => (HomePhase::Ready, snapshot.apps, snapshot.apps_incomplete),
+            Err(_) => (HomePhase::Failed, Vec::new(), false),
         };
-        if self.phase == HomePhase::Ready && self.selected_index().is_none() {
+        // The selected app may be one of those that could not be read.
+        let known = self.phase == HomePhase::Ready && !self.incomplete;
+        if known && self.selected_index().is_none() {
             self.selected = None;
         }
     }
@@ -109,8 +116,10 @@ impl HomeScreen {
             KeyCode::ArrowDown | KeyCode::ArrowUp | KeyCode::Home | KeyCode::End => {
                 self.move_to(key)
             }
-            KeyCode::Enter if self.phase == HomePhase::Failed => {
+            KeyCode::Enter if self.can_reload() => {
                 self.phase = HomePhase::Loading;
+                self.apps.clear();
+                self.incomplete = false;
                 HomeKeyAction::Reload
             }
             KeyCode::Enter => match self.selected_index().map(|index| &self.apps[index]) {
@@ -126,6 +135,12 @@ impl HomeScreen {
             },
             _ => HomeKeyAction::Ignored,
         }
+    }
+
+    /// Whether Enter asks for the list again: there is none, or it lacks apps
+    /// and there is no selected row for Enter to start.
+    fn can_reload(&self) -> bool {
+        self.phase == HomePhase::Failed || (self.incomplete && self.selected_index().is_none())
     }
 
     /// The first arrow press selects the first app; the ends do not wrap.
@@ -186,11 +201,21 @@ impl HomeScreen {
             (_, Some(row)) if self.refused => row.availability.clone(),
             (HomePhase::Loading, _) => text("home.loading"),
             (HomePhase::Failed, _) => text("home.apps_error"),
+            (HomePhase::Ready, _) if rows.is_empty() && self.incomplete => {
+                text("home.apps_incomplete")
+            }
             (HomePhase::Ready, _) if rows.is_empty() => text("home.no_apps"),
-            (HomePhase::Ready, _) => format!("{} {}", text("home.apps_section"), rows.len()),
+            (HomePhase::Ready, _) => {
+                let count = format!("{} {}", text("home.apps_section"), rows.len());
+                if self.incomplete {
+                    format!("{count} {}", text("home.apps_incomplete"))
+                } else {
+                    count
+                }
+            }
         };
         let mut keys = Vec::new();
-        if self.phase == HomePhase::Failed {
+        if self.can_reload() {
             keys.push(text("home.key_reload"));
         }
         // An arrow does nothing on the only row, once chosen, unless it clears a refusal.
@@ -205,6 +230,7 @@ impl HomeScreen {
             phase: self.phase,
             title: text("home.title"),
             status,
+            incomplete: self.incomplete,
             rows,
             keys,
             search_key: text("home.key_search"),

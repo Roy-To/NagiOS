@@ -122,3 +122,75 @@ fn reads_and_listings_are_bounded() {
     let (entries, more) = ws.list("/").unwrap();
     assert_eq!((entries.len(), more), (LIST_LIMIT, true));
 }
+
+#[test]
+fn copying_a_file_onto_itself_is_refused_and_keeps_it() {
+    let root = TempRoot::new();
+    std::fs::write(root.area().join("a.txt"), "hello").unwrap();
+    let ws = root.workspace();
+    for to in ["a.txt", "./a.txt", "/x/../a.txt"] {
+        let to = resolve("/", to).unwrap();
+        assert_eq!(
+            ws.copy_file("/a.txt", &to),
+            Err(WorkspaceError::AlreadyExists)
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.area().join("a.txt")).unwrap(),
+        "hello"
+    );
+}
+
+#[test]
+fn copy_overwrites_only_regular_files_within_the_size_limit() {
+    let root = TempRoot::new();
+    std::fs::write(root.area().join("a.txt"), "new").unwrap();
+    std::fs::write(root.area().join("b.txt"), "old").unwrap();
+    let big = std::fs::File::create(root.area().join("big.bin")).unwrap();
+    big.set_len(nagi_terminal::workspace::COPY_LIMIT + 1)
+        .unwrap();
+    let ws = root.workspace();
+    ws.copy_file("/a.txt", "/b.txt").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.area().join("b.txt")).unwrap(),
+        "new"
+    );
+    assert_eq!(
+        ws.copy_file("/big.bin", "/c.bin"),
+        Err(WorkspaceError::TooLarge)
+    );
+    assert!(!root.area().join("c.bin").exists());
+}
+
+#[test]
+fn non_regular_files_are_not_opened() {
+    let root = TempRoot::new();
+    let fifo = root.area().join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    if !made.is_ok_and(|status| status.success()) {
+        eprintln!("mkfifo is not available; skipping");
+        return;
+    }
+    let ws = root.workspace();
+    assert_eq!(ws.kind("/pipe"), Ok(Some(EntryKind::Other)));
+    assert_eq!(ws.read("/pipe"), Err(WorkspaceError::Failed));
+    assert_eq!(ws.copy_file("/pipe", "/copy"), Err(WorkspaceError::Failed));
+}
+
+#[test]
+fn paths_through_files_and_the_root_itself_are_refused() {
+    let root = TempRoot::new();
+    std::fs::write(root.area().join("a.txt"), "x").unwrap();
+    let ws = root.workspace();
+    assert_eq!(
+        ws.create_file("/a.txt/b"),
+        Err(WorkspaceError::NotADirectory)
+    );
+    assert_eq!(ws.read("/a.txt/b"), Err(WorkspaceError::NotADirectory));
+    assert_eq!(ws.kind("/"), Ok(Some(EntryKind::Directory)));
+    assert!(ws.remove_file("/").is_err());
+    assert!(ws.create_dir("/").is_err());
+    assert!(ws.rename("/", "/x").is_err());
+    assert_eq!(ws.read("/"), Err(WorkspaceError::IsADirectory));
+    assert!(root.area().is_dir());
+}

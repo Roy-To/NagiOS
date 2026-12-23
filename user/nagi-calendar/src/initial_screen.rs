@@ -10,7 +10,7 @@ use nagi_calendar_canvas_adapter::{render_agenda, AgendaCanvas, AgendaCanvasRect
 use nagi_calendar_core::agenda::AgendaViewModel;
 use nagi_calendar_core::day_view::DisplayPolicy;
 use nagi_calendar_core::model::{Event, EventId, Schedule};
-use nagi_calendar_core::time::{Date, DAY, SECOND};
+use nagi_calendar_core::time::{Date, LocalDateTime, DAY, SECOND};
 use nagi_calendar_input_adapter::{CalendarEditor, EditorProblem};
 use nagi_desktop_surface_contract::SurfaceReady;
 use nagi_localization::{text, Locale};
@@ -175,13 +175,7 @@ pub(super) fn agenda(
     let width = ready.max_width.min(DEFAULT_WIDTH);
     let height = ready.max_height.min(DEFAULT_HEIGHT);
     let screen = agenda_screen(rows.is_empty());
-    let heading = format!(
-        "{} {:04}-{:02}-{:02}",
-        text(locale, screen.name.as_str()),
-        day.year(),
-        day.month(),
-        day.day()
-    );
+    let heading = format!("{} {}", text(locale, screen.name.as_str()), full_date(day));
     let selected_index =
         selected_event.and_then(|event_id| rows.iter().position(|event| &event.id == event_id));
     let names_selection = selected_index.is_some_and(|index| {
@@ -625,7 +619,6 @@ pub(super) fn event_detail(
     ready: SurfaceReady,
     locale: Locale,
     event: &Event,
-    day: Date,
     policy: &DisplayPolicy,
     mode: DetailMode,
     scroll: usize,
@@ -649,7 +642,7 @@ pub(super) fn event_detail(
     let mut hint_y = (i32::from(height) - 18 - (hint_lines.len() as i32 - 1) * line_pitch).max(0);
 
     let body_width = i32::from(width) - 24;
-    let schedule = schedule_label(&event.draft.schedule, day, policy, locale);
+    let schedule = dated_schedule_label(&event.draft.schedule, policy, locale);
     let mut blocks = vec![
         wrap_text(&event.draft.title, body_width),
         wrap_text(&schedule, body_width),
@@ -693,9 +686,15 @@ pub(super) fn event_detail(
         }
     }
     let wanted = line_count(&blocks);
+    // The heading also gives way where the event's title and time are whole
+    // only without it: a delete should not hide when the event ends.
+    let named = line_count(&blocks[..2]) + count - 2;
+    let heading_cuts_time = about_delete
+        && line_room(22, DETAIL_TIGHT_GAP, count) < named
+        && line_room(8, DETAIL_TIGHT_GAP, count) >= named;
     let (show_name, top, gap) = if line_room(34, 13, count) >= wanted {
         (true, 34, 13)
-    } else if line_room(22, 4, count) >= count {
+    } else if !heading_cuts_time && line_room(22, DETAIL_TIGHT_GAP, count) >= count {
         (true, 22, DETAIL_TIGHT_GAP)
     } else if line_room(8, DETAIL_TIGHT_GAP, 1) >= 1 {
         (false, 8, DETAIL_TIGHT_GAP)
@@ -1009,6 +1008,7 @@ fn wrap_hint(hint: &str, width: i32) -> Vec<String> {
     lines
 }
 
+/// The time of an event in a row of the agenda, whose heading names the day.
 fn schedule_label(
     schedule: &Schedule,
     selected_day: Date,
@@ -1018,13 +1018,7 @@ fn schedule_label(
     if matches!(schedule, Schedule::AllDay { .. }) {
         return text(locale, "calendar.all_day").to_owned();
     }
-    let Ok(interval) = policy.display_interval(schedule) else {
-        return "-".to_owned();
-    };
-    let (Ok(start), Ok(end)) = (
-        policy.local_time(interval.start()),
-        policy.local_time(interval.end()),
-    ) else {
+    let Some((start, end)) = local_times(schedule, policy) else {
         return "-".to_owned();
     };
     format!(
@@ -1034,18 +1028,67 @@ fn schedule_label(
     )
 }
 
-fn local_time_label(value: nagi_calendar_core::time::LocalDateTime, selected_day: Date) -> String {
+/// The dates and times of an event on their own, with the full first date.
+fn dated_schedule_label(schedule: &Schedule, policy: &DisplayPolicy, locale: Locale) -> String {
+    if let Schedule::AllDay {
+        start,
+        end_exclusive,
+    } = schedule
+    {
+        let all_day = text(locale, "calendar.all_day");
+        let first = full_date(*start);
+        return match end_exclusive.add_days(-1) {
+            Ok(last) if last > *start => {
+                format!("{all_day} {first} - {}", date_label(last, *start))
+            }
+            _ => format!("{all_day} {first}"),
+        };
+    }
+    let Some((start, end)) = local_times(schedule, policy) else {
+        return "-".to_owned();
+    };
+    let first = start.date();
+    format!(
+        "{} {}-{}",
+        full_date(first),
+        local_time_label(start, first),
+        local_time_label(end, first)
+    )
+}
+
+fn local_times(
+    schedule: &Schedule,
+    policy: &DisplayPolicy,
+) -> Option<(LocalDateTime, LocalDateTime)> {
+    let interval = policy.display_interval(schedule).ok()?;
+    Some((
+        policy.local_time(interval.start()).ok()?,
+        policy.local_time(interval.end()).ok()?,
+    ))
+}
+
+/// A time beside `known_day`: its date is left out when it is that day.
+fn local_time_label(value: LocalDateTime, known_day: Date) -> String {
     let minute_of_day = value.naive_micros().rem_euclid(DAY) / (60 * SECOND);
     let clock = format!("{:02}:{:02}", minute_of_day / 60, minute_of_day % 60);
-    if value.date() == selected_day {
+    if value.date() == known_day {
         clock
     } else {
-        format!(
-            "{:02}-{:02} {clock}",
-            value.date().month(),
-            value.date().day()
-        )
+        format!("{} {clock}", date_label(value.date(), known_day))
     }
+}
+
+/// A date beside `known_day`: its year is left out when it is the same.
+fn date_label(date: Date, known_day: Date) -> String {
+    if date.year() == known_day.year() {
+        format!("{:02}-{:02}", date.month(), date.day())
+    } else {
+        full_date(date)
+    }
+}
+
+fn full_date(date: Date) -> String {
+    format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
 }
 
 struct Canvas {
