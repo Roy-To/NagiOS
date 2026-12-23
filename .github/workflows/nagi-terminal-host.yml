@@ -7,6 +7,7 @@ on:
       - .github/workflows/nagi-terminal-host.yml
       - rust-toolchain.toml
       - user/nagi-localization/**
+      - user/nagi-init/src/font_japanese_generated.rs
       - user/nagi-terminal/**
   push:
     branches: [main]
@@ -14,6 +15,7 @@ on:
       - .github/workflows/nagi-terminal-host.yml
       - rust-toolchain.toml
       - user/nagi-localization/**
+      - user/nagi-init/src/font_japanese_generated.rs
       - user/nagi-terminal/**
 
 permissions:

@@ -35,6 +35,8 @@ const EDITOR_LABELS: [&str; 5] = [
     "calendar.field.end_date",
     "calendar.field.end_time",
 ];
+/// How many characters after the caret of a long value stay in view.
+const CARET_LOOKAHEAD: usize = 3;
 const EDITOR_VALUE_X: i32 = 142;
 const EDITOR_BOX_HEIGHT: i32 = 18;
 const EDITOR_ROW_PITCH: i32 = 23;
@@ -523,9 +525,26 @@ pub(super) fn event_editor(
             text(locale, field.control.name.as_str()),
             rgba(ColorRole::TextSecondary),
         );
-        // Typing appends to the value, so keep its end in view while focused.
+        // Keep the place where typing goes in view while focused, with some of
+        // the text after it.
         let shown = if focused {
-            fitting_end(value, value_width)
+            let caret = editor.caret().unwrap_or(value.len());
+            let (before, after) = value.split_at(caret);
+            let next = after.char_indices().nth(CARET_LOOKAHEAD);
+            let next = &after[..next.map_or(after.len(), |(index, _)| index)];
+            let before = fitting_end(before, value_width - text_width(next));
+            if editor.caret().is_some() && value_width > 0 {
+                // Between two characters only the last column of the first is free.
+                let inside = i32::from(!after.is_empty());
+                canvas.fill(
+                    EDITOR_VALUE_X + text_width(before) - inside,
+                    box_y + 5,
+                    1,
+                    GLYPH_HEIGHT + 2,
+                    rgba(ColorRole::Focus),
+                );
+            }
+            fitting_start(&value[caret - before.len()..], value_width)
         } else {
             fitting_start(value, value_width)
         };

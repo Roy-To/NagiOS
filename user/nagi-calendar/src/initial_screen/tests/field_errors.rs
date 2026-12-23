@@ -47,10 +47,9 @@ fn refused(keys: &[u16]) -> (Vec<&'static str>, Vec<usize>) {
     let owner = run_product(SIZE, MemoryOwner::new(stored(1, "").0), |next_frame| {
         next_frame(&[]);
         next_frame(&[N]);
-        // A space at the end of a title draws nothing, so send it with the
-        // next key.
-        for keys in keys.split_inclusive(|&key| key != SPACE) {
-            next_frame(keys);
+        // Every key is seen, also a space at the end of a title.
+        for &key in keys {
+            next_frame(&[key]);
         }
         result = Some(shown(&next_frame(&[ENTER])));
         next_frame(&[ESCAPE]);
@@ -177,10 +176,7 @@ fn an_event_whose_times_are_not_editable_still_names_a_missing_title() {
         next_frame(&[]);
         next_frame(&[ENTER]);
         next_frame(&[E]);
-        // Deleting the space draws nothing, so do it with the "1" after it.
-        assert_eq!(events[0].draft.title, "Synthetic 1");
-        next_frame(&[BACKSPACE, BACKSPACE]);
-        for _ in 0.."Synthetic".len() {
+        for _ in 0..events[0].draft.title.len() {
             next_frame(&[BACKSPACE]);
         }
         let frame = next_frame(&[ENTER]);

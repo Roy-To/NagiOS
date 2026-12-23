@@ -590,15 +590,9 @@ impl CalendarProductRuntime {
                     };
 
                     if let Some(mut current_editor) = editor.take() {
-                        let Some(key) = calendar_key(code) else {
+                        let Some(key) = editor_key(code, shift.is_held()) else {
                             editor = Some(current_editor);
                             continue;
-                        };
-                        let key = match key {
-                            CalendarKey::Navigation(KeyCode::Tab) if shift.is_held() => {
-                                CalendarKey::Navigation(KeyCode::ArrowUp)
-                            }
-                            key => key,
                         };
                         match current_editor.editor_mut().handle(key) {
                             EditorAction::Continue => {
@@ -649,7 +643,9 @@ impl CalendarProductRuntime {
                             let event = detail.as_ref().ok_or_else(unavailable_store_error)?;
                             editor = Some(ProductEditor::Edit {
                                 editor: CalendarEditor::edit(event.draft.clone())
-                                    .with_end_following_start(),
+                                    .with_end_following_start()
+                                    .with_moving_caret()
+                                    .with_signs_in_title(),
                                 original: event.clone(),
                             });
                             editor_error = None;
@@ -698,7 +694,9 @@ impl CalendarProductRuntime {
                         editor = Some(ProductEditor::Create(
                             CalendarEditor::new(calendar_id.clone(), day)
                                 .map_err(calendar_ui_error)?
-                                .with_end_following_start(),
+                                .with_end_following_start()
+                                .with_moving_caret()
+                                .with_signs_in_title(),
                         ));
                         editor_error = None;
                         continue;
@@ -814,8 +812,8 @@ fn agenda_day(event: &Event, shown: Date, policy: &DisplayPolicy) -> Date {
         .unwrap_or(shown)
 }
 
-/// Which Shift keys are down. With one of them, Tab goes back a field, which
-/// the editor knows as the Up key.
+/// Which Shift keys are down. With one of them, keys type their other character
+/// and Tab goes back a field, which the editor knows as the Up key.
 #[cfg(unix)]
 #[derive(Default)]
 struct HeldShift {
@@ -838,6 +836,54 @@ impl HeldShift {
     }
 }
 
+/// What a key means in the editor. The signs lie as on the US layout, like the
+/// letters and digits of the shared map.
+#[cfg(unix)]
+fn editor_key(code: u16, shift: bool) -> Option<CalendarKey> {
+    let (plain, shifted) = match code {
+        2 => ('1', '!'),
+        3 => ('2', '@'),
+        4 => ('3', '#'),
+        5 => ('4', '$'),
+        6 => ('5', '%'),
+        7 => ('6', '^'),
+        8 => ('7', '&'),
+        9 => ('8', '*'),
+        10 => ('9', '('),
+        11 => ('0', ')'),
+        12 => ('-', '_'),
+        13 => ('=', '+'),
+        26 => ('[', '{'),
+        27 => (']', '}'),
+        39 => (';', ':'),
+        40 => ('\'', '"'),
+        41 => ('`', '~'),
+        43 => ('\\', '|'),
+        51 => (',', '<'),
+        52 => ('.', '>'),
+        53 => ('/', '?'),
+        // Num Lock is not followed: the digit keys of the keypad type digits.
+        71 => ('7', '7'),
+        72 => ('8', '8'),
+        73 => ('9', '9'),
+        75 => ('4', '4'),
+        76 => ('5', '5'),
+        77 => ('6', '6'),
+        79 => ('1', '1'),
+        80 => ('2', '2'),
+        81 => ('3', '3'),
+        82 => ('0', '0'),
+        _ => match calendar_key(code)? {
+            CalendarKey::Text(letter) => (letter, letter.to_ascii_uppercase()),
+            CalendarKey::Navigation(KeyCode::Tab) if shift => {
+                return Some(CalendarKey::Navigation(KeyCode::ArrowUp));
+            }
+            key => return Some(key),
+        },
+    };
+    Some(CalendarKey::Text(if shift { shifted } else { plain }))
+}
+
 #[cfg(unix)]
 fn calendar_key(code: u16) -> Option<CalendarKey> {
     use CalendarKey::Navigation;
@@ -847,9 +893,11 @@ fn calendar_key(code: u16) -> Option<CalendarKey> {
         15 => Navigation(KeyCode::Tab),
         28 | 96 => Navigation(KeyCode::Enter),
         57 => CalendarKey::Space,
+        102 => Navigation(KeyCode::Home),
         103 => Navigation(KeyCode::ArrowUp),
         105 => Navigation(KeyCode::ArrowLeft),
         106 => Navigation(KeyCode::ArrowRight),
+        107 => Navigation(KeyCode::End),
         108 => Navigation(KeyCode::ArrowDown),
         111 => CalendarKey::Delete,
         _ => return calendar_login_character(code),

@@ -20,10 +20,22 @@ as "Terminal"). The design is `docs/architecture/terminal-0.2-design.md`
   changed; merging the two is follow-up work.
 - `Debug` output of the input line, history and scrollback shows sizes only,
   never typed or shown text.
+- Workspace commands (`pwd`, `cd`, `ls`, `cat`, `mkdir`, `touch`, `cp`, `mv`,
+  `rm`) act only on logical paths inside the storage area that PID 1 gives
+  Terminal (`DirWorkspace`). `..` never leaves the area, links are refused,
+  host paths are never shown, and output is bounded. `rm` always asks for `y`;
+  `cp` and `mv` ask before replacing. There is no recursive delete.
+- `keys` maps the surface's US-layout key codes to Terminal keys, and
+  `screen` lays out and draws RGBA frames within the surface contract's
+  1024×768. Each row starts with a marker for its kind (`! ` error, `* `
+  notice, two spaces for output), so output cannot look like an error or
+  typed input. The bitmap font is the 0.1 apps' generated font in
+  `user/nagi-init`, included read-only as `user/nagi-calendar` does.
 
-This package has no file, process, network or service access. Launch by PID 1,
-the per-app UID and sandbox, the workspace commands and the screen adapter are
-separate units of the design. Host tests are H-level evidence only and are not
+This package starts no process and has no network or service access. Launch
+by PID 1, the per-app UID, the storage area itself and the sandbox (Landlock,
+namespaces, seccomp) are design unit 3; the in-process path checks are not the
+enforced boundary. Host tests are H-level evidence only and are not
 Linux image acceptance.
 
 ```sh
