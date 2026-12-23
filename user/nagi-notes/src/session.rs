@@ -9,6 +9,7 @@ use nagi_model::ObjectId;
 
 use crate::activity::{ActivityEvent, ActivityKind, ActivityOrigin, ActivitySink};
 use crate::domain::{Block, BlockKind, NoteDocument, Timestamp};
+use crate::references::sanitize_reference_kind;
 use crate::store::{NoteStore, StoreError};
 
 static SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -210,8 +211,9 @@ impl NoteSession {
     pub fn append_block_by(
         &self,
         origin: ActivityOrigin,
-        block: Block,
+        mut block: Block,
     ) -> Result<(), SessionError> {
+        sanitize_reference_kind(&mut block.kind);
         self.mutate(origin, |note| {
             if note.blocks.iter().any(|existing| existing.id == block.id) {
                 return Err(SessionError::DuplicateBlockId(block.id));
@@ -229,8 +231,9 @@ impl NoteSession {
         &self,
         origin: ActivityOrigin,
         index: usize,
-        block: Block,
+        mut block: Block,
     ) -> Result<(), SessionError> {
+        sanitize_reference_kind(&mut block.kind);
         self.mutate(origin, |note| {
             if index > note.blocks.len() {
                 return Err(SessionError::InvalidPosition);
@@ -252,6 +255,13 @@ impl NoteSession {
         origin: ActivityOrigin,
         blocks: Vec<Block>,
     ) -> Result<(), SessionError> {
+        let blocks = blocks
+            .into_iter()
+            .map(|mut block| {
+                sanitize_reference_kind(&mut block.kind);
+                block
+            })
+            .collect::<Vec<_>>();
         self.mutate(origin, |note| {
             let mut seen = HashSet::with_capacity(blocks.len());
             for block in &blocks {
@@ -276,8 +286,9 @@ impl NoteSession {
         &self,
         origin: ActivityOrigin,
         id: ObjectId,
-        kind: BlockKind,
+        mut kind: BlockKind,
     ) -> Result<(), SessionError> {
+        sanitize_reference_kind(&mut kind);
         self.mutate(origin, |note| {
             let block = note.block_mut(id).ok_or(SessionError::BlockNotFound(id))?;
             if block.kind == kind {
