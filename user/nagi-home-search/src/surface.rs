@@ -194,15 +194,15 @@ fn draw_field(canvas: &mut Canvas, frame: &SearchFrame, y: i32, width: i32, focu
     canvas.frame(MARGIN, y, width, FIELD_HEIGHT, border);
     let (x, room) = (MARGIN + 5, width - 12);
     let text_y = y + 5;
-    // Typing appends, so keep the end of a long text and the caret in view.
-    let typed = fitting_end(&frame.query, room);
-    canvas.text(x, text_y, typed, ColorRole::TextPrimary);
+    let (before, after) = around_caret(&frame.query, frame.caret, room);
+    let caret = x + width_of(before);
+    canvas.text(x, text_y, before, ColorRole::TextPrimary);
+    canvas.text(caret, text_y, after, ColorRole::TextPrimary);
     if frame.query.is_empty() {
         let placeholder = fitting_start(&frame.placeholder, room - 3);
         canvas.text(x + 3, text_y, placeholder, ColorRole::TextSecondary);
     }
     if focused && room > 0 {
-        let caret = x + width_of(typed);
         canvas.fill(caret, y + 4, 1, FIELD_HEIGHT - 8, ColorRole::TextPrimary);
     }
 }
@@ -420,6 +420,15 @@ fn fitting_start(value: &str, width: i32) -> &str {
     value
 }
 
+/// The parts of a one-line field to show before and after the caret: as much as
+/// fits, with some of the text after the caret where there is any.
+fn around_caret(text: &str, caret: usize, room: i32) -> (&str, &str) {
+    let (before, after) = text.split_at(caret);
+    let ahead = width_of(after).min(room / 3);
+    let before = fitting_end(before, room - ahead);
+    (before, fitting_start(after, room - width_of(before)))
+}
+
 /// The longest end of `value` that fits in `width`.
 fn fitting_end(value: &str, width: i32) -> &str {
     let mut used = 0;
@@ -542,6 +551,8 @@ const MISSING_GLYPH: Glyph = Glyph {
     advance: 7,
 };
 
+#[cfg(test)]
+mod caret_tests;
 #[cfg(test)]
 mod category_tests;
 #[cfg(test)]
