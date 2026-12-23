@@ -53,6 +53,14 @@ const PRODUCT_CALENDAR_IDENTIFIER: &[u8] = b"org.nagi.calendar";
 const AGENDA_LIMIT: usize = 1_000;
 #[cfg(unix)]
 const RECURRENCE_SCAN_LIMIT: usize = 65_536;
+/// Received inputs that wait for the loop. When it is full the stream itself
+/// holds the next ones back, so that none is dropped here.
+#[cfg(unix)]
+const INPUT_QUEUE_CAPACITY: usize = 32;
+/// The most waiting inputs, presses and releases, taken into one frame, so that
+/// text shows and the Session is checked while typing goes on.
+#[cfg(unix)]
+const MAX_WAITING_INPUTS_PER_FRAME: usize = 64;
 
 #[cfg(unix)]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -569,7 +577,7 @@ impl CalendarProductRuntime {
         );
         let store = &mut self.store;
         let ready = self.ready;
-        let (input_sender, input_events) = std::sync::mpsc::sync_channel(32);
+        let (input_sender, input_events) = std::sync::mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
 
         std::thread::scope(|scope| {
             scope.spawn(move || loop {
@@ -583,6 +591,8 @@ impl CalendarProductRuntime {
             let result = (|| {
                 let mut events = events;
                 let mut last_frame: Option<crate::initial_screen::InitialFrame> = None;
+                // Received while typing was taken together, but not a part of it.
+                let mut held_back = None;
                 loop {
                     if detail_event_id.is_none() {
                         detail_mode = DetailMode::Read;
@@ -645,7 +655,11 @@ impl CalendarProductRuntime {
                         last_frame = Some(frame);
                     }
 
-                    let input = match input_events.recv_timeout(Duration::from_millis(100)) {
+                    let received = match held_back.take() {
+                        Some(message) => Ok(message),
+                        None => input_events.recv_timeout(Duration::from_millis(100)),
+                    };
+                    let input = match received {
                         Ok(Ok(Some(input))) => input,
                         Ok(Ok(None)) => return Ok(()),
                         Ok(Err(error)) => return Err(surface_bootstrap_error(error)),
@@ -697,6 +711,34 @@ impl CalendarProductRuntime {
                         screen_changed = true;
                     }
                     if screen_changed {
+                        continue;
+                    }
+
+                    // Typing changes nothing but the open editor. What is waiting
+                    // already is therefore taken with the check above and drawn
+                    // once. Any other input waits for that frame and its own check.
+                    if let Some(current_editor) = editor
+                        .as_mut()
+                        .filter(|_| only_types_text(input.kind, &shift))
+                    {
+                        let mut typed = current_editor.type_text(input.kind, &shift);
+                        for _ in 0..MAX_WAITING_INPUTS_PER_FRAME {
+                            match input_events.try_recv() {
+                                Ok(Ok(Some(next))) if only_types_text(next.kind, &shift) => {
+                                    shift.follow(next.kind);
+                                    typed |= current_editor.type_text(next.kind, &shift);
+                                }
+                                Ok(other) => {
+                                    held_back = Some(other);
+                                    break;
+                                }
+                                // The next frame's wait tells apart why.
+                                Err(_) => break,
+                            }
+                        }
+                        if typed {
+                            editor_error = None;
+                        }
                         continue;
                     }
 
@@ -983,6 +1025,24 @@ impl ProductEditor {
         &mut self.editor
     }
 
+    /// Applies an input that [`only_types_text`]. Returns whether it was a key
+    /// of the editor, and not Shift or a key let go.
+    fn type_text(&mut self, input: SurfaceInputKind, shift: &HeldShift) -> bool {
+        let SurfaceInputKind::Key {
+            code,
+            pressed: true,
+        } = input
+        else {
+            return false;
+        };
+        let Some(key) = editor_key(code, shift.is_held()) else {
+            return false;
+        };
+        let action = self.editor.handle(key);
+        debug_assert_eq!(action, EditorAction::Continue);
+        true
+    }
+
     fn is_create(&self) -> bool {
         self.original.is_none()
     }
@@ -1094,6 +1154,25 @@ fn editor_key(code: u16, shift: bool) -> Option<CalendarKey> {
         },
     };
     Some(CalendarKey::Text(if shift { shifted } else { plain }))
+}
+
+/// Whether the input at most changes the text at the caret of an open editor.
+#[cfg(unix)]
+fn only_types_text(input: SurfaceInputKind, shift: &HeldShift) -> bool {
+    let SurfaceInputKind::Key { code, pressed } = input else {
+        return false;
+    };
+    !pressed
+        || matches!(code, 42 | 54)
+        || matches!(
+            editor_key(code, shift.is_held()),
+            Some(
+                CalendarKey::Text(_)
+                    | CalendarKey::Space
+                    | CalendarKey::Backspace
+                    | CalendarKey::Delete
+            )
+        )
 }
 
 #[cfg(unix)]
