@@ -1,0 +1,27 @@
+# Terminal Core
+
+Host-portable core of the Nagi 0.2 Terminal app (`org.nagi.terminal`, shown
+as "Terminal"). The design is `docs/architecture/terminal-0.2-design.md`
+(M27.05); this package is its §7 unit 1.
+
+- Only the built-in commands in `src/commands.rs` run. A word that is not in
+  that table, including a file path, returns "unknown command" and is never
+  executed. There is no PATH search, external program, pipe, redirection,
+  glob, variable expansion or AI entry point.
+- The scrollback keeps at most 2,000 lines or 1 MiB, whichever is smaller.
+  Shown text is sanitized: control characters appear as visible symbols and
+  bidirectional overrides as `U+FFFD`.
+- Typed commands are kept in memory only and are never saved.
+
+This package has no file, process, network or service access. Launch by PID 1,
+the per-app UID and sandbox, the workspace commands and the screen adapter are
+separate units of the design. Host tests are H-level evidence only and are not
+Linux image acceptance.
+
+```sh
+cargo test --locked --manifest-path user/nagi-terminal/Cargo.toml
+```
+
+This is a standalone Cargo workspace like `user/nagi-calendar`. When a crate
+in the root workspace first depends on it by path (design units 3 and 4), add
+`user/nagi-terminal` to the root `Cargo.toml` `exclude` list as well.
