@@ -1,3 +1,23 @@
+## Settings owner channel wire contract — 2026-12-24
+
+Status: **PARTIAL for the Settings persistence design; Host wire contract only.**
+The new `nagi-settings-owner-channel` crate defines the bounded four-byte
+length plus JSON channel described by the Settings persistence design. It
+carries Read, Replace, and MirrorStoredLocale requests and their snapshot,
+write-outcome, and mirror replies. The channel has no ObjectId, profile, path,
+or Session selector.
+
+Both directions reject unknown fields and operations, zero revision values,
+payloads above the codec's 32-byte header plus 4096-byte payload limit, and
+malformed or mismatched length prefixes. The H-1 acceptance tests failed before
+the crate implementation and passed afterward on the pinned
+`nightly-2025-08-01` aarch64 Host. The package's five integration tests,
+warning-denied all-targets Clippy, rustfmt, and diff check pass.
+
+The crate is not connected to Settings, PID 1, Session, or stored data. The
+existing settings format and permissions are unchanged. Product Linux and QEMU
+were not run.
+
 ## Calendar repeated agenda performance and selection — 2026-12-24
 
 Status: **PARTIAL for Calendar product display; formal 0.2 acceptance was not run.**
