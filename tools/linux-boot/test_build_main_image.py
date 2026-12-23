@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 import build_main_image as subject
+import run_main_image_flow as flow
 from boot_acceptance import _parse_newc_records
 
 
@@ -40,6 +41,45 @@ class SignerTests(unittest.TestCase):
         finally:
             signer.close()
         self.assertFalse(signer.directory.exists())
+
+
+    def test_key_directory_is_removed_when_key_generation_fails(self):
+        created = []
+        real_mkdtemp = tempfile.mkdtemp
+
+        def mkdtemp(**kwargs):
+            created.append(Path(real_mkdtemp(**kwargs)))
+            return str(created[-1])
+
+        def fail(argv, **_kwargs):
+            if argv[1] == "pkey":
+                raise subprocess.CalledProcessError(1, argv)
+            Path(argv[-1]).write_bytes(b"private")
+
+        with mock.patch.object(subject.tempfile, "mkdtemp", mkdtemp), \
+                mock.patch.object(subject, "run", fail):
+            with self.assertRaises(subprocess.CalledProcessError):
+                subject.Signer()
+        self.assertFalse(created[0].exists())
+
+
+class ScrubTests(unittest.TestCase):
+    def test_files_holding_the_password_are_deleted(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "run").mkdir()
+            (root / "run/serial.log").write_bytes(b"boot ... s3cretpw ...")
+            (root / "01-language.png").write_bytes(b"png")
+            self.assertEqual(flow.scrub_secret(root, "s3cretpw"), ["run/serial.log"])
+            self.assertFalse((root / "run/serial.log").exists())
+            self.assertTrue((root / "01-language.png").exists())
+
+
+class ItemKeptTests(unittest.TestCase):
+    def test_requires_a_visible_item_that_survived_the_reboot(self):
+        self.assertTrue(flow.item_kept(b"note", b"note", b"empty"))
+        self.assertFalse(flow.item_kept(b"empty", b"empty", b"empty"))  # nothing saved
+        self.assertFalse(flow.item_kept(b"empty", b"note", b"empty"))  # lost on reboot
 
 
 def subject_spki(raw: bytes) -> bytes:
