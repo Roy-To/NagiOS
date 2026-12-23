@@ -5,6 +5,7 @@
 //! typed commands in memory only. This crate has no host file, process or
 //! network access; the PID 1 launch, isolation and screen route live elsewhere.
 
+pub mod app;
 pub mod commands;
 pub mod input;
 pub mod keys;
