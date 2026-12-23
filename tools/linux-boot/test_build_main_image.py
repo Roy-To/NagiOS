@@ -151,6 +151,11 @@ class TrendTests(unittest.TestCase):
         _, checks = self.run_trends([6.0] * 12, [900.0] * 12)
         self.assertTrue(all(checks.values()))
 
+    def test_fewer_than_eleven_cycles_are_not_judged(self):
+        report, checks = self.run_trends([6.0] * 10, [900.0] * 10)
+        self.assertIn("not judged", report)
+        self.assertEqual(checks, {})
+
     def test_a_slowdown_and_growing_memory_fail(self):
         report, checks = self.run_trends([6.0] * 6 + [12.0] * 6, [900.0] * 6 + [1200.0] * 6)
         self.assertFalse(checks["to unlock screen does not grow with use"])

@@ -4,22 +4,29 @@
 Two parts, both on one Data image:
 
   cycles  Each cycle starts Minagi, unlocks, opens Notes, Calendar and Files,
-          adds one note, one event and one Files item, signs out and switches
-          the guest off. After every cycle the Data image itself is read
-          (main_image_data.py): every note, event and item from earlier cycles
-          must still be there with the text that was typed.
+          adds one note, one event and one Files item, signs out (the Unlock
+          screen must come back) and switches the guest off. After every
+          cycle the Data image itself is read (main_image_data.py): every
+          note, event and item from earlier cycles must still be there with
+          the text that was typed, and e2fsck must find nothing to repair
+          beyond the journal replay that every switch-off leaves.
   sizes   A note title and body, an event title and a Files name are typed
-          past the app's limit. Each must be saved cut exactly at the limit
-          (the keys past it are ignored), and nothing saved earlier may be lost.
+          one ASCII character past the app's limit. Each must be saved cut
+          exactly at the limit (the keys past it are ignored), and everything
+          from the cycles must still be there.
 
-Timing is recorded for every cycle: from QEMU start to the Unlock screen,
-from Enter on Unlock to the Desktop, and from Enter on an app to its first
-screen. Memory is the resident size of the QEMU process on the host, which
-includes the guest's RAM as far as the guest has touched it. Minagi does not
-report its own memory use on the serial console, so the guest's view is not
-measured. The run fails when the median of the last five cycles is more than
-1.5 times the first five plus half a second (a slowdown), or uses 25% more
-memory.
+Timing is recorded for every cycle: from QEMU start to the serial line that
+says the display was taken (result=ok), from Enter on Unlock to the Desktop,
+and from Enter on an app to its first screen. Memory is the resident size of
+the QEMU process on the host, which includes the guest's RAM as far as the
+guest has touched it. Minagi does not report its own memory use on the
+serial console, so the guest's view is not measured, and because every cycle
+is a fresh boot this shows whether more saved data costs more memory, not
+whether memory grows during one long session. With 11 or more cycles (the
+first, which registers, is left out) the run fails when the median of the
+last five is more than 1.5 times the first five plus half a second (a
+slowdown), or memory grows by more than 25%. With fewer, result.json says
+the trend was not judged.
 
 This takes long, so it runs only from a manually started workflow. It is a
 check of main, not 0.2 release acceptance.
@@ -43,9 +50,12 @@ from run_main_image_flow import (
 from run_main_image_scenarios import Scenario, sign_out
 from run_qemu_child import qmp_command
 
-# Notes product_surface.rs MAX_TITLE_INPUT_BYTES and MAX_BODY_INPUT_BYTES;
-# the Calendar editor (nagi-calendar-input-adapter) takes 64 characters in a
-# title; Files stops at 255, the longest name ext4 allows. All ASCII here.
+# Notes: MAX_TITLE_INPUT_BYTES and MAX_BODY_INPUT_BYTES (bytes; the body
+# limit is per paragraph) in user/nagi-notes/src/product_surface.rs.
+# Calendar: 64 characters in a title, crates/nagi-calendar-input-adapter/src/
+# editor.rs. Files: NAME_LIMIT (bytes) in apps/nagi-files/src/key_input.rs.
+# Only ASCII is typed, so bytes and characters are the same here; how a
+# multi-byte character at the limit is handled is not tested.
 NOTE_TITLE_LIMIT = 128
 NOTE_BODY_LIMIT = 4096
 EVENT_TITLE_LIMIT = 64
@@ -53,17 +63,20 @@ FILES_NAME_LIMIT = 255
 
 
 def fast_type(guest: Guest, text: str) -> None:
-    """Type long text about twice as fast as Guest.type (some 14 keys a second).
+    """Type long text faster than Guest.type, letting the guest catch up often.
 
-    At about 32 keys a second some keys of a long note body were lost in
-    QEMU's software CPU; at this pace 3,000 characters arrived whole. The
-    saved text is read back from Data afterwards, so a lost key shows up as
-    a failed check, not as a silent pass.
+    Keys are sent about 14 a second, and after every 50 the guest is given
+    time to draw what it has (Guest.pause). Without those stops some keys of
+    a long note body were lost in QEMU's software CPU. The saved text is read
+    back from Data afterwards, so a lost key shows up as a failed check, not
+    as a silent pass.
     """
-    for char in text:
+    for index, char in enumerate(text, 1):
         keys = [{"type": "qcode", "data": part} for part in qcode(char).split("+")]
         qmp_command(guest.socket, "send-key", 5, arguments={"keys": keys, "hold-time": 30})
         time.sleep(0.07)
+        if index % 50 == 0:
+            guest.pause()
 
 
 def calendar_title(snapshot: bytes, start: bytes) -> str | None:
@@ -108,6 +121,8 @@ class LongRun:
         self.timings: list[dict] = []
         self.checks: dict[str, bool] = {}
         self.sizes: dict[str, object] = {}
+        self.repairs: dict[str, list[str]] = {}  # e2fsck repairs, by when
+        self.unlock_screen = b""
 
     def start(self, cycle: int) -> tuple[Guest, dict]:
         s = self.s
@@ -117,8 +132,11 @@ class LongRun:
         if cycle == 1:
             s.register(guest)
         else:
-            timing["to unlock screen"] = wait_timed(guest, DISPLAY_READY, started, 120)
-        guest.settle(s.run / "pending.png")
+            timing["to display taken"] = wait_timed(guest, DISPLAY_READY, started, 120)
+            line = [line for line in guest.lines() if DISPLAY_READY in line][-1]
+            if not line.rstrip().endswith("result=ok"):
+                raise FlowError(f"the display did not start in cycle {cycle}: {line.strip()}")
+        self.unlock_screen = guest.settle(s.run / "pending.png")
         guest.type(s.password)
         unlock = time.monotonic()
         guest.keys("ret")
@@ -167,26 +185,33 @@ class LongRun:
             guest.keys("tab", "tab")  # Settings, then Sign out
             guest.pause()
             guest.keys("ret")
-            guest.pause()
+            signed_out = guest.settle(s.run / "pending.png") == self.unlock_screen
         finally:
             guest.stop()
+        timing["signed out"] = signed_out
         self.timings.append(timing)
         view = read_data(s.data)
-        kept = all(
+        if view.repairs:
+            self.repairs[f"after cycle {number}"] = view.repairs
+        if not self.kept(view, number):
+            self.checks[f"everything from cycles 1-{number} kept after cycle {number}"] = False
+            raise FlowError(f"Data lost something saved in cycles 1-{number}")
+
+    @staticmethod
+    def kept(view, upto: int) -> bool:
+        """Every note, event and item from cycles 1 to upto, with its text."""
+        return all(
             (note := view.note(f"Cycle {earlier:02d}")) is not None
             and note.body == f"Saved in cycle {earlier}." and not note.deleted
             and view.event(f"Cycle {earlier:02d} review")
             and f"cycle-{earlier:02d}" in view.files
-            for earlier in range(1, number + 1))
-        if not kept:
-            self.checks[f"everything from cycles 1-{number} kept after cycle {number}"] = False
-            raise FlowError(f"Data lost something saved in cycles 1-{number}")
+            for earlier in range(1, upto + 1))
 
     def sizes_part(self) -> None:
         s = self.s
-        # None of these ends in a space at its limit.
+        # Neither the last character kept nor the one past the limit is a space.
         title = ("Long title " * 20)[:NOTE_TITLE_LIMIT + 1]
-        body = ("Notes body text. " * 300)[:NOTE_BODY_LIMIT + 1]
+        body = ("Notes body text. " * 300)[:NOTE_BODY_LIMIT] + "X"
         event = ("Long event " * 40)[:EVENT_TITLE_LIMIT + 1]
         name = ("long-name-" * 30)[:FILES_NAME_LIMIT + 1]
         guest, timing = self.start(self.cycles + 1)
@@ -233,6 +258,8 @@ class LongRun:
         finally:
             guest.stop()
         view = read_data(s.data)
+        if view.repairs:
+            self.repairs["after the size limits"] = view.repairs
         note = next((note for note in view.notes.values() if note.title.startswith("Long title")),
                     None)
         saved_event = calendar_title(view.calendar, b"Long event")
@@ -249,15 +276,19 @@ class LongRun:
             note is not None and note.body == body[:NOTE_BODY_LIMIT])
         self.checks["event title cut at its limit"] = saved_event == event[:EVENT_TITLE_LIMIT]
         self.checks["Files name cut at its limit"] = files == [name[:FILES_NAME_LIMIT]]
-        self.checks["cycles kept after the size limits"] = all(
-            view.note(f"Cycle {number:02d}") is not None for number in range(1, self.cycles + 1))
+        self.checks["everything from the cycles kept after the size limits"] = self.kept(
+            view, self.cycles)
 
-    def trends(self) -> dict[str, dict]:
-        report = {}
-        if len(self.timings) < 10:
-            return report
+    def trends(self) -> dict[str, object]:
+        """Compare the first and last five cycles after the first one.
+
+        Needs 11 cycles so that the two groups do not overlap.
+        """
+        if len(self.timings) < 11:
+            return {"not judged": f"{len(self.timings)} cycles; 11 or more are needed"}
+        report: dict[str, object] = {}
         for key in self.timings[1]:
-            if key == "cycle":
+            if key in ("cycle", "signed out"):
                 continue
             values = [timing[key] for timing in self.timings[1:] if key in timing]
             first, last = statistics.median(values[:5]), statistics.median(values[-5:])
@@ -276,7 +307,10 @@ class LongRun:
             for number in range(1, self.cycles + 1):
                 self.cycle(number)
             self.checks[f"everything from {self.cycles} cycles kept"] = True
+            self.checks["signed out in every cycle"] = all(
+                timing["signed out"] for timing in self.timings)
             self.sizes_part()
+            self.checks["no file system damage"] = not self.repairs
             result["trends"] = self.trends()
             result["passed"] = all(self.checks.values())
         except (FlowError, DataError, OSError, RuntimeError, TimeoutError) as error:
@@ -284,6 +318,7 @@ class LongRun:
             result["error"] = str(error)
         finally:
             result.update(checks=self.checks, sizes=self.sizes, timings=self.timings,
+                          e2fsck_repairs=self.repairs,
                           steps=s.steps, memory_note="QEMU process RSS on the host, "
                           "not the guest's own memory use")
             for leftover in ("data.raw", "pending.png", "serial.log", "qmp.sock"):
