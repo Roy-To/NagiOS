@@ -171,6 +171,9 @@ struct NotesProductView {
     new_note_draft: bool,
     title_draft: Option<String>,
     body_draft: Option<(ObjectId, String)>,
+    /// The body draft is a new paragraph below this block. The note gets it
+    /// only when it is saved with text in it.
+    new_paragraph_below: Option<ObjectId>,
     /// Where keys change the draft, as a byte offset between two characters.
     caret: usize,
     /// How far from the left Up and Down keep the caret.
@@ -220,6 +223,7 @@ impl NotesProductView {
             new_note_draft: false,
             title_draft: None,
             body_draft: None,
+            new_paragraph_below: None,
             caret: 0,
             caret_column: None,
             refusal: None,
@@ -688,10 +692,65 @@ impl NotesProductView {
         }) else {
             return ProductInputOutcome::Unchanged;
         };
+        self.edit_paragraph(block_id, text, None)
+    }
+
+    fn edit_paragraph(
+        &mut self,
+        block_id: ObjectId,
+        text: String,
+        new_paragraph_below: Option<ObjectId>,
+    ) -> ProductInputOutcome {
         self.place_caret(text.len());
         self.body_draft = Some((block_id, text));
+        self.new_paragraph_below = new_paragraph_below;
         self.refusal = None;
         ProductInputOutcome::Refresh
+    }
+
+    /// Saves the paragraph and goes on to the next one. After the last one that
+    /// is a new paragraph, unless the last one is still empty.
+    fn continue_to_next_paragraph(&mut self) -> ProductInputOutcome {
+        let Some((block_id, draft)) = self.body_draft.as_ref() else {
+            return ProductInputOutcome::Unchanged;
+        };
+        let (block_id, is_empty) = (*block_id, draft.trim().is_empty());
+        if is_empty && self.new_paragraph_below.is_some() {
+            return ProductInputOutcome::Unchanged;
+        }
+        if let Err(refusal) = self.save_body_draft() {
+            return self.refuse(refusal);
+        }
+        if self.outdated {
+            // The paragraphs on the screen are not those the storage has.
+            return self.end_edit();
+        }
+        let blocks = self
+            .selected_document
+            .as_ref()
+            .map_or(&[][..], |note| &note.blocks);
+        let next = blocks
+            .iter()
+            .skip_while(|block| block.id != block_id)
+            .skip(1)
+            .find_map(|block| match &block.kind {
+                BlockKind::Paragraph(text) => Some((block.id, text.clone())),
+                _ => None,
+            });
+        if let Some((next_id, text)) = next {
+            return self.edit_paragraph(next_id, text, None);
+        }
+        if is_empty {
+            // It is saved by now, and stays the one being edited.
+            return self.edit_paragraph(block_id, String::new(), None);
+        }
+        let new_id = next_product_object_id()
+            .filter(|new_id| new_id.0 != 0 && blocks.iter().all(|block| block.id != *new_id));
+        match new_id {
+            Some(new_id) => self.edit_paragraph(new_id, String::new(), Some(block_id)),
+            // The text is saved, so there is nothing to keep on the screen.
+            None => self.end_edit(),
+        }
     }
 
     fn begin_new_note(&mut self) -> ProductInputOutcome {
@@ -728,6 +787,7 @@ impl NotesProductView {
         match code {
             INPUT_KEY_ESCAPE => self.end_edit(),
             INPUT_KEY_ENTER => self.commit_body_draft(),
+            INPUT_KEY_TAB => self.continue_to_next_paragraph(),
             INPUT_KEY_UP | INPUT_KEY_DOWN => self.move_caret_line(code),
             _ => self.edit_draft(code, MAX_BODY_INPUT_BYTES),
         }
@@ -761,41 +821,55 @@ impl NotesProductView {
     }
 
     fn commit_body_draft(&mut self) -> ProductInputOutcome {
+        match self.save_body_draft() {
+            Ok(()) => self.end_edit(),
+            Err(refusal) => self.refuse(refusal),
+        }
+    }
+
+    /// Saves the paragraph being edited if that changes the note. The draft
+    /// stays as it is.
+    fn save_body_draft(&mut self) -> Result<(), Refusal> {
         let Some((block_id, mut body)) = self.body_draft.clone() else {
-            return ProductInputOutcome::Unchanged;
+            return Ok(());
         };
         if body.trim().is_empty() {
             // The stored form keeps an empty paragraph, but not a blank one.
             body.clear();
         }
-        let Some(current) = self.selected_document.clone() else {
-            return self.refuse(Refusal::Unconfirmed);
-        };
-        let Some(store) = self.store.clone() else {
-            return self.refuse(Refusal::Unconfirmed);
-        };
+        let current = self.selected_document.clone().ok_or(Refusal::Unconfirmed)?;
+        let store = self.store.clone().ok_or(Refusal::Unconfirmed)?;
         let mut candidate = current.clone();
-        let Some(block) = candidate
-            .blocks
-            .iter_mut()
-            .find(|block| block.id == block_id)
-        else {
-            return self.refuse(Refusal::Unconfirmed);
-        };
-        let BlockKind::Paragraph(text) = &mut block.kind else {
-            return self.refuse(Refusal::Unconfirmed);
-        };
-        if *text == body {
-            // A new version would only move the note to the top of the list.
-            return self.end_edit();
+        if let Some(above) = self.new_paragraph_below {
+            if body.is_empty() {
+                return Ok(());
+            }
+            let above = candidate
+                .blocks
+                .iter()
+                .position(|block| block.id == above)
+                .ok_or(Refusal::Unconfirmed)?;
+            candidate.blocks.insert(
+                above + 1,
+                crate::Block::new(block_id, BlockKind::Paragraph(body)),
+            );
+        } else {
+            let text = candidate
+                .blocks
+                .iter_mut()
+                .find(|block| block.id == block_id)
+                .and_then(|block| match &mut block.kind {
+                    BlockKind::Paragraph(text) => Some(text),
+                    _ => None,
+                })
+                .ok_or(Refusal::Unconfirmed)?;
+            if *text == body {
+                // A new version would only move the note to the top of the list.
+                return Ok(());
+            }
+            *text = body;
         }
-        *text = body;
-        if let Err(refusal) = self.finish_revisioned_edit(&store, &current, candidate) {
-            return self.refuse(refusal);
-        }
-        self.body_draft = None;
-        self.refusal = None;
-        ProductInputOutcome::Refresh
+        self.finish_revisioned_edit(&store, &current, candidate)
     }
 
     fn finish_revisioned_edit(
@@ -1037,6 +1111,7 @@ const BODY_EDIT_DROP_ORDER: [Part; 5] = [
 /// they give way first.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct OptionalHints {
+    next_paragraph: bool,
     new_note: bool,
     scroll: bool,
     delete: bool,
@@ -1111,6 +1186,8 @@ impl<'a> ScreenContent<'a> {
         let new_note =
             (optional.new_note && view.can_start_note()).then(|| text("product.new_note_hint"));
         let scroll = optional.scroll.then(|| text("product.scroll_hint"));
+        let next_paragraph = (optional.next_paragraph && focused == Some(Part::Body))
+            .then(|| text("product.next_paragraph_hint"));
         let delete = (optional.delete && view.can_delete()).then(|| text("product.delete_hint"));
         let trash = (optional.trash && view.can_open_trash()).then(|| text("product.trash_hint"));
         let asking = matches!(view.delete, DeleteState::Asked | DeleteState::Shown);
@@ -1121,7 +1198,10 @@ impl<'a> ScreenContent<'a> {
             ),
             _ if editing => (
                 vec![text("product.editing_hint")],
-                vec![text("product.editing_save_hint")],
+                [text("product.editing_save_hint")]
+                    .into_iter()
+                    .chain(next_paragraph)
+                    .collect(),
             ),
             ProductStorageState::Ready if view.trash => {
                 let lead = select.into_iter().chain([close]).chain(scroll);
@@ -1162,10 +1242,8 @@ impl<'a> ScreenContent<'a> {
             .notes
             .get(view.selected_index)
             .filter(|_| view.note_unreadable);
-        let (body, body_caret) = note.map_or_else(
-            || (String::new(), None),
-            |note| displayed_body(note, view.body_draft.as_ref(), view.caret),
-        );
+        let (body, body_caret) =
+            note.map_or_else(|| (String::new(), None), |note| displayed_body(note, view));
         let caret = if focused == Some(Part::Title) {
             Some(view.caret)
         } else {
@@ -1459,6 +1537,18 @@ impl NotesProductCanvas {
         let arrange = |optional| Self::arrange_with(view, text_width, margin, height, optional);
         let mut hints = OptionalHints::default();
         let basic = arrange(hints);
+        if basic.content.focused.is_some() {
+            // The lines around the caret matter more than one more hint.
+            hints.next_paragraph = true;
+            let with_next = arrange(hints);
+            let keeps_lines = with_next.layout.body_lines >= EDITED_BODY_LINES
+                || with_next.layout.body_lines == basic.layout.body_lines;
+            return if with_next.parts == basic.parts && keeps_lines {
+                with_next
+            } else {
+                basic
+            };
+        }
         let keeps_hints = |arrangement: &Arrangement| {
             [Part::LeadHint, Part::KeyHints]
                 .iter()
@@ -1843,29 +1933,34 @@ impl NotesProductCanvas {
 
 /// The note text to draw and, while a paragraph is edited, the byte offset in
 /// it of the caret in the draft.
-fn displayed_body(
-    note: &NoteDocument,
-    draft: Option<&(ObjectId, String)>,
-    draft_caret: usize,
-) -> (String, Option<usize>) {
-    let mut blocks = Vec::new();
+fn displayed_body(note: &NoteDocument, view: &NotesProductView) -> (String, Option<usize>) {
+    let mut body = String::new();
     let mut caret = None;
-    let mut length = 0;
-    for block in &note.blocks {
-        let edited = draft.filter(|(block_id, _)| *block_id == block.id);
-        let text = edited.map_or_else(|| block.search_text(), |(_, draft)| draft.clone());
+    let mut is_first = true;
+    let mut push = |text: &str, draft_caret: Option<usize>| {
         // An empty draft keeps its line so that the caret has a place.
-        if text.is_empty() && edited.is_none() {
-            continue;
+        if text.is_empty() && draft_caret.is_none() {
+            return;
         }
-        length += usize::from(!blocks.is_empty());
-        if edited.is_some() {
-            caret = Some(length + draft_caret);
+        if !std::mem::take(&mut is_first) {
+            body.push('\n');
         }
-        length += text.len();
-        blocks.push(text);
+        caret = caret.or(draft_caret.map(|draft_caret| body.len() + draft_caret));
+        body.push_str(text);
+    };
+    let draft = view.body_draft.as_ref();
+    for block in &note.blocks {
+        match draft.filter(|(block_id, _)| *block_id == block.id) {
+            Some((_, draft)) => push(draft, Some(view.caret)),
+            None => push(&block.search_text(), None),
+        }
+        if view.new_paragraph_below == Some(block.id) {
+            if let Some((_, draft)) = draft {
+                push(draft, Some(view.caret));
+            }
+        }
     }
-    (blocks.join("\n"), caret)
+    (body, caret)
 }
 
 /// Whether a line does not end between this and another such character: Latin
@@ -2071,6 +2166,8 @@ mod delete_tests;
 mod edit_rows_tests;
 #[cfg(test)]
 mod layout_tests;
+#[cfg(test)]
+mod paragraph_tests;
 #[cfg(test)]
 mod refusal_tests;
 #[cfg(test)]
