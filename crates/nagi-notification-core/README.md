@@ -36,8 +36,9 @@ or locale policy. User text must carry an explicit sensitivity classification.
   bounded defer rule; it never becomes implicit permit.
 - Action descriptors contain a validated stable action ID, optional localized
   label, and bounded typed parameters. They contain no executable code or
-  authority. Activation revalidates the source and capability before checking
-  provider availability; the notification service does not execute the action.
+  authority. Activation revalidates the source and the caller's current Read
+  and ResolveAction capability before checking provider availability; the
+  notification service does not execute the action.
 
 ## Persistence and privacy
 

@@ -114,6 +114,10 @@ struct MockState {
     reject_localization: bool,
     invalid_source_localization: bool,
     accepted_locales: BTreeSet<String>,
+    policy_calls: Vec<(String, Priority, Severity, Timestamp)>,
+    action_provider_error: bool,
+    resolved_descriptors: Vec<ActionDescriptor>,
+    attribution_sensitivity: Sensitivity,
 }
 
 impl Default for MockState {
@@ -133,6 +137,10 @@ impl Default for MockState {
                 "notify.test.body".into(),
                 "notify.test.action".into(),
             ]),
+            policy_calls: Vec::new(),
+            action_provider_error: false,
+            resolved_descriptors: Vec::new(),
+            attribution_sensitivity: Sensitivity::Public,
         }
     }
 }
@@ -191,7 +199,8 @@ impl NotificationAdapters for MockAdapters {
                     .map_err(|_| AdapterFailure::Rejected)?,
             )
         } else {
-            NotificationContent::user_text("Notes", Sensitivity::Public)
+            let sensitivity = self.0 .0.borrow().attribution_sensitivity;
+            NotificationContent::user_text("Notes", sensitivity)
                 .map_err(|_| AdapterFailure::Rejected)?
         };
         let diagnostic_reference =
@@ -236,12 +245,16 @@ impl NotificationAdapters for MockAdapters {
 
     fn quiet_focus_decision(
         &mut self,
-        _source: &VerifiedSource<Self::Source>,
-        _priority: Priority,
-        _severity: Severity,
-        _now: Timestamp,
+        source: &VerifiedSource<Self::Source>,
+        priority: Priority,
+        severity: Severity,
+        now: Timestamp,
     ) -> Result<PolicyDecision, AdapterFailure> {
-        self.0 .0.borrow().policy
+        let mut state = self.0 .0.borrow_mut();
+        state
+            .policy_calls
+            .push((source.identity().clone(), priority, severity, now));
+        state.policy
     }
 
     fn validate_localized(&mut self, message: &LocalizedMessage) -> Result<(), AdapterFailure> {
@@ -296,10 +309,14 @@ impl NotificationAdapters for MockAdapters {
     fn resolve_action_descriptor(
         &mut self,
         _source: &VerifiedSource<Self::Source>,
-        _descriptor: &ActionDescriptor,
+        descriptor: &ActionDescriptor,
     ) -> Result<ActionAvailability, AdapterFailure> {
         let mut state = self.0 .0.borrow_mut();
         state.action_provider_calls += 1;
+        state.resolved_descriptors.push(descriptor.clone());
+        if state.action_provider_error {
+            return Err(AdapterFailure::Unavailable);
+        }
         Ok(state.action_available)
     }
 
@@ -3001,5 +3018,505 @@ fn profile_byte_quota_rejects_before_group_workspace_allocation() {
     assert_eq!(
         grouped_profile, no_group_profile,
         "profile-byte rejection allocated group workspace: grouped={grouped_profile:?}, no-groups={no_group_profile:?}"
+    );
+}
+
+// ---- 0.2-M14.03 to M14.06 host gap coverage ----
+
+fn plain_request(title: &str) -> PublishRequest<String> {
+    request(
+        "app.notes",
+        public_text(title),
+        public_text("body"),
+        Priority::Normal,
+        None,
+        None,
+        Vec::new(),
+    )
+}
+
+fn correlation(profile: &str) -> SafeProfileCorrelation {
+    MockAdapters(Shared::new()).profile_correlation(&profile.to_owned())
+}
+
+#[test]
+fn m14_03_cleanup_in_one_profile_never_touches_another_profile() {
+    let (mut service, _, clock, store, _) = make_service(StoreQuota::default());
+    let expiring = |title: &str| {
+        request(
+            "app.notes",
+            public_text(title),
+            public_text("body"),
+            Priority::Normal,
+            Some(Timestamp(150)),
+            None,
+            Vec::new(),
+        )
+    };
+    let in_a = publish(&mut service, "A", expiring("a"));
+    let in_b = publish(&mut service, "B", expiring("b"));
+    let before_a = store.snapshot("A").unwrap();
+    clock.set(150);
+    assert_eq!(
+        service.cleanup_expired(&caller("B")).unwrap().expired,
+        [in_b]
+    );
+    assert_eq!(store.snapshot("A").unwrap(), before_a);
+    assert_eq!(
+        service.cleanup_expired(&caller("A")).unwrap().expired,
+        [in_a]
+    );
+}
+
+#[test]
+fn m14_03_capacity_and_eviction_stay_inside_the_publishing_profile() {
+    let quota = StoreQuota {
+        max_notifications_per_profile: 1,
+        max_query_results: 1,
+        ..StoreQuota::default()
+    };
+    let (mut service, _, _, store, _) = make_service(quota);
+    let in_a = publish(&mut service, "A", plain_request("a"));
+    service.mark_read(&caller("A"), in_a).unwrap();
+    let before_a = store.snapshot("A").unwrap();
+    let first_b = publish(&mut service, "B", plain_request("b1"));
+    assert_eq!(
+        service.publish(&caller("B"), plain_request("b2")),
+        Err(NotificationError::CapacityRejected)
+    );
+    service.mark_read(&caller("B"), first_b).unwrap();
+    let outcome = service.publish(&caller("B"), plain_request("b3")).unwrap();
+    assert_eq!(outcome.evicted, [first_b]);
+    assert_eq!(store.snapshot("A").unwrap(), before_a);
+}
+
+#[test]
+fn m14_03_unresolved_profile_fails_closed_before_any_store_or_policy_access() {
+    let (mut service, shared, _, store, _) = make_service(StoreQuota::default());
+    let id = publish(&mut service, "A", plain_request("a"));
+    let attempts = store.commit_attempts.get();
+    let nobody = caller("");
+    let open = ActionId::new("notes.open").unwrap();
+    let unavailable = |result: Result<(), NotificationError>| {
+        assert_eq!(result, Err(NotificationError::ProfileUnavailable));
+    };
+    unavailable(service.publish(&nobody, plain_request("x")).map(drop));
+    unavailable(
+        service
+            .query(&nobody, NotificationQuery::default())
+            .map(drop),
+    );
+    unavailable(service.mark_read(&nobody, id).map(drop));
+    unavailable(service.acknowledge(&nobody, id).map(drop));
+    unavailable(service.dismiss(&nobody, id).map(drop));
+    unavailable(service.export(&nobody, id).map(drop));
+    unavailable(service.ui_view(&nobody, id, &locale()).map(drop));
+    unavailable(service.activate_action(&nobody, id, &open).map(drop));
+    unavailable(service.cleanup_expired(&nobody).map(drop));
+    assert_eq!(store.commit_attempts.get(), attempts);
+    assert_eq!(shared.0.borrow().policy_calls.len(), 1);
+    assert!(store.snapshot("").is_none());
+}
+
+#[test]
+fn m14_03_recovery_and_diagnostics_stay_scoped_to_their_profile() {
+    let quota = StoreQuota::default();
+    let mut store = TestStore::new(quota);
+    store
+        .inner
+        .inject_corruption("A".into(), CorruptionCode::IntegrityFailure);
+    let (mut service, _, _, _, diagnostics) = service_with(quota, PolicyFailureMode::Reject, store);
+    assert_eq!(
+        service.query(&caller("A"), NotificationQuery::default()),
+        Err(NotificationError::CorruptState)
+    );
+    diagnostics.events.borrow_mut().clear();
+
+    let id = publish(&mut service, "B", plain_request("b"));
+    assert_eq!(query_active(&mut service, "B")[0].id, id);
+    let only_a_source = NotificationQuery {
+        source: Some("app.other".to_owned()),
+        ..NotificationQuery::default()
+    };
+    assert!(service
+        .query(&caller("B"), only_a_source)
+        .unwrap()
+        .is_empty());
+    service.dismiss(&caller("B"), id).unwrap();
+    let events = diagnostics.events.borrow();
+    assert!(!events.is_empty());
+    assert!(events
+        .iter()
+        .all(|event| event.profile_correlation == correlation("B")));
+    drop(events);
+    assert_eq!(
+        service.query(&caller("A"), NotificationQuery::default()),
+        Err(NotificationError::RecoveryReadOnly)
+    );
+}
+
+fn sensitive_label(secret: &str) -> LocalizedMessage {
+    LocalizedMessage::new(
+        MessageId::new("notify.test.action").unwrap(),
+        vec![LocalizedArgument::new(
+            "account",
+            ArgumentValue::Text(secret.into()),
+            Sensitivity::Personal,
+        )
+        .unwrap()],
+    )
+    .unwrap()
+}
+
+#[test]
+fn m14_04_sensitive_attribution_and_action_labels_stay_redacted_for_privileged_viewers() {
+    let (mut service, shared, _, store, diagnostics) = make_service(StoreQuota::default());
+    let secret = "label-secret-7";
+    {
+        let mut state = shared.0.borrow_mut();
+        state.attribution_sensitivity = Sensitivity::Sensitive;
+        state.view_sensitive = true;
+    }
+    let labelled = ActionDescriptor::new(
+        ActionId::new("notes.open").unwrap(),
+        Some(sensitive_label(secret)),
+        Vec::new(),
+    )
+    .unwrap();
+    let id = publish(
+        &mut service,
+        "A",
+        request(
+            "app.notes",
+            public_text("title"),
+            public_text("body"),
+            Priority::Normal,
+            None,
+            None,
+            vec![labelled],
+        ),
+    );
+    let stored = store.snapshot("A").unwrap().records()[0].clone();
+    assert_eq!(
+        stored.source().attribution(),
+        &NotificationContent::Redacted
+    );
+    let label = stored.actions()[0].label().unwrap();
+    assert_eq!(label.arguments()[0].value(), &ArgumentValue::Redacted);
+
+    let queried = &query_active(&mut service, "A")[0];
+    assert_eq!(queried.source_attribution, NotificationContent::Redacted);
+    assert_eq!(queried.actions, stored.actions());
+    let exported = service.export(&caller("A"), id).unwrap();
+    assert_eq!(exported.source_attribution, NotificationContent::Redacted);
+    assert_eq!(exported.actions, stored.actions());
+    let view = service.ui_view(&caller("A"), id, &locale()).unwrap();
+    assert_eq!(view.source_attribution, "redacted@ja-JP");
+    let rendered_label = view.actions[0].label.as_deref().unwrap();
+    assert!(rendered_label.contains("account=<redacted>"));
+    for text in [
+        format!("{:?}", store.snapshot("A")),
+        format!("{view:?}"),
+        format!("{:?}", diagnostics.events.borrow()),
+    ] {
+        assert!(!text.contains(secret));
+    }
+}
+
+#[test]
+fn m14_04_persistence_policy_may_add_redaction_to_public_values() {
+    let (mut service, shared, _, store, diagnostics) = make_service(StoreQuota::default());
+    shared.0.borrow_mut().redact_boundary = Some(RedactionBoundary::Persistence);
+    let open = ActionDescriptor::new(
+        ActionId::new("notes.open").unwrap(),
+        None,
+        vec![ActionParameter::new("page", ActionValue::Unsigned(3), Sensitivity::Public).unwrap()],
+    )
+    .unwrap();
+    let id = publish(
+        &mut service,
+        "A",
+        request(
+            "app.notes",
+            public_text("title"),
+            public_text("body"),
+            Priority::Normal,
+            None,
+            None,
+            vec![open],
+        ),
+    );
+    let stored = store.snapshot("A").unwrap().records()[0].clone();
+    assert_eq!(stored.title(), &NotificationContent::Redacted);
+    assert_eq!(stored.body(), &NotificationContent::Redacted);
+    assert_eq!(
+        stored.actions()[0].parameters()[0].value(),
+        &ActionValue::Redacted
+    );
+    shared.0.borrow_mut().redact_boundary = None;
+    shared.0.borrow_mut().view_sensitive = true;
+    assert_eq!(
+        service.export(&caller("A"), id).unwrap().body,
+        NotificationContent::Redacted
+    );
+    assert!(diagnostics.events.borrow().iter().any(|event| {
+        event.code == NotificationEventCode::Redacted && event.notification_id == Some(id)
+    }));
+}
+
+#[test]
+fn m14_05_action_activation_requires_current_read_authority() {
+    let (mut service, shared, _, _, diagnostics) = make_service(StoreQuota::default());
+    let id = publish(
+        &mut service,
+        "A",
+        request(
+            "app.notes",
+            public_text("title"),
+            public_text("body"),
+            Priority::Normal,
+            None,
+            None,
+            vec![action("notes.open")],
+        ),
+    );
+    let open = ActionId::new("notes.open").unwrap();
+    shared.0.borrow_mut().denied = vec![NotificationOperation::Read];
+    assert_eq!(
+        service.activate_action(&caller("A"), id, &open),
+        Err(NotificationError::PermissionDenied)
+    );
+    assert_eq!(shared.0.borrow().action_provider_calls, 0);
+    assert!(diagnostics.events.borrow().iter().any(|event| {
+        event.code == NotificationEventCode::ActionDenied
+            && event.reason == Some(NotificationReasonCode::PermissionDenied)
+    }));
+    shared.0.borrow_mut().denied.clear();
+    assert!(service.activate_action(&caller("A"), id, &open).is_ok());
+    assert_eq!(shared.0.borrow().action_provider_calls, 1);
+}
+
+#[test]
+fn m14_05_provider_sees_only_the_stored_descriptor_and_its_failure_fails_closed() {
+    let (mut service, shared, _, _, diagnostics) = make_service(StoreQuota::default());
+    let secret = "param-secret-9";
+    shared.0.borrow_mut().view_sensitive = true;
+    let open = ActionDescriptor::new(
+        ActionId::new("notes.open").unwrap(),
+        None,
+        vec![ActionParameter::new(
+            "token",
+            ActionValue::Text(secret.into()),
+            Sensitivity::Secret,
+        )
+        .unwrap()],
+    )
+    .unwrap();
+    let id = publish(
+        &mut service,
+        "A",
+        request(
+            "app.notes",
+            public_text("title"),
+            public_text("body"),
+            Priority::Normal,
+            None,
+            None,
+            vec![open],
+        ),
+    );
+    let open_id = ActionId::new("notes.open").unwrap();
+    shared.0.borrow_mut().action_provider_error = true;
+    assert_eq!(
+        service.activate_action(&caller("A"), id, &open_id),
+        Err(NotificationError::ActionUnavailable)
+    );
+    assert!(diagnostics.events.borrow().iter().any(|event| {
+        event.code == NotificationEventCode::ActionDenied
+            && event.reason == Some(NotificationReasonCode::ActionUnavailable)
+    }));
+    shared.0.borrow_mut().action_provider_error = false;
+    assert!(service.activate_action(&caller("A"), id, &open_id).is_ok());
+    let seen = shared.0.borrow().resolved_descriptors.clone();
+    assert_eq!(seen.len(), 2);
+    for descriptor in &seen {
+        assert_eq!(descriptor.parameters()[0].value(), &ActionValue::Redacted);
+    }
+    assert!(!format!("{seen:?}{:?}", diagnostics.events.borrow()).contains(secret));
+}
+
+#[test]
+fn m14_05_acknowledged_and_suppressed_notifications_resolve_no_action() {
+    let (mut service, shared, _, _, _) = make_service(StoreQuota::default());
+    let with_action = || {
+        request(
+            "app.notes",
+            public_text("title"),
+            public_text("body"),
+            Priority::Normal,
+            None,
+            None,
+            vec![action("notes.open")],
+        )
+    };
+    let open = ActionId::new("notes.open").unwrap();
+    let acknowledged = publish(&mut service, "A", with_action());
+    service.acknowledge(&caller("A"), acknowledged).unwrap();
+    shared.0.borrow_mut().policy = Ok(PolicyDecision::SuppressWithRetention(Timestamp(500)));
+    let suppressed = publish(&mut service, "A", with_action());
+    for id in [acknowledged, suppressed] {
+        assert_eq!(
+            service.activate_action(&caller("A"), id, &open),
+            Err(NotificationError::Expired)
+        );
+    }
+    assert_eq!(shared.0.borrow().action_provider_calls, 0);
+}
+
+#[test]
+fn m14_06_rejected_or_non_future_policy_decisions_publish_nothing() {
+    let (mut service, shared, _, store, _) = make_service(StoreQuota::default());
+    let cases = [
+        (
+            PolicyDecision::Reject(PolicyReason::QuietMode),
+            PolicyReason::QuietMode,
+        ),
+        (
+            PolicyDecision::Reject(PolicyReason::FocusMode),
+            PolicyReason::FocusMode,
+        ),
+        (
+            PolicyDecision::DeferUntil(Timestamp(100)),
+            PolicyReason::InvalidDecision,
+        ),
+        (
+            PolicyDecision::DeferUntil(Timestamp(99)),
+            PolicyReason::InvalidDecision,
+        ),
+        (
+            PolicyDecision::SuppressWithRetention(Timestamp(100)),
+            PolicyReason::InvalidDecision,
+        ),
+        (
+            PolicyDecision::SuppressWithRetention(Timestamp(0)),
+            PolicyReason::InvalidDecision,
+        ),
+    ];
+    for (decision, reason) in cases {
+        shared.0.borrow_mut().policy = Ok(decision);
+        assert_eq!(
+            service.publish(&caller("A"), plain_request("quiet")),
+            Err(NotificationError::PolicyRejected(reason)),
+            "{decision:?}"
+        );
+    }
+    assert_eq!(store.commit_attempts.get(), 0);
+    assert!(store.snapshot("A").is_none());
+    shared.0.borrow_mut().policy = Ok(PolicyDecision::Permit);
+    let first = publish(&mut service, "A", plain_request("allowed"));
+    assert_eq!(first, NotificationId::new(1_u128.to_be_bytes()).unwrap());
+}
+
+#[test]
+fn m14_06_policy_sees_verified_inputs_once_per_accepted_publish_attempt() {
+    let (mut service, shared, clock, _, _) = make_service(StoreQuota::default());
+    clock.set(240);
+    let urgent = PublishRequest::new(
+        "service.backup".to_owned(),
+        public_text("backup"),
+        public_text("body"),
+        Priority::Urgent,
+        Severity::Critical,
+        None,
+        None,
+        vec![action("backup.open")],
+    )
+    .unwrap();
+    let id = publish(&mut service, "A", urgent);
+    shared.0.borrow_mut().denied = vec![NotificationOperation::Publish];
+    assert!(service
+        .publish(&caller("A"), plain_request("denied"))
+        .is_err());
+    shared.0.borrow_mut().denied.clear();
+    query_active(&mut service, "A");
+    service
+        .activate_action(&caller("A"), id, &ActionId::new("backup.open").unwrap())
+        .unwrap();
+    service.mark_read(&caller("A"), id).unwrap();
+    assert_eq!(
+        shared.0.borrow().policy_calls,
+        [(
+            "service.backup".to_owned(),
+            Priority::Urgent,
+            Severity::Critical,
+            Timestamp(240)
+        )]
+    );
+}
+
+fn run_policy_script() -> (
+    Vec<NotificationSnapshot<String>>,
+    Vec<NotificationDiagnosticEvent>,
+    Vec<Vec<NotificationSummary>>,
+) {
+    let (mut service, shared, clock, store, diagnostics) = make_service(StoreQuota::default());
+    let decisions = [
+        Ok(PolicyDecision::Permit),
+        Ok(PolicyDecision::DeferUntil(Timestamp(130))),
+        Ok(PolicyDecision::SuppressWithRetention(Timestamp(140))),
+        Err(AdapterFailure::Unavailable),
+        Ok(PolicyDecision::Reject(PolicyReason::FocusMode)),
+        Ok(PolicyDecision::Permit),
+    ];
+    let mut snapshots = Vec::new();
+    let mut views = Vec::new();
+    for (step, decision) in decisions.into_iter().enumerate() {
+        clock.set(100 + step as u64 * 10);
+        shared.0.borrow_mut().policy = decision;
+        let _ = service.publish(&caller("A"), plain_request(&format!("n{step}")));
+        snapshots.push(store.snapshot("A").unwrap());
+        views.push(query_active(&mut service, "A"));
+    }
+    clock.set(200);
+    service.cleanup_expired(&caller("A")).unwrap();
+    snapshots.push(store.snapshot("A").unwrap());
+    views.push(query_active(&mut service, "A"));
+    let events = diagnostics.events.borrow().clone();
+    (snapshots, events, views)
+}
+
+#[test]
+fn m14_06_identical_policy_inputs_produce_identical_state_views_and_events() {
+    let first = run_policy_script();
+    assert_eq!(first, run_policy_script());
+    let (_, _, views) = first;
+    let visible = |step: usize| views[step].len();
+    // t=100 permit, t=110 defer to 130, t=120 suppress, t=130 provider
+    // unavailable (rejected) while the deferred item is released, t=140 focus
+    // rejection, t=150 permit.
+    assert_eq!([0, 1, 2, 3, 4, 5].map(visible), [1, 1, 1, 2, 2, 3]);
+    assert_eq!(views[6].len(), 3);
+}
+
+#[test]
+fn m14_06_released_deferred_item_keeps_publish_time_order_and_delivery_state() {
+    let (mut service, shared, clock, _, _) = make_service(StoreQuota::default());
+    shared.0.borrow_mut().policy = Ok(PolicyDecision::DeferUntil(Timestamp(200)));
+    let deferred = publish(&mut service, "A", plain_request("early"));
+    clock.set(150);
+    shared.0.borrow_mut().policy = Ok(PolicyDecision::Permit);
+    let immediate = publish(&mut service, "A", plain_request("later"));
+    clock.set(200);
+    let listed = query_active(&mut service, "A");
+    assert_eq!(
+        listed.iter().map(|item| item.id).collect::<Vec<_>>(),
+        [immediate, deferred]
+    );
+    assert_eq!(listed[1].created_at, Timestamp(100));
+    assert_eq!(
+        listed[1].delivery,
+        DeliveryState::Deferred {
+            until: Timestamp(200)
+        }
     );
 }
