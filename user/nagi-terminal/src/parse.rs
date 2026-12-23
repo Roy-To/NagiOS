@@ -1,8 +1,7 @@
 //! Splits one typed line into words. There is no glob, variable or command
 //! expansion: quoted text is kept literally and shell operators are refused.
-//! There is no backslash escaping either.
-
-use crate::scrollback::is_hidden_format;
+//! There is no backslash escaping either. Only ASCII is accepted, so no
+//! invisible or look-alike character can reach a command (design D-6).
 
 pub const MAX_INPUT_BYTES: usize = 4096;
 pub const MAX_WORDS: usize = 64;
@@ -17,9 +16,9 @@ pub enum ParseError {
     TooLong,
     TooManyWords,
     UnclosedQuote,
-    /// A control character, or an invisible or direction-changing character
-    /// that would let two names look the same.
     ControlCharacter,
+    /// Text other than ASCII, accepted once the shared input path exists.
+    UnsupportedCharacter,
     UnsupportedOperator(char),
 }
 
@@ -32,8 +31,11 @@ pub fn parse_line(line: &str) -> Result<Vec<String>, ParseError> {
     let mut in_word = false;
     let mut quote: Option<char> = None;
     for ch in line.chars() {
-        if (ch.is_control() && ch != '\t') || is_hidden_format(ch) {
+        if ch.is_control() && ch != '\t' {
             return Err(ParseError::ControlCharacter);
+        }
+        if !ch.is_ascii() {
+            return Err(ParseError::UnsupportedCharacter);
         }
         match quote {
             Some(open) if ch == open => quote = None,

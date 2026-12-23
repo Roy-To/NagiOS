@@ -239,6 +239,9 @@ impl Terminal {
             ParseError::UnclosedQuote => {
                 text(self.locale, "terminal.error.unclosed_quote").to_owned()
             }
+            ParseError::UnsupportedCharacter => {
+                text(self.locale, "terminal.error.unsupported_character").to_owned()
+            }
             ParseError::ControlCharacter => {
                 text(self.locale, "terminal.error.control_character").to_owned()
             }

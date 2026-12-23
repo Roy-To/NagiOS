@@ -121,18 +121,15 @@ impl std::fmt::Debug for Scrollback {
 /// Invisible, direction-changing and line-separating characters that could make
 /// two different names look the same or move shown text: soft hyphen, Arabic
 /// letter mark, zero-width and direction marks, embeddings and isolates, word
-/// joiners, the byte order mark, interlinear annotations and U+2028/U+2029.
+/// joiners, the byte order mark, interlinear annotations, U+2028/U+2029, the
+/// grapheme joiner, variation selectors, tag characters and Hangul fillers.
 pub fn is_hidden_format(ch: char) -> bool {
     matches!(
         ch,
-        '\u{ad}'
-            | '\u{61c}'
-            | '\u{180e}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}'
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+            | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}'
     )
 }
 

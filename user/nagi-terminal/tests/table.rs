@@ -39,12 +39,17 @@ fn parse_rejects_pipes_redirection_variables_and_bad_input() {
         Err(ParseError::ControlCharacter)
     );
     for hidden in [
-        "\u{200b}", "\u{202e}", "\u{2066}", "\u{feff}", "\u{061c}", "\u{2028}", "\u{2029}",
-        "\u{ad}",
+        "\u{200b}",
+        "\u{202e}",
+        "\u{feff}",
+        "\u{2028}",
+        "\u{fe0f}",
+        "\u{e0041}",
+        "あ",
     ] {
         assert_eq!(
             parse_line(&format!("touch a{hidden}b")),
-            Err(ParseError::ControlCharacter),
+            Err(ParseError::UnsupportedCharacter),
             "{hidden:?}"
         );
     }
@@ -115,8 +120,8 @@ fn sanitize_shows_control_characters_as_visible_symbols() {
     assert_eq!(sanitize("a\u{202e}b\u{2066}"), "a\u{fffd}b\u{fffd}");
     assert_eq!(sanitize("日本語\ttab"), "日本語 tab");
     assert_eq!(
-        sanitize("a\u{200b}\u{2028}\u{2029}\u{061c}\u{feff}b"),
-        "a\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}b"
+        sanitize("a\u{200b}\u{2028}\u{061c}\u{feff}\u{34f}\u{fe0f}\u{e0041}\u{3164}b"),
+        "a\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}b"
     );
 }
 
