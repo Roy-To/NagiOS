@@ -2,7 +2,16 @@
 //! Product startup may omit the provider until C3's inherited owner-channel
 //! adapter is integrated; that state remains visibly unavailable and fail-closed.
 
-use std::{io, ops::Range, os::unix::net::UnixStream, sync::Arc};
+use std::{
+    io,
+    ops::Range,
+    os::unix::net::UnixStream,
+    sync::{
+        mpsc::{self, Receiver, TryRecvError},
+        Arc,
+    },
+    thread,
+};
 
 #[cfg(not(target_os = "linux"))]
 use self::product_key_alphanumeric as key_alphanumeric;
@@ -57,6 +66,13 @@ const MIN_TEXT_WIDTH: i32 = 20;
 /// The lines of an edited body to make room for: the caret's and those around it.
 const EDITED_BODY_LINES: usize = 3;
 const ELLIPSIS: &str = "\u{2026}";
+/// Received keys that wait for the screen. When it is full the stream itself
+/// holds the next ones back, so that none is dropped here.
+const INPUT_QUEUE_CAPACITY: usize = 32;
+/// The most keys taken into one frame, so that text shows while typing goes on.
+const MAX_KEYS_PER_FRAME: usize = 32;
+
+type InputMessage = io::Result<Option<SurfaceInputEvent>>;
 
 /// Runs the product-only Notes surface over the C3-inherited Desktop channel.
 /// Without a canonical provider this stays visibly unavailable and never
@@ -83,26 +99,70 @@ pub fn run_product_surface_session_with_store(
         None => NotesProductView::new(locale),
     };
 
-    let result = drive_surface(&mut view, &mut canvas, &mut presenter, &mut input);
+    let (sender, events) = mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
+    let reader = thread::Builder::new()
+        .name("nagi-notes-surface-input".to_owned())
+        .spawn(move || loop {
+            let message = input.receive_input_event().map_err(surface_error);
+            let terminal = !matches!(message, Ok(Some(_)));
+            if sender.send(message).is_err() || terminal {
+                return;
+            }
+        })?;
+
+    let result = drive_surface(&mut view, &events, |view| {
+        view.render_and_present(&mut canvas, &mut presenter)
+    });
+    // Dropping the queue releases a reader that waits for room in it, and the
+    // cancellation one that waits for the stream.
+    drop(events);
     let cancel_result = cancel.cancel().map_err(surface_error);
-    result.and(cancel_result)
+    let reader_result = reader
+        .join()
+        .map_err(|_| io::Error::other("Notes surface input reader panicked"));
+    result.and(cancel_result).and(reader_result)
 }
 
+/// Applies the keys in the order they came. Text that is already waiting is
+/// drawn together. Every other key acts on what the screen shows, so it is
+/// applied only after the text before it has been drawn.
 fn drive_surface(
     view: &mut NotesProductView,
-    canvas: &mut NotesProductCanvas,
-    presenter: &mut crate::surface::NotesSurfaceFrameWriter,
-    input: &mut crate::surface::NotesSurfaceInputReceiver,
+    events: &Receiver<InputMessage>,
+    mut draw: impl FnMut(&mut NotesProductView) -> io::Result<()>,
 ) -> io::Result<()> {
-    view.render_and_present(canvas, presenter)?;
+    draw(view)?;
+    let mut undrawn_keys = 0;
     loop {
-        let Some(event) = input.receive_input_event().map_err(surface_error)? else {
+        let message = if undrawn_keys == 0 {
+            events.recv().ok()
+        } else {
+            match events.try_recv() {
+                Ok(message) => Some(message),
+                Err(TryRecvError::Empty) => {
+                    draw(view)?;
+                    undrawn_keys = 0;
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => None,
+            }
+        };
+        let Some(event) = message.transpose()?.flatten() else {
             return Ok(());
         };
+        let types_text = view.only_types_text(event);
+        if undrawn_keys > 0 && !types_text {
+            draw(view)?;
+            undrawn_keys = 0;
+        }
         match view.apply_input(event) {
             ProductInputOutcome::Close => return Ok(()),
             ProductInputOutcome::Refresh | ProductInputOutcome::SaveRejected => {
-                view.render_and_present(canvas, presenter)?
+                undrawn_keys += 1;
+                if !types_text || undrawn_keys >= MAX_KEYS_PER_FRAME {
+                    draw(view)?;
+                    undrawn_keys = 0;
+                }
             }
             ProductInputOutcome::Unchanged => {}
         }
@@ -448,6 +508,20 @@ impl NotesProductView {
                     self.storage_state,
                     ProductStorageState::Empty | ProductStorageState::Ready
                 ))
+    }
+
+    /// Whether the event at most changes the text at the caret, which does not
+    /// depend on how the text before it was drawn.
+    fn only_types_text(&self, event: SurfaceInputEvent) -> bool {
+        let SurfaceInputKind::Key { code, pressed } = event.kind else {
+            return false;
+        };
+        let editing = self.title_draft.is_some() || self.body_draft.is_some();
+        !pressed
+            || matches!(code, INPUT_KEY_LEFT_SHIFT | INPUT_KEY_RIGHT_SHIFT)
+            || editing
+                && (matches!(code, INPUT_KEY_BACKSPACE | INPUT_KEY_DELETE)
+                    || typed_character(code, self.shift.is_held()).is_some())
     }
 
     fn apply_input(&mut self, event: SurfaceInputEvent) -> ProductInputOutcome {
@@ -2301,6 +2375,8 @@ mod edit_rows_tests;
 mod layout_tests;
 #[cfg(test)]
 mod paragraph_tests;
+#[cfg(test)]
+mod queued_input_tests;
 #[cfg(test)]
 mod refusal_tests;
 #[cfg(test)]

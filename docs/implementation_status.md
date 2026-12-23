@@ -171,6 +171,27 @@ Changed-file rustfmt and `git diff --check` passed, all-target warning-denied
 Clippy passed, and the Linux x86-64 musl all-target type-check passed. Product
 Linux execution and QEMU were not run.
 
+## Notes fast typing — 2026-12-24
+
+Status: **PARTIAL for Notes product display; whether this ends the lost
+characters of #1128 is not known.** The product Notes loop drew and sent a whole
+frame for every typed character before it read the next key. It now reads input
+on its own thread through a bounded queue, applies text that is already waiting
+in order, and draws it together, with at most 32 keys to a frame. A full queue
+holds the stream back and drops nothing. Every other key is applied only after
+the text before it was drawn, so Up, Down, Enter and the questions behind Escape
+and Delete still act on what the screen shows.
+
+The product-loop regression with 20 typed characters failed before the change
+with 21 frames and now stays within 10. Other tests compare waiting keys with
+the same keys given one at a time, in both languages and both fields, and check
+the 32-key limit and the refusal of text past the body limit. On the macOS arm64
+Host, 171 library, 35 acceptance, one session-gate and three table tests passed.
+
+The Desktop's own keyboard reading in PID 1 is unchanged. Stored data,
+permissions, the manifest and the wire form are unchanged. Product Linux and
+QEMU were not run.
+
 ## Notes Search cross-field matches and disappearing notes — 2026-12-23
 
 Status: **PARTIAL for M19; Host regression coverage expanded.** The Notes
