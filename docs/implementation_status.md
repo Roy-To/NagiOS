@@ -61,6 +61,46 @@ pinned arm64 `nightly-2025-08-01` toolchain passed 98 Notes library tests,
 integration tests. Formatting and `git diff --check` also passed. The Files
 package and other workstreams were not changed.
 
+## M16 measured-memory admission Host contract — 2026-12-23
+
+Status: **PARTIAL for 0.2-M16; Host admission contract added.** The shared
+`nagi_model::memory_admission` contract records a fresh OS memory measurement
+only as available or unavailable, accounts for Resource Manager pending
+reservations and an injected foreground reserve, and releases a reservation when
+allocation commits or is cancelled. `LazyModelService` now has an additive
+measured-budget path that admits equality, refuses one byte less before
+artifact I/O, preserves the existing `ResourceBudget` and `ResourceLimit`
+meanings for other resources,
+and distinguishes measured insufficiency from an unavailable measurement. An
+unknown measurement refuses admission without unloading a resident model. Once
+a model is resident, positive remaining memory permits reuse without comparing
+it with a second load minimum; a fresh measurement of zero unloads the model as
+pressure, while an unloaded model still requires its full minimum before load.
+
+Six new Resource Manager accounting tests and five new Model Manager service
+regressions were added before the implementation. The accounting tests check
+the exact boundary, pending reservations, cancellation, commit followed by a
+fresh measurement containing the resident model, no second foreground-use
+deduction, unknown measurement, pressure, and recovery. The service tests check
+before-I/O refusal, reuse after the resident allocation reduces the next
+measurement below another load minimum, resident-model preservation on unknown
+measurement, zero-memory pressure unload and recovery, and precedence of known
+non-memory shortage. The first test pass failed because the new contract did not
+exist;
+the Model Manager regression run then failed on the missing measured-budget API.
+
+The locked nightly `aarch64-apple-darwin` Host run passed 6 admission-account
+tests, 196 `nagi-model-manager` library tests, 3 manifest-schema tests, and 1
+store API test with all features. All-targets/all-features Clippy with warnings
+denied, formatting, and `git diff --check` passed. Compilation-only checks for
+`aarch64-unknown-none` and `x86_64-unknown-linux-gnu` passed.
+
+This Host contract supplies no product memory backend, foreground-reserve
+value, UI connection, or running-service connection. No Linux Host execution,
+Linux product acceptance, QEMU run, real model load, or inference occurred.
+The 0.2-M16 milestone remains `PARTIAL` pending the required measured QEMU
+policy and product integration.
+
 ## Settings product localization and navigation — 2026-12-23
 
 Status: **PARTIAL for M06 and M07; four product-screen gaps closed.** The
