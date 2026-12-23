@@ -31,16 +31,32 @@ REGISTRATION_READY = "NAGI_LINUX_OWNER_REGISTRATION_WAITING_FOR_INPUT"
 DESKTOP_READY = "nagi-init: release Desktop initial frame committed"
 DISPLAY_READY = "NAGI_LINUX_DISPLAY_VT_MODE phase=acquire"
 FAILURE_MARKERS = ("Kernel panic - not syncing:", "nagi-init: startup failed")
-# Fictional content, also used for screenshots that introduce Minagi.
-NOTE_TITLE = "weekly plan 2027"
-NOTE_BODY = "review tasks and book a room"
-EVENT_TITLE = "project review"
-FOLDER = "trip-ideas"
-QCODES = {" ": "spc", "-": "minus", ".": "dot"}
 
 
 class FlowError(RuntimeError):
     pass
+
+
+# Fictional content, also used for screenshots that introduce Minagi.
+# Notes and Calendar take capital letters and signs since #1107 and #1108.
+NOTE_TITLE = "Weekly plan 2027"
+NOTE_BODY = "Review tasks, then book a room."
+EVENT_TITLE = "Project review: Q1"
+FOLDER = "trip-ideas"
+# US layout, as the guest's shared key map assumes.
+QCODES = {" ": "spc", "-": "minus", ".": "dot", ",": "comma", "/": "slash",
+          "'": "apostrophe", ";": "semicolon", ":": "shift+semicolon", "!": "shift+1",
+          "?": "shift+slash", "(": "shift+9", ")": "shift+0"}
+
+
+def qcode(char: str) -> str:
+    if char in QCODES:
+        return QCODES[char]
+    if char.isascii() and char.isupper():
+        return "shift+" + char.lower()
+    if char.isascii() and char.isalnum():
+        return char
+    raise FlowError(f"no key for {char!r}")
 
 
 def qemu_argv(bundle: Path) -> list[str]:
@@ -100,7 +116,7 @@ class Guest:
             time.sleep(0.15)
 
     def type(self, text: str) -> None:
-        self.keys(*(QCODES.get(char, char) for char in text))
+        self.keys(*(qcode(char) for char in text))
 
     def screen(self, path: Path) -> bytes:
         qmp_command(self.socket, "screendump", 10,

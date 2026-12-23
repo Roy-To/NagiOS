@@ -1,8 +1,8 @@
 name: Minagi main boot check
 
 # Builds a boot bundle from the checked-out commit with a throwaway signing
-# key, boots it in QEMU and drives the everyday user flow in English and
-# Japanese. Not a required check and not release acceptance.
+# key, boots it in QEMU and drives the everyday user flow and harder scenarios
+# in English and Japanese. Not a required check and not release acceptance.
 on:
   workflow_dispatch:
   schedule:
@@ -19,7 +19,7 @@ jobs:
   boot:
     name: Build main, boot it and use each app
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -73,22 +73,28 @@ jobs:
         id: flow_ja
         continue-on-error: true
         run: python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" out/logs/flow-ja --locale ja
-      - name: Wrong password, edit, delete and restore (English)
-        id: edits_en
+      # edits: wrong password, edit, delete and restore; power-cut: QEMU killed
+      # during and after a save; data-full / data-full-start: Data runs out of
+      # space. Each checks the text saved on Data, not only the screens.
+      # Some data-full and data-full-start checks fail today (#1119): they
+      # show as warnings and in result.json; the step fails on any other
+      # failure, and says so when the known ones start to pass.
+      - name: Harder scenarios in English and Japanese
+        id: scenarios
         continue-on-error: true
         run: |
-          python3 -B tools/linux-boot/run_main_image_scenarios.py "$RUNNER_TEMP/bundle" \
-            out/logs/edits-en --scenario edits --locale en
-      - name: Wrong password, edit, delete and restore (Japanese)
-        id: edits_ja
-        continue-on-error: true
-        run: |
-          python3 -B tools/linux-boot/run_main_image_scenarios.py "$RUNNER_TEMP/bundle" \
-            out/logs/edits-ja --scenario edits --locale ja
+          status=0
+          for scenario in edits power-cut data-full data-full-start; do
+            for locale in en ja; do
+              python3 -B tools/linux-boot/run_main_image_scenarios.py "$RUNNER_TEMP/bundle" \
+                "out/logs/$scenario-$locale" --scenario "$scenario" --locale "$locale" || status=1
+            done
+          done
+          exit "$status"
       - name: Fail if any flow or scenario failed
         if: >-
           steps.flow_en.outcome != 'success' || steps.flow_ja.outcome != 'success' ||
-          steps.edits_en.outcome != 'success' || steps.edits_ja.outcome != 'success'
+          steps.scenarios.outcome != 'success'
         run: |
           cat out/logs/*/result.json || true
           exit 1
@@ -105,6 +111,7 @@ jobs:
             out/logs/main-boot-timing.log
             out/logs/flow-en/
             out/logs/flow-ja/
-            out/logs/edits-en/
-            out/logs/edits-ja/
+            out/logs/edits-*/
+            out/logs/power-cut-*/
+            out/logs/data-full-*/
           retention-days: 14

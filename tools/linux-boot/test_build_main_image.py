@@ -10,6 +10,7 @@ from unittest import mock
 import build_main_image as subject
 import main_image_data as data
 import run_main_image_flow as flow
+import run_main_image_scenarios as scenarios
 from boot_acceptance import _parse_newc_records
 
 
@@ -76,6 +77,67 @@ class ScrubTests(unittest.TestCase):
             self.assertTrue((root / "01-language.png").exists())
 
 
+class KeyTests(unittest.TestCase):
+    def test_capitals_and_signs_use_shift_on_the_us_layout(self):
+        self.assertEqual([flow.qcode(char) for char in "Q1: a,b!"],
+                         ["shift+q", "1", "shift+semicolon", "spc", "a", "comma", "b", "shift+1"])
+
+    def test_a_character_without_a_key_is_refused(self):
+        with self.assertRaises(flow.FlowError):
+            flow.qcode("\u00e9")
+
+
+class FilesRootTests(unittest.TestCase):
+    LISTING = ("debugfs 1.47.0 (5-Feb-2023)\n"
+               "/2/040755/0/0/.//\n/2/040755/0/0/..//\n"
+               "/130/040700/1000/1000/3f2a//\n")
+
+    def test_finds_the_only_profile_and_its_owner(self):
+        with mock.patch.object(scenarios, "debugfs", return_value=self.LISTING):
+            self.assertEqual(scenarios.files_root(Path("data.raw")),
+                             ("/profile-files-v1/3f2a/root", "1000", "1000"))
+
+    def test_a_missing_profile_is_reported(self):
+        listing = "/profile-files-v1: File not found by ext2_lookup\n"
+        with mock.patch.object(scenarios, "debugfs", return_value=listing):
+            with self.assertRaises(data.DataError):
+                scenarios.files_root(Path("data.raw"))
+
+
+class FillDataTests(unittest.TestCase):
+    def test_a_second_fill_uses_up_the_rest_with_new_names(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            image = Path(scratch) / "data.raw"
+            subprocess.run(["mkfs.ext4", "-q", "-F", str(image), "8M"], check=True)
+            scenarios.debugfs(image, "mkdir /profile-files-v1", "mkdir /profile-files-v1/p1",
+                              "mkdir /profile-files-v1/p1/root", write=True)
+            first, _ = scenarios.fill_data(image, keep_free=40)
+            self.assertLessEqual(scenarios.free_blocks(image), 40)
+            second, repaired = scenarios.fill_data(image)
+            self.assertEqual(scenarios.free_blocks(image), 0)
+            self.assertFalse(set(first) & set(second))
+            self.assertEqual(repaired, [])
+            scenarios.free_space(image, first + second)
+            self.assertGreater(scenarios.free_blocks(image), 40)
+
+
+class KnownFailureTests(unittest.TestCase):
+    def result(self, **checks):
+        return {"passed": all(checks.values()), "locale": "en", "checks": checks}
+
+    def test_only_the_known_checks_failing_is_not_a_new_failure(self):
+        known = self.result(**{"starts with Data full": False,
+                               "starts again after space is freed": False,
+                               "earlier note still on Data": True})
+        self.assertEqual(scenarios.exit_code("data-full-start", known), 0)
+
+    def test_anything_else_failing_is(self):
+        lost = self.result(**{"starts with Data full": False,
+                              "earlier note still on Data": False})
+        self.assertEqual(scenarios.exit_code("data-full-start", lost), 1)
+        self.assertEqual(scenarios.exit_code("edits", self.result(a=False)), 1)
+
+
 class ItemKeptTests(unittest.TestCase):
     def test_requires_a_visible_item_that_survived_the_reboot(self):
         self.assertTrue(flow.item_kept(b"note", b"note", b"empty"))
@@ -101,6 +163,13 @@ class DataTests(unittest.TestCase):
                              history={"e074": [note(1, False), note(2, True), note(3, False)]})
         self.assertEqual([n.deleted for n in view.revisions("restore note")], [False, True, False])
         self.assertEqual(view.revisions("other"), [])
+
+    def test_recounting_free_space_is_not_damage(self):
+        report = ("Inode 12 extent tree (at level 1) could be shorter.  Optimize? yes\n\n"
+                  "Free blocks count wrong for group #0 (1, counted=2).\nFix? yes\n\n"
+                  "Entry 'x' in / (2) has deleted/unused inode 13.\nClear? yes\n")
+        self.assertEqual(data.repairs(report),
+                         ["Entry 'x' in / (2) has deleted/unused inode 13. Clear? yes"])
 
     def test_event_needs_the_length_prefixed_title(self):
         view = data.DataView(calendar=b"\x0e\x00\x00\x00project review\x00")

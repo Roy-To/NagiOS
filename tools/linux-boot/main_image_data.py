@@ -44,6 +44,7 @@ class DataView:
     files: set[str] = field(default_factory=set)  # names in the Files root
     trash: set[str] = field(default_factory=set)  # names in the Files trash
     fsck: int = 0
+    repairs: list[str] = field(default_factory=list)  # e2fsck fixes beyond journal replay
 
     def note(self, title: str) -> Note | None:
         matches = [note for note in self.notes.values() if note.title == title]
@@ -84,31 +85,64 @@ def read_data(image: Path) -> DataView:
         copy = scratch / "data.raw"
         shutil.copyfile(image, copy)
         # 0: clean, 1: journal replayed or fixed. Anything higher is damage.
-        fsck = subprocess.run(["e2fsck", "-fy", str(copy)], capture_output=True).returncode
-        if fsck > 1:
-            raise DataError(f"e2fsck reported damage it could not fully repair (exit {fsck})")
+        fsck = subprocess.run(["e2fsck", "-fy", str(copy)], capture_output=True, text=True)
+        if fsck.returncode > 1:
+            raise DataError(f"e2fsck reported damage it could not fully repair "
+                            f"(exit {fsck.returncode})")
         tree = scratch / "tree"
         tree.mkdir()
-        subprocess.run(["debugfs", "-R", f"rdump / {tree}", str(copy)],
-                       check=True, capture_output=True)
-        view = DataView(fsck=fsck)
-        for path in sorted(tree.glob("profile-notes-v1/*/objects/*")):
-            if path.name.startswith("."):
-                continue
-            for object_id, note in parse_notes(path.read_bytes()):
-                current = view.notes.get(object_id)
-                if current is None or note.revision >= current.revision:
-                    view.notes[object_id] = note
-                view.history.setdefault(object_id, []).append(note)
-        for revisions in view.history.values():
-            revisions.sort(key=lambda note: note.revision)
-        snapshots = sorted(tree.glob("profile-calendar-v1/*/objects/snapshot-*"),
-                           key=lambda path: path.stat().st_mtime)
-        if snapshots:
-            view.calendar = snapshots[-1].read_bytes()
-        for root in tree.glob("profile-files-v1/*/root"):
-            view.files |= {path.name for path in root.iterdir() if path.name != ".nagi-files"}
-            trash = root / ".nagi-files" / "trash"
-            if trash.is_dir():
-                view.trash |= {path.name for path in trash.iterdir()}
-        return view
+        try:
+            subprocess.run(["debugfs", "-R", f"rdump / {tree}", str(copy)],
+                           check=True, capture_output=True)
+            return read_tree(tree, fsck.returncode, repairs(fsck.stdout))
+        except (subprocess.CalledProcessError, UnicodeDecodeError, KeyError, ValueError) as error:
+            # A copy taken while the guest writes can hold a half-written record.
+            raise DataError(f"could not read the saved data: {error}") from error
+
+
+def repairs(report: str) -> list[str]:
+    """What e2fsck fixed beyond replaying the journal and tidying up.
+
+    After a guest is switched off, e2fsck -f always replays the journal and
+    corrects the free block and inode counts in the superblock, and it may
+    offer to shorten extent trees ("Optimize?"); none of that is damage.
+    Anything else it answered "yes" to is. A problem's text can run over
+    several lines before its question.
+    """
+    found, problem = [], []
+    for line in (line.strip() for line in report.splitlines()):
+        if not line or line.startswith("Pass "):
+            problem = []
+            continue
+        problem.append(line)
+        if "? yes" in line:
+            text = " ".join(problem)
+            problem = []
+            if "count wrong" not in text and "Optimize?" not in text:
+                found.append(text)
+    return found
+
+
+def read_tree(tree: Path, fsck: int, fixed: list[str]) -> DataView:
+    """Build the view from the files debugfs copied out of Data."""
+    view = DataView(fsck=fsck, repairs=fixed)
+    for path in sorted(tree.glob("profile-notes-v1/*/objects/*")):
+        if path.name.startswith("."):
+            continue
+        for object_id, note in parse_notes(path.read_bytes()):
+            current = view.notes.get(object_id)
+            if current is None or note.revision >= current.revision:
+                view.notes[object_id] = note
+            view.history.setdefault(object_id, []).append(note)
+    for revisions in view.history.values():
+        revisions.sort(key=lambda note: note.revision)
+    snapshots = sorted(tree.glob("profile-calendar-v1/*/objects/snapshot-*"),
+                       key=lambda path: path.stat().st_mtime)
+    if snapshots:
+        view.calendar = snapshots[-1].read_bytes()
+    for root in tree.glob("profile-files-v1/*/root"):
+        view.files |= {path.name for path in root.iterdir() if path.name != ".nagi-files"}
+        trash = root / ".nagi-files" / "trash"
+        if trash.is_dir():
+            view.trash |= {path.name for path in trash.iterdir()}
+    return view
