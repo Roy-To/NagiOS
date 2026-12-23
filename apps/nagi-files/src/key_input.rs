@@ -12,6 +12,8 @@ const UP: u16 = 103;
 const END: u16 = 107;
 const DOWN: u16 = 108;
 const DELETE: u16 = 111;
+const C: u16 = 46;
+const D: u16 = 32;
 const N: u16 = 49;
 const M: u16 = 50;
 const R: u16 = 19;
@@ -31,6 +33,8 @@ pub enum FilesKeyAction {
     CreateFolder(FileName),
     Rename(FileName),
     MoveTo(Location),
+    CopyTo(Location),
+    Duplicate,
     Trash,
     ShowTrash,
     Restore(ResourceId),
@@ -43,6 +47,7 @@ enum Purpose {
     Create,
     Rename,
     Move,
+    Copy,
     RestoreAs(ResourceId, Location),
 }
 
@@ -75,6 +80,12 @@ impl FilesKeys {
         self.name
             .as_ref()
             .is_some_and(|edit| matches!(edit.purpose, Purpose::Move))
+    }
+
+    pub fn choosing_copy_destination(&self) -> bool {
+        self.name
+            .as_ref()
+            .is_some_and(|edit| matches!(edit.purpose, Purpose::Copy))
     }
 
     pub fn in_trash(&self) -> bool {
@@ -182,6 +193,11 @@ impl FilesKeys {
                 self.edit_name(Purpose::Move, "");
                 Redraw
             }
+            C if current.is_some() => {
+                self.edit_name(Purpose::Copy, "");
+                Redraw
+            }
+            D if current.is_some() => Duplicate,
             DELETE if current.is_some() => Trash,
             T => {
                 self.in_trash = true;
@@ -217,13 +233,18 @@ impl FilesKeys {
                 Redraw
             }
             ENTER | KEYPAD_ENTER => {
-                if matches!(edit.purpose, Purpose::Move) {
+                if matches!(edit.purpose, Purpose::Move | Purpose::Copy) {
                     let Ok(destination) = Location::parse(&edit.text) else {
                         edit.invalid = true;
                         return Redraw;
                     };
+                    let copy = matches!(edit.purpose, Purpose::Copy);
                     self.name = None;
-                    return MoveTo(destination);
+                    return if copy {
+                        CopyTo(destination)
+                    } else {
+                        MoveTo(destination)
+                    };
                 }
                 let Ok(name) = FileName::parse(&edit.text) else {
                     edit.invalid = true;
@@ -233,7 +254,7 @@ impl FilesKeys {
                     Some(Purpose::Create) => CreateFolder(name),
                     Some(Purpose::Rename) => Rename(name),
                     Some(Purpose::RestoreAs(id, parent)) => RestoreAs(id, parent, name),
-                    Some(Purpose::Move) | None => Ignored,
+                    Some(Purpose::Move | Purpose::Copy) | None => Ignored,
                 }
             }
             BACKSPACE => {
@@ -355,6 +376,52 @@ mod tests {
         assert_eq!(
             keys.on_event(event(28, 1), &state, &[]),
             FilesKeyAction::OpenFolder(Location::parse("folder").unwrap())
+        );
+    }
+
+    #[test]
+    fn duplicate_key_requires_a_selection_and_becomes_text_in_the_name_editor() {
+        let mut keys = FilesKeys::default();
+        let mut state = state();
+
+        assert_eq!(
+            keys.on_event(event(32, 1), &state, &[]),
+            FilesKeyAction::Duplicate
+        );
+        state.focused = None;
+        assert_eq!(
+            keys.on_event(event(32, 1), &state, &[]),
+            FilesKeyAction::Ignored
+        );
+
+        state.focused = Some(ResourceId(1));
+        keys.on_event(event(N, 1), &state, &[]);
+        assert_eq!(
+            keys.on_event(event(32, 1), &state, &[]),
+            FilesKeyAction::Redraw
+        );
+        assert_eq!(keys.name_input(), Some(("d", false)));
+    }
+
+    #[test]
+    fn copy_key_accepts_a_destination_folder_and_becomes_text_in_the_name_editor() {
+        let mut keys = FilesKeys::default();
+        let state = state();
+
+        assert_eq!(
+            keys.on_event(event(46, 1), &state, &[]),
+            FilesKeyAction::Redraw
+        );
+        for code in [30, 19, 46, 35, 23, 47, 18] {
+            assert_eq!(
+                keys.on_event(event(code, 1), &state, &[]),
+                FilesKeyAction::Redraw
+            );
+        }
+        assert_eq!(keys.name_input(), Some(("archive", false)));
+        assert_eq!(
+            keys.on_event(event(28, 1), &state, &[]),
+            FilesKeyAction::CopyTo(Location::parse("archive").unwrap())
         );
     }
 

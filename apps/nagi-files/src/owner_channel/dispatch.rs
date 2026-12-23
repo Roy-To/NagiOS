@@ -116,6 +116,50 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
                 entry: entry.into(),
             }
         }
+        Request::Copy {
+            resource,
+            destination,
+            name,
+        } => {
+            let source = checked_source(service, resource)?;
+            match service.copy(
+                &source,
+                &Location::parse(&destination).ok()?,
+                &FileName::parse(&name).ok()?,
+                actor,
+                &crate::CancellationToken::new(),
+            ) {
+                Ok((entry, _)) => Reply::Changed {
+                    entry: entry.into(),
+                },
+                Err(error)
+                    if matches!(
+                        error.kind,
+                        FilesErrorKind::Conflict | FilesErrorKind::AlreadyExists
+                    ) =>
+                {
+                    Reply::Conflict
+                }
+                Err(_) => return None,
+            }
+        }
+        Request::Duplicate { resource } => {
+            let source = checked_source(service, resource)?;
+            match service.duplicate(&source, actor, &crate::CancellationToken::new()) {
+                Ok((entry, _)) => Reply::Changed {
+                    entry: entry.into(),
+                },
+                Err(error)
+                    if matches!(
+                        error.kind,
+                        FilesErrorKind::Conflict | FilesErrorKind::AlreadyExists
+                    ) =>
+                {
+                    Reply::Conflict
+                }
+                Err(_) => return None,
+            }
+        }
         Request::Trash { resource } => {
             let source = checked_source(service, resource)?;
             let (entry, _) = service.trash(&source, actor).ok()?;
@@ -301,6 +345,212 @@ mod tests {
             panic!("read after restore")
         };
         assert_eq!(contents, b"hello");
+    }
+
+    #[test]
+    fn duplicate_uses_unique_sibling_names_without_overwriting_existing_files() {
+        use CapabilityRight::*;
+
+        let mut provider = InMemoryProvider::new();
+        let source = provider
+            .insert_file(&Location::parse("report.txt").unwrap(), b"original")
+            .unwrap();
+        let rights = CapabilitySet::from_grants(
+            [Enumerate, Read, Create]
+                .into_iter()
+                .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let mut files = FilesService::new(provider, rights);
+        let source = Entry::from(source);
+
+        let first = match dispatch(
+            &mut files,
+            Request::Duplicate {
+                resource: reference("report.txt", &source),
+            },
+        ) {
+            Reply::Changed { entry } => entry,
+            _ => panic!("duplicate"),
+        };
+        assert_eq!(first.name, "report copy.txt");
+        assert_ne!(first.id, source.id);
+
+        let second = match dispatch(
+            &mut files,
+            Request::Duplicate {
+                resource: reference("report.txt", &source),
+            },
+        ) {
+            Reply::Changed { entry } => entry,
+            _ => panic!("second duplicate"),
+        };
+        assert_eq!(second.name, "report copy 2.txt");
+        assert_ne!(second.id, first.id);
+
+        for (path, contents) in [
+            ("report.txt", b"original".as_slice()),
+            ("report copy.txt", b"original".as_slice()),
+            ("report copy 2.txt", b"original".as_slice()),
+        ] {
+            let Reply::Read { contents: actual } = dispatch(
+                &mut files,
+                Request::Read {
+                    resource: reference(
+                        path,
+                        if path == "report.txt" {
+                            &source
+                        } else if path == "report copy.txt" {
+                            &first
+                        } else {
+                            &second
+                        },
+                    ),
+                },
+            ) else {
+                panic!("read {path}")
+            };
+            assert_eq!(actual, contents);
+        }
+    }
+
+    #[test]
+    fn copy_preserves_the_name_and_reports_a_destination_conflict_without_overwriting() {
+        use CapabilityRight::*;
+
+        let mut provider = InMemoryProvider::new();
+        provider
+            .insert_folder(&Location::parse("archive").unwrap())
+            .unwrap();
+        provider
+            .insert_folder(&Location::parse("other").unwrap())
+            .unwrap();
+        let source = provider
+            .insert_file(&Location::parse("report.txt").unwrap(), b"source")
+            .unwrap();
+        provider
+            .insert_file(&Location::parse("archive/report.txt").unwrap(), b"existing")
+            .unwrap();
+        let rights = CapabilitySet::from_grants(
+            [Enumerate, Read, Create]
+                .into_iter()
+                .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let mut files = FilesService::new(provider, rights);
+        let source = Entry::from(source);
+
+        assert!(matches!(
+            dispatch(
+                &mut files,
+                Request::Copy {
+                    resource: reference("report.txt", &source),
+                    destination: "archive".into(),
+                    name: "report.txt".into(),
+                }
+            ),
+            Reply::Conflict
+        ));
+        let Reply::Listed { mut entries, .. } = dispatch(
+            &mut files,
+            Request::List {
+                directory: "archive".into(),
+                trash: false,
+                after: None,
+                before: None,
+            },
+        ) else {
+            panic!("list destination")
+        };
+        let existing = entries.remove(0);
+        let Reply::Read { contents } = dispatch(
+            &mut files,
+            Request::Read {
+                resource: reference("archive/report.txt", &existing),
+            },
+        ) else {
+            panic!("read existing destination")
+        };
+        assert_eq!(contents, b"existing");
+
+        let Reply::Changed { entry: copied } = dispatch(
+            &mut files,
+            Request::Copy {
+                resource: reference("report.txt", &source),
+                destination: "other".into(),
+                name: "report.txt".into(),
+            },
+        ) else {
+            panic!("copy to an empty destination")
+        };
+        assert_eq!(copied.name, "report.txt");
+        let Reply::Read { contents } = dispatch(
+            &mut files,
+            Request::Read {
+                resource: reference("other/report.txt", &copied),
+            },
+        ) else {
+            panic!("read copied file")
+        };
+        assert_eq!(contents, b"source");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_copy_removes_a_partial_destination_and_preserves_the_source() {
+        use std::fs;
+        use std::os::unix::net::UnixListener;
+        use std::path::PathBuf;
+
+        struct TestDirectory(PathBuf);
+        impl Drop for TestDirectory {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "nagi-files-owner-duplicate-failure-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("bundle")).unwrap();
+        fs::write(root.join("bundle/first.txt"), b"keep me").unwrap();
+        let _unsupported = UnixListener::bind(root.join("bundle/z-socket")).unwrap();
+        let root = TestDirectory(root);
+        let provider = crate::SandboxProvider::new(&root.0).unwrap();
+        let source = provider
+            .metadata(&Location::parse("bundle").unwrap())
+            .unwrap();
+        let source = Entry::from(source);
+        let rights = CapabilitySet::from_grants(
+            [
+                CapabilityRight::Read,
+                CapabilityRight::Enumerate,
+                CapabilityRight::Create,
+            ]
+            .into_iter()
+            .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let mut files = FilesService::new(provider, rights);
+
+        assert!(matches!(
+            dispatch(
+                &mut files,
+                Request::Copy {
+                    resource: reference("bundle", &source),
+                    destination: String::new(),
+                    name: "bundle copy".into(),
+                }
+            ),
+            Reply::Rejected
+        ));
+        assert!(!root.0.join("bundle copy").exists());
+        assert_eq!(
+            fs::read(root.0.join("bundle/first.txt")).unwrap(),
+            b"keep me"
+        );
     }
 
     #[test]

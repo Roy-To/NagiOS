@@ -1,3 +1,23 @@
+## Files copy and duplicate — 2026-12-23
+
+Status: **PARTIAL for 0.2-M23; copy and sibling duplicate now reach the product surface.**
+The brokered Files screen exposes Copy and Duplicate through the existing owner
+channel and `FilesService`. Copy preserves the selected name in its destination
+folder; a same-name destination is reported as a conflict without overwriting it.
+Duplicate creates the existing automatic `copy` / `copy 2` sibling names and
+focuses the new entry. All mutations continue through the existing capability,
+identity, and operation hooks.
+
+The new product-boundary regressions cover destination conflicts, automatic
+duplicate names, conflict feedback on the surface, and removal of a partially
+created destination when the filesystem provider fails. They failed before the
+owner operations were implemented. The final arm64 Host run passed 147 Files
+library tests and seven preview acceptance tests. Changed-file rustfmt,
+`git diff --check`, and Linux x86-64 musl library/product-entry type checks passed.
+All-targets Clippy with warnings denied passed after allowing only three
+pre-existing warnings in unchanged Files files. Product Linux execution and
+QEMU were not run.
+
 ## Diagnostics report output paths — 2026-12-23
 
 Status: **PARTIAL for 0.2-M04; command notices use the existing safe renderer.**
