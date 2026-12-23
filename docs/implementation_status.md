@@ -1,3 +1,54 @@
+## Calendar repeated agenda performance and selection — 2026-12-24
+
+Status: **PARTIAL for Calendar product display; formal 0.2 acceptance was not run.**
+The product day agenda projects stored recurrence rules onto the displayed day,
+reuses that projection while the day and owner-returned events are unchanged,
+and keeps each occurrence's original key for keyboard selection even when
+several rows share one canonical `EventId`. Opening a row still resolves that
+canonical ID through the existing owner store.
+
+When several events share a day, the projection reserves one row for each event
+it has not processed before expanding the current rule. An over-limit series
+falls back to its original row, keeping the combined result within the agenda
+cap while later events remain visible.
+
+An occurrence or scan limit stays attached to the affected series. If that rule
+cannot be expanded within the existing per-event bounds, the day keeps the
+rule's original row when its stored base schedule touches that day, while other
+events remain visible instead of Calendar closing.
+
+The existing bounded recurrence expander now starts near the requested display
+window and stops after that window when no override can move an earlier
+occurrence into it. Excluded occurrences are skipped before time-zone
+resolution, so an excluded nonexistent local time does not fail the rest of a
+series. The public signature, stored data, permissions, wire form, and manifest
+are unchanged. Overrides keep the conservative full scan because they can move
+an earlier occurrence into the requested window.
+
+COUNT bookkeeping no longer walks every prior weekly or monthly candidate.
+Weekly rules count the arithmetic sequence for each selected weekday, while
+monthly rules count the selected months through their 12-month pattern and the
+Gregorian leap-year cycle. Missing month-end dates still do not consume COUNT.
+The leap-year predicate uses checked remainders so it compiles with the pinned
+`nightly-2025-08-01` toolchain without accepting Clippy's `is_multiple_of`
+rewrite, which is unavailable in that compiler.
+
+The follow-up regressions failed before the fix: repeated rows did not have
+distinct selectable positions, 100 legal daily `Count(65_536)` rules had not
+finished after 30 seconds, 100 legal weekly `Count(65_536)` rules took 10.88
+seconds, 100 legal monthly month-end `Count(65_536)` rules took 1.09 seconds,
+and over-limit or scan-limited rules prevented other events from being
+displayed. Excluding a New York spring-forward gap failed with
+`NonexistentLocalTime` before the EXDATE fix and passed afterward. The final
+pinned `nightly-2025-08-01` aarch64 Host run passed 125 Calendar product
+library tests, one product binary test, four product-entry tests, and all 106
+Calendar Core tests; the existing ten-second idle-read measurement remains
+ignored. The daily, weekly, and monthly display performance tests also pass.
+Changed-file rustfmt, `git diff --check`, and Calendar Core all-targets Clippy
+with warnings denied passed. Calendar Core needed no lint allowance, and the
+Calendar product Clippy result remains the prior three pre-existing lint
+classes in unchanged code. Product Linux and QEMU were not run.
+
 ## Files unused trash listing — 2026-12-23
 
 Status: **PARTIAL for 0.2-M07; owner-scoped Files regression added.** The
@@ -31,6 +82,40 @@ allowing only pre-existing warnings in four unchanged tests/sources. The new
 Linux tests were not executed on this macOS arm64 Host; the ignored root
 regressions remain unexecuted, and product Linux execution and QEMU were not
 run.
+
+## Files copy and duplicate — 2026-12-23
+
+Status: **PARTIAL for 0.2-M23; copy and sibling duplicate now reach the product surface.**
+The brokered Files screen exposes Copy and Duplicate through the existing owner
+channel and `FilesService`. Copy preserves the selected name in its destination
+folder; a same-name destination is reported as a conflict without overwriting it.
+Duplicate creates the existing automatic `copy` / `copy 2` sibling names and
+focuses the new entry. All mutations continue through the existing capability,
+identity, and operation hooks.
+
+The new product-boundary regressions cover destination conflicts, automatic
+duplicate names, conflict feedback on the surface, and removal of a partially
+created destination when the filesystem provider fails. A service-level guard
+also rejects a destination inside the selected source before the provider can
+create a recursive copy. Copy and duplicate poll the owner channel throughout
+provider work, so a closed or inactive owner stops the copy and removes a
+partial destination. `FilesKeyAction` keeps its existing public variants;
+copy and duplicate use a separate brokered-surface action so the PID 1 console
+continues to compile its exhaustive dispatch. The product
+`OwnerScopedSandboxProvider` traverses directories with an explicit work stack
+and calls the existing file copy for regular files, leaving the storage-owner
+recursive helper unchanged. `SandboxProvider` also traverses and cleans deeply
+nested trees without recursion and keeps its file buffer on the heap.
+
+Linux-only owner-scoped regressions cover a 160-level copy and removal of a
+partial tree when the owner becomes inactive. They compiled into the x86-64
+Linux musl test binary; this macOS Host did not execute them. The arm64 Host
+run passed 152 Files library tests and seven preview acceptance tests. Changed-file
+rustfmt, `git diff --check`, Linux x86-64 musl library/product-entry type checks,
+and the `nagi-init` Linux musl product-feature check passed.
+All-targets Clippy with warnings denied passed after allowing only three
+pre-existing lint classes in unchanged Files files. Product Linux execution and
+QEMU were not run.
 
 ## Diagnostics report output paths — 2026-12-23
 

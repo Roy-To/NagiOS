@@ -8,7 +8,10 @@ from pathlib import Path
 from unittest import mock
 
 import build_main_image as subject
+import main_image_data as data
 import run_main_image_flow as flow
+import run_main_image_longrun as longrun
+import run_main_image_scenarios as scenarios
 from boot_acceptance import _parse_newc_records
 
 
@@ -75,11 +78,134 @@ class ScrubTests(unittest.TestCase):
             self.assertTrue((root / "01-language.png").exists())
 
 
+class KeyTests(unittest.TestCase):
+    def test_capitals_and_signs_use_shift_on_the_us_layout(self):
+        self.assertEqual([flow.qcode(char) for char in "Q1: a,b!"],
+                         ["shift+q", "1", "shift+semicolon", "spc", "a", "comma", "b", "shift+1"])
+
+    def test_a_character_without_a_key_is_refused(self):
+        with self.assertRaises(flow.FlowError):
+            flow.qcode("\u00e9")
+
+
+class FilesRootTests(unittest.TestCase):
+    LISTING = ("debugfs 1.47.0 (5-Feb-2023)\n"
+               "/2/040755/0/0/.//\n/2/040755/0/0/..//\n"
+               "/130/040700/1000/1000/3f2a//\n")
+
+    def test_finds_the_only_profile_and_its_owner(self):
+        with mock.patch.object(scenarios, "debugfs", return_value=self.LISTING):
+            self.assertEqual(scenarios.files_root(Path("data.raw")),
+                             ("/profile-files-v1/3f2a/root", "1000", "1000"))
+
+    def test_a_missing_profile_is_reported(self):
+        listing = "/profile-files-v1: File not found by ext2_lookup\n"
+        with mock.patch.object(scenarios, "debugfs", return_value=listing):
+            with self.assertRaises(data.DataError):
+                scenarios.files_root(Path("data.raw"))
+
+
+class FillDataTests(unittest.TestCase):
+    def test_a_second_fill_uses_up_the_rest_with_new_names(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            image = Path(scratch) / "data.raw"
+            subprocess.run(["mkfs.ext4", "-q", "-F", str(image), "8M"], check=True)
+            scenarios.debugfs(image, "mkdir /profile-files-v1", "mkdir /profile-files-v1/p1",
+                              "mkdir /profile-files-v1/p1/root", write=True)
+            first, _ = scenarios.fill_data(image, keep_free=40)
+            self.assertLessEqual(scenarios.free_blocks(image), 40)
+            second, repaired = scenarios.fill_data(image)
+            self.assertEqual(scenarios.free_blocks(image), 0)
+            self.assertFalse(set(first) & set(second))
+            self.assertEqual(repaired, [])
+            scenarios.free_space(image, first + second)
+            self.assertGreater(scenarios.free_blocks(image), 40)
+
+
+class KnownFailureTests(unittest.TestCase):
+    def result(self, **checks):
+        return {"passed": all(checks.values()), "locale": "en", "checks": checks}
+
+    def test_only_the_known_checks_failing_is_not_a_new_failure(self):
+        known = self.result(**{"starts with Data full": False,
+                               "starts again after space is freed": False,
+                               "earlier note still on Data": True})
+        self.assertEqual(scenarios.exit_code("data-full-start", known), 0)
+
+    def test_anything_else_failing_is(self):
+        lost = self.result(**{"starts with Data full": False,
+                              "earlier note still on Data": False})
+        self.assertEqual(scenarios.exit_code("data-full-start", lost), 1)
+        self.assertEqual(scenarios.exit_code("edits", self.result(a=False)), 1)
+
+
+class TrendTests(unittest.TestCase):
+    def run_trends(self, boot_times, rss):
+        subject = longrun.LongRun(Path("bundle"), Path("out"), "en", len(boot_times))
+        subject.timings = [{"cycle": number + 1, "to unlock screen": boot,
+                            "qemu rss mib at desktop": memory}
+                           for number, (boot, memory) in enumerate(zip(boot_times, rss))]
+        return subject.trends(), subject.checks
+
+    def test_steady_timings_pass(self):
+        _, checks = self.run_trends([6.0] * 12, [900.0] * 12)
+        self.assertTrue(all(checks.values()))
+
+    def test_fewer_than_eleven_cycles_are_not_judged(self):
+        report, checks = self.run_trends([6.0] * 10, [900.0] * 10)
+        self.assertIn("not judged", report)
+        self.assertEqual(checks, {})
+
+    def test_a_slowdown_and_growing_memory_fail(self):
+        report, checks = self.run_trends([6.0] * 6 + [12.0] * 6, [900.0] * 6 + [1200.0] * 6)
+        self.assertFalse(checks["to unlock screen does not grow with use"])
+        self.assertFalse(checks["qemu rss mib at desktop does not grow with use"])
+        self.assertEqual(report["to unlock screen"]["last five"], 12.0)
+
+
+class CalendarTitleTests(unittest.TestCase):
+    def test_reads_the_length_prefixed_title(self):
+        snapshot = b"\x01Long event" + (11).to_bytes(4, "little") + b"Long event!" + b"tail"
+        self.assertEqual(longrun.calendar_title(snapshot, b"Long event"), "Long event!")
+
+
 class ItemKeptTests(unittest.TestCase):
     def test_requires_a_visible_item_that_survived_the_reboot(self):
         self.assertTrue(flow.item_kept(b"note", b"note", b"empty"))
         self.assertFalse(flow.item_kept(b"empty", b"empty", b"empty"))  # nothing saved
         self.assertFalse(flow.item_kept(b"empty", b"note", b"empty"))  # lost on reboot
+
+
+class DataTests(unittest.TestCase):
+    def test_note_records_keep_the_newest_revision_text(self):
+        def record(revision, title, body, deleted="false"):
+            text = f"<!--nagi:block-id=c2e1ca0ae7385749-->\n{body}\n".encode()
+            return (b"\x00binary\x00---\nnagi-notes-version: 3\nobject-id: e074\n"
+                    + f'title: "{title}"\nrevision: {revision}\ndeleted: {deleted}\n'.encode()
+                    + f"body-byte-length: {len(text)}\n---\n".encode() + text)
+        records = data.parse_notes(record(1, "draft", "first") + record(2, "kept", "second", "true"))
+        self.assertEqual([note.title for _, note in records], ["draft", "kept"])
+        self.assertEqual((records[1][1].body, records[1][1].deleted), ("second", True))
+
+    def test_revisions_show_a_note_that_was_deleted_and_restored(self):
+        def note(revision, deleted):
+            return data.Note("restore note", "", deleted, revision)
+        view = data.DataView(notes={"e074": note(3, False)},
+                             history={"e074": [note(1, False), note(2, True), note(3, False)]})
+        self.assertEqual([n.deleted for n in view.revisions("restore note")], [False, True, False])
+        self.assertEqual(view.revisions("other"), [])
+
+    def test_recounting_free_space_is_not_damage(self):
+        report = ("Inode 12 extent tree (at level 1) could be shorter.  Optimize? yes\n\n"
+                  "Free blocks count wrong for group #0 (1, counted=2).\nFix? yes\n\n"
+                  "Entry 'x' in / (2) has deleted/unused inode 13.\nClear? yes\n")
+        self.assertEqual(data.repairs(report),
+                         ["Entry 'x' in / (2) has deleted/unused inode 13. Clear? yes"])
+
+    def test_event_needs_the_length_prefixed_title(self):
+        view = data.DataView(calendar=b"\x0e\x00\x00\x00project review\x00")
+        self.assertTrue(view.event("project review"))
+        self.assertFalse(view.event("project"))
 
 
 def subject_spki(raw: bytes) -> bytes:

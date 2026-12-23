@@ -310,6 +310,7 @@ Terminal はネットワーク名前空間を分けた状態で動かし、外�
 - 1・2・4a は 3 を待たずに進められる。2 と 4a は、実際の保存領域や画面がなくても H 試験で確かめられる形にする。
 - 3a は D-9 と D-10 に基づく。`user/nagi-init` と Session に触れるため、別の担当が行う。また `user/nagi-init` の変更を含むため、`user/nagi-init` を変えない作業の範囲では行わず、3 と同じく別の PR で確認を受ける。
 - 5 は 0.2-M08（Identity・Session・Capability）と M10（サービス IPC 契約）の公開契約が固まってから着手する。
+- 3・3a・4b を、起動画面から開くまでの具体的な変更と PR に分けた続きの設計は [terminal-0.2-launch-design.md](terminal-0.2-launch-design.md) にある（設計案、2026-12-23）。
 
 ## 8. 決まった点と残る未決定の点
 

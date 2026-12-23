@@ -24,22 +24,39 @@ import subprocess
 import time
 from pathlib import Path
 
+from main_image_data import DataError, read_data
 from run_qemu_child import qmp_command
 
 REGISTRATION_READY = "NAGI_LINUX_OWNER_REGISTRATION_WAITING_FOR_INPUT"
 DESKTOP_READY = "nagi-init: release Desktop initial frame committed"
 DISPLAY_READY = "NAGI_LINUX_DISPLAY_VT_MODE phase=acquire"
 FAILURE_MARKERS = ("Kernel panic - not syncing:", "nagi-init: startup failed")
-# Fictional content, also used for screenshots that introduce Minagi.
-NOTE_TITLE = "weekly plan 2027"
-NOTE_BODY = "review tasks and book a room"
-EVENT_TITLE = "project review"
-FOLDER = "trip-ideas"
-QCODES = {" ": "spc", "-": "minus", ".": "dot"}
 
 
 class FlowError(RuntimeError):
     pass
+
+
+# Fictional content, also used for screenshots that introduce Minagi.
+# Notes and Calendar take capital letters and signs since #1107 and #1108.
+NOTE_TITLE = "Weekly plan 2027"
+NOTE_BODY = "Review tasks, then book a room."
+EVENT_TITLE = "Project review: Q1"
+FOLDER = "trip-ideas"
+# US layout, as the guest's shared key map assumes.
+QCODES = {" ": "spc", "-": "minus", ".": "dot", ",": "comma", "/": "slash",
+          "'": "apostrophe", ";": "semicolon", ":": "shift+semicolon", "!": "shift+1",
+          "?": "shift+slash", "(": "shift+9", ")": "shift+0"}
+
+
+def qcode(char: str) -> str:
+    if char in QCODES:
+        return QCODES[char]
+    if char.isascii() and char.isupper():
+        return "shift+" + char.lower()
+    if char.isascii() and char.isalnum():
+        return char
+    raise FlowError(f"no key for {char!r}")
 
 
 def qemu_argv(bundle: Path) -> list[str]:
@@ -99,7 +116,7 @@ class Guest:
             time.sleep(0.15)
 
     def type(self, text: str) -> None:
-        self.keys(*(QCODES.get(char, char) for char in text))
+        self.keys(*(qcode(char) for char in text))
 
     def screen(self, path: Path) -> bytes:
         qmp_command(self.socket, "screendump", 10,
@@ -138,6 +155,17 @@ class Guest:
                 self.process.kill()
                 self.process.wait()
         shutil.copyfile(self.serial, self.run / f"serial-boot{self.boot}.log")
+
+
+def saved_text(data: Path) -> dict[str, bool]:
+    """Check the Data image itself for the text typed during the run."""
+    view = read_data(data)
+    note = view.note(NOTE_TITLE)
+    return {
+        "notes": note is not None and note.body == NOTE_BODY and not note.deleted,
+        "calendar": view.event(EVENT_TITLE),
+        "files": FOLDER in view.files,
+    }
 
 
 def item_kept(after_reboot: bytes, before_sign_out: bytes, before_input: bytes) -> bool:
@@ -296,8 +324,9 @@ class Flow:
                 finally:
                     guest.stop()
             result["persisted"] = outcome
-            result["passed"] = all(outcome.values())
-        except (FlowError, OSError, RuntimeError, TimeoutError) as error:
+            result["saved_text"] = saved_text(run / "data.raw")
+            result["passed"] = all(outcome.values()) and all(result["saved_text"].values())
+        except (FlowError, DataError, OSError, RuntimeError, TimeoutError) as error:
             result["passed"] = False
             result["error"] = str(error)
         finally:
@@ -324,7 +353,7 @@ def main() -> None:
     args = parser.parse_args()
     args.output.mkdir(mode=0o700)
     result = Flow(args.bundle.resolve(), args.output.resolve(), args.locale).run()
-    print(json.dumps({key: result.get(key) for key in ("locale", "passed", "persisted", "error")}))
+    print(json.dumps({key: result.get(key) for key in ("locale", "passed", "persisted", "saved_text", "error")}))
     raise SystemExit(0 if result["passed"] else 1)
 
 

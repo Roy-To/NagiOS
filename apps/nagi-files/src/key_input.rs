@@ -12,6 +12,8 @@ const UP: u16 = 103;
 const END: u16 = 107;
 const DOWN: u16 = 108;
 const DELETE: u16 = 111;
+const C: u16 = 46;
+const D: u16 = 32;
 const N: u16 = 49;
 const M: u16 = 50;
 const R: u16 = 19;
@@ -38,11 +40,24 @@ pub enum FilesKeyAction {
     Close,
 }
 
+/// Actions accepted only by the owner-backed product view.
+///
+/// `FilesKeyAction` is shared with the legacy PID 1 console and therefore keeps
+/// its existing public variants. Copy and duplicate are exposed only through
+/// the brokered surface.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum BrokeredFilesKeyAction {
+    Shared(FilesKeyAction),
+    CopyTo(Location),
+    Duplicate,
+}
+
 #[derive(Debug)]
 enum Purpose {
     Create,
     Rename,
     Move,
+    Copy,
     RestoreAs(ResourceId, Location),
 }
 
@@ -77,6 +92,12 @@ impl FilesKeys {
             .is_some_and(|edit| matches!(edit.purpose, Purpose::Move))
     }
 
+    pub fn choosing_copy_destination(&self) -> bool {
+        self.name
+            .as_ref()
+            .is_some_and(|edit| matches!(edit.purpose, Purpose::Copy))
+    }
+
     pub fn in_trash(&self) -> bool {
         self.in_trash
     }
@@ -85,6 +106,14 @@ impl FilesKeys {
         self.name
             .as_ref()
             .map(|edit| (edit.text.as_str(), edit.invalid))
+    }
+
+    /// Whether an open name editor takes this key without submitting it.
+    pub(crate) fn only_edits_name(&self, code: u16) -> bool {
+        self.name.is_some()
+            && (code == BACKSPACE
+                || matches!(code, 42 | 54)
+                || name_char(code, self.left_shift || self.right_shift).is_some())
     }
 
     pub fn begin_restore_as(&mut self, id: ResourceId, parent: Location, name: &FileName) {
@@ -97,18 +126,43 @@ impl FilesKeys {
         state: &FilesViewState,
         trash: &[TrashEntry],
     ) -> FilesKeyAction {
-        use FilesKeyAction::*;
+        match self.on_event_internal(event, state, trash, false) {
+            BrokeredFilesKeyAction::Shared(action) => action,
+            BrokeredFilesKeyAction::CopyTo(_) | BrokeredFilesKeyAction::Duplicate => {
+                FilesKeyAction::Ignored
+            }
+        }
+    }
+
+    pub(crate) fn on_brokered_event(
+        &mut self,
+        event: InputEvent,
+        state: &FilesViewState,
+        trash: &[TrashEntry],
+    ) -> BrokeredFilesKeyAction {
+        self.on_event_internal(event, state, trash, true)
+    }
+
+    fn on_event_internal(
+        &mut self,
+        event: InputEvent,
+        state: &FilesViewState,
+        trash: &[TrashEntry],
+        allow_brokered_actions: bool,
+    ) -> BrokeredFilesKeyAction {
+        use BrokeredFilesKeyAction::Shared;
+        use FilesKeyAction as Public;
         if event.event_type != INPUT_EVENT_KEY {
-            return Ignored;
+            return Shared(Public::Ignored);
         }
         match event.code {
             42 => {
                 self.left_shift = event.value != 0;
-                return Ignored;
+                return Shared(Public::Ignored);
             }
             54 => {
                 self.right_shift = event.value != 0;
-                return Ignored;
+                return Shared(Public::Ignored);
             }
             _ => {}
         }
@@ -117,7 +171,7 @@ impl FilesKeys {
             || (self.name.is_some()
                 && (event.code == BACKSPACE || name_char(event.code, shift).is_some()));
         if event.value != 1 && !(event.value == 2 && repeatable) {
-            return Ignored;
+            return Shared(Public::Ignored);
         }
         if self.name.is_some() {
             return self.edit_key(event.code, shift);
@@ -126,7 +180,7 @@ impl FilesKeys {
             return match event.code {
                 ESC | BACKSPACE | T => {
                     self.in_trash = false;
-                    Redraw
+                    Shared(Public::Redraw)
                 }
                 UP | DOWN if !trash.is_empty() => {
                     self.trash_row = move_row(
@@ -134,14 +188,16 @@ impl FilesKeys {
                         trash.len(),
                         event.code == DOWN,
                     );
-                    Redraw
+                    Shared(Public::Redraw)
                 }
                 HOME | END if !trash.is_empty() => {
                     self.trash_row = edge_row(trash.len(), event.code == END);
-                    Redraw
+                    Shared(Public::Redraw)
                 }
-                ENTER | KEYPAD_ENTER => self.trash_selection(trash).map_or(Ignored, Restore),
-                _ => Ignored,
+                ENTER | KEYPAD_ENTER => self
+                    .trash_selection(trash)
+                    .map_or(Shared(Public::Ignored), |id| Shared(Public::Restore(id))),
+                _ => Shared(Public::Ignored),
             };
         }
 
@@ -150,45 +206,50 @@ impl FilesKeys {
             .and_then(|id| state.entries.iter().position(|entry| entry.id == id));
         let current = focused.and_then(|row| state.entries.get(row));
         match event.code {
-            ESC => Close,
-            BACKSPACE if !state.location.is_root() => Parent,
+            ESC => Shared(Public::Close),
+            BACKSPACE if !state.location.is_root() => Shared(Public::Parent),
             UP | DOWN if !state.entries.is_empty() => {
                 let index = move_row(focused, state.entries.len(), event.code == DOWN);
-                Select(state.entries[index].id)
+                Shared(Public::Select(state.entries[index].id))
             }
-            HOME | END if !state.entries.is_empty() => {
-                Select(state.entries[edge_row(state.entries.len(), event.code == END)].id)
-            }
+            HOME | END if !state.entries.is_empty() => Shared(Public::Select(
+                state.entries[edge_row(state.entries.len(), event.code == END)].id,
+            )),
             ENTER | KEYPAD_ENTER => match current {
                 Some(entry) if entry.kind == EntryKind::Folder => {
-                    OpenFolder(entry.child_location())
+                    Shared(Public::OpenFolder(entry.child_location()))
                 }
-                Some(entry) if entry.kind == EntryKind::Symlink => RejectSymlink,
-                Some(_) => OpenFile,
-                None => Ignored,
+                Some(entry) if entry.kind == EntryKind::Symlink => Shared(Public::RejectSymlink),
+                Some(_) => Shared(Public::OpenFile),
+                None => Shared(Public::Ignored),
             },
             N => {
                 self.edit_name(Purpose::Create, "");
-                Redraw
+                Shared(Public::Redraw)
             }
             R | F2 => match current {
                 Some(entry) => {
                     self.edit_name(Purpose::Rename, entry.name.as_str());
-                    Redraw
+                    Shared(Public::Redraw)
                 }
-                None => Ignored,
+                None => Shared(Public::Ignored),
             },
             M if self.allow_move && current.is_some() => {
                 self.edit_name(Purpose::Move, "");
-                Redraw
+                Shared(Public::Redraw)
             }
-            DELETE if current.is_some() => Trash,
+            C if allow_brokered_actions && current.is_some() => {
+                self.edit_name(Purpose::Copy, "");
+                Shared(Public::Redraw)
+            }
+            D if allow_brokered_actions && current.is_some() => BrokeredFilesKeyAction::Duplicate,
+            DELETE if current.is_some() => Shared(Public::Trash),
             T => {
                 self.in_trash = true;
                 self.trash_row = 0;
-                ShowTrash
+                Shared(Public::ShowTrash)
             }
-            _ => Ignored,
+            _ => Shared(Public::Ignored),
         }
     }
 
@@ -206,48 +267,56 @@ impl FilesKeys {
         });
     }
 
-    fn edit_key(&mut self, code: u16, shift: bool) -> FilesKeyAction {
-        use FilesKeyAction::*;
+    fn edit_key(&mut self, code: u16, shift: bool) -> BrokeredFilesKeyAction {
+        use BrokeredFilesKeyAction::Shared;
+        use FilesKeyAction as Public;
         let Some(edit) = self.name.as_mut() else {
-            return Ignored;
+            return Shared(Public::Ignored);
         };
         match code {
             ESC => {
                 self.name = None;
-                Redraw
+                Shared(Public::Redraw)
             }
             ENTER | KEYPAD_ENTER => {
-                if matches!(edit.purpose, Purpose::Move) {
+                if matches!(edit.purpose, Purpose::Move | Purpose::Copy) {
                     let Ok(destination) = Location::parse(&edit.text) else {
                         edit.invalid = true;
-                        return Redraw;
+                        return Shared(Public::Redraw);
                     };
+                    let copy = matches!(edit.purpose, Purpose::Copy);
                     self.name = None;
-                    return MoveTo(destination);
+                    return if copy {
+                        BrokeredFilesKeyAction::CopyTo(destination)
+                    } else {
+                        Shared(Public::MoveTo(destination))
+                    };
                 }
                 let Ok(name) = FileName::parse(&edit.text) else {
                     edit.invalid = true;
-                    return Redraw;
+                    return Shared(Public::Redraw);
                 };
                 match self.name.take().map(|edit| edit.purpose) {
-                    Some(Purpose::Create) => CreateFolder(name),
-                    Some(Purpose::Rename) => Rename(name),
-                    Some(Purpose::RestoreAs(id, parent)) => RestoreAs(id, parent, name),
-                    Some(Purpose::Move) | None => Ignored,
+                    Some(Purpose::Create) => Shared(Public::CreateFolder(name)),
+                    Some(Purpose::Rename) => Shared(Public::Rename(name)),
+                    Some(Purpose::RestoreAs(id, parent)) => {
+                        Shared(Public::RestoreAs(id, parent, name))
+                    }
+                    Some(Purpose::Move | Purpose::Copy) | None => Shared(Public::Ignored),
                 }
             }
             BACKSPACE => {
                 edit.text.pop();
                 edit.invalid = false;
-                Redraw
+                Shared(Public::Redraw)
             }
             _ => match name_char(code, shift) {
                 Some(character) if edit.text.len() < NAME_LIMIT => {
                     edit.text.push(character);
                     edit.invalid = false;
-                    Redraw
+                    Shared(Public::Redraw)
                 }
-                _ => Ignored,
+                _ => Shared(Public::Ignored),
             },
         }
     }
@@ -356,6 +425,68 @@ mod tests {
             keys.on_event(event(28, 1), &state, &[]),
             FilesKeyAction::OpenFolder(Location::parse("folder").unwrap())
         );
+    }
+
+    #[test]
+    fn duplicate_key_requires_a_selection_and_becomes_text_in_the_name_editor() {
+        let mut keys = FilesKeys::default();
+        let mut state = state();
+
+        assert_eq!(
+            keys.on_brokered_event(event(32, 1), &state, &[]),
+            BrokeredFilesKeyAction::Duplicate
+        );
+        state.focused = None;
+        assert_eq!(
+            keys.on_brokered_event(event(32, 1), &state, &[]),
+            BrokeredFilesKeyAction::Shared(FilesKeyAction::Ignored)
+        );
+
+        state.focused = Some(ResourceId(1));
+        keys.on_event(event(N, 1), &state, &[]);
+        assert_eq!(
+            keys.on_brokered_event(event(32, 1), &state, &[]),
+            BrokeredFilesKeyAction::Shared(FilesKeyAction::Redraw)
+        );
+        assert_eq!(keys.name_input(), Some(("d", false)));
+    }
+
+    #[test]
+    fn copy_key_accepts_a_destination_folder_and_becomes_text_in_the_name_editor() {
+        let mut keys = FilesKeys::default();
+        let state = state();
+
+        assert_eq!(
+            keys.on_brokered_event(event(46, 1), &state, &[]),
+            BrokeredFilesKeyAction::Shared(FilesKeyAction::Redraw)
+        );
+        for code in [30, 19, 46, 35, 23, 47, 18] {
+            assert_eq!(
+                keys.on_brokered_event(event(code, 1), &state, &[]),
+                BrokeredFilesKeyAction::Shared(FilesKeyAction::Redraw)
+            );
+        }
+        assert_eq!(keys.name_input(), Some(("archive", false)));
+        assert_eq!(
+            keys.on_brokered_event(event(28, 1), &state, &[]),
+            BrokeredFilesKeyAction::CopyTo(Location::parse("archive").unwrap())
+        );
+    }
+
+    #[test]
+    fn legacy_console_keys_do_not_gain_copy_or_duplicate_actions() {
+        let mut keys = FilesKeys::default();
+        let state = state();
+
+        assert_eq!(
+            keys.on_event(event(C, 1), &state, &[]),
+            FilesKeyAction::Ignored
+        );
+        assert_eq!(
+            keys.on_event(event(D, 1), &state, &[]),
+            FilesKeyAction::Ignored
+        );
+        assert_eq!(keys.name_input(), None);
     }
 
     #[test]
