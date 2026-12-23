@@ -22,6 +22,22 @@ pub const KEYS: &[&str] = &[
     "terminal.error.unsupported_operator",
     "terminal.error.unexpected_arguments",
     "terminal.error.not_available",
+    "terminal.workspace.not_found",
+    "terminal.workspace.not_a_directory",
+    "terminal.workspace.is_a_directory",
+    "terminal.workspace.already_exists",
+    "terminal.workspace.too_large",
+    "terminal.workspace.link",
+    "terminal.workspace.path_too_long",
+    "terminal.workspace.failed",
+    "terminal.workspace.copy_incomplete",
+    "terminal.workspace.same_path",
+    "terminal.workspace.wrong_operands",
+    "terminal.workspace.cat_truncated",
+    "terminal.workspace.ls_truncated",
+    "terminal.confirm.delete",
+    "terminal.confirm.replace",
+    "terminal.confirm.cancelled",
 ];
 
 pub fn text(locale: Locale, key: &str) -> &'static str {
