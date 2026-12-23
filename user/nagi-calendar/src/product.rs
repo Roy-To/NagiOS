@@ -608,7 +608,12 @@ impl CalendarProductRuntime {
                                     && editor_error != Some(EditorError::DiscardAsked) =>
                             {
                                 editor = Some(current_editor);
-                                editor_error = Some(EditorError::DiscardAsked);
+                                // Escape must not answer a question that is not
+                                // on the screen, so without room for it the
+                                // input stays until it is saved or removed.
+                                if crate::initial_screen::can_ask_to_discard(ready, locale) {
+                                    editor_error = Some(EditorError::DiscardAsked);
+                                }
                             }
                             EditorAction::Cancel => editor_error = None,
                             EditorAction::Submit => match current_editor.editor_mut().submit() {

@@ -1085,7 +1085,13 @@ impl NotesProductView {
     }
 
     fn draw(&mut self, canvas: &mut NotesProductCanvas) {
-        let shown = canvas.render(self);
+        let mut shown = canvas.render(self);
+        if self.discard_asked && !shown.discard_question {
+            // Escape must not answer a question that is not on the screen, so
+            // the text stays until it is saved or removed.
+            self.discard_asked = false;
+            shown = canvas.render(self);
+        }
         self.body_extent = shown.body;
         self.named_on_screen = shown.names_note;
         if self.delete == DeleteState::Asked && shown.delete_question {
@@ -1602,6 +1608,8 @@ struct Shown {
     names_note: bool,
     /// So is the question whether to delete it.
     delete_question: bool,
+    /// The question whether to discard the typed text is on the screen.
+    discard_question: bool,
 }
 
 /// What is drawn, and where.
@@ -1723,7 +1731,20 @@ impl NotesProductCanvas {
             parts.retain(|part| *part != Part::KeyHints);
             layout = Layout::new(&content, &parts, margin, height);
         }
-        let body = if layout.fits && text_width >= MIN_TEXT_WIDTH && parts.contains(&Part::Body) {
+        let question_alone = view.discard_asked && !(layout.fits && parts.contains(&Part::Error));
+        if question_alone {
+            // The next Escape answers it, so it goes before the edited field.
+            parts = vec![Part::Error];
+            layout = Layout::new(&content, &parts, margin, height);
+            layout.fits = layout.rows.iter().all(|&(_, y)| y >= layout.card_y + 4);
+        }
+        let body = if question_alone {
+            // The next key moves the caret in the lines from before the question.
+            BodyLines {
+                extent: view.body_extent,
+                ..BodyLines::default()
+            }
+        } else if layout.fits && text_width >= MIN_TEXT_WIDTH && parts.contains(&Part::Body) {
             let first_line = view.body_extent.edit_first_line;
             BodyLines::new(&content, text_width, layout.body_lines, first_line)
         } else {
@@ -1850,6 +1871,7 @@ impl NotesProductCanvas {
             body: body.extent,
             names_note,
             delete_question: names_note && content.asking && parts.contains(&Part::Error),
+            discard_question: view.discard_asked && parts.contains(&Part::Error),
         }
     }
 

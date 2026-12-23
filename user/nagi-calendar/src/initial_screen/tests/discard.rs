@@ -1,5 +1,6 @@
 //! Escape does not throw away what was typed into the editor without asking.
 
+use super::super::can_ask_to_discard;
 use super::*;
 
 const ESCAPE: u16 = 1;
@@ -117,4 +118,81 @@ fn the_question_is_readable_in_both_languages() {
             );
         }
     }
+}
+
+/// The whole question, on one line below the field or wrapped without it.
+fn whole_question(frame: &InitialFrame, locale: Locale) -> bool {
+    let question = text(locale, QUESTION);
+    let shows = |line: &str| find(frame, line, ColorRole::TextSecondary).is_some();
+    shows(question)
+        || wrap_text(question, i32::from(frame.width) - 16)
+            .iter()
+            .all(|line| shows(line))
+}
+
+#[test]
+fn the_question_is_shown_whole_wherever_escape_may_discard() {
+    let editor = editor("Plan", 0);
+    for locale in LOCALES {
+        let mut results = [0, 0];
+        let heights = (1..=200).map(|height| (320, height));
+        let widths = (1..=320).step_by(7).map(|width| (width, 200));
+        for size in heights.chain(widths) {
+            let ready = ready(size.0, size.1);
+            let asked = Some(EditorError::DiscardAsked);
+            let frame = event_editor(ready, locale, &editor, true, asked);
+            assert_eq!((frame.width, frame.height), size);
+            let allowed = can_ask_to_discard(ready, locale);
+            if allowed {
+                assert!(whole_question(&frame, locale), "{locale:?} {size:?}");
+            }
+            // The field stays wherever the question fits below it.
+            let label = text(locale, "calendar.field.title");
+            if size.0 == 320 && size.1 >= 34 {
+                assert!(find(&frame, label, ColorRole::TextSecondary).is_some());
+            }
+            results[usize::from(allowed)] += 1;
+        }
+        assert!(results.iter().all(|&count| count > 0), "{results:?}");
+        assert!(can_ask_to_discard(ready(320, 9), locale));
+        assert!(!can_ask_to_discard(ready(320, 8), locale));
+    }
+}
+
+#[test]
+fn a_low_surface_asks_before_it_discards() {
+    for height in [18, 32, 33] {
+        let owner = run_product(
+            (320, height),
+            MemoryOwner::new(stored(1, "").0),
+            |next_frame| {
+                let agenda = next_frame(&[]);
+                next_frame(&[N]);
+                let typed = next_frame(&[A]);
+                assert!(!asks(&typed));
+                assert!(asks(&next_frame(&[ESCAPE])), "{height}");
+                // Another key brings the field back with its input.
+                assert!(!asks(&next_frame(&[A])));
+                assert!(next_frame(&[BACKSPACE]).rgba8 == typed.rgba8);
+                assert!(asks(&next_frame(&[ESCAPE])), "{height}");
+                assert!(next_frame(&[ESCAPE]).rgba8 == agenda.rgba8, "{height}");
+            },
+        );
+        assert_eq!(owner.writes, 0);
+    }
+}
+
+/// Without room for the question, Escape keeps the input, which can be saved.
+#[test]
+fn a_surface_too_small_for_the_question_keeps_the_input() {
+    let size = (60, 40);
+    assert!(!can_ask_to_discard(ready(size.0, size.1), Locale::EnUs));
+    let owner = run_product(size, MemoryOwner::new(stored(1, "").0), |next_frame| {
+        next_frame(&[]);
+        next_frame(&[N]);
+        // Three times Escape, which changes nothing, then the event is saved.
+        next_frame(&[A, ESCAPE, ESCAPE, ESCAPE, ENTER]);
+        next_frame(&[ESCAPE]);
+    });
+    assert_eq!(owner.writes, 1);
 }

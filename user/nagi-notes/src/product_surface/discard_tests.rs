@@ -159,3 +159,78 @@ fn the_question_has_a_glyph_for_every_character() {
         }
     }
 }
+
+/// Where the edited field leaves no room for the question, the question takes
+/// its place.
+#[test]
+fn the_question_goes_before_the_field_on_a_low_surface() {
+    for locale in LOCALES {
+        for field in FIELDS {
+            let context = format!("{locale:?} {field:?}");
+            let size = (320, 60);
+            let mut view = open(locale, &[note(1, Some("body"))]);
+            press_all(&mut view, field);
+            press(&mut view, KEY_A);
+            let typed = draft(&view).unwrap().to_owned();
+            let before = show(&mut view, size);
+            assert!(find(&before, &typed, ColorRole::TextPrimary).is_some());
+            let extent = view.body_extent;
+
+            press(&mut view, INPUT_KEY_ESCAPE);
+            assert!(asks(&show(&mut view, size), &view), "{context}");
+            assert_eq!(view.body_extent, extent, "{context}");
+            // Another key brings the field back as it was.
+            assert_eq!(press(&mut view, INPUT_KEY_LEFT_SHIFT), Refresh);
+            assert!(show(&mut view, size).pixels == before.pixels, "{context}");
+
+            press(&mut view, INPUT_KEY_ESCAPE);
+            assert!(asks(&show(&mut view, size), &view), "{context}");
+            assert_eq!(draft(&view), Some(typed.as_str()), "{context}");
+            press(&mut view, INPUT_KEY_ESCAPE);
+            assert_eq!(draft(&view), None, "{context}");
+        }
+    }
+}
+
+#[test]
+fn a_surface_too_small_for_the_question_never_discards() {
+    for locale in LOCALES {
+        for field in FIELDS {
+            let heights = (1..=200).step_by(3).map(|height| (320, height));
+            let widths = (1..=320).step_by(11).map(|width| (width, 200));
+            let mut results = [0, 0];
+            for size in heights.chain(widths) {
+                let context = format!("{locale:?} {field:?} {size:?}");
+                let mut view = open(locale, &[note(1, Some("body"))]);
+                press_all(&mut view, field);
+                press(&mut view, KEY_A);
+                let typed = draft(&view).unwrap().to_owned();
+                let before = show(&mut view, size);
+                press(&mut view, INPUT_KEY_ESCAPE);
+                let after = show(&mut view, size);
+                let margin = (i32::from(size.0.min(size.1)) / 16).clamp(8, 24);
+                let room = i32::from(size.0) - 2 * (margin + super::CARD_PADDING);
+                let asked = room >= super::MIN_TEXT_WIDTH && asks(&after, &view);
+                if !asked {
+                    assert!(after.pixels == before.pixels, "{context}");
+                }
+                for _ in 0..3 {
+                    press(&mut view, INPUT_KEY_ESCAPE);
+                    show(&mut view, size);
+                    let kept = (!asked).then_some(typed.as_str());
+                    assert_eq!(draft(&view), kept, "{context}");
+                    if asked {
+                        break;
+                    }
+                }
+                if !asked {
+                    // The text can still be saved.
+                    press(&mut view, INPUT_KEY_ENTER);
+                    assert_eq!(draft(&view), None, "{context}");
+                }
+                results[usize::from(asked)] += 1;
+            }
+            assert!(results.iter().all(|&count| count > 0), "{results:?}");
+        }
+    }
+}
