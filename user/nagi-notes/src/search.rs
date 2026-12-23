@@ -178,7 +178,7 @@ impl SearchProvider for NotesSearchProvider {
                         object_id: note.id,
                         block_id: Some(block.id),
                         title: note.title.clone(),
-                        snippet: bounded_snippet(&text, 160),
+                        snippet: bounded_snippet(&text, &terms, 160),
                         modified_at: note.updated_at,
                         workspace_id: note.workspace_id,
                         workspace_ids: note.workspace_ids.clone(),
@@ -210,9 +210,22 @@ fn contains_terms(text: &str, terms: &[String]) -> bool {
 /// Match the shared Search query canonical form without retaining normalized
 /// user text. Japanese and all other non-ASCII-width scripts remain intact.
 fn normalize_search_text(value: &str) -> String {
+    normalize_search_text_impl(value, false).0
+}
+
+fn normalize_search_text_with_origins(value: &str) -> (String, Vec<usize>) {
+    normalize_search_text_impl(value, true)
+}
+
+fn normalize_search_text_impl(value: &str, keep_origins: bool) -> (String, Vec<usize>) {
     let mut normalized = String::with_capacity(value.len());
+    let mut origins = if keep_origins {
+        Vec::with_capacity(value.len())
+    } else {
+        Vec::new()
+    };
     let mut prior_space = true;
-    for character in value.chars() {
+    for (origin, character) in value.chars().enumerate() {
         let character = if character == '\u{3000}' {
             ' '
         } else if ('\u{ff01}'..='\u{ff5e}').contains(&character) {
@@ -223,25 +236,144 @@ fn normalize_search_text(value: &str) -> String {
         if character.is_whitespace() {
             if !prior_space {
                 normalized.push(' ');
+                if keep_origins {
+                    origins.push(origin);
+                }
             }
             prior_space = true;
         } else {
             for folded in character.to_lowercase() {
                 normalized.push(folded);
+                if keep_origins {
+                    origins.push(origin);
+                }
             }
             prior_space = false;
         }
     }
     if normalized.ends_with(' ') {
         normalized.pop();
+        if keep_origins {
+            origins.pop();
+        }
     }
-    normalized
+    (normalized, origins)
 }
 
-fn bounded_snippet(text: &str, limit: usize) -> String {
-    let mut snippet = text.chars().take(limit).collect::<String>();
-    if text.chars().count() > limit {
+/// Keep the visible text around each first query-term match within `limit`
+/// characters, joining distant matches with an ellipsis.
+fn bounded_snippet(text: &str, terms: &[String], limit: usize) -> String {
+    if limit == 0 {
+        return String::new();
+    }
+    let characters = text.chars().collect::<Vec<_>>();
+    if characters.len() <= limit {
+        return text.to_owned();
+    }
+
+    let (normalized, origins) = normalize_search_text_with_origins(text);
+    let mut ranges = Vec::new();
+    for term in terms {
+        let Some(start) = normalized.find(term) else {
+            continue;
+        };
+        let end = start + term.len();
+        let normalized_start = normalized[..start].chars().count();
+        let normalized_end = normalized_start + normalized[start..end].chars().count();
+        let (Some(origin_start), Some(origin_end)) = (
+            origins.get(normalized_start),
+            origins.get(normalized_end - 1),
+        ) else {
+            continue;
+        };
+        ranges.push((*origin_start, origin_end + 1));
+    }
+    if ranges.is_empty() {
+        return clipped_snippet(&characters, limit);
+    }
+
+    ranges.sort_unstable();
+    let mut merged = Vec::<(usize, usize)>::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    ranges = merged;
+
+    let mut snippet = render_match_ranges(&characters, &ranges);
+    if snippet.chars().count() > limit {
+        return clipped_snippet(&characters, limit);
+    }
+
+    while snippet.chars().count() < limit {
+        let mut progressed = false;
+        for index in 0..ranges.len() {
+            let left_bound = if index == 0 { 0 } else { ranges[index - 1].1 };
+            if ranges[index].0 > left_bound {
+                ranges[index].0 -= 1;
+                let candidate = render_match_ranges(&characters, &ranges);
+                if candidate.chars().count() <= limit {
+                    snippet = candidate;
+                    progressed = true;
+                } else {
+                    ranges[index].0 += 1;
+                }
+            }
+
+            let right_bound = ranges
+                .get(index + 1)
+                .map(|next| next.0)
+                .unwrap_or(characters.len());
+            if ranges[index].1 < right_bound {
+                ranges[index].1 += 1;
+                let candidate = render_match_ranges(&characters, &ranges);
+                if candidate.chars().count() <= limit {
+                    snippet = candidate;
+                    progressed = true;
+                } else {
+                    ranges[index].1 -= 1;
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    snippet
+}
+
+fn render_match_ranges(characters: &[char], ranges: &[(usize, usize)]) -> String {
+    let mut snippet = String::new();
+    if ranges.first().is_some_and(|range| range.0 > 0) {
         snippet.push('…');
     }
+    let mut previous_end = None;
+    for &(start, end) in ranges {
+        if previous_end.is_some_and(|previous| previous < start) {
+            snippet.push('…');
+        }
+        snippet.extend(&characters[start..end]);
+        previous_end = Some(end);
+    }
+    if ranges
+        .last()
+        .is_some_and(|range| range.1 < characters.len())
+    {
+        snippet.push('…');
+    }
+    snippet
+}
+
+fn clipped_snippet(characters: &[char], limit: usize) -> String {
+    let mut snippet = characters
+        .iter()
+        .take(limit.saturating_sub(1))
+        .collect::<String>();
+    snippet.push('…');
     snippet
 }

@@ -10,14 +10,14 @@ use nagi_model::{AppId, ObjectId};
 use nagi_ui::interaction::KeyCode;
 use nagi_ui::AccessibleRole;
 
-const LOCALES: [Locale; 2] = [Locale::EnUs, Locale::JaJp];
-const DOWN: SearchKey = SearchKey::Navigation(KeyCode::ArrowDown);
+pub(super) const LOCALES: [Locale; 2] = [Locale::EnUs, Locale::JaJp];
+pub(super) const DOWN: SearchKey = SearchKey::Navigation(KeyCode::ArrowDown);
 
-fn text(locale: Locale, key: &str) -> String {
+pub(super) fn text(locale: Locale, key: &str) -> String {
     LocalizationCatalog.resolve(key, locale)
 }
 
-fn pixel(image: &SearchImage, x: i32, y: i32) -> Option<[u8; 4]> {
+pub(super) fn pixel(image: &SearchImage, x: i32, y: i32) -> Option<[u8; 4]> {
     let (width, height) = (i32::from(image.width), i32::from(image.height));
     if !(0..width).contains(&x) || !(0..height).contains(&y) {
         return None;
@@ -28,7 +28,13 @@ fn pixel(image: &SearchImage, x: i32, y: i32) -> Option<[u8; 4]> {
 
 /// Whether every glyph pixel has the text color and everything around the
 /// glyphs is one background. Overlap and clipping both fail this.
-fn readable_at(image: &SearchImage, value: &str, color: [u8; 4], x: i32, y: i32) -> bool {
+pub(super) fn readable_at(
+    image: &SearchImage,
+    value: &str,
+    color: [u8; 4],
+    x: i32,
+    y: i32,
+) -> bool {
     let mut background = None;
     let mut left = x;
     for character in value.chars() {
@@ -50,7 +56,7 @@ fn readable_at(image: &SearchImage, value: &str, color: [u8; 4], x: i32, y: i32)
     true
 }
 
-fn find(image: &SearchImage, value: &str, role: ColorRole) -> Option<(i32, i32)> {
+pub(super) fn find(image: &SearchImage, value: &str, role: ColorRole) -> Option<(i32, i32)> {
     let color = rgba(role);
     // Only try positions where the first pixel of the first glyph is drawn.
     let first = glyph(value.chars().next()?);
@@ -69,7 +75,7 @@ fn find(image: &SearchImage, value: &str, role: ColorRole) -> Option<(i32, i32)>
         .find(|&(x, y)| readable_at(image, value, color, x, y))
 }
 
-fn result(id: u64, title: &str, availability: ActionAvailability) -> SearchResult {
+pub(super) fn result(id: u64, title: &str, availability: ActionAvailability) -> SearchResult {
     SearchResult {
         result_id: id,
         provider_id: ProviderId::new("notes").unwrap(),
@@ -95,15 +101,16 @@ fn notes(count: u64) -> Vec<SearchResult> {
         .collect()
 }
 
-fn issue(provider: &str, kind: ProviderIssueKind) -> ProviderIssue {
+pub(super) fn issue(provider: &str, kind: ProviderIssueKind) -> ProviderIssue {
     ProviderIssue {
         provider_id: ProviderId::new(provider).unwrap(),
         kind,
     }
 }
 
-fn loading(locale: Locale, query: &str) -> SearchScreen {
+pub(super) fn loading(locale: Locale, query: &str) -> SearchScreen {
     let mut screen = SearchScreen::new(locale);
+    screen.set_surface(320, 200);
     screen.set_query(query);
     let id = SearchRequestId(1);
     screen
@@ -112,7 +119,7 @@ fn loading(locale: Locale, query: &str) -> SearchScreen {
     screen
 }
 
-fn answered(
+pub(super) fn answered(
     locale: Locale,
     results: Vec<SearchResult>,
     provider_issues: Vec<ProviderIssue>,
@@ -318,7 +325,8 @@ fn provider_problems_are_shown_with_and_without_results() {
             let screen = answered(locale, notes(count), issues);
             let image = draw(&screen.frame(), 320, 200);
             assert_eq!(screen.frame().issues.len(), 3);
-            for line in &screen.frame().issues {
+            for issue in &screen.frame().issues {
+                let line = &issue.text;
                 assert!(find(&image, line, ColorRole::Danger).is_some(), "{line}");
             }
             let first = find(&image, "Plan 10", ColorRole::TextPrimary);
@@ -402,7 +410,6 @@ fn every_message_this_screen_can_show_has_glyphs() {
                 "search.preview_action_notice",
                 "search.source_fixture",
                 "search.keyboard_help",
-                "search.category.everything",
             ];
             let drawn = key.starts_with("search.") || key.starts_with("availability.");
             if !drawn || key.starts_with("search.match_") || preview_only.contains(&key) {
@@ -419,7 +426,7 @@ fn every_message_this_screen_can_show_has_glyphs() {
 
 #[test]
 fn field_metadata_matches_the_drawn_field() {
-    let node = field_node();
+    let node = field_node(&SearchScreen::new(Locale::EnUs).frame());
     assert_eq!(node.role, AccessibleRole::SearchBox);
     assert!(node.focusable && node.state.focused);
     for locale in LOCALES {

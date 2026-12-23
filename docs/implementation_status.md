@@ -1,3 +1,128 @@
+## Albert compatibility operation fixture — 2026-12-23
+
+Status: **PARTIAL for 0.2-M27.01; engine-neutral operation data added.** The
+Albert Servo/WPE compatibility fixture now includes an operations page with
+three fixed in-page-search targets, a loopback-only fixture server whose
+successful delayed navigation completes after 30 seconds, and a real HTTP 404
+route for load-failure notification measurement. The measurement record now
+has separate pass, fail and skipped rules for in-page search, stopping a
+pending navigation, and displaying a load-failure notification.
+
+The existing IME fixture (`index.html`) is byte-for-byte unchanged. The
+operation additions are synthetic browser data and a measurement server; they
+do not add an engine API, select an engine, run Servo or WPE, or claim a
+product result. The Node fixture suite passed 6/6: the original IME and
+profile-isolation cases plus three cases covering the visible search targets,
+delayed-navigation result marker and distinct 404 response.
+The Node suite reads the fixture's sole canonical script element between its
+verified tags, avoiding HTML regular-expression extraction.
+A short loopback probe observed `/operations.html` as 200 with three search
+targets, `/missing.html` as 404 with its distinct body, and
+`/slow-navigation.html` still pending after 300 ms.
+
+No real browser, Servo/WPE build, Linux Albert runtime, product visual
+acceptance, or QEMU run was used. The engine measurements remain unexecuted and
+0.2-M27.01 remains `PARTIAL`.
+
+## Notes Search match snippets — 2026-12-23
+
+Status: **PARTIAL for M19; Host regression coverage expanded.** The Notes Search
+provider now builds each 160-character snippet around the normalized query
+matches instead of always taking the paragraph prefix. A late match remains in
+the snippet, and terms that occur far apart are retained as separate fragments
+within the same bound. The displayed text keeps its stored characters, including
+full-width forms. Shared Search ranking can therefore keep matching Notes
+results after provider filtering. The first-party Notes adapter now gives shared
+ranking the full matching block and keeps the bounded provider snippet as the
+display preview, so a result remains visible even when its display text cannot
+contain every matching term. The adapter reads each note at most once within a
+search and skips only a note that becomes busy or disappears before its match
+content can be read, leaving unrelated Notes candidates available. Search APIs,
+permission filtering, manifests, wire forms, and saved formats are unchanged.
+
+Five Host regressions failed before implementation: a late body match did not
+survive shared ranking, separated query terms did not survive shared ranking,
+the provider snippet dropped separated terms after a long prefix, and a body
+match disappeared when its display snippet could not fit every term. A fifth
+regression also verified that one note becoming busy before its content read
+did not fail the other matching note. After the change, the locked macOS arm64
+Host first-party integration suite passed 28 tests. The earlier provider-only
+checks in this change passed 89 Notes library, 30 Notes acceptance, and 1 Notes
+session-gate tests; this adapter correction does not alter Notes package code.
+Strict integration all-targets Clippy with warnings denied, package formatting,
+and `git diff --check` passed.
+
+No Linux Host execution, target build, product Linux acceptance, QEMU run, or
+real model execution was performed. M19 remains `PARTIAL`.
+
+After merging main `aa30da6298e1640571ded434515f7be89b706aec`, the repository-
+pinned arm64 `nightly-2025-08-01` toolchain passed 98 Notes library tests,
+30 Notes acceptance tests, the Notes session-gate test, and all 28 first-party
+integration tests. Formatting and `git diff --check` also passed. The Files
+package and other workstreams were not changed.
+
+## Settings product localization and navigation — 2026-12-23
+
+Status: **PARTIAL for M06 and M07; four product-screen gaps closed.** The
+Japanese Settings surface now labels Light/Dark as `ライトテーマ`／
+`ダークテーマ` and the close row as `閉じる`. English status text wraps at
+word boundaries while text without spaces continues to wrap by character.
+The product input adapter tracks left and right Shift independently, so
+Shift+Tab moves focus to the previous row and releasing either Shift keeps
+the other one effective.
+
+The Settings surface is fixed at 320×200. All seven rows and their focus
+frames remain above the status area, and the Japanese locale-sync message
+stays complete within the three-line status area; those checks found no
+further low-screen or focus-display defect. Existing focus regressions cover
+keyboard, pointer motion, and a direct pointer focus change that must redraw
+while reload is required.
+
+The new localization, word-wrap, and Shift+Tab regressions failed before
+their fixes. The Japanese long-status and low-screen regression already
+passed and records the audited contract. Pinned macOS x86_64 Host passed the
+`nagi-settings` library suite (37 tests), and Host arm64 passed the
+`nagi-localization` suite (8 tests). Host all-target Clippy with warnings
+denied, Linux all-target check, Linux product-feature library Clippy with
+warnings denied, and the x86_64 Linux musl product binary check passed.
+Changed-language glyph coverage found no missing Japanese glyph. Product
+Linux execution, visual acceptance, and QEMU were not run.
+
+## Background Job start, cancellation, and resume Host contracts — 2026-12-22
+
+Status: **PARTIAL for M13; Host contract gap closed.** The scheduler keeps the
+specific `PermissionDenied` result when fresh handler authorization denies an
+attempt before provider execution. At an exhausted attempt bound whose
+configured action is `RecoveryRequired`, it retains
+`RecoveryRequired(PermissionDenied)`, so dependent jobs keep waiting and an
+authorized operator can repair authority and retry the same ID. The scheduler
+emits one `PermissionDenied` diagnostic for the denial, including when no
+handler ran. If a timeout or cancellation wins completion, only the diagnostic
+for that final state is emitted. Ordinary handler failures still follow their
+configured retry and exhaustion action. Public types, authorization decisions,
+saved data, provider execution, and recovery boundaries are unchanged.
+
+Eight public-API Host acceptance tests cover resume authorization and
+unavailable-authority handling, the first-dispatch handler check, idempotent
+cancellation from paused state, deadlines after resume, resumed dependency
+gating, cancellation propagation to dependent failure policies, and a denied
+start with a recovery-required exhaustion policy followed by repair and retry.
+The strengthened recovery test and the timeout-winner regression failed before
+this correction because the denied start settled as `Failed(PermissionDenied)`
+instead of `RecoveryRequired(PermissionDenied)`, and because timeout and denial
+diagnostics were both emitted. After the change, the locked macOS arm64 Host
+package suite passed 77 unit, 30 interruption-contract, and 8 job-operations
+tests (115 total, with no doc tests). The all-features macOS arm64 Host suite
+passed 91 unit, 30 interruption-contract, and 8 job-operations tests (129 total,
+with no doc tests). Package Clippy with default and all features, warnings
+denied, changed-file formatting, and `git diff --check` passed. A locked
+`x86_64-unknown-linux-gnu` all-targets/all-features check passed as compilation
+only.
+
+Linux Host execution, product Linux acceptance, QEMU, durable production Job
+storage, Identity authorization adapters, the App Supervisor, and app launch
+permissions were not exercised or changed. M13 remains `PARTIAL`.
+
 ## Activity and Wayback Host presentation — 2026-12-22
 
 Status: **PARTIAL for M18 and M25; Host presentation regression coverage expanded.**
