@@ -212,7 +212,7 @@ fn an_edit_of_an_event_that_changed_or_went_keeps_the_input_and_says_why() {
             assert!(message(&more, reason), "{reason}");
 
             // Giving up shows what is stored now.
-            let left = next_frame(&[ESCAPE]);
+            let left = discard(next_frame);
             assert!(shows(&left, after_escape), "{reason}");
             assert!(!shows(&left, "Synthetic 1aa") && !message(&left, reason));
             if after_escape == "Renamed" {
@@ -246,7 +246,7 @@ fn a_key_typed_as_the_event_changes_is_not_lost_and_never_saves() {
                 assert!(shows(&told, title), "{reason} {key}");
                 assert!(message(&told, reason), "{reason} {key}");
                 // The way back leads over the changed event, if it is there.
-                let left = next_frame(&[ESCAPE]);
+                let left = discard(next_frame);
                 if shows(&left, "Renamed") {
                     next_frame(&[ESCAPE]);
                 }
@@ -295,7 +295,7 @@ fn escape_in_the_editor_of_a_deleted_event_does_not_close_the_calendar() {
         change_on_screen(next_frame, &elsewhere, changed);
         // Several idle reads pass before the user gives up.
         std::thread::sleep(Duration::from_millis(350));
-        let agenda = next_frame(&[ESCAPE]);
+        let agenda = discard(next_frame);
         assert!(shows(&agenda, "Synthetic 2") && !shows(&agenda, "Synthetic 1"));
     });
     assert_eq!(owner.writes, 0);

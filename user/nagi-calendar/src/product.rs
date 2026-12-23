@@ -595,7 +595,11 @@ impl CalendarProductRuntime {
                             locale,
                             current_editor.editor(),
                             current_editor.is_create(),
-                            current_editor.outdated(detail.as_ref()).or(editor_error),
+                            // The question comes first, as the next key answers it.
+                            editor_error
+                                .filter(|error| *error == EditorError::DiscardAsked)
+                                .or(current_editor.outdated(detail.as_ref()))
+                                .or(editor_error),
                         )
                     } else if let Some(event) = detail.as_ref() {
                         let view = crate::initial_screen::event_detail(
@@ -714,6 +718,18 @@ impl CalendarProductRuntime {
                                 editor = Some(current_editor);
                                 editor_error = None;
                             }
+                            EditorAction::Cancel
+                                if current_editor.has_unsaved_input()
+                                    && editor_error != Some(EditorError::DiscardAsked) =>
+                            {
+                                editor = Some(current_editor);
+                                // Escape must not answer a question that is not
+                                // on the screen, so without room for it the
+                                // input stays until it is saved or removed.
+                                if crate::initial_screen::can_ask_to_discard(ready, locale) {
+                                    editor_error = Some(EditorError::DiscardAsked);
+                                }
+                            }
                             EditorAction::Cancel => editor_error = None,
                             EditorAction::Submit => match current_editor.editor_mut().submit() {
                                 Err(problem) => {
@@ -759,13 +775,10 @@ impl CalendarProductRuntime {
                         let confirm_delete = detail_mode == DetailMode::ConfirmDelete;
                         if !confirm_delete && calendar_key(code) == Some(CalendarKey::Text('e')) {
                             let event = detail.as_ref().ok_or_else(unavailable_store_error)?;
-                            editor = Some(ProductEditor::Edit {
-                                editor: CalendarEditor::edit(event.draft.clone())
-                                    .with_end_following_start()
-                                    .with_moving_caret()
-                                    .with_signs_in_title(),
-                                original: event.clone(),
-                            });
+                            editor = Some(ProductEditor::new(
+                                CalendarEditor::edit(event.draft.clone()),
+                                Some(event.clone()),
+                            ));
                             editor_error = None;
                             continue;
                         }
@@ -809,13 +822,9 @@ impl CalendarProductRuntime {
                         return Ok(());
                     }
                     if calendar_key(code) == Some(CalendarKey::Text('n')) {
-                        editor = Some(ProductEditor::Create(
-                            CalendarEditor::new(calendar_id.clone(), day)
-                                .map_err(calendar_ui_error)?
-                                .with_end_following_start()
-                                .with_moving_caret()
-                                .with_signs_in_title(),
-                        ));
+                        let new_event = CalendarEditor::new(calendar_id.clone(), day)
+                            .map_err(calendar_ui_error)?;
+                        editor = Some(ProductEditor::new(new_event, None));
                         editor_error = None;
                         continue;
                     }
@@ -945,47 +954,59 @@ fn agenda_rows(
 }
 
 #[cfg(unix)]
-enum ProductEditor {
-    Create(CalendarEditor),
-    Edit {
-        editor: CalendarEditor,
-        original: Event,
-    },
+struct ProductEditor {
+    editor: CalendarEditor,
+    /// The event being edited, or `None` for a new one.
+    original: Option<Event>,
+    /// The fields before the user changed any.
+    opened_with: [String; 5],
 }
 
 #[cfg(unix)]
 impl ProductEditor {
-    fn editor(&self) -> &CalendarEditor {
-        match self {
-            Self::Create(editor) | Self::Edit { editor, .. } => editor,
+    fn new(editor: CalendarEditor, original: Option<Event>) -> Self {
+        Self {
+            opened_with: editor.fields().clone(),
+            editor: editor
+                .with_end_following_start()
+                .with_moving_caret()
+                .with_signs_in_title(),
+            original,
         }
+    }
+
+    fn editor(&self) -> &CalendarEditor {
+        &self.editor
     }
 
     fn editor_mut(&mut self) -> &mut CalendarEditor {
-        match self {
-            Self::Create(editor) | Self::Edit { editor, .. } => editor,
-        }
+        &mut self.editor
     }
 
     fn is_create(&self) -> bool {
-        matches!(self, Self::Create(_))
+        self.original.is_none()
+    }
+
+    /// Whether leaving the editor would lose something typed.
+    fn has_unsaved_input(&self) -> bool {
+        *self.editor.fields() != self.opened_with
     }
 
     /// Why an edit can no longer be saved, given the event as `stored` now.
     fn outdated(&self, stored: Option<&Event>) -> Option<EditorError> {
-        match (self, stored) {
-            (Self::Create(_), _) => None,
-            (Self::Edit { .. }, None) => Some(EditorError::EventDeleted),
-            (Self::Edit { original, .. }, Some(stored)) => {
+        let original = self.original.as_ref()?;
+        match stored {
+            None => Some(EditorError::EventDeleted),
+            Some(stored) => {
                 (stored.revision != original.revision).then_some(EditorError::EventChanged)
             }
         }
     }
 
     fn save(&self, store: &mut dyn EventStore, draft: EventDraft) -> Result<Event> {
-        match self {
-            Self::Create(_) => store.create(draft),
-            Self::Edit { original, .. } => store.update(&original.id, original.revision, draft),
+        match &self.original {
+            None => store.create(draft),
+            Some(original) => store.update(&original.id, original.revision, draft),
         }
     }
 }
@@ -1257,8 +1278,9 @@ mod editor_flow_tests {
         let ns = super::product_clock_ns(std::time::Duration::from_nanos(1_000_789)).unwrap();
         let mut store = InMemoryStore::new(FixedClock(ns), SequentialIds::new(), 8).unwrap();
         let calendar = store.create_calendar("Calendar editor test", None).unwrap();
-        let mut create = ProductEditor::Create(
+        let mut create = ProductEditor::new(
             CalendarEditor::new(calendar.id.clone(), Date::new(2026, 12, 8).unwrap()).unwrap(),
+            None,
         );
         create.editor_mut().handle(CalendarKey::Text('A'));
         assert_eq!(calendar_key(57), Some(CalendarKey::Space));
@@ -1270,10 +1292,10 @@ mod editor_flow_tests {
         assert_eq!(created.draft.title, "A 1");
         assert_eq!(created.revision.get(), 1);
 
-        let mut edit = ProductEditor::Edit {
-            editor: CalendarEditor::edit(created.draft.clone()),
-            original: created.clone(),
-        };
+        let mut edit = ProductEditor::new(
+            CalendarEditor::edit(created.draft.clone()),
+            Some(created.clone()),
+        );
         edit.editor_mut().handle(CalendarKey::Text('B'));
         let edit_draft = edit.editor().draft().unwrap();
         let updated = edit.save(&mut store, edit_draft).unwrap();
@@ -1290,10 +1312,10 @@ mod editor_flow_tests {
         let original = store
             .create(EventDraft::new(calendar.id, "Before", schedule))
             .unwrap();
-        let mut stale_edit = ProductEditor::Edit {
-            editor: CalendarEditor::edit(original.draft.clone()),
-            original: original.clone(),
-        };
+        let mut stale_edit = ProductEditor::new(
+            CalendarEditor::edit(original.draft.clone()),
+            Some(original.clone()),
+        );
         stale_edit.editor_mut().handle(CalendarKey::Text('S'));
 
         let mut concurrent_draft = original.draft.clone();

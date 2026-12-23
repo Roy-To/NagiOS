@@ -28,6 +28,7 @@ mod agenda_layout;
 mod dates;
 mod delete_time;
 mod detail;
+mod discard;
 mod editor_caret;
 mod editor_focus;
 mod field_errors;
@@ -576,6 +577,18 @@ fn run_product(
 ) -> MemoryOwner {
     const ESCAPE: u16 = 1;
     run_product_until(size, owner, drive, &[ESCAPE])
+}
+
+/// Leaves an editor whose input was changed: Escape asks first, then discards.
+/// Returns the screen after that.
+fn discard(next_frame: &mut dyn FnMut(&[u16]) -> InitialFrame) -> InitialFrame {
+    const ESCAPE: u16 = 1;
+    let question = text(Locale::EnUs, "calendar.discard_confirm");
+    let asked = next_frame(&[ESCAPE]);
+    assert!(find(&asked, question, ColorRole::TextSecondary).is_some());
+    let left = next_frame(&[ESCAPE]);
+    assert!(find(&left, question, ColorRole::TextSecondary).is_none());
+    left
 }
 
 /// The `last` keys must close the product without another frame.

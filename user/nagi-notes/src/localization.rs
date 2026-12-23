@@ -126,6 +126,7 @@ impl Localizer {
             "product.editing_save_hint",
             "product.next_paragraph_hint",
             "product.cancel_hint",
+            "product.discard_confirm",
             "product.close_hint",
             "product.delete_hint",
             "product.delete_confirm",
