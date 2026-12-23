@@ -29,7 +29,7 @@ run passed 152 Files library tests and seven preview acceptance tests. Changed-f
 rustfmt, `git diff --check`, Linux x86-64 musl library/product-entry type checks,
 and the `nagi-init` Linux musl product-feature check passed.
 All-targets Clippy with warnings denied passed after allowing only three
-pre-existing warnings in unchanged Files files. Product Linux execution and
+pre-existing lint classes in unchanged Files files. Product Linux execution and
 QEMU were not run.
 
 ## Diagnostics report output paths — 2026-12-23
