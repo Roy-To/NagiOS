@@ -86,8 +86,8 @@ cargo test --manifest-path <クレート>/Cargo.toml
 
 | 判定 | 項目数 |
 | --- | --- |
-| ある | 47 |
-| 一部 | 127 |
+| ある | 52 |
+| 一部 | 122 |
 | ない | 29 |
 | 合計 | 203 |
 
@@ -176,7 +176,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | M06.01 | ある | `crates/nagi-i18n` の `resolves_first_class_english_and_japanese_messages` | なし |
 | M06.02 | ある | `english_fallback_is_used_when_a_selected_entry_is_missing`、`missing_key_is_diagnosed_and_never_exposes_the_raw_key` | なし |
 | M06.03 | ある | `rejects_invalid_locale_schema_keys_and_placeholders` ほか | なし |
-| M06.04 | 一部 | `apps/nagi-settings` の日本語描画の試験、`user/nagi-ui` の `english_and_japanese_layout_use_resolved_text_and_bounded_sizes` | 代表画面を英語と日本語で Linux 上で確かめる（v0.1.1 では日本語を再試験していない） |
+| M06.04 | ある | 起動試験 `tools/linux-boot/run_main_audit_checks.py` を英語と日本語で実行し、`accounts/system-locale.v1` に選んだ言語が保存され、2つのデスクトップの画面が違うことを確かめた（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)、c0db4df）。ほかに `apps/nagi-settings` の日本語描画の試験 | なし（QEMU の起動イメージ。PID 1 は開発用の設定付き、5章） |
 | M06.05 | 一部（推測） | `missing_message_diagnostic_preserves_id_across_display_locales`、`sdk/rust/src/app_contract/identity.rs` の `identifier_validation_is_locale_and_path_independent` | 内部 ID が言語に依らないことを横断で確かめる試験 |
 
 ### M07 UI デザインシステム
@@ -184,7 +184,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
 | M07.01 | 一部 | `user/nagi-ui`（84 試験） | 実際のシェルとアプリで部品の見た目と動きが揃うことの参照試験 |
-| M07.02 | 一部 | `focus_cannot_be_assigned_to_disabled_targets` ほか、Settings のキーボード試験 | Linux 上の代表アプリでフォーカス移動を確かめる |
+| M07.02 | ある | 起動試験 `tools/linux-boot/run_main_audit_checks.py` は Tab と Enter だけでデスクトップのフォーカスを動かし、各アプリを開く。フォーカスが動いた画面を待ってから次へ進む（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)）。Host では `focus_cannot_be_assigned_to_disabled_targets` ほか | なし（QEMU の起動イメージ。PID 1 は開発用の設定付き、5章） |
 | M07.03 | 一部 | `english_and_japanese_layout_use_resolved_text_and_bounded_sizes` | 実アプリで個別の調整なしに両言語が収まることを確かめる |
 | M07.04 | 一部 | `accessibility_metadata_keeps_role_name_state_and_keyboard_contract` | 代表アプリの実際の部品にメタデータがあることを確かめる |
 | M07.05 | 一部 | `nagi-ui` を使うのは Home/Search、Notes、Calendar、nagi-init など | 一人称アプリが独自の部品を持っていないことの点検 |
@@ -359,7 +359,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | --- | --- | --- | --- |
 | M22.01 | 一部 | `tests/first-party-integration`（Files・Notes・Search・Activity・Wayback） | 重複したローカル型が残っていないかの点検 |
 | M22.02 | ある | `tests/first-party-integration`（今回 28 通過） | なし |
-| M22.03 | 一部 | v0.1.1 のゲストで Files・Notes・Settings が動いた記録 | 0.2 の各アダプタを fixture でなく実物にする |
+| M22.03 | 一部 | 起動試験 `tools/linux-boot/run_main_audit_checks.py` で、Notes・Calendar・Files の入力が実際の Data（ext4）に保存されたことを読み戻して確かめた（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)） | Home・Search・Activity・Wayback のアダプタは起動イメージにない |
 | M22.04 | 一部 | `notes_feed_search_activity_and_wayback_with_canonical_ids`、`open_follows_the_file_identity_after_a_rename` | target で ID の一致を通しで確かめる |
 | M22.05 | 一部 | `agent_files_mutation_fails_closed_without_delegation_provenance`、`apps/nagi-settings` の `product_identity_is_fixed_and_manifest_has_no_broad_grants` | 全一人称アプリの隠し権限の点検 |
 
@@ -367,7 +367,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
-| M23.01 | 一部 | `apps/nagi-files`（152 試験）、v0.1.1 のゲストで Files を開いた記録 | 全操作（複製・完全削除を含む）を target で確かめる |
+| M23.01 | 一部 | `apps/nagi-files`（152 試験）。起動試験 `tools/linux-boot/run_main_audit_checks.py` では作成（フォルダ）だけを target で確かめた（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)） | 複製・移動・名前の変更・ごみ箱・復元・完全削除を target で確かめる |
 | M23.02 | ある | `permanent_delete_requires_a_bound_one_use_confirmation`、`sandbox_permanent_delete_requires_confirmation_and_removes_trash_data` | なし（Host のみ） |
 | M23.03 | 一部 | `memory_copy_move_and_rename_preserve_expected_identity` | target での確認 |
 | M23.04 | 一部 | `selected_context_snapshot_is_published_through_a_typed_boundary` | 共通 Context への接続（M20） |
@@ -380,9 +380,9 @@ cargo test --manifest-path <クレート>/Cargo.toml
 
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
-| M24.01 | 一部 | `creates_edits_saves_closes_and_reopens_with_stable_identities`、v0.1.1 の `notes_readback` | 0.2 の target での確認 |
+| M24.01 | ある | 起動試験 `tools/linux-boot/run_main_audit_checks.py`：作成・保存・閉じる・開き直す・再起動後に本文を書き換えて保存・もう一度再起動して開く。画面の一致に加え、Data の最新の版に題名と書き換えた本文があることを英語と日本語で確かめた（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)、c0db4df）。Host では `creates_edits_saves_closes_and_reopens_with_stable_identities` | なし（QEMU の起動イメージ。PID 1 は開発用の設定付き、5章） |
 | M24.02 | 一部 | `failed_save_keeps_dirty_content_and_retry_persists_it`、`close_failure_keeps_document_open_and_dirty_until_retry_succeeds` | target での自動保存の障害試験 |
-| M24.03 | 一部 | `host_backend_never_overwrites_a_revision_written_by_another_store_instance` | target での確認 |
+| M24.03 | 一部 | `host_backend_never_overwrites_a_revision_written_by_another_store_instance`。起動試験 `tools/linux-boot/run_main_audit_checks.py` は、Data の版の番号が古い順に並び、最新の版に書き換えがあることを確かめた（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)） | 古い版の中身が変わらないことを target で確かめる |
 | M24.04 | 一部 | `revision_restore_is_reversible_and_restore_as_copy_gets_new_object_ids` | target での確認 |
 | M24.05 | 一部 | `notes_search_policy_filters_before_candidate_text_is_returned` | target での確認 |
 | M24.06 | 一部（推測） | `autosave_coalesces_several_edits_and_marks_the_session_clean_only_after_commit`、`user/nagi-history/src/view.rs` の `timeline_groups_by_transaction_filters_and_renders_actor_time_summary_result_and_targets` | Notes の編集が Activity にまとまりで記録されることの直接の試験 |
@@ -436,11 +436,11 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | M28.05 | ない | 同上 | ハンドルとメモリの漏れの測定 |
 | M28.06 | 一部 | `crates/nagi-capability` の `committed_revoke_and_explicit_deny_survive_failed_checks_and_reload` | 再起動をまたいだ拒否を target で確かめる |
 | M28.07 | ない | 同上 | 1サービスのクラッシュで他が壊れないことの注入試験 |
-| M28.08 | 一部 | v0.1.1 の再ログイン後の読み戻し（Notes、Calendar） | サービスとシステムの再起動をまたいで確かめる |
+| M28.08 | 一部 | 起動試験 `tools/linux-boot/run_main_audit_checks.py`：同じ Data で3回起動し、保存した文字が残ることを Data から読み戻して確かめた（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)） | サービス単体の再起動をまたいだ確認 |
 | M28.09 | 一部（推測） | 部品単位では `tests/writer-core/acceptance.rs` の `h01_create_insert_move_delete_and_read_without_ai`、`tests/m24-embedding/contract.rs` の `missing_model_is_reported_as_unavailable`。中核アプリをモデルなしで通した記録はない | AI なしでの通し試験（target） |
-| M28.10 | 一部 | Settings のキーボード試験、`user/nagi-ui` | 代表アプリすべてで target のキーボード操作 |
-| M28.11 | 一部 | v0.1.1 で英語の通しは PASS、日本語は未再試験 | 両言語の簡易試験 |
-| M28.12 | 一部 | 指紋の仕組み（M02）、v0.1.1 の `acceptance.json` にソースのコミット | 統合結果を固定のビルド指紋に結びつける |
+| M28.10 | ある | 起動試験 `tools/linux-boot/run_main_audit_checks.py` は Notes・Calendar・Files・Settings をキーボードだけで操作する。Notes・Calendar・Files は入力した文字が Data に保存されたことまで確かめ、Settings は開いて項目を選ぶところまで（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)）。Host では Settings のキーボード試験、`user/nagi-ui` | なし（起動イメージにあるアプリの範囲。PID 1 は開発用の設定付き、5章） |
+| M28.11 | ある | 起動試験 `tools/linux-boot/run_main_audit_checks.py` が英語と日本語の両方で通った（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)、c0db4df） | なし（簡易試験の範囲。基準負荷での統合試験は M28 のほかの項目。PID 1 は開発用の設定付き、5章） |
+| M28.12 | 一部 | 起動試験 `tools/linux-boot/run_main_audit_checks.py` の `result.json` に、ソースのコミットと起動イメージの各ファイルのハッシュを記録（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)） | 基準負荷での統合結果を固定のビルド指紋に結びつける |
 
 ### M29 リリースの仕上げ / 文書 / 参照機器
 
@@ -467,7 +467,16 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | M30.07 | ない | 同上 | 文書を実際の機能に合わせる |
 | M30.08 | 一部 | `ROADMAP.md`、`docs/Nagi_OS_0.3_Architecture_Roadmap.md` | 0.3 の予定を 0.2 の機能と書いていないかの点検 |
 
-## 5. この点検の限界
+## 5. 起動試験で確かめた項目（2026-12-23 追記）
+
+[#1121](https://github.com/Roy-To/NagiOS/pull/1121) で足した手動のワークフロー `.github/workflows/qemu-main-audit-checks.yml` を、`main` の `c0db4df11f23b256c97dd240db01ba95e32d5fec` で動かしました（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)、英語・日本語とも合格）。これをもとに M06.04・M07.02・M24.01・M28.10・M28.11 を「ある」にし、M22.03・M23.01・M24.03・M28.08・M28.12 は「一部」のまま根拠を足しました。
+
+- 試験は `tools/linux-boot/run_main_audit_checks.py` です。同じ Data で3回起動し、2回目の起動の後にメモの本文を書き換えます。合格には画面の一致に加えて、最後に Data（ext4）を読み、メモの題名・最新の版の書き換えた本文・予定の名前・フォルダの名前・選んだ言語が保存されていることが要ります。
+- 起動イメージは `tools/linux-boot/build_main_image.py` が試験用の使い捨ての鍵で作り、カーネルは公開済みの v0.1.1 のものです。**PID 1 は開発用の設定（`linux_dev_ws10`・`linux_dev_notes_performance`・`linux_dev_system_mount`）を付けて作られます。** 製品版と同じ PID 1 での確認ではありません。
+- QEMU（TCG、4 vCPU、8 GiB、640×480）での結果で、実機での確認ではありません。これは 0.2 の正式な受入の合格ではありません。
+- #1121 のレビューの軽微な指摘（3回目の起動の画面比較が書き換えの有無を見ていない、フォルダの確認が種類と場所を見ていない）は残っています。どちらも合格は Data の確認で決まるため、上の判定には響きません。
+
+## 6. この点検の限界
 
 - テスト名と中身の一部から判定しました。試験が項目の条件をすべて満たしているかは、一つずつ深くは読んでいません。
 - 「ない」は「今回の探し方では見つからなかった」という意味です。別の名前で実装がある可能性があります。独立レビューの指摘を受け、`tests/<名前>/` の下にあって `#[path]` で各クレートに取り込まれている試験も含め、リポジトリ全体の関数名から「推測」の項目を探し直しました。
