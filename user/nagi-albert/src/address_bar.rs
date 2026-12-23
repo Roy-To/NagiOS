@@ -4,7 +4,7 @@ use core::ops::Range;
 
 use url::Url;
 
-use crate::ime::{TextEditError, TextEntry};
+use crate::ime::{CaretMove, TextEditError, TextEntry};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AddressError {
@@ -91,11 +91,22 @@ impl AddressBar {
         Ok(())
     }
 
+    /// Show the address of the page. In a focused field an unchanged address
+    /// keeps its selection and another one is selected as a whole, so that
+    /// typing still replaces it.
     pub(crate) fn set_committed_text(
         &mut self,
         text: impl Into<String>,
     ) -> Result<(), AddressError> {
+        let text = text.into();
+        if !self.is_being_edited() && !self.is_composing() && self.entry.text() == text {
+            self.invalid = false;
+            return Ok(());
+        }
         self.entry.set_text(text).map_err(AddressError::Text)?;
+        if self.focused {
+            self.entry.select_all();
+        }
         self.edited = false;
         self.invalid = false;
         Ok(())
@@ -115,6 +126,52 @@ impl AddressBar {
         }
         self.invalid = false;
         Ok(changed)
+    }
+
+    pub fn delete_forward(&mut self) -> Result<bool, AddressError> {
+        let changed = self.entry.delete_forward().map_err(AddressError::Text)?;
+        if changed {
+            self.edited = true;
+        }
+        self.invalid = false;
+        Ok(changed)
+    }
+
+    /// Text that Copy and Cut take: the selection or, without one, all of it.
+    pub fn clipboard_text(&self) -> String {
+        let selected = &self.entry.text()[self.entry.selection()];
+        if self.is_composing() || selected.is_empty() {
+            self.text()
+        } else {
+            selected.to_owned()
+        }
+    }
+
+    /// Remove what [`Self::clipboard_text`] returns. Like the other edits this is
+    /// refused during a composition, which would be lost with the whole address.
+    pub fn cut(&mut self) -> Result<(), AddressError> {
+        if self.is_composing() {
+            return Err(AddressError::CompositionActive);
+        }
+        if self.entry.selection().is_empty() {
+            self.set_text("")
+        } else {
+            self.delete_forward().map(|_| ())
+        }
+    }
+
+    pub fn move_caret(&mut self, movement: CaretMove, extend: bool) -> Result<(), AddressError> {
+        self.entry
+            .move_caret(movement, extend)
+            .map_err(AddressError::Text)
+    }
+
+    pub fn select_all(&mut self) -> Result<(), AddressError> {
+        if self.entry.is_composing() {
+            return Err(AddressError::CompositionActive);
+        }
+        self.entry.select_all();
+        Ok(())
     }
 
     pub fn update_composition(

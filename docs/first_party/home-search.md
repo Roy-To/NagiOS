@@ -57,7 +57,9 @@ and typed action inspection.
 ## Search surface
 
 `screen.rs` owns the Search state and maps key presses to it: typing, Backspace,
-Up/Down, Enter and Escape. When the results have more than one category, Tab
+Delete, Up/Down, Enter and Escape. Left/Right, Home and End move the caret in
+the text, which typing changes there; moving it keeps the results and the
+selected row. When the results have more than one category, Tab
 moves the focus to a strip that counts them, and Left/Right, Home and End choose
 one; the status then names it. The host tells the screen the size it draws at
 with `set_surface`; without room for the strip, no key, hint or accessibility
