@@ -1,4 +1,5 @@
-//! Changing when an event starts keeps its length, until its end is edited.
+//! Changing when an event starts keeps its length, until its end is edited, on
+//! a screen that asks for it. On any other the end stays.
 
 use nagi_calendar_core::model::{CalendarId, DurationMode, EventDraft, Schedule};
 use nagi_calendar_core::time::{Date, LocalDateTime, ResolveChoice, ZoneId};
@@ -18,7 +19,7 @@ fn at(year: u16, month: u8, day: u8, hour: u8, minute: u8) -> LocalDateTime {
     LocalDateTime::new(Date::new(year, month, day).unwrap(), hour, minute, 0, 0).unwrap()
 }
 
-fn editor(start: LocalDateTime, end: LocalDateTime) -> CalendarEditor {
+fn draft(start: LocalDateTime, end: LocalDateTime) -> EventDraft {
     let schedule = Schedule::Zoned {
         start,
         end,
@@ -27,7 +28,11 @@ fn editor(start: LocalDateTime, end: LocalDateTime) -> CalendarEditor {
         end_choice: ResolveChoice::Earlier,
         duration_mode: DurationMode::Wall,
     };
-    CalendarEditor::edit(EventDraft::new(calendar(), "Plan", schedule))
+    EventDraft::new(calendar(), "Plan", schedule)
+}
+
+fn editor(start: LocalDateTime, end: LocalDateTime) -> CalendarEditor {
+    CalendarEditor::edit(draft(start, end)).with_end_following_start()
 }
 
 /// 2026-12-08 09:00-10:00
@@ -71,13 +76,32 @@ fn the_end_keeps_its_distance_from_a_new_start() {
 
 #[test]
 fn a_new_event_and_one_over_several_days_keep_their_length() {
-    let mut new = CalendarEditor::new(calendar(), Date::new(2026, 12, 8).unwrap()).unwrap();
+    let mut new = CalendarEditor::new(calendar(), Date::new(2026, 12, 8).unwrap())
+        .unwrap()
+        .with_end_following_start();
     change(&mut new, START_TIME, 4, "1415");
     assert_eq!(end(&new), ["20261208", "1515"]);
 
     let mut trip = editor(at(2028, 2, 26, 18, 0), at(2028, 2, 28, 9, 30));
     change(&mut trip, START_DATE, 2, "28");
     assert_eq!(end(&trip), ["20280301", "0930"]);
+}
+
+#[test]
+fn the_end_stays_unless_the_screen_asks_for_it() {
+    let (start, end_time) = (at(2026, 12, 8, 9, 0), at(2026, 12, 8, 10, 0));
+    for mut event in [
+        CalendarEditor::new(calendar(), start.date()).unwrap(),
+        CalendarEditor::edit(draft(start, end_time)),
+    ] {
+        change(&mut event, 0, 0, "x");
+        change(&mut event, START_TIME, 4, "0830");
+        assert_eq!(end(&event), ["20261208", "1000"]);
+        assert!(event.submit().is_ok());
+        change(&mut event, START_DATE, 2, "20");
+        assert_eq!(end(&event), ["20261208", "1000"]);
+        assert_eq!(event.submit(), Err(EditorProblem::EndNotAfterStart));
+    }
 }
 
 #[test]

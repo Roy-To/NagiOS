@@ -127,9 +127,18 @@ fn a_later_start_takes_the_end_along_on_screen_and_saves() {
         assert!(shows("1100") && shows("1200") && !shows("1000"));
         let saved = next_frame(&[ENTER]);
         assert_hint_readable(&saved, Locale::EnUs, "calendar.detail_hint", "saved");
+        // The same for an event that is there already.
+        frame = next_frame(&[E]);
+        for key in retype(2, &[ONE, ZERO, ZERO, ZERO]) {
+            frame = next_frame(&[key]);
+        }
+        let shows = |time| find(&frame, time, ColorRole::TextPrimary).is_some();
+        assert!(shows("1000") && shows("1100") && !shows("1200"));
+        let saved = next_frame(&[ENTER]);
+        assert_hint_readable(&saved, Locale::EnUs, "calendar.detail_hint", "saved");
         next_frame(&[ESCAPE]);
     });
-    assert_eq!(owner.writes, 1);
+    assert_eq!(owner.writes, 2);
 }
 
 #[test]

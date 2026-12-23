@@ -43,8 +43,8 @@ pub struct CalendarEditor {
     fields: [String; 5],
     focused: usize,
     editable_times: bool,
-    /// From the start to the end, until the user edits the end. Until then the
-    /// end keeps this distance from an edited start.
+    /// From the start to the end, where the end follows an edited start: see
+    /// [`Self::with_end_following_start`]. `None` once the user edits the end.
     kept_length: Option<i64>,
 }
 
@@ -69,7 +69,6 @@ impl CalendarEditor {
     pub fn edit(original: EventDraft) -> Self {
         let mut fields = std::array::from_fn(|_| String::new());
         fields[0] = original.title.clone();
-        let mut kept_length = None;
         let editable_times = match &original.schedule {
             Schedule::Zoned {
                 start, end, zone, ..
@@ -78,7 +77,6 @@ impl CalendarEditor {
                 fields[2] = time_digits(*start);
                 fields[3] = date_digits(end.date());
                 fields[4] = time_digits(*end);
-                kept_length = Some(end.naive_micros() - start.naive_micros());
                 [start, end]
                     .iter()
                     .all(|time| time.naive_micros() % (60 * SECOND) == 0)
@@ -90,8 +88,18 @@ impl CalendarEditor {
             fields,
             focused: 0,
             editable_times,
-            kept_length,
+            kept_length: None,
         }
+    }
+
+    /// Lets the end move with an edited start, so that the event keeps its
+    /// length, until the user edits the end. Off unless a screen asks for it.
+    #[must_use]
+    pub fn with_end_following_start(mut self) -> Self {
+        if let Schedule::Zoned { start, end, .. } = &self.original.schedule {
+            self.kept_length = Some(end.naive_micros() - start.naive_micros());
+        }
+        self
     }
 
     pub fn fields(&self) -> &[String; 5] {
