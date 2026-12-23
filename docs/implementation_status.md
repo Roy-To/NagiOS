@@ -49,6 +49,31 @@ with warnings denied passed. Calendar Core needed no lint allowance, and the
 Calendar product Clippy result remains the prior three pre-existing lint
 classes in unchanged code. Product Linux and QEMU were not run.
 
+## Calendar fast typing — 2026-12-24
+
+Status: **PARTIAL for Calendar product display; whether this ends the lost
+characters of #1128 is not known.** While an event was edited, the product
+Calendar loop read the whole stored calendar and drew the screen for every press
+and every release. Text that is already waiting for the open editor is now
+applied in order after one check of the Session and drawn once, with at most 64
+further presses and releases to a frame. Every other input waits until that text
+was drawn and gets its own check, so Enter, Tab and the question behind Escape
+still act on what the screen shows.
+
+The Session check for typing therefore runs once for each group of waiting text
+instead of once for each input. Typing changes only the draft and never the
+store. A regression confirms that text typed after the Session is over ends
+Calendar without another frame or a write.
+
+The product-loop regression with 40 typed characters failed before the change
+with 40 frames and now stays within 20 frames and 40 reads. On the macOS arm64
+Host, 136 library, one binary and four product-entry tests passed; the existing
+ten-second idle-read measurement remains ignored.
+
+The Desktop's own keyboard reading in PID 1 is unchanged. Stored data,
+permissions, the manifest and the wire form are unchanged. Product Linux and
+QEMU were not run.
+
 ## Files unused trash listing — 2026-12-23
 
 Status: **PARTIAL for 0.2-M07; owner-scoped Files regression added.** The
