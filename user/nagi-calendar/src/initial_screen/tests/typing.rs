@@ -51,7 +51,9 @@ fn every_sign_is_typed_into_a_title_and_saved() {
             // The same in the editor of an event that is there already.
             next_frame(&[E]);
             let sign = if shift.is_some() { '_' } else { '-' };
-            assert!(shows(&next_frame(&[12]), &format!("{title}{sign}")));
+            // The start of the title is out of the field by now.
+            let end = format!("{}{sign}", &title[8..]);
+            assert!(shows(&next_frame(&[12]), &end), "{end}");
             next_frame(&[ESCAPE]);
             next_frame(&[ESCAPE]);
         });
