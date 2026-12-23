@@ -6,8 +6,8 @@ use super::{AppDescriptor, AppRegistry, RegistryError};
 use crate::actions::CapabilityId;
 use crate::localization::{Locale, LocalizationCatalog};
 use crate::search::{
-    ProviderDescriptor, ProviderError, ProviderId, SearchAction, SearchCandidate, SearchCategory,
-    SearchIdentity, SearchProvider, SearchQuery, SearchText,
+    ProviderAnswer, ProviderDescriptor, ProviderError, ProviderId, SearchAction, SearchCandidate,
+    SearchCategory, SearchIdentity, SearchProvider, SearchQuery, SearchText,
 };
 
 /// Finds apps by name or description. The registry is read for every search, so
@@ -38,16 +38,21 @@ impl SearchProvider for AppSearchProvider {
     }
 
     fn search(&self, query: &SearchQuery) -> Result<Vec<SearchCandidate>, ProviderError> {
+        self.answer(query).map(|answer| answer.candidates)
+    }
+
+    fn answer(&self, query: &SearchQuery) -> Result<ProviderAnswer, ProviderError> {
         if query.cancellation.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
-        let entries = self.registry.list().map_err(|error| match error {
+        let listing = self.registry.available().map_err(|error| match error {
             RegistryError::BackendUnavailable => ProviderError::Unavailable,
             RegistryError::DuplicateAppId(_) | RegistryError::InvalidDescriptor(_) => {
                 ProviderError::InvalidData
             }
         })?;
-        Ok(entries
+        let candidates = listing
+            .apps
             .into_iter()
             .map(|app| SearchCandidate {
                 identity: SearchIdentity::App(app.app_id),
@@ -64,7 +69,11 @@ impl SearchProvider for AppSearchProvider {
                 preview: None,
                 is_fixture: self.source_is_fixture,
             })
-            .collect())
+            .collect();
+        Ok(ProviderAnswer {
+            candidates,
+            missing_key: listing.incomplete.then_some("home.apps_incomplete"),
+        })
     }
 }
 
