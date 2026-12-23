@@ -4,7 +4,7 @@ use core::ops::Range;
 
 use url::Url;
 
-use crate::ime::{TextEditError, TextEntry};
+use crate::ime::{CaretMove, TextEditError, TextEntry};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AddressError {
@@ -91,11 +91,22 @@ impl AddressBar {
         Ok(())
     }
 
+    /// Show the address of the page. In a focused field an unchanged address
+    /// keeps its selection and another one is selected as a whole, so that
+    /// typing still replaces it.
     pub(crate) fn set_committed_text(
         &mut self,
         text: impl Into<String>,
     ) -> Result<(), AddressError> {
+        let text = text.into();
+        if !self.is_being_edited() && !self.is_composing() && self.entry.text() == text {
+            self.invalid = false;
+            return Ok(());
+        }
         self.entry.set_text(text).map_err(AddressError::Text)?;
+        if self.focused {
+            self.entry.select_all();
+        }
         self.edited = false;
         self.invalid = false;
         Ok(())
@@ -115,6 +126,52 @@ impl AddressBar {
         }
         self.invalid = false;
         Ok(changed)
+    }
+
+    pub fn delete_forward(&mut self) -> Result<bool, AddressError> {
+        let changed = self.entry.delete_forward().map_err(AddressError::Text)?;
+        if changed {
+            self.edited = true;
+        }
+        self.invalid = false;
+        Ok(changed)
+    }
+
+    /// Text that Copy and Cut take: the selection or, without one, all of it.
+    pub fn clipboard_text(&self) -> String {
+        let selected = &self.entry.text()[self.entry.selection()];
+        if self.is_composing() || selected.is_empty() {
+            self.text()
+        } else {
+            selected.to_owned()
+        }
+    }
+
+    /// Remove what [`Self::clipboard_text`] returns. Like the other edits this is
+    /// refused during a composition, which would be lost with the whole address.
+    pub fn cut(&mut self) -> Result<(), AddressError> {
+        if self.is_composing() {
+            return Err(AddressError::CompositionActive);
+        }
+        if self.entry.selection().is_empty() {
+            self.set_text("")
+        } else {
+            self.delete_forward().map(|_| ())
+        }
+    }
+
+    pub fn move_caret(&mut self, movement: CaretMove, extend: bool) -> Result<(), AddressError> {
+        self.entry
+            .move_caret(movement, extend)
+            .map_err(AddressError::Text)
+    }
+
+    pub fn select_all(&mut self) -> Result<(), AddressError> {
+        if self.entry.is_composing() {
+            return Err(AddressError::CompositionActive);
+        }
+        self.entry.select_all();
+        Ok(())
     }
 
     pub fn update_composition(
@@ -164,8 +221,29 @@ impl Default for AddressBar {
     }
 }
 
+/// Whether `input` starts with a scheme rather than a host. A `://` further on
+/// belongs to the path, query or fragment. `localhost:8080` is a host and a
+/// port, but the schemes Albert opens are known even without their slashes:
+/// `https:/example.com` must not open a host called `https`.
+fn names_scheme(input: &str) -> bool {
+    let Some((scheme, rest)) = input.split_once(':') else {
+        return false;
+    };
+    ["http", "https", "about"]
+        .iter()
+        .any(|known| scheme.eq_ignore_ascii_case(known))
+        || (rest.starts_with("//")
+            && scheme.starts_with(|first: char| first.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+}
+
 /// Normalize a typed address without accepting script or privileged schemes.
 pub fn normalize_address(input: &str) -> Result<String, AddressError> {
+    // The URL parser ignores these anywhere. Drop them first, so that both see
+    // the same scheme.
+    let input = input.replace(['\t', '\n', '\r'], "");
     let input = input.trim();
     if input.is_empty() {
         return Err(AddressError::Empty);
@@ -180,7 +258,7 @@ pub fn normalize_address(input: &str) -> Result<String, AddressError> {
     if unsupported_scheme {
         return Err(AddressError::UnsupportedScheme);
     }
-    let candidate = if input.starts_with("about:") || input.contains("://") {
+    let candidate = if names_scheme(input) {
         input.to_owned()
     } else {
         format!("https://{input}")
@@ -233,6 +311,114 @@ mod tests {
             normalize_address("https://user:secret@example.com"),
             Err(AddressError::CredentialsNotAllowed)
         );
+    }
+
+    #[test]
+    fn an_address_inside_a_typed_address_is_not_its_scheme() {
+        for (typed, expected) in [
+            (
+                "example.com/login?next=https://a.example/b",
+                "https://example.com/login?next=https://a.example/b",
+            ),
+            (
+                "example.com:8080/?u=http://a.example",
+                "https://example.com:8080/?u=http://a.example",
+            ),
+            (
+                "web.example/save/https://a.example/",
+                "https://web.example/save/https://a.example/",
+            ),
+            (
+                "example.com#see://there",
+                "https://example.com/#see://there",
+            ),
+            (
+                "[::1]:8080/?u=https://a.example",
+                "https://[::1]:8080/?u=https://a.example",
+            ),
+        ] {
+            assert_eq!(normalize_address(typed).as_deref(), Ok(expected), "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_web_scheme_with_missing_slashes_does_not_open_a_host_of_that_name() {
+        for (typed, expected) in [
+            ("https:/example.com/a", "https://example.com/a"),
+            ("http:/example.com", "http://example.com/"),
+            ("https:example.com", "https://example.com/"),
+            ("HTTPS:/Example.com", "https://example.com/"),
+            // The URL parser drops line breaks and tabs from a pasted address.
+            ("htt\nps:/example.com/\ta", "https://example.com/a"),
+        ] {
+            assert_eq!(normalize_address(typed).as_deref(), Ok(expected), "{typed}");
+        }
+        for typed in ["https:", "http:/", "https://"] {
+            assert_eq!(
+                normalize_address(typed),
+                Err(AddressError::InvalidUrl),
+                "{typed}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_blank_page_is_recognized_in_any_scheme_case() {
+        assert_eq!(
+            normalize_address("About:blank").as_deref(),
+            Ok("about:blank")
+        );
+        assert_eq!(
+            normalize_address("ABOUT:config"),
+            Err(AddressError::UnsupportedScheme)
+        );
+    }
+
+    #[test]
+    fn other_schemes_and_credentials_stay_refused_however_they_are_typed() {
+        for typed in [
+            "JavaScript:alert(1)",
+            "java\nscript:alert(1)",
+            "javascript://example.com/%0aalert(1)",
+            "file:/etc/passwd",
+            "data:text/html,https://example.com",
+            "ftp://example.com/https://a.example",
+            "view-source://example.com",
+        ] {
+            assert_eq!(
+                normalize_address(typed),
+                Err(AddressError::UnsupportedScheme),
+                "{typed}"
+            );
+        }
+        for typed in [
+            "http:/user:secret@example.com",
+            "https:user@example.com",
+            "user:secret@example.com/?u=https://a.example",
+            "example.com@a.example/https://b.example",
+        ] {
+            assert_eq!(
+                normalize_address(typed),
+                Err(AddressError::CredentialsNotAllowed),
+                "{typed}"
+            );
+        }
+    }
+
+    /// Saved tabs, history and bookmarks are accepted only if normalizing them
+    /// again changes nothing.
+    #[test]
+    fn normalized_addresses_stay_the_same_when_normalized_again() {
+        for typed in [
+            "example.com/login?next=https://a.example/b",
+            "https:/example.com/a b",
+            "example.com//https://a.example",
+            "About:blank",
+            "日本語.example/検索?u=https://例え.example/",
+        ] {
+            let once = normalize_address(typed).unwrap();
+            assert_eq!(normalize_address(&once), Ok(once.clone()), "{typed}");
+        }
     }
 
     #[test]
