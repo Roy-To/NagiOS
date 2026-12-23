@@ -3,12 +3,13 @@
 Status: **PARTIAL for 0.2-M07; Host rendering regression added.** The Files
 owner view now limits passive bottom overlays so the three-pane canvas retains
 enough height for the focused resource row. Preview rows are reduced before
-they can cover that row; the selected trash row remains visible in its own
-overlay, and the active name editor retains its input line. No input binding,
-permission, storage, public API, or saved format changed.
+they can cover that row, and a passive overlay is omitted when even its
+caption would consume the reserved height. The selected trash row remains
+visible in its own overlay, and the active name editor retains its input line.
+No input binding, permission, storage, public API, or saved format changed.
 
 The new narrow-height preview test failed with an overlay starting at `y=0`
-before the fix. Afterward the Files library passed 139 Host tests, its preview
+before the fix. Afterward the Files library passed 140 Host tests, its preview
 acceptance passed 7/7, the changed file passed rustfmt and `git diff --check`,
 and warning-denied Clippy passed after allowing two existing warnings outside
 this change. The Linux musl library type-check passed. Product Linux visual

@@ -343,6 +343,7 @@ impl OwnerView {
         height: i32,
         locale: Locale,
     ) -> i32 {
+        let active_overlay = self.keys.name_input().is_some() || self.keys.in_trash();
         let (caption, lines) = if let Some((name, invalid)) = self.keys.name_input() {
             let caption = if invalid {
                 "files.error.invalid_name"
@@ -393,8 +394,13 @@ impl OwnerView {
             ("files.owner.shortcuts", Vec::new())
         };
         let caption = crate::localization::text(locale, caption).unwrap_or_default();
-        let top =
-            (height - OVERLAY_CAPTION_HEIGHT - OVERLAY_LINE_HEIGHT * lines.len() as i32).max(0);
+        let overlay_height = OVERLAY_CAPTION_HEIGHT + OVERLAY_LINE_HEIGHT * lines.len() as i32;
+        if !active_overlay
+            && height.saturating_sub(overlay_height) < MIN_PANE_HEIGHT_WITH_FOCUSED_ROW
+        {
+            return height;
+        }
+        let top = (height - overlay_height).max(0);
         canvas.fill_rect(
             FilesCanvasRect::new(0, top, width, height - top),
             ColorRole::Canvas,
@@ -493,6 +499,20 @@ mod tests {
         );
         assert!(canvas.texts.iter().any(|line| line == "preview-0"));
         assert!(!canvas.texts.iter().any(|line| line == "preview-1"));
+    }
+
+    #[test]
+    fn passive_preview_is_not_drawn_when_it_cannot_preserve_the_focused_row() {
+        let (client, _owner) = UnixStream::pair().unwrap();
+        let mut view = OwnerView::new(client);
+        view.preview = vec!["preview-0".into(), "preview-1".into()];
+        let mut canvas = OverlayCanvas::default();
+
+        let top = view.draw_overlay(&mut canvas, 320, 80, Locale::EnUs);
+
+        assert_eq!(top, 80);
+        assert!(canvas.fills.is_empty());
+        assert!(canvas.texts.is_empty());
     }
 
     #[test]
