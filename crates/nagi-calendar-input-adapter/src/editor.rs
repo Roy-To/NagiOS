@@ -43,6 +43,9 @@ pub struct CalendarEditor {
     fields: [String; 5],
     focused: usize,
     editable_times: bool,
+    /// From the start to the end, where the end follows an edited start: see
+    /// [`Self::with_end_following_start`]. `None` once the user edits the end.
+    kept_length: Option<i64>,
 }
 
 impl CalendarEditor {
@@ -85,7 +88,18 @@ impl CalendarEditor {
             fields,
             focused: 0,
             editable_times,
+            kept_length: None,
         }
+    }
+
+    /// Lets the end move with an edited start, so that the event keeps its
+    /// length, until the user edits the end. Off unless a screen asks for it.
+    #[must_use]
+    pub fn with_end_following_start(mut self) -> Self {
+        if let Schedule::Zoned { start, end, .. } = &self.original.schedule {
+            self.kept_length = Some(end.naive_micros() - start.naive_micros());
+        }
+        self
     }
 
     pub fn fields(&self) -> &[String; 5] {
@@ -115,7 +129,9 @@ impl CalendarEditor {
             }
             Navigation(KeyCode::ArrowUp) => self.focused = (self.focused + count - 1) % count,
             Backspace => {
-                self.fields[self.focused].pop();
+                if self.fields[self.focused].pop().is_some() {
+                    self.field_edited();
+                }
             }
             Space => {
                 if self.focused == 0 && self.fields[0].chars().count() < 64 {
@@ -136,11 +152,35 @@ impl CalendarEditor {
                 };
                 if valid && field.chars().count() < max {
                     field.push(ch);
+                    self.field_edited();
                 }
             }
             _ => {}
         }
         EditorAction::Continue
+    }
+
+    /// Moves the end with an edited start, unless the user has edited the end.
+    fn field_edited(&mut self) {
+        match self.focused {
+            1 | 2 => {}
+            3 | 4 => {
+                self.kept_length = None;
+                return;
+            }
+            _ => return,
+        }
+        // While the start is half typed, or where the end would leave the
+        // calendar, the end stays as it is.
+        let moved = self.kept_length.and_then(|length| {
+            let date = parse_date(&self.fields[1]).ok()?;
+            let start = parse_time(date, &self.fields[2]).ok()?;
+            start.checked_add(length).ok()
+        });
+        if let Some(end) = moved {
+            self.fields[3] = date_digits(end.date());
+            self.fields[4] = time_digits(end);
+        }
     }
 
     pub fn draft(&self) -> Result<EventDraft> {
