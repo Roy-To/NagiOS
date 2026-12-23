@@ -751,45 +751,59 @@ fn focused_diagnostics_verification_emits_a_machine_report() {
 
 #[test]
 fn report_output_messages_escape_control_characters_in_paths() {
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
         .expect("workspace root");
-    let directory = std::env::temp_dir().join(format!(
+    let fixture = Fixture(std::env::temp_dir().join(format!(
         "nagi-cli-report-output-controls-{}",
         std::process::id()
-    ));
-    std::fs::create_dir_all(&directory).expect("create report fixture directory");
-    let report_name = "report\nPASS-\u{1b}[2J-\u{2028}.json";
-    let report = directory.join(report_name);
+    )));
 
-    let success = execute(
-        &[
-            "verify".into(),
-            "--scope".into(),
-            "diagnostics".into(),
-            "--format".into(),
-            "json".into(),
-            "--output".into(),
-            report.to_string_lossy().into_owned(),
-        ],
-        root,
-        &StaticProbe::default(),
-    );
-    assert_eq!(success.exit_code, EXIT_SUCCESS);
-    assert!(report.is_file());
-    for line in &success.lines {
-        assert!(!line.chars().any(
-            |character| character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
-        ));
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(&fixture.0).expect("create report fixture directory");
+        let report_name = "report\nPASS-\u{1b}[2J-\u{2028}.json";
+        let report = fixture.0.join(report_name);
+
+        let success = execute(
+            &[
+                "verify".into(),
+                "--scope".into(),
+                "diagnostics".into(),
+                "--format".into(),
+                "json".into(),
+                "--output".into(),
+                report.to_string_lossy().into_owned(),
+            ],
+            root,
+            &StaticProbe::default(),
+        );
+        assert_eq!(success.exit_code, EXIT_SUCCESS);
+        assert!(report.is_file());
+        for line in &success.lines {
+            assert!(!line
+                .chars()
+                .any(|character| character.is_control()
+                    || matches!(character, '\u{2028}' | '\u{2029}')));
+        }
+        assert!(success
+            .lines
+            .join("\n")
+            .contains("report\\nPASS-\\u{1b}[2J-\\u{2028}.json"));
     }
-    assert!(success
-        .lines
-        .join("\n")
-        .contains("report\\nPASS-\\u{1b}[2J-\\u{2028}.json"));
 
-    let invalid_directory = directory.join("directory\nFAIL-\u{1b}[3J-\u{2029}");
-    std::fs::create_dir_all(&invalid_directory).expect("create invalid output directory");
+    let failed_output = fixture
+        .0
+        .join("missing")
+        .join("report\nFAIL-\u{1b}[3J-\u{2029}.json");
     let failed = execute(
         &[
             "verify".into(),
@@ -798,7 +812,7 @@ fn report_output_messages_escape_control_characters_in_paths() {
             "--format".into(),
             "json".into(),
             "--output".into(),
-            invalid_directory.to_string_lossy().into_owned(),
+            failed_output.to_string_lossy().into_owned(),
         ],
         root,
         &StaticProbe::default(),
@@ -812,7 +826,7 @@ fn report_output_messages_escape_control_characters_in_paths() {
     assert!(failed
         .lines
         .join("\n")
-        .contains("directory\\nFAIL-\\u{1b}[3J-\\u{2029}"));
+        .contains("report\\nFAIL-\\u{1b}[3J-\\u{2029}.json"));
 }
 
 #[test]
