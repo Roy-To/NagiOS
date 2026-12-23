@@ -415,7 +415,7 @@ mod tests {
             }),
             continuations: vec![super::ContinuationReference {
                 object_id: nagi_model::ObjectId(99),
-                app_id: AppId::from_identifier(b"com.nagi.notes"),
+                app_id: AppId::from_identifier(b"org.nagi.notes"),
                 title: "Secret note title".to_owned(),
                 subtitle: None,
                 workspace_id: Some(WorkspaceId(99)),

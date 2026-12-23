@@ -46,7 +46,10 @@ use nagi_notes::{
     SearchProvider as NotesSearchProviderContract,
 };
 
-pub const FILES_APP_ID: AppId = AppId::from_identifier(b"com.nagi.files");
+pub const FILES_APP_ID: AppId = AppId::from_identifier(b"org.nagi.files");
+// FilesService preserves its established Activity identity. Search uses the
+// package manifest identity, while history must retain the producer's value.
+const FILES_SERVICE_APP_ID: AppId = AppId::from_identifier(b"com.nagi.files");
 pub const NOTES_METADATA_CAPABILITY: &str = "notes.metadata.read";
 pub const NOTES_SEARCH_CAPABILITY: &str = "notes.search";
 pub const NOTES_OPEN_CAPABILITY: &str = "notes.open";
@@ -401,7 +404,7 @@ impl HostHistory {
         }
         let timestamp = Timestamp::new(event.timestamp_epoch_seconds, 0)
             .map_err(|error| format!("invalid Files Activity timestamp: {error:?}"))?;
-        let context = preview_context(FILES_APP_ID, None);
+        let context = preview_context(FILES_SERVICE_APP_ID, None);
         let (action, result) = match &event.result {
             FilesActivityOutcome::Started => {
                 (files_action_kind(event.action_id), EventResult::Pending)
@@ -481,7 +484,7 @@ impl HostHistory {
             resolved.push((snapshot, resolver.resolve(snapshot.resource_id)?));
         }
         let timestamp = system_timestamp()?;
-        let context = preview_context(FILES_APP_ID, None);
+        let context = preview_context(FILES_SERVICE_APP_ID, None);
         let transaction = TransactionId(request.transaction_id.0);
         let mut state = self
             .state
@@ -744,7 +747,7 @@ impl SearchProvider for NotesSearchAdapter {
                 action: Some(SearchAction {
                     action: TypedAction::OpenObject {
                         object_id: hit.object_id,
-                        app_id: nagi_notes::APP_ID,
+                        app_id: nagi_notes::surface::PRODUCT_NOTES_APP_ID,
                     },
                     required_capability: Some(open_capability),
                     availability,
@@ -1168,7 +1171,7 @@ impl IntegratedHost {
                 Err(OpenObjectError::PermissionDenied)
             }
         };
-        if *app_id == nagi_notes::APP_ID {
+        if *app_id == nagi_notes::surface::PRODUCT_NOTES_APP_ID {
             require(NOTES_OPEN_CAPABILITY)?;
             HostUserNotesPolicy
                 .authorize(
@@ -1280,7 +1283,7 @@ impl HomeDataSource for EmptyHomeSource {
 pub fn first_party_registry() -> Result<RegistrySnapshot, nagi_home_search::RegistryError> {
     let entries = [
         app_descriptor(
-            nagi_notes::APP_ID,
+            nagi_notes::surface::PRODUCT_NOTES_APP_ID,
             "app.notes",
             "notes",
             'N',
