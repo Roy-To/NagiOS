@@ -202,7 +202,7 @@ fn margin(width: u16, height: u16) -> i32 {
 }
 
 /// Text stays inside the card's padding and nothing is drawn beside the card.
-fn assert_inside_card(canvas: &NotesProductCanvas, context: &str) {
+pub(super) fn assert_inside_card(canvas: &NotesProductCanvas, context: &str) {
     let margin = margin(canvas.width, canvas.height);
     let (width, height) = (i32::from(canvas.width), i32::from(canvas.height));
     let background = Some(role(ColorRole::Canvas));
