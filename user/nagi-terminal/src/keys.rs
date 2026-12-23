@@ -49,6 +49,12 @@ impl KeyMapper {
         Self::default()
     }
 
+    /// Forgets held Shift and Ctrl keys. Call it when input comes back after a
+    /// pause, such as a screen lock, since their releases may have been missed.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     /// Applies one key event. Releases only update Shift and Ctrl.
     pub fn handle(&mut self, code: u16, pressed: bool) -> Option<Key> {
         match code {

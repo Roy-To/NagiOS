@@ -154,3 +154,73 @@ fn screen_size_is_clamped_to_the_surface_contract() {
     let tiny = Screen::new(1, 1);
     assert!(tiny.columns() >= 1 && tiny.rows() >= 2);
 }
+
+#[test]
+fn page_up_reaches_the_start_of_a_line_taller_than_the_screen() {
+    let mut terminal = Terminal::new(Locale::EnUs);
+    let screen = Screen::new((CELL_WIDTH * 20 + 8) as u16, (CELL_HEIGHT * 4 + 8) as u16);
+    screen.fit(&mut terminal);
+    terminal.submit(&format!("echo a{}z", "b".repeat(198)));
+    let bottom = screen.layout(&terminal);
+    assert_eq!(bottom.len(), 4);
+    assert!(bottom[2].text.ends_with('z'), "{:?}", bottom[2].text);
+    let mut seen_output_start = false;
+    let mut reached_top = false;
+    for _ in 0..40 {
+        terminal.handle_key(Key::PageUp);
+        let rows = screen.layout(&terminal);
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|row| screen.width_of(&row.text) <= 20));
+        seen_output_start |= rows
+            .iter()
+            .any(|row| row.text == format!("  a{}", "b".repeat(17)));
+        if rows[0].text.starts_with("nsh> echo ab") {
+            reached_top = true;
+            break;
+        }
+    }
+    assert!(seen_output_start, "the first row of the output is shown");
+    assert!(reached_top, "Page Up reaches the typed command");
+    let top = screen.layout(&terminal);
+    terminal.handle_key(Key::PageUp);
+    assert_eq!(screen.layout(&terminal), top, "Page Up stops at the top");
+    terminal.handle_key(Key::PageDown);
+    assert_ne!(screen.layout(&terminal), top, "Page Down moves at once");
+    for _ in 0..40 {
+        terminal.handle_key(Key::PageDown);
+    }
+    assert_eq!(screen.layout(&terminal), bottom);
+}
+
+#[test]
+fn wrapped_input_rows_do_not_look_like_output() {
+    let mut terminal = Terminal::new(Locale::EnUs);
+    let screen = Screen::new((CELL_WIDTH * 20 + 8) as u16, (CELL_HEIGHT * 10 + 8) as u16);
+    screen.fit(&mut terminal);
+    terminal.submit(&format!("echo {}", "y".repeat(30)));
+    let rows = screen.layout(&terminal);
+    let input: Vec<&str> = rows
+        .iter()
+        .filter(|row| row.kind == RowKind::Input)
+        .map(|row| row.text.as_str())
+        .collect();
+    assert_eq!(input.len(), 3);
+    assert!(input[0].starts_with("nsh> echo"));
+    assert!(
+        input[1..].iter().all(|row| row.starts_with("> ")),
+        "{input:?}"
+    );
+    assert!(rows
+        .iter()
+        .filter(|row| row.kind == RowKind::Output)
+        .all(|row| row.text.starts_with("  ")));
+}
+
+#[test]
+fn key_mapper_reset_releases_held_modifiers() {
+    let mut keys = KeyMapper::new();
+    keys.handle(LEFT_SHIFT, true);
+    keys.handle(LEFT_CTRL, true);
+    keys.reset();
+    assert_eq!(press(&mut keys, 30), Some(Key::Char('a')));
+}

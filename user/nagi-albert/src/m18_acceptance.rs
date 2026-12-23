@@ -96,7 +96,9 @@ mod guest {
     use url::Url;
 
     use super::{tls_verified, Ordering, HTTPS_PAGES, SERVO_CONFIG_DIR, VERIFIED_HOST_MASK};
-    use crate::assistant_context::{page_snapshot, ContextSharingPolicy, NAGI_BAR_APP_ID};
+    use crate::assistant_context::{
+        read_current_page, ContextSharingPolicy, PageReading, PageSource, NAGI_BAR_APP_ID,
+    };
     use crate::browser_state::{BrowserState, NavigationEventResult};
     use crate::chrome_surface::{FilePickerView, PAGE_TOP};
     use crate::clipboard::{
@@ -108,8 +110,8 @@ mod guest {
         picker_title, FilePickerState, PickerEntry, PickerKey, PickerOutcome, PICKER_DIRECTORY,
     };
     use crate::input::{
-        chrome_action_at, clipboard_shortcut, evdev_character, ime_key, is_backspace_key,
-        is_control_key, is_enter_key, is_escape_key, is_shift_key, ClipboardShortcut,
+        address_key_action, chrome_action_at, clipboard_shortcut, evdev_character, ime_key,
+        is_control_key, is_shift_key, ClipboardShortcut,
     };
     use crate::nagi_storage::GuestBrowserStorage;
     use crate::permission_prompt::{
@@ -538,7 +540,7 @@ mod guest {
         }
 
         fn notify_url_changed(&self, _webview: WebView, url: Url) {
-            report_url(b"Nagi M18 browser URL changed to=", &url);
+            report_url("Nagi M18 browser URL changed to=", &url);
             self.reported_url.replace(Some(url.clone()));
             self.signal.wake();
         }
@@ -739,12 +741,9 @@ mod guest {
         url.scheme() == "https" && url.host_str() == Some(expected_host)
     }
 
-    fn report_url(prefix: &[u8], url: &Url) {
-        let url_bytes = url.as_str().as_bytes();
-        let displayed_url = &url_bytes[..url_bytes.len().min(180)];
-        let _ = libnagi::console_write(prefix);
-        let _ = libnagi::console_write(displayed_url);
-        let _ = libnagi::console_write(b"\r\n");
+    fn report_url(prefix: &str, url: &Url) {
+        let line = crate::browser_state::address_log_line(prefix, url.as_str());
+        let _ = libnagi::console_write(line.as_bytes());
     }
 
     fn servo_point(x: u32, y: u32) -> servo::WebViewPoint {
@@ -784,7 +783,7 @@ mod guest {
                 services
                     .gestures
                     .forget_scope(tab_gesture_scope(request.tab_id));
-                report_url(b"Nagi M18 browser requesting URL=", &url);
+                report_url("Nagi M18 browser requesting URL=", &url);
                 runtime.webview.load(url);
                 let _ = libnagi::console_write(
                     b"Nagi M18 browser navigation request queued for Servo\r\n",
@@ -950,7 +949,7 @@ mod guest {
                 &title,
                 libnagi::time_ticks(),
             ) {
-                report_url(b"Nagi M18 browser content navigation recorded url=", &url);
+                report_url("Nagi M18 browser content navigation recorded url=", &url);
             }
         }
     }
@@ -1059,10 +1058,8 @@ mod guest {
                     address_bar_clipboard(browser_state, services, shortcut);
                     return None;
                 }
-                if modifiers.control {
-                    return None;
-                }
-                if is_enter_key(code) {
+                let action = address_key_action(code, modifiers.control, modifiers.shift)?;
+                if action == BrowserChromeAction::SubmitAddress {
                     return dispatch_chrome_action(
                         servo,
                         context,
@@ -1071,28 +1068,10 @@ mod guest {
                         runtimes,
                         permission_locale,
                         services,
-                        BrowserChromeAction::SubmitAddress,
+                        action,
                     );
                 }
-                if is_backspace_key(code) {
-                    let _ = ui::dispatch(
-                        browser_state,
-                        BrowserChromeAction::DeleteAddressBackward,
-                        libnagi::time_ticks(),
-                    );
-                } else if is_escape_key(code) {
-                    let _ = ui::dispatch(
-                        browser_state,
-                        BrowserChromeAction::BlurAddressBar,
-                        libnagi::time_ticks(),
-                    );
-                } else if let Some(character) = evdev_character(code, modifiers.shift) {
-                    let _ = ui::dispatch(
-                        browser_state,
-                        BrowserChromeAction::InsertAddressText(character.to_string()),
-                        libnagi::time_ticks(),
-                    );
-                }
+                let _ = ui::dispatch(browser_state, action, libnagi::time_ticks());
                 None
             }
             BrowserInput::Key { code, pressed } => {
@@ -1232,13 +1211,13 @@ mod guest {
         let mut chrome = services.chrome.borrow_mut();
         match shortcut {
             ClipboardShortcut::Copy | ClipboardShortcut::Cut => {
-                let text = browser_state.address_bar().text();
+                let text = browser_state.address_bar().clipboard_text();
                 if chrome.copy(&mut runtime, &context, &text).is_ok()
                     && shortcut == ClipboardShortcut::Cut
                 {
                     let _ = ui::dispatch(
                         browser_state,
-                        BrowserChromeAction::SetAddressText(String::new()),
+                        BrowserChromeAction::CutAddressText,
                         libnagi::time_ticks(),
                     );
                 }
@@ -1575,11 +1554,7 @@ mod guest {
                     fail(b"completed page has no URL");
                 };
                 if !accepted_host(&url, expected_host) {
-                    let url_bytes = url.as_str().as_bytes();
-                    let displayed_url = &url_bytes[..url_bytes.len().min(180)];
-                    let _ = libnagi::console_write(b"Nagi M18 browser observed URL=");
-                    let _ = libnagi::console_write(displayed_url);
-                    let _ = libnagi::console_write(b"\r\n");
+                    report_url("Nagi M18 browser observed URL=", &url);
                     fail(b"HTTPS navigation ended at an unexpected host");
                 }
                 if tls_verified(index) {
@@ -1607,7 +1582,7 @@ mod guest {
                     b"Nagi M18 browser timeout tls_verified=false\r\n"
                 });
                 if let Some(url) = runtime.webview.url() {
-                    report_url(b"Nagi M18 browser timeout current_url=", &url);
+                    report_url("Nagi M18 browser timeout current_url=", &url);
                 }
                 fail(b"HTTPS page or certificate validation timed out");
             }
@@ -2176,7 +2151,7 @@ mod guest {
                             request.submit();
                             chosen = true;
                             report_url(
-                                b"Nagi M18 upload file chosen path=",
+                                "Nagi M18 upload file chosen path=",
                                 &Url::parse(&format!("file://{path}"))
                                     .expect("picker paths are absolute"),
                             );
@@ -2446,27 +2421,33 @@ mod guest {
         }
     }
 
-    /// Evaluate `script` in the page and return its string result.
-    fn evaluate_page_string(
+    /// Evaluate `script` once in the page and return the four values of its
+    /// result, with `None` for every non-string.
+    fn evaluate_page_strings(
         servo: &Servo,
         signal: &Arc<EventLoopSignal>,
         webview: &WebView,
         script: &str,
-    ) -> Option<String> {
-        let result: Rc<RefCell<Option<Option<String>>>> = Rc::new(RefCell::new(None));
+    ) -> Option<[Option<String>; 4]> {
+        let result: Rc<RefCell<Option<Option<[Option<String>; 4]>>>> = Rc::new(RefCell::new(None));
         let sink = result.clone();
         webview.evaluate_javascript(script, move |value| {
-            let text = match value {
-                Ok(servo::JSValue::String(text)) => Some(text),
+            let values = match value {
+                Ok(servo::JSValue::Array(values)) => <[servo::JSValue; 4]>::try_from(values).ok(),
                 _ => None,
             };
-            sink.replace(Some(text));
+            sink.replace(Some(values.map(|values| {
+                values.map(|value| match value {
+                    servo::JSValue::String(text) => Some(text),
+                    _ => None,
+                })
+            })));
         });
         let deadline = libnagi::time_ticks().saturating_add(SETTLE_FRAME_TICKS);
         loop {
             servo.spin_event_loop();
-            if let Some(text) = result.borrow_mut().take() {
-                return text;
+            if let Some(values) = result.borrow_mut().take() {
+                return values;
             }
             if libnagi::time_ticks() >= deadline {
                 return None;
@@ -2489,44 +2470,39 @@ mod guest {
             &mut self,
             request: nagi_ai::BrowserContextRequest,
         ) -> Result<Option<nagi_ai::BrowserPageSnapshot>, nagi_ai::BrowserContextApiError> {
-            self.policy.check(request.caller())?;
-            let webview = &self.runtime.webview;
-            let Some(url) = webview.url() else {
-                return Ok(None);
+            let mut page = LivePage {
+                servo: self.servo,
+                signal: self.signal,
+                runtime: self.runtime,
             };
-            let selected = if request.includes_selected_text() {
-                evaluate_page_string(
-                    self.servo,
-                    self.signal,
-                    webview,
-                    "String(window.getSelection ? window.getSelection() : '')",
-                )
-            } else {
-                None
-            };
-            let visible = if request.includes_visible_text() {
-                let text = evaluate_page_string(
-                    self.servo,
-                    self.signal,
-                    webview,
-                    "document.body ? document.body.innerText : ''",
-                );
-                if text.is_none() {
-                    return Err(nagi_ai::BrowserContextApiError::Unavailable);
-                }
-                text
-            } else {
-                None
-            };
-            Ok(Some(page_snapshot(
-                self.runtime.id.0,
-                Some(url.to_string()),
-                webview.page_title(),
-                selected,
-                visible,
-                request.includes_selected_text(),
-                request.includes_visible_text(),
-            )))
+            read_current_page(&self.policy, request, &mut page)
+        }
+    }
+
+    /// The active WebView as the page the public API reads.
+    struct LivePage<'a> {
+        servo: &'a Servo,
+        signal: &'a Arc<EventLoopSignal>,
+        runtime: &'a TabRuntime,
+    }
+
+    impl PageSource for LivePage<'_> {
+        fn tab_id(&self) -> u64 {
+            self.runtime.id.0
+        }
+
+        fn url(&mut self) -> Option<String> {
+            self.runtime.webview.url().map(|url| url.to_string())
+        }
+
+        fn read(&mut self, include_selected: bool, include_visible: bool) -> Option<PageReading> {
+            evaluate_page_strings(
+                self.servo,
+                self.signal,
+                &self.runtime.webview,
+                &PageReading::script(include_selected, include_visible),
+            )
+            .map(PageReading::from_script_result)
         }
     }
 

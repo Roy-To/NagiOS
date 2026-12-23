@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signer, SigningKey};
 use nagi_package::{
@@ -40,6 +40,19 @@ fn usage(message: &str) -> ! {
     std::process::exit(2)
 }
 
+fn display_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .map(|character| {
+            if character.is_control() || matches!(character, '\u{2028}' | '\u{2029}') {
+                character.escape_default().to_string()
+            } else {
+                character.to_string()
+            }
+        })
+        .collect()
+}
+
 fn manifest_command(args: &mut impl Iterator<Item = String>) {
     if args.next().as_deref() != Some("validate") {
         usage("manifest requires the `validate` subcommand");
@@ -55,7 +68,7 @@ fn manifest_command(args: &mut impl Iterator<Item = String>) {
         .unwrap_or_else(|error| usage(&format!("invalid manifest: {error}")));
     println!(
         "PASS nagi-pkg manifest validate: {} AppId={} sdk={}.{}",
-        path.display(),
+        display_path(&path),
         manifest.app_id.0,
         manifest.sdk_contract_version.major,
         manifest.sdk_contract_version.minor
@@ -127,7 +140,7 @@ fn build_signed(args: &mut impl Iterator<Item = String>) {
     fs::write(&output, &package[..length]).unwrap_or_else(|error| panic!("write package: {error}"));
     println!(
         "PASS nagi-pkg build signed: {} AppId={} grants={}",
-        output.display(),
+        display_path(&output),
         parsed.manifest().app_id().0,
         parsed.manifest().grants().count()
     );
@@ -180,7 +193,7 @@ fn build_hello(args: &mut impl Iterator<Item = String>, signed: bool) {
     println!(
         "PASS nagi-pkg build{}: {} AppId={}",
         if signed { " signed" } else { "" },
-        output.display(),
+        display_path(&output),
         parsed.manifest().app_id().0
     );
 }
