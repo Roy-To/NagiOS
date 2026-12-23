@@ -12,6 +12,28 @@ six receipt integration tests. Changed-file rustfmt and `git diff --check`
 passed, all-target warning-denied Clippy passed, and the Linux x86-64 musl
 all-target type-check passed. Product Linux execution and QEMU were not run.
 
+The regression fixture removes its temporary directory on drop. Because Windows
+does not permit control characters in file names, the successful-write fixture
+runs on Unix; the write-failure notice remains exercised on every host through
+a missing parent directory.
+
+## Files low-height overlay focus — 2026-12-23
+
+Status: **PARTIAL for 0.2-M07; Host rendering regression added.** The Files
+owner view now limits passive bottom overlays so the three-pane canvas retains
+enough height for the focused resource row. Preview rows are reduced before
+they can cover that row, and a passive overlay is omitted when even its
+caption would consume the reserved height. The selected trash row remains
+visible in its own overlay, and the active name editor retains its input line.
+No input binding, permission, storage, public API, or saved format changed.
+
+The new narrow-height preview test failed with an overlay starting at `y=0`
+before the fix. Afterward the Files library passed 140 Host tests, its preview
+acceptance passed 7/7, the changed file passed rustfmt and `git diff --check`,
+and warning-denied Clippy passed after allowing two existing warnings outside
+this change. The Linux musl library type-check passed. Product Linux visual
+acceptance and QEMU were not run.
+
 ## Albert compatibility operation fixture — 2026-12-23
 
 Status: **PARTIAL for 0.2-M27.01; engine-neutral operation data added.** The
@@ -74,6 +96,46 @@ pinned arm64 `nightly-2025-08-01` toolchain passed 98 Notes library tests,
 30 Notes acceptance tests, the Notes session-gate test, and all 28 first-party
 integration tests. Formatting and `git diff --check` also passed. The Files
 package and other workstreams were not changed.
+
+## M16 measured-memory admission Host contract — 2026-12-23
+
+Status: **PARTIAL for 0.2-M16; Host admission contract added.** The shared
+`nagi_model::memory_admission` contract records a fresh OS memory measurement
+only as available or unavailable, accounts for Resource Manager pending
+reservations and an injected foreground reserve, and releases a reservation when
+allocation commits or is cancelled. `LazyModelService` now has an additive
+measured-budget path that admits equality, refuses one byte less before
+artifact I/O, preserves the existing `ResourceBudget` and `ResourceLimit`
+meanings for other resources,
+and distinguishes measured insufficiency from an unavailable measurement. An
+unknown measurement refuses admission without unloading a resident model. Once
+a model is resident, positive remaining memory permits reuse without comparing
+it with a second load minimum; a fresh measurement of zero unloads the model as
+pressure, while an unloaded model still requires its full minimum before load.
+
+Six new Resource Manager accounting tests and five new Model Manager service
+regressions were added before the implementation. The accounting tests check
+the exact boundary, pending reservations, cancellation, commit followed by a
+fresh measurement containing the resident model, no second foreground-use
+deduction, unknown measurement, pressure, and recovery. The service tests check
+before-I/O refusal, reuse after the resident allocation reduces the next
+measurement below another load minimum, resident-model preservation on unknown
+measurement, zero-memory pressure unload and recovery, and precedence of known
+non-memory shortage. The first test pass failed because the new contract did not
+exist;
+the Model Manager regression run then failed on the missing measured-budget API.
+
+The locked nightly `aarch64-apple-darwin` Host run passed 6 admission-account
+tests, 196 `nagi-model-manager` library tests, 3 manifest-schema tests, and 1
+store API test with all features. All-targets/all-features Clippy with warnings
+denied, formatting, and `git diff --check` passed. Compilation-only checks for
+`aarch64-unknown-none` and `x86_64-unknown-linux-gnu` passed.
+
+This Host contract supplies no product memory backend, foreground-reserve
+value, UI connection, or running-service connection. No Linux Host execution,
+Linux product acceptance, QEMU run, real model load, or inference occurred.
+The 0.2-M16 milestone remains `PARTIAL` pending the required measured QEMU
+policy and product integration.
 
 ## Settings product localization and navigation — 2026-12-23
 

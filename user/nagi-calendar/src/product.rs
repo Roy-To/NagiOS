@@ -596,10 +596,10 @@ impl CalendarProductRuntime {
                                 editor_error = None;
                             }
                             EditorAction::Cancel => editor_error = None,
-                            EditorAction::Submit => match current_editor.editor().draft() {
-                                Err(_) => {
+                            EditorAction::Submit => match current_editor.editor_mut().submit() {
+                                Err(problem) => {
                                     editor = Some(current_editor);
-                                    editor_error = Some(EditorError::InvalidInput);
+                                    editor_error = Some(problem.into());
                                 }
                                 Ok(draft) => match current_editor.save(store, draft) {
                                     Ok(saved) => {
@@ -821,6 +821,8 @@ fn calendar_login_character(_code: u16) -> Option<CalendarKey> {
 #[cfg(all(test, not(target_os = "linux")))]
 fn calendar_login_character(code: u16) -> Option<CalendarKey> {
     calendar_alphanumeric_character_from_byte(match code {
+        2 => Some(b'1'),
+        11 => Some(b'0'),
         18 => Some(b'e'),
         30 => Some(b'a'),
         49 => Some(b'n'),
