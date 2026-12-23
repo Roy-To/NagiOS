@@ -52,6 +52,8 @@ const CARD_PADDING: i32 = 16;
 const FOCUS_FRAME: i32 = 5;
 /// The widest glyph and an ellipsis. Narrower text areas stay empty.
 const MIN_TEXT_WIDTH: i32 = 20;
+/// The lines of an edited body to make room for: the caret's and those around it.
+const EDITED_BODY_LINES: usize = 3;
 const ELLIPSIS: &str = "\u{2026}";
 
 /// Runs the product-only Notes surface over the C3-inherited Desktop channel.
@@ -1020,6 +1022,17 @@ const DROP_ORDER: [Part; 10] = [
     Part::Error,
 ];
 
+/// What makes room for the lines of a body being edited, first to last. The
+/// other parts name the note and the keys, or say what went wrong. The focus
+/// frame and the key hints show without the notice what is being edited.
+const BODY_EDIT_DROP_ORDER: [Part; 5] = [
+    Part::CancelHint,
+    Part::Detail,
+    Part::Position,
+    Part::Heading,
+    Part::Notice,
+];
+
 /// Hints beyond those for selecting, closing and editing. On a low surface
 /// they give way first.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1495,6 +1508,16 @@ impl NotesProductCanvas {
         let mut layout = Layout::new(&content, &parts, margin, height);
         while !layout.fits && content.drop_next(&mut parts) {
             layout = Layout::new(&content, &parts, margin, height);
+        }
+        if content.focused == Some(Part::Body) {
+            // The room does not depend on the text, so typing moves nothing.
+            for part in BODY_EDIT_DROP_ORDER {
+                if layout.body_lines >= EDITED_BODY_LINES {
+                    break;
+                }
+                parts.retain(|shown| *shown != part);
+                layout = Layout::new(&content, &parts, margin, height);
+            }
         }
         if content.offers_restore && !content.names_note(&parts) {
             // `can_restore` refuses it.
@@ -2016,6 +2039,8 @@ mod generated_font;
 mod caret_tests;
 #[cfg(test)]
 mod delete_tests;
+#[cfg(test)]
+mod edit_rows_tests;
 #[cfg(test)]
 mod layout_tests;
 #[cfg(test)]
