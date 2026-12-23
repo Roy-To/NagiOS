@@ -32,10 +32,13 @@ pub const KEYS: &[&str] = &[
     "terminal.workspace.failed",
     "terminal.workspace.copy_incomplete",
     "terminal.workspace.same_path",
+    "terminal.workspace.not_a_file",
+    "terminal.workspace.same_file",
     "terminal.workspace.wrong_operands",
     "terminal.workspace.cat_truncated",
     "terminal.workspace.ls_truncated",
     "terminal.confirm.delete",
+    "terminal.confirm.delete_many",
     "terminal.confirm.replace",
     "terminal.confirm.cancelled",
 ];

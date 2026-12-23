@@ -7,7 +7,7 @@ use nagi_desktop_surface_contract::{
 use nagi_localization::Locale;
 use nagi_sdk::AppId;
 use nagi_terminal::app::{InputEvent, RunEnd};
-use nagi_terminal::product::{run_surface, InputTranslator, APP_IDENTIFIER};
+use nagi_terminal::product::{exit_code, run_surface, InputTranslator, APP_IDENTIFIER};
 use std::os::unix::net::UnixStream;
 
 const ENTER: u16 = 28;
@@ -110,7 +110,7 @@ fn product_draws_on_the_assigned_surface_and_ends_on_exit() {
 }
 
 #[test]
-fn product_stops_without_success_when_the_desktop_closes_the_surface() {
+fn product_stops_with_code_zero_when_the_desktop_closes_the_surface() {
     let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
     let ready = SurfaceReady {
         surface_id: 6,
@@ -130,8 +130,15 @@ fn product_stops_without_success_when_the_desktop_closes_the_surface() {
     while server.receive_frame().unwrap() != Some(true) {}
     drop(server);
     let end = app.join().unwrap().unwrap();
-    assert!(
-        matches!(end, RunEnd::InputClosed | RunEnd::InputFailed),
-        "{end:?}"
-    );
+    assert_eq!(end, RunEnd::InputClosed);
+    assert_eq!(exit_code(end), 0);
+}
+
+#[test]
+fn exit_codes_follow_how_the_loop_ended() {
+    assert_eq!(exit_code(RunEnd::Exited { code: 0 }), 0);
+    assert_eq!(exit_code(RunEnd::Exited { code: 3 }), 3);
+    assert_eq!(exit_code(RunEnd::InputClosed), 0);
+    assert_eq!(exit_code(RunEnd::InputFailed), 1);
+    assert_eq!(exit_code(RunEnd::FrameFailed), 1);
 }

@@ -49,6 +49,17 @@ impl InputTranslator {
     }
 }
 
+/// The process exit code for how the loop ended: the code `exit` gave, 0 when
+/// the Desktop closed the surface (it ends the app, for example on logout),
+/// and 1 for a failed frame or input.
+pub fn exit_code(end: RunEnd) -> i32 {
+    match end {
+        RunEnd::Exited { code } => code,
+        RunEnd::InputClosed => 0,
+        RunEnd::InputFailed | RunEnd::FrameFailed => 1,
+    }
+}
+
 /// Runs Terminal on `stream`, the Desktop surface stream from PID 1, until
 /// the user exits or the surface stops. The frame uses the whole assigned
 /// size, up to the contract's 1024×768.
