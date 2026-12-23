@@ -210,7 +210,7 @@ fn an_emptied_paragraph_below_the_first_is_removed() {
 fn the_first_paragraph_is_never_removed() {
     // The stored form cannot keep it empty here, so the note stays as it is.
     for note in [paragraphs(&["a", "b"]), heading_and_paragraph()] {
-        through_owner(Locale::EnUs, &[note.clone()], |view, store| {
+        through_owner(Locale::EnUs, std::slice::from_ref(&note), |view, store| {
             press_all(view, &[INPUT_KEY_TAB, BACKSPACE]);
             press(view, INPUT_KEY_ENTER);
             let saved = stored(store);
