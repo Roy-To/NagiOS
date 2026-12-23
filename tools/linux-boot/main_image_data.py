@@ -101,22 +101,25 @@ def read_data(image: Path) -> DataView:
 
 
 def repairs(report: str) -> list[str]:
-    """What e2fsck fixed beyond replaying the journal and recounting free space.
+    """What e2fsck fixed beyond replaying the journal and tidying up.
 
     After a guest is switched off, e2fsck -f always replays the journal and
-    corrects the free block and inode counts in the superblock; those are not
-    damage. Anything else it answered "yes" to is.
+    corrects the free block and inode counts in the superblock, and it may
+    offer to shorten extent trees ("Optimize?"); none of that is damage.
+    Anything else it answered "yes" to is. A problem's text can run over
+    several lines before its question.
     """
-    found, problem = [], ""
+    found, problem = [], []
     for line in (line.strip() for line in report.splitlines()):
-        if not line:
+        if not line or line.startswith("Pass "):
+            problem = []
             continue
+        problem.append(line)
         if "? yes" in line:
-            # The question sits on the problem's line or on the line after it.
-            text = line if line.split("?")[0].count(" ") > 1 else f"{problem} {line}"
-            if "count wrong" not in text:
+            text = " ".join(problem)
+            problem = []
+            if "count wrong" not in text and "Optimize?" not in text:
                 found.append(text)
-        problem = line
     return found
 
 
