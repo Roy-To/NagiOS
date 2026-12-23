@@ -1,13 +1,8 @@
 //! A `|` inside a table cell is text: it survives saving and Markdown export.
 
-use std::os::unix::net::UnixStream;
-use std::sync::Arc;
-use std::thread;
-
-use nagi_notes::owner_channel::{dispatch, read_request, write_reply, OwnerChannelNoteStore};
 use nagi_notes::{
-    export_markdown, import_markdown, Block, BlockKind, HostObjectIdSource, InMemoryNoteStore,
-    NoteDocument, NoteStore, ObjectId, Timestamp,
+    export_markdown, import_markdown, Block, BlockKind, HostObjectIdSource, NoteDocument, ObjectId,
+    Timestamp,
 };
 
 fn table(rows: &[&[&str]]) -> BlockKind {
@@ -47,8 +42,16 @@ const TRICKY: [&str; 14] = [
     "\\|\\|",
 ];
 
+/// The storage owner is reached over a Unix socket.
+#[cfg(unix)]
 #[test]
 fn tables_with_bars_in_their_cells_are_saved_as_they_are() {
+    use nagi_notes::owner_channel::{dispatch, read_request, write_reply, OwnerChannelNoteStore};
+    use nagi_notes::{InMemoryNoteStore, NoteStore};
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::thread;
+
     let store = Arc::new(InMemoryNoteStore::new());
     let (client, mut peer) = UnixStream::pair().unwrap();
     let owned = store.clone();
