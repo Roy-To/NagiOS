@@ -11,5 +11,8 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
+[dependencies]
+nagi-localization = { path = "../nagi-localization" }
+
 [lints.rust]
 unsafe_code = "forbid"

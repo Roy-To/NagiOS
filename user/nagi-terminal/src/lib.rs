@@ -7,5 +7,6 @@
 
 pub mod commands;
 pub mod input;
+pub mod messages;
 pub mod parse;
 pub mod scrollback;
