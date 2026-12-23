@@ -183,3 +183,20 @@ fn up_and_down_follow_the_lines_between_words() {
     let expected = format!("{}s{}", &WORDS[..at], &WORDS[at..]);
     assert_eq!(draft(&view), expected);
 }
+
+#[test]
+fn a_word_moved_down_still_fits_its_line() {
+    // A wrapped word is not measured again: nothing before it may be narrower
+    // than the letter that did not fit.
+    for before in [" ", "i ", "あ", "。", "é"] {
+        for word in ["mmmmmmmmmmmmmmmm", "iiiiiiiiiiiimmmm", "WiWiWiWiWiWiWiWi"] {
+            let text = format!("{before}{word}");
+            for width in super::MIN_TEXT_WIDTH..200 {
+                for line in super::wrap_lines(&text, width) {
+                    let drawn = super::text_advance(text[line.clone()].trim_end_matches(' '));
+                    assert!(drawn <= width, "{:?} is {drawn} in {width}", &text[line]);
+                }
+            }
+        }
+    }
+}
