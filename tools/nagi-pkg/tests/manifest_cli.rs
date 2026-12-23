@@ -22,6 +22,35 @@ fn validates_hello_sample_from_another_working_directory() {
     assert!(report.trim_end().ends_with(" sdk=1.0"));
 }
 
+#[cfg(unix)]
+#[test]
+fn manifest_validation_report_escapes_controls_in_the_input_path() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/hello-nagi/manifest-v1.json");
+    let manifest = std::fs::read(&fixture).expect("read hello manifest");
+    let directory = std::env::temp_dir().join(format!(
+        "nagi-pkg-manifest-cli-controls-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&directory).expect("create controls fixture directory");
+    let manifest_path = directory.join("manifest\nPASS-\u{1b}[2J-\u{2028}.json");
+    std::fs::write(&manifest_path, manifest).expect("write controls fixture");
+
+    let (ok, stdout, stderr) = run_validate(&manifest_path);
+
+    assert!(ok, "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    let line = stdout
+        .strip_suffix('\n')
+        .expect("validation report ends with one line break");
+    assert!(!line.contains('\n'));
+    assert!(!line.contains('\r'));
+    assert!(!line
+        .chars()
+        .any(|character| character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')));
+    assert!(line.contains("manifest\\nPASS-\\u{1b}[2J-\\u{2028}.json"));
+}
+
 fn run_validate(manifest: &Path) -> (bool, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_nagi-pkg"))
         .current_dir(std::env::temp_dir())
