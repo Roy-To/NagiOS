@@ -1,3 +1,22 @@
+## Diagnostics report output paths — 2026-12-23
+
+Status: **PARTIAL for 0.2-M04; command notices use the existing safe renderer.**
+`diagnostics`, `verify`, and `smoke` now escape terminal controls and Unicode
+line/paragraph separators when reporting the path passed to `--output`. Both
+successful-write and write-failure notices use the same representation. Report
+bytes, command outcomes, permissions, and public contracts are unchanged.
+
+The control-character process-boundary regression failed before the change.
+The final Host run passed 137 CLI library tests, 34 CLI integration tests, and
+six receipt integration tests. Changed-file rustfmt and `git diff --check`
+passed, all-target warning-denied Clippy passed, and the Linux x86-64 musl
+all-target type-check passed. Product Linux execution and QEMU were not run.
+
+The regression fixture removes its temporary directory on drop. Because Windows
+does not permit control characters in file names, the successful-write fixture
+runs on Unix; the write-failure notice remains exercised on every host through
+a missing parent directory.
+
 ## Package CLI output paths — 2026-12-23
 
 Status: **PARTIAL for 0.2-M12; public CLI output hardened.** `nagi-pkg` now
@@ -13,6 +32,52 @@ manifest CLI tests, six manifest diagnostic tests, and two README-flow tests.
 Changed-file rustfmt and `git diff --check` passed, all-target warning-denied
 Clippy passed, and the Linux x86-64 musl all-target type-check passed. Product
 Linux execution and QEMU were not run.
+
+## Notes Search cross-field matches and disappearing notes — 2026-12-23
+
+Status: **PARTIAL for M19; Host regression coverage expanded.** The Notes
+Search provider now checks all query terms across a note's title, tags and
+blocks. A match that no single field contains becomes one note-level
+`SearchHit` with no block id, while title, tag and single-block matches keep
+their existing representation. The first-party Host adapter supplies each
+matching block's search text for block hits and combined title, tags and body
+only for note-level hits. It keeps the bounded provider snippet as the preview,
+so terms in different fields or blocks survive shared relevance without
+duplicating the whole note for every block hit.
+
+After the initial list, a note that disappears or is already deleted is left
+out of both `records` and `search`. A search also rechecks the document returned
+by `get_note`, so a note deleted after authorization cannot survive as a stale
+candidate. A temporarily busy note is skipped by a search request so the other
+Notes candidates remain available, while `records` still reports the busy
+error so an index rebuild cannot mistake a partial snapshot for a complete one.
+Search APIs, permission checks, manifests, wire forms, and saved formats are
+unchanged.
+
+Three regressions failed before implementation: a query split between the title
+and a block returned no hit, a note that disappeared while building records
+failed the whole result, and the shared first-party search path dropped a
+cross-field match. Added regressions also cover deletion after listing and a
+busy note during provider enumeration. Afterward, the locked macOS arm64 Host
+suite with the repository-pinned nightly passed 118 Notes library, 35 Notes
+acceptance and 1 Notes session-gate tests, plus all 29 first-party integration
+tests. Notes and integration formatting and `git diff --check` passed.
+Integration all-targets Clippy with warnings denied passed. Notes all-targets
+Clippy passed after allowing only three pre-existing warnings in unchanged
+files. The Linux musl `linux-product` Notes check passed as compilation only.
+
+Review follow-up added three regressions that each failed before correction: a
+delete completing after authorization left a candidate from the re-read note,
+block hits used the whole note for every candidate and changed the selected
+preview, and a punctuation-only query term split across fields was dropped by
+shared ranking. The Host adapter now rejects the deleted document, gives a
+block hit only that block's search text, and builds the cross-field text only
+for note-level hits. Afterward, all 32 first-party integration tests,
+all-targets Clippy with warnings denied, formatting, and `git diff --check`
+passed. This follow-up did not change Notes package code.
+
+Product Linux acceptance, QEMU, and target execution were not run. M19 remains
+`PARTIAL`.
 
 ## Files low-height overlay focus — 2026-12-23
 

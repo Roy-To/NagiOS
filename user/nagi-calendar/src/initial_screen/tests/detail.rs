@@ -199,7 +199,8 @@ fn low_surfaces_leave_out_lines_instead_of_covering_the_keys() {
     }
 }
 
-/// The delete question does not scroll, so it keeps a line of every field.
+/// The delete question does not scroll, so it keeps a line of every field where
+/// the time is whole beside them.
 #[test]
 fn a_pending_delete_marks_text_that_does_not_fit_and_keeps_the_other_fields() {
     let title = words("Title", 60);
@@ -252,8 +253,19 @@ fn a_pending_delete_never_shows_a_field_name_without_its_text() {
                     }
                 }
             }
-            let frame = draw((128, 120), locale, &event, true);
-            assert!(find(&frame, "Note10", role).is_some(), "{locale:?} {title}");
+            // Where the English name would take a line of its own, the text goes
+            // without. The Japanese one is short enough to stay.
+            let label = format!("{}:", text(locale, "calendar.field.description"));
+            let named: Vec<bool> = (40..=200)
+                .step_by(8)
+                .map(|height| draw((128, height), locale, &event, true))
+                .filter(|frame| find(frame, "Note10", role).is_some())
+                .map(|frame| find(&frame, &label, role).is_some())
+                .collect();
+            assert!(!named.is_empty(), "{locale:?} {title}");
+            if locale == Locale::EnUs {
+                assert!(named.contains(&false), "{title}");
+            }
         }
     }
 }

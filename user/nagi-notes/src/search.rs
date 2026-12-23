@@ -90,47 +90,42 @@ impl NotesSearchProvider {
     }
 
     fn load_note(&self, id: ObjectId) -> Result<Option<crate::domain::NoteDocument>, SearchError> {
-        if let Some(app) = &self.app {
+        let note = if let Some(app) = &self.app {
             match app.get_note(id) {
-                Ok(note) => Ok(Some(note)),
-                Err(AppError::NotFound(_)) => Ok(None),
-                Err(error) => Err(SearchError::App(error)),
+                Ok(note) => Some(note),
+                Err(AppError::NotFound(_) | AppError::Deleted(_)) => None,
+                Err(error) => return Err(SearchError::App(error)),
             }
         } else {
             self.store
                 .as_ref()
                 .expect("store-backed provider has a store")
                 .load(id)
-                .map_err(SearchError::Store)
-        }
+                .map_err(SearchError::Store)?
+        };
+        Ok(note.filter(|note| !note.deleted))
     }
 }
 
 impl SearchProvider for NotesSearchProvider {
     fn records(&self) -> Result<Vec<SearchRecord>, SearchError> {
-        self.list_notes()?
-            .into_iter()
-            .map(|summary: NoteSummary| {
-                self.load_note(summary.id)?
-                    .map(|note| {
-                        let text = note.search_text();
-                        SearchRecord {
-                            object_id: note.id,
-                            title: note.title,
-                            text,
-                            modified_at: note.updated_at,
-                            workspace_id: note.workspace_id,
-                            workspace_ids: note.workspace_ids,
-                            tags: note.tags,
-                        }
-                    })
-                    .ok_or({
-                        SearchError::Store(StoreError::InvalidDocument(
-                            "listed note disappeared while building search record",
-                        ))
-                    })
-            })
-            .collect()
+        let mut records = Vec::new();
+        for summary in self.list_notes()? {
+            let Some(note) = self.load_note(summary.id)? else {
+                continue;
+            };
+            let text = note.search_text();
+            records.push(SearchRecord {
+                object_id: note.id,
+                title: note.title,
+                text,
+                modified_at: note.updated_at,
+                workspace_id: note.workspace_id,
+                workspace_ids: note.workspace_ids,
+                tags: note.tags,
+            });
+        }
+        Ok(records)
     }
 
     fn search(&self, query: &str) -> Result<Vec<SearchHit>, SearchError> {
@@ -143,17 +138,25 @@ impl SearchProvider for NotesSearchProvider {
         }
         let mut hits = Vec::new();
         for summary in self.list_notes()? {
-            let note = self.load_note(summary.id)?.ok_or({
-                SearchError::Store(StoreError::InvalidDocument(
-                    "listed note disappeared while searching",
-                ))
-            })?;
+            let note = match self.load_note(summary.id) {
+                Ok(Some(note)) => note,
+                Ok(None) | Err(SearchError::App(AppError::DocumentBusy(_))) => continue,
+                Err(error) => return Err(error),
+            };
             let title_matches = contains_terms(&note.title, &terms);
             let matching_tags = note
                 .tags
                 .iter()
                 .filter(|tag| contains_terms(tag, &terms))
                 .cloned()
+                .collect::<Vec<_>>();
+            let matching_blocks = note
+                .blocks
+                .iter()
+                .filter_map(|block| {
+                    let text = block.search_text();
+                    contains_terms(&text, &terms).then_some((block.id, text))
+                })
                 .collect::<Vec<_>>();
             if title_matches || !matching_tags.is_empty() {
                 hits.push(SearchHit {
@@ -171,12 +174,26 @@ impl SearchProvider for NotesSearchProvider {
                     tags: note.tags.clone(),
                 });
             }
-            for block in &note.blocks {
-                let text = block.search_text();
+            for (block_id, text) in &matching_blocks {
+                hits.push(SearchHit {
+                    object_id: note.id,
+                    block_id: Some(*block_id),
+                    title: note.title.clone(),
+                    snippet: bounded_snippet(text, &terms, 160),
+                    modified_at: note.updated_at,
+                    workspace_id: note.workspace_id,
+                    workspace_ids: note.workspace_ids.clone(),
+                    tags: note.tags.clone(),
+                });
+            }
+            let direct_match =
+                title_matches || !matching_tags.is_empty() || !matching_blocks.is_empty();
+            if !direct_match {
+                let text = note_search_text(&note);
                 if contains_terms(&text, &terms) {
                     hits.push(SearchHit {
                         object_id: note.id,
-                        block_id: Some(block.id),
+                        block_id: None,
                         title: note.title.clone(),
                         snippet: bounded_snippet(&text, &terms, 160),
                         modified_at: note.updated_at,
@@ -205,6 +222,19 @@ impl SearchProvider for NotesSearchProvider {
 fn contains_terms(text: &str, terms: &[String]) -> bool {
     let text = normalize_search_text(text);
     terms.iter().all(|term| text.contains(term))
+}
+
+/// Search evidence spread across a note's title, tags and blocks. The public
+/// hit keeps its existing note title and stable object identity; a distributed
+/// match has no single block id.
+fn note_search_text(note: &crate::domain::NoteDocument) -> String {
+    let body = note.search_text();
+    let tags = note.tags.join(" ");
+    [note.title.as_str(), tags.as_str(), body.as_str()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Match the shared Search query canonical form without retaining normalized

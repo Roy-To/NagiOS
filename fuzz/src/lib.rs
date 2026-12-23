@@ -3,6 +3,8 @@
 
 pub mod app_manifest;
 pub mod nipc_receive;
+pub mod notes_markdown;
+pub mod search_terms;
 
 #[cfg(test)]
 mod mutate;

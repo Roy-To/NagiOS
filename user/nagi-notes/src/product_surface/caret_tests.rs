@@ -29,14 +29,14 @@ fn titled(title: &str, body: &str) -> NoteDocument {
     note
 }
 
-fn draft(view: &NotesProductView) -> &str {
+pub(super) fn draft(view: &NotesProductView) -> &str {
     view.title_draft
         .as_deref()
         .or(view.body_draft.as_ref().map(|(_, text)| text.as_str()))
         .expect("a field is being edited")
 }
 
-fn press_all(view: &mut NotesProductView, codes: &[u16]) {
+pub(super) fn press_all(view: &mut NotesProductView, codes: &[u16]) {
     for &code in codes {
         press(view, code);
     }
@@ -44,7 +44,7 @@ fn press_all(view: &mut NotesProductView, codes: &[u16]) {
 
 /// Where the caret is drawn: the only line of its height and width in the
 /// focus colour. The position is that of the text beside it.
-fn caret(canvas: &NotesProductCanvas) -> (i32, i32) {
+pub(super) fn caret(canvas: &NotesProductCanvas) -> (i32, i32) {
     let focus = rgba(color(LIGHT_THEME, ColorRole::Focus));
     let (width, height) = (i32::from(canvas.width), i32::from(canvas.height));
     let is_focus = |x: i32, y: i32| {

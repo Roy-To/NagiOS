@@ -669,10 +669,19 @@ pub(super) fn event_detail(
             bottom = low - 2;
         }
     }
-    let count = blocks.len() as i32;
     let line_room = |top: i32, gap: i32, count: i32| {
         (bottom - top + 2 - gap * (count - 1)).div_euclid(line_pitch)
     };
+    // A delete should show when the event is. Where the time is not whole below
+    // one line of the title, the description goes first, then the place.
+    while about_delete && blocks.len() > 2 {
+        let count = blocks.len() as i32;
+        if line_room(8, DETAIL_TIGHT_GAP, count) >= count - 1 + blocks[1].len() as i32 {
+            break;
+        }
+        blocks.pop();
+    }
+    let count = blocks.len() as i32;
     let line_count = |blocks: &[Vec<String>]| blocks.iter().map(Vec::len).sum::<usize>() as i32;
     // Neither scrolls. Where it cannot show everything, a
     // field name that takes a line of its own gives way to the field's text.
@@ -688,10 +697,15 @@ pub(super) fn event_detail(
     let wanted = line_count(&blocks);
     // The heading also gives way where the event's title and time are whole
     // only without it: a delete should not hide when the event ends.
+    // Where the title is too long for that, one line of it is enough.
     let named = line_count(&blocks[..2]) + count - 2;
-    let heading_cuts_time = about_delete
-        && line_room(22, DETAIL_TIGHT_GAP, count) < named
-        && line_room(8, DETAIL_TIGHT_GAP, count) >= named;
+    let time_named = count - 1 + blocks[1].len() as i32;
+    let only_without_heading = |lines: i32| {
+        line_room(22, DETAIL_TIGHT_GAP, count) < lines
+            && line_room(8, DETAIL_TIGHT_GAP, count) >= lines
+    };
+    let heading_cuts_time =
+        about_delete && (only_without_heading(named) || only_without_heading(time_named));
     let (show_name, top, gap) = if line_room(34, 13, count) >= wanted {
         (true, 34, 13)
     } else if !heading_cuts_time && line_room(22, DETAIL_TIGHT_GAP, count) >= count {
@@ -730,13 +744,19 @@ pub(super) fn event_detail(
             rgba(ColorRole::TextPrimary),
         );
     }
-    // Every shown block has one line; the first ones get the rest.
+    // Every shown block has one line. The time gets the rest first, then the
+    // others from the first one down.
     let mut spare = (line_room(top, gap, shown) - shown).max(0) as usize;
+    let mut extras = vec![0; shown as usize];
+    for index in [1, 0].into_iter().chain(2..extras.len()) {
+        if let Some(extra) = extras.get_mut(index) {
+            *extra = (blocks[index].len() - 1).min(spare);
+            spare -= *extra;
+        }
+    }
     let mut y = top;
     let mut names_event = false;
-    for (index, lines) in blocks.iter().take(shown as usize).enumerate() {
-        let extra = (lines.len() - 1).min(spare);
-        spare -= extra;
+    for (index, (lines, extra)) in blocks.iter().zip(extras).enumerate() {
         let role = if index == 0 {
             ColorRole::TextPrimary
         } else {

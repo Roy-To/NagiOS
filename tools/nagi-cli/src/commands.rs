@@ -4,9 +4,9 @@ use std::process::Command as ProcessCommand;
 
 use crate::config::{load_toolchain_requirements, validate_project};
 use crate::diagnostics::{
-    ClosureHealthCheck, DiagnosticEvent, DiagnosticsBundle, EvidenceKind, FailureClass,
-    HealthCheckRegistry, OverallStatus, PrivacyClass, Severity, VerificationCheckResult,
-    VerificationReport, DIAGNOSTIC_BUNDLE_SCHEMA_VERSION,
+    escape_terminal_controls, ClosureHealthCheck, DiagnosticEvent, DiagnosticsBundle, EvidenceKind,
+    FailureClass, HealthCheckRegistry, OverallStatus, PrivacyClass, Severity,
+    VerificationCheckResult, VerificationReport, DIAGNOSTIC_BUNDLE_SCHEMA_VERSION,
 };
 use crate::doctor::{run_doctor_with_requirements, CheckState, DoctorPolicy, HostProbe};
 use crate::paths::clean_owned_outputs;
@@ -887,17 +887,18 @@ fn report_command_result(
         EXIT_VERIFY_FAILURE
     };
     if let Some(path) = output {
+        let displayed_path = escape_terminal_controls(&path.to_string_lossy());
         if let Err(error) = fs::write(&path, payload) {
             return failure(
                 EXIT_CONFIG_ERROR,
-                format!("cannot write report {}: {error}", path.display()),
+                format!("cannot write report {displayed_path}: {error}"),
             );
         }
         return CommandResult {
             exit_code,
             lines: vec![
-                format!("{} report: {}", outcome.as_str(), path.display()),
-                format!("report written to {}", path.display()),
+                format!("{} report: {displayed_path}", outcome.as_str()),
+                format!("report written to {displayed_path}"),
             ],
         };
     }
