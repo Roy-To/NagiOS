@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Host tests for build_main_image.py (no Cargo or QEMU)."""
+
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import build_main_image as subject
+from boot_acceptance import _parse_newc_records
+
+
+class NewcTests(unittest.TestCase):
+    def test_archive_parses_with_device_numbers(self):
+        archive = subject.newc(
+            [("dev", 0o40755, b""), ("dev/null", 0o20666, b""), ("init", 0o100755, b"\x7fELF")],
+            {"dev/null": (1, 3)},
+        )
+        init, records = _parse_newc_records(archive)
+        self.assertEqual(init, b"\x7fELF")
+        fields = {name: fields for name, fields, _ in records}
+        self.assertEqual((fields["dev/null"][9], fields["dev/null"][10]), (1, 3))
+        self.assertEqual(records[-1][0], "TRAILER!!!")
+
+
+class SignerTests(unittest.TestCase):
+    def test_signature_verifies_and_key_is_deleted(self):
+        signer = subject.Signer()
+        try:
+            signature = signer.sign(b"message")
+            with tempfile.TemporaryDirectory() as scratch:
+                scratch = Path(scratch)
+                (scratch / "pub.der").write_bytes(subject_spki(signer.public))
+                (scratch / "msg").write_bytes(b"message")
+                (scratch / "sig").write_bytes(signature)
+                subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
+                                "-inkey", scratch / "pub.der", "-in", scratch / "msg",
+                                "-sigfile", scratch / "sig"], check=True, capture_output=True)
+        finally:
+            signer.close()
+        self.assertFalse(signer.directory.exists())
+
+
+def subject_spki(raw: bytes) -> bytes:
+    return bytes.fromhex("302a300506032b6570032100") + raw
+
+
+class KeySwapTests(unittest.TestCase):
+    def test_public_key_is_restored_when_the_build_fails(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            repo = Path(scratch) / "repo"
+            key = repo / subject.KEY_FILE
+            key.parent.mkdir(parents=True)
+            key.write_bytes(b"k" * 32)
+            work = Path(scratch) / "work"
+            work.mkdir()
+            seen = []
+
+            def fail(_repo, _work, public):
+                seen.append((key.read_bytes(), public.read_bytes()))
+                raise RuntimeError("stop")
+
+            with mock.patch.object(subject, "build_executables", fail):
+                with self.assertRaises(RuntimeError):
+                    subject.build(repo, Path(scratch), work, Path(scratch) / "out")
+            self.assertEqual(key.read_bytes(), b"k" * 32)
+            self.assertEqual(seen[0][0], seen[0][1])
+            self.assertNotEqual(seen[0][0], b"k" * 32)
+
+
+if __name__ == "__main__":
+    unittest.main()
