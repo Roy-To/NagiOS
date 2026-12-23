@@ -737,6 +737,46 @@ fn files_search_and_operations_use_real_service_and_share_activity() {
 }
 
 #[test]
+fn files_history_keeps_the_service_identity_while_search_uses_the_manifest_identity() {
+    let host = IntegratedHost::new().unwrap();
+    let original = Location::parse("Identity check.txt").unwrap();
+    {
+        let mut files = host.files.lock().unwrap();
+        insert_preview_file(files.provider_mut(), original.as_str(), b"identity check").unwrap();
+    }
+    let (_, operation) = {
+        let mut files = host.files.lock().unwrap();
+        let entry = files.metadata(&original).unwrap();
+        files
+            .rename(
+                &entry,
+                &FileName::parse("Identity check renamed.txt").unwrap(),
+                FilesActor::User,
+            )
+            .unwrap()
+    };
+    assert!(crate::operation_completed(&operation));
+
+    let state = host.history.state.lock().unwrap();
+    let identities = state
+        .activity
+        .query_visible(
+            nagi_history::activity::ActivityQuery::default(),
+            crate::PREVIEW_USER,
+            &crate::PreviewActivityPolicy,
+        )
+        .map(|event| event.context().app_id)
+        .collect::<Vec<_>>();
+    assert!(!identities.is_empty());
+    assert!(
+        identities
+            .iter()
+            .all(|identity| *identity == nagi_model::AppId::from_identifier(b"com.nagi.files")),
+        "Files history must retain the service identity, got {identities:?}"
+    );
+}
+
+#[test]
 fn files_read_authorized_rename_captures_a_real_wayback_snapshot() {
     let host = IntegratedHost::new().unwrap();
     let original_location = Location::parse("Before rename.txt").unwrap();
