@@ -39,6 +39,7 @@ class Note:
 @dataclass
 class DataView:
     notes: dict[str, Note] = field(default_factory=dict)  # by object id, newest revision
+    history: dict[str, list[Note]] = field(default_factory=dict)  # by object id, oldest first
     calendar: bytes = b""  # newest Calendar snapshot
     files: set[str] = field(default_factory=set)  # names in the Files root
     trash: set[str] = field(default_factory=set)  # names in the Files trash
@@ -47,6 +48,11 @@ class DataView:
     def note(self, title: str) -> Note | None:
         matches = [note for note in self.notes.values() if note.title == title]
         return matches[0] if len(matches) == 1 else None
+
+    def revisions(self, title: str) -> list[Note]:
+        """Every saved revision of the one note whose newest title is title."""
+        matches = [key for key, note in self.notes.items() if note.title == title]
+        return self.history[matches[0]] if len(matches) == 1 else []
 
     def event(self, title: str) -> bool:
         """True when the newest Calendar snapshot holds an event with this title."""
@@ -93,6 +99,9 @@ def read_data(image: Path) -> DataView:
                 current = view.notes.get(object_id)
                 if current is None or note.revision >= current.revision:
                     view.notes[object_id] = note
+                view.history.setdefault(object_id, []).append(note)
+        for revisions in view.history.values():
+            revisions.sort(key=lambda note: note.revision)
         snapshots = sorted(tree.glob("profile-calendar-v1/*/objects/snapshot-*"),
                            key=lambda path: path.stat().st_mtime)
         if snapshots:

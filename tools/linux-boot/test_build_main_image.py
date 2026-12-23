@@ -94,6 +94,14 @@ class DataTests(unittest.TestCase):
         self.assertEqual([note.title for _, note in records], ["draft", "kept"])
         self.assertEqual((records[1][1].body, records[1][1].deleted), ("second", True))
 
+    def test_revisions_show_a_note_that_was_deleted_and_restored(self):
+        def note(revision, deleted):
+            return data.Note("restore note", "", deleted, revision)
+        view = data.DataView(notes={"e074": note(3, False)},
+                             history={"e074": [note(1, False), note(2, True), note(3, False)]})
+        self.assertEqual([n.deleted for n in view.revisions("restore note")], [False, True, False])
+        self.assertEqual(view.revisions("other"), [])
+
     def test_event_needs_the_length_prefixed_title(self):
         view = data.DataView(calendar=b"\x0e\x00\x00\x00project review\x00")
         self.assertTrue(view.event("project review"))
