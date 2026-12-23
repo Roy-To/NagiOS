@@ -649,7 +649,8 @@ impl CalendarProductRuntime {
                             let event = detail.as_ref().ok_or_else(unavailable_store_error)?;
                             editor = Some(ProductEditor::Edit {
                                 editor: CalendarEditor::edit(event.draft.clone())
-                                    .with_end_following_start(),
+                                    .with_end_following_start()
+                                    .with_moving_caret(),
                                 original: event.clone(),
                             });
                             editor_error = None;
@@ -698,7 +699,8 @@ impl CalendarProductRuntime {
                         editor = Some(ProductEditor::Create(
                             CalendarEditor::new(calendar_id.clone(), day)
                                 .map_err(calendar_ui_error)?
-                                .with_end_following_start(),
+                                .with_end_following_start()
+                                .with_moving_caret(),
                         ));
                         editor_error = None;
                         continue;
@@ -847,9 +849,11 @@ fn calendar_key(code: u16) -> Option<CalendarKey> {
         15 => Navigation(KeyCode::Tab),
         28 | 96 => Navigation(KeyCode::Enter),
         57 => CalendarKey::Space,
+        102 => Navigation(KeyCode::Home),
         103 => Navigation(KeyCode::ArrowUp),
         105 => Navigation(KeyCode::ArrowLeft),
         106 => Navigation(KeyCode::ArrowRight),
+        107 => Navigation(KeyCode::End),
         108 => Navigation(KeyCode::ArrowDown),
         111 => CalendarKey::Delete,
         _ => return calendar_login_character(code),
