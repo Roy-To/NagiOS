@@ -292,10 +292,11 @@ jobs:
           sysroot=$(rustc +nightly-2025-08-01 --print sysroot)
           rust_lld="$sysroot/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
           test -x "$rust_lld"
-          target_libdir=$(rustc +nightly-2025-08-01 --print target-libdir --target x86_64-unknown-linux-musl)
-          test -f "$target_libdir/self-contained/libc.a"
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$rust_lld"
-          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C relocation-model=static -C link-self-contained=no -L native=$target_libdir/self-contained -l static=c"
+          # Keep musl's self-contained start files: std apps need crt1.o for
+          # `_start`. `-C link-self-contained=no` is only for the no_std
+          # Login and Identity programs, which define their own entry point.
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C relocation-model=static"
           export CARGO_PROFILE_RELEASE_OPT_LEVEL=z
           export CARGO_PROFILE_RELEASE_PANIC=abort
           export CARGO_PROFILE_RELEASE_LTO=true
@@ -309,29 +310,35 @@ jobs:
             --features linux-product --bin nagi-files-linux-product \
             --message-format=json > "$build_log"
           product_elf=$(python3 -c 'import json,sys; xs=[r["executable"] for r in map(json.loads,sys.stdin) if r.get("reason")=="compiler-artifact" and r.get("executable") and r.get("target",{}).get("name")=="nagi-files-linux-product" and "bin" in r.get("target",{}).get("kind",[])]; assert len(xs)==1, xs; print(xs[0])' < "$build_log")
-          python3 - "$product_elf" <<'PY'
-          import struct
+          checker=.github/scripts/check_static_product_elf.py
+          python3 -I "$checker" --self-test
+          python3 -I "$checker" nagi-files-linux-product "$product_elf"
+          # The same file with entry point 0, as a build without crt1.o makes,
+          # must be rejected.
+          broken_elf="$RUNNER_TEMP/nagi-files-entry-zero"
+          python3 -I - "$product_elf" "$broken_elf" <<'PY'
           import sys
-
-          path = sys.argv[1]
-          with open(path, "rb") as artifact:
-              data = artifact.read()
-          assert len(data) >= 64, "truncated ELF header"
-          assert data[:4] == b"\x7fELF", "not an ELF file"
-          assert data[4] == 2, "not ELF64"
-          assert data[5] == 1, "not little-endian"
-          assert struct.unpack_from("<H", data, 16)[0] == 2, "not ET_EXEC"
-          assert struct.unpack_from("<H", data, 18)[0] == 62, "not EM_X86_64"
-          phoff = struct.unpack_from("<Q", data, 32)[0]
-          phentsize = struct.unpack_from("<H", data, 54)[0]
-          phnum = struct.unpack_from("<H", data, 56)[0]
-          assert phentsize >= 56, "invalid ELF64 program-header size"
-          for index in range(phnum):
-              offset = phoff + index * phentsize
-              assert offset + 4 <= len(data), "truncated program header"
-              assert struct.unpack_from("<I", data, offset)[0] != 3, "PT_INTERP is not allowed"
-          print("nagi-files-linux-product: ELF64 little-endian x86_64 ET_EXEC without PT_INTERP")
+          with open(sys.argv[1], "rb") as source:
+              data = bytearray(source.read())
+          data[24:32] = bytes(8)
+          with open(sys.argv[2], "wb") as target:
+              target.write(data)
           PY
+          if python3 -I "$checker" nagi-files-entry-zero "$broken_elf"; then
+            echo "an entry point of 0 was not rejected" >&2
+            exit 1
+          fi
+          # The executable must reach its own main: without the Desktop surface
+          # on fd 3 it exits with an error status instead of a signal.
+          set +e
+          "$product_elf" < /dev/null > "$RUNNER_TEMP/nagi-files-start.log" 2>&1 3>&-
+          start_status=$?
+          set -e
+          cat "$RUNNER_TEMP/nagi-files-start.log"
+          if [ "$start_status" -eq 0 ] || [ "$start_status" -ge 128 ]; then
+            echo "nagi-files-linux-product did not exit normally (status $start_status)" >&2
+            exit 1
+          fi
       - name: Compile Linux Calendar PID 1 integration and tests
         run: |
           export RUSTFLAGS='--cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer --cfg linux_dev_ws10 --cfg linux_dev_notes_performance --cfg linux_dev_system_mount --cfg linux_task24_desktop_shell --cfg linux_task24_settings --cfg linux_task24_calendar_app'
