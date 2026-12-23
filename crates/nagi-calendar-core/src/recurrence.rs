@@ -54,6 +54,17 @@ fn key_like(base: OccurrenceKey, t: LocalDateTime) -> OccurrenceKey {
         _ => OccurrenceKey::Local(t),
     }
 }
+fn gcd(mut left: u64, mut right: u64) -> u64 {
+    while right != 0 {
+        let remainder = left % right;
+        left = right;
+        right = remainder;
+    }
+    left
+}
+fn is_leap_year_mod_400(year: u64) -> bool {
+    year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
+}
 impl Recurrence {
     pub fn validate(&self, base: OccurrenceKey) -> Result<()> {
         if self.interval == 0 || self.interval > 65_536 {
@@ -139,24 +150,106 @@ impl Recurrence {
         }
     }
     fn generated_before(&self, base: OccurrenceKey, index: usize) -> Result<u32> {
-        match self.frequency {
+        let generated = match &self.frequency {
             Frequency::InstantEvery { .. } | Frequency::Daily => {
-                u32::try_from(index).map_err(|_| Error::Overflow)
+                return u32::try_from(index).map_err(|_| Error::Overflow)
             }
-            Frequency::Weekly { .. } | Frequency::Monthly => {
-                let mut generated = 0u32;
-                for index in 0..index {
-                    if matches!(self.bound, RecurrenceBound::Count(count) if generated >= count) {
-                        break;
-                    }
-                    let (_, candidate) = self.candidate(base, index as u64)?;
-                    if candidate.is_some() {
-                        generated = generated.checked_add(1).ok_or(Error::Overflow)?;
-                    }
+            Frequency::Weekly { weekdays } => {
+                self.weekly_generated_before(base, weekdays, index)?
+            }
+            Frequency::Monthly => self.monthly_generated_before(base, index)?,
+        };
+        match self.bound {
+            RecurrenceBound::Count(count) if generated >= u64::from(count) => Ok(count),
+            _ => u32::try_from(generated).map_err(|_| Error::Overflow),
+        }
+    }
+
+    fn weekly_generated_before(
+        &self,
+        base: OccurrenceKey,
+        weekdays: &BTreeSet<u8>,
+        index: usize,
+    ) -> Result<u64> {
+        let base_date = local_of(base)?.date();
+        let index = u64::try_from(index).map_err(|_| Error::Overflow)?;
+        let stride = u64::from(self.interval)
+            .checked_mul(7)
+            .ok_or(Error::Overflow)?;
+        let stride = i64::try_from(stride).map_err(|_| Error::Overflow)?;
+        let mut generated = 0u64;
+        for weekday in weekdays {
+            let offset = i64::from(*weekday) - i64::from(base_date.weekday());
+            // Week zero starts at the Monday containing the base occurrence. A weekday
+            // earlier than the base weekday first appears in the selected week after
+            // one recurrence interval.
+            let first_index = if offset < 0 { stride + offset } else { offset };
+            let first_index = u64::try_from(first_index).map_err(|_| Error::Overflow)?;
+            if first_index >= index {
+                continue;
+            }
+            let stride = u64::try_from(stride).map_err(|_| Error::Overflow)?;
+            let occurrences = (index - 1 - first_index) / stride + 1;
+            generated = generated.checked_add(occurrences).ok_or(Error::Overflow)?;
+        }
+        Ok(generated)
+    }
+
+    fn monthly_generated_before(&self, base: OccurrenceKey, index: usize) -> Result<u64> {
+        let base_date = local_of(base)?.date();
+        let index = u64::try_from(index).map_err(|_| Error::Overflow)?;
+        let base_month = u64::from(base_date.year() - 1) * 12 + u64::from(base_date.month() - 1);
+        let step = u64::from(self.interval);
+        let invalid = match base_date.day() {
+            1..=28 => 0,
+            29 => Self::non_leap_february_count(base_month, step, index),
+            30 => Self::missing_month_count(base_month, step, index, &[1]),
+            31 => Self::missing_month_count(base_month, step, index, &[1, 3, 5, 8, 10]),
+            _ => return Err(Error::InvalidRecurrence),
+        };
+        index.checked_sub(invalid).ok_or(Error::Overflow)
+    }
+
+    fn missing_month_count(base_month: u64, step: u64, index: u64, missing: &[u64]) -> u64 {
+        let period = 12 / gcd(step, 12);
+        let full_periods = index / period;
+        let remainder = index % period;
+        let mut per_period = 0u64;
+        let mut in_remainder = 0u64;
+        for offset in 0..period {
+            if missing.contains(&((base_month + step * offset) % 12)) {
+                per_period += 1;
+                if offset < remainder {
+                    in_remainder += 1;
                 }
-                Ok(generated)
             }
         }
+        full_periods * per_period + in_remainder
+    }
+
+    fn non_leap_february_count(base_month: u64, step: u64, index: u64) -> u64 {
+        let months_per_period = 12 / gcd(step, 12);
+        let Some(first_index) =
+            (0..months_per_period).find(|offset| (base_month + step * offset) % 12 == 1)
+        else {
+            return 0;
+        };
+        if index <= first_index {
+            return 0;
+        }
+        let candidates = (index - 1 - first_index) / months_per_period + 1;
+        let years_per_period = step * months_per_period / 12;
+        let first_year = (base_month + step * first_index) / 12 + 1;
+        let year_period = 400 / gcd(years_per_period, 400);
+        let cycle_non_leap = (0..year_period)
+            .filter(|offset| !is_leap_year_mod_400((first_year + years_per_period * offset) % 400))
+            .count() as u64;
+        let full_periods = candidates / year_period;
+        let remainder = candidates % year_period;
+        let remainder_non_leap = (0..remainder)
+            .filter(|offset| !is_leap_year_mod_400((first_year + years_per_period * offset) % 400))
+            .count() as u64;
+        full_periods * cycle_non_leap + remainder_non_leap
     }
 
     fn keys(
@@ -367,4 +460,102 @@ pub fn expand(
     }
     result.sort_by_key(|o| (o.interval.start(), o.original_key));
     Ok(result)
+}
+
+#[cfg(test)]
+mod generated_count_tests {
+    use super::*;
+
+    fn reference_generated_before(
+        recurrence: &Recurrence,
+        base: OccurrenceKey,
+        index: usize,
+    ) -> u32 {
+        let mut generated = 0;
+        for index in 0..index {
+            let (_, candidate) = recurrence.candidate(base, index as u64).unwrap();
+            generated += u32::from(candidate.is_some());
+        }
+        generated
+    }
+
+    fn key(year: u16, month: u8, day: u8) -> OccurrenceKey {
+        OccurrenceKey::Local(
+            LocalDateTime::new(Date::new(year, month, day).unwrap(), 9, 0, 0, 0).unwrap(),
+        )
+    }
+
+    #[test]
+    fn weekly_generated_counts_match_the_selected_weeks_and_weekdays() {
+        let weekday_sets = [
+            BTreeSet::from([0, 1, 2, 3, 4, 5, 6]),
+            BTreeSet::from([0, 2]),
+            BTreeSet::from([6]),
+            BTreeSet::from([1, 3, 5]),
+        ];
+        for base_day in 5..12 {
+            let base = key(2026, 1, base_day);
+            for interval in [1, 2, 3, 7, 8] {
+                for weekdays in &weekday_sets {
+                    let recurrence = Recurrence {
+                        frequency: Frequency::Weekly {
+                            weekdays: weekdays.clone(),
+                        },
+                        interval,
+                        bound: RecurrenceBound::Count(65_536),
+                    };
+                    for index in [0, 1, 2, 6, 7, 8, 20, 101] {
+                        assert_eq!(
+                            recurrence.generated_before(base, index).unwrap(),
+                            reference_generated_before(&recurrence, base, index),
+                            "day offset {}, interval {interval}, weekdays {weekdays:?}, index {index}",
+                            base_day - 5
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn monthly_generated_counts_skip_only_months_without_the_base_day() {
+        for base in [
+            key(2026, 1, 28),
+            key(2026, 1, 30),
+            key(2026, 1, 31),
+            key(2023, 2, 28),
+        ] {
+            for interval in [1, 2, 5, 12, 36, 400] {
+                let recurrence = Recurrence {
+                    frequency: Frequency::Monthly,
+                    interval,
+                    bound: RecurrenceBound::Count(65_536),
+                };
+                for index in [0, 1, 2, 5, 11, 12, 13, 49, 199] {
+                    assert_eq!(
+                        recurrence.generated_before(base, index).unwrap(),
+                        reference_generated_before(&recurrence, base, index),
+                        "base {base:?}, interval {interval}, index {index}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn monthly_leap_day_counts_cover_non_leap_years_and_the_400_year_cycle() {
+        let base = key(2024, 2, 29);
+        let recurrence = Recurrence {
+            frequency: Frequency::Monthly,
+            interval: 12,
+            bound: RecurrenceBound::Count(65_536),
+        };
+        for index in [0, 1, 2, 4, 25, 100, 400, 401, 1_001] {
+            assert_eq!(
+                recurrence.generated_before(base, index).unwrap(),
+                reference_generated_before(&recurrence, base, index),
+                "index {index}"
+            );
+        }
+    }
 }

@@ -19,17 +19,24 @@ and manifest are unchanged. Exceptions continue to use the existing full
 validation and exception checks; overrides keep the conservative full scan
 because they can move an earlier occurrence into the requested window.
 
+COUNT bookkeeping no longer walks every prior weekly or monthly candidate.
+Weekly rules count the arithmetic sequence for each selected weekday, while
+monthly rules count the selected months through their 12-month pattern and the
+Gregorian leap-year cycle. Missing month-end dates still do not consume COUNT.
+
 The follow-up regressions failed before the fix: repeated rows did not have
 distinct selectable positions, 100 legal daily `Count(65_536)` rules had not
-finished after 30 seconds, and over-limit or scan-limited rules prevented other
-events from being displayed. The final arm64 Host run passed 121 Calendar
-product library tests, one product binary test, four product-entry tests, 61
-Calendar Core acceptance tests, and four recurrence validation tests. The
-focused nine-test recurrence display run finished in 0.12 seconds. Changed-file
-rustfmt, `git diff --check`, and Clippy with warnings denied passed; the Calendar
-product Clippy invocation allowed only the three pre-existing lint classes in
-unchanged code, and Calendar Core needed no allowance. Product Linux and QEMU
-were not run.
+finished after 30 seconds, 100 legal weekly `Count(65_536)` rules took 10.88
+seconds, 100 legal monthly month-end `Count(65_536)` rules took 1.09 seconds,
+and over-limit or scan-limited rules prevented other events from being
+displayed. The final arm64 Host run passed 123 Calendar product library tests,
+one product binary test, four product-entry tests, and all 105 Calendar Core
+tests; the existing ten-second idle-read measurement remains ignored. The
+focused daily, weekly, and monthly display performance run finished in 0.03
+seconds. Changed-file rustfmt, `git diff --check`, and Clippy with warnings
+denied passed; the Calendar product Clippy invocation allowed only the three
+pre-existing lint classes in unchanged code, and Calendar Core needed no
+allowance. Product Linux and QEMU were not run.
 
 ## Files unused trash listing — 2026-12-23
 

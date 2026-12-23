@@ -1834,4 +1834,68 @@ mod recurrence_display_tests {
             "agenda projection took {elapsed:?}"
         );
     }
+
+    #[test]
+    fn a_long_weekly_count_rule_is_projected_without_walking_every_prior_week_day() {
+        let (policy, resolver) = projection();
+        let first = date(1);
+        let day = first.add_days(65_535).unwrap();
+        let events = (0..100)
+            .map(|index| {
+                let mut event = event(
+                    first,
+                    Recurrence {
+                        frequency: Frequency::Weekly {
+                            weekdays: BTreeSet::from([0, 1, 2, 3, 4, 5, 6]),
+                        },
+                        interval: 1,
+                        bound: RecurrenceBound::Count(65_536),
+                    },
+                );
+                event.id = EventId::new(format!("event_weekly_{index}")).unwrap();
+                event
+            })
+            .collect::<Vec<_>>();
+
+        let started = std::time::Instant::now();
+        let rows = agenda_rows(&events, day, &policy, &resolver).unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(rows.len(), 100);
+        assert!(
+            elapsed.as_secs_f64() < 2.0,
+            "weekly agenda projection took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_long_monthly_count_rule_is_projected_without_walking_every_prior_month() {
+        let (policy, resolver) = projection();
+        let first = Date::new(2026, 1, 31).unwrap();
+        let day = Date::new(7484, 1, 31).unwrap();
+        let events = (0..100)
+            .map(|index| {
+                let mut event = event(
+                    first,
+                    Recurrence {
+                        frequency: Frequency::Monthly,
+                        interval: 1,
+                        bound: RecurrenceBound::Count(65_536),
+                    },
+                );
+                event.id = EventId::new(format!("event_monthly_{index}")).unwrap();
+                event
+            })
+            .collect::<Vec<_>>();
+
+        let started = std::time::Instant::now();
+        let rows = agenda_rows(&events, day, &policy, &resolver).unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(rows.len(), 100);
+        assert!(
+            elapsed.as_secs_f64() < 0.5,
+            "monthly agenda projection took {elapsed:?}"
+        );
+    }
 }
