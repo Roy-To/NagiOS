@@ -11,7 +11,7 @@ use nagi_calendar_core::agenda::AgendaViewModel;
 use nagi_calendar_core::day_view::DisplayPolicy;
 use nagi_calendar_core::model::{Event, EventId, Schedule};
 use nagi_calendar_core::time::{Date, DAY, SECOND};
-use nagi_calendar_input_adapter::CalendarEditor;
+use nagi_calendar_input_adapter::{CalendarEditor, EditorProblem};
 use nagi_desktop_surface_contract::SurfaceReady;
 use nagi_localization::{text, Locale};
 use nagi_ui::interaction::ComponentKind;
@@ -329,6 +329,13 @@ pub(super) fn agenda(
 /// Why the editor cannot save the event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum EditorError {
+    /// The focused field needs a title.
+    TitleRequired,
+    /// The focused field is not a date or a time.
+    InvalidDateTime,
+    /// The focused field puts the end at or before the start.
+    EndNotAfterStart,
+    /// The event is not valid for a reason no one field explains.
     InvalidInput,
     /// The input is fine, but the store refused the event.
     NotSaved,
@@ -339,44 +346,80 @@ pub(super) enum EditorError {
     EventDeleted,
 }
 
+impl From<EditorProblem> for EditorError {
+    fn from(problem: EditorProblem) -> Self {
+        match problem {
+            EditorProblem::TitleRequired => Self::TitleRequired,
+            EditorProblem::InvalidDateTime => Self::InvalidDateTime,
+            EditorProblem::EndNotAfterStart => Self::EndNotAfterStart,
+            EditorProblem::Other => Self::InvalidInput,
+        }
+    }
+}
+
+impl EditorError {
+    const fn message(self) -> MessageKey {
+        MessageKey::new(match self {
+            Self::TitleRequired => "calendar.title_required",
+            Self::InvalidDateTime => "calendar.invalid_date_time",
+            Self::EndNotAfterStart => "calendar.end_not_after_start",
+            Self::InvalidInput => "calendar.invalid_edit",
+            Self::NotSaved => "calendar.save_failed",
+            Self::EventChanged => "calendar.event_changed",
+            Self::EventDeleted => "calendar.event_deleted",
+        })
+    }
+
+    /// Whether the focused field is what has to be corrected.
+    const fn is_about_the_focused_field(self) -> bool {
+        matches!(
+            self,
+            Self::TitleRequired | Self::InvalidDateTime | Self::EndNotAfterStart
+        )
+    }
+}
+
 /// The fields and form error of the editor. The renderer draws labels, the
 /// focus frame and the error from this, so what is on screen matches the
 /// metadata. A surface too low for every line shows only part of it.
 struct EditorForm {
     fields: Vec<AccessibleField>,
-    /// The editor only knows that the event was rejected, not which field, so
-    /// the error belongs to the form and no field is marked invalid.
+    /// Drawn once for the form. A field is marked invalid too when the error is
+    /// about that field.
     error: Option<AccessibleNode>,
 }
 
 fn editor_form(editor: &CalendarEditor, error: Option<EditorError>) -> EditorForm {
+    let field_error = error
+        .filter(|error| error.is_about_the_focused_field())
+        .map(EditorError::message);
     let fields = EDITOR_LABELS
         .iter()
         .take(editor.field_count())
         .enumerate()
-        .map(|(index, label)| AccessibleField {
-            control: AccessibleNode {
-                role: role_for_component(ComponentKind::TextField),
-                name: MessageKey::new(label),
-                description: None,
-                state: AccessibleState {
-                    focused: editor.focused() == index,
-                    ..AccessibleState::new()
+        .map(|(index, label)| {
+            let focused = editor.focused() == index;
+            let error_message = field_error.filter(|_| focused);
+            AccessibleField {
+                control: AccessibleNode {
+                    role: role_for_component(ComponentKind::TextField),
+                    name: MessageKey::new(label),
+                    description: None,
+                    state: AccessibleState {
+                        focused,
+                        invalid: error_message.is_some(),
+                        ..AccessibleState::new()
+                    },
+                    focusable: true,
+                    keyboard: KeyboardOperation::EditText,
                 },
-                focusable: true,
-                keyboard: KeyboardOperation::EditText,
-            },
-            error_message: None,
+                error_message,
+            }
         })
         .collect();
     let error = error.map(|error| AccessibleNode {
         role: role_for_component(ComponentKind::ErrorState),
-        name: MessageKey::new(match error {
-            EditorError::InvalidInput => "calendar.invalid_edit",
-            EditorError::NotSaved => "calendar.save_failed",
-            EditorError::EventChanged => "calendar.event_changed",
-            EditorError::EventDeleted => "calendar.event_deleted",
-        }),
+        name: error.message(),
         description: None,
         state: AccessibleState::new(),
         focusable: false,

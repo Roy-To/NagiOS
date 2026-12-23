@@ -235,15 +235,28 @@ mod guest {
             })
         }
 
+        /// Passes on what the user chose in the prompt.
         fn resolve_permission(&self, decision: UserDecision) -> bool {
+            self.finish_permission(decision, true)
+        }
+
+        /// Denies a request whose prompt could not be shown or was not
+        /// answered. The site may ask again.
+        fn deny_unanswered_permission(&self) -> bool {
+            self.finish_permission(UserDecision::Deny, false)
+        }
+
+        fn finish_permission(&self, decision: UserDecision, answered: bool) -> bool {
             let Some(pending) = self.pending_permission.borrow_mut().take() else {
                 return false;
             };
-            let recorded = self
-                .permission_broker
-                .borrow_mut()
-                .respond(pending.id, decision)
-                .is_ok();
+            let mut broker = self.permission_broker.borrow_mut();
+            let recorded = if answered {
+                broker.respond(pending.id, decision).is_ok()
+            } else {
+                broker.deny_unanswered(pending.id).is_ok()
+            };
+            drop(broker);
             if recorded && decision == UserDecision::Allow {
                 pending.request.allow();
                 report_permission_decision(UserDecision::Allow);
@@ -562,10 +575,7 @@ mod guest {
                 }
             };
             if self.pending_permission.borrow().is_some() {
-                let _ = self
-                    .permission_broker
-                    .borrow_mut()
-                    .respond(id, UserDecision::Deny);
+                let _ = self.permission_broker.borrow_mut().deny_unanswered(id);
                 request.deny();
                 report_permission_decision(UserDecision::Deny);
                 return;
@@ -1466,7 +1476,7 @@ mod guest {
                 if visible_permission != Some(permission_key) {
                     prompt_focus = PermissionPromptFocus::default();
                     if input_capability == 0 {
-                        delegate.resolve_permission(UserDecision::Deny);
+                        delegate.deny_unanswered_permission();
                         let _ = libnagi::console_write(
                             b"Nagi M18 site permission input unavailable; denied\r\n",
                         );
@@ -1478,28 +1488,28 @@ mod guest {
                         Some((&origin, kind, delegate.permission_locale, prompt_focus)),
                         None,
                     ) {
-                        delegate.resolve_permission(UserDecision::Deny);
+                        delegate.deny_unanswered_permission();
                         let _ = libnagi::console_write(
                             b"Nagi M18 site permission prompt unavailable; denied\r\n",
                         );
                     } else {
                         visible_permission = Some(permission_key);
                         if !drain_permission_input(input_capability, input_bridge) {
-                            delegate.resolve_permission(UserDecision::Deny);
+                            delegate.deny_unanswered_permission();
                             let _ = libnagi::console_write(
                                 b"Nagi M18 site permission input unavailable; denied\r\n",
                             );
                         }
                     }
                 } else if input_capability == 0 {
-                    delegate.resolve_permission(UserDecision::Deny);
+                    delegate.deny_unanswered_permission();
                     let _ = libnagi::console_write(
                         b"Nagi M18 site permission input unavailable; denied\r\n",
                     );
                 } else if libnagi::time_ticks().saturating_sub(requested_at)
                     >= PERMISSION_PROMPT_TIMEOUT_TICKS
                 {
-                    delegate.resolve_permission(UserDecision::Deny);
+                    delegate.deny_unanswered_permission();
                     let _ = libnagi::console_write(
                         b"Nagi M18 site permission prompt timed out; denied\r\n",
                     );
@@ -1516,7 +1526,7 @@ mod guest {
                     Some((&origin, kind, delegate.permission_locale, prompt_focus)),
                     None,
                 ) {
-                    delegate.resolve_permission(UserDecision::Deny);
+                    delegate.deny_unanswered_permission();
                     let _ = libnagi::console_write(
                         b"Nagi M18 site permission prompt unavailable; denied\r\n",
                     );
@@ -1559,7 +1569,7 @@ mod guest {
 
             if libnagi::time_ticks() >= deadline {
                 for candidate in runtimes {
-                    candidate.delegate.resolve_permission(UserDecision::Deny);
+                    candidate.delegate.deny_unanswered_permission();
                 }
                 let _ = libnagi::console_write(if runtime.delegate.navigation_started() {
                     b"Nagi M18 browser timeout navigation_started=true\r\n"
@@ -2401,7 +2411,7 @@ mod guest {
                 _ => {}
             }
             if libnagi::time_ticks() >= deadline {
-                runtime.delegate.resolve_permission(UserDecision::Deny);
+                runtime.delegate.deny_unanswered_permission();
                 fail(b"permission prompt acceptance timed out");
             }
             yield_guest_workers(signal);

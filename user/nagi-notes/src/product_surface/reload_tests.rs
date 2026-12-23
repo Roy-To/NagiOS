@@ -81,7 +81,7 @@ fn leaving_a_refused_edit_shows_the_newer_note_which_can_then_be_saved() {
                 step(&mut view, INPUT_KEY_ENTER),
                 ProductInputOutcome::SaveRejected
             );
-            assert!(view.save_rejected);
+            assert_eq!(view.refusal, Some(super::Refusal::Unconfirmed));
             let title = view.title_draft.as_deref();
             let body = view.body_draft.as_ref().map(|(_, text)| text.as_str());
             assert!(title == Some("Note 2a") || body == Some("bodya"));
@@ -92,7 +92,7 @@ fn leaving_a_refused_edit_shows_the_newer_note_which_can_then_be_saved() {
             step(&mut view, INPUT_KEY_ESCAPE),
             ProductInputOutcome::Refresh
         );
-        assert!(!view.save_rejected);
+        assert!(view.refusal.is_none());
         assert_eq!(selected(&view), Some((2, 2)));
         assert_list_matches(&view, &store);
         let image = show(&mut view, SIZE);
@@ -205,7 +205,7 @@ fn saving_an_unchanged_body_writes_nothing_and_keeps_the_order() {
             step(&mut view, INPUT_KEY_ENTER),
             ProductInputOutcome::Refresh
         );
-        assert!(view.body_draft.is_none() && !view.save_rejected);
+        assert!(view.body_draft.is_none() && view.refusal.is_none());
         assert_eq!(store.list(false).unwrap(), before);
         assert_eq!(selected(&view), Some((2, 1)));
     }

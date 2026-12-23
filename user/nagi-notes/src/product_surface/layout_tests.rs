@@ -270,7 +270,7 @@ fn typed_text_caret_and_focus_stay_visible_on_a_low_surface() {
                     let before = draw(&view, width, height);
                     assert_field_visible(&before, "a", &context);
                     press(&mut view, KEY_S);
-                    view.save_rejected = rejected;
+                    view.refusal = rejected.then_some(super::Refusal::Unconfirmed);
                     let after = draw(&view, width, height);
                     assert_field_visible(&after, "as", &context);
                     assert_inside_card(&after, &context);
@@ -303,7 +303,7 @@ fn every_assigned_size_draws_inside_the_card() {
         press(&mut title, INPUT_KEY_ENTER);
         let mut body = open(locale, &[note(1, Some("body"))]);
         press(&mut body, INPUT_KEY_TAB);
-        body.save_rejected = true;
+        body.refusal = Some(super::Refusal::Unconfirmed);
         let views = [
             NotesProductView::new(locale),
             open(locale, &[]),
@@ -479,7 +479,7 @@ fn an_unreadable_note_is_named_and_the_others_stay_reachable() {
             for code in [INPUT_KEY_ENTER, INPUT_KEY_TAB, KEY_A] {
                 assert_eq!(press(&mut view, code), ProductInputOutcome::Unchanged);
             }
-            assert!(!view.save_rejected && view.selected_document.is_none());
+            assert!(view.refusal.is_none() && view.selected_document.is_none());
             assert!(view
                 .fields()
                 .iter()
@@ -820,7 +820,7 @@ fn n_works_from_an_unreadable_note_but_not_without_storage() {
             press(&mut disconnected, KEY_N),
             ProductInputOutcome::Unchanged
         );
-        assert!(!disconnected.save_rejected);
+        assert!(disconnected.refusal.is_none());
     }
 }
 
