@@ -118,10 +118,7 @@ fn password_change_unavailable_keeps_settings_open_and_renders_reason() {
             Locale::EnUs,
             "Password cannot be changed from here in this version.",
         ),
-        (
-            Locale::JaJp,
-            "この版ではここからパスワードを変えられません。",
-        ),
+        (Locale::JaJp, "ここからはまだパスワードを変えられません。"),
     ] {
         let mut open = || Ok(UnavailableStore);
         let mut mirror = |_locale| Ok(());

@@ -24,9 +24,11 @@ Status: **PARTIAL for 0.2 Settings product integration; Host regression added.**
 Selecting Change password in the standalone product Settings process no longer
 returns the unavailable-route error that made `main` exit with code 78. The
 surface redraws in place with a localized notice that password change is not
-available from this surface in this version. The notice has priority over the
-existing reload-required status and clears on the next input; moving focus or
-closing Settings continues through the existing surface actions.
+available from this surface yet. The Japanese message uses only characters in
+the product Settings font, so it renders without replacing a character with a
+box. The notice has priority over the existing reload-required status and
+clears on the next input; moving focus or closing Settings continues through
+the existing surface actions.
 
 The password row still produces the fail-closed `PasswordChangeRequested`
 action. This change only handles that request at the product process boundary:
@@ -37,13 +39,16 @@ The new English and Japanese text is in the shared
 
 The regression failed with the real catalog behavior until its fixture was
 changed to return the same `PreferencesError::Unavailable` as the product
-provider. The pinned `nightly-2025-08-01` x86-64 macOS Host then passed all 38
-Settings library tests, including both localized notices and the transition
-back to normal focus handling, and all 8 shared localization tests. All-targets
-Clippy with warnings denied, both crate format checks, and
-`git diff --check` passed. The x86-64 Linux all-targets check with
-`linux-settings-product` compiled. Product Linux execution and QEMU were not
-run.
+provider. With the glyph-safe Japanese wording, the pinned
+`nightly-2025-08-01` x86-64 macOS Host passed all 38 Settings library tests,
+including both localized notices and the transition back to normal focus
+handling, and all 8 shared localization tests. A direct check of the generated
+font table found none of the 21 non-ASCII characters in the notice missing.
+The existing full font harness then reached `コピー先フォルダー` and stopped on
+the pre-existing Files glyph `ピ` instead of the Settings notice. All-targets
+Clippy with warnings denied, changed-file rustfmt, and `git diff --check`
+passed. The x86-64 Linux all-targets check with `linux-settings-product`
+compiled. Product Linux execution and QEMU were not run.
 
 ## Calendar repeated agenda performance and selection — 2026-12-24
 
