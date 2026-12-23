@@ -40,7 +40,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from main_image_data import DataError, read_data
+from main_image_data import DataError, DataView, read_data
 from run_main_image_flow import (
     DESKTOP_READY, DISPLAY_READY, REGISTRATION_READY, FlowError, Guest, next_app, scrub_secret,
 )
@@ -56,6 +56,7 @@ class Scenario:
         self.run = output / "run"
         self.data = self.run / "data.raw"
         self.steps: list[dict] = []
+        self.evidence: dict[str, bool] = {}  # intermediate steps seen on Data
         self.info: dict[str, object] = {}  # recorded, not judged
         self.boots = 0
 
@@ -113,6 +114,28 @@ class Scenario:
         guest.type(body)
         guest.keys("ret")
 
+    def peek(self, what: str, holds: Callable[[DataView], bool], timeout: float = 20.0) -> bool:
+        """Read Data while the guest runs, until holds() is true or timeout.
+
+        This is the evidence that an intermediate step (a move to the trash,
+        an event that is later deleted) really reached Data. A copy taken while
+        the guest writes can be caught half-way; e2fsck then complains and the
+        copy is read again.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                view = read_data(self.data)
+                if holds(view):
+                    self.evidence[what] = True
+                    return True
+            except DataError:
+                pass
+            if time.monotonic() >= deadline:
+                self.evidence[what] = False
+                return False
+            time.sleep(1.0)
+
     def replace(self, guest: Guest, old: str, new: str) -> None:
         """Erase a prefilled field and type a new value."""
         guest.keys(*["backspace"] * len(old))
@@ -165,6 +188,8 @@ def edits(s: Scenario) -> dict[str, bool]:
         guest.pause()
         guest.keys("delete")
         guest.pause()
+        s.peek("note moved to the trash before the restore",
+               lambda view: (note := view.note("restore note")) is not None and note.deleted)
         guest.keys("t")
         s.shot(guest, "notes-trash", "note in the trash")
         guest.keys("ret")  # restore the only note in the trash
@@ -206,6 +231,7 @@ def edits(s: Scenario) -> dict[str, bool]:
         guest.type("cancel event")
         guest.keys("ret")
         guest.pause()
+        s.peek("event saved before it was deleted", lambda view: view.event("cancel event"))
         guest.keys("d")
         guest.pause()
         guest.keys("y")
@@ -239,10 +265,14 @@ def edits(s: Scenario) -> dict[str, bool]:
             guest.type(name)
             guest.keys("ret")
             guest.pause()
+            s.peek(f"{name} created before it was moved to the trash",
+                   lambda view, name=name: name in view.files)
             guest.keys("down")
             guest.pause()
             guest.keys("delete")
             guest.pause()
+            s.peek(f"{name} moved to the trash",
+                   lambda view, name=name: name not in view.files and len(view.trash) == 1)
             if name == "a-restore":
                 guest.keys("t")
                 s.shot(guest, "files-trash", "item in the trash")
@@ -286,14 +316,22 @@ def edits(s: Scenario) -> dict[str, bool]:
     checks.update({
         "note title and body edited": edited is not None and edited.body == "edited body"
         and not edited.deleted and view.note("draft title") is None,
-        "restored note kept": restored is not None and not restored.deleted,
+        # A restore counts only if Data showed the move to the trash first.
+        "restored note kept": restored is not None and not restored.deleted
+        and any(note.deleted for note in view.revisions("restore note"))
+        and s.evidence["note moved to the trash before the restore"],
         "deleted note stays in the trash": gone is not None and gone.deleted,
         "event edited": view.event("Moved event!") and not view.event("first event"),
-        "deleted event gone": not view.event("cancel event"),
+        "deleted event gone": not view.event("cancel event")
+        and s.evidence["event saved before it was deleted"],
         "item renamed": "z-renamed" in view.files and "c-rename-me" not in view.files,
-        "restored item kept": "a-restore" in view.files,
-        "deleted item in the trash": "0-trash" not in view.files and len(view.trash) == 1,
+        "restored item kept": "a-restore" in view.files
+        and s.evidence["a-restore moved to the trash"],
+        "deleted item in the trash": "0-trash" not in view.files and len(view.trash) == 1
+        and s.evidence["0-trash created before it was moved to the trash"]
+        and s.evidence["0-trash moved to the trash"],
     })
+    s.info["Files trash entries at the end"] = sorted(view.trash)
     return checks
 
 
@@ -373,6 +411,8 @@ def power_cut(s: Scenario) -> dict[str, bool]:
     last = read_data(s.data)
     for when, data in (("after a cut during a save", first),
                        ("after a cut just after a save", view), ("at the end", last)):
+        s.info[f"e2fsck repairs {when}"] = data.repairs
+        checks[f"no file system damage {when}"] = not data.repairs
         kept = data.note("kept note")
         checks[f"earlier note intact {when}"] = (
             kept is not None and kept.body == "kept body" and not kept.deleted)
@@ -658,11 +698,13 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str) -> dict:
     try:
         result["checks"] = SCENARIOS[name](s)
         result["passed"] = all(result["checks"].values())
-        result["recorded"] = s.info
     except (FlowError, DataError, OSError, RuntimeError, TimeoutError) as error:
         result["passed"] = False
         result["error"] = str(error)
     finally:
+        # Kept on failure too, to show how far the run got on Data.
+        result["seen on Data during the run"] = s.evidence
+        result["recorded"] = s.info
         for leftover in ("data.raw", "pending.png", "serial.log", "qmp.sock"):
             (s.run / leftover).unlink(missing_ok=True)
         for log in s.run.glob("serial-boot*.log"):

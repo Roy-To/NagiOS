@@ -28,10 +28,12 @@ mod agenda_layout;
 mod dates;
 mod delete_time;
 mod detail;
+mod editor_caret;
 mod editor_focus;
 mod field_errors;
 mod save_failure;
 mod stale_key;
+mod typing;
 
 const LOCALES: [Locale; 2] = [Locale::EnUs, Locale::JaJp];
 const LABELS: [&str; 5] = [
