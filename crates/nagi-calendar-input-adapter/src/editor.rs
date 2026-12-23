@@ -50,6 +50,7 @@ pub struct CalendarEditor {
     /// `moves_caret`.
     caret: usize,
     moves_caret: bool,
+    signs_in_title: bool,
 }
 
 impl CalendarEditor {
@@ -95,6 +96,7 @@ impl CalendarEditor {
             editable_times,
             kept_length: None,
             moves_caret: false,
+            signs_in_title: false,
         }
     }
 
@@ -114,6 +116,14 @@ impl CalendarEditor {
     #[must_use]
     pub fn with_moving_caret(mut self) -> Self {
         self.moves_caret = true;
+        self
+    }
+
+    /// Lets the title take the printable ASCII signs, not only letters, digits
+    /// and spaces. Off unless a screen asks for it.
+    #[must_use]
+    pub fn with_signs_in_title(mut self) -> Self {
+        self.signs_in_title = true;
         self
     }
 
@@ -165,7 +175,7 @@ impl CalendarEditor {
                     _ => 4,
                 };
                 let valid = if self.focused == 0 {
-                    ch.is_ascii_alphanumeric()
+                    ch.is_ascii_alphanumeric() || (self.signs_in_title && ch.is_ascii_punctuation())
                 } else {
                     ch.is_ascii_digit()
                 };
