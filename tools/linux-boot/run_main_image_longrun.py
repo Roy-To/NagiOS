@@ -11,7 +11,7 @@ Two parts, both on one Data image:
           the text that was typed, and e2fsck must find nothing to repair
           beyond the journal replay that every switch-off leaves.
   sizes   A note title and body, an event title and a Files name are typed
-          one ASCII character past the app's limit. Each must be saved cut
+          ten ASCII characters past the app's limit. Each must be saved cut
           exactly at the limit (the keys past it are ignored), and everything
           from the cycles must still be there.
 
@@ -209,11 +209,13 @@ class LongRun:
 
     def sizes_part(self) -> None:
         s = self.s
-        # Neither the last character kept nor the one past the limit is a space.
-        title = ("Long title " * 20)[:NOTE_TITLE_LIMIT + 1]
-        body = ("Notes body text. " * 300)[:NOTE_BODY_LIMIT] + "X"
-        event = ("Long event " * 40)[:EVENT_TITLE_LIMIT + 1]
-        name = ("long-name-" * 30)[:FILES_NAME_LIMIT + 1]
+        # Ten characters past each limit, so that a lost key cannot make text
+        # without a limit look cut at it. The last character kept is not a space.
+        past = "X" * 10
+        title = ("Long title " * 20)[:NOTE_TITLE_LIMIT] + past
+        body = ("Notes body text. " * 300)[:NOTE_BODY_LIMIT] + past
+        event = ("Long event " * 40)[:EVENT_TITLE_LIMIT] + past
+        name = ("long-name-" * 30)[:FILES_NAME_LIMIT] + past.lower()
         guest, timing = self.start(self.cycles + 1)
         try:
             guest.keys("ret")  # Notes
