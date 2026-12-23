@@ -11,6 +11,7 @@ use crate::{
     ResidentModelRuntime, ResourceBudget, RoleId, RuntimeError, RuntimeResourceReport, StoreError,
     TextChunkSink,
 };
+use nagi_model::{MeasuredMemory, MeasuredResourceBudget, MemoryAdmissionError};
 
 /// Opens only the configured model-store artifact; no model-selected path is
 /// accepted. Opening and integrity verification happen at the first request.
@@ -39,6 +40,7 @@ pub enum ModelServiceError {
     Runtime(RuntimeError),
     Store(StoreError),
     ResourceLimit,
+    MemoryAdmission(MemoryAdmissionError),
     ModelUnavailable,
     ClockUnavailable,
 }
@@ -56,9 +58,15 @@ pub struct LazyModelService<B: ModelBackend, A: ModelArtifactSource, C: ModelSer
     runtime: ResidentModelRuntime<B>,
     artifacts: A,
     clock: C,
-    resources: ResourceBudget,
+    resources: ServiceResources,
     limits: ModelServiceLimits,
     state: LifecycleState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ServiceResources {
+    Explicit(ResourceBudget),
+    Measured(MeasuredResourceBudget),
 }
 
 impl<B: ModelBackend, A: ModelArtifactSource, C: ModelServiceClock> LazyModelService<B, A, C> {
@@ -82,7 +90,7 @@ impl<B: ModelBackend, A: ModelArtifactSource, C: ModelServiceClock> LazyModelSer
             runtime: ResidentModelRuntime::new(backend),
             artifacts,
             clock,
-            resources,
+            resources: ServiceResources::Explicit(resources),
             limits,
             state: LifecycleState::Unloaded,
         })
@@ -142,11 +150,29 @@ impl<B: ModelBackend, A: ModelArtifactSource, C: ModelServiceClock> LazyModelSer
         &mut self,
         resources: ResourceBudget,
     ) -> Result<(), ModelServiceError> {
-        self.resources = resources;
+        self.resources = ServiceResources::Explicit(resources);
         if !resources_fit(self.model.manifest(), resources) {
             self.unload()?;
         }
         Ok(())
+    }
+
+    /// Applies a fresh Resource Manager budget whose memory result is either a
+    /// measurement after its own deductions or explicitly unavailable.
+    pub fn set_measured_resource_budget(
+        &mut self,
+        resources: MeasuredResourceBudget,
+    ) -> Result<(), ModelServiceError> {
+        self.resources = ServiceResources::Measured(resources);
+        match self.resource_admission() {
+            Ok(()) | Err(ModelServiceError::MemoryAdmission(MemoryAdmissionError::Unavailable)) => {
+                Ok(())
+            }
+            Err(_) => {
+                self.unload()?;
+                Ok(())
+            }
+        }
     }
 
     /// Call on sign-out, lock, or resource pressure. A new request loads again.
@@ -182,9 +208,15 @@ impl<B: ModelBackend, A: ModelArtifactSource, C: ModelServiceClock> LazyModelSer
             ));
         }
         let manifest = self.model.manifest();
-        if !resources_fit(manifest, self.resources) {
-            self.unload()?;
-            return Err(ModelServiceError::ResourceLimit);
+        match self.resource_admission() {
+            Ok(()) => {}
+            Err(error @ ModelServiceError::MemoryAdmission(MemoryAdmissionError::Unavailable)) => {
+                return Err(error);
+            }
+            Err(error) => {
+                self.unload()?;
+                return Err(error);
+            }
         }
         let bytes = request
             .input
@@ -274,6 +306,53 @@ impl<B: ModelBackend, A: ModelArtifactSource, C: ModelServiceClock> LazyModelSer
             self.state = LifecycleState::Ready;
         }
         result.map_err(ModelServiceError::Runtime)
+    }
+
+    fn resource_admission(&self) -> Result<(), ModelServiceError> {
+        let manifest = self.model.manifest();
+        match self.resources {
+            ServiceResources::Explicit(resources) => {
+                if resources_fit(manifest, resources) {
+                    Ok(())
+                } else {
+                    Err(ModelServiceError::ResourceLimit)
+                }
+            }
+            ServiceResources::Measured(resources) => {
+                let resident = self.runtime.model_id().is_some();
+                let other = ResourceBudget {
+                    available_ram_bytes: u64::MAX,
+                    available_storage_bytes: resources.available_storage_bytes,
+                    cpu_cores: resources.cpu_cores,
+                    gpu_available: resources.gpu_available,
+                };
+                if !resources_fit(manifest, other) {
+                    return Err(ModelServiceError::ResourceLimit);
+                }
+                // A resident model does not need its manifest minimum a second
+                // time. Its pages already reduce the fresh measurement; only a
+                // measured zero calls for pressure unload. An unloaded model
+                // still compares the fresh measurement with its load minimum.
+                match resources.memory {
+                    MeasuredMemory::Unavailable => Err(ModelServiceError::MemoryAdmission(
+                        MemoryAdmissionError::Unavailable,
+                    )),
+                    MeasuredMemory::Available { available_bytes }
+                        if (resident && available_bytes == 0)
+                            || (!resident
+                                && available_bytes < manifest.resources.minimum_ram_bytes) =>
+                    {
+                        Err(ModelServiceError::MemoryAdmission(
+                            MemoryAdmissionError::Insufficient {
+                                required_bytes: manifest.resources.minimum_ram_bytes,
+                                available_bytes,
+                            },
+                        ))
+                    }
+                    MeasuredMemory::Available { .. } => Ok(()),
+                }
+            }
+        }
     }
 }
 

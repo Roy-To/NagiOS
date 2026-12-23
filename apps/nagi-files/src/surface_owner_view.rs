@@ -14,6 +14,12 @@ use crate::{
 
 use super::InputDisposition;
 
+// The three-pane canvas needs the breadcrumb, pane title and one resource row.
+const MIN_PANE_HEIGHT_WITH_FOCUSED_ROW: i32 = 67;
+const OVERLAY_CAPTION_HEIGHT: i32 = 16;
+const OVERLAY_LINE_HEIGHT: i32 = 12;
+const MAX_TRASH_VISIBLE_LINES: usize = 7;
+
 pub(super) struct OwnerView {
     channel: UnixStream,
     keys: FilesKeys,
@@ -327,7 +333,9 @@ impl OwnerView {
     }
 
     /// Draws the bottom overlay and returns its top edge, so the caller can
-    /// keep the panes, and the focused row, above it.
+    /// keep the panes, and the focused row, above it. Passive overlays yield
+    /// rows before they cover that focused row; an active name editor and the
+    /// selected trash row retain their own visible focus line.
     pub(super) fn draw_overlay(
         &self,
         canvas: &mut impl FilesCanvas,
@@ -335,6 +343,7 @@ impl OwnerView {
         height: i32,
         locale: Locale,
     ) -> i32 {
+        let active_overlay = self.keys.name_input().is_some() || self.keys.in_trash();
         let (caption, lines) = if let Some((name, invalid)) = self.keys.name_input() {
             let caption = if invalid {
                 "files.error.invalid_name"
@@ -355,11 +364,15 @@ impl OwnerView {
                 .iter()
                 .position(|entry| Some(entry.id) == selected)
                 .unwrap_or(0);
+            let visible = overlay_line_capacity(height)
+                .clamp(1, MAX_TRASH_VISIBLE_LINES)
+                .min(self.trash.len());
+            let start = focus.saturating_sub(visible.saturating_sub(1));
             let lines = self
                 .trash
                 .iter()
-                .skip(focus.saturating_sub(6))
-                .take(7)
+                .skip(start)
+                .take(visible)
                 .map(|entry| {
                     let mark = if Some(entry.id) == selected { ">" } else { " " };
                     format!("{mark} {}", entry.original_location.as_str())
@@ -367,14 +380,27 @@ impl OwnerView {
                 .collect();
             ("files.owner.trash", lines)
         } else if !self.preview.is_empty() {
-            ("files.owner.preview", self.preview.clone())
+            (
+                "files.owner.preview",
+                self.preview
+                    .iter()
+                    .take(overlay_line_capacity(height))
+                    .cloned()
+                    .collect(),
+            )
         } else if self.has_previous_page || self.has_next_page {
             ("files.owner.page_navigation", Vec::new())
         } else {
             ("files.owner.shortcuts", Vec::new())
         };
         let caption = crate::localization::text(locale, caption).unwrap_or_default();
-        let top = (height - 16 - 12 * lines.len() as i32).max(0);
+        let overlay_height = OVERLAY_CAPTION_HEIGHT + OVERLAY_LINE_HEIGHT * lines.len() as i32;
+        if !active_overlay
+            && height.saturating_sub(overlay_height) < MIN_PANE_HEIGHT_WITH_FOCUSED_ROW
+        {
+            return height;
+        }
+        let top = (height - overlay_height).max(0);
         canvas.fill_rect(
             FilesCanvasRect::new(0, top, width, height - top),
             ColorRole::Canvas,
@@ -397,6 +423,13 @@ impl OwnerView {
     }
 }
 
+fn overlay_line_capacity(height: i32) -> usize {
+    height
+        .saturating_sub(MIN_PANE_HEIGHT_WITH_FOCUSED_ROW + OVERLAY_CAPTION_HEIGHT)
+        .max(0) as usize
+        / OVERLAY_LINE_HEIGHT as usize
+}
+
 fn unexpected() -> io::Error {
     io::Error::from(io::ErrorKind::InvalidData)
 }
@@ -411,6 +444,24 @@ mod tests {
     use std::path::PathBuf;
     use std::thread;
 
+    #[derive(Default)]
+    struct OverlayCanvas {
+        fills: Vec<FilesCanvasRect>,
+        texts: Vec<String>,
+    }
+
+    impl crate::FilesCanvas for OverlayCanvas {
+        fn fill_rect(&mut self, bounds: FilesCanvasRect, _: ColorRole) {
+            self.fills.push(bounds);
+        }
+
+        fn frame_rect(&mut self, _: FilesCanvasRect, _: ColorRole) {}
+
+        fn text(&mut self, _: FilesCanvasRect, value: &str, _: TypeRole, _: ColorRole) {
+            self.texts.push(value.to_owned());
+        }
+    }
+
     fn key_input(code: u16) -> SurfaceInputEvent {
         SurfaceInputEvent {
             surface_id: 1,
@@ -422,6 +473,118 @@ mod tests {
                 pressed: true,
             },
         }
+    }
+
+    #[test]
+    fn preview_overlay_leaves_height_for_the_focused_resource_row() {
+        let (client, _owner) = UnixStream::pair().unwrap();
+        let mut view = OwnerView::new(client);
+        view.preview = (0..8).map(|index| format!("preview-{index}")).collect();
+        let mut canvas = OverlayCanvas::default();
+
+        let top = view.draw_overlay(&mut canvas, 320, 104, Locale::EnUs);
+
+        assert!(
+            top >= 67,
+            "preview overlay starts at {top}, leaving too little height for a focused row"
+        );
+        assert_eq!(canvas.fills[0].y, top);
+        assert_eq!(
+            canvas
+                .texts
+                .iter()
+                .filter(|line| line.starts_with("preview-"))
+                .count(),
+            1
+        );
+        assert!(canvas.texts.iter().any(|line| line == "preview-0"));
+        assert!(!canvas.texts.iter().any(|line| line == "preview-1"));
+    }
+
+    #[test]
+    fn passive_preview_is_not_drawn_when_it_cannot_preserve_the_focused_row() {
+        let (client, _owner) = UnixStream::pair().unwrap();
+        let mut view = OwnerView::new(client);
+        view.preview = vec!["preview-0".into(), "preview-1".into()];
+        let mut canvas = OverlayCanvas::default();
+
+        let top = view.draw_overlay(&mut canvas, 320, 80, Locale::EnUs);
+
+        assert_eq!(top, 80);
+        assert!(canvas.fills.is_empty());
+        assert!(canvas.texts.is_empty());
+    }
+
+    #[test]
+    fn trash_overlay_keeps_the_selected_row_visible_in_a_limited_height() {
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(request, Request::List { trash: true, .. }));
+            owner
+                .write_all(
+                    &encode_message(&Reply::TrashListed { entries: vec![] }, MAX_REPLY).unwrap(),
+                )
+                .unwrap();
+        });
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        assert_eq!(
+            view.on_input(&mut app, key_input(20)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        server.join().unwrap();
+        view.trash = (0..8)
+            .map(|index| TrashEntry {
+                id: crate::ResourceId(index + 1),
+                original_location: Location::parse(&format!("deleted-{index}")).unwrap(),
+                kind: crate::EntryKind::File,
+                size_bytes: Some(1),
+                deleted_at: index as i64,
+            })
+            .collect();
+        for _ in 0..4 {
+            assert_eq!(
+                view.on_input(&mut app, key_input(108)).unwrap(),
+                InputDisposition::StateChanged
+            );
+        }
+        let mut canvas = OverlayCanvas::default();
+
+        let top = view.draw_overlay(&mut canvas, 320, 104, Locale::EnUs);
+
+        assert!(top >= MIN_PANE_HEIGHT_WITH_FOCUSED_ROW);
+        assert!(
+            canvas.texts.iter().any(|line| line == "> deleted-4"),
+            "the selected trash row disappeared: {:?}",
+            canvas.texts
+        );
+        assert_eq!(
+            canvas
+                .texts
+                .iter()
+                .filter(|line| line.contains("deleted-"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn active_name_editor_keeps_its_input_line_visible_at_low_height() {
+        let (client, _owner) = UnixStream::pair().unwrap();
+        let mut view = OwnerView::new(client);
+        view.keys.begin_restore_as(
+            crate::ResourceId(1),
+            Location::root(),
+            &FileName::parse("restore.txt").unwrap(),
+        );
+        let mut canvas = OverlayCanvas::default();
+
+        let top = view.draw_overlay(&mut canvas, 320, 84, Locale::EnUs);
+
+        assert!(top >= 0);
+        assert!(canvas.texts.iter().any(|line| line == "restore.txt"));
+        assert!(canvas.fills[0].height <= 28);
     }
 
     #[test]
