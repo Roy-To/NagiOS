@@ -19,6 +19,7 @@
 | D-6 | 日本語入力は、共通の入力経路ができてから対応する。それまでは英数字だけを受け付ける | §4.3 |
 | D-7 | 利用者に見せる表示名は「Terminal」とする | §1.2、§4.4 |
 | D-8 | この文書のそのほかの案は、そのまま採用する。対象は、アプリ ID `org.nagi.terminal`、§1.3 の `TERM-*` の範囲、§2.2 のコマンド表、§2.4 の削除系の確認、§4.2 のスクロールバックの上限、§6 の受入試験、§7 の実装の分け方など。採用したのは設計上の案であり、本文で「推測」と書いた前提は、確かめるまで事実として扱わない | 各章 |
+| D-9 | Terminal 専用の保存領域のために、Data ボリュームの保存形式に種類を1つ足す（Profile 上の Terminal 用の領域）。これは、作業の決まり「保存形式を変えない」に対する、利用者が認めた例外である（2026-12-23） | §2.3、§7 |
 
 この決定は、製品決定 [DEC-130](../product-decisions/DEC-130-terminal-0.2-scope.md) にも記録した。0.2 の範囲を狭めたことは、`docs/NAGI_FIRST_PARTY_SOFTWARE_IMPLEMENTATION_SPEC.md` §55 の冒頭にも日付付きで注記した。
 
@@ -118,8 +119,8 @@ Terminal は 0.2 の必須範囲に入れる（D-1）。0.2 の Terminal は「N
 ### 2.3 ファイルの範囲
 
 - 0.2 の Terminal が読み書きできるのは、Settings と同じ形の「アプリ専用の保存領域」だけとする（`user/nagi-init/src/linux_init.rs` の `ProcessFilesystemPolicy::Application`、`user/nagi-init/src/linux_release_desktop.rs` の Settings の分岐）。製品版の Calendar は仲介付き（`brokered_calendar_with_owner_channel`）なので、同じ形ではない。
-- **保存形式の変更が要る（ユーザーの判断待ち、§8.2 の U-16）:** この領域を Terminal に用意するには、Data ボリュームの Profile 上に Terminal 用の領域を足す必要がある。具体的には、`crates/nagi-profile-volume-owner/src/lib.rs` の `AppStorageKind`（今は Notes・Settings・Calendar・UserFiles だけ）、同じクレートの `linux_data.rs` にある領域名と目印（例: `profile-settings-v1`・`NAGI-SETTINGS-PROFILE-1`）、アプリごとの UID 定数、`user/nagi-init/src/profile_volume_notes_owner.rs` の `ProfileAppProcessRootKind` に Terminal を加えることになる。これは保存形式の変更にあたる。今の作業の決まりでは保存形式を変えないため、この部分は利用者が判断するまで実装しない（§7 の 3a）。
-- 保存形式を変えずに始める案として、Terminal が開いている間だけの一時領域（既存の `ProcessFilesystemPolicy::PrivateTmpfs` と同じ形）にする方法がある。この場合、Terminal で作ったファイルは閉じると消える。ただし、これは D-8 で採用した「アプリ専用の保存領域」を変えることになるので、これも利用者の判断が要る（U-16）。
+- **保存形式に種類を1つ足す（D-9、利用者の決定 2026-12-23）:** この領域を Terminal に用意するため、Data ボリュームの Profile 上に Terminal 用の領域を足す。これは、作業の決まり「保存形式を変えない」に対する、利用者が認めた例外である。足す対象は、`crates/nagi-profile-volume-owner/src/lib.rs` の `AppStorageKind`（今は Notes・Settings・Calendar・UserFiles だけ）、同じクレートの `linux_data.rs` にある領域名と目印（例: `profile-settings-v1`・`NAGI-SETTINGS-PROFILE-1` にならった Terminal 用の名前）、アプリごとの UID 定数、`user/nagi-init/src/profile_volume_notes_owner.rs` の `ProfileAppProcessRootKind` である。例外の範囲は Terminal 用の種類を1つ足すことだけで、既存の領域の形式は変えない。実装は §7 の 3a で行い、この文書の PR では保存形式を変えない。
+- Terminal が開いている間だけの一時領域（既存の `ProcessFilesystemPolicy::PrivateTmpfs` と同じ形）にする案は、採用しなかった（D-9）。
 - 利用者の Documents など、専用領域の外にある利用者ファイルには 0.2 では触れない（D-3）。Files アプリが使う仲介（ブローカー、`ProcessFilesystemPolicy::BrokeredFiles`）も Terminal には渡さない。
 - パスは Terminal の中の論理パスとして扱い、ホストや Linux の実パスを利用者に見せない（推測: `crates/nagi-capability/src/model.rs` の `CapabilityScope::Filesystem` が論理パスを検証している）。
 
@@ -291,7 +292,7 @@ Terminal はネットワーク名前空間を分けた状態で動かし、外�
 |---|---|---|---|---|
 | 1 | Terminal Core（コマンド解析・コマンド表・スクロールバック・入力行の状態）と H 試験 | `user/nagi-terminal`（新規） | なし | なし |
 | 2 | 組み込みコマンドの作業領域部分。専用領域の中だけで動くファイル操作。領域は Terminal に渡された根のディレクトリとして扱い、H 試験では一時ディレクトリを使う | `user/nagi-terminal` | 1 | なし（領域の外は 3 で強制する。領域そのものの用意は 3a） |
-| 3a | Terminal 用の保存領域を Data ボリュームの Profile 上に足す（§2.3） | `crates/nagi-profile-volume-owner/src/lib.rs`、`crates/nagi-profile-volume-owner/src/linux_data.rs`、`user/nagi-init/src/profile_volume_notes_owner.rs` | 1 | **あり**。保存形式の変更にあたる。利用者の判断（U-16）が出るまで着手しない。一時領域の案を選んだ場合はこの行は不要 |
+| 3a | Terminal 用の保存領域を Data ボリュームの Profile 上に足す（§2.3、D-9）。既存の Settings の領域の作り方にならい、Terminal 用の種類・領域名と目印・UID 定数・`ProfileAppProcessRootKind` を1つずつ足す。既存の領域の形式は変えない。既存の Data ボリュームで、Terminal の領域がまだない状態からの作成と、作成後の再起動で中身が残ることを試験する | `crates/nagi-profile-volume-owner/src/lib.rs`、`crates/nagi-profile-volume-owner/src/linux_data.rs`、`user/nagi-init/src/profile_volume_notes_owner.rs` | 1 | **あり**。保存形式に種類を足す変更（利用者が認めた例外、D-9）。保存形式に触れる変更として、境界の変更と同じ確認を受ける |
 | 3 | PID 1 への組み込み。アプリ ID、専用 UID、`ProcessFilesystemPolicy`、seccomp（起動後の `exec` 拒否を含む）、署名済みパッケージと起動カタログへの登録 | `user/nagi-init/src/linux_init.rs`、`user/nagi-init/src/linux_release_desktop.rs`、`user/nagi-init/src/desktop_shell_model.rs`、パッケージ関連 | 1、3a | **あり**。隔離と起動経路を変えるため、境界に触れる変更として扱い、既存の手順どおりの確認を受ける |
 | 4a | NIPC v1 のフレームと入力を扱う Terminal 側の層。偽の通信路を使った H 試験 | `user/nagi-terminal` | 1 | なし（既存の画面契約を使うだけ） |
 | 4b | 起動カタログへの登録と、実際の画面への接続 | `user/nagi-terminal`、3 で触るファイル | 3 | 小さい |
@@ -303,7 +304,7 @@ Terminal はネットワーク名前空間を分けた状態で動かし、外�
 
 - 3 で触る `user/nagi-init/src/linux_init.rs` と `user/nagi-init/src/linux_release_desktop.rs` は、ほかの作業でも頻繁に変わるファイルである。3 は小さく分け、ほかのアプリの起動を変える作業と同時に進めない。
 - 1・2・4a は 3 を待たずに進められる。2 と 4a は、実際の保存領域や画面がなくても H 試験で確かめられる形にする。
-- 3a は保存形式の変更なので、利用者が U-16 を判断するまで止める。
+- 3a は D-9 に基づいて進めてよい。ただし `user/nagi-init` の変更を含むため、`user/nagi-init` を変えない作業の範囲では行わず、3 と同じく別の PR で確認を受ける。
 - 5 は 0.2-M08（Identity・Session・Capability）と M10（サービス IPC 契約）の公開契約が固まってから着手する。
 
 ## 8. 決まった点と残る未決定の点
@@ -323,6 +324,7 @@ Terminal はネットワーク名前空間を分けた状態で動かし、外�
 | U-10 | 入力履歴を保存するか | 保存しない（D-4） |
 | U-12 | 削除系コマンドの確認の形 | `y` の入力で実行する（D-8） |
 | U-13 | 表示名とアプリ ID | 表示名は「Terminal」（D-7）、アプリ ID は `org.nagi.terminal`（D-8） |
+| U-16 | Terminal の保存領域のために保存形式を足すか、閉じると消える一時領域にするか | 保存形式に種類を1つ足す（D-9）。保存形式を変えない決まりの、利用者が認めた例外（2026-12-23） |
 | U-15 | 上の決定を製品決定（`DEC-*.md`）として記録するか | 記録する。[DEC-130](../product-decisions/DEC-130-terminal-0.2-scope.md)（利用者の決定、2026-12-23） |
 
 0.2 で外部プログラム・パイプ・AI を入れないことも決まった（D-2）。そのため U-5 と U-11 は、0.2 より後の版の問いとして 8.2 に残す。
@@ -335,7 +337,6 @@ Terminal はネットワーク名前空間を分けた状態で動かし、外�
 | U-5 | 外部プログラムの起動・PTY・パイプを入れる版（0.2 では入れない、D-2）。DEC-114 の開発者モードの隔離 Linux 環境と Terminal をどうつなぐか（同じアプリの別モードにするか、別の境界にするか） | 利用者。DEC-114 の PROVISIONAL を決めるときに合わせて判断 |
 | U-6 | 起動後の `execve`／`execveat` 拒否を、Terminal だけでなく既存のアプリにも広げるか | 隔離の担当 |
 | U-7 | Terminal の画面経路を NIPC v1 から Wayland 経路へ移す時期 | 利用者と表示の担当 |
-| U-16 | Terminal の保存領域のために Data ボリュームの保存形式（Profile 上の領域）を足してよいか。足さない場合、Terminal が開いている間だけの一時領域にするか（§2.3、§7 の 3a） | 利用者 |
 | U-17 | Terminal でクリップボード（貼り付け）を受け付けるか。受け付ける場合の経路と権限 | 利用者と入力の担当 |
 | U-11 | 自然言語・AI による Natural／Assisted Surface を入れる版（0.2 では入れない、D-2）と、その安全設計 | 利用者 |
 | U-14 | 0.2 で扱わない `TERM-*` の 14 項目を、どの版で扱うか | 利用者 |
