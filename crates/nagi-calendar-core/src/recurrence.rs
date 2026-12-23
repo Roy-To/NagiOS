@@ -63,7 +63,8 @@ fn gcd(mut left: u64, mut right: u64) -> u64 {
     left
 }
 fn is_leap_year_mod_400(year: u64) -> bool {
-    year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
+    year.checked_rem(4) == Some(0)
+        && (year.checked_rem(100) != Some(0) || year.checked_rem(400) == Some(0))
 }
 impl Recurrence {
     pub fn validate(&self, base: OccurrenceKey) -> Result<()> {
@@ -424,11 +425,12 @@ pub fn expand(
             let start = expansion_start_index(draft, r, window, resolver, context, limits.max_scan)
                 .unwrap_or(0);
             r.keys_from(draft.schedule.key(), limits.max_scan, start, |key| {
+                if draft.exdates.contains(&key) {
+                    return Ok(false);
+                }
                 let schedule = draft.schedule.shifted(key, resolver)?;
                 let interval = schedule.resolve(resolver, context)?;
-                if !draft.exdates.contains(&key) {
-                    emit_occurrence(&mut result, limits, key, schedule, interval, window)?;
-                }
+                emit_occurrence(&mut result, limits, key, schedule, interval, window)?;
                 Ok(interval.start() >= window.end())
             })?;
             result.sort_by_key(|o| (o.interval.start(), o.original_key));
