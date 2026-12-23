@@ -17,6 +17,14 @@ pub enum InputEvent {
     },
     /// Pointer motion and buttons; every action is reachable without one.
     Pointer,
+    /// The surface now has this pixel size.
+    Resized {
+        width: u16,
+        height: u16,
+    },
+    /// Input reaches Terminal again after a pause, such as a screen lock or
+    /// lost focus. Key releases may have been missed meanwhile.
+    FocusReturned,
 }
 
 /// Why the loop stopped. Only `Exited` is a normal end.
@@ -31,9 +39,11 @@ pub enum RunEnd {
     FrameFailed,
 }
 
+/// Draws, waits for input and applies it until Terminal exits or the surface
+/// stops. A resize replaces `screen` and redraws at the new size.
 pub fn run<P, N, PE, NE>(
     terminal: &mut Terminal,
-    screen: &Screen,
+    screen: &mut Screen,
     mut present: P,
     mut next: N,
 ) -> RunEnd
@@ -50,18 +60,24 @@ where
         if present(screen.width(), screen.height(), &screen.render(terminal)).is_err() {
             return RunEnd::FrameFailed;
         }
-        let key = loop {
+        loop {
             match next() {
                 Ok(Some(InputEvent::Key { code, pressed })) => {
                     if let Some(key) = keys.handle(code, pressed) {
-                        break key;
+                        terminal.handle_key(key);
+                        break;
                     }
                 }
+                Ok(Some(InputEvent::Resized { width, height })) => {
+                    *screen = Screen::new(width, height);
+                    screen.fit(terminal);
+                    break;
+                }
+                Ok(Some(InputEvent::FocusReturned)) => keys.reset(),
                 Ok(Some(InputEvent::Pointer)) => {}
                 Ok(None) => return RunEnd::InputClosed,
                 Err(_) => return RunEnd::InputFailed,
             }
-        };
-        terminal.handle_key(key);
+        }
     }
 }

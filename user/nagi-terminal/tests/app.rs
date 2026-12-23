@@ -29,7 +29,7 @@ const EXIT: [u16; 4] = [18, 45, 23, 20];
 #[test]
 fn typed_exit_ends_the_loop_with_code_zero_after_drawing_each_change() {
     let mut terminal = Terminal::new(Locale::EnUs);
-    let screen = Screen::new(320, 120);
+    let mut screen = Screen::new(320, 120);
     let mut events = keys(&EXIT);
     events.insert(0, InputEvent::Pointer);
     events.extend(keys(&[ENTER]));
@@ -37,7 +37,7 @@ fn typed_exit_ends_the_loop_with_code_zero_after_drawing_each_change() {
     let mut frames = Vec::new();
     let end = run(
         &mut terminal,
-        &screen,
+        &mut screen,
         |w, h, pixels: &[u8]| {
             assert_eq!(pixels.len(), usize::from(w) * usize::from(h) * 4);
             frames.push(pixels.to_vec());
@@ -54,18 +54,18 @@ fn typed_exit_ends_the_loop_with_code_zero_after_drawing_each_change() {
 
 #[test]
 fn closed_input_and_failures_end_the_loop_without_success() {
-    let screen = Screen::new(320, 120);
+    let mut screen = Screen::new(320, 120);
     let mut terminal = Terminal::new(Locale::EnUs);
     let end = run(
         &mut terminal,
-        &screen,
+        &mut screen,
         |_, _, _: &[u8]| Ok::<(), ()>(()),
         || Ok::<_, ()>(None),
     );
     assert_eq!(end, RunEnd::InputClosed);
     let end = run(
         &mut terminal,
-        &screen,
+        &mut screen,
         |_, _, _: &[u8]| Err(()),
         || Ok::<_, ()>(None),
     );
@@ -73,7 +73,7 @@ fn closed_input_and_failures_end_the_loop_without_success() {
     let mut sent = false;
     let end = run(
         &mut terminal,
-        &screen,
+        &mut screen,
         |_, _, _: &[u8]| Ok::<(), ()>(()),
         || {
             if sent {
@@ -89,4 +89,41 @@ fn closed_input_and_failures_end_the_loop_without_success() {
     );
     assert_eq!(end, RunEnd::InputFailed);
     assert_eq!(terminal.input().text(), "a");
+}
+
+const LEFT_SHIFT: u16 = 42;
+
+#[test]
+fn resize_redraws_at_the_new_size_and_returned_focus_releases_modifiers() {
+    let mut terminal = Terminal::new(Locale::EnUs);
+    let mut screen = Screen::new(320, 120);
+    let mut events = vec![
+        InputEvent::Resized {
+            width: 400,
+            height: 200,
+        },
+        InputEvent::Key {
+            code: LEFT_SHIFT,
+            pressed: true,
+        },
+        // The Shift release is lost while the screen is locked.
+        InputEvent::FocusReturned,
+    ];
+    events.extend(keys(&[30]));
+    let mut events = events.into_iter();
+    let mut sizes = Vec::new();
+    let end = run(
+        &mut terminal,
+        &mut screen,
+        |w, h, pixels: &[u8]| {
+            assert_eq!(pixels.len(), usize::from(w) * usize::from(h) * 4);
+            sizes.push((w, h));
+            Ok::<(), ()>(())
+        },
+        || Ok::<_, ()>(events.next()),
+    );
+    assert_eq!(end, RunEnd::InputClosed);
+    assert_eq!(sizes, [(320, 120), (400, 200), (400, 200)]);
+    assert_eq!((screen.width(), screen.height()), (400, 200));
+    assert_eq!(terminal.input().text(), "a", "Shift is no longer held");
 }
