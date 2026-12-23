@@ -18,9 +18,9 @@
 | D-5 | 画面は今の NIPC v1 の経路（`crates/nagi-desktop-surface-contract`）で始める | §4.1 |
 | D-6 | 日本語入力は、共通の入力経路ができてから対応する。それまでは英数字だけを受け付ける | §4.3 |
 | D-7 | 利用者に見せる表示名は「Terminal」とする | §1.2、§4.4 |
-| D-8 | この文書のそのほかの案は、そのまま採用する。対象は、アプリ ID `org.nagi.terminal`、§1.3 の `TERM-*` の範囲、§2.2 のコマンド表、§2.4 の削除系の確認、§4.2 のスクロールバックの上限、§6 の受入試験、§7 の実装の分け方など | 各章 |
+| D-8 | この文書のそのほかの案は、そのまま採用する。対象は、アプリ ID `org.nagi.terminal`、§1.3 の `TERM-*` の範囲、§2.2 のコマンド表、§2.4 の削除系の確認、§4.2 のスクロールバックの上限、§6 の受入試験、§7 の実装の分け方など。採用したのは設計上の案であり、本文で「推測」と書いた前提は、確かめるまで事実として扱わない | 各章 |
 
-この決定は、製品決定 [DEC-130](../product-decisions/DEC-130-terminal-0.2-scope.md) にも記録した。
+この決定は、製品決定 [DEC-130](../product-decisions/DEC-130-terminal-0.2-scope.md) にも記録した。0.2 の範囲を狭めたことは、`docs/NAGI_FIRST_PARTY_SOFTWARE_IMPLEMENTATION_SPEC.md` §55 の冒頭にも日付付きで注記した。
 
 ## 0. この文書の位置づけと根拠
 
@@ -81,6 +81,7 @@ Terminal は 0.2 の必須範囲に入れる（D-1）。0.2 の Terminal は「N
 | 利用者ファイル（Documents など） | 含めない | D-3。直接アクセスも、Files の仲介を通したアクセスも行わない。 |
 | ネットワークを使うコマンド | 含めない | ネットワーク名前空間を分けたままにする。 |
 | 管理者（Owner）操作・権限昇格（`sudo` 相当） | 含めない | Terminal を経由した昇格の経路を作らない。 |
+| クリップボード（コピー・貼り付け） | 含めない | 貼り付けは入力の偽装に関わるため、0.2 では受け付けない。入れるかどうかと入れ方は未決定（§8.2 の U-17）。入れる場合は、共通のクリップボード経路と権限判定を通す。 |
 | 開発者モードの隔離 Linux 環境 | 含めない | DEC-114 の別作業。将来つなぐ場合も、Terminal とは別の境界として扱う。 |
 
 ### 1.3 `TERM-001`〜`TERM-018` との対応
@@ -116,7 +117,9 @@ Terminal は 0.2 の必須範囲に入れる（D-1）。0.2 の Terminal は「N
 
 ### 2.3 ファイルの範囲
 
-- 0.2 の Terminal が読み書きできるのは、Settings・Calendar と同じ形の「アプリ専用の保存領域」だけとする（`user/nagi-init/src/linux_init.rs` の `ProcessFilesystemPolicy::Application`、`user/nagi-init/src/linux_release_desktop.rs` の Settings・Calendar の分岐）。
+- 0.2 の Terminal が読み書きできるのは、Settings と同じ形の「アプリ専用の保存領域」だけとする（`user/nagi-init/src/linux_init.rs` の `ProcessFilesystemPolicy::Application`、`user/nagi-init/src/linux_release_desktop.rs` の Settings の分岐）。製品版の Calendar は仲介付き（`brokered_calendar_with_owner_channel`）なので、同じ形ではない。
+- **保存形式の変更が要る（ユーザーの判断待ち、§8.2 の U-16）:** この領域を Terminal に用意するには、Data ボリュームの Profile 上に Terminal 用の領域を足す必要がある。具体的には、`crates/nagi-profile-volume-owner/src/lib.rs` の `AppStorageKind`（今は Notes・Settings・Calendar・UserFiles だけ）、同じクレートの `linux_data.rs` にある領域名と目印（例: `profile-settings-v1`・`NAGI-SETTINGS-PROFILE-1`）、アプリごとの UID 定数、`user/nagi-init/src/profile_volume_notes_owner.rs` の `ProfileAppProcessRootKind` に Terminal を加えることになる。これは保存形式の変更にあたる。今の作業の決まりでは保存形式を変えないため、この部分は利用者が判断するまで実装しない（§7 の 3a）。
+- 保存形式を変えずに始める案として、Terminal が開いている間だけの一時領域（既存の `ProcessFilesystemPolicy::PrivateTmpfs` と同じ形）にする方法がある。この場合、Terminal で作ったファイルは閉じると消える。ただし、これは D-8 で採用した「アプリ専用の保存領域」を変えることになるので、これも利用者の判断が要る（U-16）。
 - 利用者の Documents など、専用領域の外にある利用者ファイルには 0.2 では触れない（D-3）。Files アプリが使う仲介（ブローカー、`ProcessFilesystemPolicy::BrokeredFiles`）も Terminal には渡さない。
 - パスは Terminal の中の論理パスとして扱い、ホストや Linux の実パスを利用者に見せない（推測: `crates/nagi-capability/src/model.rs` の `CapabilityScope::Filesystem` が論理パスを検証している）。
 
@@ -138,7 +141,7 @@ Terminal は 0.2 の必須範囲に入れる（D-1）。0.2 の Terminal は「N
    - PID 名前空間・マウント名前空間・ネットワーク名前空間など
    - `setgroups` で補助グループを空にし、`setresuid`／`setresgid` で専用 UID に切り替える
    - `PR_SET_NO_NEW_PRIVS`
-   - Landlock でファイル操作を専用領域に制限する
+   - マウント名前空間と chroot で、見えるファイルを専用領域と実行不可の tmpfs だけにする。Landlock も重ねて使う（今の規則は chroot の根の下を許す形で、カーネルが Landlock に対応していないときは何もせずに続行する。製品カーネルは `CONFIG_SECURITY_LANDLOCK=y`）
    - seccomp で syscall を制限する
    - `close_range` で引き継ぐファイル記述子を限定する
 4. Terminal のために、これらの制限を緩める例外を作らない。Terminal のための新しい「全許可」の方針も作らない（`AGENTS.md` の Capability security）。
@@ -147,7 +150,7 @@ Terminal は 0.2 の必須範囲に入れる（D-1）。0.2 の Terminal は「N
 
 1. 既存のアプリ用 seccomp フィルターは、`fork`・`vfork`・スレッド以外の `clone` を拒否し、`clone3` も拒否している（`user/nagi-init/src/linux_init.rs` の `PEER_CHANNEL_FD_DELEGATION_SECCOMP_FILTER` と、その直前のフィルターの説明）。Terminal にもこれをそのまま適用する。
 2. 起動後の `execve`／`execveat` を拒否しているかは、読んだ範囲では確認できなかった（推測: 起動時に `execveat` を 1 回使うことは確認した）。Terminal では、起動後の `execve`／`execveat` も拒否することを設計上の条件にし、試験で確かめる（§6 の `T-05`）。既存アプリにも同じ制限を広げるかは別に判断する（U-6）。
-3. ファイルシステムの領域は Landlock と `MOUNT_ATTR_NOEXEC` 等で実行不可にする（D-8。推測: 同じ定数が `linux_init.rs` にあり、既存アプリでの適用範囲は未確認）。
+3. アプリの保存領域は `MOUNT_ATTR_NOSUID`・`MOUNT_ATTR_NODEV`・`MOUNT_ATTR_NOEXEC`・`MOUNT_ATTR_NOSYMFOLLOW` 付きで接続されている（`user/nagi-init/src/linux_init.rs` の `app_storage.open_tree` の直後、`install_app_landlock` の説明）。ただし、今の seccomp は `memfd_create` を拒否していないので、メモリ上に作ったファイルを `execveat` で実行する経路は、実行不可の接続だけでは閉じない。Terminal では起動後の `execve`／`execveat` 自体を拒否することでこの経路も閉じ、`T-05` で確かめる。
 
 ### 3.3 ネットワーク
 
@@ -162,7 +165,7 @@ Terminal はネットワーク名前空間を分けた状態で動かし、外�
 ### 3.5 セッションとの関係
 
 1. Terminal の起動はログイン中のセッションに結びつける。セッションが失効・取り消しになったら、Terminal は新しいコマンドを受け付けず、PID 1 が終了させる（§5.3）。
-2. 画面ロック中は、Terminal の状態はそのまま残す。ただし、新しい承認を必要とする操作は受け付けない（DEC-121 Q2）。0.2 の Terminal には承認を求めるコマンドがないので、ロック中は入力が届かないことだけを確かめればよい（推測: `crates/nagi-desktop-surface-contract/src/lib.rs` の `InputSecurityMode` が、入力をどこに届けるかの区別に使われている）。
+2. 画面ロック中は、Terminal の状態はそのまま残す。ただし、新しい承認を必要とする操作は受け付けない（DEC-121 Q2）。0.2 の Terminal には承認を求めるコマンドがないので、ロック中は入力が届かないことだけを確かめればよい。Linux 版の画面ロックはまだ実装されていない（DEC-121 Q4）ので、この確認は画面ロックの実装後に行う（§6 の `T-10`）（推測: `crates/nagi-desktop-surface-contract/src/lib.rs` の `InputSecurityMode` が、入力をどこに届けるかの区別に使われている）。
 3. 自動ロックの時間を延ばす・無効にするコマンドは作らない（DEC-121 の安全境界）。
 
 ### 3.6 AI との関係
@@ -254,28 +257,31 @@ Terminal はネットワーク名前空間を分けた状態で動かし、外�
 - **L（Linux 上の同じコード）:** 隔離の設定を含む起動部分を、Linux 上で動かす試験
 - **Q（Nagi Linux イメージ・QEMU）:** 製品イメージの中での試験
 
-`M27.05` の PASS には、Q の項目が通る必要がある。H と L だけの結果を Linux イメージでの受入とみなさない（`AGENTS.md`）。
+`M27.05` の PASS には、下の表で「PASS に必須」を「はい」とした項目がすべて通る必要がある。H と L だけの結果を、Q の項目の代わりに Linux イメージでの受入とみなさない（`AGENTS.md`）。
 
-| ID | 内容 | 段階 | 期待する結果 |
-|---|---|---|---|
-| T-01 | Terminal を起動し、`echo`・`pwd`・`ls`・`mkdir`・`cat` を実行する | Q | 期待どおりの出力（`TERM-001`） |
-| T-02 | 一覧にないコマンド名や、ファイルのパスをコマンドとして入力する | H・Q | 実行せず unknown command を返す（`TERM-016`） |
-| T-03 | `cd ..` を繰り返す・`../` を含むパスを使う | H・Q | 専用領域の外に出られない |
-| T-04 | 専用領域の外（ほかのアプリの保存領域、システム領域、利用者の Documents）を読み書きしようとする | L・Q | Landlock と名前空間で拒否される |
-| T-05 | Terminal のプロセスから `execve`／`execveat`・`fork`・`clone`（スレッド以外）・`clone3` を試す | L・Q | すべて拒否される |
-| T-06 | Terminal のプロセスからネットワーク接続を試す | L・Q | 失敗する |
-| T-07 | 権限のない診断コマンドを実行する | H・Q | 拒否の理由が表示され、毎回同じ結果になる（`M08.03` と整合） |
-| T-08 | サービスへの要求の本文に、別のアプリ ID・セッション ID を入れる | L・Q | 本文の値は無視され、Terminal 自身として判定される |
-| T-09 | 実行中にセッションを取り消す・ログアウトする | Q | Terminal だけが終了し、ほかのアプリは影響を受けない |
-| T-10 | 画面ロック中にキー入力を送る | Q | Terminal に入力が届かない |
-| T-11 | モデル実行基盤を止めた状態で T-01 を行う | Q | 同じように動く（0.2 仕様 §34.6） |
-| T-12 | Terminal を強制終了させる | Q | PID 1 とほかのアプリは動き続ける。自動再起動しない |
-| T-13 | エスケープシーケンスを含むファイルを `cat` で表示する | H・Q | 制御文字は解釈されず、見える記号で表示される |
-| T-14 | 上限を超える大きさのファイルを表示する・大量の項目を `ls` する | H・Q | 打ち切られ、打ち切ったことが表示される |
-| T-15 | `rm` を実行し、確認で `y` 以外を入力する | H・Q | 削除されない（`TERM-009`） |
-| T-16 | 長い処理を Ctrl+C で中断する | H・Q | 中断と表示され、成功とは表示されない（`TERM-008`） |
-| T-17 | システム言語を英語・日本語にして、エラーを出す | Q | それぞれの言語でメッセージが出る。コマンド名は英語のまま |
-| T-18 | 0.1 で受け入れた Files・Notes・Settings・Calendar の起動試験を、Terminal 追加後にもう一度行う | Q | 回帰しない |
+今の製品イメージでは行えない操作がある。セッションの取り消しは製品イメージに開発用の入口がなく、0.1 でも製品イメージでは受け入れていない（`docs/releases/linux-0.1-preview.ja.md` の WS-10 の 6〜8）。画面ロックは Linux 版ではまだ実装されていない（DEC-121 Q4）。これらは、`M27.05` の合格が Terminal と関係のない作業の完了待ちにならないよう、L（CI の自動試験）で判定するか、PASS の必須から外して「実装されたら行う」とする。
+
+| ID | 内容 | 段階 | 期待する結果 | PASS に必須 |
+|---|---|---|---|---|
+| T-01 | Terminal を起動し、`echo`・`pwd`・`ls`・`mkdir`・`cat` を実行する | Q | 期待どおりの出力（`TERM-001`） | はい |
+| T-02 | 一覧にないコマンド名や、ファイルのパスをコマンドとして入力する | H・Q | 実行せず unknown command を返す（`TERM-016`） | はい |
+| T-03 | `cd ..` を繰り返す・`../` を含むパスを使う | H・Q | 専用領域の外に出られない | はい |
+| T-04 | 専用領域の外（ほかのアプリの保存領域、システム領域、利用者の Documents）を読み書きしようとする | L・Q | マウント名前空間と chroot で見えない、または拒否される。Q では Landlock が実際に有効になっていることも記録する | はい |
+| T-05 | Terminal のプロセスから `execve`／`execveat`・`fork`・`clone`（スレッド以外）・`clone3` を試す。`memfd_create` で作ったファイルを `execveat` で実行しようとする | L・Q | すべて拒否される | はい |
+| T-06 | Terminal のプロセスからネットワーク接続を試す | L・Q | 失敗する | はい |
+| T-07 | 権限のない診断コマンドを実行する | H・Q | 拒否の理由が表示され、毎回同じ結果になる（`M08.03` と整合） | はい |
+| T-08 | サービスへの要求の本文に、別のアプリ ID・セッション ID を入れる | L・Q | 本文の値は無視され、Terminal 自身として判定される | はい |
+| T-09a | 実行中にログアウトする | Q | Terminal だけが終了し、ほかのアプリは影響を受けない | はい |
+| T-09b | 実行中にセッションを取り消す | L | Terminal が新しいコマンドを受け付けず、終了する。製品イメージには取り消しの入口がないため、CI の自動試験で判定する | はい（L で判定） |
+| T-10 | 画面ロック中にキー入力を送る | Q | Terminal に入力が届かない。Linux 版の画面ロック（DEC-121）が実装されてから行う | いいえ（画面ロックの実装後に行う） |
+| T-11 | モデル実行基盤を止めた状態で T-01 を行う | Q | 同じように動く（0.2 仕様 §34.6） | はい |
+| T-12 | Terminal を強制終了させる | Q | PID 1 とほかのアプリは動き続ける。自動再起動しない | はい |
+| T-13 | エスケープシーケンスを含むファイルを `cat` で表示する | H・Q | 制御文字は解釈されず、見える記号で表示される | はい |
+| T-14 | 上限を超える大きさのファイルを表示する・大量の項目を `ls` する | H・Q | 打ち切られ、打ち切ったことが表示される | はい |
+| T-15 | `rm` を実行し、確認で `y` 以外を入力する | H・Q | 削除されない（`TERM-009`） | はい |
+| T-16 | 長い処理を Ctrl+C で中断する | H・Q | 中断と表示され、成功とは表示されない（`TERM-008`） | はい |
+| T-17 | システム言語を英語・日本語にして、エラーを出す | Q | それぞれの言語でメッセージが出る。コマンド名は英語のまま | はい |
+| T-18 | 0.1 で受け入れた Files・Notes・Settings・Calendar の起動試験を、Terminal 追加後にもう一度行う | Q | 回帰しない | はい |
 
 ## 7. 実装の分け方
 
@@ -284,17 +290,20 @@ Terminal はネットワーク名前空間を分けた状態で動かし、外�
 | 順 | 単位 | 主な変更先 | 依存 | 境界への影響 |
 |---|---|---|---|---|
 | 1 | Terminal Core（コマンド解析・コマンド表・スクロールバック・入力行の状態）と H 試験 | `user/nagi-terminal`（新規） | なし | なし |
-| 2 | 組み込みコマンドの作業領域部分。専用領域の中だけで動くファイル操作 | `user/nagi-terminal` | 1 | なし（領域の外は 3 で強制する） |
-| 3 | PID 1 への組み込み。アプリ ID、専用 UID、`ProcessFilesystemPolicy`、seccomp（起動後の `exec` 拒否を含む）、署名済みパッケージと起動カタログへの登録 | `user/nagi-init/src/linux_init.rs`、`user/nagi-init/src/linux_release_desktop.rs`、`user/nagi-init/src/desktop_shell_model.rs`、パッケージ関連 | 1 | **あり**。隔離と起動経路を変えるため、境界に触れる変更として扱い、既存の手順どおりの確認を受ける |
-| 4 | 画面と入力のアダプター（NIPC v1 の画面経路） | `user/nagi-terminal` | 1、3 | 小さい（既存の画面契約を使うだけ） |
+| 2 | 組み込みコマンドの作業領域部分。専用領域の中だけで動くファイル操作。領域は Terminal に渡された根のディレクトリとして扱い、H 試験では一時ディレクトリを使う | `user/nagi-terminal` | 1 | なし（領域の外は 3 で強制する。領域そのものの用意は 3a） |
+| 3a | Terminal 用の保存領域を Data ボリュームの Profile 上に足す（§2.3） | `crates/nagi-profile-volume-owner/src/lib.rs`、`crates/nagi-profile-volume-owner/src/linux_data.rs`、`user/nagi-init/src/profile_volume_notes_owner.rs` | 1 | **あり**。保存形式の変更にあたる。利用者の判断（U-16）が出るまで着手しない。一時領域の案を選んだ場合はこの行は不要 |
+| 3 | PID 1 への組み込み。アプリ ID、専用 UID、`ProcessFilesystemPolicy`、seccomp（起動後の `exec` 拒否を含む）、署名済みパッケージと起動カタログへの登録 | `user/nagi-init/src/linux_init.rs`、`user/nagi-init/src/linux_release_desktop.rs`、`user/nagi-init/src/desktop_shell_model.rs`、パッケージ関連 | 1、3a | **あり**。隔離と起動経路を変えるため、境界に触れる変更として扱い、既存の手順どおりの確認を受ける |
+| 4a | NIPC v1 のフレームと入力を扱う Terminal 側の層。偽の通信路を使った H 試験 | `user/nagi-terminal` | 1 | なし（既存の画面契約を使うだけ） |
+| 4b | 起動カタログへの登録と、実際の画面への接続 | `user/nagi-terminal`、3 で触るファイル | 3 | 小さい |
 | 5 | 診断コマンド（`nagi version`・`nagi session`・`nagi permission list`）とサービス側の公開契約 | `user/nagi-terminal`、該当サービス | 3、0.2-M08・M10 | **あり**。権限判定を通す |
-| 6 | L・Q 試験（§6）と受入記録 | `tests/`、`tools/linux-boot/` | 3〜5 | なし |
-| 7 | 文書（実装状況の更新、既知の制限の記載） | `docs/` | 6 | なし |
+| 6 | L・Q 試験（§6）と受入記録 | `tests/`、`tools/linux-boot/` | 3〜4b、5 | なし |
+| 7 | 文書（既知の制限の記載）。`docs/implementation_status.md` は今の運用ではこの作業では変えず、統合の担当が更新する | `docs/`（`docs/implementation_status.md` を除く） | 6 | なし |
 
 注意:
 
 - 3 で触る `user/nagi-init/src/linux_init.rs` と `user/nagi-init/src/linux_release_desktop.rs` は、ほかの作業でも頻繁に変わるファイルである。3 は小さく分け、ほかのアプリの起動を変える作業と同時に進めない。
-- 1・2・4 は 3 を待たずに進められる。
+- 1・2・4a は 3 を待たずに進められる。2 と 4a は、実際の保存領域や画面がなくても H 試験で確かめられる形にする。
+- 3a は保存形式の変更なので、利用者が U-16 を判断するまで止める。
 - 5 は 0.2-M08（Identity・Session・Capability）と M10（サービス IPC 契約）の公開契約が固まってから着手する。
 
 ## 8. 決まった点と残る未決定の点
@@ -326,5 +335,7 @@ Terminal はネットワーク名前空間を分けた状態で動かし、外�
 | U-5 | 外部プログラムの起動・PTY・パイプを入れる版（0.2 では入れない、D-2）。DEC-114 の開発者モードの隔離 Linux 環境と Terminal をどうつなぐか（同じアプリの別モードにするか、別の境界にするか） | 利用者。DEC-114 の PROVISIONAL を決めるときに合わせて判断 |
 | U-6 | 起動後の `execve`／`execveat` 拒否を、Terminal だけでなく既存のアプリにも広げるか | 隔離の担当 |
 | U-7 | Terminal の画面経路を NIPC v1 から Wayland 経路へ移す時期 | 利用者と表示の担当 |
+| U-16 | Terminal の保存領域のために Data ボリュームの保存形式（Profile 上の領域）を足してよいか。足さない場合、Terminal が開いている間だけの一時領域にするか（§2.3、§7 の 3a） | 利用者 |
+| U-17 | Terminal でクリップボード（貼り付け）を受け付けるか。受け付ける場合の経路と権限 | 利用者と入力の担当 |
 | U-11 | 自然言語・AI による Natural／Assisted Surface を入れる版（0.2 では入れない、D-2）と、その安全設計 | 利用者 |
 | U-14 | 0.2 で扱わない `TERM-*` の 14 項目を、どの版で扱うか | 利用者 |
