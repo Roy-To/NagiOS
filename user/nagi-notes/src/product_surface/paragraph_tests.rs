@@ -140,14 +140,84 @@ fn an_empty_paragraph_is_left_as_the_storage_takes_it() {
         press_all(view, &[KEY_S, INPUT_KEY_TAB, KEY_A, INPUT_KEY_ENTER]);
         assert_stored(store, view, &["s", "a"]);
     });
-    // The stored form has no way to keep one below another paragraph.
+}
+
+#[test]
+fn an_emptied_paragraph_below_the_first_is_removed() {
+    let remove = [INPUT_KEY_TAB, INPUT_KEY_TAB, BACKSPACE];
+    // Enter shows the note without it. A blank one counts as empty.
+    for blank in [&[][..], &[SPACE]] {
+        through_owner(
+            Locale::JaJp,
+            &[paragraphs(&["a", "b", "c"])],
+            |view, store| {
+                press_all(view, &remove);
+                press_all(view, blank);
+                assert_eq!(press(view, INPUT_KEY_ENTER), Refresh);
+                assert!(view.body_draft.is_none());
+                assert_stored(store, view, &["a", "c"]);
+                assert_eq!(stored(store).revision, 2);
+            },
+        );
+    }
+    // Tab goes on to the one that was below it.
+    through_owner(
+        Locale::EnUs,
+        &[paragraphs(&["a", "b", "c"])],
+        |view, store| {
+            press_all(view, &remove);
+            assert_eq!(press(view, INPUT_KEY_TAB), Refresh);
+            assert_eq!((draft(view), view.new_paragraph_below), ("c", None));
+            assert_stored(store, view, &["a", "c"]);
+        },
+    );
+    // After the last one the text can go on in its place.
     through_owner(Locale::EnUs, &[paragraphs(&["a", "b"])], |view, store| {
-        press_all(view, &[INPUT_KEY_TAB, INPUT_KEY_TAB, BACKSPACE]);
-        assert_eq!(press(view, INPUT_KEY_TAB), SaveRejected);
-        assert_eq!(view.refusal, Some(Refusal::Unsupported));
+        press_all(view, &remove);
+        assert_eq!(press(view, INPUT_KEY_TAB), Refresh);
+        assert_eq!((draft(view), view.caret), ("", 0));
+        assert_stored(store, view, &["a"]);
+        assert_eq!(press(view, INPUT_KEY_TAB), Unchanged);
+        press_all(view, &[KEY_S, INPUT_KEY_ENTER]);
+        assert_stored(store, view, &["a", "s"]);
+    });
+    // Escape removes nothing.
+    through_owner(Locale::EnUs, &[paragraphs(&["a", "b"])], |view, store| {
+        press_all(view, &remove);
         press(view, INPUT_KEY_ESCAPE);
         assert_stored(store, view, &["a", "b"]);
+        assert_eq!(stored(store).revision, 1);
     });
+    // Other content around it stays, and the text goes on between it.
+    let mut mixed = heading_and_paragraph();
+    let quote = |id, text: &str| Block::new(ObjectId(id), BlockKind::Quote(text.to_owned()));
+    mixed.blocks.push(quote(0x2001, "between"));
+    mixed.blocks.push(Block::new(
+        ObjectId(0x2002),
+        BlockKind::Paragraph("b".to_owned()),
+    ));
+    mixed.blocks.push(quote(0x2003, "last"));
+    through_owner(Locale::EnUs, &[mixed], |view, store| {
+        press_all(view, &remove);
+        press(view, INPUT_KEY_TAB);
+        assert_stored(store, view, &["Heading", "a", "between", "last"]);
+        press_all(view, &[KEY_S, INPUT_KEY_ENTER]);
+        assert_stored(store, view, &["Heading", "a", "between", "s", "last"]);
+    });
+}
+
+#[test]
+fn the_first_paragraph_is_never_removed() {
+    // The stored form cannot keep it empty here, so the note stays as it is.
+    for note in [paragraphs(&["a", "b"]), heading_and_paragraph()] {
+        through_owner(Locale::EnUs, &[note.clone()], |view, store| {
+            press_all(view, &[INPUT_KEY_TAB, BACKSPACE]);
+            press(view, INPUT_KEY_ENTER);
+            let saved = stored(store);
+            assert_eq!(saved.blocks.len(), note.blocks.len());
+            assert_eq!(view.selected_document.as_ref(), Some(&saved));
+        });
+    }
 }
 
 #[test]

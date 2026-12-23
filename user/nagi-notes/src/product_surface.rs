@@ -709,7 +709,8 @@ impl NotesProductView {
     }
 
     /// Saves the paragraph and goes on to the next one. After the last one that
-    /// is a new paragraph, unless the last one is still empty.
+    /// is a new paragraph, unless the last one is still empty. Where the save
+    /// removed the last one, the new paragraph takes its place.
     fn continue_to_next_paragraph(&mut self) -> ProductInputOutcome {
         let Some((block_id, draft)) = self.body_draft.as_ref() else {
             return ProductInputOutcome::Unchanged;
@@ -718,6 +719,8 @@ impl NotesProductView {
         if is_empty && self.new_paragraph_below.is_some() {
             return ProductInputOutcome::Unchanged;
         }
+        let place = |note: &NoteDocument| note.blocks.iter().position(|block| block.id == block_id);
+        let place_before = self.selected_document.as_ref().and_then(place);
         if let Err(refusal) = self.save_body_draft() {
             return self.refuse(refusal);
         }
@@ -729,20 +732,22 @@ impl NotesProductView {
             .selected_document
             .as_ref()
             .map_or(&[][..], |note| &note.blocks);
-        let next = blocks
-            .iter()
-            .skip_while(|block| block.id != block_id)
-            .skip(1)
-            .find_map(|block| match &block.kind {
-                BlockKind::Paragraph(text) => Some((block.id, text.clone())),
-                _ => None,
-            });
+        let kept = self.selected_document.as_ref().and_then(place);
+        let Some(below) = kept.map(|index| index + 1).or(place_before) else {
+            return self.end_edit();
+        };
+        let next = blocks[below..].iter().find_map(|block| match &block.kind {
+            BlockKind::Paragraph(text) => Some((block.id, text.clone())),
+            _ => None,
+        });
         if let Some((next_id, text)) = next {
             return self.edit_paragraph(next_id, text, None);
         }
         if is_empty {
             // It is saved by now, and stays the one being edited.
-            return self.edit_paragraph(block_id, String::new(), None);
+            let above = below.checked_sub(1).map(|index| blocks[index].id);
+            let removed_below = above.filter(|_| kept.is_none());
+            return self.edit_paragraph(block_id, String::new(), removed_below);
         }
         let new_id = next_product_object_id()
             .filter(|new_id| new_id.0 != 0 && blocks.iter().all(|block| block.id != *new_id));
@@ -827,8 +832,8 @@ impl NotesProductView {
         }
     }
 
-    /// Saves the paragraph being edited if that changes the note. The draft
-    /// stays as it is.
+    /// Saves the paragraph being edited if that changes the note. One that was
+    /// emptied is removed, except the first. The draft stays as it is.
     fn save_body_draft(&mut self) -> Result<(), Refusal> {
         let Some((block_id, mut body)) = self.body_draft.clone() else {
             return Ok(());
@@ -854,20 +859,23 @@ impl NotesProductView {
                 crate::Block::new(block_id, BlockKind::Paragraph(body)),
             );
         } else {
-            let text = candidate
+            let is_paragraph = |block: &crate::Block| matches!(block.kind, BlockKind::Paragraph(_));
+            let index = candidate
                 .blocks
-                .iter_mut()
-                .find(|block| block.id == block_id)
-                .and_then(|block| match &mut block.kind {
-                    BlockKind::Paragraph(text) => Some(text),
-                    _ => None,
-                })
+                .iter()
+                .position(|block| block.id == block_id && is_paragraph(block))
                 .ok_or(Refusal::Unconfirmed)?;
-            if *text == body {
+            let kind = BlockKind::Paragraph(body);
+            if candidate.blocks[index].kind == kind {
                 // A new version would only move the note to the top of the list.
                 return Ok(());
             }
-            *text = body;
+            let is_first = !candidate.blocks[..index].iter().any(is_paragraph);
+            if kind == BlockKind::Paragraph(String::new()) && !is_first {
+                candidate.blocks.remove(index);
+            } else {
+                candidate.blocks[index].kind = kind;
+            }
         }
         self.finish_revisioned_edit(&store, &current, candidate)
     }
