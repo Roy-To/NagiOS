@@ -4,6 +4,7 @@ use super::*;
 
 const SIZE: (u16, u16) = (640, 200);
 const ESCAPE: u16 = 1;
+const BACKSPACE: u16 = 14;
 const TAB: u16 = 15;
 const E: u16 = 18;
 const ENTER: u16 = 28;
@@ -20,6 +21,8 @@ const SIGN_KEYS: [u16; 21] = [
 ];
 const PLAIN: &str = "`1234567890-=[]\\;',./";
 const SHIFTED: &str = "~!@#$%^&*()_+{}|:\"<>?";
+/// The digits of the keypad, from 0 to 9.
+const KEYPAD_DIGITS: [u16; 10] = [82, 79, 80, 81, 75, 76, 77, 71, 72, 73];
 
 /// Whether the title field, or the heading of a saved event, shows this.
 fn shows(frame: &InitialFrame, value: &str) -> bool {
@@ -83,6 +86,28 @@ fn shift_makes_letters_capital_and_leaves_the_other_keys_alone() {
         assert!(shows(&typed, "1000"));
         next_frame(&[ESCAPE]);
     });
+}
+
+#[test]
+fn the_keypad_types_digits_into_a_title_and_a_time() {
+    for shift in [LEFT_SHIFT | RELEASED, LEFT_SHIFT] {
+        let owner = run_product(SIZE, MemoryOwner::new(stored(1, "").0), |next_frame| {
+            next_frame(&[]);
+            next_frame(&[N]);
+            next_frame(&[shift, KEYPAD_DIGITS[0]]);
+            let title = type_keys(next_frame, &KEYPAD_DIGITS[1..]).unwrap();
+            assert!(shows(&title, "0123456789"));
+            // Up from the title is the last field, the end time.
+            assert!(shows(&next_frame(&[103]), "1000"));
+            type_keys(next_frame, &[BACKSPACE; 4]);
+            // 23:45, typed as 2, 3, 4, 5.
+            let time = type_keys(next_frame, &KEYPAD_DIGITS[2..6]).unwrap();
+            assert!(shows(&time, "2345"));
+            assert!(shows(&next_frame(&[ENTER]), "0123456789"));
+            next_frame(&[ESCAPE]);
+        });
+        assert_eq!(owner.writes, 1);
+    }
 }
 
 #[test]
