@@ -15,12 +15,13 @@ membership, and app-session references are persisted together. Malformed,
 truncated, oversized, checksum-invalid, unsupported-version, and broken
 reference snapshots fail closed.
 
-`HostFileBackend` is compiled only outside `target_os = "nagi"`. It provides
-atomic host-file replacement for host-side restart and corruption tests. It is
-not a Nagi VFS implementation or evidence of guest persistence. The guest VFS
-at this baseline is block-backed and its file payload limit is 1 KiB; a later
-guest adapter needs bounded chunking/multiple files or a separately reviewed
-storage change.
+`HostFileBackend` is compiled for every target except the frozen own-kernel
+target (`target_os = "nagi"`), so Linux builds include it. It provides atomic
+file replacement for host-side restart and corruption tests; those tests are
+not evidence of persistence on the Linux image. The `guest` module's
+`GuestSnapshotBackend` splits a snapshot into at most four 1 KiB files. That
+limit was set for the own-kernel block-backed VFS. No Linux Data-volume
+adapter for Search persistence is described here.
 
 ## Relations and Workspace
 

@@ -18,11 +18,21 @@ pub struct Composition {
     pub selection: Range<usize>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaretMove {
+    Left,
+    Right,
+    Start,
+    End,
+}
+
 /// UTF-8 text input state that keeps IME preedit separate from committed text.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TextEntry {
     text: String,
     selection: Range<usize>,
+    /// Whether the caret is the start of a non-empty selection.
+    caret_at_start: bool,
     composition: Option<Composition>,
 }
 
@@ -36,6 +46,7 @@ impl TextEntry {
         Ok(Self {
             text,
             selection: end..end,
+            caret_at_start: false,
             composition: None,
         })
     }
@@ -88,13 +99,51 @@ impl TextEntry {
             return Err(TextEditError::InvalidSelection);
         }
         self.selection = range;
+        self.caret_at_start = false;
         self.composition = None;
         Ok(())
     }
 
     pub fn select_all(&mut self) {
         self.selection = 0..self.text.len();
+        self.caret_at_start = false;
         self.composition = None;
+    }
+
+    /// Move the caret by whole characters. `extend` keeps the other end of
+    /// the selection; otherwise Left and Right first collapse a selection to
+    /// that side.
+    pub fn move_caret(&mut self, movement: CaretMove, extend: bool) -> Result<(), TextEditError> {
+        if self.is_composing() {
+            return Err(TextEditError::CompositionActive);
+        }
+        let Range { start, end } = self.selection;
+        let (caret, anchor) = if self.caret_at_start {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let collapse = !extend && start < end;
+        let target = match movement {
+            CaretMove::Left if collapse => start,
+            CaretMove::Right if collapse => end,
+            CaretMove::Left => self.text[..caret]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(index, _)| index),
+            CaretMove::Right => self.next_boundary(caret),
+            CaretMove::Start => 0,
+            CaretMove::End => self.text.len(),
+        };
+        let anchor = if extend { anchor } else { target };
+        self.selection = target.min(anchor)..target.max(anchor);
+        self.caret_at_start = target < anchor;
+        Ok(())
+    }
+
+    /// End of the character that starts at `index`.
+    fn next_boundary(&self, index: usize) -> usize {
+        index + self.text[index..].chars().next().map_or(0, char::len_utf8)
     }
 
     pub fn insert(&mut self, inserted: &str) -> Result<(), TextEditError> {
@@ -135,6 +184,19 @@ impl TextEntry {
         self.text.replace_range(previous..self.selection.start, "");
         self.selection = previous..previous;
         Ok(true)
+    }
+
+    pub fn delete_forward(&mut self) -> Result<bool, TextEditError> {
+        if self.is_composing() {
+            return Err(TextEditError::CompositionActive);
+        }
+        let mut removed = self.selection.clone();
+        if removed.is_empty() {
+            removed.end = self.next_boundary(removed.end);
+        }
+        self.text.replace_range(removed.clone(), "");
+        self.selection = removed.start..removed.start;
+        Ok(!removed.is_empty())
     }
 
     pub fn update_composition(

@@ -46,7 +46,6 @@ fn draw_at(
         ready(size.0, size.1),
         locale,
         event,
-        Date::new(2026, 12, 8).unwrap(),
         &DisplayPolicy::tokyo().unwrap(),
         mode(confirm),
         scroll,
