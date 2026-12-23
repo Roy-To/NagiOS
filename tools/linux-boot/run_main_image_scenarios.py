@@ -9,6 +9,18 @@ on-disk text is what the user typed.
 Scenarios:
   edits      wrong password then the right one; edit, delete and restore in
              Notes, Calendar and Files; reboot with the same Data.
+  power-cut  QEMU is killed while a save is under way and again just after
+             one; the next boot must unlock and keep what was saved before.
+  data-full  Data is filled from outside to just above ext4's reserved
+             blocks, then the user's own saves take it below that line and
+             the last blocks are used up from outside; each start must work,
+             nothing saved before may be lost, and saving must work again
+             once space is freed.
+  data-full-start
+             Data is filled from outside right after the first session; the
+             next start must work, must work again once space is freed, and
+             the earlier note and item must stay on Data. Whether an error is
+             shown on screen is judged from the PNG. (Fails today: #1119.)
 
 To add a scenario, write a function that takes a Scenario and returns a dict
 of named checks (True passes), and add it to SCENARIOS.
@@ -19,8 +31,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
+import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -40,6 +56,7 @@ class Scenario:
         self.run = output / "run"
         self.data = self.run / "data.raw"
         self.steps: list[dict] = []
+        self.info: dict[str, object] = {}  # recorded, not judged
         self.boots = 0
 
     def boot(self) -> Guest:
@@ -73,6 +90,28 @@ class Scenario:
         guest.keys("ret")
         guest.wait_for(DESKTOP_READY, 120)
         self.shot(guest, f"{name}-desktop", "Desktop")
+
+    def cut(self, guest: Guest, step: str) -> None:
+        """Switch the guest off like a pulled plug: no flush, no shutdown.
+
+        Writes the guest had already handed to the virtual disk reach the
+        image (QEMU uses the host page cache); writes still in the guest's
+        own cache are lost, as on a real power cut.
+        """
+        guest.process.kill()
+        guest.process.wait()
+        self.steps.append({"step": f"power cut: {step}", "screen": None})
+
+    def note(self, guest: Guest, title: str, body: str, first: bool = False) -> None:
+        guest.keys("ret" if first else "n")
+        guest.pause()
+        guest.type(title)
+        guest.keys("ret")
+        guest.pause()
+        guest.keys("tab")
+        guest.pause()
+        guest.type(body)
+        guest.keys("ret")
 
     def replace(self, guest: Guest, old: str, new: str) -> None:
         """Erase a prefilled field and type a new value."""
@@ -109,7 +148,7 @@ def edits(s: Scenario) -> dict[str, bool]:
         guest.pause()
         guest.keys("ret")  # edit the title
         guest.pause()
-        s.replace(guest, "draft title", "edited title")
+        s.replace(guest, "draft title", "Edited title")
         guest.keys("ret")
         guest.pause()
         guest.keys("tab")  # edit the body
@@ -153,7 +192,7 @@ def edits(s: Scenario) -> dict[str, bool]:
         guest.pause()
         guest.keys("e")
         guest.pause()
-        s.replace(guest, "first event", "moved event")
+        s.replace(guest, "first event", "Moved event!")
         guest.keys("tab", "tab")
         s.replace(guest, "0900", "1400")
         guest.keys("tab", "tab")
@@ -241,7 +280,7 @@ def edits(s: Scenario) -> dict[str, bool]:
         guest.stop()
 
     view = read_data(s.data)
-    edited = view.note("edited title")
+    edited = view.note("Edited title")
     restored = view.note("restore note")
     gone = view.note("gone note")
     checks.update({
@@ -249,7 +288,7 @@ def edits(s: Scenario) -> dict[str, bool]:
         and not edited.deleted and view.note("draft title") is None,
         "restored note kept": restored is not None and not restored.deleted,
         "deleted note stays in the trash": gone is not None and gone.deleted,
-        "event edited": view.event("moved event") and not view.event("first event"),
+        "event edited": view.event("Moved event!") and not view.event("first event"),
         "deleted event gone": not view.event("cancel event"),
         "item renamed": "z-renamed" in view.files and "c-rename-me" not in view.files,
         "restored item kept": "a-restore" in view.files,
@@ -258,7 +297,356 @@ def edits(s: Scenario) -> dict[str, bool]:
     return checks
 
 
-SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {"edits": edits}
+def power_cut(s: Scenario) -> dict[str, bool]:
+    checks: dict[str, bool] = {}
+    guest = s.boot()
+    try:
+        s.register(guest)
+        s.unlock(guest, "unlock")
+        guest.keys("ret")  # Notes
+        s.note(guest, "kept note", "kept body", first=True)
+        s.shot(guest, "notes-saved", "note saved before any power cut")
+        guest.keys("esc")
+        guest.pause()
+        next_app(guest)  # Calendar
+        guest.keys("n")
+        guest.pause()
+        guest.type("kept event")
+        guest.keys("ret")
+        s.shot(guest, "calendar-saved", "event saved before any power cut")
+        guest.keys("esc")  # event view -> day view
+        guest.pause()
+        guest.keys("esc")
+        guest.pause()
+        next_app(guest)  # Files
+        guest.keys("n")
+        guest.pause()
+        guest.type("kept-item")
+        guest.keys("ret")
+        s.shot(guest, "files-saved", "item saved before any power cut")
+        guest.keys("n")
+        guest.pause()
+        guest.type("cut-item")
+        guest.keys("ret")
+        s.cut(guest, "the moment Enter saves a new Files item")
+    finally:
+        guest.stop()
+    view = read_data(s.data)
+    s.info["after cut during save: fsck exit"] = view.fsck
+    s.info["after cut during save: cut-item on disk"] = "cut-item" in view.files
+
+    guest = s.boot()
+    try:
+        guest.wait_for(DISPLAY_READY, 120)
+        s.unlock(guest, "unlock-after-cut-1")
+        checks["unlocks after a cut during a save"] = True
+        guest.keys("ret")  # Notes
+        s.shot(guest, "notes-after-cut-1", "Notes after the first power cut")
+        s.note(guest, "cut note", "cut body")
+        s.shot(guest, "notes-saved-2", "second note saved on screen")
+        s.cut(guest, "once a saved note is on screen")
+    finally:
+        guest.stop()
+    first = view
+    view = read_data(s.data)
+    s.info["after cut after save: fsck exit"] = view.fsck
+    cut_note = view.note("cut note")
+    s.info["after cut after save: cut note on disk"] = cut_note is not None
+
+    guest = s.boot()
+    try:
+        guest.wait_for(DISPLAY_READY, 120)
+        s.unlock(guest, "unlock-after-cut-2")
+        checks["unlocks after a cut just after a save"] = True
+        guest.keys("ret")
+        s.shot(guest, "notes-after-cut-2", "Notes after the second power cut")
+        guest.keys("esc")
+        guest.pause()
+        next_app(guest)
+        s.shot(guest, "calendar-after-cut-2", "Calendar after the second power cut")
+        guest.keys("esc")
+        guest.pause()
+        next_app(guest)
+        s.shot(guest, "files-after-cut-2", "Files after the second power cut")
+    finally:
+        guest.stop()
+    last = read_data(s.data)
+    for when, data in (("after a cut during a save", first),
+                       ("after a cut just after a save", view), ("at the end", last)):
+        kept = data.note("kept note")
+        checks[f"earlier note intact {when}"] = (
+            kept is not None and kept.body == "kept body" and not kept.deleted)
+        checks[f"earlier event intact {when}"] = data.event("kept event")
+        checks[f"earlier item intact {when}"] = "kept-item" in data.files
+    checks["note cut after saving is whole or absent"] = (
+        cut_note is None or (cut_note.body == "cut body" and not cut_note.deleted))
+    return checks
+
+
+def debugfs(image: Path, *commands: str, write: bool = False) -> str:
+    with tempfile.NamedTemporaryFile("w", suffix=".cmd") as script:
+        script.write("\n".join(commands) + "\n")
+        script.flush()
+        done = subprocess.run(["debugfs", *(["-w"] if write else []), "-f", script.name,
+                               str(image)], capture_output=True, text=True, check=True)
+    return done.stdout + done.stderr
+
+
+def free_blocks(image: Path) -> int:
+    """Free blocks of a cleanly closed Data image (fill_data runs e2fsck first)."""
+    header = subprocess.run(["dumpe2fs", "-h", str(image)], capture_output=True, text=True,
+                            check=True).stdout
+    return int(re.search(r"^Free blocks:\s+(\d+)", header, re.M).group(1))
+
+
+def free_blocks_after_run(image: Path) -> int:
+    """Free blocks after the guest was switched off, counted on a repaired copy.
+
+    The superblock count is only brought up to date by e2fsck; the image the
+    next boot uses is left as the guest left it.
+    """
+    with tempfile.TemporaryDirectory(prefix="minagi-count-") as scratch:
+        copy = Path(scratch) / "data.raw"
+        shutil.copyfile(image, copy)
+        subprocess.run(["e2fsck", "-fy", str(copy)], capture_output=True)
+        return free_blocks(copy)
+
+
+def files_root(image: Path) -> tuple[str, str, str]:
+    """Path, owner and group of the Files root of the only profile on Data."""
+    listing = debugfs(image, "ls -p /profile-files-v1")
+    # ls -p prints /inode/mode/uid/gid/name/size/ for each entry.
+    entries = [line.split("/") for line in listing.splitlines() if line.startswith("/")]
+    profiles = [entry[3:6] for entry in entries if len(entry) > 6 and entry[5] not in (".", "..")]
+    if len(profiles) != 1:
+        raise DataError(f"expected one Files profile, found {len(profiles)}")
+    uid, gid, name = profiles[0]
+    return f"/profile-files-v1/{name}/root", uid, gid
+
+
+def fill_data(image: Path, keep_free: int = 0) -> list[str]:
+    """Use up the free blocks of Data with large Files items, from outside the guest.
+
+    The guest is off. e2fsck first replays the journal, as the kernel would at
+    the next mount. The items belong to the profile, as if the user had copied
+    big files in, so the guest can also delete them. Returns their paths.
+    """
+    if subprocess.run(["e2fsck", "-fy", str(image)], capture_output=True).returncode > 1:
+        raise DataError("Data was damaged before it was filled")
+    root, uid, gid = files_root(image)
+    added: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="minagi-fill-") as scratch:
+        last = None
+        while (free := free_blocks(image)) > keep_free and free != last:
+            last = free
+            blocks = max(1, free - keep_free - 64) if not added else 1
+            source = Path(scratch) / "chunk"
+            source.write_bytes(b"Z" * blocks * 4096)
+            target = f"{root}/large-archive-{len(added) + 1:02d}"
+            log = debugfs(image, f"write {source} {target}", f"sif {target} uid {uid}",
+                          f"sif {target} gid {gid}", f"sif {target} mode 0100600", write=True)
+            added.append(target)
+            if "Could not allocate" in log or "No free space" in log:
+                break
+    return added
+
+
+def reserved_blocks(image: Path) -> int:
+    header = subprocess.run(["dumpe2fs", "-h", str(image)], capture_output=True, text=True,
+                            check=True).stdout
+    return int(re.search(r"^Reserved block count:\s+(\d+)", header, re.M).group(1))
+
+
+def sign_out(s: Scenario, guest: Guest, tabs: int, name: str) -> None:
+    guest.keys(*["tab"] * tabs)
+    guest.pause()
+    guest.keys("ret")
+    s.shot(guest, name, "signed out")
+
+
+def data_full(s: Scenario) -> dict[str, bool]:
+    """Data is filled from outside to just above ext4's reserved blocks, then the
+    user saves a note and a few Files items, which takes it below that line."""
+    checks: dict[str, bool] = {}
+    guest = s.boot()
+    try:
+        s.register(guest)
+        s.unlock(guest, "unlock")
+        guest.keys("ret")  # Notes
+        s.note(guest, "kept note", "kept body", first=True)
+        s.shot(guest, "notes-saved", "note saved while Data has space")
+        guest.keys("esc")
+        guest.pause()
+        guest.keys("tab")
+        guest.pause()
+        next_app(guest)  # Files
+        guest.keys("n")
+        guest.pause()
+        guest.type("kept-item")
+        guest.keys("ret")
+        s.shot(guest, "files-saved", "item saved while Data has space")
+        guest.keys("esc")
+        guest.pause()
+        sign_out(s, guest, 2, "signed-out")
+    finally:
+        guest.stop()
+    fillers = fill_data(s.data, keep_free=reserved_blocks(s.data) + 2)
+    s.info["Data blocks reserved by ext4"] = reserved_blocks(s.data)
+    s.info["Data free blocks after filling"] = free_blocks(s.data)
+    s.steps.append({"step": f"Data filled from outside with {len(fillers)} large Files items",
+                    "screen": None})
+
+    guest = s.boot()
+    try:
+        guest.wait_for(DISPLAY_READY, 120)
+        s.unlock(guest, "unlock-almost-full")
+        checks["starts with Data almost full"] = True
+        guest.keys("ret")
+        s.note(guest, "full note", "written when data was almost full")
+        s.shot(guest, "notes-save-almost-full", "note saved with Data almost full")
+        guest.keys("esc")
+        guest.pause()
+        guest.keys("tab")
+        guest.pause()
+        next_app(guest)  # Files
+        for number in range(1, 5):
+            guest.keys("n")
+            guest.pause()
+            guest.type(f"full-item-{number}")
+            guest.keys("ret")
+            s.shot(guest, f"files-save-full-{number}", f"Files item {number} with Data full")
+        guest.keys("esc")
+        guest.pause()
+        sign_out(s, guest, 2, "signed-out-full")
+    finally:
+        guest.stop()
+    full = read_data(s.data)
+    s.info["Data free blocks after saving while full"] = free_blocks_after_run(s.data)
+    s.info["Files items saved while full"] = sorted(name for name in full.files
+                                                    if name.startswith("full-item-"))
+
+    guest = s.boot()
+    try:
+        guest.wait_for(DISPLAY_READY, 120)
+        s.unlock(guest, "unlock-after-full")
+        checks["starts again after Data filled up in use"] = True
+    finally:
+        guest.stop()
+
+    # Use up the last free blocks too, which the guest's own writes rarely reach.
+    fillers += fill_data(s.data)
+    s.steps.append({"step": "last free blocks of Data used up from outside", "screen": None})
+    guest = s.boot()
+    try:
+        try:
+            guest.wait_for(DISPLAY_READY, 120)
+            checks["starts with Data completely full"] = True
+        except FlowError as error:
+            checks["starts with Data completely full"] = False
+            s.info["start with Data completely full"] = str(error)
+        time.sleep(5)
+        s.shot(guest, "boot-data-completely-full", "start with Data completely full")
+    finally:
+        guest.stop()
+
+    # Free the space from outside (the guest may not start) and check recovery.
+    if subprocess.run(["e2fsck", "-fy", str(s.data)], capture_output=True).returncode > 1:
+        raise DataError("Data was damaged while it was full")
+    debugfs(s.data, *(f"rm {path}" for path in fillers), write=True)
+    s.steps.append({"step": "space freed from outside", "screen": None})
+    guest = s.boot()
+    try:
+        guest.wait_for(DISPLAY_READY, 120)
+        s.unlock(guest, "unlock-space-freed")
+        guest.keys("ret")
+        s.shot(guest, "notes-space-freed", "Notes after space was freed")
+        s.note(guest, "after cleanup", "saved again")
+        s.shot(guest, "notes-saved-again", "note saved after space was freed")
+        guest.keys("esc")
+        guest.pause()
+        sign_out(s, guest, 4, "signed-out-again")
+    finally:
+        guest.stop()
+    last = read_data(s.data)
+    for when, data in (("with Data full", full), ("after space was freed", last)):
+        kept = data.note("kept note")
+        checks[f"earlier note intact {when}"] = (
+            kept is not None and kept.body == "kept body" and not kept.deleted)
+        checks[f"earlier item intact {when}"] = "kept-item" in data.files
+    full_note = full.note("full note")
+    s.info["note saved with Data almost full"] = full_note is not None
+    checks["note saved with Data full is whole or absent"] = (
+        full_note is None or full_note.body == "written when data was almost full")
+    again = last.note("after cleanup")
+    checks["saving works again after space is freed"] = (
+        again is not None and again.body == "saved again")
+    return checks
+
+
+def data_full_start(s: Scenario) -> dict[str, bool]:
+    """Data runs out of space between the first session and the next start."""
+    checks: dict[str, bool] = {}
+    guest = s.boot()
+    try:
+        s.register(guest)
+        s.unlock(guest, "unlock")
+        guest.keys("ret")  # Notes
+        s.note(guest, "kept note", "kept body", first=True)
+        s.shot(guest, "notes-saved", "note saved in the first session")
+        guest.keys("esc")
+        guest.pause()
+        guest.keys("tab")
+        guest.pause()
+        next_app(guest)  # Files
+        guest.keys("n")
+        guest.pause()
+        guest.type("kept-item")
+        guest.keys("ret")
+        s.shot(guest, "files-saved", "item saved in the first session")
+        guest.keys("esc")
+        guest.pause()
+        sign_out(s, guest, 2, "signed-out")
+    finally:
+        guest.stop()
+    fillers = fill_data(s.data)
+    s.info["Data free blocks after filling"] = free_blocks(s.data)
+    s.steps.append({"step": "Data filled from outside", "screen": None})
+    for attempt, name in ((1, "Data full"), (2, "space freed")):
+        if attempt == 2:
+            if subprocess.run(["e2fsck", "-fy", str(s.data)],
+                              capture_output=True).returncode > 1:
+                raise DataError("Data was damaged while it was full")
+            debugfs(s.data, *(f"rm {path}" for path in fillers), write=True)
+            s.steps.append({"step": "space freed from outside", "screen": None})
+        guest = s.boot()
+        try:
+            try:
+                guest.wait_for(DISPLAY_READY, 120)
+                started = True
+            except FlowError as error:
+                started = False
+                s.info[f"start with {name}"] = str(error)
+            time.sleep(5)
+            s.shot(guest, f"start-{name.replace(' ', '-').lower()}", f"start with {name}")
+            if started:
+                s.unlock(guest, f"unlock-{attempt}")
+                guest.keys("ret")
+                s.shot(guest, f"notes-{attempt}", f"Notes after start with {name}")
+        finally:
+            guest.stop()
+        checks[f"starts with {name}"] = started
+    view = read_data(s.data)
+    kept = view.note("kept note")
+    checks["earlier note still on Data"] = (
+        kept is not None and kept.body == "kept body" and not kept.deleted)
+    checks["earlier item still on Data"] = "kept-item" in view.files
+    return checks
+
+
+SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
+    "edits": edits, "power-cut": power_cut, "data-full": data_full,
+    "data-full-start": data_full_start,
+}
 
 
 def run_scenario(name: str, bundle: Path, output: Path, locale: str) -> dict:
@@ -270,6 +658,7 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str) -> dict:
     try:
         result["checks"] = SCENARIOS[name](s)
         result["passed"] = all(result["checks"].values())
+        result["recorded"] = s.info
     except (FlowError, DataError, OSError, RuntimeError, TimeoutError) as error:
         result["passed"] = False
         result["error"] = str(error)

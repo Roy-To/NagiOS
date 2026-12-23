@@ -10,6 +10,7 @@ from unittest import mock
 import build_main_image as subject
 import main_image_data as data
 import run_main_image_flow as flow
+import run_main_image_scenarios as scenarios
 from boot_acceptance import _parse_newc_records
 
 
@@ -74,6 +75,33 @@ class ScrubTests(unittest.TestCase):
             self.assertEqual(flow.scrub_secret(root, "s3cretpw"), ["run/serial.log"])
             self.assertFalse((root / "run/serial.log").exists())
             self.assertTrue((root / "01-language.png").exists())
+
+
+class KeyTests(unittest.TestCase):
+    def test_capitals_and_signs_use_shift_on_the_us_layout(self):
+        self.assertEqual([flow.qcode(char) for char in "Q1: a,b!"],
+                         ["shift+q", "1", "shift+semicolon", "spc", "a", "comma", "b", "shift+1"])
+
+    def test_a_character_without_a_key_is_refused(self):
+        with self.assertRaises(flow.FlowError):
+            flow.qcode("\u00e9")
+
+
+class FilesRootTests(unittest.TestCase):
+    LISTING = ("debugfs 1.47.0 (5-Feb-2023)\n"
+               "/2/040755/0/0/.//\n/2/040755/0/0/..//\n"
+               "/130/040700/1000/1000/3f2a//\n")
+
+    def test_finds_the_only_profile_and_its_owner(self):
+        with mock.patch.object(scenarios, "debugfs", return_value=self.LISTING):
+            self.assertEqual(scenarios.files_root(Path("data.raw")),
+                             ("/profile-files-v1/3f2a/root", "1000", "1000"))
+
+    def test_a_missing_profile_is_reported(self):
+        listing = "/profile-files-v1: File not found by ext2_lookup\n"
+        with mock.patch.object(scenarios, "debugfs", return_value=listing):
+            with self.assertRaises(data.DataError):
+                scenarios.files_root(Path("data.raw"))
 
 
 class ItemKeptTests(unittest.TestCase):
