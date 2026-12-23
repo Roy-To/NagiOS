@@ -12,11 +12,16 @@ other first-party app worktrees.
   When that source fails, `HomeSnapshot` still lists the apps and sets
   `workspace_unavailable`, so that a host can tell an unread workspace from
   having none. The Home app list surface does not show it yet. A snapshot fails
-  only when the apps cannot be listed.
+  only when no apps can be listed.
 - `AppRegistry` is data-driven. `PackageRegistryAdapter` reads installed
   manifests from the existing M16 `PackageService`; installed packages remain
   unlaunchable until a user-space app launcher exists. `CompositeAppRegistry`
-  merges registry sources and rejects duplicate app IDs.
+  merges registry sources and rejects duplicate app IDs. `AppRegistry::list`
+  gives every app or an error. `AppRegistry::available` gives the apps of the
+  sources that could be read and marks the listing `incomplete` when one could
+  not; it fails only on a duplicate app ID or without any readable source. Home
+  and `AppSearchProvider` use it, set `HomeSnapshot::apps_incomplete` and report
+  `ProviderIssueKind::Partial`, and so never pass a part off as the whole.
 - `SharedPackageRegistry` gives the same view of a `PackageService` that others
   install into, and reads it for every request. `AppSearchProvider` searches an
   `AppRegistry` by the names in both languages and by description, except for the
@@ -67,10 +72,10 @@ that the selected row, or any letter of its title, is not on it. While no row is
 selected the rule does not apply: Enter then opens nothing, and only searches
 again.
 
-When a provider timed out or failed, the status calls the answer incomplete, also
-where the problem itself has no room, and Enter searches again while no row is
-selected. A missing permission does neither, as another search would not change
-it. No product process does this yet.
+When a provider timed out, failed or could read only a part, the status calls
+the answer incomplete, also where the problem itself has no room, and Enter
+searches again while no row is selected. A missing permission does neither, as
+another search would not change it. No product process does this yet.
 
 ## Home app list surface
 
@@ -78,18 +83,20 @@ it. No product process does this yet.
 Home and End select, Enter starts the selected app, Tab opens Search, Escape
 closes. Tab works in every state, as Search does not need the app list, and
 returns the typed `OpenSearch` action, which the host checks and dispatches; the
-state of Home is kept for the way back. It lists what
-the registry returned. An app that the registry or the permissions do not allow
-to start stays in the list with the reason, and Enter then shows that reason
-instead of returning an action. After a failed load no earlier app stays, and
-Enter asks for a new snapshot; the selected app is selected again if the next
-list has it. `surface.rs` draws it with the rows of the Search
-surface. While apps are listed the same rule applies: a host must not pass Enter
-while the image reports that the selected row is not on it. After a failed load
-there is no row, so the rule does not apply: the host passes Enter, which asks
-for the list again and starts nothing. App descriptions are written for the
-browser preview and are not drawn. The shared font has no U+30CA yet, so the
-Japanese name of Terminal shows one box. No product process does this yet.
+state of Home is kept for the way back. It lists what the registry returned. An
+app that the registry or the permissions do not allow to start stays in the list
+with the reason, and Enter then shows that reason instead of returning an
+action. After a failed load no earlier app stays, and Enter asks for a new
+snapshot; the selected app is selected again if the next list has it. When some
+apps could not be read, the status says so after the count, and Enter asks for a
+new snapshot while no row is selected. `surface.rs` draws it with the rows of
+the Search surface. While apps are listed the same rule applies: a host must not
+pass Enter while the image reports that the selected row is not on it. After a
+failed load, or while apps are missing and no row is selected, the rule does not
+apply: the host passes Enter, which asks for the list again and starts nothing.
+App descriptions are written for the browser preview and are not drawn. The
+shared font has no U+30CA yet, so the Japanese name of Terminal shows one box.
+No product process does this yet.
 
 ## Verification and remaining runtime integration
 

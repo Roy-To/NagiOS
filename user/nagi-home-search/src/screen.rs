@@ -416,11 +416,13 @@ impl SearchScreen {
         unanswered && !normalize_search_text(&self.query).is_empty()
     }
 
-    /// Whether a provider gave no results for a reason that may pass. A missing
+    /// Whether results are missing for a reason that may pass. A missing
     /// permission or a provider listed twice stays the same in the next search.
     fn is_incomplete(&self) -> bool {
         self.issues.iter().any(|issue| match &issue.kind {
-            ProviderIssueKind::TimedOut | ProviderIssueKind::StartFailed => true,
+            ProviderIssueKind::TimedOut
+            | ProviderIssueKind::StartFailed
+            | ProviderIssueKind::Partial { .. } => true,
             ProviderIssueKind::Failed(error) => *error != ProviderError::PermissionDenied,
             ProviderIssueKind::PermissionDenied | ProviderIssueKind::DuplicateProvider => false,
         })
@@ -525,6 +527,7 @@ impl SearchScreen {
 
     fn issue(&self, issue: &ProviderIssue) -> SearchIssue {
         let message_key = match &issue.kind {
+            ProviderIssueKind::Partial { message_key } => message_key,
             ProviderIssueKind::TimedOut => "search.provider_timeout",
             ProviderIssueKind::PermissionDenied
             | ProviderIssueKind::Failed(ProviderError::PermissionDenied) => {
