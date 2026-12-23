@@ -1,0 +1,118 @@
+//! Output history shown above the input line. It holds at most
+//! [`MAX_LINES`] lines or [`MAX_BYTES`] of text, whichever is smaller, and drops
+//! the oldest lines first. Text is sanitized so that shown content cannot move
+//! the cursor, rewrite other lines or change text direction.
+
+use std::collections::VecDeque;
+
+pub const MAX_LINES: usize = 2000;
+pub const MAX_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineKind {
+    /// The prompt and the line the user typed.
+    Input,
+    Output,
+    /// A failure, refusal or unknown command; drawn with its own marker.
+    Error,
+    /// A status such as an interruption, which is not a success.
+    Notice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    pub kind: LineKind,
+    pub text: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Scrollback {
+    lines: VecDeque<Line>,
+    bytes: usize,
+    /// Lines scrolled up from the bottom.
+    offset: usize,
+}
+
+impl Scrollback {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds `text`, one line per `\n`, after sanitizing it.
+    pub fn push(&mut self, kind: LineKind, text: &str) {
+        for part in text.split('\n') {
+            let mut text = sanitize(part);
+            if text.len() > MAX_BYTES {
+                let mut end = MAX_BYTES;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
+            }
+            self.bytes += text.len();
+            self.lines.push_back(Line { kind, text });
+        }
+        while self.lines.len() > MAX_LINES || self.bytes > MAX_BYTES {
+            let dropped = self.lines.pop_front().expect("non-empty while over limit");
+            self.bytes -= dropped.text.len();
+        }
+        self.offset = 0;
+    }
+
+    pub fn clear(&mut self) {
+        self.lines.clear();
+        self.bytes = 0;
+        self.offset = 0;
+    }
+
+    pub fn lines(&self) -> impl DoubleEndedIterator<Item = &Line> {
+        self.lines.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.bytes
+    }
+
+    /// Scrolls toward older lines, stopping when the oldest line is at the top
+    /// of a view `view_rows` high.
+    pub fn scroll_up(&mut self, rows: usize, view_rows: usize) {
+        self.offset = (self.offset + rows).min(self.lines.len().saturating_sub(view_rows));
+    }
+
+    pub fn scroll_down(&mut self, rows: usize) {
+        self.offset = self.offset.saturating_sub(rows);
+    }
+
+    /// The `rows` lines that end `offset` lines above the newest line.
+    pub fn visible(&self, rows: usize) -> Vec<&Line> {
+        let end = self.lines.len().saturating_sub(self.offset);
+        self.lines.range(end.saturating_sub(rows)..end).collect()
+    }
+}
+
+/// Replaces characters that a terminal would interpret instead of show.
+/// C0 controls become Unicode Control Pictures, DEL becomes `␡`, and C1
+/// controls and bidirectional overrides become `U+FFFD`. A tab becomes a space.
+pub fn sanitize(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '\t' => ' ',
+            '\u{0}'..='\u{1f}' => char::from_u32(0x2400 + ch as u32).expect("control picture"),
+            '\u{7f}' => '\u{2421}',
+            '\u{80}'..='\u{9f}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => '\u{fffd}',
+            _ => ch,
+        })
+        .collect()
+}
