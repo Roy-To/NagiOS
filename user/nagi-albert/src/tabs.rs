@@ -31,6 +31,9 @@ pub struct Tab {
     pub(crate) failed_navigation: Option<PendingKind>,
     /// The shown page has no visit of its own; the cursor is at the last one.
     pub(crate) shows_unrecorded_page: bool,
+    /// The visit a new page that is under way or failed comes after, where it
+    /// was asked for during or after a Back or Forward that did not open.
+    pub(crate) new_page_after: Option<HistoryEntryId>,
 }
 
 impl Tab {
@@ -43,6 +46,7 @@ impl Tab {
             pending: None,
             failed_navigation: None,
             shows_unrecorded_page: false,
+            new_page_after: None,
         }
     }
 
@@ -77,27 +81,48 @@ impl Tab {
     /// way or failed counts from its target. A new page that failed, and a
     /// page without a visit, come after the visit at the cursor.
     fn visits_around(&self) -> (Option<HistoryEntryId>, Option<HistoryEntryId>) {
-        let Some(cursor) = self.history_cursor else {
+        let Some(cursor) = self.new_page_position() else {
             return (None, None);
         };
         let visit = |index: usize| self.history_ids.get(index).copied();
+        let kind = self.unopened();
         let pending = self.pending.as_ref().map(|pending| pending.kind);
-        let kind = match pending {
-            // A reload of a failed page still belongs to that failure.
-            None | Some(PendingKind::Reload) => self.failed_navigation,
-            pending => pending,
-        };
         let new_page_failed = kind == Some(PendingKind::NewEntry) && pending != kind;
         let at = match kind {
-            Some(PendingKind::Traverse(target)) => self
-                .history_ids
-                .iter()
-                .position(|id| *id == target)
-                .unwrap_or(cursor),
+            Some(PendingKind::Traverse(target)) => self.position(target).unwrap_or(cursor),
             _ if new_page_failed || self.shows_unrecorded_page => return (visit(cursor), None),
             _ => cursor,
         };
         (at.checked_sub(1).and_then(visit), visit(at + 1))
+    }
+
+    /// The navigation that is under way or, without one, that failed.
+    fn unopened(&self) -> Option<PendingKind> {
+        match self.pending.as_ref().map(|pending| pending.kind) {
+            // A reload of a failed page still belongs to that failure.
+            None | Some(PendingKind::Reload) => self.failed_navigation,
+            pending => pending,
+        }
+    }
+
+    fn position(&self, visit: HistoryEntryId) -> Option<usize> {
+        self.history_ids.iter().position(|id| *id == visit)
+    }
+
+    /// The visit that a page asked for in the toolbar now comes after, where it
+    /// is not the one at the cursor.
+    pub(crate) fn unopened_target(&self) -> Option<HistoryEntryId> {
+        match self.unopened() {
+            Some(PendingKind::Traverse(target)) => Some(target),
+            _ => self.new_page_after,
+        }
+    }
+
+    /// Where the visit is that a new page comes after.
+    pub(crate) fn new_page_position(&self) -> Option<usize> {
+        self.new_page_after
+            .and_then(|visit| self.position(visit))
+            .or(self.history_cursor)
     }
 
     pub fn is_loading(&self) -> bool {
@@ -125,6 +150,7 @@ impl Tab {
             pending: None,
             failed_navigation: None,
             shows_unrecorded_page: false,
+            new_page_after: None,
         }
     }
 }

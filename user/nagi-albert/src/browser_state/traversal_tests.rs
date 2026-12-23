@@ -9,6 +9,7 @@ const ONE: &str = "https://one.example/";
 const TWO: &str = "https://two.example/";
 const THREE: &str = "https://three.example/";
 const BROKEN: &str = "https://broken.example/";
+const NEW: &str = "https://new.example/";
 
 fn finish(state: &mut BrowserState, request: &NavigationRequest) {
     let result = state.complete_navigation(request.tab_id, request.id, "Page", 1);
@@ -300,4 +301,106 @@ fn a_page_without_a_visit_does_not_replace_one_after_a_restart() {
         assert_eq!(state.address_bar().text(), TWO);
         assert_eq!(url(back(&mut state)).as_deref(), Some(ONE));
     }
+}
+
+/// Presses Back on the last page, and lets it fail or leaves it loading.
+fn left_by_back(pages: &[&str], failed: bool) -> (BrowserState, TabId) {
+    let (mut state, tab) = visited(pages);
+    let request = back(&mut state).unwrap();
+    if failed {
+        fail(&mut state, &request);
+    }
+    (state, tab)
+}
+
+#[test]
+fn a_new_page_follows_the_page_that_back_was_going_to() {
+    for failed in [false, true] {
+        let (mut state, tab) = left_by_back(&[ONE, TWO, THREE], failed);
+        let request = state.navigate(tab, NEW).unwrap();
+        finish(&mut state, &request);
+        assert_eq!(url(forward(&mut state)), None, "{failed}");
+        let request = back(&mut state).unwrap();
+        assert_eq!(request.url, TWO, "{failed}");
+        finish(&mut state, &request);
+        // The page that was left is still in the history, but not in the tab.
+        assert_eq!(history_urls(&state), [ONE, TWO, THREE, NEW]);
+        assert_eq!(url(forward(&mut state)).as_deref(), Some(NEW), "{failed}");
+    }
+}
+
+#[test]
+fn another_attempt_at_a_new_page_follows_the_same_page() {
+    for failed in [false, true] {
+        // The first address does not open. It is tried again, or corrected
+        // after it failed or while it still loads.
+        for (first_fails, retried) in [(true, true), (true, false), (false, false)] {
+            let context = format!("{failed} {first_fails} {retried}");
+            let (mut state, tab) = left_by_back(&[ONE, TWO, THREE], failed);
+            let request = state.navigate(tab, BROKEN).unwrap();
+            if first_fails {
+                fail(&mut state, &request);
+                assert_eq!(url(forward(&mut state.clone())), None, "{context}");
+                let target = url(back(&mut state.clone()));
+                assert_eq!(target.as_deref(), Some(TWO), "{context}");
+            }
+            let request = if retried {
+                state.reload(tab).unwrap()
+            } else {
+                state.navigate(tab, NEW).unwrap()
+            };
+            finish(&mut state, &request);
+            assert_eq!(url(back(&mut state)).as_deref(), Some(TWO), "{context}");
+        }
+    }
+}
+
+#[test]
+fn a_page_on_the_screen_again_is_the_one_a_new_page_follows() {
+    // The new page did not open, and the engine reports the one before Back.
+    let (mut state, tab) = left_by_back(&[ONE, TWO, THREE], true);
+    failed_visit(&mut state, tab);
+    state.content_navigated(tab, THREE, "Page", 1).unwrap();
+    assert_eq!(url(back(&mut state.clone())).as_deref(), Some(TWO));
+    let request = state.navigate(tab, NEW).unwrap();
+    finish(&mut state, &request);
+    assert_eq!(url(back(&mut state)).as_deref(), Some(THREE));
+
+    // The same after the new page was stopped.
+    let (mut state, tab) = left_by_back(&[ONE, TWO, THREE], true);
+    state.navigate(tab, BROKEN).unwrap();
+    state.stop(tab).unwrap();
+    assert_eq!(url(back(&mut state.clone())).as_deref(), Some(TWO));
+    let request = state.navigate(tab, NEW).unwrap();
+    finish(&mut state, &request);
+    assert_eq!(url(back(&mut state)).as_deref(), Some(THREE));
+
+    // A page without a visit that replaced it comes after the one it showed.
+    let (mut state, tab) = left_by_back(&[ONE, TWO, THREE], true);
+    failed_visit(&mut state, tab);
+    show_unrecorded(&mut state, tab, "data:text/plain,x");
+    assert_eq!(url(back(&mut state)).as_deref(), Some(THREE));
+
+    // A page that has opened is the next one's start, not an earlier target.
+    let (mut state, tab) = left_by_back(&[ONE, TWO, THREE], true);
+    for page in [NEW, BROKEN] {
+        let request = state.navigate(tab, page).unwrap();
+        finish(&mut state, &request);
+    }
+    assert_eq!(url(back(&mut state)).as_deref(), Some(NEW));
+
+    // A link is followed from the page on the screen, not from the toolbar.
+    let (mut state, tab) = left_by_back(&[ONE, TWO, THREE], true);
+    state.content_navigated(tab, NEW, "Page", 1).unwrap();
+    assert_eq!(url(back(&mut state)).as_deref(), Some(THREE));
+}
+
+#[test]
+fn a_new_page_after_an_evicted_target_follows_the_shown_page() {
+    let (mut state, tab) = left_by_back(&[ONE, TWO, THREE], true);
+    let request = state.navigate(tab, NEW).unwrap();
+    let target = state.history()[1].id;
+    state.remove_history_reference(target);
+    finish(&mut state, &request);
+    assert_eq!(url(back(&mut state)).as_deref(), Some(THREE));
 }

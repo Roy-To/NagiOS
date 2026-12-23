@@ -311,6 +311,7 @@ impl BrowserState {
             return Ok(None);
         };
         tab.failed_navigation = None;
+        tab.new_page_after = None;
         let request = StopRequest {
             tab_id,
             navigation_id: pending.request.id,
@@ -455,6 +456,7 @@ impl BrowserState {
             }
         }
         tab.pending = None;
+        tab.new_page_after = None;
         if pending.kind != PendingKind::Reload || recordable {
             tab.shows_unrecorded_page = false;
         }
@@ -507,6 +509,7 @@ impl BrowserState {
             // The page from before a failed navigation is on the screen again.
             tab.navigation.stop();
             tab.failed_navigation = None;
+            tab.new_page_after = None;
             if self.active_tab_id == Some(tab_id) && !self.address_bar.is_being_edited() {
                 self.refresh_address_bar();
             }
@@ -537,6 +540,7 @@ impl BrowserState {
         tab.navigation
             .complete(bounded_text(title, MAX_HISTORY_TITLE_BYTES));
         tab.failed_navigation = None;
+        tab.new_page_after = None;
         tab.shows_unrecorded_page = true;
         if self.active_tab_id == Some(tab_id) && !self.address_bar.is_being_edited() {
             self.refresh_address_bar();
@@ -705,6 +709,12 @@ impl BrowserState {
             .iter_mut()
             .find(|tab| tab.id == tab_id)
             .ok_or(BrowserStateError::TabNotFound)?;
+        // A link is followed from the page on the screen, not from the toolbar.
+        tab.new_page_after = match kind {
+            PendingKind::NewEntry if reason != NavigationReason::Content => tab.unopened_target(),
+            PendingKind::Reload => tab.new_page_after,
+            _ => None,
+        };
         let retains_failed_kind = kind == PendingKind::Reload;
         tab.navigation.begin(url);
         tab.pending = Some(PendingNavigation {
@@ -739,8 +749,8 @@ impl BrowserState {
         title: &str,
         visited_at: u64,
     ) -> Result<(), BrowserStateError> {
-        if let Some(cursor) = tab.history_cursor {
-            tab.history_ids.truncate(cursor + 1);
+        if let Some(position) = tab.new_page_position() {
+            tab.history_ids.truncate(position + 1);
         } else {
             tab.history_ids.clear();
         }
