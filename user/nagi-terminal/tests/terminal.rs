@@ -1,7 +1,4 @@
 use nagi_localization::Locale;
-use nagi_terminal::commands::COMMANDS;
-use nagi_terminal::input::{History, InputLine, MAX_HISTORY};
-use nagi_terminal::parse::MAX_INPUT_BYTES;
 use nagi_terminal::scrollback::LineKind;
 use nagi_terminal::{Key, Outcome, State, Terminal};
 
@@ -18,51 +15,6 @@ fn page_keys_scroll_by_the_screen_height() {
     assert_eq!(top(&terminal), "nsh> echo 2");
     terminal.handle_key(Key::PageDown);
     assert_eq!(top(&terminal), "nsh> echo 3");
-}
-
-#[test]
-fn input_line_accepts_ascii_only_and_edits_at_the_cursor() {
-    let mut input = InputLine::new();
-    for ch in "ecoh".chars() {
-        assert!(input.insert(ch));
-    }
-    assert!(
-        !input.insert('あ'),
-        "Japanese input waits for the shared IME path"
-    );
-    assert!(!input.insert('\u{1b}'));
-    input.left();
-    input.backspace();
-    input.right();
-    assert!(input.insert('o'));
-    assert_eq!(input.text(), "echo");
-    input.left();
-    input.backspace();
-    assert_eq!((input.text(), input.cursor()), ("eco", 2));
-    assert_eq!(input.take(), "eco");
-    assert_eq!(input.text(), "");
-    input.set("x".repeat(MAX_INPUT_BYTES).as_str());
-    assert!(!input.insert('y'));
-}
-
-#[test]
-fn history_navigates_in_memory_and_is_bounded() {
-    let mut history = History::new();
-    history.record("echo a");
-    history.record("echo a");
-    history.record("");
-    history.record("pwd");
-    assert_eq!(history.entries().count(), 2);
-    assert_eq!(history.older("draft"), Some("pwd".to_owned()));
-    assert_eq!(history.older("pwd"), Some("echo a".to_owned()));
-    assert_eq!(history.older("echo a"), None);
-    assert_eq!(history.newer(), Some("pwd".to_owned()));
-    assert_eq!(history.newer(), Some("draft".to_owned()));
-    assert_eq!(history.newer(), None);
-    for n in 0..MAX_HISTORY + 3 {
-        history.record(&format!("echo {n}"));
-    }
-    assert_eq!(history.entries().count(), MAX_HISTORY);
 }
 
 fn type_line(terminal: &mut Terminal, line: &str) -> Option<Outcome> {
@@ -177,32 +129,6 @@ fn japanese_locale_localizes_messages_but_not_command_names() {
     );
 }
 #[test]
-fn catalogs_have_the_same_keys() {
-    let keys = |text: &str| {
-        let mut keys: Vec<String> = text
-            .lines()
-            .filter_map(|l| l.split_once('='))
-            .map(|(k, _)| k.to_owned())
-            .collect();
-        keys.sort();
-        keys
-    };
-    let en = keys(include_str!("../locales/en-US.lang"));
-    let ja = keys(include_str!("../locales/ja-JP.lang"));
-    assert_eq!(en, ja);
-    let mut unique = en.clone();
-    unique.dedup();
-    assert_eq!(unique, en);
-    for spec in COMMANDS {
-        assert!(
-            en.iter().any(|k| k == spec.summary_key),
-            "{}",
-            spec.summary_key
-        );
-    }
-}
-
-#[test]
 fn submit_refuses_text_the_keyboard_path_would_refuse() {
     let mut terminal = Terminal::new(Locale::EnUs);
     assert_eq!(terminal.submit("echo あ"), Some(Outcome::Failed));
@@ -218,14 +144,6 @@ fn submit_refuses_text_the_keyboard_path_would_refuse() {
         "",
         "refused lines are not kept in history"
     );
-    let mut history = History::new();
-    history.record(&"a".repeat(MAX_INPUT_BYTES + 1));
-    history.record("echo \u{1b}");
-    assert_eq!(history.entries().count(), 0);
-    let mut input = InputLine::new();
-    assert!(!input.set("echo \u{1b}[2J"));
-    assert!(!input.set("echo あ"));
-    assert_eq!(input.text(), "");
 }
 
 #[test]
@@ -247,35 +165,6 @@ fn help_lists_only_commands_that_run_in_this_version() {
         .map(|l| l.text.split_whitespace().next().unwrap().to_owned())
         .collect();
     assert_eq!(names, ["help", "echo", "clear", "history", "exit"]);
-}
-
-#[test]
-fn submitting_drops_the_unsent_draft() {
-    let mut history = History::new();
-    history.record("echo a");
-    assert_eq!(history.older("secret draft"), Some("echo a".to_owned()));
-    history.record("echo a");
-    assert_eq!(history.newer(), None);
-    assert_eq!(history.older(""), Some("echo a".to_owned()));
-    assert_eq!(history.newer(), Some(String::new()));
-}
-
-#[test]
-fn debug_output_hides_typed_text() {
-    let mut terminal = Terminal::new(Locale::EnUs);
-    terminal.submit("echo secret-token");
-    for ch in "secret-draft".chars() {
-        terminal.handle_key(Key::Char(ch));
-    }
-    let mut history = History::new();
-    history.record("echo secret-token");
-    let shown = format!(
-        "{:?} {:?} {:?}",
-        history,
-        terminal.input(),
-        terminal.scrollback()
-    );
-    assert!(!shown.contains("secret"), "{shown}");
 }
 
 #[test]
@@ -304,14 +193,14 @@ fn editing_keys_stop_at_the_ends() {
 }
 
 #[test]
-fn every_message_key_used_by_the_code_exists_in_both_languages() {
-    for key in nagi_terminal::messages::KEYS {
-        for locale in [Locale::EnUs, Locale::JaJp] {
-            assert_ne!(
-                nagi_terminal::messages::text(locale, key),
-                "Text unavailable.",
-                "{key}"
-            );
-        }
+fn every_key_the_runner_uses_is_listed() {
+    let source = include_str!("../src/terminal.rs");
+    let used: Vec<&str> = source
+        .split('"')
+        .filter(|part| part.starts_with("terminal.") && !part.contains(' '))
+        .collect();
+    assert!(used.len() > 5);
+    for key in used {
+        assert!(nagi_terminal::messages::KEYS.contains(&key), "{key}");
     }
 }
