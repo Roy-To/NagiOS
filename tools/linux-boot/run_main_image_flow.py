@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Drive a main-branch Minagi bundle through the everyday user flow in QEMU.
+
+Register "demo" -> Unlock -> Notes, Calendar, Files and Settings one at a time
+-> sign out -> reboot with the same Data -> Unlock -> reopen each saved item.
+Each stage is kept as a PNG. Persistence is checked by comparing the screen of
+each reopened item before sign-out with the same screen after the reboot.
+
+The password is random for every run, kept only in memory, typed through QMP
+and never written to a log, screen or file (the form masks it). This is a
+scheduled check of main, not 0.2 release acceptance.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import secrets
+import shutil
+import string
+import subprocess
+import time
+from pathlib import Path
+
+from run_qemu_child import qmp_command
+
+REGISTRATION_READY = "NAGI_LINUX_OWNER_REGISTRATION_WAITING_FOR_INPUT"
+DESKTOP_READY = "nagi-init: release Desktop initial frame committed"
+DISPLAY_READY = "NAGI_LINUX_DISPLAY_VT_MODE phase=acquire"
+FAILURE_MARKERS = ("Kernel panic - not syncing:", "nagi-init: startup failed")
+# Fictional content, also used for screenshots that introduce Minagi.
+NOTE_TITLE = "weekly plan 2027"
+NOTE_BODY = "review tasks and book a room"
+EVENT_TITLE = "project review"
+FOLDER = "trip-ideas"
+QCODES = {" ": "spc", "-": "minus", ".": "dot"}
+
+
+class FlowError(RuntimeError):
+    pass
+
+
+def qemu_argv(bundle: Path) -> list[str]:
+    return [
+        "qemu-system-x86_64", "-machine", "q35", "-accel", "tcg,thread=multi",
+        "-cpu", "max", "-smp", "4", "-m", "8192",
+        "-kernel", str(bundle / "kernel.bzImage"), "-initrd", str(bundle / "initramfs.cpio"),
+        "-append", "console=ttyS0 rdinit=/init",
+        "-drive", f"if=none,file={bundle / 'system.raw'},format=raw,readonly=on,id=systemdisk",
+        "-device", "virtio-blk-pci,drive=systemdisk",
+        "-drive", "if=none,file=data.raw,format=raw,id=datadisk",
+        "-device", "virtio-blk-pci,drive=datadisk",
+        "-vga", "none", "-device", "VGA,xres=640,yres=480,edid=on",
+        "-display", "none", "-nic", "none", "-serial", "file:serial.log",
+        "-monitor", "none", "-no-reboot", "-qmp", "unix:qmp.sock,server=on,wait=off",
+    ]
+
+
+class Guest:
+    """One QEMU boot. Input is sent as key presses on the PS/2 keyboard."""
+
+    def __init__(self, bundle: Path, run: Path, boot: int) -> None:
+        self.run, self.boot = run, boot
+        self.serial = run / "serial.log"
+        self.serial.unlink(missing_ok=True)
+        self.socket = run / "qmp.sock"
+        self.socket.unlink(missing_ok=True)
+        log = (run / f"qemu-boot{boot}.log").open("wb")
+        self.process = subprocess.Popen(qemu_argv(bundle), cwd=run, stdin=subprocess.DEVNULL,
+                                        stdout=log, stderr=subprocess.STDOUT)
+        log.close()
+        self.last = b""
+
+    def lines(self) -> list[str]:
+        if not self.serial.exists():
+            return []
+        return self.serial.read_text(errors="replace").splitlines()
+
+    def wait_for(self, marker: str, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise FlowError(f"QEMU exited while waiting for {marker!r}")
+            lines = self.lines()
+            if any(marker in line for line in lines):
+                return
+            for failure in FAILURE_MARKERS:
+                if any(failure in line for line in lines):
+                    raise FlowError(f"guest reported {failure!r} while waiting for {marker!r}")
+            time.sleep(0.2)
+        raise FlowError(f"timed out after {timeout:.0f} s waiting for {marker!r}")
+
+    def keys(self, *names: str) -> None:
+        for name in names:
+            keys = [{"type": "qcode", "data": part} for part in name.split("+")]
+            qmp_command(self.socket, "send-key", 5, arguments={"keys": keys, "hold-time": 60})
+            time.sleep(0.15)
+
+    def type(self, text: str) -> None:
+        self.keys(*(QCODES.get(char, char) for char in text))
+
+    def screen(self, path: Path) -> bytes:
+        qmp_command(self.socket, "screendump", 10,
+                    arguments={"filename": str(path), "format": "png"})
+        return path.read_bytes()
+
+    def settle(self, path: Path, timeout: float = 20.0) -> bytes:
+        """Save the screen once it has changed from the last one and holds still.
+
+        Three dumps half a second apart must match. A screen that never changes
+        is returned after the timeout, so the comparison step can report it.
+        """
+        deadline = time.monotonic() + timeout
+        previous = self.screen(path)
+        same = 0
+        while time.monotonic() < deadline:
+            time.sleep(0.5)
+            current = self.screen(path)
+            same = same + 1 if current == previous else 0
+            if same >= 2 and current != self.last:
+                break
+            previous = current
+        self.last = previous
+        return previous
+
+    def pause(self) -> None:
+        """Let the guest finish the last key before the next one."""
+        self.settle(self.run / "pending.png", timeout=10.0)
+
+    def stop(self) -> None:
+        if self.process.poll() is None:
+            try:
+                qmp_command(self.socket, "quit", 5)
+                self.process.wait(timeout=20)
+            except (OSError, RuntimeError, TimeoutError, subprocess.TimeoutExpired):
+                self.process.kill()
+                self.process.wait()
+        shutil.copyfile(self.serial, self.run / f"serial-boot{self.boot}.log")
+
+
+def next_app(guest: Guest) -> None:
+    """Move the Desktop focus to the next app and open it.
+
+    The focus change is a screen of its own; wait for it so that the next
+    screenshot waits for the app rather than stopping at the moved focus.
+    """
+    guest.keys("tab")
+    guest.pause()
+    guest.keys("ret")
+
+
+def scrub_secret(directory: Path, secret: str) -> list[str]:
+    """Delete every file under directory that contains secret; return their names."""
+    leaked = sorted(path for path in directory.rglob("*")
+                    if path.is_file() and secret.encode() in path.read_bytes())
+    for path in leaked:
+        path.unlink()
+    return [str(path.relative_to(directory)) for path in leaked]
+
+
+class Flow:
+    def __init__(self, bundle: Path, output: Path, locale: str) -> None:
+        self.bundle, self.output, self.locale = bundle, output, locale
+        self.password = "".join(secrets.choice(string.ascii_lowercase + string.digits)
+                                for _ in range(20))
+        self.steps: list[dict] = []
+        self.reopened: dict[str, bytes] = {}
+
+    def shot(self, guest: Guest, name: str, step: str) -> bytes:
+        image = guest.settle(self.output / f"{len(self.steps) + 1:02d}-{name}.png")
+        self.steps.append({"step": step, "screen": f"{len(self.steps) + 1:02d}-{name}.png",
+                           "sha256": hashlib.sha256(image).hexdigest()})
+        return image
+
+    def first_boot(self, guest: Guest) -> None:
+        guest.wait_for(REGISTRATION_READY, 120)
+        self.shot(guest, "language", "language selection")
+        if self.locale == "ja":
+            guest.keys("down")
+        guest.keys("ret")
+        self.shot(guest, "create-account", "create account form")
+        guest.type("demo")
+        guest.keys("tab")
+        guest.type(self.password)
+        guest.keys("tab")
+        guest.type(self.password)
+        self.shot(guest, "create-account-filled", "account form filled (password masked)")
+        guest.keys("ret")
+        guest.pause()
+        self.unlock(guest, "after registration")
+        self.shot(guest, "desktop", "desktop after first sign-in")
+
+        guest.keys("ret")  # Notes has the initial focus.
+        self.shot(guest, "notes-empty", "Notes opened")
+        guest.keys("ret")
+        guest.type(NOTE_TITLE)
+        self.shot(guest, "notes-title", "Notes title typed")
+        guest.keys("ret")
+        guest.pause()
+        guest.keys("tab")
+        guest.pause()
+        guest.type(NOTE_BODY)
+        guest.keys("ret")
+        self.shot(guest, "notes-saved", "note saved")
+        self.reopen(guest, "notes")
+
+        next_app(guest)
+        self.shot(guest, "calendar-empty", "Calendar opened")
+        guest.keys("n")
+        guest.pause()
+        guest.type(EVENT_TITLE)
+        self.shot(guest, "calendar-new", "Calendar event typed")
+        guest.keys("ret")
+        self.shot(guest, "calendar-saved", "event saved")
+        guest.keys("esc")
+        guest.pause()
+        self.reopen(guest, "calendar")
+
+        next_app(guest)
+        self.shot(guest, "files", "Files opened")
+        guest.keys("n")
+        guest.pause()
+        guest.type(FOLDER)
+        guest.keys("ret")
+        self.shot(guest, "files-created", "Files item created")
+        self.reopen(guest, "files")
+
+        next_app(guest)
+        self.shot(guest, "settings", "Settings opened")
+        guest.keys("down", "down", "down", "ret")
+        self.shot(guest, "settings-dark", "Dark theme chosen (saving is a known limitation)")
+        guest.keys("esc")
+        guest.pause()
+        guest.keys("tab")
+        self.shot(guest, "sign-out-focused", "Sign out focused")
+        guest.keys("ret")
+        self.shot(guest, "unlock-after-sign-out", "Unlock after sign-out")
+
+    def reopen(self, guest: Guest, app: str) -> None:
+        guest.keys("esc")
+        self.shot(guest, f"{app}-closed", f"{app} closed")
+        guest.keys("ret")
+        self.reopened[app] = self.shot(guest, f"{app}-reopened", f"{app} reopened before sign-out")
+        guest.keys("esc")
+        guest.pause()
+
+    def unlock(self, guest: Guest, when: str) -> None:
+        self.shot(guest, "unlock", f"Unlock {when}")
+        guest.type(self.password)
+        guest.keys("ret")
+        guest.wait_for(DESKTOP_READY, 120)
+
+    def second_boot(self, guest: Guest) -> dict[str, bool]:
+        guest.wait_for(DISPLAY_READY, 120)
+        self.unlock(guest, "after reboot with the same Data")
+        self.shot(guest, "desktop-after-reboot", "desktop after reboot")
+        persisted = {}
+        for index, app in enumerate(("notes", "calendar", "files")):
+            if index:
+                next_app(guest)
+            else:
+                guest.keys("ret")
+            image = self.shot(guest, f"{app}-after-reboot", f"{app} reopened after reboot")
+            persisted[app] = image == self.reopened[app]
+            guest.keys("esc")
+            guest.pause()
+        # Settings cannot save in this version (known limitation); record only.
+        next_app(guest)
+        self.shot(guest, "settings-after-reboot", "Settings after reboot (informational)")
+        guest.keys("esc")
+        return persisted
+
+    def run(self) -> dict:
+        run = self.output / "run"
+        run.mkdir(mode=0o700, parents=True)
+        shutil.copyfile(self.bundle / "data-template.raw", run / "data.raw")
+        result = {"locale": self.locale, "steps": self.steps,
+                  "note": "Scheduled check of main. Not 0.2 release acceptance."}
+        try:
+            for boot, phase in ((1, self.first_boot), (2, self.second_boot)):
+                guest = Guest(self.bundle, run, boot)
+                try:
+                    outcome = phase(guest)
+                finally:
+                    guest.stop()
+            result["persisted"] = outcome
+            result["passed"] = all(outcome.values())
+        except (FlowError, OSError, RuntimeError, TimeoutError) as error:
+            result["passed"] = False
+            result["error"] = str(error)
+        finally:
+            (run / "data.raw").unlink(missing_ok=True)
+            (run / "pending.png").unlink(missing_ok=True)
+            (run / "serial.log").unlink(missing_ok=True)
+            for name in ("serial-boot1.log", "serial-boot2.log"):
+                if (run / name).exists():
+                    shutil.move(run / name, self.output / name)
+            leaked = scrub_secret(self.output, self.password)
+            if leaked:
+                result["passed"] = False
+                result["error"] = "the test password appeared in: " + ", ".join(sorted(leaked))
+            (self.output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+        return result
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("bundle", type=Path)
+    parser.add_argument("output", type=Path, help="new directory")
+    parser.add_argument("--locale", choices=("en", "ja"), required=True)
+    args = parser.parse_args()
+    args.output.mkdir(mode=0o700)
+    result = Flow(args.bundle.resolve(), args.output.resolve(), args.locale).run()
+    print(json.dumps({key: result.get(key) for key in ("locale", "passed", "persisted", "error")}))
+    raise SystemExit(0 if result["passed"] else 1)
+
+
+if __name__ == "__main__":
+    main()

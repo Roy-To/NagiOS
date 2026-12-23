@@ -1,7 +1,8 @@
 name: Minagi main boot check
 
 # Builds a boot bundle from the checked-out commit with a throwaway signing
-# key and boots it in QEMU. Not a required check and not release acceptance.
+# key, boots it in QEMU and drives the everyday user flow in English and
+# Japanese. Not a required check and not release acceptance.
 on:
   workflow_dispatch:
   schedule:
@@ -16,7 +17,7 @@ concurrency:
 
 jobs:
   boot:
-    name: Build main and boot to first-owner registration
+    name: Build main, boot it and use each app
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -64,7 +65,20 @@ jobs:
           python3 -B tools/linux-boot/run_release_boot_smoke.py \
             "$RUNNER_TEMP/bundle" out/logs/main-boot | tee out/logs/main-boot-timing.log
           cp "$RUNNER_TEMP/bundle/build.json" out/logs/
-      - name: Upload logs and screenshot
+      - name: Register, use each app, reboot and read back (English)
+        id: flow_en
+        continue-on-error: true
+        run: python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" out/logs/flow-en --locale en
+      - name: Register, use each app, reboot and read back (Japanese)
+        id: flow_ja
+        continue-on-error: true
+        run: python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" out/logs/flow-ja --locale ja
+      - name: Fail if either flow failed
+        if: steps.flow_en.outcome != 'success' || steps.flow_ja.outcome != 'success'
+        run: |
+          cat out/logs/flow-en/result.json out/logs/flow-ja/result.json || true
+          exit 1
+      - name: Upload logs and screenshots
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -75,4 +89,6 @@ jobs:
             out/logs/main-boot/qemu.log
             out/logs/main-boot/first-owner.png
             out/logs/main-boot-timing.log
+            out/logs/flow-en/
+            out/logs/flow-ja/
           retention-days: 14
