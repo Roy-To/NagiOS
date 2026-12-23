@@ -731,13 +731,13 @@ fn render_block(output: &mut String, block: &BlockKind) {
             }
             output.push('\n');
             output.push_str(text);
-            if !text.ends_with('\n') {
-                output.push('\n');
-            }
+            // Also after a line break, which is then a blank line of the text.
+            output.push('\n');
             output.push_str(&marker);
         }
         BlockKind::Quote(text) => {
-            for (index, line) in text.lines().enumerate() {
+            // `split` keeps blank lines at the end, which `lines` drops.
+            for (index, line) in text.split('\n').enumerate() {
                 if index > 0 {
                     output.push('\n');
                 }
@@ -799,7 +799,7 @@ fn render_block(output: &mut String, block: &BlockKind) {
             }
         }
         BlockKind::Callout { kind, text } => {
-            let mut lines = text.lines();
+            let mut lines = text.split('\n');
             output.push_str("> [!");
             output.push_str(kind);
             output.push_str("] ");
@@ -917,7 +917,7 @@ fn parse_blocks(markdown: &str, ids: &dyn ObjectIdSource) -> Vec<Block> {
         } else if line.trim_start().starts_with('>') {
             let mut quote_lines = Vec::new();
             while index < lines.len() && lines[index].trim_start().starts_with('>') {
-                let trimmed = lines[index].trim_start();
+                let trimmed = lines[index].trim_end_matches('\r').trim_start();
                 let quoted = trimmed
                     .strip_prefix('>')
                     .unwrap_or_default()
@@ -927,15 +927,8 @@ fn parse_blocks(markdown: &str, ids: &dyn ObjectIdSource) -> Vec<Block> {
                 index += 1;
             }
             let text = quote_lines.join("\n");
-            if let Some((kind, first)) = parse_callout_header(&text) {
-                let rest = text.find('\n').map(|offset| &text[offset + 1..]);
-                BlockKind::Callout {
-                    kind,
-                    text: match rest {
-                        Some(rest) if !rest.is_empty() => format!("{first}\n{rest}"),
-                        _ => first,
-                    },
-                }
+            if let Some((kind, text)) = parse_callout(&text) {
+                BlockKind::Callout { kind, text }
             } else {
                 BlockKind::Quote(text)
             }
@@ -1085,12 +1078,19 @@ fn markdown_link(line: &str) -> Option<(String, String)> {
     Some((link[..end].to_owned(), target.to_owned()))
 }
 
-fn parse_callout_header(text: &str) -> Option<(String, String)> {
-    let header = text.strip_prefix("[!")?;
-    let end = header.find(']')?;
-    let kind = header[..end].to_owned();
-    let first = header[end + 1..].trim_start().to_owned();
-    Some((kind, first))
+/// The kind and text of a quote whose first line starts with `[!kind]`.
+fn parse_callout(text: &str) -> Option<(String, String)> {
+    let (first, rest) = match text.split_once('\n') {
+        Some((first, rest)) => (first, Some(rest)),
+        None => (text, None),
+    };
+    let (kind, first) = first.strip_prefix("[!")?.split_once(']')?;
+    let mut text = first.trim_start().to_owned();
+    if let Some(rest) = rest {
+        text.push('\n');
+        text.push_str(rest);
+    }
+    Some((kind.to_owned(), text))
 }
 
 #[derive(Clone, Debug)]
