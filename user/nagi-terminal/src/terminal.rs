@@ -6,6 +6,7 @@ use crate::messages::{format, text};
 use crate::parse::{parse_line, ParseError};
 use crate::scrollback::{LineKind, Scrollback};
 use crate::workspace::Workspace;
+use crate::wrap;
 
 pub const PROMPT: &str = "nsh> ";
 /// Scrollback rows shown until the screen sets its own size.
@@ -56,6 +57,8 @@ pub struct Terminal {
     history: History,
     state: State,
     view_rows: usize,
+    /// Cells on a screen row, once a screen has set it.
+    view_columns: Option<usize>,
     pub(crate) workspace: Option<Box<dyn Workspace>>,
     pub(crate) cwd: String,
     pub(crate) pending: Option<Pending>,
@@ -77,6 +80,7 @@ impl Terminal {
             history: History::new(),
             state: State::Ready,
             view_rows: DEFAULT_VIEW_ROWS,
+            view_columns: None,
             workspace: None,
             cwd: "/".to_owned(),
             pending: None,
@@ -93,6 +97,33 @@ impl Terminal {
     /// Sets how many scrollback rows the screen shows; Page Up/Down move by it.
     pub fn set_view_rows(&mut self, rows: usize) {
         self.view_rows = rows.max(1);
+        self.clamp_scroll();
+    }
+
+    /// Sets how many cells fit on a screen row. From then on Page Up/Down move
+    /// by wrapped screen rows, so a line taller than the screen can be read
+    /// from its start (design §4.3). Without it, each line is one row.
+    pub fn set_view_columns(&mut self, columns: usize) {
+        self.view_columns = Some(columns.max(1));
+        self.clamp_scroll();
+    }
+
+    /// How far Page Up can go: the rows above a full view.
+    fn max_scroll(&self) -> usize {
+        let total = match self.view_columns {
+            Some(columns) => self
+                .scrollback
+                .lines()
+                .map(|line| wrap::row_count(line, columns))
+                .sum(),
+            None => self.scrollback.len(),
+        };
+        total.saturating_sub(self.view_rows)
+    }
+
+    fn clamp_scroll(&mut self) {
+        let max = self.max_scroll();
+        self.scrollback.clamp_offset(max);
     }
 
     pub fn locale(&self) -> Locale {
@@ -133,7 +164,10 @@ impl Terminal {
                     self.input.set(&line);
                 }
             }
-            Key::PageUp => self.scrollback.scroll_up(self.view_rows, self.view_rows),
+            Key::PageUp => {
+                let max = self.max_scroll();
+                self.scrollback.scroll_up_to(self.view_rows, max);
+            }
             Key::PageDown => self.scrollback.scroll_down(self.view_rows),
             Key::CtrlL => self.scrollback.clear(),
             Key::CtrlC => {

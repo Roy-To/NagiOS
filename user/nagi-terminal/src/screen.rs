@@ -4,6 +4,7 @@
 //! error, a notice or typed input, and kinds do not rely on color alone.
 
 use crate::scrollback::LineKind;
+use crate::wrap;
 use crate::{Terminal, PROMPT};
 
 #[path = "../../nagi-init/src/font_japanese_generated.rs"]
@@ -71,51 +72,32 @@ impl Screen {
         (usize::from(self.height) - 2 * MARGIN) / CELL_HEIGHT
     }
 
-    /// Tells `terminal` how many scrollback rows fit above the prompt.
+    /// Tells `terminal` how many rows fit above the prompt and how wide they
+    /// are, so Page Up/Down move by the rows drawn here.
     pub fn fit(&self, terminal: &mut Terminal) {
         terminal.set_view_rows(self.rows() - 1);
+        terminal.set_view_columns(self.columns());
     }
 
     /// Cells taken by `text`: one per ASCII character, two otherwise.
     pub fn width_of(&self, text: &str) -> usize {
-        text.chars().map(cells).sum()
+        text.chars().map(wrap::cells).sum()
     }
 
     pub fn layout(&self, terminal: &Terminal) -> Vec<ScreenRow> {
         let columns = self.columns();
         let room = self.rows() - 1;
-        let mut rows = Vec::new();
-        for line in terminal.scrollback().visible(room) {
-            let (kind, marker) = match line.kind {
-                LineKind::Input => (RowKind::Input, ""),
-                LineKind::Output => (RowKind::Output, "  "),
-                LineKind::Error => (RowKind::Error, "! "),
-                LineKind::Notice => (RowKind::Notice, "* "),
-            };
-            let continuation = if marker.is_empty() { "  " } else { marker };
-            let mut row = marker.to_owned();
-            let mut used = marker.len();
-            for ch in line.text.chars() {
-                if used + cells(ch) > columns && used > continuation.len() {
-                    rows.push(ScreenRow {
-                        kind,
-                        text: std::mem::take(&mut row),
-                        cursor: None,
-                    });
-                    row.push_str(continuation);
-                    used = continuation.len();
-                }
-                row.push(ch);
-                used += cells(ch);
-            }
-            rows.push(ScreenRow {
-                kind,
-                text: row,
-                cursor: None,
-            });
+        let offset = terminal.scrollback().offset();
+        let mut rows = self.scrolled_rows(terminal, columns, room, offset);
+        if rows.len() < room && offset > 0 {
+            // The screen grew since Terminal last scrolled: show the top.
+            let total: usize = terminal
+                .scrollback()
+                .lines()
+                .map(|line| wrap::row_count(line, columns))
+                .sum();
+            rows = self.scrolled_rows(terminal, columns, room, total.saturating_sub(room));
         }
-        let skip = rows.len().saturating_sub(room);
-        let mut rows: Vec<ScreenRow> = rows.into_iter().skip(skip).collect();
         // The prompt and input are ASCII, so one character is one cell.
         let input = terminal.input();
         let full = format!("{PROMPT}{}", input.text());
@@ -128,6 +110,49 @@ impl Screen {
             cursor: Some(cursor - start),
         });
         rows
+    }
+
+    /// The `room` wrapped rows that end `offset` rows above the newest row.
+    /// Lines below the view are only counted; only rows in view are built.
+    fn scrolled_rows(
+        &self,
+        terminal: &Terminal,
+        columns: usize,
+        room: usize,
+        offset: usize,
+    ) -> Vec<ScreenRow> {
+        let mut shown: Vec<ScreenRow> = Vec::new();
+        // Rows below the bottom of the view still to pass, newest first.
+        let mut below = offset;
+        for line in terminal.scrollback().lines().rev() {
+            let count = wrap::row_count(line, columns);
+            if below >= count {
+                below -= count;
+                continue;
+            }
+            let end = count - below;
+            let start = end.saturating_sub(room - shown.len());
+            below = 0;
+            let kind = match line.kind {
+                LineKind::Input => RowKind::Input,
+                LineKind::Output => RowKind::Output,
+                LineKind::Error => RowKind::Error,
+                LineKind::Notice => RowKind::Notice,
+            };
+            let rows = wrap::rows(line, columns, start, end);
+            for text in rows.into_iter().rev() {
+                shown.push(ScreenRow {
+                    kind,
+                    text,
+                    cursor: None,
+                });
+            }
+            if shown.len() == room {
+                break;
+            }
+        }
+        shown.reverse();
+        shown
     }
 
     /// RGBA8 pixels, row by row, for a surface frame of this size.
@@ -145,7 +170,7 @@ impl Screen {
             let mut cell = 0;
             for ch in row.text.chars() {
                 draw_glyph(&mut pixels, width, MARGIN + cell * CELL_WIDTH, y, ch, color);
-                cell += cells(ch);
+                cell += wrap::cells(ch);
             }
             if let Some(cursor) = row.cursor {
                 // A block under the cursor cell, drawn as an underline bar.
@@ -163,14 +188,6 @@ impl Screen {
             }
         }
         pixels
-    }
-}
-
-fn cells(ch: char) -> usize {
-    if ch.is_ascii() {
-        1
-    } else {
-        2
     }
 }
 

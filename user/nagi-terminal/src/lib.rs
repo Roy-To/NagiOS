@@ -15,5 +15,6 @@ pub mod scrollback;
 mod shell;
 mod terminal;
 pub mod workspace;
+mod wrap;
 
 pub use terminal::{Key, Outcome, State, Terminal, PROMPT};
