@@ -7,6 +7,23 @@ const EN_US: &str = include_str!("../locales/en-US.lang");
 const JA_JP: &str = include_str!("../locales/ja-JP.lang");
 const MISSING_TEXT: &str = "Text unavailable.";
 
+/// Every fixed key the code uses, besides the command table's summary keys.
+pub const KEYS: &[&str] = &[
+    "terminal.title",
+    "terminal.help.header",
+    "terminal.history.empty",
+    "terminal.notice.interrupted",
+    "terminal.error.unknown_command",
+    "terminal.error.input_too_long",
+    "terminal.error.too_many_words",
+    "terminal.error.unclosed_quote",
+    "terminal.error.control_character",
+    "terminal.error.unsupported_character",
+    "terminal.error.unsupported_operator",
+    "terminal.error.unexpected_arguments",
+    "terminal.error.not_available",
+];
+
 pub fn text(locale: Locale, key: &str) -> &'static str {
     let selected = match locale {
         Locale::EnUs => EN_US,

@@ -7,7 +7,18 @@ use crate::parse::MAX_INPUT_BYTES;
 
 pub const MAX_HISTORY: usize = 100;
 
-#[derive(Debug, Default)]
+/// Printable ASCII. Other text, including Japanese, waits for the shared input
+/// method path (design D-6).
+pub fn is_accepted(ch: char) -> bool {
+    ch.is_ascii_graphic() || ch == ' '
+}
+
+/// A line that the keyboard path could have produced.
+pub fn is_accepted_line(text: &str) -> bool {
+    text.len() <= MAX_INPUT_BYTES && text.chars().all(is_accepted)
+}
+
+#[derive(Default)]
 pub struct InputLine {
     text: String,
     /// Byte index, always on a character boundary.
@@ -27,12 +38,9 @@ impl InputLine {
         self.cursor
     }
 
-    /// Inserts a printable ASCII character. Other text, including Japanese,
-    /// waits for the shared input method path (design D-6).
+    /// Inserts a character if [`is_accepted`] and the line has room.
     pub fn insert(&mut self, ch: char) -> bool {
-        if !(ch.is_ascii_graphic() || ch == ' ')
-            || self.text.len() + ch.len_utf8() > MAX_INPUT_BYTES
-        {
+        if !is_accepted(ch) || self.text.len() + ch.len_utf8() > MAX_INPUT_BYTES {
             return false;
         }
         self.text.insert(self.cursor, ch);
@@ -60,14 +68,14 @@ impl InputLine {
         }
     }
 
-    /// Replaces the line, keeping at most [`MAX_INPUT_BYTES`].
-    pub fn set(&mut self, text: &str) {
-        let mut end = text.len().min(MAX_INPUT_BYTES);
-        while !text.is_char_boundary(end) {
-            end -= 1;
+    /// Replaces the line if [`is_accepted_line`]; otherwise leaves it unchanged.
+    pub fn set(&mut self, text: &str) -> bool {
+        if !is_accepted_line(text) {
+            return false;
         }
-        self.text = text[..end].to_owned();
+        self.text = text.to_owned();
         self.cursor = self.text.len();
+        true
     }
 
     pub fn take(&mut self) -> String {
@@ -76,7 +84,17 @@ impl InputLine {
     }
 }
 
-#[derive(Debug, Default)]
+/// Shows only the length, so typed text never reaches a log (design §5.4).
+impl std::fmt::Debug for InputLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InputLine")
+            .field("len", &self.text.len())
+            .field("cursor", &self.cursor)
+            .finish()
+    }
+}
+
+#[derive(Default)]
 pub struct History {
     entries: VecDeque<String>,
     /// Index into `entries` while browsing with Up/Down.
@@ -90,10 +108,15 @@ impl History {
         Self::default()
     }
 
-    /// Records a submitted line, skipping empty lines and a repeat of the last.
+    /// Records a submitted line and drops any unsent draft. Empty lines, a
+    /// repeat of the last line and lines the keyboard could not have produced
+    /// are not kept.
     pub fn record(&mut self, line: &str) {
-        self.position = None;
-        if line.trim().is_empty() || self.entries.back().is_some_and(|last| last == line) {
+        self.stop_browsing();
+        if line.trim().is_empty()
+            || !is_accepted_line(line)
+            || self.entries.back().is_some_and(|last| last == line)
+        {
             return;
         }
         if self.entries.len() == MAX_HISTORY {
@@ -137,5 +160,14 @@ impl History {
             self.position = None;
             Some(std::mem::take(&mut self.draft))
         }
+    }
+}
+
+/// Shows only the number of entries, so typed text never reaches a log.
+impl std::fmt::Debug for History {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("History")
+            .field("entries", &self.entries.len())
+            .finish()
     }
 }

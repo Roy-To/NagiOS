@@ -108,7 +108,7 @@ fn terminal_runs_basic_builtins() {
     assert!(terminal
         .scrollback()
         .lines()
-        .any(|l| l.text.starts_with("nagi permission list")));
+        .any(|l| l.text.starts_with("exit")));
     terminal.handle_key(Key::CtrlL);
     assert_eq!(terminal.scrollback().len(), 0);
     assert_eq!(type_line(&mut terminal, "exit now"), Some(Outcome::Failed));
@@ -199,5 +199,119 @@ fn catalogs_have_the_same_keys() {
             "{}",
             spec.summary_key
         );
+    }
+}
+
+#[test]
+fn submit_refuses_text_the_keyboard_path_would_refuse() {
+    let mut terminal = Terminal::new(Locale::EnUs);
+    assert_eq!(terminal.submit("echo あ"), Some(Outcome::Failed));
+    assert_eq!(last(&terminal).0, LineKind::Error);
+    assert_eq!(terminal.submit("echo \u{1b}[2J"), Some(Outcome::Failed));
+    assert_eq!(
+        terminal.submit(&"a".repeat(2 * 1024 * 1024)),
+        Some(Outcome::Failed)
+    );
+    terminal.handle_key(Key::Up);
+    assert_eq!(
+        terminal.input().text(),
+        "",
+        "refused lines are not kept in history"
+    );
+    let mut history = History::new();
+    history.record(&"a".repeat(MAX_INPUT_BYTES + 1));
+    history.record("echo \u{1b}");
+    assert_eq!(history.entries().count(), 0);
+    let mut input = InputLine::new();
+    assert!(!input.set("echo \u{1b}[2J"));
+    assert!(!input.set("echo あ"));
+    assert_eq!(input.text(), "");
+}
+
+#[test]
+fn ctrl_c_on_an_empty_line_does_nothing() {
+    let mut terminal = Terminal::new(Locale::EnUs);
+    assert_eq!(terminal.handle_key(Key::CtrlC), None);
+    assert_eq!(terminal.scrollback().len(), 0);
+}
+
+#[test]
+fn help_lists_only_commands_that_run_in_this_version() {
+    let mut terminal = Terminal::new(Locale::EnUs);
+    terminal.submit("help");
+    let names: Vec<String> = terminal
+        .scrollback()
+        .lines()
+        .filter(|l| l.kind == LineKind::Output)
+        .skip(1)
+        .map(|l| l.text.split_whitespace().next().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["help", "echo", "clear", "history", "exit"]);
+}
+
+#[test]
+fn submitting_drops_the_unsent_draft() {
+    let mut history = History::new();
+    history.record("echo a");
+    assert_eq!(history.older("secret draft"), Some("echo a".to_owned()));
+    history.record("echo a");
+    assert_eq!(history.newer(), None);
+    assert_eq!(history.older(""), Some("echo a".to_owned()));
+    assert_eq!(history.newer(), Some(String::new()));
+}
+
+#[test]
+fn debug_output_hides_typed_text() {
+    let mut terminal = Terminal::new(Locale::EnUs);
+    terminal.submit("echo secret-token");
+    for ch in "secret-draft".chars() {
+        terminal.handle_key(Key::Char(ch));
+    }
+    let mut history = History::new();
+    history.record("echo secret-token");
+    let shown = format!(
+        "{:?} {:?} {:?}",
+        history,
+        terminal.input(),
+        terminal.scrollback()
+    );
+    assert!(!shown.contains("secret"), "{shown}");
+}
+
+#[test]
+fn editing_keys_stop_at_the_ends() {
+    let mut terminal = Terminal::new(Locale::EnUs);
+    terminal.set_view_rows(0);
+    for key in [
+        Key::Backspace,
+        Key::Left,
+        Key::Right,
+        Key::Down,
+        Key::PageUp,
+        Key::PageDown,
+    ] {
+        assert_eq!(terminal.handle_key(key), None);
+    }
+    terminal.handle_key(Key::Char('a'));
+    terminal.handle_key(Key::Right);
+    terminal.handle_key(Key::Left);
+    terminal.handle_key(Key::Left);
+    terminal.handle_key(Key::Backspace);
+    assert_eq!(
+        (terminal.input().text(), terminal.input().cursor()),
+        ("a", 0)
+    );
+}
+
+#[test]
+fn every_message_key_used_by_the_code_exists_in_both_languages() {
+    for key in nagi_terminal::messages::KEYS {
+        for locale in [Locale::EnUs, Locale::JaJp] {
+            assert_ne!(
+                nagi_terminal::messages::text(locale, key),
+                "Text unavailable.",
+                "{key}"
+            );
+        }
     }
 }

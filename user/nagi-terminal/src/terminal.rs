@@ -1,7 +1,7 @@
 use nagi_localization::Locale;
 
 use crate::commands::{lookup, Category, CommandId, CommandSpec, Lookup, COMMANDS};
-use crate::input::{History, InputLine};
+use crate::input::{is_accepted_line, History, InputLine};
 use crate::messages::{format, text};
 use crate::parse::{parse_line, ParseError};
 use crate::scrollback::{LineKind, Scrollback};
@@ -111,8 +111,11 @@ impl Terminal {
             Key::PageDown => self.scrollback.scroll_down(self.view_rows),
             Key::CtrlL => self.scrollback.clear(),
             Key::CtrlC => {
-                self.input.take();
                 self.history.stop_browsing();
+                if self.input.take().is_empty() {
+                    // Nothing is running and nothing was typed.
+                    return None;
+                }
                 self.notice("terminal.notice.interrupted");
                 return Some(Outcome::Interrupted);
             }
@@ -128,6 +131,16 @@ impl Terminal {
     pub fn submit(&mut self, line: &str) -> Option<Outcome> {
         if self.state != State::Ready {
             return None;
+        }
+        if !is_accepted_line(line) {
+            // `submit` is public, so it applies the keyboard path's rules too.
+            let key = if line.len() > crate::parse::MAX_INPUT_BYTES {
+                "terminal.error.input_too_long"
+            } else {
+                "terminal.error.unsupported_character"
+            };
+            self.error(text(self.locale, key));
+            return Some(Outcome::Failed);
         }
         self.scrollback
             .push(LineKind::Input, &format!("{PROMPT}{line}"));
@@ -189,7 +202,11 @@ impl Terminal {
     fn help(&mut self) {
         self.scrollback
             .push(LineKind::Output, text(self.locale, "terminal.help.header"));
-        for spec in COMMANDS {
+        // Only commands that run in this version are listed.
+        for spec in COMMANDS
+            .iter()
+            .filter(|spec| spec.category == Category::Basic)
+        {
             let line = format!("{:<22}{}", spec.name, text(self.locale, spec.summary_key));
             self.scrollback.push(LineKind::Output, &line);
         }
