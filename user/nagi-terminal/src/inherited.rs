@@ -1,6 +1,7 @@
 //! Adopts the Desktop surface stream that PID 1 hands to Terminal as
 //! descriptor 3, the same launch contract as the other first-party apps.
-//! This is the only place in Terminal that uses unsafe code.
+//! Unsafe code is allowed only in [`take_surface_stream`] and in the product
+//! entry function that calls it (`tests/unsafe_guard.rs` checks this).
 
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};

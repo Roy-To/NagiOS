@@ -19,12 +19,11 @@ fn main() {
         exit(1);
     };
     match nagi_terminal::product::run_surface(stream, locale) {
-        Ok(RunEnd::Exited { code }) => exit(code),
-        // The Desktop closed the surface, for example on logout.
-        Ok(RunEnd::InputClosed) => exit(0),
         Ok(end) => {
-            eprintln!("nagi-terminal: stopped: {end:?}");
-            exit(1);
+            if matches!(end, RunEnd::InputFailed | RunEnd::FrameFailed) {
+                eprintln!("nagi-terminal: stopped: {end:?}");
+            }
+            exit(nagi_terminal::product::exit_code(end));
         }
         Err(error) => {
             eprintln!("nagi-terminal: surface: {error:?}");

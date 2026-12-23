@@ -82,8 +82,30 @@ impl Terminal {
                         Err(error) => return self.fail(path, error),
                     }
                 }
-                let subject = paths.join(", ");
-                self.confirm("terminal.confirm.delete", &subject, Pending::Remove(paths))
+                let mut targets: Vec<String> = Vec::new();
+                for path in paths {
+                    if !targets.contains(&path) {
+                        targets.push(path);
+                    }
+                }
+                if let [only] = targets.as_slice() {
+                    let only = only.clone();
+                    return self.confirm(
+                        "terminal.confirm.delete",
+                        &only,
+                        Pending::Remove(targets),
+                    );
+                }
+                // One target per line, so a name with ", " cannot look like two.
+                for target in &targets {
+                    self.output(target);
+                }
+                let count = targets.len().to_string();
+                self.confirm(
+                    "terminal.confirm.delete_many",
+                    &count,
+                    Pending::Remove(targets),
+                )
             }
             CommandId::Cp | CommandId::Mv => {
                 let (from, to) = (paths[0].clone(), paths[1].clone());
@@ -134,6 +156,9 @@ impl Terminal {
             Ok(Some(EntryKind::Directory)) if copy => {
                 return self.fail(&from, WorkspaceError::IsADirectory)
             }
+            Ok(Some(EntryKind::Other)) if copy => {
+                return self.fail(&from, WorkspaceError::NotAFile)
+            }
             Ok(Some(_)) => {}
             Ok(None) => return self.fail(&from, WorkspaceError::NotFound),
             Err(error) => return self.fail(&from, error),
@@ -157,6 +182,13 @@ impl Terminal {
         if from == to {
             self.error(&format(self.locale(), "terminal.workspace.same_path", &to));
             return Outcome::Failed;
+        }
+        if existing.is_some() {
+            match ws.same_file(&from, &to) {
+                Ok(true) => return self.fail(&to, WorkspaceError::SameFile),
+                Ok(false) => {}
+                Err(error) => return self.fail(&to, error),
+            }
         }
         let pending = if copy {
             Pending::Copy {
@@ -191,7 +223,15 @@ impl Terminal {
         match &pending {
             Pending::Remove(paths) => self.each(paths, |_, path| ws.remove_file(path)),
             Pending::Move { from, to } => match ws.rename(from, to) {
-                Ok(()) => Outcome::Succeeded,
+                Ok(()) => {
+                    // Keep the current location when its folder moved.
+                    if self.cwd == *from {
+                        self.cwd = to.clone();
+                    } else if let Some(rest) = self.cwd.strip_prefix(&format!("{from}/")) {
+                        self.cwd = format!("{to}/{rest}");
+                    }
+                    Outcome::Succeeded
+                }
                 Err(error) => self.fail(from, error),
             },
             Pending::Copy { from, to } => match ws.copy_file(from, to) {
@@ -205,6 +245,7 @@ impl Terminal {
                     ));
                     Outcome::Failed
                 }
+                Err(WorkspaceError::SameFile) => self.fail(to, WorkspaceError::SameFile),
                 Err(error) => self.fail(from, error),
             },
         }
@@ -234,6 +275,8 @@ impl Terminal {
             WorkspaceError::TooLarge => "terminal.workspace.too_large",
             WorkspaceError::Link => "terminal.workspace.link",
             WorkspaceError::PathTooLong => "terminal.workspace.path_too_long",
+            WorkspaceError::NotAFile => "terminal.workspace.not_a_file",
+            WorkspaceError::SameFile => "terminal.workspace.same_file",
             WorkspaceError::Failed => "terminal.workspace.failed",
         };
         self.error(&format(self.locale(), key, path));
