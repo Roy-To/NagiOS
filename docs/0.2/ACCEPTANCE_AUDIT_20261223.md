@@ -86,12 +86,12 @@ cargo test --manifest-path <クレート>/Cargo.toml
 
 | 判定 | 項目数 |
 | --- | --- |
-| ある | 45 |
-| 一部 | 125 |
-| ない | 33 |
+| ある | 47 |
+| 一部 | 127 |
+| ない | 29 |
 | 合計 | 203 |
 
-「推測」と書いた項目は 26 件で、上の数に含まれます。「ある」のうち 16 件は、項目の文面が target を求めていないと判断し、Host の試験だけで「ある」としたものです（表では「なし（Host のみ）」と書いています）。
+「推測」と書いた項目は 21 件で、上の数に含まれます。「ある」のうち 18 件は、項目の文面が target を求めていないと判断し、Host の試験だけで「ある」としたものです（表では「なし（Host のみ）」と書いています）。
 
 大きく足りないところ:
 
@@ -155,8 +155,8 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | M04.02 | ある | `tools/nagi-cli/src/diagnostics.rs` の `json_lines_sink_propagates_writer_failures_without_panicking`（#1044）、`crates/nagi-job-scheduler/src/tests.rs` | なし（Host のみ） |
 | M04.03 | 一部 | `crash_record_validation_enforces_event_and_recovery_bounds`、`json_lines_sink_writes_one_bounded_redacted_record_per_event`（#1044）、通知の `diagnostics_events_are_rate_limited_to_a_bounded_window` | 共通の診断経路での頻度の上限（記録の大きさの上限は #1044 で入った） |
 | M04.04 | 一部 | 上の crash capture の試験。`diagnostics/state.json` は PARTIAL | Linux 上で実際にクラッシュ / 健康状態のスナップショットを作る |
-| M04.05 | 一部（推測） | `development.rs` の `diagnostic_report_hashes_logs_and_records_artifact_metadata` | 報告にソースとビルドの指紋が入ることを確かめる試験 |
-| M04.06 | ない（推測） | 該当する試験が見つからない | 診断の記録が Activity に混ざらないことの試験 |
+| M04.05 | 一部 | `tools/nagi-cli/src/development.rs` の診断報告は `source_commit` と `source_worktree_dirty` を記録（`diagnostic_report_hashes_logs_and_records_artifact_metadata`）。`tools/nagi-cli/src/diagnostics.rs` の検証報告は `source_commit` を検証 | 報告にビルドの指紋（M02）まで入れ、その試験を足す |
+| M04.06 | ない（推測） | 方針は `docs/0.2/DEVELOPMENT_ARCHITECTURE.md`（デバッグログを Activity と呼ばない）にあるが、試験は `tests/` の下を含めて見つからない | 診断の記録が Activity に混ざらないことの試験 |
 
 ### M05 システム統合試験の基盤
 
@@ -177,7 +177,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | M06.02 | ある | `english_fallback_is_used_when_a_selected_entry_is_missing`、`missing_key_is_diagnosed_and_never_exposes_the_raw_key` | なし |
 | M06.03 | ある | `rejects_invalid_locale_schema_keys_and_placeholders` ほか | なし |
 | M06.04 | 一部 | `apps/nagi-settings` の日本語描画の試験、`user/nagi-ui` の `english_and_japanese_layout_use_resolved_text_and_bounded_sizes` | 代表画面を英語と日本語で Linux 上で確かめる（v0.1.1 では日本語を再試験していない） |
-| M06.05 | 一部（推測） | `missing_message_diagnostic_preserves_id_across_display_locales` | 内部 ID が言語に依らないことを横断で確かめる試験 |
+| M06.05 | 一部（推測） | `missing_message_diagnostic_preserves_id_across_display_locales`、`sdk/rust/src/app_contract/identity.rs` の `identifier_validation_is_locale_and_path_independent` | 内部 ID が言語に依らないことを横断で確かめる試験 |
 
 ### M07 UI デザインシステム
 
@@ -196,8 +196,8 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | M08.01 | 一部 | `crates/nagi-identity-session`、`crates/nagi-capability` の `manifest_to_grant_check_revoke_flow_and_principal_isolation` | Linux 上で別プロファイルの読み取りが失敗することを確かめる |
 | M08.02 | 一部 | `confirmed_expiry_reclaims_its_profile_root`、`crates/nagi-c1-session-runtime/tests` | 実サービスの要求で期限切れ / 無効な Session が拒否されることを Linux で確かめる |
 | M08.03 | ある | `unknown_capabilities_and_unrequested_access_are_denied_by_default`、`explicit_deny_takes_precedence_over_a_matching_allow` | なし（Host のみ） |
-| M08.04 | 一部（推測） | `crates/nagi-capability`。委任した権限を強められないことに当たる試験名は見つからない | 委任後に権限を強められないことの試験 |
-| M08.05 | ない（推測） | ゲスト / 一時プロファイルの後片付けの試験が見つからない | ゲストと一時プロファイルの後片付けの試験 |
+| M08.04 | 一部 | `user/nagi-clipboard` の `attenuation_never_strengthens_rights`、`user/nagi-posix/src/process.rs` の `native_spawn_rights_only_attenuate`（どちらも個別の部品） | Linux の共通の権限経路で、委任後に権限を強められないことの試験 |
+| M08.05 | ある | `tests/identity-session/contract.rs`（`crates/nagi-identity-session/src/lib.rs` が `#[path]` で取り込み、2章の実行に含まれる）の `guest_cleanup_only_targets_its_ephemeral_profile`、`restart_retries_guest_cleanup_without_restoring_session_authority`、`pending_guest_cleanup_can_retry_after_the_same_caller_starts_another_session` | なし（Host のみ） |
 | M08.06 | 一部 | `principal_supports_ai_and_other_common_actor_kinds`、ジョブの `stale_authorization_denial_preserves_record_events_and_new_cancel_control` | AI と背景ジョブが自分で権限を上げられないことを Linux で確かめる |
 | M08.07 | 一部 | `interactive_context_binds_effect_and_profile_root_to_same_caller_and_profile`、`crates/nagi-peer-authenticated-connection` | 代表サービスすべてで要求を認証済みの呼び出し元と Session に結びつける |
 
@@ -218,7 +218,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | M10.01 | 一部 | `crates/nagi-init-service-call` の `socket_call_uses_the_existing_carrier_for_request_and_response` | 公開された発見と呼び出しを Linux で確かめる |
 | M10.02 | ある | `contract_version_mismatch_is_rejected_independently` | なし（Host のみ） |
 | M10.03 | 一部 | `crates/nagi-nipc-v1-stream` の `oversized_declared_payload_is_rejected_before_body_read`、`typed_action_adapter_rejects_malformed_typed_reply_payload` | 形の壊れた要求の試験を増やす（別タスクの fuzz と重なる） |
-| M10.04 | 一部（推測） | `crates/nagi-peer-authenticated-connection`（接続相手の資格情報で照合） | 中身の欄で呼び出し元を偽れないことの直接の試験 |
+| M10.04 | 一部（推測） | `crates/nagi-peer-authenticated-connection`（接続相手の資格情報で照合）、`crates/nagi-calendar-search-adapter/tests/contract.rs` の `spoof_and_revoked_publish_are_rejected`（Calendar だけ） | 中身の欄で呼び出し元を偽れないことの、共通の IPC での直接の試験 |
 | M10.05 | ある | `correlation_id_mismatch_is_rejected_independently`、取り消しの試験多数 | なし（Host のみ） |
 | M10.06 | 一部 | Host の契約試験は今回通過。target は Task24 の1経路だけ | target のサービス呼び出しを受入試験にする |
 
@@ -293,7 +293,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | M16.04 | ない | Linux のリリースイメージで Granite が応答した証拠がない。`model-runtime/state.json` は PARTIAL | Session に結びついた Granite の実呼び出し |
 | M16.05 | ある | `cancellation_timeout_and_bounds_are_structured_errors` ほか | なし（Host のみ） |
 | M16.06 | 一部 | `decision_confidence_and_provider_output_never_authorize_actions` | target で特権操作を直接呼べないことを確かめる |
-| M16.07 | 一部（推測） | `construction_and_selection_do_not_open_or_load_a_model` | モデルがない状態で OS 全体が使えることを target で確かめる |
+| M16.07 | 一部（推測） | `construction_and_selection_do_not_open_or_load_a_model`、`user/nagi-model-manager/src/runtime.rs` の `exposes_backend_health_and_resource_reporting_and_handles_unavailable_backend` | モデルがない状態で OS 全体が使えることを target で確かめる |
 
 ### M17 Resource / Document / Object / Action の共通契約
 
@@ -302,7 +302,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | M17.01 | 一部 | `apps/nagi-files` の `memory_copy_move_and_rename_preserve_expected_identity`、`user/nagi-search` の `existing_stable_object_id_survives_rename_and_file_store_restart` | 共通モデルの版付き安定 ID を Files と Notes で揃える |
 | M17.02 | 一部 | `crates/nagi-action-ipc` の `intent_round_trips_and_rejects_malformed_payloads`（試験 2 件） | 共通の Action スキーマの拒否試験を増やす |
 | M17.03 | 一部 | `apps/nagi-files/src/actions.rs` に `ActionRisk::Unknown` の定義だけ。使う試験はない | 危険度不明を安全扱いしないことの試験 |
-| M17.04 | ない（推測） | 点検する手段が見つからない | 公開契約に一人称専用の隠し API がないことの点検 |
+| M17.04 | ない（推測） | 点検する手段が見つからない（`tools/nagi-pkg/src/contract_tests.rs` の `public_contract_runs_manifest_to_intent_state_and_shutdown_flow` は公開契約が動くことの試験で、隠し API がないことは確かめていない） | 公開契約に一人称専用の隠し API がないことの点検 |
 | M17.05 | 一部 | `tests/first-party-integration` の `files_search_and_operations_use_real_service_and_share_activity` | Files と Notes の操作を共通モデルで表す |
 
 ### M18 Activity / Transaction / Revision / Checkpoint / Wayback
@@ -312,7 +312,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | M18.01 | ある | `user/nagi-history` の `delegated_revisions_are_filtered_by_actor_not_requester_or_viewer` ほか | なし（Host のみ） |
 | M18.02 | ある | `committed_aborted_and_partial_transactions_have_distinct_states` | なし（Host のみ） |
 | M18.03 | 一部 | `crates/nagi-wayback` の改ざん検出の試験 | target の Activity が再起動後も残ることを確かめる |
-| M18.04 | 一部（推測） | `user/nagi-notes` の `activity_failure_does_not_fail_note_persistence_or_leak_body_text` | 秘密の中身を既定で写さないことを共通の層で確かめる |
+| M18.04 | ある | `user/nagi-history/src/activity.rs` の `redacts_sensitive_metadata_and_never_copies_payload_bytes`、`crates/nagi-wayback/src/tests.rs` の `sensitive_metadata_cannot_store_raw_values_and_payload_state_is_explicit` | なし（Host のみ） |
 | M18.05 | 一部 | `checkpoint_record_references_backend_state_and_queries_by_workspace_time_and_object` | 実際の提供者で保存と復元 |
 | M18.06 | 一部 | `interrupted_in_place_restore_recovers_the_pre_attempt_workspace` | 実際の提供者での確認 |
 | M18.07 | 一部 | `mock_restore_success_updates_state_and_records_restore_activity`（模擬） | 実際の復元で Activity を記録する |
@@ -335,7 +335,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
 | M20.01 | 一部 | `apps/nagi-files` の `selected_context_snapshot_is_published_through_a_typed_boundary`、`user/nagi-albert/src/assistant_context.rs` | 共通の Context 契約を作る |
-| M20.02 | ない（推測） | 点検する試験が見つからない | 中核がアプリのメモリを読まないことの確認 |
+| M20.02 | 一部（推測） | `services/nagi-ai/src/browser_context.rs` の `summarize_uses_public_api_and_keeps_logical_context_and_page_untrusted`（Albert の公開 API だけを通してページを受け取る） | 中核がほかのアプリのメモリも読まないことの確認 |
 | M20.03 | ない | 論理 Session を再起動で保つ契約が見つからない | 論理 Session の契約と試験 |
 | M20.04 | 一部（推測） | Albert の `only_the_assistant_receives_the_page_as_untrusted_context`、`a_refused_request_reads_nothing_from_the_page`（#1033） | Context の取得に権限の絞り込みをかける |
 | M20.05 | 一部 | `crates/nagi-desktop-surface-contract`（24 試験、未実行） | 将来の機器の種類を契約に埋め込まないことの確認 |
@@ -348,7 +348,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | --- | --- | --- | --- |
 | M21.01 | 一部 | `samples/hello-nagi` | 公開 SDK だけでツリーの外からビルドする |
 | M21.02 | ない | target でのインストールと起動の記録がない | 検証・インストール・起動を Linux で通す |
-| M21.03 | ない（推測） | 該当する試験が見つからない | 宣言した権限だけを受け取ることの試験 |
+| M21.03 | ない（推測） | SDK の見本アプリで確かめる試験は見つからない。参考として `user/libnagi/src/launch.rs` に `only_declared_apps_launch_and_grants_follow_live_sessions` があるが、0.1 の起動経路の試験 | 見本アプリが宣言した権限だけを受け取ることの試験 |
 | M21.04 | ある | `sdk/rust` の `manifest_contract_rejects_incompatible_sdk_major_version` | なし（未実行） |
 | M21.05 | 一部 | `error_envelope_roundtrips_stable_code_and_localization_key` | 生成したバインディングで契約の fixture を往復させる |
 | M21.06 | ない | Level 0 から深い統合へ進む見本がない | 段階的な統合の見本 |
@@ -385,7 +385,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | M24.03 | 一部 | `host_backend_never_overwrites_a_revision_written_by_another_store_instance` | target での確認 |
 | M24.04 | 一部 | `revision_restore_is_reversible_and_restore_as_copy_gets_new_object_ids` | target での確認 |
 | M24.05 | 一部 | `notes_search_policy_filters_before_candidate_text_is_returned` | target での確認 |
-| M24.06 | 一部（推測） | `autosave_coalesces_several_edits_and_marks_the_session_clean_only_after_commit` | Activity が編集のまとまりで記録されることの直接の試験 |
+| M24.06 | 一部（推測） | `autosave_coalesces_several_edits_and_marks_the_session_clean_only_after_commit`、`user/nagi-history/src/view.rs` の `timeline_groups_by_transaction_filters_and_renders_actor_time_summary_result_and_targets` | Notes の編集が Activity にまとまりで記録されることの直接の試験 |
 | M24.07 | 一部 | `albert_page_and_selection_reference_survives_host_persistence` | target で別アプリからの参照を往復させる |
 
 ### M25 Activity と Wayback のアプリ
@@ -400,7 +400,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | M25.06 | 一部 | Wayback の復元試験（Host） | target で文書を復元する |
 | M25.07 | 一部 | `fully_pinned_store_blocks_recovery_but_still_allows_restore_as_copy` | target での確認 |
 | M25.08 | 一部 | `checkpoint_timeline_shows_pins_scope_and_time`、`fully_pinned_store_blocks_recovery_but_still_allows_restore_as_copy` | 掃除のあとも固定が残ることを target で確かめる |
-| M25.09 | 一部（推測） | `detail_and_checkpoint_views_fail_closed_on_visibility_policy` | 秘密の中身を Activity の表示に出さないことの直接の試験 |
+| M25.09 | 一部 | `detail_and_checkpoint_views_fail_closed_on_visibility_policy`、`user/nagi-history/src/activity.rs` の `redacts_sensitive_metadata_and_never_copies_payload_bytes` | target のアプリの表示で秘密の中身が出ないことを確かめる |
 
 ### M26 Home と Search のアプリ
 
@@ -437,7 +437,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | M28.06 | 一部 | `crates/nagi-capability` の `committed_revoke_and_explicit_deny_survive_failed_checks_and_reload` | 再起動をまたいだ拒否を target で確かめる |
 | M28.07 | ない | 同上 | 1サービスのクラッシュで他が壊れないことの注入試験 |
 | M28.08 | 一部 | v0.1.1 の再ログイン後の読み戻し（Notes、Calendar） | サービスとシステムの再起動をまたいで確かめる |
-| M28.09 | ない（推測） | モデルなしで中核アプリを通した記録がない | AI なしでの通し試験 |
+| M28.09 | 一部（推測） | 部品単位では `tests/writer-core/acceptance.rs` の `h01_create_insert_move_delete_and_read_without_ai`、`tests/m24-embedding/contract.rs` の `missing_model_is_reported_as_unavailable`。中核アプリをモデルなしで通した記録はない | AI なしでの通し試験（target） |
 | M28.10 | 一部 | Settings のキーボード試験、`user/nagi-ui` | 代表アプリすべてで target のキーボード操作 |
 | M28.11 | 一部 | v0.1.1 で英語の通しは PASS、日本語は未再試験 | 両言語の簡易試験 |
 | M28.12 | 一部 | 指紋の仕組み（M02）、v0.1.1 の `acceptance.json` にソースのコミット | 統合結果を固定のビルド指紋に結びつける |
@@ -452,7 +452,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | M29.04 | 一部 | `tools/legal`（M03） | リリース用の SBOM / NOTICE 候補を作る |
 | M29.05 | ない（推測） | 安全上の未解決事項の一覧が見つからない | 安全と権限の欠陥の処置を記録する |
 | M29.06 | 一部（推測） | 方針は対応表と M00 の承認文書 | 幅広い機器対応を前提にしていないことの確認 |
-| M29.07 | ない（推測） | 該当する計画書が見つからない | x86-64 の参照機器計画 |
+| M29.07 | 一部（推測） | `docs/architecture/unified-device-application-model.md`（機器の種類を上位の契約から分ける設計、0.1 の QEMU x86-64 参照機） | 0.2 の x86-64 参照機器計画と、機器固有の振る舞いが上位サービスに漏れないことの確認 |
 
 ### M30 Nagi OS 0.2 のリリース
 
@@ -470,6 +470,6 @@ cargo test --manifest-path <クレート>/Cargo.toml
 ## 5. この点検の限界
 
 - テスト名と中身の一部から判定しました。試験が項目の条件をすべて満たしているかは、一つずつ深くは読んでいません。
-- 「ない」は「今回の探し方では見つからなかった」という意味です。別の名前で実装がある可能性があります。
+- 「ない」は「今回の探し方では見つからなかった」という意味です。別の名前で実装がある可能性があります。独立レビューの指摘を受け、`tests/<名前>/` の下にあって `#[path]` で各クレートに取り込まれている試験も含め、リポジトリ全体の関数名から「推測」の項目を探し直しました。
 - 開いている PR（#1072、#1081、#1082、#785 など）の中身は判定に入れていません。
 - 対応表自体が REVIEW NOTE / PROVISIONAL です。対応表が変われば判定も変わります。
