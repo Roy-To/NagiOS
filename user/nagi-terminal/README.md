@@ -31,6 +31,18 @@ as "Terminal"). The design is `docs/architecture/terminal-0.2-design.md`
   notice, two spaces for output), so output cannot look like an error or
   typed input. The bitmap font is the 0.1 apps' generated font in
   `user/nagi-init`, included read-only as `user/nagi-calendar` does.
+- `nagi-terminal-product` (feature `linux-product-entry`, on by default) is the
+  product executable. PID 1 starts it with `--locale en-US` or
+  `--locale ja-JP` and the Desktop surface stream on descriptor 3, as for the
+  other first-party apps. It draws on the whole assigned surface and has no
+  workspace yet, so workspace commands stay unavailable until PID 1 hands one
+  over. A new focus generation on an input event is treated as focus that
+  left and came back, which releases held Shift and Ctrl. Adding it to the
+  boot image is design unit 3. Unsafe code is allowed only in the function in
+  `src/inherited.rs` that adopts descriptor 3 and the entry function that
+  calls it; `tests/unsafe_guard.rs` checks that.
+- Call `Screen::fit` before the first `layout` and whenever the screen size
+  changes, so Page Up and Page Down count the rows that are drawn.
 
 This package starts no process and has no network or service access. Launch
 by PID 1, the per-app UID, the storage area itself and the sandbox (Landlock,
@@ -40,6 +52,23 @@ Linux image acceptance.
 
 ```sh
 cargo test --locked --manifest-path user/nagi-terminal/Cargo.toml
+```
+
+To build the product executable the way CI builds the Files product (static,
+musl, with musl's start files so the entry point is set), then check it with
+`.github/scripts/check_static_product_elf.py`:
+
+```sh
+sysroot=$(rustc +nightly-2025-08-01 --print sysroot)
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$sysroot/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C relocation-model=static"
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_PROFILE_RELEASE_PANIC=abort \
+  CARGO_PROFILE_RELEASE_LTO=true CARGO_PROFILE_RELEASE_STRIP=true \
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+cargo +nightly-2025-08-01 build --manifest-path user/nagi-terminal/Cargo.toml \
+  --locked --release --target x86_64-unknown-linux-musl --bin nagi-terminal-product
+python3 -I .github/scripts/check_static_product_elf.py nagi-terminal-product \
+  user/nagi-terminal/target/x86_64-unknown-linux-musl/release/nagi-terminal-product
 ```
 
 This is a standalone Cargo workspace like `user/nagi-calendar`. When a crate

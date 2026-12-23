@@ -84,8 +84,17 @@ impl Screen {
         text.chars().map(wrap::cells).sum()
     }
 
+    /// The rows to draw, oldest first, ending with the prompt. Call
+    /// [`Screen::fit`] first and again whenever the screen size changes, or
+    /// Page Up and Page Down count rows of another width.
     pub fn layout(&self, terminal: &Terminal) -> Vec<ScreenRow> {
         let columns = self.columns();
+        debug_assert!(
+            terminal
+                .view_columns()
+                .is_none_or(|fitted| fitted == columns),
+            "call Screen::fit after the screen size changes"
+        );
         let room = self.rows() - 1;
         let offset = terminal.scrollback().offset();
         let mut rows = self.scrolled_rows(terminal, columns, room, offset);
