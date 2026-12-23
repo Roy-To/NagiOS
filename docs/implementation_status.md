@@ -1,3 +1,22 @@
+## Diagnostics report output paths — 2026-12-23
+
+Status: **PARTIAL for 0.2-M04; command notices use the existing safe renderer.**
+`diagnostics`, `verify`, and `smoke` now escape terminal controls and Unicode
+line/paragraph separators when reporting the path passed to `--output`. Both
+successful-write and write-failure notices use the same representation. Report
+bytes, command outcomes, permissions, and public contracts are unchanged.
+
+The control-character process-boundary regression failed before the change.
+The final Host run passed 137 CLI library tests, 34 CLI integration tests, and
+six receipt integration tests. Changed-file rustfmt and `git diff --check`
+passed, all-target warning-denied Clippy passed, and the Linux x86-64 musl
+all-target type-check passed. Product Linux execution and QEMU were not run.
+
+The regression fixture removes its temporary directory on drop. Because Windows
+does not permit control characters in file names, the successful-write fixture
+runs on Unix; the write-failure notice remains exercised on every host through
+a missing parent directory.
+
 ## Package CLI output paths — 2026-12-23
 
 Status: **PARTIAL for 0.2-M12; public CLI output hardened.** `nagi-pkg` now
