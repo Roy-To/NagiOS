@@ -38,23 +38,19 @@ impl Scrollback {
         Self::default()
     }
 
-    /// Adds `text`, one line per `\n`, after sanitizing it.
+    /// Adds `text`, one line per `\n`, after sanitizing it. Only the newest
+    /// [`MAX_LINES`] parts are looked at, and each line is cut to
+    /// [`MAX_BYTES`] before and after sanitizing, so one push stays bounded.
     pub fn push(&mut self, kind: LineKind, text: &str) {
-        for part in text.split('\n') {
-            let mut text = sanitize(part);
-            if text.len() > MAX_BYTES {
-                let mut end = MAX_BYTES;
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                text.truncate(end);
-            }
+        let parts: Vec<&str> = text.rsplit('\n').take(MAX_LINES).collect();
+        for part in parts.into_iter().rev() {
+            let text = truncate(sanitize(truncate_str(part)));
             self.bytes += text.len();
             self.lines.push_back(Line { kind, text });
-        }
-        while self.lines.len() > MAX_LINES || self.bytes > MAX_BYTES {
-            let dropped = self.lines.pop_front().expect("non-empty while over limit");
-            self.bytes -= dropped.text.len();
+            while self.lines.len() > MAX_LINES || self.bytes > MAX_BYTES {
+                let dropped = self.lines.pop_front().expect("non-empty while over limit");
+                self.bytes -= dropped.text.len();
+            }
         }
         self.offset = 0;
     }
@@ -98,20 +94,50 @@ impl Scrollback {
     }
 }
 
+fn truncate_str(text: &str) -> &str {
+    let mut end = text.len().min(MAX_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn truncate(mut text: String) -> String {
+    let end = truncate_str(&text).len();
+    text.truncate(end);
+    text
+}
+
+/// Invisible, direction-changing and line-separating characters that could make
+/// two different names look the same or move shown text: soft hyphen, Arabic
+/// letter mark, zero-width and direction marks, embeddings and isolates, word
+/// joiners, the byte order mark, interlinear annotations and U+2028/U+2029.
+pub fn is_hidden_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+    )
+}
+
 /// Replaces characters that a terminal would interpret instead of show.
 /// C0 controls become Unicode Control Pictures, DEL becomes `␡`, and C1
-/// controls and bidirectional overrides become `U+FFFD`. A tab becomes a space.
+/// controls and [`is_hidden_format`] characters become `U+FFFD`. A tab becomes
+/// a space.
 pub fn sanitize(text: &str) -> String {
     text.chars()
         .map(|ch| match ch {
             '\t' => ' ',
             '\u{0}'..='\u{1f}' => char::from_u32(0x2400 + ch as u32).expect("control picture"),
             '\u{7f}' => '\u{2421}',
-            '\u{80}'..='\u{9f}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}' => '\u{fffd}',
+            '\u{80}'..='\u{9f}' => '\u{fffd}',
+            _ if is_hidden_format(ch) => '\u{fffd}',
             _ => ch,
         })
         .collect()

@@ -25,6 +25,7 @@ fn parse_rejects_pipes_redirection_variables_and_bad_input() {
         ("echo a & ", '&'),
         ("echo `x`", '`'),
         ("echo $HOME", '$'),
+        ("rm a\\ b", '\\'),
     ] {
         assert_eq!(
             parse_line(line),
@@ -37,6 +38,16 @@ fn parse_rejects_pipes_redirection_variables_and_bad_input() {
         parse_line("echo \u{1b}[2J"),
         Err(ParseError::ControlCharacter)
     );
+    for hidden in [
+        "\u{200b}", "\u{202e}", "\u{2066}", "\u{feff}", "\u{061c}", "\u{2028}", "\u{2029}",
+        "\u{ad}",
+    ] {
+        assert_eq!(
+            parse_line(&format!("touch a{hidden}b")),
+            Err(ParseError::ControlCharacter),
+            "{hidden:?}"
+        );
+    }
     assert_eq!(
         parse_line(&"a".repeat(MAX_INPUT_BYTES + 1)),
         Err(ParseError::TooLong)
@@ -45,6 +56,14 @@ fn parse_rejects_pipes_redirection_variables_and_bad_input() {
         parse_line(&"a ".repeat(MAX_WORDS + 1)),
         Err(ParseError::TooManyWords)
     );
+}
+
+#[test]
+fn parse_accepts_input_exactly_at_the_limits() {
+    let most_words = vec!["a"; MAX_WORDS].join(" ");
+    assert_eq!(parse_line(&most_words).map(|w| w.len()), Ok(MAX_WORDS));
+    let longest = "a".repeat(MAX_INPUT_BYTES);
+    assert_eq!(parse_line(&longest).map(|w| w.len()), Ok(1));
 }
 
 #[test]
@@ -95,6 +114,10 @@ fn sanitize_shows_control_characters_as_visible_symbols() {
     assert_eq!(sanitize("\u{7f}\u{9b}"), "\u{2421}\u{fffd}");
     assert_eq!(sanitize("a\u{202e}b\u{2066}"), "a\u{fffd}b\u{fffd}");
     assert_eq!(sanitize("日本語\ttab"), "日本語 tab");
+    assert_eq!(
+        sanitize("a\u{200b}\u{2028}\u{2029}\u{061c}\u{feff}b"),
+        "a\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}b"
+    );
 }
 
 #[test]
@@ -122,6 +145,32 @@ fn scrollback_keeps_at_most_one_mebibyte() {
     scrollback.push(LineKind::Output, &"x".repeat(MAX_BYTES + 10));
     assert_eq!(scrollback.len(), 1);
     assert!(scrollback.byte_len() <= MAX_BYTES);
+    scrollback.push(LineKind::Output, &"あ".repeat(MAX_BYTES / 3 + 10));
+    assert_eq!(scrollback.len(), 1);
+    let kept = &scrollback.lines().next().unwrap().text;
+    assert!(kept.len() <= MAX_BYTES && kept.len() > MAX_BYTES - 3);
+    assert!(kept.chars().all(|ch| ch == 'あ'));
+    scrollback.push(LineKind::Output, &"\u{1b}".repeat(MAX_BYTES));
+    assert!(scrollback.byte_len() <= MAX_BYTES);
+}
+
+#[test]
+fn one_huge_push_keeps_only_the_newest_lines() {
+    let mut scrollback = Scrollback::new();
+    let text = (0..MAX_LINES * 3)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    scrollback.push(LineKind::Output, &text);
+    assert_eq!(scrollback.len(), MAX_LINES);
+    assert_eq!(
+        scrollback.lines().next().unwrap().text,
+        (MAX_LINES * 2).to_string()
+    );
+    assert_eq!(
+        scrollback.lines().last().unwrap().text,
+        (MAX_LINES * 3 - 1).to_string()
+    );
 }
 
 #[test]

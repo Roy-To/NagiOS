@@ -25,3 +25,7 @@ Linux image acceptance.
 ```sh
 cargo test --locked --manifest-path user/nagi-terminal/Cargo.toml
 ```
+
+This is a standalone Cargo workspace like `user/nagi-calendar`. When a crate
+in the root workspace first depends on it by path (design units 3 and 4), add
+`user/nagi-terminal` to the root `Cargo.toml` `exclude` list as well.
