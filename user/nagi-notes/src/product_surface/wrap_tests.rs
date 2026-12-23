@@ -186,10 +186,10 @@ fn up_and_down_follow_the_lines_between_words() {
 
 #[test]
 fn a_word_moved_down_still_fits_its_line() {
-    // A wrapped word is not measured again: nothing before it may be narrower
-    // than the letter that did not fit.
+    // Also where the letter that did not fit is wider than what was before the
+    // word, as one without a glyph may be.
     for before in [" ", "i ", "あ", "。", "é"] {
-        for word in ["mmmmmmmmmmmmmmmm", "iiiiiiiiiiiimmmm", "WiWiWiWiWiWiWiWi"] {
+        for word in ["mmmmmmmmmmmmmmmm", "iiiiiiiiiiiimmmm", "aaéaaéééaaaéaaaé"] {
             let text = format!("{before}{word}");
             for width in super::MIN_TEXT_WIDTH..200 {
                 for line in super::wrap_lines(&text, width) {
@@ -199,4 +199,33 @@ fn a_word_moved_down_still_fits_its_line() {
             }
         }
     }
+}
+
+#[test]
+fn accents_and_curly_apostrophes_do_not_divide_a_word() {
+    for text in [
+        "a café in Zürich",
+        "we don\u{2019}t say cafe\u{301} here",
+        "日本のcaféとnaïve店",
+    ] {
+        let words: Vec<_> = ["café", "Zürich", "don\u{2019}t", "cafe\u{301}", "naïve"]
+            .into_iter()
+            .filter(|word| text.contains(word))
+            .collect();
+        assert_eq!(words.len(), 2, "{text}");
+        let longest = words.iter().map(|word| text_advance(word)).max().unwrap();
+        for width in longest..text_advance(text) + 8 {
+            let lines = shown(text, width);
+            assert_eq!(lines.concat(), text);
+            for word in &words {
+                let whole = lines.iter().any(|line| line.contains(word));
+                assert!(whole, "{word} at {width}: {lines:?}");
+            }
+        }
+    }
+    // The multiplication sign stands among the letters but is none.
+    assert_eq!(
+        shown("日本×日本", text_advance("日本")),
+        ["日本", "×日", "本"]
+    );
 }
