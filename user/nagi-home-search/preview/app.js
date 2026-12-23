@@ -240,6 +240,7 @@
     sectionTitle.append(element("h2", "", catalog("home.apps_section")));
     sectionTitle.append(element("span", "section-kicker", catalog("home.registry_label")));
     section.append(sectionTitle);
+    if (state.home.appsIncomplete) section.append(element("p", "workspace-meta", catalog("home.apps_incomplete")));
     const appsGrid = element("div", "apps-grid");
     for (const item of state.home.apps) {
       const card = element("article", "app-card");

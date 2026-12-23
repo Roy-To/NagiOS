@@ -208,7 +208,6 @@ fn an_unknown_outcome_still_closes_the_product() {
 #[test]
 fn the_failure_is_readable_wherever_a_delete_can_be_confirmed() {
     let policy = DisplayPolicy::tokyo().unwrap();
-    let day = Date::new(2026, 12, 8).unwrap();
     let mut confirmable = 0;
     for description in [
         "",
@@ -219,9 +218,8 @@ fn the_failure_is_readable_wherever_a_delete_can_be_confirmed() {
             for width in (40..=320).step_by(40) {
                 // Every height at which lines are given up, then two with room.
                 for height in (12..=64).chain([112, 200]) {
-                    let draw = |mode| {
-                        event_detail(ready(width, height), locale, &event, day, &policy, mode, 0)
-                    };
+                    let draw =
+                        |mode| event_detail(ready(width, height), locale, &event, &policy, mode, 0);
                     if !draw(DetailMode::ConfirmDelete).names_event {
                         continue;
                     }
