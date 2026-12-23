@@ -33,6 +33,8 @@ const INPUT_KEY_CARET_LEFT: u16 = 105;
 const INPUT_KEY_CARET_RIGHT: u16 = 106;
 const INPUT_KEY_END: u16 = 107;
 const INPUT_KEY_DELETE: u16 = 111;
+const INPUT_KEY_LEFT_SHIFT: u16 = 42;
+const INPUT_KEY_RIGHT_SHIFT: u16 = 54;
 /// The letter that starts a new note while no text is being typed.
 const NEW_NOTE_KEY: u8 = b'n';
 /// The letter that opens the trash, and leaves it again.
@@ -197,6 +199,28 @@ struct NotesProductView {
     body_extent: BodyExtent,
     /// The selected note was last drawn with what tells it from the others.
     named_on_screen: bool,
+    shift: HeldShift,
+}
+
+/// Which Shift keys are down.
+#[derive(Clone, Copy, Debug, Default)]
+struct HeldShift {
+    left: bool,
+    right: bool,
+}
+
+impl HeldShift {
+    fn follow(&mut self, code: u16, pressed: bool) {
+        match code {
+            INPUT_KEY_LEFT_SHIFT => self.left = pressed,
+            INPUT_KEY_RIGHT_SHIFT => self.right = pressed,
+            _ => {}
+        }
+    }
+
+    fn is_held(self) -> bool {
+        self.left || self.right
+    }
 }
 
 /// How a body that is being read lies on the screen.
@@ -236,6 +260,7 @@ impl NotesProductView {
             body_scroll: 0,
             body_extent: BodyExtent::default(),
             named_on_screen: false,
+            shift: HeldShift::default(),
         }
     }
 
@@ -398,6 +423,7 @@ impl NotesProductView {
         let SurfaceInputKind::Key { code, pressed } = event.kind else {
             return ProductInputOutcome::Unchanged;
         };
+        self.shift.follow(code, pressed);
         if !pressed {
             return ProductInputOutcome::Unchanged;
         }
@@ -597,6 +623,7 @@ impl NotesProductView {
     /// to either end of the text.
     fn edit_draft(&mut self, code: u16, limit: usize) -> ProductInputOutcome {
         let caret = self.caret;
+        let shift = self.shift.is_held();
         let Some(draft) = self.draft_mut() else {
             return ProductInputOutcome::Unchanged;
         };
@@ -614,7 +641,7 @@ impl NotesProductView {
             INPUT_KEY_BACKSPACE => previous..caret,
             INPUT_KEY_DELETE => caret..next,
             _ => {
-                let Some(character) = typed_character(code) else {
+                let Some(character) = typed_character(code, shift) else {
                     return ProductInputOutcome::Unchanged;
                 };
                 if draft.len() >= limit {
@@ -1047,12 +1074,38 @@ impl NotesProductView {
     }
 }
 
-/// The character a key adds to the title or body.
-fn typed_character(code: u16) -> Option<char> {
-    match code {
-        INPUT_KEY_SPACE => Some(' '),
-        _ => key_alphanumeric(code).map(char::from),
-    }
+/// The character a key adds to the title or body: any printable ASCII one. The
+/// signs lie as on the US layout, like the letters and digits of the shared map.
+fn typed_character(code: u16, shift: bool) -> Option<char> {
+    let (plain, shifted) = match code {
+        INPUT_KEY_SPACE => (' ', ' '),
+        2 => ('1', '!'),
+        3 => ('2', '@'),
+        4 => ('3', '#'),
+        5 => ('4', '$'),
+        6 => ('5', '%'),
+        7 => ('6', '^'),
+        8 => ('7', '&'),
+        9 => ('8', '*'),
+        10 => ('9', '('),
+        11 => ('0', ')'),
+        12 => ('-', '_'),
+        13 => ('=', '+'),
+        26 => ('[', '{'),
+        27 => (']', '}'),
+        39 => (';', ':'),
+        40 => ('\'', '"'),
+        41 => ('`', '~'),
+        43 => ('\\', '|'),
+        51 => (',', '<'),
+        52 => ('.', '>'),
+        53 => ('/', '?'),
+        _ => {
+            let letter = char::from(key_alphanumeric(code)?);
+            (letter, letter.to_ascii_uppercase())
+        }
+    };
+    Some(if shift { shifted } else { plain })
 }
 
 #[cfg(all(not(target_os = "linux"), test))]
@@ -2182,6 +2235,8 @@ mod refusal_tests;
 mod reload_tests;
 #[cfg(test)]
 mod trash_tests;
+#[cfg(test)]
+mod typing_tests;
 #[cfg(test)]
 mod wrap_tests;
 
