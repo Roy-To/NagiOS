@@ -122,7 +122,8 @@ def build_executables(repo: Path, work: Path, public_key: Path) -> dict[str, Pat
     base["CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER"] = (
         f"{sysroot}/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld")
     # Static non-PIE ELFs (ET_EXEC), as PID 1 requires. The no_std Identity and
-    # Login use their build.sh flags; std apps keep musl's own crt1.o startup.
+    # Login use their build.sh flags; std apps keep musl's own crt1.o startup
+    # (see issue #1095).
     apps = dict(base, CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C relocation-model=static",
                 CARGO_PROFILE_RELEASE_OPT_LEVEL="z", CARGO_PROFILE_RELEASE_PANIC="abort",
                 CARGO_PROFILE_RELEASE_LTO="true", CARGO_PROFILE_RELEASE_STRIP="true",
@@ -131,8 +132,10 @@ def build_executables(repo: Path, work: Path, public_key: Path) -> dict[str, Pat
                     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS=(
                         f"-C relocation-model=static -C link-self-contained=no "
                         f"-L native={libdir}/self-contained -l static=c"))
+    # The product Identity (org.nagi.identity). tools/linux-boot/task24-identity-ready
+    # is the development fixture and identifies as org.nagi.dev.task24-identity.
     built = {"task24-identity-ready.elf": cargo_build(
-        repo, "tools/linux-boot/task24-identity-ready/Cargo.toml", "task24-identity-ready", None, services)}
+        repo, "services/nagi-identity-ready/Cargo.toml", "nagi-identity-ready", None, services)}
     for index, (name, _, manifest, binary, features) in enumerate(APPS):
         built[name] = cargo_build(repo, manifest, binary, features, services if index == 0 else apps)
         if int.from_bytes(built[name].read_bytes()[24:32], "little") == 0:
