@@ -47,3 +47,7 @@ terminal.confirm.delete=Delete {0}? Type y and press Enter to delete.
 terminal.confirm.delete_many=Delete the {0} files above? Type y and press Enter to delete.
 terminal.confirm.replace={0} already exists. Type y and press Enter to replace it.
 terminal.confirm.cancelled=Nothing was changed.
+terminal.storage.missing=Terminal's storage area is not available, so file commands such as ls cannot be used.
+terminal.storage.not_a_directory=Terminal's storage area is not a folder, so file commands such as ls cannot be used.
+terminal.storage.link=Terminal's storage area is a link and was not opened, so file commands such as ls cannot be used.
+terminal.storage.unreadable=Terminal's storage area could not be opened, so file commands such as ls cannot be used.

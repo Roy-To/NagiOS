@@ -47,3 +47,7 @@ terminal.confirm.delete={0} を削除しますか？ 削除するなら y を入
 terminal.confirm.delete_many=上の {0} 個のファイルを削除しますか？ 削除するなら y を入力して Enter を押してください。
 terminal.confirm.replace={0} はすでにあります。置き換えるなら y を入力して Enter を押してください。
 terminal.confirm.cancelled=何も変えませんでした。
+terminal.storage.missing=Terminal の保存領域がないため、ls などのファイルのコマンドは使えません。
+terminal.storage.not_a_directory=Terminal の保存領域がフォルダではないため、ls などのファイルのコマンドは使えません。
+terminal.storage.link=Terminal の保存領域がリンクなので開いていません。ls などのファイルのコマンドは使えません。
+terminal.storage.unreadable=Terminal の保存領域を開けなかったため、ls などのファイルのコマンドは使えません。
