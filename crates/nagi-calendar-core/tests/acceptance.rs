@@ -835,6 +835,21 @@ fn recurrence_gap_is_error_not_silent_skip() {
         Err(Error::NonexistentLocalTime)
     );
 }
+#[test]
+fn excluded_dst_gap_does_not_fail_the_rest_of_the_series() {
+    let mut d = draft(zoned(
+        local(2026, 3, 7, 2, 30),
+        local(2026, 3, 7, 3, 30),
+        ResolveChoice::Reject,
+    ));
+    d.recurrence = Some(recurrence(Frequency::Daily, RecurrenceBound::Count(2)));
+    d.exdates
+        .insert(OccurrenceKey::Local(local(2026, 3, 8, 2, 30)));
+
+    let expanded = expand(&d, year_window(), &NewYork, None, limits()).unwrap();
+    assert_eq!(expanded.len(), 1);
+    assert_eq!(expanded[0].interval.start(), utc(2026, 3, 7, 7, 30));
+}
 fn request() -> AvailabilityRequest {
     AvailabilityRequest {
         window: interval(0, 240).unwrap(),
