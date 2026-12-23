@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 import build_main_image as subject
+import main_image_data as data
 import run_main_image_flow as flow
 from boot_acceptance import _parse_newc_records
 
@@ -80,6 +81,23 @@ class ItemKeptTests(unittest.TestCase):
         self.assertTrue(flow.item_kept(b"note", b"note", b"empty"))
         self.assertFalse(flow.item_kept(b"empty", b"empty", b"empty"))  # nothing saved
         self.assertFalse(flow.item_kept(b"empty", b"note", b"empty"))  # lost on reboot
+
+
+class DataTests(unittest.TestCase):
+    def test_note_records_keep_the_newest_revision_text(self):
+        def record(revision, title, body, deleted="false"):
+            text = f"<!--nagi:block-id=c2e1ca0ae7385749-->\n{body}\n".encode()
+            return (b"\x00binary\x00---\nnagi-notes-version: 3\nobject-id: e074\n"
+                    + f'title: "{title}"\nrevision: {revision}\ndeleted: {deleted}\n'.encode()
+                    + f"body-byte-length: {len(text)}\n---\n".encode() + text)
+        records = data.parse_notes(record(1, "draft", "first") + record(2, "kept", "second", "true"))
+        self.assertEqual([note.title for _, note in records], ["draft", "kept"])
+        self.assertEqual((records[1][1].body, records[1][1].deleted), ("second", True))
+
+    def test_event_needs_the_length_prefixed_title(self):
+        view = data.DataView(calendar=b"\x0e\x00\x00\x00project review\x00")
+        self.assertTrue(view.event("project review"))
+        self.assertFalse(view.event("project"))
 
 
 def subject_spki(raw: bytes) -> bytes:
