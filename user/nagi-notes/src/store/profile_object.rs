@@ -157,14 +157,7 @@ impl<P: NotesObjectAccess> NoteStore for ProfileNotesObjectStore<P> {
                 .ok_or(StoreError::RevisionOverflow)?;
             let mut saved = note.clone();
             saved.revision = revision;
-            let encoded = encode_stored_checked(&saved).map_err(StoreError::InvalidDocument)?;
-            let checked = decode_stored(&encoded, &HostObjectIdSource::new())
-                .map_err(|_| StoreError::InvalidDocument("stored note is not representable"))?;
-            if checked != saved || encoded.len() > super::MAX_STORED_NOTE_BYTES {
-                return Err(StoreError::InvalidDocument(
-                    "stored note is not canonical or exceeds 16 MiB",
-                ));
-            }
+            super::encode_note_record(&saved)?;
             history.push(saved.clone());
             object.write(&index.encode()?)?;
             Ok(saved)
@@ -279,10 +272,7 @@ impl ProfileNotesIndex {
                         "profile Notes history is not contiguous".to_owned(),
                     ));
                 }
-                let payload = encode_stored_checked(note).map_err(StoreError::InvalidDocument)?;
-                if payload.len() > super::MAX_STORED_NOTE_BYTES {
-                    return Err(StoreError::InvalidDocument("note exceeds 16 MiB"));
-                }
+                let payload = super::encode_note_record(note)?;
                 let payload_len = u32::try_from(payload.len())
                     .map_err(|_| StoreError::InvalidDocument("note exceeds 16 MiB"))?;
                 let additional = 20_usize

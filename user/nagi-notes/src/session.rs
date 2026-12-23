@@ -9,9 +9,10 @@ use nagi_model::ObjectId;
 
 use crate::activity::{ActivityEvent, ActivityKind, ActivityOrigin, ActivitySink};
 use crate::domain::{Block, BlockKind, NoteDocument, Timestamp};
-use crate::markdown::encode_stored_checked;
+#[cfg(unix)]
+use crate::owner_channel::{commit_frame_length, MAX_REQUEST};
 use crate::references::sanitize_reference_kind;
-use crate::store::{NoteStore, StoreError};
+use crate::store::{encode_note_record, NoteStore, StoreError};
 
 static SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -607,9 +608,9 @@ fn update(id: ObjectId, mut kind: BlockKind) -> impl FnOnce(&mut NoteDocument) -
     }
 }
 
-/// Run an edit on a copy and keep it only if the note would read back the same
-/// after a save. A failed save keeps its content for a retry, but content that
-/// can never be saved would also hold back every later edit of the note.
+/// Run an edit on a copy and keep it only if the note could then be saved. A
+/// failed save keeps its content for a retry, but content that can never be
+/// saved would also hold back every later edit of the note.
 fn if_storable(
     edit: impl FnOnce(&mut NoteDocument) -> Edited,
 ) -> impl FnOnce(&mut NoteDocument) -> Edited {
@@ -618,18 +619,28 @@ fn if_storable(
         if !edit(&mut edited)? {
             return Ok(false);
         }
-        let revision = edited.revision;
-        // The stored form has no revision zero; a first save writes one.
-        edited.revision = revision.max(1);
-        encode_stored_checked(&edited).map_err(|reason| {
-            SessionError::SaveFailed(SaveError {
-                source: StoreError::InvalidDocument(reason),
-            })
-        })?;
-        edited.revision = revision;
+        check_storable(edited.clone())
+            .map_err(|source| SessionError::SaveFailed(SaveError { source }))?;
         *note = edited;
         Ok(true)
     }
+}
+
+/// Whether the note reads back the same after a save and is small enough for
+/// one. Saving changes the revision and the time, so both are measured at their
+/// longest; otherwise a note at the limit could outgrow it by being saved.
+fn check_storable(mut note: NoteDocument) -> Result<(), StoreError> {
+    note.revision = u64::MAX;
+    note.updated_at = Timestamp(u64::MAX);
+    let document = encode_note_record(&note)?;
+    // The product saves through this channel, whose limit is reached first.
+    #[cfg(unix)]
+    if !commit_frame_length(document).is_ok_and(|length| length <= MAX_REQUEST) {
+        return Err(StoreError::InvalidDocument("note exceeds one save request"));
+    }
+    #[cfg(not(unix))]
+    drop(document);
+    Ok(())
 }
 
 impl Drop for NoteSession {
@@ -752,3 +763,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
+
+#[cfg(all(test, unix))]
+#[path = "session/received_limit_tests.rs"]
+mod received_limit_tests;
