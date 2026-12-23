@@ -700,6 +700,10 @@ impl SearchProvider for NotesSearchAdapter {
                 note
             } else {
                 match self.app.get_note(hit.object_id) {
+                    Ok(note) if note.deleted => {
+                        unavailable_notes.insert(hit.object_id);
+                        continue;
+                    }
                     Ok(note) => loaded_notes.entry(hit.object_id).or_insert(note),
                     Err(
                         AppError::DocumentBusy(_) | AppError::NotFound(_) | AppError::Deleted(_),
@@ -710,10 +714,13 @@ impl SearchProvider for NotesSearchAdapter {
                     Err(_) => return Err(ProviderError::Failed),
                 }
             };
-            if hit.block_id.is_some_and(|id| note.block(id).is_none()) {
-                continue;
-            }
-            let content = note.search_text();
+            let content = match hit.block_id {
+                Some(block_id) => match note.block(block_id) {
+                    Some(block) => block.search_text(),
+                    None => continue,
+                },
+                None => notes_search_text(note),
+            };
             let open_capability = capability(NOTES_OPEN_CAPABILITY);
             let availability = if query.capabilities.allows(Some(&open_capability)) {
                 ActionAvailability::HostPreviewOnly
@@ -748,6 +755,16 @@ impl SearchProvider for NotesSearchAdapter {
         }
         Ok(results)
     }
+}
+
+fn notes_search_text(note: &nagi_notes::NoteDocument) -> String {
+    let body = note.search_text();
+    let tags = note.tags.join(" ");
+    [note.title.as_str(), tags.as_str(), body.as_str()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub struct FilesSearchAdapter<P, A> {

@@ -176,6 +176,34 @@ impl NotesActionPolicy for BusyOnAuthorizePolicy {
     }
 }
 
+struct DeleteOnAuthorizePolicy {
+    app: Arc<NotesApp>,
+    target: ObjectId,
+    triggered: AtomicBool,
+}
+
+impl NotesActionPolicy for DeleteOnAuthorizePolicy {
+    fn authorize(
+        &self,
+        principal: ActionPrincipal,
+        action: NotesActionKind,
+        object_id: Option<ObjectId>,
+    ) -> Result<(), ActionPolicyError> {
+        if principal != ActionPrincipal::User {
+            return Err(ActionPolicyError::Denied);
+        }
+        if action == NotesActionKind::Get
+            && object_id == Some(self.target)
+            && !self.triggered.swap(true, Ordering::SeqCst)
+        {
+            self.app
+                .delete_note(self.target)
+                .expect("delete note after search authorization");
+        }
+        Ok(())
+    }
+}
+
 #[test]
 fn notes_search_uses_the_query_canonical_form_before_provider_filtering() {
     let host = IntegratedHost::new().unwrap();
@@ -243,6 +271,95 @@ fn notes_search_finds_terms_matching_different_fields_and_blocks() {
             "{query}"
         );
     }
+}
+
+#[test]
+fn notes_search_retains_a_punctuation_term_matching_another_field() {
+    let host = IntegratedHost::new().unwrap();
+    let note = create_note(&host, "#", "alpha");
+
+    let response = host.search("# alpha", Locale::EnUs).unwrap();
+
+    assert!(has_provider_identity(
+        &response,
+        "notes",
+        &SearchIdentity::Object(note.id)
+    ));
+}
+
+#[test]
+fn notes_search_skips_a_note_deleted_after_authorization() {
+    let store = Arc::new(InMemoryNoteStore::new());
+    let app = Arc::new(NotesApp::new(store));
+    let session = app.create_note("deleted note").unwrap();
+    session
+        .append_block(Block::new(
+            app.new_block_id(),
+            BlockKind::Paragraph("needle".to_owned()),
+        ))
+        .unwrap();
+    let note = session.flush().unwrap();
+    let policy = Arc::new(DeleteOnAuthorizePolicy {
+        app: Arc::clone(&app),
+        target: note.id,
+        triggered: AtomicBool::new(false),
+    });
+    let adapter = NotesSearchAdapter::new(app, policy);
+    let query = SearchQuery::new(
+        "needle",
+        SearchRequestId(8),
+        SearchContext::default(),
+        host_preview_capabilities(),
+        Locale::EnUs,
+    );
+
+    let results = adapter.search(&query).unwrap();
+
+    assert!(
+        results.is_empty(),
+        "a note deleted before re-read must not be returned"
+    );
+}
+
+#[test]
+fn notes_search_uses_the_matching_block_text_for_ranking() {
+    let host = IntegratedHost::new().unwrap();
+    let session = host.notes.create_note("ranking").unwrap();
+    for text in ["alpha x beta", "alpha beta"] {
+        session
+            .append_block(Block::new(
+                host.notes.new_block_id(),
+                BlockKind::Paragraph(text.to_owned()),
+            ))
+            .unwrap();
+    }
+    let note = session.flush().unwrap();
+    let adapter = NotesSearchAdapter::new(Arc::clone(&host.notes), Arc::new(HostUserNotesPolicy));
+    let query = SearchQuery::new(
+        "alpha beta",
+        SearchRequestId(9),
+        SearchContext::default(),
+        host_preview_capabilities(),
+        Locale::EnUs,
+    );
+
+    let candidates = adapter.search(&query).unwrap();
+    let exact = candidates
+        .iter()
+        .find(|candidate| candidate.preview.as_deref() == Some("alpha beta"))
+        .expect("the exact phrase block must be one of the provider candidates");
+    assert_eq!(exact.text.content.as_deref(), Some("alpha beta"));
+
+    let response = host.search("alpha beta", Locale::EnUs).unwrap();
+    let result = response
+        .results
+        .iter()
+        .find(|result| {
+            result.provider_id.as_str() == "notes"
+                && result.identity == SearchIdentity::Object(note.id)
+        })
+        .expect("the matching note must remain visible after shared ranking");
+    assert_eq!(result.preview.as_deref(), Some("alpha beta"));
 }
 
 #[test]
