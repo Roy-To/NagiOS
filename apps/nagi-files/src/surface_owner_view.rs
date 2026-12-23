@@ -51,6 +51,21 @@ impl OwnerView {
         self.load_page(app, directory, None, None, None)
     }
 
+    #[cfg(test)]
+    pub(super) fn name_input(&self) -> Option<(&str, bool)> {
+        self.keys.name_input()
+    }
+
+    /// Whether this record can change only the open name editor before the
+    /// next frame. Releases are inert here apart from Shift, and neither can
+    /// submit an owner request or close the surface.
+    pub(super) fn accepts_waiting_name_input(&self, input: &SurfaceInputEvent) -> bool {
+        let SurfaceInputKind::Key { code, pressed } = input.kind else {
+            return false;
+        };
+        self.keys.name_input().is_some() && (!pressed || self.keys.only_edits_name(code))
+    }
+
     fn load_page(
         &mut self,
         app: &mut FilesApp,
