@@ -442,6 +442,7 @@ impl CalendarProductRuntime {
         let mut editor_error: Option<EditorError> = None;
         let mut detail_mode = DetailMode::Read;
         let mut detail_scroll = 0;
+        let mut shift = HeldShift::default();
         let (frame_writer, input_receiver, cancel) = (
             &mut self.ports.frame_writer,
             &mut self.ports.input_receiver,
@@ -551,6 +552,8 @@ impl CalendarProductRuntime {
                         }
                     };
 
+                    shift.follow(input.kind);
+
                     // The last periodic check can be almost 100 ms old when
                     // input arrives. Revalidate immediately before acting on
                     // the event so a closed Session cannot authorize a stale
@@ -590,6 +593,12 @@ impl CalendarProductRuntime {
                         let Some(key) = calendar_key(code) else {
                             editor = Some(current_editor);
                             continue;
+                        };
+                        let key = match key {
+                            CalendarKey::Navigation(KeyCode::Tab) if shift.is_held() => {
+                                CalendarKey::Navigation(KeyCode::ArrowUp)
+                            }
+                            key => key,
                         };
                         match current_editor.editor_mut().handle(key) {
                             EditorAction::Continue => {
@@ -801,6 +810,30 @@ fn agenda_day(event: &Event, shown: Date, policy: &DisplayPolicy) -> Date {
         .display_interval(&event.draft.schedule)
         .and_then(|interval| policy.date_of(interval.start()))
         .unwrap_or(shown)
+}
+
+/// Which Shift keys are down. With one of them, Tab goes back a field, which
+/// the editor knows as the Up key.
+#[cfg(unix)]
+#[derive(Default)]
+struct HeldShift {
+    left: bool,
+    right: bool,
+}
+
+#[cfg(unix)]
+impl HeldShift {
+    fn follow(&mut self, input: SurfaceInputKind) {
+        match input {
+            SurfaceInputKind::Key { code: 42, pressed } => self.left = pressed,
+            SurfaceInputKind::Key { code: 54, pressed } => self.right = pressed,
+            _ => {}
+        }
+    }
+
+    fn is_held(&self) -> bool {
+        self.left || self.right
+    }
 }
 
 #[cfg(unix)]
