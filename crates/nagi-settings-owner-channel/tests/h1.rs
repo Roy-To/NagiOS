@@ -283,3 +283,38 @@ fn h1_rejects_length_mismatches_and_malformed_frames() {
         io::ErrorKind::InvalidData
     );
 }
+
+#[test]
+fn h1_rejects_a_frame_above_32_kib_before_reading_its_payload() {
+    const MAX_FRAME_BYTES: usize = 32 * 1024;
+    const INVALID_FRAME_BYTES: usize = MAX_FRAME_BYTES + 1;
+
+    struct HeaderOnly {
+        header: [u8; 4],
+        offset: usize,
+    }
+
+    impl io::Read for HeaderOnly {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.offset == self.header.len() {
+                return Err(io::Error::other("payload was read"));
+            }
+            let count = buffer.len().min(self.header.len() - self.offset);
+            buffer[..count].copy_from_slice(&self.header[self.offset..self.offset + count]);
+            self.offset += count;
+            Ok(count)
+        }
+    }
+
+    let payload_length = (INVALID_FRAME_BYTES - size_of::<u32>()) as u32;
+    let mut reader = HeaderOnly {
+        header: payload_length.to_be_bytes(),
+        offset: 0,
+    };
+
+    assert_eq!(
+        read_request(&mut reader).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(reader.offset, size_of::<u32>());
+}

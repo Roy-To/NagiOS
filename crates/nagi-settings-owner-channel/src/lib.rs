@@ -12,9 +12,11 @@ use std::io::{self, Read, Write};
 /// The Settings codec's 32-byte header plus its 4096-byte JSON payload limit.
 pub const MAX_SNAPSHOT_BYTES: usize = 32 + 4096;
 
-// Match the existing Calendar owner channel's bounded transport frame. The
-// Settings content limit is enforced separately after JSON decoding.
-const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+// The largest valid Settings message is about 16.6 KiB: a 4,128-byte snapshot
+// plus JSON syntax and revisions. Leave room for that envelope without
+// reserving tens of MiB for an untrusted length prefix. This includes the
+// four-byte prefix.
+const MAX_FRAME_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
