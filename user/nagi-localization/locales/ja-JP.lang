@@ -88,6 +88,7 @@ login.error.wait=待機中
 settings.app.title=Minagi 設定
 settings.permissions.title=権限
 settings.password.title=パスワード設定
+settings.password.unavailable=この版ではここからパスワードを変えられません。
 settings.password.current=今の
 settings.password.new=パスワード
 settings.password.error.same=今の一致
