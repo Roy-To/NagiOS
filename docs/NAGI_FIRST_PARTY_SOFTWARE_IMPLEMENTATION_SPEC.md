@@ -1405,6 +1405,8 @@ Workspace / Continue / Ask Nagi / Capture を中心にし、Desktop dashboard �
 
 # 55. Terminal v0.2
 
+> **2026-12-23 注記:** 0.2 の Terminal の範囲は [DEC-130](product-decisions/DEC-130-terminal-0.2-scope.md) で組み込みコマンドだけに狭めた（外部プログラム・PTY・パイプ・タブ・画面分割・複数セッション・Natural／Assisted Surface・AI は 0.2 に入れない）。この章のそのほかの内容は 0.3 以降の候補である。詳しくは [Terminal 0.2 設計書](architecture/terminal-0.2-design.md) を参照。
+
 ## 55.1 Purpose
 
 従来 Terminal の能力を保持しつつ、一般ユーザーが CLI を知らなくても安全に高度操作へ近づける純正 Terminal。
