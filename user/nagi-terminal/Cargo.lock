@@ -3,12 +3,5 @@
 version = 4
 
 [[package]]
-name = "nagi-localization"
-version = "0.1.0"
-
-[[package]]
 name = "nagi-terminal"
 version = "0.1.0"
-dependencies = [
- "nagi-localization",
-]
