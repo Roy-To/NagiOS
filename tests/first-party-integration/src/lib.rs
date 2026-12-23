@@ -747,7 +747,7 @@ impl SearchProvider for NotesSearchAdapter {
                 action: Some(SearchAction {
                     action: TypedAction::OpenObject {
                         object_id: hit.object_id,
-                        app_id: nagi_notes::APP_ID,
+                        app_id: nagi_notes::surface::PRODUCT_NOTES_APP_ID,
                     },
                     required_capability: Some(open_capability),
                     availability,
@@ -1171,7 +1171,7 @@ impl IntegratedHost {
                 Err(OpenObjectError::PermissionDenied)
             }
         };
-        if *app_id == nagi_notes::APP_ID {
+        if *app_id == nagi_notes::surface::PRODUCT_NOTES_APP_ID {
             require(NOTES_OPEN_CAPABILITY)?;
             HostUserNotesPolicy
                 .authorize(
@@ -1283,7 +1283,7 @@ impl HomeDataSource for EmptyHomeSource {
 pub fn first_party_registry() -> Result<RegistrySnapshot, nagi_home_search::RegistryError> {
     let entries = [
         app_descriptor(
-            nagi_notes::APP_ID,
+            nagi_notes::surface::PRODUCT_NOTES_APP_ID,
             "app.notes",
             "notes",
             'N',

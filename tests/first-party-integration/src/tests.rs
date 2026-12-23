@@ -632,7 +632,7 @@ fn notes_feed_search_activity_and_wayback_with_canonical_ids() {
     assert!(matches!(
         note_result.action,
         Some(TypedAction::OpenObject { object_id, app_id })
-            if object_id == note.id && app_id == nagi_notes::APP_ID
+            if object_id == note.id && app_id == nagi_notes::surface::PRODUCT_NOTES_APP_ID
     ));
     assert_eq!(
         note_result.action_availability,
@@ -1076,6 +1076,20 @@ fn files_preview_adapter_uses_the_package_manifest_identity() {
 
     assert_eq!(
         crate::FILES_APP_ID,
+        nagi_model::AppId::from_identifier(manifest_id.as_bytes())
+    );
+}
+
+#[test]
+fn notes_preview_adapter_uses_the_package_manifest_identity() {
+    let manifest = include_str!("../../../user/nagi-init/manifests/org.nagi.notes.manifest");
+    let manifest_id = manifest
+        .lines()
+        .find_map(|line| line.strip_prefix("id="))
+        .expect("Notes manifest identity");
+
+    assert_eq!(
+        nagi_notes::surface::PRODUCT_NOTES_APP_ID,
         nagi_model::AppId::from_identifier(manifest_id.as_bytes())
     );
 }
