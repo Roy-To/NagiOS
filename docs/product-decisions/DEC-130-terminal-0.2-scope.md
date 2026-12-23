@@ -1,6 +1,6 @@
 # DEC-130 — Terminal 0.2 の範囲と権限の境界
 
-**状態:** CONFIRMED（0.2 必須、組み込みコマンドのみ、利用者ファイルに触れない、入力履歴を保存しない、NIPC v1 の画面経路から始める、日本語入力の扱い、表示名、設計書のその他の案の採用、Terminal 専用の保存領域のための保存形式の追加）／PROVISIONAL（0.2 より後の版の範囲、Wayland へ移す時期、既存アプリへの `execve` 拒否の拡大、クリップボード）
+**状態:** CONFIRMED（0.2 必須、組み込みコマンドのみ、利用者ファイルに触れない、入力履歴を保存しない、NIPC v1 の画面経路から始める、日本語入力の扱い、表示名、設計書のその他の案の採用、Terminal 専用の保存領域のための保存形式の追加、その領域をログアウト・セッション取り消しの片付けに含めること）／PROVISIONAL（0.2 より後の版の範囲、Wayland へ移す時期、既存アプリへの `execve` 拒否の拡大、クリップボード）
 **最終合意日:** 2026-12-23
 **適用候補:** Nagi OS 0.2（0.2-M27 の受入項目 `M27.05`）
 **関連:** [Terminal 0.2 設計書](../architecture/terminal-0.2-design.md)、[0.2 仕様](../0.2/Nagi_OS_0.2_Codex_Implementation_Spec.md) §27・M27・§34.6、[受入対応表](../Nagi_OS_0.2_Linux_Acceptance_Crosswalk.md) M27、[DEC-017](DEC-017-third-party-developer-ecosystem.md)、[DEC-084](DEC-084-nagi-permission-linux-sandbox-enforcement.md)、[DEC-108](DEC-108-display-gpu-nagi-shell-oss-graphics.md)、[DEC-113](DEC-113-untrusted-content-and-prompt-injection.md)、[DEC-114](DEC-114-web-use-developer-linux-environment-and-app-compat-message.md)、[DEC-121](DEC-121-idle-lock-and-session-lifetime.md)
@@ -9,7 +9,7 @@
 
 0.2 の純正 Terminal を、ほかの純正アプリと同じ権限の境界の内側で動く、組み込みコマンドだけの対話シェルとして提供する。利用者はキーボードで基本的なファイル操作と自分の状態の確認ができる。Terminal であることを理由に、権限は増えない。
 
-詳しい設計は [Terminal 0.2 設計書](../architecture/terminal-0.2-design.md) にある。本 DEC は、その設計書の「決定事項」D-1〜D-9 を製品決定として記録する。
+詳しい設計は [Terminal 0.2 設計書](../architecture/terminal-0.2-design.md) にある。本 DEC は、その設計書の「決定事項」D-1〜D-10 を製品決定として記録する。
 
 ## 確定した仕様（CONFIRMED）
 
@@ -26,6 +26,8 @@
 
 9. **保存領域のための保存形式の追加（D-9）:** Terminal 専用の保存領域のために、Data ボリュームの保存形式に種類を1つ足す（Profile 上の Terminal 用の領域）。これは、作業の決まり「保存形式を変えない」に対する、利用者が認めた例外である（2026-12-23）。例外の範囲は Terminal 用の種類を1つ足すことだけで、既存の領域の形式は変えない。閉じると消える一時領域にする案は採用しない。
 
+10. **片付けに含める（D-10）:** Terminal の保存領域も、ログアウトとセッション取り消しのときの保存領域の片付けに含める（2026-12-23）。設計書 §7 の 3a の実装は `user/nagi-init` と Session に触れるので、別の担当が後で行う。
+
 ## 例外・禁止・安全境界
 
 - Terminal のために、既存のアプリの隔離（名前空間、専用 UID、`PR_SET_NO_NEW_PRIVS`、Landlock、seccomp など）を緩める例外を作らない。
@@ -38,7 +40,6 @@
 設計書 §8.2 のとおり。主なものは次のとおり。
 
 - 0.2 より後の版で、システム全体を読む診断コマンド・外部プログラム・自然言語や AI の入口をどう入れるか。
-- D-9 に基づく保存領域の追加で、ログアウト・セッション取り消し時の片付け処理にも Terminal の領域を加えることを、D-9 の例外に含めるか（設計書 U-18。Session に関わるため、実装に入る前に利用者の確認が要る）。
 - Terminal でクリップボード（貼り付け）を受け付けるか（設計書 U-17。0.2 の設計では受け付けない）。
 - 起動後の `execve`／`execveat` 拒否を、既存のアプリにも広げるか。
 - Terminal の画面経路を Wayland 経路へ移す時期。
@@ -55,3 +56,4 @@
 |---|---|
 | 2026-12-23 | 初版。利用者が D-1〜D-8 を決定 |
 | 2026-12-23 | 利用者が D-9（保存領域のための保存形式の追加。保存形式を変えない決まりの例外）を決定 |
+| 2026-12-23 | 利用者が D-10（Terminal の保存領域をログアウト・セッション取り消しの片付けに含める）を決定 |
