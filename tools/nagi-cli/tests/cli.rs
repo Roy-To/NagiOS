@@ -58,7 +58,9 @@ fn run_fixture_git(
     stdout.trim().to_owned()
 }
 
-use nagi_cli::commands::{execute, parse_command, Command, EXIT_SUCCESS, EXIT_USAGE};
+use nagi_cli::commands::{
+    execute, parse_command, Command, EXIT_CONFIG_ERROR, EXIT_SUCCESS, EXIT_USAGE,
+};
 use nagi_cli::config::load_toolchain_requirements;
 use nagi_cli::doctor::{
     run_doctor, run_doctor_with_requirements, CommandEvidence, DoctorPolicy, HostProbe,
@@ -745,6 +747,72 @@ fn focused_diagnostics_verification_emits_a_machine_report() {
     assert_eq!(report["outcome"], "PASS");
     assert_eq!(report["requested_scope"], "diagnostics");
     assert_eq!(report["checks"][0]["evidence_kind"], "HOST");
+}
+
+#[test]
+fn report_output_messages_escape_control_characters_in_paths() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let directory = std::env::temp_dir().join(format!(
+        "nagi-cli-report-output-controls-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&directory).expect("create report fixture directory");
+    let report_name = "report\nPASS-\u{1b}[2J-\u{2028}.json";
+    let report = directory.join(report_name);
+
+    let success = execute(
+        &[
+            "verify".into(),
+            "--scope".into(),
+            "diagnostics".into(),
+            "--format".into(),
+            "json".into(),
+            "--output".into(),
+            report.to_string_lossy().into_owned(),
+        ],
+        root,
+        &StaticProbe::default(),
+    );
+    assert_eq!(success.exit_code, EXIT_SUCCESS);
+    assert!(report.is_file());
+    for line in &success.lines {
+        assert!(!line.chars().any(
+            |character| character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
+        ));
+    }
+    assert!(success
+        .lines
+        .join("\n")
+        .contains("report\\nPASS-\\u{1b}[2J-\\u{2028}.json"));
+
+    let invalid_directory = directory.join("directory\nFAIL-\u{1b}[3J-\u{2029}");
+    std::fs::create_dir_all(&invalid_directory).expect("create invalid output directory");
+    let failed = execute(
+        &[
+            "verify".into(),
+            "--scope".into(),
+            "diagnostics".into(),
+            "--format".into(),
+            "json".into(),
+            "--output".into(),
+            invalid_directory.to_string_lossy().into_owned(),
+        ],
+        root,
+        &StaticProbe::default(),
+    );
+    assert_eq!(failed.exit_code, EXIT_CONFIG_ERROR);
+    for line in &failed.lines {
+        assert!(!line.chars().any(
+            |character| character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
+        ));
+    }
+    assert!(failed
+        .lines
+        .join("\n")
+        .contains("directory\\nFAIL-\\u{1b}[3J-\\u{2029}"));
 }
 
 #[test]
