@@ -2,10 +2,13 @@
 //! the root of the area that PID 1 gives Terminal, and `..` never leaves it.
 //! Host paths are never shown. Landlock and the mount namespace (design §7
 //! unit 3) are the enforced boundary; the checks here only keep Terminal from
-//! asking for anything outside its area, including through links.
+//! asking for anything outside its area, including through links. A link that
+//! appears between the check and the open is not caught here; that window is
+//! closed only by the enforced boundary.
 
 use std::fs;
 use std::io::{ErrorKind, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 pub const MAX_PATH_BYTES: usize = 1024;
@@ -65,14 +68,20 @@ pub fn resolve(cwd: &str, input: &str) -> Result<String> {
 /// Operations on the storage area, given as normalized logical paths.
 pub trait Workspace {
     fn kind(&self, path: &str) -> Result<Option<EntryKind>>;
-    /// Sorted names, and whether more than [`LIST_LIMIT`] entries existed.
+    /// Up to [`LIST_LIMIT`] entries in the order the system returns them, then
+    /// sorted by name, and whether more entries existed.
     fn list(&self, path: &str) -> Result<(Vec<(String, EntryKind)>, bool)>;
     /// At most [`READ_LIMIT`] bytes, and whether the file was longer.
     fn read(&self, path: &str) -> Result<(Vec<u8>, bool)>;
     fn create_dir(&self, path: &str) -> Result<()>;
     /// Creates an empty file; an existing file is left unchanged.
     fn create_file(&self, path: &str) -> Result<()>;
+    /// Copies a regular file. An existing destination is replaced without
+    /// asking; confirming that is the caller's job. Copying a file onto itself
+    /// is refused as [`WorkspaceError::AlreadyExists`].
     fn copy_file(&self, from: &str, to: &str) -> Result<()>;
+    /// Moves or renames. An existing destination file is replaced without
+    /// asking; confirming that is the caller's job.
     fn rename(&self, from: &str, to: &str) -> Result<()>;
     fn remove_file(&self, path: &str) -> Result<()>;
 }
@@ -98,6 +107,17 @@ impl DirWorkspace {
             }
         }
         Ok(host)
+    }
+}
+
+/// Metadata of a regular file, without following a final link. Folders and
+/// other kinds (such as a named pipe, which could block an open) are refused.
+fn regular_file(host: &std::path::Path) -> Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(host).map_err(map)?;
+    match kind_of(&meta) {
+        EntryKind::File => Ok(meta),
+        EntryKind::Directory => Err(WorkspaceError::IsADirectory),
+        EntryKind::Other => Err(WorkspaceError::Failed),
     }
 }
 
@@ -155,9 +175,7 @@ impl Workspace for DirWorkspace {
 
     fn read(&self, path: &str) -> Result<(Vec<u8>, bool)> {
         let host = self.host(path)?;
-        if fs::metadata(&host).map_err(map)?.is_dir() {
-            return Err(WorkspaceError::IsADirectory);
-        }
+        regular_file(&host)?;
         let mut bytes = Vec::new();
         let file = fs::File::open(host).map_err(map)?;
         file.take(READ_LIMIT as u64 + 1)
@@ -185,15 +203,22 @@ impl Workspace for DirWorkspace {
     }
 
     fn copy_file(&self, from: &str, to: &str) -> Result<()> {
-        let from = self.host(from)?;
-        let meta = fs::metadata(&from).map_err(map)?;
-        if meta.is_dir() {
-            return Err(WorkspaceError::IsADirectory);
+        // `fs::copy` empties the destination before reading the source, so a
+        // copy onto the same file would lose it while reporting success.
+        if resolve("/", from)? == resolve("/", to)? {
+            return Err(WorkspaceError::AlreadyExists);
         }
+        let (from, to) = (self.host(from)?, self.host(to)?);
+        let meta = regular_file(&from)?;
         if meta.len() > COPY_LIMIT {
             return Err(WorkspaceError::TooLarge);
         }
-        fs::copy(from, self.host(to)?).map(|_| ()).map_err(map)
+        if let Ok(existing) = fs::symlink_metadata(&to) {
+            if existing.dev() == meta.dev() && existing.ino() == meta.ino() {
+                return Err(WorkspaceError::AlreadyExists);
+            }
+        }
+        fs::copy(from, to).map(|_| ()).map_err(map)
     }
 
     fn rename(&self, from: &str, to: &str) -> Result<()> {
