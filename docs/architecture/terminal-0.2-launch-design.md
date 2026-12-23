@@ -70,7 +70,16 @@
 | F-24 | Terminal のマニフェスト（`org.nagi.terminal.manifest`）はまだない | `user/nagi-init/manifests/`、`apps/nagi-settings/manifests/` |
 | F-25 | 設計書 §7 の 3a（Terminal 用の保存領域）は、まだ入っていない。`AppStorageKind` は4種類、`ProfileAppProcessRootKind` は Settings と Calendar の2種類だけである | `crates/nagi-profile-volume-owner/src/lib.rs` の `AppStorageKind`、`user/nagi-init/src/profile_volume_notes_owner.rs` の `ProfileAppProcessRootKind` |
 
-### 1.6 推測（確かめていないこと）
+### 1.6 試験の構成と、保存領域の「終わり」の失敗
+
+| ID | 確かめたこと | 場所 |
+|---|---|---|
+| F-26 | 開発版の構成のデスクトップは、アプリを別のプロセスとして起動しない。Notes・Calendar・Files は PID 1 の中の画面（`notes_console`・`calendar_console`・`files_console`）として動く。Terminal の製品の実行ファイルを隔離したプロセスで起動するのは、製品版の `launch`（F-8）だけで、P4 もそちらしか変えない | `user/nagi-init/src/linux_task24_desktop_shell.rs` の `run`・`AppExit`、`user/nagi-init/src/linux_task24_endpoint_launch.rs` の開発版の起動の処理 |
+| F-27 | 開発版のセッション取り消しの入口は、カーネルの起動引数 `nagi.dev_ws10=revoke-session` で選び、Notes の画面を開いている間にだけ `revoke_app_sessions` を呼ぶ。開発版のログアウトは `end_app_sessions` を通り、失敗すると `wait_for_unconfirmed_notes_session_end` で止まる。どれも `not(nagi_release_build)` のときだけ作られる | `user/nagi-init/src/linux_task24_endpoint_launch.rs` の `ws10_mode`・`Ws10Mode::RevokeSession` の分岐 |
+| F-28 | 起動試験に使う main のイメージは `--release` で作るので `nagi_release_build` になり、F-27 の入口は入らない。製品版の構成には、アプリを開いている間にセッションを終わらせる入口も、保存領域の「終わり」を失敗させる入口もない | `tools/linux-boot/build_main_image.py` の `cargo_build`、`user/nagi-init/build.rs` |
+| F-29 | 保存領域の持ち主の `end` は、先に状態を `Ended` に変え、持っていた結び付きを手放してから `terminate` を呼ぶ。`terminate` が失敗するのは、中の `Mutex` が壊れた（poisoned）ときだけである。つまり「終わり」に失敗しても、持ち主は前のセッションに結び付いたままにはならない。さらに、製品版のログアウトが成功の流れに進むと、`AppStorageOwners::pending()` で全部の持ち主を作り直す | `crates/nagi-profile-volume-owner/src/lib.rs` の `ProfileVolumeAppOwner::end`・`terminate`、`user/nagi-init/src/profile_volume_notes_owner.rs` の `AppStorageOwners::end_session_for_release_unlock` |
+
+### 1.7 推測（確かめていないこと）
 
 | ID | 推測 | 確かめる方法 |
 |---|---|---|
@@ -78,8 +87,8 @@
 | G-2 | 起動に使ったパッケージの memfd は、起動時に閉じられ、Terminal の中には残らない | 同じく `L-08` で、開いている記述子を記録する |
 | G-3 | UID 65528 はまだどこにも使われていない（65529〜65533 は使われている） | 3a の担当が全体を検索して決める |
 | G-4 | デスクトップの描画は 320×200 で、タイルを1つ足す空きがある（Calendar がある配置では例えば 216, 104） | `desktop_shell_model.rs` の担当が、Calendar がある配置と無い配置の両方で空きを確かめて決める（試験では `320 * 200` の画素で描いている） |
-| G-5 | 保存領域の持ち主に「終わり」を伝えるのに失敗した後、その領域は前のセッションに結び付いたまま残り、同じ起動の間は次のセッションに渡せない | 3a の担当が `ProfileVolumeAppOwner::end` の失敗後の状態を確かめる（§8 の Q6 に関わる） |
-| G-6 | F-17 のように何も描かれていない画面で止まった後、電源を切り直すと、次の起動では普通にサインインできる | 3a の試験（§7 の `L-15`）で確かめる |
+| G-6 | F-17 のように何も描かれていない画面で止まった後、電源を切り直すと、次の起動では普通にサインインできる | §7 の `L-15b` で確かめる |
+| G-7 | 製品版の `launch` の表示の繰り返し（F-16）を、偽のセッションと偽の子プロセスで動かす L の試験を作れる。今そういう試験があるかは確かめていない | P4 の担当が確かめる（§8 の Q8） |
 
 ## 2. 起動画面から開く流れ
 
@@ -168,7 +177,7 @@ PID 1 側で変える場所（別の担当、§6 の P4・P5）:
 | ログアウト | アプリを開いたままではログアウトできない。Terminal を閉じてデスクトップに戻ってからログアウトする（F-15） | 追加はない。設計書 §6 の `T-09a`「実行中にログアウトする」は、今の画面ではできない操作なので、「Terminal を開いてから閉じ、ログアウトする」（§7 の `L-11`）に読み替える。開いている間にセッションが終わったら Terminal が止まることは、`L-14` で確かめる（§8 の Q3） |
 | ログアウト後の保存領域 | 全部の持ち主に「終わり」を伝える（F-17〜F-19） | 3a で `apply_to_all` に Terminal を足す。領域の中身は消さない（D-10） |
 | 開いている間のセッションの取り消し | 表示の繰り返しを抜け、子プロセスを回収する（F-16） | 追加はない。保存領域の取り消しは 3a で `apply_to_all` に足すことで入る。`L-14` で確かめる |
-| Terminal の領域の「終わり」だけが失敗する | ほかの持ち主には伝え終えるが、全体は失敗になる。ロック解除の画面に戻らず、説明の出ない、何も描かれていない画面のまま止まり、電源を切り直すまで次のサインインもほかのアプリの起動もできない（F-17） | このままでは、設計書 3a の条件「Terminal の領域の用意・終了に失敗しても、ほかのアプリの領域の用意・起動・終了を止めない」（`T-19`）と食い違う。Terminal の失敗をほかと分けて扱う案をおすすめする（§8 の Q6）。`L-15` で確かめる |
+| Terminal の領域の「終わり」だけが失敗する | ほかの持ち主には伝え終えるが、全体は失敗になる。ロック解除の画面に戻らず、説明の出ない、何も描かれていない画面のまま止まり、電源を切り直すまで次のサインインもほかのアプリの起動もできない（F-17） | このままでは、設計書 3a の条件「Terminal の領域の用意・終了に失敗しても、ほかのアプリの領域の用意・起動・終了を止めない」（`T-19`）と食い違う。Terminal の失敗をほかと分けて扱う案をおすすめする（§8 の Q6）。`L-15a`・`L-15b` で確かめる |
 
 ## 6. PR の分け方
 
@@ -180,6 +189,7 @@ PID 1 側で変える場所（別の担当、§6 の P4・P5）:
 | P2 | 起動直後に自分で seccomp のフィルターを足す（案 A）。L 試験（`execve`・`execveat`・`memfd_create` が拒否される） | `user/nagi-terminal/src/bin/product.rs`、新しい `src/self_restrict.rs`、`tests/unsafe_guard.rs` | なし | Terminal の作業 | 制限を足すだけで、緩めない | 200 |
 | P3 | 3a。Terminal 用の保存領域の種類、持ち主、UID、片付けへの追加（§3.1）。Q6 で決めた、Terminal の「終わり」の失敗の扱い | `crates/nagi-profile-volume-owner/src/lib.rs`・`linux_data.rs`、`user/nagi-init/src/profile_volume_notes_owner.rs`（Q6 で b を選んだときは `AppStorageOwners::end_session_for_release_unlock` も） | なし | **別の担当**（保存形式と Session） | **あり**（D-9・D-10） | 400 |
 | P4 | PID 1 の起動の分岐。`AppId::Terminal`（機能フラグ付き）、`launch` の分岐、UID の割り当て | `user/nagi-init/src/desktop_shell_model.rs` の `AppId`、`user/nagi-init/src/linux_release_desktop.rs` の `launch`、`user/nagi-init/src/linux_init.rs` の `LinuxExecutionIdentity::for_application`、`user/nagi-init/Cargo.toml` の機能 | P3 | **別の担当**（`user/nagi-init`） | **あり** | 250 |
+| P4b | 試験用の入口。§8 の Q8 で決めた形で、Terminal を開いている間にセッションを終わらせる入口と、Terminal の領域の「終わり」だけを失敗させる入口を、試験用の構成だけに足す（製品として出すイメージには入れない） | `user/nagi-init/src/linux_release_desktop.rs` の `launch`（表示の繰り返し）、`user/nagi-init/src/profile_volume_notes_owner.rs` の `AppStorageOwners::end_session_for_release_unlock`、`user/nagi-init/build.rs` の構成の決まり | P4、P3 | **別の担当**（`user/nagi-init`） | **あり**（試験用の構成だけ。製品の構成に入らないことを試験で確かめる） | 200 |
 | P5 | デスクトップのタイルと選ぶ順番、タイルの名前の文言 | `user/nagi-init/src/desktop_shell_model.rs` の `ShellModel::on_key`・`render`・タイルの定数とその試験（Calendar がある配置と無い配置の両方）、`user/nagi-localization/locales/*.lang` | P4 | **別の担当**（`user/nagi-init`。文言の表は §8 の Q5） | 小さい | 150 |
 | P6 | パッケージとイメージ。マニフェスト、製品版の導入一覧、試験用イメージの一覧と PID 1 の機能 | 新しいマニフェスト `org.nagi.terminal.manifest`（置き場所は P6 の担当が決める。今は `user/nagi-init/manifests/`・`apps/nagi-settings/manifests/`・`user/nagi-isolated-app/manifests/` に分かれている）、`user/nagi-init/src/linux_task24_endpoint_launch.rs` の `RELEASE_SYSTEM_PACKAGES`、`tools/linux-boot/build_main_image.py` の `APPS`・`PID1_FEATURES` | P4、P5 | **別の担当**（署名・イメージ。12/26 より後） | **あり**（署名済みパッケージの一覧） | 100 |
 | P7 | Q 試験（§7）を起動試験に足す | 起動試験のスクリプト（`tools/linux-boot/`）。ワークフローを変えるなら 12/26 より後 | P6 | 起動試験の作業 | なし | 300 |
@@ -195,23 +205,33 @@ PID 1 側で変える場所（別の担当、§6 の P4・P5）:
 
 段階の H・L・Q は設計書 §6 と同じ意味である。H と L の結果を、Q の代わりに Linux イメージでの受入とみなさない。
 
+どの構成で、どこから動かすか（F-26〜F-28 のため、「開発版の構成のデスクトップ」では Terminal を開けない）:
+
+| 書き方 | 構成 | 動かし方 |
+|---|---|---|
+| H | ホスト | `user/nagi-terminal` や `user/nagi-init` の `cargo test` |
+| L-単体 | Linux 上の同じコード | `crates/nagi-profile-volume-owner` と `user/nagi-init/src/profile_volume_notes_owner.rs` の試験（今ある `app_storage_fixture` などの形）。持ち主の失敗は試験の中で起こす |
+| Q-製品 | 製品版の構成のイメージ（`tools/linux-boot/build_main_image.py`） | QEMU でデスクトップのタイルから開く |
+| Q-試験用 | 製品版の構成に P4b の入口だけを足したイメージ | QEMU で、カーネルの起動引数などで入口を選ぶ（§8 の Q8） |
+
 | ID | 内容 | 段階 | 期待する結果 | 対応する設計書の試験 | PR |
 |---|---|---|---|---|---|
 | L-01 | `/data` のある一時ディレクトリで製品の入口を動かし、`ls`・`mkdir`・`cat` を打つ | H | 作業領域のコマンドが動き、実パスが出ない | T-01、T-03 | P1 |
 | L-02 | `/data` が無い・ファイルである・リンクである状態で起動する | H | 作業領域なしで始まり、画面に理由が出る。`ls` などは「使えない」と返し、成功と表示しない | なし | P1 |
 | L-03 | 自分でフィルターを足した後に `execve`・`execveat`・`memfd_create` を呼ぶ | L | すべて拒否される | T-05 | P2 |
 | L-04 | フィルターを足せない状態を作って起動する | L | 画面を描かずに終了コード 1 で終わる | T-05 | P2 |
-| L-05 | 開発版の構成で、Terminal の領域を作ってからログアウトし、もう一度サインインする | L・Q | 領域は前のセッションから切り離され、次のセッションで同じ中身が使える | T-20a | P3 |
-| L-06 | 開発版の構成で、Terminal の領域を作ってからセッションを取り消す | L | L-05 と同じ | T-20b | P3 |
-| L-07 | Terminal の領域だけ用意に失敗させる | L・Q | ほかのアプリの領域の用意と起動は影響を受けない | T-19 | P3、P4 |
+| L-05 | Terminal の持ち主を含めて「終わり」を伝え、作り直した後にもう一度領域を渡す（L-単体）。Q-製品では L-11 で確かめる | L・Q | 領域は前のセッションから切り離され、次のセッションで同じ中身が使える | T-20a | P3 |
+| L-06 | Terminal の持ち主を含めて「取り消し」を伝える（L-単体、`AppStorageOwners::revoke`）。開いている Terminal を含めた流れは L-14 で確かめる | L | Terminal の領域も取り消され、中身は消えない | T-20b | P3 |
+| L-07 | Terminal の領域の用意だけを失敗させる（L-単体、`issue_profile_app_process_root_for_attached_session`）。続けてほかのアプリの領域を渡す | L | ほかのアプリの領域の用意は影響を受けない。Q-製品では、Terminal が開けないときもほかのアプリが開けることを、L-08 の後にほかのタイルを開いて確かめる | T-19 | P3、P4 |
 | L-08 | イメージでデスクトップの Terminal のタイルを選んで開き、プロセスの UID、見えるファイル、開いている記述子、`/proc` の有無を記録する | Q | 専用の UID で動く。`/data` と tmpfs 以外が見えない。記述子は 0〜3 だけ（G-1・G-2 を確かめる） | T-04 | P6、P7 |
 | L-09 | イメージで Terminal を開き、ファイルを作って `exit` する。もう一度開く | Q | デスクトップに戻り、次に開いたときもファイルが残っている | T-01、T-20a | P7 |
 | L-10 | イメージで Terminal を開いて Escape を押す | Q | Terminal が閉じ、デスクトップに戻る | T-12 の一部 | P7 |
 | L-11 | イメージで Terminal を開いて閉じ、ログアウトしてもう一度サインインし、Terminal で前に作ったファイルを見る | Q | ファイルが残っている。ほかのアプリの起動試験も通る | T-09a（§5 の読み替え）、T-18、T-20a | P7 |
 | L-12 | タイルを Tab と ↑↓ でたどる | H | Settings の後、ログアウトの前に Terminal が選ばれる。フラグが無いときは Terminal が出ない | なし | P5 |
 | L-13 | システム言語を英語・日本語にしてデスクトップを描く | H・Q | タイルの名前がどちらでも「Terminal」と出る（D-7） | T-17 | P5 |
-| L-14 | 開発版の構成で、Terminal を開いてファイルを作った後、Terminal を開いたままセッションを取り消す | L | Terminal は新しいコマンドを受け付けずに終わり、PID 1 が Terminal の子プロセスだけを回収する。Terminal の領域の取り消しまで済み、ほかのアプリの領域の取り消しも済む。次のサインインで同じ中身が使える | T-09a（開いている間にセッションが終わる場面）、T-09b、T-20b | P3、P4 |
-| L-15 | 開発版の構成で、Terminal の領域の「終わり」だけを失敗させてログアウトする | L | ほかの持ち主には「終わり」を伝え終わる。その後の動きは Q6 で決めたとおりになる（b なら、ロック解除の画面に戻り、次のサインインとほかのアプリの起動ができ、Terminal を開こうとすると理由が出る。a なら、何も描かれていない画面で止まることを記録し、電源を切り直した後にサインインできることを確かめる） | T-19 | P3 |
+| L-14 | Q-試験用のイメージで、Terminal をタイルから開いてファイルを作った後、P4b の入口で Terminal を開いたままセッションを終わらせる。Q8 で L の形を選んだときは、製品版の `launch` の表示の繰り返しを、偽のセッションを途中で無効にして動かす | Q（または L） | Terminal は新しいコマンドを受け付けずに終わり、PID 1 が Terminal の子プロセスだけを回収する。Terminal の領域の取り消しまで済み、ほかのアプリの領域の取り消しも済む。次のサインインで同じ中身が使える | T-09a（開いている間にセッションが終わる場面）、T-09b、T-20b | P3、P4、P4b |
+| L-15a | L-単体で、Terminal の持ち主の「終わり」だけを失敗させ、`end_session_for_release_unlock` を呼ぶ | L | ほかの持ち主には「終わり」を伝え終わる。Q6 で b を選んだときは、ほかの持ち主は作り直され、Terminal の持ち主は「断る」状態のままになり、Terminal の領域を求めると断られる | T-19 | P3 |
+| L-15b | Q-試験用のイメージで、P4b の入口で Terminal の領域の「終わり」だけを失敗させてログアウトする | Q | Q6 で決めたとおりになる（b なら、ロック解除の画面に戻り、次のサインインとほかのアプリの起動ができ、Terminal を開こうとすると理由が出る。a なら、何も描かれていない画面で止まることを記録し、電源を切り直した後にサインインできることを確かめる） | T-19 | P3、P4b |
 
 ## 8. 決めてほしいこと
 
@@ -222,5 +242,6 @@ PID 1 側で変える場所（別の担当、§6 の P4・P5）:
 | Q3 | Terminal を開いたままログアウトできるようにするか（§5） | a: 今のまま、閉じてからログアウトする ／ b: Terminal から抜けずにログアウトできる操作を足す | **a**。ほかのアプリと同じで、PID 1 の変更が要らない。設計書の `T-09a` は「閉じてからログアウトする」（`L-11`）に読み替える。開いている間にセッションが終わったら Terminal が止まることは、開いたままのログアウトの代わりに、セッションの取り消し（`L-14`）で確かめる |
 | Q4 | Escape で Terminal を閉じるか（F-14） | a: 今のまま、PID 1 が閉じる ／ b: Files などと同じく PID 1 は閉じず、`exit` だけで閉じる | **a**。Terminal は Escape を使わず、入力履歴も保存しないので、閉じて失うものは画面の表示だけ。`exit` と両方使える |
 | Q5 | タイルの名前の文言をどこに置くか（§2） | a: 共通の文言の表 `user/nagi-localization` に `desktop.terminal.title` を足す（両言語とも「Terminal」） ／ b: デスクトップのコードに「Terminal」を直接書く | **a**。ほかのタイルと同じ形にそろうため。共通の文言の表に触れるので、表を変えてよいかの確認が要る |
-| Q6 | Terminal の領域の「終わり」だけが失敗したときにどうするか（§5、F-17） | a: 今の決まりのまま止める。利用者には説明の出ない、何も描かれていない画面が出たままになり、電源を切り直すまで次のサインインもほかのアプリの起動もできない。この案を選ぶと、設計書 3a の条件（`T-19`、ほかのアプリの終了を止めない）の文を直す必要がある ／ b: Terminal の失敗だけを分けて扱う。ほかの領域の「終わり」が済んでいればロック解除の画面に戻り、その起動の間は Terminal の領域を次のセッションに渡さない（Terminal を開こうとすると理由を出す）。ほかの領域の失敗は今までどおり止める ／ c: 止めるが、画面に理由と「電源を切り直してください」を出す | **b**。結び付きが残った Terminal の領域を次のセッションに渡さないので安全のための止め方は保てる。そのうえで、3a の条件どおりほかのアプリを止めず、#1119 のような「説明なしで止まったまま」を作らない。G-5 が正しいこと（失敗した領域が渡されないまま残ること）を 3a の担当が確かめるのが前提で、変更は `AppStorageOwners::end_session_for_release_unlock` と `apply_to_all` の扱い（別の担当） |
+| Q6 | Terminal の領域の「終わり」だけが失敗したときにどうするか（§5、F-17） | a: 今の決まりのまま止める。利用者には説明の出ない、何も描かれていない画面が出たままになり、電源を切り直すまで次のサインインもほかのアプリの起動もできない。この案を選ぶと、設計書 3a の条件（`T-19`、ほかのアプリの終了を止めない）の文を直す必要がある ／ b: Terminal の失敗だけを分けて扱う。ほかの領域の「終わり」が済んでいればロック解除の画面に戻る。今のコードのままでは、失敗した持ち主も作り直されて次のセッションに渡せてしまう（F-29）ので、PID 1 側に「その起動の間は Terminal の領域の受け渡しを断る」状態を足す。`AppStorageOwners::end_session_for_release_unlock` は Terminal の失敗を覚えて Terminal の持ち主だけ作り直さず、`issue_profile_app_process_root_for_attached_session` はその状態の間 Terminal を断り、`launch` は Terminal を開こうとしたときに理由を出す。ほかの領域の失敗は今までどおり止める ／ c: 止めるが、画面に理由と「電源を切り直してください」を出す | **b**。結び付きが残った Terminal の領域を次のセッションに渡さないので安全のための止め方は保てる。そのうえで、3a の条件どおりほかのアプリを止めず、#1119 のような「説明なしで止まったまま」を作らない。安全は「断る状態」を足すことで保ち、失敗の後に残る状態には頼らない。変更は P3（別の担当）で、`L-15a`・`L-15b` で確かめる |
 | Q7 | P6（パッケージ・イメージ・署名済みの一覧）をいつ、誰が行うか | a: 12/26 より後に、署名とイメージの担当が行う ／ b: P4・P5 と同じ担当がまとめて行う | **a**。署名とワークフローは 12/26 まで変えない決まりがあるため |
+| Q8 | Terminal を開いている間にセッションが終わる場面（L-14）と、領域の「終わり」の失敗（L-15b）を、どこで確かめるか（F-26〜F-28） | a: 製品版の構成に、試験用の構成でだけ作られる入口を足したイメージ（Q-試験用）で確かめる ／ b: 製品版の `launch` を偽のセッションで動かす L の試験だけで確かめる ／ c: 開発版のデスクトップに Terminal を隔離プロセスで開く道と、アプリを開いている間の取り消しの入口を足す | **a**。利用者が使う起動の流れそのもので確かめられる。入口は新しい構成の印（例: `linux_dev_terminal_session_end`）でだけ作り、製品として出すイメージに入らないことを試験で確かめる。b は G-7 が正しければ早く回せるので、a の前の段として足してもよい。c は開発版の起動の流れに隔離プロセスの道を新しく作る大きい変更になる |
