@@ -63,7 +63,7 @@ fn gcd(mut left: u64, mut right: u64) -> u64 {
     left
 }
 fn is_leap_year_mod_400(year: u64) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
 }
 impl Recurrence {
     pub fn validate(&self, base: OccurrenceKey) -> Result<()> {

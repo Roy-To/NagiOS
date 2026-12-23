@@ -28,8 +28,8 @@ COUNT bookkeeping no longer walks every prior weekly or monthly candidate.
 Weekly rules count the arithmetic sequence for each selected weekday, while
 monthly rules count the selected months through their 12-month pattern and the
 Gregorian leap-year cycle. Missing month-end dates still do not consume COUNT.
-The leap-year predicate uses explicit remainder checks so the Calendar Core and
-product remain buildable with the repository's pinned nightly toolchain.
+The leap-year predicate uses `is_multiple_of` with the repository's pinned
+nightly toolchain.
 
 The follow-up regressions failed before the fix: repeated rows did not have
 distinct selectable positions, 100 legal daily `Count(65_536)` rules had not
