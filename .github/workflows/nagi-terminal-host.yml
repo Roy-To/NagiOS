@@ -6,14 +6,12 @@ on:
     paths:
       - .github/workflows/nagi-terminal-host.yml
       - rust-toolchain.toml
-      - user/nagi-localization/**
       - user/nagi-terminal/**
   push:
     branches: [main]
     paths:
       - .github/workflows/nagi-terminal-host.yml
       - rust-toolchain.toml
-      - user/nagi-localization/**
       - user/nagi-terminal/**
 
 permissions:
