@@ -25,6 +25,7 @@ use std::time::Duration;
 
 mod agenda_keys;
 mod agenda_layout;
+mod dates;
 mod detail;
 mod field_errors;
 mod save_failure;
@@ -681,15 +682,8 @@ fn product_agenda_keeps_the_selection_visible_and_opens_that_event() {
                 assert_selected_row_visible(&next_frame(&[DOWN]), event, "down");
             }
             let detail = next_frame(&[ENTER]);
-            let expected = event_detail(
-                ready,
-                Locale::EnUs,
-                &rows[3],
-                day,
-                &policy,
-                DetailMode::Read,
-                0,
-            );
+            let expected =
+                event_detail(ready, Locale::EnUs, &rows[3], &policy, DetailMode::Read, 0);
             assert!(
                 detail.rgba8 == expected.frame.rgba8,
                 "Enter opened another event"
