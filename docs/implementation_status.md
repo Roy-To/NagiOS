@@ -14,12 +14,20 @@ created destination when the filesystem provider fails. A service-level guard
 also rejects a destination inside the selected source before the provider can
 create a recursive copy. Copy and duplicate poll the owner channel throughout
 provider work, so a closed or inactive owner stops the copy and removes a
-partial destination. The `SandboxProvider` traversal and cleanup use explicit
-work stacks and a heap file buffer, allowing a 160-level copy and its cancelled
-partial copy to complete without exhausting the process stack. The focused
-regressions failed before their implementations. The final arm64 Host run passed 151 Files
-library tests and seven preview acceptance tests. Changed-file rustfmt,
-`git diff --check`, and Linux x86-64 musl library/product-entry type checks passed.
+partial destination. `FilesKeyAction` keeps its existing public variants;
+copy and duplicate use a separate brokered-surface action so the PID 1 console
+continues to compile its exhaustive dispatch. The product
+`OwnerScopedSandboxProvider` traverses directories with an explicit work stack
+and calls the existing file copy for regular files, leaving the storage-owner
+recursive helper unchanged. `SandboxProvider` also traverses and cleans deeply
+nested trees without recursion and keeps its file buffer on the heap.
+
+Linux-only owner-scoped regressions cover a 160-level copy and removal of a
+partial tree when the owner becomes inactive. They compiled into the x86-64
+Linux musl test binary; this macOS Host did not execute them. The arm64 Host
+run passed 152 Files library tests and seven preview acceptance tests. Changed-file
+rustfmt, `git diff --check`, Linux x86-64 musl library/product-entry type checks,
+and the `nagi-init` Linux musl product-feature check passed.
 All-targets Clippy with warnings denied passed after allowing only three
 pre-existing warnings in unchanged Files files. Product Linux execution and
 QEMU were not run.

@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use nagi_identity_session::SessionLeaseRevalidationHandle;
 use nagi_profile_volume_notes_owner::{
-    FilesRootEntryKind, FilesRootMetadata, FilesRootScope, FilesRootView,
+    FilesRootEntry, FilesRootEntryKind, FilesRootMetadata, FilesRootScope, FilesRootView,
 };
 use rustix::fs::{Mode, OFlags};
 
@@ -600,12 +600,163 @@ fn copy_owner_scoped(
         .root
         .metadata(&source_path)
         .map_err(|error| map_io_error(error).at(source.clone()))?;
-    if source_metadata.kind == FilesRootEntryKind::Symlink {
-        return Err(FilesError::new(FilesErrorKind::SymlinkNotAllowed).at(source.clone()));
+    match source_metadata.kind {
+        FilesRootEntryKind::Directory | FilesRootEntryKind::RegularFile => {}
+        FilesRootEntryKind::Symlink => {
+            return Err(FilesError::new(FilesErrorKind::SymlinkNotAllowed).at(source.clone()));
+        }
+        FilesRootEntryKind::Other => {
+            return Err(FilesError::new(FilesErrorKind::UnsupportedEntry).at(source.clone()));
+        }
     }
     let (destination_path, target) = view.checked_destination(destination, name)?;
+    if source_metadata.kind == FilesRootEntryKind::Directory
+        && destination_path.starts_with(&source_path)
+    {
+        return Err(FilesError::new(FilesErrorKind::DestinationInsideSource).at(target));
+    }
+    let result = copy_owner_scoped_path(
+        &view.root,
+        &source_path,
+        &destination_path,
+        source_metadata.kind,
+        cancellation,
+        check_active,
+    );
+    result.map_err(|error| owner_copy_error(error, &target))?;
+    view.metadata(&target)
+}
+
+#[derive(Debug)]
+enum OwnerCopyError {
+    Cancelled,
+    Activity(FilesError),
+    Io(std::io::Error),
+    PartialFailure,
+}
+
+fn owner_copy_error(error: OwnerCopyError, target: &Location) -> FilesError {
+    match error {
+        OwnerCopyError::Cancelled => FilesError::new(FilesErrorKind::Cancelled).at(target.clone()),
+        OwnerCopyError::Activity(error) => error,
+        OwnerCopyError::Io(error) => map_destination_error(error).at(target.clone()),
+        OwnerCopyError::PartialFailure => {
+            FilesError::new(FilesErrorKind::PartialFailure).at(target.clone())
+        }
+    }
+}
+
+fn poll_copy_activity(
+    cancellation: &CancellationToken,
+    check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+) -> Result<(), OwnerCopyError> {
+    if cancellation.is_cancelled() {
+        return Err(OwnerCopyError::Cancelled);
+    }
+    check_active().map_err(OwnerCopyError::Activity)
+}
+
+fn copy_owner_scoped_path(
+    root: &impl OwnerCopyRoot,
+    source: &Path,
+    destination: &Path,
+    source_kind: FilesRootEntryKind,
+    cancellation: &CancellationToken,
+    check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+) -> Result<(), OwnerCopyError> {
+    let mut destination_created = false;
+    let result = copy_owner_scoped_tree(
+        root,
+        source,
+        destination,
+        source_kind,
+        cancellation,
+        check_active,
+        &mut destination_created,
+    );
+    if result.is_err() && destination_created && root.remove_path(destination).is_err() {
+        return Err(OwnerCopyError::PartialFailure);
+    }
+    result
+}
+
+fn copy_owner_scoped_tree(
+    root: &impl OwnerCopyRoot,
+    source: &Path,
+    destination: &Path,
+    source_kind: FilesRootEntryKind,
+    cancellation: &CancellationToken,
+    check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    destination_created: &mut bool,
+) -> Result<(), OwnerCopyError> {
+    if source_kind == FilesRootEntryKind::RegularFile {
+        return copy_owner_scoped_file(root, source, destination, cancellation, check_active);
+    }
+
+    poll_copy_activity(cancellation, check_active)?;
+    root.create_directory(destination)
+        .map_err(OwnerCopyError::Io)?;
+    *destination_created = true;
+    let mut directories = vec![(source.to_path_buf(), destination.to_path_buf())];
+    while let Some((source_directory, destination_directory)) = directories.pop() {
+        poll_copy_activity(cancellation, check_active)?;
+        let mut visit_error = None;
+        let visit_result = root.visit_directory(&source_directory, &mut |entry| {
+            if let Err(error) = poll_copy_activity(cancellation, check_active) {
+                visit_error = Some(error);
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let source_entry = source_directory.join(&entry.name);
+            let destination_entry = destination_directory.join(&entry.name);
+            let result = match entry.metadata.kind {
+                FilesRootEntryKind::RegularFile => copy_owner_scoped_file(
+                    root,
+                    &source_entry,
+                    &destination_entry,
+                    cancellation,
+                    check_active,
+                ),
+                FilesRootEntryKind::Directory => match root.create_directory(&destination_entry) {
+                    Ok(()) => {
+                        directories.push((source_entry, destination_entry));
+                        Ok(())
+                    }
+                    Err(error) => Err(OwnerCopyError::Io(error)),
+                },
+                FilesRootEntryKind::Symlink => Err(OwnerCopyError::Io(
+                    std::io::ErrorKind::PermissionDenied.into(),
+                )),
+                FilesRootEntryKind::Other => {
+                    Err(OwnerCopyError::Io(std::io::ErrorKind::Unsupported.into()))
+                }
+            };
+            if let Err(error) = result {
+                visit_error = Some(error);
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        });
+        if let Some(error) = visit_error {
+            return Err(error);
+        }
+        visit_result.map_err(OwnerCopyError::Io)?;
+        poll_copy_activity(cancellation, check_active)?;
+        root.sync_directory(&destination_directory)
+            .map_err(OwnerCopyError::Io)?;
+    }
+    Ok(())
+}
+
+fn copy_owner_scoped_file(
+    root: &impl OwnerCopyRoot,
+    source: &Path,
+    destination: &Path,
+    cancellation: &CancellationToken,
+    check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+) -> Result<(), OwnerCopyError> {
+    poll_copy_activity(cancellation, check_active)?;
     let mut activity_error = None;
-    let result = view.root.copy_path(&source_path, &destination_path, || {
+    let mut is_cancelled = || {
         if cancellation.is_cancelled() {
             return true;
         }
@@ -616,18 +767,64 @@ fn copy_owner_scoped(
                 true
             }
         }
-    });
+    };
+    let result = root.copy_path(source, destination, &mut is_cancelled);
     if let Some(error) = activity_error {
-        return Err(error);
+        return Err(OwnerCopyError::Activity(error));
     }
-    result.map_err(|error| {
-        if error.kind() == std::io::ErrorKind::Interrupted {
-            FilesError::new(FilesErrorKind::Cancelled).at(target.clone())
-        } else {
-            map_destination_error(error).at(target.clone())
-        }
-    })?;
-    view.metadata(&target)
+    if cancellation.is_cancelled() {
+        return Err(OwnerCopyError::Cancelled);
+    }
+    result.map_err(OwnerCopyError::Io)?;
+    Ok(())
+}
+
+trait OwnerCopyRoot {
+    fn create_directory(&self, path: &Path) -> std::io::Result<()>;
+    fn visit_directory(
+        &self,
+        path: &Path,
+        visitor: &mut dyn FnMut(FilesRootEntry) -> std::io::Result<()>,
+    ) -> std::io::Result<()>;
+    fn copy_path(
+        &self,
+        source: &Path,
+        destination: &Path,
+        is_cancelled: &mut dyn FnMut() -> bool,
+    ) -> std::io::Result<()>;
+    fn sync_directory(&self, path: &Path) -> std::io::Result<()>;
+    fn remove_path(&self, path: &Path) -> std::io::Result<()>;
+}
+
+impl OwnerCopyRoot for FilesRootView<'_> {
+    fn create_directory(&self, path: &Path) -> std::io::Result<()> {
+        FilesRootView::create_directory(self, path)
+    }
+
+    fn visit_directory(
+        &self,
+        path: &Path,
+        visitor: &mut dyn FnMut(FilesRootEntry) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        FilesRootView::visit_directory(self, path, visitor)
+    }
+
+    fn copy_path(
+        &self,
+        source: &Path,
+        destination: &Path,
+        is_cancelled: &mut dyn FnMut() -> bool,
+    ) -> std::io::Result<()> {
+        FilesRootView::copy_path(self, source, destination, is_cancelled).map(|_| ())
+    }
+
+    fn sync_directory(&self, path: &Path) -> std::io::Result<()> {
+        FilesRootView::sync_directory(self, path)
+    }
+
+    fn remove_path(&self, path: &Path) -> std::io::Result<()> {
+        FilesRootView::remove_path(self, path)
+    }
 }
 
 impl FilesystemProvider for OwnerScopedView<'_, '_> {
@@ -1249,8 +1446,8 @@ mod tests {
     use super::*;
     use nagi_model::UserId;
     use nagi_profile_volume_notes_owner::{
-        AppStorageKind, FilesRootEntry, FilesRootMetadata, ProfileVolumeAppOwner,
-        ProfileVolumeNotesOwnerStatus, USER_FILES_APP_GID, USER_FILES_APP_UID,
+        AppStorageKind, ProfileVolumeAppOwner, ProfileVolumeNotesOwnerStatus, USER_FILES_APP_GID,
+        USER_FILES_APP_UID,
     };
     use rustix::fs::{fchown, statx, AtFlags, Gid, StatxFlags, Uid};
     use std::fs::{self, DirBuilder, File};
@@ -1355,6 +1552,187 @@ mod tests {
         .expect("set Files fixture UID/GID");
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
             .expect("set private Files fixture mode");
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum FakeCopyKind {
+        Directory,
+        RegularFile,
+    }
+
+    #[derive(Default)]
+    struct FakeCopyRoot {
+        entries: RefCell<BTreeMap<PathBuf, FakeCopyKind>>,
+    }
+
+    impl FakeCopyRoot {
+        fn insert(&self, path: &str, kind: FakeCopyKind) {
+            self.entries.borrow_mut().insert(PathBuf::from(path), kind);
+        }
+
+        fn insert_deep_tree(&self, directories: usize) {
+            let mut directory = String::from("source");
+            self.insert(&directory, FakeCopyKind::Directory);
+            for level in 0..directories {
+                directory.push_str(&format!("/d{level}"));
+                self.insert(&directory, FakeCopyKind::Directory);
+            }
+            self.insert(&format!("{directory}/leaf.txt"), FakeCopyKind::RegularFile);
+        }
+
+        fn contains(&self, path: &str) -> bool {
+            self.entries.borrow().contains_key(Path::new(path))
+        }
+
+        fn metadata(kind: FakeCopyKind) -> FilesRootMetadata {
+            FilesRootMetadata {
+                kind: match kind {
+                    FakeCopyKind::Directory => FilesRootEntryKind::Directory,
+                    FakeCopyKind::RegularFile => FilesRootEntryKind::RegularFile,
+                },
+                device: 1,
+                inode: 1,
+                size_bytes: 0,
+                mode: 0,
+                uid: USER_FILES_APP_UID,
+                gid: USER_FILES_APP_GID,
+                created_at_seconds: None,
+                modified_at_seconds: None,
+            }
+        }
+    }
+
+    impl OwnerCopyRoot for FakeCopyRoot {
+        fn create_directory(&self, path: &Path) -> io::Result<()> {
+            let mut entries = self.entries.borrow_mut();
+            if entries.contains_key(path) {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            entries.insert(path.to_path_buf(), FakeCopyKind::Directory);
+            Ok(())
+        }
+
+        fn visit_directory(
+            &self,
+            path: &Path,
+            visitor: &mut dyn FnMut(FilesRootEntry) -> io::Result<()>,
+        ) -> io::Result<()> {
+            let entries = {
+                let entries = self.entries.borrow();
+                if entries.get(path) != Some(&FakeCopyKind::Directory) {
+                    return Err(io::ErrorKind::NotADirectory.into());
+                }
+                entries
+                    .iter()
+                    .filter_map(|(child, kind)| {
+                        if child.parent() != Some(path) {
+                            return None;
+                        }
+                        Some(FilesRootEntry {
+                            name: child.file_name()?.to_str()?.to_owned(),
+                            metadata: Self::metadata(*kind),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for entry in entries {
+                visitor(entry)?;
+            }
+            Ok(())
+        }
+
+        fn copy_path(
+            &self,
+            source: &Path,
+            destination: &Path,
+            is_cancelled: &mut dyn FnMut() -> bool,
+        ) -> io::Result<()> {
+            if is_cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let mut entries = self.entries.borrow_mut();
+            if entries.get(source) != Some(&FakeCopyKind::RegularFile) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            entries.insert(destination.to_path_buf(), FakeCopyKind::RegularFile);
+            Ok(())
+        }
+
+        fn sync_directory(&self, path: &Path) -> io::Result<()> {
+            if self.entries.borrow().get(path) == Some(&FakeCopyKind::Directory) {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::NotADirectory.into())
+            }
+        }
+
+        fn remove_path(&self, path: &Path) -> io::Result<()> {
+            self.entries
+                .borrow_mut()
+                .retain(|entry, _| !entry.starts_with(path));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn owner_scoped_copy_traverses_deep_trees_without_recursing() {
+        let root = FakeCopyRoot::default();
+        root.insert_deep_tree(160);
+        let cancellation = CancellationToken::new();
+        let mut check_active = || Ok(());
+
+        copy_owner_scoped_path(
+            &root,
+            Path::new("source"),
+            Path::new("copy"),
+            FilesRootEntryKind::Directory,
+            &cancellation,
+            &mut check_active,
+        )
+        .expect("copy the deep tree");
+
+        let mut leaf = String::from("copy");
+        for level in 0..160 {
+            leaf.push_str(&format!("/d{level}"));
+        }
+        leaf.push_str("/leaf.txt");
+        assert!(root.contains(&leaf));
+    }
+
+    #[test]
+    fn owner_scoped_copy_removes_a_partial_tree_when_the_owner_becomes_inactive() {
+        let root = FakeCopyRoot::default();
+        root.insert("source", FakeCopyKind::Directory);
+        for name in ["a", "b", "c"] {
+            root.insert(&format!("source/{name}.txt"), FakeCopyKind::RegularFile);
+        }
+        let cancellation = CancellationToken::new();
+        let mut checks = 0;
+        let mut check_active = || {
+            checks += 1;
+            if checks == 7 {
+                Err(FilesError::new(FilesErrorKind::ProviderUnavailable))
+            } else {
+                Ok(())
+            }
+        };
+
+        assert!(matches!(
+            copy_owner_scoped_path(
+                &root,
+                Path::new("source"),
+                Path::new("copy"),
+                FilesRootEntryKind::Directory,
+                &cancellation,
+                &mut check_active,
+            ),
+            Err(OwnerCopyError::Activity(_))
+        ));
+
+        assert!(!root.contains("copy"));
+        assert!(root.contains("source/a.txt"));
+        assert!(root.contains("source/b.txt"));
+        assert!(root.contains("source/c.txt"));
     }
 
     #[test]
