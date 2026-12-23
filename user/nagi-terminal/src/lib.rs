@@ -10,6 +10,7 @@ pub mod input;
 pub mod messages;
 pub mod parse;
 pub mod scrollback;
+mod shell;
 mod terminal;
 pub mod workspace;
 

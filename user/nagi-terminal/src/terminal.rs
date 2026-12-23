@@ -5,6 +5,7 @@ use crate::input::{is_accepted_line, History, InputLine};
 use crate::messages::{format, text};
 use crate::parse::{parse_line, ParseError};
 use crate::scrollback::{LineKind, Scrollback};
+use crate::workspace::Workspace;
 
 pub const PROMPT: &str = "nsh> ";
 /// Scrollback rows shown until the screen sets its own size.
@@ -35,11 +36,16 @@ pub enum Outcome {
     Unknown,
     Interrupted,
     Exited,
+    /// A destructive step waits for `y` (`TERM-009`); nothing changed yet.
+    AwaitingConfirmation,
+    /// The confirmation was declined; nothing changed.
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Ready,
+    Confirming,
     Exited { code: i32 },
 }
 
@@ -50,6 +56,16 @@ pub struct Terminal {
     history: History,
     state: State,
     view_rows: usize,
+    pub(crate) workspace: Option<Box<dyn Workspace>>,
+    pub(crate) cwd: String,
+    pub(crate) pending: Option<Pending>,
+}
+
+/// A confirmed step, run only after the user types `y`.
+pub(crate) enum Pending {
+    Remove(Vec<String>),
+    Copy { from: String, to: String },
+    Move { from: String, to: String },
 }
 
 impl Terminal {
@@ -61,7 +77,17 @@ impl Terminal {
             history: History::new(),
             state: State::Ready,
             view_rows: DEFAULT_VIEW_ROWS,
+            workspace: None,
+            cwd: "/".to_owned(),
+            pending: None,
         }
+    }
+
+    /// A Terminal whose workspace commands act on `workspace` (design §2.3).
+    pub fn with_workspace(locale: Locale, workspace: Box<dyn Workspace>) -> Self {
+        let mut terminal = Self::new(locale);
+        terminal.workspace = Some(workspace);
+        terminal
     }
 
     /// Sets how many scrollback rows the screen shows; Page Up/Down move by it.
@@ -87,7 +113,7 @@ impl Terminal {
 
     /// Applies one key. Returns the outcome when a command finished.
     pub fn handle_key(&mut self, key: Key) -> Option<Outcome> {
-        if self.state != State::Ready {
+        if matches!(self.state, State::Exited { .. }) {
             return None;
         }
         match key {
@@ -112,7 +138,11 @@ impl Terminal {
             Key::CtrlL => self.scrollback.clear(),
             Key::CtrlC => {
                 self.history.stop_browsing();
-                if self.input.take().is_empty() {
+                let typed = !self.input.take().is_empty();
+                let confirming = self.state == State::Confirming;
+                self.pending = None;
+                self.state = State::Ready;
+                if !typed && !confirming {
                     // Nothing is running and nothing was typed.
                     return None;
                 }
@@ -129,7 +159,7 @@ impl Terminal {
 
     /// Runs one line. An empty line returns `None` and only shows the prompt.
     pub fn submit(&mut self, line: &str) -> Option<Outcome> {
-        if self.state != State::Ready {
+        if matches!(self.state, State::Exited { .. }) {
             return None;
         }
         if !is_accepted_line(line) {
@@ -139,11 +169,27 @@ impl Terminal {
             } else {
                 "terminal.error.unsupported_character"
             };
+            if self.state == State::Confirming {
+                // Anything but `y` declines the pending step.
+                self.state = State::Ready;
+                self.pending = None;
+                self.notice("terminal.confirm.cancelled");
+                return Some(Outcome::Cancelled);
+            }
             self.error(text(self.locale, key));
             return Some(Outcome::Failed);
         }
         self.scrollback
             .push(LineKind::Input, &format!("{PROMPT}{line}"));
+        if self.state == State::Confirming {
+            self.state = State::Ready;
+            let pending = self.pending.take().expect("confirming has a pending step");
+            if line.trim() == "y" {
+                return Some(self.run_pending(pending));
+            }
+            self.notice("terminal.confirm.cancelled");
+            return Some(Outcome::Cancelled);
+        }
         self.history.record(line);
         let words = match parse_line(line) {
             Ok(words) if words.is_empty() => return None,
@@ -167,6 +213,9 @@ impl Terminal {
     }
 
     fn run(&mut self, spec: &'static CommandSpec, args: &[String]) -> Outcome {
+        if spec.category == Category::Workspace && self.workspace.is_some() {
+            return self.run_workspace(spec.id, args);
+        }
         if spec.category != Category::Basic {
             // Workspace and diagnostics commands are connected in later units
             // (design §7). Until then they fail instead of pretending to work.
@@ -203,10 +252,10 @@ impl Terminal {
         self.scrollback
             .push(LineKind::Output, text(self.locale, "terminal.help.header"));
         // Only commands that run in this version are listed.
-        for spec in COMMANDS
-            .iter()
-            .filter(|spec| spec.category == Category::Basic)
-        {
+        for spec in COMMANDS.iter().filter(|spec| {
+            spec.category == Category::Basic
+                || (spec.category == Category::Workspace && self.workspace.is_some())
+        }) {
             let line = format!("{:<22}{}", spec.name, text(self.locale, spec.summary_key));
             self.scrollback.push(LineKind::Output, &line);
         }
@@ -251,11 +300,28 @@ impl Terminal {
         self.error(&message);
     }
 
-    fn error(&mut self, message: &str) {
+    pub(crate) fn error(&mut self, message: &str) {
         self.scrollback.push(LineKind::Error, message);
     }
 
-    fn notice(&mut self, key: &str) {
+    pub(crate) fn output(&mut self, text: &str) {
+        self.scrollback.push(LineKind::Output, text);
+    }
+
+    pub(crate) fn confirm(&mut self, key: &str, subject: &str, pending: Pending) -> Outcome {
+        self.scrollback
+            .push(LineKind::Notice, &format(self.locale, key, subject));
+        self.pending = Some(pending);
+        self.state = State::Confirming;
+        Outcome::AwaitingConfirmation
+    }
+
+    pub(crate) fn notice_with(&mut self, key: &str, value: &str) {
+        self.scrollback
+            .push(LineKind::Notice, &format(self.locale, key, value));
+    }
+
+    pub(crate) fn notice(&mut self, key: &str) {
         self.scrollback
             .push(LineKind::Notice, text(self.locale, key));
     }
