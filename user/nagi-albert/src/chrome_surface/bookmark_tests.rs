@@ -21,6 +21,14 @@ fn visit(state: &mut BrowserState, url: &str, title: &str) {
         .unwrap();
 }
 
+/// The toolbar of a host that stores bookmark changes.
+fn offered(state: &BrowserState) -> BrowserChromeView {
+    let mut view = ui::view(state);
+    assert!(!view.offers_bookmarks);
+    view.offers_bookmarks = true;
+    view
+}
+
 fn toolbar(view: &BrowserChromeView, width: u32) -> Vec<u8> {
     let mut frame = vec![0; (width * 200 * 4) as usize];
     render_chrome(&mut frame, width, 200, width as usize * 4, view).unwrap();
@@ -49,13 +57,13 @@ fn the_star_saves_the_shown_page_and_takes_it_out_again() {
     for width in [200, 320, 640] {
         let mut state = BrowserState::new();
         visit(&mut state, "https://one.example/", "One");
-        let outline = toolbar(&ui::view(&state), width);
+        let outline = toolbar(&offered(&state), width);
         let add = |action| action == Some(BrowserChromeAction::AddBookmark);
-        let star = presses(&ui::view(&state), width, add);
+        let star = presses(&offered(&state), width, add);
         assert!(!star.is_empty(), "{width}");
 
         let (x, y) = star[star.len() / 2];
-        let action = chrome_action_at(&ui::view(&state), width, x, y).unwrap();
+        let action = chrome_action_at(&offered(&state), width, x, y).unwrap();
         ui::dispatch(&mut state, action, 5).unwrap();
         let saved = &state.bookmarks().entries()[0];
         assert_eq!(
@@ -63,7 +71,7 @@ fn the_star_saves_the_shown_page_and_takes_it_out_again() {
             ("https://one.example/", "One")
         );
         // Saved and not saved differ in shape, not only in color.
-        let filled = toolbar(&ui::view(&state), width);
+        let filled = toolbar(&offered(&state), width);
         let ink = |frame: &[u8]| {
             star.iter()
                 .filter(|(x, y)| pixel(frame, width, *x, *y) != TOOLBAR_BG)
@@ -72,9 +80,9 @@ fn the_star_saves_the_shown_page_and_takes_it_out_again() {
         assert!(ink(&filled) > ink(&outline) + 10);
 
         // The same point now removes it, and other pages stay unsaved.
-        let remove = chrome_action_at(&ui::view(&state), width, x, y).unwrap();
+        let remove = chrome_action_at(&offered(&state), width, x, y).unwrap();
         visit(&mut state, "https://two.example/", "Two");
-        assert!(add(chrome_action_at(&ui::view(&state), width, x, y)));
+        assert!(add(chrome_action_at(&offered(&state), width, x, y)));
         assert_eq!(
             ui::dispatch(&mut state, remove, 6),
             Ok(BrowserChromeOutcome::Changed)
@@ -84,9 +92,36 @@ fn the_star_saves_the_shown_page_and_takes_it_out_again() {
 }
 
 #[test]
+fn a_host_that_does_not_store_bookmarks_shows_no_star() {
+    let mut state = BrowserState::new();
+    visit(&mut state, "https://one.example/", "One");
+    let is_star = |action: Option<BrowserChromeAction>| {
+        matches!(
+            action,
+            Some(BrowserChromeAction::AddBookmark | BrowserChromeAction::RemoveBookmark(_))
+        )
+    };
+    let changed = |state: &BrowserState, width| {
+        let view = ui::view(state);
+        assert!(presses(&view, width, is_star).is_empty(), "{width}");
+        let (plain, star) = (toolbar(&view, width), toolbar(&offered(state), width));
+        // Its place belongs to the address again.
+        let place = presses(&offered(state), width, is_star);
+        assert!(!place.is_empty() && plain != star, "{width}");
+        let focus = |action| action == Some(BrowserChromeAction::FocusAddressBar);
+        assert!(presses(&view, width, focus).len() > presses(&offered(state), width, focus).len());
+    };
+    for width in [200, 320, 640] {
+        changed(&state, width);
+    }
+    ui::dispatch(&mut state, BrowserChromeAction::AddBookmark, 1).unwrap();
+    changed(&state, 320);
+}
+
+#[test]
 fn the_star_is_off_where_the_shown_address_cannot_be_saved() {
     let none = |state: &BrowserState| {
-        let view = ui::view(state);
+        let view = offered(state);
         assert_eq!(view.page_bookmark, PageBookmark::Unavailable);
         let is_star = |action: Option<BrowserChromeAction>| {
             matches!(
@@ -102,7 +137,7 @@ fn the_star_is_off_where_the_shown_address_cannot_be_saved() {
     // While another page loads, and after it failed, the address in the
     // toolbar is not the page a bookmark would store.
     visit(&mut state, "https://one.example/", "One");
-    assert_eq!(ui::view(&state).page_bookmark, PageBookmark::Absent);
+    assert_eq!(offered(&state).page_bookmark, PageBookmark::Absent);
     let tab = state.active_tab_id().unwrap();
     let request = state.navigate(tab, "https://two.example/").unwrap();
     none(&state);
@@ -115,7 +150,7 @@ fn the_star_is_off_where_the_shown_address_cannot_be_saved() {
     let mut state = BrowserState::new();
     for index in 100.. {
         visit(&mut state, &format!("https://{index}.example/"), "Page");
-        if ui::view(&state).page_bookmark == PageBookmark::Unavailable {
+        if offered(&state).page_bookmark == PageBookmark::Unavailable {
             break;
         }
         ui::dispatch(&mut state, BrowserChromeAction::AddBookmark, 1).unwrap();
@@ -124,7 +159,7 @@ fn the_star_is_off_where_the_shown_address_cannot_be_saved() {
     assert!(state.bookmarks().entries().len() > 100);
     visit(&mut state, "https://100.example/", "Page");
     assert!(matches!(
-        ui::view(&state).page_bookmark,
+        offered(&state).page_bookmark,
         PageBookmark::Saved(_)
     ));
     visit(&mut state, "https://new.example/", "New");
@@ -135,10 +170,10 @@ fn the_star_is_off_where_the_shown_address_cannot_be_saved() {
 fn the_buttons_never_share_a_point_and_narrow_toolbars_keep_the_address() {
     let mut state = BrowserState::new();
     visit(&mut state, "https://one.example/", "One");
-    for offered in [false, true] {
-        let mut view = ui::view(&state);
+    for list_offered in [false, true] {
+        let mut view = offered(&state);
         assert!(!view.offers_bookmark_list);
-        view.offers_bookmark_list = offered;
+        view.offers_bookmark_list = list_offered;
         for width in 60..=400 {
             let mut opens = 0;
             for (x, y) in (0..48).flat_map(|y| (0..width).map(move |x| (x, y))) {
@@ -147,7 +182,7 @@ fn the_buttons_never_share_a_point_and_narrow_toolbars_keep_the_address() {
                     assert_eq!(chrome_action_at(&view, width, x, y), None);
                 }
             }
-            assert_eq!(opens > 0, offered && width >= 200, "{width}");
+            assert_eq!(opens > 0, list_offered && width >= 200, "{width}");
             let focus = |action| action == Some(BrowserChromeAction::FocusAddressBar);
             let field = presses(&view, width, focus);
             if width >= 86 {

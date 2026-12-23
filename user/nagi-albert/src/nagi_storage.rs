@@ -211,8 +211,12 @@ mod tests {
 
     use crate::bookmarks::{Bookmark, BookmarkId, BookmarkStore, MAX_BOOKMARK_BYTES};
     use crate::browser_state::BrowserState;
-    use crate::session::{encode_bookmarks, encode_history, encode_session, restore, save};
+    use crate::session::{
+        dispatch_and_save_bookmarks, encode_bookmarks, encode_history, encode_session, restore,
+        save, SavedActionError,
+    };
     use crate::tabs::TabId;
+    use crate::ui::{self, BrowserChromeAction, PageBookmark};
 
     fn visit(browser: &mut BrowserState, tab: TabId, url: &str, title: &str, now: u64) {
         let request = browser.navigate(tab, url).unwrap();
@@ -233,6 +237,129 @@ mod tests {
             visit(&mut browser, second, &url, "ページ", 10 + index);
         }
         browser
+    }
+
+    /// Presses the star as a host that stores bookmarks does.
+    fn press_star(
+        browser: &mut BrowserState,
+        storage: &mut impl BrowserStorage,
+    ) -> Result<(), SavedActionError> {
+        let action = match ui::view(browser).page_bookmark {
+            PageBookmark::Absent => BrowserChromeAction::AddBookmark,
+            PageBookmark::Saved(id) => BrowserChromeAction::RemoveBookmark(id),
+            PageBookmark::Unavailable => panic!("no star"),
+        };
+        dispatch_and_save_bookmarks(browser, storage, action, 50).map(drop)
+    }
+
+    fn bookmarks_after_restart() -> Vec<Bookmark> {
+        restart();
+        let restored = restore(&mut GuestBrowserStorage);
+        assert!(restored.warnings.is_empty(), "{:?}", restored.warnings);
+        restored.browser.bookmarks().entries().to_vec()
+    }
+
+    #[test]
+    fn the_star_is_stored_without_another_action_before_exit() {
+        test_service::clear();
+        let mut browser = BrowserState::new();
+        let tab = browser.active_tab_id().unwrap();
+        visit(&mut browser, tab, "https://one.example/", "One", 1);
+        press_star(&mut browser, &mut GuestBrowserStorage).unwrap();
+        assert_eq!(browser.bookmarks().entries().len(), 1);
+        assert_eq!(bookmarks_after_restart(), browser.bookmarks().entries());
+
+        press_star(&mut browser, &mut GuestBrowserStorage).unwrap();
+        assert!(browser.bookmarks().entries().is_empty());
+        assert!(bookmarks_after_restart().is_empty());
+    }
+
+    #[test]
+    fn a_page_the_shared_storage_has_no_room_for_is_not_added() {
+        test_service::clear();
+        let mut browser = BrowserState::new();
+        let shown = browser.active_tab_id().unwrap();
+        let long = format!("https://long.example/{}", "x".repeat(1_500));
+        visit(&mut browser, shown, &long, "Long", 1);
+        // Tabs fill the storage while the bookmarks stay far below their limit.
+        let mut refused = false;
+        for index in 0..40 {
+            let tab = browser.new_tab().unwrap();
+            let url = format!("https://{index}.example/{}", "y".repeat(700));
+            visit(&mut browser, tab, &url, "Tab", 2 + index);
+            browser.select_tab(shown).unwrap();
+            save(&browser, &mut GuestBrowserStorage).expect("the tabs alone fit");
+            let stored = test_service::snapshot();
+            assert_eq!(ui::view(&browser).page_bookmark, PageBookmark::Absent);
+            let before = browser.clone();
+            match press_star(&mut browser, &mut GuestBrowserStorage) {
+                Ok(()) => press_star(&mut browser, &mut GuestBrowserStorage).unwrap(),
+                Err(error) => {
+                    assert_eq!(error, SavedActionError::NotSaved(StorageError::Capacity));
+                    assert_eq!(browser, before);
+                    assert_eq!(test_service::snapshot(), stored);
+                    refused = true;
+                    break;
+                }
+            }
+        }
+        assert!(refused);
+        assert!(bookmarks_after_restart().is_empty());
+        // Closing tabs makes room for it.
+        for tab in browser
+            .tabs()
+            .iter()
+            .map(|tab| tab.id())
+            .collect::<Vec<_>>()
+        {
+            if tab != shown {
+                browser.close_tab(tab).unwrap();
+            }
+        }
+        press_star(&mut browser, &mut GuestBrowserStorage).unwrap();
+        assert_eq!(bookmarks_after_restart()[0].url, long);
+    }
+
+    /// The guest storage while its writes fail.
+    struct FailingWrites;
+
+    impl BrowserStorage for FailingWrites {
+        fn read_record(&mut self, record: StorageRecord) -> Result<Option<Vec<u8>>, StorageError> {
+            GuestBrowserStorage.read_record(record)
+        }
+
+        fn write_batch(&mut self, _writes: &[StorageWrite]) -> Result<(), StorageError> {
+            Err(StorageError::Io)
+        }
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_bookmarks_as_they_are_stored() {
+        test_service::clear();
+        let mut browser = BrowserState::new();
+        let tab = browser.active_tab_id().unwrap();
+        visit(&mut browser, tab, "https://one.example/", "One", 1);
+        press_star(&mut browser, &mut GuestBrowserStorage).unwrap();
+        let failed = Err(SavedActionError::NotSaved(StorageError::Io));
+
+        // Neither a removal nor an addition shows a state that is not stored.
+        let saved = browser.clone();
+        assert_eq!(press_star(&mut browser, &mut FailingWrites), failed);
+        assert_eq!(browser, saved);
+        visit(&mut browser, tab, "https://two.example/", "Two", 2);
+        let shown = browser.clone();
+        assert_eq!(press_star(&mut browser, &mut FailingWrites), failed);
+        assert_eq!(browser, shown);
+        assert_eq!(bookmarks_after_restart(), browser.bookmarks().entries());
+
+        // An action the browser refuses is not written, and others need no write.
+        let unknown = BrowserChromeAction::RemoveBookmark(BookmarkId(99));
+        assert!(matches!(
+            dispatch_and_save_bookmarks(&mut browser, &mut FailingWrites, unknown, 3),
+            Err(SavedActionError::Refused(_))
+        ));
+        let other = BrowserChromeAction::NewTab;
+        assert!(dispatch_and_save_bookmarks(&mut browser, &mut FailingWrites, other, 4).is_ok());
     }
 
     #[test]

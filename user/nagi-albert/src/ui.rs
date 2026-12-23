@@ -41,6 +41,10 @@ pub struct BrowserChromeView {
     pub page_title: String,
     pub page_status: String,
     pub page_bookmark: PageBookmark,
+    /// Set by a host that stores bookmark changes with
+    /// [`crate::session::dispatch_and_save_bookmarks`]. Off in [`view`], so a
+    /// host that would lose them at exit never shows the star.
+    pub offers_bookmarks: bool,
     /// Set by a host that opens the list of saved pages. Off in [`view`], so a
     /// host without the list never shows a button that does nothing.
     pub offers_bookmark_list: bool,
@@ -165,6 +169,7 @@ pub fn view(state: &BrowserState) -> BrowserChromeView {
             .unwrap_or_default(),
         page_status: page_status.to_owned(),
         page_bookmark: page_bookmark(state),
+        offers_bookmarks: false,
         offers_bookmark_list: false,
     }
 }

@@ -250,8 +250,14 @@ fn editing_marks_never_leave_the_field() {
         &mut state,
         &format!("https://one.example/{}", "日".repeat(90)),
     );
-    for width in 60..=200 {
-        let idle = render(&ui::view(&state), width);
+    // A host that offers bookmarks leaves the address less room.
+    let toolbars = (60..=200).flat_map(|width| [(width, false), (width, true)]);
+    for (width, offers_bookmarks) in toolbars {
+        let offer = |mut view: BrowserChromeView| {
+            view.offers_bookmarks = offers_bookmarks;
+            view
+        };
+        let idle = render(&offer(ui::view(&state)), width);
         act(&mut state, BrowserChromeAction::FocusAddressBar);
         let selected = ui::view(&state);
         type_text(&mut state, "日本語https://nagi.example/path/to/page");
@@ -260,7 +266,7 @@ fn editing_marks_never_leave_the_field() {
         // selection must neither panic nor split a character.
         let mut replaced = typed.clone();
         replaced.address_text = "日本".to_owned();
-        for view in [selected, typed, replaced] {
+        for view in [selected, typed, replaced].map(offer) {
             let frame = render(&view, width);
             let field = address_rect(&view, width);
             for y in 20..CHROME_HEIGHT {

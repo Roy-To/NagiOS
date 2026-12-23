@@ -779,7 +779,8 @@ const MIN_BOOKMARK_TOOLBAR_WIDTH: u32 = 200;
 /// Left edge of the button that saves the page or takes it out again.
 pub(crate) fn bookmark_button_x(view: &BrowserChromeView, width: u32) -> Option<u32> {
     let buttons = 1 + u32::from(view.offers_bookmark_list);
-    (width >= MIN_BOOKMARK_TOOLBAR_WIDTH).then(|| width - 2 - buttons * TOOLBAR_BUTTON_WIDTH)
+    (view.offers_bookmarks && width >= MIN_BOOKMARK_TOOLBAR_WIDTH)
+        .then(|| width - 2 - buttons * TOOLBAR_BUTTON_WIDTH)
 }
 
 /// Left edge of the button that opens the list of saved pages.
