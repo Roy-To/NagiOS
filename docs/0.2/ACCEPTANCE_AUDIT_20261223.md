@@ -19,7 +19,7 @@
 | ない | 実装も試験も見つからない。 |
 | 推測 | 判定に自信がない。読んだ範囲での見立てで、確認が要る。 |
 
-「試験ファイルがある」と「試験を実行して通った」は分けて書きます。実行の記録は 2 章の表にだけあります。表にない試験は、今回は実行していません。表の各行の「根拠」は試験ファイルの場所を示すもので、実行して通ったことを意味しません。
+「試験ファイルがある」と「試験を実行して通った」は分けて書きます。実行の記録は 2 章の表と 5 章にだけあります。表にない試験は、今回は実行していません。表の各行の「根拠」は試験ファイルの場所を示すもので、実行して通ったことを意味しません。
 
 ### 前提として押さえておくこと
 
@@ -86,8 +86,8 @@ cargo test --manifest-path <クレート>/Cargo.toml
 
 | 判定 | 項目数 |
 | --- | --- |
-| ある | 52 |
-| 一部 | 122 |
+| ある | 51 |
+| 一部 | 123 |
 | ない | 29 |
 | 合計 | 203 |
 
@@ -95,7 +95,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 
 大きく足りないところ:
 
-1. **Linux 実機での受入が、ほぼどの項目にもない。** Host の試験は厚いものの、「target で」「再起動後も」と求める項目の多くは一部どまりです。target の証拠があるのは、v0.1.1 の起動〜アプリ一巡の記録と、Task24 の開発用経路だけです。
+1. **Linux 実機での受入が、ほぼどの項目にもない。** Host の試験は厚いものの、「target で」「再起動後も」と求める項目の多くは一部どまりです。target の証拠があるのは、v0.1.1 の起動〜アプリ一巡の記録、Task24 の開発用経路、5章の main の起動試験（QEMU、PID 1 は開発用の設定付き）だけです。
 2. **M27.05 Terminal はほとんど実装がない。** 0.2 の必須に入ったばかりで、`main` にあるのは解析・コマンド表・スクロールバックだけです。専用領域のファイル操作、画面と入力、PID1 からの起動と隔離はまだです。
 3. **M16.04 ローカル Granite の実応答がない。** Linux のリリースイメージで動いた証拠がありません。
 4. **M12 のマニフェストが1つにまとまっていない。** パッケージの検証は `user/nagi-package`、`tools/nagi-installer`（SDK 経由）、`crates/nagi-slot-manifest` などに分かれ、0.1 形式からの移行もありません。
@@ -176,7 +176,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | M06.01 | ある | `crates/nagi-i18n` の `resolves_first_class_english_and_japanese_messages` | なし |
 | M06.02 | ある | `english_fallback_is_used_when_a_selected_entry_is_missing`、`missing_key_is_diagnosed_and_never_exposes_the_raw_key` | なし |
 | M06.03 | ある | `rejects_invalid_locale_schema_keys_and_placeholders` ほか | なし |
-| M06.04 | ある | 起動試験 `tools/linux-boot/run_main_audit_checks.py` を英語と日本語で実行し、`accounts/system-locale.v1` に選んだ言語が保存され、2つのデスクトップの画面が違うことを確かめた（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)、c0db4df）。ほかに `apps/nagi-settings` の日本語描画の試験 | なし（QEMU の起動イメージ。PID 1 は開発用の設定付き、5章） |
+| M06.04 | ある | 起動試験 `tools/linux-boot/run_main_audit_checks.py` を英語と日本語で実行し、`accounts/system-locale.v1` に選んだ言語が保存され、2つのデスクトップの画面が違うことを確かめた（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)、c0db4df）。比べた画面はデスクトップだけで、各アプリの画面は比べていない。ほかに `apps/nagi-settings` の日本語描画の試験 | なし（QEMU の起動イメージ。PID 1 は開発用の設定付き、5章）。Settings で変えた言語がほかのアプリに伝わることは、まだ確かめていない |
 | M06.05 | 一部（推測） | `missing_message_diagnostic_preserves_id_across_display_locales`、`sdk/rust/src/app_contract/identity.rs` の `identifier_validation_is_locale_and_path_independent` | 内部 ID が言語に依らないことを横断で確かめる試験 |
 
 ### M07 UI デザインシステム
@@ -184,7 +184,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
 | M07.01 | 一部 | `user/nagi-ui`（84 試験） | 実際のシェルとアプリで部品の見た目と動きが揃うことの参照試験 |
-| M07.02 | ある | 起動試験 `tools/linux-boot/run_main_audit_checks.py` は Tab と Enter だけでデスクトップのフォーカスを動かし、各アプリを開く。フォーカスが動いた画面を待ってから次へ進む（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)）。Host では `focus_cannot_be_assigned_to_disabled_targets` ほか | なし（QEMU の起動イメージ。PID 1 は開発用の設定付き、5章） |
+| M07.02 | ある | 起動試験 `tools/linux-boot/run_main_audit_checks.py` は Tab と Enter だけでデスクトップのフォーカスを動かし、各アプリを開く。Tab で次のアプリへ移れたことは、各アプリの入力が Data に保存されたことで確かめた。フォーカスの表示は比べていない（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)）。フォーカスの状態は Host の `focus_cannot_be_assigned_to_disabled_targets` ほか | なし（QEMU の起動イメージ。PID 1 は開発用の設定付き、5章） |
 | M07.03 | 一部 | `english_and_japanese_layout_use_resolved_text_and_bounded_sizes` | 実アプリで個別の調整なしに両言語が収まることを確かめる |
 | M07.04 | 一部 | `accessibility_metadata_keeps_role_name_state_and_keyboard_contract` | 代表アプリの実際の部品にメタデータがあることを確かめる |
 | M07.05 | 一部 | `nagi-ui` を使うのは Home/Search、Notes、Calendar、nagi-init など | 一人称アプリが独自の部品を持っていないことの点検 |
@@ -438,7 +438,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | M28.07 | ない | 同上 | 1サービスのクラッシュで他が壊れないことの注入試験 |
 | M28.08 | 一部 | 起動試験 `tools/linux-boot/run_main_audit_checks.py`：同じ Data で3回起動し、保存した文字が残ることを Data から読み戻して確かめた（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)） | サービス単体の再起動をまたいだ確認 |
 | M28.09 | 一部（推測） | 部品単位では `tests/writer-core/acceptance.rs` の `h01_create_insert_move_delete_and_read_without_ai`、`tests/m24-embedding/contract.rs` の `missing_model_is_reported_as_unavailable`。中核アプリをモデルなしで通した記録はない | AI なしでの通し試験（target） |
-| M28.10 | ある | 起動試験 `tools/linux-boot/run_main_audit_checks.py` は Notes・Calendar・Files・Settings をキーボードだけで操作する。Notes・Calendar・Files は入力した文字が Data に保存されたことまで確かめ、Settings は開いて項目を選ぶところまで（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)）。Host では Settings のキーボード試験、`user/nagi-ui` | なし（起動イメージにあるアプリの範囲。PID 1 は開発用の設定付き、5章） |
+| M28.10 | 一部 | 起動試験 `tools/linux-boot/run_main_audit_checks.py` は Notes・Calendar・Files をキーボードだけで操作し、入力が Data に保存されたことまで確かめた（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)）。Settings は画面を撮るだけで、合否には入っていない。Host では Settings のキーボード試験、`user/nagi-ui` | Home・Search・Terminal など起動イメージにない中核アプリと、Settings の操作結果を target で確かめる |
 | M28.11 | ある | 起動試験 `tools/linux-boot/run_main_audit_checks.py` が英語と日本語の両方で通った（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)、c0db4df） | なし（簡易試験の範囲。基準負荷での統合試験は M28 のほかの項目。PID 1 は開発用の設定付き、5章） |
 | M28.12 | 一部 | 起動試験 `tools/linux-boot/run_main_audit_checks.py` の `result.json` に、ソースのコミットと起動イメージの各ファイルのハッシュを記録（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)） | 基準負荷での統合結果を固定のビルド指紋に結びつける |
 
@@ -469,7 +469,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 
 ## 5. 起動試験で確かめた項目（2026-12-23 追記）
 
-[#1121](https://github.com/Roy-To/NagiOS/pull/1121) で足した手動のワークフロー `.github/workflows/qemu-main-audit-checks.yml` を、`main` の `c0db4df11f23b256c97dd240db01ba95e32d5fec` で動かしました（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)、英語・日本語とも合格）。これをもとに M06.04・M07.02・M24.01・M28.10・M28.11 を「ある」にし、M22.03・M23.01・M24.03・M28.08・M28.12 は「一部」のまま根拠を足しました。
+[#1121](https://github.com/Roy-To/NagiOS/pull/1121) で足した手動のワークフロー `.github/workflows/qemu-main-audit-checks.yml` を、`main` の `c0db4df11f23b256c97dd240db01ba95e32d5fec` で動かしました（[run 51360148914](https://github.com/Roy-To/NagiOS/actions/runs/51360148914)、英語・日本語とも合格）。これをもとに M06.04・M07.02・M24.01・M28.11 を「ある」にし、M22.03・M23.01・M24.03・M28.08・M28.10・M28.12 は「一部」のまま根拠を足しました。
 
 - 試験は `tools/linux-boot/run_main_audit_checks.py` です。同じ Data で3回起動し、2回目の起動の後にメモの本文を書き換えます。合格には画面の一致に加えて、最後に Data（ext4）を読み、メモの題名・最新の版の書き換えた本文・予定の名前・フォルダの名前・選んだ言語が保存されていることが要ります。
 - 起動イメージは `tools/linux-boot/build_main_image.py` が試験用の使い捨ての鍵で作り、カーネルは公開済みの v0.1.1 のものです。**PID 1 は開発用の設定（`linux_dev_ws10`・`linux_dev_notes_performance`・`linux_dev_system_mount`）を付けて作られます。** 製品版と同じ PID 1 での確認ではありません。
