@@ -978,7 +978,10 @@ mod tests {
         let mut screen = mixed(Locale::EnUs);
         // In the field the arrows belong to the text, not to the categories.
         for key in [LEFT, RIGHT, HOME, END] {
-            assert_eq!(screen.handle_key(key), SearchKeyAction::Ignored);
+            assert_eq!(screen.handle_key(key), SearchKeyAction::Redraw);
+            assert!(!screen.frame().categories_focused);
+            assert_eq!(screen.category, None);
+            assert_eq!(row_ids(&screen), [1, 2, 3]);
         }
         assert!(screen.frame().keys.contains(&"Tab categories".to_owned()));
         assert_eq!(screen.handle_key(TAB), SearchKeyAction::Redraw);
