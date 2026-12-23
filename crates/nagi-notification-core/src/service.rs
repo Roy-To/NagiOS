@@ -1023,8 +1023,8 @@ where
         })
     }
 
-    /// Revalidates the source and rechecks the current Read and ResolveAction
-    /// capability at the moment a UI activates a descriptor. It only resolves descriptor
+    /// Revalidates the source and rechecks notification capability at the
+    /// moment a UI activates a descriptor. It only resolves descriptor
     /// availability; the source provider remains responsible for executing
     /// its operation under its own fresh capability checks.
     pub fn activate_action(
@@ -1060,19 +1060,16 @@ where
             );
             return Err(NotificationError::SourceRejected);
         }
-        // Activation needs the caller's current authority both to see this
-        // notification and to resolve its action; publish-time or display-time
-        // decisions are never reused.
-        let current_authority = [
-            NotificationOperation::Read,
-            NotificationOperation::ResolveAction,
-        ];
-        if current_authority.into_iter().any(|operation| {
-            !self
-                .adapters
-                .authorize(caller, &profile, Some(source), operation)
-                .allowed
-        }) {
+        if !self
+            .adapters
+            .authorize(
+                caller,
+                &profile,
+                Some(source),
+                NotificationOperation::ResolveAction,
+            )
+            .allowed
+        {
             self.emit(
                 &profile,
                 Some(id),

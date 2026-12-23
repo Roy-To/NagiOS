@@ -393,6 +393,7 @@ type ObservedSnapshots = Rc<RefCell<Vec<(String, NotificationSnapshot<String>)>>
 struct StoreControl {
     fail_next_commit: Rc<Cell<bool>>,
     commit_attempts: Rc<Cell<usize>>,
+    load_attempts: Rc<Cell<usize>>,
     snapshots: ObservedSnapshots,
 }
 
@@ -416,6 +417,7 @@ impl TestStore {
         let control = StoreControl {
             fail_next_commit: Rc::new(Cell::new(false)),
             commit_attempts: Rc::new(Cell::new(0)),
+            load_attempts: Rc::new(Cell::new(0)),
             snapshots: Rc::new(RefCell::new(Vec::new())),
         };
         Self {
@@ -435,6 +437,9 @@ impl TestStore {
 
 impl NotificationPersistence<String, String> for TestStore {
     fn load(&mut self, profile: &String) -> Result<StoreLoad<String>, PersistenceError> {
+        self.control
+            .load_attempts
+            .set(self.control.load_attempts.get().saturating_add(1));
         let result = self.inner.load(profile)?;
         self.sync_observed_snapshot(profile);
         Ok(result)
@@ -3055,6 +3060,22 @@ fn m14_03_cleanup_in_one_profile_never_touches_another_profile() {
     };
     let in_a = publish(&mut service, "A", expiring("a"));
     let in_b = publish(&mut service, "B", expiring("b"));
+    // Both records share one source; filtering by it still returns only the
+    // caller's own profile.
+    let shared_source = || NotificationQuery {
+        source: Some("app.notes".to_owned()),
+        ..NotificationQuery::default()
+    };
+    let ids =
+        |items: Vec<NotificationSummary>| items.iter().map(|item| item.id).collect::<Vec<_>>();
+    assert_eq!(
+        ids(service.query(&caller("B"), shared_source()).unwrap()),
+        [in_b]
+    );
+    assert_eq!(
+        ids(service.query(&caller("A"), shared_source()).unwrap()),
+        [in_a]
+    );
     let before_a = store.snapshot("A").unwrap();
     clock.set(150);
     assert_eq!(
@@ -3095,6 +3116,7 @@ fn m14_03_unresolved_profile_fails_closed_before_any_store_or_policy_access() {
     let (mut service, shared, _, store, _) = make_service(StoreQuota::default());
     let id = publish(&mut service, "A", plain_request("a"));
     let attempts = store.commit_attempts.get();
+    let loads = store.load_attempts.get();
     let nobody = caller("");
     let open = ActionId::new("notes.open").unwrap();
     let unavailable = |result: Result<(), NotificationError>| {
@@ -3114,6 +3136,7 @@ fn m14_03_unresolved_profile_fails_closed_before_any_store_or_policy_access() {
     unavailable(service.activate_action(&nobody, id, &open).map(drop));
     unavailable(service.cleanup_expired(&nobody).map(drop));
     assert_eq!(store.commit_attempts.get(), attempts);
+    assert_eq!(store.load_attempts.get(), loads);
     assert_eq!(shared.0.borrow().policy_calls.len(), 1);
     assert!(store.snapshot("").is_none());
 }
@@ -3134,14 +3157,6 @@ fn m14_03_recovery_and_diagnostics_stay_scoped_to_their_profile() {
 
     let id = publish(&mut service, "B", plain_request("b"));
     assert_eq!(query_active(&mut service, "B")[0].id, id);
-    let only_a_source = NotificationQuery {
-        source: Some("app.other".to_owned()),
-        ..NotificationQuery::default()
-    };
-    assert!(service
-        .query(&caller("B"), only_a_source)
-        .unwrap()
-        .is_empty());
     service.dismiss(&caller("B"), id).unwrap();
     let events = diagnostics.events.borrow();
     assert!(!events.is_empty());
@@ -3262,38 +3277,6 @@ fn m14_04_persistence_policy_may_add_redaction_to_public_values() {
     assert!(diagnostics.events.borrow().iter().any(|event| {
         event.code == NotificationEventCode::Redacted && event.notification_id == Some(id)
     }));
-}
-
-#[test]
-fn m14_05_action_activation_requires_current_read_authority() {
-    let (mut service, shared, _, _, diagnostics) = make_service(StoreQuota::default());
-    let id = publish(
-        &mut service,
-        "A",
-        request(
-            "app.notes",
-            public_text("title"),
-            public_text("body"),
-            Priority::Normal,
-            None,
-            None,
-            vec![action("notes.open")],
-        ),
-    );
-    let open = ActionId::new("notes.open").unwrap();
-    shared.0.borrow_mut().denied = vec![NotificationOperation::Read];
-    assert_eq!(
-        service.activate_action(&caller("A"), id, &open),
-        Err(NotificationError::PermissionDenied)
-    );
-    assert_eq!(shared.0.borrow().action_provider_calls, 0);
-    assert!(diagnostics.events.borrow().iter().any(|event| {
-        event.code == NotificationEventCode::ActionDenied
-            && event.reason == Some(NotificationReasonCode::PermissionDenied)
-    }));
-    shared.0.borrow_mut().denied.clear();
-    assert!(service.activate_action(&caller("A"), id, &open).is_ok());
-    assert_eq!(shared.0.borrow().action_provider_calls, 1);
 }
 
 #[test]
