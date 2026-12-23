@@ -1,3 +1,37 @@
+## Files unused trash listing — 2026-12-23
+
+Status: **PARTIAL for 0.2-M07; owner-scoped Files regression added.** The
+product Files trash view now treats a user profile with no internal Files
+storage as an empty trash instead of passing a missing-directory error to the
+permission response. Listing does not create `.nagi-files`, `trash`, or an
+index. Existing internal storage and trash directories are still verified,
+and a non-directory at either location is still rejected with
+`SandboxEscape`.
+
+The product path is `surface_owner_view::refresh_trash` -> owner-channel
+`Request::List { trash: true }` -> `FilesService::list_trash` ->
+`OwnerScopedSandboxProvider::list_trash`. The change is in that final
+provider path; no UI strings, permissions, public types, or saved formats
+changed.
+
+Three Linux/root provider regressions were added for a fresh profile, an
+internal directory without a trash directory, and non-directory internal or
+trash entries. The storage-state decision is a root-independent
+`trash_storage_requirement` function with a regular unit test for all four
+internal/trash combinations. That test runs under the Linux `ubuntu-host`
+ordinary `cargo test` job without a privileged fixture. The three provider
+regressions remain ignored because they need a Linux root fixture, and the
+current CI workflow does not select them; adding those root runs requires a
+separate workflow decision.
+
+The four tests compile into the Linux x86-64 musl test binary. The pinned
+macOS arm64 Host Files suite passed 140 tests and all seven preview acceptance
+tests; changed-file rustfmt and `git diff --check` passed. Clippy passed after
+allowing only pre-existing warnings in four unchanged tests/sources. The new
+Linux tests were not executed on this macOS arm64 Host; the ignored root
+regressions remain unexecuted, and product Linux execution and QEMU were not
+run.
+
 ## Files copy and duplicate — 2026-12-23
 
 Status: **PARTIAL for 0.2-M23; copy and sibling duplicate now reach the product surface.**

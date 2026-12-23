@@ -30,6 +30,11 @@ pub enum WorkspaceError {
     /// A path component is a link; links are never followed.
     Link,
     PathTooLong,
+    /// Not a regular file or folder, such as a named pipe; refused before
+    /// anything is opened or written.
+    NotAFile,
+    /// Both paths name the same file, by name or through a hard link.
+    SameFile,
     /// Any other failure. The host error text is not kept, so it cannot leak
     /// a host path.
     Failed,
@@ -76,9 +81,14 @@ pub trait Workspace {
     fn create_dir(&self, path: &str) -> Result<()>;
     /// Creates an empty file; an existing file is left unchanged.
     fn create_file(&self, path: &str) -> Result<()>;
+    /// Whether both paths name the same existing file, by name or through a
+    /// hard link. A missing path is never the same file.
+    fn same_file(&self, a: &str, b: &str) -> Result<bool>;
     /// Copies a regular file. An existing destination is replaced without
     /// asking; confirming that is the caller's job. Copying a file onto itself
-    /// is refused as [`WorkspaceError::AlreadyExists`].
+    /// is refused as [`WorkspaceError::SameFile`] and a source that is not a
+    /// regular file as [`WorkspaceError::NotAFile`], before the destination is
+    /// touched. [`WorkspaceError::Failed`] means the copy failed part way.
     fn copy_file(&self, from: &str, to: &str) -> Result<()>;
     /// Moves or renames. An existing destination file is replaced without
     /// asking; confirming that is the caller's job.
@@ -117,7 +127,7 @@ fn regular_file(host: &std::path::Path) -> Result<fs::Metadata> {
     match kind_of(&meta) {
         EntryKind::File => Ok(meta),
         EntryKind::Directory => Err(WorkspaceError::IsADirectory),
-        EntryKind::Other => Err(WorkspaceError::Failed),
+        EntryKind::Other => Err(WorkspaceError::NotAFile),
     }
 }
 
@@ -202,11 +212,22 @@ impl Workspace for DirWorkspace {
         }
     }
 
+    fn same_file(&self, a: &str, b: &str) -> Result<bool> {
+        if resolve("/", a)? == resolve("/", b)? {
+            return Ok(true);
+        }
+        let (a, b) = (self.host(a)?, self.host(b)?);
+        match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+            (Ok(a), Ok(b)) => Ok(a.dev() == b.dev() && a.ino() == b.ino()),
+            _ => Ok(false),
+        }
+    }
+
     fn copy_file(&self, from: &str, to: &str) -> Result<()> {
         // `fs::copy` empties the destination before reading the source, so a
         // copy onto the same file would lose it while reporting success.
         if resolve("/", from)? == resolve("/", to)? {
-            return Err(WorkspaceError::AlreadyExists);
+            return Err(WorkspaceError::SameFile);
         }
         let (from, to) = (self.host(from)?, self.host(to)?);
         let meta = regular_file(&from)?;
@@ -215,7 +236,7 @@ impl Workspace for DirWorkspace {
         }
         if let Ok(existing) = fs::symlink_metadata(&to) {
             if existing.dev() == meta.dev() && existing.ino() == meta.ino() {
-                return Err(WorkspaceError::AlreadyExists);
+                return Err(WorkspaceError::SameFile);
             }
         }
         fs::copy(from, to).map(|_| ()).map_err(map)
