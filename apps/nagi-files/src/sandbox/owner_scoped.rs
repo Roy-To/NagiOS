@@ -218,6 +218,23 @@ struct OwnerScopedState {
     tags: BTreeMap<ResourceId, Vec<String>>,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum TrashStorageRequirement {
+    None,
+    InternalDirectory,
+    TrashDirectory,
+    Inconsistent,
+}
+
+fn trash_storage_requirement(internal_exists: bool, trash_exists: bool) -> TrashStorageRequirement {
+    match (internal_exists, trash_exists) {
+        (false, false) => TrashStorageRequirement::None,
+        (true, false) => TrashStorageRequirement::InternalDirectory,
+        (true, true) => TrashStorageRequirement::TrashDirectory,
+        (false, true) => TrashStorageRequirement::Inconsistent,
+    }
+}
+
 impl<'root, 'report> OwnerScopedView<'root, 'report> {
     fn new(root: FilesRootView<'root>, recovery_reported: &'report Cell<bool>) -> Self {
         Self {
@@ -438,11 +455,13 @@ impl<'root, 'report> OwnerScopedView<'root, 'report> {
     }
 
     fn verify_trash_storage(&self, state: &OwnerScopedState) -> Result<(), FilesError> {
-        match (state.internal_exists, state.trash_exists) {
-            (false, false) => Ok(()),
-            (true, false) => self.verify_internal_directory(),
-            (true, true) => self.verify_trash_directory(),
-            (false, true) => Err(FilesError::new(FilesErrorKind::SandboxEscape)),
+        match trash_storage_requirement(state.internal_exists, state.trash_exists) {
+            TrashStorageRequirement::None => Ok(()),
+            TrashStorageRequirement::InternalDirectory => self.verify_internal_directory(),
+            TrashStorageRequirement::TrashDirectory => self.verify_trash_directory(),
+            TrashStorageRequirement::Inconsistent => {
+                Err(FilesError::new(FilesErrorKind::SandboxEscape))
+            }
         }
     }
 
@@ -1313,6 +1332,26 @@ mod tests {
         .expect("set Files fixture UID/GID");
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
             .expect("set private Files fixture mode");
+    }
+
+    #[test]
+    fn owner_scoped_trash_storage_requirement_covers_each_storage_state() {
+        assert_eq!(
+            trash_storage_requirement(false, false),
+            TrashStorageRequirement::None
+        );
+        assert_eq!(
+            trash_storage_requirement(true, false),
+            TrashStorageRequirement::InternalDirectory
+        );
+        assert_eq!(
+            trash_storage_requirement(true, true),
+            TrashStorageRequirement::TrashDirectory
+        );
+        assert_eq!(
+            trash_storage_requirement(false, true),
+            TrashStorageRequirement::Inconsistent
+        );
     }
 
     fn with_owner_scoped_root<R>(

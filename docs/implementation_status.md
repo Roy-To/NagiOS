@@ -16,12 +16,21 @@ changed.
 
 Three Linux/root provider regressions were added for a fresh profile, an
 internal directory without a trash directory, and non-directory internal or
-trash entries. They compile into the Linux x86-64 musl test binary. They were
-not executed on this macOS arm64 Host because the C1 Linux fixture requires a
-Linux root runner; product Linux execution and QEMU were not run. The pinned
-macOS arm64 Host Files suite passed 140 tests, changed-file rustfmt and
-`git diff --check` passed, Linux musl test type-check passed, and Clippy passed
-after allowing only pre-existing warnings in four unchanged tests/sources.
+trash entries. The storage-state decision is a root-independent
+`trash_storage_requirement` function with a regular unit test for all four
+internal/trash combinations. That test runs under the Linux `ubuntu-host`
+ordinary `cargo test` job without a privileged fixture. The three provider
+regressions remain ignored because they need a Linux root fixture, and the
+current CI workflow does not select them; adding those root runs requires a
+separate workflow decision.
+
+The four tests compile into the Linux x86-64 musl test binary. The pinned
+macOS arm64 Host Files suite passed 140 tests and all seven preview acceptance
+tests; changed-file rustfmt and `git diff --check` passed. Clippy passed after
+allowing only pre-existing warnings in four unchanged tests/sources. The new
+Linux tests were not executed on this macOS arm64 Host; the ignored root
+regressions remain unexecuted, and product Linux execution and QEMU were not
+run.
 
 ## Diagnostics report output paths — 2026-12-23
 
