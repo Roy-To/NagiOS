@@ -17,6 +17,22 @@ does not permit control characters in file names, the successful-write fixture
 runs on Unix; the write-failure notice remains exercised on every host through
 a missing parent directory.
 
+## Package CLI output paths — 2026-12-23
+
+Status: **PARTIAL for 0.2-M12; public CLI output hardened.** `nagi-pkg` now
+escapes terminal controls and Unicode line/paragraph separators before it
+prints an input or output path in successful manifest-validation and package
+build messages. Ordinary Unicode and path separators remain readable. Manifest
+validation, package bytes, signatures, permissions, and public contracts are
+unchanged.
+
+The control-character unit regression failed before the helper was added. The
+final Host run passed 23 unit tests with one existing ignored case, three
+manifest CLI tests, six manifest diagnostic tests, and two README-flow tests.
+Changed-file rustfmt and `git diff --check` passed, all-target warning-denied
+Clippy passed, and the Linux x86-64 musl all-target type-check passed. Product
+Linux execution and QEMU were not run.
+
 ## Files low-height overlay focus — 2026-12-23
 
 Status: **PARTIAL for 0.2-M07; Host rendering regression added.** The Files

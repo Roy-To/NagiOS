@@ -1,11 +1,30 @@
 # Architecture
 
-Nagi uses a capability-based hybrid kernel. The kernel owns execution, memory,
-IPC, and authority; files, networking, windows, audio, packages, and AI are
-user-space services.
+Nagi runs a Nagi-owned userland on the Linux kernel
+([DEC-042](../product-decisions/DEC-042-linux-kernel-transition.md),
+[DEC-043](../product-decisions/DEC-043-nagi-userland-independent-os.md)).
+The former own kernel is frozen and is no longer developed
+([DEC-123](../product-decisions/DEC-123-kernel-unification-and-linux-0.1.md)).
+An existing Linux distribution is not the product base.
 
-The authoritative architecture is defined in
-`docs/Nagi_OS_0.1_Codex_Implementation_Spec.md`.
+PID 1 is `nagi-init`
+([`user/nagi-init`](../../user/nagi-init)). Linux provides processes,
+memory, scheduling, device drivers and filesystems. Nagi owns the boot
+trust checks, the Identity and Session services, permission and sandbox
+policy, the service transport, the desktop and the first-party apps, all in
+user space ([DEC-083](../product-decisions/DEC-083-nagi-identity-linux-credentials-binding.md),
+[DEC-084](../product-decisions/DEC-084-nagi-permission-linux-sandbox-enforcement.md),
+[DEC-085](../product-decisions/DEC-085-linux-transport-nagi-service-broker.md)).
+Files, windows, packages and AI are Nagi user-space services, not kernel
+features. AI stays unprivileged and goes through typed Public Actions and
+deterministic policy.
+
+The 0.1 baseline specification is
+`docs/Nagi_OS_0.1_Codex_Implementation_Spec.md`. It was written for the own
+kernel. Where it differs from the Linux direction, the decisions above
+apply. How the older specifications map onto Linux is summarized in the
+[kernel transition alignment](../product-decisions/KERNEL-TRANSITION-ALIGNMENT-2026-11-13.md)
+and the [0.2 Linux migration addendum](../Nagi_OS_0.2_Linux_Migration_Addendum.md).
 
 The post-M13 unified device/application model is summarized in
 `docs/architecture/unified-device-application-model.md` and decided by
@@ -28,17 +47,23 @@ and decided by
 [`ADR-0018`](../decisions/0018-decision-and-generative-model-architecture.md).
 Nagi
 routes by typed capability and role across deterministic, decision, and
-generative lanes; specialized Decision Providers remain optional, and the
-Nagi 0.1 Generative LLM runtime remains the local `llama.cpp` / GGUF path.
+generative lanes; specialized Decision Providers remain optional. The 0.1
+baseline names a local `llama.cpp` / GGUF path as the Generative LLM
+runtime, but the Linux 0.1 release includes no local AI
+([DEC-123](../product-decisions/DEC-123-kernel-unification-and-linux-0.1.md),
+[0.1 release notes](../releases/linux-0.1-preview.en.md)).
 
 The user-space Model Manager and local Store metadata contracts are documented
 in [`model-runtime-and-store-contract.md`](model-runtime-and-store-contract.md).
 
-How the loader decides what boots, how signed slot manifests are verified,
-and how a running system installs a signed update into the inactive slot are
-described in
+How the Linux release boots, which signed inputs PID 1 verifies before
+starting services, and where system updates stand are described in
 [`boot-trust-and-system-updates.md`](boot-trust-and-system-updates.md).
 
 The owner account, sign-in, and the OS-owned consent dialog that turns an
 application's signed grant requests into user decisions are described in
 [`accounts-and-consent.md`](accounts-and-consent.md).
+
+How PID 1 receives and launches the Identity system service is described
+in
+[`linux-identity-system-service-launch-contract.md`](linux-identity-system-service-launch-contract.md).

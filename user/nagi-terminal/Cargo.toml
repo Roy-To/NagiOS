@@ -1,0 +1,18 @@
+[workspace]
+members = ["."]
+resolver = "2"
+
+[package]
+name = "nagi-terminal"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+nagi-localization = { path = "../nagi-localization" }
+
+[lints.rust]
+unsafe_code = "forbid"
