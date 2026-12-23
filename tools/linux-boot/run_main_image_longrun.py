@@ -48,7 +48,6 @@ from run_main_image_flow import (
     DESKTOP_READY, DISPLAY_READY, FlowError, Guest, qcode, scrub_secret,
 )
 from run_main_image_scenarios import Scenario, sign_out
-from run_qemu_child import qmp_command
 
 # Notes: MAX_TITLE_INPUT_BYTES and MAX_BODY_INPUT_BYTES (bytes; the body
 # limit is per paragraph) in user/nagi-notes/src/product_surface.rs.
@@ -62,21 +61,18 @@ EVENT_TITLE_LIMIT = 64
 FILES_NAME_LIMIT = 255
 
 
-def fast_type(guest: Guest, text: str) -> None:
-    """Type long text faster than Guest.type, letting the guest catch up often.
+def type_long(guest: Guest, text: str) -> None:
+    """Type long text at Guest.type's pace, letting the guest catch up often.
 
-    Keys are sent about 14 a second, and after every 50 the guest is given
-    time to draw what it has (Guest.pause). Without those stops some keys of
-    a long note body were lost in QEMU's software CPU. The saved text is read
-    back from Data afterwards, so a lost key shows up as a failed check, not
-    as a silent pass.
+    After every 50 keys the guest is given time to draw what it has
+    (Guest.pause). Faster typing (some 14 keys a second) lost keys after
+    many saved notes in QEMU's software CPU. The saved text is read back
+    from Data afterwards, so a lost key shows up as a failed check, not as
+    a silent pass.
     """
-    for index, char in enumerate(text, 1):
-        keys = [{"type": "qcode", "data": part} for part in qcode(char).split("+")]
-        qmp_command(guest.socket, "send-key", 5, arguments={"keys": keys, "hold-time": 30})
-        time.sleep(0.07)
-        if index % 50 == 0:
-            guest.pause()
+    for start in range(0, len(text), 50):
+        guest.type(text[start:start + 50])
+        guest.pause()
 
 
 def calendar_title(snapshot: bytes, start: bytes) -> str | None:
@@ -222,12 +218,12 @@ class LongRun:
             guest.pause()
             guest.keys("n")
             guest.pause()
-            fast_type(guest, title)
+            type_long(guest, title)
             guest.keys("ret")
             guest.pause()
             guest.keys("tab")
             guest.pause()
-            fast_type(guest, body)
+            type_long(guest, body)
             guest.keys("ret")
             s.shot(guest, "notes-at-limit", "note title and body typed past their limits")
             guest.keys("esc")
@@ -238,7 +234,7 @@ class LongRun:
             guest.pause()
             guest.keys("n")
             guest.pause()
-            fast_type(guest, event)
+            type_long(guest, event)
             guest.keys("ret")
             s.shot(guest, "calendar-long-title", "long event title")
             guest.keys("esc")
@@ -251,7 +247,7 @@ class LongRun:
             guest.pause()
             guest.keys("n")
             guest.pause()
-            fast_type(guest, name)
+            type_long(guest, name)
             guest.keys("ret")
             s.shot(guest, "files-long-name", "Files name typed past 255 bytes")
             guest.keys("esc")
