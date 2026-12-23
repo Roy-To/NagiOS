@@ -120,6 +120,8 @@ impl Localizer {
             "product.selection_hint",
             "product.editing_hint",
             "product.save_rejected",
+            "product.save_unsupported",
+            "product.input_full",
             "product.save_hint",
             "product.editing_save_hint",
             "product.cancel_hint",
