@@ -340,6 +340,8 @@ pub(super) enum EditorError {
     EventChanged,
     /// Another writer deleted the event since the editor opened.
     EventDeleted,
+    /// Escape would discard changed input. Pressed again it does.
+    DiscardAsked,
 }
 
 impl From<EditorProblem> for EditorError {
@@ -363,6 +365,7 @@ impl EditorError {
             Self::NotSaved => "calendar.save_failed",
             Self::EventChanged => "calendar.event_changed",
             Self::EventDeleted => "calendar.event_deleted",
+            Self::DiscardAsked => "calendar.discard_confirm",
         })
     }
 

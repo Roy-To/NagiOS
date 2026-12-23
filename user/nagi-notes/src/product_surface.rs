@@ -182,6 +182,9 @@ struct NotesProductView {
     caret_column: Option<i32>,
     refusal: Option<Refusal>,
     write_outcome_unknown: bool,
+    /// Escape was pressed on changed text. Pressed again at once it discards the
+    /// text; any other key takes the question off the screen.
+    discard_asked: bool,
     delete: DeleteState,
     /// The list holds the deleted notes, which can be read and moved back.
     trash: bool,
@@ -252,6 +255,7 @@ impl NotesProductView {
             caret_column: None,
             refusal: None,
             write_outcome_unknown: false,
+            discard_asked: false,
             delete: DeleteState::Idle,
             trash: false,
             return_to: None,
@@ -320,6 +324,33 @@ impl NotesProductView {
     fn refuse(&mut self, refusal: Refusal) -> ProductInputOutcome {
         self.refusal = Some(refusal);
         ProductInputOutcome::SaveRejected
+    }
+
+    /// Whether leaving the field being edited would lose something typed. Of a
+    /// new title or paragraph, spaces alone are nothing to lose.
+    fn has_unsaved_text(&self) -> bool {
+        if let Some(title) = &self.title_draft {
+            return if self.new_note_draft {
+                !title.trim().is_empty()
+            } else {
+                self.selected_document
+                    .as_ref()
+                    .is_none_or(|note| note.title != *title)
+            };
+        }
+        let Some((block_id, text)) = &self.body_draft else {
+            return false;
+        };
+        if self.new_paragraph_below.is_some() {
+            return !text.trim().is_empty();
+        }
+        let saved = self
+            .selected_document
+            .as_ref()
+            .and_then(|note| note.blocks.iter().find(|block| block.id == *block_id));
+        !saved.is_some_and(
+            |block| matches!(&block.kind, BlockKind::Paragraph(saved) if saved == text),
+        )
     }
 
     /// Leaves the field being edited without keeping its draft.
@@ -432,6 +463,11 @@ impl NotesProductView {
             code => code,
         };
         let delete = std::mem::take(&mut self.delete);
+        let discard_asked = std::mem::take(&mut self.discard_asked);
+        if code == INPUT_KEY_ESCAPE && !discard_asked && self.has_unsaved_text() {
+            self.discard_asked = true;
+            return ProductInputOutcome::Refresh;
+        }
         let editing = self.title_draft.is_some() || self.body_draft.is_some();
         if code == INPUT_KEY_DELETE && !editing {
             return self.apply_delete(delete);
@@ -441,7 +477,7 @@ impl NotesProductView {
             return ProductInputOutcome::Refresh;
         }
         match self.apply_key(code) {
-            ProductInputOutcome::Unchanged if delete != DeleteState::Idle => {
+            ProductInputOutcome::Unchanged if delete != DeleteState::Idle || discard_asked => {
                 ProductInputOutcome::Refresh
             }
             outcome => outcome,
@@ -1365,6 +1401,7 @@ impl<'a> ScreenContent<'a> {
             caret,
             error: match view.delete {
                 _ if asking => wrap_text(text("product.delete_confirm"), text_width),
+                _ if view.discard_asked => wrap_text(text("product.discard_confirm"), text_width),
                 DeleteState::Rejected if view.trash => {
                     wrap_text(text("product.restore_rejected"), text_width)
                 }
@@ -2235,6 +2272,8 @@ mod caret_tests;
 #[cfg(test)]
 mod delete_tests;
 #[cfg(test)]
+mod discard_tests;
+#[cfg(test)]
 mod edit_rows_tests;
 #[cfg(test)]
 mod layout_tests;
@@ -2315,6 +2354,7 @@ fn surface_error(error: NotesSurfaceError) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use super::layout_tests::discard;
     use super::{
         glyph, lookup_glyph, rgba, NotesProductCanvas, NotesProductView, ProductInputOutcome,
         ProductStorageState, INPUT_KEY_BACKSPACE, LIGHT_THEME,
@@ -2640,10 +2680,7 @@ mod tests {
             ProductInputOutcome::Refresh
         );
         assert_eq!(view.title_draft.as_deref(), Some("Latest titlea"));
-        assert_eq!(
-            view.apply_input(key(INPUT_KEY_ESCAPE, true)),
-            ProductInputOutcome::Refresh
-        );
+        assert_eq!(discard(&mut view), ProductInputOutcome::Refresh);
         assert!(view.title_draft.is_none());
         assert_eq!(store.commits.load(Ordering::SeqCst), 0);
     }
@@ -2684,10 +2721,7 @@ mod tests {
             view.body_draft.as_ref().map(|(_, text)| text.as_str()),
             Some("existing body a")
         );
-        assert_eq!(
-            view.apply_input(key(INPUT_KEY_ESCAPE, true)),
-            ProductInputOutcome::Refresh
-        );
+        assert_eq!(discard(&mut view), ProductInputOutcome::Refresh);
         assert!(view.body_draft.is_none());
         assert_eq!(store.inner.load(initial.id).unwrap(), Some(initial.clone()));
         assert_eq!(store.commits.load(Ordering::SeqCst), 0);
@@ -2788,10 +2822,7 @@ mod tests {
             view.apply_input(key(30, true)),
             ProductInputOutcome::Refresh
         );
-        assert_eq!(
-            view.apply_input(key(INPUT_KEY_ESCAPE, true)),
-            ProductInputOutcome::Refresh
-        );
+        assert_eq!(discard(&mut view), ProductInputOutcome::Refresh);
         assert_eq!(view.storage_state, ProductStorageState::Empty);
         assert!(view.notes.is_empty());
         assert_eq!(store.commits.load(Ordering::SeqCst), 0);
@@ -3355,7 +3386,7 @@ mod tests {
             press(&mut view, INPUT_KEY_ENTER);
             assert_eq!(state(&view), [(true, true, false), idle]);
 
-            press(&mut view, INPUT_KEY_ESCAPE);
+            discard(&mut view);
             press(&mut view, INPUT_KEY_TAB);
             assert_eq!(state(&view), [idle, (true, false, false)]);
         }

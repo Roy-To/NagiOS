@@ -1,6 +1,6 @@
 //! Why typed text was not taken or saved, and what happens to it.
 
-use super::layout_tests::{find, note, press, show, LOCALES};
+use super::layout_tests::{discard, find, note, press, show, LOCALES};
 use super::{
     wrap_lines, ColorRole, NotesProductCanvas, NotesProductView, ProductInputOutcome,
     INPUT_KEY_BACKSPACE, INPUT_KEY_SPACE, MAX_BODY_INPUT_BYTES, MAX_TITLE_INPUT_BYTES,
@@ -10,7 +10,7 @@ use crate::{
     Block, BlockKind, InMemoryNoteStore, Locale, NoteDocument, NoteStore, NoteSummary, ObjectId,
     StoreError,
 };
-use nagi_abi::{INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB};
+use nagi_abi::{INPUT_KEY_ENTER, INPUT_KEY_TAB};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::thread;
@@ -261,7 +261,7 @@ fn a_storage_failure_is_still_reported_as_unconfirmed() {
                 ProductInputOutcome::SaveRejected
             );
             assert_reason(&mut view, Some("product.save_rejected"));
-            press(&mut view, INPUT_KEY_ESCAPE);
+            discard(&mut view);
             assert_reason(&mut view, None);
         }
     }

@@ -114,6 +114,7 @@ calendar.end_not_after_start=終了が開始より前か同じです
 calendar.save_failed=保存できませんでした
 calendar.event_changed=予定が変更されたため保存できません
 calendar.event_deleted=予定が削除されたため保存できません
+calendar.discard_confirm=未保存です。もう一度Escで破棄します
 calendar.load_failed=予定を読み込めません。Escで閉じる
 calendar.all_day=終日
 calendar.clock_unavailable=[時計を利用できません]

@@ -1,7 +1,7 @@
 //! Going from one paragraph to the next while editing, and adding paragraphs.
 
 use super::caret_tests::{caret, draft, press_all};
-use super::layout_tests::{find, has_hint, note, open, press, show, LOCALES};
+use super::layout_tests::{discard, find, has_hint, note, open, press, show, LOCALES};
 use super::refusal_tests::{heading_and_paragraph, through_owner};
 use super::{
     lookup_glyph, ColorRole, NotesProductCanvas, NotesProductView, OptionalHints,
@@ -87,10 +87,8 @@ fn tab_after_the_last_paragraph_adds_one_once_it_has_text() {
         assert_eq!(press(view, INPUT_KEY_TAB), Unchanged);
         assert_eq!(press(view, INPUT_KEY_ENTER), Refresh);
         assert!(view.body_draft.is_none());
-        press_all(
-            view,
-            &[INPUT_KEY_TAB, INPUT_KEY_TAB, KEY_S, INPUT_KEY_ESCAPE],
-        );
+        press_all(view, &[INPUT_KEY_TAB, INPUT_KEY_TAB, KEY_S]);
+        discard(view);
         assert!(view.body_draft.is_none());
         assert_eq!(stored(store).revision, 1);
         assert_stored(store, view, &["a"]);
@@ -184,7 +182,7 @@ fn an_emptied_paragraph_below_the_first_is_removed() {
     // Escape removes nothing.
     through_owner(Locale::EnUs, &[paragraphs(&["a", "b"])], |view, store| {
         press_all(view, &remove);
-        press(view, INPUT_KEY_ESCAPE);
+        discard(view);
         assert_stored(store, view, &["a", "b"]);
         assert_eq!(stored(store).revision, 1);
     });
@@ -241,7 +239,7 @@ fn a_refused_save_keeps_the_paragraph_and_its_text() {
             assert_eq!(draft(view), "s");
         }
         assert_eq!(texts(&stored(store)), ["a"]);
-        press(view, INPUT_KEY_ESCAPE);
+        discard(view);
         assert_eq!(view.selected_document, Some(stored(store)));
         assert_eq!(texts(&stored(store)), ["a"]);
     });
