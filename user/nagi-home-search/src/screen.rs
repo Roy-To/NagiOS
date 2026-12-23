@@ -13,12 +13,16 @@ use crate::search::{
 };
 use crate::surface;
 use nagi_ui::interaction::KeyCode;
+use std::ops::Range;
 
 /// One key press, already mapped from the physical key by the host.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SearchKey {
     Text(char),
+    /// Removes the character before the caret.
     Backspace,
+    /// Removes the character after the caret.
+    Delete,
     Navigation(KeyCode),
 }
 
@@ -90,6 +94,8 @@ pub struct CategoryTab {
 pub struct SearchFrame {
     pub title: String,
     pub query: String,
+    /// Where typing changes the query, as a byte offset between two characters.
+    pub caret: usize,
     pub placeholder: String,
     pub phase: SearchPhase,
     /// The message the status is made of.
@@ -113,6 +119,8 @@ pub(crate) const EVERYTHING: &str = "search.category.everything";
 pub struct SearchScreen {
     locale: Locale,
     query: String,
+    /// A byte offset between two characters of `query`.
+    caret: usize,
     category: Option<SearchCategory>,
     categories_focused: bool,
     /// Width and height of the surface the screen is drawn on.
@@ -131,6 +139,7 @@ impl SearchScreen {
         Self {
             locale,
             query: String::new(),
+            caret: 0,
             category: None,
             categories_focused: false,
             surface: None,
@@ -151,13 +160,15 @@ impl SearchScreen {
         &self.query
     }
 
-    /// Replaces the typed text. Rows for the previous text are removed at once,
-    /// so Enter can never open a result the current text did not produce.
+    /// Replaces the typed text and puts the caret after it. Rows for the previous
+    /// text are removed at once, so Enter can never open a result the current
+    /// text did not produce.
     pub fn set_query(&mut self, text: impl Into<String>) {
         let text = text.into();
         if text == self.query {
             return;
         }
+        self.caret = text.len();
         self.query = text;
         self.reset(SearchPhase::Idle);
     }
@@ -347,8 +358,9 @@ impl SearchScreen {
     }
 
     /// Applies one key press. Tab moves the focus between the text field and the
-    /// category strip; Shift+Tab does the same, as there are only two. Typing
-    /// removes the rows of the previous text.
+    /// category strip; Shift+Tab does the same, as there are only two. Left,
+    /// Right, Home and End move in the one with the focus. Typing changes the
+    /// text at the caret from either and removes the rows of the previous text.
     pub fn handle_key(&mut self, key: SearchKey) -> SearchKeyAction {
         let action = self.apply_key(key);
         // The new status may need the room of the strip.
@@ -359,15 +371,10 @@ impl SearchScreen {
     fn apply_key(&mut self, key: SearchKey) -> SearchKeyAction {
         match key {
             SearchKey::Text(character) if !character.is_control() => {
-                self.set_query(format!("{}{character}", self.query));
-                SearchKeyAction::Search
+                self.edit(self.caret..self.caret, Some(character))
             }
-            SearchKey::Backspace if !self.query.is_empty() => {
-                let mut text = self.query.clone();
-                text.pop();
-                self.set_query(text);
-                SearchKeyAction::Search
-            }
+            SearchKey::Backspace => self.edit(self.previous_caret()..self.caret, None),
+            SearchKey::Delete => self.edit(self.caret..self.next_caret(), None),
             SearchKey::Navigation(KeyCode::Escape) => SearchKeyAction::Close,
             SearchKey::Navigation(code @ (KeyCode::ArrowDown | KeyCode::ArrowUp)) => {
                 let before = (self.selected, self.refusal);
@@ -388,7 +395,13 @@ impl SearchScreen {
             }
             SearchKey::Navigation(
                 code @ (KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::Home | KeyCode::End),
-            ) if self.categories_focused => self.move_category(code),
+            ) => {
+                if self.categories_focused {
+                    self.move_category(code)
+                } else {
+                    self.move_caret(code)
+                }
+            }
             SearchKey::Navigation(KeyCode::Enter) if self.can_search() => SearchKeyAction::Search,
             SearchKey::Navigation(KeyCode::Enter) => match self.open_selected() {
                 Ok(action) => SearchKeyAction::Open(action),
@@ -403,6 +416,44 @@ impl SearchScreen {
             },
             _ => SearchKeyAction::Ignored,
         }
+    }
+
+    fn previous_caret(&self) -> usize {
+        let previous = self.query[..self.caret].chars().next_back();
+        self.caret - previous.map_or(0, char::len_utf8)
+    }
+
+    fn next_caret(&self) -> usize {
+        let next = self.query[self.caret..].chars().next();
+        self.caret + next.map_or(0, char::len_utf8)
+    }
+
+    /// Puts `typed` in the place of a part of the text and the caret after it.
+    fn edit(&mut self, part: Range<usize>, typed: Option<char>) -> SearchKeyAction {
+        if part.is_empty() && typed.is_none() {
+            return SearchKeyAction::Ignored;
+        }
+        let caret = part.start + typed.map_or(0, char::len_utf8);
+        let mut text = self.query.clone();
+        text.replace_range(part, typed.map(String::from).as_deref().unwrap_or(""));
+        self.set_query(text);
+        self.caret = caret;
+        SearchKeyAction::Search
+    }
+
+    /// The text stays as it is, and so do its results and the selected row.
+    fn move_caret(&mut self, code: KeyCode) -> SearchKeyAction {
+        let caret = match code {
+            KeyCode::ArrowLeft => self.previous_caret(),
+            KeyCode::ArrowRight => self.next_caret(),
+            KeyCode::Home => 0,
+            _ => self.query.len(),
+        };
+        if caret == self.caret {
+            return SearchKeyAction::Ignored;
+        }
+        self.caret = caret;
+        SearchKeyAction::Redraw
     }
 
     /// Whether Enter searches: there is text, but no answer or request for it, or
@@ -512,6 +563,7 @@ impl SearchScreen {
         SearchFrame {
             title: text("search.title"),
             query: self.query.clone(),
+            caret: self.caret,
             placeholder: text("search.search_placeholder"),
             phase: self.phase,
             status_key: self.status_key(),
