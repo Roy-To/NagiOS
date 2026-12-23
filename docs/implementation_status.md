@@ -10,8 +10,10 @@ identity, and operation hooks.
 
 The new product-boundary regressions cover destination conflicts, automatic
 duplicate names, conflict feedback on the surface, and removal of a partially
-created destination when the filesystem provider fails. They failed before the
-owner operations were implemented. The final arm64 Host run passed 147 Files
+created destination when the filesystem provider fails. A service-level guard
+also rejects a destination inside the selected source before the provider can
+create a recursive copy. The regressions failed before their implementations.
+The final arm64 Host run passed 149 Files
 library tests and seven preview acceptance tests. Changed-file rustfmt,
 `git diff --check`, and Linux x86-64 musl library/product-entry type checks passed.
 All-targets Clippy with warnings denied passed after allowing only three

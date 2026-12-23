@@ -135,7 +135,9 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
                 Err(error)
                     if matches!(
                         error.kind,
-                        FilesErrorKind::Conflict | FilesErrorKind::AlreadyExists
+                        FilesErrorKind::Conflict
+                            | FilesErrorKind::AlreadyExists
+                            | FilesErrorKind::DestinationInsideSource
                     ) =>
                 {
                     Reply::Conflict
@@ -491,6 +493,37 @@ mod tests {
             panic!("read copied file")
         };
         assert_eq!(contents, b"source");
+    }
+
+    #[test]
+    fn copy_into_a_descendant_reports_a_conflict_through_the_owner_channel() {
+        use CapabilityRight::*;
+
+        let mut provider = InMemoryProvider::new();
+        let source = provider
+            .insert_folder(&Location::parse("folder").unwrap())
+            .unwrap();
+        provider
+            .insert_folder(&Location::parse("folder/nested").unwrap())
+            .unwrap();
+        let rights = CapabilitySet::from_grants(
+            [Enumerate, Read, Create]
+                .into_iter()
+                .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let mut files = FilesService::new(provider, rights);
+
+        assert!(matches!(
+            dispatch(
+                &mut files,
+                Request::Copy {
+                    resource: reference("folder", &Entry::from(source)),
+                    destination: "folder/nested".into(),
+                    name: "copy".into(),
+                }
+            ),
+            Reply::Conflict
+        ));
     }
 
     #[cfg(unix)]

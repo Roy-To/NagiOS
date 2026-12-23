@@ -490,6 +490,30 @@ fn memory_copy_cancellation_leaves_no_partial_destination() {
 }
 
 #[test]
+fn copy_rejects_a_destination_inside_the_source_without_creating_a_partial_copy() {
+    let mut service = memory_service();
+    let source = service
+        .provider_mut()
+        .insert_folder(&Location::parse("source").unwrap())
+        .unwrap();
+    let destination = Location::parse("source/nested").unwrap();
+    service.provider_mut().insert_folder(&destination).unwrap();
+
+    let error = service
+        .copy(
+            &source,
+            &destination,
+            &FileName::parse("copy").unwrap(),
+            Actor::User,
+            &CancellationToken::new(),
+        )
+        .unwrap_err();
+
+    assert_eq!(error.kind, FilesErrorKind::DestinationInsideSource);
+    assert!(service.list(&destination).unwrap().is_empty());
+}
+
+#[test]
 fn operation_service_enforces_permission_decisions_and_unavailable_provider() {
     let provider = InMemoryProvider::new();
     let mut denied = FilesService::new(provider, CapabilitySet::new());

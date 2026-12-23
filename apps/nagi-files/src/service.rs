@@ -771,6 +771,9 @@ where
         self.provider.verify_resource(source.id, &source_location)?;
         self.authorize(CapabilityRight::Create, destination)?;
         let target = destination.join(name);
+        if target != source_location && target.is_within(&source_location) {
+            return Err(FilesError::new(FilesErrorKind::DestinationInsideSource).at(target));
+        }
         let mut intent = OperationIntent::new(kind, actor);
         intent.source = Some(source_location.clone());
         intent.destination = Some(target);
