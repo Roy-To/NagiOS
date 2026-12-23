@@ -540,7 +540,7 @@ mod guest {
         }
 
         fn notify_url_changed(&self, _webview: WebView, url: Url) {
-            report_url(b"Nagi M18 browser URL changed to=", &url);
+            report_url("Nagi M18 browser URL changed to=", &url);
             self.reported_url.replace(Some(url.clone()));
             self.signal.wake();
         }
@@ -741,12 +741,9 @@ mod guest {
         url.scheme() == "https" && url.host_str() == Some(expected_host)
     }
 
-    fn report_url(prefix: &[u8], url: &Url) {
-        let url_bytes = url.as_str().as_bytes();
-        let displayed_url = &url_bytes[..url_bytes.len().min(180)];
-        let _ = libnagi::console_write(prefix);
-        let _ = libnagi::console_write(displayed_url);
-        let _ = libnagi::console_write(b"\r\n");
+    fn report_url(prefix: &str, url: &Url) {
+        let line = crate::browser_state::address_log_line(prefix, url.as_str());
+        let _ = libnagi::console_write(line.as_bytes());
     }
 
     fn servo_point(x: u32, y: u32) -> servo::WebViewPoint {
@@ -786,7 +783,7 @@ mod guest {
                 services
                     .gestures
                     .forget_scope(tab_gesture_scope(request.tab_id));
-                report_url(b"Nagi M18 browser requesting URL=", &url);
+                report_url("Nagi M18 browser requesting URL=", &url);
                 runtime.webview.load(url);
                 let _ = libnagi::console_write(
                     b"Nagi M18 browser navigation request queued for Servo\r\n",
@@ -952,7 +949,7 @@ mod guest {
                 &title,
                 libnagi::time_ticks(),
             ) {
-                report_url(b"Nagi M18 browser content navigation recorded url=", &url);
+                report_url("Nagi M18 browser content navigation recorded url=", &url);
             }
         }
     }
@@ -1577,11 +1574,7 @@ mod guest {
                     fail(b"completed page has no URL");
                 };
                 if !accepted_host(&url, expected_host) {
-                    let url_bytes = url.as_str().as_bytes();
-                    let displayed_url = &url_bytes[..url_bytes.len().min(180)];
-                    let _ = libnagi::console_write(b"Nagi M18 browser observed URL=");
-                    let _ = libnagi::console_write(displayed_url);
-                    let _ = libnagi::console_write(b"\r\n");
+                    report_url("Nagi M18 browser observed URL=", &url);
                     fail(b"HTTPS navigation ended at an unexpected host");
                 }
                 if tls_verified(index) {
@@ -1609,7 +1602,7 @@ mod guest {
                     b"Nagi M18 browser timeout tls_verified=false\r\n"
                 });
                 if let Some(url) = runtime.webview.url() {
-                    report_url(b"Nagi M18 browser timeout current_url=", &url);
+                    report_url("Nagi M18 browser timeout current_url=", &url);
                 }
                 fail(b"HTTPS page or certificate validation timed out");
             }
@@ -2178,7 +2171,7 @@ mod guest {
                             request.submit();
                             chosen = true;
                             report_url(
-                                b"Nagi M18 upload file chosen path=",
+                                "Nagi M18 upload file chosen path=",
                                 &Url::parse(&format!("file://{path}"))
                                     .expect("picker paths are absolute"),
                             );
