@@ -12,6 +12,14 @@ as "Terminal"). The design is `docs/architecture/terminal-0.2-design.md`
   Shown text is sanitized: control characters appear as visible symbols and
   bidirectional overrides as `U+FFFD`.
 - Typed commands are kept in memory only and are never saved.
+- The input line accepts printable ASCII only until the shared input method
+  path exists.
+- Messages are provided in `en-US` and `ja-JP` (`locales/`); command names stay
+  English. `src/messages.rs` reads the catalogs the same way as the shared
+  `user/nagi-localization` crate, kept separate so that shared catalog is not
+  changed; merging the two is follow-up work.
+- `Debug` output of the input line, history and scrollback shows sizes only,
+  never typed or shown text.
 
 This package has no file, process, network or service access. Launch by PID 1,
 the per-app UID and sandbox, the workspace commands and the screen adapter are
