@@ -47,8 +47,11 @@ and decided by
 [`ADR-0018`](../decisions/0018-decision-and-generative-model-architecture.md).
 Nagi
 routes by typed capability and role across deterministic, decision, and
-generative lanes; specialized Decision Providers remain optional, and the
-Nagi 0.1 Generative LLM runtime remains the local `llama.cpp` / GGUF path.
+generative lanes; specialized Decision Providers remain optional. The 0.1
+baseline names a local `llama.cpp` / GGUF path as the Generative LLM
+runtime, but the Linux 0.1 release includes no local AI
+([DEC-123](../product-decisions/DEC-123-kernel-unification-and-linux-0.1.md),
+[0.1 release notes](../releases/linux-0.1-preview.en.md)).
 
 The user-space Model Manager and local Store metadata contracts are documented
 in [`model-runtime-and-store-contract.md`](model-runtime-and-store-contract.md).

@@ -1,7 +1,8 @@
 # Boot Trust and System Updates
 
 This document describes how the Linux edition of Nagi 0.1 (published as
-Minagi 0.1 Developer Preview, `v0.1.0` and `v0.1.1`) decides what it boots,
+Minagi 0.1 Developer Preview, `v0.1.0`, and Minagi 0.1.1 Developer Preview,
+`v0.1.1`) decides what it boots,
 which inputs it trusts, and where system updates stand. Nagi runs a
 Nagi-owned userland on the Linux kernel
 ([DEC-042](../product-decisions/DEC-042-linux-kernel-transition.md),
@@ -21,8 +22,8 @@ QEMU boots Linux directly from two files, with two separate raw disks:
 | File | Role |
 | --- | --- |
 | `kernel.bzImage` | Linux 6.18.65, built from the pinned upstream source and configuration ([`tools/linux-boot/kernel-pins`](../../tools/linux-boot/kernel-pins), [DEC-077](../product-decisions/DEC-077-linux-kernel-lts-stable-policy.md)) |
-| `initramfs.cpio` | PID 1 (`nagi-init`) with the signed System metadata, the signed service catalog and the package store |
-| `system.raw` | Read-only System image with an appended dm-verity tree |
+| `initramfs.cpio` | PID 1 (`nagi-init`) with the signed System metadata, the signed Data selection, the signed service catalog and the package store |
+| `system.raw` | Read-only System image with an appended dm-verity tree; it holds the signed first-party packages |
 | `data.raw` | Private read/write Data disk, copied from `data-template.raw` before the first boot |
 
 There is no qcow2 image, bootloader or firmware in the package. The
@@ -36,10 +37,12 @@ files, and `BOOT.md` in the package gives the exact command line. See the
 
 The kernel starts `nagi-init` as PID 1
 ([`user/nagi-init/src/linux_init.rs`](../../user/nagi-init/src/linux_init.rs)).
-Before system services start, PID 1 mounts the early pseudo filesystems,
-authenticates and mounts System, selects and mounts Data, and verifies the
-system-service boot catalog. The Identity service, the Login package and
-the desktop apps then run as Nagi services and packages in Linux processes
+In the release build, PID 1 first verifies the system-service boot
+catalog, then mounts `/dev`, `/proc` and `/sys`, authenticates and mounts
+System, and selects and mounts Data (`run()` in `linux_init.rs`). If the
+catalog, System or Data check fails, PID 1 reports the failure, starts no
+services and waits. The Identity service, the Login package and the desktop
+apps then run as Nagi services and packages in Linux processes
 (see [accounts-and-consent.md](accounts-and-consent.md) and
 [linux-identity-system-service-launch-contract.md](linux-identity-system-service-launch-contract.md)).
 
@@ -47,20 +50,22 @@ the desktop apps then run as Nagi services and packages in Linux processes
 
 All product signatures use one Ed25519 product key. Its public half is
 [`release/linux-0.1/public/ed25519.raw`](../../release/linux-0.1/public/ed25519.raw)
-and is compiled into PID 1. The private key is kept by the maintainer
-outside the repository. Each signed input uses its own domain separator.
+and is compiled into PID 1. The private key is not in the repository.
+The System metadata, the Data selection and the catalog each use their own
+domain separator. A package (XAPP) signature has no separate domain
+separator; it covers the package's signed region, which starts with the
+`XAPP` header ([`nagi-package`](../../user/nagi-package/src/lib.rs)).
 
 | Input | What is signed | What PID 1 checks | Code |
 | --- | --- | --- | --- |
 | System | Image digests and dm-verity parameters, including root digest and salt (`nagi-system-boot-metadata-v1`) | The signature; then it activates a read-only dm-verity mapping of `/dev/vda` and mounts it at `/system` with `nosuid`, `nodev` and `noexec` | [`system_metadata.rs`](../../crates/nagi-system-service-launch/src/boot_catalog/system_metadata.rs), [`release_system.rs`](../../user/nagi-init/src/linux_mount_prerequisites/release_system.rs) |
 | Data selection | The selection record, including the expected ext4 filesystem UUID (`nagi-data-selection-v1`) | The signature and that the observed ext4 UUID matches; then it mounts Data read/write at `/run/nagi/data` with `nosuid`, `nodev` and `noexec` | [`nagi-data-boot-selection`](../../crates/nagi-data-boot-selection), [`release_data.rs`](../../user/nagi-init/src/linux_mount_prerequisites/release_data.rs) |
 | Service catalog | The system-service boot catalog | The signature, before the catalog is used for launch | [`boot_catalog.rs`](../../crates/nagi-system-service-launch/src/boot_catalog.rs), [`linux_boot_package_inputs.rs`](../../user/nagi-init/src/linux_boot_package_inputs.rs) |
-| Login package | The `org.nagi.login` XAPP | A valid signature, the package identity and its executable | [`org.nagi.login.manifest`](../../user/nagi-init/manifests/org.nagi.login.manifest) |
+| First-party packages | `login.xapp`, `notes.xapp`, `files.xapp`, `settings.xapp` and `calendar.xapp`, read from the System image | The product-key signature, that the embedded manifest equals the manifest compiled into PID 1, that resources and schemas are empty, and the executable format, before the package is installed | [`linux_task24_endpoint_launch.rs`](../../user/nagi-init/src/linux_task24_endpoint_launch.rs) (`verify_release_system_package`), [`user/nagi-init/manifests`](../../user/nagi-init/manifests) |
 
-The catalog and the Login package are separate inputs. Verifying the
-catalog alone does not prove that Login launches. When the Data selection,
-candidate matching or mount fails, PID 1 keeps services stopped
-(`release_data.rs`).
+The release notes name only the Login package; PID 1 checks all five the
+same way. The catalog and the packages are separate inputs; verifying the
+catalog alone does not prove that Login launches.
 
 These are **not** signed in 0.1:
 
@@ -79,8 +84,8 @@ and it is not a product trust anchor.
 ## System updates
 
 0.1 has no in-place system update, no A/B slots and no recovery boot. A
-new version is a new release package; DEC-123 places A/B boot and recovery
-after 0.1. The direction for later versions is a Nagi update service that
+new version is a new release package. DEC-123 lists moving A/B boot and
+recovery to 0.2 or later as a PROVISIONAL proposal. The direction for later versions is a Nagi update service that
 uses Linux update, boot and storage mechanisms for A/B switching and
 recovery
 ([DEC-100](../product-decisions/DEC-100-system-update-linux-nagi-coordinated-ab.md),
@@ -102,6 +107,9 @@ from the development image or from host tests are not release acceptance.
 - Network delivery of updates and an update UI with user consent.
 
 ## Own-kernel record
+
+This section is what DEC-079, DEC-087 and the Foundation Checklist refer to
+as the former 0.1 boot trust design.
 
 Before DEC-123, Nagi 0.1 targeted its own kernel. That design used a UEFI
 loader, three FAT32 slots (System A, System B, Recovery) each holding
