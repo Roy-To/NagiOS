@@ -879,14 +879,19 @@ fn project_agenda_rows(
     policy: &DisplayPolicy,
     resolver: &dyn TimeZoneResolver,
 ) -> nagi_calendar_core::Result<(Vec<Event>, Vec<OccurrenceKey>)> {
+    if events.len() > AGENDA_LIMIT {
+        return Err(Error::OutputLimitExceeded);
+    }
     let window = policy.day_bounds(day)?;
     let context = ZoneContext {
         zone: ZoneId::new("Asia/Tokyo")?,
         choice: ResolveChoice::Reject,
     };
     let mut rows = Vec::new();
-    for event in events {
-        let remaining = AGENDA_LIMIT - rows.len();
+    for (index, event) in events.iter().enumerate() {
+        let remaining_rows = AGENDA_LIMIT - rows.len();
+        let future_events = events.len() - index - 1;
+        let event_limit = remaining_rows.saturating_sub(future_events);
         let occurrences = match recurrence::expand(
             &event.draft,
             window,
@@ -894,15 +899,12 @@ fn project_agenda_rows(
             Some(&context),
             ExpansionLimits {
                 max_scan: RECURRENCE_SCAN_LIMIT,
-                max_output: AGENDA_LIMIT,
+                max_output: event_limit,
             },
         ) {
-            Ok(occurrences) => occurrences,
-            Err(Error::ScanLimitExceeded | Error::OutputLimitExceeded) => {
+            Ok(occurrences) if occurrences.len() <= event_limit => occurrences,
+            Ok(_) | Err(Error::ScanLimitExceeded | Error::OutputLimitExceeded) => {
                 if day_view::occurs_on(event, day, policy)? {
-                    if remaining == 0 {
-                        return Err(Error::OutputLimitExceeded);
-                    }
                     let interval = policy.display_interval(&event.draft.schedule)?;
                     let all_day = matches!(&event.draft.schedule, Schedule::AllDay { .. });
                     rows.push((all_day, interval, event.clone(), event.draft.schedule.key()));
@@ -911,9 +913,6 @@ fn project_agenda_rows(
             }
             Err(error) => return Err(error),
         };
-        if occurrences.len() > remaining {
-            return Err(Error::OutputLimitExceeded);
-        }
         for occurrence in occurrences {
             let mut row = event.clone();
             row.draft.schedule = occurrence.schedule;
@@ -1734,6 +1733,86 @@ mod recurrence_display_tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, event.id);
         assert_eq!(rows[0].draft.schedule, event.draft.schedule);
+    }
+
+    #[test]
+    fn combined_row_cap_falls_back_for_a_later_event() {
+        let (policy, resolver) = projection();
+        let day = date(21);
+        let start = policy.day_bounds(day).unwrap().start();
+        let make_event = |id: &str| {
+            let mut event = event(
+                day,
+                Recurrence {
+                    frequency: Frequency::InstantEvery {
+                        micros: 2 * 60 * SECOND,
+                    },
+                    interval: 1,
+                    bound: RecurrenceBound::Count(20_000),
+                },
+            );
+            event.id = EventId::new(id).unwrap();
+            event.draft.schedule = Schedule::Instant(
+                Interval::new(start, start.checked_add(SECOND).unwrap()).unwrap(),
+            );
+            event
+        };
+
+        let rows = agenda_rows(
+            &[make_event("event_first"), make_event("event_second")],
+            day,
+            &policy,
+            &resolver,
+        )
+        .unwrap();
+
+        assert!(rows.len() <= super::AGENDA_LIMIT);
+        assert!(rows.iter().any(|row| row.id.as_str() == "event_first"));
+        assert!(rows.iter().any(|row| row.id.as_str() == "event_second"));
+    }
+
+    #[test]
+    fn full_row_cap_leaves_space_for_a_later_event() {
+        let (policy, resolver) = projection();
+        let day = date(21);
+        let start = policy.day_bounds(day).unwrap().start();
+        let mut repeated = event(
+            day,
+            Recurrence {
+                frequency: Frequency::InstantEvery { micros: SECOND },
+                interval: 1,
+                bound: RecurrenceBound::Count(1_000),
+            },
+        );
+        repeated.id = EventId::new("event_repeated").unwrap();
+        repeated.draft.schedule =
+            Schedule::Instant(Interval::new(start, start.checked_add(SECOND).unwrap()).unwrap());
+        let mut ordinary = event(
+            day,
+            Recurrence {
+                frequency: Frequency::Daily,
+                interval: 1,
+                bound: RecurrenceBound::Count(1),
+            },
+        );
+        ordinary.id = EventId::new("event_ordinary").unwrap();
+        ordinary.draft.recurrence = None;
+
+        let rows = agenda_rows(&[repeated, ordinary], day, &policy, &resolver).unwrap();
+
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.id.as_str() == "event_ordinary")
+                .count(),
+            1
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.id.as_str() == "event_repeated")
+                .count(),
+            1
+        );
     }
 
     #[test]

@@ -7,6 +7,11 @@ and keeps each occurrence's original key for keyboard selection even when
 several rows share one canonical `EventId`. Opening a row still resolves that
 canonical ID through the existing owner store.
 
+When several events share a day, the projection reserves one row for each event
+it has not processed before expanding the current rule. An over-limit series
+falls back to its original row, keeping the combined result within the agenda
+cap while later events remain visible.
+
 An occurrence or scan limit stays attached to the affected series. If that rule
 cannot be expanded within the existing per-event bounds, the day keeps the
 rule's original row when its stored base schedule touches that day, while other
@@ -31,11 +36,13 @@ distinct selectable positions, 100 legal daily `Count(65_536)` rules had not
 finished after 30 seconds, 100 legal weekly `Count(65_536)` rules took 10.88
 seconds, 100 legal monthly month-end `Count(65_536)` rules took 1.09 seconds,
 and over-limit or scan-limited rules prevented other events from being
-displayed. The final arm64 Host run passed 123 Calendar product library tests,
+displayed. The final arm64 Host run passed 125 Calendar product library tests,
 one product binary test, four product-entry tests, and all 105 Calendar Core
 tests; the existing ten-second idle-read measurement remains ignored. The
 focused daily, weekly, and monthly display performance run finished in 0.03
-seconds. Changed-file rustfmt, `git diff --check`, and Clippy with warnings
+seconds. The product run included two regressions for the combined row cap,
+which failed with `OutputLimitExceeded` before the reservation change.
+Changed-file rustfmt, `git diff --check`, and Clippy with warnings
 denied passed; the Calendar product Clippy invocation allowed only the three
 pre-existing lint classes in unchanged code, and Calendar Core needed no
 allowance. Product Linux and QEMU were not run.
