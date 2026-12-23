@@ -28,7 +28,7 @@ const REASONS: [&str; 4] = [
 
 /// Runs `test` on the screen as the product connects it, so that every write
 /// passes the stored form. The store is what the owner has.
-fn through_owner(
+pub(super) fn through_owner(
     locale: Locale,
     notes: &[NoteDocument],
     test: impl FnOnce(&mut NotesProductView, &InMemoryNoteStore),
@@ -53,7 +53,7 @@ fn through_owner(
 
 /// A heading and a paragraph. The stored form has no way to keep the
 /// paragraph once it is empty.
-fn heading_and_paragraph() -> NoteDocument {
+pub(super) fn heading_and_paragraph() -> NoteDocument {
     let mut note = note(1, Some("a"));
     note.blocks.insert(
         0,
