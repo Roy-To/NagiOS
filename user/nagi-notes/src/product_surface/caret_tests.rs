@@ -1,7 +1,7 @@
 //! Changing the title or body anywhere, not only at its end, with the keys the
 //! product receives, and what the screen shows of it.
 
-use super::layout_tests::{draw, find, note, open, press, show, LOCALES};
+use super::layout_tests::{discard, draw, find, note, open, press, show, LOCALES};
 use super::{
     color, rgba, text_advance, wrap_lines, ColorRole, NotesProductCanvas, NotesProductView,
     ProductInputOutcome, LIGHT_THEME, LINE_HEIGHT, MAX_BODY_INPUT_BYTES, MAX_TITLE_INPUT_BYTES,
@@ -129,9 +129,11 @@ fn every_edit_starts_at_the_end_of_its_own_text() {
     press_all(&mut view, &[INPUT_KEY_TAB, HOME, INPUT_KEY_ESCAPE]);
     press_all(&mut view, &[INPUT_KEY_ENTER, KEY_A]);
     assert_eq!(draft(&view), "Long titlea");
-    press_all(&mut view, &[INPUT_KEY_ESCAPE, INPUT_KEY_TAB, KEY_S]);
+    discard(&mut view);
+    press_all(&mut view, &[INPUT_KEY_TAB, KEY_S]);
     assert_eq!(draft(&view), "abs");
-    press_all(&mut view, &[INPUT_KEY_ESCAPE, KEY_N, KEY_S, HOME, KEY_A]);
+    discard(&mut view);
+    press_all(&mut view, &[KEY_N, KEY_S, HOME, KEY_A]);
     assert_eq!(draft(&view), "as");
     press_all(&mut view, &[INPUT_KEY_ENTER, INPUT_KEY_TAB, KEY_N]);
     assert_eq!(draft(&view), "n");
@@ -363,7 +365,7 @@ fn delete_and_arrows_keep_their_meaning_while_reading() {
     let canvas = draw(&view, 640, 480);
     let question = view.localizer.text("product.delete_confirm");
     assert!(find(&canvas, question, ColorRole::Danger).is_none());
-    press(&mut view, INPUT_KEY_ESCAPE);
+    discard(&mut view);
     assert_eq!(view.notes.len(), 2);
     show(&mut view, (640, 480));
     press(&mut view, DELETE);

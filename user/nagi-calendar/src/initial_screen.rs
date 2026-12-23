@@ -340,6 +340,8 @@ pub(super) enum EditorError {
     EventChanged,
     /// Another writer deleted the event since the editor opened.
     EventDeleted,
+    /// Escape would discard changed input. Pressed again it does.
+    DiscardAsked,
 }
 
 impl From<EditorProblem> for EditorError {
@@ -363,6 +365,7 @@ impl EditorError {
             Self::NotSaved => "calendar.save_failed",
             Self::EventChanged => "calendar.event_changed",
             Self::EventDeleted => "calendar.event_deleted",
+            Self::DiscardAsked => "calendar.discard_confirm",
         })
     }
 
@@ -424,6 +427,24 @@ fn editor_form(editor: &CalendarEditor, error: Option<EditorError>) -> EditorFor
     EditorForm { fields, error }
 }
 
+/// The question whether to discard the input, wrapped for a screen of its own.
+/// `None` where the surface is too small to show all of it.
+fn discard_question(ready: SurfaceReady, locale: Locale) -> Option<Vec<String>> {
+    let width = i32::from(ready.max_width.min(DEFAULT_WIDTH)) - 16;
+    let height = i32::from(ready.max_height.min(DEFAULT_HEIGHT));
+    let question = text(locale, EditorError::DiscardAsked.message().as_str());
+    let lines = wrap_text(question, width);
+    let fits = lines.len() as i32 * (GLYPH_HEIGHT + 2) - 2 <= height
+        && lines.iter().all(|line| text_width(line) <= width);
+    fits.then_some(lines)
+}
+
+/// Whether the editor can ask before it discards the input. Where it cannot,
+/// Escape must not discard it.
+pub(super) fn can_ask_to_discard(ready: SurfaceReady, locale: Locale) -> bool {
+    discard_question(ready, locale).is_some()
+}
+
 pub(super) fn event_editor(
     ready: SurfaceReady,
     locale: Locale,
@@ -472,6 +493,25 @@ pub(super) fn event_editor(
     } else {
         (false, false, None, bottom)
     };
+    if error == Some(EditorError::DiscardAsked) {
+        let question = text(locale, EditorError::DiscardAsked.message().as_str());
+        let beside_field = error_y.is_some() && 12 + text_width(question) <= i32::from(width);
+        if let Some(lines) = discard_question(ready, locale).filter(|_| !beside_field) {
+            // The next Escape answers it, so it goes before the edited field.
+            let line_pitch = GLYPH_HEIGHT + 2;
+            let used = lines.len() as i32 * line_pitch - 2;
+            let top = ((bottom - used) / 2).min(8);
+            for (row, line) in lines.iter().enumerate() {
+                let y = top + row as i32 * line_pitch;
+                canvas.text(8, y, line, rgba(ColorRole::TextSecondary));
+            }
+            return InitialFrame {
+                width,
+                height,
+                rgba8: canvas.rgba8,
+            };
+        }
+    }
     if show_title {
         canvas.text(8, 8, text(locale, title), rgba(ColorRole::TextPrimary));
     }
