@@ -178,6 +178,12 @@ fn moving_during_a_composition_changes_nothing() {
         assert!(ui::dispatch(&mut state, action, 1).is_err());
         assert_eq!(state, before);
     }
+    // Neither does Cut, which would take the rest of the address along.
+    assert!(ui::dispatch(&mut state, BrowserChromeAction::CutAddressText, 1).is_err());
+    assert_eq!(state, before);
+    let bar = state.address_bar_mut();
+    bar.commit_composition("日本").unwrap();
+    assert_eq!(shown(&state), "a日日本|b");
 }
 
 #[test]
