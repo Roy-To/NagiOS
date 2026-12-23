@@ -1,7 +1,9 @@
 //! Drawn-pixel checks for the event detail and delete confirmation.
 
 use super::*;
-use crate::initial_screen::{detail_screen, DetailView};
+use crate::initial_screen::{detail_screen, detail_screen_for_event, DetailView};
+use nagi_calendar_core::recurrence::{Frequency, Recurrence, RecurrenceBound};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const HINTS: [(bool, &str); 2] = [
     (false, "calendar.detail_hint"),
@@ -14,6 +16,48 @@ fn event(title: &str, location: &str, description: &str) -> Event {
     event.draft.location = location.to_owned();
     event.draft.description = description.to_owned();
     event
+}
+
+fn repeated_event(title: &str, location: &str, description: &str) -> Event {
+    let mut event = event(title, location, description);
+    event.draft.recurrence = Some(Recurrence {
+        frequency: Frequency::Daily,
+        interval: 1,
+        bound: RecurrenceBound::Count(3),
+    });
+    event
+}
+
+fn repeated_snapshot() -> Snapshot {
+    let mut store = InMemoryStore::new(FixedClock(1_000_000), SequentialIds::new(), 16).unwrap();
+    let calendar = store.create_calendar("Synthetic", None).unwrap();
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let tokyo_day = i64::try_from((seconds + 9 * 3_600) / 86_400).unwrap();
+    let yesterday = Date::from_epoch_days(tokyo_day)
+        .unwrap()
+        .add_days(-1)
+        .unwrap();
+    let mut draft = EventDraft::new(
+        calendar.id,
+        "Repeated plan",
+        Schedule::AllDay {
+            start: yesterday,
+            end_exclusive: yesterday.add_days(1).unwrap(),
+        },
+    );
+    draft.recurrence = Some(Recurrence {
+        frequency: Frequency::Daily,
+        interval: 1,
+        bound: RecurrenceBound::Count(65_536),
+    });
+    store.create(draft).unwrap();
+    Snapshot::new(
+        Revision::new(1).unwrap(),
+        store.snapshot().to_bytes().unwrap(),
+    )
 }
 
 fn words(prefix: &str, count: usize) -> String {
@@ -290,6 +334,106 @@ fn keys_wrap_on_a_narrow_surface() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn repeated_delete_confirmation_warns_that_all_occurrences_disappear() {
+    for (locale, warning) in [
+        (Locale::EnUs, "Delete all occurrences? y/Enter; Esc cancel"),
+        (
+            Locale::JaJp,
+            "すべての回を削除しますか？ y/Enterで確定、Escで取消",
+        ),
+    ] {
+        let event = repeated_event("Plan", "Room", "Bring notes");
+        let frame = draw((320, 200), locale, &event, true);
+        let screen = detail_screen_for_event(mode(true), false, true);
+        assert!(
+            find(&frame, warning, ColorRole::TextSecondary).is_some(),
+            "{locale:?} repeated delete warning is not fully readable"
+        );
+        assert_eq!(text(locale, screen.description.unwrap().as_str()), warning);
+    }
+}
+
+#[test]
+fn repeated_delete_warning_uses_only_available_japanese_glyphs() {
+    let warning = text(Locale::JaJp, "calendar.repeat_delete_hint");
+    let missing = glyph('\u{e000}').rows;
+    for character in warning.chars().filter(|character| !character.is_ascii()) {
+        assert_ne!(
+            glyph(character).rows,
+            missing,
+            "missing product glyph U+{:04X} in {character:?}",
+            character as u32
+        );
+    }
+}
+
+#[test]
+fn product_repeated_row_uses_the_repeat_delete_warning() {
+    const D: u16 = 32;
+    const ENTER: u16 = 28;
+    const ESCAPE: u16 = 1;
+
+    let owner = run_product(
+        (320, 200),
+        MemoryOwner::new(repeated_snapshot()),
+        |next_frame| {
+            let agenda = next_frame(&[]);
+            assert!(find(&agenda, "Repeated plan", ColorRole::TextPrimary).is_some());
+            next_frame(&[ENTER]);
+            let confirmation = next_frame(&[D]);
+            assert!(
+                find(
+                    &confirmation,
+                    "Delete all occurrences? y/Enter; Esc cancel",
+                    ColorRole::TextSecondary
+                )
+                .is_some(),
+                "a projected repeated row used the ordinary delete warning"
+            );
+            next_frame(&[ESCAPE]);
+            next_frame(&[ESCAPE]);
+        },
+    );
+    assert_eq!(
+        owner.writes, 0,
+        "cancelling a repeated delete must not write"
+    );
+}
+
+#[test]
+fn ordinary_delete_confirmation_keeps_the_existing_wording() {
+    let event = event("Plan", "Room", "Bring notes");
+    for locale in LOCALES {
+        let frame = draw((320, 200), locale, &event, true);
+        let warning = text(locale, "calendar.delete_hint");
+        assert!(
+            find(&frame, warning, ColorRole::TextSecondary).is_some(),
+            "{locale:?} ordinary delete warning changed"
+        );
+    }
+}
+
+#[test]
+fn a_repeated_delete_question_fits_a_one_line_surface() {
+    let event = repeated_event("Plan", "Room", "");
+    for locale in LOCALES {
+        let (frame, named) = draw_named((320, 20), locale, &event, true);
+        assert!(
+            named,
+            "{locale:?} repeated event cannot be confirmed on one line"
+        );
+        let warning = match locale {
+            Locale::EnUs => "Delete all occurrences? y/Enter; Esc cancel",
+            Locale::JaJp => "すべての回を削除しますか？ y/Enterで確定、Escで取消",
+        };
+        assert!(
+            find(&frame, warning, ColorRole::TextSecondary).is_some(),
+            "{locale:?} one-line repeated warning is clipped"
+        );
     }
 }
 

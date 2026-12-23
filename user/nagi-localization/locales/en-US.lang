@@ -121,6 +121,7 @@ calendar.clock_unavailable=[clock unavailable]
 calendar.today=[today]
 calendar.empty=(no events)
 calendar.delete_hint=Delete? y/Enter confirm, Esc cancel
+calendar.repeat_delete_hint=Delete all occurrences? y/Enter; Esc cancel
 calendar.detail_hint=Esc back  e edit  d delete
 calendar.detail_scroll_hint=Esc back  e edit  d delete  Up/Down scroll
 calendar.agenda_hint=< > day  Up/Down select  Enter open  n new
