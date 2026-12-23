@@ -2,15 +2,25 @@
 //!
 //! Terminal runs only the built-in commands in [`commands::COMMANDS`]. It never
 //! starts an external program, never builds a pipe or redirection, and keeps
-//! typed commands in memory only. This crate has no host file, process or
-//! network access; the PID 1 launch, isolation and screen route live elsewhere.
+//! typed commands in memory only. It starts no process and has no network
+//! access; its only host files are those of the workspace PID 1 hands over.
+//! The PID 1 launch and isolation live elsewhere (design unit 3).
 
+pub mod app;
 pub mod commands;
+#[cfg(all(target_os = "linux", feature = "linux-product-entry"))]
+pub mod inherited;
 pub mod input;
+pub mod keys;
 pub mod messages;
 pub mod parse;
+#[cfg(all(unix, feature = "linux-product-entry"))]
+pub mod product;
+pub mod screen;
 pub mod scrollback;
+mod shell;
 mod terminal;
 pub mod workspace;
+mod wrap;
 
 pub use terminal::{Key, Outcome, State, Terminal, PROMPT};

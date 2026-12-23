@@ -130,10 +130,7 @@ fn copying_a_file_onto_itself_is_refused_and_keeps_it() {
     let ws = root.workspace();
     for to in ["a.txt", "./a.txt", "/x/../a.txt"] {
         let to = resolve("/", to).unwrap();
-        assert_eq!(
-            ws.copy_file("/a.txt", &to),
-            Err(WorkspaceError::AlreadyExists)
-        );
+        assert_eq!(ws.copy_file("/a.txt", &to), Err(WorkspaceError::SameFile));
     }
     assert_eq!(
         std::fs::read_to_string(root.area().join("a.txt")).unwrap(),
@@ -173,8 +170,32 @@ fn non_regular_files_are_not_opened() {
     }
     let ws = root.workspace();
     assert_eq!(ws.kind("/pipe"), Ok(Some(EntryKind::Other)));
-    assert_eq!(ws.read("/pipe"), Err(WorkspaceError::Failed));
-    assert_eq!(ws.copy_file("/pipe", "/copy"), Err(WorkspaceError::Failed));
+    assert_eq!(ws.read("/pipe"), Err(WorkspaceError::NotAFile));
+    assert_eq!(
+        ws.copy_file("/pipe", "/copy"),
+        Err(WorkspaceError::NotAFile)
+    );
+    assert!(!root.area().join("copy").exists());
+}
+
+#[test]
+fn hard_links_are_seen_as_the_same_file() {
+    let root = TempRoot::new();
+    std::fs::write(root.area().join("a.txt"), "keep").unwrap();
+    std::fs::write(root.area().join("c.txt"), "other").unwrap();
+    std::fs::hard_link(root.area().join("a.txt"), root.area().join("b.txt")).unwrap();
+    let ws = root.workspace();
+    assert_eq!(ws.same_file("/a.txt", "/b.txt"), Ok(true));
+    assert_eq!(ws.same_file("/a.txt", "/c.txt"), Ok(false));
+    assert_eq!(ws.same_file("/a.txt", "/missing"), Ok(false));
+    assert_eq!(
+        ws.copy_file("/a.txt", "/b.txt"),
+        Err(WorkspaceError::SameFile)
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.area().join("b.txt")).unwrap(),
+        "keep"
+    );
 }
 
 #[test]

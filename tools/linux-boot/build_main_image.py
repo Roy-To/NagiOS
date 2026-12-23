@@ -28,7 +28,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from boot_acceptance import _parse_newc_records  # noqa: E402
 from build_dev_service_cpio import _entry  # noqa: E402
-from task24_release_gate import EXPECTED_MARKERS, validate_login_markers, validate_marker_counts  # noqa: E402
+from task24_release_gate import (  # noqa: E402
+    EXPECTED_MARKERS, check_rustflags, validate_login_markers, validate_marker_counts,
+)
 
 TOOLCHAIN = "nightly-2025-08-01"
 TARGET = "x86_64-unknown-linux-musl"
@@ -75,10 +77,14 @@ class Signer:
     def __init__(self) -> None:
         self.directory = Path(tempfile.mkdtemp(prefix="minagi-test-key-"))
         self.key = self.directory / "key.pem"
-        run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", self.key],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        der = run(["openssl", "pkey", "-in", self.key, "-pubout", "-outform", "DER"],
-                  capture_output=True).stdout
+        try:
+            run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", self.key],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            der = run(["openssl", "pkey", "-in", self.key, "-pubout", "-outform", "DER"],
+                      capture_output=True).stdout
+        except BaseException:
+            self.close()
+            raise
         self.public = der[-32:]
 
     def sign(self, message: bytes) -> bytes:
@@ -138,14 +144,16 @@ def build_executables(repo: Path, work: Path, public_key: Path) -> dict[str, Pat
         repo, "services/nagi-identity-ready/Cargo.toml", "nagi-identity-ready", None, services)}
     for index, (name, _, manifest, binary, features) in enumerate(APPS):
         built[name] = cargo_build(repo, manifest, binary, features, services if index == 0 else apps)
-        if int.from_bytes(built[name].read_bytes()[24:32], "little") == 0:
-            raise RuntimeError(f"{binary} has no entry point")
     # Same cargo invocation as build_task24_acceptance_elf.sh --release, which
     # requires a clean tree and therefore cannot run with the swapped key.
     pid1 = dict(base, NAGI_LINUX_BOOT_CATALOG_PUBLIC_KEY=str(public_key))
     pid1.pop("NAGI_LINUX_DEV_LOGIN_PACKAGE_SHA256", None)
+    check_rustflags(repo, pid1)  # also refuses rustflags in Cargo config files
     cfgs = [arg for cfg in PID1_CFGS for arg in ("--cfg", cfg)]
     built["init"] = cargo_build(repo, "user/nagi-init/Cargo.toml", "nagi-init", PID1_FEATURES, pid1, cfgs)
+    for name, path in built.items():
+        if int.from_bytes(path.read_bytes()[24:32], "little") == 0:
+            raise RuntimeError(f"{name} has no entry point (see issue #1095)")
     elf = built["init"].read_bytes()
     validate_marker_counts({marker: elf.count(marker.encode()) for marker in EXPECTED_MARKERS}, "release")
     validate_login_markers(elf, "release")
@@ -172,9 +180,9 @@ def newc(files: list[tuple[str, int, bytes]], devices) -> bytes:
 
 
 def build(repo: Path, assets: Path, work: Path, output: Path) -> None:
-    signer = Signer()
     key_path = repo / KEY_FILE
     original_key = key_path.read_bytes()
+    signer = Signer()  # cleans up after itself if key generation fails
     try:
         key_path.write_bytes(signer.public)
         public = work / "test-public.raw"
