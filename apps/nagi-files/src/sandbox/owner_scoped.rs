@@ -218,6 +218,23 @@ struct OwnerScopedState {
     tags: BTreeMap<ResourceId, Vec<String>>,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum TrashStorageRequirement {
+    None,
+    InternalDirectory,
+    TrashDirectory,
+    Inconsistent,
+}
+
+fn trash_storage_requirement(internal_exists: bool, trash_exists: bool) -> TrashStorageRequirement {
+    match (internal_exists, trash_exists) {
+        (false, false) => TrashStorageRequirement::None,
+        (true, false) => TrashStorageRequirement::InternalDirectory,
+        (true, true) => TrashStorageRequirement::TrashDirectory,
+        (false, true) => TrashStorageRequirement::Inconsistent,
+    }
+}
+
 impl<'root, 'report> OwnerScopedView<'root, 'report> {
     fn new(root: FilesRootView<'root>, recovery_reported: &'report Cell<bool>) -> Self {
         Self {
@@ -438,10 +455,13 @@ impl<'root, 'report> OwnerScopedView<'root, 'report> {
     }
 
     fn verify_trash_storage(&self, state: &OwnerScopedState) -> Result<(), FilesError> {
-        if state.trash_exists {
-            self.verify_trash_directory()
-        } else {
-            self.verify_internal_directory()
+        match trash_storage_requirement(state.internal_exists, state.trash_exists) {
+            TrashStorageRequirement::None => Ok(()),
+            TrashStorageRequirement::InternalDirectory => self.verify_internal_directory(),
+            TrashStorageRequirement::TrashDirectory => self.verify_trash_directory(),
+            TrashStorageRequirement::Inconsistent => {
+                Err(FilesError::new(FilesErrorKind::SandboxEscape))
+            }
         }
     }
 
@@ -1206,7 +1226,7 @@ mod tests {
     use super::*;
     use nagi_model::UserId;
     use nagi_profile_volume_notes_owner::{
-        AppStorageKind, FilesRootEntry, FilesRootMetadata, ProfileVolumeAppOwner,
+        AppStorageKind, FilesRootEntry, FilesRootMetadata, ProfileFilesRoot, ProfileVolumeAppOwner,
         ProfileVolumeNotesOwnerStatus, USER_FILES_APP_GID, USER_FILES_APP_UID,
     };
     use rustix::fs::{fchown, statx, AtFlags, Gid, StatxFlags, Uid};
@@ -1312,6 +1332,189 @@ mod tests {
         .expect("set Files fixture UID/GID");
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
             .expect("set private Files fixture mode");
+    }
+
+    #[test]
+    fn owner_scoped_trash_storage_requirement_covers_each_storage_state() {
+        assert_eq!(
+            trash_storage_requirement(false, false),
+            TrashStorageRequirement::None
+        );
+        assert_eq!(
+            trash_storage_requirement(true, false),
+            TrashStorageRequirement::InternalDirectory
+        );
+        assert_eq!(
+            trash_storage_requirement(true, true),
+            TrashStorageRequirement::TrashDirectory
+        );
+        assert_eq!(
+            trash_storage_requirement(false, true),
+            TrashStorageRequirement::Inconsistent
+        );
+    }
+
+    fn with_owner_scoped_root<R>(
+        prepare: impl FnOnce(&Path, &FilesRootView<'_>) -> io::Result<()>,
+        exercise: impl FnOnce(&ProfileFilesRoot) -> R,
+    ) -> R {
+        let data_directory = TestDataRoot::new();
+        let data = File::open(&data_directory.0).expect("open Linux Data fixture");
+        assert_eq!(
+            data.metadata().unwrap().uid(),
+            0,
+            "run this fixture as root"
+        );
+        assert_eq!(data.metadata().unwrap().mode() & 0o777, 0o700);
+        let mount_id = statx(&data, c"", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+            .expect("read the real Data fixture mount ID")
+            .stx_mnt_id;
+
+        let mut owner = ProfileVolumeAppOwner::pending_for(AppStorageKind::UserFiles);
+        owner
+            .attach_linux_profile(&data, mount_id, &[0x73; 32], UserId(73), PROFILE, PRINCIPAL)
+            .expect("reserve the Files root through the C1 profile-volume owner");
+        assert_eq!(owner.status(), ProfileVolumeNotesOwnerStatus::Verified);
+        let files_root = owner
+            .issue_files_root()
+            .expect("issue owner-scoped Files root");
+        files_root
+            .validate_scope(PRINCIPAL, PROFILE, &data, mount_id)
+            .expect("retain principal, profile, and actual mount binding");
+
+        files_root
+            .with_active_root(|root| prepare(&data_directory.0, &root))
+            .expect("enter the active Files owner scope")
+            .expect("prepare Files fixture");
+        exercise(&files_root)
+    }
+
+    fn root_names(root: &FilesRootView<'_>) -> io::Result<Vec<String>> {
+        let mut entries = root.list(Path::new("."))?;
+        entries.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(entries.into_iter().map(|entry| entry.name).collect())
+    }
+
+    fn files_root_fixture_path(data_directory: &Path) -> PathBuf {
+        data_directory
+            .join("profile-files-v1")
+            .join(PROFILE)
+            .join("root")
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_list_trash_returns_empty_without_creating_storage_on_a_fresh_root() {
+        let (listed, before, after) = with_owner_scoped_root(
+            |_, _| Ok(()),
+            |files_root| {
+                let before = files_root
+                    .with_active_root(|root| root_names(&root))
+                    .expect("enter the active Files owner scope")
+                    .expect("read the fresh Files root");
+                let recovery_reported = Cell::new(false);
+                let listed = files_root
+                    .with_active_root(|root| {
+                        OwnerScopedView::new(root, &recovery_reported).list_trash()
+                    })
+                    .expect("enter the active Files owner scope")
+                    .expect("list an unused trash");
+                let after = files_root
+                    .with_active_root(|root| root_names(&root))
+                    .expect("enter the active Files owner scope")
+                    .expect("read the Files root after listing trash");
+                (listed, before, after)
+            },
+        );
+
+        assert!(listed.is_empty());
+        assert_eq!(after, before);
+        assert!(after.iter().all(|name| name != INTERNAL_DIR));
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_list_trash_returns_empty_when_only_the_internal_directory_exists() {
+        let (listed, before, after) = with_owner_scoped_root(
+            |data_directory, root| {
+                root.create_directory(Path::new(INTERNAL_DIR))?;
+                set_fixture_owner(
+                    &files_root_fixture_path(data_directory).join(INTERNAL_DIR),
+                    0o700,
+                );
+                Ok(())
+            },
+            |files_root| {
+                let before = files_root
+                    .with_active_root(|root| root_names(&root))
+                    .expect("enter the active Files owner scope")
+                    .expect("read the Files root before listing trash");
+                let recovery_reported = Cell::new(false);
+                let listed = files_root
+                    .with_active_root(|root| {
+                        OwnerScopedView::new(root, &recovery_reported).list_trash()
+                    })
+                    .expect("enter the active Files owner scope")
+                    .expect("list trash before the trash directory exists");
+                let after = files_root
+                    .with_active_root(|root| root_names(&root))
+                    .expect("enter the active Files owner scope")
+                    .expect("read the Files root after listing trash");
+                (listed, before, after)
+            },
+        );
+
+        assert!(listed.is_empty());
+        assert_eq!(after, before);
+        assert!(after.iter().all(|name| name != TRASH_DIR));
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_list_trash_rejects_internal_and_trash_non_directories() {
+        let internal_error = with_owner_scoped_root(
+            |data_directory, root| {
+                root.create_file_new(Path::new(INTERNAL_DIR), b"not a directory")?;
+                set_fixture_owner(
+                    &files_root_fixture_path(data_directory).join(INTERNAL_DIR),
+                    0o600,
+                );
+                Ok(())
+            },
+            |files_root| {
+                let recovery_reported = Cell::new(false);
+                files_root
+                    .with_active_root(|root| {
+                        OwnerScopedView::new(root, &recovery_reported).list_trash()
+                    })
+                    .expect("enter the active Files owner scope")
+                    .expect_err("reject a non-directory internal storage entry")
+                    .kind
+            },
+        );
+        assert_eq!(internal_error, FilesErrorKind::SandboxEscape);
+
+        let trash_error = with_owner_scoped_root(
+            |data_directory, root| {
+                root.create_directory(Path::new(INTERNAL_DIR))?;
+                root.create_file_new(&internal_path(TRASH_DIR), b"not a directory")?;
+                let root_path = files_root_fixture_path(data_directory);
+                set_fixture_owner(&root_path.join(INTERNAL_DIR), 0o700);
+                set_fixture_owner(&root_path.join(INTERNAL_DIR).join(TRASH_DIR), 0o600);
+                Ok(())
+            },
+            |files_root| {
+                let recovery_reported = Cell::new(false);
+                files_root
+                    .with_active_root(|root| {
+                        OwnerScopedView::new(root, &recovery_reported).list_trash()
+                    })
+                    .expect("enter the active Files owner scope")
+                    .expect_err("reject a non-directory trash storage entry")
+                    .kind
+            },
+        );
+        assert_eq!(trash_error, FilesErrorKind::SandboxEscape);
     }
 
     #[test]
