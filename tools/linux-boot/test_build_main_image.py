@@ -10,6 +10,7 @@ from unittest import mock
 import build_main_image as subject
 import main_image_data as data
 import run_main_image_flow as flow
+import run_main_image_longrun as longrun
 import run_main_image_scenarios as scenarios
 from boot_acceptance import _parse_newc_records
 
@@ -136,6 +137,36 @@ class KnownFailureTests(unittest.TestCase):
                               "earlier note still on Data": False})
         self.assertEqual(scenarios.exit_code("data-full-start", lost), 1)
         self.assertEqual(scenarios.exit_code("edits", self.result(a=False)), 1)
+
+
+class TrendTests(unittest.TestCase):
+    def run_trends(self, boot_times, rss):
+        subject = longrun.LongRun(Path("bundle"), Path("out"), "en", len(boot_times))
+        subject.timings = [{"cycle": number + 1, "to unlock screen": boot,
+                            "qemu rss mib at desktop": memory}
+                           for number, (boot, memory) in enumerate(zip(boot_times, rss))]
+        return subject.trends(), subject.checks
+
+    def test_steady_timings_pass(self):
+        _, checks = self.run_trends([6.0] * 12, [900.0] * 12)
+        self.assertTrue(all(checks.values()))
+
+    def test_fewer_than_eleven_cycles_are_not_judged(self):
+        report, checks = self.run_trends([6.0] * 10, [900.0] * 10)
+        self.assertIn("not judged", report)
+        self.assertEqual(checks, {})
+
+    def test_a_slowdown_and_growing_memory_fail(self):
+        report, checks = self.run_trends([6.0] * 6 + [12.0] * 6, [900.0] * 6 + [1200.0] * 6)
+        self.assertFalse(checks["to unlock screen does not grow with use"])
+        self.assertFalse(checks["qemu rss mib at desktop does not grow with use"])
+        self.assertEqual(report["to unlock screen"]["last five"], 12.0)
+
+
+class CalendarTitleTests(unittest.TestCase):
+    def test_reads_the_length_prefixed_title(self):
+        snapshot = b"\x01Long event" + (11).to_bytes(4, "little") + b"Long event!" + b"tail"
+        self.assertEqual(longrun.calendar_title(snapshot, b"Long event"), "Long event!")
 
 
 class ItemKeptTests(unittest.TestCase):
