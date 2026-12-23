@@ -2,7 +2,7 @@
 
 **状態:** 調査と設計の案。利用者の決定ではない。「推測」と書いた部分は確かめていない。この文書は実装でも受入結果でもない。
 **対象:** 製品版の起動イメージで、Settings で選んだ言語とテーマが保存されず、再起動後に残らない件
-**作成日:** 2026-12-24
+**作成日:** 2026-12-24（同日、独立レビューの指摘を反映）
 **製品コードの変更:** なし（この文書だけを追加する）。`user/nagi-init`、Session、保存形式、署名のコードは変えない。変更が要る場所は、ファイル名と関数名で示すだけにする。
 
 ## 0. この文書の位置づけと根拠
@@ -30,7 +30,7 @@
 
 ### 1.1 起動イメージで動く経路
 
-確かめた（コードを読んで）: 起動イメージの PID 1 には `linux_task24_settings` が付かないので、ログイン後のデスクトップは `user/nagi-init/src/linux_release_desktop.rs` の `run` と `launch` の経路になる。この経路では、アプリを1つずつ子プロセスとして起動し、そのアプリが閉じるまで `launch` の中で画面と入力を受け渡す。Escape は PID 1 の側で受け取り（`escape_closes_application`）、アプリを閉じる。
+確かめた（コードを読んで）: 起動イメージの PID 1 には `linux_task24_settings` が付かないので、ログイン後のデスクトップは `user/nagi-init/src/linux_release_desktop.rs` の `run` と `launch` の経路になる。この経路では、アプリを1つずつ子プロセスとして起動し、そのアプリが閉じるまで `launch` の中で画面と入力を受け渡す。Settings では、Escape を PID 1 の側で受け取り（`escape_closes_application`）、アプリを閉じる。Files・Notes・Calendar では、この関数は false を返し、Escape はアプリに渡す。
 
 確かめた（コードを読んで）: 開発用の経路（`user/nagi-init/src/linux_task24_endpoint_launch.rs` の `desktop_shell::SettingsRuntime` を組み立てる部分、`user/nagi-init/src/linux_task24_desktop_shell/settings.rs` の `DesktopSettings`）は、Settings を PID 1 の中で動かし、保存・読み込み・言語の写し・パスワード変更をすべてつないでいる。ただし cfg `linux_task24_settings` の下にあるので、起動イメージには入らない。
 
@@ -48,12 +48,12 @@
 | 読み込み | **つながっていない**。アプリを開くたびに `reload` が `Unavailable` になり、状態が `SettingsStatus::ReloadRequired` になる | `runtime.rs` の `SettingsSession::open_with_unavailable_locale` |
 | デスクトップへの反映 | **ない**。`ShellModel::new(locale)` でテーマは Light に固定。`ShellModel::apply_preferences` は `linux_task24_settings` かつ release でないときだけ入る | `user/nagi-init/src/desktop_shell_model.rs` の `ShellModel::new`・`apply_preferences` |
 | 後から開くアプリの言語 | ログインしたときの言語に固定。`run` が受け取った `locale` を、そのまま各アプリの `--locale` に渡す | `linux_release_desktop.rs` の `run`・`launch`、`user/nagi-init/src/linux_init.rs` の `app_receives_system_locale_argument` |
-| 起動前（ログイン画面）の言語 | 登録したときに選んだ言語だけ。保存した言語を写す関数 `mirror_settings_locale` は `linux_task24_settings` の下なので起動イメージに入らない | `user/nagi-linux-account-verifier/src/lib.rs` の `load_system_locale`・`store_system_locale`・`publish_first_owner_with_locale`、`user/nagi-init/src/linux_initial_login_c2.rs` の `mirror_settings_locale`、`user/nagi-init/src/linux_c1_boot_recovery.rs` の `mirror_settings_locale`・`pre_login_locale` |
+| 起動前（ログイン画面）の言語 | 登録したときに選んだ言語だけ。保存した言語を写す関数 `mirror_settings_locale` は `linux_task24_settings` の下なので起動イメージに入らない。さらに、起動のときに一度だけ読んだ言語を、同じ起動の中でログアウトしたあとの Unlock 画面と次のデスクトップにも使う（`user/nagi-init/src/linux_task24_endpoint_launch.rs` の `run_release_login` で、`recovered.system_locale()` を最初に読み、ログアウト後も同じ値で `LinuxOwnerUnlock::new` を作り直す） | `user/nagi-linux-account-verifier/src/lib.rs` の `load_system_locale`・`store_system_locale`・`publish_first_owner_with_locale`、`user/nagi-init/src/linux_initial_login_c2.rs` の `mirror_settings_locale`、`user/nagi-init/src/linux_c1_boot_recovery.rs` の `mirror_settings_locale`・`pre_login_locale` |
 | パスワード変更 | **ない**。行を選ぶと `run_with_settings_runtime` がエラーを返し、`main` が終了コード 78 で終わる。PID 1 側の `change_owner_password` は `linux_task24_settings` の下 | `apps/nagi-settings/src/lib.rs` の `run_with_settings_runtime`、`apps/nagi-settings/src/main.rs`、`linux_initial_login_c2.rs` の `change_owner_password` |
 
 確かめた（試験を動かして）: `cargo test --manifest-path apps/nagi-settings/Cargo.toml --lib` のうち、`c1_owner_absence_keeps_settings_read_write_and_secure_action_fail_closed` と `canonical_product_locale_is_displayed_when_owner_read_is_unavailable` が通った（ホストの Linux、2026-12-24、`main` 7450616）。この2つは、今の製品版が「読み込みも書き込みもしない」「パスワード変更の要求で呼び出し口を使わない」ことを確かめる試験である。
 
-推測: 起動試験の画面で、Dark を選んだあとに「再読み込みが必要」という表示が出て、テーマが変わらないのはこのためである。画面の PNG と照らしてはいない。
+推測: `open_with_unavailable_locale` は開いた直後に `ReloadRequired` にするので、起動試験の画面では、Dark を選ぶ前から `settings.preferences.reload-required` の文言（日本語「設定再確認」、英語「Reload settings before saving.」）が出ていて、選んでもテーマが変わらないと考えられる。画面の PNG と照らしてはいない。
 
 ### 1.3 足りない接続
 
@@ -65,6 +65,7 @@
 | G-4 | デスクトップが、ログインしたときと Settings を閉じたときに保存済みの値を読み、`ShellModel` に反映すること | デスクトップのテーマと言語が変わらない |
 | G-5 | 後から開くアプリへ、新しい言語を渡すこと | Settings で言語を変えても、次に開く Notes などが古い言語のまま |
 | G-6 | パスワード変更の、安全な入力の経路 | 選ぶと Settings が終了する |
+| G-7 | 同じ起動の中でログアウトしたあと、起動前の言語の写しを読み直すこと | ログアウト後の Unlock 画面が、保存した言語にならない |
 
 保存形式（`codec.rs`）と保存先（C1 の Settings 用スナップショット）はすでにあるので、言語とテーマについては**保存形式を変える必要はない**。
 
@@ -76,7 +77,7 @@
 2. 保存形式は今の `NAGI-SETTINGS` スキーマ 1 のまま使う。
 3. PID 1 は、書く前に中身を `codec::decode` で確かめ、正しくない中身は書かない。
 4. 起動前の言語の写しは、アプリが言った言語ではなく、**保存済みのスナップショットの言語**を PID 1 が読んで書く。保存していない言語が写されることをなくすためである。
-5. デスクトップへの反映は、Settings を閉じたとき（子プロセスを片付けたあと）に、PID 1 が保存済みの値を読み直して行う。今の製品版のデスクトップは、アプリを1つずつ開いて閉じるまで待つので、この時点で反映すれば足りる（1.1 で確かめた）。
+5. デスクトップへの反映は、Settings を閉じたとき（Settings の worker が止まり、子プロセスを片付けたあと）に、PID 1 が保存済みの値を読み直して行う。今の製品版のデスクトップは、アプリを1つずつ開いて閉じるまで待つので、この時点で反映すれば足りる（1.1 で確かめた）。
 6. 失敗しても、デスクトップは止めない。前の値のまま使い続け、Settings の画面に理由を出す。
 
 ### 2.2 保存用の窓口（新しい通信の形）
@@ -91,6 +92,7 @@ Calendar の `user/nagi-calendar/src/owner_channel.rs`（`CalendarOwnerRequest`�
 | `Replace` | `expected_revision`（なし＝初めての保存）、`bytes` | `Applied { revision }`・`Conflict { current_revision }`・`Rejected`（中身が正しくない）・`NotApplied`・`OutcomeUnknown` |
 | `MirrorStoredLocale` | なし | `Mirrored { locale }`・`MirrorFailed` |
 
+- 初めての保存も `Replace`（期待値なし）にまとめる。Calendar は `CreateInitial` と `AlreadyInitialized` で初めての書き込みを一度だけに絞っているが、Settings には一度きりの初期化が要らないからである。初めての保存の結果が分からず、次に読んだときにまだない（`Missing`）と分かれば、もう一度初めから保存してよい。
 - 窓口にはオブジェクト ID、プロファイル、パス、Session の指定を載せない（Calendar と同じ）。どのスナップショットかは、PID 1 が起動のときに結び付ける。
 - 1回の中身の上限は、`codec.rs` の見出し 32 バイトと中身 4096 バイトの合計にする。
 - `Applied` は、PID 1 が書いたあとに Session と子プロセスがまだ生きていると確かめられたときだけ返す（`user/nagi-init/src/linux_release_calendar_owner.rs` の `serve` と同じ考え）。
@@ -105,7 +107,7 @@ Calendar の `user/nagi-calendar/src/owner_channel.rs`（`CalendarOwnerRequest`�
 - `Read` は `AuthorizedProfileSnapshot::with_storage` で読む。
 - `Replace` は、まず `codec::decode` で中身を確かめ、見出しの revision が「今の revision ＋1」（まだないときは 1）になっているかを確かめてから、`compare_and_replace` で書く。正しくなければ書かずに `Rejected` を返す。
 - `MirrorStoredLocale` は、スナップショットを読み直して言語を取り出し、`store_system_locale` に書く。書いた言語を返す。
-- 片付け: 子プロセスが終わるか、Session が取り消されると、worker は止まる（Calendar と同じ `OwnerWorker`）。ログアウトのときの片付けは、今の子プロセスの片付けに含まれる（推測。Calendar と同じ流れになることを実装のときに試験で確かめる）。
+- 片付け: 子プロセスが終わるか、Session が取り消されると、worker は止まる（Calendar と同じ `OwnerWorker`）。Escape は保存の途中でも Settings を閉じるので、worker は、受けかけた `Replace` を書き終えるか、結果不明と決めてから止まる。2.5 の読み直しは、そのあとに行う。ログアウトのときの片付けは、今の子プロセスの片付けに含まれる（推測。Calendar と同じ流れになることを実装のときに試験で確かめる）。
 
 `launch` での組み立て（`user/nagi-init/src/linux_release_desktop.rs`）:
 
@@ -120,17 +122,17 @@ Calendar の `user/nagi-calendar/src/owner_channel.rs`（`CalendarOwnerRequest`�
 
 `apps/nagi-settings/src/lib.rs` の `run_product` を次のように変える（案）。
 
-- FD 4 に、つながった AF_UNIX のストリームがあれば、それを使う `OwnerChannelSettingsProvider`（`PreferencesPersistence` の実装）を作り、`open` で返す。`reload` は `Read`、`save` は今の `ObservedPreferences::save` と同じ手順（前に読んだ revision を期待値にして `encode_replacement` の結果を `Replace` で送る）。
-- `mirror_locale` は `MirrorStoredLocale` を送り、返ってきた言語が画面の言語と同じなら成功にする。違えば失敗にして、今の `SettingsStatus::LocaleSyncFailed` を出す。
+- FD 4 に、つながった AF_UNIX のストリームがあれば、窓口ごしに `Read`・`Replace` を送る `SnapshotStorage` の実装を作り、それを包む `SettingsSnapshotScope`（`preferences.rs` の `pub(crate)` の trait）の実装 `OwnerChannelSettingsScope` を作る。`open` は、既存の `SettingsStore::new(OwnerChannelSettingsScope)` を返す。こうすると、保存の手順（前に読んだ revision を期待値にして `encode_replacement` の結果を書く、`ObservedPreferences`）は既存の部品をそのまま使い、書き直さない。窓口にはオブジェクト ID を載せないので、アプリ側の `SnapshotStorage` には固定の値を渡し、その値は使わない。どのオブジェクトかは PID 1 が決める。
+- `mirror_locale` は `MirrorStoredLocale` を送り、返ってきた言語が画面の言語と同じなら成功にする。違えば失敗にして、今の `SettingsStatus::LocaleSyncFailed` を出す。`SettingsSession::save` は保存に成功するたびに `mirror_locale` を呼ぶので、保存の直後の写しはこれで行える。写しに失敗したあとの写し直しは、アプリではなく PID 1 が受け持つ（2.6）。
 - FD 4 がなければ、今と同じ `UnavailableSettingsProvider` のままにする（窓口がない古い PID 1 と組み合わせても、黙って書かない）。
 
-`settings_store` の各ファイル（`runtime.rs`、`preferences.rs`、`codec.rs`、`panel.rs`）は `user/nagi-init` にあるので、この変更では**取り込んで使うだけで、中身は変えない**。`SettingsSession` は今のまま使える（`PreferencesPersistence` の実装を差し替えるだけで、保存・読み込み・失敗表示・言語の写しの順番は今の試験 `saves_locale_and_dark_theme_through_the_owner_store_and_reopens_them` などで確かめられている）。
+`settings_store` の各ファイル（`runtime.rs`、`preferences.rs`、`codec.rs`、`panel.rs`）は `user/nagi-init` にあるので、この変更では**取り込んで使うだけで、中身は変えない**。`SettingsSession` と `SettingsStore` は今のまま使える（`open` が返すものを差し替えるだけで、保存・読み込み・失敗表示・言語の写しの順番は今の試験 `saves_locale_and_dark_theme_through_the_owner_store_and_reopens_them` などで確かめられている）。
 
 ### 2.5 デスクトップへの反映
 
 - ログインしたとき: `linux_release_desktop::run` の最初に、Settings のスナップショットを一度取り、`SettingsStore::reload` で読み、`ShellModel` に反映する。読めない、またはまだないときは、今の値（ログイン時の言語と Light）のままにする。
-- Settings を閉じたとき: `launch` が Settings の子プロセスを片付けたあとに、同じように読み直して反映する。反映した言語を、以後の `launch` に渡す `locale` にする（G-5）。
-- 変える場所: `user/nagi-init/src/desktop_shell_model.rs` の `ShellModel::apply_preferences` の cfg を、release の `linux-settings-surface` でも入るようにする。`linux_release_desktop.rs` の `run` で `locale` を変えられる値にする。
+- Settings を閉じたとき: Settings の worker が止まり（2.3）、`launch` が Settings の子プロセスを片付けたあとに、同じように読み直して反映する。反映した言語を、以後の `launch` に渡す `locale` にする（G-5）。
+- 変える場所: `user/nagi-init/src/desktop_shell_model.rs` の `ShellModel::apply_preferences` の cfg を、release の `linux-settings-surface` でも入るようにする。`ShellModel` の `settings` フィールドも同じ cfg（`all(linux_task24_settings, not(nagi_release_build))`）の下にあり、`apply_preferences` が true にしているので、このフィールドを製品版でも持つか、製品版では `apply_preferences` が触らないようにするかを合わせて決める。`linux_release_desktop.rs` の `run` で `locale` を変えられる値にする。
 - Notes・Calendar・Files は今テーマを受け取らない（`--locale` だけ）。他のアプリのテーマは、この設計の範囲に入れない（7 章の K-4）。
 - ログイン画面のテーマは、起動前の写しがないので Light のまま（7 章の K-4）。
 
@@ -138,7 +140,9 @@ Calendar の `user/nagi-calendar/src/owner_channel.rs`（`CalendarOwnerRequest`�
 
 - 写しは 2.3 の `MirrorStoredLocale` で PID 1 が行う。中で使う関数は、今の `linux_initial_login_c2.rs` の `mirror_settings_locale` と同じ（`with_ready_session` の中で `store_system_locale` を呼ぶ）。
 - そのために、`mirror_settings_locale`（`linux_initial_login_c2.rs` と `linux_c1_boot_recovery.rs`）の cfg を、起動イメージの cfg でも入るようにする。
-- 写しに失敗しても保存は取り消さない。保存が正本で、写しは次の起動のときのログイン画面のためのものだからである（今の `SettingsSession::save` の考えと同じ）。次に Settings を開いたとき、保存済みの言語と写しが違えば、もう一度写す（今の `reload_source` の `retry_locale_mirror`）。
+- 写しに失敗しても保存は取り消さない。保存が正本で、写しはログイン画面のためのものだからである（今の `SettingsSession::save` の考えと同じ）。
+- 写し直しは PID 1 が行う。2.5 の読み直し（ログインしたときと、Settings を閉じたとき）で、PID 1 は保存済みの言語と `load_system_locale` の値を比べ、違えば `store_system_locale` で写す。今の `SettingsSession` は、開くときに保存済みの言語と `pre_login_locale`（製品版では `--locale`）を比べて写し直すが、2.5 で反映した言語を以後の `--locale` にすると、写しに失敗していても2つの値が同じになり、写し直さない。そのため、写しの値そのものと比べる PID 1 の側に、写し直しを置く。
+- 同じ起動の中でログアウトしたとき: `linux_task24_endpoint_launch.rs` の `run_release_login` で、ログアウトのあと `LinuxOwnerUnlock::new` を作り直す前に、`recovered.system_locale()`（`linux_c1_boot_recovery.rs` の `pre_login_locale` → `load_system_locale`）を読み直し、その言語で Unlock 画面を作り、次のログインの `linux_release_desktop::run` にも渡す（G-7）。
 
 ### 2.7 画面に出す理由
 
@@ -165,8 +169,10 @@ Calendar の `user/nagi-calendar/src/owner_channel.rs`（`CalendarOwnerRequest`�
 | 新しい `user/nagi-init/src/linux_release_settings_owner.rs` | 2.3 の worker | `user/nagi-init` |
 | `user/nagi-init/src/linux_release_desktop.rs` の `launch`・`run` | 2.3 の組み立て、2.5 の反映 | `user/nagi-init`、Session に結び付いた受け渡し |
 | `user/nagi-init/src/linux_init.rs` の `ProcessFilesystemPolicy` と、FD 4 を渡す部分 | 2.3 | `user/nagi-init` |
-| `user/nagi-init/src/desktop_shell_model.rs` の `ShellModel::apply_preferences` の cfg | 2.5 | `user/nagi-init` |
+| `user/nagi-init/src/desktop_shell_model.rs` の `ShellModel::apply_preferences` と `settings` フィールドの cfg | 2.5 | `user/nagi-init` |
 | `user/nagi-init/src/linux_initial_login_c2.rs`・`linux_c1_boot_recovery.rs` の `mirror_settings_locale` の cfg | 2.6 | `user/nagi-init`、Session |
+| `user/nagi-init/src/linux_task24_endpoint_launch.rs` の `run_release_login`（ログアウト後の言語の読み直し） | 2.6 | `user/nagi-init`、Session |
+| `user/nagi-init/src/linux_release_desktop.rs` の `run`・`launch`（保存済みの言語と写しを比べて写し直す） | 2.6 | `user/nagi-init`、Session |
 | `tools/linux-boot/run_main_image_flow.py` の `first_boot`・`second_boot` | 4 章の起動試験 | 試験の手順（ワークフローを変えるかは K-3） |
 
 署名のコード、Settings のマニフェスト（`apps/nagi-settings/manifests/org.nagi.settings.manifest`）、保存形式は変えない。Calendar のマニフェストにも権限の項目はなく、owner channel にマニフェストの権限は要らない（確かめた、コードを読んで）。
@@ -201,7 +207,7 @@ P-1。アプリのプロセスに秘密を渡さずに済み、すでにある�
 
 - 窓口に要求 `RequestPasswordChange` を足す（2.2 のクレート）。返事は結果の種類（`PasswordResult` の Changed・WrongCurrent・Wait・Same・Invalid・Unavailable・OutcomeUnknown）だけで、秘密は載せない。
 - PID 1 側: `linux_release_desktop.rs` の `launch` の画面の受け渡しの中で、要求を受けたら `PasswordPanel` を PID 1 の画面として出し、終わったら Settings の画面に戻す。`linux_initial_login_c2.rs` の `change_owner_password` の cfg を起動イメージでも入るようにする。
-- この部分は `user/nagi-init` と Session と、認証の記録の書き換えに触れる。設計の細部（画面の切り替え、Escape の扱い、失敗回数の制限の共有）は、別の設計書に分けることをすすめる（K-2）。
+- この部分は `user/nagi-init` と Session と、認証の記録の書き換えに触れる。設計の細部（画面の切り替え、Escape の扱い、失敗回数の制限の共有、PID 1 の入力画面をアプリが描いた似た画面と見分ける手がかり）は、別の設計書に分けることをすすめる（K-2）。アプリは同じ見た目の画面を描けるので、見分ける手がかりがないと、偽の画面にパスワードを入れてしまうおそれがある。
 
 ## 4. 確かめる試験の項目
 
@@ -213,7 +219,9 @@ P-1。アプリのプロセスに秘密を渡さずに済み、すでにある�
 | H-2 | `Replace` で、正しくない中身（見出しの壊れ、版の違い、revision が「今＋1」でない）を書かずに `Rejected` を返す | 同上と PID 1 側の worker |
 | H-3 | revision が合わないと `Conflict`、書いた結果が分からないと `OutcomeUnknown` になり、Session か子プロセスを失ったあとに `Applied` を返さない | PID 1 側の worker |
 | H-4 | `MirrorStoredLocale` は、アプリが言った言語ではなく保存済みの言語を写す | PID 1 側の worker |
-| H-5 | Settings アプリが、窓口ごしに日本語と Dark を保存し、開き直すと戻る（今の `saves_locale_and_dark_theme_through_the_owner_store_and_reopens_them` を、socketpair ごしにしたもの） | `apps/nagi-settings` |
+| H-4b | 写しに失敗したあと、Settings を閉じたとき、またはもう一度ログインしたときに、PID 1 が保存済みの言語と写しの違いに気づいて写し直す | `user/nagi-init` |
+| H-4c | 保存の途中で Escape で閉じても、worker が書き込みの結果（書けた、または結果不明）を決めてから止まり、そのあとの読み直しが保存済みの値を返す | `user/nagi-init` |
+| H-5 | Settings アプリが、窓口ごしに日本語と Dark を保存し、開き直すと戻る（今の `saves_locale_and_dark_theme_through_the_owner_store_and_reopens_them` を、socketpair ごしにして `SettingsStore` を使ったもの） | `apps/nagi-settings` |
 | H-6 | FD 4 がないときは、今と同じく読み書きせず `ReloadRequired` になる（今の `c1_owner_absence_keeps_settings_read_write_and_secure_action_fail_closed` を残す） | `apps/nagi-settings` |
 | H-7 | デスクトップが、保存済みの値を `ShellModel` に反映し、読めないときは前の値のまま動く | `user/nagi-init` |
 | H-8 | パスワード設定を選んでも Settings が終了せず、理由が画面に出る（3.3 の手直し） | `apps/nagi-settings` |
@@ -223,10 +231,11 @@ P-1。アプリのプロセスに秘密を渡さずに済み、すでにある�
 | 番号 | 手順 | 合格の条件 |
 |---|---|---|
 | B-1 | 1回目の起動で登録し、Settings で日本語と Dark を選んで閉じる | デスクトップがすぐ日本語と Dark になる。次に開く Notes も日本語 |
-| B-2 | 同じ Data で再起動する | ログイン画面が日本語。ログイン後のデスクトップが日本語と Dark。Settings を開くと日本語と Dark が選ばれていて、「読み直しが必要」などの表示がない |
+| B-2 | 同じ Data で再起動する | ログイン画面が日本語。ログイン後のデスクトップが日本語と Dark。Settings を開くと日本語と Dark が選ばれていて、`settings.preferences.reload-required` の文言（日本語「設定再確認」、英語「Reload settings before saving.」）が出ない |
 | B-3 | B-2 のあと、Data の中の Settings のスナップショットを読む（#1121 の、保存した文字を Data から読む確認と同じやり方） | 見出しが `NAGI-SETTINGS` で、言語が `ja-JP`、テーマが dark |
 | B-4 | 英語と Light に戻して再起動する | ログイン画面とデスクトップが英語と Light に戻る |
-| B-5 | 同じ起動の中で、ログアウトしてもう一度ログインする | 値が残っている |
+| B-5 | 同じ起動の中で、Settings で言語を変えてからログアウトし、もう一度ログインする | ログアウト後の Unlock 画面が新しい言語になっている。ログイン後のデスクトップと Settings にも値が残っている |
+| B-5b | Settings で保存した直後に Escape で閉じる | デスクトップが保存済みの値を反映する。再起動後も同じ値 |
 | B-6 | Data の空きがない状態で保存する（#1119 が直ってから） | 画面に「保存できなかった」が出て、デスクトップは前の値のまま。空きを戻すと保存できる |
 | B-7 | パスワード設定を選ぶ | Settings が終了しない（3.3 の手直しのあと）。P-1 のあとは、変更して再起動すると新しいパスワードで入れ、古いパスワードでは入れない。現在のパスワードを間違えると、ログイン画面と同じ失敗回数に数えられる |
 
@@ -242,8 +251,8 @@ B-1〜B-5 が通ったら、`run_main_image_flow.py` の `second_boot` の「保
 | 2 | 窓口の形 | `crates/nagi-settings-owner-channel` と H-1 | 300 | 触れない |
 | 3 | Settings アプリの窓口対応 | `OwnerChannelSettingsProvider`、FD 4 の受け取り、H-5・H-6 | 300 | 触れない（取り込んでいるファイルは変えない） |
 | 4 | パスワード行の手直し | 終了しないで理由を出す、H-8 | 100 | 触れない |
-| 5 | PID 1 側の窓口 | `linux_release_settings_owner.rs`、`ProcessFilesystemPolicy`、`launch` の組み立て、H-2〜H-4 | 500 | 触れる（`user/nagi-init`、Session に結び付いた受け渡し） |
-| 6 | デスクトップへの反映と起動前の言語 | `ShellModel::apply_preferences` の cfg、`run` の `locale`、`mirror_settings_locale` の cfg、H-7 | 250 | 触れる（`user/nagi-init`、Session） |
+| 5 | PID 1 側の窓口 | `linux_release_settings_owner.rs`、`ProcessFilesystemPolicy`、`launch` の組み立て、H-2〜H-4・H-4c | 500 | 触れる（`user/nagi-init`、Session に結び付いた受け渡し） |
+| 6 | デスクトップへの反映と起動前の言語 | `ShellModel::apply_preferences` の cfg、`run` の `locale`、`mirror_settings_locale` の cfg、PID 1 の写し直し、`run_release_login` のログアウト後の読み直し、H-4b・H-7 | 350 | 触れる（`user/nagi-init`、Session） |
 | 7 | 起動試験 | B-1〜B-5 を `run_main_image_flow.py` に入れる | 200 | 試験の手順。ワークフローも変えるなら K-3 |
 | 8 以降 | パスワード変更 P-1 | 別の設計書と実装 | — | 触れる |
 
@@ -263,7 +272,7 @@ PR 2〜4 は、PID 1 の変更（PR 5）より先に入れてよい。PID 1 が 
 | 番号 | 決めること | 選択肢 | おすすめ |
 |---|---|---|---|
 | K-1 | PID 1 側（5 章の PR 5・6）を、誰がいつ作るか。`user/nagi-init` と Session に触れる | (a) この作業の決まりに、2.9 の表の場所だけの例外を認める (b) `user/nagi-init` の担当（別の担当）が作る (c) 今は作らない | (b)。Terminal の保存領域の片付け（D-10）と同じ扱いで、PR 2〜4 は先に進められる |
-| K-2 | パスワード変更の作り方 | P-1・P-2・P-3（3.2） | P-1。細部は別の設計書に分ける |
+| K-2 | パスワード変更の作り方 | P-1・P-2・P-3（3.2） | P-1。細部（入力画面の見分け方を含む）は別の設計書に分ける |
 | K-3 | 起動試験で Settings を合否に入れる時期 | (a) PR 5・6 が入ったらすぐ (b) 12/26 以降のワークフロー変更とまとめる | (b)。ワークフローを変えない期間の約束に合わせる |
 | K-4 | テーマをどこまで効かせるか | (a) デスクトップと Settings だけ (b) Notes・Calendar・Files にも渡す (c) ログイン画面にも写す | (a)。他のアプリはテーマを受け取る仕組みがまだなく、別の件にする |
 | K-5 | パスワード行の手直し（3.3）の文言を足す場所 | (a) `user/nagi-localization` に足す (b) Settings アプリの中に置く | (a)。英語と日本語を同じ扱いにする決まり（`docs/architecture/language-architecture.md`）に合わせる。ただし `user/nagi-localization` への移し替えは利用者の確認が要るという前の約束があるので、足してよいかを確かめたい |
