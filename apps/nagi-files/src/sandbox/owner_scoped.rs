@@ -586,6 +586,50 @@ impl<'root, 'report> OwnerScopedView<'root, 'report> {
     }
 }
 
+fn copy_owner_scoped(
+    view: &mut OwnerScopedView<'_, '_>,
+    source: &Location,
+    destination: &Location,
+    name: &FileName,
+    cancellation: &CancellationToken,
+    check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+) -> Result<FileEntry, FilesError> {
+    check_active()?;
+    let source_path = view.public_path(source)?;
+    let source_metadata = view
+        .root
+        .metadata(&source_path)
+        .map_err(|error| map_io_error(error).at(source.clone()))?;
+    if source_metadata.kind == FilesRootEntryKind::Symlink {
+        return Err(FilesError::new(FilesErrorKind::SymlinkNotAllowed).at(source.clone()));
+    }
+    let (destination_path, target) = view.checked_destination(destination, name)?;
+    let mut activity_error = None;
+    let result = view.root.copy_path(&source_path, &destination_path, || {
+        if cancellation.is_cancelled() {
+            return true;
+        }
+        match check_active() {
+            Ok(()) => false,
+            Err(error) => {
+                activity_error = Some(error);
+                true
+            }
+        }
+    });
+    if let Some(error) = activity_error {
+        return Err(error);
+    }
+    result.map_err(|error| {
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            FilesError::new(FilesErrorKind::Cancelled).at(target.clone())
+        } else {
+            map_destination_error(error).at(target.clone())
+        }
+    })?;
+    view.metadata(&target)
+}
+
 impl FilesystemProvider for OwnerScopedView<'_, '_> {
     fn availability(&self) -> ProviderAvailability {
         ProviderAvailability::Available
@@ -803,27 +847,26 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         name: &FileName,
         cancellation: &CancellationToken,
     ) -> Result<FileEntry, FilesError> {
-        let source_path = self.public_path(source)?;
-        let source_metadata = self
-            .root
-            .metadata(&source_path)
-            .map_err(|error| map_io_error(error).at(source.clone()))?;
-        if source_metadata.kind == FilesRootEntryKind::Symlink {
-            return Err(FilesError::new(FilesErrorKind::SymlinkNotAllowed).at(source.clone()));
-        }
-        let (destination_path, target) = self.checked_destination(destination, name)?;
-        self.root
-            .copy_path(&source_path, &destination_path, || {
-                cancellation.is_cancelled()
-            })
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::Interrupted {
-                    FilesError::new(FilesErrorKind::Cancelled).at(target.clone())
-                } else {
-                    map_destination_error(error).at(target.clone())
-                }
-            })?;
-        self.metadata(&target)
+        let mut check_active = || Ok(());
+        copy_owner_scoped(
+            self,
+            source,
+            destination,
+            name,
+            cancellation,
+            &mut check_active,
+        )
+    }
+
+    fn copy_cancellable(
+        &mut self,
+        source: &Location,
+        destination: &Location,
+        name: &FileName,
+        cancellation: &CancellationToken,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<FileEntry, FilesError> {
+        copy_owner_scoped(self, source, destination, name, cancellation, check_active)
     }
 
     fn move_item(

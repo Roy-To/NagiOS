@@ -496,21 +496,33 @@ fn copy_rejects_a_destination_inside_the_source_without_creating_a_partial_copy(
         .provider_mut()
         .insert_folder(&Location::parse("source").unwrap())
         .unwrap();
+    let source_destination = Location::parse("source").unwrap();
     let destination = Location::parse("source/nested").unwrap();
     service.provider_mut().insert_folder(&destination).unwrap();
 
-    let error = service
-        .copy(
-            &source,
-            &destination,
-            &FileName::parse("copy").unwrap(),
-            Actor::User,
-            &CancellationToken::new(),
-        )
-        .unwrap_err();
+    for (destination, name, target) in [
+        (&source_destination, "source", "source/source"),
+        (&destination, "copy", "source/nested/copy"),
+    ] {
+        let error = service
+            .copy(
+                &source,
+                destination,
+                &FileName::parse(name).unwrap(),
+                Actor::User,
+                &CancellationToken::new(),
+            )
+            .unwrap_err();
 
-    assert_eq!(error.kind, FilesErrorKind::DestinationInsideSource);
-    assert!(service.list(&destination).unwrap().is_empty());
+        assert_eq!(error.kind, FilesErrorKind::DestinationInsideSource);
+        assert_eq!(
+            service
+                .metadata(&Location::parse(target).unwrap())
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::NotFound
+        );
+    }
 }
 
 #[test]
@@ -4516,6 +4528,74 @@ fn sandbox_copy_nested_rename_move_identity_conflicts_and_descendant_guard() {
         let nested = Location::parse("destination/renamed/nested/file.txt").unwrap();
         assert_eq!(reopened.read_file(&nested).unwrap(), b"payload");
     }
+}
+
+#[test]
+fn sandbox_copy_deep_tree_keeps_file_buffers_off_the_recursion_stack() {
+    let temp = TempSandbox::new();
+    let mut provider = SandboxProvider::new(temp.path()).unwrap();
+    let source = provider
+        .create_folder(&Location::root(), &FileName::parse("source").unwrap())
+        .unwrap();
+    fs::write(temp.path().join("source/leaf.txt"), b"deep").unwrap();
+    let mut current = source.child_location();
+    for _ in 0..160 {
+        current = provider
+            .create_folder(&current, &FileName::parse("d").unwrap())
+            .unwrap()
+            .child_location();
+    }
+
+    provider
+        .copy(
+            &source.child_location(),
+            &Location::root(),
+            &FileName::parse("deep-copy").unwrap(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+
+    assert_eq!(
+        provider
+            .read_file(
+                &Location::parse("deep-copy/leaf.txt").unwrap(),
+                crate::MAX_PREVIEW_BYTES
+            )
+            .unwrap(),
+        b"deep"
+    );
+
+    let source = provider
+        .metadata(&Location::parse("source").unwrap())
+        .unwrap();
+    let mut service = FilesService::new(provider, full_capabilities());
+    let mut checks = 0;
+    let error = service
+        .copy_cancellable(
+            &source,
+            &Location::root(),
+            &FileName::parse("deep-cancel").unwrap(),
+            Actor::User,
+            &CancellationToken::new(),
+            || {
+                checks += 1;
+                if checks == 100 {
+                    Err(crate::FilesError::new(FilesErrorKind::Cancelled))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+
+    assert_eq!(error.kind, FilesErrorKind::Cancelled);
+    assert_eq!(
+        service
+            .metadata(&Location::parse("deep-cancel").unwrap())
+            .unwrap_err()
+            .kind,
+        FilesErrorKind::NotFound
+    );
 }
 
 #[test]

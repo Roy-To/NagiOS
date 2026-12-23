@@ -122,12 +122,13 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
             name,
         } => {
             let source = checked_source(service, resource)?;
-            match service.copy(
+            match service.copy_cancellable(
                 &source,
                 &Location::parse(&destination).ok()?,
                 &FileName::parse(&name).ok()?,
                 actor,
                 &crate::CancellationToken::new(),
+                check_active,
             ) {
                 Ok((entry, _)) => Reply::Changed {
                     entry: entry.into(),
@@ -147,7 +148,12 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
         }
         Request::Duplicate { resource } => {
             let source = checked_source(service, resource)?;
-            match service.duplicate(&source, actor, &crate::CancellationToken::new()) {
+            match service.duplicate_cancellable(
+                &source,
+                actor,
+                &crate::CancellationToken::new(),
+                check_active,
+            ) {
                 Ok((entry, _)) => Reply::Changed {
                     entry: entry.into(),
                 },
@@ -512,18 +518,88 @@ mod tests {
                 .map(|right| CapabilityGrant::allow(Location::root(), right)),
         );
         let mut files = FilesService::new(provider, rights);
+        let source = Entry::from(source);
 
         assert!(matches!(
             dispatch(
                 &mut files,
                 Request::Copy {
-                    resource: reference("folder", &Entry::from(source)),
+                    resource: reference("folder", &source),
                     destination: "folder/nested".into(),
                     name: "copy".into(),
                 }
             ),
             Reply::Conflict
         ));
+        assert!(matches!(
+            dispatch(
+                &mut files,
+                Request::Copy {
+                    resource: reference("folder", &source),
+                    destination: "folder".into(),
+                    name: "folder".into(),
+                }
+            ),
+            Reply::Conflict
+        ));
+    }
+
+    #[test]
+    fn copy_operations_poll_owner_activity_and_leave_no_partial_copy() {
+        use CapabilityRight::*;
+
+        for (duplicate, failing_check) in [(false, 2), (true, 4)] {
+            let mut provider = InMemoryProvider::new();
+            let source = provider
+                .insert_folder(&Location::parse("folder").unwrap())
+                .unwrap();
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                provider
+                    .insert_file(&Location::parse(&format!("folder/{name}")).unwrap(), b"x")
+                    .unwrap();
+            }
+            let rights = CapabilitySet::from_grants(
+                [Enumerate, Read, Create]
+                    .into_iter()
+                    .map(|right| CapabilityGrant::allow(Location::root(), right)),
+            );
+            let mut files = FilesService::new(provider, rights);
+            let source = Entry::from(source);
+            let mut checks = 0;
+            let mut check_active = || {
+                checks += 1;
+                if checks == failing_check {
+                    Err(io::ErrorKind::BrokenPipe.into())
+                } else {
+                    Ok(())
+                }
+            };
+            let request = if duplicate {
+                Request::Duplicate {
+                    resource: reference("folder", &source),
+                }
+            } else {
+                Request::Copy {
+                    resource: reference("folder", &source),
+                    destination: String::new(),
+                    name: "copy".into(),
+                }
+            };
+
+            assert!(matches!(
+                dispatch_with_check(&mut files, request, &mut check_active),
+                Reply::Rejected
+            ));
+            assert_eq!(checks, failing_check);
+            let copied_name = if duplicate { "folder copy" } else { "copy" };
+            assert_eq!(
+                files
+                    .metadata(&Location::parse(copied_name).unwrap())
+                    .unwrap_err()
+                    .kind,
+                FilesErrorKind::NotFound
+            );
+        }
     }
 
     #[cfg(unix)]

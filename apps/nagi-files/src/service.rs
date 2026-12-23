@@ -10,6 +10,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CHECKPOINT_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 
+struct CopyControl<'a> {
+    cancellation: &'a CancellationToken,
+    check_active: &'a mut dyn FnMut() -> Result<(), FilesError>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActivityEvent {
     pub transaction_id: TransactionId,
@@ -336,6 +341,27 @@ where
         self.with_operation(|service| service.copy(source, destination, name, actor, cancellation))
     }
 
+    pub(crate) fn copy_cancellable(
+        &mut self,
+        source: &FileEntry,
+        destination: &Location,
+        name: &FileName,
+        actor: Actor,
+        cancellation: &CancellationToken,
+        mut check_active: impl FnMut() -> Result<(), FilesError>,
+    ) -> Result<(FileEntry, OperationResult), FilesError> {
+        self.with_operation(|service| {
+            service.copy_cancellable(
+                source,
+                destination,
+                name,
+                actor,
+                cancellation,
+                &mut check_active,
+            )
+        })
+    }
+
     pub fn move_item(
         &mut self,
         source: &FileEntry,
@@ -353,6 +379,18 @@ where
         cancellation: &CancellationToken,
     ) -> Result<(FileEntry, OperationResult), FilesError> {
         self.with_operation(|service| service.duplicate(source, actor, cancellation))
+    }
+
+    pub(crate) fn duplicate_cancellable(
+        &mut self,
+        source: &FileEntry,
+        actor: Actor,
+        cancellation: &CancellationToken,
+        mut check_active: impl FnMut() -> Result<(), FilesError>,
+    ) -> Result<(FileEntry, OperationResult), FilesError> {
+        self.with_operation(|service| {
+            service.duplicate_cancellable(source, actor, cancellation, &mut check_active)
+        })
     }
 
     pub fn trash(
@@ -746,13 +784,41 @@ where
         actor: Actor,
         cancellation: &CancellationToken,
     ) -> Result<(FileEntry, OperationResult), FilesError> {
+        let mut check_active = || Ok(());
+        let mut control = CopyControl {
+            cancellation,
+            check_active: &mut check_active,
+        };
         self.copy_with_kind(
             source,
             destination,
             name,
             OperationKind::Copy,
             actor,
+            &mut control,
+        )
+    }
+
+    fn copy_cancellable(
+        &mut self,
+        source: &FileEntry,
+        destination: &Location,
+        name: &FileName,
+        actor: Actor,
+        cancellation: &CancellationToken,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<(FileEntry, OperationResult), FilesError> {
+        let mut control = CopyControl {
             cancellation,
+            check_active,
+        };
+        self.copy_with_kind(
+            source,
+            destination,
+            name,
+            OperationKind::Copy,
+            actor,
+            &mut control,
         )
     }
 
@@ -763,7 +829,7 @@ where
         name: &FileName,
         kind: OperationKind,
         actor: Actor,
-        cancellation: &CancellationToken,
+        control: &mut CopyControl<'_>,
     ) -> Result<(FileEntry, OperationResult), FilesError> {
         self.ensure_available()?;
         let source_location = source.child_location();
@@ -784,10 +850,13 @@ where
         ]);
         self.begin_agent_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
-        match self
-            .provider
-            .copy(&source_location, destination, name, cancellation)
-        {
+        match self.provider.copy_cancellable(
+            &source_location,
+            destination,
+            name,
+            control.cancellation,
+            control.check_active,
+        ) {
             Ok(entry) => {
                 let result = self.success(&intent, vec![entry.id], checkpoint);
                 Ok((entry, result))
@@ -840,8 +909,38 @@ where
         actor: Actor,
         cancellation: &CancellationToken,
     ) -> Result<(FileEntry, OperationResult), FilesError> {
+        let mut check_active = || Ok(());
+        let mut control = CopyControl {
+            cancellation,
+            check_active: &mut check_active,
+        };
+        self.duplicate_with_control(source, actor, &mut control)
+    }
+
+    fn duplicate_cancellable(
+        &mut self,
+        source: &FileEntry,
+        actor: Actor,
+        cancellation: &CancellationToken,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<(FileEntry, OperationResult), FilesError> {
+        let mut control = CopyControl {
+            cancellation,
+            check_active,
+        };
+        self.duplicate_with_control(source, actor, &mut control)
+    }
+
+    fn duplicate_with_control(
+        &mut self,
+        source: &FileEntry,
+        actor: Actor,
+        control: &mut CopyControl<'_>,
+    ) -> Result<(FileEntry, OperationResult), FilesError> {
+        (control.check_active)()?;
         let parent = source.location.clone();
         let entries = self.list(&parent)?;
+        (control.check_active)()?;
         let duplicate_name = available_copy_name(&source.name, &entries)?;
         self.copy_with_kind(
             source,
@@ -849,7 +948,7 @@ where
             &duplicate_name,
             OperationKind::Duplicate,
             actor,
-            cancellation,
+            control,
         )
     }
 
