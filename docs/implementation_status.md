@@ -1,3 +1,30 @@
+## Calendar repeated agenda performance and selection — 2026-12-24
+
+Status: **PARTIAL for Calendar product display; formal 0.2 acceptance was not run.**
+The product day agenda projects stored recurrence rules onto the displayed day,
+reuses that projection while the day and owner-returned events are unchanged,
+and keeps each occurrence's original key for keyboard selection even when
+several rows share one canonical `EventId`. Opening a row still resolves that
+canonical ID through the existing owner store.
+
+The existing bounded recurrence expander now starts near the requested display
+window and stops after that window when no override can move an earlier
+occurrence into it. The public signature, stored data, permissions, wire form,
+and manifest are unchanged. Exceptions continue to use the existing full
+validation and exception checks; overrides keep the conservative full scan
+because they can move an earlier occurrence into the requested window.
+
+The two follow-up regressions failed before the fix: repeated rows did not have
+distinct selectable positions, and 100 legal daily `Count(65_536)` rules had not
+finished after 30 seconds. The final arm64 Host run passed 120 Calendar product
+library tests, one product binary test, four product-entry tests, 61 Calendar
+Core acceptance tests, and four recurrence validation tests. The focused
+eight-test recurrence display run finished in 0.02 seconds. Changed-file
+rustfmt, `git diff --check`, and Clippy with warnings denied passed; the Calendar
+product Clippy invocation allowed only the three pre-existing lint classes in
+unchanged code, and Calendar Core needed no allowance. Product Linux and QEMU
+were not run.
+
 ## Files unused trash listing — 2026-12-23
 
 Status: **PARTIAL for 0.2-M07; owner-scoped Files regression added.** The

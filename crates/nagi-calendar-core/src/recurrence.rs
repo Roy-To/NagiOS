@@ -138,18 +138,75 @@ impl Recurrence {
             }
         }
     }
+    fn generated_before(&self, base: OccurrenceKey, index: usize) -> Result<u32> {
+        match self.frequency {
+            Frequency::InstantEvery { .. } | Frequency::Daily => {
+                u32::try_from(index).map_err(|_| Error::Overflow)
+            }
+            Frequency::Weekly { .. } | Frequency::Monthly => {
+                let mut generated = 0u32;
+                for index in 0..index {
+                    if matches!(self.bound, RecurrenceBound::Count(count) if generated >= count) {
+                        break;
+                    }
+                    let (_, candidate) = self.candidate(base, index as u64)?;
+                    if candidate.is_some() {
+                        generated = generated.checked_add(1).ok_or(Error::Overflow)?;
+                    }
+                }
+                Ok(generated)
+            }
+        }
+    }
+
     fn keys(
         &self,
         base: OccurrenceKey,
         max_scan: usize,
         mut accept: impl FnMut(OccurrenceKey) -> Result<()>,
     ) -> Result<()> {
+        self.keys_from(base, max_scan, 0, |key| {
+            accept(key)?;
+            Ok(false)
+        })
+    }
+
+    fn keys_from(
+        &self,
+        base: OccurrenceKey,
+        max_scan: usize,
+        start_index: usize,
+        mut accept: impl FnMut(OccurrenceKey) -> Result<bool>,
+    ) -> Result<()> {
         self.validate(base)?;
         check_limit(max_scan)?;
-        let mut generated = 0u32;
-        for index in 0..max_scan {
+        let start_index = start_index.min(max_scan);
+        let mut generated = match self.bound {
+            RecurrenceBound::Count(_) => self.generated_before(base, start_index)?,
+            RecurrenceBound::Until(_) => 0,
+        };
+        if matches!(self.bound, RecurrenceBound::Count(count) if generated >= count) {
+            return Ok(());
+        }
+        if let RecurrenceBound::Until(until) = self.bound {
+            if start_index > 0 {
+                let last_skipped = if start_index < max_scan {
+                    start_index - 1
+                } else {
+                    max_scan - 1
+                };
+                let (probe, candidate) = match self.candidate(base, last_skipped as u64) {
+                    Err(Error::InvalidDate | Error::Overflow) => return Ok(()),
+                    result => result?,
+                };
+                if probe > until || candidate == Some(until) {
+                    return Ok(());
+                }
+            }
+        }
+        for index in start_index..max_scan {
             if let RecurrenceBound::Count(count) = self.bound {
-                if generated == count {
+                if generated >= count {
                     return Ok(());
                 }
             }
@@ -170,9 +227,11 @@ impl Recurrence {
             }
             if let Some(key) = candidate {
                 generated = generated.checked_add(1).ok_or(Error::Overflow)?;
-                accept(key)?;
+                if accept(key)? {
+                    return Ok(());
+                }
                 match self.bound {
-                    RecurrenceBound::Count(n) if generated == n => return Ok(()),
+                    RecurrenceBound::Count(n) if generated >= n => return Ok(()),
                     RecurrenceBound::Until(until) if key == until => return Ok(()),
                     _ => {}
                 }
@@ -203,6 +262,54 @@ impl Recurrence {
     }
 }
 
+fn expansion_start_index(
+    draft: &EventDraft,
+    recurrence: &Recurrence,
+    window: Interval,
+    resolver: &dyn TimeZoneResolver,
+    context: Option<&ZoneContext>,
+    max_scan: usize,
+) -> Option<usize> {
+    let base = draft.schedule.key();
+    let mut low = 0usize;
+    let mut high = max_scan;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let (probe, _) = recurrence
+            .candidate(base, u64::try_from(middle).ok()?)
+            .ok()?;
+        let schedule = draft.schedule.shifted(probe, resolver).ok()?;
+        let interval = schedule.resolve(resolver, context).ok()?;
+        if interval.end() > window.start() {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    Some(low)
+}
+
+fn emit_occurrence(
+    result: &mut Vec<Occurrence>,
+    limits: ExpansionLimits,
+    original_key: OccurrenceKey,
+    schedule: Schedule,
+    interval: Interval,
+    window: Interval,
+) -> Result<()> {
+    if interval.overlaps(window) {
+        if result.len() == limits.max_output {
+            return Err(Error::OutputLimitExceeded);
+        }
+        result.push(Occurrence {
+            original_key,
+            schedule,
+            interval,
+        });
+    }
+    Ok(())
+}
+
 /// Expand only the bounded subset; errors never masquerade as complete results.
 /// COUNT includes valid base occurrences before exclusions. Query uses overlap.
 pub fn expand(
@@ -217,19 +324,23 @@ pub fn expand(
     let mut result = vec![];
     let mut emit = |key: OccurrenceKey, schedule: Schedule| -> Result<()> {
         let interval = schedule.resolve(resolver, context)?;
-        if interval.overlaps(window) {
-            if result.len() == limits.max_output {
-                return Err(Error::OutputLimitExceeded);
-            }
-            result.push(Occurrence {
-                original_key: key,
-                schedule,
-                interval,
-            });
-        }
-        Ok(())
+        emit_occurrence(&mut result, limits, key, schedule, interval, window)
     };
     if let Some(r) = &draft.recurrence {
+        if draft.overrides.is_empty() {
+            let start = expansion_start_index(draft, r, window, resolver, context, limits.max_scan)
+                .unwrap_or(0);
+            r.keys_from(draft.schedule.key(), limits.max_scan, start, |key| {
+                let schedule = draft.schedule.shifted(key, resolver)?;
+                let interval = schedule.resolve(resolver, context)?;
+                if !draft.exdates.contains(&key) {
+                    emit_occurrence(&mut result, limits, key, schedule, interval, window)?;
+                }
+                Ok(interval.start() >= window.end())
+            })?;
+            result.sort_by_key(|o| (o.interval.start(), o.original_key));
+            return Ok(result);
+        }
         let mut matched = BTreeSet::new();
         r.keys(draft.schedule.key(), limits.max_scan, |key| {
             matched.insert(key);
