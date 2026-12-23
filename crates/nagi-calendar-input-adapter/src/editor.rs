@@ -173,7 +173,8 @@ impl CalendarEditor {
                     self.insert(ch);
                 }
             }
-            Delete if self.moves_caret => self.remove_after_caret(),
+            // Nothing is after a caret that does not move.
+            Delete => self.remove_after_caret(),
             Navigation(key) if self.moves_caret => match key {
                 KeyCode::ArrowLeft => self.caret = self.before_caret().unwrap_or(0),
                 KeyCode::ArrowRight => {
