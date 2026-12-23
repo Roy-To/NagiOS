@@ -1,3 +1,21 @@
+## Files copy destination Japanese glyph coverage — 2026-12-24
+
+Status: **PARTIAL for 0.2-M07; the Files product wording now uses glyphs
+available in the unchanged native font table.** The Japanese copy destination
+caption changed from `コピー先フォルダー` to `保存先フォルダー`, and the
+shortcut legend changed `コピー` and `複製` to `保存` and `もう1つ`. The
+English strings already use only available ASCII glyphs and are unchanged.
+The product Files surface selects these localization keys while choosing a
+copy destination and when drawing the normal shortcut overlay.
+
+The standalone native bitmap font test failed before the change because
+`コピー先フォルダー` required missing U+30D4 (`ピ`); the shortcut legend also
+required missing `複` and `製`. It passed all eight tests after the wording
+change. The pinned `nightly-2025-08-01` aarch64 Host Files suite passed 154
+library tests and seven preview acceptance tests. The cursor, storage,
+permissions, Session, manifest, and `nagi-init` font data are unchanged.
+Product Linux execution and QEMU were not run.
+
 ## First-party preview identifier alignment — 2026-12-23
 
 Status: **PARTIAL for M19/M26; Host preview identities aligned.** Search and
