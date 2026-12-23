@@ -150,7 +150,8 @@ fn open_rechecks_permission_and_rejects_unknown_targets() {
         app_id,
     };
     assert_eq!(
-        host.open(&missing(nagi_notes::APP_ID), &all).err(),
+        host.open(&missing(nagi_notes::surface::PRODUCT_NOTES_APP_ID), &all)
+            .err(),
         Some(OpenObjectError::NotFound)
     );
     assert_eq!(
