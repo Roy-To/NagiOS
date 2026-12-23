@@ -6,5 +6,6 @@
 //! network access; the PID 1 launch, isolation and screen route live elsewhere.
 
 pub mod commands;
+pub mod input;
 pub mod parse;
 pub mod scrollback;
