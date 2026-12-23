@@ -10,3 +10,6 @@ pub mod input;
 pub mod messages;
 pub mod parse;
 pub mod scrollback;
+mod terminal;
+
+pub use terminal::{Key, Outcome, State, Terminal, PROMPT};
