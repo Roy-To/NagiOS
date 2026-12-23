@@ -17,7 +17,6 @@ pub enum ParseError {
     TooManyWords,
     UnclosedQuote,
     ControlCharacter,
-    /// Text other than ASCII, accepted once the shared input path exists.
     UnsupportedCharacter,
     UnsupportedOperator(char),
 }
@@ -46,9 +45,6 @@ pub fn parse_line(line: &str) -> Result<Vec<String>, ParseError> {
             }
             None if ch.is_whitespace() => {
                 if in_word {
-                    if words.len() == MAX_WORDS {
-                        return Err(ParseError::TooManyWords);
-                    }
                     words.push(std::mem::take(&mut word));
                     in_word = false;
                 }
@@ -64,10 +60,11 @@ pub fn parse_line(line: &str) -> Result<Vec<String>, ParseError> {
         return Err(ParseError::UnclosedQuote);
     }
     if in_word {
-        if words.len() == MAX_WORDS {
-            return Err(ParseError::TooManyWords);
-        }
         words.push(word);
+    }
+    // The byte limit above already bounds how many words can be collected.
+    if words.len() > MAX_WORDS {
+        return Err(ParseError::TooManyWords);
     }
     Ok(words)
 }
