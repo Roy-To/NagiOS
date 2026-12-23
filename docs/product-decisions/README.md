@@ -289,6 +289,7 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 | DEC-127 | [Minagi Design System：ミニマルな共通UIと創作の自由](DEC-127-nagi-design-system.md) | CONFIRMED（ブランド・統一操作12項目、ミニマル・フラット、共通UIによる支援と独自デザインの自由、Desktop軽量性重視、統合OSの端末横断Desktop体験、既存Desktop環境の基盤採用なし、端末横断ShellのDesktop first設計、独自GUI ToolkitとOSS活用、共通2D描画API、Vello採用方針、OSSフォント優先・将来10言語対応目標、Wayland／Smithay条件付き採用と独立した操作体系）／PROVISIONAL（配色・部品・API・技術・版） | 2026-12-20 |
 | DEC-128 | [Nagi Searchの適応型検索（B案）](DEC-128-nagi-search-adaptive-retrieval.md) | CONFIRMED（Nagi独自のSearch Service／Provider、軽量検索優先、必要時のローカル意味検索、検索前の権限適用と正本分離）／PROVISIONAL（技術・API・精度・性能・閾値・版） | 2026-11-25 |
 | DEC-129 | [Minagi for Windows / Minagi for Mac](DEC-129-minagi-desktop-apps.md) | CONFIRMED（独立アプリ・共通化・Profile継続・将来Linux展開の方向）／PROVISIONAL（先行公開・OSS化・技術・版） | 2026-12-20 |
+| DEC-130 | [Terminal 0.2 の範囲と権限の境界](DEC-130-terminal-0.2-scope.md) | CONFIRMED（0.2必須、組み込みコマンドのみ、利用者ファイルに触れない、入力履歴を保存しない、NIPC v1から開始、日本語入力は共通の入力経路のあと、表示名Terminal、設計書の案の採用、保存領域のための保存形式の追加）／PROVISIONAL（0.2より後の範囲・Wayland移行時期） | 2026-12-23 |
 
 
 端末間連携の接続方針（2026-11-16追加）:

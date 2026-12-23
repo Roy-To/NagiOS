@@ -29,6 +29,8 @@ pub struct Tab {
     pub(crate) history_cursor: Option<usize>,
     pub(crate) pending: Option<PendingNavigation>,
     pub(crate) failed_navigation: Option<PendingKind>,
+    /// The shown page has no visit of its own; the cursor is at the last one.
+    pub(crate) shows_unrecorded_page: bool,
 }
 
 impl Tab {
@@ -40,6 +42,7 @@ impl Tab {
             history_cursor: None,
             pending: None,
             failed_navigation: None,
+            shows_unrecorded_page: false,
         }
     }
 
@@ -84,6 +87,7 @@ impl Tab {
             history_cursor,
             pending: None,
             failed_navigation: None,
+            shows_unrecorded_page: false,
         }
     }
 }
