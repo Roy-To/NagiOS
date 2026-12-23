@@ -138,12 +138,14 @@ var generated = """
 // Source: Noto Sans JP Regular, revision f8d157532fbfaeda587e826d4cd5b21a49186f7c.
 // Source SHA-256: \(expectedSHA256); license: SIL Open Font License 1.1.
 // Do not edit by hand; regenerate from the pinned font and locale catalogs.
+// 6x7 top-to-bottom rows, for characters the hand-made system font lacks.
 pub(super) const ASCII_FALLBACK_GLYPHS: &[(u8, [u8; 7])] = &[
 """
 generated += "\n"
 for scalar in printableASCII {
     let bitmap = bitmap(for: scalar, font: latinFont, width: 6, height: 7)
-    let array = bitmap.map { String(format: "0x%02x", $0) }.joined(separator: ", ")
+    // The raster starts with its bottom row; Painter draws the first row on top.
+    let array = bitmap.reversed().map { String(format: "0x%02x", $0) }.joined(separator: ", ")
     generated += String(format: "    (0x%02x, [%@]),\n", scalar, array)
 }
 generated += "];\n\n// Small app surface cells: 7x9 top-to-bottom rows, MSB-first, 7px advance.\n// This additive table leaves the existing Desktop/Settings 6x7 fallback unchanged.\npub(super) const APP_SMALL_ASCII_GLYPHS_7X9: &[(u8, [u16; 9])] = &[\n"
