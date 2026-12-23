@@ -3,7 +3,10 @@
 use super::caret_tests::{caret, draft, press_all};
 use super::layout_tests::{find, has_hint, note, open, press, show, LOCALES};
 use super::refusal_tests::{heading_and_paragraph, through_owner};
-use super::{lookup_glyph, ColorRole, NotesProductView, ProductInputOutcome, Refusal};
+use super::{
+    lookup_glyph, ColorRole, NotesProductCanvas, NotesProductView, OptionalHints,
+    ProductInputOutcome, Refusal, CARD_PADDING, EDITED_BODY_LINES,
+};
 use crate::{Block, BlockKind, InMemoryNoteStore, Locale, NoteDocument, NoteStore, ObjectId};
 use nagi_abi::{INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB, INPUT_KEY_UP};
 use std::collections::BTreeSet;
@@ -234,6 +237,35 @@ fn the_hint_shows_while_the_body_is_edited_and_costs_no_needed_line() {
             show(&mut view, (width, height));
             let lines = view.body_extent.visible_lines;
             assert!(lines >= 3, "{lines} {locale:?} {width}x{height}");
+        }
+    }
+}
+
+#[test]
+fn the_hint_takes_the_place_of_nothing_else() {
+    for locale in LOCALES {
+        for refusal in [None, Some(Refusal::Unconfirmed)] {
+            let mut view = open(locale, &[paragraphs(&["a"])]);
+            press(&mut view, INPUT_KEY_TAB);
+            view.refusal = refusal;
+            for width in [640i32, 480, 320, 240] {
+                for height in 160..=480i32 {
+                    let context = format!("{locale:?} {width}x{height} {refusal:?}");
+                    let margin = (width.min(height) / 16).clamp(8, 24);
+                    let text_width = width - (margin + CARD_PADDING) * 2;
+                    let shown = NotesProductCanvas::arrange(&view, text_width, margin, height);
+                    let without = NotesProductCanvas::arrange_with(
+                        &view,
+                        text_width,
+                        margin,
+                        height,
+                        OptionalHints::default(),
+                    );
+                    assert_eq!(shown.parts, without.parts, "{context}");
+                    let wanted = without.layout.body_lines.min(EDITED_BODY_LINES);
+                    assert!(shown.layout.body_lines >= wanted, "{context}");
+                }
+            }
         }
     }
 }
