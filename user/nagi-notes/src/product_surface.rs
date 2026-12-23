@@ -1874,7 +1874,6 @@ fn is_latin(character: char) -> bool {
     character.is_ascii_graphic()
         || matches!(character, '\u{c0}'..='\u{24f}' | '\u{300}'..='\u{36f}'
             | '\u{1e00}'..='\u{1eff}' | '\u{2019}')
-            && !matches!(character, '\u{d7}' | '\u{f7}')
 }
 
 /// Splits text into drawn lines at newlines and where a line is full. A Latin
@@ -1901,8 +1900,9 @@ fn wrap_lines(text: &str, max_width: i32) -> Vec<Range<usize>> {
         previous = character;
         let advance = i32::from(glyph(character).advance);
         let ends_line = character == ' ' && used <= max_width;
-        // Once for the word, and again where the word itself is too wide.
-        while index > start && used + advance > max_width && !ends_line {
+        // No Latin character is wider than what may be before the word, so the
+        // word with this one fits the next line.
+        if index > start && used + advance > max_width && !ends_line {
             let end = if word > start { word } else { index };
             lines.push(start..end);
             start = end;

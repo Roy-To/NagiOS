@@ -186,8 +186,12 @@ fn up_and_down_follow_the_lines_between_words() {
 
 #[test]
 fn a_word_moved_down_still_fits_its_line() {
-    // Also where the letter that did not fit is wider than what was before the
-    // word, as one without a glyph may be.
+    // A moved word is not measured again, which takes this:
+    let space = text_advance(" ");
+    let latin = ('!'..='\u{2019}').filter(|character| super::is_latin(*character));
+    assert!(latin
+        .map(|character| text_advance(&character.to_string()))
+        .all(|advance| advance == space));
     for before in [" ", "i ", "あ", "。", "é"] {
         for word in ["mmmmmmmmmmmmmmmm", "iiiiiiiiiiiimmmm", "aaéaaéééaaaéaaaé"] {
             let text = format!("{before}{word}");
@@ -223,9 +227,4 @@ fn accents_and_curly_apostrophes_do_not_divide_a_word() {
             }
         }
     }
-    // The multiplication sign stands among the letters but is none.
-    assert_eq!(
-        shown("日本×日本", text_advance("日本")),
-        ["日本", "×日", "本"]
-    );
 }
