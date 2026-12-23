@@ -37,6 +37,14 @@ pub(super) fn press(view: &mut NotesProductView, code: u16) -> ProductInputOutco
     })
 }
 
+/// Leaves a field whose text was changed: Escape asks first, then discards.
+pub(super) fn discard(view: &mut NotesProductView) -> ProductInputOutcome {
+    assert_eq!(press(view, INPUT_KEY_ESCAPE), ProductInputOutcome::Refresh);
+    assert!(view.discard_asked, "Escape did not ask");
+    assert!(view.title_draft.is_some() || view.body_draft.is_some());
+    press(view, INPUT_KEY_ESCAPE)
+}
+
 pub(super) fn note(id: u64, body: Option<&str>) -> NoteDocument {
     let mut note = NoteDocument::new(ObjectId(id), "Title", Timestamp(id));
     note.blocks.extend(
@@ -285,7 +293,7 @@ fn typed_text_caret_and_focus_stay_visible_on_a_low_surface() {
                     }
                     assert!(rejected || !readable, "no save error: {context}");
 
-                    press(&mut view, INPUT_KEY_ESCAPE);
+                    discard(&mut view);
                     assert!(view.title_draft.is_none() && view.body_draft.is_none());
                     let closed = draw(&view, width, height);
                     let focus = role(ColorRole::Focus);
@@ -773,7 +781,7 @@ fn n_starts_another_note_and_cancelling_returns_to_the_one_before() {
         let draft = show(&mut view, (320, 200));
         assert_field_visible(&draft, "a", "new title");
         assert!(find(&draft, "body", ColorRole::TextPrimary).is_none());
-        press(&mut view, INPUT_KEY_ESCAPE);
+        discard(&mut view);
         assert!(show(&mut view, (320, 200)).pixels == before.pixels);
         assert_eq!(store.list(true).unwrap().len(), 2);
 

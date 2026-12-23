@@ -165,7 +165,7 @@ fn a_title_and_a_date_are_corrected_in_the_middle_and_saved() {
             next_frame(&[E]);
             next_frame(&[HOME]);
             assert!(shows(next_frame(&[N]), "nae"));
-            next_frame(&[ESCAPE]);
+            discard(next_frame);
             next_frame(&[ESCAPE]);
         },
     );

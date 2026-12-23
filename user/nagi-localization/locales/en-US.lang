@@ -114,6 +114,7 @@ calendar.end_not_after_start=End must be after start
 calendar.save_failed=Could not save
 calendar.event_changed=The event has changed. Cannot save.
 calendar.event_deleted=The event was deleted. Cannot save.
+calendar.discard_confirm=Not saved. Esc again to discard.
 calendar.load_failed=Calendar unavailable. Esc to close.
 calendar.all_day=All day
 calendar.clock_unavailable=[clock unavailable]

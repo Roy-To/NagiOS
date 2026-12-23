@@ -52,7 +52,11 @@ fn refused(keys: &[u16]) -> (Vec<&'static str>, Vec<usize>) {
             next_frame(&[key]);
         }
         result = Some(shown(&next_frame(&[ENTER])));
-        next_frame(&[ESCAPE]);
+        if keys.iter().all(|&key| key == TAB) {
+            next_frame(&[ESCAPE]);
+        } else {
+            discard(next_frame);
+        }
     });
     assert_eq!(owner.writes, 0, "{keys:?}");
     result.unwrap()
@@ -182,7 +186,7 @@ fn an_event_whose_times_are_not_editable_still_names_a_missing_title() {
         let frame = next_frame(&[ENTER]);
         let message = text(Locale::EnUs, "calendar.title_required");
         assert!(find(&frame, message, ColorRole::TextSecondary).is_some());
-        next_frame(&[ESCAPE]);
+        discard(next_frame);
         next_frame(&[ESCAPE]);
     });
     assert_eq!(owner.writes, 0);
