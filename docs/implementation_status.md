@@ -7,6 +7,11 @@ and keeps each occurrence's original key for keyboard selection even when
 several rows share one canonical `EventId`. Opening a row still resolves that
 canonical ID through the existing owner store.
 
+An occurrence or scan limit stays attached to the affected series. If that rule
+cannot be expanded within the existing per-event bounds, the day keeps the
+rule's original row when its stored base schedule touches that day, while other
+events remain visible instead of Calendar closing.
+
 The existing bounded recurrence expander now starts near the requested display
 window and stops after that window when no override can move an earlier
 occurrence into it. The public signature, stored data, permissions, wire form,
@@ -14,12 +19,13 @@ and manifest are unchanged. Exceptions continue to use the existing full
 validation and exception checks; overrides keep the conservative full scan
 because they can move an earlier occurrence into the requested window.
 
-The two follow-up regressions failed before the fix: repeated rows did not have
-distinct selectable positions, and 100 legal daily `Count(65_536)` rules had not
-finished after 30 seconds. The final arm64 Host run passed 120 Calendar product
-library tests, one product binary test, four product-entry tests, 61 Calendar
-Core acceptance tests, and four recurrence validation tests. The focused
-eight-test recurrence display run finished in 0.02 seconds. Changed-file
+The follow-up regressions failed before the fix: repeated rows did not have
+distinct selectable positions, 100 legal daily `Count(65_536)` rules had not
+finished after 30 seconds, and over-limit or scan-limited rules prevented other
+events from being displayed. The final arm64 Host run passed 121 Calendar
+product library tests, one product binary test, four product-entry tests, 61
+Calendar Core acceptance tests, and four recurrence validation tests. The
+focused nine-test recurrence display run finished in 0.12 seconds. Changed-file
 rustfmt, `git diff --check`, and Clippy with warnings denied passed; the Calendar
 product Clippy invocation allowed only the three pre-existing lint classes in
 unchanged code, and Calendar Core needed no allowance. Product Linux and QEMU

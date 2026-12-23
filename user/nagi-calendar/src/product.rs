@@ -887,16 +887,30 @@ fn project_agenda_rows(
     let mut rows = Vec::new();
     for event in events {
         let remaining = AGENDA_LIMIT - rows.len();
-        let occurrences = recurrence::expand(
+        let occurrences = match recurrence::expand(
             &event.draft,
             window,
             resolver,
             Some(&context),
             ExpansionLimits {
                 max_scan: RECURRENCE_SCAN_LIMIT,
-                max_output: remaining.max(1),
+                max_output: AGENDA_LIMIT,
             },
-        )?;
+        ) {
+            Ok(occurrences) => occurrences,
+            Err(Error::ScanLimitExceeded | Error::OutputLimitExceeded) => {
+                if day_view::occurs_on(event, day, policy)? {
+                    if remaining == 0 {
+                        return Err(Error::OutputLimitExceeded);
+                    }
+                    let interval = policy.display_interval(&event.draft.schedule)?;
+                    let all_day = matches!(&event.draft.schedule, Schedule::AllDay { .. });
+                    rows.push((all_day, interval, event.clone(), event.draft.schedule.key()));
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if occurrences.len() > remaining {
             return Err(Error::OutputLimitExceeded);
         }
@@ -1701,7 +1715,7 @@ mod recurrence_display_tests {
     }
 
     #[test]
-    fn a_day_above_the_agenda_limit_is_never_returned_as_a_truncated_list() {
+    fn an_over_limit_rule_falls_back_to_its_original_day_row() {
         let (policy, resolver) = projection();
         let day = date(21);
         let start = policy.day_bounds(day).unwrap().start();
@@ -1716,10 +1730,42 @@ mod recurrence_display_tests {
         event.draft.schedule =
             Schedule::Instant(Interval::new(start, start.checked_add(SECOND).unwrap()).unwrap());
 
-        assert_eq!(
-            agenda_rows(std::slice::from_ref(&event), day, &policy, &resolver),
-            Err(nagi_calendar_core::Error::OutputLimitExceeded)
+        let rows = agenda_rows(std::slice::from_ref(&event), day, &policy, &resolver).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, event.id);
+        assert_eq!(rows[0].draft.schedule, event.draft.schedule);
+    }
+
+    #[test]
+    fn an_unexpandable_rule_does_not_hide_the_other_events_on_the_day() {
+        let (policy, resolver) = projection();
+        let first = date(1);
+        let day = first.add_days(70_000).unwrap();
+        let unexpandable = event(
+            first,
+            Recurrence {
+                frequency: Frequency::Weekly {
+                    weekdays: BTreeSet::from([0]),
+                },
+                interval: 1,
+                bound: RecurrenceBound::Count(10_000),
+            },
         );
+        let mut ordinary = event(
+            day,
+            Recurrence {
+                frequency: Frequency::Daily,
+                interval: 1,
+                bound: RecurrenceBound::Count(1),
+            },
+        );
+        ordinary.draft.recurrence = None;
+        ordinary.id = EventId::new("event_ordinary").unwrap();
+
+        let rows = agenda_rows(&[unexpandable, ordinary.clone()], day, &policy, &resolver).unwrap();
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, ordinary.id);
     }
 
     #[test]
