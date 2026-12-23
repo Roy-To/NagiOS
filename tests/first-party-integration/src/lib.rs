@@ -693,31 +693,27 @@ impl SearchProvider for NotesSearchAdapter {
                     return Err(ProviderError::Unavailable);
                 }
             }
-            let content = match hit.block_id {
-                Some(block_id) => {
-                    if unavailable_notes.contains(&hit.object_id) {
+            if unavailable_notes.contains(&hit.object_id) {
+                continue;
+            }
+            let note = if let Some(note) = loaded_notes.get(&hit.object_id) {
+                note
+            } else {
+                match self.app.get_note(hit.object_id) {
+                    Ok(note) => loaded_notes.entry(hit.object_id).or_insert(note),
+                    Err(
+                        AppError::DocumentBusy(_) | AppError::NotFound(_) | AppError::Deleted(_),
+                    ) => {
+                        unavailable_notes.insert(hit.object_id);
                         continue;
                     }
-                    let note = if let Some(note) = loaded_notes.get(&hit.object_id) {
-                        note
-                    } else {
-                        match self.app.get_note(hit.object_id) {
-                            Ok(note) => loaded_notes.entry(hit.object_id).or_insert(note),
-                            Err(
-                                AppError::DocumentBusy(_)
-                                | AppError::NotFound(_)
-                                | AppError::Deleted(_),
-                            ) => {
-                                unavailable_notes.insert(hit.object_id);
-                                continue;
-                            }
-                            Err(_) => return Err(ProviderError::Failed),
-                        }
-                    };
-                    note.block(block_id).map(|block| block.search_text())
+                    Err(_) => return Err(ProviderError::Failed),
                 }
-                None => None,
             };
+            if hit.block_id.is_some_and(|id| note.block(id).is_none()) {
+                continue;
+            }
+            let content = note.search_text();
             let open_capability = capability(NOTES_OPEN_CAPABILITY);
             let availability = if query.capabilities.allows(Some(&open_capability)) {
                 ActionAvailability::HostPreviewOnly
@@ -732,7 +728,7 @@ impl SearchProvider for NotesSearchAdapter {
                 text: SearchText {
                     title: hit.title,
                     subtitle: hit.tags.first().cloned(),
-                    content,
+                    content: Some(content),
                     tags: hit.tags,
                 },
                 modified_at_unix_seconds: Some(hit.modified_at.0 / 1_000),

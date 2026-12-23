@@ -1,3 +1,35 @@
+## Notes Search cross-field matches and disappearing notes — 2026-12-23
+
+Status: **PARTIAL for M19; Host regression coverage expanded.** The Notes
+Search provider now checks all query terms across a note's title, tags and
+blocks. A match that no single field contains becomes one note-level
+`SearchHit` with no block id, while title, tag and single-block matches keep
+their existing representation. The first-party Host adapter supplies the full
+note search text to shared ranking and keeps the bounded provider snippet as
+the preview, so terms in different fields or blocks survive shared relevance.
+
+After the initial list, a note that disappears or is already deleted is left
+out of both `records` and `search`. A temporarily busy note is skipped by a
+search request so the other Notes candidates remain available, while `records`
+still reports the busy error so an index rebuild cannot mistake a partial
+snapshot for a complete one. Search APIs, permission checks, manifests, wire
+forms, and saved formats are unchanged.
+
+Three regressions failed before implementation: a query split between the title
+and a block returned no hit, a note that disappeared while building records
+failed the whole result, and the shared first-party search path dropped a
+cross-field match. Added regressions also cover deletion after listing and a
+busy note during provider enumeration. Afterward, the locked macOS arm64 Host
+suite with the repository-pinned nightly passed 118 Notes library, 35 Notes
+acceptance and 1 Notes session-gate tests, plus all 29 first-party integration
+tests. Notes and integration formatting and `git diff --check` passed.
+Integration all-targets Clippy with warnings denied passed. Notes all-targets
+Clippy passed after allowing only three pre-existing warnings in unchanged
+files. The Linux musl `linux-product` Notes check passed as compilation only.
+
+Product Linux acceptance, QEMU, and target execution were not run. M19 remains
+`PARTIAL`.
+
 ## Files low-height overlay focus — 2026-12-23
 
 Status: **PARTIAL for 0.2-M07; Host rendering regression added.** The Files

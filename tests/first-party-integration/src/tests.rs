@@ -223,6 +223,29 @@ fn notes_search_retains_separated_terms_after_shared_ranking() {
 }
 
 #[test]
+fn notes_search_finds_terms_matching_different_fields_and_blocks() {
+    let host = IntegratedHost::new().unwrap();
+    let session = host.notes.create_note("会議メモ").unwrap();
+    for text in ["予算 ガイド", "来週まで"] {
+        session
+            .append_block(Block::new(
+                host.notes.new_block_id(),
+                BlockKind::Paragraph(text.to_owned()),
+            ))
+            .unwrap();
+    }
+    let note = session.flush().unwrap();
+
+    for query in ["会議 予算", "予算 来週"] {
+        let response = host.search(query, Locale::EnUs).unwrap();
+        assert!(
+            has_provider_identity(&response, "notes", &SearchIdentity::Object(note.id)),
+            "{query}"
+        );
+    }
+}
+
+#[test]
 fn notes_search_ranks_against_the_body_when_its_snippet_cannot_fit_every_term() {
     let host = IntegratedHost::new().unwrap();
     let first = "a".repeat(90);
