@@ -141,9 +141,13 @@ where
                     .map_err(|error| format!("Settings frame failed: {error:?}"))?;
             }
             Some(product_surface::ProductSettingsAction::PasswordChangeRequested) => {
-                // The C2 surface has no secure/text input event. Keep the
-                // credential form and verifier entirely on the C1 path.
-                return Err("C1 secure password-change route is not installed".into());
+                // The C2 surface has no secure text-input event. Keep the
+                // verifier off this path and explain the limitation in place
+                // instead of closing the Settings process.
+                surface.show_password_change_unavailable();
+                surface
+                    .present_frame()
+                    .map_err(|error| format!("Settings frame failed: {error:?}"))?;
             }
             Some(product_surface::ProductSettingsAction::Ignored) => {}
         }

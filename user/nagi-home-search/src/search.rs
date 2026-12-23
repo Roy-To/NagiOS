@@ -1323,7 +1323,7 @@ mod tests {
                 action: Some(SearchAction {
                     action: TypedAction::OpenObject {
                         object_id: ObjectId(7),
-                        app_id: AppId::from_identifier(b"com.nagi.files"),
+                        app_id: AppId::from_identifier(b"org.nagi.files"),
                     },
                     required_capability: Some(CapabilityId::new("files.open").unwrap()),
                     availability: ActionAvailability::Ready,

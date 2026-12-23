@@ -88,6 +88,7 @@ login.error.wait=Please wait
 settings.app.title=Minagi Settings
 settings.permissions.title=Permissions
 settings.password.title=Change password
+settings.password.unavailable=Password cannot be changed from here in this version.
 settings.password.current=Current
 settings.password.new=New
 settings.password.error.same=Same password

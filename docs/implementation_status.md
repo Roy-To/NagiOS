@@ -1,3 +1,77 @@
+## Settings owner channel wire contract — 2026-12-24
+
+Status: **PARTIAL for the Settings persistence design; Host wire contract only.**
+The new `nagi-settings-owner-channel` crate defines the bounded four-byte
+length plus JSON channel described by the Settings persistence design. It
+carries Read, Replace, and MirrorStoredLocale requests and their snapshot,
+write-outcome, and mirror replies. The channel has no ObjectId, profile, path,
+or Session selector.
+
+Both directions reject unknown fields and operations, zero revision values,
+payloads above the codec's 32-byte header plus 4096-byte payload limit, and
+malformed or mismatched length prefixes. A transport frame above 32 KiB is
+rejected from its declared length before payload allocation or reading. The
+H-1 acceptance tests failed before the crate implementation and passed
+afterward on the pinned `nightly-2025-08-01` aarch64 Host. The package's six
+integration tests, warning-denied all-targets Clippy, rustfmt, and diff check
+pass.
+
+The crate is not connected to Settings, PID 1, Session, or stored data. The
+existing settings format and permissions are unchanged. Product Linux and QEMU
+were not run.
+
+## First-party preview identifier alignment — 2026-12-23
+
+Status: **PARTIAL for M19/M26; Host preview identities aligned.** Search and
+Home preview apps, continuation references, typed open actions, and the
+first-party integration preview now use the product manifest identities
+`org.nagi.files` and `org.nagi.notes`. Four focused regressions failed before
+the change and passed afterward. The locked macOS arm64 Host suites then
+passed 132 Search/Home library tests and 35 first-party integration library
+tests; all-targets warning-denied Clippy and rustfmt passed for both crates.
+
+The development Notes identity in `nagi-init`, the development Notes `APP_ID`,
+and identities written into Files Activity or other persisted data are
+unchanged. A review-follow-up regression confirmed that Files history retains
+the `com.nagi.files` context emitted by `FilesService` while Search and typed
+open actions use the `org.nagi.files` manifest identity. Notes search, open
+revalidation, and Home registry now use the existing product Notes identity,
+while Notes Activity retains `com.nagi.notes`. Manifest-identity regressions
+cover both Files and Notes, and the Home Search host workflow runs when either
+manifest changes. Product Linux and QEMU were not run.
+
+## Settings password change unavailable notice — 2026-12-24
+
+Status: **PARTIAL for 0.2 Settings product integration; Host regression added.**
+Selecting Change password in the standalone product Settings process no longer
+returns the unavailable-route error that made `main` exit with code 78. The
+surface redraws in place with a localized notice that password change is not
+available from this surface yet. The Japanese message uses only characters in
+the product Settings font, so it renders without replacing a character with a
+box. The notice has priority over the existing reload-required status and
+clears on the next input; moving focus or closing Settings continues through
+the existing surface actions.
+
+The password row still produces the fail-closed `PasswordChangeRequested`
+action. This change only handles that request at the product process boundary:
+it does not install a password verifier, call a password callback, open a
+path, or change a Settings Session, stored format, permission, or manifest.
+The new English and Japanese text is in the shared
+`user/nagi-localization` catalogs under `settings.password.unavailable`.
+
+The regression failed with the real catalog behavior until its fixture was
+changed to return the same `PreferencesError::Unavailable` as the product
+provider. With the glyph-safe Japanese wording, the pinned
+`nightly-2025-08-01` x86-64 macOS Host passed all 38 Settings library tests,
+including both localized notices and the transition back to normal focus
+handling, and all 8 shared localization tests. A direct check of the generated
+font table found none of the 21 non-ASCII characters in the notice missing.
+The existing full font harness then reached `コピー先フォルダー` and stopped on
+the pre-existing Files glyph `ピ` instead of the Settings notice. All-targets
+Clippy with warnings denied, changed-file rustfmt, and `git diff --check`
+passed. The x86-64 Linux all-targets check with `linux-settings-product`
+compiled. Product Linux execution and QEMU were not run.
+
 ## Calendar repeated agenda performance and selection — 2026-12-24
 
 Status: **PARTIAL for Calendar product display; formal 0.2 acceptance was not run.**
@@ -107,7 +181,6 @@ allowing only pre-existing warnings in four unchanged tests/sources. The new
 Linux tests were not executed on this macOS arm64 Host; the ignored root
 regressions remain unexecuted, and product Linux execution and QEMU were not
 run.
-
 ## Files copy and duplicate — 2026-12-23
 
 Status: **PARTIAL for 0.2-M23; copy and sibling duplicate now reach the product surface.**
