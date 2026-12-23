@@ -283,6 +283,7 @@ Terminal はネットワーク名前空間を分けた状態で動かし、外�
 | T-16 | 長い処理を Ctrl+C で中断する | H・Q | 中断と表示され、成功とは表示されない（`TERM-008`） | はい |
 | T-17 | システム言語を英語・日本語にして、エラーを出す | Q | それぞれの言語でメッセージが出る。コマンド名は英語のまま | はい |
 | T-18 | 0.1 で受け入れた Files・Notes・Settings・Calendar の起動試験を、Terminal 追加後にもう一度行う | Q | 回帰しない | はい |
+| T-19 | 開発版の構成で、Terminal の領域の用意・終了を失敗させる | L・Q | ほかのアプリの領域の用意・起動・終了は影響を受けない | はい |
 
 ## 7. 実装の分け方
 
@@ -292,7 +293,7 @@ Terminal はネットワーク名前空間を分けた状態で動かし、外�
 |---|---|---|---|---|
 | 1 | Terminal Core（コマンド解析・コマンド表・スクロールバック・入力行の状態）と H 試験 | `user/nagi-terminal`（新規） | なし | なし |
 | 2 | 組み込みコマンドの作業領域部分。専用領域の中だけで動くファイル操作。領域は Terminal に渡された根のディレクトリとして扱い、H 試験では一時ディレクトリを使う | `user/nagi-terminal` | 1 | なし（領域の外は 3 で強制する。領域そのものの用意は 3a） |
-| 3a | Terminal 用の保存領域を Data ボリュームの Profile 上に足す（§2.3、D-9）。既存の Settings の領域の作り方にならい、Terminal 用の種類・領域名と目印・UID 定数・`ProfileAppProcessRootKind` を1つずつ足す。既存の領域の形式は変えない。既存の Data ボリュームで、Terminal の領域がまだない状態からの作成と、作成後の再起動で中身が残ることを試験する | `crates/nagi-profile-volume-owner/src/lib.rs`、`crates/nagi-profile-volume-owner/src/linux_data.rs`、`user/nagi-init/src/profile_volume_notes_owner.rs` | 1 | **あり**。保存形式に種類を足す変更（利用者が認めた例外、D-9）。保存形式に触れる変更として、境界の変更と同じ確認を受ける |
+| 3a | Terminal 用の保存領域を Data ボリュームの Profile 上に足す（§2.3、D-9）。既存の Settings の領域の作り方にならい、Terminal 用の種類（`AppStorageKind`）、領域名と目印（`storage_layout`）、アプリに渡す根の目印（`profile_app_process_binding`、例: `NAGI-TERMINAL-APP-ROOT-…` のような名前）、UID 定数、`ProfileAppProcessRootKind` を1つずつ足す。古い目印（`legacy_profile_app_process_heading`）は Terminal には足さない。既存の領域の形式は変えない。種類を足すと、セッションごとの保存領域の持ち主の扱いにも手が入る。具体的には、`crates/nagi-profile-volume-owner/src/lib.rs` と `user/nagi-init/src/profile_volume_notes_owner.rs` の `AppStorageOwners`（`owners_mut` は今は 3 つ決め打ち、`apply_to_all`）、`attach_session_profile`、`user/nagi-init/src/linux_c1_boot_recovery.rs` の `end_app_sessions`・`revoke_app_sessions` による、ログアウト・セッション取り消し時の片付けである。これは Session に関わる変更なので、D-9 の例外に含めるかは決めておらず、3a の実装に入る前に利用者の確認が要る（§8.2 の U-18）。条件: 開発版を含め、Terminal の領域の用意・終了に失敗しても、ほかのアプリの領域の用意・起動・終了を止めない（`T-19`）。既存の Data ボリュームで、Terminal の領域がまだない状態からの作成と、作成後の再起動で中身が残ることを試験する | `crates/nagi-profile-volume-owner/src/lib.rs`、`crates/nagi-profile-volume-owner/src/linux_data.rs`、`user/nagi-init/src/profile_volume_notes_owner.rs`、`user/nagi-init/src/linux_c1_boot_recovery.rs` | 1 | **あり**。保存形式に種類を足す変更（利用者が認めた例外、D-9）と、Session の片付け処理の変更（U-18、未確認）を含む。境界の変更と同じ確認を受ける |
 | 3 | PID 1 への組み込み。アプリ ID、専用 UID、`ProcessFilesystemPolicy`、seccomp（起動後の `exec` 拒否を含む）、署名済みパッケージと起動カタログへの登録 | `user/nagi-init/src/linux_init.rs`、`user/nagi-init/src/linux_release_desktop.rs`、`user/nagi-init/src/desktop_shell_model.rs`、パッケージ関連 | 1、3a | **あり**。隔離と起動経路を変えるため、境界に触れる変更として扱い、既存の手順どおりの確認を受ける |
 | 4a | NIPC v1 のフレームと入力を扱う Terminal 側の層。偽の通信路を使った H 試験 | `user/nagi-terminal` | 1 | なし（既存の画面契約を使うだけ） |
 | 4b | 起動カタログへの登録と、実際の画面への接続 | `user/nagi-terminal`、3 で触るファイル | 3 | 小さい |
@@ -304,7 +305,7 @@ Terminal はネットワーク名前空間を分けた状態で動かし、外�
 
 - 3 で触る `user/nagi-init/src/linux_init.rs` と `user/nagi-init/src/linux_release_desktop.rs` は、ほかの作業でも頻繁に変わるファイルである。3 は小さく分け、ほかのアプリの起動を変える作業と同時に進めない。
 - 1・2・4a は 3 を待たずに進められる。2 と 4a は、実際の保存領域や画面がなくても H 試験で確かめられる形にする。
-- 3a は D-9 に基づいて進めてよい。ただし `user/nagi-init` の変更を含むため、`user/nagi-init` を変えない作業の範囲では行わず、3 と同じく別の PR で確認を受ける。
+- 3a は D-9 に基づくが、Session の片付け処理に手が入る部分は利用者の確認（U-18）が出るまで実装に入らない。また `user/nagi-init` の変更を含むため、`user/nagi-init` を変えない作業の範囲では行わず、3 と同じく別の PR で確認を受ける。
 - 5 は 0.2-M08（Identity・Session・Capability）と M10（サービス IPC 契約）の公開契約が固まってから着手する。
 
 ## 8. 決まった点と残る未決定の点
@@ -338,5 +339,6 @@ Terminal はネットワーク名前空間を分けた状態で動かし、外�
 | U-6 | 起動後の `execve`／`execveat` 拒否を、Terminal だけでなく既存のアプリにも広げるか | 隔離の担当 |
 | U-7 | Terminal の画面経路を NIPC v1 から Wayland 経路へ移す時期 | 利用者と表示の担当 |
 | U-17 | Terminal でクリップボード（貼り付け）を受け付けるか。受け付ける場合の経路と権限 | 利用者と入力の担当 |
+| U-18 | 3a で、ログアウト・セッション取り消し時の保存領域の片付け処理（`AppStorageOwners`・`attach_session_profile`・`end_app_sessions`・`revoke_app_sessions`）に Terminal の領域を加えることを、D-9 の例外に含めるか。Session に関わる変更なので、3a の実装に入る前に確認が要る | 利用者 |
 | U-11 | 自然言語・AI による Natural／Assisted Surface を入れる版（0.2 では入れない、D-2）と、その安全設計 | 利用者 |
 | U-14 | 0.2 で扱わない `TERM-*` の 14 項目を、どの版で扱うか | 利用者 |
