@@ -24,6 +24,8 @@ use crate::initial_screen::{DetailMode, EditorError};
 #[cfg(unix)]
 use nagi_calendar_core::agenda::AgendaViewModel;
 #[cfg(unix)]
+use nagi_calendar_core::time::Date;
+#[cfg(unix)]
 use nagi_calendar_input_adapter::{
     AgendaKeyboardAction, AgendaKeyboardAdapter, CalendarEditor, CalendarKey, EditorAction,
 };
@@ -440,6 +442,7 @@ impl CalendarProductRuntime {
         let mut editor_error: Option<EditorError> = None;
         let mut detail_mode = DetailMode::Read;
         let mut detail_scroll = 0;
+        let mut shift = HeldShift::default();
         let (frame_writer, input_receiver, cancel) = (
             &mut self.ports.frame_writer,
             &mut self.ports.input_receiver,
@@ -480,7 +483,6 @@ impl CalendarProductRuntime {
                             ready,
                             locale,
                             event,
-                            day,
                             &policy,
                             detail_mode,
                             detail_scroll,
@@ -550,6 +552,8 @@ impl CalendarProductRuntime {
                         }
                     };
 
+                    shift.follow(input.kind);
+
                     // The last periodic check can be almost 100 ms old when
                     // input arrives. Revalidate immediately before acting on
                     // the event so a closed Session cannot authorize a stale
@@ -590,6 +594,12 @@ impl CalendarProductRuntime {
                             editor = Some(current_editor);
                             continue;
                         };
+                        let key = match key {
+                            CalendarKey::Navigation(KeyCode::Tab) if shift.is_held() => {
+                                CalendarKey::Navigation(KeyCode::ArrowUp)
+                            }
+                            key => key,
+                        };
                         match current_editor.editor_mut().handle(key) {
                             EditorAction::Continue => {
                                 editor = Some(current_editor);
@@ -603,6 +613,7 @@ impl CalendarProductRuntime {
                                 }
                                 Ok(draft) => match current_editor.save(store, draft) {
                                     Ok(saved) => {
+                                        day = agenda_day(&saved, day, &policy);
                                         selected_event = Some(saved.id.clone());
                                         detail_event_id = Some(saved.id.clone());
                                         detail = Some(saved);
@@ -788,6 +799,43 @@ impl ProductEditor {
     }
 }
 
+/// The day on which the agenda lists `event`: the shown one if the event
+/// touches it, otherwise the day the event starts.
+#[cfg(unix)]
+fn agenda_day(event: &Event, shown: Date, policy: &DisplayPolicy) -> Date {
+    if day_view::occurs_on(event, shown, policy).unwrap_or(true) {
+        return shown;
+    }
+    policy
+        .display_interval(&event.draft.schedule)
+        .and_then(|interval| policy.date_of(interval.start()))
+        .unwrap_or(shown)
+}
+
+/// Which Shift keys are down. With one of them, Tab goes back a field, which
+/// the editor knows as the Up key.
+#[cfg(unix)]
+#[derive(Default)]
+struct HeldShift {
+    left: bool,
+    right: bool,
+}
+
+#[cfg(unix)]
+impl HeldShift {
+    fn follow(&mut self, input: SurfaceInputKind) {
+        match input {
+            SurfaceInputKind::Key { code: 42, pressed } => self.left = pressed,
+            SurfaceInputKind::Key { code: 54, pressed } => self.right = pressed,
+            _ => {}
+        }
+    }
+
+    fn is_held(&self) -> bool {
+        self.left || self.right
+    }
+}
+
 #[cfg(unix)]
 fn calendar_key(code: u16) -> Option<CalendarKey> {
     use CalendarKey::Navigation;
@@ -821,7 +869,7 @@ fn calendar_login_character(_code: u16) -> Option<CalendarKey> {
 #[cfg(all(test, not(target_os = "linux")))]
 fn calendar_login_character(code: u16) -> Option<CalendarKey> {
     calendar_alphanumeric_character_from_byte(match code {
-        2 => Some(b'1'),
+        2..=10 => Some(b'1' + (code - 2) as u8),
         11 => Some(b'0'),
         18 => Some(b'e'),
         30 => Some(b'a'),

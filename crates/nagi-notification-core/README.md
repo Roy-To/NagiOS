@@ -55,7 +55,10 @@ failure does not change notification results. The service attempts at most 128
 diagnostic events per 1,000 monotonic milliseconds, exposes a dropped-event
 count, and emits a rate-limit summary when the next window opens.
 
-Corrupt or unsupported snapshots enter a read-only recovery state. Only an
+Corrupt or unsupported snapshots enter a read-only recovery state. A restored
+or migrated snapshot that still holds a non-public value in plain form breaks
+the persistence redaction rule and is treated as corrupt; it is never served or
+committed. Only an
 explicit migration adapter can move an older snapshot to the current schema.
 The in-memory implementation and mock adapters are for contract tests only.
 

@@ -255,12 +255,9 @@ impl BrowserState {
 
     pub fn go_back(&mut self, tab_id: TabId) -> Result<NavigationRequest, BrowserStateError> {
         let tab = self.tab(tab_id).ok_or(BrowserStateError::TabNotFound)?;
-        let cursor = tab
-            .history_cursor
-            .filter(|cursor| *cursor > 0)
+        let entry_id = tab
+            .back_target()
             .ok_or(BrowserStateError::HistoryUnavailable)?;
-        let target = cursor - 1;
-        let entry_id = tab.history_ids[target];
         let url = self
             .history_entries
             .iter()
@@ -277,12 +274,9 @@ impl BrowserState {
 
     pub fn go_forward(&mut self, tab_id: TabId) -> Result<NavigationRequest, BrowserStateError> {
         let tab = self.tab(tab_id).ok_or(BrowserStateError::TabNotFound)?;
-        let cursor = tab
-            .history_cursor
-            .filter(|cursor| cursor + 1 < tab.history_ids.len())
+        let entry_id = tab
+            .forward_target()
             .ok_or(BrowserStateError::HistoryUnavailable)?;
-        let target = cursor + 1;
-        let entry_id = tab.history_ids[target];
         let url = self
             .history_entries
             .iter()
@@ -317,6 +311,7 @@ impl BrowserState {
             return Ok(None);
         };
         tab.failed_navigation = None;
+        tab.new_page_after = None;
         let request = StopRequest {
             tab_id,
             navigation_id: pending.request.id,
@@ -461,6 +456,7 @@ impl BrowserState {
             }
         }
         tab.pending = None;
+        tab.new_page_after = None;
         if pending.kind != PendingKind::Reload || recordable {
             tab.shows_unrecorded_page = false;
         }
@@ -477,7 +473,7 @@ impl BrowserState {
     /// Record a navigation Servo reports for `tab_id` that Albert did not
     /// request. While an Albert-requested navigation is pending, its own
     /// redirect/complete events own the URL and this is ignored, as is a
-    /// report of the URL already shown.
+    /// report of the URL already shown, also when that page failed to open.
     ///
     /// HTTP(S) destinations become history entries like any other visit.
     /// Other schemes (for example `data:`) update the tab's displayed URL and
@@ -502,10 +498,22 @@ impl BrowserState {
         // An address too long to keep is shown as its site, so the front page
         // of that site is a new page even though its address is on the screen.
         // Unless opening it just failed: then the report names that attempt.
-        let new_page = web_page && tab.shows_unrecorded_page && tab.failed_navigation.is_none();
-        let same_page = !new_page && tab.navigation.current_url() == Some(url.as_str());
-        if tab.pending.is_some() || same_page {
+        let new_page = web_page && tab.shows_unrecorded_page;
+        if tab.pending.is_some()
+            || ((!new_page || tab.failed_navigation.is_some())
+                && tab.navigation.display_url() == Some(url.as_str()))
+        {
             return Ok(NavigationEventResult::IgnoredStale);
+        }
+        if !new_page && tab.navigation.current_url() == Some(url.as_str()) {
+            // The page from before a failed navigation is on the screen again.
+            tab.navigation.stop();
+            tab.failed_navigation = None;
+            tab.new_page_after = None;
+            if self.active_tab_id == Some(tab_id) && !self.address_bar.is_being_edited() {
+                self.refresh_address_bar();
+            }
+            return Ok(NavigationEventResult::Applied);
         }
         let recorded = web_page.then(|| normalize_address(&url).ok()).flatten();
         if let Some(normalized) = recorded {
@@ -532,6 +540,7 @@ impl BrowserState {
         tab.navigation
             .complete(bounded_text(title, MAX_HISTORY_TITLE_BYTES));
         tab.failed_navigation = None;
+        tab.new_page_after = None;
         tab.shows_unrecorded_page = true;
         if self.active_tab_id == Some(tab_id) && !self.address_bar.is_being_edited() {
             self.refresh_address_bar();
@@ -700,6 +709,12 @@ impl BrowserState {
             .iter_mut()
             .find(|tab| tab.id == tab_id)
             .ok_or(BrowserStateError::TabNotFound)?;
+        // A link is followed from the page on the screen, not from the toolbar.
+        tab.new_page_after = match kind {
+            PendingKind::NewEntry if reason != NavigationReason::Content => tab.unopened_target(),
+            PendingKind::Reload => tab.new_page_after,
+            _ => None,
+        };
         let retains_failed_kind = kind == PendingKind::Reload;
         tab.navigation.begin(url);
         tab.pending = Some(PendingNavigation {
@@ -734,8 +749,8 @@ impl BrowserState {
         title: &str,
         visited_at: u64,
     ) -> Result<(), BrowserStateError> {
-        if let Some(cursor) = tab.history_cursor {
-            tab.history_ids.truncate(cursor + 1);
+        if let Some(position) = tab.new_page_position() {
+            tab.history_ids.truncate(position + 1);
         } else {
             tab.history_ids.clear();
         }
@@ -799,6 +814,9 @@ impl Default for BrowserState {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod traversal_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1653,7 +1671,7 @@ mod tests {
         assert!(browser.can_go_back(tab));
 
         let back = browser.go_back(tab).unwrap();
-        assert_eq!(back.url, "https://one.example/");
+        assert_eq!(back.url, "https://two.example/");
     }
 
     #[test]
@@ -1682,11 +1700,12 @@ mod tests {
         assert_eq!(browser.history()[0].id, first_id);
         assert_eq!(browser.history()[0].url, "https://one.example/");
         assert_eq!(browser.tab(tab).unwrap().history_cursor, Some(0));
-        assert!(!browser.can_go_back(tab));
         assert_eq!(
             browser.tab(tab).unwrap().navigation().current_url(),
             Some("about:blank")
         );
+        let back = browser.go_back(tab).unwrap();
+        assert_eq!(back.url, "https://one.example/");
     }
 
     #[test]
