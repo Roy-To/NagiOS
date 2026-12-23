@@ -26,6 +26,7 @@ use std::time::Duration;
 mod agenda_keys;
 mod agenda_layout;
 mod detail;
+mod field_errors;
 mod save_failure;
 mod stale_key;
 
