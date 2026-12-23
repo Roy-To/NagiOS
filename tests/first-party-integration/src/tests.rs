@@ -1024,3 +1024,18 @@ fn agent_files_mutation_fails_closed_without_delegation_provenance() {
         .is_empty());
     assert_eq!(host.history.counts().unwrap().0, before.0);
 }
+
+#[test]
+fn files_preview_adapter_uses_the_package_manifest_identity() {
+    let manifest =
+        include_str!("../../../user/nagi-isolated-app/manifests/org.nagi.files.manifest");
+    let manifest_id = manifest
+        .lines()
+        .find_map(|line| line.strip_prefix("id="))
+        .expect("Files manifest identity");
+
+    assert_eq!(
+        crate::FILES_APP_ID,
+        nagi_model::AppId::from_identifier(manifest_id.as_bytes())
+    );
+}

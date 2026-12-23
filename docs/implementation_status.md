@@ -1,3 +1,17 @@
+## First-party preview identifier alignment — 2026-12-23
+
+Status: **PARTIAL for M19/M26; Host preview identities aligned.** Search and
+Home preview apps, continuation references, typed open actions, and the
+first-party integration preview now use the product manifest identities
+`org.nagi.files` and `org.nagi.notes`. Four focused regressions failed before
+the change and passed afterward. The locked macOS arm64 Host suites then
+passed 132 Search/Home library tests and 33 first-party integration library
+tests; all-targets warning-denied Clippy and rustfmt passed for both crates.
+
+The development Notes identity in `nagi-init`, the development Notes `APP_ID`,
+and identities written into Files Activity or other persisted data are
+unchanged. Product Linux and QEMU were not run.
+
 ## Diagnostics report output paths — 2026-12-23
 
 Status: **PARTIAL for 0.2-M04; command notices use the existing safe renderer.**

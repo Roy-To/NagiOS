@@ -199,7 +199,7 @@ fn apps_need_the_right_to_see_them_and_the_right_to_start_them() {
 #[test]
 fn a_package_that_takes_the_identity_of_another_app_is_reported_not_guessed() {
     let host = Host::new();
-    host.install("com.nagi.notes", "Not Notes");
+    host.install("org.nagi.notes", "Not Notes");
     let response = host.search("notes", Locale::EnUs);
     assert!(response.results.is_empty());
     assert_eq!(response.provider_issues.len(), 1);

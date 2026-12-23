@@ -46,7 +46,7 @@ use nagi_notes::{
     SearchProvider as NotesSearchProviderContract,
 };
 
-pub const FILES_APP_ID: AppId = AppId::from_identifier(b"com.nagi.files");
+pub const FILES_APP_ID: AppId = AppId::from_identifier(b"org.nagi.files");
 pub const NOTES_METADATA_CAPABILITY: &str = "notes.metadata.read";
 pub const NOTES_SEARCH_CAPABILITY: &str = "notes.search";
 pub const NOTES_OPEN_CAPABILITY: &str = "notes.open";
