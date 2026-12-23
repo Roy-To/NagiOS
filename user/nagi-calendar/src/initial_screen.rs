@@ -669,10 +669,19 @@ pub(super) fn event_detail(
             bottom = low - 2;
         }
     }
-    let count = blocks.len() as i32;
     let line_room = |top: i32, gap: i32, count: i32| {
         (bottom - top + 2 - gap * (count - 1)).div_euclid(line_pitch)
     };
+    // A delete should show when the event is. Where the time is not whole below
+    // one line of the title, the description goes first, then the place.
+    while about_delete && blocks.len() > 2 {
+        let count = blocks.len() as i32;
+        if line_room(8, DETAIL_TIGHT_GAP, count) >= count - 1 + blocks[1].len() as i32 {
+            break;
+        }
+        blocks.pop();
+    }
+    let count = blocks.len() as i32;
     let line_count = |blocks: &[Vec<String>]| blocks.iter().map(Vec::len).sum::<usize>() as i32;
     // Neither scrolls. Where it cannot show everything, a
     // field name that takes a line of its own gives way to the field's text.

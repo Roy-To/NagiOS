@@ -1,5 +1,5 @@
-//! When the event is, in the question whether to delete it, for events with a
-//! title longer than the surface has room for.
+//! When the event is, in the question whether to delete it, for events with more
+//! text than the surface has room for.
 
 use super::*;
 use crate::initial_screen::wrap_text;
@@ -113,4 +113,39 @@ fn the_room_beside_the_time_goes_to_the_title() {
         find(&frame, heading, ColorRole::TextPrimary).is_none()
     };
     assert!((first..=200).any(|height| shown_at(height).1 == 3 && headless(height)));
+}
+
+#[test]
+fn the_description_and_then_the_place_give_way_to_the_time() {
+    let role = ColorRole::TextSecondary;
+    let bare = event("planning", "", "");
+    for title in ["planning", &"planning ".repeat(40)] {
+        let full = event(title, "Room", "Note");
+        for locale in LOCALES {
+            for mode in MODES {
+                for width in WIDTHS {
+                    // Which of the two are shown, from the lowest surface up.
+                    let mut seen = Vec::new();
+                    for height in (20..=240).step_by(3) {
+                        let size = (width, height);
+                        if !shows_time(&draw(size, locale, &bare, mode).0, width) {
+                            continue;
+                        }
+                        let context = format!("{locale:?} {mode:?} {size:?} {title:.10}");
+                        let (frame, _) = draw(size, locale, &full, mode);
+                        assert!(shows_time(&frame, width), "{context}");
+                        let shows = |value| find(&frame, value, role).is_some();
+                        seen.push((shows("Room"), shows("Note")));
+                    }
+                    seen.dedup();
+                    // Each comes back once, as soon as there is room for it.
+                    assert_eq!(
+                        seen,
+                        [(false, false), (true, false), (true, true)],
+                        "{locale:?} {mode:?} {width}"
+                    );
+                }
+            }
+        }
+    }
 }
