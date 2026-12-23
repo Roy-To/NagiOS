@@ -25,6 +25,12 @@ as "Terminal"). The design is `docs/architecture/terminal-0.2-design.md`
   Terminal (`DirWorkspace`). `..` never leaves the area, links are refused,
   host paths are never shown, and output is bounded. `rm` always asks for `y`;
   `cp` and `mv` ask before replacing. There is no recursive delete.
+- `keys` maps the surface's US-layout key codes to Terminal keys, and
+  `screen` lays out and draws RGBA frames within the surface contract's
+  1024×768. Each row starts with a marker for its kind (`! ` error, `* `
+  notice, two spaces for output), so output cannot look like an error or
+  typed input. The bitmap font is the 0.1 apps' generated font in
+  `user/nagi-init`, included read-only as `user/nagi-calendar` does.
 
 This package starts no process and has no network or service access. Launch
 by PID 1, the per-app UID, the storage area itself and the sandbox (Landlock,

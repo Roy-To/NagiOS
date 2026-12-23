@@ -7,11 +7,14 @@
 
 pub mod commands;
 pub mod input;
+pub mod keys;
 pub mod messages;
 pub mod parse;
+pub mod screen;
 pub mod scrollback;
 mod shell;
 mod terminal;
 pub mod workspace;
+mod wrap;
 
 pub use terminal::{Key, Outcome, State, Terminal, PROMPT};
