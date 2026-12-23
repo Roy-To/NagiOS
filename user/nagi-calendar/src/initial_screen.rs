@@ -686,9 +686,15 @@ pub(super) fn event_detail(
         }
     }
     let wanted = line_count(&blocks);
+    // The heading also gives way where the event's title and time are whole
+    // only without it: a delete should not hide when the event ends.
+    let named = line_count(&blocks[..2]) + count - 2;
+    let heading_cuts_time = about_delete
+        && line_room(22, DETAIL_TIGHT_GAP, count) < named
+        && line_room(8, DETAIL_TIGHT_GAP, count) >= named;
     let (show_name, top, gap) = if line_room(34, 13, count) >= wanted {
         (true, 34, 13)
-    } else if line_room(22, 4, count) >= count {
+    } else if !heading_cuts_time && line_room(22, DETAIL_TIGHT_GAP, count) >= count {
         (true, 22, DETAIL_TIGHT_GAP)
     } else if line_room(8, DETAIL_TIGHT_GAP, 1) >= 1 {
         (false, 8, DETAIL_TIGHT_GAP)

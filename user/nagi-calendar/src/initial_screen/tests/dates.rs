@@ -104,6 +104,29 @@ fn the_detail_and_the_delete_question_name_the_date() {
 }
 
 #[test]
+fn a_small_delete_question_keeps_the_whole_time() {
+    let day = date(2026, 12, 8);
+    let event = event(timed((day, 9), (day, 10)));
+    for locale in LOCALES {
+        for height in 100..=130 {
+            let view = event_detail(
+                ready(120, height),
+                locale,
+                &event,
+                &DisplayPolicy::tokyo().unwrap(),
+                DetailMode::ConfirmDelete,
+                0,
+            );
+            assert!(view.names_event, "{locale:?} {height}");
+            assert!(
+                shows(&view.frame, "10:00"),
+                "the end is cut off: {locale:?} {height}"
+            );
+        }
+    }
+}
+
+#[test]
 fn the_agenda_names_the_year_of_a_time_in_another_year() {
     let (eve, new_year) = (date(2026, 12, 31), date(2027, 1, 1));
     let over_new_year = [event(timed((eve, 23), (new_year, 1)))];
