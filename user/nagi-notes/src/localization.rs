@@ -193,4 +193,18 @@ mod tests {
             assert!(Localizer::required_keys().contains(key), "{key}");
         }
     }
+
+    /// The Desktop names the app on its tile, before Notes is opened.
+    #[test]
+    fn japanese_uses_the_name_that_the_desktop_shows() {
+        let desktop = parse_catalog(include_str!("../../nagi-localization/locales/ja-JP.lang"));
+        let name = desktop["desktop.notes.title"];
+        let japanese = parse_catalog(JA_JP);
+        for key in ["product.surface_title", "product.note_position"] {
+            assert!(japanese[key].ends_with(name), "{key}: {}", japanese[key]);
+        }
+        for (key, value) in japanese {
+            assert!(!value.contains("ノート"), "{key}: {value}");
+        }
+    }
 }

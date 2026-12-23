@@ -205,7 +205,7 @@ fn editor_fields_error_and_hint_never_cover_each_other() {
                         invalid,
                         "error: {context}"
                     );
-                    assert_hint_readable(&frame, locale, "calendar.edit_hint", &context);
+                    assert_hint_readable(&frame, locale, "calendar.edit_text_hint", &context);
                 }
             }
         }
@@ -241,7 +241,7 @@ fn focused_editor_field_stays_visible_when_not_all_fields_fit() {
                 .is_some(),
                 "{context}"
             );
-            assert_hint_readable(&frame, locale, "calendar.edit_hint", &context);
+            assert_hint_readable(&frame, locale, "calendar.edit_text_hint", &context);
         }
     }
 }
@@ -287,7 +287,7 @@ fn a_very_low_editor_drops_whole_lines_instead_of_overlapping_them() {
                         invalid && height >= 34,
                         "error: {context}"
                     );
-                    let hint = text(locale, "calendar.edit_hint");
+                    let hint = text(locale, "calendar.edit_text_hint");
                     let parts = hint.split("  ").count();
                     let readable = hint
                         .split("  ")

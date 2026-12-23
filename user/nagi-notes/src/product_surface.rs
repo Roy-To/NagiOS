@@ -2672,28 +2672,8 @@ mod tests {
         canvas.render(&view);
         assert_ne!(canvas.pixels, before);
         assert_eq!(glyph('保').width, 9);
-        for text in [
-            "ノート",
-            "保存先は未接続です",
-            "ノートは保存できません",
-            "保存済みノートはありません",
-            "Enter: 新規ノート作成  a-z 0-9",
-            "Enter/n: 新規ノート",
-            "n: 新規ノート",
-            "PageUp/PageDown: スクロール",
-            "新規ノート編集中",
-            "保存済みノート",
-            "Enter: タイトル編集  Tab: 本文編集",
-            "タイトル編集中",
-            "入力 a-z 0-9 スペース",
-            "Up/Down: ノート選択",
-            "Enter: タイトル編集  Tab: 本文編集",
-            "本文編集中",
-            "Enter: 保存 Backspace: 削除 Esc: 取消",
-            "Esc: キャンセル",
-            "保存未確認 入力は画面に保持",
-            "Esc: 閉じる",
-        ] {
+        for key in crate::Localizer::required_keys() {
+            let text = view.localizer.text(key);
             let missing = text
                 .chars()
                 .filter(|character| !character.is_ascii())

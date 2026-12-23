@@ -177,6 +177,27 @@ Changed-file rustfmt and `git diff --check` passed, all-target warning-denied
 Clippy passed, and the Linux x86-64 musl all-target type-check passed. Product
 Linux execution and QEMU were not run.
 
+## Notes and Calendar key hints, and the Japanese name of Notes — 2026-12-24
+
+Status: **PARTIAL for Notes and Calendar product display; Host evidence only.**
+Both editors accept capital letters and signs, but Notes still said "Type a-z,
+0-9 or Space" and Calendar "A-Z/0-9 only". The hints now name letters, digits
+and symbols, in both languages. The Japanese text gives `!?` as examples,
+because the bundled font has no glyph for one character of the usual word.
+Calendar has its own new string, `calendar.edit_text_hint`; the PID 1 Calendar
+screen keeps `calendar.edit_hint`.
+
+In Japanese the Desktop calls the app "メモ" while its own screen said "ノート"
+(#1124). Every Japanese string of the Notes package now says "メモ". A test
+compares it with the name on the Desktop tile. Home and Search still say "ノート"
+in their own catalog, which this change does not touch.
+
+The new tests failed before the change. On the macOS arm64 Host, 173 Notes
+library, 35 acceptance, one session-gate, three table, 137 Calendar library, one
+binary, four product-entry and eight shared localization tests passed. Stored
+data, permissions, manifests and PID 1 are unchanged. Product Linux and QEMU
+were not run.
+
 ## Notes fast typing — 2026-12-24
 
 Status: **PARTIAL for Notes product display; whether this ends the lost
