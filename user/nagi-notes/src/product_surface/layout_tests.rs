@@ -18,12 +18,13 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::thread;
 
-const LOCALES: [Locale; 2] = [Locale::EnUs, Locale::JaJp];
+pub(super) const LOCALES: [Locale; 2] = [Locale::EnUs, Locale::JaJp];
 const KEY_A: u16 = 30;
 const KEY_S: u16 = 31;
 const KEY_N: u16 = 49;
+const KEY_T: u16 = 20;
 
-fn press(view: &mut NotesProductView, code: u16) -> ProductInputOutcome {
+pub(super) fn press(view: &mut NotesProductView, code: u16) -> ProductInputOutcome {
     view.apply_input(SurfaceInputEvent {
         surface_id: 1,
         surface_generation: 1,
@@ -36,7 +37,7 @@ fn press(view: &mut NotesProductView, code: u16) -> ProductInputOutcome {
     })
 }
 
-fn note(id: u64, body: Option<&str>) -> NoteDocument {
+pub(super) fn note(id: u64, body: Option<&str>) -> NoteDocument {
     let mut note = NoteDocument::new(ObjectId(id), "Title", Timestamp(id));
     note.blocks.extend(
         body.map(|text| Block::new(ObjectId(id + 0x1000), BlockKind::Paragraph(text.to_owned()))),
@@ -44,12 +45,27 @@ fn note(id: u64, body: Option<&str>) -> NoteDocument {
     note
 }
 
-fn open(locale: Locale, notes: &[NoteDocument]) -> NotesProductView {
+pub(super) fn open(locale: Locale, notes: &[NoteDocument]) -> NotesProductView {
     let store = InMemoryNoteStore::new();
     for note in notes {
         store.commit(note, 0).unwrap();
     }
     NotesProductView::with_store(locale, Arc::new(store))
+}
+
+fn open_trash(locale: Locale, notes: &[NoteDocument]) -> NotesProductView {
+    let trashed: Vec<_> = notes
+        .iter()
+        .cloned()
+        .map(|note| NoteDocument {
+            deleted: true,
+            ..note
+        })
+        .collect();
+    let mut view = open(locale, &trashed);
+    press(&mut view, KEY_T);
+    assert_eq!(view.notes.len(), notes.len());
+    view
 }
 
 type Failure = fn() -> Result<Option<NoteDocument>, StoreError>;
@@ -108,14 +124,14 @@ fn corrupt() -> Result<Option<NoteDocument>, StoreError> {
     Err(StoreError::Corrupt("synthetic".to_owned()))
 }
 
-fn draw(view: &NotesProductView, width: u16, height: u16) -> NotesProductCanvas {
+pub(super) fn draw(view: &NotesProductView, width: u16, height: u16) -> NotesProductCanvas {
     let mut canvas = NotesProductCanvas::for_assignment(width, height).unwrap();
     canvas.render(view);
     canvas
 }
 
 /// Draws as the product loop does, so that the next key sees what is on screen.
-fn show(view: &mut NotesProductView, (width, height): (u16, u16)) -> NotesProductCanvas {
+pub(super) fn show(view: &mut NotesProductView, (width, height): (u16, u16)) -> NotesProductCanvas {
     let mut canvas = NotesProductCanvas::for_assignment(width, height).unwrap();
     view.draw(&mut canvas);
     canvas
@@ -155,7 +171,7 @@ fn readable_at(canvas: &NotesProductCanvas, text: &str, ink: [u8; 4], x: i32, y:
     true
 }
 
-fn find(canvas: &NotesProductCanvas, text: &str, ink: ColorRole) -> Option<(i32, i32)> {
+pub(super) fn find(canvas: &NotesProductCanvas, text: &str, ink: ColorRole) -> Option<(i32, i32)> {
     let ink = role(ink);
     let first = glyph(text.chars().next()?);
     let row = first.rows.iter().position(|&bits| bits != 0)?;
@@ -175,7 +191,7 @@ fn find(canvas: &NotesProductCanvas, text: &str, ink: ColorRole) -> Option<(i32,
         .find(|&(x, y)| readable_at(canvas, text, ink, x, y))
 }
 
-fn has_hint(canvas: &NotesProductCanvas, text: &str) -> bool {
+pub(super) fn has_hint(canvas: &NotesProductCanvas, text: &str) -> bool {
     [ColorRole::TextSecondary, ColorRole::TextDisabled]
         .into_iter()
         .any(|ink| find(canvas, text, ink).is_some())
@@ -254,7 +270,7 @@ fn typed_text_caret_and_focus_stay_visible_on_a_low_surface() {
                     let before = draw(&view, width, height);
                     assert_field_visible(&before, "a", &context);
                     press(&mut view, KEY_S);
-                    view.save_rejected = rejected;
+                    view.refusal = rejected.then_some(super::Refusal::Unconfirmed);
                     let after = draw(&view, width, height);
                     assert_field_visible(&after, "as", &context);
                     assert_inside_card(&after, &context);
@@ -287,7 +303,7 @@ fn every_assigned_size_draws_inside_the_card() {
         press(&mut title, INPUT_KEY_ENTER);
         let mut body = open(locale, &[note(1, Some("body"))]);
         press(&mut body, INPUT_KEY_TAB);
-        body.save_rejected = true;
+        body.refusal = Some(super::Refusal::Unconfirmed);
         let views = [
             NotesProductView::new(locale),
             open(locale, &[]),
@@ -296,6 +312,8 @@ fn every_assigned_size_draws_inside_the_card() {
             title,
             body,
             open_unreadable(locale, 1, corrupt),
+            open_trash(locale, &[]),
+            open_trash(locale, &[note(1, Some("body")), note(2, Some("body"))]),
         ];
         for (index, view) in views.iter().enumerate() {
             for (width, height) in (1..=240)
@@ -461,7 +479,7 @@ fn an_unreadable_note_is_named_and_the_others_stay_reachable() {
             for code in [INPUT_KEY_ENTER, INPUT_KEY_TAB, KEY_A] {
                 assert_eq!(press(&mut view, code), ProductInputOutcome::Unchanged);
             }
-            assert!(!view.save_rejected && view.selected_document.is_none());
+            assert!(view.refusal.is_none() && view.selected_document.is_none());
             assert!(view
                 .fields()
                 .iter()
@@ -802,7 +820,7 @@ fn n_works_from_an_unreadable_note_but_not_without_storage() {
             press(&mut disconnected, KEY_N),
             ProductInputOutcome::Unchanged
         );
-        assert!(!disconnected.save_rejected);
+        assert!(disconnected.refusal.is_none());
     }
 }
 

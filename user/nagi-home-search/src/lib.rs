@@ -5,6 +5,7 @@
 pub mod actions;
 pub mod fixtures;
 pub mod home;
+pub mod home_screen;
 pub mod localization;
 pub mod registry;
 pub mod screen;
@@ -13,13 +14,15 @@ pub mod surface;
 
 pub use actions::{ActionAvailability, CapabilityContext, CapabilityId, TypedAction};
 pub use home::{HomeApp, HomeController, HomeDataSource, HomeError, HomeSnapshot};
+pub use home_screen::{HomeFrame, HomeKeyAction, HomePhase, HomeRow, HomeScreen};
 pub use localization::{Locale, LocalizationCatalog};
 pub use registry::{
     AppAvailability, AppDescriptor, AppRegistry, CompositeAppRegistry, IconMetadata,
     PackageRegistryAdapter, RegistryError, RegistrySnapshot,
 };
 pub use screen::{
-    OpenRefusal, SearchFrame, SearchKey, SearchKeyAction, SearchPhase, SearchRow, SearchScreen,
+    CategoryTab, OpenRefusal, SearchFrame, SearchIssue, SearchKey, SearchKeyAction, SearchPhase,
+    SearchRow, SearchScreen,
 };
 pub use search::{
     CancellationToken, MatchReason, ProviderDescriptor, ProviderError, ProviderId,

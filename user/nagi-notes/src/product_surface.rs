@@ -28,8 +28,11 @@ const INPUT_KEY_PAGE_UP: u16 = 104;
 const INPUT_KEY_PAGE_DOWN: u16 = 109;
 const INPUT_KEY_SPACE: u16 = 57;
 const INPUT_KEY_KEYPAD_ENTER: u16 = 96;
+const INPUT_KEY_DELETE: u16 = 111;
 /// The letter that starts a new note while no text is being typed.
 const NEW_NOTE_KEY: u8 = b'n';
+/// The letter that opens the trash, and leaves it again.
+const TRASH_KEY: u8 = b't';
 
 const DEFAULT_WIDTH: u16 = 640;
 const DEFAULT_HEIGHT: u16 = 480;
@@ -114,6 +117,44 @@ enum ProductStorageState {
     Ready,
 }
 
+/// Delete moves the note being read to the trash when it is pressed twice.
+/// Any other key takes the question or the message off the screen. Moving a
+/// note back out of the trash is not asked about, but can be rejected as well.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum DeleteState {
+    #[default]
+    Idle,
+    /// Asked, but not yet known to be readable on the screen.
+    Asked,
+    /// The question and the name of the note are on the screen.
+    Shown,
+    /// The storage did not confirm it.
+    Rejected,
+}
+
+/// Why the text in the field being edited was not taken or saved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Refusal {
+    /// The storage did not confirm the write.
+    Unconfirmed,
+    TitleRequired,
+    /// The field holds as much text as it takes.
+    Full,
+    /// The stored form cannot keep this content, so trying again cannot help.
+    Unsupported,
+}
+
+impl Refusal {
+    const fn message(self) -> &'static str {
+        match self {
+            Self::Unconfirmed => "product.save_rejected",
+            Self::TitleRequired => "error.title_required",
+            Self::Full => "product.input_full",
+            Self::Unsupported => "product.save_unsupported",
+        }
+    }
+}
+
 struct NotesProductView {
     localizer: Localizer,
     store: Option<Arc<dyn NoteStore>>,
@@ -124,15 +165,25 @@ struct NotesProductView {
     new_note_draft: bool,
     title_draft: Option<String>,
     body_draft: Option<(ObjectId, String)>,
-    save_rejected: bool,
+    refusal: Option<Refusal>,
     write_outcome_unknown: bool,
+    delete: DeleteState,
+    /// The list holds the deleted notes, which can be read and moved back.
+    trash: bool,
+    /// The note to select when leaving the trash.
+    return_to: Option<ObjectId>,
     /// The storage answered, but not with the selected note. Nothing of the
     /// note can be shown or edited; the other notes can still be selected.
     note_unreadable: bool,
+    /// A write was refused because the storage has another version of the
+    /// selected note than the one on the screen.
+    outdated: bool,
     /// How many lines of the note being read are above the screen.
     body_scroll: usize,
     /// How the body was last drawn. The keys page through what is on screen.
     body_extent: BodyExtent,
+    /// The selected note was last drawn with what tells it from the others.
+    named_on_screen: bool,
 }
 
 /// How a body that is being read lies on the screen.
@@ -155,36 +206,49 @@ impl NotesProductView {
             new_note_draft: false,
             title_draft: None,
             body_draft: None,
-            save_rejected: false,
+            refusal: None,
             write_outcome_unknown: false,
+            delete: DeleteState::Idle,
+            trash: false,
+            return_to: None,
             note_unreadable: false,
+            outdated: false,
             body_scroll: 0,
             body_extent: BodyExtent::default(),
+            named_on_screen: false,
         }
     }
 
     fn with_store(locale: Locale, store: Arc<dyn NoteStore>) -> Self {
         let mut view = Self::new(locale);
         view.store = Some(store);
-        view.reload_notes();
+        view.reload_notes(None);
         view
     }
 
-    fn reload_notes(&mut self) {
+    /// Reads the list and selects the note with `wanted`. If there is none, the
+    /// selection keeps its place in the list.
+    fn reload_notes(&mut self, wanted: Option<ObjectId>) {
         self.selected_document = None;
         self.new_note_draft = false;
         self.title_draft = None;
         self.body_draft = None;
-        self.save_rejected = false;
+        self.refusal = None;
         self.note_unreadable = false;
+        self.outdated = false;
         let Some(store) = self.store.as_ref() else {
             self.storage_state = ProductStorageState::Unavailable;
             return;
         };
-        match store.list(false) {
-            Ok(notes) => {
+        match store.list(self.trash) {
+            Ok(mut notes) => {
+                notes.retain(|summary| summary.deleted == self.trash);
                 self.notes = notes;
-                self.selected_index = 0;
+                self.selected_index = self
+                    .notes
+                    .iter()
+                    .position(|summary| Some(summary.id) == wanted)
+                    .unwrap_or(self.selected_index.min(self.notes.len().saturating_sub(1)));
                 if self.notes.is_empty() {
                     self.storage_state = ProductStorageState::Empty;
                 } else {
@@ -199,6 +263,29 @@ impl NotesProductView {
         }
     }
 
+    /// Shows the version the storage has once no draft depends on the old one,
+    /// as every later write to the old one would be refused too.
+    fn reload_if_outdated(&mut self) {
+        if self.outdated {
+            self.reload_notes(self.selected_document.as_ref().map(|note| note.id));
+        }
+    }
+
+    /// Keeps the draft on the screen and says why it was not taken or saved.
+    fn refuse(&mut self, refusal: Refusal) -> ProductInputOutcome {
+        self.refusal = Some(refusal);
+        ProductInputOutcome::SaveRejected
+    }
+
+    /// Leaves the field being edited without keeping its draft.
+    fn end_edit(&mut self) -> ProductInputOutcome {
+        self.title_draft = None;
+        self.body_draft = None;
+        self.refusal = None;
+        self.reload_if_outdated();
+        ProductInputOutcome::Refresh
+    }
+
     fn load_selected_revision(&mut self) {
         self.selected_document = None;
         self.new_note_draft = false;
@@ -206,6 +293,7 @@ impl NotesProductView {
         self.note_unreadable = false;
         self.body_scroll = 0;
         self.body_extent = BodyExtent::default();
+        self.named_on_screen = false;
         let Some(summary) = self.notes.get(self.selected_index).cloned() else {
             self.storage_state = ProductStorageState::Empty;
             return;
@@ -245,7 +333,7 @@ impl NotesProductView {
         } else {
             (self.selected_index + 1) % count
         };
-        self.save_rejected = false;
+        self.refusal = None;
         self.load_selected_revision();
         ProductInputOutcome::Refresh
     }
@@ -270,9 +358,13 @@ impl NotesProductView {
         ProductInputOutcome::Refresh
     }
 
-    /// Whether a new note can be started: the storage lists the notes, even if
-    /// there are none or the selected one cannot be read.
     fn can_start_note(&self) -> bool {
+        !self.trash && self.lists_notes()
+    }
+
+    /// Whether the storage lists the notes, even if there are none or the
+    /// selected one cannot be read.
+    fn lists_notes(&self) -> bool {
         self.store.is_some()
             && (self.note_unreadable
                 || matches!(
@@ -292,11 +384,40 @@ impl NotesProductView {
             INPUT_KEY_KEYPAD_ENTER => INPUT_KEY_ENTER,
             code => code,
         };
+        let delete = std::mem::take(&mut self.delete);
+        if code == INPUT_KEY_DELETE {
+            return self.apply_delete(delete);
+        }
+        let asked = matches!(delete, DeleteState::Asked | DeleteState::Shown);
+        if asked && code == INPUT_KEY_ESCAPE {
+            return ProductInputOutcome::Refresh;
+        }
+        match self.apply_key(code) {
+            ProductInputOutcome::Unchanged if delete != DeleteState::Idle => {
+                ProductInputOutcome::Refresh
+            }
+            outcome => outcome,
+        }
+    }
+
+    fn apply_key(&mut self, code: u16) -> ProductInputOutcome {
         if self.title_draft.is_some() {
             return self.apply_title_input(code);
         }
         if self.body_draft.is_some() {
             return self.apply_body_input(code);
+        }
+        let toggles_trash = key_alphanumeric(code) == Some(TRASH_KEY);
+        if self.trash {
+            return match code {
+                INPUT_KEY_UP => self.move_selection(-1),
+                INPUT_KEY_DOWN => self.move_selection(1),
+                INPUT_KEY_PAGE_UP | INPUT_KEY_PAGE_DOWN => self.scroll_body(code),
+                INPUT_KEY_ENTER if self.can_restore() => self.move_selected(false),
+                INPUT_KEY_ESCAPE => self.close_trash(),
+                _ if toggles_trash => self.close_trash(),
+                _ => ProductInputOutcome::Unchanged,
+            };
         }
         match code {
             INPUT_KEY_ESCAPE => ProductInputOutcome::Close,
@@ -315,30 +436,121 @@ impl NotesProductView {
                 });
                 if let Some(note) = note {
                     self.title_draft = Some(note.title.clone());
-                    self.save_rejected = false;
+                    self.refusal = None;
                     ProductInputOutcome::Refresh
                 } else {
-                    self.save_rejected = true;
+                    self.refusal = Some(Refusal::Unconfirmed);
                     ProductInputOutcome::SaveRejected
                 }
             }
             _ if key_alphanumeric(code) == Some(NEW_NOTE_KEY) => self.begin_new_note(),
+            _ if toggles_trash && self.can_open_trash() => self.open_trash(),
             _ => ProductInputOutcome::Unchanged,
         }
+    }
+
+    fn can_open_trash(&self) -> bool {
+        !self.trash && self.lists_notes()
+    }
+
+    fn open_trash(&mut self) -> ProductInputOutcome {
+        self.return_to = self.notes.get(self.selected_index).map(|note| note.id);
+        self.trash = true;
+        self.selected_index = 0;
+        self.reload_notes(None);
+        ProductInputOutcome::Refresh
+    }
+
+    /// Returns to the note last moved back or, without one, to the note that
+    /// was being read before.
+    fn close_trash(&mut self) -> ProductInputOutcome {
+        self.trash = false;
+        self.selected_index = 0;
+        let wanted = self.return_to.take();
+        self.reload_notes(wanted);
+        ProductInputOutcome::Refresh
+    }
+
+    /// Whether a saved note is being read, so that it can be deleted.
+    fn can_delete(&self) -> bool {
+        !self.trash && self.reads_saved_note()
+    }
+
+    /// Whether a deleted note is being read, so that it can be moved back. The
+    /// screen has to say which one, as this is not asked about.
+    fn can_restore(&self) -> bool {
+        self.trash && self.reads_saved_note() && self.named_on_screen
+    }
+
+    fn reads_saved_note(&self) -> bool {
+        self.store.is_some()
+            && self.storage_state == ProductStorageState::Ready
+            && self.selected_document.is_some()
+            && self.title_draft.is_none()
+            && self.body_draft.is_none()
+    }
+
+    fn apply_delete(&mut self, before: DeleteState) -> ProductInputOutcome {
+        if !self.can_delete() {
+            return ProductInputOutcome::Unchanged;
+        }
+        self.refusal = None;
+        match before {
+            DeleteState::Shown => self.move_selected(true),
+            // Asking again changes nothing on a screen that has no room for it.
+            DeleteState::Asked => {
+                self.delete = before;
+                ProductInputOutcome::Unchanged
+            }
+            DeleteState::Idle | DeleteState::Rejected => {
+                self.delete = DeleteState::Asked;
+                ProductInputOutcome::Refresh
+            }
+        }
+    }
+
+    /// Moves the selected note to the trash, or back out of it.
+    fn move_selected(&mut self, deleted: bool) -> ProductInputOutcome {
+        let id = self.selected_document.as_ref().map(|note| note.id);
+        if self.save_selected_as(deleted).is_none() {
+            self.reload_if_outdated();
+            let listed = self.notes.iter().any(|summary| Some(summary.id) == id);
+            if !self.lists_notes() || listed {
+                self.delete = DeleteState::Rejected;
+                return ProductInputOutcome::SaveRejected;
+            }
+            // It was moved elsewhere, which is what was asked for.
+        }
+        if !deleted {
+            self.return_to = id;
+        }
+        ProductInputOutcome::Refresh
+    }
+
+    /// Saves the selected note as deleted or not, which keeps its content and
+    /// earlier revisions, and selects the next one in the list it leaves.
+    fn save_selected_as(&mut self, deleted: bool) -> Option<()> {
+        let store = self.store.clone()?;
+        let current = self.selected_document.clone()?;
+        let mut candidate = current.clone();
+        candidate.deleted = deleted;
+        let saved = self.commit_confirmed(&store, &current, candidate).ok()?;
+        self.notes.retain(|summary| summary.id != saved.id);
+        self.selected_index = self.selected_index.min(self.notes.len().saturating_sub(1));
+        self.load_selected_revision();
+        Some(())
     }
 
     fn apply_title_input(&mut self, code: u16) -> ProductInputOutcome {
         match code {
             INPUT_KEY_ESCAPE => {
-                self.title_draft = None;
                 if self.new_note_draft {
                     // Back to the note that was selected before, if any.
                     let scroll = self.body_scroll;
                     self.load_selected_revision();
                     self.body_scroll = scroll;
                 }
-                self.save_rejected = false;
-                ProductInputOutcome::Refresh
+                self.end_edit()
             }
             INPUT_KEY_ENTER => self.commit_title_draft(),
             INPUT_KEY_BACKSPACE => {
@@ -347,7 +559,7 @@ impl NotesProductView {
                     .as_mut()
                     .is_some_and(|draft| draft.pop().is_some());
                 if changed {
-                    self.save_rejected = false;
+                    self.refusal = None;
                     ProductInputOutcome::Refresh
                 } else {
                     ProductInputOutcome::Unchanged
@@ -361,11 +573,10 @@ impl NotesProductView {
                     return ProductInputOutcome::Unchanged;
                 };
                 if draft.len() >= MAX_TITLE_INPUT_BYTES {
-                    self.save_rejected = true;
-                    return ProductInputOutcome::SaveRejected;
+                    return self.refuse(Refusal::Full);
                 }
                 draft.push(character);
-                self.save_rejected = false;
+                self.refusal = None;
                 ProductInputOutcome::Refresh
             }
         }
@@ -376,12 +587,10 @@ impl NotesProductView {
             return ProductInputOutcome::Unchanged;
         }
         if self.store.is_none() {
-            self.save_rejected = true;
-            return ProductInputOutcome::SaveRejected;
+            return self.refuse(Refusal::Unconfirmed);
         }
         let Some(note) = self.selected_document.as_ref() else {
-            self.save_rejected = true;
-            return ProductInputOutcome::SaveRejected;
+            return self.refuse(Refusal::Unconfirmed);
         };
         let Some((block_id, text)) = note.blocks.iter().find_map(|block| match &block.kind {
             BlockKind::Paragraph(text) => Some((block.id, text.clone())),
@@ -390,7 +599,7 @@ impl NotesProductView {
             return ProductInputOutcome::Unchanged;
         };
         self.body_draft = Some((block_id, text));
-        self.save_rejected = false;
+        self.refusal = None;
         ProductInputOutcome::Refresh
     }
 
@@ -399,16 +608,13 @@ impl NotesProductView {
             return ProductInputOutcome::Unchanged;
         }
         let Some(note_id) = next_product_object_id() else {
-            self.save_rejected = true;
-            return ProductInputOutcome::SaveRejected;
+            return self.refuse(Refusal::Unconfirmed);
         };
         let Some(block_id) = next_product_object_id() else {
-            self.save_rejected = true;
-            return ProductInputOutcome::SaveRejected;
+            return self.refuse(Refusal::Unconfirmed);
         };
         if note_id.0 == 0 || block_id.0 == 0 || note_id == block_id {
-            self.save_rejected = true;
-            return ProductInputOutcome::SaveRejected;
+            return self.refuse(Refusal::Unconfirmed);
         }
 
         let mut note = NoteDocument::new(note_id, "", SystemClock.now());
@@ -422,17 +628,13 @@ impl NotesProductView {
         self.new_note_draft = true;
         self.title_draft = Some(String::new());
         self.body_draft = None;
-        self.save_rejected = false;
+        self.refusal = None;
         ProductInputOutcome::Refresh
     }
 
     fn apply_body_input(&mut self, code: u16) -> ProductInputOutcome {
         match code {
-            INPUT_KEY_ESCAPE => {
-                self.body_draft = None;
-                self.save_rejected = false;
-                ProductInputOutcome::Refresh
-            }
+            INPUT_KEY_ESCAPE => self.end_edit(),
             INPUT_KEY_ENTER => self.commit_body_draft(),
             INPUT_KEY_BACKSPACE => {
                 let changed = self
@@ -440,7 +642,7 @@ impl NotesProductView {
                     .as_mut()
                     .is_some_and(|(_, draft)| draft.pop().is_some());
                 if changed {
-                    self.save_rejected = false;
+                    self.refusal = None;
                     ProductInputOutcome::Refresh
                 } else {
                     ProductInputOutcome::Unchanged
@@ -454,11 +656,10 @@ impl NotesProductView {
                     return ProductInputOutcome::Unchanged;
                 };
                 if draft.len() >= MAX_BODY_INPUT_BYTES {
-                    self.save_rejected = true;
-                    return ProductInputOutcome::SaveRejected;
+                    return self.refuse(Refusal::Full);
                 }
                 draft.push(character);
-                self.save_rejected = false;
+                self.refusal = None;
                 ProductInputOutcome::Refresh
             }
         }
@@ -469,48 +670,41 @@ impl NotesProductView {
             return ProductInputOutcome::Unchanged;
         };
         let Some(current) = self.selected_document.clone() else {
-            self.save_rejected = true;
-            return ProductInputOutcome::SaveRejected;
+            return self.refuse(Refusal::Unconfirmed);
         };
         let Some(store) = self.store.clone() else {
-            self.save_rejected = true;
-            return ProductInputOutcome::SaveRejected;
+            return self.refuse(Refusal::Unconfirmed);
         };
         if title.trim().is_empty() {
-            self.save_rejected = true;
-            return ProductInputOutcome::SaveRejected;
+            return self.refuse(Refusal::TitleRequired);
         }
         if !self.new_note_draft && title == current.title {
             // Editing starts from the saved title, so nothing was changed.
-            self.title_draft = None;
-            self.save_rejected = false;
-            return ProductInputOutcome::Refresh;
+            return self.end_edit();
         }
         let mut candidate = current.clone();
         candidate.title = title;
-        if self
-            .finish_revisioned_edit(&store, &current, candidate)
-            .is_none()
-        {
-            self.save_rejected = true;
-            return ProductInputOutcome::SaveRejected;
+        if let Err(refusal) = self.finish_revisioned_edit(&store, &current, candidate) {
+            return self.refuse(refusal);
         }
         self.title_draft = None;
-        self.save_rejected = false;
+        self.refusal = None;
         ProductInputOutcome::Refresh
     }
 
     fn commit_body_draft(&mut self) -> ProductInputOutcome {
-        let Some((block_id, body)) = self.body_draft.clone() else {
+        let Some((block_id, mut body)) = self.body_draft.clone() else {
             return ProductInputOutcome::Unchanged;
         };
+        if body.trim().is_empty() {
+            // The stored form keeps an empty paragraph, but not a blank one.
+            body.clear();
+        }
         let Some(current) = self.selected_document.clone() else {
-            self.save_rejected = true;
-            return ProductInputOutcome::SaveRejected;
+            return self.refuse(Refusal::Unconfirmed);
         };
         let Some(store) = self.store.clone() else {
-            self.save_rejected = true;
-            return ProductInputOutcome::SaveRejected;
+            return self.refuse(Refusal::Unconfirmed);
         };
         let mut candidate = current.clone();
         let Some(block) = candidate
@@ -518,23 +712,21 @@ impl NotesProductView {
             .iter_mut()
             .find(|block| block.id == block_id)
         else {
-            self.save_rejected = true;
-            return ProductInputOutcome::SaveRejected;
+            return self.refuse(Refusal::Unconfirmed);
         };
         let BlockKind::Paragraph(text) = &mut block.kind else {
-            self.save_rejected = true;
-            return ProductInputOutcome::SaveRejected;
+            return self.refuse(Refusal::Unconfirmed);
         };
+        if *text == body {
+            // A new version would only move the note to the top of the list.
+            return self.end_edit();
+        }
         *text = body;
-        if self
-            .finish_revisioned_edit(&store, &current, candidate)
-            .is_none()
-        {
-            self.save_rejected = true;
-            return ProductInputOutcome::SaveRejected;
+        if let Err(refusal) = self.finish_revisioned_edit(&store, &current, candidate) {
+            return self.refuse(refusal);
         }
         self.body_draft = None;
-        self.save_rejected = false;
+        self.refusal = None;
         ProductInputOutcome::Refresh
     }
 
@@ -542,38 +734,13 @@ impl NotesProductView {
         &mut self,
         store: &Arc<dyn NoteStore>,
         current: &NoteDocument,
-        mut candidate: NoteDocument,
-    ) -> Option<()> {
-        if self.write_outcome_unknown {
-            // Reopen the app to read from a new owner connection before writing again.
-            return None;
-        }
+        candidate: NoteDocument,
+    ) -> Result<(), Refusal> {
         let is_listed = self.notes.iter().any(|summary| summary.id == current.id);
         if !is_listed && !(self.new_note_draft && current.revision == 0) {
-            return None;
+            return Err(Refusal::Unconfirmed);
         }
-        let next_revision = current.revision.checked_add(1)?;
-        let now = SystemClock.now();
-        candidate.updated_at.0 = now.0.max(candidate.updated_at.0);
-        let mut expected_readback = candidate.clone();
-        expected_readback.revision = next_revision;
-
-        let saved = match store.commit(&candidate, current.revision) {
-            Ok(saved) if saved == expected_readback => saved,
-            Err(crate::StoreError::OutcomeUnknown) => {
-                self.write_outcome_unknown = true;
-                return None;
-            }
-            Ok(_) | Err(_) => match store.load(candidate.id) {
-                Ok(Some(readback)) if readback == expected_readback => readback,
-                _ => {
-                    // A failed commit response may follow a durable write.
-                    // Read the same ObjectId once; keep the draft unless the
-                    // exact next revision and content are confirmed.
-                    return None;
-                }
-            },
-        };
+        let saved = self.commit_confirmed(store, current, candidate)?;
 
         if let Some(summary) = self.notes.iter_mut().find(|summary| summary.id == saved.id) {
             summary.title = saved.title.clone();
@@ -581,7 +748,7 @@ impl NotesProductView {
             summary.revision = saved.revision;
         } else {
             if !self.new_note_draft || current.revision != 0 {
-                return None;
+                return Err(Refusal::Unconfirmed);
             }
             self.notes.push(NoteSummary {
                 id: saved.id,
@@ -611,7 +778,51 @@ impl NotesProductView {
         }
         self.new_note_draft = false;
         self.storage_state = ProductStorageState::Ready;
-        Some(())
+        Ok(())
+    }
+
+    /// Commits the next revision of `current` and returns it only when the
+    /// storage confirms exactly that content.
+    fn commit_confirmed(
+        &mut self,
+        store: &Arc<dyn NoteStore>,
+        current: &NoteDocument,
+        mut candidate: NoteDocument,
+    ) -> Result<NoteDocument, Refusal> {
+        if self.write_outcome_unknown {
+            // Reopen the app to read from a new owner connection before writing again.
+            return Err(Refusal::Unconfirmed);
+        }
+        let next_revision = current
+            .revision
+            .checked_add(1)
+            .ok_or(Refusal::Unconfirmed)?;
+        let now = SystemClock.now();
+        candidate.updated_at.0 = now.0.max(candidate.updated_at.0);
+        let mut expected_readback = candidate.clone();
+        expected_readback.revision = next_revision;
+
+        let refusal = match store.commit(&candidate, current.revision) {
+            Ok(saved) if saved == expected_readback => return Ok(saved),
+            Err(crate::StoreError::OutcomeUnknown) => {
+                self.write_outcome_unknown = true;
+                return Err(Refusal::Unconfirmed);
+            }
+            Err(crate::StoreError::InvalidDocument(_)) => Refusal::Unsupported,
+            Ok(_) | Err(_) => Refusal::Unconfirmed,
+        };
+        match store.load(candidate.id) {
+            Ok(Some(readback)) if readback == expected_readback => Ok(readback),
+            // A failed commit response may follow a durable write.
+            // Read the same ObjectId once; keep the draft unless the
+            // exact next revision and content are confirmed.
+            Ok(stored) => {
+                let revision = stored.map_or(0, |note| note.revision);
+                self.outdated = revision != current.revision;
+                Err(refusal)
+            }
+            Err(_) => Err(refusal),
+        }
     }
 
     /// The title and body fields, in screen order. The renderer draws the focus
@@ -619,6 +830,7 @@ impl NotesProductView {
     fn fields(&self) -> [AccessibleField; 2] {
         let note = self.selected_document.as_ref().filter(|_| {
             self.store.is_some()
+                && !self.trash
                 && matches!(
                     self.storage_state,
                     ProductStorageState::Ready | ProductStorageState::NewDraft
@@ -640,7 +852,7 @@ impl NotesProductView {
     }
 
     fn field(&self, name: &'static str, enabled: bool, focused: bool) -> AccessibleField {
-        let invalid = focused && self.save_rejected;
+        let refusal = self.refusal.filter(|_| focused);
         AccessibleField {
             control: AccessibleNode {
                 role: role_for_component(ComponentKind::TextField),
@@ -649,18 +861,23 @@ impl NotesProductView {
                 state: AccessibleState {
                     disabled: !enabled,
                     focused,
-                    invalid,
+                    invalid: refusal.is_some(),
                     ..AccessibleState::new()
                 },
                 focusable: enabled,
                 keyboard: KeyboardOperation::EditText,
             },
-            error_message: invalid.then_some(MessageKey::new("product.save_rejected")),
+            error_message: refusal.map(|refusal| MessageKey::new(refusal.message())),
         }
     }
 
     fn draw(&mut self, canvas: &mut NotesProductCanvas) {
-        self.body_extent = canvas.render(self);
+        let shown = canvas.render(self);
+        self.body_extent = shown.body;
+        self.named_on_screen = shown.names_note;
+        if self.delete == DeleteState::Asked && shown.delete_question {
+            self.delete = DeleteState::Shown;
+        }
     }
 
     fn render_and_present(
@@ -696,6 +913,7 @@ fn product_key_alphanumeric(code: u16) -> Option<u8> {
         30 => Some(b'a'),
         31 => Some(b's'),
         49 => Some(b'n'),
+        20 => Some(b't'),
         2 => Some(b'1'),
         _ => None,
     }
@@ -738,11 +956,12 @@ const DROP_ORDER: [Part; 10] = [
 
 /// Hints beyond those for selecting, closing and editing. On a low surface
 /// they give way first.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd)]
-enum OptionalHints {
-    None,
-    NewNote,
-    NewNoteAndScroll,
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct OptionalHints {
+    new_note: bool,
+    scroll: bool,
+    delete: bool,
+    trash: bool,
 }
 
 /// The text to show for the current state, wrapped to the card.
@@ -750,8 +969,14 @@ struct ScreenContent<'a> {
     notice: &'a str,
     detail: Vec<String>,
     has_note: bool,
+    /// The title as saved or typed or, for a note without one, a name for it.
     title: &'a str,
+    untitled: bool,
     position: String,
+    /// The drawn part of the title, or else the place in the list, tells
+    /// which note this is.
+    title_names_note: bool,
+    position_names_note: bool,
     body: String,
     caret: Option<usize>,
     error: Vec<String>,
@@ -759,6 +984,10 @@ struct ScreenContent<'a> {
     lead_hint: Vec<String>,
     key_hints: Vec<String>,
     cancel_hint: Vec<String>,
+    /// The error is the question whether to delete the note.
+    asking: bool,
+    /// The key hints offer to move the note back out of the trash.
+    offers_restore: bool,
     /// The field being edited.
     focused: Option<Part>,
 }
@@ -781,6 +1010,8 @@ impl<'a> ScreenContent<'a> {
             ProductStorageState::Unavailable => {
                 ("product.storage_notice", Some("product.storage_detail"))
             }
+            ProductStorageState::Empty if view.trash => ("product.trash_empty_notice", None),
+            ProductStorageState::Ready if view.trash => ("product.trash_notice", None),
             ProductStorageState::Empty => ("product.empty_notice", Some("product.empty_detail")),
             ProductStorageState::Ready if !editing => ("product.read_only_notice", None),
             _ if focused == Some(Part::Body) => (
@@ -791,17 +1022,31 @@ impl<'a> ScreenContent<'a> {
         };
 
         // Offer only keys that `apply_input` acts on in this state.
-        let close = text("product.close_hint");
+        let close = text(if view.trash {
+            "product.trash_back_hint"
+        } else {
+            "product.close_hint"
+        });
         let select = (view.notes.len() > 1).then(|| text("product.selection_hint"));
-        let new_note = (optional >= OptionalHints::NewNote && view.can_start_note())
-            .then(|| text("product.new_note_hint"));
-        let scroll =
-            (optional == OptionalHints::NewNoteAndScroll).then(|| text("product.scroll_hint"));
+        let new_note =
+            (optional.new_note && view.can_start_note()).then(|| text("product.new_note_hint"));
+        let scroll = optional.scroll.then(|| text("product.scroll_hint"));
+        let delete = (optional.delete && view.can_delete()).then(|| text("product.delete_hint"));
+        let trash = (optional.trash && view.can_open_trash()).then(|| text("product.trash_hint"));
+        let asking = matches!(view.delete, DeleteState::Asked | DeleteState::Shown);
         let (lead_hint, key_hints) = match view.storage_state {
+            _ if asking => (
+                Vec::new(),
+                vec![text("product.delete_hint"), text("product.cancel_hint")],
+            ),
             _ if editing => (
                 vec![text("product.editing_hint")],
                 vec![text("product.editing_save_hint")],
             ),
+            ProductStorageState::Ready if view.trash => {
+                let lead = select.into_iter().chain([close]).chain(scroll);
+                (lead.collect(), vec![text("product.restore_hint")])
+            }
             ProductStorageState::Ready => {
                 let edit = text("product.save_hint")
                     .split(HINT_SEPARATOR)
@@ -809,13 +1054,23 @@ impl<'a> ScreenContent<'a> {
                     .filter(|(_, field)| field.control.focusable)
                     .map(|(hint, _)| hint);
                 let lead = select.into_iter().chain([close]);
-                (lead.chain(new_note).chain(scroll).collect(), edit.collect())
+                let extra = new_note
+                    .into_iter()
+                    .chain(scroll)
+                    .chain(delete)
+                    .chain(trash);
+                (lead.chain(extra).collect(), edit.collect())
             }
-            ProductStorageState::Empty if view.store.is_some() => {
-                (Vec::new(), vec![text("product.empty_hint"), close])
+            ProductStorageState::Empty if view.store.is_some() && !view.trash => {
+                let keys = [text("product.empty_hint"), close].into_iter().chain(trash);
+                (Vec::new(), keys.collect())
             }
             _ if view.note_unreadable => {
-                let keys = select.into_iter().chain([close]).chain(new_note);
+                let keys = select
+                    .into_iter()
+                    .chain([close])
+                    .chain(new_note)
+                    .chain(trash);
                 (Vec::new(), keys.collect())
             }
             _ => (Vec::new(), vec![close]),
@@ -831,39 +1086,57 @@ impl<'a> ScreenContent<'a> {
             || (String::new(), None),
             |note| displayed_body(note, view.body_draft.as_ref()),
         );
+        let mut title = view
+            .title_draft
+            .as_deref()
+            .or(note.map(|note| note.title.as_str()))
+            .or(unreadable.map(|summary| summary.title.as_str()))
+            .unwrap_or_default();
+        let mut untitled = false;
+        if focused != Some(Part::Title) {
+            title = title.trim();
+            untitled = title.is_empty();
+            if untitled {
+                title = text("product.untitled");
+            }
+        }
+        let position = match note {
+            Some(_) if view.new_note_draft => text("product.new_note_position").to_owned(),
+            Some(note) => format!(
+                "{} {}/{} r{}",
+                text("product.note_position"),
+                view.selected_index + 1,
+                view.notes.len(),
+                note.revision
+            ),
+            None if unreadable.is_some() => format!(
+                "{} {}/{}",
+                text("product.note_position"),
+                view.selected_index + 1,
+                view.notes.len()
+            ),
+            None => String::new(),
+        };
         Self {
             notice: text(notice),
             detail: detail.map_or_else(Vec::new, |key| wrap_text(text(key), text_width)),
             has_note: note.is_some() || unreadable.is_some(),
-            title: view
-                .title_draft
-                .as_deref()
-                .or(note.map(|note| note.title.as_str()))
-                .or(unreadable.map(|summary| summary.title.as_str()))
-                .unwrap_or_default(),
-            position: match note {
-                Some(_) if view.new_note_draft => text("product.new_note_position").to_owned(),
-                Some(note) => format!(
-                    "{} {}/{} r{}",
-                    text("product.note_position"),
-                    view.selected_index + 1,
-                    view.notes.len(),
-                    note.revision
-                ),
-                None if unreadable.is_some() => format!(
-                    "{} {}/{}",
-                    text("product.note_position"),
-                    view.selected_index + 1,
-                    view.notes.len()
-                ),
-                None => String::new(),
-            },
+            title,
+            untitled,
+            title_names_note: !untitled && has_readable_glyph(fit_line(title, text_width).0),
+            position_names_note: text_advance(&position) <= text_width,
+            position,
             body,
             caret,
-            error: if view.save_rejected {
-                wrap_text(text("product.save_rejected"), text_width)
-            } else {
-                Vec::new()
+            error: match view.delete {
+                _ if asking => wrap_text(text("product.delete_confirm"), text_width),
+                DeleteState::Rejected if view.trash => {
+                    wrap_text(text("product.restore_rejected"), text_width)
+                }
+                DeleteState::Rejected => wrap_text(text("product.delete_rejected"), text_width),
+                _ => view.refusal.map_or_else(Vec::new, |refusal| {
+                    wrap_text(text(refusal.message()), text_width)
+                }),
             },
             lead_hint: wrap_entries(&lead_hint, text_width),
             key_hints: wrap_entries(&key_hints, text_width),
@@ -872,6 +1145,8 @@ impl<'a> ScreenContent<'a> {
             } else {
                 Vec::new()
             },
+            asking,
+            offers_restore: view.trash && view.storage_state == ProductStorageState::Ready,
             focused,
         }
     }
@@ -900,11 +1175,27 @@ impl<'a> ScreenContent<'a> {
     }
 
     fn drop_next(&self, parts: &mut Vec<Part>) -> bool {
-        let next = DROP_ORDER
-            .into_iter()
-            .find(|part| parts.contains(part) && self.focused != Some(*part));
+        // A question needs what names the note more than its body, and the
+        // offer to move it back is of no use without.
+        let names_note = |part| match part {
+            Part::Title => true,
+            Part::Position => !self.title_names_note,
+            _ => false,
+        };
+        let keeps_name = self.asking && parts.contains(&Part::Body)
+            || self.offers_restore && parts.contains(&Part::KeyHints);
+        let next = DROP_ORDER.into_iter().find(|&part| {
+            parts.contains(&part) && self.focused != Some(part) && !(keeps_name && names_note(part))
+        });
         parts.retain(|part| Some(*part) != next);
         next.is_some()
+    }
+
+    /// Whether these parts tell the note from the others.
+    fn names_note(&self, parts: &[Part]) -> bool {
+        self.has_note
+            && ((self.title_names_note && parts.contains(&Part::Title))
+                || (self.position_names_note && parts.contains(&Part::Position)))
     }
 
     fn hint(&self, part: Part) -> &[String] {
@@ -1015,6 +1306,16 @@ impl BodyLines {
     }
 }
 
+/// What the next key has to know about the drawn screen.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Shown {
+    body: BodyExtent,
+    /// What names the note is on the screen.
+    names_note: bool,
+    /// So is the question whether to delete it.
+    delete_question: bool,
+}
+
 /// What is drawn, and where.
 struct Arrangement<'a> {
     content: ScreenContent<'a>,
@@ -1054,47 +1355,79 @@ impl NotesProductCanvas {
         margin: i32,
         height: i32,
     ) -> Arrangement<'a> {
-        let arrange = |optional| {
-            let content = ScreenContent::new(view, text_width, optional);
-            let mut parts = content.parts();
-            let mut layout = Layout::new(&content, &parts, margin, height);
-            while !layout.fits && content.drop_next(&mut parts) {
-                layout = Layout::new(&content, &parts, margin, height);
-            }
-            let body = if layout.fits && text_width >= MIN_TEXT_WIDTH && parts.contains(&Part::Body)
-            {
-                BodyLines::new(&content, text_width, layout.body_lines)
-            } else {
-                BodyLines::default()
-            };
-            Arrangement {
-                content,
-                parts,
-                layout,
-                body,
-            }
-        };
-        let basic = arrange(OptionalHints::None);
+        let arrange = |optional| Self::arrange_with(view, text_width, margin, height, optional);
+        let mut hints = OptionalHints::default();
+        let basic = arrange(hints);
         let keeps_hints = |arrangement: &Arrangement| {
             [Part::LeadHint, Part::KeyHints]
                 .iter()
                 .all(|part| arrangement.parts.contains(part) || !basic.parts.contains(part))
         };
-        let with_new_note = arrange(OptionalHints::NewNote);
-        if !keeps_hints(&with_new_note) {
+        hints.new_note = true;
+        let mut chosen = arrange(hints);
+        if !keeps_hints(&chosen) {
             return basic;
         }
-        if with_new_note.body.extent.max_scroll > 0 {
-            let with_scroll = arrange(OptionalHints::NewNoteAndScroll);
-            if keeps_hints(&with_scroll) && with_scroll.body.extent.max_scroll > 0 {
-                return with_scroll;
+        if chosen.body.extent.max_scroll > 0 {
+            hints.scroll = true;
+            let with_scroll = arrange(hints);
+            hints.scroll = keeps_hints(&with_scroll) && with_scroll.body.extent.max_scroll > 0;
+            if hints.scroll {
+                chosen = with_scroll;
             }
         }
-        with_new_note
+        // An extra line must not push anything out or start paging without its hint.
+        let pages = |arrangement: &Arrangement| arrangement.body.extent.max_scroll > 0;
+        for (delete, trash) in [(true, false), (false, true)] {
+            let more = OptionalHints {
+                delete: hints.delete || delete,
+                trash: hints.trash || trash,
+                ..hints
+            };
+            let with_more = arrange(more);
+            if with_more.parts == chosen.parts && pages(&with_more) == pages(&chosen) {
+                hints = more;
+                chosen = with_more;
+            }
+        }
+        chosen
     }
 
-    /// Draws the screen and returns how its body can be paged through.
-    fn render(&mut self, view: &NotesProductView) -> BodyExtent {
+    /// Places the parts with exactly these extra hints, leaving out what does
+    /// not fit.
+    fn arrange_with<'a>(
+        view: &'a NotesProductView,
+        text_width: i32,
+        margin: i32,
+        height: i32,
+        optional: OptionalHints,
+    ) -> Arrangement<'a> {
+        let content = ScreenContent::new(view, text_width, optional);
+        let mut parts = content.parts();
+        let mut layout = Layout::new(&content, &parts, margin, height);
+        while !layout.fits && content.drop_next(&mut parts) {
+            layout = Layout::new(&content, &parts, margin, height);
+        }
+        if content.offers_restore && !content.names_note(&parts) {
+            // `can_restore` refuses it.
+            parts.retain(|part| *part != Part::KeyHints);
+            layout = Layout::new(&content, &parts, margin, height);
+        }
+        let body = if layout.fits && text_width >= MIN_TEXT_WIDTH && parts.contains(&Part::Body) {
+            BodyLines::new(&content, text_width, layout.body_lines)
+        } else {
+            BodyLines::default()
+        };
+        Arrangement {
+            content,
+            parts,
+            layout,
+            body,
+        }
+    }
+
+    /// Draws the screen and returns what the next key has to know about it.
+    fn render(&mut self, view: &NotesProductView) -> Shown {
         let width = i32::from(self.width);
         let height = i32::from(self.height);
         let margin = (width.min(height) / 16).clamp(8, 24);
@@ -1128,7 +1461,7 @@ impl NotesProductCanvas {
         }
         let card_height = layout.card_bottom - layout.card_y;
         if card_width <= 0 || card_height <= 0 {
-            return BodyExtent::default();
+            return Shown::default();
         }
         self.fill_rect(
             margin,
@@ -1145,7 +1478,7 @@ impl NotesProductCanvas {
             rgba(color(LIGHT_THEME, ColorRole::Border)),
         );
         if !layout.fits || text_width < MIN_TEXT_WIDTH {
-            return BodyExtent::default();
+            return Shown::default();
         }
 
         let line_x = margin + CARD_PADDING;
@@ -1169,7 +1502,10 @@ impl NotesProductCanvas {
                     self.draw_caret(line_x + text_advance(shown), y);
                     self.draw_focus_frame(line_x, y, text_width, GLYPH_HEIGHT);
                 }
-                Part::Title => self.draw_line(line_x, y, content.title, text_width, 1, primary),
+                Part::Title => {
+                    let ink = if content.untitled { secondary } else { primary };
+                    self.draw_line(line_x, y, content.title, text_width, 1, ink)
+                }
                 Part::Position => {
                     self.draw_line(line_x, y, &content.position, text_width, 1, secondary)
                 }
@@ -1196,7 +1532,12 @@ impl NotesProductCanvas {
                 Part::Heading => {}
             }
         }
-        body.extent
+        let names_note = content.names_note(&parts);
+        Shown {
+            body: body.extent,
+            names_note,
+            delete_question: names_note && content.asking && parts.contains(&Part::Error),
+        }
     }
 
     fn draw_body(
@@ -1544,7 +1885,15 @@ struct Glyph {
 mod generated_font;
 
 #[cfg(test)]
+mod delete_tests;
+#[cfg(test)]
 mod layout_tests;
+#[cfg(test)]
+mod refusal_tests;
+#[cfg(test)]
+mod reload_tests;
+#[cfg(test)]
+mod trash_tests;
 
 fn glyph(character: char) -> Glyph {
     lookup_glyph(character).unwrap_or(Glyph {
@@ -1553,6 +1902,14 @@ fn glyph(character: char) -> Glyph {
         height: 7,
         advance: 7,
     })
+}
+
+/// Whether any character is drawn as itself, not blank or as the box that
+/// stands for a missing glyph.
+fn has_readable_glyph(text: &str) -> bool {
+    text.chars()
+        .filter_map(lookup_glyph)
+        .any(|glyph| glyph.rows.iter().any(|&row| row != 0))
 }
 
 fn lookup_glyph(character: char) -> Option<Glyph> {
@@ -1740,7 +2097,7 @@ mod tests {
             view.apply_input(key(INPUT_KEY_ENTER, true)),
             ProductInputOutcome::SaveRejected
         );
-        assert!(view.save_rejected);
+        assert_eq!(view.refusal, Some(super::Refusal::Unconfirmed));
         assert_eq!(
             view.apply_input(key(INPUT_KEY_ESCAPE, false)),
             ProductInputOutcome::Unchanged
@@ -1817,7 +2174,7 @@ mod tests {
         let mut canvas = NotesProductCanvas::for_assignment(480, 300).unwrap();
         canvas.render(&view);
         let before = canvas.pixels.clone();
-        view.save_rejected = true;
+        view.refusal = Some(super::Refusal::Unconfirmed);
         canvas.render(&view);
         assert_ne!(canvas.pixels, before);
         assert_eq!(glyph('保').width, 9);
@@ -2042,7 +2399,7 @@ mod tests {
             ProductInputOutcome::SaveRejected
         );
         assert_eq!(store.commits.load(Ordering::SeqCst), 1);
-        assert!(view.save_rejected);
+        assert_eq!(view.refusal, Some(super::Refusal::Unconfirmed));
         assert_eq!(view.selected_document.as_ref(), Some(&initial));
 
         let persisted = store.inner.load(initial.id).unwrap().unwrap();
@@ -2581,7 +2938,7 @@ mod tests {
             if editing {
                 press(&mut view, INPUT_KEY_TAB);
             }
-            view.save_rejected = true;
+            view.refusal = Some(super::Refusal::Unconfirmed);
             canvas.render(&view);
             let error = rows_with(&canvas, ColorRole::Danger, 40..600);
             assert!(!error.is_empty());

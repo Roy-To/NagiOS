@@ -21,6 +21,23 @@ pub enum EditorAction {
     Submit,
 }
 
+/// Why the form is not an event that can be saved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EditorProblem {
+    TitleRequired,
+    InvalidDateTime,
+    EndNotAfterStart,
+    /// A part of the event that has no field here.
+    Other,
+}
+
+/// A problem, the field to correct, and the error `draft` reports for it.
+struct Rejection {
+    problem: EditorProblem,
+    field: Option<usize>,
+    error: Error,
+}
+
 pub struct CalendarEditor {
     original: EventDraft,
     fields: [String; 5],
@@ -127,19 +144,52 @@ impl CalendarEditor {
     }
 
     pub fn draft(&self) -> Result<EventDraft> {
+        self.check().map_err(|rejection| rejection.error)
+    }
+
+    /// Like [`Self::draft`], but names the first problem and moves the focus to
+    /// the field to correct.
+    pub fn submit(&mut self) -> core::result::Result<EventDraft, EditorProblem> {
+        self.check().map_err(|rejection| {
+            if let Some(field) = rejection.field {
+                self.focused = field;
+            }
+            rejection.problem
+        })
+    }
+
+    fn check(&self) -> core::result::Result<EventDraft, Rejection> {
+        let reject = |problem, field| {
+            move |error| Rejection {
+                problem,
+                field,
+                error,
+            }
+        };
         let mut draft = self.original.clone();
         if self.fields[0].trim().is_empty() {
-            return Err(Error::InvalidText);
+            let title = reject(EditorProblem::TitleRequired, Some(0));
+            return Err(title(Error::InvalidText));
         }
         draft.title.clone_from(&self.fields[0]);
         if self.editable_times {
             let Schedule::Zoned { start, end, .. } = &mut draft.schedule else {
                 unreachable!("editable times require a Zoned schedule");
             };
-            *start = parse_datetime(&self.fields[1], &self.fields[2])?;
-            *end = parse_datetime(&self.fields[3], &self.fields[4])?;
+            for (time, field) in [(&mut *start, 1), (&mut *end, 3)] {
+                let invalid = |field| reject(EditorProblem::InvalidDateTime, Some(field));
+                let date = parse_date(&self.fields[field]).map_err(invalid(field))?;
+                *time = parse_time(date, &self.fields[field + 1]).map_err(invalid(field + 1))?;
+            }
+            if *end <= *start {
+                let field = if end.date() < start.date() { 3 } else { 4 };
+                let range = reject(EditorProblem::EndNotAfterStart, Some(field));
+                return Err(range(Error::InvalidRange));
+            }
         }
-        draft.validate()?;
+        draft
+            .validate()
+            .map_err(reject(EditorProblem::Other, None))?;
         Ok(draft)
     }
 }
@@ -153,22 +203,30 @@ fn time_digits(local: LocalDateTime) -> String {
     format!("{:02}{:02}", minutes / 60, minutes % 60)
 }
 
-fn parse_datetime(date: &str, time: &str) -> Result<LocalDateTime> {
-    if date.len() != 8
-        || time.len() != 4
-        || !date.bytes().chain(time.bytes()).all(|b| b.is_ascii_digit())
-    {
-        return Err(Error::InvalidDate);
-    }
-    fn number<T: std::str::FromStr>(input: &str) -> Result<T> {
-        input.parse().map_err(|_| Error::InvalidDate)
-    }
-    let day = Date::new(
+fn parse_date(date: &str) -> Result<Date> {
+    require_digits(date, 8)?;
+    Date::new(
         number(&date[..4])?,
         number(&date[4..6])?,
         number(&date[6..])?,
-    )?;
-    LocalDateTime::new(day, number(&time[..2])?, number(&time[2..])?, 0, 0)
+    )
+}
+
+fn parse_time(date: Date, time: &str) -> Result<LocalDateTime> {
+    require_digits(time, 4)?;
+    LocalDateTime::new(date, number(&time[..2])?, number(&time[2..])?, 0, 0)
+}
+
+fn require_digits(input: &str, length: usize) -> Result<()> {
+    if input.len() == length && input.bytes().all(|byte| byte.is_ascii_digit()) {
+        Ok(())
+    } else {
+        Err(Error::InvalidDate)
+    }
+}
+
+fn number<T: std::str::FromStr>(input: &str) -> Result<T> {
+    input.parse().map_err(|_| Error::InvalidDate)
 }
 
 #[cfg(test)]

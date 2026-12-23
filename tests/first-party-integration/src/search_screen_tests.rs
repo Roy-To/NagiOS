@@ -301,3 +301,71 @@ fn keys_alone_find_and_open_a_note_and_a_file() {
     opened.sort_unstable();
     assert_eq!(opened, ["file", "note"]);
 }
+
+#[test]
+fn keys_alone_narrow_the_real_results_to_one_category() {
+    let host = IntegratedHost::new().unwrap();
+    let note_id = seed_note(&host, "Trip plan");
+    seed_file(&host, "Trip tickets.txt", b"tickets");
+
+    let key = |code| SearchKey::Navigation(code);
+    let mut screen = SearchScreen::new(Locale::EnUs);
+    screen.set_surface(320, 200);
+    for character in "Trip".chars() {
+        press(&host, &mut screen, SearchKey::Text(character));
+    }
+    assert_eq!(screen.frame().rows.len(), 2);
+    press(&host, &mut screen, key(KeyCode::Tab));
+    press(&host, &mut screen, key(KeyCode::ArrowRight));
+    let titles = |screen: &SearchScreen| -> Vec<String> {
+        let rows = screen.frame().rows;
+        rows.into_iter().map(|row| row.title).collect()
+    };
+    assert_eq!(titles(&screen), ["Trip tickets.txt"]);
+    press(&host, &mut screen, key(KeyCode::ArrowRight));
+    assert_eq!(titles(&screen), ["Trip plan"]);
+    assert_eq!(screen.frame().status, "Notes: 1 results");
+
+    // The filter stays for the next text, and Enter opens a row it shows.
+    press(&host, &mut screen, SearchKey::Text(' '));
+    assert_eq!(titles(&screen), ["Trip plan"]);
+    press(&host, &mut screen, key(KeyCode::ArrowDown));
+    let SearchKeyAction::Open(action) = press(&host, &mut screen, key(KeyCode::Enter)) else {
+        panic!("Enter must open the selected row");
+    };
+    match host.open(&action, &host_preview_capabilities()) {
+        Ok(OpenedObject::Note(note)) => assert_eq!(note.note().id, note_id),
+        _ => panic!("the selected note must open"),
+    }
+}
+
+#[test]
+fn one_query_finds_an_app_and_a_note_and_only_the_app_asks_for_a_launch() {
+    let host = IntegratedHost::new().unwrap();
+    let note_id = seed_note(&host, "Files to sort");
+    // Typed in English, also where the app has a Japanese name.
+    for (locale, app) in [(Locale::EnUs, "Files"), (Locale::JaJp, "ファイル")] {
+        let mut screen = SearchScreen::new(locale);
+        search(&host, &mut screen, "files");
+        assert!(screen.frame().issues.is_empty());
+
+        select(&mut screen, app);
+        let launch = screen.open_selected().unwrap();
+        let app_id = crate::FILES_APP_ID;
+        assert_eq!(launch, TypedAction::LaunchApp { app_id });
+        // This host opens objects; starting an app is not faked.
+        assert_eq!(
+            host.open(&launch, &host_preview_capabilities()).err(),
+            Some(OpenObjectError::UnsupportedAction)
+        );
+
+        // The helper only moves down, and the note may be above the app.
+        search(&host, &mut screen, "files");
+        select(&mut screen, "Files to sort");
+        let action = screen.open_selected().unwrap();
+        match host.open(&action, &host_preview_capabilities()) {
+            Ok(OpenedObject::Note(note)) => assert_eq!(note.note().id, note_id),
+            _ => panic!("the selected note must open"),
+        }
+    }
+}

@@ -146,6 +146,7 @@ dependencies = [
  "ed25519-dalek",
  "nagi-package",
  "nagi-sdk",
+ "serde",
  "serde_json",
 ]
 

@@ -11,7 +11,7 @@ use nagi_calendar_core::agenda::AgendaViewModel;
 use nagi_calendar_core::day_view::DisplayPolicy;
 use nagi_calendar_core::model::{Event, EventId, Schedule};
 use nagi_calendar_core::time::{Date, DAY, SECOND};
-use nagi_calendar_input_adapter::CalendarEditor;
+use nagi_calendar_input_adapter::{CalendarEditor, EditorProblem};
 use nagi_desktop_surface_contract::SurfaceReady;
 use nagi_localization::{text, Locale};
 use nagi_ui::interaction::ComponentKind;
@@ -326,39 +326,100 @@ pub(super) fn agenda(
     }
 }
 
+/// Why the editor cannot save the event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum EditorError {
+    /// The focused field needs a title.
+    TitleRequired,
+    /// The focused field is not a date or a time.
+    InvalidDateTime,
+    /// The focused field puts the end at or before the start.
+    EndNotAfterStart,
+    /// The event is not valid for a reason no one field explains.
+    InvalidInput,
+    /// The input is fine, but the store refused the event.
+    NotSaved,
+    /// Another writer changed the event since the editor opened, so saving
+    /// would undo that change.
+    EventChanged,
+    /// Another writer deleted the event since the editor opened.
+    EventDeleted,
+}
+
+impl From<EditorProblem> for EditorError {
+    fn from(problem: EditorProblem) -> Self {
+        match problem {
+            EditorProblem::TitleRequired => Self::TitleRequired,
+            EditorProblem::InvalidDateTime => Self::InvalidDateTime,
+            EditorProblem::EndNotAfterStart => Self::EndNotAfterStart,
+            EditorProblem::Other => Self::InvalidInput,
+        }
+    }
+}
+
+impl EditorError {
+    const fn message(self) -> MessageKey {
+        MessageKey::new(match self {
+            Self::TitleRequired => "calendar.title_required",
+            Self::InvalidDateTime => "calendar.invalid_date_time",
+            Self::EndNotAfterStart => "calendar.end_not_after_start",
+            Self::InvalidInput => "calendar.invalid_edit",
+            Self::NotSaved => "calendar.save_failed",
+            Self::EventChanged => "calendar.event_changed",
+            Self::EventDeleted => "calendar.event_deleted",
+        })
+    }
+
+    /// Whether the focused field is what has to be corrected.
+    const fn is_about_the_focused_field(self) -> bool {
+        matches!(
+            self,
+            Self::TitleRequired | Self::InvalidDateTime | Self::EndNotAfterStart
+        )
+    }
+}
+
 /// The fields and form error of the editor. The renderer draws labels, the
 /// focus frame and the error from this, so what is on screen matches the
 /// metadata. A surface too low for every line shows only part of it.
 struct EditorForm {
     fields: Vec<AccessibleField>,
-    /// The editor only knows that the form was rejected, not which field, so
-    /// the error belongs to the form and no field is marked invalid.
+    /// Drawn once for the form. A field is marked invalid too when the error is
+    /// about that field.
     error: Option<AccessibleNode>,
 }
 
-fn editor_form(editor: &CalendarEditor, invalid: bool) -> EditorForm {
+fn editor_form(editor: &CalendarEditor, error: Option<EditorError>) -> EditorForm {
+    let field_error = error
+        .filter(|error| error.is_about_the_focused_field())
+        .map(EditorError::message);
     let fields = EDITOR_LABELS
         .iter()
         .take(editor.field_count())
         .enumerate()
-        .map(|(index, label)| AccessibleField {
-            control: AccessibleNode {
-                role: role_for_component(ComponentKind::TextField),
-                name: MessageKey::new(label),
-                description: None,
-                state: AccessibleState {
-                    focused: editor.focused() == index,
-                    ..AccessibleState::new()
+        .map(|(index, label)| {
+            let focused = editor.focused() == index;
+            let error_message = field_error.filter(|_| focused);
+            AccessibleField {
+                control: AccessibleNode {
+                    role: role_for_component(ComponentKind::TextField),
+                    name: MessageKey::new(label),
+                    description: None,
+                    state: AccessibleState {
+                        focused,
+                        invalid: error_message.is_some(),
+                        ..AccessibleState::new()
+                    },
+                    focusable: true,
+                    keyboard: KeyboardOperation::EditText,
                 },
-                focusable: true,
-                keyboard: KeyboardOperation::EditText,
-            },
-            error_message: None,
+                error_message,
+            }
         })
         .collect();
-    let error = invalid.then(|| AccessibleNode {
+    let error = error.map(|error| AccessibleNode {
         role: role_for_component(ComponentKind::ErrorState),
-        name: MessageKey::new("calendar.invalid_edit"),
+        name: error.message(),
         description: None,
         state: AccessibleState::new(),
         focusable: false,
@@ -372,7 +433,7 @@ pub(super) fn event_editor(
     locale: Locale,
     editor: &CalendarEditor,
     creating: bool,
-    invalid: bool,
+    error: Option<EditorError>,
 ) -> InitialFrame {
     let width = ready.max_width.min(DEFAULT_WIDTH);
     let height = ready.max_height.min(DEFAULT_HEIGHT);
@@ -398,7 +459,11 @@ pub(super) fn event_editor(
     let hint_y = bottom - 14 - (hint_lines.len() as i32 - 1) * line_pitch;
     let error_above_hint = hint_y - GLYPH_HEIGHT - 4;
     let error_at_bottom = bottom - 14;
-    let bottom_without_hint = if invalid { error_at_bottom - 2 } else { bottom };
+    let bottom_without_hint = if error.is_some() {
+        error_at_bottom - 2
+    } else {
+        bottom
+    };
     // The Desktop may assign any nonzero size. Where one field does not fit,
     // leave out the hint, then the title, then the error.
     let field_fits = |top: i32, limit: i32| top + EDITOR_BOX_HEIGHT <= limit;
@@ -415,7 +480,7 @@ pub(super) fn event_editor(
         canvas.text(8, 8, text(locale, title), rgba(ColorRole::TextPrimary));
     }
 
-    let form = editor_form(editor, invalid);
+    let form = editor_form(editor, error);
     let gaps = form.fields.len() as i32 - 1;
     let fits = |top: i32, pitch: i32| top + gaps * pitch + EDITOR_BOX_HEIGHT <= fields_bottom;
     let (top, pitch) = if show_title && fits(32, EDITOR_ROW_PITCH) {
@@ -500,14 +565,26 @@ pub(super) fn event_editor(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DetailMode {
+    Read,
+    ConfirmDelete,
+    /// The store refused the confirmed delete. The next key goes back to
+    /// reading.
+    DeleteFailed,
+}
+
 /// What the detail screen is, drawn as its heading and its key hint. While a
-/// delete waits for confirmation it is a dialog that asks the question.
+/// delete waits for confirmation it is a dialog that asks the question. After
+/// a refused delete, the message takes the place of the question, so it is
+/// readable wherever the question was.
 /// `scrolls` is set when the text runs past the screen.
-fn detail_screen(confirm_delete: bool, scrolls: bool) -> AccessibleNode {
-    let (component, hint) = match (confirm_delete, scrolls) {
-        (true, _) => (ComponentKind::Dialog, "calendar.delete_hint"),
-        (false, false) => (ComponentKind::Panel, "calendar.detail_hint"),
-        (false, true) => (
+fn detail_screen(mode: DetailMode, scrolls: bool) -> AccessibleNode {
+    let (component, hint) = match (mode, scrolls) {
+        (DetailMode::ConfirmDelete, _) => (ComponentKind::Dialog, "calendar.delete_hint"),
+        (DetailMode::DeleteFailed, _) => (ComponentKind::ErrorState, "calendar.save_failed"),
+        (DetailMode::Read, false) => (ComponentKind::Panel, "calendar.detail_hint"),
+        (DetailMode::Read, true) => (
             ComponentKind::ScrollContainer,
             "calendar.detail_scroll_hint",
         ),
@@ -543,14 +620,14 @@ pub(super) struct DetailView {
 }
 
 /// `scroll` counts the lines of the event's text above the screen. A pending
-/// delete always shows the start.
+/// or failed delete always shows the start.
 pub(super) fn event_detail(
     ready: SurfaceReady,
     locale: Locale,
     event: &Event,
     day: Date,
     policy: &DisplayPolicy,
-    confirm_delete: bool,
+    mode: DetailMode,
     scroll: usize,
 ) -> DetailView {
     let width = ready.max_width.min(DEFAULT_WIDTH);
@@ -564,7 +641,8 @@ pub(super) fn event_detail(
         rgba(ColorRole::Canvas),
     );
 
-    let screen = detail_screen(confirm_delete, false);
+    let screen = detail_screen(mode, false);
+    let about_delete = mode != DetailMode::Read;
     let hint_width = i32::from(width) - 16;
     let hint_lines = detail_hint_lines(&screen, locale, hint_width);
     let line_pitch = DETAIL_LINE_PITCH;
@@ -589,9 +667,9 @@ pub(super) fn event_detail(
     // The event's text ends above the hint. Tighten the spacing where it does
     // not fit, then leave out the heading, then blocks from the last one up.
     let mut bottom = hint_y - 3;
-    // A pending delete names its event: where no line is left above the
-    // question, give up the margins around it.
-    if confirm_delete && bottom + 2 < line_pitch {
+    // A pending or failed delete names its event: where no line is left above the
+    // question or message, give up the margins around it.
+    if about_delete && bottom + 2 < line_pitch {
         let low = i32::from(height) - hint_lines.len() as i32 * line_pitch + 2;
         if low >= line_pitch {
             hint_y = low;
@@ -603,9 +681,9 @@ pub(super) fn event_detail(
         (bottom - top + 2 - gap * (count - 1)).div_euclid(line_pitch)
     };
     let line_count = |blocks: &[Vec<String>]| blocks.iter().map(Vec::len).sum::<usize>() as i32;
-    // A pending delete does not scroll. Where it cannot show everything, a
+    // Neither scrolls. Where it cannot show everything, a
     // field name that takes a line of its own gives way to the field's text.
-    if confirm_delete && line_room(22, DETAIL_TIGHT_GAP, count) < line_count(&blocks) {
+    if about_delete && line_room(22, DETAIL_TIGHT_GAP, count) < line_count(&blocks) {
         for (block, (label, value)) in blocks[2..].iter_mut().zip(&fields) {
             let first = fitting_start(&block[0], body_width - text_width("..."));
             let label_length = text(locale, label).chars().count() + 1;
@@ -629,7 +707,7 @@ pub(super) fn event_detail(
         .find(|&count| line_room(top, gap, count) >= count)
         .unwrap_or(0);
     let complete = shown == count && line_room(top, gap, count) >= wanted;
-    if !confirm_delete && !complete {
+    if !about_delete && !complete {
         let max_scroll = scrolled_detail(&mut canvas, locale, &blocks, scroll);
         return DetailView {
             frame: InitialFrame {
@@ -641,8 +719,8 @@ pub(super) fn event_detail(
             max_scroll,
         };
     }
-    // With room for one line only, a pending delete keeps its question.
-    let show_hint = shown > 0 || confirm_delete;
+    // With room for one line only, that is the question or the message.
+    let show_hint = shown > 0 || about_delete;
     let shown = if show_hint { shown } else { 1 };
 
     if show_name {
@@ -777,7 +855,7 @@ fn scrolled_detail(
     };
     // Place the hint below at least one line, without its margins if needed.
     let with_hint = |scrolls: bool| {
-        let screen = detail_screen(false, scrolls);
+        let screen = detail_screen(DetailMode::Read, scrolls);
         let hint = detail_hint_lines(&screen, locale, width - 16);
         let hint_height = hint.len() as i32 * DETAIL_LINE_PITCH;
         let (hint_y, bottom) = [
@@ -792,9 +870,14 @@ fn scrolled_detail(
     // leave no line for the text, give it the whole surface.
     let layout = match with_hint(false) {
         Some(plain) if plain.max_scroll == 0 => plain,
-        plain => with_hint(true)
-            .or(plain)
-            .unwrap_or_else(|| layout(detail_screen(false, true), Vec::new(), height, height)),
+        plain => with_hint(true).or(plain).unwrap_or_else(|| {
+            layout(
+                detail_screen(DetailMode::Read, true),
+                Vec::new(),
+                height,
+                height,
+            )
+        }),
     };
 
     if layout.show_name {

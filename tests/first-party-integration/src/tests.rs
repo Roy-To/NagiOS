@@ -1,4 +1,6 @@
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 
 use nagi_files::{
     Actor as FilesActor, CapabilitySet, FileName, FilesService, InMemoryProvider, Location,
@@ -21,9 +23,10 @@ use nagi_home_search::{Locale, TypedAction};
 use nagi_model::ObjectId;
 use nagi_notes::{
     ActionError, ActionPolicyError, ActionPrincipal, ActivityEvent as NotesActivityEvent,
-    ActivityKind as NotesActivityKind, ActivityOrigin, ActivitySink as NotesActivitySink, Block,
-    BlockKind, NotesAction, NotesActionExecutor, NotesActionKind, NotesActionPolicy,
-    NotesSearchProvider, Timestamp as NotesTimestamp,
+    ActivityKind as NotesActivityKind, ActivityOrigin, ActivitySink as NotesActivitySink, AppError,
+    Block, BlockKind, InMemoryNoteStore, NoteDocument, NoteStore, NoteSummary, NotesAction,
+    NotesActionExecutor, NotesActionKind, NotesActionPolicy, NotesApp, NotesSearchProvider,
+    StoreError, Timestamp as NotesTimestamp,
 };
 
 use crate::{
@@ -54,6 +57,125 @@ fn has_provider_identity(
         .any(|result| result.provider_id.as_str() == provider && &result.identity == identity)
 }
 
+struct PausingCommitStore {
+    inner: Arc<InMemoryNoteStore>,
+    pause: Mutex<CommitPause>,
+    entered: Condvar,
+    released: Condvar,
+}
+
+struct CommitPause {
+    target: Option<ObjectId>,
+    entered: bool,
+    release: bool,
+}
+
+impl PausingCommitStore {
+    fn new(inner: Arc<InMemoryNoteStore>) -> Self {
+        Self {
+            inner,
+            pause: Mutex::new(CommitPause {
+                target: None,
+                entered: false,
+                release: false,
+            }),
+            entered: Condvar::new(),
+            released: Condvar::new(),
+        }
+    }
+
+    fn pause_commit(&self, id: ObjectId) {
+        self.pause.lock().unwrap().target = Some(id);
+    }
+
+    fn wait_until_entered(&self) {
+        let mut pause = self.pause.lock().unwrap();
+        while !pause.entered {
+            pause = self.entered.wait(pause).unwrap();
+        }
+    }
+
+    fn release(&self) {
+        self.pause.lock().unwrap().release = true;
+        self.released.notify_all();
+    }
+}
+
+impl NoteStore for PausingCommitStore {
+    fn list(&self, include_deleted: bool) -> Result<Vec<NoteSummary>, StoreError> {
+        self.inner.list(include_deleted)
+    }
+
+    fn load(&self, id: ObjectId) -> Result<Option<NoteDocument>, StoreError> {
+        self.inner.load(id)
+    }
+
+    fn load_revision(
+        &self,
+        id: ObjectId,
+        revision: u64,
+    ) -> Result<Option<NoteDocument>, StoreError> {
+        self.inner.load_revision(id, revision)
+    }
+
+    fn commit(
+        &self,
+        note: &NoteDocument,
+        expected_revision: u64,
+    ) -> Result<NoteDocument, StoreError> {
+        let mut pause = self.pause.lock().unwrap();
+        if pause.target == Some(note.id) {
+            pause.entered = true;
+            self.entered.notify_all();
+            while !pause.release {
+                pause = self.released.wait(pause).unwrap();
+            }
+        }
+        drop(pause);
+        self.inner.commit(note, expected_revision)
+    }
+}
+
+struct BusyOnAuthorizePolicy {
+    app: Arc<NotesApp>,
+    store: Arc<PausingCommitStore>,
+    target: ObjectId,
+    triggered: AtomicBool,
+    deleting: Mutex<Option<thread::JoinHandle<Result<NoteDocument, AppError>>>>,
+}
+
+impl BusyOnAuthorizePolicy {
+    fn finish(&self) {
+        self.store.release();
+        if let Some(deleting) = self.deleting.lock().unwrap().take() {
+            deleting.join().unwrap().unwrap();
+        }
+    }
+}
+
+impl NotesActionPolicy for BusyOnAuthorizePolicy {
+    fn authorize(
+        &self,
+        principal: ActionPrincipal,
+        action: NotesActionKind,
+        object_id: Option<ObjectId>,
+    ) -> Result<(), ActionPolicyError> {
+        if principal != ActionPrincipal::User {
+            return Err(ActionPolicyError::Denied);
+        }
+        if action == NotesActionKind::Get
+            && object_id == Some(self.target)
+            && !self.triggered.swap(true, Ordering::SeqCst)
+        {
+            let app = Arc::clone(&self.app);
+            let target = self.target;
+            *self.deleting.lock().unwrap() = Some(thread::spawn(move || app.delete_note(target)));
+            self.store.wait_until_entered();
+        }
+        Ok(())
+    }
+}
+
 #[test]
 fn notes_search_uses_the_query_canonical_form_before_provider_filtering() {
     let host = IntegratedHost::new().unwrap();
@@ -68,6 +190,102 @@ fn notes_search_uses_the_query_canonical_form_before_provider_filtering() {
         "notes",
         &SearchIdentity::Object(note.id)
     ));
+}
+
+#[test]
+fn notes_search_retains_a_late_body_match_after_shared_ranking() {
+    let host = IntegratedHost::new().unwrap();
+    let text = format!("{}needle", "前".repeat(200));
+    let note = create_note(&host, "long note", &text);
+
+    let response = host.search("needle", Locale::EnUs).unwrap();
+
+    assert!(has_provider_identity(
+        &response,
+        "notes",
+        &SearchIdentity::Object(note.id)
+    ));
+}
+
+#[test]
+fn notes_search_retains_separated_terms_after_shared_ranking() {
+    let host = IntegratedHost::new().unwrap();
+    let text = format!("{}alpha{}beta", "前".repeat(200), "間".repeat(200));
+    let note = create_note(&host, "long note", &text);
+
+    let response = host.search("alpha beta", Locale::EnUs).unwrap();
+
+    assert!(has_provider_identity(
+        &response,
+        "notes",
+        &SearchIdentity::Object(note.id)
+    ));
+}
+
+#[test]
+fn notes_search_ranks_against_the_body_when_its_snippet_cannot_fit_every_term() {
+    let host = IntegratedHost::new().unwrap();
+    let first = "a".repeat(90);
+    let second = "b".repeat(90);
+    let text = format!("{}{first}{}{second}", "前".repeat(200), "間".repeat(200));
+    let note = create_note(&host, "long note", &text);
+
+    let response = host
+        .search(format!("{first} {second}"), Locale::EnUs)
+        .unwrap();
+
+    let result = response
+        .results
+        .iter()
+        .find(|result| {
+            result.provider_id.as_str() == "notes"
+                && result.identity == SearchIdentity::Object(note.id)
+        })
+        .expect("a body match whose display snippet cannot fit every term must remain visible");
+    let preview = result.preview.as_deref().expect("Notes result preview");
+    assert!(preview.chars().count() <= 160);
+}
+
+#[test]
+fn notes_search_keeps_other_notes_when_one_note_is_busy_during_content_read() {
+    let inner = Arc::new(InMemoryNoteStore::new());
+    let store = Arc::new(PausingCommitStore::new(Arc::clone(&inner)));
+    let app = Arc::new(NotesApp::new(store.clone()));
+    let create = |title: &str| {
+        let session = app.create_note(title).unwrap();
+        session
+            .append_block(Block::new(
+                app.new_block_id(),
+                BlockKind::Paragraph("needle".to_owned()),
+            ))
+            .unwrap();
+        session.flush().unwrap()
+    };
+    let busy = create("busy note");
+    let available = create("available note");
+
+    store.pause_commit(busy.id);
+    let policy = Arc::new(BusyOnAuthorizePolicy {
+        app: Arc::clone(&app),
+        store: Arc::clone(&store),
+        target: busy.id,
+        triggered: AtomicBool::new(false),
+        deleting: Mutex::new(None),
+    });
+    let adapter = NotesSearchAdapter::new(Arc::clone(&app), policy.clone());
+    let query = SearchQuery::new(
+        "needle",
+        SearchRequestId(7),
+        SearchContext::default(),
+        host_preview_capabilities(),
+        Locale::EnUs,
+    );
+    let results = adapter.search(&query);
+    policy.finish();
+
+    let results = results.expect("one busy note must not fail the whole Notes provider");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].identity, SearchIdentity::Object(available.id));
 }
 
 #[test]

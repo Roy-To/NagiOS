@@ -20,6 +20,8 @@ use nagi_calendar_core::{
 };
 
 #[cfg(unix)]
+use crate::initial_screen::{DetailMode, EditorError};
+#[cfg(unix)]
 use nagi_calendar_core::agenda::AgendaViewModel;
 #[cfg(unix)]
 use nagi_calendar_input_adapter::{
@@ -205,6 +207,17 @@ impl ProductCalendarStore {
             Self::Unavailable => Err(Error::ProductStoreUnavailable),
             Self::SessionBound(store) => store.revalidate_session(),
             Self::Owner(session) => session.reload().map_err(|_| Error::ProductStoreUnavailable),
+        }
+    }
+
+    /// Whether the change that just failed with `error` is known not to be
+    /// stored, so the user may try it again. A lost Session or a write that
+    /// may have been applied is not: trying again could store an event twice.
+    fn refused_change(&self, error: &Error) -> bool {
+        match (error, self) {
+            (Error::ProductStoreUnavailable, Self::Owner(session)) => !session.needs_reload(),
+            (Error::ProductStoreUnavailable, _) => false,
+            _ => true,
         }
     }
 }
@@ -424,8 +437,8 @@ impl CalendarProductRuntime {
         let mut detail_event_id: Option<EventId> = None;
         let mut detail: Option<Event> = None;
         let mut editor: Option<ProductEditor> = None;
-        let mut invalid_editor = false;
-        let mut confirm_delete = false;
+        let mut editor_error: Option<EditorError> = None;
+        let mut detail_mode = DetailMode::Read;
         let mut detail_scroll = 0;
         let (frame_writer, input_receiver, cancel) = (
             &mut self.ports.frame_writer,
@@ -450,7 +463,7 @@ impl CalendarProductRuntime {
                 let mut last_frame: Option<crate::initial_screen::InitialFrame> = None;
                 loop {
                     if detail_event_id.is_none() {
-                        confirm_delete = false;
+                        detail_mode = DetailMode::Read;
                     }
                     let mut names_event = false;
                     let mut shows_selection = false;
@@ -460,7 +473,7 @@ impl CalendarProductRuntime {
                             locale,
                             current_editor.editor(),
                             current_editor.is_create(),
-                            invalid_editor,
+                            current_editor.outdated(detail.as_ref()).or(editor_error),
                         )
                     } else if let Some(event) = detail.as_ref() {
                         let view = crate::initial_screen::event_detail(
@@ -469,11 +482,11 @@ impl CalendarProductRuntime {
                             event,
                             day,
                             &policy,
-                            confirm_delete,
+                            detail_mode,
                             detail_scroll,
                         );
                         names_event = view.names_event;
-                        if !confirm_delete {
+                        if detail_mode == DetailMode::Read {
                             // The text may have become shorter since.
                             detail_scroll = detail_scroll.min(view.max_scroll);
                         }
@@ -522,7 +535,11 @@ impl CalendarProductRuntime {
                             events = store
                                 .list(&calendar_id, 1_000)
                                 .map_err(|_| unavailable_store_error())?;
+                            let shown = detail.clone();
                             refresh_detail(store, &mut detail_event_id, &mut detail)?;
+                            if detail_mode == DetailMode::ConfirmDelete && detail != shown {
+                                detail_mode = DetailMode::Read;
+                            }
                             continue;
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -543,12 +560,21 @@ impl CalendarProductRuntime {
                     events = store
                         .list(&calendar_id, 1_000)
                         .map_err(|_| unavailable_store_error())?;
+                    let shown = detail.clone();
                     refresh_detail(store, &mut detail_event_id, &mut detail)?;
-                    if detail_event_id.is_none()
-                        && editor.as_ref().is_some_and(ProductEditor::is_edit)
-                    {
-                        editor = None;
-                        invalid_editor = false;
+                    // A key that was meant for an event as it was on the screen
+                    // must not act on its newer content, nor on the agenda once
+                    // the event is gone. The next frame shows what there is now.
+                    // An editor stays open with its input and says why it cannot
+                    // save, so its keys keep their meaning.
+                    let mut screen_changed =
+                        shown.is_some() && detail.is_none() && editor.is_none();
+                    if detail_mode == DetailMode::ConfirmDelete && detail != shown {
+                        detail_mode = DetailMode::Read;
+                        screen_changed = true;
+                    }
+                    if screen_changed {
+                        continue;
                     }
 
                     let SurfaceInputKind::Key {
@@ -567,58 +593,78 @@ impl CalendarProductRuntime {
                         match current_editor.editor_mut().handle(key) {
                             EditorAction::Continue => {
                                 editor = Some(current_editor);
-                                invalid_editor = false;
+                                editor_error = None;
                             }
-                            EditorAction::Cancel => invalid_editor = false,
-                            EditorAction::Submit => match current_editor.editor().draft() {
-                                Err(_) => {
+                            EditorAction::Cancel => editor_error = None,
+                            EditorAction::Submit => match current_editor.editor_mut().submit() {
+                                Err(problem) => {
                                     editor = Some(current_editor);
-                                    invalid_editor = true;
+                                    editor_error = Some(problem.into());
                                 }
-                                Ok(draft) => {
-                                    let saved = current_editor
-                                        .save(store, draft)
-                                        .map_err(|_| unavailable_store_error())?;
-                                    selected_event = Some(saved.id.clone());
-                                    detail_event_id = Some(saved.id.clone());
-                                    detail = Some(saved);
-                                    detail_scroll = 0;
-                                    confirm_delete = false;
-                                    invalid_editor = false;
-                                    events = store
-                                        .list(&calendar_id, 1_000)
-                                        .map_err(|_| unavailable_store_error())?;
-                                }
+                                Ok(draft) => match current_editor.save(store, draft) {
+                                    Ok(saved) => {
+                                        selected_event = Some(saved.id.clone());
+                                        detail_event_id = Some(saved.id.clone());
+                                        detail = Some(saved);
+                                        detail_scroll = 0;
+                                        detail_mode = DetailMode::Read;
+                                        editor_error = None;
+                                        events = store
+                                            .list(&calendar_id, 1_000)
+                                            .map_err(|_| unavailable_store_error())?;
+                                    }
+                                    Err(error) if store.refused_change(&error) => {
+                                        editor = Some(current_editor);
+                                        editor_error = Some(EditorError::NotSaved);
+                                    }
+                                    Err(_) => return Err(unavailable_store_error()),
+                                },
                             },
                         }
                         continue;
                     }
 
                     if detail_event_id.is_some() {
+                        if detail_mode == DetailMode::DeleteFailed {
+                            detail_mode = DetailMode::Read;
+                            // A repeated press of a confirming key must not
+                            // leave the event before the message is read.
+                            if matches!(code, 21 | 28 | 96) {
+                                continue;
+                            }
+                        }
+                        let confirm_delete = detail_mode == DetailMode::ConfirmDelete;
                         if !confirm_delete && calendar_key(code) == Some(CalendarKey::Text('e')) {
                             let event = detail.as_ref().ok_or_else(unavailable_store_error)?;
                             editor = Some(ProductEditor::Edit {
                                 editor: CalendarEditor::edit(event.draft.clone()),
                                 original: event.clone(),
                             });
-                            invalid_editor = false;
+                            editor_error = None;
                             continue;
                         }
                         match detail_key_action(code, confirm_delete, names_event) {
-                            DetailKeyAction::CancelDelete => confirm_delete = false,
-                            DetailKeyAction::PromptDelete => confirm_delete = true,
+                            DetailKeyAction::CancelDelete => detail_mode = DetailMode::Read,
+                            DetailKeyAction::PromptDelete => {
+                                detail_mode = DetailMode::ConfirmDelete
+                            }
                             DetailKeyAction::ConfirmDelete => {
                                 let event = detail.as_ref().ok_or_else(unavailable_store_error)?;
-                                store
-                                    .delete(&event.id, event.revision)
-                                    .map_err(|_| unavailable_store_error())?;
-                                detail_event_id = None;
-                                detail = None;
-                                confirm_delete = false;
-                                selected_event = None;
-                                events = store
-                                    .list(&calendar_id, 1_000)
-                                    .map_err(|_| unavailable_store_error())?;
+                                match store.delete(&event.id, event.revision) {
+                                    Ok(_) => {
+                                        detail_event_id = None;
+                                        detail = None;
+                                        detail_mode = DetailMode::Read;
+                                        selected_event = None;
+                                        events = store
+                                            .list(&calendar_id, 1_000)
+                                            .map_err(|_| unavailable_store_error())?;
+                                    }
+                                    Err(error) if store.refused_change(&error) => {
+                                        detail_mode = DetailMode::DeleteFailed;
+                                    }
+                                    Err(_) => return Err(unavailable_store_error()),
+                                }
                             }
                             DetailKeyAction::Back => {
                                 detail_event_id = None;
@@ -641,7 +687,7 @@ impl CalendarProductRuntime {
                             CalendarEditor::new(calendar_id.clone(), day)
                                 .map_err(calendar_ui_error)?,
                         ));
-                        invalid_editor = false;
+                        editor_error = None;
                         continue;
                     }
                     match code {
@@ -723,11 +769,18 @@ impl ProductEditor {
         matches!(self, Self::Create(_))
     }
 
-    fn is_edit(&self) -> bool {
-        matches!(self, Self::Edit { .. })
+    /// Why an edit can no longer be saved, given the event as `stored` now.
+    fn outdated(&self, stored: Option<&Event>) -> Option<EditorError> {
+        match (self, stored) {
+            (Self::Create(_), _) => None,
+            (Self::Edit { .. }, None) => Some(EditorError::EventDeleted),
+            (Self::Edit { original, .. }, Some(stored)) => {
+                (stored.revision != original.revision).then_some(EditorError::EventChanged)
+            }
+        }
     }
 
-    fn save(self, store: &mut dyn EventStore, draft: EventDraft) -> Result<Event> {
+    fn save(&self, store: &mut dyn EventStore, draft: EventDraft) -> Result<Event> {
         match self {
             Self::Create(_) => store.create(draft),
             Self::Edit { original, .. } => store.update(&original.id, original.revision, draft),
@@ -758,9 +811,23 @@ fn calendar_login_character(code: u16) -> Option<CalendarKey> {
     calendar_alphanumeric_character_from_byte(libnagi::keyboard::key_alphanumeric(code))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", test)))]
 fn calendar_login_character(_code: u16) -> Option<CalendarKey> {
     None
+}
+
+/// The shared key map is only built for Linux. These are the few of its keys
+/// that let the product's own loop be tested on another host.
+#[cfg(all(test, not(target_os = "linux")))]
+fn calendar_login_character(code: u16) -> Option<CalendarKey> {
+    calendar_alphanumeric_character_from_byte(match code {
+        2 => Some(b'1'),
+        11 => Some(b'0'),
+        18 => Some(b'e'),
+        30 => Some(b'a'),
+        49 => Some(b'n'),
+        _ => None,
+    })
 }
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
