@@ -29,7 +29,8 @@ pub struct Line {
 pub struct Scrollback {
     lines: VecDeque<Line>,
     bytes: usize,
-    /// Lines scrolled up from the bottom.
+    /// Rows scrolled up from the bottom: lines, or screen rows when the
+    /// caller scrolls by wrapped rows with [`Scrollback::scroll_up_to`].
     offset: usize,
 }
 
@@ -80,7 +81,22 @@ impl Scrollback {
     /// Scrolls toward older lines, stopping when the oldest line is at the top
     /// of a view `view_rows` high.
     pub fn scroll_up(&mut self, rows: usize, view_rows: usize) {
-        self.offset = (self.offset + rows).min(self.lines.len().saturating_sub(view_rows));
+        self.scroll_up_to(rows, self.lines.len().saturating_sub(view_rows));
+    }
+
+    /// Scrolls toward older rows, stopping at `max_offset` rows from the bottom.
+    pub fn scroll_up_to(&mut self, rows: usize, max_offset: usize) {
+        self.offset = (self.offset + rows).min(max_offset);
+    }
+
+    /// Keeps the offset at or below `max_offset`, for when the view changes size.
+    pub fn clamp_offset(&mut self, max_offset: usize) {
+        self.offset = self.offset.min(max_offset);
+    }
+
+    /// Rows scrolled up from the bottom.
+    pub fn offset(&self) -> usize {
+        self.offset
     }
 
     pub fn scroll_down(&mut self, rows: usize) {
