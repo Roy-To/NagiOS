@@ -20,6 +20,7 @@ use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, Snapshot};
 use nagi_ui::interaction::KeyCode;
 use nagi_ui::{AccessibleField, AccessibleRole, ColorRole, KeyboardOperation};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
@@ -32,6 +33,7 @@ mod discard;
 mod editor_caret;
 mod editor_focus;
 mod field_errors;
+mod queued_input;
 mod save_failure;
 mod stale_key;
 mod typing;
@@ -404,6 +406,9 @@ fn title_only_editor_exposes_and_draws_one_field() {
 struct MemoryOwner {
     snapshot: Snapshot,
     writes: usize,
+    reads: usize,
+    /// Set by a test to refuse every read from then on.
+    session_over: Arc<AtomicBool>,
     /// How the next writes go wrong. Later ones are applied.
     failures: std::collections::VecDeque<WriteFailure>,
     elsewhere: Arc<Elsewhere>,
@@ -428,6 +433,8 @@ impl MemoryOwner {
         Self {
             snapshot,
             writes: 0,
+            reads: 0,
+            session_over: Default::default(),
             failures: Default::default(),
             elsewhere: Arc::new(Elsewhere {
                 next: Mutex::new(None),
@@ -446,6 +453,10 @@ impl MemoryOwner {
 
 impl CalendarSnapshotProvider for MemoryOwner {
     fn read_snapshot(&mut self) -> Result<Option<Snapshot>, SnapshotProviderError> {
+        self.reads += 1;
+        if self.session_over.load(Ordering::SeqCst) {
+            return Err(SnapshotProviderError::Unavailable);
+        }
         let next = self.elsewhere.next.lock().unwrap().take();
         if let Some(next) = next {
             // This read still answers with the old snapshot, once the test has
