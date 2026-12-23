@@ -70,3 +70,17 @@ Wayland／Smithayのsurface/input transportはLinux 0.2の対象とする。具�
 ## 2026-12-08 — Notes 0.1の英数字入力
 
 **CONFIRMED（Notes Linux 0.1）:** Notes製品の通常テキスト入力はASCII小文字英字（a-z）と数字（0-9）に限定し、既存のfocus中Surfaceの物理キーイベントとLogin共通のUS-layoutキー対応表を使う。Surface wire、権限、Session、C3 child/storage channelは変更しない。IME、Unicode文字入力、Notes以外のアプリの入力範囲はこの決定では変更しない。
+
+## 2026-12-23 — Notes・Calendarの大文字と半角記号（0.2）
+
+**CONFIRMED（0.2）:** Notesのタイトル・本文とCalendarの件名などの文字欄で、ASCIIの英大文字と半角記号も入力できるようにする。2026-12-08の「英小文字と数字だけ」「英数字だけ」の限定は、0.1の範囲の記録として残す。
+
+- 既存のfocus中Surfaceの物理キーイベントと、Login共通のUS配列の対応表をそのまま使う。Shiftの押し・離しは各アプリの中で扱う。
+- Surface wire、libnagiの公開API、nagi-init、保存形式、権限、Session、秘密入力のC1経路は変更しない。
+- Caps Lock、US以外の配列、日本語入力（IME）とその他のUnicode文字は含めない。日本語入力は別に設計する。
+
+この決定は入力できる文字の範囲だけを定める。製品LinuxとQEMUでの受入は別に確認する。
+
+| 日付 | 内容 |
+|---|---|
+| 2026-12-23 | 0.2のNotesとCalendarで、ASCIIの英大文字と半角記号の入力を追加。US配列の共通対応表を使い、IMEとCaps Lockは含めない。 |
