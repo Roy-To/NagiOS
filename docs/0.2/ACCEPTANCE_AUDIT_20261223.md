@@ -6,7 +6,7 @@
 
 [Linux 0.2 受入対応表](../Nagi_OS_0.2_Linux_Acceptance_Crosswalk.md)の M00〜M30 の受入項目（`Mxx.nn`）を、1項目ずつ今の `main` と照合しました。
 
-- 照合した `main`: `8632e770f1d1805c10e0afc2b6ba1748707ff3cb`（2026-12-23 12:00 JST）。最初は `1f475406604feb9a3fac940e1d866faec981f771` で照合し、その後に入った #1033、#1035、#1044 の分を見直しました。
+- 照合した `main`: `81913fcb398cb49edbba2b96d6e4e9ad1324e52d`（2026-12-23 13:10 JST ごろ）。最初は `1f475406604feb9a3fac940e1d866faec981f771` で照合し、その後に入った #1033、#1035、#1044、#1068、#1070、#1071、#1075 の分を見直しました。
 - 照合の方法: 実装とテストのファイルを読み、テスト名と中身から各項目に当たる試験を探しました。対応表が挙げる根拠リンクは、すべて `main` に存在しました。
 - `docs/implementation_status.md` は読んでいません（AGENTS.md の指示どおり、全体は読まない）。
 
@@ -24,13 +24,13 @@
 ### 前提として押さえておくこと
 
 - [M00 の開始承認](M00_WORKSTREAM_CHECKPOINTS.md)では、通知（M14）、SDK（M21）、0.2 のアプリ更新、音声、Writer/Sheets/Slides は「段階6」で、段階2〜4のあとに要否を決める条件付きです。必須範囲は段階0〜5と7です。
-- 2026-12-23 に、Terminal（M27.05）を 0.2 の必須に入れる決定がありました（設計書は Draft PR #1068）。Terminal の実装は `main` にまだありません。
+- 2026-12-23 に、Terminal（M27.05）を 0.2 の必須に入れる決定がありました（[DEC-130](../product-decisions/DEC-130-terminal-0.2-scope.md)、設計書は `docs/architecture/terminal-0.2-design.md`）。`main` には設計書7章の1（解析・コマンド表・スクロールバック）の `user/nagi-terminal` だけが入っています。
 - 公開済みの Linux 0.1 は v0.1.0 と v0.1.1（どちらも prerelease）です。v0.1.1 の `acceptance.json` は、起動から登録・ログイン・デスクトップ・Notes・Calendar・Files・Settings・ログアウトまでを1台のゲストで通したと記録しています。日本語表示はこの候補で再試験していない（`NOT_RETESTED_ON_THIS_CANDIDATE`）と記録しています。
 - リポジトリにある `m13`〜`m25` などの名前（例: `user/nagi-init/src/m20_granite.rs`）は 0.1 時代の番号で、0.2 の M 番号とは一致しません。
 
 ## 2. 今回実行した試験
 
-この点検のために、次のコマンドを実行しました。`tools/nagi-cli`、`user/nagi-albert-linux-tests`、`./nagi dev verify` は 8632e77 で、それ以外は 1f47540 で実行しました。1f47540 から 8632e77 までの変更は `tools/nagi-cli/src/diagnostics.rs`、`user/nagi-albert/src` の3ファイル、`docs/testing/diagnostics-and-verification.md` だけです。
+この点検のために、次のコマンドを実行しました。`user/nagi-terminal` と `user/nagi-home-search` は 81913fc で、`tools/nagi-cli`、`user/nagi-albert-linux-tests`、`./nagi dev verify` は 8632e77 で、それ以外は 1f47540 で実行しました。1f47540 から 81913fc までにコードが変わったのは、`tools/nagi-cli/src/diagnostics.rs`、`user/nagi-albert/src`、`user/nagi-home-search`、新しい `user/nagi-terminal` だけです（ほかは文書）。
 
 ```sh
 cargo test --manifest-path <クレート>/Cargo.toml
@@ -70,7 +70,8 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | `tests/first-party-integration` | 28 通過 | M22 |
 | `apps/nagi-files` | 150 通過、1 無視 | M17, M23 |
 | `user/nagi-notes` | 151 通過 | M17, M24 |
-| `user/nagi-home-search` | 116 通過 | M26 |
+| `user/nagi-home-search` | 81913fc で 124 通過（1f47540 では 116 通過） | M26 |
+| `user/nagi-terminal` | 81913fc で 10 通過 | M27 |
 | `user/nagi-albert-linux-tests` | 8632e77 で 212 通過（1f47540 では 193 通過） | M27 |
 | `user/nagi-init-linux-tests` | 293 通過、1 失敗、2 無視（下の注2） | M07, M09, M13 ほか |
 | `crates/nagi-service-contract`, `crates/nagi-persistence-contract` | 試験 0 件 | M10, M15 |
@@ -86,8 +87,8 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | 判定 | 項目数 |
 | --- | --- |
 | ある | 45 |
-| 一部 | 124 |
-| ない | 34 |
+| 一部 | 125 |
+| ない | 33 |
 | 合計 | 203 |
 
 「推測」と書いた項目は 26 件で、上の数に含まれます。「ある」のうち 16 件は、項目の文面が target を求めていないと判断し、Host の試験だけで「ある」としたものです（表では「なし（Host のみ）」と書いています）。
@@ -95,7 +96,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 大きく足りないところ:
 
 1. **Linux 実機での受入が、ほぼどの項目にもない。** Host の試験は厚いものの、「target で」「再起動後も」と求める項目の多くは一部どまりです。target の証拠があるのは、v0.1.1 の起動〜アプリ一巡の記録と、Task24 の開発用経路だけです。
-2. **M27.05 Terminal は実装がない。** 0.2 の必須に入ったばかりで、設計書（#1068）だけがあります。
+2. **M27.05 Terminal はほとんど実装がない。** 0.2 の必須に入ったばかりで、`main` にあるのは解析・コマンド表・スクロールバックだけです。専用領域のファイル操作、画面と入力、PID1 からの起動と隔離はまだです。
 3. **M16.04 ローカル Granite の実応答がない。** Linux のリリースイメージで動いた証拠がありません。
 4. **M12 のマニフェストが1つにまとまっていない。** パッケージの検証は `user/nagi-package`、`tools/nagi-installer`（SDK 経由）、`crates/nagi-slot-manifest` などに分かれ、0.1 形式からの移行もありません。
 5. **M11 の共通 Settings サービスがない。** Settings アプリの保存は丈夫ですが、言語・通知・モデルが共通サービスを使う形になっていません。
@@ -405,7 +406,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
-| M26.01 | 一部 | `user/nagi-home-search` の `first_party_apps_are_data_driven_and_unavailable_apps_are_not_fake_ready` | 実際の登録簿（M12）から一覧を作る |
+| M26.01 | 一部 | `user/nagi-home-search` の `first_party_apps_are_data_driven_and_unavailable_apps_are_not_fake_ready`、`a_source_that_cannot_be_read_takes_only_its_own_apps_away`（#1075） | 実際の登録簿（M12）から一覧を作る |
 | M26.02 | ある | `coming_soon_app_is_not_launchable`、`enter_starts_exactly_the_apps_the_registry_and_the_permissions_allow` | なし（Host のみ） |
 | M26.03 | 一部 | `one_query_finds_a_file_and_a_note_and_opens_the_selected_one` | target で実際の提供者を照会する |
 | M26.04 | 一部 | `home_drops_workspace_and_continuation_metadata_without_visibility_rights` | target での確認 |
@@ -421,7 +422,7 @@ cargo test --manifest-path <クレート>/Cargo.toml
 | M27.02 | 一部 | `user/nagi-albert/src/assistant_context.rs` の `a_page_that_changes_while_it_is_read_is_not_shared`、`sign_in_details_in_the_address_are_not_shared`（#1033） | target での確認 |
 | M27.03 | 一部 | `bookmarking_a_page_again_after_a_restart_keeps_every_bookmark`、`a_page_that_cannot_be_stored_does_not_spoil_the_saved_session` | target での確認 |
 | M27.04 | 一部 | `user/nagi-notes` の `albert_page_and_selection_reference_survives_host_persistence` | target で公開契約を通して受け渡す |
-| M27.05 | ない | Terminal の実装がない。設計書は Draft #1068 | 設計書7章に沿って実装する（別タスクで着手） |
+| M27.05 | 一部 | `user/nagi-terminal`（#1071）の `parse_rejects_pipes_redirection_variables_and_bad_input`、`lookup_finds_only_commands_in_the_table`。外部プログラムを動かさない作りだが、ファイル・画面・起動の部分はない | 設計書7章の2〜4（専用領域、画面と入力、PID1 からの起動と隔離）と、権限の境界を越えないことの target 試験 |
 | M27.06 | ない（推測） | Linux 0.1 にブラウザは含まれない | 対応表の案（振る舞いの等価 fixture）で代替を合意する |
 
 ### M28 全体統合 / 安全 / 負荷 / アクセシビリティ
@@ -470,5 +471,5 @@ cargo test --manifest-path <クレート>/Cargo.toml
 
 - テスト名と中身の一部から判定しました。試験が項目の条件をすべて満たしているかは、一つずつ深くは読んでいません。
 - 「ない」は「今回の探し方では見つからなかった」という意味です。別の名前で実装がある可能性があります。
-- 開いている PR（#1068、#1070〜#1073、#785 など）の中身は判定に入れていません。
+- 開いている PR（#1072、#1073、#785 など）の中身は判定に入れていません。
 - 対応表自体が REVIEW NOTE / PROVISIONAL です。対応表が変われば判定も変わります。
