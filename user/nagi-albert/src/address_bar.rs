@@ -147,9 +147,13 @@ impl AddressBar {
         }
     }
 
-    /// Remove what [`Self::clipboard_text`] returns.
+    /// Remove what [`Self::clipboard_text`] returns. Like the other edits this is
+    /// refused during a composition, which would be lost with the whole address.
     pub fn cut(&mut self) -> Result<(), AddressError> {
-        if self.is_composing() || self.entry.selection().is_empty() {
+        if self.is_composing() {
+            return Err(AddressError::CompositionActive);
+        }
+        if self.entry.selection().is_empty() {
             self.set_text("")
         } else {
             self.delete_forward().map(|_| ())

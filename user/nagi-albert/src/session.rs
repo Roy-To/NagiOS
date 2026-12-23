@@ -353,12 +353,13 @@ fn encode_session_with_history(
     encode_record_version(RecordKind::Session, payload.finish(), 2)
 }
 
-/// The URL and title to save for a tab. Restoring rejects the URL of a
-/// display-only page such as `data:`, so the visit at the tab's Back and
-/// Forward position is saved instead, or a new tab when there is none.
+/// The URL and title to save for a tab. A page without a visit, such as
+/// `data:`, may be rejected by restoring, or be taken there for the visit at
+/// the tab's Back and Forward position. That visit is saved instead, or a new
+/// tab when there is none.
 fn storable_page<'a>(browser: &'a BrowserState, tab: &'a Tab) -> (Option<&'a str>, &'a str) {
     let shown = tab.navigation.current_url();
-    if shown.is_none_or(is_storable_url) {
+    if !tab.shows_unrecorded_page && shown.is_none_or(is_storable_url) {
         return (shown, tab.navigation.title());
     }
     tab.history_cursor

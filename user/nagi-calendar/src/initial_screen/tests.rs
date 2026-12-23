@@ -25,7 +25,9 @@ use std::time::Duration;
 
 mod agenda_keys;
 mod agenda_layout;
+mod dates;
 mod detail;
+mod editor_focus;
 mod field_errors;
 mod save_failure;
 mod stale_key;
@@ -558,6 +560,9 @@ fn agenda_draws_the_selected_row_wherever_it_is_in_the_list() {
     }
 }
 
+/// Marks a key code given to `next_frame` as let go instead of pressed.
+const RELEASED: u16 = 0x8000;
+
 /// Drives the real product loop over its Desktop and owner streams. `drive`
 /// presses keys and gets the next presented frame. It ends on the agenda,
 /// where Escape closes the product. Returns the owner with what it stores.
@@ -624,8 +629,8 @@ fn run_product_to_its_end(
     let mut next_frame = |keys: &[u16]| {
         for &code in keys {
             let kind = SurfaceInputKind::Key {
-                code,
-                pressed: true,
+                code: code & !RELEASED,
+                pressed: code & RELEASED == 0,
             };
             assert!(server
                 .dispatch_input(InputSecurityMode::Ordinary, kind)
@@ -681,15 +686,8 @@ fn product_agenda_keeps_the_selection_visible_and_opens_that_event() {
                 assert_selected_row_visible(&next_frame(&[DOWN]), event, "down");
             }
             let detail = next_frame(&[ENTER]);
-            let expected = event_detail(
-                ready,
-                Locale::EnUs,
-                &rows[3],
-                day,
-                &policy,
-                DetailMode::Read,
-                0,
-            );
+            let expected =
+                event_detail(ready, Locale::EnUs, &rows[3], &policy, DetailMode::Read, 0);
             assert!(
                 detail.rgba8 == expected.frame.rgba8,
                 "Enter opened another event"

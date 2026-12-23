@@ -10,13 +10,17 @@ use super::{
 };
 use crate::home_screen::{HomeFrame, HomePhase, HomeRow};
 
-/// The state of the list, then the list and each app in the drawn order. Apps
+/// The state of the list, a warning when apps are missing from it, then each app
+/// in the drawn order. Apps
 /// that cannot be started stay reachable, so their reason can be read. The text
 /// of an app is its name and how it can be started, or why it cannot.
 pub fn home_items(frame: &HomeFrame) -> Vec<ScreenItem> {
     let (kind, name) = match frame.phase {
         HomePhase::Loading => (ComponentKind::ProgressIndicator, "home.loading"),
         HomePhase::Failed => (ComponentKind::ErrorState, "home.apps_error"),
+        HomePhase::Ready if frame.rows.is_empty() && frame.incomplete => {
+            (ComponentKind::ErrorState, "home.apps_incomplete")
+        }
         HomePhase::Ready if frame.rows.is_empty() => (ComponentKind::EmptyState, "home.no_apps"),
         HomePhase::Ready => (ComponentKind::List, "home.apps_section"),
     };
@@ -26,6 +30,12 @@ pub fn home_items(frame: &HomeFrame) -> Vec<ScreenItem> {
         node: state,
         text: None,
     }];
+    if frame.incomplete && !frame.rows.is_empty() {
+        items.push(ScreenItem {
+            node: plain_node(ComponentKind::ErrorState, "home.apps_incomplete"),
+            text: None,
+        });
+    }
     for row in &frame.rows {
         let mut app = plain_node(ComponentKind::ListItem, "home.app_item");
         app.focusable = true;

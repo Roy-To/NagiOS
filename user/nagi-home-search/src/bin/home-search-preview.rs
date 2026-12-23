@@ -180,6 +180,7 @@ struct HomePayload {
     continuations: Vec<ContinuationPayload>,
     workspace_unavailable: bool,
     apps: Vec<AppPayload>,
+    apps_incomplete: bool,
     quick_actions: Vec<QuickActionPayload>,
     source_is_fixture: bool,
 }
@@ -349,6 +350,7 @@ fn home_payload(snapshot: HomeSnapshot, locale: Locale) -> HomePayload {
         continuations,
         workspace_unavailable: snapshot.workspace_unavailable,
         apps,
+        apps_incomplete: snapshot.apps_incomplete,
         quick_actions,
         source_is_fixture: snapshot.source_is_fixture,
     }
@@ -428,6 +430,7 @@ fn search_payload(response: SearchResponse, locale: Locale) -> SearchPayload {
         .map(|issue| {
             let (kind, message_key) = match issue.kind {
                 ProviderIssueKind::Failed(_) => ("failed", "search.provider_failed"),
+                ProviderIssueKind::Partial { message_key } => ("partial", message_key),
                 ProviderIssueKind::TimedOut => ("timed_out", "search.provider_timeout"),
                 ProviderIssueKind::StartFailed => ("start_failed", "search.provider_failed"),
                 ProviderIssueKind::PermissionDenied => {
