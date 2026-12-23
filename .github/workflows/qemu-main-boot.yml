@@ -76,6 +76,9 @@ jobs:
       # edits: wrong password, edit, delete and restore; power-cut: QEMU killed
       # during and after a save; data-full / data-full-start: Data runs out of
       # space. Each checks the text saved on Data, not only the screens.
+      # Some data-full and data-full-start checks fail today (#1119): they
+      # show as warnings and in result.json; the step fails on any other
+      # failure, and says so when the known ones start to pass.
       - name: Harder scenarios in English and Japanese
         id: scenarios
         continue-on-error: true

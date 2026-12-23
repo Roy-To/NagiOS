@@ -5,9 +5,9 @@ use std::{io, os::unix::net::UnixStream};
 use nagi_desktop_surface_contract::{SurfaceInputEvent, SurfaceInputKind};
 use nagi_ui::{ColorRole, TypeRole};
 
-use crate::key_input::{FilesKeyAction, FilesKeys};
+use crate::key_input::{BrokeredFilesKeyAction, FilesKeyAction, FilesKeys};
 use crate::localization::Locale;
-use crate::owner_channel::{exchange, Reference, Reply, Request};
+use crate::owner_channel::{exchange, parse_id, Reference, Reply, Request};
 use crate::{
     FileName, FilesApp, FilesCanvas, FilesCanvasRect, Location, TrashEntry, ViewLoadState,
 };
@@ -26,6 +26,7 @@ pub(super) struct OwnerView {
     trash: Vec<TrashEntry>,
     preview: Vec<String>,
     rejected: bool,
+    copy_conflict: bool,
     restore_conflict: bool,
     has_previous_page: bool,
     has_next_page: bool,
@@ -39,6 +40,7 @@ impl OwnerView {
             trash: Vec::new(),
             preview: Vec::new(),
             rejected: false,
+            copy_conflict: false,
             restore_conflict: false,
             has_previous_page: false,
             has_next_page: false,
@@ -135,6 +137,7 @@ impl OwnerView {
                         .ok_or_else(unexpected)?;
                     self.preview.clear();
                     self.rejected = false;
+                    self.copy_conflict = false;
                     self.restore_conflict = false;
                     self.load_page(
                         app,
@@ -154,6 +157,7 @@ impl OwnerView {
                         .ok_or_else(unexpected)?;
                     self.preview.clear();
                     self.rejected = false;
+                    self.copy_conflict = false;
                     self.restore_conflict = false;
                     self.load_page(
                         app,
@@ -174,15 +178,22 @@ impl OwnerView {
             code,
             value: i32::from(pressed),
         };
-        let action = self.keys.on_event(input, &app.state, &self.trash);
-        if action == FilesKeyAction::Ignored {
+        let action = self.keys.on_brokered_event(input, &app.state, &self.trash);
+        if matches!(
+            action,
+            BrokeredFilesKeyAction::Shared(FilesKeyAction::Ignored)
+        ) {
             return Ok(InputDisposition::Unchanged);
         }
-        if action == FilesKeyAction::Close {
+        if matches!(
+            action,
+            BrokeredFilesKeyAction::Shared(FilesKeyAction::Close)
+        ) {
             return Ok(InputDisposition::Close);
         }
         self.preview.clear();
         self.rejected = false;
+        self.copy_conflict = false;
         self.restore_conflict = false;
         if let Err(error) = self.apply(app, action) {
             if error.kind() != io::ErrorKind::PermissionDenied {
@@ -193,8 +204,8 @@ impl OwnerView {
         Ok(InputDisposition::StateChanged)
     }
 
-    fn apply(&mut self, app: &mut FilesApp, action: FilesKeyAction) -> io::Result<()> {
-        use FilesKeyAction::*;
+    fn apply(&mut self, app: &mut FilesApp, action: BrokeredFilesKeyAction) -> io::Result<()> {
+        let duplicate = matches!(&action, BrokeredFilesKeyAction::Duplicate);
         let focused = app
             .state
             .focused
@@ -208,111 +219,148 @@ impl OwnerView {
                 .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))
         };
         let request = match action {
-            Ignored | Close | Redraw => return Ok(()),
-            Select(id) => return app.state.select(id, false).map_err(|_| unexpected()),
-            OpenFolder(location) => return self.refresh(app, location),
-            Parent => {
-                let parent = app.state.location.parent().unwrap_or_else(Location::root);
-                return self.refresh(app, parent);
-            }
-            RejectSymlink => return Err(io::Error::from(io::ErrorKind::PermissionDenied)),
-            OpenFile => {
-                let Reply::Read { contents } = self.request(Request::Read {
+            BrokeredFilesKeyAction::Duplicate => Request::Duplicate {
+                resource: reference()?,
+            },
+            BrokeredFilesKeyAction::CopyTo(destination) => {
+                let reply = self.request(Request::Copy {
                     resource: reference()?,
-                })?
-                else {
-                    return Err(unexpected());
+                    destination: destination.as_str().to_owned(),
+                    name: focused.ok_or_else(unexpected)?.name.as_str().to_owned(),
+                })?;
+                return match reply {
+                    Reply::Changed { .. } => self.refresh(app, app.state.location.clone()),
+                    Reply::Conflict => {
+                        self.copy_conflict = true;
+                        Ok(())
+                    }
+                    _ => Err(unexpected()),
                 };
-                self.preview = String::from_utf8_lossy(&contents)
-                    .lines()
-                    .take(7)
-                    .map(|line| {
-                        line.chars()
-                            .filter(|character| !character.is_control())
-                            .take(100)
-                            .collect()
-                    })
-                    .collect();
+            }
+            BrokeredFilesKeyAction::Shared(action) => match action {
+                FilesKeyAction::Ignored | FilesKeyAction::Close | FilesKeyAction::Redraw => {
+                    return Ok(());
+                }
+                FilesKeyAction::Select(id) => {
+                    return app.state.select(id, false).map_err(|_| unexpected());
+                }
+                FilesKeyAction::OpenFolder(location) => return self.refresh(app, location),
+                FilesKeyAction::Parent => {
+                    let parent = app.state.location.parent().unwrap_or_else(Location::root);
+                    return self.refresh(app, parent);
+                }
+                FilesKeyAction::RejectSymlink => {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                FilesKeyAction::OpenFile => {
+                    let Reply::Read { contents } = self.request(Request::Read {
+                        resource: reference()?,
+                    })?
+                    else {
+                        return Err(unexpected());
+                    };
+                    self.preview = String::from_utf8_lossy(&contents)
+                        .lines()
+                        .take(7)
+                        .map(|line| {
+                            line.chars()
+                                .filter(|character| !character.is_control())
+                                .take(100)
+                                .collect()
+                        })
+                        .collect();
+                    return Ok(());
+                }
+                FilesKeyAction::CreateFolder(name) => Request::Create {
+                    parent: app.state.location.as_str().to_owned(),
+                    name: name.as_str().to_owned(),
+                },
+                FilesKeyAction::Rename(name) => Request::Rename {
+                    resource: reference()?,
+                    name: name.as_str().to_owned(),
+                },
+                FilesKeyAction::MoveTo(destination) => Request::Move {
+                    resource: reference()?,
+                    destination: destination.as_str().to_owned(),
+                    name: focused.ok_or_else(unexpected)?.name.as_str().to_owned(),
+                },
+                FilesKeyAction::Trash => Request::Trash {
+                    resource: reference()?,
+                },
+                FilesKeyAction::ShowTrash => return self.refresh_trash(),
+                FilesKeyAction::Restore(id) => {
+                    match self.request(Request::Restore {
+                        trash_id: id.to_string(),
+                        destination: None,
+                        name: None,
+                    })? {
+                        Reply::Changed { .. } => {
+                            let directory = app.state.location.clone();
+                            self.refresh(app, directory)?;
+                            return self.refresh_trash();
+                        }
+                        Reply::RestoreConflict { destination } => {
+                            let item = self
+                                .trash
+                                .iter()
+                                .find(|item| item.id == id)
+                                .ok_or_else(unexpected)?;
+                            let target = destination
+                                .as_deref()
+                                .and_then(|path| Location::parse(path).ok())
+                                .unwrap_or_else(|| item.original_location.clone());
+                            let parent = target.parent().unwrap_or_else(Location::root);
+                            let name = target
+                                .file_name()
+                                .and_then(|name| FileName::parse(name).ok())
+                                .ok_or_else(unexpected)?;
+                            self.keys.begin_restore_as(id, parent, &name);
+                            self.restore_conflict = true;
+                            return Ok(());
+                        }
+                        _ => return Err(unexpected()),
+                    }
+                }
+                FilesKeyAction::RestoreAs(id, destination, name) => {
+                    let reply = self.request(Request::Restore {
+                        trash_id: id.to_string(),
+                        destination: Some(destination.as_str().to_owned()),
+                        name: Some(name.as_str().to_owned()),
+                    })?;
+                    match reply {
+                        Reply::Changed { .. } => {
+                            let directory = app.state.location.clone();
+                            self.refresh(app, directory)?;
+                            return self.refresh_trash();
+                        }
+                        Reply::RestoreConflict { .. } => {
+                            self.keys.begin_restore_as(id, destination, &name);
+                            self.restore_conflict = true;
+                            return Ok(());
+                        }
+                        _ => return Err(unexpected()),
+                    }
+                }
+            },
+        };
+        let duplicate_id = match self.request(request)? {
+            Reply::Changed { entry } if duplicate => {
+                Some(parse_id(&entry.id).ok_or_else(unexpected)?)
+            }
+            Reply::Changed { .. } | Reply::Trashed { .. } => None,
+            Reply::Conflict => {
+                self.copy_conflict = true;
                 return Ok(());
             }
-            CreateFolder(name) => Request::Create {
-                parent: app.state.location.as_str().to_owned(),
-                name: name.as_str().to_owned(),
-            },
-            Rename(name) => Request::Rename {
-                resource: reference()?,
-                name: name.as_str().to_owned(),
-            },
-            MoveTo(destination) => Request::Move {
-                resource: reference()?,
-                destination: destination.as_str().to_owned(),
-                name: focused.ok_or_else(unexpected)?.name.as_str().to_owned(),
-            },
-            Trash => Request::Trash {
-                resource: reference()?,
-            },
-            ShowTrash => return self.refresh_trash(),
-            Restore(id) => {
-                match self.request(Request::Restore {
-                    trash_id: id.to_string(),
-                    destination: None,
-                    name: None,
-                })? {
-                    Reply::Changed { .. } => {
-                        let directory = app.state.location.clone();
-                        self.refresh(app, directory)?;
-                        return self.refresh_trash();
-                    }
-                    Reply::RestoreConflict { destination } => {
-                        let item = self
-                            .trash
-                            .iter()
-                            .find(|item| item.id == id)
-                            .ok_or_else(unexpected)?;
-                        let target = destination
-                            .as_deref()
-                            .and_then(|path| Location::parse(path).ok())
-                            .unwrap_or_else(|| item.original_location.clone());
-                        let parent = target.parent().unwrap_or_else(Location::root);
-                        let name = target
-                            .file_name()
-                            .and_then(|name| FileName::parse(name).ok())
-                            .ok_or_else(unexpected)?;
-                        self.keys.begin_restore_as(id, parent, &name);
-                        self.restore_conflict = true;
-                        return Ok(());
-                    }
-                    _ => return Err(unexpected()),
-                }
-            }
-            RestoreAs(id, destination, name) => {
-                let reply = self.request(Request::Restore {
-                    trash_id: id.to_string(),
-                    destination: Some(destination.as_str().to_owned()),
-                    name: Some(name.as_str().to_owned()),
-                })?;
-                match reply {
-                    Reply::Changed { .. } => {
-                        let directory = app.state.location.clone();
-                        self.refresh(app, directory)?;
-                        return self.refresh_trash();
-                    }
-                    Reply::RestoreConflict { .. } => {
-                        self.keys.begin_restore_as(id, destination, &name);
-                        self.restore_conflict = true;
-                        return Ok(());
-                    }
-                    _ => return Err(unexpected()),
-                }
-            }
+            _ => return Err(unexpected()),
         };
-        if !matches!(
-            self.request(request)?,
-            Reply::Changed { .. } | Reply::Trashed { .. }
-        ) {
-            return Err(unexpected());
+        self.refresh(app, app.state.location.clone())?;
+        if let Some(id) = duplicate_id {
+            if app.state.entries.iter().any(|entry| entry.id == id) {
+                app.state.select(id, false).map_err(|_| unexpected())?;
+            }
         }
-        self.refresh(app, app.state.location.clone())
+        Ok(())
     }
 
     fn refresh_trash(&mut self) -> io::Result<()> {
@@ -351,10 +399,14 @@ impl OwnerView {
                 "files.error.conflict"
             } else if self.keys.choosing_destination() {
                 "files.owner.move_destination"
+            } else if self.keys.choosing_copy_destination() {
+                "files.owner.copy_destination"
             } else {
                 "files.owner.name"
             };
             (caption, vec![name.to_owned()])
+        } else if self.copy_conflict {
+            ("files.error.conflict", Vec::new())
         } else if self.rejected {
             ("files.error.permission", Vec::new())
         } else if self.keys.in_trash() {
@@ -647,6 +699,141 @@ mod tests {
             view.on_input(&mut app, key_input(1)).unwrap(),
             InputDisposition::Close
         );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn duplicate_key_creates_and_focuses_a_copy_through_the_owner_channel() {
+        let mut provider = InMemoryProvider::new();
+        provider
+            .insert_file(&Location::parse("document.txt").unwrap(), b"body")
+            .unwrap();
+        let rights = CapabilitySet::from_grants(
+            [
+                CapabilityRight::Enumerate,
+                CapabilityRight::Read,
+                CapabilityRight::Create,
+            ]
+            .into_iter()
+            .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            let first = read_message(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(first, Request::List { trash: false, .. }));
+            let reply = dispatch(&mut service, first);
+            owner
+                .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                .unwrap();
+
+            let duplicate = read_message(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(duplicate, Request::Duplicate { .. }));
+            let reply = dispatch(&mut service, duplicate);
+            owner
+                .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                .unwrap();
+
+            let refresh = read_message(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(refresh, Request::List { trash: false, .. }));
+            let reply = dispatch(&mut service, refresh);
+            owner
+                .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                .unwrap();
+        });
+
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.refresh(&mut app, Location::root()).unwrap();
+        let source = app.state.entries[0].id;
+        app.state.select(source, false).unwrap();
+
+        assert_eq!(
+            view.on_input(&mut app, key_input(32)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        let copy = app
+            .state
+            .entries
+            .iter()
+            .find(|entry| entry.name.as_str() == "document copy.txt")
+            .expect("duplicate was not returned to the product view");
+        assert_ne!(copy.id, source);
+        assert_eq!(app.state.focused, Some(copy.id));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn copy_to_a_folder_with_the_same_name_reports_a_conflict_on_the_surface() {
+        let mut provider = InMemoryProvider::new();
+        provider
+            .insert_folder(&Location::parse("archive").unwrap())
+            .unwrap();
+        provider
+            .insert_file(&Location::parse("document.txt").unwrap(), b"source")
+            .unwrap();
+        provider
+            .insert_file(
+                &Location::parse("archive/document.txt").unwrap(),
+                b"existing",
+            )
+            .unwrap();
+        let rights = CapabilitySet::from_grants(
+            [
+                CapabilityRight::Enumerate,
+                CapabilityRight::Read,
+                CapabilityRight::Create,
+            ]
+            .into_iter()
+            .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            for index in 0..2 {
+                let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+                if index == 0 {
+                    assert!(matches!(request, Request::List { trash: false, .. }));
+                } else {
+                    assert!(matches!(
+                        &request,
+                        Request::Copy {
+                            destination,
+                            name,
+                            ..
+                        } if destination == "archive" && name == "document.txt"
+                    ));
+                }
+                let reply = dispatch(&mut service, request);
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+        });
+
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.refresh(&mut app, Location::root()).unwrap();
+        let source = app
+            .state
+            .entries
+            .iter()
+            .find(|entry| entry.name.as_str() == "document.txt")
+            .unwrap()
+            .id;
+        app.state.select(source, false).unwrap();
+
+        view.apply(
+            &mut app,
+            BrokeredFilesKeyAction::CopyTo(Location::parse("archive").unwrap()),
+        )
+        .unwrap();
+        assert!(view.copy_conflict);
+        let mut canvas = OverlayCanvas::default();
+        view.draw_overlay(&mut canvas, 320, 160, Locale::EnUs);
+        assert!(canvas.texts.iter().any(|line| {
+            line == crate::localization::text(Locale::EnUs, "files.error.conflict").unwrap()
+        }));
         server.join().unwrap();
     }
 

@@ -108,6 +108,11 @@ impl Terminal {
         self.clamp_scroll();
     }
 
+    /// The row width last set with [`Terminal::set_view_columns`].
+    pub fn view_columns(&self) -> Option<usize> {
+        self.view_columns
+    }
+
     /// How far Page Up can go: the rows above a full view.
     fn max_scroll(&self) -> usize {
         let total = match self.view_columns {
