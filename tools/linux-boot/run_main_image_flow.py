@@ -24,6 +24,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from main_image_data import DataError, read_data
 from run_qemu_child import qmp_command
 
 REGISTRATION_READY = "NAGI_LINUX_OWNER_REGISTRATION_WAITING_FOR_INPUT"
@@ -138,6 +139,17 @@ class Guest:
                 self.process.kill()
                 self.process.wait()
         shutil.copyfile(self.serial, self.run / f"serial-boot{self.boot}.log")
+
+
+def saved_text(data: Path) -> dict[str, bool]:
+    """Check the Data image itself for the text typed during the run."""
+    view = read_data(data)
+    note = view.note(NOTE_TITLE)
+    return {
+        "notes": note is not None and note.body == NOTE_BODY and not note.deleted,
+        "calendar": view.event(EVENT_TITLE),
+        "files": FOLDER in view.files,
+    }
 
 
 def item_kept(after_reboot: bytes, before_sign_out: bytes, before_input: bytes) -> bool:
@@ -296,8 +308,9 @@ class Flow:
                 finally:
                     guest.stop()
             result["persisted"] = outcome
-            result["passed"] = all(outcome.values())
-        except (FlowError, OSError, RuntimeError, TimeoutError) as error:
+            result["saved_text"] = saved_text(run / "data.raw")
+            result["passed"] = all(outcome.values()) and all(result["saved_text"].values())
+        except (FlowError, DataError, OSError, RuntimeError, TimeoutError) as error:
             result["passed"] = False
             result["error"] = str(error)
         finally:
@@ -324,7 +337,7 @@ def main() -> None:
     args = parser.parse_args()
     args.output.mkdir(mode=0o700)
     result = Flow(args.bundle.resolve(), args.output.resolve(), args.locale).run()
-    print(json.dumps({key: result.get(key) for key in ("locale", "passed", "persisted", "error")}))
+    print(json.dumps({key: result.get(key) for key in ("locale", "passed", "persisted", "saved_text", "error")}))
     raise SystemExit(0 if result["passed"] else 1)
 
 

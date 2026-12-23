@@ -73,10 +73,24 @@ jobs:
         id: flow_ja
         continue-on-error: true
         run: python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" out/logs/flow-ja --locale ja
-      - name: Fail if either flow failed
-        if: steps.flow_en.outcome != 'success' || steps.flow_ja.outcome != 'success'
+      - name: Wrong password, edit, delete and restore (English)
+        id: edits_en
+        continue-on-error: true
         run: |
-          cat out/logs/flow-en/result.json out/logs/flow-ja/result.json || true
+          python3 -B tools/linux-boot/run_main_image_scenarios.py "$RUNNER_TEMP/bundle" \
+            out/logs/edits-en --scenario edits --locale en
+      - name: Wrong password, edit, delete and restore (Japanese)
+        id: edits_ja
+        continue-on-error: true
+        run: |
+          python3 -B tools/linux-boot/run_main_image_scenarios.py "$RUNNER_TEMP/bundle" \
+            out/logs/edits-ja --scenario edits --locale ja
+      - name: Fail if any flow or scenario failed
+        if: >-
+          steps.flow_en.outcome != 'success' || steps.flow_ja.outcome != 'success' ||
+          steps.edits_en.outcome != 'success' || steps.edits_ja.outcome != 'success'
+        run: |
+          cat out/logs/*/result.json || true
           exit 1
       - name: Upload logs and screenshots
         if: always()
@@ -91,4 +105,6 @@ jobs:
             out/logs/main-boot-timing.log
             out/logs/flow-en/
             out/logs/flow-ja/
+            out/logs/edits-en/
+            out/logs/edits-ja/
           retention-days: 14
