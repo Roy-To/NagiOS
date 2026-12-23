@@ -2,7 +2,7 @@
 //! text than the surface has room for.
 
 use super::*;
-use crate::initial_screen::wrap_text;
+use crate::initial_screen::{detail_hint_lines, detail_screen, wrap_text, DETAIL_LINE_PITCH};
 use nagi_calendar_core::model::DurationMode;
 use nagi_calendar_core::time::{LocalDateTime, ResolveChoice, ZoneId};
 
@@ -135,7 +135,17 @@ fn the_description_and_then_the_place_give_way_to_the_time() {
                         let (frame, _) = draw(size, locale, &full, mode);
                         assert!(shows_time(&frame, width), "{context}");
                         let shows = |value| find(&frame, value, role).is_some();
-                        seen.push((shows("Room"), shows("Note")));
+                        let now = (shows("Room"), shows("Note"));
+                        if now == (true, true) && seen.last() != Some(&now) {
+                            // No line is left free where the last one is back.
+                            let screen = detail_screen(mode, false);
+                            let hint =
+                                detail_hint_lines(&screen, locale, i32::from(width) - 16).remove(0);
+                            let (_, hint_y) = find(&frame, &hint, role).unwrap();
+                            let (_, note_y) = find(&frame, "Note", role).unwrap();
+                            assert!(hint_y - note_y < 2 * DETAIL_LINE_PITCH, "{context}");
+                        }
+                        seen.push(now);
                     }
                     seen.dedup();
                     // Each comes back once, as soon as there is room for it.
