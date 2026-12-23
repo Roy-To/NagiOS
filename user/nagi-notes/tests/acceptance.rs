@@ -258,6 +258,69 @@ impl NoteStore for BlockingStore {
     }
 }
 
+#[derive(Clone, Copy)]
+enum VanishMode {
+    Missing,
+    Deleted,
+}
+
+struct VanishingStore {
+    inner: InMemoryNoteStore,
+    vanish_on_load: Mutex<Option<(ObjectId, VanishMode)>>,
+}
+
+impl VanishingStore {
+    fn new() -> Self {
+        Self {
+            inner: InMemoryNoteStore::new(),
+            vanish_on_load: Mutex::new(None),
+        }
+    }
+
+    fn vanish_during_read(&self, id: ObjectId, mode: VanishMode) {
+        *self.vanish_on_load.lock().unwrap() = Some((id, mode));
+    }
+}
+
+impl NoteStore for VanishingStore {
+    fn list(&self, include_deleted: bool) -> Result<Vec<nagi_notes::NoteSummary>, StoreError> {
+        self.inner.list(include_deleted)
+    }
+
+    fn load(&self, id: ObjectId) -> Result<Option<NoteDocument>, StoreError> {
+        if let Some((target, mode)) = *self.vanish_on_load.lock().unwrap() {
+            if id == target {
+                return match mode {
+                    VanishMode::Missing => Ok(None),
+                    VanishMode::Deleted => self.inner.load(id).map(|note| {
+                        note.map(|mut note| {
+                            note.deleted = true;
+                            note
+                        })
+                    }),
+                };
+            }
+        }
+        self.inner.load(id)
+    }
+
+    fn load_revision(
+        &self,
+        id: ObjectId,
+        revision: u64,
+    ) -> Result<Option<NoteDocument>, StoreError> {
+        self.inner.load_revision(id, revision)
+    }
+
+    fn commit(
+        &self,
+        note: &NoteDocument,
+        expected_revision: u64,
+    ) -> Result<NoteDocument, StoreError> {
+        self.inner.commit(note, expected_revision)
+    }
+}
+
 struct TempDirectory(PathBuf);
 
 impl TempDirectory {
@@ -704,6 +767,131 @@ fn search_provider_normalizes_stored_full_width_text() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].object_id, session.note().id);
     assert_eq!(hits[0].block_id, None);
+}
+
+#[test]
+fn search_provider_matches_terms_put_in_different_fields_and_blocks() {
+    let store = Arc::new(InMemoryNoteStore::new());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let session = app.create_note("会議メモ").unwrap();
+    for text in ["予算 ガイド", "来週まで"] {
+        session
+            .append_block(Block::new(
+                app.new_block_id(),
+                BlockKind::Paragraph(text.to_owned()),
+            ))
+            .unwrap();
+    }
+    session.flush().unwrap();
+    let provider = NotesSearchProvider::new(store);
+
+    for query in ["会議 予算", "予算 来週"] {
+        let hits = provider.search(query).unwrap();
+        assert_eq!(hits.len(), 1, "{query}");
+        assert_eq!(hits[0].block_id, None, "{query}");
+        for term in query.split_whitespace() {
+            assert!(
+                hits[0].snippet.contains(term),
+                "{query}: {}",
+                hits[0].snippet
+            );
+        }
+    }
+    assert!(provider.search("会議 存在しない").unwrap().is_empty());
+}
+
+#[test]
+fn search_provider_skips_a_note_that_disappears_or_is_deleted_after_listing() {
+    for mode in [VanishMode::Missing, VanishMode::Deleted] {
+        for app_bound in [false, true] {
+            let store = Arc::new(VanishingStore::new());
+            let app = Arc::new(make_app(
+                store.clone(),
+                Arc::new(RecordingActivity::default()),
+                Duration::from_secs(30),
+            ));
+            let create = |title: &str| {
+                let session = app.create_note(title).unwrap();
+                let id = session.note().id;
+                session
+                    .append_block(Block::new(
+                        app.new_block_id(),
+                        BlockKind::Paragraph("needle".to_owned()),
+                    ))
+                    .unwrap();
+                session.flush().unwrap();
+                app.close_note(id).unwrap();
+                id
+            };
+            let disappearing = create("disappearing note");
+            let available = create("available note");
+            store.vanish_during_read(disappearing, mode);
+            let provider = if app_bound {
+                NotesSearchProvider::for_app(app)
+            } else {
+                NotesSearchProvider::new(store)
+            };
+
+            let records = provider.records().unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].object_id, available);
+            let hits = provider.search("needle").unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].object_id, available);
+        }
+    }
+}
+
+#[test]
+fn search_provider_skips_a_note_busy_while_it_closes() {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let store = Arc::new(BlockingStore::new(entered_tx, release_rx));
+    store.should_block.store(false, Ordering::SeqCst);
+    let app = Arc::new(make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    ));
+    let closing = app.create_note("closing note").unwrap();
+    let closing_id = closing.note().id;
+    let block_id = app.new_block_id();
+    closing
+        .append_block(Block::new(
+            block_id,
+            BlockKind::Paragraph("needle".to_owned()),
+        ))
+        .unwrap();
+    closing.flush().unwrap();
+    let available = app.create_note("available note").unwrap();
+    let available_id = available.note().id;
+    available
+        .append_block(Block::new(
+            app.new_block_id(),
+            BlockKind::Paragraph("needle".to_owned()),
+        ))
+        .unwrap();
+    available.flush().unwrap();
+
+    closing
+        .update_block(block_id, BlockKind::Paragraph("changed needle".to_owned()))
+        .unwrap();
+    store.should_block.store(true, Ordering::SeqCst);
+    let closing_app = Arc::clone(&app);
+    let close_thread = thread::spawn(move || closing_app.close_note(closing_id));
+    entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    let provider = NotesSearchProvider::for_app(app);
+    let hits = provider.search("needle").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].object_id, available_id);
+
+    release_tx.send(()).unwrap();
+    close_thread.join().unwrap().unwrap();
 }
 
 #[test]
