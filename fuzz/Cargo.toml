@@ -9,7 +9,14 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "=0.4.10"
+nagi-desktop-surface-contract = { path = "../crates/nagi-desktop-surface-contract" }
 nagi-history = { path = "../user/nagi-history" }
+nagi-home-search = { path = "../user/nagi-home-search" }
+nagi-model = { path = "../crates/nagi-model" }
+nagi-nipc-v1-stream = { path = "../crates/nagi-nipc-v1-stream" }
+nagi-notes = { path = "../user/nagi-notes" }
+nagi-package = { path = "../user/nagi-package" }
+nagi-sdk = { path = "../sdk/rust" }
 nagi-sheets-core = { path = "../crates/nagi-sheets-core" }
 nagi-writer-core = { path = "../crates/nagi-writer-core" }
 
@@ -22,6 +29,30 @@ doc = false
 [[bin]]
 name = "sheets_formula"
 path = "fuzz_targets/sheets_formula.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "app_manifest"
+path = "fuzz_targets/app_manifest.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "notes_markdown"
+path = "fuzz_targets/notes_markdown.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "nipc_receive"
+path = "fuzz_targets/nipc_receive.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "search_terms"
+path = "fuzz_targets/search_terms.rs"
 test = false
 doc = false
 

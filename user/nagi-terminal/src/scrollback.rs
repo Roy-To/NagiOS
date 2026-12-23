@@ -19,13 +19,13 @@ pub enum LineKind {
     Notice,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Line {
     pub kind: LineKind,
     pub text: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Scrollback {
     lines: VecDeque<Line>,
     bytes: usize,
@@ -106,6 +106,16 @@ fn truncate(mut text: String) -> String {
     let end = truncate_str(&text).len();
     text.truncate(end);
     text
+}
+
+/// Shows only sizes, so shown text never reaches a log (design §5.4).
+impl std::fmt::Debug for Scrollback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Scrollback")
+            .field("lines", &self.lines.len())
+            .field("bytes", &self.bytes)
+            .finish()
+    }
 }
 
 /// Invisible, direction-changing and line-separating characters that could make

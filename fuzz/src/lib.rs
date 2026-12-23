@@ -1,4 +1,13 @@
-//! Exercise finite sets of synthetic format examples through the public parsers.
+//! Exercise finite sets of synthetic format examples through the public parsers,
+//! and check that malformed input to selected receivers keeps their guarantees.
+
+pub mod app_manifest;
+pub mod nipc_receive;
+pub mod notes_markdown;
+pub mod search_terms;
+
+#[cfg(test)]
+mod mutate;
 
 use nagi_history::activity::{ActorId, ActorKind};
 use nagi_sheets_core::{parse_formula, CellError};

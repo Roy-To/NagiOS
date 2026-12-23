@@ -6,5 +6,11 @@
 //! network access; the PID 1 launch, isolation and screen route live elsewhere.
 
 pub mod commands;
+pub mod input;
+pub mod messages;
 pub mod parse;
 pub mod scrollback;
+mod terminal;
+pub mod workspace;
+
+pub use terminal::{Key, Outcome, State, Terminal, PROMPT};
