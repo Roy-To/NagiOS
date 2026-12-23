@@ -524,7 +524,7 @@ mod tests {
 
     #[test]
     fn a_source_that_cannot_be_read_takes_only_its_own_apps_away() {
-        let (home, notes) = (one_app(b"com.nagi.home"), one_app(b"com.nagi.notes"));
+        let (home, notes) = (one_app(b"com.nagi.home"), one_app(b"org.nagi.notes"));
         for broken in &unreadable() {
             // Wherever the broken source stands.
             for sources in [
@@ -553,7 +553,7 @@ mod tests {
             Arc::new(Broken(RegistryError::BackendUnavailable)),
         ]);
         let inner: Arc<dyn AppRegistry> = Arc::new(inner);
-        let outer = CompositeAppRegistry::shared(vec![inner, Arc::new(one_app(b"com.nagi.notes"))]);
+        let outer = CompositeAppRegistry::shared(vec![inner, Arc::new(one_app(b"org.nagi.notes"))]);
         let listing = outer.available().unwrap();
         assert_eq!(listing.apps.len(), 2);
         assert!(listing.incomplete);
@@ -584,7 +584,7 @@ mod tests {
             vec![&first as &dyn AppRegistry, &second],
             vec![broken, &first, &second],
             vec![&first, &second, broken],
-            vec![broken, &twice, &one_app(b"com.nagi.notes")],
+            vec![broken, &twice, &one_app(b"org.nagi.notes")],
         ] {
             let composite = CompositeAppRegistry::new(sources);
             let error = Err(RegistryError::DuplicateAppId(id));
