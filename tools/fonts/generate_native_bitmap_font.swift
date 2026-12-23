@@ -135,14 +135,15 @@ func bitmap(
 
 // At 7x9, thresholding the scaled Noto outline loses the details that tell
 // these characters apart: M, N and R lose the top of their left stem and M
-// fills in, "(" equals "{" and "]" equals "}". They are drawn by hand
-// instead. Rows run top to bottom and "#" is ink; every other small app glyph
+// fills in, "(" equals "{", "]" equals "}" and "[" is a bar without arms.
+// They are drawn by hand instead. Rows run top to bottom and "#" is ink; every other small app glyph
 // still comes from the pinned font.
 let appSmallHandDrawnGlyphs: [UInt32: [String]] = [
     0x28: [".......", ".#.....", "#......", "#......", "#......", "#......", "#......", "#......", ".#....."], // (
     0x4d: [".......", "#...#..", "##.##..", "#.#.#..", "#.#.#..", "#...#..", "#...#..", "#...#..", "......."], // M
     0x4e: [".......", "#...#..", "##..#..", "##..#..", "#.#.#..", "#..##..", "#..##..", "#...#..", "......."], // N
     0x52: [".......", "####...", "##.##..", "##.##..", "####...", "###....", "##.#...", "##.##..", "......."], // R
+    0x5b: [".......", "###....", "#......", "#......", "#......", "#......", "#......", "#......", "###...."], // [
     0x5d: [".......", "###....", "..#....", "..#....", "..#....", "..#....", "..#....", "..#....", "###...."], // ]
     0x7b: [".......", "..##...", ".#.....", ".#.....", "#......", ".#.....", ".#.....", ".#.....", "..##..."], // {
     0x7d: [".......", "##.....", "..#....", "..#....", "...#...", "..#....", "..#....", "..#....", "##....."], // }
@@ -170,7 +171,7 @@ for scalar in printableASCII {
     let array = bitmap.map { String(format: "0x%02x", $0) }.joined(separator: ", ")
     generated += String(format: "    (0x%02x, [%@]),\n", scalar, array)
 }
-generated += "];\n\n// Small app surface cells: 7x9 top-to-bottom rows, MSB-first, 7px advance.\n// This additive table leaves the existing Desktop/Settings 6x7 fallback unchanged.\n// ( M N R ] { } are drawn by hand in the generator; the rest are Noto rasters.\npub(super) const APP_SMALL_ASCII_GLYPHS_7X9: &[(u8, [u16; 9])] = &[\n"
+generated += "];\n\n// Small app surface cells: 7x9 top-to-bottom rows, MSB-first, 7px advance.\n// This additive table leaves the existing Desktop/Settings 6x7 fallback unchanged.\n// ( M N R [ ] { } are drawn by hand in the generator; the rest are Noto rasters.\npub(super) const APP_SMALL_ASCII_GLYPHS_7X9: &[(u8, [u16; 9])] = &[\n"
 for scalar in printableASCII {
     let topFirstRows = appSmallHandDrawnGlyphs[scalar].map(handDrawnRows) ?? bitmap(
         for: scalar,

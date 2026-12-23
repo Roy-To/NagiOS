@@ -205,6 +205,7 @@ mod small_app_ascii_tests {
             (b')', b'}'),
             (b')', b']'),
             (b'[', b'{'),
+            (b'[', b'('),
         ] {
             let (a, b) = (drawn_cell(left), drawn_cell(right));
             let different = (0..9)
@@ -218,6 +219,19 @@ mod small_app_ascii_tests {
                 right as char
             );
         }
+    }
+
+    #[test]
+    fn square_brackets_are_a_mirrored_pair() {
+        let (left, right) = (drawn_cell(b'['), drawn_cell(b']'));
+        for row in 0..9 {
+            for column in 0..3 {
+                assert_eq!(left[row][column], right[row][2 - column], "row {row}");
+            }
+        }
+        assert!(left[1][..3].iter().all(|pixel| *pixel), "upper arm");
+        assert!(left[8][..3].iter().all(|pixel| *pixel), "lower arm");
+        assert!((2..8).all(|row| left[row][0] && !left[row][1]), "open side");
     }
 
     #[test]
