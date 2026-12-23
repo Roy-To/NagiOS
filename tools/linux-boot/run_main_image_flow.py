@@ -3,8 +3,9 @@
 
 Register "demo" -> Unlock -> Notes, Calendar, Files and Settings one at a time
 -> sign out -> reboot with the same Data -> Unlock -> reopen each saved item.
-Each stage is kept as a PNG. Persistence is checked by comparing the screen of
-each reopened item before sign-out with the same screen after the reboot.
+Each stage is kept as a PNG. An item counts as kept when its reopened screen
+differs from the app's screen before any input (so the item is visible) and is
+identical before sign-out and after the reboot.
 
 The password is random for every run, kept only in memory, typed through QMP
 and never written to a log, screen or file (the form masks it). This is a
@@ -139,6 +140,15 @@ class Guest:
         shutil.copyfile(self.serial, self.run / f"serial-boot{self.boot}.log")
 
 
+def item_kept(after_reboot: bytes, before_sign_out: bytes, before_input: bytes) -> bool:
+    """The item is visible (unlike the app before any input) and survived the reboot.
+
+    Without the first condition, input lost before saving would leave two
+    identical empty screens and still pass.
+    """
+    return after_reboot == before_sign_out and before_sign_out != before_input
+
+
 def next_app(guest: Guest) -> None:
     """Move the Desktop focus to the next app and open it.
 
@@ -166,6 +176,7 @@ class Flow:
                                 for _ in range(20))
         self.steps: list[dict] = []
         self.reopened: dict[str, bytes] = {}
+        self.opened: dict[str, bytes] = {}
 
     def shot(self, guest: Guest, name: str, step: str) -> bytes:
         image = guest.settle(self.output / f"{len(self.steps) + 1:02d}-{name}.png")
@@ -192,7 +203,7 @@ class Flow:
         self.shot(guest, "desktop", "desktop after first sign-in")
 
         guest.keys("ret")  # Notes has the initial focus.
-        self.shot(guest, "notes-empty", "Notes opened")
+        self.opened["notes"] = self.shot(guest, "notes-empty", "Notes opened")
         guest.keys("ret")
         guest.type(NOTE_TITLE)
         self.shot(guest, "notes-title", "Notes title typed")
@@ -206,7 +217,7 @@ class Flow:
         self.reopen(guest, "notes")
 
         next_app(guest)
-        self.shot(guest, "calendar-empty", "Calendar opened")
+        self.opened["calendar"] = self.shot(guest, "calendar-empty", "Calendar opened")
         guest.keys("n")
         guest.pause()
         guest.type(EVENT_TITLE)
@@ -218,7 +229,7 @@ class Flow:
         self.reopen(guest, "calendar")
 
         next_app(guest)
-        self.shot(guest, "files", "Files opened")
+        self.opened["files"] = self.shot(guest, "files", "Files opened")
         guest.keys("n")
         guest.pause()
         guest.type(FOLDER)
@@ -262,7 +273,7 @@ class Flow:
             else:
                 guest.keys("ret")
             image = self.shot(guest, f"{app}-after-reboot", f"{app} reopened after reboot")
-            persisted[app] = image == self.reopened[app]
+            persisted[app] = item_kept(image, self.reopened[app], self.opened[app])
             guest.keys("esc")
             guest.pause()
         # Settings cannot save in this version (known limitation); record only.
@@ -293,6 +304,7 @@ class Flow:
             (run / "data.raw").unlink(missing_ok=True)
             (run / "pending.png").unlink(missing_ok=True)
             (run / "serial.log").unlink(missing_ok=True)
+            (run / "qmp.sock").unlink(missing_ok=True)
             for name in ("serial-boot1.log", "serial-boot2.log"):
                 if (run / name).exists():
                     shutil.move(run / name, self.output / name)

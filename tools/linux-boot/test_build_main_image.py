@@ -75,6 +75,13 @@ class ScrubTests(unittest.TestCase):
             self.assertTrue((root / "01-language.png").exists())
 
 
+class ItemKeptTests(unittest.TestCase):
+    def test_requires_a_visible_item_that_survived_the_reboot(self):
+        self.assertTrue(flow.item_kept(b"note", b"note", b"empty"))
+        self.assertFalse(flow.item_kept(b"empty", b"empty", b"empty"))  # nothing saved
+        self.assertFalse(flow.item_kept(b"empty", b"note", b"empty"))  # lost on reboot
+
+
 def subject_spki(raw: bytes) -> bytes:
     return bytes.fromhex("302a300506032b6570032100") + raw
 
