@@ -4,9 +4,11 @@ Status: **PARTIAL for M19; Host regression coverage expanded.** The Notes
 Search provider now checks all query terms across a note's title, tags and
 blocks. A match that no single field contains becomes one note-level
 `SearchHit` with no block id, while title, tag and single-block matches keep
-their existing representation. The first-party Host adapter supplies the full
-note search text to shared ranking and keeps the bounded provider snippet as
-the preview, so terms in different fields or blocks survive shared relevance.
+their existing representation. The first-party Host adapter supplies each
+matching block's search text for block hits and combined title, tags and body
+only for note-level hits. It keeps the bounded provider snippet as the preview,
+so terms in different fields or blocks survive shared relevance without
+duplicating the whole note for every block hit.
 
 After the initial list, a note that disappears or is already deleted is left
 out of both `records` and `search`. A search also rechecks the document returned
