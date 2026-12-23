@@ -1687,10 +1687,13 @@ impl NotesProductCanvas {
             self.draw_text(x, y, text, 1, ink);
             // While reading, mark a body that goes on below the last line.
             if row + 1 == visible_lines && first_line < max_scroll {
-                self.draw_text(x + text_advance(text), y, ELLIPSIS, 1, ink);
+                let end = text_advance(text.trim_end_matches(' '));
+                self.draw_text(x + end, y, ELLIPSIS, 1, ink);
             }
             if let Some((caret, _)) = caret.filter(|&(_, line)| line == first_line + row) {
-                self.draw_caret(x + text_advance(&content.body[line.start..caret]), y);
+                // After the space that ends a full line it stays in the field.
+                let before = text_advance(&content.body[line.start..caret]);
+                self.draw_caret(x + before.min(width), y);
             }
         }
         let height = visible_lines as i32 * LINE_HEIGHT - (LINE_HEIGHT - GLYPH_HEIGHT);
@@ -1865,23 +1868,35 @@ fn displayed_body(
     (blocks.join("\n"), caret)
 }
 
-/// Splits text into drawn lines at newlines and at the last glyph that fits.
+/// Splits text into drawn lines at newlines and where a line is full. A Latin
+/// word goes to the next line whole unless it is wider than a line. The space
+/// before it stays on the full line, where it may be past `max_width`.
 fn wrap_lines(text: &str, max_width: i32) -> Vec<Range<usize>> {
     let mut lines = Vec::new();
     let mut start = 0;
     let mut used = 0;
+    // The last place in the line that does not divide a word.
+    let mut word = 0;
+    let mut previous = '\n';
     for (index, character) in text.char_indices() {
         if character == '\n' {
             lines.push(start..index);
             start = index + 1;
             used = 0;
+            previous = character;
             continue;
         }
+        if !(previous.is_ascii_graphic() && character.is_ascii_graphic()) {
+            word = index;
+        }
+        previous = character;
         let advance = i32::from(glyph(character).advance);
-        if index > start && used + advance > max_width {
-            lines.push(start..index);
-            start = index;
-            used = 0;
+        let ends_line = character == ' ' && used <= max_width;
+        if index > start && used + advance > max_width && !ends_line {
+            let end = if word > start { word } else { index };
+            lines.push(start..end);
+            start = end;
+            used = text_advance(&text[start..index]);
         }
         used += advance;
     }
@@ -1933,7 +1948,10 @@ fn fit_line(text: &str, max_width: i32) -> (&str, &'static str) {
 
 /// The start of a line that leaves room for an ellipsis in `max_width`.
 fn shortened_line(text: &str, max_width: i32) -> &str {
-    &text[wrap_lines(text, max_width - text_advance(ELLIPSIS)).swap_remove(0)]
+    let line = text.split('\n').next().unwrap_or_default();
+    let first = line.chars().next().map_or(0, char::len_utf8);
+    let end = fitting(line.chars(), max_width - text_advance(ELLIPSIS));
+    &line[..end.max(first)]
 }
 
 /// The line the caret is drawn in. Between two lines of a wrapped text it is
@@ -2049,6 +2067,8 @@ mod refusal_tests;
 mod reload_tests;
 #[cfg(test)]
 mod trash_tests;
+#[cfg(test)]
+mod wrap_tests;
 
 fn glyph(character: char) -> Glyph {
     lookup_glyph(character).unwrap_or(Glyph {
