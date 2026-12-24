@@ -24,6 +24,11 @@ Scenarios:
              next start must work, must work again once space is freed, and
              the earlier note and item must stay on Data. Whether an error is
              shown on screen is judged from the PNG. (Fails today: #1119.)
+  fast-typing
+             with 11 notes saved, a note title and body, an event title and a
+             Files name are typed at about 14 keys a second, then, after a
+             reboot, at about 32; the saved text must be exactly what was
+             typed (cut at each limit). The 32-keys part fails today (#1128).
 
 To add a scenario, write a function that takes a Scenario and returns a dict
 of named checks (True passes), and add it to SCENARIOS.
@@ -748,6 +753,138 @@ def data_full_start(s: Scenario) -> dict[str, bool]:
     return checks
 
 
+def type_at(guest: Guest, text: str, hold_ms: int, gap: float) -> float:
+    """Send text one key at a time with the given hold and gap; return keys a second."""
+    started = time.monotonic()
+    for char in text:
+        keys = [{"type": "qcode", "data": part} for part in flow.qcode(char).split("+")]
+        qmp_command(guest.socket, "send-key", 5, arguments={"keys": keys, "hold-time": hold_ms})
+        time.sleep(gap)
+    return round(len(text) / (time.monotonic() - started), 1)
+
+
+# (label, hold in ms, gap in s, text prefix). 14 keys a second is about as
+# fast as a quick typist; 32 is faster than people type.
+TYPING_SPEEDS = (("14 keys/s", 30, 0.07, "Steady"), ("32 keys/s", 20, 0.03, "Quick"))
+
+
+def type_everywhere(s: Scenario, guest: Guest, label: str, hold_ms: int, gap: float,
+                    prefix: str) -> dict[str, str]:
+    """Type into a new note, event and Files item from the Desktop; return the texts."""
+    texts = {
+        "title": (f"{prefix} title " * 20)[:128] + "X" * 10,
+        "body": "".join(f"{prefix}{number:04d} " for number in range(200))[:1499].rstrip() + ".",
+        "event": (f"{prefix} event " * 10)[:64] + "X" * 10,
+        "name": "".join(f"{prefix[0].lower()}{number:03d}-" for number in range(60))[:200],
+    }
+    tag = label.split()[0]
+    guest.keys("ret")  # Notes
+    guest.pause()
+    guest.keys("n")
+    guest.pause()
+    s.info[f"{label}: rate"] = type_at(guest, texts["title"], hold_ms, gap)
+    guest.pause()
+    guest.keys("ret")
+    guest.pause()
+    guest.keys("tab")
+    guest.pause()
+    type_at(guest, texts["body"], hold_ms, gap)
+    guest.pause()
+    guest.keys("ret")
+    s.shot(guest, f"notes-typed-{tag}", f"note typed at {label}")
+    guest.keys("esc")
+    guest.pause()
+    next_app(guest)  # Calendar
+    guest.pause()
+    guest.keys("n")
+    guest.pause()
+    type_at(guest, texts["event"], hold_ms, gap)
+    guest.pause()
+    guest.keys("ret")
+    s.shot(guest, f"calendar-typed-{tag}", f"event typed at {label}")
+    guest.keys("esc")
+    guest.pause()
+    guest.keys("esc")
+    guest.pause()
+    next_app(guest)  # Files
+    guest.pause()
+    guest.keys("n")
+    guest.pause()
+    type_at(guest, texts["name"], hold_ms, gap)
+    guest.pause()
+    guest.keys("ret")
+    s.shot(guest, f"files-typed-{tag}", f"Files item typed at {label}")
+    guest.keys("esc")
+    guest.pause()
+    sign_out(s, guest, 2, f"signed-out-{tag}")
+    return texts
+
+
+def typed_checks(s: Scenario, view: DataView, label: str, prefix: str,
+                 texts: dict[str, str]) -> dict[str, bool]:
+    note = next((note for note in view.notes.values() if note.title.startswith(prefix)), None)
+    events = view.event_titles(prefix)
+    names = sorted(name for name in view.files if name.startswith(texts["name"][:2]))
+    s.info[f"{label}: saved lengths"] = {
+        "note title": len(note.title) if note else None,
+        "note body": len(note.body) if note else None,
+        "event titles": [len(title) for title in events],
+        "Files names": [len(name) for name in names],
+    }
+    if note and note.body != texts["body"]:
+        at = next((index for index, (got, want) in enumerate(zip(note.body, texts["body"]))
+                   if got != want), min(len(note.body), len(texts["body"])))
+        s.info[f"{label}: body first differs at"] = at
+    return {
+        f"at {label}: note title cut at its limit": note is not None
+        and note.title == texts["title"][:128],
+        f"at {label}: note body whole": note is not None and note.body == texts["body"],
+        f"at {label}: event title cut at its limit": events == [texts["event"][:64]],
+        f"at {label}: Files name whole": names == [texts["name"]],
+    }
+
+
+def fast_typing(s: Scenario) -> dict[str, bool]:
+    """Keys typed quickly must all arrive, also with notes already saved (#1128)."""
+    checks: dict[str, bool] = {}
+    (slow, slow_hold, slow_gap, slow_prefix), (fast, fast_hold, fast_gap, fast_prefix) = (
+        TYPING_SPEEDS)
+    guest = s.boot()
+    try:
+        s.register(guest)
+        s.unlock(guest, "unlock")
+        guest.keys("ret")  # Notes
+        for number in range(11):
+            s.note(guest, f"Earlier {number:02d}", f"body {number}", first=number == 0)
+            guest.pause()
+        s.shot(guest, "notes-earlier", "11 notes saved")
+        guest.keys("esc")
+        guest.pause()
+        steady = type_everywhere(s, guest, slow, slow_hold, slow_gap, slow_prefix)
+    finally:
+        guest.stop()
+    first = read_data(s.data)
+    checks.update(typed_checks(s, first, slow, slow_prefix, steady))
+
+    guest = s.boot()
+    try:
+        guest.wait_for(DISPLAY_READY, 120)
+        s.unlock(guest, "unlock-again")
+        quick = type_everywhere(s, guest, fast, fast_hold, fast_gap, fast_prefix)
+    finally:
+        guest.stop()
+    last = read_data(s.data)
+    checks.update(typed_checks(s, last, fast, fast_prefix, quick))
+    checks["earlier notes kept"] = all(
+        (note := last.note(f"Earlier {number:02d}")) is not None
+        and note.body == f"body {number}" for number in range(11))
+    checks[f"text typed at {slow} still there"] = all(
+        typed_checks(s, last, slow, slow_prefix, steady).values())
+    s.info["e2fsck repairs"] = first.repairs + last.repairs
+    checks["no file system damage"] = not (first.repairs or last.repairs)
+    return checks
+
+
 # Checks that fail today because of a known product bug. The run still
 # reports them as failed; it exits 0 only if nothing else failed, so the
 # daily job notices any new failure. When they start to pass, it says so.
@@ -755,11 +892,14 @@ KNOWN_FAILURES: dict[str, tuple[str, set[str]]] = {
     "data-full-start": ("#1119", {"starts with Data full", "starts again after space is freed"}),
     "data-full": ("#1119", {"starts with Data completely full", "starts again after space is freed",
                             "saving works again after space is freed"}),
+    "fast-typing": ("#1128", {f"at 32 keys/s: {check}" for check in (
+        "note title cut at its limit", "note body whole", "event title cut at its limit",
+        "Files name whole")}),
 }
 
 SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
     "edits": edits, "power-cut": power_cut, "data-full": data_full,
-    "data-full-start": data_full_start,
+    "data-full-start": data_full_start, "fast-typing": fast_typing,
 }
 
 

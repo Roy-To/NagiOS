@@ -55,6 +55,18 @@ class DataView:
         matches = [key for key, note in self.notes.items() if note.title == title]
         return self.history[matches[0]] if len(matches) == 1 else []
 
+    def event_titles(self, start: str) -> list[str]:
+        """Titles in the newest Calendar snapshot that begin with start."""
+        found, prefix = [], start.encode()
+        at = self.calendar.find(prefix)
+        while at >= 0:
+            if at >= 4:
+                length = struct.unpack("<I", self.calendar[at - 4:at])[0]
+                if len(prefix) <= length <= 4096 and at + length <= len(self.calendar):
+                    found.append(self.calendar[at:at + length].decode(errors="replace"))
+            at = self.calendar.find(prefix, at + 1)
+        return found
+
     def event(self, title: str) -> bool:
         """True when the newest Calendar snapshot holds an event with this title."""
         encoded = title.encode()

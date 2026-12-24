@@ -132,6 +132,13 @@ class KnownFailureTests(unittest.TestCase):
                                "earlier note still on Data": True})
         self.assertEqual(scenarios.exit_code("data-full-start", known), 0)
 
+    def test_fast_typing_fails_only_on_the_32_keys_checks_as_known(self):
+        known = self.result(**{"at 32 keys/s: note body whole": False,
+                               "at 14 keys/s: note body whole": True})
+        self.assertEqual(scenarios.exit_code("fast-typing", known), 0)
+        slow = self.result(**{"at 14 keys/s: note body whole": False})
+        self.assertEqual(scenarios.exit_code("fast-typing", slow), 1)
+
     def test_anything_else_failing_is(self):
         lost = self.result(**{"starts with Data full": False,
                               "earlier note still on Data": False})
@@ -201,6 +208,10 @@ class DataTests(unittest.TestCase):
                   "Entry 'x' in / (2) has deleted/unused inode 13.\nClear? yes\n")
         self.assertEqual(data.repairs(report),
                          ["Entry 'x' in / (2) has deleted/unused inode 13. Clear? yes"])
+
+    def test_event_titles_by_their_start(self):
+        view = data.DataView(calendar=b"\x0a\x00\x00\x00Quick eventxx\x0b\x00\x00\x00Quick event!")
+        self.assertEqual(view.event_titles("Quick"), ["Quick even", "Quick event"])
 
     def test_event_needs_the_length_prefixed_title(self):
         view = data.DataView(calendar=b"\x0e\x00\x00\x00project review\x00")
