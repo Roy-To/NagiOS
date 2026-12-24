@@ -2,11 +2,14 @@
 
 Status: **PARTIAL for 0.2-M07; the Files product wording now uses glyphs
 available in the unchanged native font table.** The Japanese copy destination
-caption changed from `コピー先フォルダー` to `保存先フォルダー`, and the
-shortcut legend changed `コピー` and `複製` to `保存` and `もう1つ`. The
-English strings already use only available ASCII glyphs and are unchanged.
-The product Files surface selects these localization keys while choosing a
-copy destination and when drawing the normal shortcut overlay.
+caption changed from `コピー先フォルダー` to `作成先フォルダー`, and the
+shortcut legend changed `コピー` and `複製` to `同じものを作成` and
+`もう1つ`. The C entry was revised after review showed that `保存` did not
+identify the copy operation; the final legend is about 413 pixels wide and
+fits the 628-pixel text area of the 640-pixel product surface. The English
+strings already use only available ASCII glyphs and are unchanged. The
+product Files surface selects these localization keys while choosing a copy
+destination and when drawing the normal shortcut overlay.
 
 The standalone native bitmap font test failed before the change because
 `コピー先フォルダー` required missing U+30D4 (`ピ`); the shortcut legend also
