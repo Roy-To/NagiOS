@@ -44,22 +44,26 @@ manifest changes. Product Linux and QEMU were not run.
 
 Status: **PARTIAL for Notes storage reads; Host evidence only.** In the boot
 long-run check of main `794190cf` (Actions 51453325655), opening Notes went from
-about 0.3 to 0.7 seconds over 30 cycles of saving, in both languages. The Notes
-object store checks every saved revision of every note in each operation, and it
-decoded each of them twice. It now decodes each once. A save also wrote every
-older record again from its decoded form; it now keeps the checked text.
+about 0.3 to 0.7 seconds over 30 cycles of saving, in both languages (#1141).
+Every operation of the Notes object store decoded every saved revision of every
+note twice, and a save encoded and decoded all of them again. Now the first
+operation decodes each once. The store then keeps the SHA-256 digest of the
+object that passed, and no note text; while the bytes it reads are the same, it
+decodes only the notes it returns. A save keeps the checked text of older
+records.
 
 The stored format is unchanged. Tests compare the bytes written by a save with
-an independent encoder, and refuse every single damaged byte, the first record
-version and other spacing without a write. Those three pass on the old code too;
-the test that bounds the number of decodes failed before the change. In a
-release build on the macOS arm64 Host with 300 notes of three revisions, a list
-went from 9.8 to 5.9 ms and a save from 16.1 to 6.0 ms. 175 Notes library, 35
+an independent encoder, and refuse every single damaged byte, also after the
+object was checked, the first record version and other spacing. These pass on
+the old code too; the test that bounds the number of decodes failed before the
+change. In a release build on the macOS arm64 Host with 300 notes of three
+revisions, the three operations that open Notes went from 29.5 to 9.5 ms, and a
+save with the reads after it from 35 to 4.4 ms. 176 Notes library, 35
 acceptance, one session-gate, three table and 35 integration tests passed.
 
-The time still grows with the number of saved revisions. That this was the cause
-of the growth on the boot image is likely but not measured. Product Linux and
-QEMU were not run with this change.
+The first check still grows with the number of saved revisions, and a list with
+the number of notes. That this was the cause of the growth on the boot image is
+likely but not measured. Product Linux and QEMU were not run with this change.
 
 ## Settings password change unavailable notice — 2026-12-24
 

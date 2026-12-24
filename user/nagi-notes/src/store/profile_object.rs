@@ -3,6 +3,7 @@ use crate::domain::{NoteDocument, NoteSummary};
 use crate::identity::HostObjectIdSource;
 use crate::markdown::{decode_stored, encode_stored, encode_stored_checked};
 use nagi_model::ObjectId;
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -48,14 +49,24 @@ pub trait NotesObjectAccess: Send + Sync {
 /// volume owner. Read-modify-write commits stay within one provider callback.
 pub struct ProfileNotesObjectStore<P> {
     provider: P,
-    gate: Mutex<()>,
+    /// Held for one operation at a time. The same bytes always pass the same
+    /// checks, so the digest of the object that passed them last spares the
+    /// next operation from checking every saved revision again. No text of any
+    /// note is kept between operations.
+    gate: Mutex<Option<ObjectDigest>>,
+}
+
+type ObjectDigest = [u8; 32];
+
+fn object_digest(bytes: &[u8]) -> ObjectDigest {
+    Sha256::digest(bytes).into()
 }
 
 impl<P> ProfileNotesObjectStore<P> {
     pub fn new(provider: P) -> Self {
         Self {
             provider,
-            gate: Mutex::new(()),
+            gate: Mutex::new(None),
         }
     }
 }
@@ -64,42 +75,50 @@ impl<P: NotesObjectAccess> ProfileNotesObjectStore<P> {
     /// Validate and initialize the owner's reserved object before serving the
     /// app. An existing malformed index is rejected and never replaced.
     pub fn ensure_initialized(&self) -> Result<(), StoreError> {
-        let _guard = self
+        let mut checked = self
             .gate
             .lock()
             .map_err(|_| StoreError::Io("profile Notes store lock poisoned".to_owned()))?;
-        let mut validate = |bytes: &[u8]| ProfileNotesIndex::decode(bytes).map(|_| ());
+        let mut validate =
+            |bytes: &[u8]| ProfileNotesIndex::decode_checked(bytes, &mut checked).map(|_| ());
         self.provider
             .initialize_notes_object(&empty_profile_notes_object(), &mut validate)
     }
 
     fn with_index<R>(
         &self,
-        effect: impl FnOnce(&mut ProfileNotesIndex<'_>, &mut dyn NotesObjectIo) -> Result<R, StoreError>,
+        effect: impl FnOnce(
+            &mut ProfileNotesIndex<'_>,
+            &mut dyn NotesObjectIo,
+            &mut Option<ObjectDigest>,
+        ) -> Result<R, StoreError>,
     ) -> Result<R, StoreError> {
-        let _guard = self
+        let mut checked = self
             .gate
             .lock()
             .map_err(|_| StoreError::Io("profile Notes store lock poisoned".to_owned()))?;
         self.provider.with_notes_object(|object| {
             let bytes = object.read()?;
-            let mut index = ProfileNotesIndex::decode(&bytes)?;
-            effect(&mut index, object)
+            let mut index = ProfileNotesIndex::decode_checked(&bytes, &mut checked)?;
+            effect(&mut index, object, &mut checked)
         })
     }
 }
 
 impl<P: NotesObjectAccess> NoteStore for ProfileNotesObjectStore<P> {
     fn list(&self, include_deleted: bool) -> Result<Vec<NoteSummary>, StoreError> {
-        self.with_index(|index, _| {
-            let mut notes = index
+        self.with_index(|index, _, _| {
+            let mut notes = Vec::with_capacity(index.histories.len());
+            for saved in index
                 .histories
                 .values()
                 .filter_map(|history| history.last())
-                .map(|saved| &saved.note)
-                .filter(|note| include_deleted || !note.deleted)
-                .map(summary)
-                .collect::<Vec<_>>();
+            {
+                let note = saved.note()?;
+                if include_deleted || !note.deleted {
+                    notes.push(summary(&note));
+                }
+            }
             notes.sort_by(|left, right| {
                 right
                     .updated_at
@@ -111,12 +130,14 @@ impl<P: NotesObjectAccess> NoteStore for ProfileNotesObjectStore<P> {
     }
 
     fn load(&self, id: ObjectId) -> Result<Option<NoteDocument>, StoreError> {
-        self.with_index(|index, _| {
-            Ok(index
+        self.with_index(|index, _, _| {
+            let latest = index
                 .histories
-                .remove(&id.0)
-                .and_then(|mut history| history.pop())
-                .map(|saved| saved.note))
+                .get(&id.0)
+                .and_then(|history| history.last());
+            latest
+                .map(|saved| Ok(saved.note()?.into_owned()))
+                .transpose()
         })
     }
 
@@ -125,13 +146,14 @@ impl<P: NotesObjectAccess> NoteStore for ProfileNotesObjectStore<P> {
         id: ObjectId,
         revision: u64,
     ) -> Result<Option<NoteDocument>, StoreError> {
-        self.with_index(|index, _| {
-            Ok(index.histories.remove(&id.0).and_then(|history| {
-                history
-                    .into_iter()
-                    .map(|saved| saved.note)
-                    .find(|note| note.revision == revision)
-            }))
+        self.with_index(|index, _, _| {
+            let wanted = index
+                .histories
+                .get(&id.0)
+                .and_then(|history| history.iter().find(|saved| saved.revision == revision));
+            wanted
+                .map(|saved| Ok(saved.note()?.into_owned()))
+                .transpose()
         })
     }
 
@@ -141,20 +163,18 @@ impl<P: NotesObjectAccess> NoteStore for ProfileNotesObjectStore<P> {
         expected_revision: u64,
     ) -> Result<NoteDocument, StoreError> {
         validate_candidate(note, expected_revision)?;
-        self.with_index(|index, object| {
+        self.with_index(|index, object, checked| {
             let history = index.histories.entry(note.id.0).or_default();
-            let actual = history
-                .last()
-                .map(|current| current.note.revision)
-                .unwrap_or(0);
+            let actual = history.last().map_or(0, |current| current.revision);
             if actual != expected_revision {
-                if actual == expected_revision.saturating_add(1)
-                    && history
-                        .last()
-                        .is_some_and(|current| same_candidate(&current.note, note))
-                {
-                    object.confirm_directory_sync()?;
-                    return Ok(history.last().expect("checked above").note.clone());
+                if actual == expected_revision.saturating_add(1) {
+                    if let Some(current) = history.last() {
+                        let current = current.note()?;
+                        if same_candidate(&current, note) {
+                            object.confirm_directory_sync()?;
+                            return Ok(current.into_owned());
+                        }
+                    }
                 }
                 return Err(StoreError::RevisionConflict {
                     expected: expected_revision,
@@ -167,18 +187,22 @@ impl<P: NotesObjectAccess> NoteStore for ProfileNotesObjectStore<P> {
             let mut saved = note.clone();
             saved.revision = revision;
             let encoded = encode_stored_checked(&saved).map_err(StoreError::InvalidDocument)?;
-            let checked = decode_stored(&encoded, &HostObjectIdSource::new())
+            let decoded = decode_stored(&encoded, &HostObjectIdSource::new())
                 .map_err(|_| StoreError::InvalidDocument("stored note is not representable"))?;
-            if checked != saved || encoded.len() > super::MAX_STORED_NOTE_BYTES {
+            if decoded != saved || encoded.len() > super::MAX_STORED_NOTE_BYTES {
                 return Err(StoreError::InvalidDocument(
                     "stored note is not canonical or exceeds 16 MiB",
                 ));
             }
             history.push(SavedRevision {
-                note: saved.clone(),
+                revision,
+                note: None,
                 payload: Cow::Owned(encoded),
             });
-            object.write(&index.encode()?)?;
+            let bytes = index.encode()?;
+            object.write(&bytes)?;
+            // Every record in it was checked, the new one just above.
+            *checked = Some(object_digest(&bytes));
             Ok(saved)
         })
     }
@@ -191,11 +215,47 @@ pub fn empty_profile_notes_object() -> Vec<u8> {
     bytes
 }
 
-/// A note together with the canonical text it is stored as. The two were
-/// checked against each other, so a write can keep the text as it is.
+/// One saved revision and the canonical text it is stored as. The text was
+/// checked, so a write can keep it as it is.
 struct SavedRevision<'a> {
-    note: NoteDocument,
+    revision: u64,
+    /// The decoded text, where the check has just produced it.
+    note: Option<NoteDocument>,
     payload: Cow<'a, str>,
+}
+
+impl SavedRevision<'_> {
+    fn note(&self) -> Result<Cow<'_, NoteDocument>, StoreError> {
+        match &self.note {
+            Some(note) => Ok(Cow::Borrowed(note)),
+            None => decode_stored(&self.payload, &HostObjectIdSource::new())
+                .map(Cow::Owned)
+                .map_err(|error| StoreError::Corrupt(error.to_string())),
+        }
+    }
+}
+
+/// Decodes one stored note and refuses it unless it is `revision` of `id` in
+/// its canonical form.
+fn checked_note(id: u64, revision: u64, stored: &str) -> Result<NoteDocument, StoreError> {
+    let note = decode_stored(stored, &HostObjectIdSource::new())
+        .map_err(|error| StoreError::Corrupt(error.to_string()))?;
+    if note.id.0 != id || note.revision != revision {
+        return Err(StoreError::Corrupt(
+            "profile Notes object key disagrees with document".to_owned(),
+        ));
+    }
+    validate_candidate(&note, revision).map_err(|error| StoreError::Corrupt(error.to_string()))?;
+    // The canonical text of a note is what it is stored as, and that was
+    // decoded to this note just now. Only a different text needs the
+    // checked encoder, to tell why it is refused.
+    if encode_stored(&note) != stored {
+        encode_stored_checked(&note).map_err(StoreError::InvalidDocument)?;
+        return Err(StoreError::Corrupt(
+            "profile Notes document is not canonical".to_owned(),
+        ));
+    }
+    Ok(note)
 }
 
 struct ProfileNotesIndex<'a> {
@@ -203,7 +263,19 @@ struct ProfileNotesIndex<'a> {
 }
 
 impl<'a> ProfileNotesIndex<'a> {
-    fn decode(bytes: &'a [u8]) -> Result<Self, StoreError> {
+    /// Reads the object and checks each saved revision in it, unless `checked`
+    /// says that exactly these bytes have already passed.
+    fn decode_checked(
+        bytes: &'a [u8],
+        checked: &mut Option<ObjectDigest>,
+    ) -> Result<Self, StoreError> {
+        let digest = object_digest(bytes);
+        let index = Self::decode(bytes, *checked == Some(digest))?;
+        *checked = Some(digest);
+        Ok(index)
+    }
+
+    fn decode(bytes: &'a [u8], unchanged: bool) -> Result<Self, StoreError> {
         if bytes.len() > MAX_INDEX_BYTES || !bytes.starts_with(INDEX_MAGIC) {
             return Err(StoreError::Corrupt(
                 "invalid profile Notes object header".to_owned(),
@@ -238,28 +310,15 @@ impl<'a> ProfileNotesIndex<'a> {
             let payload = take(bytes, &mut cursor, payload_len)?;
             let stored = std::str::from_utf8(payload)
                 .map_err(|error| StoreError::Corrupt(error.to_string()))?;
-            let note = decode_stored(stored, &HostObjectIdSource::new())
-                .map_err(|error| StoreError::Corrupt(error.to_string()))?;
-            if note.id.0 != id || note.revision != revision {
-                return Err(StoreError::Corrupt(
-                    "profile Notes object key disagrees with document".to_owned(),
-                ));
-            }
-            validate_candidate(&note, revision)
-                .map_err(|error| StoreError::Corrupt(error.to_string()))?;
-            // The canonical text of a note is what it is stored as, and that was
-            // decoded to this note just now. Only a different text needs the
-            // checked encoder, to tell why it is refused.
-            if encode_stored(&note) != stored {
-                encode_stored_checked(&note).map_err(StoreError::InvalidDocument)?;
-                return Err(StoreError::Corrupt(
-                    "profile Notes document is not canonical".to_owned(),
-                ));
-            }
+            let note = if unchanged {
+                None
+            } else {
+                Some(checked_note(id, revision, stored)?)
+            };
             let history = histories.entry(id).or_default();
             let expected_revision = history
                 .last()
-                .and_then(|current| current.note.revision.checked_add(1))
+                .and_then(|current| current.revision.checked_add(1))
                 .unwrap_or(1);
             if revision != expected_revision {
                 return Err(StoreError::Corrupt(
@@ -267,6 +326,7 @@ impl<'a> ProfileNotesIndex<'a> {
                 ));
             }
             history.push(SavedRevision {
+                revision,
                 note,
                 payload: Cow::Borrowed(stored),
             });
@@ -298,8 +358,11 @@ impl<'a> ProfileNotesIndex<'a> {
         bytes.extend_from_slice(&(record_count as u32).to_be_bytes());
         for (id, history) in &self.histories {
             let mut expected_revision = 1_u64;
-            for SavedRevision { note, payload } in history {
-                if note.id.0 != *id || note.revision != expected_revision {
+            for SavedRevision {
+                revision, payload, ..
+            } in history
+            {
+                if *revision != expected_revision {
                     return Err(StoreError::Corrupt(
                         "profile Notes history is not contiguous".to_owned(),
                     ));
@@ -323,7 +386,7 @@ impl<'a> ProfileNotesIndex<'a> {
                     .try_reserve(additional)
                     .map_err(|_| StoreError::Unavailable)?;
                 bytes.extend_from_slice(&id.to_be_bytes());
-                bytes.extend_from_slice(&note.revision.to_be_bytes());
+                bytes.extend_from_slice(&revision.to_be_bytes());
                 bytes.extend_from_slice(&payload_len.to_be_bytes());
                 bytes.extend_from_slice(payload.as_bytes());
                 expected_revision = expected_revision
@@ -682,33 +745,62 @@ mod tests {
         (access.clone(), ProfileNotesObjectStore::new(access))
     }
 
-    /// Opening Notes checks every saved revision three times, so each check has
-    /// to read a revision once and no more.
+    fn decodes(operation: impl FnOnce()) -> usize {
+        let before = STORED_DECODES.get();
+        operation();
+        STORED_DECODES.get() - before
+    }
+
+    /// Opening Notes and every save after it take several operations. Only the
+    /// first one may cost more for each revision that was ever saved.
     #[test]
-    fn each_operation_decodes_a_saved_revision_only_once() {
-        let decodes = |operation: &dyn Fn()| {
-            let before = STORED_DECODES.get();
-            operation();
-            STORED_DECODES.get() - before
-        };
+    fn unchanged_revisions_are_decoded_only_by_the_first_operation() {
         let mut commits = Vec::new();
         for count in [2, 20] {
             let saved = histories(count);
             let (_, store) = store_with(object_of(&saved));
-            assert_eq!(
-                decodes(&|| store.ensure_initialized().unwrap()),
-                saved.len()
-            );
-            assert_eq!(decodes(&|| drop(store.list(false).unwrap())), saved.len());
-            let read = || assert!(store.load_revision(ObjectId(1), 3).unwrap().is_some());
-            assert_eq!(decodes(&read), saved.len());
+            let open = decodes(|| store.ensure_initialized().unwrap());
+            assert_eq!(open, saved.len());
+            let list = || assert_eq!(store.list(true).unwrap().len(), count as usize);
+            assert_eq!(decodes(list), count as usize);
+            let read = || {
+                let read = store.load_revision(ObjectId(1), 2).unwrap();
+                assert_eq!(read.as_ref(), Some(&saved[1]));
+                assert_eq!(store.load(ObjectId(1)).unwrap().as_ref(), Some(&saved[2]));
+                assert_eq!(store.load_revision(ObjectId(1), 9), Ok(None));
+            };
+            assert_eq!(decodes(read), 2);
             let mut next = saved[2].clone();
             next.title.push('!');
-            commits.push(decodes(&|| drop(store.commit(&next, 3).unwrap())) - saved.len());
+            commits.push(decodes(|| drop(store.commit(&next, 3).unwrap())));
+            assert_eq!(decodes(list), count as usize, "after a save");
         }
-        // Beyond that, a save checks only the revision that it adds.
+        // A save checks only the revision that it adds.
         assert_eq!(commits[0], commits[1]);
         assert!(commits[0] <= 2, "{commits:?}");
+    }
+
+    /// A store that has checked the object must notice any later change to it.
+    #[test]
+    fn an_object_changed_after_it_was_checked_is_checked_again() {
+        let saved = histories(1);
+        let whole = object_of(&saved);
+        let (access, store) = store_with(whole.clone());
+        let put = |bytes: &[u8]| access.state.lock().unwrap().bytes = Some(bytes.to_vec());
+        for offset in 0..whole.len() {
+            put(&whole);
+            assert_eq!(store.load(ObjectId(1)).unwrap().as_ref(), Some(&saved[2]));
+            let mut damaged = whole.clone();
+            damaged[offset] ^= 1;
+            put(&damaged);
+            assert!(store.load(ObjectId(1)).is_err(), "offset {offset}");
+            assert!(store.list(true).is_err(), "offset {offset}");
+            assert!(store.commit(&note(), 0).is_err(), "offset {offset}");
+        }
+        assert_eq!(access.counts().1, 0);
+        // Another valid object is read as what it is, not as the one before.
+        put(&object_of(&saved[..1]));
+        assert_eq!(store.load(ObjectId(1)).unwrap().as_ref(), Some(&saved[0]));
     }
 
     #[test]
