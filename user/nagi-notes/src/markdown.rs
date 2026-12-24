@@ -116,10 +116,19 @@ pub(crate) fn encode_stored_checked(note: &NoteDocument) -> Result<String, &'sta
     Ok(encoded)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many stored notes this thread has decoded, so a test can bound the
+    /// work of one storage operation without measuring time.
+    pub(crate) static STORED_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn decode_stored(
     input: &str,
     ids: &dyn ObjectIdSource,
 ) -> Result<NoteDocument, MarkdownError> {
+    #[cfg(test)]
+    STORED_DECODES.set(STORED_DECODES.get() + 1);
     let (metadata, body) = split_front_matter(input)?;
     let fields = parse_fields(metadata)?;
     let version = fields
