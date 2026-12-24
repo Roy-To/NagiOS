@@ -44,9 +44,15 @@ as "Terminal"). The design is `docs/architecture/terminal-0.2-design.md`
   owners), so until then the product shows that the area is not available.
   A new focus generation on an input event is treated as focus that
   left and came back, which releases held Shift and Ctrl. Adding it to the
-  boot image is design unit 3. Unsafe code is allowed only in the function in
-  `src/inherited.rs` that adopts descriptor 3 and the entry function that
-  calls it; `tests/unsafe_guard.rs` checks that.
+  boot image is design unit 3. Before it reads descriptor 3, the product adds
+  its own seccomp filter (`src/self_restrict.rs`, launch design Q1 option A):
+  from then on `execve`, `execveat` and `memfd_create` fail with `EPERM`, a
+  call that is not the x86-64 ABI ends the process and an x32 call is
+  refused. If the filter cannot be added, the product stops with code 1 and
+  draws nothing. Unsafe code is allowed only in the function in
+  `src/inherited.rs` that adopts descriptor 3, the entry function that calls
+  it, and the function in `src/self_restrict.rs` that adds the filter;
+  `tests/unsafe_guard.rs` checks that.
 - Call `Screen::fit` before the first `layout` and whenever the screen size
   changes, so Page Up and Page Down count the rows that are drawn.
 

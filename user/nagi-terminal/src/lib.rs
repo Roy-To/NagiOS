@@ -4,7 +4,8 @@
 //! starts an external program, never builds a pipe or redirection, and keeps
 //! typed commands in memory only. It starts no process and has no network
 //! access; its only host files are those of the workspace PID 1 hands over.
-//! The PID 1 launch and isolation live elsewhere (design unit 3).
+//! The PID 1 launch and isolation live elsewhere (design unit 3); the product
+//! entry adds its own seccomp filter on top of them ([`self_restrict`]).
 
 pub mod app;
 pub mod commands;
@@ -18,6 +19,8 @@ pub mod parse;
 pub mod product;
 pub mod screen;
 pub mod scrollback;
+#[cfg(all(target_os = "linux", feature = "linux-product-entry"))]
+pub mod self_restrict;
 mod shell;
 mod terminal;
 pub mod workspace;

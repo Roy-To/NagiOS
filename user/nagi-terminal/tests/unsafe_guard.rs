@@ -1,5 +1,6 @@
 //! Unsafe code is denied, not forbidden, so that adopting the inherited
-//! surface descriptor can allow it. This keeps it to those two places.
+//! surface descriptor and adding Terminal's own seccomp filter can allow it.
+//! This keeps it to those three places.
 
 use std::path::Path;
 
@@ -20,7 +21,7 @@ fn sources(dir: &Path, found: &mut Vec<(String, String)>) {
 }
 
 #[test]
-fn unsafe_code_is_allowed_only_where_descriptor_3_is_adopted() {
+fn unsafe_code_is_allowed_only_where_descriptor_3_is_adopted_and_the_filter_is_added() {
     let mut found = Vec::new();
     sources(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
@@ -37,6 +38,7 @@ fn unsafe_code_is_allowed_only_where_descriptor_3_is_adopted() {
         [
             ("src/bin/product.rs".to_owned(), 1),
             ("src/inherited.rs".to_owned(), 1),
+            ("src/self_restrict.rs".to_owned(), 1),
         ]
     );
     let manifest =
