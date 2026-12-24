@@ -281,6 +281,8 @@ fn launch(
             feature = "linux-calendar-app"
         ))]
         AppId::Calendar => "org.nagi.calendar",
+        #[cfg(feature = "linux-terminal-app")]
+        AppId::Terminal => "org.nagi.terminal",
         #[allow(unreachable_patterns)]
         _ => return Err(BackendError::Unavailable.into()),
     };
@@ -405,6 +407,24 @@ fn launch(
                     .map_err(|_| BackendError::TransportFailure)?
             }
             #[cfg(not(feature = "linux-calendar-app"))]
+            super::ProcessFilesystemPolicy::Application(root)
+        }
+        #[cfg(feature = "linux-terminal-app")]
+        AppId::Terminal => {
+            if storage.terminal_is_refused() {
+                super::log_pid1_stderr(format_args!(
+                    "nagi-init: Terminal was not opened: its storage could not be closed at an earlier sign-out; restart to use it"
+                ));
+                return Err(BackendError::Unavailable.into());
+            }
+            let root = authority
+                .request_profile_app_process_root(
+                    login_lease,
+                    storage,
+                    crate::profile_volume_notes_owner::ProfileAppProcessRootKind::Terminal,
+                )
+                .and_then(|root| root.into_process_storage(app_id))
+                .map_err(|_| BackendError::IdentityRejected)?;
             super::ProcessFilesystemPolicy::Application(root)
         }
         #[allow(unreachable_patterns)]

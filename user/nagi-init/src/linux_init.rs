@@ -2472,6 +2472,11 @@ impl LinuxExecutionIdentity {
         gid: APP_CALENDAR_GID,
     };
 
+    const APP_TERMINAL: Self = Self {
+        uid: APP_TERMINAL_UID,
+        gid: APP_TERMINAL_GID,
+    };
+
     fn for_application(app_id: nagi_model::AppId) -> Option<Self> {
         if app_id == nagi_model::AppId::from_identifier(b"org.nagi.notes") {
             Some(Self::APP_NOTES)
@@ -2483,6 +2488,8 @@ impl LinuxExecutionIdentity {
             Some(Self::APP_SETTINGS)
         } else if app_id == nagi_model::AppId::from_identifier(b"org.nagi.calendar") {
             Some(Self::APP_CALENDAR)
+        } else if app_id == nagi_model::AppId::from_identifier(b"org.nagi.terminal") {
+            Some(Self::APP_TERMINAL)
         } else {
             None
         }
@@ -9423,6 +9430,7 @@ fn app_receives_system_locale_argument(app_id: &nagi_model::AppId) -> bool {
         || app_id == &nagi_model::AppId::from_identifier(b"org.nagi.notes")
         || app_id == &nagi_model::AppId::from_identifier(b"org.nagi.calendar")
         || app_id == &nagi_model::AppId::from_identifier(b"org.nagi.settings")
+        || app_id == &nagi_model::AppId::from_identifier(b"org.nagi.terminal")
 }
 
 /// Spawn a package through the existing Supervisor registry. The caller must
@@ -9878,6 +9886,8 @@ const APP_SETTINGS_UID: u32 = crate::profile_volume_notes_owner::SETTINGS_APP_UI
 const APP_SETTINGS_GID: u32 = crate::profile_volume_notes_owner::SETTINGS_APP_GID;
 const APP_CALENDAR_UID: u32 = crate::profile_volume_notes_owner::CALENDAR_APP_UID;
 const APP_CALENDAR_GID: u32 = crate::profile_volume_notes_owner::CALENDAR_APP_GID;
+const APP_TERMINAL_UID: u32 = crate::profile_volume_notes_owner::TERMINAL_APP_UID;
+const APP_TERMINAL_GID: u32 = crate::profile_volume_notes_owner::TERMINAL_APP_GID;
 #[cfg(all(linux_dev_preview_smoke, target_os = "linux", target_arch = "x86_64"))]
 const DEV_INPUT_PATH: &str = "/run/nagi/dev-service.runtime";
 #[cfg(all(linux_dev_preview_smoke, target_os = "linux", target_arch = "x86_64"))]
@@ -15507,6 +15517,7 @@ mod tests {
         let calendar = AppId::from_identifier(b"org.nagi.calendar");
         let notes = AppId::from_identifier(b"org.nagi.notes");
         let settings = AppId::from_identifier(b"org.nagi.settings");
+        let terminal = AppId::from_identifier(b"org.nagi.terminal");
         let other_settings = AppId::from_identifier(b"com.nagi.settings");
         let identity = AppId::from_identifier(b"org.nagi.identity");
 
@@ -15514,6 +15525,7 @@ mod tests {
         assert!(app_receives_system_locale_argument(&calendar));
         assert!(app_receives_system_locale_argument(&notes));
         assert!(app_receives_system_locale_argument(&settings));
+        assert!(app_receives_system_locale_argument(&terminal));
         assert!(!app_receives_system_locale_argument(&identity));
         assert!(!app_receives_system_locale_argument(&other_settings));
     }
@@ -15537,7 +15549,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_and_calendar_use_unique_nonroot_product_identities() {
+    fn settings_calendar_and_terminal_use_unique_nonroot_product_identities() {
         let settings_app = nagi_model::AppId::from_identifier(b"org.nagi.settings");
         let calendar_app = nagi_model::AppId::from_identifier(b"org.nagi.calendar");
         let settings = LinuxExecutionIdentity::APP_SETTINGS;
@@ -15553,12 +15565,21 @@ mod tests {
         );
         assert_eq!((settings.uid, settings.gid), (65_530, 65_530));
         assert_eq!((calendar.uid, calendar.gid), (65_529, 65_529));
+        let terminal = LinuxExecutionIdentity::APP_TERMINAL;
+        assert_eq!(
+            LinuxExecutionIdentity::for_application(nagi_model::AppId::from_identifier(
+                b"org.nagi.terminal"
+            )),
+            Some(terminal)
+        );
+        assert_eq!((terminal.uid, terminal.gid), (65_528, 65_528));
 
         let product_and_service_identities = [
             LinuxExecutionIdentity::APP_NOTES,
             LinuxExecutionIdentity::APP_FILES,
             settings,
             calendar,
+            terminal,
             LinuxExecutionIdentity::DEV_NOTES_DESKTOP,
             LinuxExecutionIdentity::DEV_SERVICE,
         ];

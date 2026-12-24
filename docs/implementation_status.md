@@ -1,8 +1,26 @@
+## The release Desktop can open Terminal — 2026-12-24
+
+Status: **PARTIAL; draft held until boundary review resumes.** P4 and P5 of
+`docs/architecture/terminal-0.2-launch-design.md`. Behind the PID 1 feature
+`linux-terminal-app`, which no image enables yet, and the package is not on the
+installed list (P6). So users do not see Terminal yet.
+
+With the feature, the Desktop shows a Terminal tile after Settings and before
+Sign out, named "Terminal" in both languages. Opening it starts the signed
+package with UID/GID 65528, the same isolation as the other apps and its own
+storage area at `/data`. It has no channel to PID 1 besides the surface. `exit`
+or Escape closes it.
+
+If its storage could not be closed at an earlier sign-out, Terminal does not
+open until the next boot. The reason is only in the PID 1 log; how to show it on
+screen is not decided. The input for ending a Session while Terminal is open
+(P4b), product Linux, QEMU and the Terminal scenarios were not done.
+
 ## Terminal has its own storage on Data — 2026-12-24
 
 Status: **PARTIAL; draft held until boundary review resumes.** P3 of
-`docs/architecture/terminal-0.2-launch-design.md`. Nothing launches Terminal yet
-(P4), so no Terminal area is created on Data so far.
+`docs/architecture/terminal-0.2-launch-design.md`. The area is created when
+Terminal is first opened, which needs the launch described above.
 
 The profile volume has one more kind, Terminal, laid out like Settings and
 Calendar: `profile-terminal-v1`, its own markers and UID/GID 65528. Existing
@@ -14,7 +32,7 @@ Terminal problems do not stop other apps (T-19, Q6 option b). Only a request for
 Terminal prepares its area. If only Terminal's area cannot be closed at
 sign-out, the unlock screen still appears, PID 1 logs it, and Terminal storage
 is refused until the next boot. A failure in any other area still stops as
-before. Showing the reason when someone opens Terminal belongs to P4.
+before.
 
 Product Linux, QEMU and scenarios T-19, T-20a and T-20b were not run.
 

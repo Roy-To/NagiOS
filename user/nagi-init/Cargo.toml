@@ -35,6 +35,13 @@ linux-calendar-app = [
     "dep:nagi-desktop-surface-contract",
     "nagi-calendar-product/linux-product-entry",
 ]
+# Product Terminal launch. The app keeps its files in its own storage area,
+# mounted at /data, and has no owner channel.
+linux-terminal-app = [
+    "desktop-login",
+    "m10-desktop",
+    "dep:nagi-desktop-surface-contract",
+]
 system-service-readiness = []
 production-session = []
 linux-service-action-bridge = [
