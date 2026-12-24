@@ -31,6 +31,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(all(linux_dev_terminal_session_end, not(feature = "linux-terminal-app")))]
+compile_error!("linux_dev_terminal_session_end requires linux-terminal-app");
+
 const DISPLAY_CLEAR_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 #[path = "linux_release_desktop_pidfd.rs"]

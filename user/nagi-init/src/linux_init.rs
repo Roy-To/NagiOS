@@ -165,13 +165,10 @@ compile_error!("PID 1 safety smoke and dev preview smoke must be built separatel
     not(all(
         nagi_release_build,
         linux_task24_owner_co_location,
-        linux_task24_initial_login_runtime,
-        feature = "linux-terminal-app"
+        linux_task24_initial_login_runtime
     ))
 ))]
-compile_error!(
-    "linux_dev_terminal_session_end tests the release Desktop and needs linux-terminal-app"
-);
+compile_error!("linux_dev_terminal_session_end is only for the release Desktop");
 
 const EX_USAGE: u8 = 64;
 const EX_SOFTWARE: u8 = 70;
