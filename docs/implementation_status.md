@@ -12,8 +12,8 @@ storage area at `/data`. It has no channel to PID 1 besides the surface. `exit`
 or Escape closes it.
 
 If its storage could not be closed at an earlier sign-out, Terminal does not
-open until the next boot. The reason is only in the PID 1 log; how to show it on
-screen is not decided. The input for ending a Session while Terminal is open
+open until the next boot. The reason is only in the PID 1 log, as decided for
+0.2 on 2026-12-24. The input for ending a Session while Terminal is open
 (P4b), product Linux, QEMU and the Terminal scenarios were not done.
 
 ## Terminal has its own storage on Data — 2026-12-24
