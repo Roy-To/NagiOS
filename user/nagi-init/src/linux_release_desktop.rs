@@ -713,7 +713,7 @@ fn launch(
             break;
         }
         match key_input.flush(&input_tx) {
-            // The keys typed before the closing one have been handed over.
+            // Every key read before input ended has been handed over.
             Ok(true) if close_requested => break,
             Ok(true) => {}
             Ok(false) => {
@@ -742,8 +742,8 @@ fn launch(
             },
         );
         match batch {
-            Ok(worker::KeyBatchEnd::Close) => close_requested = true,
-            Ok(worker::KeyBatchEnd::SyncLost) => {
+            worker::KeyBatchEnd::Close | worker::KeyBatchEnd::Failed => close_requested = true,
+            worker::KeyBatchEnd::SyncLost => {
                 keyboard_sync_losses = keyboard_sync_losses.saturating_add(1);
                 if let Some(frame) = &displayed_frame {
                     if !login_live()
@@ -767,8 +767,7 @@ fn launch(
                     }
                 }
             }
-            Ok(worker::KeyBatchEnd::Quiet | worker::KeyBatchEnd::Limit) => {}
-            Err(_) => break,
+            worker::KeyBatchEnd::Quiet | worker::KeyBatchEnd::Limit => {}
         }
     }
 

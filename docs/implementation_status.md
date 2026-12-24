@@ -19,9 +19,13 @@ the buffer overflow, and the kernel then drops everything unread.
 - When the app closes, PID 1 logs `release app keyboard sync losses=N`. The
   line holds the count only, including zero, never key codes or text.
 
-One behaviour differs: if an app exits by itself, up to one batch of keys typed
-after its last handled key is discarded with that app. Before, those keys could
-reach the Desktop. The Desktop's own input loop, logout, authentication,
+- If the keyboard cannot be read any more, the app closes as before, after the
+  keys read until then are handed to its queue.
+
+One behaviour differs: if an app exits by itself, the keys PID 1 has already
+read but the app has not handled are discarded with that app. That is up to one
+batch, plus what is still in the 16-key worker queue and the app's own channel.
+Before, the keys of that batch could reach the Desktop. The Desktop's own input loop, logout, authentication,
 Session, storage and permissions are unchanged.
 
 The seven new tests use a model of the 64-record kernel buffer. With the limit
