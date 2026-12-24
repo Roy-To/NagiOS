@@ -1840,6 +1840,11 @@ pub(crate) use linux_init::pid1_live_peer_supplier as supplier_root;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 mod profile_volume_notes_owner;
+#[cfg(any(
+    linux_dev_terminal_session_end,
+    all(test, target_os = "linux", target_arch = "x86_64")
+))]
+mod terminal_session_end_entry;
 
 #[cfg(any(
     all(target_os = "linux", linux_task24_initial_login_runtime),

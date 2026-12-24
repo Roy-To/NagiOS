@@ -1,3 +1,16 @@
+## Boot tests can end a Session while Terminal is open — 2026-12-25
+
+Status: **PARTIAL; draft held until boundary review resumes. Test inputs only.**
+P4b of `docs/architecture/terminal-0.2-launch-design.md`, which lists the two
+kernel arguments. One revokes the Session when F12 is pressed in an open
+Terminal. The other makes sign-out find that Terminal's storage could not be
+ended.
+
+Only a release PID 1 built with `--cfg linux_dev_terminal_session_end` contains
+them. No image build sets it, and a test checks that. The inputs were
+type-checked for Linux and their own logic was tested on a macOS Host. The
+image that uses them (P7), product Linux and QEMU were not done.
+
 ## The release Desktop can open Terminal — 2026-12-24
 
 Status: **PARTIAL; draft held until boundary review resumes.** P4 and P5 of
@@ -13,8 +26,8 @@ or Escape closes it.
 
 If its storage could not be closed at an earlier sign-out, Terminal does not
 open until the next boot. The reason is only in the PID 1 log, as decided for
-0.2 on 2026-12-24. The input for ending a Session while Terminal is open
-(P4b), product Linux, QEMU and the Terminal scenarios were not done.
+0.2 on 2026-12-24. Product Linux, QEMU and the Terminal scenarios were not
+done.
 
 ## Terminal has its own storage on Data — 2026-12-24
 

@@ -194,6 +194,15 @@ PID 1 側で変える場所（別の担当、§6 の P4・P5）:
 | P6 | パッケージとイメージ。マニフェスト、製品版の導入一覧、試験用イメージの一覧と PID 1 の機能 | 新しいマニフェスト `org.nagi.terminal.manifest`（置き場所は P6 の担当が決める。今は `user/nagi-init/manifests/`・`apps/nagi-settings/manifests/`・`user/nagi-isolated-app/manifests/` に分かれている）、`user/nagi-init/src/linux_task24_endpoint_launch.rs` の `RELEASE_SYSTEM_PACKAGES`、`tools/linux-boot/build_main_image.py` の `APPS`・`PID1_FEATURES` | P4、P5 | **別の担当**（署名・イメージ。12/26 より後） | **あり**（署名済みパッケージの一覧） | 100 |
 | P7 | Q 試験（§7）を起動試験に足す。Q-試験用のイメージを作る構成（P4b の構成の印を足したもの）も、ここで分けて作る | 起動試験のスクリプト（`tools/linux-boot/`、`build_main_image.py` の `PID1_CFGS` とは別の一覧）。ワークフローを変えるなら 12/26 より後 | P6、P4b | 起動試験の作業 | なし | 300 |
 
+P4b の入口（2026-12-25）。構成の印 `linux_dev_terminal_session_end` を付けた製品版の PID 1 にだけ入る。印はどのイメージの作り方にも書かれておらず、`user/nagi-init/tests/terminal_session_end_contract.rs` がそれを確かめる。P7 で試験用イメージの作り方を足すときは、この試験に、その1つのファイルだけを例外として書く。入口はカーネルの起動引数で選び、引数がなければ何もしない。知らない値と二重の指定は、デスクトップを開かずに止まる。
+
+| 起動引数 | すること | PID 1 の記録 |
+|---|---|---|
+| `nagi.dev_terminal_session_end=revoke-while-open` | Terminal を開いている間に F12 を押すと、サインイン中のセッションを取り消す。F12 は Terminal に届かない。取り消しに気づいて片付けるのは、製品と同じコード | `NAGI_DEV_TERMINAL_SESSION_REVOKED` |
+| `nagi.dev_terminal_session_end=fail-storage-end` | ログアウトのとき、Terminal の領域の持ち主だけを、「終わり」に失敗した後と同じ状態（F-29 の `Ended`。結び付きは手放す）にする | `NAGI_DEV_TERMINAL_STORAGE_END_FAILED` |
+
+取り消しの後、PID 1 は今の作りではロック解除の画面に戻らず、ログインの処理を終える。L-14 の「次のサインイン」は、起動し直した後に確かめる。
+
 進め方:
 
 - P1 と P2 は、ほかの PR を待たずに進められる。`user/nagi-terminal` の中だけで閉じる。

@@ -1130,6 +1130,14 @@ impl AppStorageOwners {
     ) -> Result<(), ProfileVolumeNotesOwnerError> {
         self.verified_boot_volume()
             .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?;
+        #[cfg(linux_dev_terminal_session_end)]
+        {
+            use crate::terminal_session_end_entry::{end_only_terminal, selected, Entry};
+            if matches!(selected(), Ok(Some(Entry::FailStorageEnd))) {
+                end_only_terminal(&mut self.inner);
+                eprintln!("NAGI_DEV_TERMINAL_STORAGE_END_FAILED");
+            }
+        }
         self.inner.end_for_next_session()
     }
 
