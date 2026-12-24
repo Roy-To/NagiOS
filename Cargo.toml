@@ -7,6 +7,7 @@ members = [
     "crates/nagi-model",
     "crates/nagi-account-credential",
     "crates/nagi-settings-owner-channel",
+    "crates/nagi-home-owner-channel",
     "crates/nagi-i18n",
     "crates/nagi-action-ipc",
     "crates/nagi-search-ipc",
