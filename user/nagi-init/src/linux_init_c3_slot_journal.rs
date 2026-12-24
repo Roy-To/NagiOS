@@ -3308,6 +3308,8 @@ fn scan_journal_records(
                         .as_ref()
                         .filter(|before| same_slot_binding(&before.row, &record.row))
                         .and_then(|before| before.row.scope_snapshot.clone())
+                        // The launch may have been retired just before.
+                        .or_else(|| scan.retired_scope.take())
                 } else {
                     None
                 };
@@ -6390,6 +6392,26 @@ mod tests {
             end_boot(&journal, 2);
             assert_start_settles_the_claim_from_boot_1(&journal, &format!("launched {launched}"));
         }
+    }
+
+    #[test]
+    fn a_start_quarantined_after_it_was_retired_keeps_the_claim() {
+        let directory = TestDirectory::new();
+        let journal = journal_with_claim_from_boot_1(&directory);
+        let second = start(&journal).unwrap();
+        retire(&journal, &second).unwrap();
+        // The checks after the retirement failed, so PID 1 quarantines it.
+        journal
+            .transition_next(
+                second.scope.catalog_generation,
+                second.scope.c3_launch_generation,
+                second.scope.binding_digest,
+                C3SlotState::Quarantined,
+                || Ok(()),
+            )
+            .unwrap();
+        end_boot(&journal, 2);
+        assert_start_settles_the_claim_from_boot_1(&journal, "retired, then quarantined");
     }
 
     #[test]
