@@ -139,7 +139,14 @@ fn product_draws_on_the_assigned_surface_and_ends_on_exit() {
     assert_eq!((first.width, first.height), (640, 480));
     assert_eq!(first.pixels.len(), 640 * 480 * 4);
     for code in EXIT.into_iter().chain([ENTER]) {
-        for pressed in [true, false] {
+        // Enter ends Terminal, so its release could meet a closed stream;
+        // send only the press for it.
+        let presses: &[bool] = if code == ENTER {
+            &[true]
+        } else {
+            &[true, false]
+        };
+        for &pressed in presses {
             assert!(server
                 .dispatch_input(
                     InputSecurityMode::Ordinary,
@@ -295,7 +302,14 @@ fn product_entry_writes_typed_files_into_the_area() {
         .chain([ENTER])
         .collect();
     for (n, &code) in typed.iter().enumerate() {
-        for pressed in [true, false] {
+        // The last Enter ends Terminal, so its release could meet a closed
+        // stream; send only the press for it.
+        let presses: &[bool] = if n + 1 < typed.len() {
+            &[true, false]
+        } else {
+            &[true]
+        };
+        for &pressed in presses {
             assert!(server
                 .dispatch_input(
                     InputSecurityMode::Ordinary,

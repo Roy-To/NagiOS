@@ -260,7 +260,14 @@ fn the_product_runs_with_its_own_filter() {
     // e, x, i, t, Enter
     let typed = [18, 45, 23, 20, 28];
     for (n, code) in typed.into_iter().enumerate() {
-        for pressed in [true, false] {
+        // The last Enter ends Terminal, so its release could meet a closed
+        // stream; send only the press for it.
+        let presses: &[bool] = if n + 1 < typed.len() {
+            &[true, false]
+        } else {
+            &[true]
+        };
+        for &pressed in presses {
             assert!(server
                 .dispatch_input(
                     InputSecurityMode::Ordinary,
