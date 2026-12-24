@@ -4,18 +4,22 @@
 //! the user chose. It starts nothing and holds no authority: whoever runs it
 //! gives it the app list and decides what the action may do.
 
+use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nagi_desktop_surface_contract::{
     SurfaceClient, SurfaceClientError, SurfaceInputEvent, SurfaceInputKind,
 };
+use nagi_home_owner_channel::{HomeApp as OwnerApp, HomeEnd, HomeOperation, HomeResult};
 use nagi_model::AppId;
 
 use crate::home::HomeData;
-use crate::registry::{AppDescriptor, AppSearchProvider};
+use crate::registry::{
+    AppAvailability, AppDescriptor, AppSearchProvider, IconMetadata, RegistrySnapshot,
+};
 use crate::surface::{draw, draw_home, SearchImage};
 use crate::{
     AppRegistry, CapabilityContext, HomeController, HomeDataSource, HomeError, HomeKeyAction,
@@ -45,6 +49,8 @@ pub enum SessionEnd {
     SurfaceClosed,
     /// The user chose this. The caller applies its own checks before acting.
     Action(TypedAction),
+    /// PID 1 accepted the selected app and will start it after Home exits.
+    Opened,
 }
 
 /// The app list while nothing hands one to the Home process. Home then says
@@ -55,6 +61,180 @@ pub struct NoAppList;
 impl AppRegistry for NoAppList {
     fn list(&self) -> Result<Vec<AppDescriptor>, RegistryError> {
         Err(RegistryError::BackendUnavailable)
+    }
+}
+
+trait AppOpener: Send + Sync {
+    fn open(&self, app_id: AppId) -> Result<OpenOutcome, ()>;
+}
+
+enum OpenOutcome {
+    Accepted,
+    Refused,
+}
+
+#[derive(Clone)]
+struct RegisteredApps {
+    descriptors: Vec<AppDescriptor>,
+    identifiers: BTreeMap<u64, String>,
+}
+
+struct OwnerConnection {
+    end: HomeEnd,
+    stream: UnixStream,
+    apps: Option<RegisteredApps>,
+}
+
+/// The version 1 owner channel. Reads replace the app list and an accepted
+/// open ends the channel; no path, user or Session is inferred by Home.
+struct OwnerChannel {
+    connection: Mutex<Option<OwnerConnection>>,
+}
+
+impl OwnerChannel {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            connection: Mutex::new(Some(OwnerConnection {
+                end: HomeEnd::new(),
+                stream,
+                apps: None,
+            })),
+        }
+    }
+
+    fn list(&self) -> Result<Vec<AppDescriptor>, RegistryError> {
+        let mut state = self
+            .connection
+            .lock()
+            .map_err(|_| RegistryError::BackendUnavailable)?;
+        if let Some(apps) = state
+            .as_ref()
+            .and_then(|connection| connection.apps.as_ref())
+        {
+            return Ok(apps.descriptors.clone());
+        }
+        let response = {
+            let connection = state.as_mut().ok_or(RegistryError::BackendUnavailable)?;
+            connection
+                .end
+                .call(&mut connection.stream, &HomeOperation::ListApps)
+        };
+        let apps = match response {
+            Ok(HomeResult::Apps { apps }) => apps,
+            Ok(HomeResult::AppsUnavailable) => return Err(RegistryError::BackendUnavailable),
+            Ok(_) => {
+                *state = None;
+                return Err(RegistryError::InvalidDescriptor(
+                    "the owner answered a list request with another result",
+                ));
+            }
+            Err(_) => {
+                *state = None;
+                return Err(RegistryError::BackendUnavailable);
+            }
+        };
+        let registered = match registered_apps(&apps) {
+            Ok(registered) => registered,
+            Err(error) => {
+                *state = None;
+                return Err(error);
+            }
+        };
+        let descriptors = registered.descriptors.clone();
+        let Some(connection) = state.as_mut() else {
+            return Err(RegistryError::BackendUnavailable);
+        };
+        connection.apps = Some(registered);
+        Ok(descriptors)
+    }
+}
+
+impl AppRegistry for OwnerChannel {
+    fn list(&self) -> Result<Vec<AppDescriptor>, RegistryError> {
+        Self::list(self)
+    }
+}
+
+impl AppOpener for OwnerChannel {
+    fn open(&self, app_id: AppId) -> Result<OpenOutcome, ()> {
+        let mut state = self.connection.lock().map_err(|_| ())?;
+        let identifier = state
+            .as_ref()
+            .and_then(|connection| connection.apps.as_ref())
+            .and_then(|apps| apps.identifiers.get(&app_id.0))
+            .cloned()
+            .ok_or(())?;
+        let response = {
+            let connection = state.as_mut().ok_or(())?;
+            connection.end.call(
+                &mut connection.stream,
+                &HomeOperation::OpenApp { id: identifier },
+            )
+        };
+        match response {
+            Ok(HomeResult::OpenAccepted) => {
+                *state = None;
+                Ok(OpenOutcome::Accepted)
+            }
+            Ok(HomeResult::OpenRefused) => Ok(OpenOutcome::Refused),
+            Ok(_) | Err(_) => {
+                *state = None;
+                Err(())
+            }
+        }
+    }
+}
+
+fn registered_apps(apps: &[OwnerApp]) -> Result<RegisteredApps, RegistryError> {
+    let descriptors = apps
+        .iter()
+        .enumerate()
+        .map(|(order, app)| owner_descriptor(app, order))
+        .collect();
+    let descriptors = RegistrySnapshot::new(descriptors)?.list()?;
+    let identifiers = apps
+        .iter()
+        .map(|app| (AppId::from_identifier(app.id.as_bytes()).0, app.id.clone()))
+        .collect();
+    Ok(RegisteredApps {
+        descriptors,
+        identifiers,
+    })
+}
+
+fn owner_descriptor(app: &OwnerApp, order: usize) -> AppDescriptor {
+    let app_id = AppId::from_identifier(app.id.as_bytes());
+    let (name_key, description_key, fallback) = match app.id.as_str() {
+        "org.nagi.files" => ("app.files", "app.files.description", None),
+        "org.nagi.notes" => ("app.notes", "app.notes.description", None),
+        "com.nagi.terminal" | "org.nagi.terminal" => {
+            ("app.terminal", "app.terminal.description", None)
+        }
+        _ => ("", "home.app_item", Some(app.name.as_str())),
+    };
+    let hash = app_id.0;
+    AppDescriptor {
+        app_id,
+        localization_name_key: name_key.to_owned(),
+        localization_description_key: description_key.to_owned(),
+        manifest_name_fallback: fallback.map(str::to_owned),
+        manifest_description_fallback: None,
+        icon: IconMetadata {
+            asset_key: format!("owner/{}", app.id),
+            fallback_glyph: app.name.chars().next().unwrap_or('?'),
+            accent_rgb: [
+                48 + ((hash >> 16) as u8 % 144),
+                48 + ((hash >> 8) as u8 % 144),
+                48 + (hash as u8 % 144),
+            ],
+        },
+        launcher_order: u16::try_from(order).unwrap_or(u16::MAX),
+        availability: AppAvailability::NagiRuntime,
+        // The owner has already decided and filters the list. PID 1 enforces
+        // Home's manifest grants when it supplies the channel.
+        launch_capability: None,
+        preview_route: None,
+        launch_action: TypedAction::LaunchApp { app_id },
     }
 }
 
@@ -75,6 +255,31 @@ pub fn run_surface(
     registry: Arc<dyn AppRegistry>,
     capabilities: CapabilityContext,
 ) -> Result<SessionEnd, SurfaceClientError> {
+    run_surface_with(stream, locale, registry, None, capabilities)
+}
+
+/// Runs Home with the inherited owner channel. The app list comes from the
+/// owner, and a selected app is sent back instead of ending with an unhandled
+/// typed action.
+pub fn run_owner_surface(
+    stream: UnixStream,
+    owner_stream: UnixStream,
+    locale: Locale,
+    capabilities: CapabilityContext,
+) -> Result<SessionEnd, SurfaceClientError> {
+    let channel = Arc::new(OwnerChannel::new(owner_stream));
+    let registry: Arc<dyn AppRegistry> = channel.clone();
+    let opener: Arc<dyn AppOpener> = channel;
+    run_surface_with(stream, locale, registry, Some(opener), capabilities)
+}
+
+fn run_surface_with(
+    stream: UnixStream,
+    locale: Locale,
+    registry: Arc<dyn AppRegistry>,
+    opener: Option<Arc<dyn AppOpener>>,
+    capabilities: CapabilityContext,
+) -> Result<SessionEnd, SurfaceClientError> {
     let (client, ready) = SurfaceClient::from_inherited_stream(stream, APP_IDENTIFIER)?;
     let (mut frames, mut input, cancel) = client.into_split()?;
     let (sender, received) = mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
@@ -90,7 +295,7 @@ pub fn run_surface(
         .map_err(SurfaceClientError::StreamClone)?;
 
     let size = (ready.max_width, ready.max_height);
-    let mut session = Session::new(size, locale, registry, capabilities);
+    let mut session = Session::new(size, locale, registry, opener, capabilities);
     let end = drive(&mut session, &received, |image| {
         frames
             .present_frame(image.width, image.height, &image.rgba8)
@@ -149,6 +354,7 @@ struct Session {
     locale: Locale,
     controller: HomeController,
     capabilities: CapabilityContext,
+    opener: Option<Arc<dyn AppOpener>>,
     keys: Keys,
     home: HomeScreen,
     /// Search while it covers Home.
@@ -165,6 +371,7 @@ impl Session {
         size: (u16, u16),
         locale: Locale,
         registry: Arc<dyn AppRegistry>,
+        opener: Option<Arc<dyn AppOpener>>,
         capabilities: CapabilityContext,
     ) -> Self {
         let app_search = AppSearchProvider::new(Arc::clone(&registry), false);
@@ -180,6 +387,7 @@ impl Session {
             locale,
             controller,
             capabilities,
+            opener,
             keys: Keys::default(),
             home: HomeScreen::new(locale),
             search: None,
@@ -274,7 +482,7 @@ impl Session {
                 search.set_surface(self.size.0, self.size.1);
                 self.search = Some(search);
             }
-            HomeKeyAction::Launch(action) => return Some(SessionEnd::Action(action)),
+            HomeKeyAction::Launch(action) => return self.open(action),
             HomeKeyAction::Close => return Some(SessionEnd::Closed),
         }
         self.draw_due = true;
@@ -298,7 +506,7 @@ impl Session {
             SearchKeyAction::Ignored => return None,
             SearchKeyAction::Redraw => {}
             SearchKeyAction::Search => self.search_due = true,
-            SearchKeyAction::Open(action) => return Some(SessionEnd::Action(action)),
+            SearchKeyAction::Open(action) => return self.open(action),
             SearchKeyAction::Close => {
                 self.search = None;
                 self.search_due = false;
@@ -306,5 +514,32 @@ impl Session {
         }
         self.draw_due = true;
         None
+    }
+
+    fn open(&mut self, action: TypedAction) -> Option<SessionEnd> {
+        let TypedAction::LaunchApp { app_id } = action else {
+            return Some(SessionEnd::Action(action));
+        };
+        let Some(opener) = self.opener.as_ref() else {
+            return Some(SessionEnd::Action(action));
+        };
+        match opener.open(app_id) {
+            Ok(OpenOutcome::Accepted) => Some(SessionEnd::Opened),
+            Ok(OpenOutcome::Refused) => {
+                self.search = None;
+                self.search_due = false;
+                self.home.receive_open_refused(app_id);
+                self.draw_due = true;
+                None
+            }
+            Err(()) => {
+                self.search = None;
+                self.search_due = false;
+                self.home
+                    .receive(Err(HomeError::Registry(RegistryError::BackendUnavailable)));
+                self.draw_due = true;
+                None
+            }
+        }
     }
 }

@@ -11,7 +11,10 @@ use nagi_desktop_surface_contract::{
     InputSecurityMode, SurfaceClientConfig, SurfaceClientError, SurfaceInputKind,
     SurfaceOwnerBinding, SurfaceReady, SurfaceServer, DESKTOP_SURFACE_APP_ID,
 };
-use nagi_home_search::product::{run_surface, NoAppList, SessionEnd, APP_IDENTIFIER};
+use nagi_home_owner_channel::{HomeApp as OwnerApp, HomeOperation, HomeResult, OwnerEnd};
+use nagi_home_search::product::{
+    run_owner_surface, run_surface, NoAppList, SessionEnd, APP_IDENTIFIER,
+};
 use nagi_home_search::registry::{AppAvailability, AppDescriptor, IconMetadata, RegistrySnapshot};
 use nagi_home_search::{
     AppRegistry, CapabilityContext, CapabilityId, Locale, RegistryError, TypedAction,
@@ -71,6 +74,41 @@ impl Desktop {
                 app_stream,
                 locale,
                 Arc::new(registry),
+                capabilities,
+            ));
+        });
+        Self { server, app }
+    }
+
+    fn start_owner(
+        (max_width, max_height): (u16, u16),
+        locale: Locale,
+        owner_stream: UnixStream,
+        capabilities: CapabilityContext,
+    ) -> Self {
+        let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
+        desktop_stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let ready = SurfaceReady {
+            surface_id: 5,
+            surface_generation: 2,
+            max_width,
+            max_height,
+        };
+        let owner = SurfaceOwnerBinding::new("home-test-session", 40, 3, 5, 2).unwrap();
+        let config = SurfaceClientConfig {
+            app_id: nagi_sdk::AppId::from_identifier(APP_IDENTIFIER),
+            desktop_id: DESKTOP_SURFACE_APP_ID,
+            correlation_id: ready.correlation_id(),
+        };
+        let mut server = SurfaceServer::new(desktop_stream, owner, config, ready).unwrap();
+        server.initialize().unwrap();
+        server.focus(1).unwrap();
+        let (ended, app) = channel();
+        std::thread::spawn(move || {
+            let _ = ended.send(run_owner_surface(
+                app_stream,
+                owner_stream,
+                locale,
                 capabilities,
             ));
         });
@@ -140,6 +178,92 @@ fn launch(id: &str) -> SessionEnd {
     SessionEnd::Action(TypedAction::LaunchApp {
         app_id: AppId::from_identifier(id.as_bytes()),
     })
+}
+
+fn owner_app(id: &str, name: &str) -> OwnerApp {
+    OwnerApp {
+        id: id.to_owned(),
+        name: name.to_owned(),
+    }
+}
+
+fn picture_from_owner_listing(locale: Locale, result: HomeResult) -> Vec<u8> {
+    let (home_owner, mut pidd_one) = UnixStream::pair().unwrap();
+    let owner = std::thread::spawn(move || {
+        let mut end = OwnerEnd::new();
+        assert_eq!(end.receive(&mut pidd_one).unwrap(), HomeOperation::ListApps);
+        end.reply(&mut pidd_one, &result).unwrap();
+    });
+    let mut desktop =
+        Desktop::start_owner((640, 480), locale, home_owner, CapabilityContext::default());
+    let picture = desktop.frame();
+    let Desktop { server, app } = desktop;
+    drop(server);
+    assert_eq!(
+        app.recv_timeout(TIMEOUT).unwrap().unwrap(),
+        SessionEnd::SurfaceClosed
+    );
+    owner.join().unwrap();
+    picture
+}
+
+/// T-3: the owner's unavailable answer and an installed empty list draw
+/// different Home states.
+#[test]
+fn an_owner_listing_that_is_unavailable_is_not_an_empty_list() {
+    for locale in [Locale::EnUs, Locale::JaJp] {
+        let unavailable = picture_from_owner_listing(locale, HomeResult::AppsUnavailable);
+        let empty = picture_from_owner_listing(locale, HomeResult::Apps { apps: Vec::new() });
+        assert_ne!(unavailable, empty, "{}", locale.as_str());
+    }
+}
+
+#[test]
+fn a_refused_open_keeps_home_open_and_an_accepted_open_ends_it() {
+    let (home_owner, mut pidd_one) = UnixStream::pair().unwrap();
+    let owner = std::thread::spawn(move || {
+        let mut end = OwnerEnd::new();
+        assert_eq!(end.receive(&mut pidd_one).unwrap(), HomeOperation::ListApps);
+        end.reply(
+            &mut pidd_one,
+            &HomeResult::Apps {
+                apps: vec![
+                    owner_app("org.nagi.notes", "Notes"),
+                    owner_app("org.nagi.files", "Files"),
+                ],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            end.receive(&mut pidd_one).unwrap(),
+            HomeOperation::OpenApp {
+                id: "org.nagi.notes".to_owned(),
+            }
+        );
+        end.reply(&mut pidd_one, &HomeResult::OpenRefused).unwrap();
+        assert_eq!(
+            end.receive(&mut pidd_one).unwrap(),
+            HomeOperation::OpenApp {
+                id: "org.nagi.files".to_owned(),
+            }
+        );
+        end.reply(&mut pidd_one, &HomeResult::OpenAccepted).unwrap();
+    });
+    let mut desktop = Desktop::start_owner(
+        (640, 480),
+        Locale::EnUs,
+        home_owner,
+        CapabilityContext::default(),
+    );
+    desktop.frame();
+    let chosen = desktop.press(DOWN);
+    let refused = desktop.press(ENTER);
+    assert_ne!(chosen, refused);
+
+    desktop.press(DOWN);
+    desktop.send(ENTER, true);
+    assert_eq!(desktop.end(), SessionEnd::Opened);
+    owner.join().unwrap();
 }
 
 /// Fails until it is switched on.

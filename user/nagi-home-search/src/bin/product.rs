@@ -1,19 +1,18 @@
 //! Home's product executable. The launcher starts it with `--locale en-US` or
-//! `--locale ja-JP` and the Desktop surface stream on descriptor 3.
-//!
-//! Nothing hands the installed apps to this process yet, so Home says that the
-//! list could not be read. No image or package contains this program.
+//! `--locale ja-JP` and the Desktop surface stream on descriptor 3. When PID 1
+//! also supplies the Home owner channel on descriptor 4, that channel supplies
+//! the app list and carries the chosen app back after Home exits.
 
 #[cfg(target_os = "linux")]
 fn main() {
-    use nagi_home_search::product::{run_surface, NoAppList, SessionEnd};
+    use nagi_home_search::product::{run_owner_surface, run_surface, NoAppList, SessionEnd};
     use std::process::exit;
     use std::sync::Arc;
 
-    let stream = match take_surface_stream_at_entry() {
-        Ok(stream) => stream,
+    let (stream, owner) = match take_inherited_streams_at_entry() {
+        Ok(streams) => streams,
         Err(error) => {
-            eprintln!("nagi-home: inherited surface fd 3: {error}");
+            eprintln!("nagi-home: inherited streams: {error}");
             exit(1);
         }
     };
@@ -21,9 +20,14 @@ fn main() {
         eprintln!("nagi-home: expected --locale en-US or ja-JP");
         exit(1);
     };
-    // No permission was granted to Home, so it claims none.
-    match run_surface(stream, locale, Arc::new(NoAppList), Default::default()) {
+    // No permission is granted to Home in the product yet, so it claims none.
+    let result = match owner {
+        Some(owner) => run_owner_surface(stream, owner, locale, Default::default()),
+        None => run_surface(stream, locale, Arc::new(NoAppList), Default::default()),
+    };
+    match result {
         Ok(SessionEnd::Closed | SessionEnd::SurfaceClosed) => {}
+        Ok(SessionEnd::Opened) => {}
         Ok(SessionEnd::Action(_)) => {
             eprintln!("nagi-home: nothing can carry out the chosen action");
             exit(1);
@@ -37,11 +41,14 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-fn take_surface_stream_at_entry() -> std::io::Result<std::os::unix::net::UnixStream> {
+fn take_inherited_streams_at_entry() -> std::io::Result<(
+    std::os::unix::net::UnixStream,
+    Option<std::os::unix::net::UnixStream>,
+)> {
     // SAFETY: this is the first thing `main` does, before any thread starts or
-    // any other code touches descriptor 3, and the launcher hands descriptor 3
-    // to this process alone.
-    unsafe { nagi_home_search::inherited::take_surface_stream() }
+    // any other code touches descriptor 3 or optional descriptor 4, and the
+    // launcher hands exclusive ownership to this process.
+    unsafe { nagi_home_search::inherited::take_inherited_streams() }
 }
 
 #[cfg(any(target_os = "linux", test))]
