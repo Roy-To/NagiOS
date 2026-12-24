@@ -116,7 +116,7 @@ pub(super) fn run(
             .map_err(|_| BackendError::Unavailable)?;
         check_desktop_liveness(boot, &mut login_live, "after_input")?;
         let event = match input {
-            DesktopInput::Idle => continue,
+            DesktopInput::Idle | DesktopInput::Other => continue,
             DesktopInput::SyncLost => {
                 // The shell uses only press edges and has no held-key state.
                 // Repaint its current focus; the console discards to SYN_REPORT.
@@ -664,6 +664,8 @@ fn launch(
     let mut displayed_frame = None;
     let mut worker_return = None;
     let mut key_input = worker::AppKeyInput::default();
+    let mut close_requested = false;
+    let mut keyboard_sync_losses = 0u64;
     let mut surface_live = || {
         application_surface_is_live(
             frames.is_terminal(),
@@ -711,6 +713,8 @@ fn launch(
             break;
         }
         match key_input.flush(&input_tx) {
+            // The keys typed before the closing one have been handed over.
+            Ok(true) if close_requested => break,
             Ok(true) => {}
             Ok(false) => {
                 // Backpressure the evdev reader without tearing down the app.
@@ -719,18 +723,28 @@ fn launch(
             }
             Err(_) => break,
         }
-        match console.next_desktop_input(Duration::from_millis(10)) {
-            Ok(DesktopInput::Key(event)) => {
-                if escape_closes_application(app, event.code, event.value) {
-                    break;
-                }
-                key_input.queue(worker::AppKey {
-                    code: event.code,
-                    pressed: event.value == 1,
-                });
-            }
-            Ok(DesktopInput::SyncLost) => {
-                key_input.reset_after_sync_loss();
+        // A frame can take longer to paint than several keys take to type.
+        // Read everything that queued up meanwhile, or the kernel's bounded
+        // buffer overflows and drops it.
+        let batch = key_input.read_batch(
+            Duration::from_millis(10),
+            |key| escape_closes_application(app, key.code, i32::from(key.pressed)),
+            |wait| {
+                Ok(match console.next_desktop_input(wait)? {
+                    DesktopInput::Idle => worker::KeyRecord::Quiet,
+                    DesktopInput::Other => worker::KeyRecord::Other,
+                    DesktopInput::Key(event) => worker::KeyRecord::Key(worker::AppKey {
+                        code: event.code,
+                        pressed: event.value == 1,
+                    }),
+                    DesktopInput::SyncLost => worker::KeyRecord::SyncLost,
+                })
+            },
+        );
+        match batch {
+            Ok(worker::KeyBatchEnd::Close) => close_requested = true,
+            Ok(worker::KeyBatchEnd::SyncLost) => {
+                keyboard_sync_losses = keyboard_sync_losses.saturating_add(1);
                 if let Some(frame) = &displayed_frame {
                     if !login_live()
                         || reaper.c1_session_is_live().is_err()
@@ -753,7 +767,7 @@ fn launch(
                     }
                 }
             }
-            Ok(DesktopInput::Idle) => {}
+            Ok(worker::KeyBatchEnd::Quiet | worker::KeyBatchEnd::Limit) => {}
             Err(_) => break,
         }
     }
@@ -779,6 +793,10 @@ fn launch(
     }
     let cancelled = reaper.cancel_pending_io().is_ok();
     let mut display_cleared = clear_surface_view(console).is_ok();
+    // Only the count: never which keys were typed or lost.
+    super::log_pid1_stderr(format_args!(
+        "nagi-init: release app keyboard sync losses={keyboard_sync_losses}"
+    ));
     let (server, outcome) = match worker_return.map(Ok).unwrap_or_else(|| {
         worker::wait_for_return_while_retrying(
             &returned_rx,
