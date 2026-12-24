@@ -1,3 +1,30 @@
+## PID 1 stores Settings for the release Settings app — 2026-12-24
+
+Status: **PARTIAL; draft held until boundary review resumes, because PID 1 now
+hands Settings a storage channel.** PR 5 of
+`docs/architecture/settings-persistence-0.2-design.md`.
+
+The release Desktop now gives the Settings child FD 4, as it does for Calendar,
+and serves it with `linux_release_settings_owner.rs`:
+
+- **Read** returns the owner's stored Settings snapshot.
+- **Replace** is refused unless the snapshot is complete, has a language and
+  theme this version knows, and directly follows the expected revision. Storage
+  then compares that revision with the current one.
+- **Mirror** copies the language in the *stored* snapshot, not one the app names,
+  for the next login screen. The Desktop loop does it through the existing
+  Session-checked `mirror_settings_locale`, now also built with
+  `linux-settings-surface`.
+
+Closing Settings during a save waits for the write to finish. After the Session
+or the child is lost, the app gets no "applied" reply. The storage format,
+manifest and signing are unchanged.
+
+Not included: the Desktop does not yet apply the saved theme and language, later
+apps still get the language from sign-in, and a failed language copy is not
+retried by PID 1 (PR 6). Boot tests B-1 to B-7, product Linux and QEMU were not
+run.
+
 ## The previous C1 operation survives a cancelled start — 2026-12-24
 
 Status: **PARTIAL; draft held until boundary review resumes, because this

@@ -1,0 +1,498 @@
+use super::*;
+use crate::settings_store::codec::encode_replacement;
+use nagi_model::ObjectId;
+use nagi_persistence_contract::{Snapshot, SnapshotStorage};
+use nagi_ui::ThemeMode;
+use std::thread;
+
+const KEY: ObjectId = ObjectId(7);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    None,
+    /// The scope refuses before it lends storage.
+    ScopeBefore,
+    /// The scope fails after storage was used.
+    ScopeAfter,
+    Read,
+    NotApplied,
+    Unknown,
+}
+
+struct Disk {
+    current: Option<Snapshot>,
+    writes: usize,
+    fault: Fault,
+    during_write: Option<Box<dyn FnOnce() + Send>>,
+}
+
+#[derive(Clone)]
+struct Scope(Arc<Mutex<Disk>>);
+
+impl Scope {
+    fn new(current: Option<Snapshot>) -> Self {
+        Self(Arc::new(Mutex::new(Disk {
+            current,
+            writes: 0,
+            fault: Fault::None,
+            during_write: None,
+        })))
+    }
+
+    fn fail(self, fault: Fault) -> Self {
+        self.0.lock().unwrap().fault = fault;
+        self
+    }
+
+    fn during_write(self, effect: impl FnOnce() + Send + 'static) -> Self {
+        self.0.lock().unwrap().during_write = Some(Box::new(effect));
+        self
+    }
+
+    fn current(&self) -> Option<Snapshot> {
+        self.0.lock().unwrap().current.clone()
+    }
+
+    fn writes(&self) -> usize {
+        self.0.lock().unwrap().writes
+    }
+}
+
+impl SettingsSnapshotScope for Scope {
+    type StorageError = ();
+    type ScopeError = ();
+
+    fn with_settings_storage<R, F>(&mut self, operation: F) -> Result<R, ()>
+    where
+        F: FnOnce(ObjectId, &mut dyn SnapshotStorage<Error = ()>) -> R,
+    {
+        let mut disk = self.0.lock().unwrap();
+        if disk.fault == Fault::ScopeBefore {
+            return Err(());
+        }
+        let result = operation(KEY, &mut *disk);
+        if disk.fault == Fault::ScopeAfter {
+            return Err(());
+        }
+        Ok(result)
+    }
+}
+
+impl SnapshotStorage for Disk {
+    type Error = ();
+
+    fn read(&self, key: ObjectId) -> Result<Option<Snapshot>, ()> {
+        assert_eq!(key, KEY);
+        match self.fault {
+            Fault::Read => Err(()),
+            _ => Ok(self.current.clone()),
+        }
+    }
+
+    fn compare_and_replace(
+        &mut self,
+        key: ObjectId,
+        expected: Option<Revision>,
+        bytes: &[u8],
+    ) -> ConditionalWriteOutcome<()> {
+        assert_eq!(key, KEY);
+        self.writes += 1;
+        if let Some(effect) = self.during_write.take() {
+            effect();
+        }
+        let current_revision = self.current.as_ref().map(|snapshot| snapshot.revision);
+        match self.fault {
+            Fault::NotApplied => return ConditionalWriteOutcome::NotApplied { error: () },
+            Fault::Unknown => return ConditionalWriteOutcome::OutcomeUnknown { error: () },
+            _ if expected != current_revision => {
+                return ConditionalWriteOutcome::Conflict { current_revision }
+            }
+            _ => {}
+        }
+        let revision = Revision::new(expected.map_or(0, Revision::get) + 1).unwrap();
+        self.current = Some(Snapshot::new(revision, bytes.to_vec()));
+        ConditionalWriteOutcome::Applied { revision }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Session(Arc<AtomicBool>);
+
+impl Session {
+    fn end(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl LiveSession for Session {
+    fn with_live<R>(&self, effect: impl FnOnce() -> R) -> io::Result<R> {
+        if self.0.load(Ordering::Acquire) {
+            return Err(unavailable());
+        }
+        Ok(effect())
+    }
+}
+
+type Worker = super::super::worker::files::OwnerWorker<SettingsOwner<Scope, Session>>;
+
+struct Served {
+    worker: Worker,
+    app: UnixStream,
+    mirrors: Receiver<LocaleMirrorRequest>,
+    session: Session,
+    /// Writing here makes the child's descriptor readable, as an exit does.
+    child: UnixStream,
+}
+
+fn serve_scope(scope: &Scope) -> Served {
+    let (app, channel) = UnixStream::pair().unwrap();
+    app.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let (child, child_fd) = UnixStream::pair().unwrap();
+    let session = Session::default();
+    let (mirrors, requests) = sync_channel(1);
+    let Ok(worker) = Worker::start(
+        SettingsOwner {
+            scope: Mutex::new(scope.clone()),
+            session: session.clone(),
+            mirrors,
+        },
+        channel,
+        move |owner, socket, stopped| {
+            let _ = serve(owner, socket, child_fd.as_raw_fd(), stopped);
+        },
+    ) else {
+        panic!("start the Settings worker");
+    };
+    Served {
+        worker,
+        app,
+        mirrors: requests,
+        session,
+        child,
+    }
+}
+
+impl Served {
+    fn send(&mut self, request: &SettingsOwnerRequest) {
+        wire::write_request(&mut self.app, request).unwrap();
+    }
+
+    fn reply(&mut self) -> io::Result<SettingsOwnerReply> {
+        wire::read_reply(&mut self.app)
+    }
+
+    fn ask(&mut self, request: &SettingsOwnerRequest) -> SettingsOwnerReply {
+        self.send(request);
+        self.reply().unwrap()
+    }
+
+    fn close(&mut self) {
+        let joined =
+            self.worker
+                .reap_and_wait(|| Ok::<_, ()>(()), Duration::from_secs(2), || {}, || {});
+        assert_eq!(joined, Ok(true));
+    }
+}
+
+fn first(locale: Locale, theme: ThemeMode) -> Vec<u8> {
+    encode_replacement(None, locale, theme).unwrap().1
+}
+
+fn snapshot(revision: u64, bytes: Vec<u8>) -> Snapshot {
+    Snapshot::new(Revision::new(revision).unwrap(), bytes)
+}
+
+fn replace(expected_revision: Option<u64>, bytes: &[u8]) -> SettingsOwnerRequest {
+    SettingsOwnerRequest::Replace {
+        expected_revision,
+        bytes: bytes.to_vec(),
+    }
+}
+
+fn outcome(outcome: SettingsOwnerWriteOutcome) -> SettingsOwnerReply {
+    SettingsOwnerReply::WriteOutcome { outcome }
+}
+
+#[test]
+fn a_child_saves_and_reads_back_its_settings() {
+    let scope = Scope::new(None);
+    let mut served = serve_scope(&scope);
+    assert_eq!(
+        served.ask(&SettingsOwnerRequest::Read),
+        SettingsOwnerReply::Snapshot { snapshot: None }
+    );
+    let japanese = first(Locale::JaJp, ThemeMode::Dark);
+    assert_eq!(
+        served.ask(&replace(None, &japanese)),
+        outcome(SettingsOwnerWriteOutcome::Applied { revision: 1 })
+    );
+    let (_, english) = encode_replacement(Some(&japanese), Locale::EnUs, ThemeMode::Light).unwrap();
+    assert_eq!(
+        served.ask(&replace(Some(1), &english)),
+        outcome(SettingsOwnerWriteOutcome::Applied { revision: 2 })
+    );
+    served.close();
+
+    let mut reopened = serve_scope(&scope);
+    assert_eq!(
+        reopened.ask(&SettingsOwnerRequest::Read),
+        SettingsOwnerReply::Snapshot {
+            snapshot: Some(WireSnapshot {
+                revision: 2,
+                bytes: english,
+            })
+        }
+    );
+}
+
+#[test]
+fn invalid_replacements_never_reach_storage() {
+    let first = first(Locale::JaJp, ThemeMode::Dark);
+    let second = encode_replacement(Some(&first), Locale::EnUs, ThemeMode::Dark)
+        .unwrap()
+        .1;
+    let mut magic = second.clone();
+    magic[0] ^= 1;
+    let mut version = second.clone();
+    version[15] += 1;
+    let mut payload = second.clone();
+    *payload.last_mut().unwrap() ^= 1;
+    let cases = [
+        ("header", Some(1), magic),
+        ("container version", Some(1), version),
+        ("checksum", Some(1), payload),
+        ("short", Some(1), second[..second.len() - 1].to_vec()),
+        ("empty", Some(1), Vec::new()),
+        ("same revision", Some(1), first.clone()),
+        ("skipped revision", None, second.clone()),
+        ("last revision", Some(u64::MAX), second),
+    ];
+    let scope = Scope::new(Some(snapshot(1, first)));
+    let mut served = serve_scope(&scope);
+    let before = scope.current();
+    for (name, expected, bytes) in cases {
+        assert_eq!(
+            served.ask(&replace(expected, &bytes)),
+            outcome(SettingsOwnerWriteOutcome::Rejected),
+            "{name}"
+        );
+    }
+    assert_eq!(scope.writes(), 0);
+    assert_eq!(scope.current(), before);
+}
+
+#[test]
+fn unsupported_values_are_rejected() {
+    // Valid containers whose locale or theme this version cannot read.
+    for (from, to) in [("ja-JP", "xx-XX"), ("dark", "blue")] {
+        let bytes = first(Locale::JaJp, ThemeMode::Dark);
+        let payload = String::from_utf8(bytes[32..].to_vec()).unwrap();
+        let mut changed = bytes[..32].to_vec();
+        changed.extend_from_slice(payload.replace(from, to).as_bytes());
+        let checksum = crc32c(&changed[32..]);
+        changed[28..32].copy_from_slice(&checksum.to_le_bytes());
+        assert!(codec::decode(&changed).is_ok());
+        let mut scope = Scope::new(None);
+        assert_eq!(
+            replace_snapshot(&mut scope, None, &changed),
+            SettingsOwnerWriteOutcome::Rejected,
+            "{to}"
+        );
+        assert_eq!(scope.writes(), 0);
+    }
+}
+
+fn crc32c(payload: &[u8]) -> u32 {
+    !payload.iter().fold(!0, |crc, &byte| {
+        (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+            (crc >> 1) ^ (0x82f6_3b78 & 0_u32.wrapping_sub(crc & 1))
+        })
+    })
+}
+
+#[test]
+fn write_results_keep_their_meaning() {
+    let old = first(Locale::EnUs, ThemeMode::Light);
+    let next = encode_replacement(Some(&old), Locale::JaJp, ThemeMode::Dark)
+        .unwrap()
+        .1;
+    for (fault, expected, writes) in [
+        (Fault::NotApplied, SettingsOwnerWriteOutcome::NotApplied, 1),
+        (Fault::Unknown, SettingsOwnerWriteOutcome::OutcomeUnknown, 1),
+        (Fault::ScopeBefore, SettingsOwnerWriteOutcome::NotApplied, 0),
+        // Storage ran, so the result cannot be called "not applied".
+        (
+            Fault::ScopeAfter,
+            SettingsOwnerWriteOutcome::OutcomeUnknown,
+            1,
+        ),
+    ] {
+        let mut scope = Scope::new(Some(snapshot(1, old.clone()))).fail(fault);
+        assert_eq!(replace_snapshot(&mut scope, Some(1), &next), expected);
+        assert_eq!(scope.writes(), writes);
+    }
+
+    // Another writer got there first.
+    let mut scope = Scope::new(Some(snapshot(3, old.clone())));
+    assert_eq!(
+        replace_snapshot(&mut scope, Some(1), &next),
+        SettingsOwnerWriteOutcome::Conflict {
+            current_revision: Some(3)
+        }
+    );
+    let mut scope = Scope::new(None);
+    assert_eq!(
+        replace_snapshot(&mut scope, Some(1), &next),
+        SettingsOwnerWriteOutcome::Conflict {
+            current_revision: None
+        }
+    );
+    for fault in [Fault::Read, Fault::ScopeBefore, Fault::ScopeAfter] {
+        let mut scope = Scope::new(Some(snapshot(1, old.clone()))).fail(fault);
+        assert_eq!(
+            read_snapshot(&mut scope),
+            SettingsOwnerReply::ReadUnavailable
+        );
+    }
+}
+
+#[test]
+fn a_lost_session_or_child_never_gets_an_applied_reply() {
+    for lose_session in [true, false] {
+        let scope = Scope::new(None);
+        let mut served = serve_scope(&scope);
+        let session = served.session.clone();
+        let mut child = served.child.try_clone().unwrap();
+        let scope = scope.during_write(move || {
+            if lose_session {
+                session.end();
+            } else {
+                child.write_all(b"exit").unwrap();
+            }
+        });
+        let bytes = first(Locale::JaJp, ThemeMode::Dark);
+        served.send(&replace(None, &bytes));
+        assert!(served.reply().is_err(), "lose_session {lose_session}");
+        served.close();
+        // The write itself did happen; only its result is unknown to the app.
+        assert_eq!(scope.current(), Some(snapshot(1, bytes)));
+    }
+}
+
+#[test]
+fn closing_during_a_save_waits_for_its_result() {
+    let scope = Scope::new(None);
+    let mut served = serve_scope(&scope);
+    let (writing, started) = sync_channel(1);
+    let (release, released) = sync_channel::<()>(1);
+    let scope = scope.during_write(move || {
+        writing.send(()).unwrap();
+        released.recv().unwrap();
+    });
+    let bytes = first(Locale::JaJp, ThemeMode::Dark);
+    served.send(&replace(None, &bytes));
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    // Escape: PID 1 stops the worker, then waits for it.
+    served.worker.stop();
+    let finish = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        release.send(()).unwrap();
+    });
+    served.close();
+    assert_eq!(scope.current(), Some(snapshot(1, bytes)));
+    assert!(served.reply().is_err());
+    finish.join().unwrap();
+}
+
+#[test]
+fn the_stored_locale_is_mirrored() {
+    let scope = Scope::new(Some(snapshot(1, first(Locale::JaJp, ThemeMode::Dark))));
+    let mut served = serve_scope(&scope);
+    served.send(&SettingsOwnerRequest::MirrorStoredLocale);
+    let mut mirrored = None;
+    served
+        .mirrors
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .complete(|locale| {
+            mirrored = Some(locale);
+            Ok(())
+        });
+    assert_eq!(mirrored, Some(Locale::JaJp));
+    assert_eq!(
+        served.reply().unwrap(),
+        SettingsOwnerReply::Mirrored {
+            locale: "ja-JP".into()
+        }
+    );
+
+    served.send(&SettingsOwnerRequest::MirrorStoredLocale);
+    served
+        .mirrors
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .complete(|_| Err(io::ErrorKind::StorageFull.into()));
+    assert_eq!(served.reply().unwrap(), SettingsOwnerReply::MirrorFailed);
+    // The channel still works after a failed copy.
+    assert!(matches!(
+        served.ask(&SettingsOwnerRequest::Read),
+        SettingsOwnerReply::Snapshot { snapshot: Some(_) }
+    ));
+}
+
+#[test]
+fn nothing_is_mirrored_without_a_valid_stored_locale() {
+    let bytes = first(Locale::JaJp, ThemeMode::Dark);
+    for (name, current, fault) in [
+        ("missing", None, Fault::None),
+        ("damaged", Some(snapshot(1, vec![0; 40])), Fault::None),
+        (
+            "other revision",
+            Some(snapshot(2, bytes.clone())),
+            Fault::None,
+        ),
+        ("unreadable", Some(snapshot(1, bytes)), Fault::Read),
+    ] {
+        let scope = Scope::new(current).fail(fault);
+        let mut served = serve_scope(&scope);
+        assert_eq!(
+            served.ask(&SettingsOwnerRequest::MirrorStoredLocale),
+            SettingsOwnerReply::MirrorFailed,
+            "{name}"
+        );
+        assert!(served.mirrors.try_recv().is_err(), "{name}");
+    }
+}
+
+#[test]
+fn a_closing_desktop_does_not_leave_a_mirror_waiting() {
+    let scope = Scope::new(Some(snapshot(1, first(Locale::JaJp, ThemeMode::Dark))));
+    // The Desktop loop has ended, so nothing takes requests any more.
+    let mut served = serve_scope(&scope);
+    let (_, gone) = sync_channel(1);
+    drop(std::mem::replace(&mut served.mirrors, gone));
+    assert_eq!(
+        served.ask(&SettingsOwnerRequest::MirrorStoredLocale),
+        SettingsOwnerReply::MirrorFailed
+    );
+
+    let mut served = serve_scope(&scope);
+    served.send(&SettingsOwnerRequest::MirrorStoredLocale);
+    let _held = served
+        .mirrors
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap();
+    let start = Instant::now();
+    served.close();
+    assert!(start.elapsed() < MIRROR_BUDGET);
+}
+
+#[test]
+fn malformed_requests_close_the_channel() {
+    let scope = Scope::new(None);
+    let mut served = serve_scope(&scope);
+    served.app.write_all(&[0, 0, 0, 2, b'{', b'}']).unwrap();
+    assert!(served.reply().is_err());
+    assert_eq!(scope.writes(), 0);
+}
