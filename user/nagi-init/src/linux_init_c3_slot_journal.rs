@@ -2208,7 +2208,7 @@ impl C3SlotJournal {
             .last_revision
             .checked_add(1)
             .ok_or(C3SlotJournalError::Unknown)?;
-        if !tail::is_cut_short(&tail, &self.service_id, next_revision) {
+        if !tail::is_cut_short(&tail, &self.service_id, next_revision, &last_boot) {
             return Err(C3SlotJournalError::Unknown);
         }
 
@@ -5999,6 +5999,23 @@ mod tests {
     }
 
     #[test]
+    fn an_unfinished_last_record_of_the_same_boot_stays_unknown() {
+        let directory = TestDirectory::new();
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        reserved_live_launch(&journal, 1, || Ok(())).unwrap();
+        let whole = fs::read(&journal.path).unwrap();
+        for cut in [whole.len() - 1, whole.len() - 100] {
+            fs::write(&journal.path, &whole[..cut]).unwrap();
+            // The records name the boot that this test runs in.
+            assert_eq!(
+                journal.verify_initialized_with(super::linux_boot_id),
+                Err(C3SlotJournalError::Unknown)
+            );
+            assert_eq!(fs::read(&journal.path).unwrap(), whole[..cut]);
+        }
+    }
+
+    #[test]
     fn an_unfinished_record_after_one_without_a_boot_id_stays_unknown() {
         let directory = TestDirectory::new();
         let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
@@ -6035,6 +6052,19 @@ mod tests {
                     "byte {at}"
                 );
                 assert_eq!(fs::read(&journal.path).unwrap(), damaged, "byte {at}");
+            }
+            // A longer length and a wrong checksum together look like a cut.
+            for more in [1, 40] {
+                let mut damaged = whole.clone();
+                damaged[scope_len_at] = damaged[scope_len_at].wrapping_add(more);
+                damaged[end - 1] ^= 0x20;
+                fs::write(&journal.path, &damaged).unwrap();
+                assert_eq!(
+                    journal.verify_initialized_with(|| Ok(LATER_BOOT)),
+                    Err(C3SlotJournalError::Unknown),
+                    "length +{more} at {scope_len_at}"
+                );
+                assert_eq!(fs::read(&journal.path).unwrap(), damaged);
             }
             start = end;
         }

@@ -4,10 +4,16 @@
 //! Only missing length qualifies. Bytes that are all present but wrong, bytes
 //! that no append could have started, and anything longer than one record are
 //! damage, and the journal stays unreadable.
+//!
+//! The declared scope length says how long the record should be, and it can be
+//! damaged together with the checksum. So it is believed only where the rest of
+//! the record agrees with it: the kind, the scope's own fields, the place of
+//! the boot ID and the part of the checksum that is there.
 
 use super::{
     BOOT_JOURNAL_VERSION, CHECKSUM_LEN, HEADER_LEN, JOURNAL_MAGIC, JOURNAL_VERSION,
-    MAX_SCOPE_SNAPSHOT_LEN, MAX_SERVICE_ID_LEN, V5_EXTENSION_HEADER_LEN, V5_LAUNCH_EVIDENCE_LEN,
+    MAX_SCOPE_FIELD_LEN, MAX_SCOPE_SNAPSHOT_LEN, MAX_SERVICE_ID_LEN, V5_EXTENSION_HEADER_LEN,
+    V5_LAUNCH_EVIDENCE_LEN,
 };
 use sha2::{Digest, Sha256};
 
@@ -21,7 +27,13 @@ pub(super) const MAX_RECORD_LEN: usize = HEADER_LEN
     + CHECKSUM_LEN;
 
 /// True when `tail` is a proper prefix of the record with `revision`.
-pub(super) fn is_cut_short(tail: &[u8], service_id: &str, revision: u64) -> bool {
+/// `last_boot` is the boot that wrote the record before it.
+pub(super) fn is_cut_short(
+    tail: &[u8],
+    service_id: &str,
+    revision: u64,
+    last_boot: &[u8; BOOT_ID_LEN],
+) -> bool {
     let magic = tail.len().min(JOURNAL_MAGIC.len());
     if tail.is_empty() || tail[..magic] != JOURNAL_MAGIC[..magic] {
         return false;
@@ -65,20 +77,52 @@ pub(super) fn is_cut_short(tail: &[u8], service_id: &str, revision: u64) -> bool
     };
     let scope_len = u32::from_le_bytes([scope_len[0], scope_len[1], scope_len[2], scope_len[3]]);
     let scope_len = scope_len as usize;
-    let trailer = boot_id_len + CHECKSUM_LEN;
-    if scope_len > MAX_SCOPE_SNAPSHOT_LEN || tail.len() >= scope_at + scope_len + trailer {
+    let body_end = scope_at + scope_len + boot_id_len;
+    if scope_len > MAX_SCOPE_SNAPSHOT_LEN || tail.len() >= body_end + CHECKSUM_LEN {
         return false;
     }
-    // A damaged length can make a complete record look short. If the checksum
-    // fits once the length matches the bytes present, nothing is missing.
-    let Some(present) = tail.len().checked_sub(scope_at + trailer) else {
-        return true;
+
+    // Reservations and prior-boot clears never carry a scope. Launch evidence
+    // always comes with one, and without evidence only a quarantine may.
+    let scope_allowed = match (tail[9], tail[service_id_end]) {
+        (1 | 2, 0) => scope_len == 0 || (boot_id_len != 0 && tail[10] == 3),
+        (1 | 2, 1 | 2) => scope_len != 0,
+        (_, 0) => scope_len == 0,
+        _ => false,
     };
-    let (body, checksum) = tail.split_at(tail.len() - CHECKSUM_LEN);
-    let mut body = body.to_vec();
-    body[scope_len_at..scope_at].copy_from_slice(&(present as u32).to_le_bytes());
-    let actual: [u8; CHECKSUM_LEN] = Sha256::digest(&body).into();
-    actual != checksum
+    let after_header = &tail[scope_at..];
+    let scope = &after_header[..scope_len.min(after_header.len())];
+    let boot_id_at = after_header
+        .windows(BOOT_ID_LEN)
+        .position(|bytes| bytes == last_boot);
+    if !scope_allowed
+        || (scope_len != 0 && !scope_fields_fit(scope, scope_len))
+        || boot_id_at.is_some_and(|at| at != scope_len)
+    {
+        return false;
+    }
+    tail.len() <= body_end || Sha256::digest(&tail[..body_end]).starts_with(&tail[body_end..])
+}
+
+/// Whether the scope fields present in `scope` can add up to `scope_len` bytes.
+/// Every text field carries its own length, so a whole scope has one length.
+fn scope_fields_fit(scope: &[u8], scope_len: usize) -> bool {
+    // Fixed bytes after each text field, as `encode_scope_snapshot` writes them:
+    // principal, caller context, role, package, entry.
+    const FIXED_AFTER: [usize; 5] = [0, 8, 1 + 8, 8, 32 + 32 + 8 + 4 + 4];
+    let mut at = 0;
+    for (index, fixed) in FIXED_AFTER.iter().enumerate() {
+        let Some(length) = scope.get(at..at + 2) else {
+            let least: usize = FIXED_AFTER[index..].iter().map(|fixed| 3 + fixed).sum();
+            return at + least <= scope_len;
+        };
+        let length = usize::from(u16::from_le_bytes([length[0], length[1]]));
+        if length == 0 || length > MAX_SCOPE_FIELD_LEN {
+            return false;
+        }
+        at += 2 + length + fixed;
+    }
+    at == scope_len
 }
 
 /// Compare the part of `expected` that `tail` reaches.
@@ -95,74 +139,158 @@ mod tests {
 
     const SERVICE: &str = "nagi.test";
 
+    const BOOT: [u8; BOOT_ID_LEN] = [9; BOOT_ID_LEN];
+    const SCOPE_LEN_AT: usize = HEADER_LEN + SERVICE.len() + V5_LAUNCH_EVIDENCE_LEN;
+
+    fn cut_short(tail: &[u8]) -> bool {
+        is_cut_short(tail, SERVICE, 5, &BOOT)
+    }
+
+    fn scope() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (text, fixed) in [
+            ("service:fixture", 0),
+            ("caller_fixture", 8),
+            ("system_service", 9),
+            ("org.nagi.fixture", 8),
+            ("bin/fixture-service", 80),
+        ] {
+            bytes.extend((text.len() as u16).to_le_bytes());
+            bytes.extend(text.as_bytes());
+            bytes.resize(bytes.len() + fixed, 7);
+        }
+        bytes
+    }
+
     fn record(version: u8, kind: u8, revision: u64, scope: &[u8]) -> Vec<u8> {
+        let state = [0, 1, 1, 0, 0, 2, 2][usize::from(kind)];
+        record_in_state(version, kind, state, revision, scope)
+    }
+
+    fn record_in_state(version: u8, kind: u8, state: u8, revision: u64, scope: &[u8]) -> Vec<u8> {
         let mut bytes = JOURNAL_MAGIC.to_vec();
-        bytes.extend([version, kind, 1]);
+        bytes.extend([version, kind, state]);
         bytes.extend((SERVICE.len() as u16).to_le_bytes());
         bytes.extend(revision.to_le_bytes());
         bytes.resize(HEADER_LEN, 3);
         bytes.extend(SERVICE.as_bytes());
-        bytes.extend([0; V5_LAUNCH_EVIDENCE_LEN]);
+        bytes.push(u8::from(!scope.is_empty() && state != 3));
+        bytes.resize(SCOPE_LEN_AT, 0);
         bytes.extend((scope.len() as u32).to_le_bytes());
         bytes.extend(scope);
         if version == BOOT_JOURNAL_VERSION {
-            bytes.extend([9; BOOT_ID_LEN]);
+            bytes.extend(BOOT);
         }
         let checksum: [u8; CHECKSUM_LEN] = Sha256::digest(&bytes).into();
         bytes.extend(checksum);
         bytes
     }
 
+    /// One record of every shape PID 1 appends after the first record.
+    fn records() -> Vec<Vec<u8>> {
+        let mut records = vec![
+            record(JOURNAL_VERSION, 1, 5, &[]),
+            record(JOURNAL_VERSION, 2, 5, &scope()),
+            record_in_state(BOOT_JOURNAL_VERSION, 2, 3, 5, &[]),
+            record_in_state(BOOT_JOURNAL_VERSION, 2, 3, 5, &scope()),
+        ];
+        for kind in [1, 2, 3, 5, 6] {
+            records.push(record(BOOT_JOURNAL_VERSION, kind, 5, &[]));
+        }
+        for kind in [1, 2] {
+            records.push(record(BOOT_JOURNAL_VERSION, kind, 5, &scope()));
+        }
+        records
+    }
+
     #[test]
     fn every_proper_prefix_is_cut_short_and_the_whole_record_is_not() {
-        for version in [JOURNAL_VERSION, BOOT_JOURNAL_VERSION] {
-            for scope in [&[][..], &[7; 214]] {
-                let whole = record(version, 1, 5, scope);
-                assert!(!is_cut_short(&[], SERVICE, 5));
-                for length in 1..whole.len() {
-                    assert!(is_cut_short(&whole[..length], SERVICE, 5), "{length}");
-                }
-                assert!(!is_cut_short(&whole, SERVICE, 5));
+        for whole in records() {
+            assert!(!cut_short(&[]));
+            for length in 1..whole.len() {
+                assert!(cut_short(&whole[..length]), "{length} of {whole:?}");
             }
+            assert!(!cut_short(&whole));
         }
     }
 
     #[test]
     fn a_complete_record_with_any_damaged_byte_is_not_cut_short() {
-        for scope in [&[][..], &[7; 214]] {
-            let whole = record(BOOT_JOURNAL_VERSION, 1, 5, scope);
+        for whole in records() {
             for at in 0..whole.len() {
                 for bit in 0..8 {
                     let mut damaged = whole.clone();
                     damaged[at] ^= 1 << bit;
-                    assert!(!is_cut_short(&damaged, SERVICE, 5), "byte {at} bit {bit}");
+                    assert!(!cut_short(&damaged), "byte {at} bit {bit}");
                 }
             }
         }
     }
 
     #[test]
+    fn a_complete_record_with_a_damaged_length_and_checksum_is_not_cut_short() {
+        for whole in records() {
+            let checksum_at = whole.len() - CHECKSUM_LEN;
+            for length in (0..1024).chain([MAX_SCOPE_SNAPSHOT_LEN as u32]) {
+                for damage in [checksum_at..checksum_at + 1, checksum_at..whole.len()] {
+                    let mut damaged = whole.clone();
+                    damaged[SCOPE_LEN_AT..][..4].copy_from_slice(&length.to_le_bytes());
+                    damaged[damage].iter_mut().for_each(|byte| *byte ^= 0x80);
+                    assert!(!cut_short(&damaged), "length {length} of {whole:?}");
+                    // The first record of a boot follows one of another boot, so
+                    // its boot ID is not known. It is never a quarantine.
+                    if whole[10] != 3 {
+                        assert!(!is_cut_short(&damaged, SERVICE, 5, &[4; BOOT_ID_LEN]));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_length_that_also_agrees_with_a_damaged_scope_is_not_believed() {
+        let mut damaged = record(BOOT_JOURNAL_VERSION, 1, 5, &scope());
+        let scope_at = SCOPE_LEN_AT + 4;
+        let entry_len_at = scope_at + scope().len() - 80 - "bin/fixture-service".len() - 2;
+        damaged[SCOPE_LEN_AT] += 40;
+        damaged[entry_len_at] += 40;
+        *damaged.last_mut().unwrap() ^= 0x80;
+        assert!(!cut_short(&damaged));
+    }
+
+    #[test]
+    fn a_cut_checksum_must_match_as_far_as_it_goes() {
+        for whole in records() {
+            let mut damaged = whole[..whole.len() - 1].to_vec();
+            damaged[whole.len() - CHECKSUM_LEN] ^= 1;
+            assert!(!cut_short(&damaged));
+        }
+    }
+
+    #[test]
     fn a_damaged_length_does_not_swallow_the_records_after_it() {
-        let mut bytes = record(BOOT_JOURNAL_VERSION, 1, 5, &[7; 214]);
-        let scope_len_at = HEADER_LEN + SERVICE.len() + V5_LAUNCH_EVIDENCE_LEN;
-        bytes[scope_len_at + 1] = 0x20;
+        let mut bytes = record(BOOT_JOURNAL_VERSION, 1, 5, &scope());
+        bytes[SCOPE_LEN_AT + 1] = 0x20;
         for revision in 6..9 {
-            bytes.extend(record(BOOT_JOURNAL_VERSION, 1, revision, &[7; 214]));
-            assert!(!is_cut_short(&bytes, SERVICE, 5));
+            bytes.extend(record(BOOT_JOURNAL_VERSION, 1, revision, &scope()));
+            assert!(!cut_short(&bytes));
         }
     }
 
     #[test]
     fn bytes_no_append_could_have_started_are_not_cut_short() {
-        let whole = record(BOOT_JOURNAL_VERSION, 1, 5, &[7; 214]);
+        let whole = record(BOOT_JOURNAL_VERSION, 1, 5, &scope());
         let prefix = &whole[..150];
-        assert!(!is_cut_short(prefix, SERVICE, 6), "wrong revision");
-        assert!(!is_cut_short(prefix, "nagi.tesu", 5), "other service");
-        assert!(!is_cut_short(&[0; 62], SERVICE, 5), "zeros");
+        assert!(!is_cut_short(prefix, SERVICE, 6, &BOOT), "wrong revision");
+        assert!(
+            !is_cut_short(prefix, "nagi.tesu", 5, &BOOT),
+            "other service"
+        );
+        assert!(!cut_short(&[0; 62]), "zeros");
         let genesis = record(JOURNAL_VERSION, 4, 5, &[]);
-        assert!(!is_cut_short(&genesis[..62], SERVICE, 5), "genesis");
+        assert!(!cut_short(&genesis[..62]), "genesis");
         let mut two = whole.clone();
         two.extend(&whole[..62]);
-        assert!(!is_cut_short(&two, SERVICE, 5), "more than one record");
+        assert!(!cut_short(&two), "more than one record");
     }
 }

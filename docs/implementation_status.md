@@ -15,7 +15,12 @@ existing prior-boot clearing then runs as usual. It does this only when:
   the same boot, or one that names no boot, still stops.
 
 `user/nagi-init/src/c3_journal_tail.rs` decides the second point from the bytes
-alone. The record format and the receipt rules are unchanged.
+and the last valid record's boot. The record format and the receipt rules are
+unchanged. A damaged length together with a damaged checksum looks like missing
+bytes, so the declared length is believed only when the record kind, the scope's
+own field lengths, the position of the boot ID and the part of the checksum that
+is present all agree with it. A complete record is mistaken for a cut one only if
+damage changes the length and also every one of these that would contradict it.
 
 This alone is not expected to bring back the observed `data-full-start` volume.
 Its record was cut short during a launch, after an earlier prior-boot clear that
