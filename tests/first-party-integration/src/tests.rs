@@ -176,6 +176,34 @@ impl NotesActionPolicy for BusyOnAuthorizePolicy {
     }
 }
 
+struct DeleteOnAuthorizePolicy {
+    app: Arc<NotesApp>,
+    target: ObjectId,
+    triggered: AtomicBool,
+}
+
+impl NotesActionPolicy for DeleteOnAuthorizePolicy {
+    fn authorize(
+        &self,
+        principal: ActionPrincipal,
+        action: NotesActionKind,
+        object_id: Option<ObjectId>,
+    ) -> Result<(), ActionPolicyError> {
+        if principal != ActionPrincipal::User {
+            return Err(ActionPolicyError::Denied);
+        }
+        if action == NotesActionKind::Get
+            && object_id == Some(self.target)
+            && !self.triggered.swap(true, Ordering::SeqCst)
+        {
+            self.app
+                .delete_note(self.target)
+                .expect("delete note after search authorization");
+        }
+        Ok(())
+    }
+}
+
 #[test]
 fn notes_search_uses_the_query_canonical_form_before_provider_filtering() {
     let host = IntegratedHost::new().unwrap();
@@ -220,6 +248,118 @@ fn notes_search_retains_separated_terms_after_shared_ranking() {
         "notes",
         &SearchIdentity::Object(note.id)
     ));
+}
+
+#[test]
+fn notes_search_finds_terms_matching_different_fields_and_blocks() {
+    let host = IntegratedHost::new().unwrap();
+    let session = host.notes.create_note("会議メモ").unwrap();
+    for text in ["予算 ガイド", "来週まで"] {
+        session
+            .append_block(Block::new(
+                host.notes.new_block_id(),
+                BlockKind::Paragraph(text.to_owned()),
+            ))
+            .unwrap();
+    }
+    let note = session.flush().unwrap();
+
+    for query in ["会議 予算", "予算 来週"] {
+        let response = host.search(query, Locale::EnUs).unwrap();
+        assert!(
+            has_provider_identity(&response, "notes", &SearchIdentity::Object(note.id)),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn notes_search_retains_a_punctuation_term_matching_another_field() {
+    let host = IntegratedHost::new().unwrap();
+    let note = create_note(&host, "#", "alpha");
+
+    let response = host.search("# alpha", Locale::EnUs).unwrap();
+
+    assert!(has_provider_identity(
+        &response,
+        "notes",
+        &SearchIdentity::Object(note.id)
+    ));
+}
+
+#[test]
+fn notes_search_skips_a_note_deleted_after_authorization() {
+    let store = Arc::new(InMemoryNoteStore::new());
+    let app = Arc::new(NotesApp::new(store));
+    let session = app.create_note("deleted note").unwrap();
+    session
+        .append_block(Block::new(
+            app.new_block_id(),
+            BlockKind::Paragraph("needle".to_owned()),
+        ))
+        .unwrap();
+    let note = session.flush().unwrap();
+    let policy = Arc::new(DeleteOnAuthorizePolicy {
+        app: Arc::clone(&app),
+        target: note.id,
+        triggered: AtomicBool::new(false),
+    });
+    let adapter = NotesSearchAdapter::new(app, policy);
+    let query = SearchQuery::new(
+        "needle",
+        SearchRequestId(8),
+        SearchContext::default(),
+        host_preview_capabilities(),
+        Locale::EnUs,
+    );
+
+    let results = adapter.search(&query).unwrap();
+
+    assert!(
+        results.is_empty(),
+        "a note deleted before re-read must not be returned"
+    );
+}
+
+#[test]
+fn notes_search_uses_the_matching_block_text_for_ranking() {
+    let host = IntegratedHost::new().unwrap();
+    let session = host.notes.create_note("ranking").unwrap();
+    for text in ["alpha x beta", "alpha beta"] {
+        session
+            .append_block(Block::new(
+                host.notes.new_block_id(),
+                BlockKind::Paragraph(text.to_owned()),
+            ))
+            .unwrap();
+    }
+    let note = session.flush().unwrap();
+    let adapter = NotesSearchAdapter::new(Arc::clone(&host.notes), Arc::new(HostUserNotesPolicy));
+    let query = SearchQuery::new(
+        "alpha beta",
+        SearchRequestId(9),
+        SearchContext::default(),
+        host_preview_capabilities(),
+        Locale::EnUs,
+    );
+
+    let candidates = adapter.search(&query).unwrap();
+    let exact = candidates
+        .iter()
+        .find(|candidate| candidate.preview.as_deref() == Some("alpha beta"))
+        .expect("the exact phrase block must be one of the provider candidates");
+    assert_eq!(exact.text.content.as_deref(), Some("alpha beta"));
+
+    let response = host.search("alpha beta", Locale::EnUs).unwrap();
+    let result = response
+        .results
+        .iter()
+        .find(|result| {
+            result.provider_id.as_str() == "notes"
+                && result.identity == SearchIdentity::Object(note.id)
+        })
+        .expect("the matching note must remain visible after shared ranking");
+    assert_eq!(result.preview.as_deref(), Some("alpha beta"));
 }
 
 #[test]
@@ -492,7 +632,7 @@ fn notes_feed_search_activity_and_wayback_with_canonical_ids() {
     assert!(matches!(
         note_result.action,
         Some(TypedAction::OpenObject { object_id, app_id })
-            if object_id == note.id && app_id == nagi_notes::APP_ID
+            if object_id == note.id && app_id == nagi_notes::surface::PRODUCT_NOTES_APP_ID
     ));
     assert_eq!(
         note_result.action_availability,
@@ -594,6 +734,46 @@ fn files_search_and_operations_use_real_service_and_share_activity() {
         result.provider_id.as_str() == "activity"
             && matches!(result.action, Some(TypedAction::OpenActivityEvent { .. }))
     }));
+}
+
+#[test]
+fn files_history_keeps_the_service_identity_while_search_uses_the_manifest_identity() {
+    let host = IntegratedHost::new().unwrap();
+    let original = Location::parse("Identity check.txt").unwrap();
+    {
+        let mut files = host.files.lock().unwrap();
+        insert_preview_file(files.provider_mut(), original.as_str(), b"identity check").unwrap();
+    }
+    let (_, operation) = {
+        let mut files = host.files.lock().unwrap();
+        let entry = files.metadata(&original).unwrap();
+        files
+            .rename(
+                &entry,
+                &FileName::parse("Identity check renamed.txt").unwrap(),
+                FilesActor::User,
+            )
+            .unwrap()
+    };
+    assert!(crate::operation_completed(&operation));
+
+    let state = host.history.state.lock().unwrap();
+    let identities = state
+        .activity
+        .query_visible(
+            nagi_history::activity::ActivityQuery::default(),
+            crate::PREVIEW_USER,
+            &crate::PreviewActivityPolicy,
+        )
+        .map(|event| event.context().app_id)
+        .collect::<Vec<_>>();
+    assert!(!identities.is_empty());
+    assert!(
+        identities
+            .iter()
+            .all(|identity| *identity == nagi_model::AppId::from_identifier(b"com.nagi.files")),
+        "Files history must retain the service identity, got {identities:?}"
+    );
 }
 
 #[test]
@@ -883,4 +1063,33 @@ fn agent_files_mutation_fails_closed_without_delegation_provenance() {
         .unwrap()
         .is_empty());
     assert_eq!(host.history.counts().unwrap().0, before.0);
+}
+
+#[test]
+fn files_preview_adapter_uses_the_package_manifest_identity() {
+    let manifest =
+        include_str!("../../../user/nagi-isolated-app/manifests/org.nagi.files.manifest");
+    let manifest_id = manifest
+        .lines()
+        .find_map(|line| line.strip_prefix("id="))
+        .expect("Files manifest identity");
+
+    assert_eq!(
+        crate::FILES_APP_ID,
+        nagi_model::AppId::from_identifier(manifest_id.as_bytes())
+    );
+}
+
+#[test]
+fn notes_preview_adapter_uses_the_package_manifest_identity() {
+    let manifest = include_str!("../../../user/nagi-init/manifests/org.nagi.notes.manifest");
+    let manifest_id = manifest
+        .lines()
+        .find_map(|line| line.strip_prefix("id="))
+        .expect("Notes manifest identity");
+
+    assert_eq!(
+        nagi_notes::surface::PRODUCT_NOTES_APP_ID,
+        nagi_model::AppId::from_identifier(manifest_id.as_bytes())
+    );
 }

@@ -113,6 +113,19 @@ pub(crate) enum ProductSettingsAction {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProductSettingsNotice {
+    PasswordChangeUnavailable,
+}
+
+impl ProductSettingsNotice {
+    const fn label_key(self) -> &'static str {
+        match self {
+            Self::PasswordChangeUnavailable => "settings.password.unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Row {
     English,
     Japanese,
@@ -161,6 +174,7 @@ impl Row {
 pub(crate) struct ProductSettingsPresentation {
     preferences: Preferences,
     status: SettingsStatus,
+    notice: Option<ProductSettingsNotice>,
     focus: usize,
 }
 
@@ -177,6 +191,7 @@ impl ProductSettingsPresentation {
 pub(crate) struct ProductSettings<'a, S: PreferencesPersistence> {
     session: SettingsSession<'a, S>,
     panel: SettingsPanel,
+    notice: Option<ProductSettingsNotice>,
     focus: usize,
 }
 
@@ -191,6 +206,7 @@ impl<'a, S: PreferencesPersistence> ProductSettings<'a, S> {
         Self {
             session,
             panel,
+            notice: None,
             focus: 0,
         }
     }
@@ -203,11 +219,13 @@ impl<'a, S: PreferencesPersistence> ProductSettings<'a, S> {
         ProductSettingsPresentation {
             preferences: self.session.preferences(),
             status: self.session.status(),
+            notice: self.notice,
             focus: self.focus,
         }
     }
 
     pub(crate) fn handle_input(&mut self, input: ProductSettingsInput) -> ProductSettingsAction {
+        self.notice = None;
         let code = match input {
             ProductSettingsInput::FocusNext => {
                 self.focus = (self.focus + 1) % ROWS.len();
@@ -229,6 +247,7 @@ impl<'a, S: PreferencesPersistence> ProductSettings<'a, S> {
     }
 
     pub(crate) fn handle_pointer_motion(&mut self, x: u16, y: u16) -> ProductSettingsAction {
+        self.notice = None;
         let action = self.panel.on_pointer_motion(x, y);
         if let Some(index) = row_at(x, y) {
             self.focus = index;
@@ -237,6 +256,7 @@ impl<'a, S: PreferencesPersistence> ProductSettings<'a, S> {
     }
 
     pub(crate) fn handle_pointer_button(&mut self, x: u16, y: u16) -> ProductSettingsAction {
+        self.notice = None;
         let previous_focus = self.focus;
         let action = self.panel.on_primary_pointer_button(x, y);
         if let Some(index) = row_at(x, y) {
@@ -248,6 +268,10 @@ impl<'a, S: PreferencesPersistence> ProductSettings<'a, S> {
         } else {
             result
         }
+    }
+
+    pub(crate) fn show_password_change_unavailable(&mut self) {
+        self.notice = Some(ProductSettingsNotice::PasswordChangeUnavailable);
     }
 
     fn apply(&mut self, action: SettingsAction) -> ProductSettingsAction {
@@ -346,7 +370,11 @@ pub(crate) fn draw_product_settings(
         }
     }
 
-    let Some(status_key) = status_key(presentation.status) else {
+    let status_key = presentation
+        .notice
+        .map(ProductSettingsNotice::label_key)
+        .or_else(|| status_key(presentation.status));
+    let Some(status_key) = status_key else {
         return;
     };
     let status = text(presentation.preferences.locale, status_key);
@@ -559,6 +587,10 @@ mod client {
                 PRODUCT_SETTINGS_HEIGHT as u16,
                 &self.frame,
             )
+        }
+
+        pub(crate) fn show_password_change_unavailable(&mut self) {
+            self.settings.show_password_change_unavailable();
         }
 
         pub(crate) fn receive_input(

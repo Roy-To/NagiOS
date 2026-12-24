@@ -199,7 +199,7 @@ fn apps_need_the_right_to_see_them_and_the_right_to_start_them() {
 #[test]
 fn a_package_that_takes_the_identity_of_another_app_is_reported_not_guessed() {
     let host = Host::new();
-    host.install("com.nagi.notes", "Not Notes");
+    host.install("org.nagi.notes", "Not Notes");
     let response = host.search("notes", Locale::EnUs);
     assert!(response.results.is_empty());
     assert_eq!(response.provider_issues.len(), 1);
@@ -219,12 +219,52 @@ fn a_package_service_that_broke_while_it_changed_is_not_read() {
         panic!("expected by this test");
     });
     assert!(writer.join().is_err());
+    let missing = ProviderIssueKind::Partial {
+        message_key: "home.apps_incomplete",
+    };
     let response = host.search("paint", Locale::EnUs);
     assert!(response.results.is_empty());
-    assert_eq!(
-        response.provider_issues[0].kind,
-        ProviderIssueKind::Failed(ProviderError::Unavailable)
-    );
+    assert_eq!(response.provider_issues[0].kind, missing);
+
+    // The other apps are still found and listed, and both say what is missing.
+    let response = host.search("notes", Locale::EnUs);
+    assert!(response
+        .results
+        .iter()
+        .any(|result| result.title == "Notes"));
+    assert_eq!(response.provider_issues.len(), 1);
+    assert_eq!(response.provider_issues[0].kind, missing);
+    let home = host.home.snapshot(Locale::EnUs, demo_capabilities());
+    let home = home.unwrap();
+    assert_eq!(home.apps.len(), demo_app_registry().list().unwrap().len());
+    assert!(home.apps_incomplete);
+
+    for locale in [Locale::EnUs, Locale::JaJp] {
+        let mut screen = SearchScreen::new(locale);
+        screen.set_query("notes");
+        let id = host.home.allocate_search_request_id();
+        let query = screen.begin(id, SearchContext::default(), demo_capabilities());
+        assert!(screen.receive(id, host.home.search(query.unwrap())));
+        let frame = screen.frame();
+        let text = |key| LocalizationCatalog.resolve(key, locale);
+        assert!(!frame.rows.is_empty());
+        assert!(frame.status.ends_with(&text("search.incomplete")));
+        let apps = text("search.category.apps");
+        let expected = format!("{apps}: {}", text("home.apps_incomplete"));
+        assert_eq!(frame.issues[0].text, expected);
+        let enter = screen.handle_key(SearchKey::Navigation(KeyCode::Enter));
+        assert_eq!(enter, SearchKeyAction::Search);
+    }
+}
+
+#[test]
+fn a_whole_app_list_reports_nothing_missing() {
+    let host = Host::new();
+    host.install("com.example.paint", "Paint Box");
+    let home = host.home.snapshot(Locale::EnUs, demo_capabilities());
+    assert!(!home.unwrap().apps_incomplete);
+    let response = host.search("paint", Locale::EnUs);
+    assert!(response.provider_issues.is_empty());
 }
 
 #[test]

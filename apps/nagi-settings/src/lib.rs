@@ -4,6 +4,9 @@
 #[path = "../../../user/nagi-init/src/font.rs"]
 #[allow(dead_code)]
 mod font;
+#[cfg(unix)]
+#[allow(dead_code)]
+mod owner_channel;
 #[allow(dead_code)]
 mod product_surface;
 #[allow(dead_code)]
@@ -30,18 +33,27 @@ pub const PRODUCT_SETTINGS_APP_ID: AppId = AppId::from_identifier(PRODUCT_SETTIN
 pub const PRODUCT_DESKTOP_APP_ID: AppId = DESKTOP_SURFACE_APP_ID;
 
 #[allow(dead_code)]
-struct UnavailableSettingsProvider;
+enum ProductSettingsProvider {
+    Unavailable,
+    OwnerChannel(owner_channel::OwnerChannelSettingsProvider),
+}
 
-impl PreferencesPersistence for UnavailableSettingsProvider {
+impl PreferencesPersistence for ProductSettingsProvider {
     fn reload(&mut self) -> Result<settings_store::preferences::ReadPreferences, PreferencesError> {
-        Err(PreferencesError::Unavailable)
+        match self {
+            Self::Unavailable => Err(PreferencesError::Unavailable),
+            Self::OwnerChannel(provider) => provider.reload(),
+        }
     }
 
     fn save(
         &mut self,
-        _preferences: settings_store::preferences::Preferences,
+        preferences: settings_store::preferences::Preferences,
     ) -> Result<nagi_persistence_contract::Revision, PreferencesError> {
-        Err(PreferencesError::Unavailable)
+        match self {
+            Self::Unavailable => Err(PreferencesError::Unavailable),
+            Self::OwnerChannel(provider) => provider.save(preferences),
+        }
     }
 }
 
@@ -86,12 +98,24 @@ fn product_locale_from_args(
 pub fn run_product() -> Result<(), String> {
     let locale = product_locale_from_args(std::env::args_os().skip(1))?;
     let stream = take_inherited_surface_stream(3).map_err(|error| error.to_string())?;
-    let mut open = || Ok(UnavailableSettingsProvider);
-    let mut mirror_locale = |_locale| {
-        Err(io::Error::new(
+    let owner_client = take_optional_inherited_owner_stream(4)
+        .map_err(|error| error.to_string())?
+        .map(owner_channel::shared_client);
+    let open_client = owner_client.clone();
+    let mut open = move || {
+        Ok(match open_client.as_ref() {
+            Some(client) => ProductSettingsProvider::OwnerChannel(
+                owner_channel::OwnerChannelSettingsProvider::new(client.clone()),
+            ),
+            None => ProductSettingsProvider::Unavailable,
+        })
+    };
+    let mut mirror_locale = move |locale| match owner_client.as_ref() {
+        Some(client) => owner_channel::mirror_locale(client, locale),
+        None => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "C1 Settings locale callback is not installed",
-        ))
+        )),
     };
     let mut change_password =
         |_current: &[u8], _next: &[u8]| settings_store::runtime::PasswordResult::Unavailable;
@@ -141,9 +165,13 @@ where
                     .map_err(|error| format!("Settings frame failed: {error:?}"))?;
             }
             Some(product_surface::ProductSettingsAction::PasswordChangeRequested) => {
-                // The C2 surface has no secure/text input event. Keep the
-                // credential form and verifier entirely on the C1 path.
-                return Err("C1 secure password-change route is not installed".into());
+                // The C2 surface has no secure text-input event. Keep the
+                // verifier off this path and explain the limitation in place
+                // instead of closing the Settings process.
+                surface.show_password_change_unavailable();
+                surface
+                    .present_frame()
+                    .map_err(|error| format!("Settings frame failed: {error:?}"))?;
             }
             Some(product_surface::ProductSettingsAction::Ignored) => {}
         }
@@ -153,7 +181,7 @@ where
 #[cfg(unix)]
 #[allow(dead_code)]
 fn take_inherited_surface_stream(fd: RawFd) -> io::Result<UnixStream> {
-    validate_connected_unix_stream(fd)?;
+    validate_connected_unix_stream_named(fd, "C3 surface descriptor")?;
     // SAFETY: validation above established that `fd` is an open, connected
     // AF_UNIX SOCK_STREAM supplied as the C3 inherited surface descriptor.
     // Ownership is transferred to the returned UnixStream exactly once.
@@ -163,6 +191,11 @@ fn take_inherited_surface_stream(fd: RawFd) -> io::Result<UnixStream> {
 #[cfg(unix)]
 #[allow(dead_code)]
 fn validate_connected_unix_stream(fd: RawFd) -> io::Result<()> {
+    validate_connected_unix_stream_named(fd, "C3 surface descriptor")
+}
+
+#[cfg(unix)]
+fn validate_connected_unix_stream_named(fd: RawFd, descriptor: &str) -> io::Result<()> {
     let mut socket_type: libc::c_int = 0;
     let mut option_length = std::mem::size_of_val(&socket_type) as libc::socklen_t;
     // SAFETY: `fd` is borrowed only for the duration of the syscall and both
@@ -182,7 +215,7 @@ fn validate_connected_unix_stream(fd: RawFd) -> io::Result<()> {
     if socket_type != libc::SOCK_STREAM {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "C3 surface descriptor is not a stream socket",
+            format!("{descriptor} is not a stream socket"),
         ));
     }
 
@@ -203,10 +236,26 @@ fn validate_connected_unix_stream(fd: RawFd) -> io::Result<()> {
     if peer.ss_family != libc::AF_UNIX as libc::sa_family_t {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "C3 surface descriptor is not AF_UNIX",
+            format!("{descriptor} is not AF_UNIX"),
         ));
     }
     Ok(())
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+fn take_optional_inherited_owner_stream(fd: RawFd) -> io::Result<Option<UnixStream>> {
+    match validate_connected_unix_stream_named(fd, "C3 Settings owner descriptor") {
+        Ok(()) => {
+            // SAFETY: validation established that FD 4 is an open, connected
+            // AF_UNIX stream supplied exclusively for this Settings child.
+            Ok(Some(unsafe {
+                <UnixStream as std::os::fd::FromRawFd>::from_raw_fd(fd)
+            }))
+        }
+        Err(error) if error.raw_os_error() == Some(libc::EBADF) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]
@@ -222,7 +271,8 @@ mod tests {
     use nagi_persistence_contract::Revision;
 
     use super::{
-        product_locale_from_args, validate_connected_unix_stream, DESKTOP_SURFACE_APP_ID,
+        product_locale_from_args, take_optional_inherited_owner_stream,
+        validate_connected_unix_stream, ProductSettingsProvider, DESKTOP_SURFACE_APP_ID,
         PRODUCT_DESKTOP_APP_ID, PRODUCT_SETTINGS_APP_ID,
     };
 
@@ -418,5 +468,21 @@ mod tests {
 
         let file = std::fs::File::open("/dev/null").expect("null device");
         assert!(validate_connected_unix_stream(file.as_raw_fd()).is_err());
+        assert!(take_optional_inherited_owner_stream(i32::MAX)
+            .expect("absent owner descriptor")
+            .is_none());
+    }
+
+    #[test]
+    fn missing_owner_channel_keeps_product_settings_persistence_unavailable() {
+        let mut provider = ProductSettingsProvider::Unavailable;
+        assert_eq!(provider.reload(), Err(PreferencesError::Unavailable));
+        assert_eq!(
+            provider.save(Preferences {
+                locale: Locale::EnUs,
+                theme: nagi_ui::ThemeMode::Light,
+            }),
+            Err(PreferencesError::Unavailable)
+        );
     }
 }

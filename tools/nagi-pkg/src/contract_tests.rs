@@ -12,6 +12,21 @@ use std::path::PathBuf;
 
 use nagi_package::{build_xapp, PackageView, MAX_PACKAGE_BYTES, SIGNATURE_BYTES};
 
+#[test]
+fn displayed_paths_escape_terminal_controls_and_keep_ordinary_unicode() {
+    let path = PathBuf::from("out/日本語\\folder\nPASS\r\t\u{1b}[2J\u{2028}tail");
+
+    let displayed = super::display_path(&path);
+
+    assert_eq!(
+        displayed,
+        "out/日本語\\folder\\nPASS\\r\\t\\u{1b}[2J\\u{2028}tail"
+    );
+    assert!(!displayed
+        .chars()
+        .any(|character| character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')));
+}
+
 struct GrantAllDeclared;
 
 impl CapabilityResolver for GrantAllDeclared {

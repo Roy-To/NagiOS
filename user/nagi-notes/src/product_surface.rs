@@ -2,7 +2,16 @@
 //! Product startup may omit the provider until C3's inherited owner-channel
 //! adapter is integrated; that state remains visibly unavailable and fail-closed.
 
-use std::{io, ops::Range, os::unix::net::UnixStream, sync::Arc};
+use std::{
+    io,
+    ops::Range,
+    os::unix::net::UnixStream,
+    sync::{
+        mpsc::{self, Receiver, TryRecvError},
+        Arc,
+    },
+    thread,
+};
 
 #[cfg(not(target_os = "linux"))]
 use self::product_key_alphanumeric as key_alphanumeric;
@@ -28,7 +37,13 @@ const INPUT_KEY_PAGE_UP: u16 = 104;
 const INPUT_KEY_PAGE_DOWN: u16 = 109;
 const INPUT_KEY_SPACE: u16 = 57;
 const INPUT_KEY_KEYPAD_ENTER: u16 = 96;
+const INPUT_KEY_HOME: u16 = 102;
+const INPUT_KEY_CARET_LEFT: u16 = 105;
+const INPUT_KEY_CARET_RIGHT: u16 = 106;
+const INPUT_KEY_END: u16 = 107;
 const INPUT_KEY_DELETE: u16 = 111;
+const INPUT_KEY_LEFT_SHIFT: u16 = 42;
+const INPUT_KEY_RIGHT_SHIFT: u16 = 54;
 /// The letter that starts a new note while no text is being typed.
 const NEW_NOTE_KEY: u8 = b'n';
 /// The letter that opens the trash, and leaves it again.
@@ -48,7 +63,16 @@ const CARD_PADDING: i32 = 16;
 const FOCUS_FRAME: i32 = 5;
 /// The widest glyph and an ellipsis. Narrower text areas stay empty.
 const MIN_TEXT_WIDTH: i32 = 20;
+/// The lines of an edited body to make room for: the caret's and those around it.
+const EDITED_BODY_LINES: usize = 3;
 const ELLIPSIS: &str = "\u{2026}";
+/// Received keys that wait for the screen. When it is full the stream itself
+/// holds the next ones back, so that none is dropped here.
+const INPUT_QUEUE_CAPACITY: usize = 32;
+/// The most keys taken into one frame, so that text shows while typing goes on.
+const MAX_KEYS_PER_FRAME: usize = 32;
+
+type InputMessage = io::Result<Option<SurfaceInputEvent>>;
 
 /// Runs the product-only Notes surface over the C3-inherited Desktop channel.
 /// Without a canonical provider this stays visibly unavailable and never
@@ -75,26 +99,70 @@ pub fn run_product_surface_session_with_store(
         None => NotesProductView::new(locale),
     };
 
-    let result = drive_surface(&mut view, &mut canvas, &mut presenter, &mut input);
+    let (sender, events) = mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
+    let reader = thread::Builder::new()
+        .name("nagi-notes-surface-input".to_owned())
+        .spawn(move || loop {
+            let message = input.receive_input_event().map_err(surface_error);
+            let terminal = !matches!(message, Ok(Some(_)));
+            if sender.send(message).is_err() || terminal {
+                return;
+            }
+        })?;
+
+    let result = drive_surface(&mut view, &events, |view| {
+        view.render_and_present(&mut canvas, &mut presenter)
+    });
+    // Dropping the queue releases a reader that waits for room in it, and the
+    // cancellation one that waits for the stream.
+    drop(events);
     let cancel_result = cancel.cancel().map_err(surface_error);
-    result.and(cancel_result)
+    let reader_result = reader
+        .join()
+        .map_err(|_| io::Error::other("Notes surface input reader panicked"));
+    result.and(cancel_result).and(reader_result)
 }
 
+/// Applies the keys in the order they came. Text that is already waiting is
+/// drawn together. Every other key acts on what the screen shows, so it is
+/// applied only after the text before it has been drawn.
 fn drive_surface(
     view: &mut NotesProductView,
-    canvas: &mut NotesProductCanvas,
-    presenter: &mut crate::surface::NotesSurfaceFrameWriter,
-    input: &mut crate::surface::NotesSurfaceInputReceiver,
+    events: &Receiver<InputMessage>,
+    mut draw: impl FnMut(&mut NotesProductView) -> io::Result<()>,
 ) -> io::Result<()> {
-    view.render_and_present(canvas, presenter)?;
+    draw(view)?;
+    let mut undrawn_keys = 0;
     loop {
-        let Some(event) = input.receive_input_event().map_err(surface_error)? else {
+        let message = if undrawn_keys == 0 {
+            events.recv().ok()
+        } else {
+            match events.try_recv() {
+                Ok(message) => Some(message),
+                Err(TryRecvError::Empty) => {
+                    draw(view)?;
+                    undrawn_keys = 0;
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => None,
+            }
+        };
+        let Some(event) = message.transpose()?.flatten() else {
             return Ok(());
         };
+        let types_text = view.only_types_text(event);
+        if undrawn_keys > 0 && !types_text {
+            draw(view)?;
+            undrawn_keys = 0;
+        }
         match view.apply_input(event) {
             ProductInputOutcome::Close => return Ok(()),
             ProductInputOutcome::Refresh | ProductInputOutcome::SaveRejected => {
-                view.render_and_present(canvas, presenter)?
+                undrawn_keys += 1;
+                if !types_text || undrawn_keys >= MAX_KEYS_PER_FRAME {
+                    draw(view)?;
+                    undrawn_keys = 0;
+                }
             }
             ProductInputOutcome::Unchanged => {}
         }
@@ -165,8 +233,18 @@ struct NotesProductView {
     new_note_draft: bool,
     title_draft: Option<String>,
     body_draft: Option<(ObjectId, String)>,
+    /// The body draft is a new paragraph below this block. The note gets it
+    /// only when it is saved with text in it.
+    new_paragraph_below: Option<ObjectId>,
+    /// Where keys change the draft, as a byte offset between two characters.
+    caret: usize,
+    /// How far from the left Up and Down keep the caret.
+    caret_column: Option<i32>,
     refusal: Option<Refusal>,
     write_outcome_unknown: bool,
+    /// Escape was pressed on changed text. Pressed again at once it discards the
+    /// text; any other key takes the question off the screen.
+    discard_asked: bool,
     delete: DeleteState,
     /// The list holds the deleted notes, which can be read and moved back.
     trash: bool,
@@ -184,6 +262,28 @@ struct NotesProductView {
     body_extent: BodyExtent,
     /// The selected note was last drawn with what tells it from the others.
     named_on_screen: bool,
+    shift: HeldShift,
+}
+
+/// Which Shift keys are down.
+#[derive(Clone, Copy, Debug, Default)]
+struct HeldShift {
+    left: bool,
+    right: bool,
+}
+
+impl HeldShift {
+    fn follow(&mut self, code: u16, pressed: bool) {
+        match code {
+            INPUT_KEY_LEFT_SHIFT => self.left = pressed,
+            INPUT_KEY_RIGHT_SHIFT => self.right = pressed,
+            _ => {}
+        }
+    }
+
+    fn is_held(self) -> bool {
+        self.left || self.right
+    }
 }
 
 /// How a body that is being read lies on the screen.
@@ -192,6 +292,10 @@ struct BodyExtent {
     visible_lines: usize,
     /// The last useful scroll position; zero when the whole body is shown.
     max_scroll: usize,
+    /// While the body is edited, its first line on screen and the room for a
+    /// line. The caret moves over the lines as they are drawn.
+    edit_first_line: usize,
+    edit_width: i32,
 }
 
 impl NotesProductView {
@@ -206,8 +310,12 @@ impl NotesProductView {
             new_note_draft: false,
             title_draft: None,
             body_draft: None,
+            new_paragraph_below: None,
+            caret: 0,
+            caret_column: None,
             refusal: None,
             write_outcome_unknown: false,
+            discard_asked: false,
             delete: DeleteState::Idle,
             trash: false,
             return_to: None,
@@ -216,6 +324,7 @@ impl NotesProductView {
             body_scroll: 0,
             body_extent: BodyExtent::default(),
             named_on_screen: false,
+            shift: HeldShift::default(),
         }
     }
 
@@ -275,6 +384,33 @@ impl NotesProductView {
     fn refuse(&mut self, refusal: Refusal) -> ProductInputOutcome {
         self.refusal = Some(refusal);
         ProductInputOutcome::SaveRejected
+    }
+
+    /// Whether leaving the field being edited would lose something typed. Of a
+    /// new title or paragraph, spaces alone are nothing to lose.
+    fn has_unsaved_text(&self) -> bool {
+        if let Some(title) = &self.title_draft {
+            return if self.new_note_draft {
+                !title.trim().is_empty()
+            } else {
+                self.selected_document
+                    .as_ref()
+                    .is_none_or(|note| note.title != *title)
+            };
+        }
+        let Some((block_id, text)) = &self.body_draft else {
+            return false;
+        };
+        if self.new_paragraph_below.is_some() {
+            return !text.trim().is_empty();
+        }
+        let saved = self
+            .selected_document
+            .as_ref()
+            .and_then(|note| note.blocks.iter().find(|block| block.id == *block_id));
+        !saved.is_some_and(
+            |block| matches!(&block.kind, BlockKind::Paragraph(saved) if saved == text),
+        )
     }
 
     /// Leaves the field being edited without keeping its draft.
@@ -343,6 +479,7 @@ impl NotesProductView {
         let BodyExtent {
             visible_lines,
             max_scroll,
+            ..
         } = self.body_extent;
         let page = visible_lines.saturating_sub(1).max(1);
         let current = self.body_scroll.min(max_scroll);
@@ -373,10 +510,25 @@ impl NotesProductView {
                 ))
     }
 
+    /// Whether the event at most changes the text at the caret, which does not
+    /// depend on how the text before it was drawn.
+    fn only_types_text(&self, event: SurfaceInputEvent) -> bool {
+        let SurfaceInputKind::Key { code, pressed } = event.kind else {
+            return false;
+        };
+        let editing = self.title_draft.is_some() || self.body_draft.is_some();
+        !pressed
+            || matches!(code, INPUT_KEY_LEFT_SHIFT | INPUT_KEY_RIGHT_SHIFT)
+            || editing
+                && (matches!(code, INPUT_KEY_BACKSPACE | INPUT_KEY_DELETE)
+                    || typed_character(code, self.shift.is_held()).is_some())
+    }
+
     fn apply_input(&mut self, event: SurfaceInputEvent) -> ProductInputOutcome {
         let SurfaceInputKind::Key { code, pressed } = event.kind else {
             return ProductInputOutcome::Unchanged;
         };
+        self.shift.follow(code, pressed);
         if !pressed {
             return ProductInputOutcome::Unchanged;
         }
@@ -385,7 +537,13 @@ impl NotesProductView {
             code => code,
         };
         let delete = std::mem::take(&mut self.delete);
-        if code == INPUT_KEY_DELETE {
+        let discard_asked = std::mem::take(&mut self.discard_asked);
+        if code == INPUT_KEY_ESCAPE && !discard_asked && self.has_unsaved_text() {
+            self.discard_asked = true;
+            return ProductInputOutcome::Refresh;
+        }
+        let editing = self.title_draft.is_some() || self.body_draft.is_some();
+        if code == INPUT_KEY_DELETE && !editing {
             return self.apply_delete(delete);
         }
         let asked = matches!(delete, DeleteState::Asked | DeleteState::Shown);
@@ -393,7 +551,7 @@ impl NotesProductView {
             return ProductInputOutcome::Refresh;
         }
         match self.apply_key(code) {
-            ProductInputOutcome::Unchanged if delete != DeleteState::Idle => {
+            ProductInputOutcome::Unchanged if delete != DeleteState::Idle || discard_asked => {
                 ProductInputOutcome::Refresh
             }
             outcome => outcome,
@@ -435,7 +593,9 @@ impl NotesProductView {
                     self.storage_state == ProductStorageState::Ready && self.store.is_some()
                 });
                 if let Some(note) = note {
-                    self.title_draft = Some(note.title.clone());
+                    let title = note.title.clone();
+                    self.place_caret(title.len());
+                    self.title_draft = Some(title);
                     self.refusal = None;
                     ProductInputOutcome::Refresh
                 } else {
@@ -553,33 +713,104 @@ impl NotesProductView {
                 self.end_edit()
             }
             INPUT_KEY_ENTER => self.commit_title_draft(),
-            INPUT_KEY_BACKSPACE => {
-                let changed = self
-                    .title_draft
-                    .as_mut()
-                    .is_some_and(|draft| draft.pop().is_some());
-                if changed {
-                    self.refusal = None;
-                    ProductInputOutcome::Refresh
-                } else {
-                    ProductInputOutcome::Unchanged
-                }
+            _ => self.edit_draft(code, MAX_TITLE_INPUT_BYTES),
+        }
+    }
+
+    /// The title or body being edited.
+    fn draft_mut(&mut self) -> Option<&mut String> {
+        self.title_draft
+            .as_mut()
+            .or(self.body_draft.as_mut().map(|(_, text)| text))
+    }
+
+    fn place_caret(&mut self, caret: usize) {
+        self.caret = caret;
+        self.caret_column = None;
+    }
+
+    /// Changes the draft at the caret, or moves the caret by one character or
+    /// to either end of the text.
+    fn edit_draft(&mut self, code: u16, limit: usize) -> ProductInputOutcome {
+        let caret = self.caret;
+        let shift = self.shift.is_held();
+        let Some(draft) = self.draft_mut() else {
+            return ProductInputOutcome::Unchanged;
+        };
+        let (before, after) = draft.split_at(caret);
+        let previous = caret - before.chars().next_back().map_or(0, char::len_utf8);
+        let next = caret + after.chars().next().map_or(0, char::len_utf8);
+        let removed = match code {
+            INPUT_KEY_HOME => return self.move_caret(0),
+            INPUT_KEY_END => {
+                let end = draft.len();
+                return self.move_caret(end);
             }
+            INPUT_KEY_CARET_LEFT => return self.move_caret(previous),
+            INPUT_KEY_CARET_RIGHT => return self.move_caret(next),
+            INPUT_KEY_BACKSPACE => previous..caret,
+            INPUT_KEY_DELETE => caret..next,
             _ => {
-                let Some(character) = typed_character(code) else {
+                let Some(character) = typed_character(code, shift) else {
                     return ProductInputOutcome::Unchanged;
                 };
-                let Some(draft) = self.title_draft.as_mut() else {
-                    return ProductInputOutcome::Unchanged;
-                };
-                if draft.len() >= MAX_TITLE_INPUT_BYTES {
+                if draft.len() >= limit {
                     return self.refuse(Refusal::Full);
                 }
-                draft.push(character);
+                draft.insert(caret, character);
+                self.place_caret(caret + character.len_utf8());
                 self.refusal = None;
-                ProductInputOutcome::Refresh
+                return ProductInputOutcome::Refresh;
             }
+        };
+        if removed.is_empty() {
+            return ProductInputOutcome::Unchanged;
         }
+        draft.replace_range(removed.clone(), "");
+        self.place_caret(removed.start);
+        self.refusal = None;
+        ProductInputOutcome::Refresh
+    }
+
+    /// The text stays as it is, and so does the reason it was refused.
+    fn move_caret(&mut self, caret: usize) -> ProductInputOutcome {
+        self.caret_column = None;
+        if caret == self.caret {
+            return ProductInputOutcome::Unchanged;
+        }
+        self.caret = caret;
+        ProductInputOutcome::Refresh
+    }
+
+    /// Moves the caret to the line above or below as the body was last drawn.
+    /// Above the first line is the start of the text, below the last its end.
+    fn move_caret_line(&mut self, code: u16) -> ProductInputOutcome {
+        let width = self.body_extent.edit_width;
+        let Some((_, draft)) = self.body_draft.as_ref() else {
+            return ProductInputOutcome::Unchanged;
+        };
+        if width < MIN_TEXT_WIDTH {
+            // The body is not on the screen.
+            return ProductInputOutcome::Unchanged;
+        }
+        let lines = wrap_lines(draft, width);
+        let line = caret_line(&lines, self.caret);
+        let column = self
+            .caret_column
+            .unwrap_or_else(|| text_advance(&draft[lines[line].start..self.caret]));
+        let target = if code == INPUT_KEY_UP {
+            line.checked_sub(1)
+        } else {
+            Some(line + 1).filter(|&line| line < lines.len())
+        };
+        let Some(target) = target else {
+            let end = draft.len();
+            return self.move_caret(if code == INPUT_KEY_UP { 0 } else { end });
+        };
+        let caret = caret_at_column(draft, &lines, target, column);
+        let outcome = self.move_caret(caret);
+        self.caret_column = Some(column);
+        outcome
     }
 
     fn begin_body_edit(&mut self) -> ProductInputOutcome {
@@ -598,9 +829,70 @@ impl NotesProductView {
         }) else {
             return ProductInputOutcome::Unchanged;
         };
+        self.edit_paragraph(block_id, text, None)
+    }
+
+    fn edit_paragraph(
+        &mut self,
+        block_id: ObjectId,
+        text: String,
+        new_paragraph_below: Option<ObjectId>,
+    ) -> ProductInputOutcome {
+        self.place_caret(text.len());
         self.body_draft = Some((block_id, text));
+        self.new_paragraph_below = new_paragraph_below;
         self.refusal = None;
         ProductInputOutcome::Refresh
+    }
+
+    /// Saves the paragraph and goes on to the next one. After the last one that
+    /// is a new paragraph, unless the last one is still empty. Where the save
+    /// removed the last one, the new paragraph takes its place.
+    fn continue_to_next_paragraph(&mut self) -> ProductInputOutcome {
+        let Some((block_id, draft)) = self.body_draft.as_ref() else {
+            return ProductInputOutcome::Unchanged;
+        };
+        let (block_id, is_empty) = (*block_id, draft.trim().is_empty());
+        if is_empty && self.new_paragraph_below.is_some() {
+            return ProductInputOutcome::Unchanged;
+        }
+        let place = |note: &NoteDocument| note.blocks.iter().position(|block| block.id == block_id);
+        let place_before = self.selected_document.as_ref().and_then(place);
+        if let Err(refusal) = self.save_body_draft() {
+            return self.refuse(refusal);
+        }
+        if self.outdated {
+            // The paragraphs on the screen are not those the storage has.
+            return self.end_edit();
+        }
+        let blocks = self
+            .selected_document
+            .as_ref()
+            .map_or(&[][..], |note| &note.blocks);
+        let kept = self.selected_document.as_ref().and_then(place);
+        let Some(below) = kept.map(|index| index + 1).or(place_before) else {
+            return self.end_edit();
+        };
+        let next = blocks[below..].iter().find_map(|block| match &block.kind {
+            BlockKind::Paragraph(text) => Some((block.id, text.clone())),
+            _ => None,
+        });
+        if let Some((next_id, text)) = next {
+            return self.edit_paragraph(next_id, text, None);
+        }
+        if is_empty {
+            // It is saved by now, and stays the one being edited.
+            let above = below.checked_sub(1).map(|index| blocks[index].id);
+            let removed_below = above.filter(|_| kept.is_none());
+            return self.edit_paragraph(block_id, String::new(), removed_below);
+        }
+        let new_id = next_product_object_id()
+            .filter(|new_id| new_id.0 != 0 && blocks.iter().all(|block| block.id != *new_id));
+        match new_id {
+            Some(new_id) => self.edit_paragraph(new_id, String::new(), Some(block_id)),
+            // The text is saved, so there is nothing to keep on the screen.
+            None => self.end_edit(),
+        }
     }
 
     fn begin_new_note(&mut self) -> ProductInputOutcome {
@@ -626,6 +918,7 @@ impl NotesProductView {
         self.note_unreadable = false;
         self.storage_state = ProductStorageState::NewDraft;
         self.new_note_draft = true;
+        self.place_caret(0);
         self.title_draft = Some(String::new());
         self.body_draft = None;
         self.refusal = None;
@@ -636,32 +929,9 @@ impl NotesProductView {
         match code {
             INPUT_KEY_ESCAPE => self.end_edit(),
             INPUT_KEY_ENTER => self.commit_body_draft(),
-            INPUT_KEY_BACKSPACE => {
-                let changed = self
-                    .body_draft
-                    .as_mut()
-                    .is_some_and(|(_, draft)| draft.pop().is_some());
-                if changed {
-                    self.refusal = None;
-                    ProductInputOutcome::Refresh
-                } else {
-                    ProductInputOutcome::Unchanged
-                }
-            }
-            _ => {
-                let Some(character) = typed_character(code) else {
-                    return ProductInputOutcome::Unchanged;
-                };
-                let Some((_, draft)) = self.body_draft.as_mut() else {
-                    return ProductInputOutcome::Unchanged;
-                };
-                if draft.len() >= MAX_BODY_INPUT_BYTES {
-                    return self.refuse(Refusal::Full);
-                }
-                draft.push(character);
-                self.refusal = None;
-                ProductInputOutcome::Refresh
-            }
+            INPUT_KEY_TAB => self.continue_to_next_paragraph(),
+            INPUT_KEY_UP | INPUT_KEY_DOWN => self.move_caret_line(code),
+            _ => self.edit_draft(code, MAX_BODY_INPUT_BYTES),
         }
     }
 
@@ -693,41 +963,58 @@ impl NotesProductView {
     }
 
     fn commit_body_draft(&mut self) -> ProductInputOutcome {
+        match self.save_body_draft() {
+            Ok(()) => self.end_edit(),
+            Err(refusal) => self.refuse(refusal),
+        }
+    }
+
+    /// Saves the paragraph being edited if that changes the note. One that was
+    /// emptied is removed, except the first. The draft stays as it is.
+    fn save_body_draft(&mut self) -> Result<(), Refusal> {
         let Some((block_id, mut body)) = self.body_draft.clone() else {
-            return ProductInputOutcome::Unchanged;
+            return Ok(());
         };
         if body.trim().is_empty() {
             // The stored form keeps an empty paragraph, but not a blank one.
             body.clear();
         }
-        let Some(current) = self.selected_document.clone() else {
-            return self.refuse(Refusal::Unconfirmed);
-        };
-        let Some(store) = self.store.clone() else {
-            return self.refuse(Refusal::Unconfirmed);
-        };
+        let current = self.selected_document.clone().ok_or(Refusal::Unconfirmed)?;
+        let store = self.store.clone().ok_or(Refusal::Unconfirmed)?;
         let mut candidate = current.clone();
-        let Some(block) = candidate
-            .blocks
-            .iter_mut()
-            .find(|block| block.id == block_id)
-        else {
-            return self.refuse(Refusal::Unconfirmed);
-        };
-        let BlockKind::Paragraph(text) = &mut block.kind else {
-            return self.refuse(Refusal::Unconfirmed);
-        };
-        if *text == body {
-            // A new version would only move the note to the top of the list.
-            return self.end_edit();
+        if let Some(above) = self.new_paragraph_below {
+            if body.is_empty() {
+                return Ok(());
+            }
+            let above = candidate
+                .blocks
+                .iter()
+                .position(|block| block.id == above)
+                .ok_or(Refusal::Unconfirmed)?;
+            candidate.blocks.insert(
+                above + 1,
+                crate::Block::new(block_id, BlockKind::Paragraph(body)),
+            );
+        } else {
+            let is_paragraph = |block: &crate::Block| matches!(block.kind, BlockKind::Paragraph(_));
+            let index = candidate
+                .blocks
+                .iter()
+                .position(|block| block.id == block_id && is_paragraph(block))
+                .ok_or(Refusal::Unconfirmed)?;
+            let kind = BlockKind::Paragraph(body);
+            if candidate.blocks[index].kind == kind {
+                // A new version would only move the note to the top of the list.
+                return Ok(());
+            }
+            let is_first = !candidate.blocks[..index].iter().any(is_paragraph);
+            if kind == BlockKind::Paragraph(String::new()) && !is_first {
+                candidate.blocks.remove(index);
+            } else {
+                candidate.blocks[index].kind = kind;
+            }
         }
-        *text = body;
-        if let Err(refusal) = self.finish_revisioned_edit(&store, &current, candidate) {
-            return self.refuse(refusal);
-        }
-        self.body_draft = None;
-        self.refusal = None;
-        ProductInputOutcome::Refresh
+        self.finish_revisioned_edit(&store, &current, candidate)
     }
 
     fn finish_revisioned_edit(
@@ -872,7 +1159,13 @@ impl NotesProductView {
     }
 
     fn draw(&mut self, canvas: &mut NotesProductCanvas) {
-        let shown = canvas.render(self);
+        let mut shown = canvas.render(self);
+        if self.discard_asked && !shown.discard_question {
+            // Escape must not answer a question that is not on the screen, so
+            // the text stays until it is saved or removed.
+            self.discard_asked = false;
+            shown = canvas.render(self);
+        }
         self.body_extent = shown.body;
         self.named_on_screen = shown.names_note;
         if self.delete == DeleteState::Asked && shown.delete_question {
@@ -897,12 +1190,49 @@ impl NotesProductView {
     }
 }
 
-/// The character a key adds to the title or body.
-fn typed_character(code: u16) -> Option<char> {
-    match code {
-        INPUT_KEY_SPACE => Some(' '),
-        _ => key_alphanumeric(code).map(char::from),
-    }
+/// The character a key adds to the title or body: any printable ASCII one. The
+/// signs lie as on the US layout, like the letters and digits of the shared map.
+fn typed_character(code: u16, shift: bool) -> Option<char> {
+    let (plain, shifted) = match code {
+        INPUT_KEY_SPACE => (' ', ' '),
+        2 => ('1', '!'),
+        3 => ('2', '@'),
+        4 => ('3', '#'),
+        5 => ('4', '$'),
+        6 => ('5', '%'),
+        7 => ('6', '^'),
+        8 => ('7', '&'),
+        9 => ('8', '*'),
+        10 => ('9', '('),
+        11 => ('0', ')'),
+        12 => ('-', '_'),
+        13 => ('=', '+'),
+        26 => ('[', '{'),
+        27 => (']', '}'),
+        39 => (';', ':'),
+        40 => ('\'', '"'),
+        41 => ('`', '~'),
+        43 => ('\\', '|'),
+        51 => (',', '<'),
+        52 => ('.', '>'),
+        53 => ('/', '?'),
+        // Num Lock is not followed: the digit keys of the keypad type digits.
+        71 => ('7', '7'),
+        72 => ('8', '8'),
+        73 => ('9', '9'),
+        75 => ('4', '4'),
+        76 => ('5', '5'),
+        77 => ('6', '6'),
+        79 => ('1', '1'),
+        80 => ('2', '2'),
+        81 => ('3', '3'),
+        82 => ('0', '0'),
+        _ => {
+            let letter = char::from(key_alphanumeric(code)?);
+            (letter, letter.to_ascii_uppercase())
+        }
+    };
+    Some(if shift { shifted } else { plain })
 }
 
 #[cfg(all(not(target_os = "linux"), test))]
@@ -954,10 +1284,22 @@ const DROP_ORDER: [Part; 10] = [
     Part::Error,
 ];
 
+/// What makes room for the lines of a body being edited, first to last. The
+/// other parts name the note and the keys, or say what went wrong. The focus
+/// frame and the key hints show without the notice what is being edited.
+const BODY_EDIT_DROP_ORDER: [Part; 5] = [
+    Part::CancelHint,
+    Part::Detail,
+    Part::Position,
+    Part::Heading,
+    Part::Notice,
+];
+
 /// Hints beyond those for selecting, closing and editing. On a low surface
 /// they give way first.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct OptionalHints {
+    next_paragraph: bool,
     new_note: bool,
     scroll: bool,
     delete: bool,
@@ -978,6 +1320,7 @@ struct ScreenContent<'a> {
     title_names_note: bool,
     position_names_note: bool,
     body: String,
+    /// The caret in the body or, while the title is edited, in the title.
     caret: Option<usize>,
     error: Vec<String>,
     /// What can be typed, or how to leave and change the saved note.
@@ -1031,6 +1374,8 @@ impl<'a> ScreenContent<'a> {
         let new_note =
             (optional.new_note && view.can_start_note()).then(|| text("product.new_note_hint"));
         let scroll = optional.scroll.then(|| text("product.scroll_hint"));
+        let next_paragraph = (optional.next_paragraph && focused == Some(Part::Body))
+            .then(|| text("product.next_paragraph_hint"));
         let delete = (optional.delete && view.can_delete()).then(|| text("product.delete_hint"));
         let trash = (optional.trash && view.can_open_trash()).then(|| text("product.trash_hint"));
         let asking = matches!(view.delete, DeleteState::Asked | DeleteState::Shown);
@@ -1041,7 +1386,10 @@ impl<'a> ScreenContent<'a> {
             ),
             _ if editing => (
                 vec![text("product.editing_hint")],
-                vec![text("product.editing_save_hint")],
+                [text("product.editing_save_hint")]
+                    .into_iter()
+                    .chain(next_paragraph)
+                    .collect(),
             ),
             ProductStorageState::Ready if view.trash => {
                 let lead = select.into_iter().chain([close]).chain(scroll);
@@ -1082,10 +1430,13 @@ impl<'a> ScreenContent<'a> {
             .notes
             .get(view.selected_index)
             .filter(|_| view.note_unreadable);
-        let (body, caret) = note.map_or_else(
-            || (String::new(), None),
-            |note| displayed_body(note, view.body_draft.as_ref()),
-        );
+        let (body, body_caret) =
+            note.map_or_else(|| (String::new(), None), |note| displayed_body(note, view));
+        let caret = if focused == Some(Part::Title) {
+            Some(view.caret)
+        } else {
+            body_caret
+        };
         let mut title = view
             .title_draft
             .as_deref()
@@ -1130,6 +1481,7 @@ impl<'a> ScreenContent<'a> {
             caret,
             error: match view.delete {
                 _ if asking => wrap_text(text("product.delete_confirm"), text_width),
+                _ if view.discard_asked => wrap_text(text("product.discard_confirm"), text_width),
                 DeleteState::Rejected if view.trash => {
                     wrap_text(text("product.restore_rejected"), text_width)
                 }
@@ -1287,11 +1639,25 @@ struct BodyLines {
 }
 
 impl BodyLines {
-    fn new(content: &ScreenContent, width: i32, visible_lines: usize) -> Self {
+    fn new(
+        content: &ScreenContent,
+        width: i32,
+        visible_lines: usize,
+        last_first_line: usize,
+    ) -> Self {
         let mut lines = wrap_lines(&content.body, width);
         let mut max_scroll = 0;
-        // An edited body follows its caret instead.
-        if content.focused != Some(Part::Body) && lines.len() > visible_lines {
+        let mut edit_first_line = 0;
+        let mut edit_width = 0;
+        if content.focused == Some(Part::Body) {
+            // An edited body follows its caret, and only as far as needed.
+            let line = caret_line(&lines, content.caret.unwrap_or(content.body.len()));
+            edit_first_line = last_first_line
+                .min(lines.len().saturating_sub(visible_lines))
+                .max((line + 1).saturating_sub(visible_lines))
+                .min(line);
+            edit_width = width;
+        } else if lines.len() > visible_lines {
             // Narrower lines leave room for the mark that the body goes on.
             lines = wrap_lines(&content.body, width - text_advance(ELLIPSIS));
             max_scroll = lines.len() - visible_lines;
@@ -1301,6 +1667,8 @@ impl BodyLines {
             extent: BodyExtent {
                 visible_lines,
                 max_scroll,
+                edit_first_line,
+                edit_width,
             },
         }
     }
@@ -1314,6 +1682,8 @@ struct Shown {
     names_note: bool,
     /// So is the question whether to delete it.
     delete_question: bool,
+    /// The question whether to discard the typed text is on the screen.
+    discard_question: bool,
 }
 
 /// What is drawn, and where.
@@ -1358,6 +1728,18 @@ impl NotesProductCanvas {
         let arrange = |optional| Self::arrange_with(view, text_width, margin, height, optional);
         let mut hints = OptionalHints::default();
         let basic = arrange(hints);
+        if basic.content.focused.is_some() {
+            // The lines around the caret matter more than one more hint.
+            hints.next_paragraph = true;
+            let with_next = arrange(hints);
+            let keeps_lines = with_next.layout.body_lines >= EDITED_BODY_LINES
+                || with_next.layout.body_lines == basic.layout.body_lines;
+            return if with_next.parts == basic.parts && keeps_lines {
+                with_next
+            } else {
+                basic
+            };
+        }
         let keeps_hints = |arrangement: &Arrangement| {
             [Part::LeadHint, Part::KeyHints]
                 .iter()
@@ -1408,13 +1790,37 @@ impl NotesProductCanvas {
         while !layout.fits && content.drop_next(&mut parts) {
             layout = Layout::new(&content, &parts, margin, height);
         }
+        if content.focused == Some(Part::Body) {
+            // The room does not depend on the text, so typing moves nothing.
+            for part in BODY_EDIT_DROP_ORDER {
+                if layout.body_lines >= EDITED_BODY_LINES {
+                    break;
+                }
+                parts.retain(|shown| *shown != part);
+                layout = Layout::new(&content, &parts, margin, height);
+            }
+        }
         if content.offers_restore && !content.names_note(&parts) {
             // `can_restore` refuses it.
             parts.retain(|part| *part != Part::KeyHints);
             layout = Layout::new(&content, &parts, margin, height);
         }
-        let body = if layout.fits && text_width >= MIN_TEXT_WIDTH && parts.contains(&Part::Body) {
-            BodyLines::new(&content, text_width, layout.body_lines)
+        let question_alone = view.discard_asked && !(layout.fits && parts.contains(&Part::Error));
+        if question_alone {
+            // The next Escape answers it, so it goes before the edited field.
+            parts = vec![Part::Error];
+            layout = Layout::new(&content, &parts, margin, height);
+            layout.fits = layout.rows.iter().all(|&(_, y)| y >= layout.card_y + 4);
+        }
+        let body = if question_alone {
+            // The next key moves the caret in the lines from before the question.
+            BodyLines {
+                extent: view.body_extent,
+                ..BodyLines::default()
+            }
+        } else if layout.fits && text_width >= MIN_TEXT_WIDTH && parts.contains(&Part::Body) {
+            let first_line = view.body_extent.edit_first_line;
+            BodyLines::new(&content, text_width, layout.body_lines, first_line)
         } else {
             BodyLines::default()
         };
@@ -1497,9 +1903,11 @@ impl NotesProductCanvas {
                 ),
                 Part::Detail => self.draw_lines(line_x, y, &content.detail, LINE_HEIGHT, secondary),
                 Part::Title if title_field.control.state.focused => {
-                    let shown = visible_end(content.title, text_width);
-                    self.draw_text(line_x, y, shown, 1, primary);
-                    self.draw_caret(line_x + text_advance(shown), y);
+                    let caret = content.caret.unwrap_or(content.title.len());
+                    let shown = window_around(content.title, caret, text_width);
+                    let before = text_advance(&content.title[shown.start..caret]);
+                    self.draw_text(line_x, y, &content.title[shown], 1, primary);
+                    self.draw_caret(line_x + before, y);
                     self.draw_focus_frame(line_x, y, text_width, GLYPH_HEIGHT);
                 }
                 Part::Title => {
@@ -1537,6 +1945,7 @@ impl NotesProductCanvas {
             body: body.extent,
             names_note,
             delete_question: names_note && content.asking && parts.contains(&Part::Error),
+            discard_question: view.discard_asked && parts.contains(&Part::Error),
         }
     }
 
@@ -1552,18 +1961,19 @@ impl NotesProductCanvas {
         let BodyExtent {
             visible_lines,
             max_scroll,
+            edit_first_line,
+            ..
         } = body.extent;
         let ink = rgba(color(LIGHT_THEME, ColorRole::TextPrimary));
         let editing = content.focused == Some(Part::Body);
-        let caret_line = content.caret.and_then(|caret| {
-            body.lines
-                .iter()
-                .position(|line| line.start <= caret && caret <= line.end)
-        });
-        let first_line = match caret_line {
-            // Scroll just far enough to keep the caret visible.
-            Some(line) => (line + 1).saturating_sub(visible_lines),
-            None => scroll.min(max_scroll),
+        let caret = content
+            .caret
+            .filter(|_| editing)
+            .map(|caret| (caret, caret_line(&body.lines, caret)));
+        let first_line = if editing {
+            edit_first_line
+        } else {
+            scroll.min(max_scroll)
         };
         let shown = body.lines.iter().skip(first_line).take(visible_lines);
         for (row, line) in shown.enumerate() {
@@ -1572,13 +1982,13 @@ impl NotesProductCanvas {
             self.draw_text(x, y, text, 1, ink);
             // While reading, mark a body that goes on below the last line.
             if row + 1 == visible_lines && first_line < max_scroll {
-                self.draw_text(x + text_advance(text), y, ELLIPSIS, 1, ink);
+                let end = text_advance(text.trim_end_matches(' '));
+                self.draw_text(x + end, y, ELLIPSIS, 1, ink);
             }
-            if let Some(caret) = content
-                .caret
-                .filter(|_| caret_line == Some(first_line + row))
-            {
-                self.draw_caret(x + text_advance(&content.body[line.start..caret]), y);
+            if let Some((caret, _)) = caret.filter(|&(_, line)| line == first_line + row) {
+                // After the space that ends a full line it stays in the field.
+                let before = text_advance(&content.body[line.start..caret]);
+                self.draw_caret(x + before.min(width), y);
             }
         }
         let height = visible_lines as i32 * LINE_HEIGHT - (LINE_HEIGHT - GLYPH_HEIGHT);
@@ -1726,48 +2136,77 @@ impl NotesProductCanvas {
     }
 }
 
-/// The note text to draw and, while a paragraph is edited, the byte offset of
-/// the caret at the end of its draft.
-fn displayed_body(
-    note: &NoteDocument,
-    draft: Option<&(ObjectId, String)>,
-) -> (String, Option<usize>) {
-    let mut blocks = Vec::new();
+/// The note text to draw and, while a paragraph is edited, the byte offset in
+/// it of the caret in the draft.
+fn displayed_body(note: &NoteDocument, view: &NotesProductView) -> (String, Option<usize>) {
+    let mut body = String::new();
     let mut caret = None;
-    let mut length = 0;
-    for block in &note.blocks {
-        let edited = draft.filter(|(block_id, _)| *block_id == block.id);
-        let text = edited.map_or_else(|| block.search_text(), |(_, draft)| draft.clone());
+    let mut is_first = true;
+    let mut push = |text: &str, draft_caret: Option<usize>| {
         // An empty draft keeps its line so that the caret has a place.
-        if text.is_empty() && edited.is_none() {
-            continue;
+        if text.is_empty() && draft_caret.is_none() {
+            return;
         }
-        length += text.len() + usize::from(!blocks.is_empty());
-        if edited.is_some() {
-            caret = Some(length);
+        if !std::mem::take(&mut is_first) {
+            body.push('\n');
         }
-        blocks.push(text);
+        caret = caret.or(draft_caret.map(|draft_caret| body.len() + draft_caret));
+        body.push_str(text);
+    };
+    let draft = view.body_draft.as_ref();
+    for block in &note.blocks {
+        match draft.filter(|(block_id, _)| *block_id == block.id) {
+            Some((_, draft)) => push(draft, Some(view.caret)),
+            None => push(&block.search_text(), None),
+        }
+        if view.new_paragraph_below == Some(block.id) {
+            if let Some((_, draft)) = draft {
+                push(draft, Some(view.caret));
+            }
+        }
     }
-    (blocks.join("\n"), caret)
+    (body, caret)
 }
 
-/// Splits text into drawn lines at newlines and at the last glyph that fits.
+/// Whether a line does not end between this and another such character: Latin
+/// letters with and without accents, digits and the signs used with them.
+fn is_latin(character: char) -> bool {
+    character.is_ascii_graphic()
+        || matches!(character, '\u{c0}'..='\u{24f}' | '\u{300}'..='\u{36f}'
+            | '\u{1e00}'..='\u{1eff}' | '\u{2019}')
+}
+
+/// Splits text into drawn lines at newlines and where a line is full. A Latin
+/// word goes to the next line whole unless it is wider than a line. The space
+/// before it stays on the full line, where it may be past `max_width`.
 fn wrap_lines(text: &str, max_width: i32) -> Vec<Range<usize>> {
     let mut lines = Vec::new();
     let mut start = 0;
     let mut used = 0;
+    // The last place in the line that does not divide a word.
+    let mut word = 0;
+    let mut previous = '\n';
     for (index, character) in text.char_indices() {
         if character == '\n' {
             lines.push(start..index);
             start = index + 1;
             used = 0;
+            previous = character;
             continue;
         }
+        if !(is_latin(previous) && is_latin(character)) {
+            word = index;
+        }
+        previous = character;
         let advance = i32::from(glyph(character).advance);
-        if index > start && used + advance > max_width {
-            lines.push(start..index);
-            start = index;
-            used = 0;
+        let ends_line = character == ' ' && used <= max_width;
+        // No Latin character is wider than what may be before the word, so the
+        // word with this one fits the next line.
+        if index > start && used + advance > max_width && !ends_line {
+            let end = if word > start { word } else { index };
+            lines.push(start..end);
+            start = end;
+            used = text_advance(&text[start..index]);
         }
         used += advance;
     }
@@ -1819,19 +2258,59 @@ fn fit_line(text: &str, max_width: i32) -> (&str, &'static str) {
 
 /// The start of a line that leaves room for an ellipsis in `max_width`.
 fn shortened_line(text: &str, max_width: i32) -> &str {
-    &text[wrap_lines(text, max_width - text_advance(ELLIPSIS)).swap_remove(0)]
+    let line = text.split('\n').next().unwrap_or_default();
+    let first = line.chars().next().map_or(0, char::len_utf8);
+    let end = fitting(line.chars(), max_width - text_advance(ELLIPSIS));
+    &line[..end.max(first)]
 }
 
-/// The end of a line that fits `max_width`, for a field with its caret at the end.
-fn visible_end(text: &str, max_width: i32) -> &str {
+/// The line the caret is drawn in. Between two lines of a wrapped text it is
+/// at the start of the second, where a typed character goes.
+fn caret_line(lines: &[Range<usize>], caret: usize) -> usize {
+    lines
+        .iter()
+        .rposition(|line| line.start <= caret)
+        .unwrap_or(0)
+}
+
+/// The last place in a line that is not to the right of `column`.
+fn caret_at_column(text: &str, lines: &[Range<usize>], line: usize, column: i32) -> usize {
+    let Range { start, end } = lines[line].clone();
+    // The end of a wrapped line is drawn as the start of the next one.
+    let wrapped = lines.get(line + 1).is_some_and(|next| next.start == end);
     let mut used = 0;
-    for (index, character) in text.char_indices().rev() {
+    let mut caret = start;
+    for (index, character) in text[start..end].char_indices() {
         used += i32::from(glyph(character).advance);
-        if used > max_width {
-            return &text[index + character.len_utf8()..];
+        let after = start + index + character.len_utf8();
+        if used > column || (wrapped && after == end) {
+            break;
         }
+        caret = after;
     }
-    text
+    caret
+}
+
+/// The part of a one-line field to show: as much as fits, with some of the
+/// text after the caret where there is any.
+fn window_around(text: &str, caret: usize, max_width: i32) -> Range<usize> {
+    let (before, after) = text.split_at(caret);
+    let ahead = text_advance(after).min(max_width / 3);
+    let start = caret - fitting(before.chars().rev(), max_width - ahead);
+    let room = max_width - text_advance(&text[start..caret]);
+    start..caret + fitting(after.chars(), room)
+}
+
+/// The length in bytes of the first characters that fit.
+fn fitting(characters: impl Iterator<Item = char>, max_width: i32) -> usize {
+    let mut used = 0;
+    characters
+        .take_while(|&character| {
+            used += i32::from(glyph(character).advance);
+            used <= max_width
+        })
+        .map(char::len_utf8)
+        .sum()
 }
 
 #[cfg(all(not(test), target_os = "linux", feature = "linux-product"))]
@@ -1885,15 +2364,29 @@ struct Glyph {
 mod generated_font;
 
 #[cfg(test)]
+mod caret_tests;
+#[cfg(test)]
 mod delete_tests;
 #[cfg(test)]
+mod discard_tests;
+#[cfg(test)]
+mod edit_rows_tests;
+#[cfg(test)]
 mod layout_tests;
+#[cfg(test)]
+mod paragraph_tests;
+#[cfg(test)]
+mod queued_input_tests;
 #[cfg(test)]
 mod refusal_tests;
 #[cfg(test)]
 mod reload_tests;
 #[cfg(test)]
 mod trash_tests;
+#[cfg(test)]
+mod typing_tests;
+#[cfg(test)]
+mod wrap_tests;
 
 fn glyph(character: char) -> Glyph {
     lookup_glyph(character).unwrap_or(Glyph {
@@ -1959,6 +2452,7 @@ fn surface_error(error: NotesSurfaceError) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use super::layout_tests::discard;
     use super::{
         glyph, lookup_glyph, rgba, NotesProductCanvas, NotesProductView, ProductInputOutcome,
         ProductStorageState, INPUT_KEY_BACKSPACE, LIGHT_THEME,
@@ -2178,28 +2672,8 @@ mod tests {
         canvas.render(&view);
         assert_ne!(canvas.pixels, before);
         assert_eq!(glyph('保').width, 9);
-        for text in [
-            "ノート",
-            "保存先は未接続です",
-            "ノートは保存できません",
-            "保存済みノートはありません",
-            "Enter: 新規ノート作成  a-z 0-9",
-            "Enter/n: 新規ノート",
-            "n: 新規ノート",
-            "PageUp/PageDown: スクロール",
-            "新規ノート編集中",
-            "保存済みノート",
-            "Enter: タイトル編集  Tab: 本文編集",
-            "タイトル編集中",
-            "入力 a-z 0-9 スペース",
-            "Up/Down: ノート選択",
-            "Enter: タイトル編集  Tab: 本文編集",
-            "本文編集中",
-            "Enter: 保存 Backspace: 削除 Esc: 取消",
-            "Esc: キャンセル",
-            "保存未確認 入力は画面に保持",
-            "Esc: 閉じる",
-        ] {
+        for key in crate::Localizer::required_keys() {
+            let text = view.localizer.text(key);
             let missing = text
                 .chars()
                 .filter(|character| !character.is_ascii())
@@ -2284,10 +2758,7 @@ mod tests {
             ProductInputOutcome::Refresh
         );
         assert_eq!(view.title_draft.as_deref(), Some("Latest titlea"));
-        assert_eq!(
-            view.apply_input(key(INPUT_KEY_ESCAPE, true)),
-            ProductInputOutcome::Refresh
-        );
+        assert_eq!(discard(&mut view), ProductInputOutcome::Refresh);
         assert!(view.title_draft.is_none());
         assert_eq!(store.commits.load(Ordering::SeqCst), 0);
     }
@@ -2328,10 +2799,7 @@ mod tests {
             view.body_draft.as_ref().map(|(_, text)| text.as_str()),
             Some("existing body a")
         );
-        assert_eq!(
-            view.apply_input(key(INPUT_KEY_ESCAPE, true)),
-            ProductInputOutcome::Refresh
-        );
+        assert_eq!(discard(&mut view), ProductInputOutcome::Refresh);
         assert!(view.body_draft.is_none());
         assert_eq!(store.inner.load(initial.id).unwrap(), Some(initial.clone()));
         assert_eq!(store.commits.load(Ordering::SeqCst), 0);
@@ -2432,10 +2900,7 @@ mod tests {
             view.apply_input(key(30, true)),
             ProductInputOutcome::Refresh
         );
-        assert_eq!(
-            view.apply_input(key(INPUT_KEY_ESCAPE, true)),
-            ProductInputOutcome::Refresh
-        );
+        assert_eq!(discard(&mut view), ProductInputOutcome::Refresh);
         assert_eq!(view.storage_state, ProductStorageState::Empty);
         assert!(view.notes.is_empty());
         assert_eq!(store.commits.load(Ordering::SeqCst), 0);
@@ -2999,7 +3464,7 @@ mod tests {
             press(&mut view, INPUT_KEY_ENTER);
             assert_eq!(state(&view), [(true, true, false), idle]);
 
-            press(&mut view, INPUT_KEY_ESCAPE);
+            discard(&mut view);
             press(&mut view, INPUT_KEY_TAB);
             assert_eq!(state(&view), [idle, (true, false, false)]);
         }

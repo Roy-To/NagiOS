@@ -96,7 +96,7 @@ fn a_full_calendar_refuses_a_new_event_without_closing() {
         let refused = next_frame(&[ENTER]);
         assert!(shows(&refused, "a", ColorRole::TextPrimary));
         assert!(shows_failure(&refused));
-        assert!(!shows_failure(&next_frame(&[ESCAPE])));
+        assert!(!shows_failure(&discard(next_frame)));
     });
     assert_eq!(owner.writes, 0);
     assert!(owner.snapshot.bytes == bytes);
@@ -116,7 +116,7 @@ fn a_refused_change_keeps_the_edited_title_and_the_stored_one() {
             assert!(shows_failure(&refused), "{refusal:?}");
 
             // Giving up shows the event as it is stored.
-            let detail = next_frame(&[ESCAPE]);
+            let detail = discard(next_frame);
             assert!(shows(&detail, "Synthetic 1", ColorRole::TextPrimary));
             assert!(!shows(&detail, "Synthetic 1a", ColorRole::TextPrimary));
             assert!(!shows_failure(&detail));
@@ -208,7 +208,6 @@ fn an_unknown_outcome_still_closes_the_product() {
 #[test]
 fn the_failure_is_readable_wherever_a_delete_can_be_confirmed() {
     let policy = DisplayPolicy::tokyo().unwrap();
-    let day = Date::new(2026, 12, 8).unwrap();
     let mut confirmable = 0;
     for description in [
         "",
@@ -219,9 +218,8 @@ fn the_failure_is_readable_wherever_a_delete_can_be_confirmed() {
             for width in (40..=320).step_by(40) {
                 // Every height at which lines are given up, then two with room.
                 for height in (12..=64).chain([112, 200]) {
-                    let draw = |mode| {
-                        event_detail(ready(width, height), locale, &event, day, &policy, mode, 0)
-                    };
+                    let draw =
+                        |mode| event_detail(ready(width, height), locale, &event, &policy, mode, 0);
                     if !draw(DetailMode::ConfirmDelete).names_event {
                         continue;
                     }
@@ -261,6 +259,7 @@ fn every_editor_error_is_drawn_in_the_same_place() {
                 (EditorError::NotSaved, "calendar.save_failed"),
                 (EditorError::EventChanged, "calendar.event_changed"),
                 (EditorError::EventDeleted, "calendar.event_deleted"),
+                (EditorError::DiscardAsked, "calendar.discard_confirm"),
             ] {
                 assert_eq!(at(error, key), place, "{key}");
             }

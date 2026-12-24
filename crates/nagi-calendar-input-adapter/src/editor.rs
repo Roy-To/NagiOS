@@ -43,6 +43,14 @@ pub struct CalendarEditor {
     fields: [String; 5],
     focused: usize,
     editable_times: bool,
+    /// From the start to the end, where the end follows an edited start: see
+    /// [`Self::with_end_following_start`]. `None` once the user edits the end.
+    kept_length: Option<i64>,
+    /// Where the focused field is edited, in bytes. At its end unless
+    /// `moves_caret`.
+    caret: usize,
+    moves_caret: bool,
+    signs_in_title: bool,
 }
 
 impl CalendarEditor {
@@ -82,10 +90,46 @@ impl CalendarEditor {
         };
         Self {
             original,
+            caret: fields[0].len(),
             fields,
             focused: 0,
             editable_times,
+            kept_length: None,
+            moves_caret: false,
+            signs_in_title: false,
         }
+    }
+
+    /// Lets the end move with an edited start, so that the event keeps its
+    /// length, until the user edits the end. Off unless a screen asks for it.
+    #[must_use]
+    pub fn with_end_following_start(mut self) -> Self {
+        if let Schedule::Zoned { start, end, .. } = &self.original.schedule {
+            self.kept_length = Some(end.naive_micros() - start.naive_micros());
+        }
+        self
+    }
+
+    /// Lets Left, Right, Home and End move the caret, and Delete remove what is
+    /// after it. Off unless a screen asks for it, since the screen has to draw
+    /// the caret.
+    #[must_use]
+    pub fn with_moving_caret(mut self) -> Self {
+        self.moves_caret = true;
+        self
+    }
+
+    /// Lets the title take the printable ASCII signs, not only letters, digits
+    /// and spaces. Off unless a screen asks for it.
+    #[must_use]
+    pub fn with_signs_in_title(mut self) -> Self {
+        self.signs_in_title = true;
+        self
+    }
+
+    /// Where the focused field is edited, in bytes, if the caret can move.
+    pub fn caret(&self) -> Option<usize> {
+        self.moves_caret.then_some(self.caret)
     }
 
     pub fn fields(&self) -> &[String; 5] {
@@ -105,42 +149,104 @@ impl CalendarEditor {
     }
 
     pub fn handle(&mut self, key: CalendarKey) -> EditorAction {
-        use CalendarKey::{Backspace, Navigation, Space, Text};
+        use CalendarKey::{Backspace, Delete, Navigation, Space, Text};
         let count = self.field_count();
         match key {
             Navigation(KeyCode::Escape) => return EditorAction::Cancel,
             Navigation(KeyCode::Enter) => return EditorAction::Submit,
-            Navigation(KeyCode::Tab | KeyCode::ArrowDown) => {
-                self.focused = (self.focused + 1) % count
-            }
-            Navigation(KeyCode::ArrowUp) => self.focused = (self.focused + count - 1) % count,
+            Navigation(KeyCode::Tab | KeyCode::ArrowDown) => self.focus((self.focused + 1) % count),
+            Navigation(KeyCode::ArrowUp) => self.focus((self.focused + count - 1) % count),
             Backspace => {
-                self.fields[self.focused].pop();
+                if let Some(before) = self.before_caret() {
+                    self.caret = before;
+                    self.remove_after_caret();
+                }
             }
             Space => {
                 if self.focused == 0 && self.fields[0].chars().count() < 64 {
-                    self.fields[0].push(' ');
+                    self.insert(' ');
                 }
             }
             Text(ch) => {
-                let field = &mut self.fields[self.focused];
+                let field = &self.fields[self.focused];
                 let max = match self.focused {
                     0 => 64,
                     1 | 3 => 8,
                     _ => 4,
                 };
                 let valid = if self.focused == 0 {
-                    ch.is_ascii_alphanumeric()
+                    ch.is_ascii_alphanumeric() || (self.signs_in_title && ch.is_ascii_punctuation())
                 } else {
                     ch.is_ascii_digit()
                 };
                 if valid && field.chars().count() < max {
-                    field.push(ch);
+                    self.insert(ch);
                 }
             }
+            // Nothing is after a caret that does not move.
+            Delete => self.remove_after_caret(),
+            Navigation(key) if self.moves_caret => match key {
+                KeyCode::ArrowLeft => self.caret = self.before_caret().unwrap_or(0),
+                KeyCode::ArrowRight => {
+                    let after = self.fields[self.focused][self.caret..].chars().next();
+                    self.caret += after.map_or(0, char::len_utf8);
+                }
+                KeyCode::Home => self.caret = 0,
+                KeyCode::End => self.caret = self.fields[self.focused].len(),
+                _ => {}
+            },
             _ => {}
         }
         EditorAction::Continue
+    }
+
+    /// Goes to the end of a field.
+    fn focus(&mut self, field: usize) {
+        self.focused = field;
+        self.caret = self.fields[field].len();
+    }
+
+    /// Where the character before the caret starts.
+    fn before_caret(&self) -> Option<usize> {
+        let before = &self.fields[self.focused][..self.caret];
+        before.char_indices().next_back().map(|(start, _)| start)
+    }
+
+    fn insert(&mut self, character: char) {
+        self.fields[self.focused].insert(self.caret, character);
+        self.caret += character.len_utf8();
+        self.field_edited();
+    }
+
+    fn remove_after_caret(&mut self) {
+        let field = &mut self.fields[self.focused];
+        if self.caret < field.len() {
+            field.remove(self.caret);
+            self.field_edited();
+        }
+    }
+
+    /// Moves the end with an edited start, unless the user has edited the end.
+    fn field_edited(&mut self) {
+        match self.focused {
+            1 | 2 => {}
+            3 | 4 => {
+                self.kept_length = None;
+                return;
+            }
+            _ => return,
+        }
+        // While the start is half typed, or where the end would leave the
+        // calendar, the end stays as it is.
+        let moved = self.kept_length.and_then(|length| {
+            let date = parse_date(&self.fields[1]).ok()?;
+            let start = parse_time(date, &self.fields[2]).ok()?;
+            start.checked_add(length).ok()
+        });
+        if let Some(end) = moved {
+            self.fields[3] = date_digits(end.date());
+            self.fields[4] = time_digits(end);
+        }
     }
 
     pub fn draft(&self) -> Result<EventDraft> {
@@ -151,8 +257,8 @@ impl CalendarEditor {
     /// the field to correct.
     pub fn submit(&mut self) -> core::result::Result<EventDraft, EditorProblem> {
         self.check().map_err(|rejection| {
-            if let Some(field) = rejection.field {
-                self.focused = field;
+            if let Some(field) = rejection.field.filter(|field| *field != self.focused) {
+                self.focus(field);
             }
             rejection.problem
         })

@@ -1,3 +1,459 @@
+## Files copy destination Japanese glyph coverage — 2026-12-24
+
+Status: **PARTIAL for 0.2-M07; the Files product wording now uses glyphs
+available in the unchanged native font table.** The Japanese copy destination
+caption changed from `コピー先フォルダー` to `作成先フォルダー`, and the
+shortcut legend changed `コピー` and `複製` to `同じものを作成` and
+`もう1つ`. The C entry was revised after review showed that `保存` did not
+identify the copy operation; the final legend is about 413 pixels wide and
+fits the 628-pixel text area of the 640-pixel product surface. The English
+strings already use only available ASCII glyphs and are unchanged. The
+product Files surface selects these localization keys while choosing a copy
+destination and when drawing the normal shortcut overlay.
+
+The standalone native bitmap font test failed before the change because
+`コピー先フォルダー` required missing U+30D4 (`ピ`); the shortcut legend also
+required missing `複` and `製`. It passed all eight tests after the wording
+change. The pinned `nightly-2025-08-01` aarch64 Host Files suite passed 154
+library tests and seven preview acceptance tests. The cursor, storage,
+permissions, Session, manifest, and `nagi-init` font data are unchanged.
+Product Linux execution and QEMU were not run.
+
+## Settings owner-channel client — 2026-12-24
+
+Status: **PARTIAL for the Settings persistence design; app-side client only.**
+The Settings product process can now adopt an optional connected AF_UNIX owner
+stream on inherited descriptor 4 and use the bounded
+`nagi-settings-owner-channel` protocol for snapshot reads, revision-checked
+replacements, and stored-locale mirror requests. The channel carries no
+ObjectId, profile, path, or Session selector; Settings passes a placeholder key
+that the client never transmits. A transport error, malformed reply, or reply
+of the wrong kind keeps the client poisoned. A valid outcome-unknown response
+keeps the connection available for an explicit read without retrying the write.
+
+The socketpair regression saves Japanese and Dark through the channel and
+reopens them through a second client, covering H-5. When descriptor 4 is
+absent, the product provider remains `Unavailable`, so Settings keeps its
+fail-closed reload-required behavior and does not claim a write path, covering
+H-6. The outcome-unknown reload regression failed before the client change and
+passed afterward; the same suite also fixes the channel's response to conflict,
+rejected, not-applied, truncated, wrong-kind, and mismatched-locale replies.
+The pinned `nightly-2025-08-01` x86-64 macOS Host passed all 46 Settings library
+tests and warning-denied all-targets Clippy. The x86-64 Linux
+`linux-settings-product` all-targets check compiled the product entry,
+including descriptor 4 adoption. Linux Clippy passed with the crate's existing
+`manual_contains` and `too_many_arguments` warnings allowed.
+
+PID 1 does not pass descriptor 4 yet, so the product image remains unable to
+save Settings until the separate owner-worker PR. This change does not modify
+`user/nagi-init`, the imported Settings store modules, storage format,
+permissions, manifest, or release artifacts. Product Linux execution and QEMU
+were not run.
+
+## Calendar repeated-delete confirmation — 2026-12-24
+
+Status: **PARTIAL for 0.2-M07 Calendar product polish; Host verification only.**
+Deleting an event with a saved recurrence now shows a separate English and
+Japanese confirmation that every occurrence will be removed. The ordinary
+single-event delete confirmation is unchanged. The Calendar product derives
+the warning from the recurrence already present in the projected Event and
+uses the same text for its accessible description.
+
+The new warning fits the 320-by-20 one-line surface in both languages. The
+Japanese text uses only characters already present in the pinned product font;
+the generated font, `nagi-init`, storage format, permissions, owner protocol,
+and public API are unchanged. A focused regression failed before the change and
+passed afterward, and a product-loop regression confirmed that a projected
+repeated row uses the new confirmation. The pinned `nightly-2025-08-01`
+aarch64 Host run passed 8 localization tests, 137 Calendar library tests, one
+Calendar product binary test, and four product-entry tests; the existing
+ten-second idle-read measurement remains ignored. Changed-file rustfmt and
+`git diff --check` passed. Calendar all-targets Clippy passed with warnings
+denied after allowing only two pre-existing warnings in unchanged files.
+Product Linux and QEMU were not run.
+
+## Settings owner channel wire contract — 2026-12-24
+
+Status: **PARTIAL for the Settings persistence design; Host wire contract only.**
+The new `nagi-settings-owner-channel` crate defines the bounded four-byte
+length plus JSON channel described by the Settings persistence design. It
+carries Read, Replace, and MirrorStoredLocale requests and their snapshot,
+write-outcome, and mirror replies. The channel has no ObjectId, profile, path,
+or Session selector.
+
+Both directions reject unknown fields and operations, zero revision values,
+payloads above the codec's 32-byte header plus 4096-byte payload limit, and
+malformed or mismatched length prefixes. A transport frame above 32 KiB is
+rejected from its declared length before payload allocation or reading. The
+H-1 acceptance tests failed before the crate implementation and passed
+afterward on the pinned `nightly-2025-08-01` aarch64 Host. The package's six
+integration tests, warning-denied all-targets Clippy, rustfmt, and diff check
+pass.
+
+The crate is not connected to Settings, PID 1, Session, or stored data. The
+existing settings format and permissions are unchanged. Product Linux and QEMU
+were not run.
+
+## First-party preview identifier alignment — 2026-12-23
+
+Status: **PARTIAL for M19/M26; Host preview identities aligned.** Search and
+Home preview apps, continuation references, typed open actions, and the
+first-party integration preview now use the product manifest identities
+`org.nagi.files` and `org.nagi.notes`. Four focused regressions failed before
+the change and passed afterward. The locked macOS arm64 Host suites then
+passed 132 Search/Home library tests and 35 first-party integration library
+tests; all-targets warning-denied Clippy and rustfmt passed for both crates.
+
+The development Notes identity in `nagi-init`, the development Notes `APP_ID`,
+and identities written into Files Activity or other persisted data are
+unchanged. A review-follow-up regression confirmed that Files history retains
+the `com.nagi.files` context emitted by `FilesService` while Search and typed
+open actions use the `org.nagi.files` manifest identity. Notes search, open
+revalidation, and Home registry now use the existing product Notes identity,
+while Notes Activity retains `com.nagi.notes`. Manifest-identity regressions
+cover both Files and Notes, and the Home Search host workflow runs when either
+manifest changes. Product Linux and QEMU were not run.
+
+## Notes opening time with many saved revisions — 2026-12-24
+
+Status: **PARTIAL for Notes storage reads; Host evidence only.** In the boot
+long-run check of main `794190cf` (Actions 51453325655), opening Notes went from
+about 0.3 to 0.7 seconds over 30 cycles of saving, in both languages (#1141).
+Every operation of the Notes object store decoded every saved revision of every
+note twice, and a save encoded and decoded all of them again. Now the first
+operation decodes each once. The store then keeps the SHA-256 digest of the
+object that passed, and no note text; while the bytes it reads are the same, it
+decodes only the notes it returns. A save keeps the checked text of older
+records.
+
+The stored format is unchanged. Tests compare the bytes written by a save with
+an independent encoder, and refuse every single damaged byte, also after the
+object was checked, the first record version and other spacing. These pass on
+the old code too; the test that bounds the number of decodes failed before the
+change. In a release build on the macOS arm64 Host with 300 notes of three
+revisions, the three operations that open Notes went from 29.5 to 9.5 ms, and a
+save with the reads after it from 35 to 4.4 ms. 176 Notes library, 35
+acceptance, one session-gate, three table and 35 integration tests passed.
+
+The first check still grows with the number of saved revisions, and a list with
+the number of notes. That this was the cause of the growth on the boot image is
+likely but not measured. Product Linux and QEMU were not run with this change.
+
+## Settings password change unavailable notice — 2026-12-24
+
+Status: **PARTIAL for 0.2 Settings product integration; Host regression added.**
+Selecting Change password in the standalone product Settings process no longer
+returns the unavailable-route error that made `main` exit with code 78. The
+surface redraws in place with a localized notice that password change is not
+available from this surface yet. The Japanese message uses only characters in
+the product Settings font, so it renders without replacing a character with a
+box. The notice has priority over the existing reload-required status and
+clears on the next input; moving focus or closing Settings continues through
+the existing surface actions.
+
+The password row still produces the fail-closed `PasswordChangeRequested`
+action. This change only handles that request at the product process boundary:
+it does not install a password verifier, call a password callback, open a
+path, or change a Settings Session, stored format, permission, or manifest.
+The new English and Japanese text is in the shared
+`user/nagi-localization` catalogs under `settings.password.unavailable`.
+
+The regression failed with the real catalog behavior until its fixture was
+changed to return the same `PreferencesError::Unavailable` as the product
+provider. With the glyph-safe Japanese wording, the pinned
+`nightly-2025-08-01` x86-64 macOS Host passed all 38 Settings library tests,
+including both localized notices and the transition back to normal focus
+handling, and all 8 shared localization tests. A direct check of the generated
+font table found none of the 21 non-ASCII characters in the notice missing.
+The existing full font harness then reached `コピー先フォルダー` and stopped on
+the pre-existing Files glyph `ピ` instead of the Settings notice. All-targets
+Clippy with warnings denied, changed-file rustfmt, and `git diff --check`
+passed. The x86-64 Linux all-targets check with `linux-settings-product`
+compiled. Product Linux execution and QEMU were not run.
+
+## Calendar repeated agenda performance and selection — 2026-12-24
+
+Status: **PARTIAL for Calendar product display; formal 0.2 acceptance was not run.**
+The product day agenda projects stored recurrence rules onto the displayed day,
+reuses that projection while the day and owner-returned events are unchanged,
+and keeps each occurrence's original key for keyboard selection even when
+several rows share one canonical `EventId`. Opening a row still resolves that
+canonical ID through the existing owner store.
+
+When several events share a day, the projection reserves one row for each event
+it has not processed before expanding the current rule. An over-limit series
+falls back to its original row, keeping the combined result within the agenda
+cap while later events remain visible.
+
+An occurrence or scan limit stays attached to the affected series. If that rule
+cannot be expanded within the existing per-event bounds, the day keeps the
+rule's original row when its stored base schedule touches that day, while other
+events remain visible instead of Calendar closing.
+
+The existing bounded recurrence expander now starts near the requested display
+window and stops after that window when no override can move an earlier
+occurrence into it. Excluded occurrences are skipped before time-zone
+resolution, so an excluded nonexistent local time does not fail the rest of a
+series. The public signature, stored data, permissions, wire form, and manifest
+are unchanged. Overrides keep the conservative full scan because they can move
+an earlier occurrence into the requested window.
+
+COUNT bookkeeping no longer walks every prior weekly or monthly candidate.
+Weekly rules count the arithmetic sequence for each selected weekday, while
+monthly rules count the selected months through their 12-month pattern and the
+Gregorian leap-year cycle. Missing month-end dates still do not consume COUNT.
+The leap-year predicate uses checked remainders so it compiles with the pinned
+`nightly-2025-08-01` toolchain without accepting Clippy's `is_multiple_of`
+rewrite, which is unavailable in that compiler.
+
+The follow-up regressions failed before the fix: repeated rows did not have
+distinct selectable positions, 100 legal daily `Count(65_536)` rules had not
+finished after 30 seconds, 100 legal weekly `Count(65_536)` rules took 10.88
+seconds, 100 legal monthly month-end `Count(65_536)` rules took 1.09 seconds,
+and over-limit or scan-limited rules prevented other events from being
+displayed. Excluding a New York spring-forward gap failed with
+`NonexistentLocalTime` before the EXDATE fix and passed afterward. The final
+pinned `nightly-2025-08-01` aarch64 Host run passed 125 Calendar product
+library tests, one product binary test, four product-entry tests, and all 106
+Calendar Core tests; the existing ten-second idle-read measurement remains
+ignored. The daily, weekly, and monthly display performance tests also pass.
+Changed-file rustfmt, `git diff --check`, and Calendar Core all-targets Clippy
+with warnings denied passed. Calendar Core needed no lint allowance, and the
+Calendar product Clippy result remains the prior three pre-existing lint
+classes in unchanged code. Product Linux and QEMU were not run.
+
+## Calendar fast typing — 2026-12-24
+
+Status: **PARTIAL for Calendar product display; whether this ends the lost
+characters of #1128 is not known.** While an event was edited, the product
+Calendar loop read the whole stored calendar and drew the screen for every press
+and every release. Text that is already waiting for the open editor is now
+applied in order after one check of the Session and drawn once, with at most 64
+further presses and releases to a frame. Every other input waits until that text
+was drawn and gets its own check, so Enter, Tab and the question behind Escape
+still act on what the screen shows.
+
+The Session check for typing therefore runs once for each group of waiting text
+instead of once for each input. Typing changes only the draft and never the
+store. A regression confirms that text typed after the Session is over ends
+Calendar without another frame or a write.
+
+The product-loop regression with 40 typed characters failed before the change
+with 40 frames and now stays within 20 frames and 40 reads. On the macOS arm64
+Host, 136 library, one binary and four product-entry tests passed; the existing
+ten-second idle-read measurement remains ignored.
+
+The Desktop's own keyboard reading in PID 1 is unchanged. Stored data,
+permissions, the manifest and the wire form are unchanged. Product Linux and
+QEMU were not run.
+
+## Files unused trash listing — 2026-12-23
+
+Status: **PARTIAL for 0.2-M07; owner-scoped Files regression added.** The
+product Files trash view now treats a user profile with no internal Files
+storage as an empty trash instead of passing a missing-directory error to the
+permission response. Listing does not create `.nagi-files`, `trash`, or an
+index. Existing internal storage and trash directories are still verified,
+and a non-directory at either location is still rejected with
+`SandboxEscape`.
+
+The product path is `surface_owner_view::refresh_trash` -> owner-channel
+`Request::List { trash: true }` -> `FilesService::list_trash` ->
+`OwnerScopedSandboxProvider::list_trash`. The change is in that final
+provider path; no UI strings, permissions, public types, or saved formats
+changed.
+
+Three Linux/root provider regressions were added for a fresh profile, an
+internal directory without a trash directory, and non-directory internal or
+trash entries. The storage-state decision is a root-independent
+`trash_storage_requirement` function with a regular unit test for all four
+internal/trash combinations. That test runs under the Linux `ubuntu-host`
+ordinary `cargo test` job without a privileged fixture. The three provider
+regressions remain ignored because they need a Linux root fixture, and the
+current CI workflow does not select them; adding those root runs requires a
+separate workflow decision.
+
+The four tests compile into the Linux x86-64 musl test binary. The pinned
+macOS arm64 Host Files suite passed 140 tests and all seven preview acceptance
+tests; changed-file rustfmt and `git diff --check` passed. Clippy passed after
+allowing only pre-existing warnings in four unchanged tests/sources. The new
+Linux tests were not executed on this macOS arm64 Host; the ignored root
+regressions remain unexecuted, and product Linux execution and QEMU were not
+run.
+## Files copy and duplicate — 2026-12-23
+
+Status: **PARTIAL for 0.2-M23; copy and sibling duplicate now reach the product surface.**
+The brokered Files screen exposes Copy and Duplicate through the existing owner
+channel and `FilesService`. Copy preserves the selected name in its destination
+folder; a same-name destination is reported as a conflict without overwriting it.
+Duplicate creates the existing automatic `copy` / `copy 2` sibling names and
+focuses the new entry. All mutations continue through the existing capability,
+identity, and operation hooks.
+
+The new product-boundary regressions cover destination conflicts, automatic
+duplicate names, conflict feedback on the surface, and removal of a partially
+created destination when the filesystem provider fails. A service-level guard
+also rejects a destination inside the selected source before the provider can
+create a recursive copy. Copy and duplicate poll the owner channel throughout
+provider work, so a closed or inactive owner stops the copy and removes a
+partial destination. `FilesKeyAction` keeps its existing public variants;
+copy and duplicate use a separate brokered-surface action so the PID 1 console
+continues to compile its exhaustive dispatch. The product
+`OwnerScopedSandboxProvider` traverses directories with an explicit work stack
+and calls the existing file copy for regular files, leaving the storage-owner
+recursive helper unchanged. `SandboxProvider` also traverses and cleans deeply
+nested trees without recursion and keeps its file buffer on the heap.
+
+Linux-only owner-scoped regressions cover a 160-level copy and removal of a
+partial tree when the owner becomes inactive. They compiled into the x86-64
+Linux musl test binary; this macOS Host did not execute them. The arm64 Host
+run passed 152 Files library tests and seven preview acceptance tests. Changed-file
+rustfmt, `git diff --check`, Linux x86-64 musl library/product-entry type checks,
+and the `nagi-init` Linux musl product-feature check passed.
+All-targets Clippy with warnings denied passed after allowing only three
+pre-existing lint classes in unchanged Files files. Product Linux execution and
+QEMU were not run.
+
+## Diagnostics report output paths — 2026-12-23
+
+Status: **PARTIAL for 0.2-M04; command notices use the existing safe renderer.**
+`diagnostics`, `verify`, and `smoke` now escape terminal controls and Unicode
+line/paragraph separators when reporting the path passed to `--output`. Both
+successful-write and write-failure notices use the same representation. Report
+bytes, command outcomes, permissions, and public contracts are unchanged.
+
+The control-character process-boundary regression failed before the change.
+The final Host run passed 137 CLI library tests, 34 CLI integration tests, and
+six receipt integration tests. Changed-file rustfmt and `git diff --check`
+passed, all-target warning-denied Clippy passed, and the Linux x86-64 musl
+all-target type-check passed. Product Linux execution and QEMU were not run.
+
+The regression fixture removes its temporary directory on drop. Because Windows
+does not permit control characters in file names, the successful-write fixture
+runs on Unix; the write-failure notice remains exercised on every host through
+a missing parent directory.
+
+## Package CLI output paths — 2026-12-23
+
+Status: **PARTIAL for 0.2-M12; public CLI output hardened.** `nagi-pkg` now
+escapes terminal controls and Unicode line/paragraph separators before it
+prints an input or output path in successful manifest-validation and package
+build messages. Ordinary Unicode and path separators remain readable. Manifest
+validation, package bytes, signatures, permissions, and public contracts are
+unchanged.
+
+The control-character unit regression failed before the helper was added. The
+final Host run passed 23 unit tests with one existing ignored case, three
+manifest CLI tests, six manifest diagnostic tests, and two README-flow tests.
+Changed-file rustfmt and `git diff --check` passed, all-target warning-denied
+Clippy passed, and the Linux x86-64 musl all-target type-check passed. Product
+Linux execution and QEMU were not run.
+
+## Notes and Calendar key hints, and the Japanese name of Notes — 2026-12-24
+
+Status: **PARTIAL for Notes and Calendar product display; Host evidence only.**
+Both editors accept capital letters and signs, but Notes still said "Type a-z,
+0-9 or Space" and Calendar "A-Z/0-9 only". The hints now name letters, digits
+and symbols, in both languages. The Japanese text gives `!?` as examples,
+because the bundled font has no glyph for one character of the usual word.
+Calendar has its own new string, `calendar.edit_text_hint`; the PID 1 Calendar
+screen keeps `calendar.edit_hint`.
+
+In Japanese the Desktop calls the app "メモ" while its own screen said "ノート"
+(#1124). Every Japanese string of the Notes package now says "メモ". A test
+compares it with the name on the Desktop tile. Home and Search still say "ノート"
+in their own catalog, which this change does not touch.
+
+The new tests failed before the change. On the macOS arm64 Host, 173 Notes
+library, 35 acceptance, one session-gate, three table, 137 Calendar library, one
+binary, four product-entry and eight shared localization tests passed. Stored
+data, permissions, manifests and PID 1 are unchanged. Product Linux and QEMU
+were not run.
+
+## Notes fast typing — 2026-12-24
+
+Status: **PARTIAL for Notes product display; whether this ends the lost
+characters of #1128 is not known.** The product Notes loop drew and sent a whole
+frame for every typed character before it read the next key. It now reads input
+on its own thread through a bounded queue, applies text that is already waiting
+in order, and draws it together, with at most 32 keys to a frame. A full queue
+holds the stream back and drops nothing. Every other key is applied only after
+the text before it was drawn, so Up, Down, Enter and the questions behind Escape
+and Delete still act on what the screen shows.
+
+The product-loop regression with 20 typed characters failed before the change
+with 21 frames and now stays within 10. Other tests compare waiting keys with
+the same keys given one at a time, in both languages and both fields, and check
+the 32-key limit and the refusal of text past the body limit. On the macOS arm64
+Host, 171 library, 35 acceptance, one session-gate and three table tests passed.
+
+The Desktop's own keyboard reading in PID 1 is unchanged. Stored data,
+permissions, the manifest and the wire form are unchanged. Product Linux and
+QEMU were not run.
+
+## Notes Search cross-field matches and disappearing notes — 2026-12-23
+
+Status: **PARTIAL for M19; Host regression coverage expanded.** The Notes
+Search provider now checks all query terms across a note's title, tags and
+blocks. A match that no single field contains becomes one note-level
+`SearchHit` with no block id, while title, tag and single-block matches keep
+their existing representation. The first-party Host adapter supplies each
+matching block's search text for block hits and combined title, tags and body
+only for note-level hits. It keeps the bounded provider snippet as the preview,
+so terms in different fields or blocks survive shared relevance without
+duplicating the whole note for every block hit.
+
+After the initial list, a note that disappears or is already deleted is left
+out of both `records` and `search`. A search also rechecks the document returned
+by `get_note`, so a note deleted after authorization cannot survive as a stale
+candidate. A temporarily busy note is skipped by a search request so the other
+Notes candidates remain available, while `records` still reports the busy
+error so an index rebuild cannot mistake a partial snapshot for a complete one.
+Search APIs, permission checks, manifests, wire forms, and saved formats are
+unchanged.
+
+Three regressions failed before implementation: a query split between the title
+and a block returned no hit, a note that disappeared while building records
+failed the whole result, and the shared first-party search path dropped a
+cross-field match. Added regressions also cover deletion after listing and a
+busy note during provider enumeration. Afterward, the locked macOS arm64 Host
+suite with the repository-pinned nightly passed 118 Notes library, 35 Notes
+acceptance and 1 Notes session-gate tests, plus all 29 first-party integration
+tests. Notes and integration formatting and `git diff --check` passed.
+Integration all-targets Clippy with warnings denied passed. Notes all-targets
+Clippy passed after allowing only three pre-existing warnings in unchanged
+files. The Linux musl `linux-product` Notes check passed as compilation only.
+
+Review follow-up added three regressions that each failed before correction: a
+delete completing after authorization left a candidate from the re-read note,
+block hits used the whole note for every candidate and changed the selected
+preview, and a punctuation-only query term split across fields was dropped by
+shared ranking. The Host adapter now rejects the deleted document, gives a
+block hit only that block's search text, and builds the cross-field text only
+for note-level hits. Afterward, all 32 first-party integration tests,
+all-targets Clippy with warnings denied, formatting, and `git diff --check`
+passed. This follow-up did not change Notes package code.
+
+Product Linux acceptance, QEMU, and target execution were not run. M19 remains
+`PARTIAL`.
+
+## Files low-height overlay focus — 2026-12-23
+
+Status: **PARTIAL for 0.2-M07; Host rendering regression added.** The Files
+owner view now limits passive bottom overlays so the three-pane canvas retains
+enough height for the focused resource row. Preview rows are reduced before
+they can cover that row, and a passive overlay is omitted when even its
+caption would consume the reserved height. The selected trash row remains
+visible in its own overlay, and the active name editor retains its input line.
+No input binding, permission, storage, public API, or saved format changed.
+
+The new narrow-height preview test failed with an overlay starting at `y=0`
+before the fix. Afterward the Files library passed 140 Host tests, its preview
+acceptance passed 7/7, the changed file passed rustfmt and `git diff --check`,
+and warning-denied Clippy passed after allowing two existing warnings outside
+this change. The Linux musl library type-check passed. Product Linux visual
+acceptance and QEMU were not run.
+
 ## Albert compatibility operation fixture — 2026-12-23
 
 Status: **PARTIAL for 0.2-M27.01; engine-neutral operation data added.** The

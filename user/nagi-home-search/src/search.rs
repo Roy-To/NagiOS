@@ -262,6 +262,22 @@ pub enum ProviderError {
 pub trait SearchProvider: Send + Sync {
     fn descriptor(&self) -> ProviderDescriptor;
     fn search(&self, query: &SearchQuery) -> Result<Vec<SearchCandidate>, ProviderError>;
+
+    /// What the coordinator asks for. A provider that can read a part of its
+    /// content returns that part and says so here.
+    fn answer(&self, query: &SearchQuery) -> Result<ProviderAnswer, ProviderError> {
+        self.search(query).map(|candidates| ProviderAnswer {
+            candidates,
+            missing_key: None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProviderAnswer {
+    pub candidates: Vec<SearchCandidate>,
+    /// The message that says what is missing, or none for a whole answer.
+    pub missing_key: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -316,6 +332,10 @@ pub struct ProviderIssue {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProviderIssueKind {
     Failed(ProviderError),
+    /// The provider's results are listed, but it could not read everything.
+    Partial {
+        message_key: &'static str,
+    },
     TimedOut,
     StartFailed,
     PermissionDenied,
@@ -491,7 +511,7 @@ impl SearchCoordinator {
                 } else {
                     // A crash is an answer too: without one the caller would
                     // wait for the deadline and report a timeout.
-                    catch_unwind(AssertUnwindSafe(|| provider.search(&provider_query)))
+                    catch_unwind(AssertUnwindSafe(|| provider.answer(&provider_query)))
                         .unwrap_or(Err(ProviderError::Failed))
                 };
                 drop(slot);
@@ -526,9 +546,15 @@ impl SearchCoordinator {
             let remaining = deadline.saturating_duration_since(now);
             let wait = remaining.min(Duration::from_millis(10));
             match receiver.recv_timeout(wait) {
-                Ok((descriptor, Ok(results))) => {
+                Ok((descriptor, Ok(answer))) => {
                     pending.remove(&descriptor.id);
-                    for candidate in results {
+                    if let Some(message_key) = answer.missing_key {
+                        issues.push(ProviderIssue {
+                            provider_id: descriptor.id.clone(),
+                            kind: ProviderIssueKind::Partial { message_key },
+                        });
+                    }
+                    for candidate in answer.candidates {
                         if query
                             .capabilities
                             .allows(candidate.visibility_capability.as_ref())
@@ -850,10 +876,11 @@ fn stable_hash(bytes: &[u8]) -> u64 {
 fn issue_order(issue: &ProviderIssueKind) -> u8 {
     match issue {
         ProviderIssueKind::Failed(_) => 0,
-        ProviderIssueKind::TimedOut => 1,
-        ProviderIssueKind::StartFailed => 2,
-        ProviderIssueKind::PermissionDenied => 3,
-        ProviderIssueKind::DuplicateProvider => 4,
+        ProviderIssueKind::Partial { .. } => 1,
+        ProviderIssueKind::TimedOut => 2,
+        ProviderIssueKind::StartFailed => 3,
+        ProviderIssueKind::PermissionDenied => 4,
+        ProviderIssueKind::DuplicateProvider => 5,
     }
 }
 
@@ -1296,7 +1323,7 @@ mod tests {
                 action: Some(SearchAction {
                     action: TypedAction::OpenObject {
                         object_id: ObjectId(7),
-                        app_id: AppId::from_identifier(b"com.nagi.files"),
+                        app_id: AppId::from_identifier(b"org.nagi.files"),
                     },
                     required_capability: Some(CapabilityId::new("files.open").unwrap()),
                     availability: ActionAvailability::Ready,

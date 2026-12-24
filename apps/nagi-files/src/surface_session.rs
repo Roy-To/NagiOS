@@ -26,6 +26,9 @@ mod owner_view;
 /// behind, the blocking sender applies backpressure to the single stream reader
 /// instead of dropping key transitions or treating a full queue as disconnect.
 const INPUT_EVENT_QUEUE_CAPACITY: usize = 32;
+/// Waiting keyboard records taken into one frame while a name is edited.
+/// Presses and releases both count, so that each redraw still has a bound.
+const MAX_WAITING_INPUTS_PER_FRAME: usize = 64;
 
 type InputWorkerMessage = Result<Option<SurfaceInputEvent>, io::Error>;
 
@@ -92,34 +95,10 @@ fn run_surface(stream: UnixStream, locale: Locale, owner: Option<UnixStream>) ->
             &mut presenter,
         );
     }
-    while result.is_ok() {
-        let event = match events_rx.recv() {
-            Ok(Ok(Some(event))) => event,
-            Ok(Ok(None)) | Err(_) => break,
-            Ok(Err(error)) => {
-                result = Err(error);
-                break;
-            }
-        };
-        let action = match owner.as_mut() {
-            Some(owner) => owner.on_input(&mut app, event),
-            None => Ok(apply_focused_input(&mut app, event)),
-        };
-        match action {
-            Ok(InputDisposition::Close) => break,
-            Ok(InputDisposition::StateChanged) => {
-                result = redraw(
-                    &app,
-                    message,
-                    owner.as_ref(),
-                    locale,
-                    &mut canvas,
-                    &mut presenter,
-                );
-            }
-            Ok(InputDisposition::Unchanged) => {}
-            Err(error) => result = Err(error),
-        }
+    if result.is_ok() {
+        result = drive_surface(&mut app, &mut owner, &events_rx, |app, owner| {
+            redraw(app, message, owner, locale, &mut canvas, &mut presenter)
+        });
     }
 
     // Dropping the receiver releases a worker blocked by a full queue. Cancel
@@ -130,6 +109,79 @@ fn run_surface(stream: UnixStream, locale: Locale, owner: Option<UnixStream>) ->
         result = Err(io::Error::other("Files surface input worker panicked"));
     }
     result.and(cancel_result)
+}
+
+fn drive_surface(
+    app: &mut FilesApp,
+    owner: &mut Option<owner_view::OwnerView>,
+    events_rx: &Receiver<InputWorkerMessage>,
+    mut redraw: impl FnMut(&FilesApp, Option<&owner_view::OwnerView>) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut held_back = None;
+    loop {
+        let received = match held_back.take() {
+            Some(message) => Ok(message),
+            None => events_rx.recv(),
+        };
+        let event = match received {
+            Ok(Ok(Some(event))) => event,
+            Ok(Ok(None)) | Err(_) => break,
+            Ok(Err(error)) => {
+                return Err(error);
+            }
+        };
+        let gather_waiting = owner
+            .as_ref()
+            .is_some_and(|owner| owner.accepts_waiting_name_input(&event));
+        let action = match owner.as_mut() {
+            Some(owner) => owner.on_input(app, event),
+            None => Ok(apply_focused_input(app, event)),
+        };
+        match action {
+            Ok(InputDisposition::Close) => break,
+            Ok(InputDisposition::StateChanged) => {
+                if gather_waiting {
+                    if let Some(owner) = owner.as_mut() {
+                        gather_waiting_name_input(app, owner, events_rx, &mut held_back)?;
+                    }
+                }
+                redraw(app, owner.as_ref())?;
+            }
+            Ok(InputDisposition::Unchanged) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn gather_waiting_name_input(
+    app: &mut FilesApp,
+    owner: &mut owner_view::OwnerView,
+    events_rx: &Receiver<InputWorkerMessage>,
+    held_back: &mut Option<InputWorkerMessage>,
+) -> io::Result<()> {
+    for _ in 0..MAX_WAITING_INPUTS_PER_FRAME {
+        let message = match events_rx.try_recv() {
+            Ok(message) => message,
+            Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
+        };
+        let event = match message {
+            Ok(Some(event)) if owner.accepts_waiting_name_input(&event) => event,
+            other => {
+                *held_back = Some(other);
+                break;
+            }
+        };
+        match owner.on_input(app, event)? {
+            InputDisposition::StateChanged | InputDisposition::Unchanged => {}
+            InputDisposition::Close => {
+                return Err(io::Error::other(
+                    "waiting name input acquired a closing action",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn redraw(
@@ -227,7 +279,13 @@ fn surface_error(error: impl std::fmt::Debug) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use std::{io, os::unix::net::UnixStream, sync::mpsc::TrySendError, thread, time::Duration};
+    use std::{
+        io,
+        os::unix::net::UnixStream,
+        sync::mpsc::{self, TrySendError},
+        thread,
+        time::Duration,
+    };
 
     use nagi_abi::{INPUT_KEY_DOWN, INPUT_KEY_ESCAPE, INPUT_KEY_UP};
     use nagi_desktop_surface_contract::{
@@ -244,8 +302,8 @@ mod tests {
     };
 
     use super::{
-        apply_focused_input, input_event_channel, run_files_surface_session, InputDisposition,
-        Locale, INPUT_EVENT_QUEUE_CAPACITY,
+        apply_focused_input, drive_surface, input_event_channel, run_files_surface_session,
+        InputDisposition, InputWorkerMessage, Locale, INPUT_EVENT_QUEUE_CAPACITY,
     };
     use crate::{
         EntryAvailability, EntryKind, FileEntry, FileName, FilesApp, Location, ResourceId,
@@ -445,6 +503,143 @@ mod tests {
             sender.try_send(Ok(None)),
             Err(TrySendError::Disconnected(_))
         ));
+    }
+
+    #[test]
+    fn queued_name_typing_is_drawn_in_batches_and_escape_is_not_swallowed() {
+        const KEY_N: u16 = 49;
+        const KEY_A: u16 = 30;
+
+        let (sender, receiver) = mpsc::channel::<InputWorkerMessage>();
+        let mut sequence = 0;
+        let mut send = |code, pressed| {
+            sequence += 1;
+            sender
+                .send(Ok(Some(key_input(sequence, code, pressed))))
+                .unwrap();
+        };
+        send(KEY_N, true);
+        send(KEY_N, false);
+        for _ in 0..40 {
+            send(KEY_A, true);
+            send(KEY_A, false);
+        }
+        send(INPUT_KEY_ESCAPE, true);
+        sender.send(Ok(None)).unwrap();
+
+        let mut app = FilesApp::new(Location::root());
+        let (owner, _server) = UnixStream::pair().unwrap();
+        let mut owner = Some(super::owner_view::OwnerView::new(owner));
+        let mut committed_names = Vec::new();
+        drive_surface(&mut app, &mut owner, &receiver, |_, owner| {
+            committed_names.push(
+                owner
+                    .and_then(|owner| owner.name_input())
+                    .map(|(name, _)| name.to_owned()),
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(
+            committed_names.len() < 20,
+            "{} frames for 40 typed keys: {committed_names:?}",
+            committed_names.len()
+        );
+        assert_eq!(committed_names.last(), Some(&None));
+        assert!(
+            committed_names
+                .iter()
+                .flatten()
+                .any(|name| name.len() == 40),
+            "the complete text was never drawn: {committed_names:?}"
+        );
+    }
+
+    #[test]
+    fn queued_name_is_drawn_before_enter_creates_the_folder() {
+        use crate::owner_channel::{
+            dispatch, encode_message, read_message, Request, MAX_REPLY, MAX_REQUEST,
+        };
+        use crate::{
+            CapabilityGrant, CapabilityRight, CapabilitySet, FilesService, InMemoryProvider,
+        };
+        use std::io::Write;
+
+        const KEY_N: u16 = 49;
+        const KEY_A: u16 = 30;
+        const KEY_ENTER: u16 = 28;
+
+        let rights = CapabilitySet::from_grants(
+            [
+                CapabilityRight::Enumerate,
+                CapabilityRight::Read,
+                CapabilityRight::Create,
+            ]
+            .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let provider = InMemoryProvider::new();
+        let (owner_client, mut server) = UnixStream::pair().unwrap();
+        let (created_tx, created_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            while let Ok(request) = read_message(&mut server, MAX_REQUEST) {
+                if let Request::Create { name, .. } = &request {
+                    created_tx.send(name.clone()).unwrap();
+                }
+                let reply = dispatch(&mut service, request);
+                server
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+        });
+
+        let (sender, receiver) = mpsc::channel::<InputWorkerMessage>();
+        let mut sequence = 0;
+        let mut send = |code, pressed| {
+            sequence += 1;
+            sender
+                .send(Ok(Some(key_input(sequence, code, pressed))))
+                .unwrap();
+        };
+        send(KEY_N, true);
+        send(KEY_N, false);
+        for _ in 0..40 {
+            send(KEY_A, true);
+            send(KEY_A, false);
+        }
+        send(KEY_ENTER, true);
+        send(KEY_ENTER, false);
+        sender.send(Ok(None)).unwrap();
+
+        let expected = "a".repeat(40);
+        let mut app = FilesApp::new(Location::root());
+        let mut owner = Some(super::owner_view::OwnerView::new(owner_client));
+        let mut drawn = Vec::new();
+        drive_surface(&mut app, &mut owner, &receiver, |app, owner| {
+            drawn.push((
+                owner
+                    .and_then(|owner| owner.name_input())
+                    .map(|(name, _)| name.to_owned()),
+                app.state.entries.len(),
+            ));
+            Ok(())
+        })
+        .unwrap();
+
+        drop(owner);
+        server.join().unwrap();
+        assert_eq!(created_rx.try_recv().unwrap(), expected);
+        assert!(drawn.len() < 20, "{} frames: {drawn:?}", drawn.len());
+        let complete = drawn
+            .iter()
+            .position(|(name, entries)| name.as_deref() == Some(expected.as_str()) && *entries == 0)
+            .expect("the complete name was drawn before submission");
+        let created = drawn
+            .iter()
+            .position(|(name, entries)| name.is_none() && *entries == 1)
+            .expect("the refreshed folder was drawn");
+        assert!(complete < created, "{drawn:?}");
     }
 
     #[test]

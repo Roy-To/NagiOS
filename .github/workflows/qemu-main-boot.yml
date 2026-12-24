@@ -1,0 +1,120 @@
+name: Minagi main boot check
+
+# Builds a boot bundle from the checked-out commit with a throwaway signing
+# key, boots it in QEMU and drives the everyday user flow and harder scenarios
+# in English and Japanese. Not a required check and not release acceptance.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 18 * * *' # 03:17 JST
+
+permissions:
+  contents: read
+
+concurrency:
+  group: minagi-main-boot-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  boot:
+    name: Build main, boot it and use each app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y qemu-system-x86 e2fsprogs openssl
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install nightly-2025-08-01 --profile minimal \
+            --component rust-src --component clippy --target x86_64-unknown-linux-musl
+          cargo +nightly-2025-08-01 run --locked --manifest-path tools/nagi-bootstrap/Cargo.toml \
+            -p nagi-bootstrap -- fetch
+      - name: Bundle builder host tests
+        run: |
+          python3 -B -m unittest discover -s tools/linux-boot -p 'test_build_main_image.py' -v
+          cargo +nightly-2025-08-01 clippy --locked --manifest-path tools/linux-boot/main-boot-image/Cargo.toml \
+            -- -D warnings
+      - name: Fetch and verify the published v0.1.1 kernel and its modules
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir v011
+          cd v011
+          base=https://github.com/Roy-To/NagiOS/releases/download/v0.1.1
+          for asset in kernel.bzImage initramfs.cpio; do
+            curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+              --output "$asset" "$base/$asset"
+          done
+          sha256sum --check <<'SUMS'
+          e060d113779af47b1a03b3ac5a82d3faf654ecee9b36d1bd62233a348cacb55e  kernel.bzImage
+          ff38c0ab1d744741848454ac5ce1e931045d4a9eaa8249732152cfad3d68e023  initramfs.cpio
+          SUMS
+      - name: Build the boot bundle from this commit with a throwaway key
+        run: |
+          python3 -B tools/linux-boot/build_main_image.py . "$RUNNER_TEMP/v011" \
+            "$RUNNER_TEMP/work" "$RUNNER_TEMP/bundle"
+          git diff --exit-code
+          cat "$RUNNER_TEMP/bundle/build.json"
+      - name: Boot to first-owner registration with TCG
+        run: |
+          mkdir -p out/logs
+          python3 -B tools/linux-boot/run_release_boot_smoke.py \
+            "$RUNNER_TEMP/bundle" out/logs/main-boot | tee out/logs/main-boot-timing.log
+          cp "$RUNNER_TEMP/bundle/build.json" out/logs/
+      - name: Register, use each app, reboot and read back (English)
+        id: flow_en
+        continue-on-error: true
+        run: python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" out/logs/flow-en --locale en
+      - name: Register, use each app, reboot and read back (Japanese)
+        id: flow_ja
+        continue-on-error: true
+        run: python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" out/logs/flow-ja --locale ja
+      # edits: wrong password, edit, delete and restore; power-cut: QEMU killed
+      # during and after a save; data-full / data-full-start: Data runs out of
+      # space; fast-typing: keys sent at about 14 and 32 a second. Each checks
+      # the text saved on Data, not only the screens. Some data-full and
+      # data-full-start checks fail today (#1119), and the 32-keys part of
+      # fast-typing (#1128): they show as warnings and in result.json; the
+      # step fails on any other failure, and says so when the known ones
+      # start to pass.
+      - name: Harder scenarios in English and Japanese
+        id: scenarios
+        continue-on-error: true
+        run: |
+          status=0
+          for scenario in edits power-cut data-full data-full-start fast-typing; do
+            for locale in en ja; do
+              python3 -B tools/linux-boot/run_main_image_scenarios.py "$RUNNER_TEMP/bundle" \
+                "out/logs/$scenario-$locale" --scenario "$scenario" --locale "$locale" || status=1
+            done
+          done
+          exit "$status"
+      - name: Fail if any flow or scenario failed
+        if: >-
+          steps.flow_en.outcome != 'success' || steps.flow_ja.outcome != 'success' ||
+          steps.scenarios.outcome != 'success'
+        run: |
+          cat out/logs/*/result.json || true
+          exit 1
+      - name: Upload logs and screenshots
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: minagi-main-boot-${{ github.run_attempt }}
+          path: |
+            out/logs/build.json
+            out/logs/main-boot/serial.log
+            out/logs/main-boot/qemu.log
+            out/logs/main-boot/first-owner.png
+            out/logs/main-boot-timing.log
+            out/logs/flow-en/
+            out/logs/flow-ja/
+            out/logs/edits-*/
+            out/logs/power-cut-*/
+            out/logs/data-full-*/
+            out/logs/fast-typing-*/
+          retention-days: 14

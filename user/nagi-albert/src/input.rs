@@ -1,6 +1,7 @@
 //! Bounded pointer hit testing and evdev key translation for Albert chrome.
 
 use crate::chrome_surface::{address_field_contains, tab_close_contains};
+use crate::ime::CaretMove;
 use crate::ui::{BrowserChromeAction, BrowserChromeView};
 
 pub const CHROME_HEIGHT: u32 = 48;
@@ -118,6 +119,30 @@ pub const fn is_control_key(code: u16) -> bool {
     matches!(code, 29 | 97)
 }
 
+/// Action of an evdev key press while the address field has the keyboard.
+/// Clipboard shortcuts are classified separately by [`clipboard_shortcut`].
+pub fn address_key_action(code: u16, control: bool, shifted: bool) -> Option<BrowserChromeAction> {
+    if control {
+        return (code == 30).then_some(BrowserChromeAction::SelectAddressText);
+    }
+    let caret = |movement| BrowserChromeAction::MoveAddressCaret {
+        movement,
+        extend: shifted,
+    };
+    Some(match code {
+        102 => caret(CaretMove::Start),
+        105 => caret(CaretMove::Left),
+        106 => caret(CaretMove::Right),
+        107 => caret(CaretMove::End),
+        111 => BrowserChromeAction::DeleteAddressForward,
+        // The keypad has its own Enter key.
+        28 | 96 => BrowserChromeAction::SubmitAddress,
+        _ if is_backspace_key(code) => BrowserChromeAction::DeleteAddressBackward,
+        _ if is_escape_key(code) => BrowserChromeAction::BlurAddressBar,
+        _ => BrowserChromeAction::InsertAddressText(evdev_character(code, shifted)?.to_string()),
+    })
+}
+
 /// Translate an evdev key press for the input method (US layout). Returns
 /// `None` for modifier keys, which the IME never sees.
 pub fn ime_key(code: u16, control: bool, shifted: bool) -> Option<nagi_ime::ImeKey> {
@@ -165,6 +190,9 @@ pub const fn clipboard_shortcut(code: u16, control: bool) -> Option<ClipboardSho
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod address_edit_tests;
 
 #[cfg(test)]
 mod tests {

@@ -75,6 +75,8 @@ pub struct HomeSnapshot {
     /// unknown rather than absent. The apps come from another source.
     pub workspace_unavailable: bool,
     pub apps: Vec<HomeApp>,
+    /// Some apps could not be read, so `apps` may lack installed ones.
+    pub apps_incomplete: bool,
     pub quick_actions: Vec<HomeQuickAction>,
     pub search_action: TypedAction,
     pub intent_action: TypedAction,
@@ -109,7 +111,7 @@ impl HomeController {
         }
     }
 
-    /// Fails only when the apps cannot be listed. Without the workspace, the
+    /// Fails only when no apps can be listed. Without the workspace, the
     /// apps can still be started and searched.
     pub fn snapshot(
         &self,
@@ -138,10 +140,9 @@ impl HomeController {
                 item
             })
             .collect();
-        let apps = self
-            .app_registry
-            .list()
-            .map_err(HomeError::Registry)?
+        let listing = self.app_registry.available().map_err(HomeError::Registry)?;
+        let apps = listing
+            .apps
             .into_iter()
             .map(|descriptor| {
                 let action_availability =
@@ -208,6 +209,7 @@ impl HomeController {
             continuations,
             workspace_unavailable,
             apps,
+            apps_incomplete: listing.incomplete,
             quick_actions,
             search_action: TypedAction::OpenSearch,
             intent_action: TypedAction::OpenIntentEntry,
@@ -413,7 +415,7 @@ mod tests {
             }),
             continuations: vec![super::ContinuationReference {
                 object_id: nagi_model::ObjectId(99),
-                app_id: AppId::from_identifier(b"com.nagi.notes"),
+                app_id: AppId::from_identifier(b"org.nagi.notes"),
                 title: "Secret note title".to_owned(),
                 subtitle: None,
                 workspace_id: Some(WorkspaceId(99)),
