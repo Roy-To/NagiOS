@@ -1,3 +1,16 @@
+## Public CI runs the new PID 1 component tests — 2026-12-24
+
+Status: **test coverage only; no product code changed.** The drafts from the
+key-drain change to the Terminal launch add 63 component tests. In the public CI
+of `83e0ee4974`, 30 of them ran and 33 did not: 29 need the release PID 1
+build and were never selected, three cover app storage at sign-out, and one
+covers the Identity claim of an earlier boot.
+
+`.github/workflows/pid1-release-parts.yml` runs those 33, together with the
+other tests in the same PID 1 modules, and fails if any of the 33 is missing.
+It has a read-only token, uses no secrets and boots nothing. It does not replace
+product Linux or QEMU acceptance, which were not run.
+
 ## The release Desktop can open Terminal — 2026-12-24
 
 Status: **PARTIAL; draft held until boundary review resumes.** P4 and P5 of
