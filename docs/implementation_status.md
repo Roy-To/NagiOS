@@ -17,6 +17,13 @@ existing prior-boot clearing then runs as usual. It does this only when:
 `user/nagi-init/src/c3_journal_tail.rs` decides the second point from the bytes
 alone. The record format and the receipt rules are unchanged.
 
+This alone is not expected to bring back the observed `data-full-start` volume.
+Its record was cut short during a launch, after an earlier prior-boot clear that
+carried C1's previous operation. Clearing again does not carry that operation
+over, so the journal becomes readable but Identity is expected to refuse the
+unresolved operation. That is cause 2 and needs the D-4 decision. This comes from
+reading the code; it was not run.
+
 Not covered: a tail of zeros or other bytes that no append writes, a journal that
 holds only its first record before the unfinished one, and cause 2 (D-4). Tests
 T-5 to T-7, product Linux and QEMU were not run.
