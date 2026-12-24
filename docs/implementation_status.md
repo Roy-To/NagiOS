@@ -9,9 +9,17 @@ successful empty list separately. `open_refused` keeps Home open on that app
 with localized English and Japanese text, and `open_accepted` exits cleanly so
 PID 1 can start the app after Home is gone.
 
+A successful owner listing supplies Home's local `apps.discover` filter so the
+listed apps can be found in Search and sent back for opening; PID 1 still
+decides whether to accept the open. An unavailable listing supplies no search
+permission. Known Settings and Calendar IDs use the Home catalog's English and
+Japanese names instead of the owner-supplied manifest name.
+
 The Host tests cover both listing states, refusal followed by a different
-accepted app, the localized refusal status and its glyphs. The pinned
-`nightly-2025-08-01` aarch64 macOS Host passed 148 tests and warning-denied
+accepted app, search and opening through the owner channel, the unavailable
+listing remaining unauthorized, known-name localization in both languages,
+and the localized refusal status and its glyphs. The pinned
+`nightly-2025-08-01` aarch64 macOS Host passed 152 tests and warning-denied
 all-targets Clippy. The x86-64 Linux all-targets check passed; product Linux
 execution and QEMU were not run. PID 1, manifests, images, storage, Session and
 workflows are unchanged, and the current image still supplies no descriptor 4.

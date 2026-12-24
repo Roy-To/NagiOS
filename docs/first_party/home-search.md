@@ -115,7 +115,11 @@ the one chosen by the user back to the owner before exiting. An unavailable
 owner listing is shown as a failed load, separately from a successful empty
 list. A refused open keeps Home visible and selects that app with a localized
 message; an accepted open exits cleanly so PID 1 can start the app after Home
-is gone. Home never treats those entries as its own authority.
+is gone. A successful owner listing lets Home search the shown apps and send
+the selected one back; an unavailable listing grants no search permission, and
+PID 1 still decides whether to open the app. Home never treats those entries as
+its own authority. Settings and Calendar use the Home catalog's localized
+names in both languages, whatever display names their owner sends.
 
 PID 1 does not supply descriptor 4 yet. Without it the executable uses
 `NoAppList`, claims no permission and says that the app list could not be

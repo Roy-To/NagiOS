@@ -219,6 +219,107 @@ fn an_owner_listing_that_is_unavailable_is_not_an_empty_list() {
 }
 
 #[test]
+fn an_owner_listing_enables_searching_for_and_opening_its_apps() {
+    let (home_owner, mut pidd_one) = UnixStream::pair().unwrap();
+    let owner = std::thread::spawn(move || {
+        let mut end = OwnerEnd::new();
+        assert_eq!(end.receive(&mut pidd_one).unwrap(), HomeOperation::ListApps);
+        end.reply(
+            &mut pidd_one,
+            &HomeResult::Apps {
+                apps: vec![owner_app("org.nagi.files", "Files")],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            end.receive(&mut pidd_one).unwrap(),
+            HomeOperation::OpenApp {
+                id: "org.nagi.files".to_owned(),
+            }
+        );
+        end.reply(&mut pidd_one, &HomeResult::OpenAccepted).unwrap();
+    });
+    let mut desktop = Desktop::start_owner(
+        (640, 480),
+        Locale::EnUs,
+        home_owner,
+        CapabilityContext::default(),
+    );
+    desktop.frame();
+    desktop.press(TAB);
+    for code in [33, 23, 38] {
+        // f, i, l
+        desktop.press(code);
+        desktop.send(code, false);
+    }
+    desktop.press(DOWN);
+    desktop.send(ENTER, true);
+    assert_eq!(desktop.end(), SessionEnd::Opened);
+    owner.join().unwrap();
+}
+
+#[test]
+fn unavailable_owner_listing_does_not_enable_app_search() {
+    let (home_owner, mut pidd_one) = UnixStream::pair().unwrap();
+    let owner = std::thread::spawn(move || {
+        let mut end = OwnerEnd::new();
+        assert_eq!(end.receive(&mut pidd_one).unwrap(), HomeOperation::ListApps);
+        end.reply(&mut pidd_one, &HomeResult::AppsUnavailable)
+            .unwrap();
+        assert!(
+            end.receive(&mut pidd_one).is_err(),
+            "search must not ask an unavailable owner for apps again"
+        );
+    });
+    let mut desktop = Desktop::start_owner(
+        (640, 480),
+        Locale::EnUs,
+        home_owner,
+        CapabilityContext::default(),
+    );
+    desktop.frame();
+    desktop.press(TAB);
+    for code in [33, 23, 38] {
+        desktop.press(code);
+        desktop.send(code, false);
+    }
+    desktop.press(ESC);
+    desktop.send(ESC, true);
+    assert_eq!(desktop.end(), SessionEnd::Closed);
+    owner.join().unwrap();
+}
+
+#[test]
+fn known_owner_apps_use_home_catalog_names_in_both_languages() {
+    for locale in [Locale::EnUs, Locale::JaJp] {
+        let manifest_names = [
+            owner_app("org.nagi.settings", "Nagi Settings"),
+            owner_app("org.nagi.calendar", "Calendar"),
+        ];
+        let changed_names = [
+            owner_app("org.nagi.settings", "Nupdated"),
+            owner_app("org.nagi.calendar", "Changed"),
+        ];
+        assert_eq!(
+            picture_from_owner_listing(
+                locale,
+                HomeResult::Apps {
+                    apps: manifest_names.to_vec(),
+                }
+            ),
+            picture_from_owner_listing(
+                locale,
+                HomeResult::Apps {
+                    apps: changed_names.to_vec(),
+                }
+            ),
+            "{}",
+            locale.as_str()
+        );
+    }
+}
+
+#[test]
 fn a_refused_open_keeps_home_open_and_an_accepted_open_ends_it() {
     let (home_owner, mut pidd_one) = UnixStream::pair().unwrap();
     let owner = std::thread::spawn(move || {

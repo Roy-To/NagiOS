@@ -22,8 +22,8 @@ use crate::registry::{
 };
 use crate::surface::{draw, draw_home, SearchImage};
 use crate::{
-    AppRegistry, CapabilityContext, HomeController, HomeDataSource, HomeError, HomeKeyAction,
-    HomeScreen, Locale, RegistryError, SearchContext, SearchCoordinator, SearchKey,
+    AppRegistry, CapabilityContext, CapabilityId, HomeController, HomeDataSource, HomeError,
+    HomeKeyAction, HomeScreen, Locale, RegistryError, SearchContext, SearchCoordinator, SearchKey,
     SearchKeyAction, SearchScreen, TypedAction,
 };
 
@@ -207,6 +207,8 @@ fn owner_descriptor(app: &OwnerApp, order: usize) -> AppDescriptor {
     let (name_key, description_key, fallback) = match app.id.as_str() {
         "org.nagi.files" => ("app.files", "app.files.description", None),
         "org.nagi.notes" => ("app.notes", "app.notes.description", None),
+        "org.nagi.settings" => ("app.settings", "home.app_item", None),
+        "org.nagi.calendar" => ("app.calendar", "home.app_item", None),
         "com.nagi.terminal" | "org.nagi.terminal" => {
             ("app.terminal", "app.terminal.description", None)
         }
@@ -404,6 +406,14 @@ impl Session {
             let snapshot = self
                 .controller
                 .snapshot(self.locale, self.capabilities.clone());
+            // PID 1 already enforced apps.discover when it returned this list.
+            // Add the local filter that lets Home search what it was allowed
+            // to show. PID 1 remains responsible for accepting an open.
+            if snapshot.is_ok() && self.opener.is_some() {
+                self.capabilities.grant_visible(
+                    CapabilityId::new("apps.discover").expect("static capability is valid"),
+                );
+            }
             self.home.receive(snapshot);
         }
         if std::mem::take(&mut self.search_due) {
