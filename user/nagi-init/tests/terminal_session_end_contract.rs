@@ -121,3 +121,19 @@ fn no_image_build_turns_the_entries_on() {
         );
     }
 }
+
+#[test]
+fn the_build_script_only_declares_the_cfg() {
+    let script = fs::read_to_string(crate_root().join("build.rs")).unwrap();
+    let declaration = format!("    println!(\"cargo:rustc-check-cfg=cfg({CFG})\");\n");
+    assert_eq!(script.matches(&declaration).count(), 1);
+    assert!(
+        !script.replace(&declaration, "").contains(CFG),
+        "build.rs does more than declare {CFG}"
+    );
+    // A cfg whose name is put together at build time would not show above, so
+    // the one cfg that the script may turn on is fixed too.
+    assert_eq!(script.matches("rustc-cfg").count(), 1);
+    assert!(script.contains("println!(\"cargo:rustc-cfg=nagi_release_build\");"));
+    assert!(!script.contains("rustc-flags"));
+}
