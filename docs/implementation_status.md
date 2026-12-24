@@ -40,6 +40,27 @@ while Notes Activity retains `com.nagi.notes`. Manifest-identity regressions
 cover both Files and Notes, and the Home Search host workflow runs when either
 manifest changes. Product Linux and QEMU were not run.
 
+## Notes opening time with many saved revisions — 2026-12-24
+
+Status: **PARTIAL for Notes storage reads; Host evidence only.** In the boot
+long-run check of main `794190cf` (Actions 51453325655), opening Notes went from
+about 0.3 to 0.7 seconds over 30 cycles of saving, in both languages. The Notes
+object store checks every saved revision of every note in each operation, and it
+decoded each of them twice. It now decodes each once. A save also wrote every
+older record again from its decoded form; it now keeps the checked text.
+
+The stored format is unchanged. Tests compare the bytes written by a save with
+an independent encoder, and refuse every single damaged byte, the first record
+version and other spacing without a write. Those three pass on the old code too;
+the test that bounds the number of decodes failed before the change. In a
+release build on the macOS arm64 Host with 300 notes of three revisions, a list
+went from 9.8 to 5.9 ms and a save from 16.1 to 6.0 ms. 175 Notes library, 35
+acceptance, one session-gate, three table and 35 integration tests passed.
+
+The time still grows with the number of saved revisions. That this was the cause
+of the growth on the boot image is likely but not measured. Product Linux and
+QEMU were not run with this change.
+
 ## Settings password change unavailable notice — 2026-12-24
 
 Status: **PARTIAL for 0.2 Settings product integration; Host regression added.**

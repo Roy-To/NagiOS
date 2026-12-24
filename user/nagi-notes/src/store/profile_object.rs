@@ -1,8 +1,9 @@
 use super::{same_candidate, summary, validate_candidate, NoteStore, StoreError};
 use crate::domain::{NoteDocument, NoteSummary};
 use crate::identity::HostObjectIdSource;
-use crate::markdown::{decode_stored, encode_stored_checked};
+use crate::markdown::{decode_stored, encode_stored, encode_stored_checked};
 use nagi_model::ObjectId;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -74,14 +75,15 @@ impl<P: NotesObjectAccess> ProfileNotesObjectStore<P> {
 
     fn with_index<R>(
         &self,
-        effect: impl FnOnce(&mut ProfileNotesIndex, &mut dyn NotesObjectIo) -> Result<R, StoreError>,
+        effect: impl FnOnce(&mut ProfileNotesIndex<'_>, &mut dyn NotesObjectIo) -> Result<R, StoreError>,
     ) -> Result<R, StoreError> {
         let _guard = self
             .gate
             .lock()
             .map_err(|_| StoreError::Io("profile Notes store lock poisoned".to_owned()))?;
         self.provider.with_notes_object(|object| {
-            let mut index = ProfileNotesIndex::decode(&object.read()?)?;
+            let bytes = object.read()?;
+            let mut index = ProfileNotesIndex::decode(&bytes)?;
             effect(&mut index, object)
         })
     }
@@ -94,6 +96,7 @@ impl<P: NotesObjectAccess> NoteStore for ProfileNotesObjectStore<P> {
                 .histories
                 .values()
                 .filter_map(|history| history.last())
+                .map(|saved| &saved.note)
                 .filter(|note| include_deleted || !note.deleted)
                 .map(summary)
                 .collect::<Vec<_>>();
@@ -112,7 +115,8 @@ impl<P: NotesObjectAccess> NoteStore for ProfileNotesObjectStore<P> {
             Ok(index
                 .histories
                 .remove(&id.0)
-                .and_then(|history| history.last().cloned()))
+                .and_then(|mut history| history.pop())
+                .map(|saved| saved.note))
         })
     }
 
@@ -122,10 +126,12 @@ impl<P: NotesObjectAccess> NoteStore for ProfileNotesObjectStore<P> {
         revision: u64,
     ) -> Result<Option<NoteDocument>, StoreError> {
         self.with_index(|index, _| {
-            Ok(index
-                .histories
-                .remove(&id.0)
-                .and_then(|history| history.into_iter().find(|note| note.revision == revision)))
+            Ok(index.histories.remove(&id.0).and_then(|history| {
+                history
+                    .into_iter()
+                    .map(|saved| saved.note)
+                    .find(|note| note.revision == revision)
+            }))
         })
     }
 
@@ -137,15 +143,18 @@ impl<P: NotesObjectAccess> NoteStore for ProfileNotesObjectStore<P> {
         validate_candidate(note, expected_revision)?;
         self.with_index(|index, object| {
             let history = index.histories.entry(note.id.0).or_default();
-            let actual = history.last().map(|current| current.revision).unwrap_or(0);
+            let actual = history
+                .last()
+                .map(|current| current.note.revision)
+                .unwrap_or(0);
             if actual != expected_revision {
                 if actual == expected_revision.saturating_add(1)
                     && history
                         .last()
-                        .is_some_and(|current| same_candidate(current, note))
+                        .is_some_and(|current| same_candidate(&current.note, note))
                 {
                     object.confirm_directory_sync()?;
-                    return Ok(history.last().expect("checked above").clone());
+                    return Ok(history.last().expect("checked above").note.clone());
                 }
                 return Err(StoreError::RevisionConflict {
                     expected: expected_revision,
@@ -165,7 +174,10 @@ impl<P: NotesObjectAccess> NoteStore for ProfileNotesObjectStore<P> {
                     "stored note is not canonical or exceeds 16 MiB",
                 ));
             }
-            history.push(saved.clone());
+            history.push(SavedRevision {
+                note: saved.clone(),
+                payload: Cow::Owned(encoded),
+            });
             object.write(&index.encode()?)?;
             Ok(saved)
         })
@@ -179,12 +191,19 @@ pub fn empty_profile_notes_object() -> Vec<u8> {
     bytes
 }
 
-struct ProfileNotesIndex {
-    histories: BTreeMap<u64, Vec<NoteDocument>>,
+/// A note together with the canonical text it is stored as. The two were
+/// checked against each other, so a write can keep the text as it is.
+struct SavedRevision<'a> {
+    note: NoteDocument,
+    payload: Cow<'a, str>,
 }
 
-impl ProfileNotesIndex {
-    fn decode(bytes: &[u8]) -> Result<Self, StoreError> {
+struct ProfileNotesIndex<'a> {
+    histories: BTreeMap<u64, Vec<SavedRevision<'a>>>,
+}
+
+impl<'a> ProfileNotesIndex<'a> {
+    fn decode(bytes: &'a [u8]) -> Result<Self, StoreError> {
         if bytes.len() > MAX_INDEX_BYTES || !bytes.starts_with(INDEX_MAGIC) {
             return Err(StoreError::Corrupt(
                 "invalid profile Notes object header".to_owned(),
@@ -198,7 +217,7 @@ impl ProfileNotesIndex {
             ));
         }
 
-        let mut histories = BTreeMap::<u64, Vec<NoteDocument>>::new();
+        let mut histories = BTreeMap::<u64, Vec<SavedRevision<'a>>>::new();
         let mut previous = None;
         for _ in 0..record_count {
             let id = read_u64(bytes, &mut cursor)?;
@@ -228,8 +247,11 @@ impl ProfileNotesIndex {
             }
             validate_candidate(&note, revision)
                 .map_err(|error| StoreError::Corrupt(error.to_string()))?;
-            let canonical = encode_stored_checked(&note).map_err(StoreError::InvalidDocument)?;
-            if canonical.as_bytes() != payload {
+            // The canonical text of a note is what it is stored as, and that was
+            // decoded to this note just now. Only a different text needs the
+            // checked encoder, to tell why it is refused.
+            if encode_stored(&note) != stored {
+                encode_stored_checked(&note).map_err(StoreError::InvalidDocument)?;
                 return Err(StoreError::Corrupt(
                     "profile Notes document is not canonical".to_owned(),
                 ));
@@ -237,14 +259,17 @@ impl ProfileNotesIndex {
             let history = histories.entry(id).or_default();
             let expected_revision = history
                 .last()
-                .and_then(|current| current.revision.checked_add(1))
+                .and_then(|current| current.note.revision.checked_add(1))
                 .unwrap_or(1);
             if revision != expected_revision {
                 return Err(StoreError::Corrupt(
                     "profile Notes revision history has a gap".to_owned(),
                 ));
             }
-            history.push(note);
+            history.push(SavedRevision {
+                note,
+                payload: Cow::Borrowed(stored),
+            });
         }
         if cursor != bytes.len() {
             return Err(StoreError::Corrupt(
@@ -273,13 +298,12 @@ impl ProfileNotesIndex {
         bytes.extend_from_slice(&(record_count as u32).to_be_bytes());
         for (id, history) in &self.histories {
             let mut expected_revision = 1_u64;
-            for note in history {
+            for SavedRevision { note, payload } in history {
                 if note.id.0 != *id || note.revision != expected_revision {
                     return Err(StoreError::Corrupt(
                         "profile Notes history is not contiguous".to_owned(),
                     ));
                 }
-                let payload = encode_stored_checked(note).map_err(StoreError::InvalidDocument)?;
                 if payload.len() > super::MAX_STORED_NOTE_BYTES {
                     return Err(StoreError::InvalidDocument("note exceeds 16 MiB"));
                 }
@@ -343,6 +367,7 @@ fn read_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64, StoreError> {
 mod tests {
     use super::*;
     use crate::domain::{Block, BlockKind, Timestamp};
+    use crate::markdown::STORED_DECODES;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -611,5 +636,145 @@ mod tests {
             Some(b"unknown object contents".as_slice())
         );
         assert_eq!(corrupt.counts().1, 0);
+    }
+
+    /// The stored form of `notes`, written one record at a time with the
+    /// checked encoder, independently of `ProfileNotesIndex`.
+    fn object_of<'a>(notes: impl IntoIterator<Item = &'a NoteDocument>) -> Vec<u8> {
+        let payloads = notes.into_iter().map(|note| {
+            let payload = encode_stored_checked(note).unwrap();
+            (note.id.0, note.revision, payload)
+        });
+        object_of_payloads(&payloads.collect::<Vec<_>>())
+    }
+
+    fn object_of_payloads(records: &[(u64, u64, String)]) -> Vec<u8> {
+        let mut bytes = INDEX_MAGIC.to_vec();
+        bytes.extend_from_slice(&(records.len() as u32).to_be_bytes());
+        for (id, revision, payload) in records {
+            bytes.extend_from_slice(&id.to_be_bytes());
+            bytes.extend_from_slice(&revision.to_be_bytes());
+            bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(payload.as_bytes());
+        }
+        bytes
+    }
+
+    /// Three revisions each of `count` notes, in the order they are stored.
+    fn histories(count: u64) -> Vec<NoteDocument> {
+        let mut notes = Vec::new();
+        for id in 1..=count {
+            for revision in 1..=3 {
+                let mut saved = note();
+                saved.id = ObjectId(id);
+                saved.revision = revision;
+                saved.title = format!("\u{30e1}\u{30e2} {id}.{revision}");
+                saved.deleted = id == 2 && revision == 3;
+                notes.push(saved);
+            }
+        }
+        notes
+    }
+
+    fn store_with(bytes: Vec<u8>) -> (FakeAccess, ProfileNotesObjectStore<FakeAccess>) {
+        let access = FakeAccess::new(false);
+        access.state.lock().unwrap().bytes = Some(bytes);
+        (access.clone(), ProfileNotesObjectStore::new(access))
+    }
+
+    /// Opening Notes checks every saved revision three times, so each check has
+    /// to read a revision once and no more.
+    #[test]
+    fn each_operation_decodes_a_saved_revision_only_once() {
+        let decodes = |operation: &dyn Fn()| {
+            let before = STORED_DECODES.get();
+            operation();
+            STORED_DECODES.get() - before
+        };
+        let mut commits = Vec::new();
+        for count in [2, 20] {
+            let saved = histories(count);
+            let (_, store) = store_with(object_of(&saved));
+            assert_eq!(
+                decodes(&|| store.ensure_initialized().unwrap()),
+                saved.len()
+            );
+            assert_eq!(decodes(&|| drop(store.list(false).unwrap())), saved.len());
+            let read = || assert!(store.load_revision(ObjectId(1), 3).unwrap().is_some());
+            assert_eq!(decodes(&read), saved.len());
+            let mut next = saved[2].clone();
+            next.title.push('!');
+            commits.push(decodes(&|| drop(store.commit(&next, 3).unwrap())) - saved.len());
+        }
+        // Beyond that, a save checks only the revision that it adds.
+        assert_eq!(commits[0], commits[1]);
+        assert!(commits[0] <= 2, "{commits:?}");
+    }
+
+    #[test]
+    fn a_save_adds_one_record_and_keeps_every_other_byte() {
+        let saved = histories(3);
+        for (id, revision) in [(1, 3), (2, 3), (3, 3), (9, 0)] {
+            let (access, store) = store_with(object_of(&saved));
+            let mut next = note();
+            next.id = ObjectId(id);
+            next.revision = revision;
+            next.title = "changed".to_owned();
+            let added = store.commit(&next, revision).unwrap();
+            let mut expected = saved.clone();
+            expected.push(added);
+            expected.sort_by_key(|note| (note.id.0, note.revision));
+            assert_eq!(
+                access.state.lock().unwrap().bytes.as_deref(),
+                Some(object_of(&expected).as_slice()),
+                "note {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_damaged_byte_is_still_refused_and_never_replaced() {
+        let whole = object_of(&histories(1));
+        for offset in 0..whole.len() {
+            let mut damaged = whole.clone();
+            damaged[offset] ^= 1;
+            let (access, store) = store_with(damaged.clone());
+            assert!(store.ensure_initialized().is_err(), "offset {offset}");
+            assert!(store.list(true).is_err(), "offset {offset}");
+            assert!(store.commit(&note(), 0).is_err(), "offset {offset}");
+            let state = access.state.lock().unwrap();
+            assert_eq!(state.bytes.as_deref(), Some(damaged.as_slice()));
+            assert_eq!(state.writes, 0, "offset {offset}");
+        }
+    }
+
+    /// The decoder also reads the first version and other spacing. Nothing is
+    /// damaged in these records, but this object keeps only one form.
+    #[test]
+    fn a_readable_record_in_another_form_is_still_refused() {
+        let mut saved = note();
+        saved.revision = 1;
+        let canonical = encode_stored_checked(&saved).unwrap();
+        let (before, rest) = canonical.split_once("document-sha256: ").unwrap();
+        let body = rest.split_once("\n---\n").unwrap().1;
+        let before = before.replace("deleted: false", "deleted:  false");
+        let digest = <sha2::Sha256 as sha2::Digest>::digest(format!("{before}---\n{body}"));
+        let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let other_spacing = format!("{before}document-sha256: {digest}\n---\n{body}");
+        let version_1 = crate::markdown::encode_stored_v1(&saved);
+
+        for payload in [other_spacing, version_1] {
+            assert_eq!(
+                decode_stored(&payload, &HostObjectIdSource::new()).as_ref(),
+                Ok(&saved)
+            );
+            let bytes = object_of_payloads(&[(saved.id.0, 1, payload)]);
+            let (access, store) = store_with(bytes.clone());
+            assert!(matches!(store.list(true), Err(StoreError::Corrupt(_))));
+            assert!(store.commit(&saved, 1).is_err());
+            let state = access.state.lock().unwrap();
+            assert_eq!(state.bytes.as_deref(), Some(bytes.as_slice()));
+            assert_eq!(state.writes, 0);
+        }
     }
 }
