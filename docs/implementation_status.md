@@ -1,3 +1,17 @@
+## Home has a product executable and session — 2026-12-24
+
+Status: **PARTIAL for 0.2-M26; not packaged and not started by any image.**
+`nagi-home-product` draws the Home app list and the search over app names on the
+Desktop surface, in English and Japanese, and reads the keyboard. The session
+ends with the typed action the user chose and starts nothing itself.
+
+Nothing hands the installed apps to the Home process yet. The executable says
+that the list could not be loaded, and shows no fixture data. How PID 1 passes
+the list and receives the chosen app needs a decision before the launch work.
+The session was tested on a macOS Host against the real Desktop side of the
+surface contract. Product Linux and QEMU were not run. See
+`docs/first_party/home-search.md`.
+
 ## Public CI runs six standalone crates — 2026-12-24
 
 Status: **test coverage only; no product code changed.** Six crates outside the
