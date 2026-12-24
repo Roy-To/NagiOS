@@ -1,3 +1,24 @@
+## The release Desktop uses the saved language and theme — 2026-12-24
+
+Status: **PARTIAL; draft held until boundary review resumes.** PR 6 of
+`docs/architecture/settings-persistence-0.2-design.md`.
+
+The release Desktop reads the owner's saved Settings right after sign-in, before
+its first frame, and again when Settings closes. It then draws in that language
+and theme and starts later apps in that language. If Settings are missing,
+unreadable or hold an unknown value, the matching current value stays and the
+Desktop keeps running.
+
+At the same two moments PID 1 compares the login screen's own copy of the
+language with the saved one and writes it again if they differ, so a copy that
+failed earlier is repaired. After sign-out the login screen reads that copy
+again instead of using the language from startup.
+
+Notes, Files and Calendar still take only the language, not the theme, and the
+login screen stays Light (K-4). The Settings area on Data is now reserved at the
+first sign-in rather than when Settings is first opened; if that fails, the
+current values stay. Boot tests B-1 to B-7, product Linux and QEMU were not run.
+
 ## PID 1 stores Settings for the release Settings app — 2026-12-24
 
 Status: **PARTIAL; draft held until boundary review resumes, because PID 1 now
@@ -20,10 +41,8 @@ Closing Settings during a save waits for the write to finish. After the Session
 or the child is lost, the app gets no "applied" reply. The storage format,
 manifest and signing are unchanged.
 
-Not included: the Desktop does not yet apply the saved theme and language, later
-apps still get the language from sign-in, and a failed language copy is not
-retried by PID 1 (PR 6). Boot tests B-1 to B-7, product Linux and QEMU were not
-run.
+Applying the saved values to the Desktop is the section above. Boot tests B-1 to
+B-7, product Linux and QEMU were not run.
 
 ## The previous C1 operation survives a cancelled start — 2026-12-24
 

@@ -53,6 +53,10 @@ mod calendar_owner;
 #[path = "linux_release_settings_owner.rs"]
 mod settings_owner;
 
+#[cfg(feature = "linux-settings-surface")]
+#[path = "linux_release_saved_settings.rs"]
+mod saved_settings;
+
 #[path = "linux_release_desktop_worker.rs"]
 mod worker;
 
@@ -108,6 +112,19 @@ pub(super) fn run(
         .desktop_session(login_lease)
         .map_err(|_| BackendError::IdentityRejected)?;
     let mut model = ShellModel::new(locale);
+    #[cfg(feature = "linux-settings-surface")]
+    let mut preferences = crate::settings_store::preferences::Preferences {
+        locale,
+        theme: nagi_ui::ThemeMode::Light,
+    };
+    #[cfg(feature = "linux-settings-surface")]
+    apply_saved_settings(
+        &mut model,
+        &mut preferences,
+        authority,
+        login_lease,
+        storage,
+    );
     let mut children = AppLifecycle::new(LinuxProcessOs);
     let mut placement_id = 1u64;
     console.begin_desktop_display_observation();
@@ -156,7 +173,7 @@ pub(super) fn run(
                     packages,
                     blobs,
                     storage,
-                    locale,
+                    model.locale(),
                     &mut children,
                     console,
                     || {
@@ -176,10 +193,45 @@ pub(super) fn run(
                     _ => fence_app_cleanup(console, false, (children, ())),
                 }
                 check_desktop_liveness(boot, &mut login_live, "after_app")?;
+                // Its worker has finished, so this reads the last save.
+                #[cfg(feature = "linux-settings-surface")]
+                if app == AppId::Settings {
+                    apply_saved_settings(
+                        &mut model,
+                        &mut preferences,
+                        authority,
+                        login_lease,
+                        storage,
+                    );
+                }
                 render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?;
             }
         }
     }
+}
+
+#[cfg(feature = "linux-settings-surface")]
+fn apply_saved_settings(
+    model: &mut ShellModel,
+    preferences: &mut crate::settings_store::preferences::Preferences,
+    authority: &BootLoginIssuer<'_>,
+    login_lease: super::pid1_live_peer_supplier::SessionLease,
+    storage: &mut AppStorageOwners,
+) {
+    let snapshot = authority
+        .request_profile_snapshot(
+            login_lease,
+            storage,
+            crate::profile_volume_notes_owner::ProfileSnapshotKind::Settings,
+        )
+        .ok();
+    *preferences = saved_settings::refresh(
+        *preferences,
+        snapshot,
+        || authority.system_locale(),
+        |locale| authority.mirror_settings_locale(login_lease, locale),
+    );
+    model.apply_preferences(*preferences);
 }
 
 pub(super) fn release_login_revoked(stage: &'static str, cause: &'static str) -> BackendError {

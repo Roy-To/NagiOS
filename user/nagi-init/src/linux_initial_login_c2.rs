@@ -172,6 +172,14 @@ where
         .map_err(|_| std::io::Error::other("Settings session unavailable"))?
     }
 
+    /// The login screen's own copy of the system language.
+    #[cfg(any(nagi_release_build, feature = "linux-settings-surface"))]
+    pub(super) fn system_locale(&self) -> Option<nagi_localization::Locale> {
+        self.verifier
+            .load_system_locale()
+            .and_then(nagi_localization::Locale::parse)
+    }
+
     pub(super) fn reset_login_failures(&self) -> std::io::Result<()> {
         self.owner
             .try_lock()
