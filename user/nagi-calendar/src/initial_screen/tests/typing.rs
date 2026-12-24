@@ -117,3 +117,32 @@ fn every_typed_character_is_drawn_as_itself() {
         assert_ne!(super::super::glyph(character).rows, missing, "{character}");
     }
 }
+
+/// The product types signs, so its editor must not say that only letters and
+/// digits can be typed.
+#[test]
+fn the_editor_names_every_kind_of_character_that_can_be_typed() {
+    for (locale, kinds) in LOCALES
+        .into_iter()
+        .zip([["Letters", "digits", "symbols"], ["英", "数字", "!? など"]])
+    {
+        let hint = text(locale, "calendar.edit_text_hint");
+        for kind in kinds {
+            assert!(hint.contains(kind), "{locale:?}: {hint}");
+        }
+        for (width, height) in [(640, 480), (320, 200), (240, 200)] {
+            let frame = event_editor(ready(width, height), locale, &editor("A", 0), true, None);
+            let context = format!("{locale:?} {width}x{height}");
+            assert_hint_readable(&frame, locale, "calendar.edit_text_hint", &context);
+        }
+    }
+    run_product(SIZE, MemoryOwner::new(stored(1, "").0), |next_frame| {
+        next_frame(&[]);
+        next_frame(&[N]);
+        next_frame(&[LEFT_SHIFT, A]);
+        let frame = next_frame(&[SIGN_KEYS[1]]);
+        assert!(shows(&frame, "A!"));
+        assert_hint_readable(&frame, Locale::EnUs, "calendar.edit_text_hint", "product");
+        discard(next_frame);
+    });
+}

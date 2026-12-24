@@ -565,7 +565,10 @@ pub(super) fn event_editor(
 
     // Lay out from the bottom: hint, then a line kept free for the error, then
     // the fields in what remains, so none of them can cover another.
-    let hint_lines = wrap_hint(text(locale, "calendar.edit_hint"), i32::from(width) - 16);
+    let hint_lines = wrap_hint(
+        text(locale, "calendar.edit_text_hint"),
+        i32::from(width) - 16,
+    );
     let line_pitch = GLYPH_HEIGHT + 2;
     let bottom = i32::from(height);
     let hint_y = bottom - 14 - (hint_lines.len() as i32 - 1) * line_pitch;

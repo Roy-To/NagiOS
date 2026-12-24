@@ -132,6 +132,7 @@ calendar.agenda_key.open=Enter open
 calendar.agenda_key.new=n new
 calendar.agenda_key.close=Esc close
 calendar.edit_hint=A-Z/0-9 only  Tab next  Enter save  Esc cancel
+calendar.edit_text_hint=Letters, digits, symbols  Tab next  Enter save  Esc cancel
 calendar.field.title=Title
 calendar.field.start_date=Start date
 calendar.field.start_time=Start time

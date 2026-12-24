@@ -132,6 +132,7 @@ calendar.agenda_key.open=Enter 詳細
 calendar.agenda_key.new=n 新規
 calendar.agenda_key.close=Esc 閉じる
 calendar.edit_hint=英数字のみ  Tab次へ  Enter保存  Esc取消
+calendar.edit_text_hint=英数字 !? など  Tab次へ  Enter保存  Esc取消
 calendar.field.title=題名
 calendar.field.start_date=開始日
 calendar.field.start_time=開始時刻
