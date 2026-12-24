@@ -67,6 +67,37 @@ class DataView:
             at = self.calendar.find(prefix, at + 1)
         return found
 
+    def event_count(self) -> int:
+        """How many events the newest Calendar snapshot holds (0 when there is none).
+
+        The stored object wraps the Calendar snapshot (magic NCS1, then a
+        20-byte header). Reads only the start of its payload: the calendars
+        (id, name, optional owner of an app id and an optional user id), then
+        the event count; see write_snapshot in
+        crates/nagi-calendar-core/src/snapshot_codec.rs.
+        """
+        start = self.calendar.find(b"NCS1")
+        if start < 0 or len(self.calendar) < start + 24:
+            return 0
+        at = start + 20
+
+        def u32() -> int:
+            nonlocal at
+            value = struct.unpack("<I", self.calendar[at:at + 4])[0]
+            at += 4
+            return value
+
+        for _ in range(u32()):
+            for _text in ("id", "name"):
+                length = u32()
+                at += length
+            if self.calendar[at]:  # owner
+                at += 1 + 8
+                at += 1 + (8 if self.calendar[at] else 0)
+            else:
+                at += 1
+        return u32()
+
     def event(self, title: str) -> bool:
         """True when the newest Calendar snapshot holds an event with this title."""
         encoded = title.encode()

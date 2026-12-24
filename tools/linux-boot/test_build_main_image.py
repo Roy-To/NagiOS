@@ -3,6 +3,7 @@
 
 import subprocess
 import tempfile
+import struct
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -132,12 +133,48 @@ class KnownFailureTests(unittest.TestCase):
                                "earlier note still on Data": True})
         self.assertEqual(scenarios.exit_code("data-full-start", known), 0)
 
-    def test_fast_typing_fails_only_on_the_32_keys_checks_as_known(self):
+    def test_fast_typing_fails_only_on_the_32_keys_text_checks_as_known(self):
         known = self.result(**{"at 32 keys/s: note body whole": False,
+                               "at 32 keys/s: Files name whole": False,
                                "at 14 keys/s: note body whole": True})
         self.assertEqual(scenarios.exit_code("fast-typing", known), 0)
         slow = self.result(**{"at 14 keys/s: note body whole": False})
         self.assertEqual(scenarios.exit_code("fast-typing", slow), 1)
+
+    def test_fast_typing_fails_when_nothing_is_saved_at_32_keys(self):
+        nothing = self.result(**{f"at 32 keys/s: {check}": False for check in (
+            "one new note saved", "one new event saved", "one new Files item saved",
+            "note title cut at its limit", "note body whole", "event title cut at its limit",
+            "Files name whole")})
+        self.assertEqual(scenarios.exit_code("fast-typing", nothing), 1)
+
+    def test_fast_typing_fails_when_keys_went_slower_than_asked(self):
+        slow = self.result(**{"at 32 keys/s: typed fast enough": False})
+        self.assertEqual(scenarios.exit_code("fast-typing", slow), 1)
+
+    def test_type_at_keeps_to_its_clock(self):
+        clock = [100.0]
+        sent = []
+
+        def send(*args, **kwargs):
+            sent.append(clock[0])
+            clock[0] += 0.02  # each QMP round trip takes 20 ms
+
+        guest = mock.Mock(socket="qmp")
+        with mock.patch.object(scenarios, "qmp_command", side_effect=send), \
+                mock.patch.object(scenarios.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(scenarios.time, "sleep",
+                                  side_effect=lambda t: clock.__setitem__(0, clock[0] + t)):
+            rate = scenarios.type_at(guest, "abcdef", 20, 32.0)
+        self.assertEqual([round(t - 100, 5) for t in sent],
+                         [round(i / 32, 5) for i in range(6)])
+        self.assertGreaterEqual(rate, 0.9 * 32)
+        with mock.patch.object(scenarios, "qmp_command", side_effect=lambda *a, **k:
+                               clock.__setitem__(0, clock[0] + 0.05)), \
+                mock.patch.object(scenarios.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(scenarios.time, "sleep",
+                                  side_effect=lambda t: clock.__setitem__(0, clock[0] + t)):
+            self.assertLess(scenarios.type_at(guest, "abcdef", 20, 32.0), 0.9 * 32)
 
     def test_anything_else_failing_is(self):
         lost = self.result(**{"starts with Data full": False,
@@ -208,6 +245,16 @@ class DataTests(unittest.TestCase):
                   "Entry 'x' in / (2) has deleted/unused inode 13.\nClear? yes\n")
         self.assertEqual(data.repairs(report),
                          ["Entry 'x' in / (2) has deleted/unused inode 13. Clear? yes"])
+
+    def test_event_count_reads_past_the_calendars(self):
+        def text(value):
+            return struct.pack("<I", len(value)) + value
+        payload = (struct.pack("<I", 2) + text(b"c1") + text(b"Mine") + b"\x01"
+                   + struct.pack("<Q", 7) + b"\x01" + struct.pack("<Q", 9)
+                   + text(b"c2") + text(b"Work") + b"\x00" + struct.pack("<I", 3))
+        view = data.DataView(calendar=b"NAGSNP01" + bytes(16) + b"NCS1" + bytes(16) + payload)
+        self.assertEqual(view.event_count(), 3)
+        self.assertEqual(data.DataView().event_count(), 0)
 
     def test_event_titles_by_their_start(self):
         view = data.DataView(calendar=b"\x0a\x00\x00\x00Quick eventxx\x0b\x00\x00\x00Quick event!")
