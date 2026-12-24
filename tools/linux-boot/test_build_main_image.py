@@ -152,6 +152,18 @@ class KnownFailureTests(unittest.TestCase):
         slow = self.result(**{"at 32 keys/s: typed fast enough": False})
         self.assertEqual(scenarios.exit_code("fast-typing", slow), 1)
 
+    def test_typing_speeds_keep_qemu_from_piling_up_keys(self):
+        self.assertEqual(scenarios.qemu_key_ms("a", 7), 14)
+        self.assertEqual(scenarios.qemu_key_ms("A", 7), 28)
+        self.assertFalse(scenarios.keys_keep_up("aA", 20, 32.0))
+        for label, hold, rate, prefix in scenarios.TYPING_SPEEDS:
+            text = prefix + " title X Word0001 e001-."
+            self.assertTrue(scenarios.keys_keep_up(text, hold, rate), label)
+
+    def test_fast_typing_fails_when_keys_pile_up_in_qemu(self):
+        piled = self.result(**{"at 32 keys/s: keys did not pile up in QEMU": False})
+        self.assertEqual(scenarios.exit_code("fast-typing", piled), 1)
+
     def test_type_at_keeps_to_its_clock(self):
         clock = [100.0]
         sent = []

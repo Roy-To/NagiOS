@@ -27,7 +27,8 @@ Scenarios:
   fast-typing
              with 11 notes saved, a note title and body, an event title and a
              Files name are typed at about 14 keys a second, then, after a
-             reboot, at about 32 (each part must reach 90% of its rate); one
+             reboot, at about 32 (each part must reach 90% of its rate, and
+             QEMU must play each key within the gap so none pile up); one
              new note, event and item must be saved each time, and the text
              must be exactly what was typed (cut at each limit). At 32 the
              text checks fail today (#1128).
@@ -775,8 +776,25 @@ def type_at(guest: Guest, text: str, hold_ms: int, rate: float) -> float:
 # (label, key hold in ms, keys a second, text prefix). 14 keys a second is
 # about as fast as a quick typist; 32 is faster than people type. A part typed
 # below 90% of its rate does not count as tested at that rate.
-TYPING_SPEEDS = (("14 keys/s", 30, 14.0, "Steady"), ("32 keys/s", 20, 32.0, "Quick"))
+TYPING_SPEEDS = (("14 keys/s", 15, 14.0, "Steady"), ("32 keys/s", 7, 32.0, "Quick"))
 LOWEST_RATE_SHARE = 0.9
+
+
+def qemu_key_ms(char: str, hold_ms: int) -> int:
+    """How long QEMU itself takes to play one send-key for char.
+
+    send-key waits hold-time after each press and after each release
+    (qmp_send_key in QEMU's ui/input.c), so a plain key takes 2 x hold and a
+    key with Shift 4 x hold. If that is longer than the gap between keys, the
+    keys pile up in QEMU's input queue (which drops what is over its limit)
+    and reach the guest slower than they were sent.
+    """
+    return 2 * hold_ms * len(flow.qcode(char).split("+"))
+
+
+def keys_keep_up(text: str, hold_ms: int, rate: float) -> bool:
+    """True when no key of text takes QEMU longer than the gap between keys."""
+    return all(qemu_key_ms(char, hold_ms) <= 1000 / rate for char in text)
 
 
 def type_everywhere(s: Scenario, guest: Guest, label: str, hold_ms: int, rate: float,
@@ -832,6 +850,10 @@ def type_everywhere(s: Scenario, guest: Guest, label: str, hold_ms: int, rate: f
     s.info[f"{label}: keys a second reached"] = rates
     s.info[f"{label}: rate check"] = all(value >= LOWEST_RATE_SHARE * rate
                                          for value in rates.values())
+    s.info[f"{label}: longest QEMU time for one key (ms)"] = max(
+        qemu_key_ms(char, hold_ms) for text in texts.values() for char in text)
+    s.info[f"{label}: queue check"] = all(keys_keep_up(text, hold_ms, rate)
+                                          for text in texts.values())
     return texts
 
 
@@ -856,13 +878,21 @@ def typed_checks(s: Scenario, view: DataView, before: DataView, label: str,
         "note body length": len(note.body) if note else None,
         "Files name lengths": sorted(len(name) for name in names),
     }
-    if note and note.body != texts["body"]:
-        at = next((index for index, (got, want) in enumerate(zip(note.body, texts["body"]))
-                   if got != want), min(len(note.body), len(texts["body"])))
-        s.info[f"{label}: body first differs at"] = at
+    saved = {"title": (note.title if note else None, texts["title"][:128]),
+             "body": (note.body if note else None, texts["body"]),
+             "name": (next(iter(names)) if len(names) == 1 else None, texts["name"])}
+    for part, (got, want) in saved.items():
+        if got is not None and got != want:
+            at = next((index for index, (a, b) in enumerate(zip(got, want)) if a != b),
+                      min(len(got), len(want)))
+            # The scenario's own made-up text, kept to show where keys went wrong.
+            s.info[f"{label}: {part} first differs at"] = {
+                "at": at, "saved": got[max(0, at - 10):at + 10],
+                "typed": want[max(0, at - 10):at + 10]}
     title = texts["event"][:64]
     return {
         f"at {label}: typed fast enough": bool(s.info.get(f"{label}: rate check")),
+        f"at {label}: keys did not pile up in QEMU": bool(s.info.get(f"{label}: queue check")),
         f"at {label}: one new note saved": len(notes) == 1,
         f"at {label}: one new event saved": events == 1,
         f"at {label}: one new Files item saved": len(names) == 1,
@@ -927,7 +957,8 @@ KNOWN_FAILURES: dict[str, tuple[str, set[str]]] = {
     "data-full": ("#1119", {"starts with Data completely full", "starts again after space is freed",
                             "saving works again after space is freed"}),
     # Only whether the text matches is known to fail; that each item is saved
-    # at all, and that the keys went at the speed, must still pass.
+    # at all, and that the keys went at the speed without piling up in QEMU,
+    # must still pass.
     "fast-typing": ("#1128", {f"at 32 keys/s: {check}" for check in (
         "note title cut at its limit", "note body whole", "event title cut at its limit",
         "Files name whole")}),
