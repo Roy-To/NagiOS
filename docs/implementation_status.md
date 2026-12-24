@@ -1,3 +1,29 @@
+## Settings owner-channel client — 2026-12-24
+
+Status: **PARTIAL for the Settings persistence design; app-side client only.**
+The Settings product process can now adopt an optional connected AF_UNIX owner
+stream on inherited descriptor 4 and use the bounded
+`nagi-settings-owner-channel` protocol for snapshot reads, revision-checked
+replacements, and stored-locale mirror requests. The channel carries no
+ObjectId, profile, path, or Session selector; Settings passes a placeholder key
+that the client never transmits. A transport error, malformed reply, or
+outcome-unknown response keeps the client poisoned and never retries a write.
+
+The socketpair regression saves Japanese and Dark through the channel and
+reopens them through a second client, covering H-5. When descriptor 4 is
+absent, the product provider remains `Unavailable`, so Settings keeps its
+fail-closed reload-required behavior and does not claim a write path, covering
+H-6. The fixed `nightly-2025-08-01` x86-64 macOS Host passed all 40 Settings
+library tests and warning-denied library Clippy. The x86-64 Linux
+`linux-settings-product` check compiled the product entry, including descriptor
+4 adoption.
+
+PID 1 does not pass descriptor 4 yet, so the product image remains unable to
+save Settings until the separate owner-worker PR. This change does not modify
+`user/nagi-init`, the imported Settings store modules, storage format,
+permissions, manifest, or release artifacts. Product Linux execution and QEMU
+were not run.
+
 ## Settings owner channel wire contract — 2026-12-24
 
 Status: **PARTIAL for the Settings persistence design; Host wire contract only.**
