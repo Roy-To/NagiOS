@@ -1,3 +1,23 @@
+## Terminal has its own storage on Data — 2026-12-24
+
+Status: **PARTIAL; draft held until boundary review resumes.** P3 of
+`docs/architecture/terminal-0.2-launch-design.md`. Nothing launches Terminal yet
+(P4), so no Terminal area is created on Data so far.
+
+The profile volume has one more kind, Terminal, laid out like Settings and
+Calendar: `profile-terminal-v1`, its own markers and UID/GID 65528. Existing
+areas keep their format. PID 1 can hand the area only to `org.nagi.terminal`
+and only for the signed-in Session. Sign-out and Session revocation close it
+like the others; its contents stay.
+
+Terminal problems do not stop other apps (T-19, Q6 option b). Only a request for
+Terminal prepares its area. If only Terminal's area cannot be closed at
+sign-out, the unlock screen still appears, PID 1 logs it, and Terminal storage
+is refused until the next boot. A failure in any other area still stops as
+before. Showing the reason when someone opens Terminal belongs to P4.
+
+Product Linux, QEMU and scenarios T-19, T-20a and T-20b were not run.
+
 ## The release Desktop uses the saved language and theme — 2026-12-24
 
 Status: **PARTIAL; draft held until boundary review resumes.** PR 6 of

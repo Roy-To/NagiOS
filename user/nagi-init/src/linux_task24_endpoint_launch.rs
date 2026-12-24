@@ -1109,6 +1109,11 @@ pub(super) fn run_release_login(
                 {
                     if desktop.is_ok() {
                         if storage.end_session_for_release_unlock().is_ok() {
+                            if storage.terminal_is_refused() {
+                                super::log_pid1_stderr(format_args!(
+                                    "nagi-init: Terminal storage was not ended; it is refused until the next boot"
+                                ));
+                            }
                             let (next_request, next_key) = new_release_unlock_request()?;
                             authority
                                 .prepare_release_unlock(attached.lease, next_key)
