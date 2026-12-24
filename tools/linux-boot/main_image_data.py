@@ -55,6 +55,49 @@ class DataView:
         matches = [key for key, note in self.notes.items() if note.title == title]
         return self.history[matches[0]] if len(matches) == 1 else []
 
+    def event_titles(self, start: str) -> list[str]:
+        """Titles in the newest Calendar snapshot that begin with start."""
+        found, prefix = [], start.encode()
+        at = self.calendar.find(prefix)
+        while at >= 0:
+            if at >= 4:
+                length = struct.unpack("<I", self.calendar[at - 4:at])[0]
+                if len(prefix) <= length <= 4096 and at + length <= len(self.calendar):
+                    found.append(self.calendar[at:at + length].decode(errors="replace"))
+            at = self.calendar.find(prefix, at + 1)
+        return found
+
+    def event_count(self) -> int:
+        """How many events the newest Calendar snapshot holds (0 when there is none).
+
+        The stored object wraps the Calendar snapshot (magic NCS1, then a
+        20-byte header). Reads only the start of its payload: the calendars
+        (id, name, optional owner of an app id and an optional user id), then
+        the event count; see write_snapshot in
+        crates/nagi-calendar-core/src/snapshot_codec.rs.
+        """
+        start = self.calendar.find(b"NCS1")
+        if start < 0 or len(self.calendar) < start + 24:
+            return 0
+        at = start + 20
+
+        def u32() -> int:
+            nonlocal at
+            value = struct.unpack("<I", self.calendar[at:at + 4])[0]
+            at += 4
+            return value
+
+        for _ in range(u32()):
+            for _text in ("id", "name"):
+                length = u32()
+                at += length
+            if self.calendar[at]:  # owner
+                at += 1 + 8
+                at += 1 + (8 if self.calendar[at] else 0)
+            else:
+                at += 1
+        return u32()
+
     def event(self, title: str) -> bool:
         """True when the newest Calendar snapshot holds an event with this title."""
         encoded = title.encode()

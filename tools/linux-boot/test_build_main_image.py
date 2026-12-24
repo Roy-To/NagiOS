@@ -3,6 +3,7 @@
 
 import subprocess
 import tempfile
+import struct
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -132,6 +133,79 @@ class KnownFailureTests(unittest.TestCase):
                                "earlier note still on Data": True})
         self.assertEqual(scenarios.exit_code("data-full-start", known), 0)
 
+    def test_fast_typing_fails_only_on_the_32_keys_text_checks_as_known(self):
+        known = self.result(**{"at 32 keys/s: note body whole": False,
+                               "at 32 keys/s: Files name whole": False,
+                               "at 14 keys/s: note body whole": True})
+        self.assertEqual(scenarios.exit_code("fast-typing", known), 0)
+        slow = self.result(**{"at 14 keys/s: note body whole": False})
+        self.assertEqual(scenarios.exit_code("fast-typing", slow), 1)
+
+    def test_fast_typing_fails_when_nothing_is_saved_at_32_keys(self):
+        nothing = self.result(**{f"at 32 keys/s: {check}": False for check in (
+            "one new note saved", "one new event saved", "one new Files item saved",
+            "note title cut at its limit", "note body whole", "event title cut at its limit",
+            "Files name whole")})
+        self.assertEqual(scenarios.exit_code("fast-typing", nothing), 1)
+
+    def test_fast_typing_fails_when_keys_went_slower_than_asked(self):
+        slow = self.result(**{"at 32 keys/s: typed fast enough": False})
+        self.assertEqual(scenarios.exit_code("fast-typing", slow), 1)
+
+    def test_typing_speeds_keep_qemu_from_piling_up_keys(self):
+        self.assertEqual(scenarios.qemu_key_ms("a", 7), 14)
+        self.assertEqual(scenarios.qemu_key_ms("A", 7), 28)
+        self.assertFalse(scenarios.keys_keep_up("aA", 20, 32.0))
+        for label, hold, rate, prefix in scenarios.TYPING_SPEEDS:
+            text = prefix + " title X Word0001 e001-."
+            self.assertTrue(scenarios.keys_keep_up(text, hold, rate), label)
+
+    def test_fast_typing_fails_when_keys_pile_up_in_qemu(self):
+        piled = self.result(**{"at 32 keys/s: keys did not pile up in QEMU": False})
+        self.assertEqual(scenarios.exit_code("fast-typing", piled), 1)
+
+    def run_type_at(self, text, hold, rate, stall_at=None, call_ms=2.0):
+        clock = [100.0]
+        sent = []
+
+        def send(*args, **kwargs):
+            sent.append(clock[0])
+            clock[0] += (200.0 if len(sent) - 1 == stall_at else call_ms) / 1000
+
+        guest = mock.Mock(socket="qmp")
+        with mock.patch.object(scenarios, "qmp_command", side_effect=send), \
+                mock.patch.object(scenarios.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(scenarios.time, "sleep",
+                                  side_effect=lambda t: clock.__setitem__(0, clock[0] + t)):
+            result = scenarios.type_at(guest, text, hold, rate)
+        return result, [round((t - 100) * 1000, 3) for t in sent]
+
+    def test_type_at_keeps_to_its_clock(self):
+        result, sent = self.run_type_at("abcdef", 7, 32.0)
+        self.assertEqual(sent, [round(i * 1000 / 32, 3) for i in range(6)])
+        self.assertTrue(result["keep up"])
+        self.assertGreaterEqual(result["rate"], 0.9 * 32)
+        self.assertEqual(result["latest key (ms)"], 0.0)
+
+    def test_type_at_does_not_bunch_keys_after_a_stall(self):
+        result, sent = self.run_type_at("abcdefghij", 7, 32.0, stall_at=2)
+        gaps = [later - earlier for earlier, later in zip(sent, sent[1:])]
+        self.assertTrue(all(gap >= 2.0 + 14 - 1e-6 for gap in gaps), gaps)
+        self.assertTrue(result["keep up"])
+        self.assertGreater(result["latest key (ms)"], 150)
+
+    def test_keys_sent_back_to_back_do_not_keep_up(self):
+        bunched = [(0.000, 0.002), (0.004, 0.006), (0.040, 0.042)]
+        self.assertFalse(scenarios.sends_keep_up(bunched, "abc", 7))
+        spaced = [(0.000, 0.002), (0.020, 0.022), (0.050, 0.052)]
+        self.assertTrue(scenarios.sends_keep_up(spaced, "abc", 7))
+        self.assertFalse(scenarios.sends_keep_up(spaced, "Abc", 7))
+
+    def test_fast_typing_pass_does_not_say_fixed(self):
+        with mock.patch("builtins.print") as printed:
+            self.assertEqual(scenarios.exit_code("fast-typing", self.result()), 0)
+        self.assertIn("some runs only", printed.call_args[0][0])
+
     def test_anything_else_failing_is(self):
         lost = self.result(**{"starts with Data full": False,
                               "earlier note still on Data": False})
@@ -201,6 +275,20 @@ class DataTests(unittest.TestCase):
                   "Entry 'x' in / (2) has deleted/unused inode 13.\nClear? yes\n")
         self.assertEqual(data.repairs(report),
                          ["Entry 'x' in / (2) has deleted/unused inode 13. Clear? yes"])
+
+    def test_event_count_reads_past_the_calendars(self):
+        def text(value):
+            return struct.pack("<I", len(value)) + value
+        payload = (struct.pack("<I", 2) + text(b"c1") + text(b"Mine") + b"\x01"
+                   + struct.pack("<Q", 7) + b"\x01" + struct.pack("<Q", 9)
+                   + text(b"c2") + text(b"Work") + b"\x00" + struct.pack("<I", 3))
+        view = data.DataView(calendar=b"NAGSNP01" + bytes(16) + b"NCS1" + bytes(16) + payload)
+        self.assertEqual(view.event_count(), 3)
+        self.assertEqual(data.DataView().event_count(), 0)
+
+    def test_event_titles_by_their_start(self):
+        view = data.DataView(calendar=b"\x0a\x00\x00\x00Quick eventxx\x0b\x00\x00\x00Quick event!")
+        self.assertEqual(view.event_titles("Quick"), ["Quick even", "Quick event"])
 
     def test_event_needs_the_length_prefixed_title(self):
         view = data.DataView(calendar=b"\x0e\x00\x00\x00project review\x00")

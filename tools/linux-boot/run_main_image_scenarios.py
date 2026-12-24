@@ -24,6 +24,14 @@ Scenarios:
              next start must work, must work again once space is freed, and
              the earlier note and item must stay on Data. Whether an error is
              shown on screen is judged from the PNG. (Fails today: #1119.)
+  fast-typing
+             with 11 notes saved, a note title and body, an event title and a
+             Files name are typed at about 14 keys a second, then, after a
+             reboot, at about 32 (each part must reach 90% of its rate, and
+             QEMU must play each key within the gap so none pile up); one
+             new note, event and item must be saved each time, and the text
+             must be exactly what was typed (cut at each limit). At 32 the
+             text checks fail today (#1128).
 
 To add a scenario, write a function that takes a Scenario and returns a dict
 of named checks (True passes), and add it to SCENARIOS.
@@ -748,6 +756,227 @@ def data_full_start(s: Scenario) -> dict[str, bool]:
     return checks
 
 
+def type_at(guest: Guest, text: str, hold_ms: int, rate: float) -> dict[str, object]:
+    """Send text one key at a time on a fixed clock without letting keys pile up in QEMU.
+
+    Key i is due at start + i / rate, so the time each QMP connection takes is
+    absorbed rather than added. It is never sent before QEMU has finished
+    playing the key before it (that call's end plus qemu_key_ms), so a stalled
+    call makes the keys after it late instead of sending them back to back.
+    Returns the rate reached, the send times and how late the latest key was.
+    """
+    started = time.monotonic()
+    sends: list[tuple[float, float]] = []
+    late = 0.0
+    for index, char in enumerate(text):
+        due = started + index / rate
+        if sends:
+            due = max(due, sends[-1][1] + qemu_key_ms(text[index - 1], hold_ms) / 1000)
+        while (delay := due - time.monotonic()) > 0:
+            time.sleep(delay)
+        begin = time.monotonic()
+        late = max(late, begin - (started + index / rate))
+        keys = [{"type": "qcode", "data": part} for part in flow.qcode(char).split("+")]
+        qmp_command(guest.socket, "send-key", 5, arguments={"keys": keys, "hold-time": hold_ms})
+        sends.append((begin, time.monotonic()))
+    span = sends[-1][0] - started
+    return {
+        "rate": round((len(text) - 1) / span, 1) if span > 0 else rate,
+        "keep up": sends_keep_up(sends, text, hold_ms),
+        "latest key (ms)": round(late * 1000, 1),
+    }
+
+
+# (label, key hold in ms, keys a second, text prefix). 14 keys a second is
+# about as fast as a quick typist; 32 is faster than people type. A part typed
+# below 90% of its rate does not count as tested at that rate.
+TYPING_SPEEDS = (("14 keys/s", 15, 14.0, "Steady"), ("32 keys/s", 7, 32.0, "Quick"))
+LOWEST_RATE_SHARE = 0.9
+
+
+def qemu_key_ms(char: str, hold_ms: int) -> int:
+    """How long QEMU itself takes to play one send-key for char.
+
+    send-key waits hold-time after each press and after each release
+    (qmp_send_key in QEMU's ui/input.c), so a plain key takes 2 x hold and a
+    key with Shift 4 x hold. If that is longer than the gap between keys, the
+    keys pile up in QEMU's input queue (which drops what is over its limit)
+    and reach the guest slower than they were sent.
+    """
+    return 2 * hold_ms * len(flow.qcode(char).split("+"))
+
+
+def keys_keep_up(text: str, hold_ms: int, rate: float) -> bool:
+    """True when no key of text takes QEMU longer than the gap between keys."""
+    return all(qemu_key_ms(char, hold_ms) <= 1000 / rate for char in text)
+
+
+def sends_keep_up(sends: list[tuple[float, float]], text: str, hold_ms: int) -> bool:
+    """True when each key was sent only after QEMU had played the one before it.
+
+    sends holds (start, end) of each send-key call; QEMU takes the key some
+    time inside that call, so the next call must start no earlier than the
+    previous call's end plus the time QEMU spends playing that key.
+    """
+    return all(begin >= previous_end + qemu_key_ms(char, hold_ms) / 1000
+               for (begin, _), (_, previous_end), char in zip(sends[1:], sends, text))
+
+
+def type_everywhere(s: Scenario, guest: Guest, label: str, hold_ms: int, rate: float,
+                    prefix: str) -> dict[str, str]:
+    """Type into a new note, event and Files item from the Desktop; return the texts."""
+    texts = {
+        "title": (f"{prefix} title " * 20)[:128] + "X" * 10,
+        "body": "".join(f"{prefix}{number:04d} " for number in range(200))[:1499].rstrip() + ".",
+        "event": (f"{prefix} event " * 10)[:64] + "X" * 10,
+        "name": "".join(f"{prefix[0].lower()}{number:03d}-" for number in range(60))[:200],
+    }
+    sent: dict[str, dict[str, object]] = {}
+    tag = label.split()[0]
+    guest.keys("ret")  # Notes
+    guest.pause()
+    guest.keys("n")
+    guest.pause()
+    sent["title"] = type_at(guest, texts["title"], hold_ms, rate)
+    guest.pause()
+    guest.keys("ret")
+    guest.pause()
+    guest.keys("tab")
+    guest.pause()
+    sent["body"] = type_at(guest, texts["body"], hold_ms, rate)
+    guest.pause()
+    guest.keys("ret")
+    s.shot(guest, f"notes-typed-{tag}", f"note typed at {label}")
+    guest.keys("esc")
+    guest.pause()
+    next_app(guest)  # Calendar
+    guest.pause()
+    guest.keys("n")
+    guest.pause()
+    sent["event"] = type_at(guest, texts["event"], hold_ms, rate)
+    guest.pause()
+    guest.keys("ret")
+    s.shot(guest, f"calendar-typed-{tag}", f"event typed at {label}")
+    guest.keys("esc")
+    guest.pause()
+    guest.keys("esc")
+    guest.pause()
+    next_app(guest)  # Files
+    guest.pause()
+    guest.keys("n")
+    guest.pause()
+    sent["name"] = type_at(guest, texts["name"], hold_ms, rate)
+    guest.pause()
+    guest.keys("ret")
+    s.shot(guest, f"files-typed-{tag}", f"Files item typed at {label}")
+    guest.keys("esc")
+    guest.pause()
+    sign_out(s, guest, 2, f"signed-out-{tag}")
+    s.info[f"{label}: keys sent"] = sent
+    s.info[f"{label}: rate check"] = all(part["rate"] >= LOWEST_RATE_SHARE * rate
+                                         for part in sent.values())
+    s.info[f"{label}: longest QEMU time for one key (ms)"] = max(
+        qemu_key_ms(char, hold_ms) for text in texts.values() for char in text)
+    # The planned hold must fit the gap, and the measured send times must show
+    # that no key was sent before QEMU had played the one before it.
+    s.info[f"{label}: queue check"] = all(keys_keep_up(text, hold_ms, rate)
+                                          for text in texts.values()) and all(
+        part["keep up"] for part in sent.values())
+    return texts
+
+
+def new_items(view: DataView, before: DataView) -> tuple[list[str], int, set[str]]:
+    """Ids of notes, the event count change and Files names added since before.
+
+    Notes titled "Earlier NN" are the scenario's own setup and are left out.
+    """
+    notes = [key for key, note in view.notes.items()
+             if key not in before.notes and not note.title.startswith("Earlier ")]
+    return notes, view.event_count() - before.event_count(), view.files - before.files
+
+
+def typed_checks(s: Scenario, view: DataView, before: DataView, label: str,
+                 texts: dict[str, str]) -> dict[str, bool]:
+    """Checks for one typing pass, found by what is new on Data, not by the text."""
+    notes, events, names = new_items(view, before)
+    note = view.notes[notes[0]] if len(notes) == 1 else None
+    s.info[f"{label}: saved"] = {
+        "new notes": len(notes), "new events": events, "new Files items": len(names),
+        "note title length": len(note.title) if note else None,
+        "note body length": len(note.body) if note else None,
+        "Files name lengths": sorted(len(name) for name in names),
+    }
+    saved = {"title": (note.title if note else None, texts["title"][:128]),
+             "body": (note.body if note else None, texts["body"]),
+             "name": (next(iter(names)) if len(names) == 1 else None, texts["name"])}
+    for part, (got, want) in saved.items():
+        if got is not None and got != want:
+            at = next((index for index, (a, b) in enumerate(zip(got, want)) if a != b),
+                      min(len(got), len(want)))
+            # The scenario's own made-up text, kept to show where keys went wrong.
+            s.info[f"{label}: {part} first differs at"] = {
+                "at": at, "saved": got[max(0, at - 10):at + 10],
+                "typed": want[max(0, at - 10):at + 10]}
+    title = texts["event"][:64]
+    return {
+        f"at {label}: typed fast enough": bool(s.info.get(f"{label}: rate check")),
+        f"at {label}: keys did not pile up in QEMU": bool(s.info.get(f"{label}: queue check")),
+        f"at {label}: one new note saved": len(notes) == 1,
+        f"at {label}: one new event saved": events == 1,
+        f"at {label}: one new Files item saved": len(names) == 1,
+        f"at {label}: note title cut at its limit": note is not None
+        and note.title == texts["title"][:128],
+        f"at {label}: note body whole": note is not None and note.body == texts["body"],
+        f"at {label}: event title cut at its limit": view.event(title)
+        and not before.event(title),
+        f"at {label}: Files name whole": names == {texts["name"]},
+    }
+
+
+def fast_typing(s: Scenario) -> dict[str, bool]:
+    """Keys typed quickly must all arrive, also with notes already saved (#1128)."""
+    checks: dict[str, bool] = {}
+    (slow, slow_hold, slow_rate, slow_prefix), (fast, fast_hold, fast_rate, fast_prefix) = (
+        TYPING_SPEEDS)
+    empty = read_data(s.data)
+    guest = s.boot()
+    try:
+        s.register(guest)
+        s.unlock(guest, "unlock")
+        guest.keys("ret")  # Notes
+        for number in range(11):
+            s.note(guest, f"Earlier {number:02d}", f"body {number}", first=number == 0)
+            guest.pause()
+        s.shot(guest, "notes-earlier", "11 notes saved")
+        guest.keys("esc")
+        guest.pause()
+        steady = type_everywhere(s, guest, slow, slow_hold, slow_rate, slow_prefix)
+    finally:
+        guest.stop()
+    first = read_data(s.data)
+    checks.update(typed_checks(s, first, empty, slow, steady))
+
+    guest = s.boot()
+    try:
+        guest.wait_for(DISPLAY_READY, 120)
+        s.unlock(guest, "unlock-again")
+        quick = type_everywhere(s, guest, fast, fast_hold, fast_rate, fast_prefix)
+    finally:
+        guest.stop()
+    last = read_data(s.data)
+    checks.update(typed_checks(s, last, first, fast, quick))
+    checks["earlier notes kept"] = all(
+        (note := last.note(f"Earlier {number:02d}")) is not None
+        and note.body == f"body {number}" for number in range(11))
+    steady_notes, _, steady_names = new_items(first, empty)
+    checks[f"text typed at {slow} still there"] = (
+        len(steady_notes) == 1 and last.notes.get(steady_notes[0]) == first.notes[steady_notes[0]]
+        and last.event(steady["event"][:64]) and steady_names <= last.files)
+    s.info["e2fsck repairs"] = first.repairs + last.repairs
+    checks["no file system damage"] = not (first.repairs or last.repairs)
+    return checks
+
+
 # Checks that fail today because of a known product bug. The run still
 # reports them as failed; it exits 0 only if nothing else failed, so the
 # daily job notices any new failure. When they start to pass, it says so.
@@ -755,11 +984,21 @@ KNOWN_FAILURES: dict[str, tuple[str, set[str]]] = {
     "data-full-start": ("#1119", {"starts with Data full", "starts again after space is freed"}),
     "data-full": ("#1119", {"starts with Data completely full", "starts again after space is freed",
                             "saving works again after space is freed"}),
+    # Only whether the text matches is known to fail; that each item is saved
+    # at all, and that the keys went at the speed without piling up in QEMU,
+    # must still pass.
+    "fast-typing": ("#1128", {f"at 32 keys/s: {check}" for check in (
+        "note title cut at its limit", "note body whole", "event title cut at its limit",
+        "Files name whole")}),
 }
+
+# Known failures that show in some runs and not others: a run that passes
+# says so without suggesting the bug is gone.
+INTERMITTENT = {"fast-typing"}
 
 SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
     "edits": edits, "power-cut": power_cut, "data-full": data_full,
-    "data-full-start": data_full_start,
+    "data-full-start": data_full_start, "fast-typing": fast_typing,
 }
 
 
@@ -812,7 +1051,11 @@ def exit_code(name: str, result: dict) -> int:
     known failure no longer fails.
     """
     if result["passed"]:
-        if name in KNOWN_FAILURES:
+        if name in INTERMITTENT:
+            issue = KNOWN_FAILURES[name][0]
+            print(f"::notice::{name} ({result['locale']}) kept every key this run; "
+                  f"{issue} shows in some runs only, so it is not fixed by this")
+        elif name in KNOWN_FAILURES:
             issue = KNOWN_FAILURES[name][0]
             print(f"::notice::{name} passed; the failure from {issue} no longer shows")
         return 0

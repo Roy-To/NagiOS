@@ -75,16 +75,18 @@ jobs:
         run: python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" out/logs/flow-ja --locale ja
       # edits: wrong password, edit, delete and restore; power-cut: QEMU killed
       # during and after a save; data-full / data-full-start: Data runs out of
-      # space. Each checks the text saved on Data, not only the screens.
-      # Some data-full and data-full-start checks fail today (#1119): they
-      # show as warnings and in result.json; the step fails on any other
-      # failure, and says so when the known ones start to pass.
+      # space; fast-typing: keys sent at about 14 and 32 a second. Each checks
+      # the text saved on Data, not only the screens. Some data-full and
+      # data-full-start checks fail today (#1119), and the 32-keys part of
+      # fast-typing (#1128): they show as warnings and in result.json; the
+      # step fails on any other failure, and says so when the known ones
+      # start to pass.
       - name: Harder scenarios in English and Japanese
         id: scenarios
         continue-on-error: true
         run: |
           status=0
-          for scenario in edits power-cut data-full data-full-start; do
+          for scenario in edits power-cut data-full data-full-start fast-typing; do
             for locale in en ja; do
               python3 -B tools/linux-boot/run_main_image_scenarios.py "$RUNNER_TEMP/bundle" \
                 "out/logs/$scenario-$locale" --scenario "$scenario" --locale "$locale" || status=1
@@ -114,4 +116,5 @@ jobs:
             out/logs/edits-*/
             out/logs/power-cut-*/
             out/logs/data-full-*/
+            out/logs/fast-typing-*/
           retention-days: 14
