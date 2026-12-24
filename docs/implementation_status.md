@@ -1,3 +1,22 @@
+## Files glyph-safe Japanese labels — 2026-12-24
+
+Status: **PARTIAL for 0.2 Files product localization; Host tests passed.**
+The Files Japanese catalog now renders its copy-destination caption and
+keyboard-shortcut help with the generated product font alone. The caption uses
+the same supported Japanese label vocabulary as the rest of Files, and the
+shortcut help distinguishes choosing a copy destination from creating another
+item with the same content. The English labels are unchanged, as they contain
+only covered ASCII characters.
+
+The generated glyph table, `nagi-init`, permissions, Session, stored data, and
+manifests are unchanged. Before the catalog correction, the pinned
+`nightly-2025-08-01` full UI-string regression failed on the missing
+`U+30D4` glyph. Afterward, all 8 native-font tests passed, including the full
+Japanese UI-string scan that also covers the two other missing Files catalog
+scalars. The aarch64 macOS Host also passed all 154 Files library tests and all
+7 preview acceptance tests, and `git diff --check` passed. Product Linux and
+QEMU were not run.
+
 ## Settings owner channel wire contract — 2026-12-24
 
 Status: **PARTIAL for the Settings persistence design; Host wire contract only.**
