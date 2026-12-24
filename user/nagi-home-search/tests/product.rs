@@ -24,6 +24,8 @@ const ENTER: u16 = 28;
 const LEFT_SHIFT: u16 = 42;
 const UP: u16 = 103;
 const DOWN: u16 = 108;
+/// n, o, t, e, s
+const NOTES: [u16; 5] = [49, 24, 20, 18, 31];
 
 /// A picture or an end that does not come fails the test instead of hanging it.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -171,10 +173,11 @@ fn the_chosen_app_ends_the_session_with_its_typed_action() {
 fn an_app_that_cannot_start_shows_why_and_keeps_home_open() {
     let mut desktop = Desktop::start((640, 480), Locale::EnUs, apps());
     desktop.frame();
-    for _ in 0..3 {
-        desktop.press(DOWN);
-    }
-    desktop.press(ENTER);
+    desktop.press(DOWN);
+    desktop.press(DOWN);
+    let chosen = desktop.press(DOWN);
+    let refused = desktop.press(ENTER);
+    assert_ne!(chosen, refused);
     desktop.press(UP);
     desktop.send(ENTER, true);
     assert_eq!(desktop.end(), launch("org.nagi.files"));
@@ -237,39 +240,55 @@ fn search_without_the_right_to_list_apps_finds_none() {
     assert_eq!(desktop.end(), SessionEnd::Closed);
 }
 
+/// Types a word one key at a time and returns the picture with its first result
+/// selected.
+fn picture_after_typing(shift: bool) -> Vec<u8> {
+    let mut desktop = Desktop::start((640, 480), Locale::EnUs, apps());
+    desktop.frame();
+    desktop.press(TAB);
+    desktop.send(LEFT_SHIFT, shift);
+    desktop.press(NOTES[0]);
+    desktop.send(LEFT_SHIFT, false);
+    for code in &NOTES[1..] {
+        desktop.press(*code);
+    }
+    desktop.press(DOWN)
+}
+
 /// The Desktop queues keys while Home draws. All of them count, in order.
 #[test]
 fn keys_that_waited_for_a_frame_are_all_applied_in_order() {
     let mut desktop = Desktop::start((640, 480), Locale::EnUs, apps());
-    let (tx, rx) = channel();
-    // Frames are read elsewhere, so sending never waits for one.
+    // Frames are read later, so sending never waits for one.
     desktop.send(TAB, true);
     desktop.send(LEFT_SHIFT, true);
-    desktop.send(49, true);
+    desktop.send(NOTES[0], true);
     desktop.send(LEFT_SHIFT, false);
-    for code in [24, 20, 18, 31] {
-        // o, t, e, s
-        desktop.send(code, true);
-        desktop.send(code, false);
+    for code in &NOTES[1..] {
+        desktop.send(*code, true);
+        desktop.send(*code, false);
     }
     desktop.send(DOWN, true);
     desktop.send(ENTER, true);
     let Desktop { mut server, app } = desktop;
     let reader = std::thread::spawn(move || {
-        let mut frames = 0;
+        let mut pictures = Vec::new();
         while let Ok(Some(done)) = server.receive_frame() {
-            frames += usize::from(done);
+            if done {
+                pictures.push(server.presented_frame().unwrap().pixels.clone());
+            }
         }
-        tx.send(frames).unwrap();
+        pictures
     });
-    assert_eq!(
-        app.recv_timeout(TIMEOUT).unwrap().unwrap(),
-        launch("org.nagi.notes")
-    );
-    reader.join().unwrap();
+    let end = app.recv_timeout(TIMEOUT).unwrap().unwrap();
+    assert_eq!(end, launch("org.nagi.notes"));
+    let pictures = reader.join().unwrap();
     // One picture each for Home, Search and the chosen row, and at least one
     // for the text.
-    assert!(rx.recv().unwrap() >= 4);
+    assert!(pictures.len() >= 4);
+    let typed_slowly = picture_after_typing(true);
+    assert!(pictures.last() == Some(&typed_slowly));
+    assert!(typed_slowly != picture_after_typing(false));
 }
 
 #[test]
