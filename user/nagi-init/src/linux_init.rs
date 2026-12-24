@@ -11478,8 +11478,6 @@ impl InitBackend for UnconnectedBackend {
                                         &app_owner,
                                         &app_persistence,
                                     )?;
-                                    // The login screen owns the display from here on.
-                                    self.startup_stop = None;
                                     linux_task24_endpoint_launch::run_release_login(
                                         &authenticated,
                                         runtime,
@@ -11493,6 +11491,7 @@ impl InitBackend for UnconnectedBackend {
                                             .ok_or(BackendError::Unavailable)?,
                                         &app_persistence,
                                         &mut data.storage,
+                                        &mut self.startup_stop,
                                     )
                                 })();
                                 #[cfg(not(all(
