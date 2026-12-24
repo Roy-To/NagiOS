@@ -143,7 +143,7 @@ impl HomeEnd {
 
         self.closed = true;
         self.last_request_id = request_id;
-        stream.write_all(&frame)?;
+        send(stream, &frame)?;
         let result = read_reply(stream, request_id)?;
         if !answers(operation, &result) {
             return Err(violation());
@@ -221,7 +221,7 @@ impl OwnerEnd {
 
         self.closed = true;
         self.unanswered = None;
-        writer.write_all(&frame)?;
+        send(writer, &frame)?;
         self.closed = *result == HomeResult::OpenAccepted;
         Ok(())
     }
@@ -335,13 +335,21 @@ fn encode_frame(message: &impl Serialize) -> io::Result<Vec<u8>> {
     Ok(frame)
 }
 
+/// The peer answers only what has left this side, so a buffer is emptied too.
+fn send(writer: &mut impl Write, frame: &[u8]) -> io::Result<()> {
+    writer
+        .write_all(frame)
+        .and_then(|()| writer.flush())
+        .map_err(stream_error)
+}
+
 fn read_message<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<T> {
     let mut header = [0; 4];
-    reader.read_exact(&mut header)?;
+    reader.read_exact(&mut header).map_err(stream_error)?;
     let length = u32::from_be_bytes(header) as usize;
     check((1..=MAX_FRAME_BYTES - header.len()).contains(&length))?;
     let mut body = vec![0; length];
-    reader.read_exact(&mut body)?;
+    reader.read_exact(&mut body).map_err(stream_error)?;
 
     // Serde also reads a struct from a JSON array, so the shape is checked
     // first. The typed pass reads the bytes again, not this value, because a
@@ -366,6 +374,14 @@ fn ensure_open(closed: bool) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// `InvalidInput` promises that the channel goes on, which no stream error does.
+fn stream_error(error: io::Error) -> io::Error {
+    match error.kind() {
+        ErrorKind::InvalidInput => io::Error::other(error),
+        _ => error,
+    }
 }
 
 /// The other side broke the contract.

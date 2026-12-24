@@ -552,3 +552,117 @@ fn t12_an_unreadable_manifest_name_becomes_the_id() {
         .reply(&mut Vec::new(), &HomeResult::Apps { apps })
         .unwrap();
 }
+
+/// Keeps what is written until it is flushed, and reports `flush_error` then.
+#[derive(Default)]
+struct Buffered {
+    incoming: Cursor<Vec<u8>>,
+    held: Vec<u8>,
+    delivered: Vec<u8>,
+    flush_error: Option<ErrorKind>,
+}
+
+impl Read for Buffered {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        assert!(
+            self.held.is_empty(),
+            "waiting for an answer to unsent bytes"
+        );
+        self.incoming.read(buffer)
+    }
+}
+
+impl Write for Buffered {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.held.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(kind) = self.flush_error {
+            return Err(kind.into());
+        }
+        self.delivered.append(&mut self.held);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_message_has_left_a_buffered_stream_before_the_call_goes_on() {
+    let mut stream = Buffered {
+        incoming: Cursor::new(frame(
+            r#"{"version":1,"request_id":1,"result":"apps_unavailable"}"#,
+        )),
+        ..Buffered::default()
+    };
+    HomeEnd::new()
+        .call(&mut stream, &HomeOperation::ListApps)
+        .unwrap();
+    assert!(!stream.delivered.is_empty());
+
+    let mut owner = OwnerEnd::new();
+    owner.receive(&mut Cursor::new(frame(LIST))).unwrap();
+    let mut stream = Buffered::default();
+    owner
+        .reply(&mut stream, &HomeResult::AppsUnavailable)
+        .unwrap();
+    assert!(stream.held.is_empty() && !stream.delivered.is_empty());
+}
+
+#[test]
+fn a_stream_error_never_looks_like_a_call_that_sent_nothing() {
+    // Linux reports EINVAL as `InvalidInput`, which this crate keeps for calls
+    // that leave the channel usable.
+    struct Invalid;
+    impl Read for Invalid {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(ErrorKind::InvalidInput.into())
+        }
+    }
+    impl Write for Invalid {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(ErrorKind::InvalidInput.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let failing_flush = || Buffered {
+        flush_error: Some(ErrorKind::InvalidInput),
+        ..Buffered::default()
+    };
+    let ended = |first: io::Error, second: io::Error| {
+        assert_eq!(first.kind(), ErrorKind::Other);
+        assert_eq!(second.kind(), ErrorKind::NotConnected);
+    };
+
+    let list = HomeOperation::ListApps;
+    let mut home = HomeEnd::new();
+    ended(
+        home.call(&mut Invalid, &list).unwrap_err(),
+        home.call(&mut Invalid, &list).unwrap_err(),
+    );
+    let mut home = HomeEnd::new();
+    ended(
+        home.call(&mut failing_flush(), &list).unwrap_err(),
+        home.call(&mut failing_flush(), &list).unwrap_err(),
+    );
+    let mut owner = OwnerEnd::new();
+    ended(
+        owner.receive(&mut Invalid).unwrap_err(),
+        owner.receive(&mut Invalid).unwrap_err(),
+    );
+
+    let unavailable = HomeResult::AppsUnavailable;
+    let mut owner = OwnerEnd::new();
+    owner.receive(&mut Cursor::new(frame(LIST))).unwrap();
+    ended(
+        owner.reply(&mut Invalid, &unavailable).unwrap_err(),
+        owner.reply(&mut Invalid, &unavailable).unwrap_err(),
+    );
+    let mut owner = OwnerEnd::new();
+    owner.receive(&mut Cursor::new(frame(LIST))).unwrap();
+    ended(
+        owner.reply(&mut failing_flush(), &unavailable).unwrap_err(),
+        owner.reply(&mut failing_flush(), &unavailable).unwrap_err(),
+    );
+}
