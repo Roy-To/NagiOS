@@ -1,3 +1,42 @@
+## The previous C1 operation survives a cancelled start — 2026-12-24
+
+Status: **PARTIAL; draft held until boundary review resumes, because this
+changes which receipts PID 1's journal gives to C1.** Refs #1119, cause 2 (D-4)
+in `docs/architecture/data-full-boot-1119-investigation.md`.
+
+After a reboot, the first start clears the slot and tells C1 which operation the
+earlier boot left open. If that start ended before C1 took over, the next one no
+longer knew the operation, and Identity refused every later start, even with
+space freed. The journal now keeps naming that operation:
+
+- when PID 1 cancels a start, the cleared row carries the operation number;
+- the prior-boot clear of the next boot carries it, whether the start before it
+  was cancelled, cut off at any of its records, quarantined, or stopped right
+  after its own clear.
+
+It is carried only while no later record names a C1 operation. The first record
+that does, even an intent alone, ends it for good. The row must name exactly the
+operation it inherited, or the journal is unreadable.
+
+**Receipt rule change:** `previous_boot_id` can now be two or more boots back.
+Everything else that ties a receipt together is unchanged: the clear belongs to
+the current boot, the launch right after it is the live one, and operation and
+scope digest must equal what C1 holds. C1's code is unchanged. It already accepts
+the same prior-boot settlement again and refuses any other. The record layout is
+unchanged, but a PID 1 without this change cannot read a cancelled row that
+carries an operation, so going back to an older image after one stops the start.
+
+**Text on the stop screen:** "Free up space on Data, then start again" is meant
+to be true for new stops once #1149, #1151, #1152, #1153 and this change are all
+in. That is from the code and host tests, not from a booted system.
+
+Not covered: a volume on which an older build already wrote a cancelled row
+without the operation still stops (D-7); so does a start whose Identity process
+exited by itself before C1 took over, because that row is written elsewhere.
+A start that stopped after C1 saved the intent for its own new operation, but
+before the journal named it, is refused by C1 as well.
+Tests T-2, T-5 and T-10, product Linux and QEMU were not run.
+
 ## Recovery of an unfinished last C3 journal record — 2026-12-24
 
 Status: **PARTIAL; draft held until boundary review resumes, because this
@@ -26,7 +65,7 @@ This alone is not expected to bring back the observed `data-full-start` volume.
 Its record was cut short during a launch, after an earlier prior-boot clear that
 carried C1's previous operation. Clearing again does not carry that operation
 over, so the journal becomes readable but Identity is expected to refuse the
-unresolved operation. That is cause 2 and needs the D-4 decision. This comes from
+unresolved operation. That is cause 2, covered by the section above. This comes from
 reading the code; it was not run.
 
 Not covered: a tail of zeros or other bytes that no append writes, a journal that
