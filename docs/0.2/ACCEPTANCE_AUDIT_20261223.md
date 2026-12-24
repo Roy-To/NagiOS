@@ -60,7 +60,7 @@
 
 「推測」と書いた項目は 21 件で、上の数に含まれます。「ある」のうち 18 件は、項目の文面が target を求めていないと判断し、Host の試験だけで「ある」としたものです（表では「なし（Host のみ）」と書いています）。
 
-12/23 の版から変えた判定は M28.05 だけです（「ない」→「一部」。長時間の試験でメモリの増え方を測ったため）。ほかの項目は判定を変えず、根拠と残りの作業を今の `main` に合わせました。「ある」の 51 件のうち、M00.04 は承認の文書で確かめる項目で、試験はありません。残りの 50 件は、根拠の試験を実行して通った記録があります。そのうち 45 件はリンクのある実行（CI と起動試験）で、5 件（M03.04・M08.03・M10.02・M10.05・M18.02）はこの点検での実行だけです。
+12/23 の版から変えた判定は M28.05 だけです（「ない」→「一部」。長時間の試験でメモリの増え方を測ったため）。ほかの項目は判定を変えず、根拠と残りの作業を今の `main` に合わせました。「ある」の 51 件のうち、M00.04 は承認の文書で確かめる項目で、試験はありません。残りの 50 件は、根拠の試験を実行して通った記録があります。そのうち 44 件はリンクのある実行（CI と起動試験）で、6 件（M03.01・M03.04・M08.03・M10.02・M10.05・M18.02）は項目に当たる部分がこの点検での実行だけです。
 
 大きく足りないところ:
 
@@ -73,7 +73,7 @@
 7. **M28〜M30 はほぼ手つかず。** 基準負荷での統合試験、0.2 のリリース成果物、クリーン環境での再現はまだありません。
 8. **Data の空きが 0 になると起動しなくなる（#1119）。** 空きを戻しても同じ Data では起動せず、保存した内容を開けなくなります。毎日の起動試験で既知の失敗として毎回再現しています（公開済みの v0.1.1 でも起きます）。M24.02 と M28.08 に関わります。
 
-CI で走っていない根拠: 「ある」のうち M03.04・M08.03・M10.02・M10.05・M18.02 と M18.04 の一部の試験は、`main` の CI のどのワークフローでも走っていません。この点検で手元で実行して通りましたが、あとで壊れても CI では気付けません（2章の注1）。
+CI で走っていない根拠: 「ある」のうち M03.01 の `check --root .`、M03.04・M08.03・M10.02・M10.05・M18.02 の試験、M18.04 と M05.01 の一部（`crates/nagi-wayback` の試験と `tools/linux-boot/test_boot_acceptance.py`）は、`main` の CI のどのワークフローでも走っていません（#1155）。この点検で手元で実行して通りましたが、あとで壊れても CI では気付けません（2章の注1）。
 
 ## 4. 項目ごとの結果
 
@@ -112,7 +112,7 @@ CI で走っていない根拠: 「ある」のうち M03.04・M08.03・M10.02�
 
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
-| M03.01 | ある | `tools/legal/tests`（32 件）。`tools/legal` の `check --root .` でリポジトリ全体の構造の誤り 0 件（手元）（実行: CI、手元） | なし |
+| M03.01 | ある | 項目そのもの（リポジトリの法務メタデータがすべて読めること）は、`tools/legal` の `check --root .` をリポジトリ全体に実行し、構造の誤り 0 件だった（手元）。CI で通る `tools/legal` の試験（32 件）は一時ディレクトリの fixture を読むもので、リポジトリのメタデータは読んでいない（実行: 手元） | なし |
 | M03.02 | ある | `generated_spdx_is_deterministic_except_for_creation_time_and_has_valid_shape`（実行: CI） | なし |
 | M03.03 | ある | `offline_fixture_scan_parses_lock_metadata_and_sorts_components`（実行: CI） | なし |
 | M03.04 | ある | `tools/provenance-sbom-contract/tests/contracts.rs` の `unknown_license_survives_inventory_sbom_and_roundtrip`（実行: 手元） | なし |
@@ -198,10 +198,10 @@ CI で走っていない根拠: 「ある」のうち M03.04・M08.03・M10.02�
 
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
-| M11.01 | ある | `apps/nagi-settings` の `invalid_locale_and_theme_fall_back_independently` ほか（実行: CI） | なし |
+| M11.01 | ある | `user/nagi-init/src/settings_store/codec/tests.rs` の `invalid_locale_and_theme_fall_back_independently` ほか（`apps/nagi-settings` は `#[path]` で取り込む）（実行: CI） | なし |
 | M11.02 | 一部 | `settings_store_uses_only_the_owner_issued_scope_for_snapshot_io` | 共通サービスで、許されない範囲への書き込みが失敗する試験 |
 | M11.03 | 一部 | `tests/settings-config/precedence.rs` の `overrides_follow_the_selected_user_profile_and_app` | 共通サービスでのプロファイル分離 |
-| M11.04 | ある | `truncated_and_single_bit_corruptions_reject_reload_and_block_replacement`、`save_failed_preferences_remain_retryable_until_successful_readback`（実行: CI） | なし（Settings アプリの範囲） |
+| M11.04 | ある | `user/nagi-init/src/settings_store/preferences/tests.rs` の `truncated_and_single_bit_corruptions_reject_reload_and_block_replacement`、`settings_store/panel/tests.rs` の `save_failed_preferences_remain_retryable_until_successful_readback`（実行: CI） | なし（Settings アプリの範囲） |
 | M11.05 | ない | 版付きの変更通知の仕組みが見つからない | 購読と版付きの変更通知 |
 | M11.06 | ない | 言語は Settings アプリから PID1 に写すだけ。通知とモデルの設定は共通サービスにない | 言語・通知・モデルが共通サービスを使う |
 
@@ -405,7 +405,7 @@ CI で走っていない根拠: 「ある」のうち M03.04・M08.03・M10.02�
 | M28.02 | ない | 基準負荷での試験がない。長時間の試験（B3）は負荷をかけずに開く時間を測っただけで、Notes を開く時間が 30 回で約2倍に伸びた（#1141） | 負荷中の操作性の測定 |
 | M28.03 | ない | 同上 | 音声の途切れの測定 |
 | M28.04 | ない | 同上 | モデル実行が機械を独占しないことの測定 |
-| M28.05 | 一部 | 長時間の試験（B3）で、保存と再起動を 30 回くり返しても、QEMU のメモリ（ホストから見た使用量）の増え方は 1.4% 以下だった（#1141 の表）。毎回起動し直すため、1回の起動の中でメモリが増え続けるか、ハンドルが漏れるかは見ていない | 1回の長い起動の中でのメモリとハンドルの測定。基準負荷での測定 |
+| M28.05 | 一部 | 長時間の試験（B3）で、保存と再起動を 30 回くり返しても、QEMU のメモリ（ホストから見た使用量）の増え方は 1.4% 以下だった（#1141 の表）。この試験は回ごとに QEMU を止めて新しいプロセスで起動し直して測るため、示すのは「Data の中身が増えても、起動ごとのメモリがほとんど増えない」ことだけで、1回の起動の中のメモリやハンドルの漏れの証拠ではない | 1回の長い起動の中でのメモリとハンドルの測定。基準負荷での測定 |
 | M28.06 | 一部 | `crates/nagi-capability` の `committed_revoke_and_explicit_deny_survive_failed_checks_and_reload` | 再起動をまたいだ拒否を target で確かめる |
 | M28.07 | ない | 同上 | 1サービスのクラッシュで他が壊れないことの注入試験 |
 | M28.08 | 一部 | 起動試験 `tools/linux-boot/run_main_audit_checks.py`：同じ Data で3回起動し、保存した文字が残ることを Data から読み戻して確かめた（B1）。長時間の試験で同じ Data を 30 回起動しても前の回までの内容が残った（B3）。power-cut の場面で、電源断の後も前に保存した内容が残った（B2） | サービス単体の再起動をまたいだ確認。Data の空きが 0 になると起動できなくなり、保存した内容を開けなくなる（#1119、v0.1.1 でも起きる） |
