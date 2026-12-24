@@ -811,6 +811,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagi-settings-owner-channel"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nagi-slot-manifest"
 version = "0.1.0"
 dependencies = [

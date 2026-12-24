@@ -16,6 +16,28 @@ library tests and seven preview acceptance tests. The cursor, storage,
 permissions, Session, manifest, and `nagi-init` font data are unchanged.
 Product Linux execution and QEMU were not run.
 
+## Settings owner channel wire contract — 2026-12-24
+
+Status: **PARTIAL for the Settings persistence design; Host wire contract only.**
+The new `nagi-settings-owner-channel` crate defines the bounded four-byte
+length plus JSON channel described by the Settings persistence design. It
+carries Read, Replace, and MirrorStoredLocale requests and their snapshot,
+write-outcome, and mirror replies. The channel has no ObjectId, profile, path,
+or Session selector.
+
+Both directions reject unknown fields and operations, zero revision values,
+payloads above the codec's 32-byte header plus 4096-byte payload limit, and
+malformed or mismatched length prefixes. A transport frame above 32 KiB is
+rejected from its declared length before payload allocation or reading. The
+H-1 acceptance tests failed before the crate implementation and passed
+afterward on the pinned `nightly-2025-08-01` aarch64 Host. The package's six
+integration tests, warning-denied all-targets Clippy, rustfmt, and diff check
+pass.
+
+The crate is not connected to Settings, PID 1, Session, or stored data. The
+existing settings format and permissions are unchanged. Product Linux and QEMU
+were not run.
+
 ## First-party preview identifier alignment — 2026-12-23
 
 Status: **PARTIAL for M19/M26; Host preview identities aligned.** Search and
@@ -35,6 +57,38 @@ revalidation, and Home registry now use the existing product Notes identity,
 while Notes Activity retains `com.nagi.notes`. Manifest-identity regressions
 cover both Files and Notes, and the Home Search host workflow runs when either
 manifest changes. Product Linux and QEMU were not run.
+
+## Settings password change unavailable notice — 2026-12-24
+
+Status: **PARTIAL for 0.2 Settings product integration; Host regression added.**
+Selecting Change password in the standalone product Settings process no longer
+returns the unavailable-route error that made `main` exit with code 78. The
+surface redraws in place with a localized notice that password change is not
+available from this surface yet. The Japanese message uses only characters in
+the product Settings font, so it renders without replacing a character with a
+box. The notice has priority over the existing reload-required status and
+clears on the next input; moving focus or closing Settings continues through
+the existing surface actions.
+
+The password row still produces the fail-closed `PasswordChangeRequested`
+action. This change only handles that request at the product process boundary:
+it does not install a password verifier, call a password callback, open a
+path, or change a Settings Session, stored format, permission, or manifest.
+The new English and Japanese text is in the shared
+`user/nagi-localization` catalogs under `settings.password.unavailable`.
+
+The regression failed with the real catalog behavior until its fixture was
+changed to return the same `PreferencesError::Unavailable` as the product
+provider. With the glyph-safe Japanese wording, the pinned
+`nightly-2025-08-01` x86-64 macOS Host passed all 38 Settings library tests,
+including both localized notices and the transition back to normal focus
+handling, and all 8 shared localization tests. A direct check of the generated
+font table found none of the 21 non-ASCII characters in the notice missing.
+The existing full font harness then reached `コピー先フォルダー` and stopped on
+the pre-existing Files glyph `ピ` instead of the Settings notice. All-targets
+Clippy with warnings denied, changed-file rustfmt, and `git diff --check`
+passed. The x86-64 Linux all-targets check with `linux-settings-product`
+compiled. Product Linux execution and QEMU were not run.
 
 ## Calendar repeated agenda performance and selection — 2026-12-24
 
@@ -86,6 +140,31 @@ Changed-file rustfmt, `git diff --check`, and Calendar Core all-targets Clippy
 with warnings denied passed. Calendar Core needed no lint allowance, and the
 Calendar product Clippy result remains the prior three pre-existing lint
 classes in unchanged code. Product Linux and QEMU were not run.
+
+## Calendar fast typing — 2026-12-24
+
+Status: **PARTIAL for Calendar product display; whether this ends the lost
+characters of #1128 is not known.** While an event was edited, the product
+Calendar loop read the whole stored calendar and drew the screen for every press
+and every release. Text that is already waiting for the open editor is now
+applied in order after one check of the Session and drawn once, with at most 64
+further presses and releases to a frame. Every other input waits until that text
+was drawn and gets its own check, so Enter, Tab and the question behind Escape
+still act on what the screen shows.
+
+The Session check for typing therefore runs once for each group of waiting text
+instead of once for each input. Typing changes only the draft and never the
+store. A regression confirms that text typed after the Session is over ends
+Calendar without another frame or a write.
+
+The product-loop regression with 40 typed characters failed before the change
+with 40 frames and now stays within 20 frames and 40 reads. On the macOS arm64
+Host, 136 library, one binary and four product-entry tests passed; the existing
+ten-second idle-read measurement remains ignored.
+
+The Desktop's own keyboard reading in PID 1 is unchanged. Stored data,
+permissions, the manifest and the wire form are unchanged. Product Linux and
+QEMU were not run.
 
 ## Files unused trash listing — 2026-12-23
 

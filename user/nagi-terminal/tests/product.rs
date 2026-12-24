@@ -7,12 +7,59 @@ use nagi_desktop_surface_contract::{
 use nagi_localization::Locale;
 use nagi_sdk::AppId;
 use nagi_terminal::app::{InputEvent, RunEnd};
-use nagi_terminal::product::{exit_code, run_surface, InputTranslator, APP_IDENTIFIER};
+use nagi_terminal::product::{
+    exit_code, open_workspace, run_surface, run_surface_with_workspace, start_terminal,
+    InputTranslator, WorkspaceUnavailable, APP_IDENTIFIER, WORKSPACE_ROOT,
+};
+use nagi_terminal::scrollback::LineKind;
+use nagi_terminal::Outcome;
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const ENTER: u16 = 28;
 /// e, x, i, t
 const EXIT: [u16; 4] = [18, 45, 23, 20];
+/// t, o, u, c, h, space, a
+const TOUCH_A: [u16; 7] = [20, 24, 22, 46, 35, 57, 30];
+
+struct TempRoot(PathBuf);
+
+impl TempRoot {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let base =
+            std::env::temp_dir().join(format!("nagi-terminal-product-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        Self(base)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The places where the storage area cannot be opened, with the reason.
+fn unusable_areas(temp: &TempRoot) -> Vec<(PathBuf, WorkspaceUnavailable)> {
+    let file = temp.path("file");
+    std::fs::write(&file, b"x").unwrap();
+    let folder = temp.path("folder");
+    std::fs::create_dir(&folder).unwrap();
+    let link = temp.path("link");
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+    vec![
+        (temp.path("missing"), WorkspaceUnavailable::Missing),
+        (file, WorkspaceUnavailable::NotADirectory),
+        (link, WorkspaceUnavailable::Link),
+    ]
+}
 
 fn event(focus_generation: u64, kind: SurfaceInputKind) -> SurfaceInputEvent {
     SurfaceInputEvent {
@@ -132,6 +179,139 @@ fn product_stops_with_code_zero_when_the_desktop_closes_the_surface() {
     let end = app.join().unwrap().unwrap();
     assert_eq!(end, RunEnd::InputClosed);
     assert_eq!(exit_code(end), 0);
+}
+
+#[test]
+fn the_product_workspace_is_the_area_pid1_mounts_at_data() {
+    assert_eq!(WORKSPACE_ROOT, "/data");
+}
+
+#[test]
+fn open_workspace_names_why_the_area_cannot_be_used() {
+    let temp = TempRoot::new();
+    for (path, reason) in unusable_areas(&temp) {
+        assert_eq!(open_workspace(&path).err(), Some(reason), "{path:?}");
+    }
+    let area = temp.path("area");
+    std::fs::create_dir(&area).unwrap();
+    assert!(open_workspace(&area).is_ok());
+
+    // A folder that cannot be read. Skipped where permissions do not apply
+    // to the test user (for example when the tests run as root).
+    use std::os::unix::fs::PermissionsExt;
+    let locked = temp.path("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_err() {
+        assert_eq!(
+            open_workspace(&locked).err(),
+            Some(WorkspaceUnavailable::Unreadable)
+        );
+    }
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn without_the_area_terminal_shows_why_and_refuses_workspace_commands() {
+    let temp = TempRoot::new();
+    for (path, reason) in unusable_areas(&temp) {
+        for locale in [Locale::EnUs, Locale::JaJp] {
+            let mut terminal = start_terminal(locale, &path);
+            let first = terminal.scrollback().lines().next().unwrap().clone();
+            assert_eq!(first.kind, LineKind::Error);
+            assert_eq!(
+                first.text,
+                nagi_terminal::messages::text(locale, reason.message_key())
+            );
+            for line in ["ls", "pwd", "touch a", "mkdir b"] {
+                assert_eq!(terminal.submit(line), Some(Outcome::Failed), "{line}");
+            }
+            assert_eq!(terminal.submit("echo ok"), Some(Outcome::Succeeded));
+            let host = temp.0.to_string_lossy().into_owned();
+            assert!(terminal
+                .scrollback()
+                .lines()
+                .all(|line| !line.text.contains(&host) && !line.text.contains("/data")));
+        }
+        assert!(!path.join("a").exists() && !path.join("b").exists());
+    }
+}
+
+#[test]
+fn with_the_area_workspace_commands_act_inside_it() {
+    let temp = TempRoot::new();
+    let area = temp.path("area");
+    std::fs::create_dir(&area).unwrap();
+    let mut terminal = start_terminal(Locale::EnUs, &area);
+    assert!(terminal.scrollback().lines().next().is_none());
+    assert_eq!(terminal.submit("mkdir notes"), Some(Outcome::Succeeded));
+    assert_eq!(
+        terminal.submit("touch notes/a.txt"),
+        Some(Outcome::Succeeded)
+    );
+    assert_eq!(terminal.submit("ls notes"), Some(Outcome::Succeeded));
+    assert_eq!(terminal.submit("pwd"), Some(Outcome::Succeeded));
+    assert!(area.join("notes/a.txt").is_file());
+    let shown: Vec<String> = terminal
+        .scrollback()
+        .lines()
+        .map(|line| line.text.clone())
+        .collect();
+    assert!(shown.iter().any(|line| line.contains("a.txt")));
+    assert!(shown.iter().any(|line| line == "/"));
+    let host = temp.0.to_string_lossy().into_owned();
+    assert!(shown.iter().all(|line| !line.contains(&host)));
+}
+
+#[test]
+fn product_entry_writes_typed_files_into_the_area() {
+    let temp = TempRoot::new();
+    let area = temp.path("area");
+    std::fs::create_dir(&area).unwrap();
+    let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
+    let ready = SurfaceReady {
+        surface_id: 7,
+        surface_generation: 1,
+        max_width: 320,
+        max_height: 200,
+    };
+    let owner = SurfaceOwnerBinding::new("terminal-test-session", 42, 3, 7, 1).unwrap();
+    let config = SurfaceClientConfig {
+        app_id: AppId::from_identifier(APP_IDENTIFIER),
+        desktop_id: DESKTOP_SURFACE_APP_ID,
+        correlation_id: ready.correlation_id(),
+    };
+    let mut server = SurfaceServer::new(desktop_stream, owner, config, ready).unwrap();
+    server.initialize().unwrap();
+    server.focus(1).unwrap();
+    let root = area.clone();
+    let app =
+        std::thread::spawn(move || run_surface_with_workspace(app_stream, Locale::EnUs, &root));
+    while server.receive_frame().unwrap() != Some(true) {}
+    let typed: Vec<u16> = TOUCH_A
+        .into_iter()
+        .chain([ENTER])
+        .chain(EXIT)
+        .chain([ENTER])
+        .collect();
+    for (n, &code) in typed.iter().enumerate() {
+        for pressed in [true, false] {
+            assert!(server
+                .dispatch_input(
+                    InputSecurityMode::Ordinary,
+                    SurfaceInputKind::Key { code, pressed },
+                )
+                .unwrap());
+        }
+        // Every key but the last Enter, which ends Terminal, draws a frame.
+        if n + 1 < typed.len() {
+            while server.receive_frame().unwrap() != Some(true) {}
+        }
+    }
+    let end = app.join().unwrap().unwrap();
+    assert_eq!(end, RunEnd::Exited { code: 0 });
+    assert!(area.join("a").is_file());
+    assert_eq!(area.read_dir().unwrap().count(), 1);
 }
 
 #[test]

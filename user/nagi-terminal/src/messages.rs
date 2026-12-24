@@ -41,6 +41,10 @@ pub const KEYS: &[&str] = &[
     "terminal.confirm.delete_many",
     "terminal.confirm.replace",
     "terminal.confirm.cancelled",
+    "terminal.storage.missing",
+    "terminal.storage.not_a_directory",
+    "terminal.storage.link",
+    "terminal.storage.unreadable",
 ];
 
 pub fn text(locale: Locale, key: &str) -> &'static str {

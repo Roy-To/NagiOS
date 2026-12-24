@@ -34,9 +34,15 @@ as "Terminal"). The design is `docs/architecture/terminal-0.2-design.md`
 - `nagi-terminal-product` (feature `linux-product-entry`, on by default) is the
   product executable. PID 1 starts it with `--locale en-US` or
   `--locale ja-JP` and the Desktop surface stream on descriptor 3, as for the
-  other first-party apps. It draws on the whole assigned surface and has no
-  workspace yet, so workspace commands stay unavailable until PID 1 hands one
-  over. A new focus generation on an input event is treated as focus that
+  other first-party apps. It draws on the whole assigned surface. Its
+  workspace is the storage area PID 1 mounts at `/data` inside the app's root,
+  as for Settings (`product::WORKSPACE_ROOT`). When nothing is there, or it is
+  not a folder, is a link or cannot be read, Terminal still starts, shows the
+  reason as its first line, and workspace commands fail as unavailable; no
+  host path is shown. PID 1 does not hand Terminal an area yet (design units
+  3a and 4 in `docs/architecture/terminal-0.2-launch-design.md`, other
+  owners), so until then the product shows that the area is not available.
+  A new focus generation on an input event is treated as focus that
   left and came back, which releases held Shift and Ctrl. Adding it to the
   boot image is design unit 3. Unsafe code is allowed only in the function in
   `src/inherited.rs` that adopts descriptor 3 and the entry function that
