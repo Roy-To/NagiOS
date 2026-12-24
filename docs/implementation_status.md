@@ -11,9 +11,10 @@ boundary are unchanged.
 The new regression failed before the fix when a newly opened `NotesObject`
 read payloads near the full Notes limit, then passed after the record limit was
 used by both read checks. This behavior check ran in a temporary macOS arm64
-Host harness using the same product modules with only the Linux target gates
-temporarily lifted. The pinned `nightly-2025-08-01` x86-64 Linux `cargo check
---tests` compiled the actual target code. Clippy passed with warnings denied
+Host harness using the same product modules with compilation-only shims for
+Linux-only target gates and flag tokens; the exercised read/write path was
+unchanged. The pinned `nightly-2025-08-01` x86-64 Linux `cargo check --tests`
+compiled the actual target code. Clippy passed with warnings denied
 after allowing only the crate's existing `too_many_arguments` and
 `unused_unit` findings; rustfmt and `git diff --check` passed. Product Linux
 execution and QEMU were not run.
