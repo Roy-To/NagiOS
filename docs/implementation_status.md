@@ -19,6 +19,10 @@ The decision to stop, the fail-closed wait, the journal, receipts, Data and the
 login are unchanged. The screen never opens the keyboard. If it cannot be drawn,
 PID 1 logs that and waits as before.
 
+The reason is dropped only once the sign-in screen was drawn. Opening the
+keyboard or the display, or reading the owner's name, can fail before that, and
+those stops now show the reason too.
+
 Not covered: stops before the lifecycle starts (boot packages, System or Data
 mount) and failures after the login screen has taken over the display. The
 advice to free space works for a stopped Data volume only once the journal
