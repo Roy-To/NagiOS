@@ -1,3 +1,23 @@
+## Notes snapshot full-limit reopen — 2026-12-24
+
+Status: **PARTIAL for the Notes persistence boundary; Host verification only.**
+The Notes object reader now applies the separate encoded-record limit when it
+checks the file size and as it streams bytes from disk. A 64 MiB payload fits
+inside the existing 24-byte snapshot envelope, while a payload above 64 MiB is
+still rejected before replacement and leaves the previous record available.
+The storage format, object identity, permissions, and public capability
+boundary are unchanged.
+
+The new regression failed before the fix when a newly opened `NotesObject`
+read payloads near the full Notes limit, then passed after the record limit was
+used by both read checks. This behavior check ran in a temporary macOS arm64
+Host harness using the same product modules with only the Linux target gates
+temporarily lifted. The pinned `nightly-2025-08-01` x86-64 Linux `cargo check
+--tests` compiled the actual target code. Clippy passed with warnings denied
+after allowing only the crate's existing `too_many_arguments` and
+`unused_unit` findings; rustfmt and `git diff --check` passed. Product Linux
+execution and QEMU were not run.
+
 ## Files copy destination Japanese glyph coverage — 2026-12-24
 
 Status: **PARTIAL for 0.2-M07; the Files product wording now uses glyphs

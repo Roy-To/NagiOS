@@ -31,6 +31,8 @@ const TEMP_OPEN_ATTEMPTS: usize = 16;
 /// It is not a new limit in the shared `SnapshotStorage` contract.
 pub const MAX_SNAPSHOT_BYTES: usize = MAX_SERVICE_PAYLOAD_BYTES;
 pub const MAX_NOTES_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_NOTES_SNAPSHOT_RECORD_BYTES: usize =
+    MAX_NOTES_SNAPSHOT_BYTES + HEADER_LEN as usize;
 
 static NEXT_SNAPSHOT_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
