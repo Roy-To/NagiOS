@@ -1,3 +1,17 @@
+## Public CI runs six standalone crates — 2026-12-24
+
+Status: **test coverage only; no product code changed.** Six crates outside the
+root workspace had tests that no workflow ran, although the 0.2 acceptance
+checklist cites them (Issue #1155): `nagi-capability`, `nagi-init-service-call`,
+`nagi-wayback`, `nagi-nipc-v1-stream`, `nagi-peer-authenticated-connection` and
+`provenance-sbom-contract`.
+
+`.github/workflows/standalone-crates-host.yml` tests each one with `--locked` on
+x86-64 Linux when it or a local dependency changes, and fails if fewer tests
+pass than when it was added. It has a read-only token, uses no secrets and boots
+nothing. These are Host tests: they do not replace product Linux or QEMU
+acceptance, which were not run.
+
 ## Files copy destination Japanese glyph coverage — 2026-12-24
 
 Status: **PARTIAL for 0.2-M07; the Files product wording now uses glyphs
