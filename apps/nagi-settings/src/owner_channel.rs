@@ -124,9 +124,11 @@ impl SettingsOwnerClient {
                     error: invalid_request("Settings owner rejected the replacement"),
                 }
             }
-            SettingsOwnerWriteOutcome::OutcomeUnknown => self.uncertain(
-                "Settings owner could not determine whether the replacement took effect",
-            ),
+            SettingsOwnerWriteOutcome::OutcomeUnknown => ConditionalWriteOutcome::OutcomeUnknown {
+                error: io::Error::other(
+                    "Settings owner could not determine whether the replacement took effect",
+                ),
+            },
         }
     }
 
@@ -274,6 +276,11 @@ mod tests {
     use nagi_settings_owner_channel::{read_request, write_reply};
     use nagi_ui::ThemeMode;
     use std::thread;
+    use std::{
+        io::{Read, Write},
+        net::Shutdown,
+        time::Duration,
+    };
 
     fn serve(mut stream: UnixStream, stored: &mut Option<WireSnapshot>) {
         while let Ok(request) = read_request(&mut stream) {
@@ -305,6 +312,12 @@ mod tests {
                 },
             };
             write_reply(&mut stream, &reply).expect("serve one Settings owner reply");
+        }
+    }
+
+    fn storage(stream: UnixStream) -> OwnerChannelSnapshotStorage {
+        OwnerChannelSnapshotStorage {
+            client: shared_client(stream),
         }
     }
 
@@ -345,6 +358,214 @@ mod tests {
         );
         drop(second);
         drop(second_channel);
+        server.join().expect("owner server thread");
+    }
+
+    #[test]
+    fn outcome_unknown_keeps_owner_channel_open_for_an_explicit_reload() {
+        let (client, mut owner) = UnixStream::pair().expect("socketpair");
+        let server = thread::spawn(move || {
+            assert!(matches!(
+                read_request(&mut owner),
+                Ok(SettingsOwnerRequest::Read)
+            ));
+            write_reply(&mut owner, &SettingsOwnerReply::Snapshot { snapshot: None })
+                .expect("initial snapshot reply");
+
+            assert!(matches!(
+                read_request(&mut owner),
+                Ok(SettingsOwnerRequest::Replace { .. })
+            ));
+            write_reply(
+                &mut owner,
+                &SettingsOwnerReply::WriteOutcome {
+                    outcome: SettingsOwnerWriteOutcome::OutcomeUnknown,
+                },
+            )
+            .expect("unknown outcome reply");
+
+            let read_after_unknown = read_request(&mut owner);
+            if matches!(read_after_unknown, Ok(SettingsOwnerRequest::Read)) {
+                write_reply(&mut owner, &SettingsOwnerReply::Snapshot { snapshot: None })
+                    .expect("reloaded snapshot reply");
+            }
+            matches!(read_after_unknown, Ok(SettingsOwnerRequest::Read))
+        });
+
+        let channel = shared_client(client);
+        let mut settings = OwnerChannelSettingsProvider::new(Rc::clone(&channel));
+        assert_eq!(settings.reload(), Ok(ReadPreferences::Missing));
+        assert!(settings
+            .save(Preferences {
+                locale: Locale::JaJp,
+                theme: ThemeMode::Dark,
+            })
+            .is_err());
+        let reloaded = settings.reload();
+        drop(settings);
+        drop(channel);
+
+        assert!(server.join().expect("owner server thread"));
+        assert_eq!(reloaded, Ok(ReadPreferences::Missing));
+    }
+
+    #[test]
+    fn partial_write_reply_poisoning_prevents_a_retry() {
+        let (client, mut owner) = UnixStream::pair().expect("socketpair");
+        let server = thread::spawn(move || {
+            assert!(matches!(
+                read_request(&mut owner),
+                Ok(SettingsOwnerRequest::Replace { .. })
+            ));
+            owner.write_all(&[0, 0]).expect("partial reply");
+            owner.shutdown(Shutdown::Write).expect("close reply stream");
+            owner
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .expect("set owner read timeout");
+            let mut next = [0; 1];
+            io::ErrorKind::WouldBlock
+                == owner
+                    .read_exact(&mut next)
+                    .expect_err("client must not send another request")
+                    .kind()
+        });
+
+        let mut storage = storage(client);
+        assert!(matches!(
+            storage.compare_and_replace(CHANNEL_KEY, None, b"snapshot"),
+            ConditionalWriteOutcome::OutcomeUnknown { .. }
+        ));
+        assert_eq!(
+            storage
+                .read(CHANNEL_KEY)
+                .expect_err("poisoned channel rejects reads")
+                .kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert!(server.join().expect("owner server thread"));
+    }
+
+    #[test]
+    fn unexpected_write_reply_poisoning_prevents_further_requests() {
+        let (client, mut owner) = UnixStream::pair().expect("socketpair");
+        let server = thread::spawn(move || {
+            assert!(matches!(
+                read_request(&mut owner),
+                Ok(SettingsOwnerRequest::Replace { .. })
+            ));
+            write_reply(&mut owner, &SettingsOwnerReply::Snapshot { snapshot: None })
+                .expect("wrong reply type");
+            owner
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .expect("set owner read timeout");
+            let mut next = [0; 1];
+            io::ErrorKind::WouldBlock
+                == owner
+                    .read_exact(&mut next)
+                    .expect_err("client must not send another request")
+                    .kind()
+        });
+
+        let mut storage = storage(client);
+        assert!(matches!(
+            storage.compare_and_replace(CHANNEL_KEY, None, b"snapshot"),
+            ConditionalWriteOutcome::OutcomeUnknown { .. }
+        ));
+        assert_eq!(
+            storage
+                .read(CHANNEL_KEY)
+                .expect_err("poisoned channel rejects reads")
+                .kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert!(server.join().expect("owner server thread"));
+    }
+
+    fn assert_write_outcome_keeps_channel_open(
+        outcome: SettingsOwnerWriteOutcome,
+        check: impl FnOnce(&ConditionalWriteOutcome<io::Error>),
+    ) {
+        let (client, mut owner) = UnixStream::pair().expect("socketpair");
+        let server = thread::spawn(move || {
+            assert!(matches!(
+                read_request(&mut owner),
+                Ok(SettingsOwnerRequest::Replace { .. })
+            ));
+            write_reply(&mut owner, &SettingsOwnerReply::WriteOutcome { outcome })
+                .expect("write outcome reply");
+            assert!(matches!(
+                read_request(&mut owner),
+                Ok(SettingsOwnerRequest::Read)
+            ));
+            write_reply(&mut owner, &SettingsOwnerReply::Snapshot { snapshot: None })
+                .expect("follow-up snapshot reply");
+        });
+
+        let mut storage = storage(client);
+        let outcome = storage.compare_and_replace(CHANNEL_KEY, None, b"snapshot");
+        check(&outcome);
+        assert_eq!(
+            storage.read(CHANNEL_KEY).expect("channel remains readable"),
+            None
+        );
+        drop(storage);
+        server.join().expect("owner server thread");
+    }
+
+    #[test]
+    fn rejected_and_not_applied_write_replies_keep_the_channel_open() {
+        for outcome in [
+            SettingsOwnerWriteOutcome::Rejected,
+            SettingsOwnerWriteOutcome::NotApplied,
+        ] {
+            assert_write_outcome_keeps_channel_open(outcome, |reply| {
+                assert!(matches!(reply, ConditionalWriteOutcome::NotApplied { .. }));
+            });
+        }
+    }
+
+    #[test]
+    fn conflict_write_reply_keeps_the_channel_open() {
+        assert_write_outcome_keeps_channel_open(
+            SettingsOwnerWriteOutcome::Conflict {
+                current_revision: Some(7),
+            },
+            |reply| {
+                assert!(matches!(
+                    reply,
+                    ConditionalWriteOutcome::Conflict {
+                        current_revision: Some(revision),
+                    } if revision.get() == 7
+                ));
+            },
+        );
+    }
+
+    #[test]
+    fn mismatched_mirrored_locale_is_rejected() {
+        let (client, mut owner) = UnixStream::pair().expect("socketpair");
+        let server = thread::spawn(move || {
+            assert!(matches!(
+                read_request(&mut owner),
+                Ok(SettingsOwnerRequest::MirrorStoredLocale)
+            ));
+            write_reply(
+                &mut owner,
+                &SettingsOwnerReply::Mirrored {
+                    locale: "en-US".into(),
+                },
+            )
+            .expect("mismatched locale reply");
+        });
+
+        let channel = shared_client(client);
+        assert_eq!(
+            mirror_locale(&channel, Locale::JaJp)
+                .expect_err("mismatched locale must fail")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        drop(channel);
         server.join().expect("owner server thread");
     }
 }
