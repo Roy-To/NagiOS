@@ -1,7 +1,7 @@
 //! Capital letters and signs, typed with the keys the product receives.
 
 use super::caret_tests::{draft, press_all};
-use super::layout_tests::{find, note, open, press, show, LOCALES};
+use super::layout_tests::{find, has_hint, note, open, press, show, LOCALES};
 use super::refusal_tests::through_owner;
 use super::{lookup_glyph, typed_character, ColorRole, NotesProductView, ProductInputOutcome};
 use crate::{Block, Locale, NoteStore, ObjectId};
@@ -183,6 +183,42 @@ fn keys_without_a_character_type_nothing() {
     ] {
         for shift in [false, true] {
             assert_eq!(typed_character(code, shift), None, "{code}");
+        }
+    }
+}
+
+/// Capital letters and signs can be typed, so the screen must not say that only
+/// `a-z` and digits can.
+#[test]
+fn the_screen_names_every_kind_of_character_that_can_be_typed() {
+    for (locale, kinds) in LOCALES
+        .into_iter()
+        .zip([["Letters", "digits", "symbols"], ["英", "数字", "!? など"]])
+    {
+        for field in [INPUT_KEY_ENTER, INPUT_KEY_TAB] {
+            let mut view = open(locale, &[note(1, Some("body"))]);
+            press(&mut view, field);
+            hold(&mut view, LEFT_SHIFT, true);
+            press_all(&mut view, &[KEY_A, SIGN_KEYS[1]]);
+            assert!(draft(&view).ends_with("A!"));
+            for size in [(640, 480), (320, 200), (240, 200)] {
+                let canvas = show(&mut view, size);
+                for key in ["product.editing_hint", "product.editing_detail"] {
+                    let hint = view.localizer.text(key);
+                    for kind in kinds {
+                        assert!(hint.contains(kind), "{locale:?} {key}: {hint}");
+                    }
+                }
+                let hint = view.localizer.text("product.editing_hint");
+                assert!(has_hint(&canvas, hint), "{locale:?} {field} {size:?}");
+            }
+        }
+        let hint = open(locale, &[])
+            .localizer
+            .text("product.empty_detail")
+            .to_owned();
+        for old in ["a-z", "alphanumeric"] {
+            assert!(!hint.contains(old), "{locale:?}: {hint}");
         }
     }
 }

@@ -1,12 +1,20 @@
 //! Terminal's product executable. PID 1 starts it with `--locale en-US` or
 //! `--locale ja-JP` and the Desktop surface stream on descriptor 3. Adding
 //! it to the boot image and app list is the launch work in design unit 3.
+//!
+//! The first thing it does is add its own seccomp filter, so it cannot start
+//! a program (`nagi_terminal::self_restrict`). If that fails it stops with
+//! code 1 before it reads descriptor 3 or draws anything.
 
 #[cfg(target_os = "linux")]
 fn main() {
     use nagi_terminal::app::RunEnd;
     use std::process::exit;
 
+    if let Err(error) = nagi_terminal::self_restrict::deny_new_programs() {
+        eprintln!("nagi-terminal: could not add the seccomp filter: {error}");
+        exit(1);
+    }
     let stream = match take_surface_stream_at_entry() {
         Ok(stream) => stream,
         Err(error) => {
@@ -35,8 +43,9 @@ fn main() {
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn take_surface_stream_at_entry() -> std::io::Result<std::os::unix::net::UnixStream> {
-    // SAFETY: this runs first in `main`, before any thread starts, and PID 1
-    // hands descriptor 3 to this process alone.
+    // SAFETY: this runs in `main` right after the seccomp filter is added,
+    // before any thread starts or any other code touches descriptor 3, and
+    // PID 1 hands descriptor 3 to this process alone.
     unsafe { nagi_terminal::inherited::take_surface_stream() }
 }
 

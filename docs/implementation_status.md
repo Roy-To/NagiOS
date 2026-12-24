@@ -19,6 +19,59 @@ library tests and seven preview acceptance tests. The cursor, storage,
 permissions, Session, manifest, and `nagi-init` font data are unchanged.
 Product Linux execution and QEMU were not run.
 
+## Settings owner-channel client — 2026-12-24
+
+Status: **PARTIAL for the Settings persistence design; app-side client only.**
+The Settings product process can now adopt an optional connected AF_UNIX owner
+stream on inherited descriptor 4 and use the bounded
+`nagi-settings-owner-channel` protocol for snapshot reads, revision-checked
+replacements, and stored-locale mirror requests. The channel carries no
+ObjectId, profile, path, or Session selector; Settings passes a placeholder key
+that the client never transmits. A transport error, malformed reply, or reply
+of the wrong kind keeps the client poisoned. A valid outcome-unknown response
+keeps the connection available for an explicit read without retrying the write.
+
+The socketpair regression saves Japanese and Dark through the channel and
+reopens them through a second client, covering H-5. When descriptor 4 is
+absent, the product provider remains `Unavailable`, so Settings keeps its
+fail-closed reload-required behavior and does not claim a write path, covering
+H-6. The outcome-unknown reload regression failed before the client change and
+passed afterward; the same suite also fixes the channel's response to conflict,
+rejected, not-applied, truncated, wrong-kind, and mismatched-locale replies.
+The pinned `nightly-2025-08-01` x86-64 macOS Host passed all 46 Settings library
+tests and warning-denied all-targets Clippy. The x86-64 Linux
+`linux-settings-product` all-targets check compiled the product entry,
+including descriptor 4 adoption. Linux Clippy passed with the crate's existing
+`manual_contains` and `too_many_arguments` warnings allowed.
+
+PID 1 does not pass descriptor 4 yet, so the product image remains unable to
+save Settings until the separate owner-worker PR. This change does not modify
+`user/nagi-init`, the imported Settings store modules, storage format,
+permissions, manifest, or release artifacts. Product Linux execution and QEMU
+were not run.
+
+## Calendar repeated-delete confirmation — 2026-12-24
+
+Status: **PARTIAL for 0.2-M07 Calendar product polish; Host verification only.**
+Deleting an event with a saved recurrence now shows a separate English and
+Japanese confirmation that every occurrence will be removed. The ordinary
+single-event delete confirmation is unchanged. The Calendar product derives
+the warning from the recurrence already present in the projected Event and
+uses the same text for its accessible description.
+
+The new warning fits the 320-by-20 one-line surface in both languages. The
+Japanese text uses only characters already present in the pinned product font;
+the generated font, `nagi-init`, storage format, permissions, owner protocol,
+and public API are unchanged. A focused regression failed before the change and
+passed afterward, and a product-loop regression confirmed that a projected
+repeated row uses the new confirmation. The pinned `nightly-2025-08-01`
+aarch64 Host run passed 8 localization tests, 137 Calendar library tests, one
+Calendar product binary test, and four product-entry tests; the existing
+ten-second idle-read measurement remains ignored. Changed-file rustfmt and
+`git diff --check` passed. Calendar all-targets Clippy passed with warnings
+denied after allowing only two pre-existing warnings in unchanged files.
+Product Linux and QEMU were not run.
+
 ## Settings owner channel wire contract — 2026-12-24
 
 Status: **PARTIAL for the Settings persistence design; Host wire contract only.**
@@ -60,6 +113,31 @@ revalidation, and Home registry now use the existing product Notes identity,
 while Notes Activity retains `com.nagi.notes`. Manifest-identity regressions
 cover both Files and Notes, and the Home Search host workflow runs when either
 manifest changes. Product Linux and QEMU were not run.
+
+## Notes opening time with many saved revisions — 2026-12-24
+
+Status: **PARTIAL for Notes storage reads; Host evidence only.** In the boot
+long-run check of main `794190cf` (Actions 51453325655), opening Notes went from
+about 0.3 to 0.7 seconds over 30 cycles of saving, in both languages (#1141).
+Every operation of the Notes object store decoded every saved revision of every
+note twice, and a save encoded and decoded all of them again. Now the first
+operation decodes each once. The store then keeps the SHA-256 digest of the
+object that passed, and no note text; while the bytes it reads are the same, it
+decodes only the notes it returns. A save keeps the checked text of older
+records.
+
+The stored format is unchanged. Tests compare the bytes written by a save with
+an independent encoder, and refuse every single damaged byte, also after the
+object was checked, the first record version and other spacing. These pass on
+the old code too; the test that bounds the number of decodes failed before the
+change. In a release build on the macOS arm64 Host with 300 notes of three
+revisions, the three operations that open Notes went from 29.5 to 9.5 ms, and a
+save with the reads after it from 35 to 4.4 ms. 176 Notes library, 35
+acceptance, one session-gate, three table and 35 integration tests passed.
+
+The first check still grows with the number of saved revisions, and a list with
+the number of notes. That this was the cause of the growth on the boot image is
+likely but not measured. Product Linux and QEMU were not run with this change.
 
 ## Settings password change unavailable notice — 2026-12-24
 
@@ -270,6 +348,27 @@ manifest CLI tests, six manifest diagnostic tests, and two README-flow tests.
 Changed-file rustfmt and `git diff --check` passed, all-target warning-denied
 Clippy passed, and the Linux x86-64 musl all-target type-check passed. Product
 Linux execution and QEMU were not run.
+
+## Notes and Calendar key hints, and the Japanese name of Notes — 2026-12-24
+
+Status: **PARTIAL for Notes and Calendar product display; Host evidence only.**
+Both editors accept capital letters and signs, but Notes still said "Type a-z,
+0-9 or Space" and Calendar "A-Z/0-9 only". The hints now name letters, digits
+and symbols, in both languages. The Japanese text gives `!?` as examples,
+because the bundled font has no glyph for one character of the usual word.
+Calendar has its own new string, `calendar.edit_text_hint`; the PID 1 Calendar
+screen keeps `calendar.edit_hint`.
+
+In Japanese the Desktop calls the app "メモ" while its own screen said "ノート"
+(#1124). Every Japanese string of the Notes package now says "メモ". A test
+compares it with the name on the Desktop tile. Home and Search still say "ノート"
+in their own catalog, which this change does not touch.
+
+The new tests failed before the change. On the macOS arm64 Host, 173 Notes
+library, 35 acceptance, one session-gate, three table, 137 Calendar library, one
+binary, four product-entry and eight shared localization tests passed. Stored
+data, permissions, manifests and PID 1 are unchanged. Product Linux and QEMU
+were not run.
 
 ## Notes fast typing — 2026-12-24
 

@@ -35,7 +35,9 @@ rustix = { version = "=1.1.4", features = ["net"], optional = true }
 nagi-sdk = { path = "../../sdk/rust" }
 
 # Unsafe code is refused everywhere except where the inherited surface
-# descriptor is adopted: one function in `src/inherited.rs` and the product
-# entry function that calls it, as in Files. `tests/unsafe_guard.rs` checks it.
+# descriptor is adopted (one function in `src/inherited.rs` and the product
+# entry function that calls it, as in Files) and where Terminal adds its own
+# seccomp filter (one function in `src/self_restrict.rs`).
+# `tests/unsafe_guard.rs` checks it.
 [lints.rust]
 unsafe_code = "deny"
