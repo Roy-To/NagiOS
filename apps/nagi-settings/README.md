@@ -14,7 +14,8 @@ normal caller supplies `SettingsRuntime` callbacks backed by the C1 live
 Session and Settings-only snapshot. A separate process does not inherit those
 Rust callbacks or the Session capability. No C1 app-process callback contract
 is present in this source tree, so this binary uses an unavailable provider,
-rejects writes and locale mirroring, and exits if password change is requested.
+rejects writes and locale mirroring, and keeps Settings open while explaining
+that password change is unavailable from this surface in this version.
 It never opens a path or derives authority from a `libnagi` Session. Do not
 connect it to product storage until C1 supplies the same-Session root and
 callback boundary and C3 wires that owner input into this process.
