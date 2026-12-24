@@ -122,6 +122,7 @@ calendar.clock_unavailable=[時計を利用できません]
 calendar.today=[今日]
 calendar.empty=予定はありません
 calendar.delete_hint=削除しますか？ y/Enterで確定、Escで取消
+calendar.repeat_delete_hint=すべての回を削除しますか？ y/Enterで確定、Escで取消
 calendar.detail_hint=Esc 戻る  e 編集  d 削除
 calendar.detail_scroll_hint=Esc 戻る  e 編集  d 削除  上下 スクロール
 calendar.agenda_hint=左右で日付、上下で選択、Enter詳細、n新規

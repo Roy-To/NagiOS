@@ -728,7 +728,14 @@ pub(super) enum DetailMode {
 /// readable wherever the question was.
 /// `scrolls` is set when the text runs past the screen.
 fn detail_screen(mode: DetailMode, scrolls: bool) -> AccessibleNode {
+    detail_screen_for_event(mode, scrolls, false)
+}
+
+fn detail_screen_for_event(mode: DetailMode, scrolls: bool, repeated: bool) -> AccessibleNode {
     let (component, hint) = match (mode, scrolls) {
+        (DetailMode::ConfirmDelete, _) if repeated => {
+            (ComponentKind::Dialog, "calendar.repeat_delete_hint")
+        }
         (DetailMode::ConfirmDelete, _) => (ComponentKind::Dialog, "calendar.delete_hint"),
         (DetailMode::DeleteFailed, _) => (ComponentKind::ErrorState, "calendar.save_failed"),
         (DetailMode::Read, false) => (ComponentKind::Panel, "calendar.detail_hint"),
@@ -788,7 +795,7 @@ pub(super) fn event_detail(
         rgba(ColorRole::Canvas),
     );
 
-    let screen = detail_screen(mode, false);
+    let screen = detail_screen_for_event(mode, false, event.draft.recurrence.is_some());
     let about_delete = mode != DetailMode::Read;
     let hint_width = i32::from(width) - 16;
     let hint_lines = detail_hint_lines(&screen, locale, hint_width);

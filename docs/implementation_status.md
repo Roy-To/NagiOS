@@ -1,3 +1,25 @@
+## Calendar repeated-delete confirmation — 2026-12-24
+
+Status: **PARTIAL for 0.2-M07 Calendar product polish; Host verification only.**
+Deleting an event with a saved recurrence now shows a separate English and
+Japanese confirmation that every occurrence will be removed. The ordinary
+single-event delete confirmation is unchanged. The Calendar product derives
+the warning from the recurrence already present in the projected Event and
+uses the same text for its accessible description.
+
+The new warning fits the 320-by-20 one-line surface in both languages. The
+Japanese text uses only characters already present in the pinned product font;
+the generated font, `nagi-init`, storage format, permissions, owner protocol,
+and public API are unchanged. A focused regression failed before the change and
+passed afterward, and a product-loop regression confirmed that a projected
+repeated row uses the new confirmation. The pinned `nightly-2025-08-01`
+aarch64 Host run passed 8 localization tests, 137 Calendar library tests, one
+Calendar product binary test, and four product-entry tests; the existing
+ten-second idle-read measurement remains ignored. Changed-file rustfmt and
+`git diff --check` passed. Calendar all-targets Clippy passed with warnings
+denied after allowing only two pre-existing warnings in unchanged files.
+Product Linux and QEMU were not run.
+
 ## Settings owner channel wire contract — 2026-12-24
 
 Status: **PARTIAL for the Settings persistence design; Host wire contract only.**
