@@ -756,21 +756,35 @@ def data_full_start(s: Scenario) -> dict[str, bool]:
     return checks
 
 
-def type_at(guest: Guest, text: str, hold_ms: int, rate: float) -> float:
-    """Send text one key at a time on a fixed clock; return the keys a second reached.
+def type_at(guest: Guest, text: str, hold_ms: int, rate: float) -> dict[str, object]:
+    """Send text one key at a time on a fixed clock without letting keys pile up in QEMU.
 
-    Key i is sent at start + i / rate, so the time each QMP connection takes is
-    absorbed rather than added; a slow host shows as a lower measured rate.
+    Key i is due at start + i / rate, so the time each QMP connection takes is
+    absorbed rather than added. It is never sent before QEMU has finished
+    playing the key before it (that call's end plus qemu_key_ms), so a stalled
+    call makes the keys after it late instead of sending them back to back.
+    Returns the rate reached, the send times and how late the latest key was.
     """
-    started = last = time.monotonic()
+    started = time.monotonic()
+    sends: list[tuple[float, float]] = []
+    late = 0.0
     for index, char in enumerate(text):
-        delay = started + index / rate - time.monotonic()
-        if delay > 0:
+        due = started + index / rate
+        if sends:
+            due = max(due, sends[-1][1] + qemu_key_ms(text[index - 1], hold_ms) / 1000)
+        while (delay := due - time.monotonic()) > 0:
             time.sleep(delay)
-        last = time.monotonic()
+        begin = time.monotonic()
+        late = max(late, begin - (started + index / rate))
         keys = [{"type": "qcode", "data": part} for part in flow.qcode(char).split("+")]
         qmp_command(guest.socket, "send-key", 5, arguments={"keys": keys, "hold-time": hold_ms})
-    return round((len(text) - 1) / (last - started), 1) if last > started else rate
+        sends.append((begin, time.monotonic()))
+    span = sends[-1][0] - started
+    return {
+        "rate": round((len(text) - 1) / span, 1) if span > 0 else rate,
+        "keep up": sends_keep_up(sends, text, hold_ms),
+        "latest key (ms)": round(late * 1000, 1),
+    }
 
 
 # (label, key hold in ms, keys a second, text prefix). 14 keys a second is
@@ -797,6 +811,17 @@ def keys_keep_up(text: str, hold_ms: int, rate: float) -> bool:
     return all(qemu_key_ms(char, hold_ms) <= 1000 / rate for char in text)
 
 
+def sends_keep_up(sends: list[tuple[float, float]], text: str, hold_ms: int) -> bool:
+    """True when each key was sent only after QEMU had played the one before it.
+
+    sends holds (start, end) of each send-key call; QEMU takes the key some
+    time inside that call, so the next call must start no earlier than the
+    previous call's end plus the time QEMU spends playing that key.
+    """
+    return all(begin >= previous_end + qemu_key_ms(char, hold_ms) / 1000
+               for (begin, _), (_, previous_end), char in zip(sends[1:], sends, text))
+
+
 def type_everywhere(s: Scenario, guest: Guest, label: str, hold_ms: int, rate: float,
                     prefix: str) -> dict[str, str]:
     """Type into a new note, event and Files item from the Desktop; return the texts."""
@@ -806,19 +831,19 @@ def type_everywhere(s: Scenario, guest: Guest, label: str, hold_ms: int, rate: f
         "event": (f"{prefix} event " * 10)[:64] + "X" * 10,
         "name": "".join(f"{prefix[0].lower()}{number:03d}-" for number in range(60))[:200],
     }
-    rates: dict[str, float] = {}
+    sent: dict[str, dict[str, object]] = {}
     tag = label.split()[0]
     guest.keys("ret")  # Notes
     guest.pause()
     guest.keys("n")
     guest.pause()
-    rates["title"] = type_at(guest, texts["title"], hold_ms, rate)
+    sent["title"] = type_at(guest, texts["title"], hold_ms, rate)
     guest.pause()
     guest.keys("ret")
     guest.pause()
     guest.keys("tab")
     guest.pause()
-    rates["body"] = type_at(guest, texts["body"], hold_ms, rate)
+    sent["body"] = type_at(guest, texts["body"], hold_ms, rate)
     guest.pause()
     guest.keys("ret")
     s.shot(guest, f"notes-typed-{tag}", f"note typed at {label}")
@@ -828,7 +853,7 @@ def type_everywhere(s: Scenario, guest: Guest, label: str, hold_ms: int, rate: f
     guest.pause()
     guest.keys("n")
     guest.pause()
-    rates["event"] = type_at(guest, texts["event"], hold_ms, rate)
+    sent["event"] = type_at(guest, texts["event"], hold_ms, rate)
     guest.pause()
     guest.keys("ret")
     s.shot(guest, f"calendar-typed-{tag}", f"event typed at {label}")
@@ -840,20 +865,23 @@ def type_everywhere(s: Scenario, guest: Guest, label: str, hold_ms: int, rate: f
     guest.pause()
     guest.keys("n")
     guest.pause()
-    rates["name"] = type_at(guest, texts["name"], hold_ms, rate)
+    sent["name"] = type_at(guest, texts["name"], hold_ms, rate)
     guest.pause()
     guest.keys("ret")
     s.shot(guest, f"files-typed-{tag}", f"Files item typed at {label}")
     guest.keys("esc")
     guest.pause()
     sign_out(s, guest, 2, f"signed-out-{tag}")
-    s.info[f"{label}: keys a second reached"] = rates
-    s.info[f"{label}: rate check"] = all(value >= LOWEST_RATE_SHARE * rate
-                                         for value in rates.values())
+    s.info[f"{label}: keys sent"] = sent
+    s.info[f"{label}: rate check"] = all(part["rate"] >= LOWEST_RATE_SHARE * rate
+                                         for part in sent.values())
     s.info[f"{label}: longest QEMU time for one key (ms)"] = max(
         qemu_key_ms(char, hold_ms) for text in texts.values() for char in text)
+    # The planned hold must fit the gap, and the measured send times must show
+    # that no key was sent before QEMU had played the one before it.
     s.info[f"{label}: queue check"] = all(keys_keep_up(text, hold_ms, rate)
-                                          for text in texts.values())
+                                          for text in texts.values()) and all(
+        part["keep up"] for part in sent.values())
     return texts
 
 
@@ -964,6 +992,10 @@ KNOWN_FAILURES: dict[str, tuple[str, set[str]]] = {
         "Files name whole")}),
 }
 
+# Known failures that show in some runs and not others: a run that passes
+# says so without suggesting the bug is gone.
+INTERMITTENT = {"fast-typing"}
+
 SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
     "edits": edits, "power-cut": power_cut, "data-full": data_full,
     "data-full-start": data_full_start, "fast-typing": fast_typing,
@@ -1019,7 +1051,11 @@ def exit_code(name: str, result: dict) -> int:
     known failure no longer fails.
     """
     if result["passed"]:
-        if name in KNOWN_FAILURES:
+        if name in INTERMITTENT:
+            issue = KNOWN_FAILURES[name][0]
+            print(f"::notice::{name} ({result['locale']}) kept every key this run; "
+                  f"{issue} shows in some runs only, so it is not fixed by this")
+        elif name in KNOWN_FAILURES:
             issue = KNOWN_FAILURES[name][0]
             print(f"::notice::{name} passed; the failure from {issue} no longer shows")
         return 0

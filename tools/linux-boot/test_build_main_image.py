@@ -164,29 +164,47 @@ class KnownFailureTests(unittest.TestCase):
         piled = self.result(**{"at 32 keys/s: keys did not pile up in QEMU": False})
         self.assertEqual(scenarios.exit_code("fast-typing", piled), 1)
 
-    def test_type_at_keeps_to_its_clock(self):
+    def run_type_at(self, text, hold, rate, stall_at=None, call_ms=2.0):
         clock = [100.0]
         sent = []
 
         def send(*args, **kwargs):
             sent.append(clock[0])
-            clock[0] += 0.02  # each QMP round trip takes 20 ms
+            clock[0] += (200.0 if len(sent) - 1 == stall_at else call_ms) / 1000
 
         guest = mock.Mock(socket="qmp")
         with mock.patch.object(scenarios, "qmp_command", side_effect=send), \
                 mock.patch.object(scenarios.time, "monotonic", side_effect=lambda: clock[0]), \
                 mock.patch.object(scenarios.time, "sleep",
                                   side_effect=lambda t: clock.__setitem__(0, clock[0] + t)):
-            rate = scenarios.type_at(guest, "abcdef", 20, 32.0)
-        self.assertEqual([round(t - 100, 5) for t in sent],
-                         [round(i / 32, 5) for i in range(6)])
-        self.assertGreaterEqual(rate, 0.9 * 32)
-        with mock.patch.object(scenarios, "qmp_command", side_effect=lambda *a, **k:
-                               clock.__setitem__(0, clock[0] + 0.05)), \
-                mock.patch.object(scenarios.time, "monotonic", side_effect=lambda: clock[0]), \
-                mock.patch.object(scenarios.time, "sleep",
-                                  side_effect=lambda t: clock.__setitem__(0, clock[0] + t)):
-            self.assertLess(scenarios.type_at(guest, "abcdef", 20, 32.0), 0.9 * 32)
+            result = scenarios.type_at(guest, text, hold, rate)
+        return result, [round((t - 100) * 1000, 3) for t in sent]
+
+    def test_type_at_keeps_to_its_clock(self):
+        result, sent = self.run_type_at("abcdef", 7, 32.0)
+        self.assertEqual(sent, [round(i * 1000 / 32, 3) for i in range(6)])
+        self.assertTrue(result["keep up"])
+        self.assertGreaterEqual(result["rate"], 0.9 * 32)
+        self.assertEqual(result["latest key (ms)"], 0.0)
+
+    def test_type_at_does_not_bunch_keys_after_a_stall(self):
+        result, sent = self.run_type_at("abcdefghij", 7, 32.0, stall_at=2)
+        gaps = [later - earlier for earlier, later in zip(sent, sent[1:])]
+        self.assertTrue(all(gap >= 2.0 + 14 - 1e-6 for gap in gaps), gaps)
+        self.assertTrue(result["keep up"])
+        self.assertGreater(result["latest key (ms)"], 150)
+
+    def test_keys_sent_back_to_back_do_not_keep_up(self):
+        bunched = [(0.000, 0.002), (0.004, 0.006), (0.040, 0.042)]
+        self.assertFalse(scenarios.sends_keep_up(bunched, "abc", 7))
+        spaced = [(0.000, 0.002), (0.020, 0.022), (0.050, 0.052)]
+        self.assertTrue(scenarios.sends_keep_up(spaced, "abc", 7))
+        self.assertFalse(scenarios.sends_keep_up(spaced, "Abc", 7))
+
+    def test_fast_typing_pass_does_not_say_fixed(self):
+        with mock.patch("builtins.print") as printed:
+            self.assertEqual(scenarios.exit_code("fast-typing", self.result()), 0)
+        self.assertIn("some runs only", printed.call_args[0][0])
 
     def test_anything_else_failing_is(self):
         lost = self.result(**{"starts with Data full": False,
