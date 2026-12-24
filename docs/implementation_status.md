@@ -75,6 +75,10 @@ The decision to stop, the fail-closed wait, the journal, receipts, Data and the
 login are unchanged. The screen never opens the keyboard. If it cannot be drawn,
 PID 1 logs that and waits as before.
 
+The reason is dropped only once the sign-in screen was drawn. Opening the
+keyboard or the display, or reading the owner's name, can fail before that, and
+those stops now show the reason too.
+
 Not covered: stops before the lifecycle starts (boot packages, System or Data
 mount) and failures after the login screen has taken over the display. The
 advice to free space works for a stopped Data volume only once the journal
@@ -105,9 +109,13 @@ the buffer overflow, and the kernel then drops everything unread.
 - When the app closes, PID 1 logs `release app keyboard sync losses=N`. The
   line holds the count only, including zero, never key codes or text.
 
-One behaviour differs: if an app exits by itself, up to one batch of keys typed
-after its last handled key is discarded with that app. Before, those keys could
-reach the Desktop. The Desktop's own input loop, logout, authentication,
+- If the keyboard cannot be read any more, the app closes as before, after the
+  keys read until then are handed to its queue.
+
+One behaviour differs: if an app exits by itself, the keys PID 1 has already
+read but the app has not handled are discarded with that app. That is up to one
+batch, plus what is still in the 16-key worker queue and the app's own channel.
+Before, the keys of that batch could reach the Desktop. The Desktop's own input loop, logout, authentication,
 Session, storage and permissions are unchanged.
 
 The seven new tests use a model of the 64-record kernel buffer. With the limit

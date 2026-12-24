@@ -97,6 +97,17 @@ impl StartupStop {
 }
 
 const TEXT_INSET: i32 = 8;
+/// Draw the first screen that replaces the stop message. The reason stays until
+/// that succeeds, so a failure before it still has something to show.
+pub(super) fn hand_over_display<T, E>(
+    stop: &mut Option<StartupStop>,
+    draw: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let drawn = draw()?;
+    *stop = None;
+    Ok(drawn)
+}
+
 const PANELS: [(Rect, Locale); 2] = [
     (Rect::new(6, 22, 308, 70), Locale::EnUs),
     (Rect::new(6, 108, 308, 70), Locale::JaJp),
@@ -161,6 +172,15 @@ mod tests {
             );
             assert_eq!(StartupStop::classify(space, false), StartupStop::Other);
         }
+    }
+
+    #[test]
+    fn the_reason_is_kept_until_the_next_screen_was_drawn() {
+        let mut stop = Some(StartupStop::Other);
+        assert_eq!(hand_over_display(&mut stop, || Err::<(), _>(5)), Err(5));
+        assert_eq!(stop, Some(StartupStop::Other));
+        assert_eq!(hand_over_display(&mut stop, || Ok::<_, ()>(7)), Ok(7));
+        assert_eq!(stop, None);
     }
 
     #[test]

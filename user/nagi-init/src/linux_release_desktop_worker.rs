@@ -105,6 +105,8 @@ pub(super) enum KeyBatchEnd {
     Limit,
     SyncLost,
     Close,
+    /// The keyboard could not be read. Keys read before that are still queued.
+    Failed,
 }
 
 #[derive(Default)]
@@ -132,23 +134,24 @@ impl AppKeyInput {
         wait: Duration,
         closes_app: impl Fn(AppKey) -> bool,
         mut read: impl FnMut(Duration) -> io::Result<KeyRecord>,
-    ) -> io::Result<KeyBatchEnd> {
+    ) -> KeyBatchEnd {
         debug_assert!(self.pending.is_empty());
         let mut wait = wait;
         for _ in 0..KEY_BATCH_RECORDS {
-            match read(std::mem::take(&mut wait))? {
-                KeyRecord::Quiet => return Ok(KeyBatchEnd::Quiet),
-                KeyRecord::Other => {}
-                KeyRecord::Key(key) if closes_app(key) => return Ok(KeyBatchEnd::Close),
-                KeyRecord::Key(key) => self.queue(key),
-                KeyRecord::SyncLost => {
+            match read(std::mem::take(&mut wait)) {
+                Ok(KeyRecord::Quiet) => return KeyBatchEnd::Quiet,
+                Ok(KeyRecord::Other) => {}
+                Ok(KeyRecord::Key(key)) if closes_app(key) => return KeyBatchEnd::Close,
+                Ok(KeyRecord::Key(key)) => self.queue(key),
+                Ok(KeyRecord::SyncLost) => {
                     // The keys read before the loss are intact and go first.
                     self.lost_after_pending = true;
-                    return Ok(KeyBatchEnd::SyncLost);
+                    return KeyBatchEnd::SyncLost;
                 }
+                Err(_) => return KeyBatchEnd::Failed,
             }
         }
-        Ok(KeyBatchEnd::Limit)
+        KeyBatchEnd::Limit
     }
 
     pub(super) fn reset_after_sync_loss(&mut self) {
@@ -386,7 +389,6 @@ mod tests {
         flush_input, start_with_input, wait_for_return, with_nonblocking_socket, AppKey,
         AppKeyInput, KeyBatchEnd, KeyRecord, LatestFrame, KEY_BATCH_RECORDS,
     };
-    use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::io;
     use std::thread;
@@ -433,9 +435,7 @@ mod tests {
     }
 
     fn read_all(input: &mut AppKeyInput, evdev: &mut Evdev) -> KeyBatchEnd {
-        input
-            .read_batch(WAIT, |_| false, |wait| evdev.read(wait))
-            .unwrap()
+        input.read_batch(WAIT, |_| false, |wait| evdev.read(wait))
     }
 
     #[test]
@@ -586,13 +586,11 @@ mod tests {
         evdev.edge(key(ESCAPE, false));
         let (send, receive) = std::sync::mpsc::sync_channel(16);
         let mut input = AppKeyInput::default();
-        let end = input
-            .read_batch(
-                WAIT,
-                |key| key.code == ESCAPE && key.pressed,
-                |wait| evdev.read(wait),
-            )
-            .unwrap();
+        let end = input.read_batch(
+            WAIT,
+            |key| key.code == ESCAPE && key.pressed,
+            |wait| evdev.read(wait),
+        );
         assert_eq!(end, KeyBatchEnd::Close);
         assert!(input.flush(&send).unwrap());
         assert_eq!(receive.try_iter().collect::<Vec<_>>(), [key(28, true)]);
@@ -608,24 +606,28 @@ mod tests {
     }
 
     #[test]
-    fn a_read_error_or_a_finished_worker_ends_input() {
+    fn a_read_error_or_a_finished_worker_ends_input_after_the_keys_already_read() {
         let mut input = AppKeyInput::default();
-        let reads = RefCell::new(0);
-        let failed = input.read_batch(
+        let mut reads = 0;
+        let end = input.read_batch(
             WAIT,
             |_| false,
             |_| {
-                *reads.borrow_mut() += 1;
-                match *reads.borrow() {
+                reads += 1;
+                match reads {
                     1 => Ok(KeyRecord::Key(key(30, true))),
                     _ => Err(io::Error::other("keyboard is gone")),
                 }
             },
         );
-        assert!(failed.is_err());
-        assert_eq!(*reads.borrow(), 2);
+        assert_eq!(end, KeyBatchEnd::Failed);
+        assert_eq!(reads, 2);
 
         let (send, receive) = std::sync::mpsc::sync_channel(16);
+        assert!(input.flush(&send).unwrap());
+        assert_eq!(receive.try_iter().collect::<Vec<_>>(), [key(30, true)]);
+
+        input.queue(key(30, false));
         drop(receive);
         assert!(input.flush(&send).is_err());
     }
