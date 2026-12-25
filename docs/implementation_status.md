@@ -31,6 +31,18 @@ The contract is not final until its boundary review. Home and `nagi-init` do
 not depend on the crate, and no manifest or image changed. The tests ran on a
 macOS Host; product Linux and QEMU were not run.
 
+## PID 1's reap receipt says how an app ended — 2026-12-25
+
+Status: **PARTIAL for 0.2-M26; nothing reads the new value yet.** The receipt
+that PID 1 gets after reaping an app now also carries the exit code or the
+signal. It is still published only after the exact child was reaped, its record
+revoked and its lease retired. Opening the app chosen in Home will need exit
+code 0 (`docs/architecture/home-launch-0.2-design.md` in Draft #1172, step 3-1).
+
+The Linux builds were type-checked. The lifecycle tests ran on an x86-64 macOS
+host in a private copy with stubbed storage types. Product Linux and QEMU were
+not run, and no public CI job selects these tests.
+
 ## Home has a product executable and session — 2026-12-24
 
 Status: **PARTIAL for 0.2-M26; not packaged and not started by any image.**
