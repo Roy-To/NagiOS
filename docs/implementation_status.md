@@ -11,6 +11,8 @@ code does not use it.
   is exempt.
 - The launch thread holds the chosen app before Home is told. The app is given
   out once, and only if Home was told and then exited with code 0 in time.
+- Home may not send its next request while a list or an open is unanswered. If
+  it does, the channel ends without an answer and nothing is opened.
 - Searches answer that files and notes are unavailable.
 
 The tests ran on an x86-64 macOS host in a private copy without the C1 Session

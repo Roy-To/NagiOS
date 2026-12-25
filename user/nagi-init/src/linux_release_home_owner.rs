@@ -112,6 +112,7 @@ fn serve<App: Copy, Session: LiveSession>(
         stopped,
         session: &owner.session,
         deadline: Instant::now(),
+        next_may_come: true,
     };
     let mut end = OwnerEnd::new();
     loop {
@@ -120,7 +121,9 @@ fn serve<App: Copy, Session: LiveSession>(
             continue;
         }
         io.deadline = Instant::now() + REQUEST_LIMIT;
+        io.next_may_come = true;
         let operation = end.receive(&mut io)?;
+        io.next_may_come = matches!(operation, HomeOperation::Search { .. });
         io.deadline = Instant::now() + ANSWER_LIMIT;
         let result = match operation {
             HomeOperation::ListApps => owner.list(),
@@ -180,7 +183,10 @@ impl<App: Copy, Session: LiveSession> HomeOwner<App, Session> {
                 self.choice.verdict(number, POLL_SLICE.min(remaining))
             };
             match verdict {
-                Verdict::Waiting => io.check_owner()?,
+                Verdict::Waiting => {
+                    io.check_owner()?;
+                    io.check_order()?;
+                }
                 Verdict::Refused => return Ok(false),
                 Verdict::Approved => return Ok(true),
                 Verdict::Dropped => return Err(unavailable()),
@@ -208,6 +214,9 @@ struct OwnerIo<'a, Session> {
     stopped: &'a AtomicBool,
     session: &'a Session,
     deadline: Instant,
+    /// Whether Home may send its next request now. It may not while anything
+    /// but a search is unanswered.
+    next_may_come: bool,
 }
 
 impl<Session: LiveSession> OwnerIo<'_, Session> {
@@ -220,6 +229,20 @@ impl<Session: LiveSession> OwnerIo<'_, Session> {
             return Err(unavailable());
         }
         Ok(())
+    }
+
+    /// Ends the channel if Home sent something before the answer it has to wait
+    /// for. Even a valid frame would break the contract, so nothing is read.
+    fn check_order(&self) -> io::Result<()> {
+        loop {
+            // The peer may have closed, which is an error here as well.
+            let events = if self.next_may_come { 0 } else { libc::POLLIN };
+            return match self.poll_socket(events, Duration::ZERO) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(true) => Err(io::ErrorKind::InvalidData.into()),
+                result => result.map(|_| ()),
+            };
+        }
     }
 
     /// Whether the socket is ready. A closed peer or an exited child is an
@@ -241,7 +264,7 @@ impl<Session: LiveSession> OwnerIo<'_, Session> {
         // bounded poll, which receives two initialized pollfd entries.
         if unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout.as_millis() as i32) } < 0 {
             let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted && events != 0 {
+            if error.kind() == io::ErrorKind::Interrupted && !timeout.is_zero() {
                 return Ok(false);
             }
             return Err(error);
@@ -263,6 +286,7 @@ impl<Session: LiveSession> OwnerIo<'_, Session> {
     ) -> io::Result<usize> {
         loop {
             self.check_owner()?;
+            self.check_order()?;
             let remaining = self.deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(io::ErrorKind::TimedOut.into());
@@ -273,7 +297,7 @@ impl<Session: LiveSession> OwnerIo<'_, Session> {
             let result = self.session.with_live(|| {
                 self.check_child()?;
                 // The peer may close while C1 revalidates the Session.
-                self.poll_socket(0, Duration::ZERO)?;
+                self.check_order()?;
                 operation(self.socket)
             })?;
             match result {

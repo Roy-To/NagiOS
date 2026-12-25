@@ -312,6 +312,76 @@ fn a_broken_request_ends_the_channel_without_an_answer() {
     assert_eq!(fixture.home.read(&mut [0]).unwrap(), 0);
 }
 
+/// T-13: only a search may be followed by a request before its answer. The
+/// owner notices at any point until it has written the answer.
+#[test]
+fn a_request_before_the_answer_ends_the_channel() {
+    let second = br#"{"operation":"open_app","version":1,"request_id":2,"id":"org.nagi.files"}"#;
+    let mut frame = (second.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(second);
+
+    // While the launch thread checks the app. The first byte is enough.
+    for sent in [&frame[..], &frame[..1]] {
+        let mut checking = Fixture::new();
+        checking.send(open("org.nagi.notes"));
+        let (number, _) = checking.question();
+        checking.home.write_all(sent).unwrap();
+        let sent = Instant::now();
+        checking.assert_dropped();
+        assert!(sent.elapsed() < MARGIN);
+        checking.choice.answer(number, Some(Shell::Notes), sent);
+        assert!(!checking.choice.is_held());
+        assert!(checking.receive().is_err());
+    }
+
+    // While the answer cannot be written yet, for an approval and a refusal.
+    let fill = |mut socket: &UnixStream| while socket.write(&[0; 4096]).is_ok() {};
+    let grant = |_: &[u8]| GrantCheck::ConsentRequired;
+    for approved in [Some(Shell::Notes), None] {
+        let mut writing = Fixture::with(Some(apps()), grant, fill);
+        writing.send(open("org.nagi.notes"));
+        let (number, _) = writing.question();
+        writing.choice.answer(number, approved, Instant::now());
+        // Longer than the wait for a verdict, so the worker is writing.
+        thread::sleep(Duration::from_millis(100));
+        writing.home.write_all(&frame).unwrap();
+        let sent = Instant::now();
+        writing.assert_dropped();
+        assert!(sent.elapsed() < MARGIN);
+    }
+
+    // Together with the request before it, which nobody has to check.
+    let mut together = Fixture::new();
+    let mut frames = Vec::new();
+    together
+        .end
+        .send(&mut frames, &HomeOperation::ListApps)
+        .unwrap();
+    frames.extend_from_slice(&frame);
+    together.home.write_all(&frames).unwrap();
+    together.assert_dropped();
+    assert!(together.receive().is_err());
+}
+
+#[test]
+fn a_search_may_be_followed_before_its_answer() {
+    let mut fixture = Fixture::new();
+    let mut frames = Vec::new();
+    for operation in [
+        HomeOperation::Search {
+            text: "a".into(),
+            targets: vec![SearchTarget::Notes],
+        },
+        HomeOperation::ListApps,
+    ] {
+        fixture.end.send(&mut frames, &operation).unwrap();
+    }
+    fixture.home.write_all(&frames).unwrap();
+    assert_eq!(fixture.receive().unwrap(), None);
+    let listed = fixture.receive().unwrap();
+    assert_eq!(listed, Some(HomeResult::Apps { apps: apps() }));
+}
+
 #[test]
 fn a_lost_session_or_child_gets_no_answer() {
     for session_lost in [true, false] {
