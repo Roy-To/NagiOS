@@ -13,6 +13,9 @@ use nagi_home_search::{
     SearchQuery, SearchScreen, TypedAction,
 };
 use nagi_model::{AppId, ObjectId};
+use nagi_notes::{
+    ActionPolicyError, ActionPrincipal, Block, BlockKind, NotesActionKind, NotesActionPolicy,
+};
 use nagi_ui::interaction::KeyCode;
 
 use crate::{
@@ -51,6 +54,50 @@ fn seed_file(host: &IntegratedHost, path: &str, bytes: &[u8]) {
 fn seed_note(host: &IntegratedHost, title: &str) -> ObjectId {
     let note = host.notes.create_note(title).unwrap();
     note.flush().unwrap().id
+}
+
+struct DenyAllNotes;
+
+impl NotesActionPolicy for DenyAllNotes {
+    fn authorize(
+        &self,
+        _principal: ActionPrincipal,
+        _action: NotesActionKind,
+        _object_id: Option<ObjectId>,
+    ) -> Result<(), ActionPolicyError> {
+        Err(ActionPolicyError::Denied)
+    }
+}
+
+#[test]
+fn denied_notes_never_return_title_tag_or_body_search_text() {
+    let host = IntegratedHost::new().unwrap();
+    let session = host.notes.create_note("Restricted title").unwrap();
+    let note_id = session.note().id;
+    session
+        .append_block(Block::new(
+            host.notes.new_block_id(),
+            BlockKind::Paragraph("private body text".to_owned()),
+        ))
+        .unwrap();
+    session.set_tags(vec!["classified-tag".to_owned()]).unwrap();
+    session.flush().unwrap();
+    host.notes.close_note(note_id).unwrap();
+
+    let provider = NotesSearchAdapter::new(Arc::clone(&host.notes), Arc::new(DenyAllNotes));
+    for query in ["Restricted", "classified-tag", "private body"] {
+        let request = SearchQuery::new(
+            query,
+            host.home.allocate_search_request_id(),
+            SearchContext::default(),
+            host_preview_capabilities(),
+            Locale::EnUs,
+        );
+        assert!(
+            provider.search(&request).unwrap().is_empty(),
+            "denied note leaked through query {query:?}"
+        );
+    }
 }
 
 #[test]

@@ -1,3 +1,25 @@
+## Host acceptance gaps for SDK, Notes, and search — 2026-12-25
+
+Status: **test coverage only; no product code changed.** M21.05 now has one
+`application@1` fixture consumed by the checked-in Rust client and by a C
+program built with the generated C binding. The existing implementation
+already satisfied the fixture.
+
+M24.02 now exercises an automatic-save failure on an existing note: the newer
+edit remains dirty, the stored revision stays unchanged, and an explicit retry
+commits revision 2. M24.03 checks that a later edit changes the latest
+revision without altering revision 1's file bytes, title, or body. M24.05
+checks that denied Notes results do not return text through title, tag, or body
+queries. These tests also passed against the existing implementation; no new
+storage format or permission behavior was added.
+
+The pinned `nightly-2025-08-01` aarch64 macOS Host passed the 37 Notes
+acceptance tests, 36 first-party integration tests, all three `application@1`
+SDK tests, the shared C/Rust fixture check, rustfmt, and the affected
+all-targets Clippy checks. Notes Clippy allowed only three pre-existing warning
+classes in unchanged code (`manual_is_multiple_of`, `nonminimal_bool`, and
+`items_after_test_module`). Product Linux and QEMU were not run.
+
 ## Action wire rejection coverage — 2026-12-25
 
 Status: **PARTIAL for 0.2-M17; Host wire tests only.** The ADR 0045

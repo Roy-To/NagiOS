@@ -434,6 +434,49 @@ fn failed_save_keeps_dirty_content_and_retry_persists_it() {
 }
 
 #[test]
+fn autosave_failure_keeps_the_edit_dirty_until_an_explicit_retry_commits() {
+    let store = Arc::new(FailingOnceStore::new());
+    // Let the initial document commit before arming the automatic-save failure.
+    store.failures.store(0, Ordering::SeqCst);
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_millis(20),
+    );
+    let session = app.create_note("autosave retry").unwrap();
+    assert_eq!(session.flush().unwrap().revision, 1);
+
+    store.failures.store(1, Ordering::SeqCst);
+    session.set_title("kept in the draft").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !matches!(session.status(), nagi_notes::SaveStatus::Failed(_))
+        && std::time::Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(session.is_dirty());
+    assert_eq!(session.note().title, "kept in the draft");
+    assert!(matches!(
+        session.status(),
+        nagi_notes::SaveStatus::Failed(_)
+    ));
+    assert_eq!(
+        store.load(session.note().id).unwrap().unwrap().title,
+        "autosave retry"
+    );
+
+    let saved = session.retry().unwrap();
+    assert_eq!(saved.revision, 2);
+    assert_eq!(saved.title, "kept in the draft");
+    assert!(!session.is_dirty());
+    assert_eq!(
+        store.load(session.note().id).unwrap().unwrap().title,
+        "kept in the draft"
+    );
+}
+
+#[test]
 fn unknown_commit_result_keeps_draft_dirty_without_automatic_retry() {
     let store = Arc::new(FailingOnceStore::after_apply_once());
     let app = make_app(
@@ -1021,6 +1064,54 @@ fn host_backend_roundtrips_unicode_revisions_and_keeps_old_revision() {
     )
     .unwrap();
     assert!(stored.starts_with("---\nnagi-notes-version: 1\n"));
+}
+
+#[test]
+fn host_backend_keeps_earlier_revision_bytes_and_content_unchanged() {
+    let sandbox = TempDirectory::new();
+    let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let session = app.create_note("Original title").unwrap();
+    let block_id = app.new_block_id();
+    session
+        .append_block(Block::new(
+            block_id,
+            BlockKind::Paragraph("Original body".to_owned()),
+        ))
+        .unwrap();
+    let first = session.flush().unwrap();
+    let revision_path = sandbox
+        .path()
+        .join(format!("{:016x}", first.id.0))
+        .join("rev-00000000000000000001.md");
+    let first_bytes = fs::read(&revision_path).unwrap();
+
+    session.set_title("Changed title").unwrap();
+    session
+        .update_block(block_id, BlockKind::Paragraph("Changed body".to_owned()))
+        .unwrap();
+    let second = session.flush().unwrap();
+
+    assert_eq!(second.revision, 2);
+    assert_eq!(fs::read(&revision_path).unwrap(), first_bytes);
+    let old = store.load_revision(first.id, 1).unwrap().unwrap();
+    assert_eq!(old.revision, 1);
+    assert_eq!(old.title, "Original title");
+    assert_eq!(
+        old.blocks[0].kind,
+        BlockKind::Paragraph("Original body".to_owned())
+    );
+    let latest = store.load(first.id).unwrap().unwrap();
+    assert_eq!(latest.revision, 2);
+    assert_eq!(latest.title, "Changed title");
+    assert_eq!(
+        latest.blocks[0].kind,
+        BlockKind::Paragraph("Changed body".to_owned())
+    );
 }
 
 #[test]
