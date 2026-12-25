@@ -1,12 +1,13 @@
+use super::super::worker::{AppKey, AppKeyInput};
 use super::super::ApplicationChildState;
 use super::choice::HomeExit;
-use super::launching::{answer_question, open_in_turn, wait_for_exit};
+use super::launching::{answer_before_keys, answer_question, open_in_turn, wait_for_exit};
 use super::*;
 use libnagi::launch::{AppManifest, LaunchPlacement, LaunchRegistry};
 use nagi_home_owner_channel::{HomeEnd, SearchTarget};
 use nagi_model::{AppSessionId, NodeId};
 use std::cell::Cell;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
 use std::thread;
 
 const HOME: &str = "org.nagi.home";
@@ -661,6 +662,51 @@ fn the_launch_thread_checks_each_question_once() {
     choice.ask("org.nagi.files".into()).unwrap();
     assert!(answer_question(&choice, |_| Some(Shell::Files)));
     assert!(answer_question(&choice, |_| panic!("already answered")));
+}
+
+/// U-5: Home reads no keys, so the queue stays full and one more key waits. A
+/// refused and an accepted app are still answered in time, and once an app is
+/// held, no key is sent even if there is room again.
+#[test]
+fn a_full_key_queue_does_not_delay_the_answer() {
+    let key = |code| AppKey {
+        code,
+        pressed: true,
+    };
+    let (keys, queued) = sync_channel(16);
+    for code in 0..16 {
+        keys.try_send(key(code)).unwrap();
+    }
+    let mut input = AppKeyInput::default();
+    input.queue(key(16));
+
+    let mut home = Fixture::new();
+    let choice = Arc::clone(&home.choice);
+    let launch = thread::spawn(move || {
+        let started = Instant::now();
+        let check = |id: &str| (id == "org.nagi.notes").then_some(Shell::Notes);
+        while let Some(sent) = answer_before_keys(&choice, check, || input.flush(&keys)) {
+            assert_eq!(sent, Ok(false), "the queue must stay full");
+            assert!(started.elapsed() < 5 * SECOND, "no app was held");
+            thread::park_timeout(Duration::from_millis(10));
+        }
+        (input, keys)
+    });
+
+    for (id, answer) in [
+        ("org.nagi.files", HomeResult::OpenRefused),
+        ("org.nagi.notes", HomeResult::OpenAccepted),
+    ] {
+        let asked = Instant::now();
+        assert_eq!(home.call(open(id)), answer);
+        assert!(asked.elapsed() < MARGIN, "{:?}", asked.elapsed());
+    }
+
+    let (mut input, keys) = launch.join().unwrap();
+    assert_eq!(queued.try_recv(), Ok(key(0)));
+    let sent = answer_before_keys(&home.choice, |_| None, || input.flush(&keys));
+    assert_eq!(sent, None);
+    assert!(queued.try_iter().map(|key| key.code).eq(1..16));
 }
 
 /// U-1, with both threads: Home exits before or after the answer is noted.

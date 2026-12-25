@@ -20,8 +20,7 @@ the order of the two launches, the tile and the identity were tested on an x86-6
 macOS host in private copies. The launch code itself was only type-checked for
 Linux. Product Linux and QEMU were not run, so U-1, U-2, U-4, U-8 and U-9 of
 `docs/architecture/home-launch-0.2-design.md` are still open there. That PID 1
-answers Home while the key queue is full (U-5) follows from the order of the code
-and has no test yet.
+answers Home while the key queue is full (U-5) was tested on the same host.
 
 ## PID 1's side of the Home channel — 2026-12-25
 

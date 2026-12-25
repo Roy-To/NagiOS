@@ -17,6 +17,16 @@ pub(crate) fn answer_question<App: Copy>(
     choice.is_held()
 }
 
+/// Answers Home's question and only then sends the keys, so that a full key queue
+/// cannot delay the answer. `None` once a choice is held: no more keys are sent.
+pub(crate) fn answer_before_keys<App: Copy, Sent>(
+    choice: &Choice<App>,
+    check: impl FnOnce(&str) -> Option<App>,
+    send_keys: impl FnOnce() -> Sent,
+) -> Option<Sent> {
+    (!answer_question(choice, check)).then(send_keys)
+}
+
 /// Leaves Home alone after a choice was held, and says when it exited by
 /// itself. `None` means that nothing will be opened: no choice was held, or it
 /// was dropped. The usual cleanup follows in both cases.

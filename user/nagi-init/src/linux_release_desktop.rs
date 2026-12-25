@@ -788,16 +788,6 @@ fn launch(
             Err(mpsc::TryRecvError::Disconnected) => break,
             Err(mpsc::TryRecvError::Empty) => {}
         }
-        // Before the keys: a full key queue must not delay the answer. Once an
-        // app is held, Home gets no more keys and shows no new frame.
-        #[cfg(feature = "linux-home-app")]
-        if let Some(record) = &home_record {
-            if home_owner::launching::answer_question(&home_choice, |id| {
-                openable(id, record, &package_security, &bytes)
-            }) {
-                break;
-            }
-        }
         if let Some(frame) = frames.take() {
             if !login_live()
                 || reaper.c1_session_is_live().is_err()
@@ -821,7 +811,19 @@ fn launch(
         } else if displayed_frame.is_none() && Instant::now() >= first_frame_deadline {
             break;
         }
-        match key_input.flush(&input_tx) {
+        // Once an app is held, Home gets no more keys and shows no new frame.
+        // Other apps never ask, so their keys are always sent.
+        #[cfg(feature = "linux-home-app")]
+        let Some(sent) = home_owner::launching::answer_before_keys(
+            &home_choice,
+            |id| openable(id, home_record.as_ref()?, &package_security, &bytes),
+            || key_input.flush(&input_tx),
+        ) else {
+            break;
+        };
+        #[cfg(not(feature = "linux-home-app"))]
+        let sent = key_input.flush(&input_tx);
+        match sent {
             Ok(true) => {}
             Ok(false) => {
                 // Backpressure the evdev reader without tearing down the app.
