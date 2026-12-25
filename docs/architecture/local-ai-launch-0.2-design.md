@@ -10,13 +10,13 @@
 |---|---|---|
 | G-1 | **推論エンジンが main にない。** 旧カーネルの撤去（`1b1203653e`）で、llama.cpp の固定（`c85b92c69c`）、パッチ35本、ビルドの手順、C++ のつなぎ（`nagi-provider-adapter.cpp`）が消えた。消えた物は旧カーネル用で、Linux 用のビルドは作られていない | `third_party/sources.lock`、`tools/`（`tools/llama` がない） |
 | G-2 | Rust 側のつなぎは残っているが、`target_os = "nagi"` のときだけ組み込まれる。使っている機能フラグ `m20-model-service` は `Cargo.toml` にない。`libnagi` の Session とブロック読み取りに頼るので、フラグを足すだけでは Linux で動かない | `user/nagi-init/src/main.rs`、`model_service.rs`、`llama_backend.rs` |
-| G-3 | 選択・照合・読み込み・取消・時間切れ・解放の共通処理はある。Session の確認（`LiveAuthority`）、導入済みモデルの確認（`TrustedInstalledModels`）、空きメモリの測定（`MemoryMeasurement`）の実装は、試験用しかない。Linux の候補コードは、モデルを求められると必ず `Unavailable` を返す | `user/nagi-model-manager`、`crates/nagi-model/src/memory_admission.rs`、`model_artifact_lease.rs` |
-| G-4 | **モデルの置き場がない。** Granite のファイルは 2,244,011,552 バイト（約 2.09 GiB）。System イメージの上限は 128 MiB、main の起動試験が作る Data の雛形も 128 MiB | `third_party/models.lock`、`tools/linux-boot/system_verity.py`、`build_main_image.py` |
+| G-3 | 選択・照合・読み込み・取消・時間切れ・解放の共通処理はある。Session の確認（`LiveAuthority`）、導入済みモデルの確認（`TrustedInstalledModels`）、空きメモリの測定（`MemoryMeasurement`）の実装は、試験用しかない。製品用のつなぎ（adapter）はまだない。`TrustedInstalledModels::revalidate_load` は、実装する側が上書きしなければ `Unavailable` を返す（どの環境でも同じ既定の動作） | `user/nagi-model-manager/src/receipts.rs`、`installed_selection.rs`、`crates/nagi-model/src/memory_admission.rs` |
+| G-4 | **モデルの置き場がない。** Granite のファイルは 2,244,011,552 バイト（約 2.09 GiB）。どのイメージにも入っていない。本番の System の作成道具は、この大きさでも作れる（上限は 4 KiB のブロックで 2^32−1 個。128 MiB の上限があるのは、古い開発用の `system_verity.py` だけ）。main の起動試験が作る Data の雛形は 128 MiB で、入らない | `third_party/models.lock`、`tools/linux-boot/release_system_image.py`、`build_main_image.py` |
 | G-5 | **そのままでは GitHub の Release に置けない。** [Release の1ファイルは 2 GiB 未満](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)で、Granite はそれを超える | 公開の手順 |
 | G-6 | 画面がない。デスクトップ、Home、Notes、Files、Settings のどれにも、AI に質問する入口や表示はない | `desktop_shell_model.rs`、各アプリの `src` |
 | G-7 | 起動画面は、アプリを1つずつ動かす作り。`launch` から戻った時点で子が1つでも残っていると、画面を止めて先へ進まない | `linux_release_desktop.rs` の `run`、`fence_app_cleanup` |
 | G-8 | 子に渡す一時領域は 16 MiB。署名つきパッケージの上限は 1 MiB。エンジンの実行ファイルがこれに入るかは測っていない（入らないと推測） | `linux_init.rs` の `SERVICE_TMPFS_OPTIONS`、`user/nagi-package` の `MAX_PACKAGE_BYTES` |
-| G-9 | 公開版の kernel は `CONFIG_MEMCG` が無効で、プロセスの組ごとにメモリの上限を決められない | `kernel-pins/linux-6.18.65/x86_64.config` |
+| G-9 | 公開版の kernel は `CONFIG_MEMCG` が無効で、プロセスの組ごとにメモリの上限を決められない | `tools/linux-boot/kernel-pins/linux-6.18.65/x86_64.config` |
 | G-10 | 途中までの答えは返せない。manifest は `text.stream` を宣言しているが、エンジンのつなぎは `UnsupportedCapability` を返す | `granite-4.2-3b.json`、`llama_backend.rs` の `infer_stream` |
 | G-11 | ライセンスの記録が食い違う。manifest と `models.lock` は Apache-2.0・同意が必要、`model-assets.json` は表記なし・同意は不要・人の確認待ち | `docs/legal/model-assets.json` |
 
@@ -47,16 +47,16 @@ AI プロセス（隔離。nagi-model-manager ＋ llama.cpp）
 4. **一度に1件。** 答えている間の次の質問は、待たせずに「いま答えています」と返す。待ち行列は M16 の別の設計が決まってから足す。
 5. **取消と時間切れ。** Escape で取り消せる。取消の後もエンジンが戻らないときは、プロセスごと止める。プロセスを分けたので、これが確実な止め方になる。時間の上限は測ってから決める（今の定数は1件 15 分）。
 6. **待っていることを見せる。** 途中の答えは出せない（G-10）ので、「モデルを確かめています」「読み込んでいます」「考えています」の段階と、経った時間、取り消し方を出す。進み具合の割合は、測れないので出さない。
-7. **メモリ。** 読み込む直前に PID 1 側で空きを測り、`MemoryAdmissionAccount` に渡す。足りない、測れない、の2つは別の文で知らせる。測った後に減ることもあるので、足りなくなったら AI プロセスが先に止まるよう、OOM の優先度（`oom_score_adj`）も上げる。
+7. **メモリ。** 読み込む直前に PID 1 側で空きを測り、`MemoryAdmissionAccount` に渡す。足りない、測れない、の2つは別の文で知らせる。測った後に減ることもあるので、AI プロセスの OOM の優先度（`oom_score_adj`）も上げる。ただし、これは止める相手を選ぶときの**目安**で、メモリの上限でも、AI プロセスが必ず先に止まる保証でもない。前面のアプリが止められることは残る。kernel の MEMCG が無効（G-9）なので、この設計にはメモリの使用量を強制的に抑える手段がない。守れたかどうかは E-8 と E-11 で判定する。守れなければ、強制の手段と受入条件を別の設計で決めるまで、A-6 の値を決めず、製品にも入れない。
 8. **記録。** 質問と答えは、ログにも Data にも残さない。残すのは、段階、理由の種類、かかった時間、トークン数だけ。
 
-manifest の最低値は RAM 3 GiB、推奨は 4 GiB。参照機は 8 GiB なので足りる見込みだが、Linux では測っていない。答えが出るまでの時間も不明で、特に KVM のない QEMU では実用にならないおそれがある（推測）。
+RAM の必要量はまだ決まっていない。main にある最低 3 GiB・推奨 4 GiB は、試験用の manifest（`user/nagi-model-manager/tests/fixtures/granite-4.2-3b.json`）の仮の値で、[契約](model-runtime-and-store-contract.md)は配布の前に置き換えるものとしている。8 GiB の参照機で足りるかは、A-6 の計測と、確定した manifest ができるまでわからない。答えが出るまでの時間も不明で、特に KVM のない QEMU では実用にならないおそれがある（推測）。
 
 ## 4. モデルの置き場と確かめ方
 
 おすすめは、**System・Data と別の、読み取り専用のモデル用イメージ**（A-1 の a）。
 
-- System に入れると、小さな更新のたびに 2 GiB を配り直すことになる。
+- System に入れることは、大きさの上ではできる（G-4）。しかし、モデルが変わらない小さな更新でも、2 GiB を含むイメージを作り直し、署名し、配り直すことになる。モデルだけを外すこともできず、モデルの部分が壊れたときに System の側の失敗になる。
 - Data に入れると、利用者の保存領域を大きく使う。Data の空きが 0 になると起動しない問題（#1119）にも近づく。導入の途中で止まったときの回復も、新しく決める必要がある。
 - 別のイメージなら、付けなければ「AI なし」になるだけで、ほかは変わらない。消すのも簡単。
 
@@ -91,10 +91,10 @@ manifest の最低値は RAM 3 GiB、推奨は 4 GiB。参照機は 8 GiB なの
 | E-5 | 照合中・読み込み中・生成中のどこで取り消しても、画面が戻り、途中の答えは出ず、次の質問に答える。時間切れは取消と別の文で出る | M16.05 | Host、製品 Linux |
 | E-6 | エンジンが取消に応じないとき、プロセスを止めて回収し、次の質問で起動し直す | M16.05 | Host、製品 Linux |
 | E-7 | AI プロセスから、Data、ほかのアプリの領域、ネットワーク、別の fd に届かない。答えにコマンドや Action の形の文字があっても、表示されるだけ | M16.06 | Linux Host、製品 Linux |
-| E-8 | モデル用イメージがない、AI プロセスが落ちる、強制終了される、のどれでも、Notes・Calendar・Files・Settings の操作と保存が通る | M16.07 | 製品 Linux |
+| E-8 | モデル用イメージがない、AI プロセスが落ちる、強制終了される、メモリ不足で kernel に止められる、のどれでも、Notes・Calendar・Files・Settings の操作と保存が通る | M16.07 | 製品 Linux |
 | E-9 | 答えている途中でログアウトすると、プロセスが回収される。別の利用者でログインしても、前の質問と答えは出ない | Session | Host、製品 Linux |
 | E-10 | 空きが最低値ちょうどなら読み込み、1 バイト足りないと読み込まない。「足りない」と「測れない」は別の文になる | メモリ | Host |
-| E-11 | 8 GiB の参照機でモデルを読み込んだまま4アプリを使い、入力の遅れ、空きの最小値、OOM の有無を記録する | メモリ | 製品 Linux |
+| E-11 | 8 GiB の参照機でモデルを読み込み、答えさせながら4アプリを使って保存する。入力の遅れ、空きの最小値、OOM の有無と止められたプロセスを記録する。**PID 1、画面、4アプリのどれかが OOM で止まるか、保存が通らなければ不合格**。AI プロセスだけが止まったときは、E-8 の条件を満たすかで判定する | メモリ、M16.07 | 製品 Linux |
 | E-12 | ログと Data に、質問と答えの文字が残らない | 記録 | Host、製品 Linux |
 | E-13 | 英語と日本語の両方で、質問、待ち、答え、失敗の文が読める | 表示 | Host、製品 Linux |
 
