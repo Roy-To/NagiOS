@@ -1,14 +1,15 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use nagi_files::{
     Actor as FilesActor, CapabilitySet, FileName, FilesService, InMemoryProvider, Location,
     ResourceId,
 };
 use nagi_history::activity::{
-    ActionKind, ActivityAccessPolicy, ActivityDraft, ActivityQuery, Actor, ActorId, ActorKind,
-    CheckpointId, EventId, EventResult, RevisionId, Timestamp,
+    ActionKind, ActivityAccessPolicy, ActivityDraft, ActivityEvent, ActivityQuery, Actor, ActorId,
+    ActorKind, CheckpointId, EventId, EventResult, RevisionId, Timestamp,
 };
 use nagi_history::wayback::{
     CheckpointAccessPolicy, CheckpointDraft, CheckpointObject, CheckpointOrigin, CheckpointReason,
@@ -677,6 +678,89 @@ fn notes_feed_search_activity_and_wayback_with_canonical_ids() {
     assert_eq!(checkpoints, 1);
     assert_eq!(revisions, 1);
     assert_eq!(host.notes.activity_failures(), 0);
+}
+
+#[test]
+fn one_notes_edit_batch_is_grouped_in_one_shared_activity_transaction() {
+    let host = IntegratedHost::new().unwrap();
+    let session = host.notes.create_note("Grouped edit").unwrap();
+    let first = session.flush().unwrap();
+    let note_id = first.id;
+    let note_events = || {
+        let state = host.history.state.lock().unwrap();
+        state
+            .activity
+            .query_visible(
+                ActivityQuery::default().target(note_id),
+                crate::PREVIEW_USER,
+                &PreviewActivityPolicy,
+            )
+            .filter(|event| event.action() != ActionKind::CheckpointCreated)
+            .cloned()
+            .collect::<Vec<ActivityEvent>>()
+    };
+    let wait_for_note_events = |minimum| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let events = note_events();
+            if events.len() >= minimum {
+                return events;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Notes Activity count stalled at {}; expected at least {minimum}",
+                events.len()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    let first_batch = wait_for_note_events(2);
+    assert_eq!(first_batch.len(), 2);
+    let first_transaction = first_batch[0].transaction_id().unwrap();
+    assert!(first_batch
+        .iter()
+        .all(|event| event.transaction_id() == Some(first_transaction)));
+    let previous_ids = first_batch
+        .iter()
+        .map(ActivityEvent::id)
+        .collect::<Vec<_>>();
+
+    session.set_title("Grouped edit renamed").unwrap();
+    session
+        .append_block(Block::new(
+            host.notes.new_block_id(),
+            BlockKind::Paragraph("one committed body edit".into()),
+        ))
+        .unwrap();
+    let saved = session.flush().unwrap();
+    assert!(saved.revision > first.revision);
+
+    let later_batch = wait_for_note_events(5)
+        .into_iter()
+        .filter(|event| !previous_ids.contains(&event.id()))
+        .collect::<Vec<_>>();
+    assert_eq!(later_batch.len(), 3);
+    let edit_transaction = later_batch[0].transaction_id().unwrap();
+    assert_ne!(edit_transaction, first_transaction);
+    assert!(later_batch
+        .iter()
+        .all(|event| event.transaction_id() == Some(edit_transaction)));
+    let grouped_count = host
+        .history
+        .state
+        .lock()
+        .unwrap()
+        .activity
+        .query_visible(
+            ActivityQuery::default()
+                .target(note_id)
+                .transaction(edit_transaction),
+            crate::PREVIEW_USER,
+            &PreviewActivityPolicy,
+        )
+        .count();
+    assert_eq!(grouped_count, 3);
 }
 
 #[test]
