@@ -17,19 +17,30 @@ pub(crate) fn answer_question<App: Copy>(
     choice.is_held()
 }
 
-/// Answers Home's question and only then sends the keys, so that a full key queue
-/// cannot delay the answer. `None` once a choice is held: no more keys are sent.
-pub(crate) fn answer_before_keys<App: Copy, Sent>(
+/// One turn of the launch thread. Home's question is answered before a frame is
+/// drawn, which has no time limit, and again before the keys are sent, so that
+/// neither a slow frame nor a full key queue adds to the wait for an answer.
+/// `None` ends the turns: a choice is held, so Home gets no new frame and no
+/// more keys, or `show_frame` returned `false`.
+pub(crate) fn take_turn<App: Copy, Sent>(
     choice: &Choice<App>,
-    check: impl FnOnce(&str) -> Option<App>,
+    mut check: impl FnMut(&str) -> Option<App>,
+    show_frame: impl FnOnce() -> bool,
     send_keys: impl FnOnce() -> Sent,
 ) -> Option<Sent> {
+    if answer_question(choice, &mut check) || !show_frame() {
+        return None;
+    }
     (!answer_question(choice, check)).then(send_keys)
 }
 
-/// Leaves Home alone after a choice was held, and says when it exited by
-/// itself. `None` means that nothing will be opened: no choice was held, or it
-/// was dropped. The usual cleanup follows in both cases.
+/// Leaves Home alone after a choice was held, and says whether it exited by
+/// itself in time. `false` means that nothing will be opened: no choice was
+/// held, or it was dropped. The usual cleanup follows in both cases.
+///
+/// The system does not say when Home exited, only that it has. So Home is in
+/// time if it has exited when this thread first looks after the limit. A late
+/// look must not cost the user the choice.
 ///
 /// `live` covers the Session and the login. `idle` waits a moment and throws
 /// the keys away; `false` means that the input failed.
@@ -38,29 +49,26 @@ pub(crate) fn wait_for_exit<App: Copy>(
     mut live: impl FnMut() -> bool,
     mut child: impl FnMut() -> ApplicationChildState,
     mut idle: impl FnMut() -> bool,
-) -> Option<Instant> {
-    let mut exited = None;
-    while choice.lets_home_exit(Instant::now()) {
+) -> bool {
+    while let Some(limit) = choice.exit_limit() {
+        // Taken before the look, so that one look always follows the limit.
+        let last_look = Instant::now() >= limit;
         if !live() {
             break;
         }
         match child() {
             ApplicationChildState::Live => {}
-            ApplicationChildState::Exited => {
-                let exited = *exited.get_or_insert_with(Instant::now);
-                // Home can be faster than the thread that answered it.
-                if !choice.is_unsettled() {
-                    return Some(exited);
-                }
-            }
+            // Home can be faster than the thread that answered it.
+            ApplicationChildState::Exited if choice.is_unsettled() => {}
+            ApplicationChildState::Exited => return true,
             ApplicationChildState::Unknown => break,
         }
-        if !idle() {
+        if last_look || !idle() {
             break;
         }
     }
     choice.cancel();
-    None
+    false
 }
 
 /// Opens `app` and then the app that was chosen in it, if any. An app opened

@@ -788,41 +788,51 @@ fn launch(
             Err(mpsc::TryRecvError::Disconnected) => break,
             Err(mpsc::TryRecvError::Empty) => {}
         }
-        if let Some(frame) = frames.take() {
+        // `false` closes the app.
+        let show_frame = || {
+            let Some(frame) = frames.take() else {
+                return displayed_frame.is_some() || Instant::now() < first_frame_deadline;
+            };
             if !login_live()
                 || reaper.c1_session_is_live().is_err()
                 || application_child_state(&reaper) != ApplicationChildState::Live
                 || frames.is_terminal()
             {
                 frames.mark_terminal();
-                break;
+                return false;
             }
             if present_frame(console, desktop, &frame, &mut login_live, &mut surface_live).is_err()
             {
-                break;
+                return false;
             }
             if application_child_state(&reaper) != ApplicationChildState::Live
                 || frames.is_terminal()
             {
                 frames.mark_terminal();
-                break;
+                return false;
             }
             displayed_frame = Some(frame);
-        } else if displayed_frame.is_none() && Instant::now() >= first_frame_deadline {
-            break;
-        }
+            true
+        };
         // Once an app is held, Home gets no more keys and shows no new frame.
-        // Other apps never ask, so their keys are always sent.
+        // Other apps never ask, so their frames and keys are not affected.
         #[cfg(feature = "linux-home-app")]
-        let Some(sent) = home_owner::launching::answer_before_keys(
+        let Some(sent) = home_owner::launching::take_turn(
             &home_choice,
             |id| openable(id, home_record.as_ref()?, &package_security, &bytes),
+            show_frame,
             || key_input.flush(&input_tx),
         ) else {
             break;
         };
         #[cfg(not(feature = "linux-home-app"))]
-        let sent = key_input.flush(&input_tx);
+        let sent = {
+            let mut show_frame = show_frame;
+            if !show_frame() {
+                break;
+            }
+            key_input.flush(&input_tx)
+        };
         match sent {
             Ok(true) => {}
             Ok(false) => {
@@ -976,12 +986,8 @@ fn launch(
     // Home may close its screen with a key still unread, which the surface
     // worker reports as an error. How Home exited decides instead.
     #[cfg(feature = "linux-home-app")]
-    if let Some((at, status)) = home_exited.zip(exit_status) {
-        let exit = home_owner::choice::HomeExit {
-            at,
-            exit_code: status.exit_code,
-        };
-        if let Some(chosen) = home_choice.take(exit) {
+    if let Some(status) = exit_status.filter(|_| home_exited) {
+        if let Some(chosen) = home_choice.take(status.exit_code) {
             return Ok(Some(chosen));
         }
     }

@@ -7,13 +7,17 @@ in the Tab order.
 
 - Home runs as UID and GID 65527 with an empty private root and no storage. PID 1
   stops it when the C1 Session ends. Escape goes to Home.
-- PID 1 checks an app again when Home asks to open it, and before it handles
-  keys. Home gets no more keys and shows no new frame after that.
-- PID 1 then leaves Home alone for up to two seconds. A lost Session or login
-  ends that wait at once.
+- PID 1 checks an app again when Home asks to open it, before it draws a frame
+  and again before it handles keys. Once the app is held, Home gets no more keys
+  and shows no new frame.
+- PID 1 then leaves Home alone for up to two seconds. It cannot see when Home
+  exited, only that it has, so Home is in time if it has exited when PID 1 first
+  looks after the limit. A lost Session or login ends the wait at once.
 - The chosen app starts only after Home exited by itself with code 0, was reaped
   and its screen was cleared. It passes every launch check, and the Desktop
-  follows it. After any failure the user is back on the Desktop.
+  follows it. After a failure the user is back on the Desktop, with one
+  exception that holds for every app: if the screen cannot be cleared, nothing is
+  opened and the Desktop ends with an error instead of being drawn again.
 
 The two-second limits are guesses until a boot test measures them. The waiting,
 the order of the two launches, the tile and the identity were tested on an x86-64

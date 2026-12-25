@@ -1,7 +1,6 @@
 use super::super::worker::{AppKey, AppKeyInput};
 use super::super::ApplicationChildState;
-use super::choice::HomeExit;
-use super::launching::{answer_before_keys, answer_question, open_in_turn, wait_for_exit};
+use super::launching::{answer_question, open_in_turn, take_turn, wait_for_exit};
 use super::*;
 use libnagi::launch::{AppManifest, LaunchPlacement, LaunchRegistry};
 use nagi_home_owner_channel::{HomeEnd, SearchTarget};
@@ -115,7 +114,7 @@ impl Fixture {
     /// Nothing is left to open, and Home was not told otherwise.
     fn assert_dropped(&mut self) {
         assert!(self.answering_result().is_err());
-        assert_eq!(self.choice.take(exit_now(Some(0))), None);
+        assert_eq!(self.choice.take(Some(0)), None);
     }
 }
 
@@ -131,13 +130,6 @@ fn apps() -> Vec<HomeApp> {
 
 fn open(id: &str) -> HomeOperation {
     HomeOperation::OpenApp { id: id.into() }
-}
-
-fn exit_now(exit_code: Option<i32>) -> HomeExit {
-    HomeExit {
-        at: Instant::now(),
-        exit_code,
-    }
 }
 
 // Permission (ADR 0076).
@@ -422,9 +414,9 @@ fn an_accepted_app_is_opened_once_after_home_exits() {
     assert!(fixture.answering_result().is_ok());
     // The worker has ended, which does not take the choice back.
     assert!(!fixture.choice.is_unsettled());
-    assert!(fixture.choice.lets_home_exit(Instant::now()));
-    assert_eq!(fixture.choice.take(exit_now(Some(0))), Some(Shell::Files));
-    assert_eq!(fixture.choice.take(exit_now(Some(0))), None);
+    assert!(fixture.choice.exit_limit().unwrap() > Instant::now() + SECOND);
+    assert_eq!(fixture.choice.take(Some(0)), Some(Shell::Files));
+    assert_eq!(fixture.choice.take(Some(0)), None);
 }
 
 /// U-1, with the worker stopped between writing the answer and noting it. The
@@ -438,53 +430,27 @@ fn a_home_that_is_faster_than_the_worker_keeps_its_choice() {
         choice.answer(number, Some(Shell::Notes), start);
         assert_eq!(choice.verdict(number, Duration::ZERO), Verdict::Approved);
         // The answer is written here, and Home reads it.
-        assert!(choice.lets_home_exit(start + MARGIN));
-        let exit = HomeExit {
-            at: start + MARGIN,
-            exit_code: Some(0),
-        };
+        assert_eq!(choice.exit_limit(), Some(start + 2 * SECOND));
         if child_ends_too {
             assert!(choice.is_unsettled(), "the launch thread must still wait");
-            assert!(choice.lets_home_exit(start + MARGIN));
         }
         choice.answer_written(start + 2 * MARGIN);
         choice.answering_ended();
         assert!(!choice.is_unsettled());
-        assert_eq!(choice.take(exit), Some(Shell::Notes));
+        assert_eq!(choice.take(Some(0)), Some(Shell::Notes));
     }
 }
 
 /// U-2, as far as the choice decides it.
 #[test]
 fn a_home_that_does_not_end_well_opens_nothing() {
-    let start = Instant::now();
-    let limit = 2 * SECOND;
-    let accepted = || {
-        let choice = Choice::new();
-        let number = choice.ask("org.nagi.notes".into()).unwrap();
-        choice.answer(number, Some(Shell::Notes), start);
-        choice.answer_written(start);
-        choice
-    };
-    for (after, exit_code, opens) in [
-        (Duration::ZERO, Some(0), true),
-        (limit, Some(0), true),
-        (limit + Duration::from_millis(1), Some(0), false),
-        (Duration::ZERO, Some(1), false),
-        (Duration::ZERO, None, false),
-    ] {
-        let exit = HomeExit {
-            at: start + after,
-            exit_code,
-        };
-        let opened = accepted().take(exit);
-        assert_eq!(opened.is_some(), opens, "{after:?} {exit_code:?}");
+    for (exit_code, opens) in [(Some(0), true), (Some(1), false), (None, false)] {
+        let choice = held(true);
+        assert_eq!(choice.take(exit_code).is_some(), opens, "{exit_code:?}");
+        assert_eq!(choice.take(Some(0)), None);
     }
-
-    let slow = accepted();
-    assert!(slow.lets_home_exit(start + limit - Duration::from_millis(1)));
-    assert!(!slow.lets_home_exit(start + limit));
-    assert_eq!(slow.take(exit_now(Some(0))), None);
+    // Home was not told, as far as PID 1 knows.
+    assert_eq!(held(false).take(Some(0)), None);
 }
 
 /// U-3: the answer cannot be written, because Home does not read or is gone.
@@ -522,12 +488,12 @@ fn a_choice_that_is_never_settled_is_dropped() {
     let number = choice.ask("org.nagi.notes".into()).unwrap();
     let start = Instant::now();
     choice.answer(number, Some(Shell::Notes), start);
-    assert!(choice.lets_home_exit(start + 2 * SECOND - Duration::from_millis(1)));
-    assert!(!choice.lets_home_exit(start + 2 * SECOND));
+    assert_eq!(choice.exit_limit(), Some(start + 2 * SECOND));
+    choice.cancel();
     // The worker comes back too late.
     choice.answer_written(start + 2 * SECOND);
     assert_eq!(choice.verdict(number, Duration::ZERO), Verdict::Dropped);
-    assert_eq!(choice.take(exit_now(Some(0))), None);
+    assert_eq!(choice.take(Some(0)), None);
 }
 
 /// U-4, as far as the choice decides it, and a screen that ends early.
@@ -553,13 +519,13 @@ fn a_cancelled_choice_opens_nothing() {
         choice.answer_written(Instant::now());
         assert!(!choice.is_held());
         assert_eq!(choice.ask("org.nagi.files".into()), None);
-        assert_eq!(choice.take(exit_now(Some(0))), None);
+        assert_eq!(choice.take(Some(0)), None);
 
         // When the screen ends, only a held choice survives.
         let choice = Choice::new();
         let number = choice.ask("org.nagi.notes".into()).unwrap();
         step(&choice, number);
-        assert_eq!(choice.lets_home_exit(Instant::now()), index >= 2);
+        assert_eq!(choice.exit_limit().is_some(), index >= 2);
         // When the worker ends, only one that Home was told about does.
         choice.answering_ended();
         assert_eq!(choice.is_held(), index == 3);
@@ -591,7 +557,7 @@ fn a_late_check_is_a_refusal_and_changes_nothing_later() {
     fixture.choice.answer(number, Some(Shell::Files), now);
     assert_eq!(fixture.receive().unwrap(), Some(HomeResult::OpenAccepted));
     assert!(fixture.answering_result().is_ok());
-    assert_eq!(fixture.choice.take(exit_now(Some(0))), Some(Shell::Files));
+    assert_eq!(fixture.choice.take(Some(0)), Some(Shell::Files));
 }
 
 /// U-6: whichever takes the lock first decides, for both sides.
@@ -685,7 +651,7 @@ fn a_full_key_queue_does_not_delay_the_answer() {
     let launch = thread::spawn(move || {
         let started = Instant::now();
         let check = |id: &str| (id == "org.nagi.notes").then_some(Shell::Notes);
-        while let Some(sent) = answer_before_keys(&choice, check, || input.flush(&keys)) {
+        while let Some(sent) = take_turn(&choice, check, || true, || input.flush(&keys)) {
             assert_eq!(sent, Ok(false), "the queue must stay full");
             assert!(started.elapsed() < 5 * SECOND, "no app was held");
             thread::park_timeout(Duration::from_millis(10));
@@ -704,9 +670,59 @@ fn a_full_key_queue_does_not_delay_the_answer() {
 
     let (mut input, keys) = launch.join().unwrap();
     assert_eq!(queued.try_recv(), Ok(key(0)));
-    let sent = answer_before_keys(&home.choice, |_| None, || input.flush(&keys));
+    let sent = take_turn(&home.choice, |_| None, || true, || input.flush(&keys));
     assert_eq!(sent, None);
     assert!(queued.try_iter().map(|key| key.code).eq(1..16));
+}
+
+/// U-5: drawing has no time limit and can fail, so the question comes first.
+#[test]
+fn a_question_is_answered_before_a_frame_is_drawn() {
+    // Held: the frame that has already arrived is not drawn.
+    let choice = Choice::new();
+    choice.ask("org.nagi.notes".into()).unwrap();
+    let draw = || panic!("Home shows no new frame");
+    let keys = || panic!("Home gets no more keys");
+    let notes = |_: &str| Some(Shell::Notes);
+    assert_eq!(take_turn(&choice, notes, draw, keys), None::<()>);
+    assert!(choice.is_held());
+
+    // Refused: Home knows before the frame is drawn, even if that fails.
+    for drawn in [true, false] {
+        let choice: Choice<Shell> = Choice::new();
+        let number = choice.ask("org.nagi.files".into()).unwrap();
+        let draw = || {
+            let verdict = choice.verdict(number, Duration::ZERO);
+            assert_eq!(verdict, Verdict::Refused);
+            drawn
+        };
+        let sent = take_turn(&choice, |_| None, draw, || "keys");
+        assert_eq!(sent, drawn.then_some("keys"));
+    }
+
+    // Asked while a frame is drawn: answered before the keys are sent.
+    let choice = Choice::new();
+    let draw = || choice.ask("org.nagi.notes".into()).is_some();
+    assert_eq!(take_turn(&choice, notes, draw, keys), None::<()>);
+    assert!(choice.is_held());
+}
+
+/// U-5, with the worker: a frame that takes longer than the check may take does
+/// not turn an app that can be opened into a refusal.
+#[test]
+fn a_slow_frame_does_not_refuse_the_app() {
+    let mut home = Fixture::new();
+    home.send(open("org.nagi.notes"));
+    while home.choice.question().is_none() {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let slow = || {
+        thread::sleep(SECOND + MARGIN);
+        true
+    };
+    let sent = take_turn(&home.choice, |_| Some(Shell::Notes), slow, || ());
+    assert_eq!(sent, None);
+    assert_eq!(home.receive().unwrap(), Some(HomeResult::OpenAccepted));
 }
 
 /// U-1, with both threads: Home exits before or after the answer is noted.
@@ -727,19 +743,10 @@ fn the_choice_survives_until_home_exited() {
             true => EXITED,
             false => LIVE,
         };
-        let started = Instant::now();
-        let at = wait_for_exit(&choice, || true, child, idle).expect("Home exited by itself");
-        assert_eq!(
-            at.duration_since(started) < Duration::from_millis(100),
-            exits_first
-        );
+        assert!(wait_for_exit(&choice, || true, child, idle));
         assert!(!choice.is_unsettled());
         worker.join().unwrap();
-        let exit = HomeExit {
-            at,
-            exit_code: Some(0),
-        };
-        assert_eq!(choice.take(exit), Some(Shell::Notes));
+        assert_eq!(choice.take(Some(0)), Some(Shell::Notes));
     }
 }
 
@@ -749,14 +756,51 @@ fn the_wait_for_home_is_limited() {
     for written in [true, false] {
         let choice = held(written);
         let started = Instant::now();
-        assert_eq!(wait_for_exit(&choice, || true, || LIVE, idle), None);
+        assert!(!wait_for_exit(&choice, || true, || LIVE, idle));
         let took = started.elapsed();
         assert!(
             took >= 2 * SECOND - MARGIN && took < 2 * SECOND + MARGIN,
             "{took:?}"
         );
-        assert_eq!(choice.take(exit_now(Some(0))), None);
+        assert_eq!(choice.take(Some(0)), None);
     }
+}
+
+/// U-2: Home exits just before the limit, and the launch thread looks only
+/// after it. A Home that has not exited by that look is too late.
+#[test]
+fn an_exit_just_before_the_limit_counts() {
+    for exits in [true, false] {
+        let choice = held(false);
+        // 50 ms are left.
+        choice.answer_written(Instant::now() - (2 * SECOND - Duration::from_millis(50)));
+        let exited = Cell::new(false);
+        let looks = Cell::new(0);
+        let child = || {
+            looks.set(looks.get() + 1);
+            if exited.get() {
+                return EXITED;
+            }
+            // Home exits right after this look, which itself ends too late.
+            exited.set(exits);
+            thread::sleep(Duration::from_millis(100));
+            LIVE
+        };
+        assert_eq!(wait_for_exit(&choice, || true, child, idle), exits);
+        assert_eq!(looks.get(), 2, "one look follows the limit");
+        assert_eq!(choice.take(Some(0)).is_some(), exits);
+    }
+
+    // The launch thread was held up before its first look.
+    let choice = held(false);
+    choice.answer_written(Instant::now() - 3 * SECOND);
+    assert!(wait_for_exit(&choice, || true, || EXITED, idle));
+
+    // A lost Session still wins over an exit.
+    let choice = held(false);
+    choice.answer_written(Instant::now() - 3 * SECOND);
+    assert!(!wait_for_exit(&choice, || false, || EXITED, idle));
+    assert_eq!(choice.take(Some(0)), None);
 }
 
 /// U-4: a lost Session or login, an unknown child and a broken keyboard end the
@@ -777,10 +821,10 @@ fn the_wait_ends_at_once_when_anything_is_lost() {
                 true => LIVE,
                 false => ApplicationChildState::Unknown,
             };
-            let at = wait_for_exit(&choice, live, child, || works("input") && idle());
-            assert_eq!(at, None, "{lost}");
+            let exited = wait_for_exit(&choice, live, child, || works("input") && idle());
+            assert!(!exited, "{lost}");
             assert!(started.elapsed() < MARGIN, "{lost}");
-            assert_eq!(choice.take(exit_now(Some(0))), None, "{lost}");
+            assert_eq!(choice.take(Some(0)), None, "{lost}");
         }
     }
 }
@@ -792,7 +836,7 @@ fn home_without_a_choice_is_not_waited_for() {
     let choice: Choice<Shell> = Choice::new();
     let number = choice.ask("org.nagi.notes".into()).unwrap();
     let never = || panic!("there is nothing to wait for");
-    assert_eq!(wait_for_exit(&choice, never, || LIVE, idle), None);
+    assert!(!wait_for_exit(&choice, never, || LIVE, idle));
     choice.answer(number, Some(Shell::Notes), Instant::now());
     assert!(!choice.is_held());
 }

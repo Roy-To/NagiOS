@@ -52,14 +52,6 @@ pub(crate) enum Verdict {
     Dropped,
 }
 
-/// How the Home process ended.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct HomeExit {
-    pub(crate) at: Instant,
-    /// `None` after a signal.
-    pub(crate) exit_code: Option<i32>,
-}
-
 pub(crate) struct Choice<App> {
     /// The number of the last question, and the state.
     state: Mutex<(u64, State<App>)>,
@@ -169,23 +161,14 @@ impl<App: Copy> Choice<App> {
         self.changed.notify_all();
     }
 
-    /// Whether the launch thread leaves Home alone to exit by itself. It asks
-    /// on every turn once it holds a choice, and when the screen or the child
-    /// ended. `false` drops whatever there was, and the usual cleanup follows.
-    pub(crate) fn lets_home_exit(&self, now: Instant) -> bool {
-        let mut state = self.lock();
-        let until = match state.1 {
+    /// Until when the launch thread leaves Home alone to exit by itself. `None`
+    /// without a held choice.
+    pub(crate) fn exit_limit(&self) -> Option<Instant> {
+        match self.lock().1 {
             State::Approved { at, .. } => Some(at + WRITTEN_LIMIT),
             State::Accepted { written, .. } => Some(written + EXIT_LIMIT),
             _ => None,
-        };
-        let waits = until.is_some_and(|until| now < until);
-        if !waits {
-            state.1 = State::Dropped;
         }
-        drop(state);
-        self.changed.notify_all();
-        waits
     }
 
     /// Whether the launch thread holds a choice, so Home gets no more keys.
@@ -202,22 +185,18 @@ impl<App: Copy> Choice<App> {
         matches!(self.lock().1, State::Approved { .. })
     }
 
-    /// The Session or the login ended, or the cleanup failed.
+    /// No choice was held, Home did not exit in time, or something it needs ended.
     pub(crate) fn cancel(&self) {
         self.lock().1 = State::Dropped;
         self.changed.notify_all();
     }
 
-    /// The app to open now that Home has ended, at most once: Home was told, and
-    /// ended by itself in time with exit code 0.
-    pub(crate) fn take(&self, exit: HomeExit) -> Option<App> {
-        let mut state = self.lock();
-        let State::Accepted { app, written } = std::mem::replace(&mut state.1, State::Dropped)
-        else {
-            return None;
-        };
-        // Home may end before this side has noted that the answer was written.
-        let in_time = exit.at.saturating_duration_since(written) <= EXIT_LIMIT;
-        (in_time && exit.exit_code == Some(0)).then_some(app)
+    /// The app to open now that Home has ended by itself in time, at most once:
+    /// Home was told, and its exit code is 0. `None` stands for a signal.
+    pub(crate) fn take(&self, exit_code: Option<i32>) -> Option<App> {
+        match std::mem::replace(&mut self.lock().1, State::Dropped) {
+            State::Accepted { app, .. } if exit_code == Some(0) => Some(app),
+            _ => None,
+        }
     }
 }
