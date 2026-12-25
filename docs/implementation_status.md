@@ -35,6 +35,21 @@ installed, startable and permitted.
 The contract is not final until its boundary review. Home and `nagi-init` do
 not depend on the crate, and no manifest or image changed. The tests ran on a
 macOS Host; product Linux and QEMU were not run.
+## Action wire rejection coverage — 2026-12-25
+
+Status: **PARTIAL for 0.2-M17; Host wire tests only.** The ADR 0045
+`action@1` codec now has explicit negative coverage for intent length prefixes
+above 127 bytes, an empty intent with trailing bytes, truncated and invalid
+UTF-8 intents, unknown result statuses, object IDs on non-success results,
+counts above the 15-object wire limit, inconsistent result lengths, and
+trailing result bytes. The exact 128-byte maximum intent round trip remains
+covered.
+
+The existing codec already rejected these malformed inputs, so no public API,
+wire format, product code, manifest, storage format, or package was changed.
+The pinned `nightly-2025-08-01` aarch64 macOS Host passed all four
+`nagi-action-ipc` library tests and warning-denied all-targets Clippy.
+Product Linux and QEMU were not run.
 
 ## Home has a product executable and session — 2026-12-24
 
