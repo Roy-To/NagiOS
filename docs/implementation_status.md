@@ -1,3 +1,16 @@
+# Home stops waiting for its owner — 2026-12-25
+
+Status: **PARTIAL for 0.2-M26; PID 1 does not answer Home yet.** Home gives up
+on the app list 2 seconds after its process started, and on opening an app after
+3 seconds. It goes on reading keys and drawing while it waits. After a limit it
+closes the owner channel, says that the list could not be loaded or that the app
+could not be opened, and stays open.
+
+If Home ends without having read the answer to an open, it exits with a code
+other than 0, so PID 1 must not start the app. Both limits are first guesses, to
+be measured in boot tests. The tests ran on a macOS host against a simulated
+owner. Product Linux and QEMU were not run.
+
 # Home owner-channel client — 2026-12-25
 
 Status: **PARTIAL for 0.2-M26; client only, with no PID 1 connection yet.**

@@ -5,7 +5,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nagi_desktop_surface_contract::{
     InputSecurityMode, SurfaceClientConfig, SurfaceClientError, SurfaceInputKind,
@@ -86,6 +86,25 @@ impl Desktop {
         owner_stream: UnixStream,
         capabilities: CapabilityContext,
     ) -> Self {
+        let timing = (Instant::now(), Duration::ZERO);
+        Self::start_owner_at(
+            timing,
+            (max_width, max_height),
+            locale,
+            owner_stream,
+            capabilities,
+        )
+    }
+
+    /// The process started at `started`, and the surface takes `connecting` to
+    /// answer it.
+    fn start_owner_at(
+        (started, connecting): (Instant, Duration),
+        (max_width, max_height): (u16, u16),
+        locale: Locale,
+        owner_stream: UnixStream,
+        capabilities: CapabilityContext,
+    ) -> Self {
         let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
         desktop_stream.set_read_timeout(Some(TIMEOUT)).unwrap();
         let ready = SurfaceReady {
@@ -101,17 +120,19 @@ impl Desktop {
             correlation_id: ready.correlation_id(),
         };
         let mut server = SurfaceServer::new(desktop_stream, owner, config, ready).unwrap();
-        server.initialize().unwrap();
-        server.focus(1).unwrap();
         let (ended, app) = channel();
         std::thread::spawn(move || {
             let _ = ended.send(run_owner_surface(
+                started,
                 app_stream,
                 owner_stream,
                 locale,
                 capabilities,
             ));
         });
+        std::thread::sleep(connecting);
+        server.initialize().unwrap();
+        server.focus(1).unwrap();
         Self { server, app }
     }
 
@@ -365,6 +386,239 @@ fn a_refused_open_keeps_home_open_and_an_accepted_open_ends_it() {
     desktop.send(ENTER, true);
     assert_eq!(desktop.end(), SessionEnd::Opened);
     owner.join().unwrap();
+}
+
+/// What an owner that breaks its promise to answer does with an open.
+#[derive(Clone, Copy)]
+enum Silence {
+    Waits,
+    Leaves,
+}
+
+/// Lists Notes and Files, reads one open and does not answer it. The thread
+/// ends with whether Home sent anything else before it closed the channel.
+fn owner_that_never_answers_an_open(
+    silence: Silence,
+) -> (UnixStream, Receiver<()>, std::thread::JoinHandle<bool>) {
+    let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+    let (asked, was_asked) = channel();
+    let owner = std::thread::spawn(move || {
+        let mut end = OwnerEnd::new();
+        assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+        let apps = vec![
+            owner_app("org.nagi.notes", "Notes"),
+            owner_app("org.nagi.files", "Files"),
+        ];
+        end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
+        let open = end.receive(&mut pid_one).unwrap();
+        assert!(matches!(open, HomeOperation::OpenApp { .. }));
+        asked.send(()).unwrap();
+        match silence {
+            Silence::Leaves => false,
+            Silence::Waits => {
+                pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+                std::io::Read::read(&mut pid_one, &mut [0]).unwrap() != 0
+            }
+        }
+    });
+    (home_owner, was_asked, owner)
+}
+
+fn start_owner(owner: UnixStream) -> Desktop {
+    Desktop::start_owner(
+        (640, 480),
+        Locale::EnUs,
+        owner,
+        CapabilityContext::default(),
+    )
+}
+
+/// The picture after PID 1 refuses to open the first app.
+fn refused_picture() -> Vec<u8> {
+    let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+    let owner = std::thread::spawn(move || {
+        let mut end = OwnerEnd::new();
+        end.receive(&mut pid_one).unwrap();
+        let apps = vec![
+            owner_app("org.nagi.notes", "Notes"),
+            owner_app("org.nagi.files", "Files"),
+        ];
+        end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
+        end.receive(&mut pid_one).unwrap();
+        end.reply(&mut pid_one, &HomeResult::OpenRefused).unwrap();
+    });
+    let mut desktop = start_owner(home_owner);
+    desktop.frame();
+    desktop.press(DOWN);
+    let refused = desktop.press(ENTER);
+    owner.join().unwrap();
+    // Home read this answer, so closing it later is an ordinary end.
+    desktop.send(ESC, true);
+    assert_eq!(desktop.end(), SessionEnd::Closed);
+    refused
+}
+
+/// U-7: PID 1 closes an app that drew nothing for 3 seconds. A slow surface
+/// takes from the wait for the list instead of adding to it.
+#[test]
+fn a_list_that_never_comes_leaves_time_for_the_first_picture() {
+    let unavailable = picture_from_owner_listing(Locale::EnUs, HomeResult::AppsUnavailable);
+    let second = Duration::from_secs(1);
+    // How long ago the process started, how long the surface takes, and when
+    // Home gives up, all from now.
+    let cases = [
+        (Duration::ZERO, Duration::ZERO, 2 * second),
+        (Duration::ZERO, second, 2 * second),
+        (second, Duration::ZERO, second),
+        // The time is up before Home can ask.
+        (2 * second, Duration::ZERO, Duration::ZERO),
+    ];
+    std::thread::scope(|scope| {
+        for (ago, connecting, gives_up) in cases {
+            let unavailable = &unavailable;
+            scope.spawn(move || {
+                let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+                pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+                let now = Instant::now();
+                let mut desktop = Desktop::start_owner_at(
+                    (now - ago, connecting),
+                    (640, 480),
+                    Locale::EnUs,
+                    home_owner,
+                    CapabilityContext::default(),
+                );
+                let picture = desktop.frame();
+                let took = now.elapsed();
+                assert!(picture == *unavailable);
+                assert!(took >= gives_up, "{took:?} is before {gives_up:?}");
+                assert!(
+                    took < gives_up + second,
+                    "{took:?} is long after {gives_up:?}"
+                );
+
+                // Home closed the channel, so a late answer goes nowhere, and
+                // the list cannot be asked for again.
+                let mut asked = Vec::new();
+                std::io::Read::read_to_end(&mut pid_one, &mut asked).unwrap();
+                assert_eq!(asked.is_empty(), gives_up.is_zero());
+                assert!(desktop.press(ENTER) == *unavailable);
+                desktop.send(ESC, true);
+                assert_eq!(desktop.end(), SessionEnd::Closed);
+            });
+        }
+    });
+}
+
+#[test]
+fn keys_pressed_before_the_first_picture_act_on_it() {
+    let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+    let mut desktop = start_owner(home_owner);
+    desktop.send(DOWN, true);
+    desktop.send(ENTER, true);
+    let mut end = OwnerEnd::new();
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+    let apps = vec![owner_app("org.nagi.files", "Files")];
+    end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
+    desktop.frame();
+    desktop.frame();
+    let id = "org.nagi.files".to_owned();
+    assert_eq!(
+        end.receive(&mut pid_one).unwrap(),
+        HomeOperation::OpenApp { id }
+    );
+    end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
+    assert_eq!(desktop.end(), SessionEnd::Opened);
+}
+
+#[test]
+fn a_surface_that_closes_before_the_list_comes_ends_home_at_once() {
+    let (home_owner, _pid_one) = UnixStream::pair().unwrap();
+    let Desktop { server, app } = start_owner(home_owner);
+    drop(server);
+    let end = app.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
+    assert_eq!(end, SessionEnd::SurfaceClosed);
+}
+
+#[test]
+fn a_list_that_was_unavailable_can_be_asked_for_again() {
+    let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+    let mut desktop = start_owner(home_owner);
+    let mut end = OwnerEnd::new();
+    end.receive(&mut pid_one).unwrap();
+    end.reply(&mut pid_one, &HomeResult::AppsUnavailable)
+        .unwrap();
+    let failed = desktop.frame();
+    // Home says that it is loading while the owner has not answered.
+    let loading = desktop.press(ENTER);
+    assert!(failed != loading);
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+    let apps = vec![owner_app("org.nagi.files", "Files")];
+    end.reply(&mut pid_one, &HomeResult::Apps { apps: apps.clone() })
+        .unwrap();
+    let listed = desktop.frame();
+    assert!(listed == picture_from_owner_listing(Locale::EnUs, HomeResult::Apps { apps }));
+}
+
+/// U-9: the user closed Home, so PID 1 must not start the app even if it
+/// accepted the open in the meantime.
+#[test]
+fn closing_home_before_the_open_is_answered_is_not_an_ordinary_end() {
+    for by_user in [true, false] {
+        let (home_owner, was_asked, owner) = owner_that_never_answers_an_open(Silence::Waits);
+        let mut desktop = start_owner(home_owner);
+        desktop.frame();
+        desktop.press(DOWN);
+        desktop.send(ENTER, true);
+        was_asked.recv_timeout(TIMEOUT).unwrap();
+        let closing = Instant::now();
+        let end = if by_user {
+            desktop.send(ESC, true);
+            desktop.end()
+        } else {
+            let Desktop { server, app } = desktop;
+            drop(server);
+            app.recv_timeout(TIMEOUT).unwrap().unwrap()
+        };
+        assert_eq!(end, SessionEnd::OpenUnanswered);
+        assert!(closing.elapsed() < Duration::from_secs(1));
+        assert!(!owner.join().unwrap());
+    }
+}
+
+/// U-9: after the limit Home says that the app was not opened and stays.
+#[test]
+fn an_open_that_is_never_answered_is_shown_as_not_opened() {
+    let refused = refused_picture();
+    for (silence, gives_up) in [
+        (Silence::Waits, Duration::from_secs(3)),
+        (Silence::Leaves, Duration::ZERO),
+    ] {
+        let (home_owner, was_asked, owner) = owner_that_never_answers_an_open(silence);
+        let mut desktop = start_owner(home_owner);
+        desktop.frame();
+        let first = desktop.press(DOWN);
+        let asked_at = Instant::now();
+        desktop.send(ENTER, true);
+        was_asked.recv_timeout(TIMEOUT).unwrap();
+        if matches!(silence, Silence::Waits) {
+            // Home still reacts, and does not ask for a second app.
+            let second = desktop.press(DOWN);
+            assert!(first != second);
+            desktop.send(ENTER, true);
+            assert!(desktop.press(UP) == first);
+        }
+        assert!(desktop.frame() == refused);
+        let took = asked_at.elapsed();
+        assert!(took >= gives_up, "{took:?} is before {gives_up:?}");
+        assert!(took < gives_up + Duration::from_secs(1), "{took:?}");
+        assert!(!owner.join().unwrap(), "Home asked for something else");
+
+        // The channel is closed: another try fails at once, and Home still
+        // must not end as if nothing was asked.
+        assert!(desktop.press(ENTER) == refused);
+        desktop.send(ESC, true);
+        assert_eq!(desktop.end(), SessionEnd::OpenUnanswered);
+    }
 }
 
 /// Fails until it is switched on.

@@ -4,16 +4,16 @@
 //! the user chose. It starts nothing and holds no authority: whoever runs it
 //! gives it the app list and decides what the action may do.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::os::unix::net::UnixStream;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nagi_desktop_surface_contract::{
     SurfaceClient, SurfaceClientError, SurfaceInputEvent, SurfaceInputKind,
 };
-use nagi_home_owner_channel::{HomeApp as OwnerApp, HomeEnd, HomeOperation, HomeResult};
+use nagi_home_owner_channel::HomeApp as OwnerApp;
 use nagi_model::AppId;
 
 use crate::home::HomeData;
@@ -28,7 +28,9 @@ use crate::{
 };
 
 mod keys;
+mod owner;
 use keys::{Keys, Press};
+use owner::{Answer, OwnerLink};
 
 pub const APP_IDENTIFIER: &[u8] = b"org.nagi.home";
 
@@ -51,6 +53,10 @@ pub enum SessionEnd {
     Action(TypedAction),
     /// PID 1 accepted the selected app and will start it after Home exits.
     Opened,
+    /// Home ended without reading the answer to an open. PID 1 may have
+    /// accepted it, so the process must not exit with code 0: the user closed
+    /// Home and does not expect an app to start.
+    OpenUnanswered,
 }
 
 /// The app list while nothing hands one to the Home process. Home then says
@@ -64,125 +70,10 @@ impl AppRegistry for NoAppList {
     }
 }
 
-trait AppOpener: Send + Sync {
-    fn open(&self, app_id: AppId) -> Result<OpenOutcome, ()>;
-}
-
-enum OpenOutcome {
-    Accepted,
-    Refused,
-}
-
 #[derive(Clone)]
 struct RegisteredApps {
     descriptors: Vec<AppDescriptor>,
     identifiers: BTreeMap<u64, String>,
-}
-
-struct OwnerConnection {
-    end: HomeEnd,
-    stream: UnixStream,
-    apps: Option<RegisteredApps>,
-}
-
-/// The version 1 owner channel. Reads replace the app list and an accepted
-/// open ends the channel; no path, user or Session is inferred by Home.
-struct OwnerChannel {
-    connection: Mutex<Option<OwnerConnection>>,
-}
-
-impl OwnerChannel {
-    fn new(stream: UnixStream) -> Self {
-        Self {
-            connection: Mutex::new(Some(OwnerConnection {
-                end: HomeEnd::new(),
-                stream,
-                apps: None,
-            })),
-        }
-    }
-
-    fn list(&self) -> Result<Vec<AppDescriptor>, RegistryError> {
-        let mut state = self
-            .connection
-            .lock()
-            .map_err(|_| RegistryError::BackendUnavailable)?;
-        if let Some(apps) = state
-            .as_ref()
-            .and_then(|connection| connection.apps.as_ref())
-        {
-            return Ok(apps.descriptors.clone());
-        }
-        let response = {
-            let connection = state.as_mut().ok_or(RegistryError::BackendUnavailable)?;
-            connection
-                .end
-                .call(&mut connection.stream, &HomeOperation::ListApps)
-        };
-        let apps = match response {
-            Ok(HomeResult::Apps { apps }) => apps,
-            Ok(HomeResult::AppsUnavailable) => return Err(RegistryError::BackendUnavailable),
-            Ok(_) => {
-                *state = None;
-                return Err(RegistryError::InvalidDescriptor(
-                    "the owner answered a list request with another result",
-                ));
-            }
-            Err(_) => {
-                *state = None;
-                return Err(RegistryError::BackendUnavailable);
-            }
-        };
-        let registered = match registered_apps(&apps) {
-            Ok(registered) => registered,
-            Err(error) => {
-                *state = None;
-                return Err(error);
-            }
-        };
-        let descriptors = registered.descriptors.clone();
-        let Some(connection) = state.as_mut() else {
-            return Err(RegistryError::BackendUnavailable);
-        };
-        connection.apps = Some(registered);
-        Ok(descriptors)
-    }
-}
-
-impl AppRegistry for OwnerChannel {
-    fn list(&self) -> Result<Vec<AppDescriptor>, RegistryError> {
-        Self::list(self)
-    }
-}
-
-impl AppOpener for OwnerChannel {
-    fn open(&self, app_id: AppId) -> Result<OpenOutcome, ()> {
-        let mut state = self.connection.lock().map_err(|_| ())?;
-        let identifier = state
-            .as_ref()
-            .and_then(|connection| connection.apps.as_ref())
-            .and_then(|apps| apps.identifiers.get(&app_id.0))
-            .cloned()
-            .ok_or(())?;
-        let response = {
-            let connection = state.as_mut().ok_or(())?;
-            connection.end.call(
-                &mut connection.stream,
-                &HomeOperation::OpenApp { id: identifier },
-            )
-        };
-        match response {
-            Ok(HomeResult::OpenAccepted) => {
-                *state = None;
-                Ok(OpenOutcome::Accepted)
-            }
-            Ok(HomeResult::OpenRefused) => Ok(OpenOutcome::Refused),
-            Ok(_) | Err(_) => {
-                *state = None;
-                Err(())
-            }
-        }
-    }
 }
 
 fn registered_apps(apps: &[OwnerApp]) -> Result<RegisteredApps, RegistryError> {
@@ -257,78 +148,143 @@ pub fn run_surface(
     registry: Arc<dyn AppRegistry>,
     capabilities: CapabilityContext,
 ) -> Result<SessionEnd, SurfaceClientError> {
-    run_surface_with(stream, locale, registry, None, capabilities)
+    let queue = mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
+    run_surface_with(stream, locale, registry, None, capabilities, queue)
 }
 
 /// Runs Home with the inherited owner channel. The app list comes from the
 /// owner, and a selected app is sent back instead of ending with an unhandled
 /// typed action.
+///
+/// `started` is when the process started. Home gives up on the first list a
+/// fixed time after it, however long the surface took to connect.
 pub fn run_owner_surface(
+    started: Instant,
     stream: UnixStream,
     owner_stream: UnixStream,
     locale: Locale,
     capabilities: CapabilityContext,
 ) -> Result<SessionEnd, SurfaceClientError> {
-    let channel = Arc::new(OwnerChannel::new(owner_stream));
-    let registry: Arc<dyn AppRegistry> = channel.clone();
-    let opener: Arc<dyn AppOpener> = channel;
-    run_surface_with(stream, locale, registry, Some(opener), capabilities)
+    let (sender, received) = mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
+    let owner = OwnerLink::start(owner_stream, started, sender.clone())
+        .map_err(SurfaceClientError::StreamClone)?;
+    let registry = owner.registry();
+    run_surface_with(
+        stream,
+        locale,
+        registry,
+        Some(owner),
+        capabilities,
+        (sender, received),
+    )
 }
 
 fn run_surface_with(
     stream: UnixStream,
     locale: Locale,
     registry: Arc<dyn AppRegistry>,
-    opener: Option<Arc<dyn AppOpener>>,
+    owner: Option<OwnerLink>,
     capabilities: CapabilityContext,
+    (sender, received): (mpsc::SyncSender<Incoming>, Receiver<Incoming>),
 ) -> Result<SessionEnd, SurfaceClientError> {
     let (client, ready) = SurfaceClient::from_inherited_stream(stream, APP_IDENTIFIER)?;
     let (mut frames, mut input, cancel) = client.into_split()?;
-    let (sender, received) = mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
     let reader = std::thread::Builder::new()
         .name("nagi-home-input".to_owned())
         .spawn(move || loop {
             let message = input.receive_input_event();
             let last = !matches!(message, Ok(Some(_)));
-            if sender.send(message).is_err() || last {
+            if sender.send(Incoming::Input(message)).is_err() || last {
                 return;
             }
         })
         .map_err(SurfaceClientError::StreamClone)?;
 
     let size = (ready.max_width, ready.max_height);
-    let mut session = Session::new(size, locale, registry, opener, capabilities);
-    let end = drive(&mut session, &received, |image| {
+    let mut session = Session::new(size, locale, registry, owner, capabilities);
+    let mut inbox = Inbox {
+        received,
+        held: VecDeque::new(),
+    };
+    let end = drive(&mut session, &mut inbox, |image| {
         frames
             .present_frame(image.width, image.height, &image.rgba8)
             .map(drop)
     });
-    // The reader may wait for room in the queue or for the stream.
-    drop(received);
+    // Both threads may wait for room in the queue or for their stream.
+    drop(inbox);
     let _ = cancel.cancel();
     let _ = reader.join();
-    end
+    let open_unanswered = session.owner.is_some_and(OwnerLink::finish);
+    match end {
+        Ok(SessionEnd::Closed | SessionEnd::SurfaceClosed) if open_unanswered => {
+            Ok(SessionEnd::OpenUnanswered)
+        }
+        end => end,
+    }
 }
 
 type Received = Result<Option<SurfaceInputEvent>, SurfaceClientError>;
 
+/// What the loop waits for.
+enum Incoming {
+    Input(Received),
+    Owner(Answer),
+}
+
+/// Everything that arrived, in order.
+struct Inbox {
+    received: Receiver<Incoming>,
+    /// Taken from the queue already, but to be handled later.
+    held: VecDeque<Incoming>,
+}
+
+impl Inbox {
+    fn next(&mut self) -> Incoming {
+        self.held.pop_front().unwrap_or_else(|| self.wait())
+    }
+
+    fn try_next(&mut self) -> Option<Incoming> {
+        self.held
+            .pop_front()
+            .or_else(|| self.received.try_recv().ok())
+    }
+
+    fn wait(&self) -> Incoming {
+        self.received.recv().unwrap_or(Incoming::Input(Ok(None)))
+    }
+}
+
 fn drive(
     session: &mut Session,
-    received: &Receiver<Received>,
+    inbox: &mut Inbox,
     mut present: impl FnMut(&SearchImage) -> Result<(), SurfaceClientError>,
 ) -> Result<SessionEnd, SurfaceClientError> {
-    let mut held_back: Option<Received> = None;
     loop {
         if let Some(image) = session.settle() {
             present(&image)?;
         }
-        let message = match held_back.take() {
-            Some(message) => message,
-            None => received.recv().unwrap_or(Ok(None)),
+        // Keys act on what the user sees, so they wait for the first picture.
+        // The limit on the first list bounds how many can gather.
+        let message = if session.drawn {
+            inbox.next()
+        } else {
+            inbox.wait()
         };
-        let Some(mut event) = message? else {
-            return Ok(SessionEnd::SurfaceClosed);
+        let mut event = match message {
+            Incoming::Owner(answer) => match session.receive_answer(answer) {
+                Some(end) => return Ok(end),
+                None => continue,
+            },
+            Incoming::Input(event) => match event? {
+                Some(event) => event,
+                None => return Ok(SessionEnd::SurfaceClosed),
+            },
         };
+        if !session.drawn {
+            inbox.held.push_back(Incoming::Input(Ok(Some(event))));
+            continue;
+        }
         // Typed text that already waits goes into one picture. Any other key
         // acts on what the user sees, so it gets its own.
         for taken in 1.. {
@@ -339,13 +295,15 @@ fn drive(
             if !only_text || taken == MAX_WAITING_INPUTS_PER_FRAME {
                 break;
             }
-            match received.try_recv() {
-                Ok(Ok(Some(next))) if session.only_edits_text(&next) => event = next,
-                Ok(other) => {
-                    held_back = Some(other);
+            match inbox.try_next() {
+                Some(Incoming::Input(Ok(Some(next)))) if session.only_edits_text(&next) => {
+                    event = next;
+                }
+                Some(other) => {
+                    inbox.held.push_front(other);
                     break;
                 }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                None => break,
             }
         }
     }
@@ -356,7 +314,7 @@ struct Session {
     locale: Locale,
     controller: HomeController,
     capabilities: CapabilityContext,
-    opener: Option<Arc<dyn AppOpener>>,
+    owner: Option<OwnerLink>,
     keys: Keys,
     home: HomeScreen,
     /// Search while it covers Home.
@@ -364,6 +322,8 @@ struct Session {
     reload_due: bool,
     search_due: bool,
     draw_due: bool,
+    /// The first picture was drawn.
+    drawn: bool,
     /// The last picture had no room for the selected row.
     selection_unseen: bool,
 }
@@ -373,7 +333,7 @@ impl Session {
         size: (u16, u16),
         locale: Locale,
         registry: Arc<dyn AppRegistry>,
-        opener: Option<Arc<dyn AppOpener>>,
+        owner: Option<OwnerLink>,
         capabilities: CapabilityContext,
     ) -> Self {
         let app_search = AppSearchProvider::new(Arc::clone(&registry), false);
@@ -389,32 +349,28 @@ impl Session {
             locale,
             controller,
             capabilities,
-            opener,
+            owner,
             keys: Keys::default(),
             home: HomeScreen::new(locale),
             search: None,
             reload_due: true,
             search_due: false,
             draw_due: true,
+            drawn: false,
             selection_unseen: false,
         }
     }
 
     /// Does what the last keys asked for and returns the new picture, if any.
     fn settle(&mut self) -> Option<SearchImage> {
-        if std::mem::take(&mut self.reload_due) {
-            let snapshot = self
-                .controller
-                .snapshot(self.locale, self.capabilities.clone());
-            // PID 1 already enforced apps.discover when it returned this list.
-            // Add the local filter that lets Home search what it was allowed
-            // to show. PID 1 remains responsible for accepting an open.
-            if snapshot.is_ok() && self.opener.is_some() {
-                self.capabilities.grant_visible(
-                    CapabilityId::new("apps.discover").expect("static capability is valid"),
-                );
-            }
-            self.home.receive(snapshot);
+        if std::mem::take(&mut self.reload_due)
+            && !self.owner.as_mut().is_some_and(OwnerLink::ask_for_apps)
+        {
+            self.read_apps();
+        }
+        // The first picture shows the list, or that it could not be read.
+        if !self.drawn && self.owner.as_ref().is_some_and(OwnerLink::is_waiting) {
+            return None;
         }
         if std::mem::take(&mut self.search_due) {
             self.run_search();
@@ -436,7 +392,41 @@ impl Session {
             }
         };
         self.selection_unseen = selected && !image.shows_selection;
+        self.drawn = true;
         Some(image)
+    }
+
+    fn read_apps(&mut self) {
+        let snapshot = self
+            .controller
+            .snapshot(self.locale, self.capabilities.clone());
+        // PID 1 already enforced apps.discover when it returned this list.
+        // Add the local filter that lets Home search what it was allowed
+        // to show. PID 1 remains responsible for accepting an open.
+        if snapshot.is_ok() && self.owner.is_some() {
+            self.capabilities.grant_visible(
+                CapabilityId::new("apps.discover").expect("static capability is valid"),
+            );
+        }
+        self.home.receive(snapshot);
+        self.draw_due = true;
+    }
+
+    /// Takes what the owner answered, or that it did not in time.
+    fn receive_answer(&mut self, answer: Answer) -> Option<SessionEnd> {
+        match self.owner.as_mut()?.receive(answer) {
+            owner::Event::AppsSettled => self.read_apps(),
+            owner::Event::Opened => return Some(SessionEnd::Opened),
+            owner::Event::NotOpened(app_id) => self.show_not_opened(app_id),
+        }
+        None
+    }
+
+    fn show_not_opened(&mut self, app_id: AppId) {
+        self.search = None;
+        self.search_due = false;
+        self.home.receive_open_refused(app_id);
+        self.draw_due = true;
     }
 
     fn run_search(&mut self) {
@@ -530,26 +520,13 @@ impl Session {
         let TypedAction::LaunchApp { app_id } = action else {
             return Some(SessionEnd::Action(action));
         };
-        let Some(opener) = self.opener.as_ref() else {
+        let Some(owner) = self.owner.as_mut() else {
             return Some(SessionEnd::Action(action));
         };
-        match opener.open(app_id) {
-            Ok(OpenOutcome::Accepted) => Some(SessionEnd::Opened),
-            Ok(OpenOutcome::Refused) => {
-                self.search = None;
-                self.search_due = false;
-                self.home.receive_open_refused(app_id);
-                self.draw_due = true;
-                None
-            }
-            Err(()) => {
-                self.search = None;
-                self.search_due = false;
-                self.home
-                    .receive(Err(HomeError::Registry(RegistryError::BackendUnavailable)));
-                self.draw_due = true;
-                None
-            }
+        // Until the owner answers, Home stays usable and asks nothing else.
+        if !owner.is_waiting() && !owner.ask_to_open(app_id) {
+            self.show_not_opened(app_id);
         }
+        None
     }
 }
