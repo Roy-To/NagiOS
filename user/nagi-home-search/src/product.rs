@@ -415,7 +415,11 @@ impl Session {
     /// Takes what the owner answered, or that it did not in time.
     fn receive_answer(&mut self, answer: Answer) -> Option<SessionEnd> {
         match self.owner.as_mut()?.receive(answer) {
-            owner::Event::AppsSettled => self.read_apps(),
+            owner::Event::AppsSettled => {
+                self.read_apps();
+                // Search may have been opened during the wait, without apps.
+                self.search_due = self.search.is_some();
+            }
             owner::Event::Opened => return Some(SessionEnd::Opened),
             owner::Event::NotOpened(app_id) => self.show_not_opened(app_id),
         }
