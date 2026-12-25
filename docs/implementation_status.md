@@ -1,3 +1,21 @@
+# PID 1's side of the Home channel — 2026-12-25
+
+Status: **PARTIAL for 0.2-M26; nothing starts it yet.** A worker in PID 1 can
+answer Home's requests for the app list and for opening an app. It is behind the
+new `linux-home-app` feature, which no product build enables, and the launch
+code does not use it.
+
+- Home may use `apps.discover` and `apps.launch` without a decision by the user
+  (ADR 0076 in Draft #1172). The signed declaration and a fixed table are both
+  required, and a recorded refusal stands. No other app and no other capability
+  is exempt.
+- The launch thread holds the chosen app before Home is told. The app is given
+  out once, and only if Home was told and then exited with code 0 in time.
+- Searches answer that files and notes are unavailable.
+
+The tests ran on an x86-64 macOS host in a private copy without the C1 Session
+type. The Linux builds were type-checked. Product Linux and QEMU were not run.
+
 ## Home owner channel contract, version 1 — 2026-12-25
 
 Status: **PARTIAL for 0.2-M26; a contract crate that nothing uses yet.**

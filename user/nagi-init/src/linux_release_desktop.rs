@@ -49,6 +49,10 @@ mod notes_owner;
 #[path = "linux_release_calendar_owner.rs"]
 mod calendar_owner;
 
+#[cfg(feature = "linux-home-app")]
+#[path = "linux_release_home_owner.rs"]
+mod home_owner;
+
 #[path = "linux_release_desktop_worker.rs"]
 mod worker;
 

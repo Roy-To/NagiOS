@@ -1,0 +1,550 @@
+use super::choice::HomeExit;
+use super::*;
+use libnagi::launch::{AppManifest, LaunchPlacement, LaunchRegistry};
+use nagi_home_owner_channel::{HomeEnd, SearchTarget};
+use nagi_model::{AppSessionId, NodeId};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::thread;
+
+const HOME: &str = "org.nagi.home";
+const MARGIN: Duration = Duration::from_millis(500);
+const SECOND: Duration = Duration::from_secs(1);
+
+/// The launch thread's name for an app.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Shell {
+    Notes,
+    Files,
+}
+
+struct FakeSession(Arc<AtomicBool>);
+
+impl LiveSession for FakeSession {
+    fn with_live<R>(&self, effect: impl FnOnce() -> R) -> io::Result<R> {
+        if !self.0.load(Ordering::SeqCst) {
+            return Err(unavailable());
+        }
+        Ok(effect())
+    }
+}
+
+/// One answered Home. The threads stand for the child and for PID 1's worker.
+struct Fixture {
+    home: UnixStream,
+    end: HomeEnd,
+    choice: Arc<Choice<Shell>>,
+    session: Arc<AtomicBool>,
+    answering: Receiver<io::Result<()>>,
+    /// Closing it is the exit of the child.
+    child: Option<UnixStream>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::with(Some(apps()), |_| GrantCheck::ConsentRequired, |_| {})
+    }
+
+    fn with(
+        apps: Option<Vec<HomeApp>>,
+        grant: impl Fn(&[u8]) -> GrantCheck + Send + Sync + 'static,
+        prepare: impl FnOnce(&UnixStream),
+    ) -> Self {
+        let (home, socket) = UnixStream::pair().unwrap();
+        home.set_read_timeout(Some(5 * SECOND)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        prepare(&socket);
+        // A socket that turns readable when its peer closes, like a pidfd.
+        let (quiet, child) = UnixStream::pair().unwrap();
+        let choice = Arc::new(Choice::new());
+        let session = Arc::new(AtomicBool::new(true));
+        let owner = HomeOwner {
+            apps,
+            app_id: AppId::from_identifier(HOME.as_bytes()),
+            grant: Box::new(grant),
+            choice: Arc::clone(&choice),
+            session: FakeSession(Arc::clone(&session)),
+        };
+        let (ended, answering): (Sender<io::Result<()>>, _) = channel();
+        thread::spawn(move || {
+            let result = serve(&owner, &socket, quiet.as_raw_fd(), &AtomicBool::new(false));
+            owner.choice.answering_ended();
+            let _ = ended.send(result);
+        });
+        Self {
+            home,
+            end: HomeEnd::new(),
+            choice,
+            session,
+            answering,
+            child: Some(child),
+        }
+    }
+
+    fn send(&mut self, operation: HomeOperation) {
+        self.end.send(&mut self.home, &operation).unwrap();
+    }
+
+    fn receive(&mut self) -> io::Result<Option<HomeResult>> {
+        self.end.receive(&mut self.home)
+    }
+
+    fn call(&mut self, operation: HomeOperation) -> HomeResult {
+        self.end.call(&mut self.home, &operation).unwrap()
+    }
+
+    /// The launch thread's look at the next question.
+    fn question(&self) -> (u64, String) {
+        let started = Instant::now();
+        loop {
+            if let Some(question) = self.choice.question() {
+                return question;
+            }
+            assert!(started.elapsed() < 5 * SECOND, "nothing was asked");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn answering_result(&self) -> io::Result<()> {
+        self.answering.recv_timeout(5 * SECOND).unwrap()
+    }
+
+    /// Nothing is left to open, and Home was not told otherwise.
+    fn assert_dropped(&mut self) {
+        assert!(self.answering_result().is_err());
+        assert_eq!(self.choice.take(exit_now(Some(0))), None);
+    }
+}
+
+fn apps() -> Vec<HomeApp> {
+    listed_apps(
+        [
+            (&b"org.nagi.notes"[..], &b"Notes"[..]),
+            (b"org.nagi.files", b"Files"),
+        ],
+        |_| true,
+    )
+}
+
+fn open(id: &str) -> HomeOperation {
+    HomeOperation::OpenApp { id: id.into() }
+}
+
+fn exit_now(exit_code: Option<i32>) -> HomeExit {
+    HomeExit {
+        at: Instant::now(),
+        exit_code,
+    }
+}
+
+// Permission (ADR 0076).
+
+/// U-10 and U-11, against the Supervisor's own registry.
+#[test]
+fn only_home_may_list_and_open_without_a_decision() {
+    let app = |id: &str| AppId::from_identifier(id.as_bytes());
+    let placement = LaunchPlacement {
+        app_session_id: AppSessionId(7),
+        node_id: NodeId(1),
+        workspace_id: None,
+    };
+    // A live launch of `id` whose signed manifest declares `declared`.
+    let live = |id: &str, declared: &[&[u8]]| {
+        let mut registry = LaunchRegistry::new();
+        let manifest =
+            AppManifest::from_declaration(id.as_bytes(), declared.iter().copied()).unwrap();
+        registry.register_manifest(manifest).unwrap();
+        registry.record_launch(40, app(id), placement).unwrap();
+        registry
+    };
+    let may = |registry: &LaunchRegistry, id: &str, capability: &[u8]| {
+        let check = registry.check_grant(app(id), placement.app_session_id, capability);
+        grants::permitted(app(id), capability, check)
+    };
+    let both = [grants::DISCOVER, grants::LAUNCH];
+
+    let home = live(HOME, &both);
+    let undeclared = live(HOME, &[]);
+    for capability in both {
+        assert!(may(&home, HOME, capability));
+        assert!(!may(&undeclared, HOME, capability));
+        // Each needs its own declaration.
+        let one = live(HOME, &[capability]);
+        for other in both {
+            assert_eq!(may(&one, HOME, other), other == capability);
+        }
+    }
+
+    // Another app gets neither, even if the user allowed it.
+    for id in ["org.nagi.notes", "org.nagi.home2", "org.nagi"] {
+        let registry = live(id, &both);
+        for capability in both {
+            assert!(!may(&registry, id, capability));
+            assert!(!grants::permitted(app(id), capability, GrantCheck::Granted));
+        }
+    }
+
+    // Nothing else that Home declares is exempt.
+    let others: [&[u8]; 4] = [
+        b"search.query",
+        b"files.search",
+        b"notes.search",
+        b"apps.remove",
+    ];
+    let declaring = live(HOME, &others);
+    for capability in others {
+        assert!(!may(&declaring, HOME, capability));
+        let check = declaring.check_grant(app(HOME), placement.app_session_id, capability);
+        assert_eq!(check, GrantCheck::ConsentRequired);
+    }
+
+    // The user's refusal stands, and an ended launch may nothing.
+    for capability in both {
+        assert!(grants::permitted(
+            app(HOME),
+            capability,
+            GrantCheck::Granted
+        ));
+        assert!(!grants::permitted(
+            app(HOME),
+            capability,
+            GrantCheck::Denied
+        ));
+    }
+    let mut ended = live(HOME, &both);
+    ended.record_exit(40);
+    assert!(both.iter().all(|capability| !may(&ended, HOME, capability)));
+}
+
+#[test]
+fn home_is_told_nothing_about_a_missing_permission() {
+    for check in [
+        GrantCheck::NotDeclared,
+        GrantCheck::Denied,
+        GrantCheck::NotLive,
+    ] {
+        let mut fixture = Fixture::with(Some(apps()), move |_| check, |_| {});
+        let listed = fixture.call(HomeOperation::ListApps);
+        assert_eq!(listed, HomeResult::AppsUnavailable);
+        let asked = Instant::now();
+        let opened = fixture.call(open("org.nagi.notes"));
+        assert_eq!(opened, HomeResult::OpenRefused);
+        // The launch thread was not asked, so nobody waited for it.
+        assert!(asked.elapsed() < MARGIN);
+    }
+}
+
+#[test]
+fn permission_is_checked_for_every_request() {
+    let allowed = Arc::new(AtomicBool::new(true));
+    let now = Arc::clone(&allowed);
+    let grant = move |_: &[u8]| {
+        if now.load(Ordering::SeqCst) {
+            GrantCheck::ConsentRequired
+        } else {
+            GrantCheck::Denied
+        }
+    };
+    let mut fixture = Fixture::with(Some(apps()), grant, |_| {});
+    let listed = fixture.call(HomeOperation::ListApps);
+    assert_eq!(listed, HomeResult::Apps { apps: apps() });
+    allowed.store(false, Ordering::SeqCst);
+    let listed = fixture.call(HomeOperation::ListApps);
+    assert_eq!(listed, HomeResult::AppsUnavailable);
+}
+
+// The list, and what is not answered.
+
+#[test]
+fn the_list_has_only_apps_that_home_can_open() {
+    let installed: [(&[u8], &[u8]); 6] = [
+        (b"org.nagi.login", b"Login"),
+        (b"org.nagi.home", b"Home"),
+        (b"org.nagi.notes", b"Notes"),
+        (b"org.nagi.unknown", b"Unknown"),
+        (b"org.nagi.files", b"\n"),
+        (b"\xff", b"Broken"),
+    ];
+    let listed = listed_apps(installed, |id| id != "org.nagi.unknown");
+    let listed: Vec<_> = listed
+        .iter()
+        .map(|app| (app.id.as_str(), app.name.as_str()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("org.nagi.notes", "Notes"),
+            ("org.nagi.files", "org.nagi.files")
+        ]
+    );
+}
+
+#[test]
+fn a_list_that_could_not_be_read_is_not_an_empty_list() {
+    let allowed = |_: &[u8]| GrantCheck::ConsentRequired;
+    let mut unread = Fixture::with(None, allowed, |_| {});
+    let listed = unread.call(HomeOperation::ListApps);
+    assert_eq!(listed, HomeResult::AppsUnavailable);
+    let mut empty = Fixture::with(Some(Vec::new()), allowed, |_| {});
+    let listed = empty.call(HomeOperation::ListApps);
+    assert_eq!(listed, HomeResult::Apps { apps: Vec::new() });
+}
+
+#[test]
+fn a_search_finds_nothing_yet_and_says_so() {
+    let mut fixture = Fixture::new();
+    let targets = vec![SearchTarget::Notes, SearchTarget::Files];
+    let found = fixture.call(HomeOperation::Search {
+        text: "a".into(),
+        targets: targets.clone(),
+    });
+    let nothing = HomeResult::Found {
+        items: Vec::new(),
+        unavailable: targets,
+    };
+    assert_eq!(found, nothing);
+}
+
+#[test]
+fn a_broken_request_ends_the_channel_without_an_answer() {
+    let mut fixture = Fixture::new();
+    fixture.home.write_all(&[0, 0, 0, 2, b'[', b']']).unwrap();
+    assert!(fixture.answering_result().is_err());
+    assert_eq!(fixture.home.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn a_lost_session_or_child_gets_no_answer() {
+    for session_lost in [true, false] {
+        let mut fixture = Fixture::new();
+        fixture.send(open("org.nagi.notes"));
+        let (number, _) = fixture.question();
+        if session_lost {
+            fixture.session.store(false, Ordering::SeqCst);
+        } else {
+            fixture.child = None;
+        }
+        let lost = Instant::now();
+        fixture.assert_dropped();
+        assert!(lost.elapsed() < MARGIN);
+        fixture.choice.answer(number, Some(Shell::Notes), lost);
+        assert!(!fixture.choice.is_held());
+        assert!(fixture.receive().is_err());
+    }
+}
+
+// Opening an app.
+
+/// U-1: Home may close its screen and exit as soon as it read the answer.
+#[test]
+fn an_accepted_app_is_opened_once_after_home_exits() {
+    let mut fixture = Fixture::new();
+    fixture.send(open("org.nagi.files"));
+    let (number, id) = fixture.question();
+    assert_eq!(id, "org.nagi.files");
+    assert!(!fixture.choice.is_held());
+    let now = Instant::now();
+    fixture.choice.answer(number, Some(Shell::Files), now);
+    assert_eq!(fixture.receive().unwrap(), Some(HomeResult::OpenAccepted));
+    assert!(fixture.answering_result().is_ok());
+    // The worker has ended, which does not take the choice back.
+    assert!(!fixture.choice.is_unsettled());
+    assert!(fixture.choice.lets_home_exit(Instant::now()));
+    assert_eq!(fixture.choice.take(exit_now(Some(0))), Some(Shell::Files));
+    assert_eq!(fixture.choice.take(exit_now(Some(0))), None);
+}
+
+/// U-1, with the worker stopped between writing the answer and noting it. The
+/// screen, and then the child, end in that gap.
+#[test]
+fn a_home_that_is_faster_than_the_worker_keeps_its_choice() {
+    for child_ends_too in [false, true] {
+        let choice = Choice::new();
+        let number = choice.ask("org.nagi.notes".into()).unwrap();
+        let start = Instant::now();
+        choice.answer(number, Some(Shell::Notes), start);
+        assert_eq!(choice.verdict(number, Duration::ZERO), Verdict::Approved);
+        // The answer is written here, and Home reads it.
+        assert!(choice.lets_home_exit(start + MARGIN));
+        let exit = HomeExit {
+            at: start + MARGIN,
+            exit_code: Some(0),
+        };
+        if child_ends_too {
+            assert!(choice.is_unsettled(), "the launch thread must still wait");
+            assert!(choice.lets_home_exit(start + MARGIN));
+        }
+        choice.answer_written(start + 2 * MARGIN);
+        choice.answering_ended();
+        assert!(!choice.is_unsettled());
+        assert_eq!(choice.take(exit), Some(Shell::Notes));
+    }
+}
+
+/// U-2, as far as the choice decides it.
+#[test]
+fn a_home_that_does_not_end_well_opens_nothing() {
+    let start = Instant::now();
+    let limit = 2 * SECOND;
+    let accepted = || {
+        let choice = Choice::new();
+        let number = choice.ask("org.nagi.notes".into()).unwrap();
+        choice.answer(number, Some(Shell::Notes), start);
+        choice.answer_written(start);
+        choice
+    };
+    for (after, exit_code, opens) in [
+        (Duration::ZERO, Some(0), true),
+        (limit, Some(0), true),
+        (limit + Duration::from_millis(1), Some(0), false),
+        (Duration::ZERO, Some(1), false),
+        (Duration::ZERO, None, false),
+    ] {
+        let exit = HomeExit {
+            at: start + after,
+            exit_code,
+        };
+        let opened = accepted().take(exit);
+        assert_eq!(opened.is_some(), opens, "{after:?} {exit_code:?}");
+    }
+
+    let slow = accepted();
+    assert!(slow.lets_home_exit(start + limit - Duration::from_millis(1)));
+    assert!(!slow.lets_home_exit(start + limit));
+    assert_eq!(slow.take(exit_now(Some(0))), None);
+}
+
+/// U-3: the answer cannot be written, because Home does not read or is gone.
+#[test]
+fn an_answer_that_was_not_written_opens_nothing() {
+    let fill = |mut socket: &UnixStream| while socket.write(&[0; 4096]).is_ok() {};
+    let grant = |_: &[u8]| GrantCheck::ConsentRequired;
+    let mut stuck = Fixture::with(Some(apps()), grant, fill);
+    stuck.send(open("org.nagi.notes"));
+    let (number, _) = stuck.question();
+    let approved = Instant::now();
+    stuck.choice.answer(number, Some(Shell::Notes), approved);
+    assert!(stuck.choice.is_unsettled());
+    stuck.assert_dropped();
+    let took = approved.elapsed();
+    assert!(
+        took >= SECOND - MARGIN && took < SECOND + MARGIN,
+        "{took:?}"
+    );
+
+    let mut gone = Fixture::with(Some(apps()), grant, fill);
+    gone.send(open("org.nagi.notes"));
+    let (number, _) = gone.question();
+    let now = Instant::now();
+    gone.choice.answer(number, Some(Shell::Notes), now);
+    gone.home = UnixStream::pair().unwrap().0;
+    gone.assert_dropped();
+    assert!(now.elapsed() < MARGIN);
+}
+
+/// The launch thread does not wait for the worker without a limit.
+#[test]
+fn a_choice_that_is_never_settled_is_dropped() {
+    let choice = Choice::new();
+    let number = choice.ask("org.nagi.notes".into()).unwrap();
+    let start = Instant::now();
+    choice.answer(number, Some(Shell::Notes), start);
+    assert!(choice.lets_home_exit(start + 2 * SECOND - Duration::from_millis(1)));
+    assert!(!choice.lets_home_exit(start + 2 * SECOND));
+    // The worker comes back too late.
+    choice.answer_written(start + 2 * SECOND);
+    assert_eq!(choice.verdict(number, Duration::ZERO), Verdict::Dropped);
+    assert_eq!(choice.take(exit_now(Some(0))), None);
+}
+
+/// U-4, as far as the choice decides it, and a screen that ends early.
+#[test]
+fn a_cancelled_choice_opens_nothing() {
+    type Step = fn(&Choice<Shell>, u64);
+    let steps: [Step; 4] = [
+        |_, _| {},
+        |choice, number| choice.answer(number, None, Instant::now()),
+        |choice, number| choice.answer(number, Some(Shell::Notes), Instant::now()),
+        |choice, number| {
+            choice.answer(number, Some(Shell::Notes), Instant::now());
+            choice.answer_written(Instant::now());
+        },
+    ];
+    for (index, step) in steps.into_iter().enumerate() {
+        let choice = Choice::new();
+        let number = choice.ask("org.nagi.notes".into()).unwrap();
+        step(&choice, number);
+        choice.cancel();
+        assert_eq!(choice.verdict(number, SECOND), Verdict::Dropped);
+        choice.answer(number, Some(Shell::Notes), Instant::now());
+        choice.answer_written(Instant::now());
+        assert!(!choice.is_held());
+        assert_eq!(choice.ask("org.nagi.files".into()), None);
+        assert_eq!(choice.take(exit_now(Some(0))), None);
+
+        // When the screen ends, only a held choice survives.
+        let choice = Choice::new();
+        let number = choice.ask("org.nagi.notes".into()).unwrap();
+        step(&choice, number);
+        assert_eq!(choice.lets_home_exit(Instant::now()), index >= 2);
+        // When the worker ends, only one that Home was told about does.
+        choice.answering_ended();
+        assert_eq!(choice.is_held(), index == 3);
+    }
+}
+
+/// U-6: a check that takes too long is a refusal, and the next one works.
+#[test]
+fn a_late_check_is_a_refusal_and_changes_nothing_later() {
+    let mut fixture = Fixture::new();
+    let asked = Instant::now();
+    let refused = fixture.call(open("org.nagi.notes"));
+    let took = asked.elapsed();
+    assert_eq!(refused, HomeResult::OpenRefused);
+    assert!(took >= SECOND && took < SECOND + MARGIN, "{took:?}");
+    assert_eq!(fixture.choice.question(), None);
+
+    // The late approval of Notes must not become an approval of Files.
+    fixture.send(open("org.nagi.files"));
+    let (number, id) = fixture.question();
+    let now = Instant::now();
+    fixture.choice.answer(number - 1, Some(Shell::Notes), now);
+    assert_eq!(fixture.choice.question(), Some((number, id)));
+    fixture.choice.answer(number, None, now);
+    assert_eq!(fixture.receive().unwrap(), Some(HomeResult::OpenRefused));
+
+    fixture.send(open("org.nagi.files"));
+    let (number, _) = fixture.question();
+    fixture.choice.answer(number, Some(Shell::Files), now);
+    assert_eq!(fixture.receive().unwrap(), Some(HomeResult::OpenAccepted));
+    assert!(fixture.answering_result().is_ok());
+    assert_eq!(fixture.choice.take(exit_now(Some(0))), Some(Shell::Files));
+}
+
+/// U-6: whichever takes the lock first decides, for both sides.
+#[test]
+fn the_deadline_and_an_approval_never_disagree() {
+    let choice = Choice::new();
+    let number = choice.ask("org.nagi.notes".into()).unwrap();
+    choice.answer(number, Some(Shell::Notes), Instant::now());
+    assert_eq!(choice.give_up(number), Verdict::Approved);
+    assert!(choice.is_held());
+
+    let choice = Choice::new();
+    let number = choice.ask("org.nagi.notes".into()).unwrap();
+    assert_eq!(choice.give_up(number), Verdict::Refused);
+    choice.answer(number, Some(Shell::Notes), Instant::now());
+    assert!(!choice.is_held());
+
+    for _ in 0..200 {
+        let choice = Arc::new(Choice::new());
+        let number = choice.ask("org.nagi.notes".into()).unwrap();
+        let launch = Arc::clone(&choice);
+        let answered = thread::spawn(move || {
+            launch.answer(number, Some(Shell::Notes), Instant::now());
+        });
+        let told = choice.give_up(number);
+        answered.join().unwrap();
+        assert_eq!(told == Verdict::Approved, choice.is_held());
+        assert_ne!(told, Verdict::Waiting);
+    }
+}
