@@ -2094,7 +2094,6 @@ mod c3_application_owner_channel_tests {
     fn typed_surface_handoff_keeps_owner_channel_with_exact_child_identity() {
         use std::io::{Read, Write};
         use std::num::NonZeroU64;
-        use std::sync::{atomic::AtomicBool, Arc};
 
         let process_id = std::process::id();
         let pidfd = nagi_init_spawn_contract::test_pidfd_for_existing_process(process_id)
@@ -2106,7 +2105,7 @@ mod c3_application_owner_channel_tests {
             process_id,
             NonZeroU64::new(7).unwrap(),
             41u64,
-            Arc::new(AtomicBool::new(false)),
+            super::C3ApplicationSurfaceReapSignal::default(),
             pidfd,
             surface_stream,
             true,
@@ -2147,7 +2146,6 @@ mod c3_application_owner_channel_tests {
     fn surface_only_parts_returns_typed_error_and_retains_fd4_and_exact_owner() {
         use std::io::{Read, Write};
         use std::num::NonZeroU64;
-        use std::sync::{atomic::AtomicBool, Arc};
 
         let process_id = std::process::id();
         let pidfd = nagi_init_spawn_contract::test_pidfd_for_existing_process(process_id)
@@ -2158,7 +2156,7 @@ mod c3_application_owner_channel_tests {
             process_id,
             NonZeroU64::new(19).unwrap(),
             73u64,
-            Arc::new(AtomicBool::new(false)),
+            super::C3ApplicationSurfaceReapSignal::default(),
             pidfd,
             surface_stream,
             true,
@@ -2252,8 +2250,10 @@ mod c3_application_owner_channel_tests {
     }
 }
 
+/// Unset until the exact child was reaped, its record revoked and its lease
+/// retired. It is then set once, to how the child ended.
 #[cfg(target_os = "linux")]
-type C3ApplicationSurfaceReapSignal = std::sync::Arc<std::sync::atomic::AtomicBool>;
+type C3ApplicationSurfaceReapSignal = std::sync::Arc<std::sync::OnceLock<ServiceExitStatus>>;
 
 #[cfg(all(
     target_os = "linux",
@@ -2878,9 +2878,7 @@ where
                 false
             };
             if child_clean && record_clean && lease_clean {
-                if let Some(signal) = &entry.application_surface_reap_signal {
-                    signal.store(true, std::sync::atomic::Ordering::Release);
-                }
+                Self::publish_exact_reap(&entry.application_surface_reap_signal, entry.reaped);
                 self.quarantine.remove(index);
             } else {
                 cleanup_failed = true;
@@ -2945,9 +2943,7 @@ where
                 });
                 return Err(BackendError::TransportFailure);
             }
-            if let Some(signal) = &application_surface_reap_signal {
-                signal.store(true, std::sync::atomic::Ordering::Release);
-            }
+            Self::publish_exact_reap(&application_surface_reap_signal, Some(status));
             return Ok(Some(LifecycleEvent::ServiceExited {
                 service,
                 status,
@@ -3045,7 +3041,7 @@ where
         let resources = self
             .os
             .take_application_surface_resources(&mut entry.child, process_id)?;
-        let exact_reap_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let exact_reap_signal = C3ApplicationSurfaceReapSignal::default();
         let handoff = resources.into_handoff(
             process_id,
             expected_generation,
@@ -3227,9 +3223,7 @@ where
             false
         };
         if child_clean && record_clean && lease_clean {
-            if let Some(signal) = &application_surface_reap_signal {
-                signal.store(true, std::sync::atomic::Ordering::Release);
-            }
+            Self::publish_exact_reap(&application_surface_reap_signal, reaped);
             return Ok(());
         }
         self.quarantine.push(QuarantinedProcess {
@@ -3245,6 +3239,19 @@ where
             fd_delegation_attestation,
         });
         Err(BackendError::TransportFailure)
+    }
+
+    /// Call only after the exact child was reaped, its record revoked and its
+    /// lease retired. Without a wait status there is nothing to publish, so the
+    /// receipt stays absent.
+    fn publish_exact_reap(
+        signal: &Option<C3ApplicationSurfaceReapSignal>,
+        reaped: Option<ServiceExitStatus>,
+    ) {
+        if let (Some(signal), Some(status)) = (signal, reaped) {
+            let published = signal.set(status);
+            debug_assert!(published.is_ok(), "one child is reaped once");
+        }
     }
 
     fn active_len(&self) -> usize {
@@ -3320,9 +3327,7 @@ where
                 false
             };
             if child_clean && record_clean && lease_clean {
-                if let Some(signal) = &entry.application_surface_reap_signal {
-                    signal.store(true, std::sync::atomic::Ordering::Release);
-                }
+                Self::publish_exact_reap(&entry.application_surface_reap_signal, entry.reaped);
                 self.quarantine.remove(index);
             } else {
                 failed = true;
@@ -3380,8 +3385,8 @@ where
                         fd_delegation_attestation: entry.fd_delegation_attestation,
                     });
                     failed = true;
-                } else if let Some(signal) = &entry.application_surface_reap_signal {
-                    signal.store(true, std::sync::atomic::Ordering::Release);
+                } else {
+                    Self::publish_exact_reap(&entry.application_surface_reap_signal, entry.reaped);
                 }
             }
         }
@@ -4096,14 +4101,14 @@ mod linux_x86_64_process {
         }
     }
 
-    pub(super) type SealedC3ApplicationSurfaceReapSignal =
-        std::sync::Arc<std::sync::atomic::AtomicBool>;
+    pub(super) type SealedC3ApplicationSurfaceReapSignal = super::C3ApplicationSurfaceReapSignal;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(super) struct SealedC3ApplicationExactReapReceipt<LaunchRecord> {
         process_id: u32,
         process_generation: NonZeroU64,
         launch_record: LaunchRecord,
+        exit_status: ServiceExitStatus,
     }
 
     impl<LaunchRecord> SealedC3ApplicationExactReapReceipt<LaunchRecord> {
@@ -4117,6 +4122,13 @@ mod linux_x86_64_process {
 
         pub(super) fn launch_record(&self) -> &LaunchRecord {
             &self.launch_record
+        }
+
+        /// The exit code, or the signal that ended the child. A child that
+        /// PID 1 had to kill reports the signal.
+        #[cfg_attr(not(test), expect(dead_code, reason = "Home's launch reads it next"))]
+        pub(super) fn exit_status(&self) -> ServiceExitStatus {
+            self.exit_status
         }
     }
 
@@ -4154,11 +4166,12 @@ mod linux_x86_64_process {
             LaunchRecord: Copy,
         {
             self.exact_reap_signal
-                .load(std::sync::atomic::Ordering::Acquire)
-                .then_some(SealedC3ApplicationExactReapReceipt {
+                .get()
+                .map(|exit_status| SealedC3ApplicationExactReapReceipt {
                     process_id: self.process_id,
                     process_generation: self.process_generation,
                     launch_record: self.launch_record,
+                    exit_status: *exit_status,
                 })
         }
 
@@ -13013,7 +13026,7 @@ mod process_lifecycle_tests {
         );
         let entry = &mut table.children[0];
         entry.endpoint_policy = ProcessEndpointPolicy::ApplicationSurfaceChannel;
-        let exact_reap_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let exact_reap_signal = C3ApplicationSurfaceReapSignal::default();
         entry.application_surface_reap_signal = Some(exact_reap_signal.clone());
         let owner = linux_x86_64_process::SealedC3ApplicationProcessIdentity::for_test(
             42,
@@ -13069,7 +13082,73 @@ mod process_lifecycle_tests {
             .unwrap();
         assert_eq!(revocations, 2);
         assert_eq!(Some(receipt), owner.exact_reap_receipt());
+        assert_eq!(
+            receipt.exit_status(),
+            ServiceExitStatus {
+                exit_code: None,
+                signal: Some(9),
+            }
+        );
         assert_eq!(table.active_len(), 0);
+    }
+
+    /// The receipt says how the child ended, whichever path reaped it, and only
+    /// after its record was revoked.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn exact_reap_receipt_reports_how_the_child_ended() {
+        let exited = |exit_code| ServiceExitStatus {
+            exit_code: Some(exit_code),
+            signal: None,
+        };
+        let killed = ServiceExitStatus {
+            exit_code: None,
+            signal: Some(9),
+        };
+        for status in [exited(0), exited(1), killed] {
+            for by_poll in [true, false] {
+                let mut table = Table::new(FakeOs {
+                    children: [child(42, Some(status))].into(),
+                    ..FakeOs::default()
+                });
+                assert_eq!(
+                    table.spawn(launch("home", false), || false, Ok, no_revoke),
+                    Ok(42)
+                );
+                let signal = C3ApplicationSurfaceReapSignal::default();
+                table.children[0].application_surface_reap_signal = Some(signal.clone());
+                let owner = linux_x86_64_process::SealedC3ApplicationProcessIdentity::for_test(
+                    42,
+                    table.children[0].process_generation,
+                    42,
+                    signal,
+                );
+                assert!(owner.exact_reap_receipt().is_none());
+
+                let revoke = |_: u32, _: &u32| {
+                    assert!(owner.exact_reap_receipt().is_none());
+                    Ok(())
+                };
+                if by_poll {
+                    assert!(matches!(
+                        table.poll(revoke),
+                        Ok(Some(LifecycleEvent::ServiceExited { status: polled, .. }))
+                            if polled == status
+                    ));
+                } else {
+                    table.terminate_exact(42, 42, revoke).unwrap();
+                    assert!(
+                        table.os.terminated.is_empty(),
+                        "a child that ended by itself is not killed"
+                    );
+                }
+                let receipt = owner.exact_reap_receipt().unwrap();
+                assert_eq!(receipt.exit_status(), status);
+                assert_eq!(receipt.process_id(), 42);
+                assert_eq!(receipt.process_generation(), owner.process_generation());
+                assert_eq!(receipt.launch_record(), &42);
+            }
+        }
     }
 
     #[cfg(all(
@@ -13101,7 +13180,7 @@ mod process_lifecycle_tests {
         );
         let entry = &mut table.children[0];
         entry.endpoint_policy = ProcessEndpointPolicy::ApplicationSurfaceChannel;
-        let exact_reap_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let exact_reap_signal = C3ApplicationSurfaceReapSignal::default();
         entry.application_surface_reap_signal = Some(exact_reap_signal.clone());
         let owner = linux_x86_64_process::SealedC3ApplicationProcessIdentity::for_test(
             43,
@@ -13150,7 +13229,7 @@ mod process_lifecycle_tests {
             table.spawn(launch("files", true), || false, Ok, no_revoke),
             Ok(42)
         );
-        let exact_reap_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let exact_reap_signal = C3ApplicationSurfaceReapSignal::default();
         table.children[0].application_surface_reap_signal =
             Some(std::sync::Arc::clone(&exact_reap_signal));
         assert!(table.live_record(42).is_some());
@@ -13170,7 +13249,7 @@ mod process_lifecycle_tests {
         assert_eq!(table.quarantine.len(), 1);
         assert_eq!(table.quarantine[0].process_id, 42);
         assert_eq!(table.quarantine[0].record, Some(42));
-        assert!(!exact_reap_signal.load(std::sync::atomic::Ordering::Acquire));
+        assert!(exact_reap_signal.get().is_none());
         assert!(table.live_record(42).is_none());
         assert!(revoked.borrow().is_empty());
         assert!(!lifetime.borrow().dropped);
@@ -13183,7 +13262,7 @@ mod process_lifecycle_tests {
         ));
         assert_eq!(table.quarantine.len(), 1);
         assert_eq!(table.quarantine[0].record, Some(42));
-        assert!(!exact_reap_signal.load(std::sync::atomic::Ordering::Acquire));
+        assert!(exact_reap_signal.get().is_none());
         assert!(revoked.borrow().is_empty());
         assert!(!lifetime.borrow().dropped);
         assert_eq!(table.os.try_wait_calls, [42, 42, 42, 42]);
@@ -13209,14 +13288,20 @@ mod process_lifecycle_tests {
         ));
         assert_eq!(table.quarantine.len(), 1);
         assert_eq!(table.quarantine[0].record, Some(42));
-        assert!(!exact_reap_signal.load(std::sync::atomic::Ordering::Acquire));
+        assert!(exact_reap_signal.get().is_none());
         assert!(!revoked.borrow().contains(&42));
         assert!(!lifetime.borrow().dropped);
 
         assert!(matches!(table.poll(&mut revoke), Ok(None)));
         assert_eq!(*revoked.borrow(), [42]);
         assert_eq!(table.active_len(), 0);
-        assert!(exact_reap_signal.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            exact_reap_signal.get(),
+            Some(&ServiceExitStatus {
+                exit_code: None,
+                signal: Some(9),
+            })
+        );
         assert!(table.live_record(42).is_none());
         assert!(lifetime.borrow().dropped);
         assert_eq!(table.os.try_wait_calls, [42, 42, 42, 42, 42]);
@@ -13245,7 +13330,7 @@ mod process_lifecycle_tests {
                 record: 43,
             },
         });
-        let exact_reap_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let exact_reap_signal = C3ApplicationSurfaceReapSignal::default();
         table.children[0].application_surface_reap_signal =
             Some(std::sync::Arc::clone(&exact_reap_signal));
 
@@ -13273,7 +13358,7 @@ mod process_lifecycle_tests {
             pid1_owned_launch_lease::LeaseRetirementState::Unknown
         );
         assert!(table.quarantine[0].launch_lease.is_some());
-        assert!(!exact_reap_signal.load(std::sync::atomic::Ordering::Acquire));
+        assert!(exact_reap_signal.get().is_none());
     }
 
     #[test]
