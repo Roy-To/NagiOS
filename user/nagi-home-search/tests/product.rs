@@ -27,6 +27,8 @@ const ENTER: u16 = 28;
 const LEFT_SHIFT: u16 = 42;
 const UP: u16 = 103;
 const DOWN: u16 = 108;
+/// f
+const FILES_INITIAL: u16 = 33;
 /// n, o, t, e, s
 const NOTES: [u16; 5] = [49, 24, 20, 18, 31];
 
@@ -557,6 +559,35 @@ fn a_list_that_was_unavailable_can_be_asked_for_again() {
         .unwrap();
     let listed = desktop.frame();
     assert!(listed == picture_from_owner_listing(Locale::EnUs, HomeResult::Apps { apps }));
+}
+
+/// The text typed while the list was on its way is searched again in it.
+#[test]
+fn a_search_opened_before_the_list_comes_finds_its_apps() {
+    let apps = vec![owner_app("org.nagi.files", "Files")];
+    let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+    let mut desktop = start_owner(home_owner);
+    let mut end = OwnerEnd::new();
+    end.receive(&mut pid_one).unwrap();
+    end.reply(&mut pid_one, &HomeResult::AppsUnavailable)
+        .unwrap();
+    desktop.frame();
+    desktop.press(ENTER);
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+    desktop.press(TAB);
+    let nothing_found = desktop.press(FILES_INITIAL);
+    end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
+    assert!(desktop.frame() != nothing_found);
+
+    desktop.press(DOWN);
+    desktop.send(ENTER, true);
+    let id = "org.nagi.files".to_owned();
+    assert_eq!(
+        end.receive(&mut pid_one).unwrap(),
+        HomeOperation::OpenApp { id }
+    );
+    end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
+    assert_eq!(desktop.end(), SessionEnd::Opened);
 }
 
 /// U-9: the user closed Home, so PID 1 must not start the app even if it
