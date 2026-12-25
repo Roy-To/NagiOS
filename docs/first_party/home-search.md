@@ -77,7 +77,7 @@ again.
 When a provider timed out, failed or could read only a part, the status calls
 the answer incomplete, also where the problem itself has no room, and Enter
 searches again while no row is selected. A missing permission does neither, as
-another search would not change it. No product process does this yet.
+another search would not change it.
 
 ## Home app list surface
 
@@ -98,7 +98,21 @@ failed load, or while apps are missing and no row is selected, the rule does not
 apply: the host passes Enter, which asks for the list again and starts nothing.
 App descriptions are written for the browser preview and are not drawn. The
 shared font has no U+30CA yet, so the Japanese name of Terminal shows one box.
-No product process does this yet.
+
+## Product session
+
+`product.rs` (Unix, feature `linux-product-entry`) runs both screens on the
+Desktop surface contract. It maps the keys of the US layout, puts typed text
+that already waits into one picture, and draws before any other key acts. Enter
+does nothing while the selected row is not on the picture. Search covers the app
+list only and takes up to 256 bytes of text. The session starts nothing: it ends
+with the typed action the user chose, and its caller decides what to do.
+
+`nagi-home-product` is the executable. It takes `--locale en-US` or `ja-JP` and
+the surface on descriptor 3. **Nothing gives it the installed apps or carries out
+an action yet**, so it uses `NoAppList`, claims no permission and says that the
+app list could not be loaded. It never shows fixture apps. No package or image
+contains it. The way to hand over the list and the chosen app is not decided.
 
 ## Verification and remaining runtime integration
 
