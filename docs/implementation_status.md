@@ -8,8 +8,9 @@ in the Tab order.
 - Home runs as UID and GID 65527 with an empty private root and no storage. PID 1
   stops it when the C1 Session ends. Escape goes to Home.
 - PID 1 checks an app again when Home asks to open it, before it draws a frame
-  and again before it handles keys. Once the app is held, Home gets no more keys
-  and shows no new frame.
+  and again after it, even if drawing failed. Once the app is held, Home gets no
+  more keys and shows no new frame. If Home asks while a frame is drawn and that
+  takes more than a second, the answer is "refused" and Home can ask again.
 - PID 1 then leaves Home alone for up to two seconds. It cannot see when Home
   exited, only that it has, so Home is in time if it has exited when PID 1 first
   looks after the limit. A lost Session or login ends the wait at once.

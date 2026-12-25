@@ -700,11 +700,17 @@ fn a_question_is_answered_before_a_frame_is_drawn() {
         assert_eq!(sent, drawn.then_some("keys"));
     }
 
-    // Asked while a frame is drawn: answered before the keys are sent.
-    let choice = Choice::new();
-    let draw = || choice.ask("org.nagi.notes".into()).is_some();
-    assert_eq!(take_turn(&choice, notes, draw, keys), None::<()>);
-    assert!(choice.is_held());
+    // Asked while a frame is drawn: answered before the keys are sent, and also
+    // if drawing fails. The choice then survives the wait for Home.
+    for drawn in [true, false] {
+        let choice = Choice::new();
+        let draw = || choice.ask("org.nagi.notes".into()).is_some() && drawn;
+        assert_eq!(take_turn(&choice, notes, draw, keys), None::<()>);
+        assert!(choice.is_held());
+        choice.answer_written(Instant::now());
+        assert!(wait_for_exit(&choice, || true, || EXITED, idle));
+        assert_eq!(choice.take(Some(0)), Some(Shell::Notes));
+    }
 }
 
 /// U-5, with the worker: a frame that takes longer than the check may take does
@@ -722,6 +728,28 @@ fn a_slow_frame_does_not_refuse_the_app() {
     };
     let sent = take_turn(&home.choice, |_| Some(Shell::Notes), slow, || ());
     assert_eq!(sent, None);
+    assert_eq!(home.receive().unwrap(), Some(HomeResult::OpenAccepted));
+}
+
+/// U-6: an app asked for while a frame is drawn for too long is refused, and
+/// nothing is held. The channel goes on, and the next try opens the app.
+#[test]
+fn an_app_asked_for_during_a_slow_frame_can_be_asked_for_again() {
+    let mut home = Fixture::new();
+    let choice = Arc::clone(&home.choice);
+    let notes = |_: &str| Some(Shell::Notes);
+    let slow = || {
+        home.send(open("org.nagi.notes"));
+        thread::sleep(SECOND + MARGIN);
+        true
+    };
+    assert_eq!(take_turn(&choice, notes, slow, || "keys"), Some("keys"));
+    assert!(!choice.is_held());
+    assert_eq!(home.receive().unwrap(), Some(HomeResult::OpenRefused));
+
+    home.send(open("org.nagi.notes"));
+    home.question();
+    assert_eq!(take_turn(&choice, notes, || true, || "keys"), None);
     assert_eq!(home.receive().unwrap(), Some(HomeResult::OpenAccepted));
 }
 

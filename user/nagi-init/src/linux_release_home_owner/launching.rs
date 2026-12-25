@@ -18,20 +18,23 @@ pub(crate) fn answer_question<App: Copy>(
 }
 
 /// One turn of the launch thread. Home's question is answered before a frame is
-/// drawn, which has no time limit, and again before the keys are sent, so that
-/// neither a slow frame nor a full key queue adds to the wait for an answer.
-/// `None` ends the turns: a choice is held, so Home gets no new frame and no
-/// more keys, or `show_frame` returned `false`.
+/// drawn, and again after it, even if drawing failed, and before the keys are
+/// sent. A question that arrives while a frame is drawn waits for that frame;
+/// if this takes longer than the check may take, Home is told "refused" and can
+/// ask again. `None` ends the turns: a choice is held, so Home gets no new frame
+/// and no more keys, or `show_frame` returned `false`.
 pub(crate) fn take_turn<App: Copy, Sent>(
     choice: &Choice<App>,
     mut check: impl FnMut(&str) -> Option<App>,
     show_frame: impl FnOnce() -> bool,
     send_keys: impl FnOnce() -> Sent,
 ) -> Option<Sent> {
-    if answer_question(choice, &mut check) || !show_frame() {
+    if answer_question(choice, &mut check) {
         return None;
     }
-    (!answer_question(choice, check)).then(send_keys)
+    let shown = show_frame();
+    let held = answer_question(choice, check);
+    (shown && !held).then(send_keys)
 }
 
 /// Leaves Home alone after a choice was held, and says whether it exited by
