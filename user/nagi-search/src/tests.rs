@@ -119,6 +119,14 @@ impl EmbeddingProvider for FixedEmbeddingProvider {
     }
 }
 
+struct DisabledEmbeddingProvider;
+
+impl EmbeddingProvider for DisabledEmbeddingProvider {
+    fn embed(&self, _purpose: EmbeddingPurpose, _text: &str) -> Result<Embedding, SemanticError> {
+        Err(SemanticError::ProviderUnavailable)
+    }
+}
+
 #[derive(Default)]
 struct FixtureVectorIndex {
     entries: Vec<VectorMatch>,
@@ -1042,6 +1050,35 @@ fn time_ranges_are_inclusive_and_missing_times_do_not_match() {
             crate::ModelError::InvalidTimeRange
         ))
     );
+}
+
+#[test]
+fn basic_lexical_search_works_when_the_semantic_provider_is_disabled() {
+    let mut service = service();
+    let mut record = public_record(1, "Quarterly search report");
+    record.created_at = Some(150);
+    service.upsert_record(record).unwrap();
+
+    let provider = DisabledEmbeddingProvider;
+    let index = FixtureVectorIndex::default();
+    assert_eq!(
+        service.semantic_search(access(), "quarterly", &provider, &index, 10),
+        Err(SemanticError::ProviderUnavailable)
+    );
+
+    let query = SearchQuery {
+        text: Some("quarter".into()),
+        created: Some(SearchTimeRange::new(Some(100), Some(200))),
+        ..SearchQuery::default()
+    };
+    let response = service.search(access(), &query).unwrap();
+    assert_eq!(result_ids(&response), [ObjectId(1)]);
+    assert!(response.objects[0]
+        .rationale
+        .contains(&SearchMatch::TitlePrefix));
+    assert!(response.objects[0]
+        .rationale
+        .contains(&SearchMatch::CreatedTime));
 }
 
 #[test]
