@@ -1,8 +1,11 @@
+use super::super::ApplicationChildState;
 use super::choice::HomeExit;
+use super::launching::{answer_question, open_in_turn, wait_for_exit};
 use super::*;
 use libnagi::launch::{AppManifest, LaunchPlacement, LaunchRegistry};
 use nagi_home_owner_channel::{HomeEnd, SearchTarget};
 use nagi_model::{AppSessionId, NodeId};
+use std::cell::Cell;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 
@@ -617,4 +620,160 @@ fn the_deadline_and_an_approval_never_disagree() {
         assert_eq!(told == Verdict::Approved, choice.is_held());
         assert_ne!(told, Verdict::Waiting);
     }
+}
+
+// The launch thread.
+
+const LIVE: ApplicationChildState = ApplicationChildState::Live;
+const EXITED: ApplicationChildState = ApplicationChildState::Exited;
+
+fn idle() -> bool {
+    thread::sleep(Duration::from_millis(2));
+    true
+}
+
+/// A choice that is held, and that Home was told about if `written`.
+fn held(written: bool) -> Choice<Shell> {
+    let choice = Choice::new();
+    choice.ask("org.nagi.notes".into()).unwrap();
+    assert!(answer_question(&choice, |_| Some(Shell::Notes)));
+    if written {
+        choice.answer_written(Instant::now());
+    }
+    choice
+}
+
+#[test]
+fn the_launch_thread_checks_each_question_once() {
+    let choice = Choice::new();
+    assert!(!answer_question(&choice, |_| panic!("nothing was asked")));
+
+    let number = choice.ask("org.nagi.files".into()).unwrap();
+    let mut asked = String::new();
+    assert!(!answer_question(&choice, |id| {
+        asked = id.into();
+        None
+    }));
+    assert_eq!(asked, "org.nagi.files");
+    assert!(!answer_question(&choice, |_| panic!("already answered")));
+    assert_eq!(choice.verdict(number, SECOND), Verdict::Refused);
+
+    choice.ask("org.nagi.files".into()).unwrap();
+    assert!(answer_question(&choice, |_| Some(Shell::Files)));
+    assert!(answer_question(&choice, |_| panic!("already answered")));
+}
+
+/// U-1, with both threads: Home exits before or after the answer is noted.
+#[test]
+fn the_choice_survives_until_home_exited() {
+    for exits_first in [true, false] {
+        let choice = Arc::new(held(false));
+        let exited = Arc::new(AtomicBool::new(exits_first));
+        let (worker_choice, child) = (Arc::clone(&choice), Arc::clone(&exited));
+        let worker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            worker_choice.answer_written(Instant::now());
+            worker_choice.answering_ended();
+            thread::sleep(Duration::from_millis(100));
+            child.store(true, Ordering::SeqCst);
+        });
+        let child = || match exited.load(Ordering::SeqCst) {
+            true => EXITED,
+            false => LIVE,
+        };
+        let started = Instant::now();
+        let at = wait_for_exit(&choice, || true, child, idle).expect("Home exited by itself");
+        assert_eq!(
+            at.duration_since(started) < Duration::from_millis(100),
+            exits_first
+        );
+        assert!(!choice.is_unsettled());
+        worker.join().unwrap();
+        let exit = HomeExit {
+            at,
+            exit_code: Some(0),
+        };
+        assert_eq!(choice.take(exit), Some(Shell::Notes));
+    }
+}
+
+/// U-2: a Home that does not exit is stopped after two seconds.
+#[test]
+fn the_wait_for_home_is_limited() {
+    for written in [true, false] {
+        let choice = held(written);
+        let started = Instant::now();
+        assert_eq!(wait_for_exit(&choice, || true, || LIVE, idle), None);
+        let took = started.elapsed();
+        assert!(
+            took >= 2 * SECOND - MARGIN && took < 2 * SECOND + MARGIN,
+            "{took:?}"
+        );
+        assert_eq!(choice.take(exit_now(Some(0))), None);
+    }
+}
+
+/// U-4: a lost Session or login, an unknown child and a broken keyboard end the
+/// wait at once, whether or not Home was told.
+#[test]
+fn the_wait_ends_at_once_when_anything_is_lost() {
+    for written in [true, false] {
+        for lost in ["session", "child", "input"] {
+            let choice = held(written);
+            let started = Instant::now();
+            let turns = Cell::new(0);
+            let works = |part| turns.get() < 3 || part != lost;
+            let live = || {
+                turns.set(turns.get() + 1);
+                works("session")
+            };
+            let child = || match works("child") {
+                true => LIVE,
+                false => ApplicationChildState::Unknown,
+            };
+            let at = wait_for_exit(&choice, live, child, || works("input") && idle());
+            assert_eq!(at, None, "{lost}");
+            assert!(started.elapsed() < MARGIN, "{lost}");
+            assert_eq!(choice.take(exit_now(Some(0))), None, "{lost}");
+        }
+    }
+}
+
+/// Without a held choice, the usual cleanup must not be delayed. An app that is
+/// still being checked is no longer opened.
+#[test]
+fn home_without_a_choice_is_not_waited_for() {
+    let choice: Choice<Shell> = Choice::new();
+    let number = choice.ask("org.nagi.notes".into()).unwrap();
+    let never = || panic!("there is nothing to wait for");
+    assert_eq!(wait_for_exit(&choice, never, || LIVE, idle), None);
+    choice.answer(number, Some(Shell::Notes), Instant::now());
+    assert!(!choice.is_held());
+}
+
+/// U-1 and U-8: the chosen app is opened once, and nothing is opened from it.
+#[test]
+fn one_app_is_opened_after_home() {
+    let mut opened = Vec::new();
+    let result = open_in_turn(Shell::Notes, |app| {
+        opened.push(app);
+        Ok::<_, ()>(Some(Shell::Files))
+    });
+    assert_eq!(result, Ok(()));
+    assert_eq!(opened, [Shell::Notes, Shell::Files]);
+
+    let mut opened = 0;
+    let mut fail = |failing| {
+        opened = 0;
+        open_in_turn(Shell::Notes, |_| {
+            opened += 1;
+            if opened == failing {
+                return Err(opened);
+            }
+            Ok((failing != 0).then_some(Shell::Files))
+        })
+    };
+    assert_eq!(fail(0), Ok(()));
+    assert_eq!(fail(1), Err(1));
+    assert_eq!(fail(2), Err(2));
 }

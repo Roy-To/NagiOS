@@ -5,8 +5,7 @@
 //! second, the launch thread checks the app and holds the choice; this worker
 //! only tells Home. Searching is not available yet.
 //!
-//! Nothing starts this worker yet. The design is
-//! `docs/architecture/home-launch-0.2-design.md`.
+//! The design is `docs/architecture/home-launch-0.2-design.md`.
 
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -25,6 +24,8 @@ use nagi_model::AppId;
 pub(super) mod choice;
 #[path = "linux_release_home_owner/grants.rs"]
 pub(super) mod grants;
+#[path = "linux_release_home_owner/launching.rs"]
+pub(super) mod launching;
 #[cfg(test)]
 #[path = "linux_release_home_owner/tests.rs"]
 mod tests;

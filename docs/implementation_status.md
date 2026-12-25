@@ -1,12 +1,36 @@
-# PID 1's side of the Home channel — 2026-12-25
+# PID 1 can start Home and the app chosen in it — 2026-12-25
 
-Status: **PARTIAL for 0.2-M26; nothing starts it yet.** A worker in PID 1 can
-answer Home's requests for the app list and for opening an app. It is behind the
-new `linux-home-app` feature, which no product build enables, and the launch
-code does not use it.
+Status: **PARTIAL for 0.2-M26; behind `linux-home-app`, which no product build
+enables, and no image contains Home.** With the feature, the release Desktop has
+a Home tile at the lower left. Notes is still selected first, and Home comes last
+in the Tab order.
+
+- Home runs as UID and GID 65527 with an empty private root and no storage. PID 1
+  stops it when the C1 Session ends. Escape goes to Home.
+- PID 1 checks an app again when Home asks to open it, and before it handles
+  keys. Home gets no more keys and shows no new frame after that.
+- PID 1 then leaves Home alone for up to two seconds. A lost Session or login
+  ends that wait at once.
+- The chosen app starts only after Home exited by itself with code 0, was reaped
+  and its screen was cleared. It passes every launch check, and the Desktop
+  follows it. After any failure the user is back on the Desktop.
+
+The two-second limits are guesses until a boot test measures them. The waiting,
+the order of the two launches, the tile and the identity were tested on an x86-64
+macOS host in private copies. The launch code itself was only type-checked for
+Linux. Product Linux and QEMU were not run, so U-1, U-2, U-4, U-8 and U-9 of
+`docs/architecture/home-launch-0.2-design.md` are still open there. That PID 1
+answers Home while the key queue is full (U-5) follows from the order of the code
+and has no test yet.
+
+## PID 1's side of the Home channel — 2026-12-25
+
+Status: **PARTIAL for 0.2-M26.** A worker in PID 1 answers Home's requests for
+the app list and for opening an app. It is behind the `linux-home-app` feature,
+which no product build enables.
 
 - Home may use `apps.discover` and `apps.launch` without a decision by the user
-  (ADR 0076 in Draft #1172). The signed declaration and a fixed table are both
+  (ADR 0076). The signed declaration and a fixed table are both
   required, and a recorded refusal stands. No other app and no other capability
   is exempt.
 - The launch thread holds the chosen app before Home is told. The app is given
@@ -33,11 +57,11 @@ macOS Host; product Linux and QEMU were not run.
 
 ## PID 1's reap receipt says how an app ended — 2026-12-25
 
-Status: **PARTIAL for 0.2-M26; nothing reads the new value yet.** The receipt
+Status: **PARTIAL for 0.2-M26; only Home's launch reads the new value.** The receipt
 that PID 1 gets after reaping an app now also carries the exit code or the
 signal. It is still published only after the exact child was reaped, its record
-revoked and its lease retired. Opening the app chosen in Home will need exit
-code 0 (`docs/architecture/home-launch-0.2-design.md` in Draft #1172, step 3-1).
+revoked and its lease retired. Opening the app chosen in Home needs exit code 0
+(`docs/architecture/home-launch-0.2-design.md`, step 3-1).
 
 The Linux builds were type-checked. The lifecycle tests ran on an x86-64 macOS
 host in a private copy with stubbed storage types. Product Linux and QEMU were
