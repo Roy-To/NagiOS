@@ -1399,7 +1399,7 @@ fn surface_worker(
             .focus(1)
             .map_err(|_| BackendError::TransportFailure)?;
         while session.check_live().is_ok() {
-            match input.try_recv() {
+            match worker::next_key(&input, frames) {
                 Ok(key) => {
                     let event = SurfaceInputKind::Key {
                         code: key.code,

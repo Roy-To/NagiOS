@@ -126,6 +126,20 @@ impl AppKeyInput {
     }
 }
 
+/// The next key for the app. A key that is still queued when the app may show
+/// no more frames is thrown away.
+pub(super) fn next_key<Key, Frame>(
+    input: &Receiver<Key>,
+    frames: &LatestFrame<Frame>,
+) -> Result<Key, mpsc::TryRecvError> {
+    loop {
+        let key = input.try_recv()?;
+        if !frames.is_terminal() {
+            return Ok(key);
+        }
+    }
+}
+
 struct LatestFrameState<T> {
     frame: Option<T>,
     terminal: bool,
@@ -315,11 +329,30 @@ pub(super) mod files {
 #[cfg(test)]
 mod tests {
     use super::{
-        flush_input, start_with_input, wait_for_return, with_nonblocking_socket, AppKey,
+        flush_input, next_key, start_with_input, wait_for_return, with_nonblocking_socket, AppKey,
         AppKeyInput, LatestFrame,
     };
     use std::io;
     use std::thread;
+
+    #[test]
+    fn queued_keys_are_dropped_after_the_last_frame() {
+        use std::sync::mpsc::{sync_channel, TryRecvError};
+
+        let (send, input) = sync_channel(16);
+        let frames = LatestFrame::<()>::new();
+        for key in 1..=3 {
+            send.send(key).unwrap();
+        }
+        assert_eq!(next_key(&input, &frames), Ok(1));
+        frames.mark_terminal();
+        assert_eq!(next_key(&input, &frames), Err(TryRecvError::Empty));
+        assert_eq!(next_key(&input, &frames), Err(TryRecvError::Empty));
+        assert!(input.try_recv().is_err(), "nothing is left in the queue");
+        drop(send);
+        let ended = next_key(&input, &frames);
+        assert_eq!(ended, Err(TryRecvError::Disconnected));
+    }
 
     #[test]
     fn files_reaps_the_child_while_the_data_worker_is_blocked() {
