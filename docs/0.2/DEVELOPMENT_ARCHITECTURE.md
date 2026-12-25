@@ -138,9 +138,19 @@ introduced.
 `./nagi dev diagnose` produces a machine-readable report with source commit,
 log digests, complete error/undefined-symbol inventories, bounded tails for
 quick reading, suggested failure class, process status, and requested artifact
-metadata. It does not rewrite input logs or mark an acceptance as passing.
-Acceptance criteria remain owned by the existing acceptance command and are
-never weakened to improve diagnostics.
+metadata. `--fingerprint PATH` validates the named M02 fingerprint and records
+its compatibility and artifact-inventory digests without copying the path;
+when no fingerprint is supplied, the report explicitly records `null`. It does
+not rewrite input logs or mark an acceptance as passing. Acceptance criteria
+remain owned by the existing acceptance command and are never weakened to
+improve diagnostics.
+
+The built-in human and JSON-lines diagnostic sinks share the same deterministic
+output bound: at most 128 accepted events in a 1,000-ms event-time window per
+sink. Later events in that window are dropped, writer failures do not advance
+the window, and a regressing timestamp cannot reset it. Debug diagnostics have
+no implicit bridge to Activity; adding a user-meaningful Activity event
+requires the explicit Activity contract.
 
 ## CI stages, cancellation, and cost
 

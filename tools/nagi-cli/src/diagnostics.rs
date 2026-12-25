@@ -18,6 +18,8 @@ pub const MAX_ERROR_CHAIN: usize = 8;
 
 const REDACTED: &str = "[REDACTED]";
 const TRUNCATED: &str = "[TRUNCATED]";
+const SINK_RATE_WINDOW_MS: u64 = 1_000;
+const MAX_SINK_EVENTS_PER_WINDOW: u32 = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -1669,19 +1671,62 @@ pub fn now_unix_ms() -> u64 {
 }
 
 pub trait DiagnosticSink {
+    /// Built-in implementations accept at most 128 output events per
+    /// 1,000-ms event-time window and treat later events in that window as
+    /// deliberately dropped output. A regressing timestamp does not reopen or
+    /// reset the active window.
     fn write_event(&mut self, event: &DiagnosticEvent) -> io::Result<()>;
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SinkRateWindow {
+    window_start_unix_ms: Option<u64>,
+    accepted_events: u32,
+}
+
+impl SinkRateWindow {
+    fn reserve(self, timestamp_unix_ms: u64) -> Option<Self> {
+        let starts_new_window = match self.window_start_unix_ms {
+            None => true,
+            Some(start) => {
+                timestamp_unix_ms >= start
+                    && timestamp_unix_ms.saturating_sub(start) >= SINK_RATE_WINDOW_MS
+            }
+        };
+        let (window_start_unix_ms, accepted_events) = if starts_new_window {
+            (timestamp_unix_ms, 0)
+        } else {
+            (
+                self.window_start_unix_ms
+                    .expect("an existing rate window has a start"),
+                self.accepted_events,
+            )
+        };
+        if accepted_events >= MAX_SINK_EVENTS_PER_WINDOW {
+            return None;
+        }
+        Some(Self {
+            window_start_unix_ms: Some(window_start_unix_ms),
+            accepted_events: accepted_events + 1,
+        })
+    }
 }
 
 /// Writes events through the bounded human renderer documented on
 /// [`DiagnosticEvent`]. This does not certify arbitrary raw logs or unsupported
-/// formats as safe.
+/// formats as safe. It applies the bounded rate window documented on
+/// [`DiagnosticSink`].
 pub struct HumanReadableSink<W: Write> {
     writer: W,
+    rate_window: SinkRateWindow,
 }
 
 impl<W: Write> HumanReadableSink<W> {
     pub fn new(writer: W) -> Self {
-        Self { writer }
+        Self {
+            writer,
+            rate_window: SinkRateWindow::default(),
+        }
     }
 
     pub fn into_inner(self) -> W {
@@ -1691,20 +1736,30 @@ impl<W: Write> HumanReadableSink<W> {
 
 impl<W: Write> DiagnosticSink for HumanReadableSink<W> {
     fn write_event(&mut self, event: &DiagnosticEvent) -> io::Result<()> {
-        writeln!(self.writer, "{}", event.render_human())
+        let Some(rate_window) = self.rate_window.reserve(event.timestamp_unix_ms) else {
+            return Ok(());
+        };
+        writeln!(self.writer, "{}", event.render_human())?;
+        self.rate_window = rate_window;
+        Ok(())
     }
 }
 
 /// Writes one compact event object per line through the bounded safe event view
 /// and its redaction rules. This does not certify arbitrary raw logs or
-/// unsupported formats as safe.
+/// unsupported formats as safe. It applies the bounded rate window documented
+/// on [`DiagnosticSink`].
 pub struct JsonLinesSink<W: Write> {
     writer: W,
+    rate_window: SinkRateWindow,
 }
 
 impl<W: Write> JsonLinesSink<W> {
     pub fn new(writer: W) -> Self {
-        Self { writer }
+        Self {
+            writer,
+            rate_window: SinkRateWindow::default(),
+        }
     }
 
     pub fn into_inner(self) -> W {
@@ -1714,8 +1769,13 @@ impl<W: Write> JsonLinesSink<W> {
 
 impl<W: Write> DiagnosticSink for JsonLinesSink<W> {
     fn write_event(&mut self, event: &DiagnosticEvent) -> io::Result<()> {
+        let Some(rate_window) = self.rate_window.reserve(event.timestamp_unix_ms) else {
+            return Ok(());
+        };
         let json = serde_json::to_string(&event.safe_view()).map_err(io::Error::other)?;
-        writeln!(self.writer, "{json}")
+        writeln!(self.writer, "{json}")?;
+        self.rate_window = rate_window;
+        Ok(())
     }
 }
 
@@ -4055,6 +4115,46 @@ mod tests {
         let json = String::from_utf8(json.into_inner()).unwrap();
         assert!(json.contains(REDACTED));
         assert!(!json.contains("dont-print"));
+    }
+
+    #[test]
+    fn common_diagnostic_sinks_enforce_a_deterministic_rate_window() {
+        let event = DiagnosticEvent::new(Severity::Info, "test", "TEST.EVENT", "event")
+            .unwrap()
+            .with_timestamp(100);
+        let next_window = DiagnosticEvent::new(Severity::Info, "test", "TEST.EVENT", "event")
+            .unwrap()
+            .with_timestamp(1_100);
+
+        let mut json = JsonLinesSink::new(Vec::new());
+        for _ in 0..130 {
+            json.write_event(&event).unwrap();
+        }
+        let output = String::from_utf8(json.into_inner()).unwrap();
+        assert_eq!(output.lines().count(), 128);
+
+        let mut json = JsonLinesSink::new(Vec::new());
+        for _ in 0..130 {
+            json.write_event(&event).unwrap();
+        }
+        for _ in 0..130 {
+            json.write_event(&next_window).unwrap();
+        }
+        json.write_event(&event).unwrap();
+        assert_eq!(
+            String::from_utf8(json.into_inner())
+                .unwrap()
+                .lines()
+                .count(),
+            256
+        );
+
+        let mut human = HumanReadableSink::new(Vec::new());
+        for _ in 0..130 {
+            human.write_event(&event).unwrap();
+        }
+        let output = String::from_utf8(human.into_inner()).unwrap();
+        assert_eq!(output.lines().count(), 128);
     }
 
     #[test]

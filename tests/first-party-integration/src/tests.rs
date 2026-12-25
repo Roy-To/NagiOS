@@ -2,13 +2,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
+use nagi_cli::diagnostics::{DiagnosticEvent, DiagnosticSink, JsonLinesSink, Severity};
 use nagi_files::{
     Actor as FilesActor, CapabilitySet, FileName, FilesService, InMemoryProvider, Location,
     ResourceId,
 };
 use nagi_history::activity::{
-    ActionKind, ActivityAccessPolicy, ActivityDraft, Actor, ActorId, ActorKind, CheckpointId,
-    EventId, EventResult, RevisionId, Timestamp,
+    ActionKind, ActivityAccessPolicy, ActivityDraft, ActivityLedger, Actor, ActorId, ActorKind,
+    CheckpointId, EventId, EventResult, RevisionId, Timestamp,
 };
 use nagi_history::wayback::{
     CheckpointAccessPolicy, CheckpointDraft, CheckpointObject, CheckpointOrigin, CheckpointReason,
@@ -1020,6 +1021,44 @@ fn activity_and_checkpoint_visibility_policies_are_user_scoped() {
     .unwrap();
     assert!(PreviewCheckpointPolicy.can_read(user, &checkpoint));
     assert!(!PreviewCheckpointPolicy.can_read(other_user, &checkpoint));
+}
+
+#[test]
+fn diagnostic_debug_events_do_not_enter_user_activity() {
+    let mut activity = ActivityLedger::new();
+    let diagnostic =
+        DiagnosticEvent::new(Severity::Debug, "integration", "TEST.DEBUG", "debug detail")
+            .expect("construct diagnostic event");
+    let mut sink = JsonLinesSink::new(Vec::new());
+
+    sink.write_event(&diagnostic)
+        .expect("write diagnostic event");
+
+    assert!(activity.is_empty());
+    assert_eq!(
+        String::from_utf8(sink.into_inner())
+            .expect("diagnostic output is UTF-8")
+            .lines()
+            .count(),
+        1
+    );
+
+    let user = Actor::new(ActorId(1), ActorKind::User);
+    activity
+        .append(ActivityDraft::new(
+            Timestamp::new(11, 0).expect("timestamp"),
+            user,
+            ActivityContext {
+                app_id: nagi_notes::APP_ID,
+                app_session_id: AppSessionId(1),
+                node_id: NodeId(1),
+                surface_id: Some(SurfaceId(1)),
+                workspace_id: None,
+            },
+            ActionKind::ObjectCreated,
+        ))
+        .expect("explicit user activity is recorded");
+    assert_eq!(activity.len(), 1);
 }
 
 #[test]
