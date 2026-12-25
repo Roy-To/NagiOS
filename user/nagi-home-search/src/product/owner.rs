@@ -109,7 +109,7 @@ impl OwnerLink {
                         stream: &channel,
                         deadline,
                     };
-                    let answer = end.call(&mut limited, &operation);
+                    let answer = call_until(&mut end, &mut limited, &operation, deadline);
                     let ended = matches!(answer, Err(_) | Ok(HomeResult::OpenAccepted));
                     if ended {
                         let _ = channel.shutdown(Shutdown::Both);
@@ -214,25 +214,40 @@ impl OwnerLink {
     }
 }
 
+/// The clock is read again once the whole answer is here. The thread may have
+/// been held up after `Limited` last read it.
+fn call_until(
+    end: &mut HomeEnd,
+    stream: &mut (impl Read + Write),
+    operation: &HomeOperation,
+    deadline: Instant,
+) -> Answer {
+    let result = end.call(stream, operation)?;
+    remaining(deadline)?;
+    Ok(result)
+}
+
+/// The time left. `TimedOut` when there is none.
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(ErrorKind::TimedOut.into());
+    }
+    Ok(remaining)
+}
+
 /// The stream until a deadline that covers the whole request and its answer.
 struct Limited<'a> {
     stream: &'a UnixStream,
     deadline: Instant,
 }
 
-impl Limited<'_> {
-    fn remaining(&self) -> io::Result<Option<Duration>> {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(ErrorKind::TimedOut.into());
-        }
-        Ok(Some(remaining))
-    }
-}
-
 impl Read for Limited<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        unless_peer_left(self.stream.set_read_timeout(self.remaining()?))?;
+        unless_peer_left(
+            self.stream
+                .set_read_timeout(Some(remaining(self.deadline)?)),
+        )?;
         let mut stream = self.stream;
         stream.read(bytes)
     }
@@ -240,7 +255,10 @@ impl Read for Limited<'_> {
 
 impl Write for Limited<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        unless_peer_left(self.stream.set_write_timeout(self.remaining()?))?;
+        unless_peer_left(
+            self.stream
+                .set_write_timeout(Some(remaining(self.deadline)?)),
+        )?;
         let mut stream = self.stream;
         stream.write(bytes)
     }
@@ -256,5 +274,79 @@ fn unless_peer_left(set: io::Result<()>) -> io::Result<()> {
     match set {
         Err(error) if error.kind() == ErrorKind::InvalidInput => Ok(()),
         set => set,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nagi_home_owner_channel::OwnerEnd;
+
+    /// A thread that is held up between its last look at the clock and the
+    /// read of the answer, which is there by then.
+    struct HeldUp {
+        stream: UnixStream,
+        until: Instant,
+        reads_before: usize,
+    }
+
+    impl Read for HeldUp {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            if self.reads_before == 0 {
+                std::thread::sleep(self.until.saturating_duration_since(Instant::now()));
+            }
+            self.reads_before = self.reads_before.saturating_sub(1);
+            self.stream.read(bytes)
+        }
+    }
+
+    impl Write for HeldUp {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.stream.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Calls the owner, which accepts at once, with the read number `held_up`
+    /// ending `late` after the deadline or, without it, in time.
+    fn open_with(held_up: usize, late: Option<Duration>) -> Answer {
+        let (home, mut owner) = UnixStream::pair().unwrap();
+        let answering = std::thread::spawn(move || {
+            let mut end = OwnerEnd::new();
+            end.receive(&mut owner).unwrap();
+            end.reply(&mut owner, &HomeResult::OpenAccepted).unwrap();
+            owner
+        });
+        let now = Instant::now();
+        let deadline = match late {
+            Some(_) => now + Duration::from_millis(50),
+            None => now + Duration::from_secs(60),
+        };
+        let mut stream = HeldUp {
+            stream: home,
+            until: late.map_or(now, |late| deadline + late),
+            reads_before: held_up,
+        };
+        let operation = HomeOperation::OpenApp {
+            id: "org.nagi.notes".into(),
+        };
+        let answer = call_until(&mut HomeEnd::new(), &mut stream, &operation, deadline);
+        answering.join().unwrap();
+        answer
+    }
+
+    #[test]
+    fn an_answer_read_after_the_deadline_is_not_used() {
+        assert_eq!(open_with(0, None).unwrap(), HomeResult::OpenAccepted);
+        // The length of the frame, and then the frame itself.
+        for held_up in [0, 1] {
+            for late in [Duration::ZERO, Duration::from_millis(20)] {
+                let error = open_with(held_up, Some(late)).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::TimedOut);
+            }
+        }
     }
 }
