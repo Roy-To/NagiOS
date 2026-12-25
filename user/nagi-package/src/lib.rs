@@ -997,6 +997,48 @@ mod tests {
     }
 
     #[test]
+    fn shipped_first_party_manifests_declare_only_explicit_authority() {
+        fn assert_authority(expected_id: &[u8], bytes: &[u8], expected_grants: &[&[u8]]) {
+            let manifest = PackageManifest::parse(bytes).expect("product manifest");
+            assert_eq!(manifest.id(), expected_id);
+            assert_eq!(
+                manifest.grants().collect::<Vec<_>>().as_slice(),
+                expected_grants
+            );
+        }
+
+        assert_authority(
+            b"org.nagi.login",
+            include_bytes!("../../../user/nagi-init/manifests/org.nagi.login.manifest"),
+            &[],
+        );
+        assert_authority(
+            b"org.nagi.settings",
+            include_bytes!("../../../apps/nagi-settings/manifests/org.nagi.settings.manifest"),
+            &[],
+        );
+        assert_authority(
+            b"org.nagi.notes",
+            include_bytes!("../../../user/nagi-init/manifests/org.nagi.notes.manifest"),
+            &[],
+        );
+        assert_authority(
+            b"org.nagi.calendar",
+            include_bytes!("../../../user/nagi-init/manifests/org.nagi.calendar.manifest"),
+            &[],
+        );
+        assert_authority(
+            b"org.nagi.files",
+            concat!(
+                include_str!("../../../user/nagi-isolated-app/manifests/org.nagi.files.manifest"),
+                "entry=files.elf\n"
+            )
+            .as_bytes(),
+            &[b"search.query", b"files.search"],
+        );
+    }
+
+    #[test]
     fn rejects_duplicate_single_fields_duplicate_surfaces_and_missing_fields() {
         for text in [
             &b"id=a\nid=b\nname=A\nversion=1\nentry=a\n"[..],

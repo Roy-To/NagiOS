@@ -1,0 +1,93 @@
+# Runs crates outside the root workspace whose tests no other workflow selects.
+# Test only: read-only token, no secrets, no release artifacts, no guest boot.
+name: Standalone crate host tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/standalone-crates-host.yml
+      - rust-toolchain.toml
+      - crates/nagi-abi/**
+      - crates/nagi-action-ipc/**
+      - crates/nagi-capability/**
+      - crates/nagi-init-service-call/**
+      - crates/nagi-model/**
+      - crates/nagi-nipc-v1-stream/**
+      - crates/nagi-peer-authenticated-connection/**
+      - crates/nagi-service-contract/**
+      - crates/nagi-wayback/**
+      - sdk/rust/**
+      - tools/legal/**
+      - tools/nagi-bootstrap/**
+      - tools/nagi-cli/**
+      - tools/provenance-sbom-contract/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/standalone-crates-host.yml
+      - rust-toolchain.toml
+      - crates/nagi-abi/**
+      - crates/nagi-action-ipc/**
+      - crates/nagi-capability/**
+      - crates/nagi-init-service-call/**
+      - crates/nagi-model/**
+      - crates/nagi-nipc-v1-stream/**
+      - crates/nagi-peer-authenticated-connection/**
+      - crates/nagi-service-contract/**
+      - crates/nagi-wayback/**
+      - sdk/rust/**
+      - tools/legal/**
+      - tools/nagi-bootstrap/**
+      - tools/nagi-cli/**
+      - tools/provenance-sbom-contract/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: standalone-crates-host-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_BUILD_JOBS: 4
+
+jobs:
+  test:
+    name: ${{ matrix.crate }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # `minimum` is the number of tests that passed when this was added.
+        # Lower it only in a change that removes tests on purpose.
+        include:
+          - { crate: crates/nagi-capability, minimum: 37 }
+          - { crate: crates/nagi-init-service-call, minimum: 41 }
+          - { crate: crates/nagi-nipc-v1-stream, minimum: 6 }
+          - { crate: crates/nagi-peer-authenticated-connection, minimum: 12 }
+          - { crate: crates/nagi-wayback, minimum: 30 }
+          - { crate: tools/provenance-sbom-contract, minimum: 15 }
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install nightly-2025-08-01 --profile minimal
+      - name: Test ${{ matrix.crate }}
+        shell: bash
+        env:
+          CRATE: ${{ matrix.crate }}
+          MINIMUM: ${{ matrix.minimum }}
+        run: |
+          log="$RUNNER_TEMP/standalone-crate.log"
+          cargo +nightly-2025-08-01 test --manifest-path "$CRATE/Cargo.toml" \
+            --locked -- --color never | tee "$log"
+          # Tests that were compiled out or left unselected must fail here.
+          passed="$(awk '/^test result: ok\./ { total += $4 } END { print total + 0 }' "$log")"
+          printf '%s: %s passed, at least %s expected\n' "$CRATE" "$passed" "$MINIMUM"
+          if (( passed < MINIMUM )); then
+            printf '::error::%s ran %s tests, expected at least %s\n' "$CRATE" "$passed" "$MINIMUM"
+            exit 1
+          fi
