@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::ser::{Error as _, SerializeStruct};
 use serde::{Deserialize, Serialize};
@@ -1671,45 +1671,74 @@ pub fn now_unix_ms() -> u64 {
 }
 
 pub trait DiagnosticSink {
-    /// Built-in implementations accept at most 128 output events per
-    /// 1,000-ms event-time window and treat later events in that window as
-    /// deliberately dropped output. A regressing timestamp does not reopen or
-    /// reset the active window.
+    /// Built-in implementations use a receive-side monotonic 1,000-ms window
+    /// and accept at most 128 output records per window. Later events in that
+    /// window are deliberately dropped. Their count is retained and emitted as
+    /// `DIAGNOSTICS.RATE_LIMITED` at the start of the next writable window; the
+    /// report consumes one of that window's 128 records. Pending counts remain
+    /// unemitted when no later write arrives, including when the writer is
+    /// extracted with `into_inner`. Writer failures do not advance the window,
+    /// and an event timestamp cannot reopen or reset it.
     fn write_event(&mut self, event: &DiagnosticEvent) -> io::Result<()>;
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct SinkRateWindow {
-    window_start_unix_ms: Option<u64>,
+    window_start: Option<Instant>,
     accepted_events: u32,
+    dropped_events: u64,
+    reported_dropped_events: u64,
 }
 
 impl SinkRateWindow {
-    fn reserve(self, timestamp_unix_ms: u64) -> Option<Self> {
-        let starts_new_window = match self.window_start_unix_ms {
-            None => true,
-            Some(start) => {
-                timestamp_unix_ms >= start
-                    && timestamp_unix_ms.saturating_sub(start) >= SINK_RATE_WINDOW_MS
-            }
-        };
-        let (window_start_unix_ms, accepted_events) = if starts_new_window {
-            (timestamp_unix_ms, 0)
-        } else {
-            (
-                self.window_start_unix_ms
-                    .expect("an existing rate window has a start"),
-                self.accepted_events,
-            )
-        };
-        if accepted_events >= MAX_SINK_EVENTS_PER_WINDOW {
+    fn roll(&mut self, now: Instant) {
+        let starts_new_window = self.window_start.is_none_or(|start| {
+            now.saturating_duration_since(start) >= Duration::from_millis(SINK_RATE_WINDOW_MS)
+        });
+        if starts_new_window {
+            self.window_start = Some(now);
+            self.accepted_events = 0;
+        }
+    }
+
+    fn take_drop_report(&mut self) -> Option<u64> {
+        if self.dropped_events <= self.reported_dropped_events
+            || self.accepted_events >= MAX_SINK_EVENTS_PER_WINDOW
+        {
             return None;
         }
-        Some(Self {
-            window_start_unix_ms: Some(window_start_unix_ms),
-            accepted_events: accepted_events + 1,
-        })
+        let dropped = self
+            .dropped_events
+            .saturating_sub(self.reported_dropped_events);
+        self.accepted_events += 1;
+        self.reported_dropped_events = self.dropped_events;
+        Some(dropped)
     }
+
+    fn reserve_event(&mut self) -> bool {
+        if self.accepted_events >= MAX_SINK_EVENTS_PER_WINDOW {
+            self.dropped_events = self.dropped_events.saturating_add(1);
+            return false;
+        }
+        self.accepted_events += 1;
+        true
+    }
+}
+
+fn rate_limit_event(dropped_events: u64) -> DiagnosticEvent {
+    DiagnosticEvent::new(
+        Severity::Warn,
+        "diagnostics",
+        "DIAGNOSTICS.RATE_LIMITED",
+        "diagnostic output was dropped by the sink rate limit",
+    )
+    .expect("the rate-limit diagnostic uses fixed valid identifiers")
+    .with_field(
+        "dropped_events",
+        dropped_events.to_string(),
+        PrivacyClass::Public,
+    )
+    .expect("the rate-limit diagnostic has one valid field")
 }
 
 /// Writes events through the bounded human renderer documented on
@@ -1732,16 +1761,27 @@ impl<W: Write> HumanReadableSink<W> {
     pub fn into_inner(self) -> W {
         self.writer
     }
+
+    fn write_event_at(&mut self, event: &DiagnosticEvent, now: Instant) -> io::Result<()> {
+        let mut next = self.rate_window;
+        next.roll(now);
+        if let Some(dropped) = next.take_drop_report() {
+            writeln!(self.writer, "{}", rate_limit_event(dropped).render_human())?;
+            self.rate_window = next;
+        }
+        if !next.reserve_event() {
+            self.rate_window = next;
+            return Ok(());
+        }
+        writeln!(self.writer, "{}", event.render_human())?;
+        self.rate_window = next;
+        Ok(())
+    }
 }
 
 impl<W: Write> DiagnosticSink for HumanReadableSink<W> {
     fn write_event(&mut self, event: &DiagnosticEvent) -> io::Result<()> {
-        let Some(rate_window) = self.rate_window.reserve(event.timestamp_unix_ms) else {
-            return Ok(());
-        };
-        writeln!(self.writer, "{}", event.render_human())?;
-        self.rate_window = rate_window;
-        Ok(())
+        self.write_event_at(event, Instant::now())
     }
 }
 
@@ -1765,18 +1805,33 @@ impl<W: Write> JsonLinesSink<W> {
     pub fn into_inner(self) -> W {
         self.writer
     }
+
+    fn write_event_at(&mut self, event: &DiagnosticEvent, now: Instant) -> io::Result<()> {
+        let mut next = self.rate_window;
+        next.roll(now);
+        if let Some(dropped) = next.take_drop_report() {
+            write_json_line(&mut self.writer, &rate_limit_event(dropped))?;
+            self.rate_window = next;
+        }
+        if !next.reserve_event() {
+            self.rate_window = next;
+            return Ok(());
+        }
+        write_json_line(&mut self.writer, event)?;
+        self.rate_window = next;
+        Ok(())
+    }
 }
 
 impl<W: Write> DiagnosticSink for JsonLinesSink<W> {
     fn write_event(&mut self, event: &DiagnosticEvent) -> io::Result<()> {
-        let Some(rate_window) = self.rate_window.reserve(event.timestamp_unix_ms) else {
-            return Ok(());
-        };
-        let json = serde_json::to_string(&event.safe_view()).map_err(io::Error::other)?;
-        writeln!(self.writer, "{json}")?;
-        self.rate_window = rate_window;
-        Ok(())
+        self.write_event_at(event, Instant::now())
     }
+}
+
+fn write_json_line(writer: &mut impl Write, event: &DiagnosticEvent) -> io::Result<()> {
+    let json = serde_json::to_string(&event.safe_view()).map_err(io::Error::other)?;
+    writeln!(writer, "{json}")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2686,6 +2741,29 @@ impl DiagnosticsBundle {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct SwitchableWriter {
+        fail: bool,
+        output: Vec<u8>,
+    }
+
+    impl Write for SwitchableWriter {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            if self.fail {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "synthetic failure",
+                ));
+            }
+            self.output.extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn event_json_round_trip_is_bounded_and_redacts_secret_fields() {
@@ -4118,43 +4196,153 @@ mod tests {
     }
 
     #[test]
-    fn common_diagnostic_sinks_enforce_a_deterministic_rate_window() {
+    fn common_diagnostic_sinks_use_receive_time_and_report_drops() {
         let event = DiagnosticEvent::new(Severity::Info, "test", "TEST.EVENT", "event")
             .unwrap()
             .with_timestamp(100);
         let next_window = DiagnosticEvent::new(Severity::Info, "test", "TEST.EVENT", "event")
             .unwrap()
             .with_timestamp(1_100);
+        let started = Instant::now();
 
         let mut json = JsonLinesSink::new(Vec::new());
         for _ in 0..130 {
-            json.write_event(&event).unwrap();
+            json.write_event_at(&event, started).unwrap();
         }
-        let output = String::from_utf8(json.into_inner()).unwrap();
-        assert_eq!(output.lines().count(), 128);
-
-        let mut json = JsonLinesSink::new(Vec::new());
-        for _ in 0..130 {
-            json.write_event(&event).unwrap();
-        }
-        for _ in 0..130 {
-            json.write_event(&next_window).unwrap();
-        }
-        json.write_event(&event).unwrap();
         assert_eq!(
-            String::from_utf8(json.into_inner())
+            String::from_utf8(json.writer.clone())
                 .unwrap()
                 .lines()
                 .count(),
-            256
+            128
         );
+
+        json.write_event_at(
+            &event,
+            started + Duration::from_millis(SINK_RATE_WINDOW_MS - 1),
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(json.writer.clone())
+                .unwrap()
+                .lines()
+                .count(),
+            128
+        );
+
+        json.write_event_at(
+            &next_window,
+            started + Duration::from_millis(SINK_RATE_WINDOW_MS),
+        )
+        .unwrap();
+        let output = String::from_utf8(json.into_inner()).unwrap();
+        let records = output
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 130);
+        assert!(records[..128]
+            .iter()
+            .all(|record| record["event_code"] == "TEST.EVENT"));
+        assert_eq!(records[128]["event_code"], "DIAGNOSTICS.RATE_LIMITED");
+        assert!(records[128]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| { field["key"] == "dropped_events" && field["value"] == "3" }));
+        assert_eq!(records[129]["event_code"], "TEST.EVENT");
 
         let mut human = HumanReadableSink::new(Vec::new());
         for _ in 0..130 {
-            human.write_event(&event).unwrap();
+            human.write_event_at(&event, started).unwrap();
         }
+        human
+            .write_event_at(
+                &next_window,
+                started + Duration::from_millis(SINK_RATE_WINDOW_MS),
+            )
+            .unwrap();
         let output = String::from_utf8(human.into_inner()).unwrap();
+        let lines = output.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 130);
+        assert!(lines[128].contains("/DIAGNOSTICS.RATE_LIMITED:"));
+        assert!(lines[128].contains("dropped_events=2"));
+        assert!(lines[129].contains("/TEST.EVENT:"));
+    }
+
+    #[test]
+    fn one_future_event_timestamp_cannot_block_later_output() {
+        let future = DiagnosticEvent::new(
+            Severity::Info,
+            "test",
+            "TEST.EVENT",
+            "event with a clock ahead of the receiver",
+        )
+        .unwrap()
+        .with_timestamp(10_000_000);
+        let started = Instant::now();
+        let mut json = JsonLinesSink::new(Vec::new());
+
+        json.write_event_at(&future, started).unwrap();
+        for second in 1..=1_000 {
+            json.write_event_at(&future, started + Duration::from_secs(second))
+                .unwrap();
+        }
+
+        let output = String::from_utf8(json.into_inner()).unwrap();
+        assert_eq!(output.lines().count(), 1_001);
+        assert!(!output.contains("DIAGNOSTICS.RATE_LIMITED"));
+    }
+
+    #[test]
+    fn extracting_a_sink_does_not_flush_pending_drop_counts() {
+        let event = DiagnosticEvent::new(Severity::Info, "test", "TEST.EVENT", "event").unwrap();
+        let started = Instant::now();
+        let mut json = JsonLinesSink::new(Vec::new());
+        for _ in 0..130 {
+            json.write_event_at(&event, started).unwrap();
+        }
+
+        let output = String::from_utf8(json.into_inner()).unwrap();
         assert_eq!(output.lines().count(), 128);
+        assert!(!output.contains("DIAGNOSTICS.RATE_LIMITED"));
+    }
+
+    #[test]
+    fn a_failed_drop_report_is_retried_without_advancing_the_window() {
+        let event = DiagnosticEvent::new(Severity::Info, "test", "TEST.EVENT", "event").unwrap();
+        let started = Instant::now();
+        let mut json = JsonLinesSink::new(SwitchableWriter::default());
+        for _ in 0..130 {
+            json.write_event_at(&event, started).unwrap();
+        }
+
+        json.writer.fail = true;
+        assert_eq!(
+            json.write_event_at(&event, started + Duration::from_millis(SINK_RATE_WINDOW_MS),)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(json.rate_window.accepted_events, 128);
+        assert_eq!(json.rate_window.reported_dropped_events, 0);
+
+        json.writer.fail = false;
+        json.write_event_at(&event, started + Duration::from_millis(SINK_RATE_WINDOW_MS))
+            .unwrap();
+        let output = String::from_utf8(json.into_inner().output).unwrap();
+        let records = output
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 130);
+        assert_eq!(records[128]["event_code"], "DIAGNOSTICS.RATE_LIMITED");
+        assert!(records[128]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| { field["key"] == "dropped_events" && field["value"] == "2" }));
+        assert_eq!(records[129]["event_code"], "TEST.EVENT");
     }
 
     #[test]

@@ -146,11 +146,16 @@ remain owned by the existing acceptance command and are never weakened to
 improve diagnostics.
 
 The built-in human and JSON-lines diagnostic sinks share the same deterministic
-output bound: at most 128 accepted events in a 1,000-ms event-time window per
-sink. Later events in that window are dropped, writer failures do not advance
-the window, and a regressing timestamp cannot reset it. Debug diagnostics have
-no implicit bridge to Activity; adding a user-meaningful Activity event
-requires the explicit Activity contract.
+output bound: at most 128 records in a 1,000-ms receive-time window per sink,
+measured with a monotonic clock. Later events in that window are dropped. At
+the next writable window, the first record is `DIAGNOSTICS.RATE_LIMITED` with
+the dropped count and consumes part of that window's quota. Pending counts are
+not written if no later event arrives, and extracting the writer does not
+flush them. Writer failures do not advance the window, and an event timestamp
+cannot reopen or reset it. This bound applies only when these host-side sinks
+are used; `nagi-job-scheduler` and product runtime diagnostic paths do not use
+them yet. Debug diagnostics have no implicit bridge to Activity; adding a
+user-meaningful Activity event requires the explicit Activity contract.
 
 ## CI stages, cancellation, and cost
 

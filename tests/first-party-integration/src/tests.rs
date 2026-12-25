@@ -8,8 +8,8 @@ use nagi_files::{
     ResourceId,
 };
 use nagi_history::activity::{
-    ActionKind, ActivityAccessPolicy, ActivityDraft, ActivityLedger, Actor, ActorId, ActorKind,
-    CheckpointId, EventId, EventResult, RevisionId, Timestamp,
+    ActionKind, ActivityAccessPolicy, ActivityDraft, Actor, ActorId, ActorKind, CheckpointId,
+    EventId, EventResult, RevisionId, Timestamp,
 };
 use nagi_history::wayback::{
     CheckpointAccessPolicy, CheckpointDraft, CheckpointObject, CheckpointOrigin, CheckpointReason,
@@ -1025,40 +1025,44 @@ fn activity_and_checkpoint_visibility_policies_are_user_scoped() {
 
 #[test]
 fn diagnostic_debug_events_do_not_enter_user_activity() {
-    let mut activity = ActivityLedger::new();
+    let host = IntegratedHost::new().unwrap();
     let diagnostic =
         DiagnosticEvent::new(Severity::Debug, "integration", "TEST.DEBUG", "debug detail")
             .expect("construct diagnostic event");
     let mut sink = JsonLinesSink::new(Vec::new());
+    let before = host.history.counts().unwrap();
 
     sink.write_event(&diagnostic)
         .expect("write diagnostic event");
 
-    assert!(activity.is_empty());
+    assert_eq!(host.history.counts().unwrap(), before);
+
+    let operation = {
+        let mut files = host.files.lock().unwrap();
+        files
+            .create_folder(
+                &Location::root(),
+                &FileName::parse("Diagnostic boundary").unwrap(),
+                FilesActor::User,
+            )
+            .unwrap()
+            .1
+    };
+    assert!(crate::operation_completed(&operation));
+    let after_user_activity = host.history.counts().unwrap();
+    assert_eq!(after_user_activity.0, before.0 + 1);
+
+    sink.write_event(&diagnostic)
+        .expect("write diagnostic after user activity");
+
+    assert_eq!(host.history.counts().unwrap(), after_user_activity);
     assert_eq!(
         String::from_utf8(sink.into_inner())
             .expect("diagnostic output is UTF-8")
             .lines()
             .count(),
-        1
+        2
     );
-
-    let user = Actor::new(ActorId(1), ActorKind::User);
-    activity
-        .append(ActivityDraft::new(
-            Timestamp::new(11, 0).expect("timestamp"),
-            user,
-            ActivityContext {
-                app_id: nagi_notes::APP_ID,
-                app_session_id: AppSessionId(1),
-                node_id: NodeId(1),
-                surface_id: Some(SurfaceId(1)),
-                workspace_id: None,
-            },
-            ActionKind::ObjectCreated,
-        ))
-        .expect("explicit user activity is recorded");
-    assert_eq!(activity.len(), 1);
 }
 
 #[test]
