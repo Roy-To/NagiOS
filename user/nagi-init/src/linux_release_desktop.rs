@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 #[cfg(all(linux_dev_terminal_session_end, not(feature = "linux-terminal-app")))]
 compile_error!("linux_dev_terminal_session_end requires linux-terminal-app");
 
+const APP_CLOSE_INPUT_DRAIN: Duration = Duration::from_secs(1);
 const DISPLAY_CLEAR_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 #[path = "linux_release_desktop_pidfd.rs"]
@@ -831,7 +832,7 @@ fn launch(
     let mut displayed_frame = None;
     let mut worker_return = None;
     let mut key_input = worker::AppKeyInput::default();
-    let mut close_requested = false;
+    let mut close_deadline = None;
     let mut keyboard_sync_losses = 0u64;
     #[cfg(linux_dev_terminal_session_end)]
     let mut test_revocation = crate::terminal_session_end_entry::RevokeWhileOpen::new(
@@ -860,6 +861,19 @@ fn launch(
             }
             Err(mpsc::TryRecvError::Disconnected) => break,
             Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if let Some(deadline) = close_deadline {
+            match key_input.finish_close(&input_tx, deadline, Instant::now()) {
+                Ok(false) => {
+                    std::thread::park_timeout(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(10)),
+                    );
+                    continue;
+                }
+                Ok(true) | Err(_) => break,
+            }
         }
         // The login screen's locale copy needs the login authority, which only
         // this thread holds.
@@ -894,8 +908,6 @@ fn launch(
             break;
         }
         match key_input.flush(&input_tx) {
-            // Every key read before input ended has been handed over.
-            Ok(true) if close_requested => break,
             Ok(true) => {}
             Ok(false) => {
                 // Backpressure the evdev reader without tearing down the app.
@@ -929,7 +941,9 @@ fn launch(
             },
         );
         match batch {
-            worker::KeyBatchEnd::Close | worker::KeyBatchEnd::Failed => close_requested = true,
+            worker::KeyBatchEnd::Close | worker::KeyBatchEnd::Failed => {
+                close_deadline = Some(Instant::now() + APP_CLOSE_INPUT_DRAIN);
+            }
             worker::KeyBatchEnd::SyncLost => {
                 keyboard_sync_losses = keyboard_sync_losses.saturating_add(1);
                 if let Some(frame) = &displayed_frame {

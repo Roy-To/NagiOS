@@ -38,11 +38,14 @@ pub(super) fn is_cut_short(
     if tail.is_empty() || tail[..magic] != JOURNAL_MAGIC[..magic] {
         return false;
     }
-    // Another record starts further on, so this one is not the last. A damaged
-    // length could otherwise make it swallow the records after it.
+    // A damaged length can swallow a later record. Match its header, since
+    // the same magic bytes can occur inside a scope digest or a checksum.
     if tail[1..]
         .windows(JOURNAL_MAGIC.len())
-        .any(|bytes| bytes == JOURNAL_MAGIC)
+        .enumerate()
+        .any(|(at, bytes)| {
+            bytes == JOURNAL_MAGIC && looks_like_later_header(&tail[at + 1..], service_id, revision)
+        })
     {
         return false;
     }
@@ -108,6 +111,23 @@ pub(super) fn is_cut_short(
         return false;
     }
     tail.len() <= body_end || Sha256::digest(&tail[..body_end]).starts_with(&tail[body_end..])
+}
+
+fn looks_like_later_header(bytes: &[u8], service_id: &str, revision: u64) -> bool {
+    if !matches!(bytes.get(8), Some(&JOURNAL_VERSION | &BOOT_JOURNAL_VERSION)) {
+        return false;
+    }
+    let state_matches = match (bytes.get(9), bytes.get(10)) {
+        (Some(1 | 2), Some(1..=3)) | (Some(3), Some(0)) | (Some(5 | 6), Some(2)) => true,
+        _ => false,
+    };
+    let Some(found_revision) = bytes.get(13..21) else {
+        return false;
+    };
+    state_matches
+        && agrees(bytes, 11, &(service_id.len() as u16).to_le_bytes())
+        && u64::from_le_bytes(found_revision.try_into().expect("eight revision bytes")) > revision
+        && agrees(bytes, HEADER_LEN, service_id.as_bytes())
 }
 
 /// Whether the scope fields present in `scope` can add up to `scope_len` bytes.
@@ -271,6 +291,24 @@ mod tests {
             damaged[whole.len() - CHECKSUM_LEN] ^= 1;
             assert!(!cut_short(&damaged));
         }
+    }
+
+    #[test]
+    fn a_cut_scope_with_magic_inside_a_digest_is_still_an_unfinished_record() {
+        let mut scope = scope();
+        let digest_at = scope.len() - 80;
+        scope[digest_at..digest_at + JOURNAL_MAGIC.len()].copy_from_slice(JOURNAL_MAGIC);
+        let whole = record(BOOT_JOURNAL_VERSION, 1, 5, &scope);
+        let scope_at = SCOPE_LEN_AT + 4;
+        for end in scope_at + digest_at + JOURNAL_MAGIC.len()..whole.len() {
+            assert!(cut_short(&whole[..end]), "prefix length {end}");
+        }
+
+        // A later header can begin at that same offset even if the current
+        // record's length claims the offset is inside the digest.
+        let mut damaged = whole[..scope_at + digest_at].to_vec();
+        damaged.extend_from_slice(&record(BOOT_JOURNAL_VERSION, 1, 6, &[])[..HEADER_LEN]);
+        assert!(!cut_short(&damaged));
     }
 
     #[test]

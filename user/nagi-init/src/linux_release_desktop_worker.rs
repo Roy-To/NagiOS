@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::io;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Transfer the input only after the worker has started, so a failed launch
 /// cannot drop it along with the thread closure.
@@ -159,6 +159,20 @@ impl AppKeyInput {
         // releases. A key still held only in the producer was never sent.
         self.pending.clear();
         self.resetting = !self.pressed.is_empty();
+    }
+
+    /// Forward the remaining keys in order until they are handed off or the
+    /// close deadline expires. The caller then cancels I/O and retires the app.
+    pub(super) fn finish_close(
+        &mut self,
+        worker: &SyncSender<AppKey>,
+        deadline: Instant,
+        now: Instant,
+    ) -> Result<bool, mpsc::SendError<AppKey>> {
+        if now >= deadline {
+            return Ok(true);
+        }
+        self.flush(worker)
     }
 
     /// Hand over queued keys until the worker queue is full. Returns `true`
@@ -516,6 +530,49 @@ mod tests {
             received.len(),
             typed.len()
         );
+    }
+
+    #[test]
+    fn close_drain_stops_at_deadline_with_a_full_worker_queue() {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let first = key(30, true);
+        let pending = key(30, false);
+        send.try_send(first).unwrap();
+        let mut input = AppKeyInput::default();
+        input.queue(pending);
+
+        let now = super::Instant::now();
+        let deadline = now + WAIT;
+        assert!(!input.finish_close(&send, deadline, now).unwrap());
+        assert!(input.finish_close(&send, deadline, deadline).unwrap());
+        assert_eq!(receive.try_recv().unwrap(), first);
+        assert!(receive.try_recv().is_err());
+    }
+
+    #[test]
+    fn close_drain_preserves_input_order_when_the_worker_makes_progress() {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let mut input = AppKeyInput::default();
+        let mut evdev = Evdev::default();
+        let edges = [key(30, true), key(30, false)];
+        for edge in edges {
+            evdev.edge(edge);
+        }
+        evdev.edge(key(ESCAPE, true));
+        evdev.edge(key(48, true));
+        assert_eq!(
+            input.read_batch(WAIT, |key| key.code == ESCAPE, |wait| evdev.read(wait)),
+            KeyBatchEnd::Close
+        );
+
+        let now = super::Instant::now();
+        let deadline = now + WAIT;
+        assert!(!input.finish_close(&send, deadline, now).unwrap());
+        assert_eq!(receive.try_recv().unwrap(), edges[0]);
+        assert!(input.finish_close(&send, deadline, now).unwrap());
+        assert_eq!(receive.try_recv().unwrap(), edges[1]);
+        assert!(receive.try_recv().is_err());
+        assert!(evdev.records.contains(&KeyRecord::Key(key(48, true))));
     }
 
     #[test]
