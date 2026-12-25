@@ -10,6 +10,25 @@ installed, startable and permitted, and no search runs behind it yet.
 The contract is not final until its boundary review. Home and `nagi-init` do
 not depend on the crate, and no manifest or image changed. The tests ran on a
 macOS Host; product Linux and QEMU were not run.
+## Activity and Home Host acceptance evidence — 2026-12-26
+
+Status: **PARTIAL for 0.2-M25 and 0.2-M26; Host acceptance evidence added with
+no product-code change.**
+`tests/first-party-integration/tests/m25_m26_host_acceptance.rs` now explicitly
+checks that failed and partial Activity results have truthful English and
+Japanese wording (M25.02), Activity detail rendering omits redacted document
+content and sensitive byte counts (M25.09), and Home search removes a private
+provider result before returning results unless the caller has its visibility
+capability (M26.04). All three tests passed on the unchanged product code, which
+records these Host presentation and coordination behaviors as implemented.
+
+The pinned `nightly-2025-08-01` aarch64 macOS Host passed the first-party
+integration package's 35 library tests and three new acceptance tests, plus
+warning-denied all-targets Clippy. The Activity and Home milestones remain
+PARTIAL: no product Linux or QEMU acceptance was run. The tests-only change does
+not alter public APIs, manifests, wire formats, saved formats, permissions,
+authentication, Session, signing, `nagi-init`, or workflows.
+
 ## Action wire rejection coverage — 2026-12-25
 
 Status: **PARTIAL for 0.2-M17; Host wire tests only.** The ADR 0045
