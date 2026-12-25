@@ -245,10 +245,14 @@ mod tests {
     use nagi_model::{AppId, WorkspaceId};
 
     use crate::fixtures::{
-        demo_app_registry, demo_home_source, demo_search_providers, FixtureHomeSource,
+        demo_app_registry, demo_home_source, demo_search_providers,
+        demo_search_providers_for_registry, FixtureHomeSource,
     };
     use crate::registry::{AppDescriptor, AppRegistry, RegistryError};
-    use crate::search::{SearchContext, SearchCoordinator, SearchQuery, SearchRequestId};
+    use crate::search::{
+        ProviderDescriptor, ProviderError, ProviderId, ProviderIssueKind, SearchCandidate,
+        SearchContext, SearchCoordinator, SearchProvider, SearchQuery, SearchRequestId,
+    };
     use crate::{CapabilityContext, CapabilityId};
 
     use super::{HomeController, HomeError};
@@ -399,6 +403,58 @@ mod tests {
             .results
             .iter()
             .any(|result| result.title.contains("東京")));
+    }
+
+    struct DisabledAiSearchProvider;
+
+    impl SearchProvider for DisabledAiSearchProvider {
+        fn descriptor(&self) -> ProviderDescriptor {
+            ProviderDescriptor {
+                id: ProviderId::new("ai.semantic").unwrap(),
+                priority: 0,
+                required_capability: None,
+            }
+        }
+
+        fn search(&self, _query: &SearchQuery) -> Result<Vec<SearchCandidate>, ProviderError> {
+            Err(ProviderError::Unavailable)
+        }
+    }
+
+    #[test]
+    fn home_lexical_search_works_when_the_ai_provider_is_disabled() {
+        let registry: Arc<dyn AppRegistry> = Arc::new(demo_app_registry());
+        let mut providers = demo_search_providers_for_registry(Arc::clone(&registry));
+        providers.push(Arc::new(DisabledAiSearchProvider));
+        let home = HomeController::new(
+            registry,
+            Arc::new(demo_home_source()),
+            Arc::new(SearchCoordinator::new(Duration::from_millis(100), 200)),
+            providers,
+            true,
+        );
+        let request = SearchQuery::new(
+            "東京",
+            SearchRequestId(2),
+            SearchContext {
+                current_workspace: Some(WorkspaceId(42)),
+                current_app: Some(AppId::from_identifier(b"com.nagi.home")),
+                now_unix_seconds: 1_800_000_000,
+            },
+            crate::fixtures::demo_capabilities(),
+            crate::Locale::JaJp,
+        );
+
+        let results = home.search(request).unwrap();
+
+        assert!(results
+            .results
+            .iter()
+            .any(|result| result.title.contains("東京")));
+        assert!(results.provider_issues.iter().any(|issue| {
+            issue.provider_id.as_str() == "ai.semantic"
+                && issue.kind == ProviderIssueKind::Failed(ProviderError::Unavailable)
+        }));
     }
 
     #[test]
