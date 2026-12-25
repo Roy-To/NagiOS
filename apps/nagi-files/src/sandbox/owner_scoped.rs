@@ -487,6 +487,9 @@ impl<'root, 'report> OwnerScopedView<'root, 'report> {
                 item.entry.id, item.entry.deleted_at, kind, size, original, trash_name
             )
             .map_err(|_| FilesError::new(FilesErrorKind::ProviderFailure))?;
+            if contents.len() > MAX_METADATA_INDEX_BYTES {
+                return Err(FilesError::new(FilesErrorKind::ProviderFailure));
+            }
         }
         self.root
             .write_temp_and_replace(
@@ -1143,11 +1146,11 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         let trashed = {
             let mut state = self.ensure_state()?;
             self.ensure_trash_dir(&mut state)?;
+            if state.trash.iter().any(|item| item.entry.id == entry.id) {
+                return Err(FilesError::new(FilesErrorKind::Conflict).at(source.clone()));
+            }
             let trash_name = self.next_trash_name(&mut state)?;
             let trash_path = internal_path(&format!("{TRASH_DIR}/{trash_name}"));
-            self.root
-                .rename_without_replacement(&source_path, &trash_path)
-                .map_err(|error| map_destination_error(error).at(source.clone()))?;
             let trashed = TrashEntry {
                 id: entry.id,
                 original_location: source.clone(),
@@ -1155,12 +1158,19 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
                 size_bytes: entry.size_bytes,
                 deleted_at,
             };
-            state.trash.push(StoredTrash {
+            let mut next = state.trash.clone();
+            next.push(StoredTrash {
                 entry: trashed.clone(),
                 trash_name,
             });
-            self.persist_index(&state, &state.trash)
-                .map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(source.clone()))?;
+            // Unmoved rows are ignored by the index loader. The existing
+            // index must be durable before the payload can leave its source.
+            self.persist_index(&state, &next)
+                .map_err(|error| error.at(source.clone()))?;
+            self.root
+                .rename_without_replacement(&source_path, &trash_path)
+                .map_err(|error| map_destination_error(error).at(source.clone()))?;
+            state.trash = next;
             trashed
         };
         Ok(trashed)
@@ -1821,6 +1831,37 @@ mod tests {
             .join("profile-files-v1")
             .join(PROFILE)
             .join("root")
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_trash_index_failure_leaves_original_in_place() {
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_directory(Path::new(INTERNAL_DIR))?;
+                root.create_directory(&internal_path(TRASH_DIR))?;
+                root.create_directory(&internal_path(TEMP_INDEX_FILE))?;
+                root.create_file_new(Path::new("item"), b"original")?;
+                Ok(())
+            },
+            |files_root| {
+                let location = Location::parse("item").unwrap();
+                let recovery_reported = Cell::new(false);
+                files_root
+                    .with_active_root(|root| {
+                        let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                        assert!(provider.trash(&location).is_err());
+                    })
+                    .unwrap();
+                files_root
+                    .with_active_root(|root| {
+                        let provider = OwnerScopedView::new(root, &recovery_reported);
+                        assert!(provider.list_trash().unwrap().is_empty());
+                        assert_eq!(provider.read_file(&location, 16).unwrap(), b"original");
+                    })
+                    .unwrap();
+            },
+        );
     }
 
     #[test]
