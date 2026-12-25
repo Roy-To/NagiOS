@@ -1,3 +1,37 @@
+## M17 action risk and common model coverage — 2026-12-25
+
+Status: **PARTIAL for 0.2-M17; Host evidence only.** The Files Action API now
+checks the catalogued descriptor's risk before dispatch. An `Unknown` risk
+returns `ConfirmationRequired` before the service can run, while the current
+`Read`, `Modify`, and `Destructive` descriptors retain their explicit dispatch
+paths. The regression also requires every current catalog entry to have an
+explicit risk and keeps permanent deletion destructive and confirmation-bound.
+
+M17.04 now has a public-contract regression showing that a first-party Notes
+identity gets no undeclared intent route and no implicit capability path: the
+same undeclared intent is rejected and the same capability request reaches the
+resolver and is denied for first-party and synthetic third-party identities.
+No product code or public contract was changed for this coverage.
+
+M17.05 now has a Host integration regression that performs a real Notes create
+and a real Files rename. Both operations advance the shared Activity,
+checkpoint, and revision stores, appear through `OpenActivityEvent`, and expose
+their checkpoints through `OpenCheckpoint`. The shared ObjectId plus the
+Activity/checkpoint action types are the common model exercised here; the test
+does not claim a new public Action schema.
+
+On the pinned `nightly-2025-08-01` aarch64 macOS Host, `nagi-files` passed 156
+library tests plus seven preview acceptance tests, `nagi-pkg` passed 24 unit
+tests (one existing artifact-dependent test ignored), three manifest CLI
+tests, six diagnostic tests, and two README-flow tests, and
+`nagi-first-party-integration` passed 35 library tests plus the new integration
+test. Warning-denied all-target Clippy passed for `nagi-pkg` and the integration
+crate; `nagi-files` passed with its three pre-existing warnings limited to the
+unchanged files and lint names. Targeted rustfmt and `git diff --check` passed.
+Public API, wire, storage format, manifest, workflow, authentication, Session,
+storage ownership, signatures, and `nagi-init` are unchanged. Product Linux and
+QEMU were not run.
+
 ## Home has a product executable and session — 2026-12-24
 
 Status: **PARTIAL for 0.2-M26; not packaged and not started by any image.**
