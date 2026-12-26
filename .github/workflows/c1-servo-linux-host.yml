@@ -4,20 +4,21 @@ on:
   pull_request:
     paths:
       - tools/servo/**
+      - user/nagi-servo-embed-probe/**
       - .github/workflows/c1-servo-linux-host.yml
 
 permissions:
   contents: read
 
 concurrency:
-  group: servo-s1-linux-host-measurement
+  group: servo-s1-linux-host-measurement-${{ github.event.pull_request.number }}
   cancel-in-progress: false
 
 jobs:
   servo-linux-gnu:
     if: github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 105
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -83,3 +84,15 @@ jobs:
             ip link set lo up
             exec runuser -u "$1" -- xvfb-run -a tools/servo/probe-local-https.sh "$2" "$3"
           ' _ "$(id -un)" "$work/target/x86_64-unknown-linux-gnu/release/servoshell" "$report"
+      - name: Verify an embedded CPU frame in memory
+        if: hashFiles('user/nagi-servo-embed-probe/Cargo.toml') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/servo-s1"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/tools/servo/run-embed-linux.sh"
+          if ! tools/servo/build-linux.sh \
+            "$work" x86_64-unknown-linux-gnu embed-probe; then
+            find "$work" -maxdepth 1 -name 'build-*.log' -exec tail -n 80 {} \;
+            exit 1
+          fi

@@ -2,11 +2,16 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 WORK_DIR x86_64-unknown-linux-musl|x86_64-unknown-linux-gnu" >&2
+    echo "usage: $0 WORK_DIR x86_64-unknown-linux-musl|x86_64-unknown-linux-gnu [embed-probe]" >&2
     exit 2
 }
 
-[[ $# == 2 ]] || usage
+[[ $# == 2 || $# == 3 ]] || usage
+mode=${3:-shell}
+case "$mode" in
+    shell|embed-probe) ;;
+    *) usage ;;
+esac
 case "$2" in
     x86_64-unknown-linux-musl|x86_64-unknown-linux-gnu) target=$2 ;;
     *) usage ;;
@@ -63,6 +68,34 @@ verify_archive "$archive" || { echo 'Servo source SHA-256 mismatch.' >&2; exit 1
 source_dir=$(mktemp -d "$work/source.XXXXXXXX")
 tar -xzf "$archive" --strip-components=1 -C "$source_dir"
 cd -- "$source_dir"
+cargo_command=(build --package servoshell --bin servoshell --no-default-features --features bundled)
+if [[ "$mode" == embed-probe ]]; then
+    probe="$tools_dir/../../user/nagi-servo-embed-probe"
+    [[ ! -e nagi-servo-embed-probe ]]
+    mkdir -p nagi-servo-embed-probe/src
+    cp -- "$probe/Cargo.toml" nagi-servo-embed-probe/
+    cp -- "$probe/src/lib.rs" nagi-servo-embed-probe/src/
+    git apply --check "$tools_dir/patches/0001-register-nagi-embed-probe.patch"
+    git apply "$tools_dir/patches/0001-register-nagi-embed-probe.patch"
+    patch="$tools_dir/patches/0002-use-embedder-connected-tcp.patch"
+    git apply --check "$patch"
+    git apply "$patch"
+    contract="$tools_dir/../../crates/nagi-network-broker-contract"
+    broker="$tools_dir/../../user/nagi-servo-broker-fixture"
+    mkdir -p crates/nagi-network-broker-contract/src nagi-servo-broker-fixture/src
+    # These copies are members of the extracted Servo workspace.
+    sed '/^\[workspace\]$/d' "$contract/Cargo.toml" > crates/nagi-network-broker-contract/Cargo.toml
+    sed -e '/^\[workspace\]$/d' -e 's|../../crates/nagi-network-broker-contract|../crates/nagi-network-broker-contract|' \
+        "$broker/Cargo.toml" > nagi-servo-broker-fixture/Cargo.toml
+    cp -- "$contract/src/lib.rs" crates/nagi-network-broker-contract/src/
+    cp -- "$broker/src/lib.rs" nagi-servo-broker-fixture/src/
+    patch="$tools_dir/patches/0003-register-broker-fixture.patch"
+    git apply --check "$patch"
+    git apply "$patch"
+    rustup run "$SERVO_RUST" cargo metadata --locked --format-version 1 \
+        --filter-platform "$target" > "$work/embed-metadata.json"
+    cargo_command=(test --package nagi-servo-embed-probe --lib)
+fi
 actual_rust=$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)
 [[ "$actual_rust" == "$SERVO_RUST" ]] || { echo 'Servo Rust pin mismatch.' >&2; exit 1; }
 rustup run "$SERVO_RUST" rustc --version
@@ -79,9 +112,8 @@ stop_build() {
 }
 trap 'stop_build; exit 130' INT TERM
 log=$(mktemp "$work/build-$target.XXXXXXXX.log")
-setsid timeout --foreground --signal=TERM --kill-after=60s 12h rustup run "$SERVO_RUST" cargo build \
-    --locked --release --target "$target" --package servoshell --bin servoshell \
-    --no-default-features --features bundled >"$log" 2>&1 &
+setsid timeout --foreground --signal=TERM --kill-after=60s 12h rustup run "$SERVO_RUST" cargo \
+    "${cargo_command[@]}" --locked --release --target "$target" >"$log" 2>&1 &
 cargo_pid=$!
 # Monitor the same filesystem during Cargo's build and keep the failure log.
 while kill -0 "$cargo_pid" 2>/dev/null; do
@@ -97,5 +129,9 @@ while kill -0 "$cargo_pid" 2>/dev/null; do
     child=
 done
 wait "$cargo_pid" || { echo "Servo build failed. Build log: $log" >&2; exit 1; }
-printf 'Servo %s (%s)\nBinary: %s\nBuild log: %s\n' "$SERVO_REV" "$target" \
-    "$CARGO_TARGET_DIR/$target/release/servoshell" "$log"
+if [[ "$mode" == embed-probe ]]; then
+    cat "$log"
+else
+    printf 'Servo %s (%s)\nBinary: %s\nBuild log: %s\n' "$SERVO_REV" "$target" \
+        "$CARGO_TARGET_DIR/$target/release/servoshell" "$log"
+fi
