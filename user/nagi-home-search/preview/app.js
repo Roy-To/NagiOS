@@ -600,6 +600,7 @@
   dialog.addEventListener("click", (event) => {
     if (event.target === dialog) closeDialog();
   });
+  window.addEventListener("pagehide", () => cancelQuestion());
   window.addEventListener("hashchange", () => {
     const page = location.hash.startsWith("#/search") ? "search" : "home";
     if (page === state.page) return;

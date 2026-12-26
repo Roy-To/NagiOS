@@ -47,3 +47,22 @@ test("cancel stops the current request and ignores its late answer", () => {
   assert.deepEqual(updates.at(-1), { id: 2, phase: "insufficient" });
   assert.equal(updates.filter((event) => event.id === 1).at(-1).phase, "stopped");
 });
+
+test("leaving during loading stops the request before any generation", () => {
+  const { question, updates, advance } = fixture();
+  assert.equal(question.ask("First", "answer"), true);
+  assert.equal(question.cancel(), true);
+  advance();
+  assert.deepEqual(updates, [
+    { id: 1, phase: "loading" },
+    { id: 1, phase: "stopped" },
+  ]);
+  assert.equal(question.ask("After return", "answer"), true);
+  advance();
+  advance();
+  assert.deepEqual(updates.slice(2), [
+    { id: 2, phase: "loading" },
+    { id: 2, phase: "generating" },
+    { id: 2, phase: "answer" },
+  ]);
+});
