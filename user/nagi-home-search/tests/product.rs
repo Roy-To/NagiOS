@@ -1637,3 +1637,22 @@ fn unavailable_search_pointer_result_matches_keyboard_and_allows_a_new_query() {
     pointer.pointer_button(1, true, 12, search_focus_row_bottom(&selected, 320) - 2);
     assert_eq!(pointer.end(), launch("org.nagi.files"));
 }
+
+#[test]
+fn leaving_search_restores_home_and_clicks_the_intended_home_row() {
+    let mut desktop = Desktop::start((320, 200), Locale::JaJp, apps());
+    desktop.frame();
+    let notes = home_focus_row_top(&desktop.press(DOWN), 320);
+    let files = desktop.press(DOWN);
+    assert_ne!(notes, home_focus_row_top(&files, 320));
+
+    desktop.press(TAB);
+    desktop.press(FILES_INITIAL);
+    desktop.send(FILES_INITIAL, false);
+    let search = desktop.press(DOWN);
+    assert_ne!(search, files);
+    let restored = desktop.press(ESC);
+    assert_eq!(restored, files);
+    desktop.pointer_button(1, true, 12, notes + 2);
+    assert_eq!(desktop.end(), launch("org.nagi.notes"));
+}
