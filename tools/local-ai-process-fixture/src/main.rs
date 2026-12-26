@@ -11,6 +11,7 @@ use nagi_local_ai_channel::{
 };
 use nagi_model::{MemoryAdmissionAccount, MemoryMeasurement, MemoryReservation};
 use std::io::{self, Write};
+use std::net::Shutdown;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -143,13 +144,13 @@ fn reject_before_start(
 
 fn serve<M: MemoryMeasurement>(
     stream: UnixStream,
-    mut hold_first: bool,
+    hold_first: bool,
     engine: Option<llama::Llama>,
     measurement: M,
 ) -> Result<(), FrameError> {
     let mut reader = stream.try_clone().map_err(FrameError::Io)?;
     let (tx, rx) = mpsc::sync_channel(1);
-    std::thread::spawn(move || loop {
+    let reader_task = std::thread::spawn(move || loop {
         let frame = read_frame(&mut reader);
         let done = !matches!(&frame, Ok(Some(_)));
         if tx.send(frame).is_err() || done {
@@ -157,6 +158,25 @@ fn serve<M: MemoryMeasurement>(
         }
     });
 
+    let result = serve_requests(&stream, &rx, hold_first, engine, measurement);
+    // Release both possible waits: a socket read and a send to the bounded queue.
+    let _ = stream.shutdown(Shutdown::Both);
+    drop(rx);
+    let joined = reader_task
+        .join()
+        .map_err(|_| FrameError::Io(io::Error::other("fixture reader panicked")));
+    result.and(joined)
+}
+
+type IncomingFrame = Result<Option<(u64, Message)>, FrameError>;
+
+fn serve_requests<M: MemoryMeasurement>(
+    stream: &UnixStream,
+    rx: &mpsc::Receiver<IncomingFrame>,
+    mut hold_first: bool,
+    engine: Option<llama::Llama>,
+    measurement: M,
+) -> Result<(), FrameError> {
     let mut lifecycle = Lifecycle::default();
     let resources = MemoryAdmissionAccount::new(measurement, 0);
     let mut work = None;
@@ -164,7 +184,7 @@ fn serve<M: MemoryMeasurement>(
         let now = Instant::now();
         if let Some(Stop::WorkDeadline(id)) = lifecycle.expire(now) {
             stop_work(&mut work, &mut lifecycle, id)?;
-            failure(&stream, id, Failure::Deadline)?;
+            failure(stream, id, Failure::Deadline)?;
         }
 
         let event = match &work {
@@ -191,7 +211,7 @@ fn serve<M: MemoryMeasurement>(
                             match admission::reserve(&resources, FIXTURE_MODEL_MINIMUM_BYTES) {
                                 Ok(token) => Some(token),
                                 Err(reason) => {
-                                    reject_before_start(&stream, &mut lifecycle, id, reason)?;
+                                    reject_before_start(stream, &mut lifecycle, id, reason)?;
                                     continue;
                                 }
                             }
@@ -207,7 +227,7 @@ fn serve<M: MemoryMeasurement>(
                             Err(_) => {
                                 drop(reservation);
                                 reject_before_start(
-                                    &stream,
+                                    stream,
                                     &mut lifecycle,
                                     id,
                                     Failure::EngineExited,
@@ -227,16 +247,16 @@ fn serve<M: MemoryMeasurement>(
                             inference,
                             _reservation: reservation,
                         });
-                        send(&stream, id, &Message::Stage(stage), now + WRITE_LIMIT)?;
+                        send(stream, id, &Message::Stage(stage), now + WRITE_LIMIT)?;
                     }
-                    Admission::Busy => failure(&stream, id, Failure::Busy)?,
+                    Admission::Busy => failure(stream, id, Failure::Busy)?,
                     Admission::Stale | Admission::Closed => return Err(FrameError::Invalid),
                 }
             }
             Ok(Ok(Some((id, Message::Client(Client::Cancel))))) => {
                 if lifecycle.cancel(id, Instant::now()).is_some() {
                     stop_work(&mut work, &mut lifecycle, id)?;
-                    failure(&stream, id, Failure::Cancelled)?;
+                    failure(stream, id, Failure::Cancelled)?;
                 }
             }
             Ok(Ok(Some(_))) => return Err(FrameError::Invalid),
@@ -257,7 +277,7 @@ fn serve<M: MemoryMeasurement>(
                     continue;
                 }
                 work = None;
-                write_reply(&stream, &mut lifecycle, id, ready)?;
+                write_reply(stream, &mut lifecycle, id, ready)?;
             }
         }
     }
@@ -306,9 +326,29 @@ mod tests {
     }
 
     #[test]
-    fn engine_spawn_failure_is_a_terminal_reply_and_allows_the_next_request() {
-        use std::net::Shutdown;
+    fn rejecting_a_wrong_direction_frame_closes_the_connection_in_process() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let worker = std::thread::spawn(move || serve(server, true, None, FixedMemory));
+        write_frame(
+            &mut client,
+            1,
+            &Message::Client(Client::Start("fixture".into())),
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame(&mut client).unwrap(),
+            Some((1, Message::Stage(Stage::Generating)))
+        );
+        write_frame(&mut client, 1, &Message::Stage(Stage::Generating)).unwrap();
+        assert!(matches!(worker.join().unwrap(), Err(FrameError::Invalid)));
+        assert!(read_frame(&mut client).unwrap().is_none());
+    }
 
+    #[test]
+    fn engine_spawn_failure_is_a_terminal_reply_and_allows_the_next_request() {
         let (mut client, server) = UnixStream::pair().unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
