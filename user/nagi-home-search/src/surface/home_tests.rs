@@ -555,12 +555,24 @@ fn an_owner_refusal_keeps_the_app_selected_and_explains_that_it_did_not_open() {
 
         let frame = screen.frame();
         assert_eq!(frame.status, text(locale, "home.open_refused"));
+        let refusal = text(locale, "home.open_refused");
+        let error_nodes = home_items(&frame)
+            .into_iter()
+            .filter(|item| item.node.name.as_str() == "home.open_refused")
+            .collect::<Vec<_>>();
+        assert_eq!(error_nodes.len(), 1);
+        assert_eq!(error_nodes[0].node.role, AccessibleRole::Alert);
         let selected = frame.rows.iter().find(|row| row.selected).unwrap();
         assert_eq!(selected.app_id, chosen_id);
         assert_eq!(
             screen.handle_key(KeyCode::Enter),
             HomeKeyAction::Launch(TypedAction::LaunchApp { app_id: chosen_id })
         );
+        assert_eq!(screen.handle_key(KeyCode::ArrowDown), HomeKeyAction::Redraw);
+        assert!(home_items(&screen.frame())
+            .iter()
+            .all(|item| item.node.name.as_str() != "home.open_refused"));
+        assert_ne!(screen.frame().status, refusal);
     }
 }
 

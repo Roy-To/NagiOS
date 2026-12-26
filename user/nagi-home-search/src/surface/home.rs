@@ -30,6 +30,12 @@ pub fn home_items(frame: &HomeFrame) -> Vec<ScreenItem> {
         node: state,
         text: None,
     }];
+    if frame.open_refused {
+        items.push(ScreenItem {
+            node: plain_node(ComponentKind::ErrorState, "home.open_refused"),
+            text: None,
+        });
+    }
     if frame.incomplete && !frame.rows.is_empty() {
         items.push(ScreenItem {
             node: plain_node(ComponentKind::ErrorState, "home.apps_incomplete"),

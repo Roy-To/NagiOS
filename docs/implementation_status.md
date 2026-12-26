@@ -19,7 +19,8 @@ descriptor 4 and uses `nagi-home-owner-channel` version 1 to list apps and send
 the selected app back. The product keeps its existing unreadable-list state
 when PID 1 supplies no owner stream or answers `apps_unavailable`; it renders a
 successful empty list separately. `open_refused` keeps Home open on that app
-with localized English and Japanese text, and `open_accepted` exits cleanly so
+with localized English and Japanese text and an accessible error state that
+clears when the selection changes; `open_accepted` exits cleanly so
 PID 1 can start the app after Home is gone.
 
 A successful owner listing supplies Home's local `apps.discover` filter so the
@@ -31,8 +32,9 @@ Japanese names instead of the owner-supplied manifest name.
 The Host tests cover both listing states, refusal followed by a different
 accepted app, search and opening through the owner channel, the unavailable
 listing remaining unauthorized, known-name localization in both languages,
-and the localized refusal status and its glyphs. The pinned
-`nightly-2025-08-01` aarch64 macOS Host passed 152 tests and warning-denied
+the localized refusal status and its glyphs, and Escape closing Home before
+the first picture while the owner is still answering. The pinned
+`nightly-2025-08-01` aarch64 macOS Host passed 163 tests and warning-denied
 all-targets Clippy. The x86-64 Linux all-targets check passed; product Linux
 execution and QEMU were not run. PID 1, manifests, images, storage, Session and
 workflows are unchanged, and the current image still supplies no descriptor 4.

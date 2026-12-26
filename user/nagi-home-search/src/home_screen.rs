@@ -50,6 +50,9 @@ pub struct HomeFrame {
     pub phase: HomePhase,
     pub title: String,
     pub status: String,
+    /// PID 1 refused the most recent open request, so the status is an error
+    /// in addition to the selected row's ordinary availability.
+    pub open_refused: bool,
     /// Some apps could not be read and are not in `rows`.
     pub incomplete: bool,
     pub rows: Vec<HomeRow>,
@@ -246,6 +249,7 @@ impl HomeScreen {
             phase: self.phase,
             title: text("home.title"),
             status,
+            open_refused: self.open_refused,
             incomplete: self.incomplete,
             rows,
             keys,
