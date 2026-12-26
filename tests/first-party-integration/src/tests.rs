@@ -3,6 +3,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nagi_cli::diagnostics::{DiagnosticEvent, DiagnosticSink, JsonLinesSink, Severity};
 use nagi_files::{
     Actor as FilesActor, CapabilitySet, FileName, FilesService, InMemoryProvider, Location,
     ResourceId,
@@ -1343,6 +1344,48 @@ fn activity_and_checkpoint_visibility_policies_are_user_scoped() {
     .unwrap();
     assert!(PreviewCheckpointPolicy.can_read(user, &checkpoint));
     assert!(!PreviewCheckpointPolicy.can_read(other_user, &checkpoint));
+}
+
+#[test]
+fn diagnostic_debug_events_do_not_enter_user_activity() {
+    let host = IntegratedHost::new().unwrap();
+    let diagnostic =
+        DiagnosticEvent::new(Severity::Debug, "integration", "TEST.DEBUG", "debug detail")
+            .expect("construct diagnostic event");
+    let mut sink = JsonLinesSink::new(Vec::new());
+    let before = host.history.counts().unwrap();
+
+    sink.write_event(&diagnostic)
+        .expect("write diagnostic event");
+
+    assert_eq!(host.history.counts().unwrap(), before);
+
+    let operation = {
+        let mut files = host.files.lock().unwrap();
+        files
+            .create_folder(
+                &Location::root(),
+                &FileName::parse("Diagnostic boundary").unwrap(),
+                FilesActor::User,
+            )
+            .unwrap()
+            .1
+    };
+    assert!(crate::operation_completed(&operation));
+    let after_user_activity = host.history.counts().unwrap();
+    assert_eq!(after_user_activity.0, before.0 + 1);
+
+    sink.write_event(&diagnostic)
+        .expect("write diagnostic after user activity");
+
+    assert_eq!(host.history.counts().unwrap(), after_user_activity);
+    assert_eq!(
+        String::from_utf8(sink.into_inner())
+            .expect("diagnostic output is UTF-8")
+            .lines()
+            .count(),
+        2
+    );
 }
 
 #[test]

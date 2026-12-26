@@ -1676,6 +1676,22 @@ fn read_fingerprint(
     Ok(document)
 }
 
+pub(super) fn diagnostic_fingerprint_association(
+    root: &Path,
+    input: &str,
+) -> Result<Value, crate::commands::CliError> {
+    let document = read_fingerprint(root, input)?;
+    Ok(json!({
+        "schema_version": document.schema_version,
+        "compatibility_digest_algorithm": document.compatibility.digest_algorithm,
+        "compatibility_digest": document.compatibility.digest,
+        "source_commit": document.compatibility.inputs.source.commit_sha,
+        "source_worktree_dirty": document.compatibility.inputs.source.dirty,
+        "artifact_count": document.artifacts.len(),
+        "artifact_inventory_digest": digest_serializable(&document.artifacts)?,
+    }))
+}
+
 fn validate_fingerprint(document: &FingerprintDocument) -> Result<(), crate::commands::CliError> {
     if document.schema_version != FINGERPRINT_SCHEMA_VERSION {
         return Err(config_error(format!(
