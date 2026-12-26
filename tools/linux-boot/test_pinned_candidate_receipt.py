@@ -61,3 +61,11 @@ class PinnedReceiptTests(unittest.TestCase):
             result = complete(path, 102, 1, "failed", {}, {}, {})
             self.assertEqual(result["outcome"], "failed")
             self.assertFalse(result["release_accepted"])
+
+    def test_invalid_completion_outcome_cannot_create_a_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            begin(path, "1" * 40, "2" * 40, 103, 1)
+            with self.assertRaisesRegex(ValueError, "outcome"):
+                complete(path, 103, 1, "queued", {}, {}, {})
+            self.assertFalse((path / "completed.json").exists())

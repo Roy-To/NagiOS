@@ -7,6 +7,7 @@ import re
 from main_image_evidence import BUNDLE_FILES, evidence, require_guest_check
 
 ARTIFACTS = {*BUNDLE_FILES, "init"}
+OUTCOMES = ("success", "failed")
 
 
 def read(path):
@@ -31,6 +32,8 @@ def begin(directory, candidate, workflow, run, attempt):
 
 
 def complete(directory, run, attempt, outcome, build, flows, pins):
+    if outcome not in OUTCOMES:
+        raise ValueError("expected a terminal run outcome")
     start = read(directory / "started.json")
     if (start["run_id"], start["run_attempt"]) != (run, attempt):
         raise ValueError("attempt differs from start receipt")
@@ -68,7 +71,7 @@ def main():
     start.add_argument("workflow")
     finish = sub.add_parser("complete")
     finish.add_argument("directory", type=Path)
-    finish.add_argument("--outcome", choices=("success", "failed"), required=True)
+    finish.add_argument("--outcome", choices=OUTCOMES, required=True)
     finish.add_argument("--bundle", type=Path, required=True)
     finish.add_argument("--flows", type=Path, required=True)
     verify = sub.add_parser("verify")
