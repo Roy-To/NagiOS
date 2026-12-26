@@ -4770,6 +4770,72 @@ fn sandbox_cancelled_recursive_copy_cleans_up_its_created_tree() {
 }
 
 #[test]
+fn sandbox_partial_file_copy_can_retry_with_separate_activity_outcomes() {
+    let temp = TempSandbox::new();
+    let source = Location::parse("report.txt").unwrap();
+    let target = FileName::parse("copy.txt").unwrap();
+    let target_path = Location::root().join(&target);
+    let bytes = vec![b'x'; 128 * 1024];
+    fs::write(temp.path().join(source.as_str()), &bytes).unwrap();
+    let activity = ActivityRecorder::default();
+    let mut files = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    )
+    .with_activity_sink(activity.clone());
+    let original = files.metadata(&source).unwrap();
+    let cancelled = files
+        .copy_cancellable(
+            &original,
+            &Location::root(),
+            &target,
+            Actor::Agent,
+            &CancellationToken::new(),
+            || {
+                if fs::metadata(temp.path().join(target_path.as_str())).is_ok_and(|m| m.len() > 0) {
+                    return Err(crate::FilesError::new(FilesErrorKind::ProviderUnavailable));
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(cancelled.kind, FilesErrorKind::ProviderUnavailable);
+    assert_eq!(
+        files.metadata(&target_path).unwrap_err().kind,
+        FilesErrorKind::NotFound
+    );
+
+    let (copied, second) = files
+        .copy(
+            &original,
+            &Location::root(),
+            &target,
+            Actor::Agent,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert_ne!(original.id, copied.id);
+    drop(files);
+    let reopened = SandboxProvider::new(temp.path()).unwrap();
+    for entry in [original, copied] {
+        let path = entry.child_location();
+        assert_eq!(reopened.metadata(&path).unwrap().id, entry.id);
+        assert_eq!(reopened.read_file(&path, bytes.len()).unwrap(), bytes);
+    }
+
+    let events = activity.0.lock().unwrap();
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0].result, ActivityOutcome::Started);
+    assert_eq!(events[1].result, ActivityOutcome::Failed(cancelled.kind));
+    assert_eq!(events[0].transaction_id, events[1].transaction_id);
+    assert_eq!(events[2].result, ActivityOutcome::Started);
+    assert_eq!(events[3].result, ActivityOutcome::Succeeded);
+    assert_eq!(events[2].transaction_id, second.transaction_id);
+    assert_eq!(events[3].transaction_id, second.transaction_id);
+    assert_ne!(events[1].transaction_id, second.transaction_id);
+}
+
+#[test]
 fn sandbox_trash_persists_and_restore_preserves_resource_identity() {
     let temp = TempSandbox::new();
     fs::write(temp.path().join("restore.txt"), b"restore me").unwrap();
