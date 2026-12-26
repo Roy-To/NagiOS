@@ -8,7 +8,9 @@ from pathlib import Path
 
 from boot_acceptance import _parse_newc_records
 from build_main_image import newc
-from run_main_image_baseline import assess, load_window, run, verify_bundle, with_workload
+from run_main_image_baseline import (
+    DESKTOP_READY, assess, load_window, run, verify_bundle, with_workload,
+)
 
 START = "nagi-m28: workload=started memory_mib=512 cpu_workers=1 io=initramfs"
 STOP = "nagi-m28: workload=stopped signal=15"
@@ -112,3 +114,66 @@ class BaselineTest(unittest.TestCase):
                 guest.assert_not_called()
                 self.assertFalse(result["passed"])
                 self.assertEqual(result["error_type"], "ValueError")
+
+    def test_success_receipt_records_the_exact_bundle_and_initial_data_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "source"
+            bundle.mkdir()
+            contents = {
+                "kernel.bzImage": b"kernel", "system.raw": b"system",
+                "data-template.raw": b"data",
+                "initramfs.cpio": newc([("init", 0o100755, b"product")], {}),
+            }
+            for name, value in contents.items():
+                (bundle / name).write_bytes(value)
+            digests = {name: hashlib.sha256(value).hexdigest()
+                       for name, value in contents.items()}
+            digests["init"] = hashlib.sha256(b"product").hexdigest()
+            source = "1" * 40
+            (bundle / "build.json").write_text(json.dumps(dict(digests, source=source)))
+            worker = root / "worker"
+            worker.write_bytes(b"synthetic")
+            output = root / "result"
+            launched = {}
+
+            def capture_launch(launch_bundle, run_dir, boot):
+                self.assertEqual(boot, 1)
+                launched.update({name: hashlib.sha256((launch_bundle / name).read_bytes())
+                                 .hexdigest() for name in contents})
+                wrapped_init, entries = _parse_newc_records(
+                    (launch_bundle / "initramfs.cpio").read_bytes(),
+                    retain_payloads={"nagi-m28-product-init"},
+                )
+                launched["workload"] = hashlib.sha256(wrapped_init).hexdigest()
+                product = next(payload for name, _, payload in entries
+                               if name == "nagi-m28-product-init")
+                launched["product_init"] = hashlib.sha256(product).hexdigest()
+                self.assertEqual((run_dir / "data.raw").read_bytes(),
+                                 contents["data-template.raw"])
+                return guest
+
+            saved = dict.fromkeys(("notes", "calendar", "files"), True)
+            with patch("run_main_image_baseline.TimedGuest") as guest_type, \
+                 patch("run_main_image_baseline.Baseline") as flow_type, \
+                 patch("run_main_image_baseline.saved_text", return_value=saved), \
+                 patch("run_main_image_baseline.scrub_secret", return_value=False):
+                guest = guest_type.return_value
+                guest_type.side_effect = capture_launch
+                guest.lines.side_effect = [[START, STOP], [START, STOP, DESKTOP_READY],
+                                           [START, STOP, DESKTOP_READY]]
+                flow = flow_type.return_value
+                flow.bundle = output / "bundle"
+                flow.samples = APPS
+                flow.reopened = {"notes": b"notes"}
+                flow.shot.side_effect = [b"desktop", b"notes"]
+                result = run(bundle, worker, output, "en", source)
+
+            guest.stop.assert_called_once()
+            self.assertTrue(result["passed"])
+            self.assertEqual(result["source"], source)
+            self.assertEqual(result["original_artifacts"], digests)
+            self.assertEqual(result["artifacts"], launched)
+            self.assertNotEqual(launched["initramfs.cpio"], digests["initramfs.cpio"])
+            self.assertEqual(json.loads((output / "result.json").read_text()), result)
+            self.assertFalse((output / "run/data.raw").exists())
