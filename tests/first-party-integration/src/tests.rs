@@ -1113,7 +1113,7 @@ fn notes_restore_as_copy_keeps_reference_targets_and_distinct_history() {
         .add_file_reference(&session, target, "synthetic link".to_owned())
         .unwrap();
     let original = session.flush().unwrap();
-    host.notes.close_note(original.id).unwrap();
+    assert_eq!(host.notes.close_note(original.id).unwrap(), original);
 
     let copy = host
         .notes
@@ -1127,17 +1127,25 @@ fn notes_restore_as_copy_keeps_reference_targets_and_distinct_history() {
     assert_eq!(copy.blocks[0].kind, original.blocks[0].kind);
     assert_eq!(host.notes.get_note(original.id).unwrap(), original);
 
+    let mut references = Vec::new();
     for note in [original, copy] {
         let reference = host
             .history
             .note_snapshot_ref(note.id, note.revision)
             .unwrap()
-            .expect("saved note has a distinct history reference");
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing history reference for note {:?} revision {}",
+                    note.id, note.revision
+                )
+            });
+        references.push(reference);
         assert_eq!(
             host.history.load_note_snapshot(reference).unwrap(),
             Some(note)
         );
     }
+    assert_ne!(references[0], references[1]);
 }
 
 #[test]
