@@ -135,10 +135,19 @@ fn run() -> Result<(), String> {
             _ => Err(FilesError::new(FilesErrorKind::InvalidLocation)),
         };
         if let Err(error) = result {
-            println!("{}", localized_error(locale, &error));
+            if command == "save" && error.kind == FilesErrorKind::PartialFailure {
+                println!("{}", save_requires_reopen_message(locale));
+            } else {
+                println!("{}", localized_error(locale, &error));
+            }
         }
     }
     Ok(())
+}
+
+fn save_requires_reopen_message(locale: Locale) -> &'static str {
+    localization::text(locale, "files.preview.save_requires_reopen")
+        .expect("save recovery message exists in the English catalog")
 }
 
 fn parse_rights(value: &str) -> Result<Vec<CapabilityRight>, String> {

@@ -112,6 +112,44 @@ impl FilesCanvas for FilesCanvasCapture {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn host_preview_does_not_describe_a_partially_written_save_as_a_bad_path() {
+    let sandbox = PreviewSandbox::new();
+    fs::write(sandbox.path().join("draft.txt"), b"original").unwrap();
+
+    // Restrict the preview child only. Ignore the size-limit signal so its
+    // normal I/O error path can report the result of a short write.
+    let mut preview = Command::new("sh")
+        .args([
+            "-c",
+            r#"trap '' XFSZ && ulimit -f 1 && exec "$@""#,
+            "files-preview-size-limit",
+            env!("CARGO_BIN_EXE_nagi-files-preview"),
+        ])
+        .arg(sandbox.path())
+        .args(["--allow", "enumerate,read,write"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        preview.stdin.take().unwrap(),
+        "select 1\nsave {}\nquit",
+        "x".repeat(8192)
+    )
+    .unwrap();
+    let output = preview.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(!stdout.contains("files.write applied"), "{stdout}");
+    assert!(
+        stdout.contains("The file may have changed. Open it again before saving."),
+        "{stdout}"
+    );
+}
+
 #[test]
 fn host_preview_saves_and_reopens_the_focused_file_in_one_session() {
     const FILE_NAME: &str = "draft.txt";
