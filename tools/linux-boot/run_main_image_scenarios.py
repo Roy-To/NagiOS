@@ -910,7 +910,8 @@ def new_items(view: DataView, before: DataView) -> tuple[list[str], int, set[str
     Notes titled "Earlier NN" are the scenario's own setup and are left out.
     """
     notes = [key for key, note in view.notes.items()
-             if key not in before.notes and not note.title.startswith("Earlier ")]
+             if key not in before.notes and not note.deleted
+             and not note.title.startswith("Earlier ")]
     return notes, view.event_count() - before.event_count(), view.files - before.files
 
 
@@ -986,7 +987,7 @@ def fast_typing(s: Scenario) -> dict[str, bool]:
     checks.update(typed_checks(s, last, first, fast, quick))
     checks["earlier notes kept"] = all(
         (note := last.note(f"Earlier {number:02d}")) is not None
-        and note.body == f"body {number}" for number in range(11))
+        and note.body == f"body {number}" and not note.deleted for number in range(11))
     steady_notes, _, steady_names = new_items(first, empty)
     checks[f"text typed at {slow} still there"] = (
         len(steady_notes) == 1 and last.notes.get(steady_notes[0]) == first.notes[steady_notes[0]]

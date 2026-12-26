@@ -246,3 +246,13 @@ class ScenarioEvidenceTests(unittest.TestCase):
                       ])):
                     checks = scenarios.data_full(scenario)
                 self.assertIs(checks["Files items on Data before freeing space stay saved"], kept)
+
+    def test_deleted_note_does_not_count_as_a_saved_typing_result(self):
+        scenario = Mock(info={})
+        view = DataView(notes={"id": Note("title", "body", True, 2)})
+        checks = scenarios.typed_checks(
+            scenario, view, DataView(), "32 keys/s",
+            {"title": "title", "body": "body", "event": "event", "name": "name"},
+        )
+        self.assertIs(checks["at 32 keys/s: one new note saved"], False)
+        self.assertIs(checks["at 32 keys/s: note body whole"], False)
