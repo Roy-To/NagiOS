@@ -1,0 +1,37 @@
+# Linux CPU inference measurement
+
+This is a Linux Host measurement of the 0.2 local AI engine. It builds a static
+x86_64 Linux musl executable from [llama.cpp v1.2.0](https://github.com/ggml-org/llama.cpp/releases/tag/v1.2.0)
+using the official Zig 0.15.2 distribution. Both archives must match
+`linux-musl.lock` before extraction. The former 35 patches addressed the
+archived Nagi libc, no-exception C++ runtime, and adapters used by that target.
+This measurement uses upstream code and the Linux musl C++ runtime. It applies
+none of those patches.
+
+Build on x86_64 Linux or cross-compile on arm64 macOS with Bash, curl,
+shasum, CMake, Ninja, and tar. Keep the working directory outside tracked
+source files, or under the repository's ignored `out/` directory.
+
+```sh
+tools/llama/build-linux-musl.sh out/llama-linux-host
+```
+
+On x86_64 Linux, Python 3.11 or later can download the official model or accept
+a local copy with `--model`. Both paths verify the exact size and SHA-256 from
+`third_party/models.lock` before launching the server.
+
+```sh
+python3 tools/llama/measure-granite.py out/llama-linux-host \
+  --server out/llama-linux-host/llama-server
+```
+
+The first timing covers process launch through model readiness and excludes
+download and hash verification. First-text and completion timings are measured
+per request. The Japanese request reuses the process but disables prompt caching.
+Tokens per second and token count are taken from the engine's final events.
+Peak RSS is the process high-water mark from Linux `/proc`. The job reports the
+CPU, available threads, host and cgroup memory, executable size and digest,
+engine pin, and model pin. The server binds only to loopback and is stopped
+afterward. Generated text, binaries, model data, and diagnostic logs are kept
+off GitHub artifacts. Measurements apply to the reported Linux host. Product
+startup, isolation, and reference-machine behavior require separate acceptance.

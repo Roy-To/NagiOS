@@ -1,0 +1,45 @@
+name: Files llama.cpp Linux Host measurement
+
+on:
+  pull_request:
+    paths:
+      - 'tools/llama/**'
+      - '.github/workflows/files-llama-linux-host.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: local-ai-linux-host-measurement
+  cancel-in-progress: false
+
+jobs:
+  linux-musl-cpu:
+    if: github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build and check the static CPU executable
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/files-llama"
+          tools/llama/build-linux-musl.sh "$output"
+          readelf -h "$output/llama-server"
+          readelf -h "$output/llama-server" | grep -q 'Advanced Micro Devices X86-64'
+          if readelf -l "$output/llama-server" | grep -q INTERP; then
+            echo "Unexpected ELF interpreter" >&2
+            exit 1
+          fi
+          if readelf -d "$output/llama-server" | grep -q NEEDED; then
+            echo "Unexpected shared dependency" >&2
+            exit 1
+          fi
+          "$output/llama-server" --version
+      - name: Measure Granite load and two CPU completions
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/files-llama"
+          python3 tools/llama/measure-granite.py "$output" --server "$output/llama-server"
