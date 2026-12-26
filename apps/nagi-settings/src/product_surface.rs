@@ -270,6 +270,39 @@ impl<'a, S: PreferencesPersistence> ProductSettings<'a, S> {
         }
     }
 
+    #[cfg(any(
+        test,
+        all(
+            unix,
+            target_os = "linux",
+            target_arch = "x86_64",
+            feature = "m10-desktop"
+        )
+    ))]
+    fn handle_surface_input(
+        &mut self,
+        keyboard: &mut ProductSettingsKeyboard,
+        kind: nagi_desktop_surface_contract::SurfaceInputKind,
+    ) -> ProductSettingsAction {
+        use nagi_desktop_surface_contract::SurfaceInputKind;
+
+        match kind {
+            SurfaceInputKind::Key { code, pressed } => match keyboard.handle_key(code, pressed) {
+                ProductSettingsKeyInput::Ignored => ProductSettingsAction::Ignored,
+                ProductSettingsKeyInput::Apply(input) => self.handle_input(input),
+            },
+            SurfaceInputKind::PointerMotion { x, y } => self.handle_pointer_motion(x, y),
+            SurfaceInputKind::PointerButton {
+                // The release Desktop sends its normalized button number.
+                button: 1,
+                pressed: true,
+                x,
+                y,
+            } => self.handle_pointer_button(x, y),
+            _ => ProductSettingsAction::Ignored,
+        }
+    }
+
     pub(crate) fn show_password_change_unavailable(&mut self) {
         self.notice = Some(ProductSettingsNotice::PasswordChangeUnavailable);
     }
@@ -494,16 +527,13 @@ const fn character_width(character: char) -> i32 {
 mod client {
     use std::os::unix::net::UnixStream;
 
-    use libnagi::INPUT_BUTTON_PRIMARY;
-    use nagi_desktop_surface_contract::{
-        SurfaceClient, SurfaceClientError, SurfaceError, SurfaceInputEvent, SurfaceInputKind,
-    };
+    use nagi_desktop_surface_contract::{SurfaceClient, SurfaceClientError, SurfaceError};
     use nagi_ui::{color, ColorRole, TypeRole};
 
     use super::{
         draw_product_settings, ProductCanvasRect, ProductSettings, ProductSettingsAction,
-        ProductSettingsCanvas, ProductSettingsKeyInput, ProductSettingsKeyboard,
-        PRODUCT_SETTINGS_HEIGHT, PRODUCT_SETTINGS_WIDTH,
+        ProductSettingsCanvas, ProductSettingsKeyboard, PRODUCT_SETTINGS_HEIGHT,
+        PRODUCT_SETTINGS_WIDTH,
     };
     use crate::{settings_store::runtime::PreferencesPersistence, ui::Painter};
 
@@ -599,7 +629,10 @@ mod client {
             let Some(event) = self.client.receive_input_event()? else {
                 return Ok(None);
             };
-            Ok(Some(self.apply_input(event)))
+            Ok(Some(
+                self.settings
+                    .handle_surface_input(&mut self.keyboard, event.kind),
+            ))
         }
 
         fn copy_rgba8_frame(&mut self) {
@@ -616,27 +649,6 @@ mod client {
                 .zip(self.frame.chunks_exact_mut(core::mem::size_of::<u32>()))
             {
                 rgba.copy_from_slice(&pixel.to_le_bytes());
-            }
-        }
-
-        fn apply_input(&mut self, event: SurfaceInputEvent) -> ProductSettingsAction {
-            match event.kind {
-                SurfaceInputKind::Key { code, pressed } => {
-                    match self.keyboard.handle_key(code, pressed) {
-                        ProductSettingsKeyInput::Ignored => ProductSettingsAction::Ignored,
-                        ProductSettingsKeyInput::Apply(input) => self.settings.handle_input(input),
-                    }
-                }
-                SurfaceInputKind::PointerMotion { x, y } => {
-                    self.settings.handle_pointer_motion(x, y)
-                }
-                SurfaceInputKind::PointerButton {
-                    button: INPUT_BUTTON_PRIMARY,
-                    pressed: true,
-                    x,
-                    y,
-                } => self.settings.handle_pointer_button(x, y),
-                _ => ProductSettingsAction::Ignored,
             }
         }
     }
