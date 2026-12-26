@@ -747,6 +747,22 @@ fn checkpoint_failure_is_visible_and_does_not_fake_checkpoint_success() {
         service.metadata(&folder.child_location()).unwrap().id,
         folder.id
     );
+
+    let item = Location::parse("notes.txt").unwrap();
+    let original = service
+        .provider_mut()
+        .insert_file(&item, b"original")
+        .unwrap();
+    let (saved, save_result) = service
+        .write_file(&original, b"updated", Actor::User)
+        .unwrap();
+    assert_eq!(save_result.outcome, OperationOutcome::Applied);
+    assert_eq!(
+        save_result.checkpoint,
+        HookStatus::Failed("snapshot service down".into())
+    );
+    assert_eq!(saved.id, original.id);
+    assert_eq!(service.read_file(&item).unwrap(), b"updated");
 }
 
 #[test]
