@@ -439,6 +439,20 @@ fn autosave_retry_stops_when_the_owner_commits_a_newer_revision() {
         assert_eq!(discard(view), ProductInputOutcome::Refresh);
         assert_eq!(view.selected_document.as_ref(), Some(&newer));
         assert_reason(view, None);
+
+        press(view, INPUT_KEY_TAB);
+        press(view, KEY_A);
+        let next_save = view.autosave.deadline().unwrap();
+        view.save_pending_draft(next_save);
+
+        assert_reason(view, None);
+        assert_eq!(view.autosave.deadline(), None);
+        let saved = store.load(newer.id).unwrap().unwrap();
+        assert_eq!(saved.revision, 3);
+        assert_eq!(saved.title, newer.title);
+        assert_eq!(saved.search_text(), "bodya");
+        assert_eq!(store.load_revision(newer.id, 2).unwrap(), Some(newer));
+        assert_eq!(store.load_revision(saved.id, 4).unwrap(), None);
     });
 }
 
