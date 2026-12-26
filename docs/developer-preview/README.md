@@ -168,11 +168,11 @@ cargo run --manifest-path tools/nagi-pkg/Cargo.toml --offline --locked -- \
 
 1. コマンド全体、終了コード、ホスト OS/CPU、`rustc --version`、
    `./nagi doctor` の結果を保存します。
-2. CLI が表示した `out/logs/...` のパスを開き、最初の `FAIL` または
-   compiler error とその前後のトレースを確認します。
-3. 受け入れコマンドで確認する場合は、同じ QEMU 実行のシリアルログと
-   `Nagi ... PASS` marker の有無を記録します。PASS marker がない場合は、
-   コマンドが終了しただけで受け入れ成功としません。
+2. 端末出力と、CLI が出力先を表示した場合はそのファイルを確認します。
+   最初の `FAIL` またはコンパイルエラーの前後を保存します。
+3. ホスト試験は試験名と結果を記録します。開発イメージを QEMU で
+   起動した場合は、同じ実行のシリアルログと対象の `Nagi ... PASS`
+   マーカーの有無を記録します。
 4. CI で再現した場合は workflow run URL と commit SHA を添えます。
    ローカルの `out/logs/` は CI に自動添付されるとは限りません。
 
