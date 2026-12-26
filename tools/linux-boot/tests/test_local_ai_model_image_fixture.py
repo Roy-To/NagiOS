@@ -267,6 +267,30 @@ class LocalAiImageTests(unittest.TestCase):
             self.assertEqual(fixture.verify(old, old_pin, 7, DEBUGFS).generation, 7)
             self.assertEqual(fixture.verify(staged, new_pin, 8, DEBUGFS).generation, 8)
 
+    def test_verity_valid_image_with_wrong_engine_cannot_return_a_profile(self):
+        with tempfile.TemporaryDirectory() as root:
+            staging = Path(root) / "sources"
+            staging.mkdir()
+            optimized = fixture.PROFILES["avx2"]["path"]
+            for name, payload in fixture.PAYLOADS.items():
+                if name == optimized:
+                    payload = bytes([payload[0] ^ 1]) + payload[1:]
+                (staging / name).write_bytes(payload)
+            output = Path(root) / "wrong-engine"
+            fixture.system.create_image(staging, output, fixture.system.MIN_DATA_BLOCKS, MKE2FS)
+            metadata = (output / fixture.system.METADATA_NAME).read_bytes()
+            fixture.system.verify_image(output / fixture.system.IMAGE_NAME, metadata)
+            raw = fixture.system.encode_metadata(fixture.descriptor(3, json.loads(metadata)))
+            (output / fixture.DESCRIPTOR).write_bytes(raw)
+
+            result = self.run_tool(
+                "select-runtime", str(output), "--descriptor-sha256", fixture.digest(raw),
+                "--generation", "3", "--debugfs", DEBUGFS,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertIn(f"synthetic payload mismatch: {optimized}", result.stderr)
+
     def test_missing_image_rejects_fixture_without_creating_output(self):
         with tempfile.TemporaryDirectory() as root:
             output = Path(root) / "missing"
