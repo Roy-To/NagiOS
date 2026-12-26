@@ -131,6 +131,15 @@ mod tests {
     }
 
     #[test]
+    fn untranslated_calendar_pointer_label_uses_the_english_catalog() {
+        let partial_japanese = b"calendar.pointer.keep=Keep\n";
+        assert_eq!(
+            lookup_with_fallback(partial_japanese, EN_US, "calendar.pointer.discard"),
+            Some("Discard")
+        );
+    }
+
+    #[test]
     fn missing_keys_return_safe_text_without_exposing_the_key() {
         let key = "private.internal.key";
         let value = text(Locale::JaJp, key);
