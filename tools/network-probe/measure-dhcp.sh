@@ -5,7 +5,9 @@ client=$1
 root=$2
 mkdir -m 700 "$root"
 cd "$root"
-[[ $(ls /sys/class/net) == lo ]]
+# The inherited sysfs mount can describe the outer network namespace.
+interfaces=$(ip -o link show)
+[[ "$interfaces" != *$'\n'* && "$interfaces" =~ ^[0-9]+:[[:space:]]lo: ]]
 test "$(readlink /proc/self/ns/mnt)" != "$(readlink /proc/1/ns/mnt)"
 mount --make-rprivate /
 ip link set lo up
@@ -44,7 +46,8 @@ chmod 700 lease.sh
 
 if [[ "$client" == NetworkManager ]]; then
     # Separate daemon state, profiles, bus, and resolver from the runner.
-    mkdir -p /run/NetworkManager /var/lib/NetworkManager
+    test -d /run/NetworkManager
+    test -d /var/lib/NetworkManager
     mount -t tmpfs -o mode=0755 tmpfs /run/NetworkManager
     mount -t tmpfs -o mode=0755 tmpfs /var/lib/NetworkManager
     mount -t tmpfs -o mode=0755 tmpfs /etc/NetworkManager
