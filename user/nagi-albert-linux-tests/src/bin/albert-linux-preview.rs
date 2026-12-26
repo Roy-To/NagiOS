@@ -1,9 +1,12 @@
 //! Linux Host entry for Albert with fixed, network-free page images.
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
 use nagi_albert::browser_state::BrowserState;
 use nagi_albert::chrome_surface::{place_page, render_chrome, PAGE_TOP};
 use nagi_albert::input::{address_key_action, chrome_action_at};
+use nagi_albert::navigation::{NavigationPhase, NavigationRequest};
+use nagi_albert::tabs::TabId;
 use nagi_albert::ui::{self, BrowserChromeAction as Action, BrowserChromeOutcome};
 
 #[path = "../albert_preview/panels.rs"]
@@ -138,6 +141,8 @@ struct Preview {
     engine: FakeEngine,
     tick: u64,
     panel: Option<PanelState>,
+    japanese: bool,
+    pending: BTreeMap<TabId, NavigationRequest>,
 }
 
 impl Preview {
@@ -147,6 +152,8 @@ impl Preview {
             engine: FakeEngine::default(),
             tick: 0,
             panel: None,
+            japanese: false,
+            pending: BTreeMap::new(),
         }
     }
 
@@ -164,15 +171,20 @@ impl Preview {
 
     fn dispatch(&mut self, action: Action) -> Result<(), String> {
         let previous_tab = self.state.active_tab_id();
+        let closing = match &action {
+            Action::CloseTab(tab) => Some(*tab),
+            _ => None,
+        };
         self.tick += 1;
         let outcome =
             ui::dispatch(&mut self.state, action, self.tick).map_err(|e| format!("{e:?}"))?;
+        if let Some(tab) = closing.filter(|&tab| self.state.tab(tab).is_none()) {
+            self.pending.remove(&tab);
+        }
         match outcome {
             BrowserChromeOutcome::Navigate(request) => {
-                let title = self.engine.load(&request.url);
-                self.state
-                    .complete_navigation(request.tab_id, request.id, title, self.tick)
-                    .map_err(|e| format!("{e:?}"))?;
+                self.pending.remove(&request.tab_id);
+                self.finish_navigation(request, false)?;
             }
             BrowserChromeOutcome::Changed if previous_tab != self.state.active_tab_id() => {
                 self.engine = FakeEngine::default();
@@ -180,6 +192,39 @@ impl Preview {
             _ => {}
         }
         Ok(())
+    }
+
+    fn finish_navigation(
+        &mut self,
+        request: NavigationRequest,
+        failed: bool,
+    ) -> Result<(), String> {
+        let result = if failed {
+            self.state.fail_navigation(
+                request.tab_id,
+                request.id,
+                "Fixture could not open the page",
+            )
+        } else {
+            let title = self.engine.load(&request.url);
+            self.state
+                .complete_navigation(request.tab_id, request.id, title, self.tick)
+        };
+        result.map(|_| ()).map_err(|e| format!("{e:?}"))
+    }
+
+    fn status_label(&self) -> &'static str {
+        let phase = self.state.active_tab().map(|tab| tab.navigation().phase());
+        match (phase, self.japanese) {
+            (Some(NavigationPhase::Loading), false) => "Loading",
+            (Some(NavigationPhase::Loading), true) => "読み込み中",
+            (Some(NavigationPhase::Failed { .. }), false) => "Could not open",
+            (Some(NavigationPhase::Failed { .. }), true) => "開けません",
+            (Some(NavigationPhase::Completed), false) => "Loaded",
+            (Some(NavigationPhase::Completed), true) => "表示済み",
+            (_, false) => "Ready",
+            (_, true) => "待機中",
+        }
     }
 
     fn open_link(&mut self) -> Result<(), String> {
@@ -190,6 +235,7 @@ impl Preview {
         };
         let tab = self.state.active_tab_id().ok_or("no active tab")?;
         self.tick += 1;
+        self.pending.remove(&tab);
         let title = self.engine.load(destination);
         self.state
             .content_navigated(tab, destination, title, self.tick)
@@ -291,12 +337,20 @@ impl Preview {
             .and_then(|_| render_chrome(&mut frame, WIDTH, HEIGHT, STRIDE, &ui::view(&self.state)))
             .map_err(|e| format!("{e:?}"))?;
         if let Some(panel) = &self.panel {
-            panel.draw(&mut frame, &self.state, false);
+            panel.draw(&mut frame, &self.state, self.japanese);
         }
         panels::draw_nav(
             &mut frame,
             self.panel.as_ref().map(|panel| panel.kind),
-            false,
+            self.japanese,
+        );
+        draw_text(
+            &mut frame,
+            8,
+            187,
+            WIDTH - 16,
+            self.status_label(),
+            [25, 79, 91, 255],
         );
         Ok(frame)
     }
@@ -306,7 +360,26 @@ impl Preview {
             self.dispatch(Action::SetAddressText(address.to_owned()))?;
             return self.dispatch(Action::SubmitAddress);
         }
+        if let Some(address) = line.strip_prefix("request ") {
+            let tab = self.state.active_tab_id().ok_or("no active tab")?;
+            let request = self
+                .state
+                .navigate(tab, address)
+                .map_err(|e| format!("{e:?}"))?;
+            self.pending.insert(tab, request);
+            return Ok(());
+        }
         match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["language", language @ ("ja-JP" | "en-US")] => {
+                self.japanese = *language == "ja-JP";
+                Ok(())
+            }
+            ["finish", result @ ("ok" | "failed")] => {
+                let tab = self.state.active_tab_id().ok_or("no active tab")?;
+                let request = self.pending.remove(&tab).ok_or("no pending fixture request")?;
+                self.tick += 1;
+                self.finish_navigation(request, *result == "failed")
+            }
             ["bookmark"] => self.dispatch(Action::AddBookmark),
             ["panel", name] => {
                 self.panel = Some(PanelState::new(Panel::parse(name).ok_or("unknown panel")?));
@@ -327,7 +400,7 @@ impl Preview {
             ["key", "ctrl", "shift", code] => {
                 self.key(code.parse().map_err(|_| "invalid key code")?, true, true)
             }
-            _ => Err("expected address, bookmark, panel, click, wheel, or key command".to_owned()),
+            _ => Err("expected address, request, finish, language, bookmark, panel, click, wheel, or key".to_owned()),
         }
     }
 }
@@ -352,6 +425,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn japanese_status_reports_loading_and_failure_without_replacing_the_page() {
+        for character in "読み込み中開けません表示済待機りれきお気に入ページ一覧".chars()
+        {
+            assert_eq!(glyph(character).1, 9, "missing fixture glyph {character}");
+        }
+        let mut preview = Preview::new();
+        preview.command("language ja-JP").unwrap();
+        preview.command("address https://example.test/en").unwrap();
+        preview.command("request https://example.test/ja").unwrap();
+        assert_eq!(preview.status_label(), "読み込み中");
+        assert_eq!(preview.url(), FIRST_PAGE);
+        let loading = preview.frame().unwrap();
+        preview.command("finish failed").unwrap();
+        assert_eq!(preview.status_label(), "開けません");
+        assert_eq!(preview.url(), FIRST_PAGE);
+        let failed = preview.frame().unwrap();
+        assert_ne!(&loading[185 * STRIDE..], &failed[185 * STRIDE..]);
+        preview.command("request https://example.test/ja").unwrap();
+        preview.command("finish ok").unwrap();
+        assert_eq!(preview.status_label(), "表示済み");
+        assert_eq!(preview.url(), SECOND_PAGE);
+    }
 
     #[test]
     fn history_bookmarks_and_tabs_open_the_drawn_rows() {

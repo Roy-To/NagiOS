@@ -32,8 +32,8 @@ impl Panel {
             (Self::Bookmarks, false) => "Bookmarks",
             (Self::Tabs, false) => "Tabs",
             (Self::History, true) => "りれき",
-            (Self::Bookmarks, true) => "ブックマーク",
-            (Self::Tabs, true) => "タブ",
+            (Self::Bookmarks, true) => "お気に入り",
+            (Self::Tabs, true) => "ページ一覧",
         }
     }
 
