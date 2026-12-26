@@ -1019,6 +1019,23 @@ fn unload_failure_disables_the_service_instead_of_loading_another_context() {
         Err(RuntimeError::BackendUnavailable.into())
     );
     assert_eq!(service.backend().fake.load_count, 1);
+    assert_eq!(service.resource_report().loaded_model_sessions, 1);
+    assert_eq!(service.backend().unloads.get(), 1);
+
+    service
+        .runtime
+        .backend_mut_for_proof_test()
+        .fake
+        .unload_error = None;
+    service.unload().unwrap();
+    assert_eq!(service.resource_report().loaded_model_sessions, 0);
+    assert_eq!(service.backend().unloads.get(), 2);
+    assert_eq!(service.state(), LifecycleState::Disabled);
+    assert_eq!(
+        service.generate(&request(&cap), &NeverCancel),
+        Err(RuntimeError::BackendUnavailable.into())
+    );
+    assert_eq!(service.artifacts.opens.get(), 1);
 }
 
 #[test]
