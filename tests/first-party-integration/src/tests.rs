@@ -859,7 +859,8 @@ fn activity_target_opens_the_real_notes_resource_after_policy_checks() {
 
     let other_user = Actor::new(ActorId(2), ActorKind::User);
     assert_ne!(other_user, crate::PREVIEW_USER);
-    for event_id in [event.id(), EventId(event.id().0 + 1)] {
+    let absent = EventId::new(event.id().get() + 1).unwrap();
+    for event_id in [event.id(), absent] {
         assert_eq!(
             open_event_target(
                 &ledger,
@@ -874,6 +875,25 @@ fn activity_target_opens_the_real_notes_resource_after_policy_checks() {
         );
         assert!(denied.opened.is_none());
     }
+
+    host.notes.delete_note(note.id).unwrap();
+    let mut deleted = RealNotesOpener {
+        notes: &host.notes,
+        opened: None,
+    };
+    assert_eq!(
+        open_event_target(
+            &ledger,
+            event.id(),
+            0,
+            crate::PREVIEW_USER,
+            &PreviewActivityPolicy,
+            &AllowOnlyNote(note.id),
+            &mut deleted,
+        ),
+        Err(TargetOpenError::Denied(FailureCode::MissingObject))
+    );
+    assert!(deleted.opened.is_none());
 }
 
 #[test]
