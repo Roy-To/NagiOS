@@ -61,6 +61,23 @@ struct Work {
     hold: bool,
 }
 
+fn stop_work(
+    work: &mut Option<Work>,
+    lifecycle: &mut Lifecycle,
+    id: u64,
+) -> Result<(), FrameError> {
+    if work.as_ref().map(|active| active.id) != Some(id) {
+        return Err(FrameError::Invalid);
+    }
+    // Synthetic work runs only in this loop. Clearing it leaves no worker
+    // that can resume the request after the acknowledgement.
+    *work = None;
+    if !lifecycle.confirm_stopped(id, Instant::now()) {
+        return Err(FrameError::Invalid);
+    }
+    Ok(())
+}
+
 fn serve(stream: UnixStream, mut hold_first: bool) -> Result<(), FrameError> {
     let mut reader = stream.try_clone().map_err(FrameError::Io)?;
     let (tx, rx) = mpsc::sync_channel(1);
@@ -77,7 +94,7 @@ fn serve(stream: UnixStream, mut hold_first: bool) -> Result<(), FrameError> {
     loop {
         let now = Instant::now();
         if let Some(Stop::WorkDeadline(id)) = lifecycle.expire(now) {
-            work = None;
+            stop_work(&mut work, &mut lifecycle, id)?;
             failure(&stream, id, Failure::Deadline)?;
         }
 
@@ -117,8 +134,8 @@ fn serve(stream: UnixStream, mut hold_first: bool) -> Result<(), FrameError> {
                 }
             }
             Ok(Ok(Some((id, Message::Client(Client::Cancel))))) => {
-                if lifecycle.cancel(id).is_some() {
-                    work = None;
+                if lifecycle.cancel(id, Instant::now()).is_some() {
+                    stop_work(&mut work, &mut lifecycle, id)?;
                     failure(&stream, id, Failure::Cancelled)?;
                 }
             }
@@ -127,8 +144,12 @@ fn serve(stream: UnixStream, mut hold_first: bool) -> Result<(), FrameError> {
                 if let Some(active) = work.as_ref().filter(|active| !active.hold) {
                     let now = Instant::now();
                     let id = active.id;
-                    let answer = Terminal::Answer("synthetic answer".to_owned());
-                    if lifecycle.approve(id, answer, now) {
+                    if lifecycle.stage_allowed(id, now) {
+                        work = None;
+                        let answer = Terminal::Answer("synthetic answer".to_owned());
+                        if !lifecycle.approve(id, answer, now) {
+                            return Err(FrameError::Invalid);
+                        }
                         let terminal = lifecycle
                             .begin_write(id, now, WRITE_LIMIT)
                             .ok_or(FrameError::Invalid)?;
@@ -137,7 +158,6 @@ fn serve(stream: UnixStream, mut hold_first: bool) -> Result<(), FrameError> {
                         if !lifecycle.finish_write(id, Instant::now(), sent.is_ok()) {
                             return sent.and(Err(FrameError::Io(io::ErrorKind::TimedOut.into())));
                         }
-                        work = None;
                     }
                 }
             }
