@@ -527,6 +527,10 @@ mod tests {
     fn validated_sdk_json_reaches_the_signed_install_without_a_second_parser() {
         use super::with_manifest_contract;
         use ed25519_dalek::{Signer, SigningKey};
+        use nagi_home_search::{
+            actions::TypedAction,
+            registry::{AppRegistry, PackageRegistryAdapter},
+        };
         use nagi_init_package_provider::{
             linux_package_persistence::LinuxInstalledPackagePersistence,
             package_trust::{
@@ -739,6 +743,20 @@ mod tests {
         let lease = reopened
             .lease_for_system_service_dispatch(&installed)
             .unwrap();
+        let home = PackageRegistryAdapter::new(lease.inventory());
+        let apps = home.list().unwrap();
+        let [app] = apps.as_slice() else {
+            panic!("expected only the installed fixture in Home");
+        };
+        assert_eq!(app.app_id, installed.app_id());
+        assert_eq!(app.manifest_name_fallback.as_deref(), Some("Signed Notes"));
+        assert_eq!(
+            app.launch_action,
+            TypedAction::LaunchApp {
+                app_id: installed.app_id(),
+            }
+        );
+        assert!(!app.availability.is_launchable());
         let provider = PackageSecurityProvider::new(Some(&public), lease.inventory());
         let inspection = provider.inspect(&installed_bytes).unwrap();
         assert_eq!(
