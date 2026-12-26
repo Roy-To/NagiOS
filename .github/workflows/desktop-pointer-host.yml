@@ -33,4 +33,4 @@ jobs:
         run: >
           cargo test --release --locked --manifest-path user/nagi-init/Cargo.toml
           --features desktop-login,linux-service-action-bridge,system-service-readiness,production-session
-          --bin nagi-init -- linux_release_desktop::pointer:: desktop_pointer_opens_the_visible_tile_only_on_primary_press app_pointer_ignores_off_surface_clicks
+          --bin nagi-init -- linux_release_desktop::pointer:: desktop_pointer_opens_the_visible_tile_only_on_primary_press app_pointer_ignores_off_surface_clicks app_pointer_reevaluates_a_backpressured_report

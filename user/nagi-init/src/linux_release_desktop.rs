@@ -29,7 +29,7 @@ use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const APP_CLOSE_INPUT_DRAIN: Duration = Duration::from_secs(1);
@@ -661,6 +661,8 @@ fn launch(
     let (input_tx, inputs) = mpsc::sync_channel(16);
     let frames = Arc::new(worker::LatestFrame::new());
     let worker_frames = Arc::clone(&frames);
+    let displayed_bounds = Arc::new(Mutex::new(None));
+    let worker_bounds = Arc::clone(&displayed_bounds);
     let worker_observer = Arc::clone(&observer);
     let (returned, returned_rx) = mpsc::sync_channel(1);
     let worker = match worker::start_with_input(server, |start| {
@@ -674,6 +676,7 @@ fn launch(
                         &worker_session,
                         inputs,
                         &worker_frames,
+                        &worker_bounds,
                     ));
                 }
             })
@@ -745,7 +748,6 @@ fn launch(
     let mut displayed_frame = None;
     let mut worker_return = None;
     let mut key_input = worker::AppKeyInput::default();
-    let mut pointer_route = AppPointerRoute::default();
     let mut pointer_pending = VecDeque::new();
     let mut close_deadline = None;
     let mut keyboard_sync_losses = 0u64;
@@ -797,9 +799,20 @@ fn launch(
                 frames.mark_terminal();
                 break;
             }
-            if present_frame(console, desktop, &frame, &mut login_live, &mut surface_live).is_err()
             {
-                break;
+                // Publish the dimensions in the same critical section as the
+                // visible update. The worker routes raw pointer reports under
+                // this lock immediately before its nonblocking send.
+                let Ok(mut bounds) = displayed_bounds.lock() else {
+                    break;
+                };
+                *bounds = None;
+                if present_frame(console, desktop, &frame, &mut login_live, &mut surface_live)
+                    .is_err()
+                {
+                    break;
+                }
+                *bounds = Some((frame.width, frame.height));
             }
             if application_child_state(&reaper) != ApplicationChildState::Live
                 || frames.is_terminal()
@@ -828,12 +841,10 @@ fn launch(
         // Keys already read precede the next pointer report. Do not read
         // another keyboard or pointer batch while this report is pending.
         let pointer_reset = if pointer_pending.is_empty() {
-            if let (Some(device), Some(frame)) = (pointer.as_mut(), displayed_frame.as_ref()) {
+            if let (Some(device), Some(_)) = (pointer.as_mut(), displayed_frame.as_ref()) {
                 match device.read_report() {
                     Ok(Some(report)) => {
-                        pointer_pending.extend(report.events.into_iter().filter_map(|event| {
-                            pointer_route.map(event, frame.width, frame.height)
-                        }));
+                        pointer_pending.extend(report.events);
                         report.reset
                     }
                     Ok(None) => false,
@@ -1314,6 +1325,18 @@ struct AppPointerRoute {
 }
 
 impl AppPointerRoute {
+    fn route(
+        &mut self,
+        event: SurfaceInputKind,
+        bounds: Option<(u16, u16)>,
+    ) -> Option<SurfaceInputKind> {
+        if matches!(event, SurfaceInputKind::Key { .. }) {
+            return Some(event);
+        }
+        let (width, height) = bounds?;
+        self.map(event, width, height)
+    }
+
     fn map(
         &mut self,
         event: SurfaceInputKind,
@@ -1389,6 +1412,7 @@ fn surface_worker(
     session: &nagi_identity_session::SessionLeaseRevalidationHandle,
     input: Receiver<SurfaceInputKind>,
     frames: &worker::LatestFrame<SurfaceFrame>,
+    displayed_bounds: &Mutex<Option<(u16, u16)>>,
 ) -> (SurfaceServer, Result<(), BackendError>) {
     let _terminal = worker::LatestFrameTerminalGuard::new(frames);
     let outcome = (|| {
@@ -1398,9 +1422,13 @@ fn surface_worker(
         server
             .focus(1)
             .map_err(|_| BackendError::TransportFailure)?;
+        let mut pointer_route = AppPointerRoute::default();
         while !frames.is_terminal() && session.check_live().is_ok() {
             match input.try_recv() {
                 Ok(event) => {
+                    let bounds = displayed_bounds
+                        .lock()
+                        .map_err(|_| BackendError::Unavailable)?;
                     // The worker owns all reads and writes on this endpoint.
                     // Set nonblocking only for the bounded input send, then
                     // restore the existing timed frame reads on this socket.
@@ -1409,6 +1437,9 @@ fn surface_worker(
                             if frames.is_terminal() {
                                 return Ok(false);
                             }
+                            let Some(event) = pointer_route.route(event, *bounds) else {
+                                return Ok(false);
+                            };
                             server.dispatch_input(InputSecurityMode::Ordinary, event)
                         })
                     })
@@ -1595,6 +1626,67 @@ mod tests {
     };
     use crate::desktop_shell_model::AppId;
     use std::cell::Cell;
+
+    #[test]
+    fn app_pointer_reevaluates_a_backpressured_report_after_frame_shrinks() {
+        use super::{flush_pointer, AppPointerRoute, SurfaceInputKind::*};
+        use std::{collections::VecDeque, sync::mpsc};
+
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let fill = Key {
+            code: 7,
+            pressed: true,
+        };
+        sender.try_send(fill).unwrap();
+        let stale_click = PointerButton {
+            button: 1,
+            pressed: true,
+            x: 70,
+            y: 20,
+        };
+        let stale_wheel = PointerWheel {
+            x: 70,
+            y: 20,
+            horizontal: 0,
+            vertical: -120,
+        };
+        let mut pending = VecDeque::from([stale_click, stale_wheel]);
+        let mut route = AppPointerRoute::default();
+        assert!(route.route(stale_click, Some((100, 50))).is_some());
+        assert!(!flush_pointer(&mut pending, &sender).unwrap());
+        assert_eq!(receiver.recv().unwrap(), fill);
+
+        let shrunk = Some((40, 15));
+        for _ in 0..2 {
+            flush_pointer(&mut pending, &sender).unwrap();
+            assert_eq!(route.route(receiver.recv().unwrap(), shrunk), None);
+        }
+        assert!(pending.is_empty());
+        assert_eq!(
+            route.route(
+                PointerButton {
+                    button: 1,
+                    pressed: false,
+                    x: 70,
+                    y: 20
+                },
+                shrunk
+            ),
+            Some(PointerButton {
+                button: 1,
+                pressed: false,
+                x: 39,
+                y: 14
+            }),
+        );
+        let new_click = PointerButton {
+            button: 1,
+            pressed: true,
+            x: 3,
+            y: 4,
+        };
+        assert_eq!(route.route(new_click, shrunk), Some(new_click));
+    }
 
     #[test]
     fn app_pointer_ignores_off_surface_clicks_and_preserves_a_drag_release() {
