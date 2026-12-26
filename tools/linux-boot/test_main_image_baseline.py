@@ -9,7 +9,7 @@ from pathlib import Path
 from boot_acceptance import _parse_newc_records
 from build_main_image import newc
 from run_main_image_baseline import (
-    DESKTOP_READY, assess, load_window, run, verify_bundle, with_workload,
+    DESKTOP_READY, assess, load_window, run, verify_bundle, verify_wrapped_bundle, with_workload,
 )
 
 START = "nagi-m28: workload=started memory_mib=512 cpu_workers=1 io=initramfs"
@@ -58,6 +58,22 @@ class BaselineTest(unittest.TestCase):
             self.assertEqual([name for name, _, _ in entries].count("TRAILER!!!"), 1)
             self.assertEqual({name: payload for name, _, payload in entries}
                              ["nagi-m28-product-init"], b"product")
+
+    def test_trailing_archive_bytes_cannot_be_certified_as_the_wrapped_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original = {}
+            for name in ("kernel.bzImage", "system.raw", "data-template.raw"):
+                (root / name).write_bytes(b"fixed")
+                original[name] = hashlib.sha256(b"fixed").hexdigest()
+            original["init"] = hashlib.sha256(b"product").hexdigest()
+            archive = newc([
+                ("init", 0o100755, b"worker"),
+                ("nagi-m28-product-init", 0o100755, b"product"),
+            ], {})
+            (root / "initramfs.cpio").write_bytes(archive + b"unmeasured archive data")
+            with self.assertRaises(ValueError):
+                verify_wrapped_bundle(root, original, hashlib.sha256(b"worker").hexdigest())
 
     def test_preflight_failure_writes_a_non_passing_receipt_before_boot(self):
         with tempfile.TemporaryDirectory() as tmp:
