@@ -128,11 +128,11 @@ class Guest:
                     arguments={"filename": str(path), "format": "png"})
         return path.read_bytes()
 
-    def settle(self, path: Path, timeout: float = 20.0) -> bytes:
+    def settle(self, path: Path, timeout: float = 20.0, *, require_stable: bool = False) -> bytes:
         """Save the screen once it has changed from the last one and holds still.
 
         Three dumps half a second apart must match. A screen that never changes
-        is returned after the timeout, so the comparison step can report it.
+        is returned after the timeout unless the caller requires a stable capture.
         """
         deadline = time.monotonic() + timeout
         previous = self.screen(path)
@@ -140,10 +140,15 @@ class Guest:
         while time.monotonic() < deadline:
             time.sleep(0.5)
             current = self.screen(path)
+            if require_stable and time.monotonic() >= deadline:
+                break
             same = same + 1 if current == previous else 0
             if same >= 2 and current != self.last:
-                break
+                self.last = current
+                return current
             previous = current
+        if require_stable:
+            raise FlowError("screen did not settle before the capture deadline")
         self.last = previous
         return previous
 

@@ -291,6 +291,28 @@ class MeasurementRunTest(unittest.TestCase):
                         self.assertEqual(flow.samples["notes"][0], 1)
                     settle.assert_called_once_with(guest, "notes-empty", "Notes open")
 
+    def test_strict_capture_requires_three_matching_dumps_before_deadline(self):
+        for dumps, expected in (
+            ([b"frame A", b"frame B", b"frame A", b"frame B"], None),
+            ([b"frame A", b"frame A", b"frame A"], b"frame A"),
+        ):
+            with self.subTest(expected=expected):
+                guest = object.__new__(MeasurementGuest)
+                guest.last = b"desktop"
+                guest.screen = Mock(side_effect=dumps)
+                with patch("run_main_image_flow.time.monotonic", side_effect=[0, 1, 1, 2, 2, 3, 3, 4]), patch(
+                    "run_main_image_flow.time.sleep"
+                ):
+                    if expected is None:
+                        with self.assertRaisesRegex(FlowError, "did not settle"):
+                            guest.settle(Path("frame.png"), timeout=4, require_stable=True)
+                        self.assertEqual(guest.last, b"desktop")
+                    else:
+                        self.assertEqual(
+                            guest.settle(Path("frame.png"), timeout=4, require_stable=True), expected
+                        )
+                        self.assertEqual(guest.last, expected)
+
     def test_transient_frame_does_not_count_when_the_app_view_returns_to_baseline(self):
         sample = "nagi-m28-ai: sample mem_available_kib=4000 engine_rss_kib=2000 output_bytes=20"
         flow = MeasurementFlow(Path("bundle"), Path("evidence"), "en")
