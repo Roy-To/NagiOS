@@ -629,17 +629,26 @@ impl NotesProductView {
             && !self.discard_asked
     }
 
+    fn pointer_over_scrollable_body(&self, x: u16, y: u16) -> bool {
+        self.can_scroll_with_pointer()
+            && [
+                self.body_wheel_target,
+                self.body_scrollbar.map(|bar| bar.track),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|target| target.contains(x, y))
+    }
+
     fn apply_input(&mut self, event: SurfaceInputEvent) -> ProductInputOutcome {
+        if let SurfaceInputKind::PointerMotion { x, y } = event.kind {
+            if !self.pointer_over_scrollable_body(x, y) {
+                self.body_wheel = VerticalWheel::default();
+            }
+            return ProductInputOutcome::Unchanged;
+        }
         if let SurfaceInputKind::PointerWheel { x, y, vertical, .. } = event.kind {
-            if !self.can_scroll_with_pointer()
-                || ![
-                    self.body_wheel_target,
-                    self.body_scrollbar.map(|bar| bar.track),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|target| target.contains(x, y))
-            {
+            if !self.pointer_over_scrollable_body(x, y) {
                 self.body_wheel = VerticalWheel::default();
                 return ProductInputOutcome::Unchanged;
             }

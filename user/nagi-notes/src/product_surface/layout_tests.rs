@@ -1007,6 +1007,40 @@ fn notes_wheel_reaches_the_visible_scroll_track_but_not_its_outside_edge() {
 }
 
 #[test]
+fn leaving_the_notes_body_with_the_pointer_drops_the_partial_wheel_notch() {
+    let mut view = open(Locale::JaJp, &[note(1, Some(&numbered_lines()))]);
+    show(&mut view, (320, 200));
+    let track = view.body_scrollbar.unwrap().track;
+    let motion = |x| SurfaceInputEvent {
+        surface_id: 1,
+        surface_generation: 1,
+        focus_generation: 1,
+        sequence: 1,
+        kind: SurfaceInputKind::PointerMotion {
+            x,
+            y: track.y as u16,
+        },
+    };
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Unchanged
+    );
+    for x in [(track.x + track.width) as u16, track.x as u16] {
+        assert_eq!(view.apply_input(motion(x)), ProductInputOutcome::Unchanged);
+    }
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Unchanged
+    );
+    assert_eq!(view.body_scroll, 0);
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Refresh
+    );
+    assert_eq!(view.body_scroll, 3);
+}
+
+#[test]
 fn primary_click_pages_notes_above_or_below_the_drawn_scroll_thumb() {
     let mut view = open(Locale::EnUs, &[note(1, Some(&numbered_lines()))]);
     let size = (320, 200);
