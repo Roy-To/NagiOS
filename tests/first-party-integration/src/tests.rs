@@ -456,6 +456,37 @@ fn files_search_uses_the_query_canonical_form_before_provider_filtering() {
 }
 
 #[test]
+fn files_exact_title_precedes_prefixes_and_opens_the_matched_object() {
+    let host = IntegratedHost::new().unwrap();
+    let resource = {
+        let mut files = host.files.lock().unwrap();
+        let provider = files.provider_mut();
+        insert_preview_file(provider, "受領票.txt の写し", b"prefix candidate").unwrap();
+        insert_preview_file(provider, "過去の受領票.txt", b"suffix candidate").unwrap();
+        insert_preview_file(provider, "受領票.txt", b"exact candidate").unwrap()
+    };
+    let object = host.files_objects.resolve(resource).unwrap();
+    let response = host.search("受領票.txt", Locale::JaJp).unwrap();
+    let files: Vec<_> = response
+        .results
+        .iter()
+        .filter(|result| result.provider_id.as_str() == "files")
+        .collect();
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0].identity, SearchIdentity::Object(object));
+    assert_eq!(files[0].title, "受領票.txt");
+    assert!(!files[0].is_fixture);
+    let action = files[0].action.as_ref().expect("typed Files action");
+    let crate::OpenedObject::File { entry, contents } =
+        host.open(action, &host_preview_capabilities()).unwrap()
+    else {
+        panic!("exact search result must open a file");
+    };
+    assert_eq!(entry.id, resource);
+    assert_eq!(contents, b"exact candidate");
+}
+
+#[test]
 fn files_search_returns_every_candidate_before_the_shared_result_limit() {
     let host = IntegratedHost::new().unwrap();
     let mut expected = Vec::new();
