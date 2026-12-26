@@ -401,43 +401,30 @@
       chip.addEventListener("click", () => {
         state.category = key;
         state.selectedIndex = -1;
-        renderCategories();
+        for (const tab of categories.children) {
+          tab.classList.toggle("active", tab === chip);
+          tab.setAttribute("aria-selected", String(tab === chip));
+        }
         renderResults(document.getElementById("results"));
       });
       categories.append(chip);
     }
     categories.id = "categories";
     toolbar.append(categories);
-    toolbar.append(element("span", "result-count", `${state.results.length} ${catalog("search.result_count")}`)).id = "result-count";
+    const resultCount = element("span", "result-count");
+    resultCount.id = "result-count";
+    toolbar.append(resultCount);
     app.append(toolbar);
     const results = element("div", "results-list");
     results.id = "results";
     results.setAttribute("role", "listbox");
     app.append(results);
-    app.append(element("div", "provider-issues")).id = "provider-issues";
+    const issues = element("div", "provider-issues");
+    issues.id = "provider-issues";
+    app.append(issues);
     updateNavigation();
     if (state.query.trim()) runSearch(state.query, results);
     else renderResults(results);
-  }
-
-  function renderCategories() {
-    const old = document.getElementById("categories");
-    if (!old) return;
-    const selected = state.category;
-    old.replaceChildren();
-    for (const [key, labelKey] of categoryKeys) {
-      const chip = element("button", `category-chip${selected === key ? " active" : ""}`, catalog(labelKey));
-      chip.type = "button";
-      chip.setAttribute("role", "tab");
-      chip.setAttribute("aria-selected", String(selected === key));
-      chip.addEventListener("click", () => {
-        state.category = key;
-        state.selectedIndex = -1;
-        renderCategories();
-        renderResults(document.getElementById("results"));
-      });
-      old.append(chip);
-    }
   }
 
   function cancelActiveSearch() {
