@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CHECKPOINT_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PENDING_CONFIRMATIONS: usize = 1024;
 
 struct CopyControl<'a> {
     cancellation: &'a CancellationToken,
@@ -1062,6 +1063,11 @@ where
         let transaction_id = TransactionId::new();
         let nonce = *self.next_confirmation;
         *self.next_confirmation = self.next_confirmation.wrapping_add(1).max(1);
+        if self.pending_confirmations.len() >= MAX_PENDING_CONFIRMATIONS {
+            if let Some(oldest) = self.pending_confirmations.keys().min().copied() {
+                self.pending_confirmations.remove(&oldest);
+            }
+        }
         self.pending_confirmations.insert(
             nonce,
             PendingConfirmation {
@@ -1311,4 +1317,60 @@ fn available_copy_name(original: &FileName, entries: &[FileEntry]) -> Result<Fil
         }
     }
     Err(FilesError::new(FilesErrorKind::Conflict))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CapabilityGrant, CapabilitySet, InMemoryProvider};
+
+    #[test]
+    fn pending_permanent_delete_confirmations_are_bounded() {
+        let mut service = FilesService::new(
+            InMemoryProvider::new(),
+            CapabilitySet::from_grants([
+                CapabilityGrant::allow(Location::root(), CapabilityRight::Delete),
+                CapabilityGrant::allow(Location::root(), CapabilityRight::PermanentDelete),
+            ]),
+        );
+        let source = service
+            .provider_mut()
+            .insert_file(&Location::parse("old.txt").unwrap(), b"old")
+            .unwrap();
+        let (trash, _) = service.trash(&source, Actor::User).unwrap();
+        let other_source = service
+            .provider_mut()
+            .insert_file(&Location::parse("other.txt").unwrap(), b"other")
+            .unwrap();
+        let (other_trash, _) = service.trash(&other_source, Actor::User).unwrap();
+        let first = service.request_permanent_delete(other_trash.id).unwrap();
+        let mut latest = None;
+        for _ in 1..=MAX_PENDING_CONFIRMATIONS {
+            latest = Some(service.request_permanent_delete(trash.id).unwrap());
+        }
+
+        assert_eq!(
+            service.pending_confirmations.len(),
+            MAX_PENDING_CONFIRMATIONS
+        );
+        assert_eq!(
+            service
+                .confirm_permanent_delete(first, Actor::User)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::InvalidConfirmation
+        );
+        let current = latest.unwrap();
+        service
+            .confirm_permanent_delete(current.clone(), Actor::User)
+            .unwrap();
+        assert_eq!(
+            service
+                .confirm_permanent_delete(current, Actor::User)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::InvalidConfirmation
+        );
+        assert_eq!(service.provider.list_trash().unwrap(), vec![other_trash]);
+    }
 }
