@@ -527,18 +527,33 @@ fn product_deletes_only_an_event_the_confirmation_names() {
         let policy = DisplayPolicy::tokyo().unwrap();
         let day = Date::new(2026, 12, 8).unwrap();
         let rows = list_day(&events, day, &policy, 16).unwrap();
-        let screen = |confirm| draw(size, Locale::EnUs, &rows[0], confirm).rgba8;
+        let assignment = ready(size.0, size.1);
+        let content = pointer_content(assignment).unwrap_or(assignment);
+        let screen = |confirm| {
+            draw(
+                (content.max_width, content.max_height),
+                Locale::EnUs,
+                &rows[0],
+                confirm,
+            )
+        };
         let owner = run_product(size, MemoryOwner::new(snapshot), |next_frame| {
             next_frame(&[]);
-            assert!(next_frame(&[ENTER]).rgba8 == screen(false), "{size:?}");
-            assert!(next_frame(&[D]).rgba8 == screen(true), "{size:?}");
+            assert!(
+                product_content_matches(&next_frame(&[ENTER]), &screen(false)),
+                "{size:?}"
+            );
+            assert!(
+                product_content_matches(&next_frame(&[D]), &screen(true)),
+                "{size:?}"
+            );
             if confirmable {
                 // The next frame is the agenda without the event.
                 next_frame(&[Y]);
             } else {
                 // Refused keys present nothing, so Escape has the next frame.
                 let frame = next_frame(&[Y, ENTER, KEYPAD_ENTER, ESCAPE]);
-                assert!(frame.rgba8 == screen(false), "{size:?}");
+                assert!(product_content_matches(&frame, &screen(false)), "{size:?}");
                 next_frame(&[ESCAPE]);
             }
         });
@@ -724,7 +739,17 @@ fn product_scrolls_the_detail_and_keeps_the_place_around_a_delete_question() {
     let policy = DisplayPolicy::tokyo().unwrap();
     let day = Date::new(2026, 12, 8).unwrap();
     let rows = list_day(&events, day, &policy, 16).unwrap();
-    let screen = |confirm, scroll| draw_at(size, Locale::EnUs, &rows[0], confirm, scroll);
+    let assignment = ready(size.0, size.1);
+    let content = pointer_content(assignment).unwrap_or(assignment);
+    let screen = |confirm, scroll| {
+        draw_at(
+            (content.max_width, content.max_height),
+            Locale::EnUs,
+            &rows[0],
+            confirm,
+            scroll,
+        )
+    };
     let last = screen(false, 0).max_scroll;
     assert!(last > 3);
     let owner = run_product(size, MemoryOwner::new(snapshot), |next_frame| {
@@ -732,7 +757,10 @@ fn product_scrolls_the_detail_and_keeps_the_place_around_a_delete_question() {
         let mut expect = |keys: &[u16], confirm, scroll| {
             let frame = next_frame(keys);
             let expected = screen(confirm, scroll).frame;
-            assert!(frame.rgba8 == expected.rgba8, "{keys:?} {scroll}");
+            assert!(
+                product_content_matches(&frame, &expected),
+                "{keys:?} {scroll}"
+            );
         };
         // Up at the start presents nothing, so Down has the next frame.
         expect(&[ENTER], false, 0);
@@ -748,7 +776,7 @@ fn product_scrolls_the_detail_and_keeps_the_place_around_a_delete_question() {
         assert!(next_frame(&[ESCAPE]).rgba8 == agenda.rgba8);
         // Opening an event starts at its top.
         let reopened = next_frame(&[ENTER]);
-        assert!(reopened.rgba8 == screen(false, 0).frame.rgba8);
+        assert!(product_content_matches(&reopened, &screen(false, 0).frame));
         next_frame(&[ESCAPE]);
     });
     assert_eq!(owner.writes, 0, "scrolling must not write a snapshot");
