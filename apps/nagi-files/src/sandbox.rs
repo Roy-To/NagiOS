@@ -974,17 +974,21 @@ impl FilesystemProvider for SandboxProvider {
             .metadata()
             .map_err(|error| map_io_error(error).at(location.clone()))?;
         self.ensure_file_mount(&file)?;
-        if !opened.is_file()
-            || self.resource_id(Path::new(location.as_str()), &opened)
-                != self.resource_id(Path::new(location.as_str()), &metadata)
-        {
+        let relative_path = Path::new(location.as_str());
+        let expected_id = self.resource_id(relative_path, &metadata);
+        if !opened.is_file() || self.resource_id(relative_path, &opened) != expected_id {
             return Err(FilesError::new(FilesErrorKind::Conflict).at(location.clone()));
         }
         let partial_write = || FilesError::new(FilesErrorKind::PartialFailure).at(location.clone());
         file.set_len(0).map_err(|_| partial_write())?;
         file.write_all(contents).map_err(|_| partial_write())?;
         file.sync_all().map_err(|_| partial_write())?;
-        self.metadata(location).map_err(|_| partial_write())
+        #[cfg(test)]
+        if let Some(before_readback) = save_crash_tests::WRITE_READBACK.take() {
+            before_readback();
+        }
+        self.verify_resource(expected_id, location)
+            .map_err(|_| partial_write())
     }
 
     fn set_tags(&mut self, location: &Location, tags: &[String]) -> Result<FileEntry, FilesError> {
@@ -1394,11 +1398,39 @@ mod linux_rename_tests {
 mod save_crash_tests {
     use super::*;
     use crate::tests::TempSandbox;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     thread_local! {
         pub(super) static FAIL_DIRECTORY_SYNC: Cell<bool> = const { Cell::new(false) };
+        pub(super) static WRITE_READBACK: RefCell<Option<Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
         pub(super) static INTERRUPT_AT: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_readback_does_not_return_a_new_file_that_reuses_the_saved_path() {
+        let temp = TempSandbox::new();
+        let original = Location::parse("report.txt").unwrap();
+        let moved = Location::parse("moved.txt").unwrap();
+        let original_path = temp.path().join(original.as_str());
+        let moved_path = temp.path().join(moved.as_str());
+        fs::write(&original_path, b"old body").unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let before = provider.metadata(&original).unwrap();
+        WRITE_READBACK.set(Some(Box::new(move || {
+            fs::rename(&original_path, moved_path).unwrap();
+            fs::write(original_path, b"new object").unwrap();
+        })));
+
+        let error = provider.write_file(&original, b"saved body").unwrap_err();
+        assert_eq!(error.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(error.location, Some(original.clone()));
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_ne!(reopened.metadata(&original).unwrap().id, before.id);
+        assert_eq!(reopened.read_file(&original, 32).unwrap(), b"new object");
+        assert_eq!(reopened.metadata(&moved).unwrap().id, before.id);
+        assert_eq!(reopened.read_file(&moved, 32).unwrap(), b"saved body");
     }
 
     pub(super) fn interrupt_at(step: &'static str) {
