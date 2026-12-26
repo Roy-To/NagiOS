@@ -1783,6 +1783,48 @@ fn copying_a_revision_keeps_the_albert_source_without_reusing_the_note_or_block_
 }
 
 #[test]
+fn a_trashed_note_keeps_its_albert_reference_when_restored_after_reopen() {
+    let sandbox = TempDirectory::new();
+    let original = {
+        let app = make_app(
+            Arc::new(HostPreviewStore::open(sandbox.path()).unwrap()),
+            Arc::new(RecordingActivity::default()),
+            Duration::from_secs(30),
+        );
+        let session = app.create_note("reference in trash").unwrap();
+        app.add_albert_reference(&session, restart_fixture_reference())
+            .unwrap();
+        session.set_tags(vec!["source".to_owned()]).unwrap();
+        let original = session.flush().unwrap();
+        app.close_note(original.id).unwrap();
+        let trashed = app.delete_note(original.id).unwrap();
+        assert!(trashed.deleted);
+        assert_eq!(trashed.blocks, original.blocks);
+        original
+    };
+
+    let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    assert!(app.open_note(original.id).is_err());
+    assert_eq!(app.list_trash().unwrap()[0].id, original.id);
+    let restored = app.restore_note(original.id).unwrap();
+    assert!(!restored.deleted);
+    assert_eq!(restored.id, original.id);
+    assert_eq!(restored.revision, original.revision + 2);
+    assert_eq!(restored.blocks, original.blocks);
+    assert_eq!(restored.tags, original.tags);
+    assert_eq!(app.open_note(original.id).unwrap().note(), restored);
+    assert_eq!(
+        store.load_revision(original.id, original.revision).unwrap(),
+        Some(original)
+    );
+}
+
+#[test]
 fn stored_albert_references_keep_page_only_empty_and_multiline_selections_distinct() {
     let sandbox = TempDirectory::new();
     let app = make_app(
