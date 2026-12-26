@@ -15,3 +15,11 @@ class LifecycleFormatTests(unittest.TestCase):
             harness.write_text(f'#[path = "{module}"]\nmod lifecycle;\n')
             subprocess.run([os.environ.get("RUSTC", "rustc"), "--test", str(harness), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
+
+    def test_optional_service_restart_budget(self):
+        module = Path(__file__).resolve().parents[2] / "user/nagi-init/src/linux_service_restart_budget.rs"
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "restart_budget"
+            subprocess.run([os.environ.get("RUSTC", "rustc"), "--test", "--edition", "2021",
+                            str(module), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
