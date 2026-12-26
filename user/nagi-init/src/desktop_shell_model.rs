@@ -431,6 +431,24 @@ mod tests {
         );
     }
 
+    #[cfg(all(nagi_release_build, feature = "linux-terminal-app"))]
+    #[test]
+    fn terminal_tile_accepts_the_same_route_from_pointer_and_keyboard() {
+        let mut model = ShellModel::new(Locale::EnUs);
+        let x = TERMINAL_TILE.x as u16;
+        let y = TERMINAL_TILE.y as u16;
+        assert_eq!(model.pointer_button(1, false, x, y), ShellAction::Ignored);
+        assert_eq!(model.pointer_button(2, true, x, y), ShellAction::Ignored);
+        assert_eq!(
+            model.pointer_button(1, true, x, y),
+            ShellAction::Launch(AppId::Terminal)
+        );
+        assert_eq!(
+            model.on_key(key(INPUT_KEY_ENTER, 1)),
+            ShellAction::Launch(AppId::Terminal)
+        );
+    }
+
     #[test]
     fn focus_border_follows_the_selected_tile() {
         let mut model = ShellModel::new(Locale::EnUs);
