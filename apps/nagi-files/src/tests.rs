@@ -5472,3 +5472,17 @@ fn in_memory_copy_cannot_put_a_folder_inside_itself() {
     assert_eq!(provider.list(&source).unwrap(), vec![nested_entry]);
     assert!(provider.list(&nested).unwrap().is_empty());
 }
+
+#[test]
+fn in_memory_move_cannot_relocate_the_root() {
+    let mut provider = InMemoryProvider::new();
+    let root = Location::root();
+    let source = Location::parse("source").unwrap();
+    let original = provider.insert_folder(&source).unwrap();
+    let error = provider
+        .move_item(&root, &source, &FileName::parse("root").unwrap())
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::InvalidLocation);
+    assert_eq!(provider.list(&root).unwrap(), vec![original]);
+    assert!(provider.list(&source).unwrap().is_empty());
+}

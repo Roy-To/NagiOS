@@ -385,6 +385,9 @@ impl FilesystemProvider for InMemoryProvider {
         destination: &Location,
         name: &FileName,
     ) -> Result<FileEntry, FilesError> {
+        if source.is_root() {
+            return Err(FilesError::new(FilesErrorKind::InvalidLocation).at(source.clone()));
+        }
         self.require_folder(destination)?;
         let target = destination.join(name);
         if self.nodes.contains_key(&target) {
