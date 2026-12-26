@@ -19,10 +19,7 @@ use self::product_key_alphanumeric as key_alphanumeric;
 use libnagi::{keyboard::key_alphanumeric, login::INPUT_KEY_BACKSPACE};
 #[cfg(not(target_os = "linux"))]
 const INPUT_KEY_BACKSPACE: u16 = 14;
-use nagi_abi::{
-    INPUT_BUTTON_PRIMARY, INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB,
-    INPUT_KEY_UP,
-};
+use nagi_abi::{INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB, INPUT_KEY_UP};
 use nagi_desktop_surface_contract::{
     SurfaceInputEvent, SurfaceInputKind, VerticalWheel, MAX_FRAME_BYTES,
 };
@@ -55,6 +52,8 @@ const INPUT_KEY_NEW_NOTE: u16 = 49;
 /// The letter that opens the trash, and leaves it again.
 const TRASH_KEY: u8 = b't';
 const INPUT_KEY_TRASH: u16 = 20;
+// The release Desktop numbers surface buttons separately from evdev.
+const SURFACE_PRIMARY_BUTTON: u16 = 1;
 const POINTER_CONTROL_HEIGHT: i32 = 12;
 const POINTER_CONTROL_GAP: i32 = 2;
 
@@ -582,7 +581,7 @@ impl NotesProductView {
                 code
             }
             SurfaceInputKind::PointerButton {
-                button: INPUT_BUTTON_PRIMARY,
+                button: SURFACE_PRIMARY_BUTTON,
                 pressed: true,
                 x,
                 y,
@@ -2161,7 +2160,8 @@ impl NotesProductCanvas {
                     POINTER_CONTROL_HEIGHT,
                     rgba(color(LIGHT_THEME, ColorRole::Border)),
                 );
-                self.draw_line(x + 3, y + 1, label, width - 6, 1, secondary);
+                // Each button reserves the full advance of its label plus padding.
+                self.draw_text(x + 3, y + 1, label, 1, secondary);
                 pointer_controls.push(PointerControl { code, target });
                 x += width + POINTER_CONTROL_GAP;
             }
@@ -2808,8 +2808,52 @@ mod tests {
     }
 
     #[test]
+    fn pointer_previous_and_next_glyphs_are_drawn_in_both_locales() {
+        use super::layout_tests::{note, open};
+        let ink = rgba(color(LIGHT_THEME, ColorRole::TextSecondary));
+        for locale in [Locale::EnUs, Locale::JaJp] {
+            let mut view = open(locale, &[note(1, Some("First")), note(2, Some("Second"))]);
+            let mut canvas = NotesProductCanvas::for_assignment(320, 200).unwrap();
+            view.draw(&mut canvas);
+
+            for (code, label) in [(INPUT_KEY_UP, '<'), (INPUT_KEY_DOWN, '>')] {
+                let target = view
+                    .pointer_controls
+                    .iter()
+                    .find(|button| button.code == Some(code))
+                    .unwrap()
+                    .target;
+                let expected = glyph(label);
+                let mut lit = 0;
+                for (dy, bits) in expected
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .take(usize::from(expected.height))
+                {
+                    for dx in 0..expected.width {
+                        let x = (target.x + 3 + i32::from(dx)) as usize;
+                        let y = (target.y + 1) as usize + dy;
+                        let offset = (y * usize::from(canvas.width) + x) * 4;
+                        if bits & (1 << (expected.width - dx - 1)) != 0 {
+                            assert_eq!(
+                                &canvas.pixels[offset..offset + 4],
+                                &ink,
+                                "{locale:?} {label}"
+                            );
+                            lit += 1;
+                        }
+                    }
+                }
+                assert!(lit > 0);
+            }
+        }
+    }
+
+    #[test]
     fn pointer_notes_controls_follow_the_drawn_view_and_confirmation() {
-        use nagi_abi::INPUT_BUTTON_PRIMARY;
+        // The focused Desktop surface carries button 1, as sent by the release pointer reader.
+        const PRIMARY: u16 = 1;
 
         let (mut view, _) = open_note(Locale::EnUs, "First", "Body");
         let mut canvas = NotesProductCanvas::for_assignment(320, 200).unwrap();
@@ -2825,7 +2869,7 @@ mod tests {
                 kind: SurfaceInputKind::PointerButton {
                     x: target.x as u16,
                     y: target.y as u16,
-                    button: INPUT_BUTTON_PRIMARY,
+                    button: PRIMARY,
                     pressed: true,
                 },
                 ..key(0, false)
@@ -2839,7 +2883,7 @@ mod tests {
             .find(|control| control.code == Some(INPUT_KEY_ENTER))
             .unwrap()
             .target;
-        for (button, pressed) in [(INPUT_BUTTON_PRIMARY, false), (2, true)] {
+        for (button, pressed) in [(PRIMARY, false), (2, true), (0x110, true)] {
             let event = SurfaceInputEvent {
                 kind: SurfaceInputKind::PointerButton {
                     x: target.x as u16,
