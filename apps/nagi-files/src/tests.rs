@@ -5179,6 +5179,49 @@ fn sandbox_permanent_delete_of_tree_preserves_recreated_path_and_other_trash() {
 }
 
 #[test]
+fn sandbox_search_reopens_moved_subtree_with_stable_child_identity() {
+    let temp = TempSandbox::new();
+    let source = Location::parse("drafts").unwrap();
+    let original = Location::parse("drafts/nested/report.txt").unwrap();
+    let destination = Location::parse("archive").unwrap();
+    let moved = Location::parse("archive/drafts/nested/report.txt").unwrap();
+    fs::create_dir_all(temp.path().join("drafts/nested")).unwrap();
+    fs::create_dir(temp.path().join(destination.as_str())).unwrap();
+    fs::write(temp.path().join(original.as_str()), b"original report").unwrap();
+    let mut service = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    );
+    let folder = service.metadata(&source).unwrap();
+    let child = service.metadata(&original).unwrap();
+    service
+        .move_item(&folder, &destination, &folder.name, Actor::User)
+        .unwrap();
+    fs::create_dir_all(temp.path().join("drafts/nested")).unwrap();
+    fs::write(temp.path().join(original.as_str()), b"replacement report").unwrap();
+    drop(service);
+
+    let mut reopened = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    );
+    let search = FilesSearchProvider::default();
+    let archived = search
+        .search(&mut reopened, &destination, "report", 2)
+        .unwrap();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0].location, moved);
+    assert_eq!(archived[0].resource_id, child.id);
+    assert_eq!(reopened.read_file(&moved).unwrap(), b"original report");
+
+    let current = search.search(&mut reopened, &source, "report", 2).unwrap();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].location, original);
+    assert_ne!(current[0].resource_id, child.id);
+    assert_eq!(reopened.read_file(&original).unwrap(), b"replacement report");
+}
+
+#[test]
 fn sandbox_search_tracks_moved_duplicate_and_confirmed_permanent_delete() {
     let temp = TempSandbox::new();
     let source_path = Location::parse("report.txt").unwrap();
