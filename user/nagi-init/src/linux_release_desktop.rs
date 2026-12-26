@@ -59,6 +59,10 @@ mod calendar_owner;
 #[path = "linux_release_settings_owner.rs"]
 mod settings_owner;
 
+#[cfg(feature = "linux-settings-surface")]
+#[path = "linux_release_saved_settings.rs"]
+mod saved_settings;
+
 #[cfg(feature = "linux-home-app")]
 #[path = "linux_release_home_owner.rs"]
 mod home_owner;
@@ -141,6 +145,19 @@ pub(super) fn run(
         .desktop_session(login_lease)
         .map_err(|_| BackendError::IdentityRejected)?;
     let mut model = ShellModel::new(locale);
+    #[cfg(feature = "linux-settings-surface")]
+    let mut preferences = crate::settings_store::preferences::Preferences {
+        locale,
+        theme: nagi_ui::ThemeMode::Light,
+    };
+    #[cfg(feature = "linux-settings-surface")]
+    apply_saved_settings(
+        &mut model,
+        &mut preferences,
+        authority,
+        login_lease,
+        storage,
+    );
     let mut pointer = pointer::PointerDevice::open(
         libnagi::SURFACE_WIDTH as u16,
         libnagi::SURFACE_HEIGHT as u16,
@@ -225,7 +242,7 @@ pub(super) fn run(
                             packages,
                             blobs,
                             storage,
-                            locale,
+                            model.locale(),
                             &mut children,
                             console,
                             pointer,
@@ -252,6 +269,17 @@ pub(super) fn run(
                         Ok(chosen)
                     })?;
                     check_desktop_liveness(boot, &mut login_live, "after_app")?;
+                    // Its worker has finished, so this reads the last save.
+                    #[cfg(feature = "linux-settings-surface")]
+                    if app == AppId::Settings {
+                        apply_saved_settings(
+                            &mut model,
+                            &mut preferences,
+                            authority,
+                            login_lease,
+                            storage,
+                        );
+                    }
                     Ok(chosen)
                 };
                 // Without Home there is never a second app.
@@ -263,6 +291,30 @@ pub(super) fn run(
             }
         }
     }
+}
+
+#[cfg(feature = "linux-settings-surface")]
+fn apply_saved_settings(
+    model: &mut ShellModel,
+    preferences: &mut crate::settings_store::preferences::Preferences,
+    authority: &BootLoginIssuer<'_>,
+    login_lease: super::pid1_live_peer_supplier::SessionLease,
+    storage: &mut AppStorageOwners,
+) {
+    let snapshot = authority
+        .request_profile_snapshot(
+            login_lease,
+            storage,
+            crate::profile_volume_notes_owner::ProfileSnapshotKind::Settings,
+        )
+        .ok();
+    *preferences = saved_settings::refresh(
+        *preferences,
+        snapshot,
+        || authority.system_locale(),
+        |locale| authority.mirror_settings_locale(login_lease, locale),
+    );
+    model.apply_preferences(*preferences);
 }
 
 fn reset_pointer_route(pointer: &mut Option<pointer::PointerDevice>) {
