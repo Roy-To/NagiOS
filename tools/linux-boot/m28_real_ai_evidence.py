@@ -97,7 +97,9 @@ def assess(lines, app_samples, stored, desktop_continued):
     valid = sorted(set(order)) == order and len(order) == len(APPS) == len(app_samples)
     progress = valid and samples[order[-1]]["output_bytes"] > samples[order[0]]["output_bytes"]
     no_oom = not any(OOM.search(line) for line in lines)
-    persistence = set(stored) == {"notes", "calendar", "files"} and all(stored.values())
+    stored_results = {app: stored.get(app) is True for app in ("notes", "calendar", "files")}
+    persistence = set(stored) == set(stored_results) and all(stored_results.values())
+    continued = desktop_continued is True
     return {
         "no_guest_oom_seen": no_oom,
         "available_kib_before_load": before,
@@ -107,7 +109,7 @@ def assess(lines, app_samples, stored, desktop_continued):
                        for app, (index, seconds) in valid_apps.items()},
         "minimum_available_kib_during_generation": min(
             (sample["available_kib"] for sample in samples.values()), default=None),
-        "stored": stored,
-        "desktop_continued_after_engine_reap": desktop_continued,
-        "passed": progress and no_oom and persistence and desktop_continued,
+        "stored": stored_results,
+        "desktop_continued_after_engine_reap": continued,
+        "passed": progress and no_oom and persistence and continued,
     }

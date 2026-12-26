@@ -72,6 +72,19 @@ class RealAiEvidenceTest(unittest.TestCase):
         self.assertFalse(assess(self.lines, self.apps, self.stored, False)["passed"])
         self.assertFalse(assess(self.lines, self.apps, {}, True)["passed"])
 
+    def test_receipt_requires_boolean_persistence_and_continuation_evidence(self):
+        for stored, continued in (
+            ({**self.stored, "files": "unknown"}, True),
+            ({**self.stored, "unexpected": True}, True),
+            (self.stored, "unknown"),
+        ):
+            with self.subTest(stored=stored, continued=continued):
+                result = assess(self.lines, self.apps, stored, continued)
+                self.assertIs(result["passed"], False)
+                self.assertEqual(set(result["stored"]), {"notes", "calendar", "files"})
+                self.assertTrue(all(isinstance(item, bool) for item in result["stored"].values()))
+                self.assertIs(result["desktop_continued_after_engine_reap"], continued is True)
+
     def test_rejects_malformed_or_out_of_window_memory_samples(self):
         sample = self.lines[2]
         for lines in (
