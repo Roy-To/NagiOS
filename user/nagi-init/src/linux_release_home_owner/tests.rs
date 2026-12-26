@@ -940,6 +940,38 @@ fn real_home_child_status_starts_the_chosen_app_only_after_a_clean_exit() {
 }
 
 #[test]
+fn a_successful_sibling_exit_does_not_release_a_choice_held_for_home() {
+    use super::super::{application_child_state_from_poll, poll_fd_is_quiet};
+    use nagi_init_spawn_contract::test_pidfd_for_existing_process;
+    use std::process::{Command, Stdio};
+
+    let choice = held(true);
+    let mut home = Command::new("/bin/sh")
+        .args(["-c", "read -r line; exit 0"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = home.stdin.take().unwrap();
+    let pidfd = test_pidfd_for_existing_process(home.id()).unwrap();
+    let fd = pidfd.as_raw_fd().unwrap();
+    let observe = || application_child_state_from_poll(poll_fd_is_quiet(fd));
+
+    let sibling = Command::new("/bin/sh").args(["-c", "exit 0"]).status();
+    let after_sibling = observe();
+    let held_after_sibling = choice.is_held();
+    drop(input);
+    let home_exited = wait_for_exit(&choice, || true, observe, idle);
+    let status = home.wait().unwrap();
+
+    assert!(sibling.unwrap().success());
+    assert!(matches!(after_sibling, ApplicationChildState::Live));
+    assert!(held_after_sibling);
+    assert!(home_exited);
+    assert_eq!(choice.take(status.code()), Some(Shell::Notes));
+    assert_eq!(choice.take(status.code()), None);
+}
+
+#[test]
 fn delivery_that_crosses_the_approval_deadline_keeps_the_choice() {
     let choice = Choice::new();
     let number = choice.ask("org.nagi.notes".into()).unwrap();
