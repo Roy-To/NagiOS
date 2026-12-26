@@ -1169,12 +1169,23 @@ mod tests {
         );
         assert_eq!(state.borrow().captures, previous_captures + 1);
         state.borrow_mut().read_error = false;
+        state.borrow_mut().at = At::Read;
+        assert_eq!(
+            restarted.reopen_receipts(&5, &manifest, revision, &cancel),
+            Err(ReceiptError::Cancelled)
+        );
+        assert_eq!(state.borrow().captures, previous_captures + 2);
+        {
+            let mut state = state.borrow_mut();
+            state.at = At::None;
+            state.cancel = false;
+        }
 
         assert_eq!(
             restarted.reopen_receipts(&5, &manifest, revision, &cancel),
             Ok(receipt)
         );
-        assert_eq!(state.borrow().captures, previous_captures + 2);
+        assert_eq!(state.borrow().captures, previous_captures + 3);
         assert_eq!(state.borrow().writes, 1);
         assert_eq!(state.borrow().revision, revision);
     }
