@@ -564,6 +564,49 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_slot_images_allow_retry_without_changing_the_confirmed_slot() {
+        const KERNEL_A: &[u8] = b"confirmed kernel";
+        const INIT_A: &[u8] = b"confirmed init";
+        const KERNEL_B: &[u8] = b"candidate kernel";
+        const INIT_B: &[u8] = b"candidate init";
+
+        let image = |version: &[u8], index, kernel: &[u8], init: &[u8]| {
+            let manifest = SlotManifest::new(
+                version,
+                index,
+                PayloadDigest::of(kernel),
+                PayloadDigest::of(init),
+            )
+            .unwrap();
+            let (file, len) = signed(&manifest, &OTHER_SECRET);
+            bundle(&file[..len], kernel, init)
+        };
+        let (slot_a, len_a) = image(b"1.0.0", 5, KERNEL_A, INIT_A);
+        let (slot_b, len_b) = image(b"2.0.0", 6, KERNEL_B, INIT_B);
+        let (older, len_older) = image(b"0.9.0", 4, KERNEL_B, INIT_B);
+        let key = &ed25519_dalek::SigningKey::from_bytes(&OTHER_SECRET)
+            .verifying_key()
+            .to_bytes();
+
+        let confirmed = UpdateBundle::verify(&slot_a[..len_a], key).unwrap();
+        let candidate = UpdateBundle::verify(&slot_b[..len_b], key).unwrap();
+        let lower = UpdateBundle::verify(&older[..len_older], key).unwrap();
+        assert!(permits_trial(&confirmed.manifest, &candidate.manifest));
+        assert!(!permits_trial(&confirmed.manifest, &lower.manifest));
+
+        // A synthetic incomplete write to B must not replace the confirmed
+        // image. A is read back, and an exact retry of B still qualifies.
+        assert!(UpdateBundle::verify(&slot_b[..len_b - 1], key).is_err());
+        let fallback = UpdateBundle::verify(&slot_a[..len_a], key).unwrap();
+        assert_eq!(fallback.manifest, confirmed.manifest);
+        assert_eq!((fallback.kernel, fallback.init), (KERNEL_A, INIT_A));
+        let retry = UpdateBundle::verify(&slot_b[..len_b], key).unwrap();
+        assert_eq!(retry.manifest, candidate.manifest);
+        assert!(permits_trial(&fallback.manifest, &retry.manifest));
+        assert_eq!((retry.kernel, retry.init), (KERNEL_B, INIT_B));
+    }
+
+    #[test]
     fn tampered_or_malformed_bundles_are_refused() {
         let (file, file_length) = signed(&manifest(2), &DEVELOPER_PREVIEW_SIGNING_SECRET);
         let (bytes, length) = bundle(&file[..file_length], b"kernel bytez", b"init bytes");
