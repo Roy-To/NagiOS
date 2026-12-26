@@ -1090,6 +1090,38 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_install_candidate_cannot_replace_a_newer_reopenable_receipt() {
+        let (mut manager, state, original, cancel) = setup();
+        let old_candidate = capture(&mut manager, &original, &cancel);
+        let mut updated = original.clone();
+        updated.version = "updated-release".into();
+        let new_candidate = capture(&mut manager, &updated, &cancel);
+        let installed = manager
+            .commit_verified_install(&5, &updated, new_candidate, &cancel)
+            .unwrap();
+        let revision = installed.committed_revision();
+        let reads = state.borrow().reads;
+        assert_eq!(
+            manager.commit_verified_install(&5, &original, old_candidate, &cancel),
+            Err(ReceiptError::Stale)
+        );
+        assert_eq!(state.borrow().reads, reads);
+        drop(manager);
+
+        let mut restarted = Manager::new(
+            Authority(state.clone()),
+            Artifacts(state.clone()),
+            Store(state.clone()),
+        );
+        assert_eq!(
+            restarted.reopen_receipts(&5, &updated, revision, &cancel),
+            Ok(installed)
+        );
+        assert_eq!(state.borrow().revision, revision);
+        assert_eq!(state.borrow().writes, 1);
+    }
+
+    #[test]
     fn reopened_model_registration_requires_a_new_receipt_for_updated_terms() {
         let (mut manager, state, original, cancel) = setup();
         let initial = capture(&mut manager, &original, &cancel);
