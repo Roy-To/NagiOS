@@ -152,6 +152,73 @@ fn files_copy_requires_its_own_selection_read_permission() {
 }
 
 #[test]
+fn files_context_does_not_carry_a_selection_to_another_folder_with_the_same_name() {
+    let mut provider = InMemoryProvider::new();
+    let archive = Location::parse("archive").unwrap();
+    provider.insert_folder(&archive).unwrap();
+    let original = provider
+        .insert_file(&Location::parse("report.txt").unwrap(), b"first")
+        .unwrap();
+    let other = provider
+        .insert_file(&Location::parse("archive/report.txt").unwrap(), b"second")
+        .unwrap();
+    let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+        Location::root(),
+        CapabilityRight::Enumerate,
+    )]);
+    let mut service = FilesService::new(provider, rights);
+    let mut files = FilesApp::new(Location::root());
+    let (scope, execution, object, mut context) = context_fixture();
+    let mut publisher = FixturePublisher {
+        session: &mut context,
+        execution,
+        mapped: (original.id, object),
+    };
+    let allow = |owner, target| {
+        owner == scope
+            && (target == ContextTarget::Application || target == ContextTarget::Selection(object))
+    };
+    files.refresh(&mut service).unwrap();
+    files.state.select(original.id, false).unwrap();
+    files.publish_context(&mut publisher).unwrap();
+    assert_eq!(
+        publisher
+            .session
+            .acquire(ContextFields::Objects, allow)
+            .unwrap()
+            .context
+            .selection,
+        Some(object)
+    );
+
+    files.navigate(&mut service, archive.clone()).unwrap();
+    assert_eq!(files.context_snapshot().current_location, archive);
+    assert!(files.state.selected.is_empty());
+    files.state.select(other.id, false).unwrap();
+    files.publish_context(&mut publisher).unwrap();
+    assert_eq!(
+        publisher
+            .session
+            .acquire(ContextFields::Objects, allow)
+            .unwrap()
+            .context,
+        PublishedContext::default()
+    );
+
+    assert!(files.navigate_parent(&mut service).unwrap());
+    assert_eq!(files.state.focused, None);
+    files.publish_context(&mut publisher).unwrap();
+    assert_eq!(
+        publisher
+            .session
+            .acquire(ContextFields::Objects, allow)
+            .unwrap()
+            .context,
+        PublishedContext::default()
+    );
+}
+
+#[test]
 fn files_selection_requires_owner_mapping_and_a_fresh_context_read_grant() {
     let mut provider = InMemoryProvider::new();
     let known = provider
