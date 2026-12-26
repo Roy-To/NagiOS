@@ -1668,13 +1668,14 @@ fn surface_worker(
                     // restore the existing timed frame reads on this socket.
                     let dispatched = worker::with_nonblocking_socket(&observer, || {
                         session.with_live_session_effect(|| {
-                            if frames.is_terminal() {
-                                return Ok(false);
-                            }
-                            let Some(event) = pointer_route.route(event, *bounds) else {
-                                return Ok(false);
-                            };
-                            server.dispatch_input(InputSecurityMode::Ordinary, event)
+                            frames
+                                .dispatch_if_current(|| {
+                                    let Some(event) = pointer_route.route(event, *bounds) else {
+                                        return Ok(false);
+                                    };
+                                    server.dispatch_input(InputSecurityMode::Ordinary, event)
+                                })
+                                .unwrap_or(Ok(false))
                         })
                     })
                     .map_err(|_| BackendError::TransportFailure)?
