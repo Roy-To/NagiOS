@@ -4991,6 +4991,24 @@ fn sandbox_search_rebuilds_from_the_reopened_files_store() {
     assert_eq!(hits[0].resource_id, id);
     assert_eq!(hits[0].location, renamed_location);
     assert_eq!(files.read_file(&hits[0].location).unwrap(), contents);
+
+    let renamed_entry = files.metadata(&renamed_location).unwrap();
+    let (trashed, _) = files.trash(&renamed_entry, Actor::User).unwrap();
+    drop(files);
+
+    let mut files = reopen();
+    assert!(search
+        .search(&mut files, &root, revised.as_str(), 10)
+        .unwrap()
+        .is_empty());
+    assert!(search
+        .search(&mut files, &root, "title", 10)
+        .unwrap()
+        .is_empty());
+    let trash_entries = files.list_trash().unwrap();
+    assert_eq!(trash_entries.len(), 1);
+    assert_eq!(trash_entries[0].id, trashed.id);
+    assert_eq!(trash_entries[0].original_location, renamed_location);
 }
 
 #[test]
