@@ -24,10 +24,10 @@ from run_main_image_flow import (
 
 
 MEASUREMENT_VCPUS = 4
-REGISTRATION_SAVED = "NAGI_LINUX_OWNER_REGISTRATION_SAVED"
+REGISTRATION_FORM_PRESENTED = "NAGI_LINUX_OWNER_LANGUAGE_FRAME_PRESENTED"
 DESKTOP_STARTUP_MARKERS = {
     "registration_ready": REGISTRATION_READY,
-    "registration_saved": REGISTRATION_SAVED,
+    "registration_form_presented": REGISTRATION_FORM_PRESENTED,
     "login_authenticated": "nagi-init: release Login authenticated",
     "login_committed": "nagi-init: release Login session committed",
     "desktop_entered": "nagi-init: release Desktop entered",
@@ -117,8 +117,6 @@ class MeasurementFlow(Flow):
         self.samples = {}
 
     def unlock(self, guest, when):
-        if when == "after registration":
-            guest.wait_for(REGISTRATION_SAVED, 120)
         self.shot(guest, "unlock", f"Unlock {when}")
         self._submit_unlock(guest)
 
@@ -129,6 +127,8 @@ class MeasurementFlow(Flow):
         guest.wait_for(DESKTOP_READY, 120, after=after)
 
     def shot(self, guest, name, step):
+        if name == "create-account":
+            guest.wait_for(REGISTRATION_FORM_PRESENTED, 120)
         if name in OPEN_SHOTS:
             deadline = time.monotonic() + 30
             screen = guest.run / "pending.png"

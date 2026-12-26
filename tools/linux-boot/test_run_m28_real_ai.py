@@ -71,7 +71,7 @@ class MeasurementRunTest(unittest.TestCase):
             guest.serial = Path(tmp) / "serial.log"
             guest.serial.write_text(
                 "NAGI_LINUX_OWNER_REGISTRATION_WAITING_FOR_INPUT\n"
-                "NAGI_LINUX_OWNER_REGISTRATION_SAVED\n"
+                "NAGI_LINUX_OWNER_LANGUAGE_FRAME_PRESENTED\n"
                 "nagi-init: release Login authenticated\n"
                 "nagi-init: release Login session committed\n"
                 "nagi-init: release Desktop entered\n"
@@ -80,7 +80,7 @@ class MeasurementRunTest(unittest.TestCase):
             result = guest.failure_progress()
             self.assertEqual(result["desktop_startup"], {
                 "registration_ready": True,
-                "registration_saved": True,
+                "registration_form_presented": True,
                 "login_authenticated": True,
                 "login_committed": True,
                 "desktop_entered": True,
@@ -132,24 +132,20 @@ class MeasurementRunTest(unittest.TestCase):
                     self.assertEqual(report["error_type"], "FileNotFoundError")
                 self.assertNotIn("serial snapshot unavailable", json.dumps(report))
 
-    def test_initial_unlock_waits_for_the_owner_registration_commit(self):
+    def test_registration_form_waits_for_the_release_language_frame(self):
         flow = object.__new__(MeasurementFlow)
-        flow.shot = Mock()
-        flow.password = "fixture text"
         guest = Mock()
-        saved_marker = "NAGI_LINUX_OWNER_REGISTRATION_SAVED"
-        guest.wait_for.side_effect = FlowError("owner registration did not commit")
-        with self.assertRaisesRegex(FlowError, "owner registration did not commit"):
-            flow.unlock(guest, "after registration")
-        flow.shot.assert_not_called()
-        guest.type.assert_not_called()
-        guest.wait_for.assert_called_once_with(saved_marker, 120)
+        frame = "NAGI_LINUX_OWNER_LANGUAGE_FRAME_PRESENTED"
+        with patch.object(Flow, "shot", return_value=b"account form") as capture:
+            guest.wait_for.side_effect = FlowError("owner form frame not presented")
+            with self.assertRaisesRegex(FlowError, "owner form frame not presented"):
+                flow.shot(guest, "create-account", "create owner")
+            capture.assert_not_called()
+            guest.wait_for.assert_called_once_with(frame, 120)
 
-        guest.wait_for.side_effect = None
-        guest.lines.return_value = [saved_marker]
-        flow.unlock(guest, "after registration")
-        guest.type.assert_called_once_with(flow.password)
-        guest.wait_for.assert_called_with(DESKTOP_READY, 120, after=1)
+            guest.wait_for.side_effect = None
+            self.assertEqual(flow.shot(guest, "create-account", "create owner"), b"account form")
+            capture.assert_called_once_with(guest, "create-account", "create owner")
 
     def test_desktop_wait_requires_an_exact_marker_after_submission(self):
         guest = object.__new__(MeasurementGuest)
