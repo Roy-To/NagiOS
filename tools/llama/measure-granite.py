@@ -151,7 +151,12 @@ def memory_status(pid):
     for line in Path(f"/proc/{pid}/status").read_text().splitlines():
         key, _, values = line.partition(":")
         if key in requested:
-            result[key] = int(values.split()[0])
+            match = re.fullmatch(r"([0-9]+)\s+kB", values.strip())
+            if match is None or key in result:
+                raise RuntimeError(f"invalid process memory sample for {key}")
+            result[key] = int(match[1])
+    if requested != result.keys():
+        raise RuntimeError("invalid process memory sample: missing RSS fields")
     return result
 
 

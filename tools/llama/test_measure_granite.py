@@ -48,6 +48,29 @@ class CompletionMeasurementTest(unittest.TestCase):
         self.assertEqual(self.complete()["output_tokens_per_second"], 1.5)
 
 
+class MemoryMeasurementTest(unittest.TestCase):
+    def test_memory_sample_requires_complete_kernel_kib_fields(self):
+        valid = (
+            "Name:\tllama-server\nVmHWM:\t100 kB\nVmRSS:\t96 kB\n"
+            "RssAnon:\t32 kB\nRssFile:\t64 kB\nRssShmem:\t0 kB\n"
+        )
+        for status in (
+            valid.replace("100 kB", "100 MB"),
+            valid.replace("96 kB", "-1 kB"),
+            valid.replace("0 kB", "1_0 kB"),
+            valid.replace("RssAnon:\t32 kB\n", ""),
+            valid + "VmHWM:\t100 kB\n",
+        ):
+            with self.subTest(status=status), patch.object(Path, "read_text", return_value=status):
+                with self.assertRaisesRegex(RuntimeError, "invalid process memory sample"):
+                    module.memory_status(42)
+        with patch.object(Path, "read_text", return_value=valid):
+            self.assertEqual(
+                module.memory_status(42),
+                {"VmHWM": 100, "VmRSS": 96, "RssAnon": 32, "RssFile": 64, "RssShmem": 0},
+            )
+
+
 class LoaderMetadataTest(unittest.TestCase):
     def test_reads_fixed_width_loader_counts(self):
         log = (
