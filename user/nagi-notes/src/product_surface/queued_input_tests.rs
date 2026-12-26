@@ -6,6 +6,7 @@ use super::{
     drive_surface, run_product_surface_session_with_store, NotesProductView, INPUT_KEY_BACKSPACE,
     INPUT_KEY_HOME, INPUT_KEY_LEFT_SHIFT, MAX_BODY_INPUT_BYTES, MAX_KEYS_PER_FRAME,
 };
+use crate::owner_channel::{dispatch, read_request, write_reply, OwnerChannelNoteStore};
 use crate::{surface::PRODUCT_NOTES_APP_ID, InMemoryNoteStore, NoteStore, ObjectId};
 use nagi_abi::{INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB, INPUT_KEY_UP};
 use nagi_desktop_surface_contract::{
@@ -97,11 +98,12 @@ fn product_session_attempts_pending_save_when_surface_input_ends() {
 
     let store = Arc::new(InMemoryNoteStore::new());
     let initial = store.commit(&note(1, Some("body")), 0).unwrap();
+    let (client, owner) = owner_channel(store.clone());
     let (app, stream) = UnixStream::pair().unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let (mut server, session) = desktop_after_start(app, stream, LOCALES[0], store.clone());
+    let (mut server, session) = desktop_after_start(app, stream, LOCALES[0], client);
     frame(&mut server).unwrap();
     send(&mut server, INPUT_KEY_TAB, true);
     frame(&mut server).unwrap();
@@ -113,6 +115,7 @@ fn product_session_attempts_pending_save_when_surface_input_ends() {
     // Peer shutdown can race the client's cancellation of the same stream.
     // The persisted draft is the assertion, independent of that I/O result.
     let _surface_result = session.join().unwrap();
+    owner.join().unwrap();
     assert_eq!(
         store.load_revision(initial.id, 1).unwrap(),
         Some(initial.clone())
@@ -150,6 +153,21 @@ fn product_session_reports_unconfirmed_save_when_surface_input_ends() {
         "Notes closed with an unconfirmed save"
     );
     assert_eq!(store.load(initial.id).unwrap(), Some(initial));
+}
+
+fn owner_channel(
+    store: Arc<impl NoteStore + 'static>,
+) -> (Arc<OwnerChannelNoteStore>, thread::JoinHandle<()>) {
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    let worker = thread::spawn(move || {
+        while let Ok(request) = read_request(&mut peer) {
+            write_reply(&mut peer, &dispatch(&*store, request)).unwrap();
+        }
+    });
+    (
+        Arc::new(OwnerChannelNoteStore::new(client).unwrap()),
+        worker,
+    )
 }
 
 type Session = thread::JoinHandle<std::io::Result<()>>;
