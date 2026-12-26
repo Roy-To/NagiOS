@@ -929,3 +929,137 @@ fn refuses_duplicate_inventory_identity() {
         PackageProviderError::InventoryCorrupt
     );
 }
+
+#[test]
+fn sdk_manifest_must_match_signed_install_fields_before_the_store_changes() {
+    use nagi_init_package_provider::package_trust::SdkManifestInstallError as Error;
+    use nagi_sdk::app_contract::{
+        AppEntrypoint, AppIdentity, AppManifestContract, AppOrigin, AppStateVersion,
+        CapabilityRequest, DisplayName, EntrypointKind, ManifestDiagnostic, StateCompatibility,
+        APP_MANIFEST_SCHEMA_VERSION, EN_US, SDK_CONTRACT_VERSION,
+    };
+
+    let key = SigningKey::from_bytes(&TEST_ONLY_RFC8032_SEED);
+    let trust = key.verifying_key().to_bytes();
+    let package = signed_package(
+        b"id=org.nagi.fixture\nname=Fixture\nversion=1.0.0\nentry=fixture.elf\nsurfaces=compact\ngrant=files.search\ngrant=storage.read\n",
+        &key,
+    );
+    let persistence = TestPackagePersistence::new();
+    let mut blobs = persistence.open_adapter();
+    let mut index = persistence.open_adapter();
+    let mut owner = PackageServiceSessionOwner::new(Some(&trust), PackageService::new());
+    let policy = InstallPolicy {
+        developer_mode: false,
+        require_signature: true,
+    };
+    let sdk = AppManifestContract {
+        schema_version: APP_MANIFEST_SCHEMA_VERSION,
+        sdk_contract_version: SDK_CONTRACT_VERSION,
+        identity: AppIdentity::new("org.nagi.fixture", "1.0.0", AppOrigin::ThirdParty, None)
+            .unwrap(),
+        display_name: DisplayName {
+            en_us: "Unsigned display metadata",
+            ja_jp: None,
+        },
+        supported_locales: &[EN_US],
+        icon: None,
+        entrypoint: AppEntrypoint {
+            kind: EntrypointKind::Native,
+            target: "fixture.elf",
+        },
+        resources: &[],
+        intents: &[],
+        requested_capabilities: &[
+            CapabilityRequest {
+                id: "storage.read",
+                purpose_key: None,
+            },
+            CapabilityRequest {
+                id: "files.search",
+                purpose_key: None,
+            },
+        ],
+        background_services: &[],
+        state: StateCompatibility {
+            current: AppStateVersion(1),
+            minimum_readable: AppStateVersion(1),
+        },
+    };
+
+    let mut candidate = sdk;
+    candidate.entrypoint.target = "../fixture.elf";
+    assert_eq!(
+        candidate.validate_detailed(),
+        Err(ManifestDiagnostic::InvalidTarget)
+    );
+    assert!(matches!(
+        owner.install_with_sdk_manifest(&package, &candidate, policy, &mut blobs, &mut index),
+        Err(Error::InvalidManifest(ManifestDiagnostic::InvalidTarget))
+    ));
+
+    for (candidate, expected) in [
+        (
+            AppManifestContract {
+                identity: AppIdentity::new("org.nagi.other", "1.0.0", AppOrigin::ThirdParty, None)
+                    .unwrap(),
+                ..sdk
+            },
+            Error::IdentifierMismatch,
+        ),
+        (
+            AppManifestContract {
+                identity: AppIdentity::new(
+                    "org.nagi.fixture",
+                    "2.0.0",
+                    AppOrigin::ThirdParty,
+                    None,
+                )
+                .unwrap(),
+                ..sdk
+            },
+            Error::VersionMismatch,
+        ),
+        (
+            AppManifestContract {
+                entrypoint: AppEntrypoint {
+                    target: "other.elf",
+                    ..sdk.entrypoint
+                },
+                ..sdk
+            },
+            Error::EntrypointMismatch,
+        ),
+        (
+            AppManifestContract {
+                requested_capabilities: &sdk.requested_capabilities[..1],
+                ..sdk
+            },
+            Error::CapabilitiesMismatch,
+        ),
+    ] {
+        assert_eq!(
+            owner
+                .install_with_sdk_manifest(&package, &candidate, policy, &mut blobs, &mut index)
+                .unwrap_err(),
+            expected
+        );
+        assert_eq!(fs::read_dir(&persistence.path).unwrap().count(), 0);
+    }
+
+    owner
+        .install_with_sdk_manifest(&package, &sdk, policy, &mut blobs, &mut index)
+        .unwrap();
+    let installed = owner
+        .capture_for_system_service(&package, b"org.nagi.fixture")
+        .unwrap();
+    assert_eq!(
+        installed.manifest_id(),
+        sdk.identity.identifier().as_bytes()
+    );
+    assert_eq!(installed.app_id(), sdk.identity.app_id());
+    assert_eq!(
+        *installed.signed_package_sha256(),
+        <[u8; 32]>::from(Sha256::digest(&package))
+    );
+}
