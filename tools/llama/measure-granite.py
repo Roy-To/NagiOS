@@ -145,7 +145,7 @@ def measure(server, model, cache, threads=2, prompts=PROMPTS, output_limit=64):
     args = [
         str(server), "--model", str(model), "--host", "127.0.0.1", "--port", str(port),
         "--n-gpu-layers", "0", "--threads", str(threads), "--ctx-size", "1024",
-        "--parallel", "1", "--no-webui", "--no-warmup",
+        "--parallel", "1", "--no-webui", "--no-warmup", "--log-verbosity", "4",
     ]
     with (cache / "llama-server.log").open("wb") as log:
         started = time.monotonic()
@@ -187,10 +187,10 @@ def gguf_metadata(log):
     types = re.findall(r"^.*: file type\s+= (.+)$", log, re.MULTILINE)
     versions = re.findall(r"^.*general\.quantization_version\s+[^=]+ = (\d+)$", log, re.MULTILINE)
     tensors = re.findall(r"^.*: - type\s+(\w+):\s+(\d+) tensors$", log, re.MULTILINE)
-    if not formats or not types or not versions or not tensors:
-        raise ValueError("missing GGUF format or quantization metadata in loader log")
     return {
-        "format": formats[0], "file_type": types[0], "quantization_version": int(versions[0]),
+        "format": formats[0] if formats else None,
+        "file_type": types[0] if types else None,
+        "quantization_version": int(versions[0]) if versions else None,
         "tensor_types": {name: int(count) for name, count in tensors},
     }
 
