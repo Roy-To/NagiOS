@@ -9,7 +9,8 @@ use crate::key_input::{BrokeredFilesKeyAction, FilesKeyAction, FilesKeys};
 use crate::localization::Locale;
 use crate::owner_channel::{exchange, parse_id, Reference, Reply, Request};
 use crate::{
-    FileName, FilesApp, FilesCanvas, FilesCanvasRect, Location, TrashEntry, ViewLoadState,
+    FileName, FilesApp, FilesCanvas, FilesCanvasRect, Location, ResourceId, TrashEntry,
+    ViewLoadState,
 };
 
 use super::InputDisposition;
@@ -37,6 +38,7 @@ pub(super) struct OwnerView {
     resource_scroll: Option<usize>,
     wheel: VerticalWheel,
     pointer_controls: Vec<(u16, FilesCanvasRect)>,
+    trash_pointer_rows: Vec<(ResourceId, FilesCanvasRect)>,
 }
 
 impl OwnerView {
@@ -55,6 +57,7 @@ impl OwnerView {
             resource_scroll: None,
             wheel: VerticalWheel::default(),
             pointer_controls: Vec::new(),
+            trash_pointer_rows: Vec::new(),
         }
     }
 
@@ -641,12 +644,14 @@ impl OwnerView {
     /// rows before they cover that focused row; an active name editor and the
     /// selected trash row retain their own visible focus line.
     pub(super) fn draw_overlay(
-        &self,
+        &mut self,
         canvas: &mut impl FilesCanvas,
         width: i32,
         height: i32,
         locale: Locale,
     ) -> i32 {
+        self.trash_pointer_rows.clear();
+        let mut drawn_trash = Vec::new();
         let active_overlay = self.keys.name_input().is_some() || self.keys.in_trash();
         let (caption, lines) = if let Some((name, invalid)) = self.keys.name_input() {
             let caption = if invalid {
@@ -682,6 +687,7 @@ impl OwnerView {
                 .skip(start)
                 .take(visible)
                 .map(|entry| {
+                    drawn_trash.push(entry.id);
                     let mark = if Some(entry.id) == selected { ">" } else { " " };
                     format!("{mark} {}", entry.original_location.as_str())
                 })
@@ -720,12 +726,18 @@ impl OwnerView {
             ColorRole::TextSecondary,
         );
         for (index, line) in lines.iter().enumerate() {
-            canvas.text(
-                FilesCanvasRect::new(6, top + 14 + 12 * index as i32, width - 12, 12),
-                line,
-                TypeRole::Caption,
-                ColorRole::TextSecondary,
+            let row = FilesCanvasRect::new(
+                6,
+                top + 14 + OVERLAY_LINE_HEIGHT * index as i32,
+                width - 12,
+                OVERLAY_LINE_HEIGHT,
             );
+            canvas.text(row, line, TypeRole::Caption, ColorRole::TextSecondary);
+            if let Some(&id) = drawn_trash.get(index) {
+                if row.width > 0 && row.y + row.height <= height {
+                    self.trash_pointer_rows.push((id, row));
+                }
+            }
         }
         top
     }
@@ -1078,6 +1090,21 @@ mod tests {
                 .filter(|line| line.contains("deleted-"))
                 .count(),
             1
+        );
+        assert_eq!(view.trash_pointer_rows.len(), 1);
+        let (id, bounds) = view.trash_pointer_rows[0];
+        assert_eq!(id, crate::ResourceId(5));
+        assert_eq!((bounds.x, bounds.y, bounds.height), (6, top + 14, 12));
+
+        view.keys.begin_restore_as(
+            id,
+            Location::root(),
+            &FileName::parse("restore.txt").unwrap(),
+        );
+        view.draw_overlay(&mut canvas, 320, 104, Locale::EnUs);
+        assert!(
+            view.trash_pointer_rows.is_empty(),
+            "the name editor covered the old trash row"
         );
     }
 
