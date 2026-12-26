@@ -37,14 +37,17 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import shutil
 import statistics
 import struct
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 from main_image_data import DataError, read_data
+from main_image_evidence import evidence
 from run_main_image_flow import (
     DESKTOP_READY, DISPLAY_READY, FlowError, Guest, qcode, scrub_secret,
 )
@@ -309,13 +312,15 @@ class LongRun:
             self.checks[f"{key} does not grow with use"] = last <= limit
         return report
 
-    def run(self) -> dict:
+    def run(self, expected_source: str) -> dict:
         s = self.s
         s.run.mkdir(mode=0o700, parents=True)
-        shutil.copyfile(s.bundle / "data-template.raw", s.data)
-        result: dict = {"locale": s.locale, "cycles": self.cycles,
+        result: dict = {"scope": "development_guest", "locale": s.locale,
+                        "cycles": self.cycles,
                         "note": "Check of main. Not 0.2 release acceptance."}
         try:
+            result.update(evidence(s.bundle, expected_source))
+            shutil.copyfile(s.bundle / "data-template.raw", s.data)
             for number in range(1, self.cycles + 1):
                 self.cycle(number)
             self.checks[f"everything from {self.cycles} cycles kept"] = True
@@ -325,7 +330,7 @@ class LongRun:
             self.checks["no file system damage"] = not self.repairs
             result["trends"] = self.trends()
             result["passed"] = all(self.checks.values())
-        except (FlowError, DataError, OSError, RuntimeError, TimeoutError) as error:
+        except (FlowError, DataError, OSError, RuntimeError, TimeoutError, ValueError) as error:
             result["passed"] = False
             result["error"] = str(error)
         finally:
@@ -355,7 +360,13 @@ def main() -> None:
     if args.cycles < 1:
         parser.error("--cycles must be at least 1")
     args.output.mkdir(mode=0o700)
-    result = LongRun(args.bundle.resolve(), args.output.resolve(), args.locale, args.cycles).run()
+    expected_source = os.environ.get("GITHUB_SHA") or subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent,
+        text=True,
+    ).strip()
+    result = LongRun(args.bundle.resolve(), args.output.resolve(), args.locale, args.cycles).run(
+        expected_source
+    )
     print(json.dumps({key: result.get(key) for key in ("locale", "cycles", "passed", "error",
                                                        "trends", "sizes")}))
     sys.exit(0 if result["passed"] else 1)

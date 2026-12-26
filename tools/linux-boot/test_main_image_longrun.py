@@ -1,5 +1,7 @@
 """Host tests for long-run criteria, without launching QEMU."""
 
+import json
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
@@ -39,3 +41,20 @@ class LongRunBootTests(unittest.TestCase):
         with self.assertRaisesRegex(FlowError, "registration failed"):
             run.start(1)
         guest.stop.assert_called_once()
+
+    def test_unverified_bundle_cannot_reach_the_first_boot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            (bundle / "build.json").write_text('{"source": "unverified"}')
+            (bundle / "data-template.raw").write_bytes(b"fixture")
+            output = root / "report"
+            output.mkdir()
+            run = LongRun(bundle, output, "en", 11)
+            run.cycle = Mock(side_effect=AssertionError("must not boot an unverified bundle"))
+            result = run.run("1" * 40)
+            run.cycle.assert_not_called()
+            self.assertIs(result["passed"], False)
+            self.assertEqual(result["scope"], "development_guest")
+            self.assertEqual(json.loads((output / "result.json").read_text()), result)
