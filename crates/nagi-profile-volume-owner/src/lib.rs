@@ -2077,6 +2077,30 @@ mod tests {
     }
 
     #[test]
+    fn a_later_calendar_failure_still_stops_when_terminal_is_already_refused() {
+        let (mut owners, [_, _, _, terminal]) = app_storage_fixture();
+        poison(&terminal);
+        owners.end_for_next_session().unwrap();
+
+        let notes = attach_fixture(&mut owners.notes);
+        let calendar = attach_fixture(&mut owners.calendar);
+        poison(&calendar);
+        assert_eq!(
+            owners.end_for_next_session(),
+            Err(ProfileVolumeNotesOwnerError::Unavailable)
+        );
+        assert_eq!(
+            notes.with_active(|| ()),
+            Err(ProfileVolumeNotesOwnerError::Ended)
+        );
+        assert!(owners.terminal_is_refused());
+        assert_eq!(
+            owners.calendar().status(),
+            ProfileVolumeNotesOwnerStatus::Ended
+        );
+    }
+
+    #[test]
     fn any_other_failed_logout_still_stops() {
         for failed in 0..3 {
             let (mut owners, bundles) = app_storage_fixture();
