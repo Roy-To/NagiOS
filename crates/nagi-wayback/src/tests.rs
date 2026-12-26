@@ -377,6 +377,10 @@ fn sensitive_metadata_cannot_store_raw_values_and_payload_state_is_explicit() {
         },
     );
     assert!(unsafe_entry.validate().is_err());
+    let mut ledger = ledger();
+    let empty = ledger.serialize().unwrap();
+    assert!(ledger.append_entry(unsafe_entry).is_err());
+    assert_eq!(ledger.serialize().unwrap(), empty);
 
     let mut safe_entry = entry(
         "private-2",
@@ -401,7 +405,6 @@ fn sensitive_metadata_cannot_store_raw_values_and_payload_state_is_explicit() {
         reason: Some("no authorized snapshot reference".into()),
     });
     safe_entry.validate().unwrap();
-    let mut ledger = ledger();
     ledger.append_entry(safe_entry).unwrap();
     let serialized = String::from_utf8(ledger.serialize().unwrap()).unwrap();
     assert!(!serialized.contains("secret body"));
