@@ -384,6 +384,21 @@ pub enum SurfaceInputKind {
         x: u16,
         y: u16,
     },
+    /// Signed 120-units-per-notch deltas, positive right and up.
+    PointerWheel {
+        x: u16,
+        y: u16,
+        horizontal: i16,
+        vertical: i16,
+    },
+}
+
+/// Compatibility selected for the authenticated surface at launch. Legacy
+/// clients must never receive a wheel payload they cannot decode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceInputSupport {
+    Legacy,
+    PointerWheel,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -426,6 +441,18 @@ impl SurfaceInputEvent {
                 push_u16(&mut bytes, x);
                 push_u16(&mut bytes, y);
             }
+            SurfaceInputKind::PointerWheel {
+                x,
+                y,
+                horizontal,
+                vertical,
+            } => {
+                bytes.push(4);
+                push_u16(&mut bytes, x);
+                push_u16(&mut bytes, y);
+                bytes.extend_from_slice(&horizontal.to_le_bytes());
+                bytes.extend_from_slice(&vertical.to_le_bytes());
+            }
         }
         if bytes.len() > MAX_IPC_PAYLOAD_BYTES {
             return Err(SurfaceError::InvalidInputEvent);
@@ -461,6 +488,12 @@ impl SurfaceInputEvent {
                     x: read_u16(payload, 36)?,
                     y: read_u16(payload, 38)?,
                 },
+                4 if payload.len() == 41 => SurfaceInputKind::PointerWheel {
+                    x: read_u16(payload, 33)?,
+                    y: read_u16(payload, 35)?,
+                    horizontal: read_u16(payload, 37)? as i16,
+                    vertical: read_u16(payload, 39)? as i16,
+                },
                 _ => return Err(SurfaceError::InvalidInputEvent),
             },
         };
@@ -485,6 +518,17 @@ impl SurfaceInputEvent {
             }
             SurfaceInputKind::PointerButton { button, x, y, .. }
                 if button != 0 && x < MAX_SURFACE_WIDTH && y < MAX_SURFACE_HEIGHT =>
+            {
+                Ok(())
+            }
+            SurfaceInputKind::PointerWheel {
+                x,
+                y,
+                horizontal,
+                vertical,
+            } if x < MAX_SURFACE_WIDTH
+                && y < MAX_SURFACE_HEIGHT
+                && (horizontal != 0 || vertical != 0) =>
             {
                 Ok(())
             }
@@ -632,6 +676,7 @@ pub struct SurfaceLease {
     last_focus_generation: u64,
     focused_generation: Option<u64>,
     input_sequence: u64,
+    input_support: SurfaceInputSupport,
 }
 
 impl SurfaceLease {
@@ -642,6 +687,15 @@ impl SurfaceLease {
         owner: SurfaceOwnerBinding,
         max_width: u16,
         max_height: u16,
+    ) -> Result<Self, SurfaceError> {
+        Self::with_input_support(owner, max_width, max_height, SurfaceInputSupport::Legacy)
+    }
+
+    pub fn with_input_support(
+        owner: SurfaceOwnerBinding,
+        max_width: u16,
+        max_height: u16,
+        input_support: SurfaceInputSupport,
     ) -> Result<Self, SurfaceError> {
         if max_width == 0
             || max_height == 0
@@ -662,6 +716,7 @@ impl SurfaceLease {
             last_focus_generation: 0,
             focused_generation: None,
             input_sequence: 0,
+            input_support,
         })
     }
 
@@ -742,6 +797,11 @@ impl SurfaceLease {
         let Some(focus_generation) = self.focused_generation else {
             return Ok(None);
         };
+        if matches!(kind, SurfaceInputKind::PointerWheel { .. })
+            && self.input_support == SurfaceInputSupport::Legacy
+        {
+            return Ok(None);
+        }
         let sequence = self
             .input_sequence
             .checked_add(1)
@@ -889,13 +949,34 @@ impl SurfaceServer {
         config: SurfaceClientConfig,
         assignment: SurfaceReady,
     ) -> Result<Self, SurfaceError> {
+        Self::with_input_support(
+            stream,
+            owner,
+            config,
+            assignment,
+            SurfaceInputSupport::Legacy,
+        )
+    }
+
+    pub fn with_input_support(
+        stream: UnixStream,
+        owner: SurfaceOwnerBinding,
+        config: SurfaceClientConfig,
+        assignment: SurfaceReady,
+        input_support: SurfaceInputSupport,
+    ) -> Result<Self, SurfaceError> {
         assignment.validate()?;
         if owner.surface_id() != assignment.surface_id
             || owner.surface_generation() != assignment.surface_generation
         {
             return Err(SurfaceError::InvalidOwnerBinding);
         }
-        let lease = SurfaceLease::new(owner.clone(), assignment.max_width, assignment.max_height)?;
+        let lease = SurfaceLease::with_input_support(
+            owner.clone(),
+            assignment.max_width,
+            assignment.max_height,
+            input_support,
+        )?;
         Ok(Self {
             stream,
             channel: Arc::new(SharedSurfaceServerChannel {
@@ -2469,6 +2550,129 @@ mod tests {
                 .dispatch_input(&owner, InputSecurityMode::Ordinary, key)
                 .unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn wheel_round_trips_and_rejects_invalid_shape() {
+        let event = SurfaceInputEvent {
+            surface_id: 3,
+            surface_generation: 5,
+            focus_generation: 1,
+            sequence: 1,
+            kind: SurfaceInputKind::PointerWheel {
+                x: 12,
+                y: 34,
+                horizontal: -120,
+                vertical: 240,
+            },
+        };
+        let bytes = event.encode_payload().unwrap();
+        assert_eq!(&bytes[32..], &[4, 12, 0, 34, 0, 136, 255, 240, 0]);
+        assert_eq!(
+            SurfaceInputEvent::decode(&event_envelope(INPUT_EVENT_PAYLOAD_TYPE, &bytes)),
+            Ok(event)
+        );
+        for invalid in [
+            SurfaceInputKind::PointerWheel {
+                x: 0,
+                y: 0,
+                horizontal: 0,
+                vertical: 0,
+            },
+            SurfaceInputKind::PointerWheel {
+                x: MAX_SURFACE_WIDTH,
+                y: 0,
+                horizontal: 0,
+                vertical: 120,
+            },
+            SurfaceInputKind::PointerWheel {
+                x: 0,
+                y: MAX_SURFACE_HEIGHT,
+                horizontal: 120,
+                vertical: 0,
+            },
+        ] {
+            assert_eq!(
+                SurfaceInputEvent {
+                    kind: invalid,
+                    ..event
+                }
+                .encode_payload(),
+                Err(SurfaceError::InvalidInputEvent)
+            );
+        }
+        for size in [bytes.len() - 1, bytes.len() + 1] {
+            let mut malformed = bytes.clone();
+            malformed.resize(size, 0);
+            assert_eq!(
+                SurfaceInputEvent::decode(&event_envelope(INPUT_EVENT_PAYLOAD_TYPE, &malformed)),
+                Err(SurfaceError::InvalidInputEvent)
+            );
+        }
+    }
+
+    #[test]
+    fn wheel_is_opt_in_and_cannot_bypass_focus_or_secure_input() {
+        let binding = owner();
+        let wheel = SurfaceInputKind::PointerWheel {
+            x: 10,
+            y: 20,
+            horizontal: 0,
+            vertical: 120,
+        };
+        let key = SurfaceInputKind::Key {
+            code: 30,
+            pressed: true,
+        };
+        let mut legacy = SurfaceLease::new(binding.clone(), 80, 60).unwrap();
+        legacy.focus(1).unwrap();
+        assert_eq!(
+            legacy.dispatch_input(&binding, InputSecurityMode::Ordinary, wheel),
+            Ok(None)
+        );
+        assert_eq!(
+            legacy
+                .dispatch_input(&binding, InputSecurityMode::Ordinary, key)
+                .unwrap()
+                .unwrap()
+                .sequence,
+            1
+        );
+
+        let mut capable = SurfaceLease::with_input_support(
+            binding.clone(),
+            80,
+            60,
+            SurfaceInputSupport::PointerWheel,
+        )
+        .unwrap();
+        assert_eq!(
+            capable.dispatch_input(&binding, InputSecurityMode::Ordinary, wheel),
+            Ok(None)
+        );
+        capable.focus(1).unwrap();
+        assert_eq!(
+            capable.dispatch_input(&binding, InputSecurityMode::Secure, wheel),
+            Ok(None)
+        );
+        assert_eq!(
+            capable
+                .dispatch_input(&binding, InputSecurityMode::Ordinary, wheel)
+                .unwrap()
+                .unwrap()
+                .sequence,
+            1
+        );
+        capable.blur(2).unwrap();
+        assert_eq!(
+            capable.dispatch_input(&binding, InputSecurityMode::Ordinary, wheel),
+            Ok(None)
+        );
+        capable.revoke().unwrap();
+        assert_eq!(
+            capable.dispatch_input(&binding, InputSecurityMode::Ordinary, wheel),
+            Err(SurfaceError::Revoked)
         );
     }
 
