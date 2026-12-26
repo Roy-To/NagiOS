@@ -230,6 +230,7 @@
     stop.setAttribute("aria-disabled", "true");
     const status = element("p", "ask-status");
     status.setAttribute("role", "status");
+    if (draft.stopped) status.textContent = catalog("ask.stopped");
     const fake = createFakeQuestion(({ phase }) => {
       const busy = phase === "loading" || phase === "generating";
       send.setAttribute("aria-disabled", String(busy));
@@ -599,12 +600,12 @@
   );
 
   function render(questionDraft) {
-    cancelQuestion();
+    const stopped = cancelQuestion();
     cancelQuestion = () => {};
     if (!state.home) return;
     banner.textContent = catalog("home.preview_notice");
     if (state.page === "search") renderSearch();
-    else renderHome(questionDraft);
+    else renderHome({ ...questionDraft, stopped });
   }
 
   async function refreshLocale() {
