@@ -419,6 +419,37 @@ fn narrow_calendar_keeps_a_safe_pointer_exit_in_each_view() {
 }
 
 #[test]
+fn narrow_agenda_scrolls_to_a_hidden_row_and_closes_with_the_pointer() {
+    let (snapshot, events) = stored(2, "");
+    let close = text(Locale::EnUs, "calendar.pointer.close");
+    let (owner, ended) = run_product_with_inputs(
+        (260, 200),
+        MemoryOwner::new(snapshot),
+        |next_frame| {
+            let initial = next_frame(&[]);
+            assert!(find(&initial, &events[1].draft.title, ColorRole::TextPrimary).is_none());
+            let (x, y) = find(&initial, &events[0].draft.title, ColorRole::TextPrimary).unwrap();
+            let scrolled = next_frame(&[SurfaceInputKind::PointerWheel {
+                x: x as u16,
+                y: y as u16,
+                horizontal: 0,
+                vertical: -120,
+            }]);
+            assert_selected_row_visible(&scrolled, &events[1], "compact agenda scroll");
+            assert!(find(&scrolled, close, ColorRole::TextSecondary).is_some());
+        },
+        &[SurfaceInputKind::PointerButton {
+            button: 1,
+            pressed: true,
+            x: 18,
+            y: 190,
+        }],
+    );
+    ended.unwrap();
+    assert_eq!(owner.writes, 0);
+}
+
+#[test]
 fn editor_pointer_targets_use_the_fields_drawn_at_each_surface_size() {
     use crate::initial_screen::event_editor_view;
 
