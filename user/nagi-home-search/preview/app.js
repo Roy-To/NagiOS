@@ -41,6 +41,8 @@
     activeRequestId: null,
     searchAbort: null,
     results: [],
+    providerIssues: [],
+    searchStatus: null,
     category: "everything",
     selectedIndex: -1,
     debounce: null,
@@ -104,7 +106,7 @@
     state.page = page;
     state.query = query;
     state.category = "everything";
-    state.selectedIndex = -1;
+    resetSearchResults();
     const hash = page === "search" ? `#/search${query ? `?q=${encodeURIComponent(query)}` : ""}` : "#/";
     if (location.hash !== hash) location.hash = hash;
     render();
@@ -156,9 +158,7 @@
     const updateSearch = () => {
       state.query = input.value;
       cancelActiveSearch();
-      state.results = [];
-      state.providerIssues = [];
-      state.selectedIndex = -1;
+      resetSearchResults();
       window.clearTimeout(state.debounce);
       const target = homeField ? document.getElementById("home-search-results") : document.getElementById("results");
       if (homeField && !input.value.trim()) {
@@ -440,10 +440,17 @@
     state.activeRequestId = null;
   }
 
+  function resetSearchResults() {
+    state.results = [];
+    state.providerIssues = [];
+    state.selectedIndex = -1;
+    state.searchStatus = null;
+  }
+
   async function runSearch(query, target) {
     if (!target) return;
     if (!query.trim()) {
-      state.results = [];
+      resetSearchResults();
       state.query = "";
       renderResults(target);
       return;
@@ -453,7 +460,7 @@
     const abort = new AbortController();
     state.searchAbort = abort;
     state.activeRequestId = requestId;
-    if (state.page === "search") renderLoading(target);
+    renderLoading(target);
     try {
       const params = new URLSearchParams({ q: query, locale: state.locale, request_id: String(requestId) });
       const response = await fetch(`/api/search?${params}`, { signal: abort.signal, cache: "no-store" });
@@ -464,10 +471,12 @@
       state.providerIssues = payload.providerIssues;
       state.strings = payload.strings;
       state.selectedIndex = -1;
+      state.searchStatus = null;
       renderResults(target);
     } catch (error) {
       if (abort.signal.aborted || requestId !== state.activeRequestId || error.name === "AbortError") return;
-      target.replaceChildren(emptyState(catalog("search.error"), ""));
+      state.searchStatus = "search.error";
+      renderResults(target);
     } finally {
       if (state.activeRequestId === requestId) {
         state.searchAbort = null;
@@ -477,10 +486,9 @@
   }
 
   function renderLoading(target) {
-    target.replaceChildren(element("div", "empty-state", catalog("search.loading")));
-    const input = document.getElementById(state.page === "home" ? "home-search-input" : "search-input");
-    input?.setAttribute("aria-expanded", "false");
-    input?.removeAttribute("aria-activedescendant");
+    resetSearchResults();
+    state.searchStatus = "search.loading";
+    renderResults(target);
   }
 
   function renderResults(target) {
@@ -503,6 +511,10 @@
         return `${issue.providerId}: ${catalog(key)}`;
       });
       if (messages.length) issueTarget.textContent = messages.join(" · ");
+    }
+    if (state.searchStatus) {
+      target.append(emptyState(catalog(state.searchStatus), ""));
+      return;
     }
     if (!state.query.trim()) {
       if (state.page === "search") target.append(emptyState(catalog("search.empty_prompt"), ""));
@@ -651,7 +663,7 @@
     state.page = page;
     state.query = query;
     state.category = "everything";
-    state.selectedIndex = -1;
+    resetSearchResults();
     render();
   });
   document.addEventListener("keydown", (event) => {
