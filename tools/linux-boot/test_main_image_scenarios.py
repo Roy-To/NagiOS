@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from main_image_data import DataView
+
 import run_main_image_scenarios as scenarios
 
 
@@ -160,3 +162,16 @@ class ScenarioEvidenceTests(unittest.TestCase):
                     self.assertEqual(scenarios.exit_code("fixture", {
                         **incomplete, "locale": "en", "checks": {"saved": False},
                     }), 1)
+
+    def test_a_files_item_seen_after_the_first_cut_survives_the_second_cut(self):
+        for latter, kept in (({"cut-item"}, True), (set(), False)):
+            with self.subTest(kept=kept):
+                scenario = Mock(steps=[], info={})
+                views = [
+                    DataView(files={"cut-item"}), DataView(files=latter), DataView(files=latter),
+                ]
+                with (patch.object(scenarios, "read_data", side_effect=views),
+                      patch.object(scenarios, "qmp_command"),
+                      patch.object(scenarios.time, "sleep")):
+                    checks = scenarios.power_cut(scenario)
+                self.assertIs(checks["Files item on Data after first cut stays saved"], kept)

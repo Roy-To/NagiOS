@@ -464,6 +464,9 @@ def power_cut(s: Scenario) -> dict[str, bool]:
             kept is not None and kept.body == "kept body" and not kept.deleted)
         checks[f"earlier event intact {when}"] = data.event("kept event")
         checks[f"earlier item intact {when}"] = "kept-item" in data.files
+    checks["Files item on Data after first cut stays saved"] = (
+        not landed or ("cut-item" in view.files and "cut-item" in last.files)
+    )
     checks["note cut after saving is whole or absent"] = (
         cut_note is None or (cut_note.body == "cut body" and not cut_note.deleted))
     return checks
