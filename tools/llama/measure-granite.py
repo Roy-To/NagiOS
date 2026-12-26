@@ -59,7 +59,10 @@ def fetch_model(cache, model):
                     raise ValueError("Granite download exceeds the model lock size")
                 destination.write(chunk)
         verify_model(partial, model)
-        partial.replace(target)
+        try:
+            os.link(partial, target)
+        except FileExistsError:
+            verify_model(target, model)
     return target
 
 

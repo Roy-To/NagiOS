@@ -47,6 +47,34 @@ class ModelDownloadTest(unittest.TestCase):
             self.assertEqual({file.name for file in cache.iterdir()}, {"keep", "model.gguf"})
 
 
+    def test_a_download_never_overwrites_a_cache_entry_created_during_the_transfer(self):
+        contents = b"synthetic model"
+        locked = fixture_lock(contents)
+        for concurrent in (contents, b"incompatible"):
+            with self.subTest(concurrent=concurrent), tempfile.TemporaryDirectory() as folder:
+                cache = Path(folder)
+                target = cache / locked["file_name"]
+
+                def download(_url, *, timeout):
+                    target.write_bytes(concurrent)
+                    published.append(target.stat().st_ino)
+                    return io.BytesIO(contents)
+
+                published = []
+
+                with patch.object(module, "urlopen", side_effect=download):
+                    if concurrent == contents:
+                        result = module.fetch_model(cache, locked)
+                        self.assertEqual(result, target)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "model lock"):
+                            module.fetch_model(cache, locked)
+
+                self.assertEqual(target.stat().st_ino, published[0])
+                self.assertEqual(target.read_bytes(), concurrent)
+                self.assertEqual(list(cache.iterdir()), [target])
+
+
 class CompletionMeasurementTest(unittest.TestCase):
     def complete(self, **metrics):
         timings = {"prompt_n": 3, "predicted_n": 2, "predicted_per_second": 1.5}
