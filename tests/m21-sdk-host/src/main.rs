@@ -14,7 +14,9 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-const ID: &str = "com.example.hello-nagi";
+#[path = "../fixtures/intent.rs"]
+mod intent;
+use intent::{APP, HELLO_INTENT};
 const ENTRY: &str = "bin/hello-nagi";
 const DECLARED: &str = "files.search";
 const UNDECLARED: &[u8] = b"files.move";
@@ -26,11 +28,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let store = Path::new(store);
     std::fs::create_dir(store)?;
+    let executable = std::fs::read(executable)?;
+    run_sample(&executable, &store.join("basic"), false)?;
+    run_sample(&executable, &store.join("intent"), true)?;
+    println!("External SDK build, installed native launch, Host grants, and intent opt-in passed.");
+    Ok(())
+}
 
+fn run_sample(executable: &[u8], store: &Path, enable_intent: bool) -> Result<(), Box<dyn Error>> {
+    std::fs::create_dir(store)?;
+    let intents: &[_] = if enable_intent { &[HELLO_INTENT] } else { &[] };
     let sdk = AppManifestContract {
         schema_version: APP_MANIFEST_SCHEMA_VERSION,
         sdk_contract_version: SDK_CONTRACT_VERSION,
-        identity: AppIdentity::new(ID, "0.1.0", AppOrigin::ThirdParty, None)
+        identity: AppIdentity::new(APP, "0.1.0", AppOrigin::ThirdParty, None)
             .expect("fixture identity"),
         display_name: DisplayName {
             en_us: "Hello Nagi",
@@ -43,7 +54,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             target: ENTRY,
         },
         resources: &[],
-        intents: &[],
+        intents,
         requested_capabilities: &[CapabilityRequest {
             id: DECLARED,
             purpose_key: None,
@@ -61,13 +72,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         metadata,
         vec![VirtualFile {
             path: ENTRY.into(),
-            contents: std::fs::read(executable)?,
+            contents: executable.to_vec(),
             executable: true,
         }],
     )?)?;
     drop(installer);
     let installer = Installer::open(store)?;
-    assert_eq!(installer.installed(ID)?, Some(installed.clone()));
+    assert_eq!(installer.installed(APP)?, Some(installed.clone()));
     assert_eq!(installed.required_capabilities, [DECLARED]);
 
     // This is the Host launch registry contract. It neither configures a host
@@ -105,7 +116,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     registry
         .check_launch(app_id, placement)
         .expect("launch precheck");
-    let mut child = Command::new(installer.package_path(&installed)?.join(ENTRY))
+    let mut command = Command::new(installer.package_path(&installed)?.join(ENTRY));
+    if enable_intent {
+        command.arg("--intent");
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
@@ -124,15 +139,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     child.stdin.take().expect("sample input").write_all(b"\n")?;
     let output = child.wait_with_output()?;
     assert!(output.status.success(), "sample exit {}", output.status);
-    assert_eq!(
-        String::from_utf8(output.stdout)?.trim_end(),
-        format!("Hello Nagi SDK {}", app_id.0)
-    );
+    let greeting = format!("Hello Nagi SDK {}", app_id.0);
+    let expected = if enable_intent {
+        format!("{greeting} with public intent")
+    } else {
+        greeting
+    };
+    assert_eq!(String::from_utf8(output.stdout)?.trim_end(), expected);
     assert_eq!(registry.record_exit(pid), Some(record));
     assert_eq!(
         registry.check_grant(app_id, record.app_session_id, DECLARED.as_bytes()),
         GrantCheck::NotLive
     );
-    println!("External SDK build, installed native launch, and Host session grants passed.");
     Ok(())
 }
