@@ -166,6 +166,7 @@
     };
     input.addEventListener("input", updateSearch);
     input.addEventListener("keydown", (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Enter") {
         event.preventDefault();
         window.clearTimeout(state.debounce);
