@@ -1,6 +1,6 @@
 use super::{
-    agenda, editor_form, event_detail, event_editor, glyph, rgba, unavailable, wrap_hint,
-    wrap_text, AgendaView, DetailMode, EditorError, InitialFrame,
+    agenda, editor_form, event_detail, event_editor, glyph, pointer_content, rgba, unavailable,
+    wrap_hint, wrap_text, AgendaView, DetailMode, EditorError, InitialFrame,
 };
 use crate::owner_channel::{dispatch_request, read_request, write_reply, CalendarOwnerClient};
 use crate::product::CalendarProductRuntime;
@@ -621,6 +621,27 @@ fn run_product_to_its_end(
     drive: impl FnOnce(&mut dyn FnMut(&[u16]) -> InitialFrame),
     last: &[u16],
 ) -> (MemoryOwner, std::io::Result<()>) {
+    let key = |code: u16| SurfaceInputKind::Key {
+        code: code & !RELEASED,
+        pressed: code & RELEASED == 0,
+    };
+    let last: Vec<_> = last.iter().copied().map(key).collect();
+    run_product_with_inputs(
+        size,
+        owner,
+        |next_frame| {
+            drive(&mut |codes| next_frame(&codes.iter().copied().map(key).collect::<Vec<_>>()))
+        },
+        &last,
+    )
+}
+
+fn run_product_with_inputs(
+    size: (u16, u16),
+    owner: MemoryOwner,
+    drive: impl FnOnce(&mut dyn FnMut(&[SurfaceInputKind]) -> InitialFrame),
+    last: &[SurfaceInputKind],
+) -> (MemoryOwner, std::io::Result<()>) {
     let (owner_client, mut owner_stream) = UnixStream::pair().unwrap();
     let owner_thread = std::thread::spawn(move || {
         let mut provider = owner;
@@ -642,7 +663,14 @@ fn run_product_to_its_end(
         desktop_id: AppId::from_identifier(b"org.nagi.desktop"),
         correlation_id: ready.correlation_id(),
     };
-    let mut server = SurfaceServer::new(desktop, binding, config, ready).unwrap();
+    let mut server = SurfaceServer::with_input_support(
+        desktop,
+        binding,
+        config,
+        ready,
+        nagi_desktop_surface_contract::SurfaceInputSupport::PointerWheel,
+    )
+    .unwrap();
     server.initialize().unwrap();
     server.focus(1).unwrap();
     let app = std::thread::spawn(move || {
@@ -653,12 +681,8 @@ fn run_product_to_its_end(
         runtime.run_agenda(Locale::EnUs)
     });
 
-    let mut next_frame = |keys: &[u16]| {
-        for &code in keys {
-            let kind = SurfaceInputKind::Key {
-                code: code & !RELEASED,
-                pressed: code & RELEASED == 0,
-            };
+    let mut next_frame = |inputs: &[SurfaceInputKind]| {
+        for &kind in inputs {
             assert!(server
                 .dispatch_input(InputSecurityMode::Ordinary, kind)
                 .unwrap());
@@ -673,11 +697,7 @@ fn run_product_to_its_end(
     };
     drive(&mut next_frame);
 
-    for &code in last {
-        let kind = SurfaceInputKind::Key {
-            code,
-            pressed: true,
-        };
+    for &kind in last {
         server
             .dispatch_input(InputSecurityMode::Ordinary, kind)
             .unwrap();
@@ -691,6 +711,13 @@ fn run_product_to_its_end(
     }
     let ended = app.join().unwrap();
     (owner_thread.join().unwrap(), ended)
+}
+
+/// Product frames may include a pointer toolbar below the renderer's content.
+fn product_content_matches(frame: &InitialFrame, rendered: &InitialFrame) -> bool {
+    frame.width == rendered.width
+        && frame.height >= rendered.height
+        && frame.rgba8.starts_with(&rendered.rgba8)
 }
 
 #[test]
@@ -713,10 +740,17 @@ fn product_agenda_keeps_the_selection_visible_and_opens_that_event() {
                 assert_selected_row_visible(&next_frame(&[DOWN]), event, "down");
             }
             let detail = next_frame(&[ENTER]);
-            let expected =
-                event_detail(ready, Locale::EnUs, &rows[3], &policy, DetailMode::Read, 0);
+            let content = pointer_content(ready).unwrap_or(ready);
+            let expected = event_detail(
+                content,
+                Locale::EnUs,
+                &rows[3],
+                &policy,
+                DetailMode::Read,
+                0,
+            );
             assert!(
-                detail.rgba8 == expected.frame.rgba8,
+                product_content_matches(&detail, &expected.frame),
                 "Enter opened another event"
             );
             assert_selected_row_visible(&next_frame(&[ESCAPE]), &rows[3], "back from detail");

@@ -79,7 +79,24 @@ fn lookup(resource: &'static str, wanted: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve;
+    use super::{resolve, EN_US};
+
+    #[test]
+    fn files_pointer_labels_fall_back_to_the_english_catalog() {
+        let partial_japanese = "files.pointer.open=開く\nfiles.pointer.copy=  \n";
+        assert_eq!(
+            resolve(partial_japanese, EN_US, "files.pointer.open"),
+            Some("開く")
+        );
+        assert_eq!(
+            resolve(partial_japanese, EN_US, "files.pointer.copy"),
+            Some("Copy")
+        );
+        assert_eq!(
+            resolve(partial_japanese, EN_US, "files.pointer.cancel"),
+            Some("Cancel")
+        );
+    }
 
     #[test]
     fn missing_or_blank_translation_falls_back_to_english() {

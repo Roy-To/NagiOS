@@ -3611,3 +3611,80 @@ fn m14_06_released_deferred_item_keeps_publish_time_order_and_delivery_state() {
         }
     );
 }
+
+#[test]
+fn notification_service_restores_read_and_dismissed_states_in_a_fresh_instance() {
+    let quota = StoreQuota::default();
+    let (mut service, _, _, store, _) = make_service(quota);
+    let make_notice = |title| {
+        request(
+            "app.notes",
+            public_text(title),
+            public_text("body"),
+            Priority::Normal,
+            None,
+            None,
+            Vec::new(),
+        )
+    };
+    let read = publish(&mut service, "A", make_notice("read"));
+    let dismissed = publish(&mut service, "A", make_notice("dismissed"));
+    let other = publish(&mut service, "B", make_notice("other profile"));
+    service.mark_read(&caller("A"), read).unwrap();
+    service.dismiss(&caller("A"), dismissed).unwrap();
+    let before_a = store.snapshot("A").unwrap();
+    let before_b = store.snapshot("B").unwrap();
+    drop(service);
+
+    // Rebuild the Host service from snapshots captured at successful commits.
+    // The production persistence adapter is outside this reference test.
+    let mut persistence = TestStore::new(quota);
+    persistence
+        .inner
+        .inject_snapshot("A".into(), before_a.clone());
+    persistence
+        .inner
+        .inject_snapshot("B".into(), before_b.clone());
+    let (mut reopened, _, _, after, _) = service_with_ids(
+        quota,
+        PolicyFailureMode::Reject,
+        persistence,
+        SequenceIds::increasing(10),
+    );
+    let active = query_active(&mut reopened, "A");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, read);
+    assert_eq!(active[0].read_state, ReadState::Read);
+    let dismissed_rows = reopened
+        .query(
+            &caller("A"),
+            NotificationQuery {
+                limit: 10,
+                lifecycle: Some(LifecycleState::Dismissed),
+                ..NotificationQuery::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(dismissed_rows.len(), 1);
+    assert_eq!(dismissed_rows[0].id, dismissed);
+    assert_eq!(dismissed_rows[0].read_state, ReadState::Read);
+    assert_eq!(query_active(&mut reopened, "B")[0].id, other);
+    assert_eq!(after.snapshot("A"), Some(before_a));
+    assert_eq!(after.snapshot("B"), Some(before_b.clone()));
+    assert_eq!(after.commit_attempts.get(), 0);
+
+    after.fail_next_commit.set(true);
+    assert!(reopened
+        .publish(&caller("A"), make_notice("not committed"))
+        .is_err());
+    assert_eq!(query_active(&mut reopened, "A")[0].id, read);
+
+    let new_notice = publish(&mut reopened, "A", make_notice("after restart"));
+    let ids: Vec<_> = query_active(&mut reopened, "A")
+        .into_iter()
+        .map(|notice| notice.id)
+        .collect();
+    assert_eq!(ids, [read, new_notice]);
+    assert_eq!(after.snapshot("B"), Some(before_b));
+    assert_eq!(after.commit_attempts.get(), 2);
+}

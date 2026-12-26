@@ -246,6 +246,13 @@ name = "nagi-abi"
 version = "0.1.0"
 
 [[package]]
+name = "nagi-app-context-contract"
+version = "0.1.0"
+dependencies = [
+ "nagi-model",
+]
+
+[[package]]
 name = "nagi-capability"
 version = "0.2.0"
 dependencies = [
@@ -267,6 +274,7 @@ version = "0.1.0"
 dependencies = [
  "cap-std",
  "nagi-abi",
+ "nagi-app-context-contract",
  "nagi-desktop-surface-contract",
  "nagi-files-inherited-fd",
  "nagi-identity-session",
