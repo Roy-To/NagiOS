@@ -508,7 +508,7 @@
       const messages = (state.providerIssues || []).map((issue) => {
         const key = issue.kind === "timed_out" ? "search.provider_timeout" :
           issue.kind === "permission_denied" ? "search.provider_denied" : "search.provider_failed";
-        return `${issue.providerId}: ${catalog(key)}`;
+        return `${issue.providerId}: ${issue.message || catalog(key)}`;
       });
       if (messages.length) issueTarget.textContent = messages.join(" · ");
     }
