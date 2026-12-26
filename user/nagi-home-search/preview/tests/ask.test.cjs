@@ -103,6 +103,10 @@ test("question keyboard input keeps IME, multiline, and repeat from submitting",
   assert.equal(submissions, 1);
 
   assert.equal(press(field, "Escape", { isComposing: true }), false);
+  assert.equal(press(field, "Escape", { repeat: true }), false);
+  for (const modifier of ["shiftKey", "ctrlKey", "altKey", "metaKey"]) {
+    assert.equal(press(field, "Escape", { [modifier]: true }), false);
+  }
   assert.equal(cancelled, 0);
   assert.equal(press(field, "Escape"), true);
   assert.equal(press(field, "Escape"), false);
