@@ -658,10 +658,10 @@ mod tests {
         let y = (0..120)
             .find(|&y| session.home_targets[0].contains(x, y))
             .expect("drawn Home row");
-        let input = |x, sequence, vertical| SurfaceInputEvent {
+        let input = |x, focus_generation, sequence, vertical| SurfaceInputEvent {
             surface_id: 1,
             surface_generation: 1,
-            focus_generation: 1,
+            focus_generation,
             sequence,
             kind: SurfaceInputKind::PointerWheel {
                 x,
@@ -671,9 +671,9 @@ mod tests {
             },
         };
 
-        assert_eq!(session.apply(input(0, 1, -360)), None);
+        assert_eq!(session.apply(input(0, 1, 1, -360)), None);
         assert!(session.settle().is_none());
-        assert_eq!(session.apply(input(x, 2, -60)), None);
+        assert_eq!(session.apply(input(x, 1, 2, -60)), None);
         assert!(session.settle().is_none());
 
         // Moving out of the list and back must leave no fractional scroll.
@@ -681,14 +681,17 @@ mod tests {
             assert_eq!(
                 session.apply(SurfaceInputEvent {
                     kind: SurfaceInputKind::PointerMotion { x, y },
-                    ..input(x, sequence, 0)
+                    ..input(x, 1, sequence, 0)
                 }),
                 None
             );
         }
-        assert_eq!(session.apply(input(x, 5, -60)), None);
+        assert_eq!(session.apply(input(x, 1, 5, -60)), None);
         assert!(session.settle().is_none());
-        assert_eq!(session.apply(input(x, 6, -360)), None);
+        // A half notch from the previous focus must not move the new selection.
+        assert_eq!(session.apply(input(x, 2, 6, -60)), None);
+        assert!(session.settle().is_none());
+        assert_eq!(session.apply(input(x, 2, 7, -360)), None);
         assert!(session.settle().is_some());
         let row = session
             .home_targets
