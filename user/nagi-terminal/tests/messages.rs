@@ -45,7 +45,7 @@ fn format_fills_the_value_in_the_selected_language() {
     use nagi_terminal::messages::{format, text};
     assert_eq!(
         format(Locale::JaJp, "terminal.error.unknown_command", "foo"),
-        "不明なコマンドです: foo"
+        "知らないコマンドです: foo"
     );
     assert_eq!(text(Locale::JaJp, "terminal.title"), "Terminal");
     assert_eq!(text(Locale::EnUs, "no.such.key"), "Text unavailable.");
