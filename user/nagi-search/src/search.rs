@@ -4,7 +4,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::cmp::Ordering;
+use core::cmp::{Ordering, Reverse};
 
 use nagi_model::{AppId, AppSessionId, ObjectId, WorkspaceId};
 
@@ -337,6 +337,7 @@ impl<B: SnapshotBackend, V: VisibilityFilter> SearchService<B, V> {
             .as_ref()
             .map(|related| self.visible_relation_matches(access, related.object_id, query));
 
+        let text = query.text.as_deref().map(str::to_lowercase);
         let mut objects = Vec::new();
         for record in self.store.records() {
             // This check precedes any query field inspection or rationale
@@ -357,7 +358,7 @@ impl<B: SnapshotBackend, V: VisibilityFilter> SearchService<B, V> {
             if related_record.is_some() && relation_matches.is_empty() {
                 continue;
             }
-            if let Some(hit) = match_object(record, query, relation_matches) {
+            if let Some(hit) = match_object(record, query, text.as_deref(), relation_matches) {
                 objects.push(hit);
             }
         }
@@ -371,7 +372,7 @@ impl<B: SnapshotBackend, V: VisibilityFilter> SearchService<B, V> {
                 if !self.visibility.can_read_workspace(access, workspace) {
                     continue;
                 }
-                if let Some(hit) = match_workspace(workspace, query) {
+                if let Some(hit) = match_workspace(workspace, query, text.as_deref()) {
                     workspaces.push(hit);
                 }
             }
@@ -735,6 +736,7 @@ fn validate_query(query: &SearchQuery) -> Result<(), SearchError> {
 fn match_object(
     record: &MetadataRecord,
     query: &SearchQuery,
+    text: Option<&str>,
     relation_matches: Vec<SearchMatch>,
 ) -> Option<SearchHit> {
     if query.kind.is_some_and(|kind| kind != record.kind)
@@ -745,28 +747,27 @@ fn match_object(
         return None;
     }
     let mut rationale = Vec::new();
-    if let Some(text) = &query.text {
-        let text = text.to_lowercase();
+    if let Some(text) = text {
         let title = record.title.to_lowercase();
         let mut text_matched = false;
         if title == text {
             rationale.push(SearchMatch::TitleExact);
             text_matched = true;
-        } else if title.starts_with(&text) {
+        } else if title.starts_with(text) {
             rationale.push(SearchMatch::TitlePrefix);
             text_matched = true;
-        } else if title.contains(&text) {
+        } else if title.contains(text) {
             rationale.push(SearchMatch::TitleSubstring);
             text_matched = true;
         }
         for tag in &record.tags {
-            if tag.to_lowercase().contains(&text) {
+            if tag.to_lowercase().contains(text) {
                 rationale.push(SearchMatch::Tag(tag.clone()));
                 text_matched = true;
             }
         }
         for (key, value) in &record.attributes {
-            if key.to_lowercase().contains(&text) || value.to_lowercase().contains(&text) {
+            if key.to_lowercase().contains(text) || value.to_lowercase().contains(text) {
                 rationale.push(SearchMatch::Attribute(key.clone()));
                 text_matched = true;
             }
@@ -836,7 +837,11 @@ fn match_object(
     })
 }
 
-fn match_workspace(workspace: &Workspace, query: &SearchQuery) -> Option<WorkspaceHit> {
+fn match_workspace(
+    workspace: &Workspace,
+    query: &SearchQuery,
+    text: Option<&str>,
+) -> Option<WorkspaceHit> {
     if query
         .workspace
         .is_some_and(|id| id != workspace.workspace_id)
@@ -850,23 +855,22 @@ fn match_workspace(workspace: &Workspace, query: &SearchQuery) -> Option<Workspa
         return None;
     }
     let mut rationale = Vec::new();
-    if let Some(text) = &query.text {
-        let needle = text.to_lowercase();
+    if let Some(needle) = text {
         let title = workspace.title.to_lowercase();
         if title == needle {
             rationale.push(SearchMatch::TitleExact);
-        } else if title.starts_with(&needle) {
+        } else if title.starts_with(needle) {
             rationale.push(SearchMatch::TitlePrefix);
-        } else if title.contains(&needle) {
+        } else if title.contains(needle) {
             rationale.push(SearchMatch::TitleSubstring);
         } else {
             for tag in &workspace.tags {
-                if tag.to_lowercase().contains(&needle) {
+                if tag.to_lowercase().contains(needle) {
                     rationale.push(SearchMatch::Tag(tag.clone()));
                 }
             }
             for (key, value) in &workspace.attributes {
-                if key.to_lowercase().contains(&needle) || value.to_lowercase().contains(&needle) {
+                if key.to_lowercase().contains(needle) || value.to_lowercase().contains(needle) {
                     rationale.push(SearchMatch::Attribute(key.clone()));
                 }
             }
@@ -924,24 +928,22 @@ fn match_workspace(workspace: &Workspace, query: &SearchQuery) -> Option<Workspa
 }
 
 fn sort_hits(hits: &mut [SearchHit], sort: SearchSort) {
-    hits.sort_by(|left, right| match sort {
-        SearchSort::Relevance => relevance(right)
-            .cmp(&relevance(left))
-            .then_with(|| right.record.modified_at.cmp(&left.record.modified_at))
-            .then_with(|| left.record.object_id.cmp(&right.record.object_id)),
-        SearchSort::ModifiedNewest => right
-            .record
-            .modified_at
-            .cmp(&left.record.modified_at)
-            .then_with(|| left.record.object_id.cmp(&right.record.object_id)),
-        SearchSort::TitleAscending => left
-            .record
-            .title
-            .to_lowercase()
-            .cmp(&right.record.title.to_lowercase())
-            .then_with(|| left.record.object_id.cmp(&right.record.object_id)),
-        SearchSort::ObjectIdAscending => left.record.object_id.cmp(&right.record.object_id),
-    });
+    match sort {
+        SearchSort::Relevance => hits.sort_by_cached_key(|hit| {
+            (
+                Reverse(relevance(hit)),
+                Reverse(hit.record.modified_at),
+                hit.record.object_id,
+            )
+        }),
+        SearchSort::ModifiedNewest => {
+            hits.sort_by_key(|hit| (Reverse(hit.record.modified_at), hit.record.object_id))
+        }
+        SearchSort::TitleAscending => {
+            hits.sort_by_cached_key(|hit| (hit.record.title.to_lowercase(), hit.record.object_id))
+        }
+        SearchSort::ObjectIdAscending => hits.sort_by_key(|hit| hit.record.object_id),
+    }
 }
 
 fn relevance(hit: &SearchHit) -> u8 {
@@ -957,22 +959,26 @@ fn relevance(hit: &SearchHit) -> u8 {
 }
 
 fn sort_workspace_hits(hits: &mut [WorkspaceHit], sort: SearchSort) {
-    hits.sort_by(|left, right| {
-        let ordering = match sort {
-            SearchSort::Relevance => workspace_relevance(right)
-                .cmp(&workspace_relevance(left))
-                .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase())),
-            SearchSort::ModifiedNewest => right
-                .modified_at
-                .cmp(&left.modified_at)
-                .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase())),
-            SearchSort::TitleAscending => {
-                left.title.to_lowercase().cmp(&right.title.to_lowercase())
-            }
-            SearchSort::ObjectIdAscending => Ordering::Equal,
-        };
-        ordering.then_with(|| left.workspace_id.cmp(&right.workspace_id))
-    });
+    match sort {
+        SearchSort::Relevance => hits.sort_by_cached_key(|hit| {
+            (
+                Reverse(workspace_relevance(hit)),
+                hit.title.to_lowercase(),
+                hit.workspace_id,
+            )
+        }),
+        SearchSort::ModifiedNewest => hits.sort_by_cached_key(|hit| {
+            (
+                Reverse(hit.modified_at),
+                hit.title.to_lowercase(),
+                hit.workspace_id,
+            )
+        }),
+        SearchSort::TitleAscending => {
+            hits.sort_by_cached_key(|hit| (hit.title.to_lowercase(), hit.workspace_id))
+        }
+        SearchSort::ObjectIdAscending => hits.sort_by_key(|hit| hit.workspace_id),
+    }
 }
 
 fn workspace_relevance(hit: &WorkspaceHit) -> u8 {
