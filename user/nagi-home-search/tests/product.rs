@@ -876,11 +876,12 @@ fn a_surface_that_closes_before_the_list_comes_ends_home_at_once() {
 }
 
 #[test]
-fn a_list_that_was_unavailable_can_be_asked_for_again() {
+fn a_refreshed_owner_list_accepts_a_click_on_the_newly_drawn_app() {
     let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
     let mut desktop = start_owner(home_owner);
     let mut end = OwnerEnd::new();
-    end.receive(&mut pid_one).unwrap();
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
     end.reply(&mut pid_one, &HomeResult::AppsUnavailable)
         .unwrap();
     let failed = desktop.frame();
@@ -893,6 +894,18 @@ fn a_list_that_was_unavailable_can_be_asked_for_again() {
         .unwrap();
     let listed = desktop.frame();
     assert!(listed == picture_from_owner_listing(Locale::EnUs, HomeResult::Apps { apps }));
+
+    let files = home_focus_row_top(&desktop.press(DOWN), 640);
+    desktop.pointer_button(1, true, 12, files + 2);
+    assert_eq!(
+        end.receive(&mut pid_one).unwrap(),
+        HomeOperation::OpenApp {
+            id: "org.nagi.files".to_owned()
+        }
+    );
+    end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
+    desktop.frame();
+    assert_eq!(desktop.end(), SessionEnd::Opened);
 }
 
 /// The text typed while the list was on its way is searched again in it.
