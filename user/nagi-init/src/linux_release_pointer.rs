@@ -1,0 +1,425 @@
+use nagi_desktop_surface_contract::SurfaceInputKind;
+
+const SYN_REPORT: u16 = 0;
+const SYN_DROPPED: u16 = 3;
+const EV_SYN: u16 = 0;
+const EV_KEY: u16 = 1;
+const EV_REL: u16 = 2;
+const REL_X: u16 = 0;
+const REL_Y: u16 = 1;
+const REL_HWHEEL: u16 = 6;
+const REL_WHEEL: u16 = 8;
+const REL_WHEEL_HI_RES: u16 = 11;
+const REL_HWHEEL_HI_RES: u16 = 12;
+const BTN_LEFT: u16 = 0x110;
+const BTN_MIDDLE: u16 = 0x112;
+const MAX_RECORDS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct Record {
+    kind: u16,
+    code: u16,
+    value: i32,
+}
+
+pub(super) struct Report {
+    pub(super) events: Vec<SurfaceInputKind>,
+    pub(super) reset: bool,
+}
+
+struct PointerState {
+    width: u16,
+    height: u16,
+    x: u16,
+    y: u16,
+    held: u8,
+    pending: Vec<Record>,
+    recovering: bool,
+}
+
+impl PointerState {
+    fn new(width: u16, height: u16) -> Self {
+        assert!(width > 0 && height > 0);
+        Self {
+            width,
+            height,
+            x: width / 2,
+            y: height / 2,
+            held: 0,
+            pending: Vec::new(),
+            recovering: false,
+        }
+    }
+
+    fn push(&mut self, record: Record) -> Option<Report> {
+        if (record.kind, record.code) == (EV_SYN, SYN_REPORT) {
+            if std::mem::take(&mut self.recovering) {
+                return Some(self.reset());
+            }
+            return Some(self.publish());
+        }
+        if (record.kind, record.code) == (EV_SYN, SYN_DROPPED) || self.pending.len() == MAX_RECORDS
+        {
+            self.pending.clear();
+            self.recovering = true;
+        }
+        if !self.recovering {
+            self.pending.push(record);
+        }
+        None
+    }
+
+    fn reset(&mut self) -> Report {
+        self.pending.clear();
+        let held = std::mem::take(&mut self.held);
+        let events = (1..=3)
+            .filter(|button| held & (1 << (button - 1)) != 0)
+            .map(|button| SurfaceInputKind::PointerButton {
+                button,
+                pressed: false,
+                x: self.x,
+                y: self.y,
+            })
+            .collect();
+        Report {
+            events,
+            reset: true,
+        }
+    }
+
+    fn publish(&mut self) -> Report {
+        let high_resolution = |code| {
+            self.pending
+                .iter()
+                .any(|event| event.kind == EV_REL && event.code == code)
+        };
+        let high_vertical = high_resolution(REL_WHEEL_HI_RES);
+        let high_horizontal = high_resolution(REL_HWHEEL_HI_RES);
+        let mut events = Vec::new();
+        for record in self.pending.drain(..) {
+            let value = record.value;
+            let event = match (record.kind, record.code) {
+                (EV_REL, REL_X) => {
+                    self.x = i32::from(self.x)
+                        .saturating_add(value)
+                        .clamp(0, i32::from(self.width - 1)) as u16;
+                    SurfaceInputKind::PointerMotion {
+                        x: self.x,
+                        y: self.y,
+                    }
+                }
+                (EV_REL, REL_Y) => {
+                    self.y = i32::from(self.y)
+                        .saturating_add(value)
+                        .clamp(0, i32::from(self.height - 1)) as u16;
+                    SurfaceInputKind::PointerMotion {
+                        x: self.x,
+                        y: self.y,
+                    }
+                }
+                (EV_KEY, BTN_LEFT..=BTN_MIDDLE) if matches!(value, 0 | 1) => {
+                    let button = record.code - BTN_LEFT + 1;
+                    let mask = 1 << (button - 1);
+                    let pressed = value == 1;
+                    if (self.held & mask != 0) == pressed {
+                        continue;
+                    }
+                    self.held ^= mask;
+                    SurfaceInputKind::PointerButton {
+                        button,
+                        pressed,
+                        x: self.x,
+                        y: self.y,
+                    }
+                }
+                (EV_REL, code) if value != 0 => {
+                    let (horizontal, vertical) = match code {
+                        REL_WHEEL_HI_RES => (0, value),
+                        REL_HWHEEL_HI_RES => (value, 0),
+                        REL_WHEEL if !high_vertical => (0, value.saturating_mul(120)),
+                        REL_HWHEEL if !high_horizontal => (value.saturating_mul(120), 0),
+                        _ => continue,
+                    };
+                    SurfaceInputKind::PointerWheel {
+                        x: self.x,
+                        y: self.y,
+                        horizontal: wheel_delta(horizontal),
+                        vertical: wheel_delta(vertical),
+                    }
+                }
+                _ => continue,
+            };
+            if matches!(event, SurfaceInputKind::PointerMotion { .. })
+                && matches!(events.last(), Some(SurfaceInputKind::PointerMotion { .. }))
+            {
+                events.pop();
+            }
+            events.push(event);
+        }
+        Report {
+            events,
+            reset: false,
+        }
+    }
+}
+
+fn wheel_delta(value: i32) -> i16 {
+    value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::{PointerState, Record, Report, BTN_LEFT, MAX_RECORDS, REL_X, REL_Y};
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{self, Read};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+
+    const EVIOCGRAB: libc::c_ulong = 0x4004_4590;
+
+    pub(in super::super) struct PointerDevice {
+        device: File,
+        state: PointerState,
+    }
+
+    impl PointerDevice {
+        /// Retain a single unambiguous root-owned relative pointer. A device
+        /// already held by the keyboard or another owner is left alone.
+        pub(in super::super) fn open(width: u16, height: u16) -> Option<Self> {
+            let mut selected = None;
+            for entry in fs::read_dir("/dev/input").ok()?.flatten() {
+                let name = entry.file_name();
+                let Some(number) = name.to_str().and_then(|name| name.strip_prefix("event")) else {
+                    continue;
+                };
+                if number.is_empty() || !number.bytes().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(expected) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !trusted(&expected) {
+                    continue;
+                }
+                let Ok(device) = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                    .open(path)
+                else {
+                    continue;
+                };
+                let Ok(opened) = device.metadata() else {
+                    continue;
+                };
+                if !trusted(&opened) || opened.rdev() != expected.rdev() || !supported(&device) {
+                    continue;
+                }
+                // SAFETY: the evdev ioctl takes a scalar grab flag.
+                if unsafe { libc::ioctl(device.as_raw_fd(), EVIOCGRAB as _, 1) } < 0 {
+                    continue;
+                }
+                if selected.is_some() {
+                    return None;
+                }
+                selected = Some(device);
+            }
+            Some(Self {
+                device: selected?,
+                state: PointerState::new(width, height),
+            })
+        }
+
+        pub(in super::super) fn read_report(&mut self) -> io::Result<Option<Report>> {
+            for _ in 0..MAX_RECORDS {
+                // Linux x86_64 input_event: timeval then type, code and value.
+                let mut bytes = [0; 24];
+                match self.device.read(&mut bytes) {
+                    Ok(24) => {}
+                    Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                    Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        return Ok(None)
+                    }
+                    Err(error) => return Err(error),
+                }
+                let record = Record {
+                    kind: u16::from_ne_bytes([bytes[16], bytes[17]]),
+                    code: u16::from_ne_bytes([bytes[18], bytes[19]]),
+                    value: i32::from_ne_bytes(bytes[20..24].try_into().unwrap()),
+                };
+                if let Some(report) = self.state.push(record) {
+                    return Ok(Some(report));
+                }
+            }
+            Ok(None)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::Write;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        #[test]
+        fn nonblocking_reader_waits_for_the_linux_report_delimiter() {
+            let (mut input, reader) = UnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            let mut pointer = PointerDevice {
+                device: File::from(OwnedFd::from(reader)),
+                state: PointerState::new(20, 12),
+            };
+            assert!(pointer.read_report().unwrap().is_none());
+            let write_record = |input: &mut UnixStream, kind: u16, code: u16, value: i32| {
+                let mut bytes = [0u8; 24];
+                bytes[16..18].copy_from_slice(&kind.to_ne_bytes());
+                bytes[18..20].copy_from_slice(&code.to_ne_bytes());
+                bytes[20..].copy_from_slice(&value.to_ne_bytes());
+                input.write_all(&bytes).unwrap();
+            };
+            write_record(&mut input, super::super::EV_REL, REL_X, 3);
+            assert!(pointer.read_report().unwrap().is_none());
+            write_record(
+                &mut input,
+                super::super::EV_SYN,
+                super::super::SYN_REPORT,
+                0,
+            );
+            let report = pointer.read_report().unwrap().unwrap();
+            assert_eq!(
+                report.events,
+                [super::super::SurfaceInputKind::PointerMotion { x: 13, y: 6 }]
+            );
+        }
+    }
+
+    fn trusted(metadata: &fs::Metadata) -> bool {
+        metadata.file_type().is_char_device() && metadata.uid() == 0 && metadata.gid() == 0
+    }
+
+    fn supported(device: &File) -> bool {
+        fn bits<const N: usize>(device: &File, event: libc::c_ulong, bitmap: &mut [u8; N]) -> bool {
+            let request = (2 << 30)
+                | ((N as libc::c_ulong) << 16)
+                | (b'E' as libc::c_ulong) << 8
+                | (0x20 + event);
+            // SAFETY: the read ioctl receives exactly N writable bitmap bytes.
+            unsafe { libc::ioctl(device.as_raw_fd(), request as _, bitmap.as_mut_ptr()) >= 0 }
+        }
+        fn bit(bitmap: &[u8], code: u16) -> bool {
+            bitmap[usize::from(code / 8)] & (1 << (code % 8)) != 0
+        }
+        let mut axes = [0; 2];
+        let mut keys = [0; 96];
+        bits(device, 2, &mut axes)
+            && bit(&axes, REL_X)
+            && bit(&axes, REL_Y)
+            && bits(device, 1, &mut keys)
+            && bit(&keys, BTN_LEFT)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) use linux::PointerDevice;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(kind: u16, code: u16, value: i32) -> Record {
+        Record { kind, code, value }
+    }
+
+    #[test]
+    fn reports_bound_motion_keep_button_order_and_prefer_high_res_per_axis() {
+        let mut pointer = PointerState::new(20, 12);
+        for event in [
+            record(EV_REL, REL_X, i32::MAX),
+            record(EV_KEY, BTN_LEFT, 1),
+            record(EV_REL, REL_Y, i32::MIN),
+            record(EV_REL, REL_WHEEL, 1),
+            record(EV_REL, REL_WHEEL_HI_RES, 30),
+            record(EV_REL, REL_HWHEEL, -1),
+            record(EV_KEY, BTN_LEFT, 0),
+        ] {
+            assert!(pointer.push(event).is_none());
+        }
+        let report = pointer.push(record(EV_SYN, SYN_REPORT, 0)).unwrap();
+        assert!(!report.reset);
+        assert_eq!(
+            report.events,
+            [
+                SurfaceInputKind::PointerMotion { x: 19, y: 6 },
+                SurfaceInputKind::PointerButton {
+                    button: 1,
+                    pressed: true,
+                    x: 19,
+                    y: 6
+                },
+                SurfaceInputKind::PointerMotion { x: 19, y: 0 },
+                SurfaceInputKind::PointerWheel {
+                    x: 19,
+                    y: 0,
+                    horizontal: 0,
+                    vertical: 30
+                },
+                SurfaceInputKind::PointerWheel {
+                    x: 19,
+                    y: 0,
+                    horizontal: -120,
+                    vertical: 0
+                },
+                SurfaceInputKind::PointerButton {
+                    button: 1,
+                    pressed: false,
+                    x: 19,
+                    y: 0
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn loss_discards_an_incomplete_report_and_releases_old_buttons_once() {
+        let mut pointer = PointerState::new(20, 12);
+        pointer.push(record(EV_KEY, BTN_LEFT, 1));
+        pointer.push(record(EV_SYN, SYN_REPORT, 0));
+        pointer.push(record(EV_REL, REL_X, 5));
+        pointer.push(record(EV_SYN, SYN_DROPPED, 0));
+        pointer.push(record(EV_KEY, BTN_LEFT, 1));
+        let report = pointer.push(record(EV_SYN, SYN_REPORT, 0)).unwrap();
+        assert!(report.reset);
+        assert_eq!(
+            report.events,
+            [SurfaceInputKind::PointerButton {
+                button: 1,
+                pressed: false,
+                x: 10,
+                y: 6
+            },]
+        );
+        assert!(pointer
+            .push(record(EV_SYN, SYN_REPORT, 0))
+            .unwrap()
+            .events
+            .is_empty());
+    }
+
+    #[test]
+    fn oversized_reports_reset_instead_of_publishing_partial_input() {
+        let mut pointer = PointerState::new(20, 12);
+        for _ in 0..=MAX_RECORDS {
+            assert!(pointer.push(record(EV_REL, REL_X, 1)).is_none());
+        }
+        let report = pointer.push(record(EV_SYN, SYN_REPORT, 0)).unwrap();
+        assert!(report.reset);
+        assert!(report.events.is_empty());
+    }
+}
