@@ -76,13 +76,13 @@ def response(url, payload=None, timeout=120):
 
 def wait_ready(url, process):
     deadline = time.monotonic() + 180
-    while time.monotonic() < deadline:
+    while (remaining := deadline - time.monotonic()) > 0:
         if process.poll() is not None:
             break
         try:
-            with response(url + "/health", timeout=1) as stream:
+            with response(url + "/health", timeout=min(1, remaining)) as stream:
                 if json.load(stream).get("status") == "ok":
-                    if process.poll() is None:
+                    if process.poll() is None and time.monotonic() < deadline:
                         return
                     break
         except (URLError, TimeoutError):

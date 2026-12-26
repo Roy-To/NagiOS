@@ -236,6 +236,19 @@ class MeasurementEvidenceTest(unittest.TestCase):
             child.poll.return_value = None
             module.wait_ready("http://unused", child)
 
+    def test_health_observed_after_the_startup_deadline_is_not_counted(self):
+        with (
+            patch.object(module.subprocess, "Popen") as spawn,
+            patch.object(module.time, "monotonic", side_effect=(0, 179.75, 180.1)),
+            patch.object(module, "response", return_value=io.BytesIO(b'{"status":"ok"}')) as health,
+        ):
+            child = spawn.return_value
+            child.returncode = None
+            child.poll.return_value = None
+            with self.assertRaisesRegex(TimeoutError, "did not become ready"):
+                module.wait_ready("http://unused", child)
+            health.assert_called_once_with("http://unused/health", timeout=0.25)
+
     def test_existing_server_log_stops_the_trial_without_overwriting_evidence(self):
         with tempfile.TemporaryDirectory() as folder:
             cache = Path(folder)
