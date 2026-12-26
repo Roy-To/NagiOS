@@ -28,7 +28,7 @@ RUST_PUBLIC_ITEM = re.compile(
 )
 RUST_PUBLIC_FIELD = re.compile(r"\bpub\s+([A-Za-z_][A-Za-z0-9_]*)\s*:")
 RUST_PUBLIC_USE = re.compile(r"\bpub\s+use\s+([^;]+);")
-RUST_PUBLIC_BLOCK = re.compile(r"\bpub\s+(?:enum|trait)\b[^\{]*\{")
+RUST_PUBLIC_BLOCK = re.compile(r"\bpub\s+(?:enum|trait)\b[^;\{]*\{", re.DOTALL)
 RUST_CFG_TEST = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 
 
@@ -157,15 +157,11 @@ def rust_public_identifiers(source: str) -> list[str]:
         identifiers.extend(IDENTIFIER.findall(path))
 
     # Variants and trait methods inherit visibility from their public enum or
-    # trait. Check their complete blocks, including declarations split by lines.
-    depth = 0
-    for line in code.splitlines(keepends=True):
-        if depth == 0 and RUST_PUBLIC_BLOCK.search(line):
-            depth = line.count("{") - line.count("}")
-            identifiers.extend(IDENTIFIER.findall(line))
-        elif depth > 0:
-            identifiers.extend(IDENTIFIER.findall(line))
-            depth += line.count("{") - line.count("}")
+    # trait. Find declarations in the whole source so multiline headers and
+    # where clauses do not hide their blocks from the audit.
+    for match in RUST_PUBLIC_BLOCK.finditer(code):
+        block_end = rust_item_end(code, match.end() - 1)
+        identifiers.extend(IDENTIFIER.findall(code[match.start() : block_end]))
     return identifiers
 
 
@@ -258,6 +254,39 @@ class PublicContractTests(unittest.TestCase):
                 )
         self.assertFalse(any("open_resource" in item for item in violations))
         self.assertFalse(any("notes_fixture" in item for item in violations))
+
+    def test_detector_reads_multiline_public_enum(self) -> None:
+        source = '''
+            pub enum PublicAction
+            {
+                OpenNote,
+            }
+        '''
+
+        violations = contract_violations(source, "rust")
+
+        self.assertTrue(
+            any("OpenNote" in violation for violation in violations),
+            violations,
+        )
+
+    def test_detector_reads_multiline_public_trait(self) -> None:
+        source = '''
+            pub trait
+                PublicOperation
+            where
+                Self: Sized,
+            {
+                fn search_files(&self);
+            }
+        '''
+
+        violations = contract_violations(source, "rust")
+
+        self.assertTrue(
+            any("search_files" in violation for violation in violations),
+            violations,
+        )
 
     def test_detector_rejects_app_specific_c_and_idl_surfaces(self) -> None:
         c_source = "int nagi_notes_open(void);\n#define NAGI_FILES_CONSTANT 1\n"

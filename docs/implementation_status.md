@@ -12,10 +12,12 @@ remain in scope.
 
 The negative controls inject app-specific Rust declarations, enum variants,
 re-exports, application IDs, C symbols, and IDL names and require the check to
-report each one. A Rust regression places a test-only module between production
-declarations and requires only the later production declaration to be reported.
-The live public contract has none. The Python host regression suite passed all
-29 tests on the unchanged public API. Product Linux and QEMU
+report each one. Rust controls also cover enum bodies and trait methods whose
+headers span lines, including a multiline `where` clause. A Rust regression
+places a test-only module between production declarations and requires only the
+later production declaration to be reported. The live public contract has none.
+The Python host regression suite passed all 31 tests on the unchanged public
+API. Product Linux and QEMU
 acceptance were not run, and the wider 0.2-M17 milestone remains partial.
 
 # PID 1's reap receipt says how an app ended — 2026-12-25
