@@ -326,7 +326,7 @@ struct Session {
     keys: Keys,
     home: HomeScreen,
     home_targets: Vec<RowTarget<AppId>>,
-    home_wheel: VerticalWheel,
+    wheel: VerticalWheel,
     /// Search while it covers Home.
     search: Option<SearchScreen>,
     search_targets: Vec<RowTarget<u64>>,
@@ -364,7 +364,7 @@ impl Session {
             keys: Keys::default(),
             home: HomeScreen::new(locale),
             home_targets: Vec::new(),
-            home_wheel: VerticalWheel::default(),
+            wheel: VerticalWheel::default(),
             search: None,
             search_targets: Vec::new(),
             reload_due: true,
@@ -429,7 +429,7 @@ impl Session {
             );
         }
         self.home.receive(snapshot);
-        self.home_wheel = VerticalWheel::default();
+        self.wheel = VerticalWheel::default();
         self.draw_due = true;
     }
 
@@ -470,6 +470,7 @@ impl Session {
             // Only the app list is searched, so the answer is drawn at once
             // instead of a loading picture for every typed character.
             search.receive(request_id, self.controller.search(query));
+            self.wheel = VerticalWheel::default();
         }
     }
 
@@ -482,19 +483,27 @@ impl Session {
                     button: 1,
                     pressed: true,
                     ..
-                } => false,
+                }
+                | SurfaceInputKind::PointerWheel { .. } => false,
                 _ => true,
             }
     }
 
     fn apply(&mut self, event: SurfaceInputEvent) -> Option<SessionEnd> {
         if let SurfaceInputKind::PointerWheel { x, y, vertical, .. } = event.kind {
-            if self.search.is_none() && self.home_targets.iter().any(|row| row.contains(x, y)) {
+            if let Some(search) = self.search.as_mut() {
+                if self.search_targets.iter().any(|row| row.contains(x, y)) {
+                    self.draw_due |=
+                        search.scroll_wheel(&mut self.wheel, event.focus_generation, vertical);
+                } else {
+                    self.wheel = VerticalWheel::default();
+                }
+            } else if self.home_targets.iter().any(|row| row.contains(x, y)) {
                 self.draw_due |=
                     self.home
-                        .scroll_wheel(&mut self.home_wheel, event.focus_generation, vertical);
+                        .scroll_wheel(&mut self.wheel, event.focus_generation, vertical);
             } else {
-                self.home_wheel = VerticalWheel::default();
+                self.wheel = VerticalWheel::default();
             }
             return None;
         }
@@ -506,11 +515,11 @@ impl Session {
             y,
         } = event.kind
         {
-            self.home_wheel = VerticalWheel::default();
+            self.wheel = VerticalWheel::default();
             return self.open_clicked_row(x, y);
         }
         let press = self.keys.press(&event)?;
-        self.home_wheel = VerticalWheel::default();
+        self.wheel = VerticalWheel::default();
         if press.is_enter() && self.selection_unseen {
             return None;
         }
@@ -664,6 +673,56 @@ mod tests {
             Some(SessionEnd::Action(TypedAction::LaunchApp {
                 app_id: offscreen
             }))
+        );
+    }
+
+    #[test]
+    fn search_wheel_reveals_matching_rows_beyond_the_viewport() {
+        let apps = (0..8)
+            .map(|index| OwnerApp {
+                id: format!("org.nagi.fixture{index}"),
+                name: format!("Fixture {index}"),
+            })
+            .collect::<Vec<_>>();
+        let listing = registered_apps(&apps).unwrap();
+        let registry = Arc::new(RegistrySnapshot::new(listing.descriptors).unwrap());
+        let capabilities =
+            CapabilityContext::from_visible_grants([CapabilityId::new("apps.discover").unwrap()]);
+        let mut session = Session::new((320, 160), Locale::EnUs, registry, None, capabilities);
+        session.settle();
+        assert_eq!(session.apply_to_home(Press::Navigation(KeyCode::Tab)), None);
+        session.search.as_mut().unwrap().set_query("Fixture");
+        session.search_due = true;
+        assert!(session.settle().is_some());
+        let frame = session.search.as_ref().unwrap().frame();
+        assert_eq!(frame.rows.len(), 8);
+        let last_id = frame.rows.last().unwrap().result_id;
+        assert!(session.search_targets.iter().all(|row| row.id != last_id));
+        let x = 12;
+        let y = (0..160)
+            .find(|&y| session.search_targets[0].contains(x, y))
+            .expect("drawn search result");
+        let input = |x, sequence| SurfaceInputEvent {
+            surface_id: 1,
+            surface_generation: 1,
+            focus_generation: 1,
+            sequence,
+            kind: SurfaceInputKind::PointerWheel {
+                x,
+                y,
+                horizontal: 0,
+                vertical: -360,
+            },
+        };
+
+        assert_eq!(session.apply(input(0, 1)), None);
+        assert!(session.settle().is_none());
+        assert_eq!(session.apply(input(x, 2)), None);
+        assert!(session.settle().is_some());
+        assert!(session.search_targets.iter().any(|row| row.id == last_id));
+        assert_eq!(
+            session.search.unwrap().selected_result().unwrap().result_id,
+            last_id
         );
     }
 
