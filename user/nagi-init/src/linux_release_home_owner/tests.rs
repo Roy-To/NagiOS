@@ -401,6 +401,15 @@ fn a_lost_session_or_child_gets_no_answer() {
 /// Linux Host: the exact child exits while the launch thread is deciding.
 #[test]
 fn a_real_child_exit_ends_a_pending_open_without_a_reply() {
+    real_child_exit_ends_a_pending_open_without_a_reply(1);
+}
+
+#[test]
+fn a_clean_home_exit_does_not_release_an_unanswered_choice() {
+    real_child_exit_ends_a_pending_open_without_a_reply(0);
+}
+
+fn real_child_exit_ends_a_pending_open_without_a_reply(exit_code: i32) {
     use nagi_init_spawn_contract::test_pidfd_for_existing_process;
     use std::process::{Command, Stdio};
 
@@ -415,7 +424,8 @@ fn a_real_child_exit_ends_a_pending_open_without_a_reply() {
         session: FakeSession(Arc::new(AtomicBool::new(true))),
     };
     let mut child = Command::new("/bin/sh")
-        .args(["-c", "read -r line"])
+        .args(["-c", "read -r line; exit \"$1\"", "home-fixture"])
+        .arg(exit_code.to_string())
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -448,7 +458,7 @@ fn a_real_child_exit_ends_a_pending_open_without_a_reply() {
         };
         drop(stdin);
         let status = child.wait().unwrap();
-        assert!(!status.success(), "the fixture exited on EOF");
+        assert_eq!(status.code(), Some(exit_code), "the fixture exited on EOF");
         request.unwrap();
         let (number, _) = question.expect("open was pending before the child exited");
         assert!(end.receive(&mut home).is_err());
@@ -896,6 +906,127 @@ fn the_choice_survives_until_home_exited() {
         worker.join().unwrap();
         assert_eq!(choice.take(Some(0)), Some(Shell::Notes));
     }
+}
+
+/// U-2: ship the exit result from the observed Home child into the held choice.
+#[test]
+fn real_home_child_status_starts_the_chosen_app_only_after_a_clean_exit() {
+    use super::super::{application_child_state_from_poll, poll_fd_is_quiet};
+    use nagi_init_spawn_contract::test_pidfd_for_existing_process;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+
+    for (script, exit_code, signal, expected) in [
+        ("read -r line; exit 0", Some(0), None, Some(Shell::Notes)),
+        ("read -r line; exit 1", Some(1), None, None),
+        (
+            "read -r line; kill -TERM $$",
+            None,
+            Some(libc::SIGTERM),
+            None,
+        ),
+    ] {
+        let choice = held(true);
+        let mut home = Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = home.stdin.take().unwrap();
+        let pidfd = test_pidfd_for_existing_process(home.id()).unwrap();
+        let fd = pidfd.as_raw_fd().unwrap();
+        let observe = || application_child_state_from_poll(poll_fd_is_quiet(fd));
+        let before = observe();
+        drop(input);
+        let exited = wait_for_exit(&choice, || true, observe, idle);
+        let status = home.wait().unwrap();
+
+        assert!(matches!(before, ApplicationChildState::Live));
+        assert!(exited);
+        assert_eq!((status.code(), status.signal()), (exit_code, signal));
+        assert_eq!(choice.take(status.code()), expected);
+        assert_eq!(choice.take(status.code()), None);
+    }
+}
+
+#[test]
+fn a_successful_sibling_exit_does_not_release_a_choice_held_for_home() {
+    use super::super::{application_child_state_from_poll, poll_fd_is_quiet};
+    use nagi_init_spawn_contract::test_pidfd_for_existing_process;
+    use std::process::{Command, Stdio};
+
+    let choice = held(true);
+    let mut home = Command::new("/bin/sh")
+        .args(["-c", "read -r line; exit 0"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = home.stdin.take().unwrap();
+    let pidfd = test_pidfd_for_existing_process(home.id()).unwrap();
+    let fd = pidfd.as_raw_fd().unwrap();
+    let observe = || application_child_state_from_poll(poll_fd_is_quiet(fd));
+
+    let sibling = Command::new("/bin/sh").args(["-c", "exit 0"]).status();
+    let after_sibling = observe();
+    let held_after_sibling = choice.is_held();
+    drop(input);
+    let home_exited = wait_for_exit(&choice, || true, observe, idle);
+    let status = home.wait().unwrap();
+
+    assert!(sibling.unwrap().success());
+    assert!(matches!(after_sibling, ApplicationChildState::Live));
+    assert!(held_after_sibling);
+    assert!(home_exited);
+    assert_eq!(choice.take(status.code()), Some(Shell::Notes));
+    assert_eq!(choice.take(status.code()), None);
+}
+
+#[test]
+fn a_clean_exit_after_the_first_expired_poll_does_not_release_the_choice() {
+    use super::super::{application_child_state_from_poll, poll_fd_is_quiet};
+    use nagi_init_spawn_contract::test_pidfd_for_existing_process;
+    use std::process::{Command, Stdio};
+
+    let choice = Choice::new();
+    let question = choice.ask("org.nagi.notes".into()).unwrap();
+    let now = Instant::now();
+    let delivered = now - 10 * SECOND;
+    choice.answer(question, Some(Shell::Notes), delivered);
+    assert!(choice.begin_delivery(delivered, ANSWER_LIMIT));
+    choice.answer_written(delivered);
+    assert!(choice.exit_limit().unwrap() < now);
+
+    let mut home = Command::new("/bin/sh")
+        .args(["-c", "read -r line; exit 0"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = home.stdin.take().unwrap();
+    let pidfd = test_pidfd_for_existing_process(home.id()).unwrap();
+    let fd = pidfd.as_raw_fd().unwrap();
+    let first_observation = Cell::new(None);
+    let idle = Cell::new(false);
+    let exited = wait_for_exit(
+        &choice,
+        || true,
+        || {
+            let observed = application_child_state_from_poll(poll_fd_is_quiet(fd));
+            first_observation.set(Some(matches!(observed, ApplicationChildState::Live)));
+            observed
+        },
+        || {
+            idle.set(true);
+            false
+        },
+    );
+    drop(input);
+    let status = home.wait().unwrap();
+
+    assert_eq!(first_observation.get(), Some(true));
+    assert!(!idle.get());
+    assert!(!exited);
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(choice.take(status.code()), None);
 }
 
 #[test]
