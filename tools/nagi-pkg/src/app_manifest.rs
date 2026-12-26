@@ -529,9 +529,14 @@ mod tests {
         use ed25519_dalek::{Signer, SigningKey};
         use nagi_init_package_provider::{
             linux_package_persistence::LinuxInstalledPackagePersistence,
-            package_trust::{PackageServiceSessionOwner, SdkManifestInstallError},
+            package_trust::{
+                PackageServiceSessionOwner, PackageServiceSessionOwnerError,
+                SdkManifestInstallError,
+            },
         };
-        use nagi_package::{build_xapp, InstallPolicy, PackageService, SIGNATURE_BYTES};
+        use nagi_package::{
+            build_xapp, InstallPolicy, PackageError, PackageService, SIGNATURE_BYTES,
+        };
         use std::os::unix::fs::MetadataExt;
 
         struct TestRoot(PathBuf);
@@ -553,16 +558,18 @@ mod tests {
         let mut index = open_store();
         let key = SigningKey::from_bytes(&[9; 32]);
         let public = key.verifying_key().to_bytes();
+        let legacy = b"id=com.nagi.sdk-fixture.notes\nname=Signed Notes\nversion=0.1.0\nentry=notes.napp\nsurfaces=compact\ngrant=storage.read\ngrant=storage.write\n";
         let mut bytes = [0; 4096];
         let length = build_xapp(
-            b"id=com.nagi.sdk-fixture.notes\nname=Signed Notes\nversion=0.1.0\nentry=notes.napp\nsurfaces=compact\ngrant=storage.read\ngrant=storage.write\n",
+            legacy,
             b"synthetic Notes executable",
             b"",
             b"",
             b"",
             &[0; SIGNATURE_BYTES],
             &mut bytes,
-        ).unwrap();
+        )
+        .unwrap();
         let signed_length = length - SIGNATURE_BYTES;
         let signature = key.sign(&bytes[..signed_length]).to_bytes();
         bytes[signed_length..length].copy_from_slice(&signature);
@@ -615,6 +622,40 @@ mod tests {
         assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
 
         fs::write(&json_path, serde_json::to_vec(&valid).unwrap()).unwrap();
+        let mut unsigned = [0; 4096];
+        let unsigned_length = build_xapp(
+            legacy,
+            b"synthetic Notes executable",
+            b"",
+            b"",
+            b"",
+            &[],
+            &mut unsigned,
+        )
+        .unwrap();
+        with_manifest_contract(&json_path, |sdk| {
+            assert_eq!(
+                owner
+                    .install_with_sdk_manifest(
+                        &unsigned[..unsigned_length],
+                        sdk,
+                        InstallPolicy {
+                            developer_mode: true,
+                            require_signature: false
+                        },
+                        &mut blobs,
+                        &mut index,
+                    )
+                    .unwrap_err(),
+                SdkManifestInstallError::Package(PackageServiceSessionOwnerError::Package(
+                    PackageError::SignatureRequired
+                ))
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+
         with_manifest_contract(&json_path, |sdk| {
             assert_eq!(sdk.display_name.ja_jp, Some("メモ例"));
             assert_eq!(sdk.intents[0].id, "notes.open-note");
