@@ -50,7 +50,7 @@ AI プロセス（隔離。nagi-model-manager ＋ llama.cpp）
 7. **メモリ。** PID 1 は読込み要求を OS Resource Manager に中継する。Model Manager は manifest の最低値を Resource Manager に渡す。Resource Manager は受入れごとの再計測、保留中の受入れ予約と前景予約の控除（下限 0）、最低値との照合、実ページ確保前の予約登録を一つの操作として行う。モデルと前景の要求を同じ管理下で直列化し、後続は先行分を控除した残りを使う。常駐モデルと現在の前景使用量は計測値に含まれるので再控除しない。Resource Manager は有効な予約と確保済みの予算 `MeasuredResourceBudget` を Model Manager に返す。Model Manager は実ページ確保後にその予約を一度だけ commit し、確保失敗・取消時は一度だけ cancel する。足りない、測れない、の2つは別の文で知らせる。測った後に減ることもあるので、AI プロセスの OOM の優先度（`oom_score_adj`）も上げる。ただし、これは止める相手を選ぶときの**目安**で、メモリの上限でも、AI プロセスが必ず先に止まる保証でもない。前面のアプリが止められることは残る。kernel の MEMCG が無効（G-9）なので、この設計にはメモリの使用量を強制的に抑える手段がない。守れたかどうかは E-8 と E-11 で判定する。守れなければ、強制の手段と受入条件を別の設計で決めるまで、A-6 の値を決めず、製品にも入れない。
 8. **記録。** 質問と答えは、ログにも Data にも残さない。残すのは、段階、理由の種類、かかった時間、トークン数だけ。
 
-RAM の必要量はまだ決まっていない。main にある最低 3 GiB・推奨 4 GiB は、試験用の manifest（`user/nagi-model-manager/tests/fixtures/granite-4.2-3b.json`）の仮の値で、[契約](model-runtime-and-store-contract.md)は配布の前に置き換えるものとしている。8 GiB の参照機で足りるかは、A-6 の計測と、確定した manifest ができるまでわからない。Linux Host の時間は 7.1 に採録。KVM のない QEMU と参照機の時間は未計測。
+RAM の必要量はまだ決まっていない。main にある最低 3 GiB・推奨 4 GiB は、試験用の manifest（`user/nagi-model-manager/tests/fixtures/granite-4.2-3b.json`）の仮の値で、[契約](model-runtime-and-store-contract.md)は配布の前に置き換えるものとしている。7.1にLinux Host、7.2にQEMU TCGの8 GiB・4アプリ併用の先行計測値を記録した。参照機で使う閾値と時間上限には、同条件の比較と製品経路でのE-11が要る。
 
 ## 4. モデルの置き場と確かめ方
 
@@ -157,3 +157,5 @@ A-1・A-2・A-3・A-6・A-7 の方向は2026-12-25に決定。A-4・A-5は2026-1
 | Settings | 7,862,372 | 0.344 |
 
 読み込み前の MemAvailable は8,010,380 KiB、生成中の最小値は7,858,748 KiB（約7.495 GiB）、子を回収した後は7,985,096 KiBだった。4回のアプリ計測時のエンジンRSSはすべて2,314,376 KiB。生成出力がアプリ操作中に進み、ゲストの OOM はログで観測されなかった。Notesの本文、Calendarの予定、Filesのフォルダーを試験用Dataから読めて、子の回収後にはDesktopとNotesを再度開けた。受領票のJSON 1行（末尾改行なし）の SHA-256 は `f97dd5ecae19dc78c648dd3d9f285ac067ee02d356b5d6bd69be54095658fae2`。
+
+ゲストの MemAvailable は、回収できるファイルキャッシュを含む利用可能量の推定値。エンジンRSSと足し引きして製品の予約量は決めない。初回画面変化はホストからの観測値であり、生成の最初の文字や操作完了までの時間は測っていない。今回の試験は通常版の1回で、モデルなしとの対応比較、AVX2版、製品の起動・予約・配布判断はE-11の後続に残る。A-6の `--no-repack` とA-7の2実行物の選択方針は7.1の決定を適用する。
