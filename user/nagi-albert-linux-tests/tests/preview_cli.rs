@@ -366,3 +366,27 @@ key ctrl 20\naddress https://example.test/en\n";
     let status = 187 * RGB_STRIDE..196 * RGB_STRIDE;
     assert!(opened[status.clone()] == japanese[status]);
 }
+
+#[test]
+fn a_history_panel_click_does_not_reach_the_link_under_its_heading() {
+    let link_y = nagi_albert::chrome_surface::PAGE_TOP + 10;
+    let visits = "language ja-JP\naddress https://example.test/en\nwheel -240\n";
+    let page = render_preview(visits);
+    let panel = render_preview(&format!("{visits}click 24 177\n"));
+    let overlay_clicked = format!("{visits}click 24 177\nclick 20 {link_y}\n");
+    assert!(panel != page, "the History panel did not open");
+    assert!(
+        render_preview(&overlay_clicked) == panel,
+        "clicking over the hidden link changed the list"
+    );
+    let dismissed = format!("{overlay_clicked}click 24 177\n");
+    assert!(
+        render_preview(&dismissed) == page,
+        "closing History did not restore the original page and scroll"
+    );
+
+    let japanese = render_preview("address https://example.test/ja\n");
+    let clicked = render_preview(&format!("{dismissed}click 20 {link_y}\n"));
+    let body = 100 * RGB_STRIDE..160 * RGB_STRIDE;
+    assert!(clicked[body.clone()] == japanese[body]);
+}
