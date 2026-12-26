@@ -106,6 +106,40 @@ The pinned `nightly-2025-08-01` aarch64 macOS Host passed all four
 `nagi-action-ipc` library tests and warning-denied all-targets Clippy.
 Product Linux and QEMU were not run.
 
+## M17 action risk and common model coverage — 2026-12-25
+
+Status: **PARTIAL for 0.2-M17; Host evidence only.** The Files Action API now
+checks the catalogued descriptor's risk before dispatch. An `Unknown` risk
+returns `ConfirmationRequired` before the service can run, while the current
+`Read`, `Modify`, and `Destructive` descriptors retain their explicit dispatch
+paths. The regression also requires every current catalog entry to have an
+explicit risk and keeps permanent deletion destructive and confirmation-bound.
+
+M17.04 now has a public-contract regression showing that a first-party Notes
+identity gets no undeclared intent route and no implicit capability path: the
+same undeclared intent is rejected and the same capability request reaches the
+resolver and is denied for first-party and synthetic third-party identities.
+No product code or public contract was changed for this coverage.
+
+M17.05 now has a Host integration regression that performs a real Notes create
+and a real Files rename. Both operations advance the shared Activity,
+checkpoint, and revision stores, appear through `OpenActivityEvent`, and expose
+their checkpoints through `OpenCheckpoint`. The shared ObjectId plus the
+Activity/checkpoint action types are the common model exercised here; the test
+does not claim a new public Action schema.
+
+On the pinned `nightly-2025-08-01` aarch64 macOS Host, `nagi-files` passed 156
+library tests plus seven preview acceptance tests, `nagi-pkg` passed 24 unit
+tests (one existing artifact-dependent test ignored), three manifest CLI
+tests, six diagnostic tests, and two README-flow tests, and
+`nagi-first-party-integration` passed 35 library tests plus the new integration
+test. Warning-denied all-target Clippy passed for `nagi-pkg` and the integration
+crate; `nagi-files` passed with its three pre-existing warnings limited to the
+unchanged files and lint names. Targeted rustfmt and `git diff --check` passed.
+Public API, wire, storage format, manifest, workflow, authentication, Session,
+storage ownership, signatures, and `nagi-init` are unchanged. Product Linux and
+QEMU were not run.
+
 ## Home has a product executable and session — 2026-12-24
 
 Status: **PARTIAL for 0.2-M26; not packaged and not started by any image.**
@@ -133,6 +167,66 @@ x86-64 Linux when it or a local dependency changes, and fails if fewer tests
 pass than when it was added. It has a read-only token, uses no secrets and boots
 nothing. These are Host tests: they do not replace product Linux or QEMU
 acceptance, which were not run.
+
+## C3 journal appends are all or nothing — 2026-12-24
+
+Status: **PARTIAL; draft held until boundary review resumes, because this
+changes PID 1's journal.** Refs #1119, plan B (cause 1) and tests U-1 and U-2 in
+`docs/architecture/data-full-boot-1119-investigation.md`.
+
+A full Data volume could cut a C3 journal record short, and a record that cannot
+be read stops every later start. `user/nagi-init/src/c3_journal_append.rs` now
+appends a record in one of two ways:
+
+- PID 1 reserves the record's blocks first, without changing the file length. If
+  there is no room, nothing is written. A record that precedes its effect is
+  then `RejectedBeforeWrite`, and the effect does not run.
+- If the write itself stops midway, PID 1 restores and syncs the original
+  length. The result stays `Unknown`, so this start still stops.
+
+A record that follows an effect stays `Unknown` in both cases, and the same boot
+still cannot reuse an unfinished launch. The record format, the reader, the
+receipt rules and Identity storage are unchanged.
+
+Not covered: Data that already holds a cut-short record, power loss between the
+short write and the restore (both plan C), and cause 2 (plan B part 2, D-4). A
+start on a full volume still stops.
+
+Real ENOSPC on ext4, product Linux and QEMU were not run.
+
+## PID 1 shows why startup stopped — 2026-12-24
+
+Status: **PARTIAL; Host rendering and Linux type checks only. Draft held until
+boundary review resumes, because this changes PID 1.** Refs #1119, plan S in
+`docs/architecture/data-full-boot-1119-investigation.md`.
+
+When the release start stops before the login screen, PID 1 now draws one
+screen in English and Japanese and keeps it while it waits. The saved language
+is not readable that early, so both are shown. There are three reasons:
+
+- `data_full`: Data has too little space for a start. PID 1 reads the free
+  blocks after the stop and allows for ext4's internal reserve. The threshold
+  is an estimate and only chooses the message.
+- `previous_start_unconfirmed`: the C3 journal outcome is unknown, or Identity
+  recovery was rejected, and space is not the problem.
+- `other`: anything else before the login screen.
+
+The decision to stop, the fail-closed wait, the journal, receipts, Data and the
+login are unchanged. The screen never opens the keyboard. If it cannot be drawn,
+PID 1 logs that and waits as before.
+
+The reason is dropped only once the sign-in screen was drawn. Opening the
+keyboard or the display, or reading the owner's name, can fail before that, and
+those stops now show the reason too.
+
+Not covered: stops before the lifecycle starts (boot packages, System or Data
+mount) and failures after the login screen has taken over the display. The
+advice to free space works for a stopped Data volume only once the journal
+fixes (plans B and C) are in; until then #1119 still stops after space returns.
+In these messages `v` and `,` are drawn upside down until #1111 is merged.
+
+The three screens were rendered on a macOS arm64 Host. Product Linux and QEMU
+were not run, so the screen has not been seen on a booted system.
 
 ## PID 1 reads queued keys in batches — 2026-12-24
 
