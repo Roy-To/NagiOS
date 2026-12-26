@@ -2281,6 +2281,72 @@ mod tests {
 
     #[test]
     #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_restore_conflict_preserves_the_replacement_and_trash_until_restore_as() {
+        use crate::owner_channel::{Reply, Request};
+        use crate::{Actor, CapabilityRight};
+
+        let original = Location::parse("report.txt").unwrap();
+        let recovered = Location::parse("recovered.txt").unwrap();
+        let rights = owner_grants(&[
+            CapabilityRight::Read,
+            CapabilityRight::Delete,
+            CapabilityRight::Restore,
+        ]);
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_file_new(Path::new(original.as_str()), b"original")?;
+                Ok(())
+            },
+            |root| {
+                let id = with_files_service(root, rights.clone(), |files| {
+                    let entry = files.metadata(&original).unwrap();
+                    files.trash(&entry, Actor::User).unwrap().0.id
+                });
+                root.with_active_root(|view| {
+                    view.create_file_new(Path::new(original.as_str()), b"replacement")
+                })
+                .unwrap()
+                .unwrap();
+
+                with_files_service(root, rights.clone(), |files| {
+                    let reply = owner_channel_round_trip(
+                        files,
+                        Request::Restore {
+                            trash_id: id.to_string(),
+                            destination: None,
+                            name: None,
+                        },
+                    );
+                    assert!(matches!(
+                        reply,
+                        Reply::RestoreConflict { destination: Some(destination) }
+                            if destination == original.as_str()
+                    ));
+                    assert_eq!(files.list_trash().unwrap()[0].id, id);
+                    assert_eq!(files.read_file(&original).unwrap(), b"replacement");
+                });
+
+                with_files_service(root, rights, |reopened| {
+                    let reply = owner_channel_round_trip(
+                        reopened,
+                        Request::Restore {
+                            trash_id: id.to_string(),
+                            destination: Some(String::new()),
+                            name: Some("recovered.txt".into()),
+                        },
+                    );
+                    assert!(matches!(reply, Reply::Changed { entry } if entry.id == id.to_string()));
+                    assert_eq!(reopened.read_file(&original).unwrap(), b"replacement");
+                    assert_eq!(reopened.read_file(&recovered).unwrap(), b"original");
+                    assert_eq!(reopened.metadata(&recovered).unwrap().id, id);
+                    assert!(reopened.list_trash().unwrap().is_empty());
+                });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
     fn owner_scoped_reopen_requires_a_fresh_confirmation_before_permanent_delete() {
         use crate::{Actor, CapabilityRight};
 
