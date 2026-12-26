@@ -536,6 +536,42 @@ fn measured_pressure_unloads_and_recovery_permits_a_new_load() {
 }
 
 #[test]
+fn recovered_memory_does_not_reopen_a_model_when_pressure_unload_failed() {
+    let cap = capability();
+    let mut service = fixture_backend(vec![1], |backend| {
+        backend.fake.unload_error = Some(RuntimeError::UnloadFailed);
+    });
+    service.generate(&request(&cap), &NeverCancel).unwrap();
+
+    let pressure = measured_budget(MeasuredMemory::Available { available_bytes: 0 });
+    assert_eq!(
+        service.set_measured_resource_budget(pressure),
+        Err(RuntimeError::UnloadFailed.into())
+    );
+    assert_eq!(service.state(), LifecycleState::Disabled);
+    assert_eq!(service.resource_report().loaded_model_sessions, 1);
+
+    let recovered = measured_budget(MeasuredMemory::Available {
+        available_bytes: service.model.manifest().resources.minimum_ram_bytes,
+    });
+    service.set_measured_resource_budget(recovered).unwrap();
+    assert_eq!(
+        service.generate(
+            &ModelRequest {
+                request_id: 2,
+                ..request(&cap)
+            },
+            &NeverCancel,
+        ),
+        Err(RuntimeError::BackendUnavailable.into())
+    );
+    assert_eq!(service.state(), LifecycleState::Disabled);
+    assert_eq!(service.artifacts.opens.get(), 1);
+    assert_eq!(service.backend().fake.infer_count, 1);
+    assert_eq!(service.backend().unloads.get(), 1);
+}
+
+#[test]
 fn a_known_non_memory_shortage_keeps_the_existing_resource_limit() {
     let mut service = service();
     let minimum = service.model.manifest().resources.minimum_ram_bytes;
