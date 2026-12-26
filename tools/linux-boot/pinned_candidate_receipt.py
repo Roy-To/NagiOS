@@ -51,16 +51,21 @@ def complete(directory, run, attempt, outcome, build, flows, pins):
                 for name, value in pins.items())
     )
     success = outcome == "success"
-    if success:
-        if not verified or set(flows) != {"en", "ja"}:
-            raise ValueError("successful run lacks matching bundle or guest evidence")
-        identity = {"source": start["source"], "artifacts": pins}
+    if success and (not verified or set(flows) != {"en", "ja"}):
+        raise ValueError("successful run lacks matching bundle or guest evidence")
+
+    identity = {"source": start["source"], "artifacts": pins}
+    outcomes = dict.fromkeys(flows, False)
+    if verified:
         for locale, result in flows.items():
-            if not isinstance(result, dict) or result.get("locale") != locale:
-                raise ValueError(f"guest evidence locale mismatch: {locale}")
-            require_guest_check(result, identity)
-    outcomes = {locale: isinstance(result, dict) and result.get("passed") is True
-                for locale, result in flows.items()}
+            try:
+                if locale not in ("en", "ja") or not isinstance(result, dict) or result.get("locale") != locale:
+                    raise ValueError(f"guest evidence locale mismatch: {locale}")
+                require_guest_check(result, identity)
+                outcomes[locale] = True
+            except ValueError:
+                if success:
+                    raise
     receipt = {**start, "state": "completed", "outcome": outcome,
                "scope": "development_guest" if success else "incomplete",
                "artifacts": pins if verified else {}, "guest_flows": outcomes,

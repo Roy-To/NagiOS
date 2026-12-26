@@ -81,3 +81,14 @@ class PinnedReceiptTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "start receipt"):
                         complete(path, 104, 1, "failed", {}, {}, {})
                     self.assertFalse((path / "completed.json").exists())
+
+    def test_failed_outer_run_does_not_credit_unverified_guest_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            begin(path, "1" * 40, "2" * 40, 105, 1)
+            result = complete(path, 105, 1, "failed", {}, {
+                "en": {"locale": "en", "scope": "host_fixture", "passed": True},
+                "ja": {"locale": "ja", "scope": "development_guest", "passed": True},
+            }, {})
+            self.assertEqual(result["guest_flows"], {"en": False, "ja": False})
+            self.assertEqual(result["scope"], "incomplete")
