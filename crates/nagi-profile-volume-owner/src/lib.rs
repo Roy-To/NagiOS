@@ -2182,6 +2182,20 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_terminal_storage_reattaches_without_reviving_the_old_bundle() {
+        let (mut owners, [_, _, _, old]) = app_storage_fixture();
+        owners.end_for_next_session().unwrap();
+        let new = attach_fixture(&mut owners.terminal);
+
+        assert!(!owners.terminal_is_refused());
+        assert_eq!(new.with_active(|| 1), Ok(1));
+        assert_eq!(
+            old.with_active(|| panic!("old Terminal bundle reactivated")),
+            Err::<(), _>(ProfileVolumeNotesOwnerError::Ended)
+        );
+    }
+
+    #[test]
     fn any_other_failed_logout_still_stops() {
         for failed in 0..3 {
             let (mut owners, bundles) = app_storage_fixture();
