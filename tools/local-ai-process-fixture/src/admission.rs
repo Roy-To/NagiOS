@@ -4,6 +4,7 @@ use nagi_local_ai_channel::Failure;
 use nagi_model::{
     MemoryAdmissionAccount, MemoryAdmissionError, MemoryMeasurement, MemoryReservation,
 };
+use std::ffi::OsStr;
 
 pub struct HostMemory;
 
@@ -39,7 +40,7 @@ fn supports_optimized(flags: [bool; 6]) -> bool {
     flags.into_iter().all(|present| present)
 }
 
-pub fn avx2_available() -> bool {
+fn avx2_available() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         // The standard runtime detector accounts for OS support for AVX state.
@@ -56,6 +57,29 @@ pub fn avx2_available() -> bool {
     supports_optimized([false; 6])
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CpuProfile {
+    Baseline,
+    Avx2,
+}
+
+impl CpuProfile {
+    pub fn detected() -> Self {
+        if avx2_available() {
+            Self::Avx2
+        } else {
+            Self::Baseline
+        }
+    }
+
+    pub fn executable<'a>(self, baseline: &'a OsStr, avx2: &'a OsStr) -> &'a OsStr {
+        match self {
+            Self::Baseline => baseline,
+            Self::Avx2 => avx2,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,6 +92,16 @@ mod tests {
             features[missing] = false;
             assert!(!supports_optimized(features));
         }
+    }
+
+    #[test]
+    fn profile_selects_only_its_corresponding_completion_executable() {
+        let baseline = OsStr::new("baseline-completion");
+        let avx2 = OsStr::new("avx2-completion");
+        assert_eq!(CpuProfile::Baseline.executable(baseline, avx2), baseline);
+        assert_eq!(CpuProfile::Avx2.executable(baseline, avx2), avx2);
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(CpuProfile::detected(), CpuProfile::Baseline);
     }
 
     #[test]

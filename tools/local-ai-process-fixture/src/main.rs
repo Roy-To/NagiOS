@@ -322,11 +322,8 @@ fn main() -> Result<(), FrameError> {
             Some(llama::Llama::verify(executable.into(), model.into()).map_err(FrameError::Io)?),
         ),
         [flag, baseline, optimized, model] if flag == "--llama-profiles" => {
-            let chosen = if admission::avx2_available() {
-                optimized
-            } else {
-                baseline
-            };
+            let profile = admission::CpuProfile::detected();
+            let chosen = profile.executable(baseline, optimized);
             (
                 false,
                 Some(llama::Llama::verify(chosen.into(), model.into()).map_err(FrameError::Io)?),
