@@ -10,6 +10,8 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
+use std::thread;
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
@@ -19,6 +21,12 @@ const GUEST_FONT_DIRECTORY: &str = "/system/fonts/";
 const URL_PREFIX: &str = "https://raw.githubusercontent.com/notofonts/";
 /// Guard against a lock entry that would bloat the init image.
 const MAX_FONT_BYTES: u64 = 16 * 1024 * 1024;
+/// Wait before the three retries after the initial download attempt.
+const RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FontPin {
@@ -188,23 +196,82 @@ pub(crate) fn verify_font_file(path: &Path, pin: &FontPin) -> Result<(), String>
     Ok(())
 }
 
-fn download(pin: &FontPin, destination: &Path) -> Result<(), String> {
+#[derive(Debug, Eq, PartialEq)]
+enum DownloadFailure {
+    Transient(String),
+    Permanent(String),
+}
+
+fn is_transient_download_failure(http_status: Option<u16>, curl_exit: Option<i32>) -> bool {
+    matches!(http_status, Some(429 | 503)) || matches!(curl_exit, Some(18 | 52 | 56 | 92))
+}
+
+fn retry_download<F, S>(mut attempt: F, mut wait: S) -> Result<(), String>
+where
+    F: FnMut() -> Result<(), DownloadFailure>,
+    S: FnMut(Duration),
+{
+    for delay in RETRY_DELAYS {
+        match attempt() {
+            Ok(()) => return Ok(()),
+            Err(DownloadFailure::Permanent(message)) => return Err(message),
+            Err(DownloadFailure::Transient(_)) => wait(delay),
+        }
+    }
+    match attempt() {
+        Ok(()) => Ok(()),
+        Err(DownloadFailure::Transient(message) | DownloadFailure::Permanent(message)) => {
+            Err(message)
+        }
+    }
+}
+
+fn download_once(pin: &FontPin, destination: &Path) -> Result<(), DownloadFailure> {
     let output = ProcessCommand::new("curl")
         .args(["--fail", "--silent", "--show-error", "--location"])
-        .args(["--retry", "3", "--proto", "=https", "--output"])
+        .args(["--proto", "=https", "--output"])
         .arg(destination)
+        .args(["--write-out", "%{http_code}"])
         .arg(&pin.url)
         .output()
-        .map_err(|error| format!("cannot start curl for {}: {error}", pin.file_name))?;
+        .map_err(|error| {
+            DownloadFailure::Permanent(format!("cannot start curl for {}: {error}", pin.file_name))
+        })?;
     if output.status.success() {
         Ok(())
     } else {
-        Err(format!(
+        let message = format!(
             "curl could not download {}: {}",
             pin.url,
             String::from_utf8_lossy(&output.stderr).trim()
-        ))
+        );
+        let http_status = std::str::from_utf8(&output.stdout)
+            .ok()
+            .and_then(|status| status.trim().parse().ok());
+        if is_transient_download_failure(http_status, output.status.code()) {
+            Err(DownloadFailure::Transient(message))
+        } else {
+            Err(DownloadFailure::Permanent(message))
+        }
     }
+}
+
+fn download(pin: &FontPin, destination: &Path) -> Result<(), String> {
+    retry_download(|| download_once(pin, destination), thread::sleep)
+}
+
+fn prepare_font_file<F>(path: &Path, partial: &Path, pin: &FontPin, fetch: F) -> Result<(), String>
+where
+    F: FnOnce(&FontPin, &Path) -> Result<(), String>,
+{
+    let _ = fs::remove_file(partial);
+    fetch(pin, partial)?;
+    if let Err(error) = verify_font_file(partial, pin) {
+        let _ = fs::remove_file(partial);
+        return Err(format!("downloaded font rejected: {error}"));
+    }
+    fs::rename(partial, path)
+        .map_err(|error| format!("cannot install font {}: {error}", path.display()))
 }
 
 /// Ensure every pinned font is present and verified in `out/cache/fonts/`,
@@ -221,14 +288,7 @@ pub(crate) fn ensure_font_cache(root: &Path) -> Result<PathBuf, String> {
         let path = cache.join(&pin.file_name);
         if verify_font_file(&path, pin).is_err() {
             let partial = cache.join(format!("{}.partial", pin.file_name));
-            let _ = fs::remove_file(&partial);
-            download(pin, &partial)?;
-            if let Err(error) = verify_font_file(&partial, pin) {
-                let _ = fs::remove_file(&partial);
-                return Err(format!("downloaded font rejected: {error}"));
-            }
-            fs::rename(&partial, &path)
-                .map_err(|error| format!("cannot install font {}: {error}", path.display()))?;
+            prepare_font_file(&path, &partial, pin, download)?;
         }
         manifest.push_str(&format!(
             "{}\t{}\t{}\t{}\n",
@@ -243,6 +303,7 @@ pub(crate) fn ensure_font_cache(root: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     fn lock_with(entry: &str) -> String {
         format!("format_version = 1\n\n[fonts.sample]\n{entry}")
@@ -314,6 +375,87 @@ guest_path = "/system/fonts/NotoSans-Regular.ttf"
         assert!(verify_font_file(&path, &pins[0])
             .unwrap_err()
             .contains("bytes"));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn retries_only_transient_http_failures_with_backoff() {
+        for status in [429, 503] {
+            let attempts = Cell::new(0);
+            let delays = std::cell::RefCell::new(Vec::new());
+            retry_download(
+                || {
+                    let attempt = attempts.get() + 1;
+                    attempts.set(attempt);
+                    if attempt < 4 {
+                        Err(DownloadFailure::Transient(format!("HTTP {status}")))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |delay| delays.borrow_mut().push(delay),
+            )
+            .unwrap();
+            assert_eq!(attempts.get(), 4);
+            assert_eq!(*delays.borrow(), RETRY_DELAYS);
+        }
+    }
+
+    #[test]
+    fn classifies_only_allowed_transient_http_and_dropped_connection_failures() {
+        for status in [429, 503] {
+            assert!(is_transient_download_failure(Some(status), Some(22)));
+        }
+        for exit_code in [18, 52, 56, 92] {
+            assert!(is_transient_download_failure(None, Some(exit_code)));
+        }
+        for (status, exit_code) in [
+            (Some(404), Some(22)),
+            (Some(500), Some(22)),
+            (None, Some(35)),
+        ] {
+            assert!(!is_transient_download_failure(status, exit_code));
+        }
+    }
+
+    #[test]
+    fn permanent_download_failure_is_not_retried() {
+        let attempts = Cell::new(0);
+        let delays = std::cell::RefCell::new(Vec::new());
+        let error = retry_download(
+            || {
+                attempts.set(attempts.get() + 1);
+                Err(DownloadFailure::Permanent("HTTP 404".into()))
+            },
+            |delay| delays.borrow_mut().push(delay),
+        )
+        .unwrap_err();
+        assert_eq!(error, "HTTP 404");
+        assert_eq!(attempts.get(), 1);
+        assert!(delays.borrow().is_empty());
+    }
+
+    #[test]
+    fn checksum_mismatch_is_not_hidden_by_a_retry() {
+        let pins = parse_font_lock(&lock_with(VALID)).unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("nagi-font-retry-test-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("font");
+        let partial = directory.join("font.partial");
+        let fetches = Cell::new(0);
+        let error = prepare_font_file(&path, &partial, &pins[0], |_pin, destination| {
+            fetches.set(fetches.get() + 1);
+            let mut bytes = b"abc".to_vec();
+            bytes[2] = b'd';
+            fs::write(destination, bytes).unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.contains("SHA-256"));
+        assert_eq!(fetches.get(), 1);
+        assert!(!path.exists());
+        assert!(!partial.exists());
         fs::remove_dir_all(directory).unwrap();
     }
 }
