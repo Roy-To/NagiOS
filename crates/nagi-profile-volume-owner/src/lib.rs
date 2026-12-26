@@ -2143,6 +2143,23 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_session_with_no_terminal_attachment_does_not_refuse_later_terminal() {
+        let mut owners = AppStorageOwners::pending();
+        let notes = attach_fixture(&mut owners.notes);
+        owners.end_for_next_session().unwrap();
+
+        assert!(!owners.terminal_is_refused());
+        assert_eq!(
+            notes.with_active(|| panic!("old Notes storage effect")),
+            Err::<(), _>(ProfileVolumeNotesOwnerError::Ended)
+        );
+        assert_eq!(
+            attach_fixture(&mut owners.terminal).with_active(|| 1),
+            Ok(1)
+        );
+    }
+
+    #[test]
     fn any_other_failed_logout_still_stops() {
         for failed in 0..3 {
             let (mut owners, bundles) = app_storage_fixture();
