@@ -1892,7 +1892,7 @@ fn m19_acceptance_indexes_filters_restarts_and_researches_stable_objects() {
         let page_observed = SearchQuery {
             text: Some("Quarterly budget".into()),
             observed: Some(SearchTimeRange::new(None, Some(175))),
-            created: Some(SearchTimeRange::new(Some(100), None)),
+            created: Some(SearchTimeRange::new(Some(90), None)),
             ..SearchQuery::default()
         };
         let observed = service.search(access(), &page_observed).unwrap();
@@ -2019,6 +2019,25 @@ fn m19_acceptance_indexes_filters_restarts_and_researches_stable_objects() {
         final_result.objects[0].record.location.as_deref(),
         Some("vfs://archive/budget-final.pdf")
     );
+    drop(service);
+
+    let mut service =
+        SearchService::open(HostFileBackend::new(&path), FixtureVisibility::default())
+            .expect("reopen before deletion");
+    assert!(service.remove_record(file_id, 201).unwrap());
+    drop(service);
+    let service = SearchService::open(HostFileBackend::new(&path), FixtureVisibility::default())
+        .expect("reopen after deletion");
+    let deleted_query = SearchQuery {
+        text: Some("Quarterly budget final.pdf".into()),
+        modified: Some(SearchTimeRange::new(Some(200), Some(200))),
+        ..SearchQuery::default()
+    };
+    assert_eq!(
+        service.search(access(), &deleted_query).unwrap(),
+        crate::SearchResponse::default()
+    );
+    assert!(service.get_object(access(), file_id).is_none());
     std::fs::remove_file(&path).expect("remove acceptance snapshot");
 }
 
