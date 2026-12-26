@@ -11,7 +11,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -27,6 +27,8 @@ const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(2),
     Duration::from_secs(4),
 ];
+/// A server may not extend a retry beyond the longest default delay.
+const MAX_RETRY_AFTER_WAIT: Duration = RETRY_DELAYS[2];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FontPin {
@@ -198,12 +200,131 @@ pub(crate) fn verify_font_file(path: &Path, pin: &FontPin) -> Result<(), String>
 
 #[derive(Debug, Eq, PartialEq)]
 enum DownloadFailure {
-    Transient(String),
+    Transient {
+        message: String,
+        retry_after: Option<Duration>,
+    },
     Permanent(String),
 }
 
 fn is_transient_download_failure(http_status: Option<u16>, curl_exit: Option<i32>) -> bool {
     matches!(http_status, Some(429 | 503)) || matches!(curl_exit, Some(18 | 52 | 56 | 92))
+}
+
+fn response_retry_after(headers: &str, now: SystemTime) -> Option<Duration> {
+    let mut value = None;
+    for line in headers.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.starts_with("HTTP/") {
+            // Redirects can contribute earlier response blocks. Only the final
+            // response can delay the next retry.
+            value = None;
+        } else if let Some((name, header_value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("retry-after") {
+                value = Some(header_value.trim());
+            }
+        }
+    }
+    let value = value?;
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
+    }
+    let deadline = parse_http_date(value)?;
+    Some(deadline.duration_since(now).unwrap_or(Duration::ZERO))
+}
+
+fn parse_http_date(value: &str) -> Option<SystemTime> {
+    let fields: Vec<_> = value.split_ascii_whitespace().collect();
+    let (year, month, day, clock) = match fields.as_slice() {
+        [weekday, day, month, year, clock, "GMT"] if weekday.ends_with(',') => (
+            year.parse::<i64>().ok()?,
+            parse_http_month(month)?,
+            day.parse::<u32>().ok()?,
+            *clock,
+        ),
+        [weekday, date, clock, "GMT"] if weekday.ends_with(',') => {
+            let mut parts = date.split('-');
+            let day = parts.next()?.parse::<u32>().ok()?;
+            let month = parse_http_month(parts.next()?)?;
+            let short_year = parts.next()?.parse::<u32>().ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            let year = match short_year {
+                0..=69 => 2000 + i64::from(short_year),
+                70..=99 => 1900 + i64::from(short_year),
+                _ => return None,
+            };
+            (year, month, day, *clock)
+        }
+        [weekday, month, day, clock, year] if !weekday.ends_with(',') => (
+            year.parse::<i64>().ok()?,
+            parse_http_month(month)?,
+            day.parse::<u32>().ok()?,
+            *clock,
+        ),
+        _ => return None,
+    };
+    if !(1970..=9999).contains(&year) || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    let (hour, minute, second) = parse_http_clock(clock)?;
+    let days = days_from_civil(year, month, day);
+    let seconds = u64::try_from(days).ok()? * 86_400 + hour * 3_600 + minute * 60 + second;
+    UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+}
+
+fn parse_http_month(value: &str) -> Option<u32> {
+    Some(match value {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    })
+}
+
+fn parse_http_clock(value: &str) -> Option<(u64, u64, u64)> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 8 || bytes[2] != b':' || bytes[5] != b':' {
+        return None;
+    }
+    let hour = value[0..2].parse().ok()?;
+    let minute = value[3..5].parse().ok()?;
+    let second = value[6..8].parse().ok()?;
+    (hour < 24 && minute < 60 && second < 60).then_some((hour, minute, second))
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let adjusted_year = year - i64::from(month <= 2);
+    let era = if adjusted_year >= 0 {
+        adjusted_year
+    } else {
+        adjusted_year - 399
+    } / 400;
+    let year_of_era = adjusted_year - era * 400;
+    let adjusted_month = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * adjusted_month + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 fn retry_download<F, S>(mut attempt: F, mut wait: S) -> Result<(), String>
@@ -215,21 +336,40 @@ where
         match attempt() {
             Ok(()) => return Ok(()),
             Err(DownloadFailure::Permanent(message)) => return Err(message),
-            Err(DownloadFailure::Transient(_)) => wait(delay),
+            Err(DownloadFailure::Transient {
+                message,
+                retry_after,
+            }) => {
+                let wait_for = retry_after.map_or(delay, |requested| requested.max(delay));
+                if wait_for > MAX_RETRY_AFTER_WAIT {
+                    let requested = wait_for.as_secs() + u64::from(wait_for.subsec_nanos() != 0);
+                    return Err(format!(
+                        "{message}; Retry-After requests a {requested} second wait, above the {} second limit",
+                        MAX_RETRY_AFTER_WAIT.as_secs()
+                    ));
+                }
+                wait(wait_for);
+            }
         }
     }
     match attempt() {
         Ok(()) => Ok(()),
-        Err(DownloadFailure::Transient(message) | DownloadFailure::Permanent(message)) => {
+        Err(DownloadFailure::Transient { message, .. } | DownloadFailure::Permanent(message)) => {
             Err(message)
         }
     }
 }
 
 fn download_once(pin: &FontPin, destination: &Path) -> Result<(), DownloadFailure> {
+    let mut header_file = destination.as_os_str().to_os_string();
+    header_file.push(".headers");
+    let header_path = PathBuf::from(header_file);
+    let _ = fs::remove_file(&header_path);
     let output = ProcessCommand::new("curl")
         .args(["--fail", "--silent", "--show-error", "--location"])
-        .args(["--proto", "=https", "--output"])
+        .args(["--proto", "=https", "--dump-header"])
+        .arg(&header_path)
+        .arg("--output")
         .arg(destination)
         .args(["--write-out", "%{http_code}"])
         .arg(&pin.url)
@@ -237,6 +377,8 @@ fn download_once(pin: &FontPin, destination: &Path) -> Result<(), DownloadFailur
         .map_err(|error| {
             DownloadFailure::Permanent(format!("cannot start curl for {}: {error}", pin.file_name))
         })?;
+    let headers = fs::read_to_string(&header_path).unwrap_or_default();
+    let _ = fs::remove_file(&header_path);
     if output.status.success() {
         Ok(())
     } else {
@@ -249,7 +391,13 @@ fn download_once(pin: &FontPin, destination: &Path) -> Result<(), DownloadFailur
             .ok()
             .and_then(|status| status.trim().parse().ok());
         if is_transient_download_failure(http_status, output.status.code()) {
-            Err(DownloadFailure::Transient(message))
+            let retry_after = matches!(http_status, Some(429 | 503))
+                .then(|| response_retry_after(&headers, SystemTime::now()))
+                .flatten();
+            Err(DownloadFailure::Transient {
+                message,
+                retry_after,
+            })
         } else {
             Err(DownloadFailure::Permanent(message))
         }
@@ -265,7 +413,10 @@ where
     F: FnOnce(&FontPin, &Path) -> Result<(), String>,
 {
     let _ = fs::remove_file(partial);
-    fetch(pin, partial)?;
+    if let Err(error) = fetch(pin, partial) {
+        let _ = fs::remove_file(partial);
+        return Err(error);
+    }
     if let Err(error) = verify_font_file(partial, pin) {
         let _ = fs::remove_file(partial);
         return Err(format!("downloaded font rejected: {error}"));
@@ -388,7 +539,10 @@ guest_path = "/system/fonts/NotoSans-Regular.ttf"
                     let attempt = attempts.get() + 1;
                     attempts.set(attempt);
                     if attempt < 4 {
-                        Err(DownloadFailure::Transient(format!("HTTP {status}")))
+                        Err(DownloadFailure::Transient {
+                            message: format!("HTTP {status}"),
+                            retry_after: None,
+                        })
                     } else {
                         Ok(())
                     }
@@ -399,6 +553,85 @@ guest_path = "/system/fonts/NotoSans-Regular.ttf"
             assert_eq!(attempts.get(), 4);
             assert_eq!(*delays.borrow(), RETRY_DELAYS);
         }
+    }
+
+    #[test]
+    fn retry_after_is_a_minimum_and_absent_headers_keep_default_backoff() {
+        let attempts = Cell::new(0);
+        let delays = std::cell::RefCell::new(Vec::new());
+        retry_download(
+            || {
+                let attempt = attempts.get() + 1;
+                attempts.set(attempt);
+                match attempt {
+                    1 => Err(DownloadFailure::Transient {
+                        message: "HTTP 503".into(),
+                        retry_after: Some(Duration::from_secs(3)),
+                    }),
+                    2 => Err(DownloadFailure::Transient {
+                        message: "HTTP 429".into(),
+                        retry_after: None,
+                    }),
+                    3 => Err(DownloadFailure::Transient {
+                        message: "HTTP 503".into(),
+                        retry_after: Some(Duration::from_secs(3)),
+                    }),
+                    _ => Ok(()),
+                }
+            },
+            |delay| delays.borrow_mut().push(delay),
+        )
+        .unwrap();
+        assert_eq!(attempts.get(), 4);
+        assert_eq!(
+            *delays.borrow(),
+            [
+                Duration::from_secs(3),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+            ]
+        );
+    }
+
+    #[test]
+    fn retry_after_above_the_wait_limit_stops_with_a_diagnostic() {
+        let attempts = Cell::new(0);
+        let delays = std::cell::RefCell::new(Vec::new());
+        let error = retry_download(
+            || {
+                attempts.set(attempts.get() + 1);
+                Err(DownloadFailure::Transient {
+                    message: "HTTP 503".into(),
+                    retry_after: Some(MAX_RETRY_AFTER_WAIT + Duration::from_secs(1)),
+                })
+            },
+            |delay| delays.borrow_mut().push(delay),
+        )
+        .unwrap_err();
+        assert_eq!(attempts.get(), 1);
+        assert!(delays.borrow().is_empty());
+        assert!(error.contains("HTTP 503"));
+        assert!(error.contains("Retry-After requests a 5 second wait"));
+        assert!(error.contains("above the 4 second limit"));
+    }
+
+    #[test]
+    fn retry_after_uses_the_final_response_and_accepts_an_http_date() {
+        let headers = "HTTP/1.1 301 Moved\r\nRetry-After: 1\r\n\r\n\
+                       HTTP/2 503\r\nretry-after: 3\r\n\r\n";
+        assert_eq!(
+            response_retry_after(headers, UNIX_EPOCH),
+            Some(Duration::from_secs(3))
+        );
+
+        let deadline = parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
+        let now = deadline - Duration::from_secs(5);
+        let headers = "HTTP/1.1 503 Service Unavailable\r\n\
+                       Retry-After: Sun, 06 Nov 1994 08:49:37 GMT\r\n\r\n";
+        assert_eq!(
+            response_retry_after(headers, now),
+            Some(Duration::from_secs(5))
+        );
     }
 
     #[test]
@@ -433,6 +666,25 @@ guest_path = "/system/fonts/NotoSans-Regular.ttf"
         assert_eq!(error, "HTTP 404");
         assert_eq!(attempts.get(), 1);
         assert!(delays.borrow().is_empty());
+    }
+
+    #[test]
+    fn failed_download_does_not_leave_a_partial_file() {
+        let pins = parse_font_lock(&lock_with(VALID)).unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("nagi-font-failed-test-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("font");
+        let partial = directory.join("font.partial");
+        let error = prepare_font_file(&path, &partial, &pins[0], |_pin, destination| {
+            fs::write(destination, b"incomplete").unwrap();
+            Err("HTTP 503".into())
+        })
+        .unwrap_err();
+        assert_eq!(error, "HTTP 503");
+        assert!(!path.exists());
+        assert!(!partial.exists());
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

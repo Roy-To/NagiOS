@@ -3,9 +3,12 @@
 Status: **Host implementation and tests; product Linux and QEMU were not run.**
 `./nagi fetch` now retries only HTTP 429 and 503 responses and dropped curl
 connections (exit codes 18, 52, 56 and 92). It makes at most three retries after
-the initial attempt, waiting 1, 2 and 4 seconds between them. HTTP failures such
-as 404 and 500, an inability to start curl, and every other failure stop without
-a retry.
+the initial attempt, waiting 1, 2 and 4 seconds between them when no valid
+`Retry-After` header is present. A 429 or 503 response's delay-seconds or
+HTTP-date value is treated as a minimum wait for that retry. A value that would
+extend the wait beyond four seconds stops the fetch with a diagnostic instead.
+HTTP failures such as 404 and 500, an inability to start curl, and every other
+failure stop without a retry.
 
 The retry loop ends before SHA-256 and byte-size verification. Every successful
 download must still match its unchanged entry in `third_party/fonts.lock`, and
@@ -13,11 +16,11 @@ a checksum mismatch removes the partial file and fails immediately without
 fetching it again. Cache hits continue to be verified. No workflow, public API,
 manifest, wire format, saved format, package, or product runtime code changed.
 
-The pinned `nightly-2025-08-01` aarch64 macOS Host passed all 149
-`nagi-bootstrap` library tests, its 34 CLI integration tests, focused retry
+The pinned `nightly-2025-08-01` aarch64 macOS Host passed all 153
+`nagi-bootstrap` library tests, its 34 CLI integration tests and six run-receipt
 tests, warning-denied all-targets Clippy, rustfmt, and a real `./nagi fetch`
-which downloaded and verified the pinned fonts. Product Linux acceptance and
-QEMU were not run.
+that re-downloaded and verified a missing pinned font artifact. Product Linux
+acceptance and QEMU were not run.
 
 ## Activity and Home Host acceptance evidence — 2026-12-26
 
