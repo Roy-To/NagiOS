@@ -296,7 +296,11 @@ impl Preview {
 
     fn click(&mut self, x: u32, y: u32) -> Result<(), String> {
         if let Some(kind) = panels::panel_at(x, y) {
-            self.panel = Some(PanelState::new(kind));
+            self.panel = if self.panel.as_ref().is_some_and(|panel| panel.kind == kind) {
+                None
+            } else {
+                Some(PanelState::new(kind))
+            };
             return Ok(());
         }
         if self.panel.is_some() {
@@ -577,6 +581,27 @@ mod tests {
             preview.click(edge, y).unwrap();
             assert_eq!(preview.panel.as_ref().map(|panel| panel.kind), Some(kind));
             preview.key(1, false, false).unwrap();
+        }
+    }
+
+    #[test]
+    fn pointer_can_close_each_footer_list_without_activating_a_row() {
+        let mut preview = Preview::new();
+        preview.command("address https://example.test/en").unwrap();
+        preview.command("bookmark").unwrap();
+        let page = preview.frame().unwrap();
+        let y = panels::NAV_Y + 3;
+        for (x, kind) in [
+            (12, Panel::History),
+            (94, Panel::Bookmarks),
+            (180, Panel::Tabs),
+        ] {
+            preview.click(x, y).unwrap();
+            assert_eq!(preview.panel.as_ref().map(|panel| panel.kind), Some(kind));
+            preview.click(x, y).unwrap();
+            assert!(preview.panel.is_none(), "{kind:?} stayed open");
+            assert_eq!(preview.url(), FIRST_PAGE);
+            assert_eq!(preview.frame().unwrap(), page);
         }
     }
 
