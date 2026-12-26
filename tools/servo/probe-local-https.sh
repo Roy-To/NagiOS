@@ -6,7 +6,9 @@ if [[ $# -ne 2 || $(uname -sm) != 'Linux x86_64' ]]; then
     exit 2
 fi
 # The workflow launches the server and Servo in one fresh network namespace.
-if [[ $(ls /sys/class/net) != lo ]]; then
+# rtnetlink reports the calling namespace even when sysfs was inherited.
+interfaces=$(ip -o link show)
+if [[ "$interfaces" == *$'\n'* || ! "$interfaces" =~ ^[0-9]+:[[:space:]]lo: ]]; then
     echo 'local HTTPS probe requires a loopback-only network namespace' >&2
     exit 2
 fi
