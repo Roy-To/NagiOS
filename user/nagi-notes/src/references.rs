@@ -6,6 +6,14 @@ pub(crate) fn sanitize_reference_kind(kind: &mut BlockKind) {
     match kind {
         BlockKind::WebReference { title, .. } => sanitize_reference_title(title),
         BlockKind::AlbertReference(reference) => sanitize_reference_title(&mut reference.title),
+        // These name something the user can look up, so a name that already
+        // reads back is kept exactly, brackets and spacing included.
+        BlockKind::FileReference { label: name, .. }
+        | BlockKind::ImageReference { alt: name, .. }
+            if name.contains('\n') || name.contains("](") =>
+        {
+            sanitize_reference_title(name);
+        }
         _ => {}
     }
 }
