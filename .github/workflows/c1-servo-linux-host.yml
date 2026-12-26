@@ -30,14 +30,17 @@ jobs:
           uname -sm
           lscpu
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y clang libclang-dev llvm cmake \
-            g++ gperf pkg-config libasound2-dev libdbus-1-dev libegl-dev libgl-dev \
-            libgl1-mesa-dri libglib2.0-dev libfontconfig1-dev libfreetype-dev \
-            libharfbuzz-dev libudev-dev libunwind-dev libvulkan1 libx11-dev \
-            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
-            libxmu-dev m4 zlib1g-dev strace time xvfb xauth
+          native=(
+            clang libclang-dev llvm cmake g++ gperf pkg-config libasound2-dev
+            libdbus-1-dev libegl-dev libgl-dev libgl1-mesa-dri libglib2.0-dev
+            libfontconfig1-dev libfreetype-dev libharfbuzz-dev libudev-dev libunwind-dev
+            libvulkan1 libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+            libxkbcommon-dev libxmu-dev m4 zlib1g-dev strace time xvfb xauth
+          )
+          sudo apt-get install --no-install-recommends -y "${native[@]}"
           llvm-objdump --version
-          dpkg-query -W -f='${Package}=${Version}\n' llvm 'libclang*' 'libgl*' libudev-dev libfontconfig1-dev
+          dpkg-query -W -f='${Package}=${Version}\n' "${native[@]}" libc6 libc6-dev
+          python3 -B -m unittest discover -s tools/servo -p test_trace_summary.py
           source tools/servo/source.env
           rustup toolchain install "$SERVO_RUST" --profile minimal
           df -Pk "$RUNNER_TEMP"
@@ -66,5 +69,6 @@ jobs:
             exit 1
           fi
           cat "$report"/{size.txt,time.txt,memory.txt,inputs.sha256,frame.sha256}
-          awk '/clone3?\(|fork\(|vfork\(|sendm?msg\(|io_uring_/ { print }' "$report/trace.txt" | tail -n 100
+          cat "$report/elf.txt"
+          python3 -B tools/servo/trace_summary.py "$report/trace.txt"
           df -Pk "$RUNNER_TEMP"

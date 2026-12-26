@@ -57,12 +57,18 @@ presented frame latency still requires a timestamp from the render/readback
 callback before PNG encoding. A first paint value cannot be derived from the
 stable output and exit time.
 
+The Ubuntu job records the requested native package versions and summarizes the
+complete selected-call trace by call and outcome. It distinguishes process
+creation from threads and preserves unresolved results in separate counts.
+Raw trace arguments stay on the runner. A zero count applies only to the
+selected calls and this fixture run.
+
 | Check | Evidence to record | Current result |
 | --- | --- | --- |
 | Static musl executable | Target toolchain, ELF machine, program interpreter and dynamic dependencies | Unmeasured. The musl configuration requests a static CRT; native dependencies still need a compatible sysroot. |
 | Single process | Successful local render and traced creation calls. Count only new processes; successful `clone` with `CLONE_THREAD` is a thread | Unmeasured. The optional Servo multiprocess feature is omitted. |
 | Current Nagi isolation | Classify the trace against the product filter at the fixed Nagi revision. Check return codes as well as call presence, including `clone3` fallback, `sendmsg`, `sendmmsg` and `io_uring_*` | Unmeasured. A host trace is a feasibility check. Product policy acceptance requires the real filter with its existing namespace and resource limits. |
-| CPU rendering and resources | Verified screenshot, executable bytes, separate resource bytes if any, peak RSS and run times; record the host and Mesa version | Unmeasured. Upstream headless mode selects Surfman's software adapter. The build enables bundled resources. |
+| CPU rendering and resources | Verified screenshot, executable bytes, separate resource bytes if any, peak RSS and run times; record the host and Mesa version | [Ubuntu GNU run 51883747306](https://github.com/Roy-To/NagiOS/actions/runs/51883747306) recorded a 165,779,240-byte executable with bundled resources, 238,600 KiB peak RSS, and 0.76 s to stable PNG output and exit. Separate resource size and first paint remain unmeasured. |
 | Brokered TCP input | Identify whether the pinned Servo connection path can accept an owner-supplied connected stream | At the pin, `components/net/connector.rs` defines a generic TLS wrapper but chooses a concrete `ServoHttpConnector` around Hyper’s connector, which opens the TCP connection itself. A brokered connected-stream adapter would need a Servo connector integration. No compatible public embedder hook or working prototype was demonstrated. |
 
 The active checkout used to prepare these scripts is macOS arm64. A usable
