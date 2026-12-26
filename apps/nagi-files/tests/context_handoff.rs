@@ -146,7 +146,7 @@ fn files_selection_requires_owner_mapping_and_a_fresh_context_read_grant() {
 }
 
 #[test]
-fn files_selection_stays_bound_to_the_owner_mapped_identity_after_rename() {
+fn files_context_tracks_the_same_resource_across_rename_save_and_replacement() {
     let mut provider = InMemoryProvider::new();
     let original = provider
         .insert_file(&Location::parse("first.txt").unwrap(), b"mapped")
@@ -159,6 +159,7 @@ fn files_selection_stays_bound_to_the_owner_mapped_identity_after_rename() {
             CapabilityRight::Enumerate,
             CapabilityRight::Rename,
             CapabilityRight::Write,
+            CapabilityRight::Delete,
         ]
         .map(|right| CapabilityGrant::allow(Location::root(), right)),
     );
@@ -245,5 +246,29 @@ fn files_selection_stays_bound_to_the_owner_mapped_identity_after_rename() {
             .context
             .selection,
         Some(current)
+    );
+    service.trash(&updated, nagi_files::Actor::User).unwrap();
+    let replacement = service
+        .provider_mut()
+        .insert_file(&updated.child_location(), b"different object")
+        .unwrap();
+    assert_ne!(replacement.id, updated.id);
+    files.refresh(&mut service).unwrap();
+    assert!(files.state.selected.is_empty());
+    assert_eq!(files.state.focused, None);
+    files.state.select(replacement.id, false).unwrap();
+    files
+        .publish_context(&mut FixturePublisher {
+            session: &mut context,
+            execution,
+            mapped: (updated.id, current),
+        })
+        .unwrap();
+    assert_eq!(
+        context
+            .acquire(ContextFields::Objects, allows_current)
+            .unwrap()
+            .context,
+        PublishedContext::default()
     );
 }
