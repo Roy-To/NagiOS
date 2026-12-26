@@ -88,10 +88,13 @@ def assess(lines, app_samples, stored, desktop_continued):
         previous_output = emitted
         samples[i] = {"available_kib": available, "engine_rss_kib": rss,
                       "output_bytes": emitted}
-    order = [app_samples[app][0] for app in APPS] if set(app_samples) == set(APPS) else []
-    valid = sorted(set(order)) == order and len(order) == len(APPS)
-    valid = valid and all(index in samples and math.isfinite(seconds) and seconds >= 0
-                          for index, seconds in app_samples.values())
+    valid_apps = {
+        app: (index, seconds)
+        for app, (index, seconds) in app_samples.items()
+        if app in APPS and index in samples and math.isfinite(seconds) and seconds >= 0
+    }
+    order = [valid_apps[app][0] for app in APPS if app in valid_apps]
+    valid = sorted(set(order)) == order and len(order) == len(APPS) == len(app_samples)
     progress = valid and samples[order[-1]]["output_bytes"] > samples[order[0]]["output_bytes"]
     no_oom = not any(OOM.search(line) for line in lines)
     persistence = set(stored) == {"notes", "calendar", "files"} and all(stored.values())
@@ -101,7 +104,7 @@ def assess(lines, app_samples, stored, desktop_continued):
         "available_kib_after_reap": after,
         "generation_progress_during_app_flow": progress,
         "app_memory": {app: dict(samples[index], first_change_seconds=seconds)
-                       for app, (index, seconds) in app_samples.items() if index in samples},
+                       for app, (index, seconds) in valid_apps.items()},
         "minimum_available_kib_during_generation": min(
             (sample["available_kib"] for sample in samples.values()), default=None),
         "stored": stored,

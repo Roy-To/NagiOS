@@ -1,5 +1,6 @@
 """The real-AI receipt requires overlap, generation, persistence and engine reap."""
 import hashlib
+import json
 import shutil
 import subprocess
 import tempfile
@@ -51,6 +52,16 @@ class RealAiEvidenceTest(unittest.TestCase):
             lines[index] = lines[index].replace(old, new)
             with self.subTest(index=index, value=new), self.assertRaises(ValueError):
                 assess(lines, self.apps, self.stored, True)
+
+    def test_invalid_app_timing_is_not_published_as_a_measurement(self):
+        for seconds in (float("nan"), float("inf"), -0.01):
+            with self.subTest(seconds=seconds):
+                apps = {**self.apps, "files": (4, seconds)}
+                result = assess(self.lines, apps, self.stored, True)
+                self.assertFalse(result["passed"])
+                self.assertNotIn("files", result["app_memory"])
+                self.assertIn("notes", result["app_memory"])
+                json.dumps(result, allow_nan=False)
 
     def test_requires_real_output_progress_and_no_oom(self):
         stalled = [line.rsplit("=", 1)[0] + "=10" if "sample" in line else line
