@@ -135,11 +135,12 @@ fn product_session_reports_unconfirmed_save_when_surface_input_ends() {
         inner,
         full: AtomicBool::new(true),
     });
+    let (client, owner) = owner_channel(store.clone());
     let (app, stream) = UnixStream::pair().unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let (mut server, session) = desktop_after_start(app, stream, LOCALES[0], store.clone());
+    let (mut server, session) = desktop_after_start(app, stream, LOCALES[0], client);
     frame(&mut server).unwrap();
     send(&mut server, INPUT_KEY_TAB, true);
     frame(&mut server).unwrap();
@@ -148,10 +149,12 @@ fn product_session_reports_unconfirmed_save_when_surface_input_ends() {
 
     server.revoke().unwrap();
     let result = session.join().unwrap();
+    owner.join().unwrap();
     assert_eq!(
         result.unwrap_err().to_string(),
         "Notes closed with an unconfirmed save"
     );
+    assert_eq!(store.load_revision(initial.id, 2).unwrap(), None);
     assert_eq!(store.load(initial.id).unwrap(), Some(initial));
 }
 
