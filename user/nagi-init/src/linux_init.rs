@@ -88,6 +88,9 @@ mod linux_c3_boot_launch;
 #[path = "linux_mount_prerequisites/mod.rs"]
 mod linux_mount_prerequisites;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "linux_service_lifecycle_log.rs"]
+mod linux_service_lifecycle_log;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use linux_mount_prerequisites::VerifiedDataRoot;
 #[cfg(all(target_arch = "x86_64", feature = "m10-desktop"))]
 #[path = "linux_package_identity.rs"]
