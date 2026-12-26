@@ -726,10 +726,26 @@ fn a_refused_restore_keeps_the_current_note_and_both_saved_revisions() {
     );
     assert_eq!(
         store.load_revision(earlier.id, current.revision).unwrap(),
-        Some(current)
+        Some(current.clone())
     );
     assert_eq!(store.load_revision(earlier.id, 3).unwrap(), None);
     assert!(activity.0.lock().unwrap().is_empty());
+
+    let restored = app.restore_revision(earlier.id, earlier.revision).unwrap();
+    assert_eq!(restored.id, earlier.id);
+    assert_eq!(restored.revision, 3);
+    assert_eq!(restored.title, earlier.title);
+    assert_eq!(store.commit_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(store.load(earlier.id).unwrap(), Some(restored.clone()));
+    assert_eq!(
+        store.load_revision(earlier.id, current.revision).unwrap(),
+        Some(current)
+    );
+    let events = activity.0.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, ActivityKind::Restored);
+    assert_eq!(events[0].object_id, restored.id);
+    assert_eq!(events[0].revision, restored.revision);
 }
 
 #[test]
