@@ -231,3 +231,18 @@ class ScenarioEvidenceTests(unittest.TestCase):
                       ])):
                     checks = scenarios.data_full(scenario)
                 self.assertIs(checks["note on Data before freeing space stays saved"], kept)
+
+    def test_files_confirmed_before_space_recovery_are_not_lost(self):
+        for files, kept in (({"full-item-1"}, True), (set(), False)):
+            with self.subTest(kept=kept):
+                scenario = Mock(steps=[], info={})
+                with (patch.object(scenarios, "reserved_blocks", return_value=4),
+                      patch.object(scenarios, "fill_data", return_value=([], [])),
+                      patch.object(scenarios, "free_blocks", return_value=0),
+                      patch.object(scenarios, "free_blocks_after_run", return_value=0),
+                      patch.object(scenarios, "free_space", return_value=[]),
+                      patch.object(scenarios, "read_data", side_effect=[
+                          DataView(files={"full-item-1"}), DataView(files=files),
+                      ])):
+                    checks = scenarios.data_full(scenario)
+                self.assertIs(checks["Files items on Data before freeing space stay saved"], kept)

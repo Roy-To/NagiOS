@@ -654,8 +654,8 @@ def data_full(s: Scenario) -> dict[str, bool]:
     repaired += full.repairs
     used_up = free_blocks_after_run(s.data)
     s.info["Data free blocks after saving while full"] = used_up
-    s.info["Files items saved while full"] = sorted(name for name in full.files
-                                                    if name.startswith("full-item-"))
+    saved_files = {name for name in full.files if name.startswith("full-item-")}
+    s.info["Files items saved while full"] = sorted(saved_files)
     # The next start is only a test of a full Data if the saves crossed the line.
     checks["the user's saves went below the reserved blocks"] = used_up < reserved
 
@@ -705,6 +705,7 @@ def data_full(s: Scenario) -> dict[str, bool]:
         checks[f"earlier item intact {when}"] = "kept-item" in data.files
     full_note = full.note("full note")
     s.info["note saved with Data almost full"] = full_note is not None
+    checks["Files items on Data before freeing space stay saved"] = saved_files <= last.files
     recovered_note = last.note("full note")
     checks["note saved with Data full is whole or absent"] = all(
         note is None or (note.body == "written when data was almost full" and not note.deleted)
