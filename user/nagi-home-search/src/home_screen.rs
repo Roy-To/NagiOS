@@ -192,6 +192,21 @@ impl HomeScreen {
         true
     }
 
+    #[cfg(all(unix, feature = "linux-product-entry"))]
+    pub(crate) fn scroll_wheel(
+        &mut self,
+        wheel: &mut nagi_desktop_surface_contract::VerticalWheel,
+        focus_generation: u64,
+        vertical: i16,
+    ) -> bool {
+        let Some(last) = self.apps.len().checked_sub(1) else {
+            return false;
+        };
+        let current = self.selected_index().unwrap_or(0);
+        let next = wheel.scroll_position(focus_generation, vertical, current, last);
+        next != current && self.select_app(self.apps[next].descriptor.app_id)
+    }
+
     fn selected_index(&self) -> Option<usize> {
         let selected = self.selected?;
         self.apps

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nagi_desktop_surface_contract::{
-    SurfaceClient, SurfaceClientError, SurfaceInputEvent, SurfaceInputKind,
+    SurfaceClient, SurfaceClientError, SurfaceInputEvent, SurfaceInputKind, VerticalWheel,
 };
 use nagi_home_owner_channel::HomeApp as OwnerApp;
 use nagi_model::AppId;
@@ -188,7 +188,8 @@ fn run_surface_with(
     capabilities: CapabilityContext,
     (sender, received): (mpsc::SyncSender<Incoming>, Receiver<Incoming>),
 ) -> Result<SessionEnd, SurfaceClientError> {
-    let (client, ready) = SurfaceClient::from_inherited_stream(stream, APP_IDENTIFIER)?;
+    let (mut client, ready) = SurfaceClient::from_inherited_stream(stream, APP_IDENTIFIER)?;
+    client.negotiate_launched_pointer_wheel()?;
     let (mut frames, mut input, cancel) = client.into_split()?;
     let reader = std::thread::Builder::new()
         .name("nagi-home-input".to_owned())
@@ -325,6 +326,7 @@ struct Session {
     keys: Keys,
     home: HomeScreen,
     home_targets: Vec<RowTarget<AppId>>,
+    home_wheel: VerticalWheel,
     /// Search while it covers Home.
     search: Option<SearchScreen>,
     search_targets: Vec<RowTarget<u64>>,
@@ -362,6 +364,7 @@ impl Session {
             keys: Keys::default(),
             home: HomeScreen::new(locale),
             home_targets: Vec::new(),
+            home_wheel: VerticalWheel::default(),
             search: None,
             search_targets: Vec::new(),
             reload_due: true,
@@ -426,6 +429,7 @@ impl Session {
             );
         }
         self.home.receive(snapshot);
+        self.home_wheel = VerticalWheel::default();
         self.draw_due = true;
     }
 
@@ -484,6 +488,17 @@ impl Session {
     }
 
     fn apply(&mut self, event: SurfaceInputEvent) -> Option<SessionEnd> {
+        if let SurfaceInputKind::PointerWheel { x, y, vertical, .. } = event.kind {
+            if self.search.is_none() && self.home_targets.iter().any(|row| row.contains(x, y)) {
+                self.draw_due |=
+                    self.home
+                        .scroll_wheel(&mut self.home_wheel, event.focus_generation, vertical);
+            } else {
+                self.home_wheel = VerticalWheel::default();
+            }
+            return None;
+        }
+
         if let SurfaceInputKind::PointerButton {
             button: 1,
             pressed: true,
@@ -491,9 +506,11 @@ impl Session {
             y,
         } = event.kind
         {
+            self.home_wheel = VerticalWheel::default();
             return self.open_clicked_row(x, y);
         }
         let press = self.keys.press(&event)?;
+        self.home_wheel = VerticalWheel::default();
         if press.is_enter() && self.selection_unseen {
             return None;
         }
@@ -593,6 +610,62 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_wheel_reveals_an_app_beyond_the_drawn_rows_without_opening_it() {
+        let apps = (0..8)
+            .map(|index| OwnerApp {
+                id: format!("org.nagi.fixture{index}"),
+                name: format!("Fixture {index}"),
+            })
+            .collect::<Vec<_>>();
+        let listing = registered_apps(&apps).unwrap();
+        let mut session = Session::new(
+            (320, 120),
+            Locale::EnUs,
+            Arc::new(RegistrySnapshot::new(listing.descriptors).unwrap()),
+            None,
+            CapabilityContext::default(),
+        );
+        assert!(session.settle().is_some());
+        let before = session.home_targets.len();
+        assert!(before > 0 && before < apps.len());
+        let offscreen = AppId::from_identifier(apps[7].id.as_bytes());
+        assert!(!session.home_targets.iter().any(|row| row.id == offscreen));
+        let x = 12;
+        let y = (0..120)
+            .find(|&y| session.home_targets[0].contains(x, y))
+            .expect("drawn Home row");
+        let input = |x, sequence| SurfaceInputEvent {
+            surface_id: 1,
+            surface_generation: 1,
+            focus_generation: 1,
+            sequence,
+            kind: SurfaceInputKind::PointerWheel {
+                x,
+                y,
+                horizontal: 0,
+                vertical: -360,
+            },
+        };
+
+        assert_eq!(session.apply(input(0, 1)), None);
+        assert!(session.settle().is_none());
+        assert_eq!(session.apply(input(x, 2)), None);
+        assert!(session.settle().is_some());
+        let row = session
+            .home_targets
+            .iter()
+            .find(|row| row.id == offscreen)
+            .unwrap();
+        let y = (0..120).find(|&y| row.contains(x, y)).unwrap();
+        assert_eq!(
+            session.open_clicked_row(x, y),
+            Some(SessionEnd::Action(TypedAction::LaunchApp {
+                app_id: offscreen
+            }))
+        );
+    }
 
     #[test]
     fn clicks_before_the_first_picture_do_not_open_its_app() {
