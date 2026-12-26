@@ -544,6 +544,27 @@ fn an_unknown_reason_uses_the_general_text() {
 }
 
 #[test]
+fn an_owner_refusal_keeps_the_app_selected_and_explains_that_it_did_not_open() {
+    for locale in LOCALES {
+        let mut screen = ready(locale, apps(2));
+        screen.handle_key(KeyCode::ArrowDown);
+        let frame = screen.frame();
+        let chosen = frame.rows.iter().find(|row| row.selected).unwrap();
+        let chosen_id = chosen.app_id;
+        screen.receive_open_refused(chosen_id);
+
+        let frame = screen.frame();
+        assert_eq!(frame.status, text(locale, "home.open_refused"));
+        let selected = frame.rows.iter().find(|row| row.selected).unwrap();
+        assert_eq!(selected.app_id, chosen_id);
+        assert_eq!(
+            screen.handle_key(KeyCode::Enter),
+            HomeKeyAction::Launch(TypedAction::LaunchApp { app_id: chosen_id })
+        );
+    }
+}
+
+#[test]
 fn each_app_has_a_role_a_name_and_its_reason() {
     for locale in LOCALES {
         let mut list = apps(2);
@@ -576,6 +597,7 @@ fn every_message_home_can_show_has_glyphs() {
                 "home.no_apps",
                 "home.loading",
                 "home.apps_error",
+                "home.open_refused",
                 "home.apps_incomplete",
                 "home.key_reload",
                 "home.key_search",

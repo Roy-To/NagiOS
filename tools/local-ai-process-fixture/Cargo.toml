@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 nagi-local-ai-channel = { path = "../../crates/nagi-local-ai-channel" }
+nagi-model = { path = "../../crates/nagi-model" }
 
 [workspace]
 resolver = "2"

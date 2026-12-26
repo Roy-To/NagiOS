@@ -159,6 +159,14 @@ impl NotesSurfaceAdapter {
         }
     }
 
+    pub(crate) fn negotiate_launched_pointer_wheel(&mut self) -> Result<(), NotesSurfaceError> {
+        self.channel.ensure_open()?;
+        let client = self.client.as_mut().ok_or(NotesSurfaceError::Closed)?;
+        client
+            .negotiate_launched_pointer_wheel()
+            .map_err(|error| self.channel.contract_failure(error))
+    }
+
     /// Split the initialized stream so the blocking input reader can run on a
     /// dedicated task while the app loop keeps its existing Session checks.
     pub fn into_split(

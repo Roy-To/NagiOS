@@ -1,7 +1,7 @@
-//! Adopts the Desktop surface stream that PID 1 hands to Home as
-//! descriptor 3, the same launch contract as the other first-party apps.
-//! Unsafe code is allowed only in [`take_surface_stream`] and in the product
-//! entry function that calls it (`tests/unsafe_guard.rs` checks this).
+//! Adopts the Desktop surface and optional Home owner streams that PID 1 hands
+//! to Home as descriptors 3 and 4. Unsafe code is allowed only in
+//! [`take_inherited_streams`] and in the product entry function that calls it
+//! (`tests/unsafe_guard.rs` checks this).
 
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -10,41 +10,55 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The descriptor that carries the Desktop surface stream.
 const SURFACE_FD: libc::c_int = 3;
+const OWNER_FD: libc::c_int = 4;
 
-static SURFACE_FD_TAKEN: AtomicBool = AtomicBool::new(false);
+static INHERITED_FDS_TAKEN: AtomicBool = AtomicBool::new(false);
 
-/// Takes the inherited surface stream once and checks that it is a connected
-/// AF_UNIX stream. It grants no storage or Session authority.
+/// Takes the inherited surface and, when PID 1 supplied it, owner stream once.
+/// Both must be connected AF_UNIX streams. They grant no storage or Session
+/// authority beyond the connection PID 1 chose to hand Home.
 ///
 /// # Safety
 ///
-/// The launcher must have handed exclusive ownership of descriptor 3 to this
-/// process, and the caller must call this at process entry, before any other
-/// code can read, close or take descriptor 3.
+/// The launcher must have handed exclusive ownership of descriptor 3, and of
+/// descriptor 4 when open, to this process. The caller must call this at
+/// process entry, before any other code can read, close or take either one.
 #[allow(unsafe_code)]
-pub unsafe fn take_surface_stream() -> io::Result<UnixStream> {
-    if SURFACE_FD_TAKEN.swap(true, Ordering::AcqRel) {
+pub unsafe fn take_inherited_streams() -> io::Result<(UnixStream, Option<UnixStream>)> {
+    if INHERITED_FDS_TAKEN.swap(true, Ordering::AcqRel) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "the surface descriptor was already taken",
+            "the inherited descriptors were already taken",
         ));
     }
-    // SAFETY: fcntl only reads descriptor flags and touches no memory.
-    if unsafe { libc::fcntl(SURFACE_FD, libc::F_GETFD) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the caller guarantees exclusive ownership of descriptor 3, the
-    // flag above makes this happen once, and F_GETFD showed it is open.
-    let fd = unsafe { OwnedFd::from_raw_fd(SURFACE_FD) };
-    if rustix::net::sockopt::socket_domain(&fd)? != rustix::net::AddressFamily::UNIX
-        || rustix::net::sockopt::socket_type(&fd)? != rustix::net::SocketType::STREAM
-        || rustix::net::sockopt::socket_acceptconn(&fd)?
-        || rustix::net::getpeername(&fd)?.is_none()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "descriptor 3 is not a connected AF_UNIX stream",
-        ));
-    }
-    Ok(UnixStream::from(fd))
+    let adopt = |fd: libc::c_int, name: &str| -> io::Result<UnixStream> {
+        // SAFETY: fcntl only reads descriptor flags and touches no memory.
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the caller guarantees exclusive ownership and the atomic
+        // above makes the pair happen once. F_GETFD showed this fd is open.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        if rustix::net::sockopt::socket_domain(&owned)? != rustix::net::AddressFamily::UNIX
+            || rustix::net::sockopt::socket_type(&owned)? != rustix::net::SocketType::STREAM
+            || rustix::net::sockopt::socket_acceptconn(&owned)?
+            || rustix::net::getpeername(&owned)?.is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{name} descriptor is not a connected AF_UNIX stream"),
+            ));
+        }
+        Ok(UnixStream::from(owned))
+    };
+
+    let surface = adopt(SURFACE_FD, "surface")?;
+    let owner = match unsafe { libc::fcntl(OWNER_FD, libc::F_GETFD) } {
+        -1 => match io::Error::last_os_error().raw_os_error() {
+            Some(libc::EBADF) => None,
+            _ => return Err(io::Error::last_os_error()),
+        },
+        _ => Some(adopt(OWNER_FD, "owner")?),
+    };
+    Ok((surface, owner))
 }
