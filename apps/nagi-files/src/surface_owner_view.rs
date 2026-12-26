@@ -1294,6 +1294,52 @@ mod tests {
     }
 
     #[test]
+    fn owner_view_stops_after_a_single_refetch_of_a_now_empty_directory() {
+        use crate::owner_channel::PageCursor;
+
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let timeout = Some(std::time::Duration::from_secs(2));
+        owner.set_read_timeout(timeout).unwrap();
+        client.set_read_timeout(timeout).unwrap();
+        let server = thread::spawn(move || {
+            for paginated in [true, false] {
+                let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+                let Request::List { directory, after, before, .. } = request else {
+                    panic!("expected a directory listing");
+                };
+                assert_eq!(directory, "archive");
+                assert!(after.is_none());
+                assert_eq!(before.is_some(), paginated);
+                let reply = Reply::Listed {
+                    entries: Vec::new(),
+                    has_previous: false,
+                    has_next: false,
+                };
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+        });
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        let archive = Location::parse("archive").unwrap();
+        view.load_page(
+            &mut app,
+            archive.clone(),
+            None,
+            Some(PageCursor { folder: false, name: "old.txt".into() }),
+            Some(true),
+        )
+        .unwrap();
+        assert_eq!(app.state.location, archive);
+        assert_eq!(app.state.load_state, ViewLoadState::Empty);
+        assert_eq!(app.state.focused, None);
+        assert!(!view.has_previous_page);
+        assert!(!view.has_next_page);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn duplicate_key_creates_and_focuses_a_copy_through_the_owner_channel() {
         let mut provider = InMemoryProvider::new();
         provider
