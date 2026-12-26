@@ -2120,6 +2120,13 @@ mod tests {
                             HookStatus::Created("fixture-checkpoint".into())
                         );
                         let challenge = files.request_permanent_delete(trash.id).unwrap();
+                        assert_eq!(
+                            files
+                                .confirm_permanent_delete(challenge.clone(), Actor::App)
+                                .unwrap_err()
+                                .kind,
+                            FilesErrorKind::PermissionRequired
+                        );
                         assert!(matches!(
                             owner_channel_round_trip(&mut files, list_trash()),
                             Reply::TrashListed { entries }
