@@ -394,11 +394,43 @@ fn dev_status_resume_and_verify_read_the_registered_workstream() {
         .any(|line| line == "Branch: codex/integration-next-phase"));
     assert!(status.iter().any(|line| line == &format!("HEAD: {head}")));
     let resume = nagi_cli::development::execute(&["resume".into()], root).expect("resume summary");
-    assert!(resume.iter().any(|line| line.starts_with("Next action: ")));
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).expect("read tracked fixture state"))
+            .expect("parse tracked fixture state");
+    assert!(resume.iter().any(|line| line == "Worktree: clean"));
+    assert!(resume.iter().any(|line| line.starts_with(&format!(
+        "Last verified commit: {} (",
+        state["last_verified"]["commit_sha"].as_str().unwrap()
+    ))));
+    let expected_action = format!("Next action: {}", state["next_action"].as_str().unwrap());
+    assert!(resume.contains(&expected_action));
     let verify = nagi_cli::development::execute(&["verify".into()], root)
         .expect("state and registry validation");
     assert!(verify[0].starts_with("PASS development state:"));
     assert!(verify[0].contains("1 state files validated"));
+
+    fs::remove_file(&state_path).expect("remove current workstream state from fixture");
+    let error = nagi_cli::development::execute(&["verify".into()], root)
+        .expect_err("verify must reject a missing state on the registered current branch");
+    assert_eq!(error.exit_code(), nagi_cli::commands::EXIT_CONFIG_ERROR);
+    assert!(error
+        .to_string()
+        .contains("registered current workstream `integration-next-phase` has no state file"));
+    let error = nagi_cli::development::execute(&["resume".into()], root)
+        .expect_err("resume must reject a missing state on the registered current branch");
+    assert_eq!(error.exit_code(), nagi_cli::commands::EXIT_CONFIG_ERROR);
+    assert!(
+        error.to_string().contains("cannot resolve state file"),
+        "{error}"
+    );
+    git(&[
+        "restore",
+        "--",
+        ".dev/workstreams/integration-next-phase/state.json",
+    ]);
+    let resumed = nagi_cli::development::execute(&["resume".into()], root)
+        .expect("resume from restored tracked state");
+    assert_eq!(resumed, resume);
 
     for args in [
         ["checkout", "-b", "codex/unregistered-fixture"],
