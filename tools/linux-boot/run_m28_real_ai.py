@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import time
@@ -24,10 +25,16 @@ class MeasurementGuest(TimedGuest):
             "-device", "virtio-blk-pci,drive=modeldisk",
         ]
 
-    def wait_for(self, marker, timeout):
-        super().wait_for(marker, timeout)
-        if any(line.startswith("nagi-m28-ai: failed ") for line in self.lines()):
-            raise FlowError("guest measurement worker failed")
+    def lines(self):
+        lines = super().lines()
+        for line in reversed(lines):
+            if line.startswith("nagi-m28-ai: failed "):
+                failure = re.fullmatch(r"nagi-m28-ai: failed stage=([a-z-]{1,40}) errno=([0-9]{1,5})", line)
+                if failure is None:
+                    raise FlowError("measurement worker emitted an invalid failure marker")
+                stage, number = failure.groups()
+                raise FlowError(f"measurement worker failed at {stage} (errno {number})")
+        return lines
 
 
 class MeasurementFlow(Flow):
@@ -50,7 +57,7 @@ class MeasurementFlow(Flow):
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 lines = guest.lines()
-                if STOPPED in lines or any(line.startswith("nagi-m28-ai: failed ") for line in lines):
+                if STOPPED in lines:
                     raise FlowError(f"engine stopped during {name}")
                 for i in range(first_new_line, len(lines)):
                     if SAMPLE.fullmatch(lines[i]):

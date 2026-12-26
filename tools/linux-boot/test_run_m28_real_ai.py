@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from boot_acceptance import _parse_newc_records
 from build_main_image import newc
-from run_main_image_flow import qemu_argv
+from run_main_image_flow import FlowError, qemu_argv
 from run_m28_real_ai import MeasurementGuest, run, verify_test_bundle
 
 
@@ -24,6 +24,17 @@ class MeasurementRunTest(unittest.TestCase):
             "-drive", "if=none,file=model.raw,format=raw,readonly=on,id=modeldisk",
             "-device", "virtio-blk-pci,drive=modeldisk",
         ])
+
+    def test_worker_failure_is_reported_without_waiting_for_a_success_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guest = object.__new__(MeasurementGuest)
+            guest.serial = Path(tmp) / "serial.log"
+            guest.serial.write_text("nagi-m28-ai: failed stage=read-only-model errno=19\n")
+            with self.assertRaisesRegex(FlowError, r"read-only-model.*19"):
+                guest.lines()
+            guest.serial.write_text("nagi-m28-ai: failed stage=not a stage errno=19\n")
+            with self.assertRaisesRegex(FlowError, r"invalid failure marker"):
+                guest.lines()
 
     def test_preflight_rejects_a_substituted_product_init_or_engine(self):
         with tempfile.TemporaryDirectory() as tmp:
