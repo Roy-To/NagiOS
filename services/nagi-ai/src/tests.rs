@@ -358,6 +358,43 @@ fn context_resolver_filters_hidden_objects_before_provider_context() {
 }
 
 #[test]
+fn context_resolver_checks_only_explicit_object_ids_without_page_memory() {
+    struct RecordingContextAuthority {
+        visible: BTreeSet<ObjectId>,
+        checked: RefCell<Vec<ObjectId>>,
+    }
+
+    impl ContextAuthority for RecordingContextAuthority {
+        fn can_read_object(&self, _caller: CallerIdentity, object_id: ObjectId) -> bool {
+            self.checked.borrow_mut().push(object_id);
+            self.visible.contains(&object_id)
+        }
+    }
+
+    let visible = ObjectId(22);
+    let candidate = ObjectId(11);
+    let authority = RecordingContextAuthority {
+        visible: [visible].into_iter().collect(),
+        checked: RefCell::new(Vec::new()),
+    };
+    let resolved = ContextResolver
+        .resolve(
+            ContextRequest {
+                caller: caller(),
+                selected_object: Some(visible),
+                candidate_objects: vec![candidate],
+            },
+            &authority,
+        )
+        .expect("resolve explicit context");
+
+    assert_eq!(resolved.visible_objects(), [visible]);
+    assert_eq!(resolved.selected_object(), Some(visible));
+    assert_eq!(*authority.checked.borrow(), [candidate, visible]);
+    assert!(resolved.browser_page().is_none());
+}
+
+#[test]
 fn context_resolver_rejects_duplicate_candidates() {
     let authority = TestContextAuthority {
         visible: [ObjectId(1)].into_iter().collect(),
