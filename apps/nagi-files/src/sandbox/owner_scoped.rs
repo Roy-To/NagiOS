@@ -1956,6 +1956,117 @@ mod tests {
 
     #[test]
     #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_confirmed_delete_records_irreversible_activity_without_a_checkpoint() {
+        use crate::{
+            ActivityEvent, ActivityOutcome, ActivitySink, Actor, CapabilityRight, CheckpointHook,
+            CheckpointSnapshot, FilesService, HookStatus, Reversibility, WaybackCheckpointRequest,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct Activity(Arc<Mutex<Vec<ActivityEvent>>>);
+        impl ActivitySink for Activity {
+            fn record(&mut self, event: &ActivityEvent) -> Result<(), String> {
+                self.0.lock().unwrap().push(event.clone());
+                Ok(())
+            }
+        }
+
+        struct Snapshots(Arc<Mutex<Vec<CheckpointSnapshot>>>);
+        impl CheckpointHook for Snapshots {
+            fn checkpoint_before(
+                &mut self,
+                _: &WaybackCheckpointRequest,
+            ) -> Result<String, String> {
+                Err("expected the snapshot-aware callback".into())
+            }
+
+            fn checkpoint_before_with_snapshots(
+                &mut self,
+                _: &WaybackCheckpointRequest,
+                snapshots: &[CheckpointSnapshot],
+            ) -> Result<String, String> {
+                self.0.lock().unwrap().extend_from_slice(snapshots);
+                Ok("fixture-checkpoint".into())
+            }
+        }
+
+        let removed = Location::parse("remove.txt").unwrap();
+        let untouched = Location::parse("keep.txt").unwrap();
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_file_new(Path::new(removed.as_str()), b"before deletion")?;
+                root.create_file_new(Path::new(untouched.as_str()), b"keep these bytes")?;
+                Ok(())
+            },
+            |root| {
+                let events = Arc::new(Mutex::new(Vec::new()));
+                let snapshots = Arc::new(Mutex::new(Vec::new()));
+                let recovery_reported = Cell::new(false);
+                let (source_id, deleted) = root
+                    .with_active_root(|view| {
+                        let rights = owner_grants(&[
+                            CapabilityRight::Enumerate,
+                            CapabilityRight::Read,
+                            CapabilityRight::Delete,
+                            CapabilityRight::PermanentDelete,
+                        ]);
+                        let mut files = FilesService::new(
+                            OwnerScopedView::new(view, &recovery_reported),
+                            rights,
+                        )
+                        .with_activity_sink(Activity(events.clone()))
+                        .with_checkpoint_hook(Snapshots(snapshots.clone()));
+                        let original = files.metadata(&removed).unwrap();
+                        let (trash, moved) = files.trash(&original, Actor::User).unwrap();
+                        assert_eq!(
+                            moved.checkpoint,
+                            HookStatus::Created("fixture-checkpoint".into())
+                        );
+                        let challenge = files.request_permanent_delete(trash.id).unwrap();
+                        assert_eq!(files.list_trash().unwrap().len(), 1);
+                        let deleted = files
+                            .confirm_permanent_delete(challenge.clone(), Actor::User)
+                            .unwrap();
+                        assert_eq!(
+                            files
+                                .confirm_permanent_delete(challenge, Actor::User)
+                                .unwrap_err()
+                                .kind,
+                            FilesErrorKind::InvalidConfirmation
+                        );
+                        (original.id, deleted)
+                    })
+                    .unwrap();
+                assert_eq!(deleted.checkpoint, HookStatus::NotApplicable);
+                assert_eq!(deleted.reversibility, Reversibility::Irreversible);
+                let events = events.lock().unwrap();
+                let terminal: Vec<_> = events
+                    .iter()
+                    .filter(|event| {
+                        event.transaction_id == deleted.transaction_id
+                            && event.result == ActivityOutcome::Succeeded
+                    })
+                    .collect();
+                assert_eq!(terminal.len(), 1);
+                assert!(!terminal[0].reversible);
+                let captured = snapshots.lock().unwrap();
+                assert_eq!(captured.len(), 1);
+                assert_eq!(captured[0].resource_id, source_id);
+                assert_eq!(captured[0].contents, b"before deletion");
+                root.with_active_root(|view| {
+                    assert!(view.list(&internal_path(TRASH_DIR)).unwrap().is_empty());
+                    assert_eq!(
+                        read_file(&view, Path::new(untouched.as_str())).unwrap(),
+                        b"keep these bytes"
+                    );
+                })
+                .unwrap();
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
     fn owner_scoped_trash_index_failure_leaves_original_in_place() {
         with_owner_scoped_root(
             |_, root| {
