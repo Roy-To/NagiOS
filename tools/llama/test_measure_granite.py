@@ -161,6 +161,26 @@ class MeasurementPreflightTest(unittest.TestCase):
 
 
 class MeasurementEvidenceTest(unittest.TestCase):
+    def test_exit_during_health_probe_does_not_count_as_ready(self):
+        with (
+            patch.object(module.subprocess, "Popen") as spawn,
+            patch.object(module, "response", return_value=io.BytesIO(b'{"status":"ok"}')),
+        ):
+            child = spawn.return_value
+            child.returncode = 19
+            child.poll.side_effect = (None, 19)
+            with self.assertRaisesRegex(RuntimeError, r"exited before ready \(19\)"):
+                module.wait_ready("http://unused", child)
+
+    def test_health_response_from_a_live_child_counts_as_ready(self):
+        with (
+            patch.object(module.subprocess, "Popen") as spawn,
+            patch.object(module, "response", return_value=io.BytesIO(b'{"status":"ok"}')),
+        ):
+            child = spawn.return_value
+            child.poll.return_value = None
+            module.wait_ready("http://unused", child)
+
     def test_existing_server_log_stops_the_trial_without_overwriting_evidence(self):
         with tempfile.TemporaryDirectory() as folder:
             cache = Path(folder)

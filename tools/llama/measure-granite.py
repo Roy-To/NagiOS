@@ -78,14 +78,18 @@ def wait_ready(url, process):
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            raise RuntimeError(f"llama-server exited before ready ({process.returncode})")
+            break
         try:
             with response(url + "/health", timeout=1) as stream:
                 if json.load(stream).get("status") == "ok":
-                    return
+                    if process.poll() is None:
+                        return
+                    break
         except (URLError, TimeoutError):
             pass
         time.sleep(0.05)
+    if process.returncode is not None:
+        raise RuntimeError(f"llama-server exited before ready ({process.returncode})")
     raise TimeoutError("llama-server did not become ready")
 
 
