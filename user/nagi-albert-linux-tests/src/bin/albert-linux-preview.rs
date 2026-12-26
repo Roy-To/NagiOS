@@ -561,6 +561,33 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_loading_tab_retires_only_that_tabs_request_and_scroll() {
+        let mut preview = Preview::new();
+        preview.command("address https://example.test/en").unwrap();
+        preview.command("request https://example.test/ja").unwrap();
+        let first = preview.state.active_tab_id().unwrap();
+        preview.command("key ctrl 20").unwrap();
+        let closing = preview.state.active_tab_id().unwrap();
+        assert_ne!(closing, first);
+        preview.command("address https://example.test/ja").unwrap();
+        preview.command("wheel -120").unwrap();
+        preview.command("request https://example.test/en").unwrap();
+        assert_eq!(preview.scroll(), 1);
+        assert!(preview.pending.contains_key(&closing));
+
+        preview.dispatch(Action::CloseTab(closing)).unwrap();
+        assert_eq!(preview.state.active_tab_id(), Some(first));
+        assert!(!preview.pending.contains_key(&closing));
+        assert!(!preview.engines.contains_key(&closing));
+        assert!(preview.pending.contains_key(&first));
+        assert_eq!(preview.url(), FIRST_PAGE);
+
+        preview.command("finish ok").unwrap();
+        assert_eq!(preview.url(), SECOND_PAGE);
+        assert!(preview.pending.is_empty());
+    }
+
+    #[test]
     fn wheel_keeps_half_notches_inside_a_page_or_list_and_reverses_at_the_edges() {
         let mut preview = Preview::new();
         preview.command("address https://example.test/en").unwrap();
