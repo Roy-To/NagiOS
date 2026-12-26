@@ -20,7 +20,9 @@ use libnagi::{keyboard::key_alphanumeric, login::INPUT_KEY_BACKSPACE};
 #[cfg(not(target_os = "linux"))]
 const INPUT_KEY_BACKSPACE: u16 = 14;
 use nagi_abi::{INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB, INPUT_KEY_UP};
-use nagi_desktop_surface_contract::{SurfaceInputEvent, SurfaceInputKind, MAX_FRAME_BYTES};
+use nagi_desktop_surface_contract::{
+    SurfaceInputEvent, SurfaceInputKind, VerticalWheel, MAX_FRAME_BYTES,
+};
 use nagi_ui::{
     color, role_for_component, AccessibleField, AccessibleNode, AccessibleState, ColorRole,
     ComponentKind, KeyboardOperation, MessageKey, ThemeMode, TypeRole,
@@ -91,6 +93,11 @@ pub fn run_product_surface_session_with_store(
 ) -> io::Result<()> {
     let mut adapter = NotesSurfaceAdapter::from_inherited_stream(stream).map_err(surface_error)?;
     let ready = adapter.initialize().map_err(surface_error)?;
+    if store.is_some() {
+        adapter
+            .negotiate_launched_pointer_wheel()
+            .map_err(surface_error)?;
+    }
     let mut canvas = NotesProductCanvas::for_assignment(ready.max_width, ready.max_height)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty Notes surface bounds"))?;
     let (mut presenter, mut input, cancel) = adapter.into_split().map_err(surface_error)?;
@@ -260,6 +267,8 @@ struct NotesProductView {
     body_scroll: usize,
     /// How the body was last drawn. The keys page through what is on screen.
     body_extent: BodyExtent,
+    body_wheel_target: Option<WheelTarget>,
+    body_wheel: VerticalWheel,
     /// The selected note was last drawn with what tells it from the others.
     named_on_screen: bool,
     shift: HeldShift,
@@ -323,6 +332,8 @@ impl NotesProductView {
             outdated: false,
             body_scroll: 0,
             body_extent: BodyExtent::default(),
+            body_wheel_target: None,
+            body_wheel: VerticalWheel::default(),
             named_on_screen: false,
             shift: HeldShift::default(),
         }
@@ -429,6 +440,8 @@ impl NotesProductView {
         self.note_unreadable = false;
         self.body_scroll = 0;
         self.body_extent = BodyExtent::default();
+        self.body_wheel_target = None;
+        self.body_wheel = VerticalWheel::default();
         self.named_on_screen = false;
         let Some(summary) = self.notes.get(self.selected_index).cloned() else {
             self.storage_state = ProductStorageState::Empty;
@@ -476,18 +489,19 @@ impl NotesProductView {
 
     /// Pages through the body, keeping one line in view as a point of reference.
     fn scroll_body(&mut self, code: u16) -> ProductInputOutcome {
-        let BodyExtent {
-            visible_lines,
-            max_scroll,
-            ..
-        } = self.body_extent;
-        let page = visible_lines.saturating_sub(1).max(1);
-        let current = self.body_scroll.min(max_scroll);
-        let next = if code == INPUT_KEY_PAGE_UP {
-            current.saturating_sub(page)
+        let page = self.body_extent.visible_lines.saturating_sub(1).max(1);
+        let lines = if code == INPUT_KEY_PAGE_UP {
+            -(page as isize)
         } else {
-            (current + page).min(max_scroll)
+            page as isize
         };
+        self.scroll_body_by(lines)
+    }
+
+    fn scroll_body_by(&mut self, lines: isize) -> ProductInputOutcome {
+        let max_scroll = self.body_extent.max_scroll;
+        let current = self.body_scroll.min(max_scroll);
+        let next = current.saturating_add_signed(lines).min(max_scroll);
         if next == current {
             return ProductInputOutcome::Unchanged;
         }
@@ -525,6 +539,22 @@ impl NotesProductView {
     }
 
     fn apply_input(&mut self, event: SurfaceInputEvent) -> ProductInputOutcome {
+        if let SurfaceInputKind::PointerWheel { x, y, vertical, .. } = event.kind {
+            if self.title_draft.is_some()
+                || self.body_draft.is_some()
+                || self.delete != DeleteState::Idle
+                || self.discard_asked
+                || !self
+                    .body_wheel_target
+                    .is_some_and(|target| target.contains(x, y))
+            {
+                self.body_wheel = VerticalWheel::default();
+                return ProductInputOutcome::Unchanged;
+            }
+            let notches = self.body_wheel.notches(event.focus_generation, vertical);
+            return self.scroll_body_by(-3 * notches as isize);
+        }
+
         let SurfaceInputKind::Key { code, pressed } = event.kind else {
             return ProductInputOutcome::Unchanged;
         };
@@ -1167,6 +1197,7 @@ impl NotesProductView {
             shown = canvas.render(self);
         }
         self.body_extent = shown.body;
+        self.body_wheel_target = shown.body_wheel_target;
         self.named_on_screen = shown.names_note;
         if self.delete == DeleteState::Asked && shown.delete_question {
             self.delete = DeleteState::Shown;
@@ -1674,10 +1705,26 @@ impl BodyLines {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct WheelTarget {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+impl WheelTarget {
+    fn contains(self, x: u16, y: u16) -> bool {
+        let (x, y) = (i32::from(x), i32::from(y));
+        (self.x..self.x + self.width).contains(&x) && (self.y..self.y + self.height).contains(&y)
+    }
+}
+
 /// What the next key has to know about the drawn screen.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Shown {
     body: BodyExtent,
+    body_wheel_target: Option<WheelTarget>,
     /// What names the note is on the screen.
     names_note: bool,
     /// So is the question whether to delete it.
@@ -1941,8 +1988,17 @@ impl NotesProductCanvas {
             }
         }
         let names_note = content.names_note(&parts);
+        let body_wheel_target = layout.rows.iter().find_map(|&(part, y)| {
+            (part == Part::Body && body.extent.max_scroll > 0).then_some(WheelTarget {
+                x: line_x,
+                y,
+                width: text_width,
+                height: body.extent.visible_lines as i32 * LINE_HEIGHT,
+            })
+        });
         Shown {
             body: body.extent,
+            body_wheel_target,
             names_note,
             delete_question: names_note && content.asking && parts.contains(&Part::Error),
             discard_question: view.discard_asked && parts.contains(&Part::Error),
@@ -2582,6 +2638,65 @@ mod tests {
                 None => panic!("product Notes closed before committing its frame"),
             }
         }
+    }
+
+    #[test]
+    fn wheel_scrolls_visible_note_body_only_and_drops_old_focus_remainder() {
+        use super::{BodyExtent, WheelTarget};
+
+        let mut view = NotesProductView::new(Locale::EnUs);
+        view.body_extent = BodyExtent {
+            visible_lines: 3,
+            max_scroll: 8,
+            ..BodyExtent::default()
+        };
+        view.body_wheel_target = Some(WheelTarget {
+            x: 10,
+            y: 20,
+            width: 100,
+            height: 36,
+        });
+        let wheel = |x, vertical, focus_generation| SurfaceInputEvent {
+            focus_generation,
+            kind: SurfaceInputKind::PointerWheel {
+                x,
+                y: 30,
+                horizontal: 0,
+                vertical,
+            },
+            ..key(0, false)
+        };
+        assert_eq!(
+            view.apply_input(wheel(5, -120, 1)),
+            ProductInputOutcome::Unchanged
+        );
+        assert_eq!(
+            view.apply_input(wheel(15, -60, 1)),
+            ProductInputOutcome::Unchanged
+        );
+        assert_eq!(
+            view.apply_input(wheel(15, -60, 2)),
+            ProductInputOutcome::Unchanged
+        );
+        assert_eq!(
+            view.apply_input(wheel(15, -60, 2)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(view.body_scroll, 3);
+        assert_eq!(
+            view.apply_input(wheel(15, 120, 2)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(view.body_scroll, 0);
+        assert_eq!(
+            view.apply_input(wheel(15, -32768, 2)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(view.body_scroll, 8);
+        assert_eq!(
+            view.apply_input(wheel(15, -120, 2)),
+            ProductInputOutcome::Unchanged
+        );
     }
 
     #[test]

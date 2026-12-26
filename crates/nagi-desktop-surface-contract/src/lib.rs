@@ -34,6 +34,9 @@ pub const FRAME_CHUNK_PAYLOAD_TYPE: &str = "nagi.desktop.frame-chunk@1";
 pub const FRAME_COMMIT_PAYLOAD_TYPE: &str = "nagi.desktop.frame-commit@1";
 pub const INPUT_EVENT_PAYLOAD_TYPE: &str = "nagi.desktop.input-event@1";
 pub const SURFACE_READY_PAYLOAD_TYPE: &str = "nagi.desktop.surface-ready@1";
+/// The release launcher sets this exact variable on supported app surfaces.
+pub const POINTER_WHEEL_LAUNCH_ENV: &str = "NAGI_DESKTOP_POINTER_WHEEL";
+
 const WHEEL_SUPPORT_PAYLOAD_TYPE: &str = "nagi.desktop.pointer-wheel-support@1";
 
 const FRAME_BEGIN_BYTES: usize = 28;
@@ -392,6 +395,26 @@ pub enum SurfaceInputKind {
         horizontal: i16,
         vertical: i16,
     },
+}
+
+/// Accumulates high-resolution vertical wheel reports within one focus.
+#[derive(Debug, Default)]
+pub struct VerticalWheel {
+    generation: u64,
+    remainder: i32,
+}
+
+impl VerticalWheel {
+    /// Signed whole notches, positive up.
+    pub fn notches(&mut self, generation: u64, delta: i16) -> i32 {
+        if generation != self.generation {
+            self.generation = generation;
+            self.remainder = 0;
+        }
+        let units = self.remainder + i32::from(delta);
+        self.remainder = units % 120;
+        units / 120
+    }
 }
 
 /// Compatibility selected for the authenticated surface at launch. Legacy
@@ -1418,6 +1441,16 @@ impl<S: Read + Write> SurfaceClient<S> {
             ));
         }
         self.write_app_event(WHEEL_SUPPORT_PAYLOAD_TYPE, &[])
+    }
+
+    /// Advertise only when the sealed release launch environment identifies
+    /// a Desktop that understands the initial capability event.
+    pub fn negotiate_launched_pointer_wheel(&mut self) -> Result<(), SurfaceClientError> {
+        if std::env::var_os(POINTER_WHEEL_LAUNCH_ENV).as_deref() == Some(std::ffi::OsStr::new("1"))
+        {
+            self.advertise_pointer_wheel_support()?;
+        }
+        Ok(())
     }
 
     pub fn into_inner(self) -> S {
