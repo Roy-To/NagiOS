@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - tools/servo/**
+      - user/nagi-servo-embed-probe/**
       - .github/workflows/c1-servo-linux-host.yml
 
 permissions:
@@ -46,6 +47,7 @@ jobs:
           df -Pk "$RUNNER_TEMP"
           echo 'musl not built on this runner: target-native C/C++ sysroot, graphics/windowing, font and device libraries, and a verified SpiderMonkey build are not supplied.'
       - name: Build the fixed upstream Servo GNU reference
+        if: hashFiles('user/nagi-servo-embed-probe/Cargo.toml') == ''
         timeout-minutes: 85
         shell: bash
         run: |
@@ -56,6 +58,7 @@ jobs:
             exit 1
           fi
       - name: Measure the local fixture using CPU rendering
+        if: hashFiles('user/nagi-servo-embed-probe/Cargo.toml') == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -73,6 +76,7 @@ jobs:
           python3 -B tools/servo/trace_summary.py "$report/trace.txt"
           df -Pk "$RUNNER_TEMP"
       - name: Render a fixture from a loopback-only HTTPS server
+        if: hashFiles('user/nagi-servo-embed-probe/Cargo.toml') == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -83,3 +87,15 @@ jobs:
             ip link set lo up
             exec runuser -u "$1" -- xvfb-run -a tools/servo/probe-local-https.sh "$2" "$3"
           ' _ "$(id -un)" "$work/target/x86_64-unknown-linux-gnu/release/servoshell" "$report"
+      - name: Verify an embedded CPU frame in memory
+        if: hashFiles('user/nagi-servo-embed-probe/Cargo.toml') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/servo-s1"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/tools/servo/run-embed-linux.sh"
+          if ! tools/servo/build-linux.sh \
+            "$work" x86_64-unknown-linux-gnu embed-probe; then
+            find "$work" -maxdepth 1 -name 'build-*.log' -exec tail -n 80 {} \;
+            exit 1
+          fi
