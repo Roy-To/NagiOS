@@ -7,7 +7,7 @@
 use nagi_ui::{ColorRole, TypeRole};
 
 use crate::{
-    localization::{self, Locale},
+    localization::{self, entry_kind_text, inspector_tab_text, Locale},
     EntryKind, FileEntry, FilesLayout, InspectorTab, ResourceId,
 };
 
@@ -583,27 +583,6 @@ fn inspector_location(entry: &FileEntry, locale: Locale) -> String {
 
 fn localized<'a>(locale: Locale, key: &'a str) -> &'a str {
     localization::text(locale, key).unwrap_or(key)
-}
-
-fn inspector_tab_text(locale: Locale, tab: InspectorTab) -> &'static str {
-    let key = match tab {
-        InspectorTab::Preview => "files.inspector.preview",
-        InspectorTab::Metadata => "files.inspector.metadata",
-        InspectorTab::Activity => "files.inspector.activity",
-        InspectorTab::Versions => "files.inspector.versions",
-        InspectorTab::Provenance => "files.inspector.provenance",
-    };
-    localized(locale, key)
-}
-
-fn entry_kind_text(locale: Locale, kind: EntryKind) -> &'static str {
-    let key = match kind {
-        EntryKind::Folder => "files.kind.folder",
-        EntryKind::File => "files.kind.file",
-        EntryKind::Symlink => "files.kind.symlink",
-        EntryKind::Unsupported => "files.kind.unsupported",
-    };
-    localized(locale, key)
 }
 
 fn kind_marker(kind: EntryKind) -> &'static str {
