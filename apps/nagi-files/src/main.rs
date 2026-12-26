@@ -496,15 +496,24 @@ mod tests {
         app.refresh(&mut service).unwrap();
         app.state.select(entry.id, false).unwrap();
 
-        report_preview_error(&mut app, Locale::EnUs, &FilesError::new(FilesErrorKind::Conflict));
+        report_preview_error(
+            &mut app,
+            Locale::EnUs,
+            &FilesError::new(FilesErrorKind::Conflict),
+        );
         assert_eq!(app.state.focused, Some(entry.id));
         report_preview_error(
-            &mut app, Locale::EnUs, &FilesError::new(FilesErrorKind::PartialFailure),
+            &mut app,
+            Locale::EnUs,
+            &FilesError::new(FilesErrorKind::PartialFailure),
         );
         assert_eq!(app.state.location, folder);
         assert!(app.state.entries.is_empty());
         assert!(app.state.selected.is_empty());
-        assert_eq!(app.state.load_state, ViewLoadState::Error(FilesErrorKind::PartialFailure));
+        assert_eq!(
+            app.state.load_state,
+            ViewLoadState::Error(FilesErrorKind::PartialFailure)
+        );
 
         app.refresh(&mut service).unwrap();
         assert_eq!(app.state.entries[0].id, entry.id);
