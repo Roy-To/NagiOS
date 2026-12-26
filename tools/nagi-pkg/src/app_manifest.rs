@@ -819,6 +819,19 @@ mod tests {
             .unwrap();
         assert_eq!(current.app_id(), installed.app_id());
         assert!(current.generation() > installed.generation());
+        assert_eq!(
+            reopened.lease_for_system_service_dispatch(&installed).err(),
+            Some(PackageServiceSessionOwnerError::StaleGeneration {
+                captured: installed.generation(),
+                current: current.generation(),
+            })
+        );
+        assert_eq!(
+            reopened
+                .capture_for_system_service(&installed_bytes, id)
+                .unwrap_err(),
+            PackageServiceSessionOwnerError::InstalledPackageBytesMismatch
+        );
         let lease = reopened
             .lease_for_system_service_dispatch(&current)
             .unwrap();
