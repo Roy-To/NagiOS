@@ -344,3 +344,43 @@ fn retiring_one_view_keeps_another_logical_session_for_the_same_app() {
     assert_eq!(second.session.id, next_id);
     assert_eq!(second.context, second_view);
 }
+
+#[test]
+fn clearing_a_selection_keeps_the_document_and_stops_selection_checks() {
+    let mut session = ContextSession::open(OWNER, LOGICAL, OLD);
+    let full = PublishedContext {
+        document: Some(DOCUMENT),
+        selection: Some(SELECTION),
+    };
+    session.publish(OLD, full).unwrap();
+    assert_eq!(
+        session
+            .acquire(ContextFields::Objects, |_, _| true)
+            .unwrap()
+            .context,
+        full
+    );
+    let document_only = PublishedContext {
+        selection: None,
+        ..full
+    };
+    session.publish(OLD, document_only).unwrap();
+
+    let mut checked = Vec::new();
+    let current = session
+        .acquire(ContextFields::Objects, |scope, target| {
+            assert_eq!(scope, OWNER);
+            checked.push(target);
+            true
+        })
+        .unwrap();
+    assert_eq!(
+        checked,
+        [
+            ContextTarget::Application,
+            ContextTarget::Document(DOCUMENT)
+        ]
+    );
+    assert_eq!(current.context, document_only);
+    assert_eq!(current.session.id, LOGICAL);
+}
