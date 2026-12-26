@@ -527,15 +527,19 @@ mod tests {
     fn validated_sdk_json_reaches_the_signed_install_without_a_second_parser() {
         use super::with_manifest_contract;
         use ed25519_dalek::{Signer, SigningKey};
+        use nagi_home_search::{
+            actions::TypedAction,
+            registry::{AppRegistry, PackageRegistryAdapter},
+        };
         use nagi_init_package_provider::{
             linux_package_persistence::LinuxInstalledPackagePersistence,
             package_trust::{
-                PackageServiceSessionOwner, PackageServiceSessionOwnerError,
-                SdkManifestInstallError,
+                InstallationState, PackageSecurityProvider, PackageServiceSessionOwner,
+                PackageServiceSessionOwnerError, SdkManifestInstallError,
             },
         };
         use nagi_package::{
-            build_xapp, InstallPolicy, PackageError, PackageService, PackageView, SIGNATURE_BYTES,
+            build_xapp, InstallPolicy, PackageError, PackageService, SIGNATURE_BYTES,
         };
         use std::os::unix::fs::MetadataExt;
 
@@ -559,21 +563,26 @@ mod tests {
         let key = SigningKey::from_bytes(&[9; 32]);
         let public = key.verifying_key().to_bytes();
         let legacy = b"id=com.nagi.sdk-fixture.notes\nname=Signed Notes\nversion=0.1.0\nentry=notes.napp\nsurfaces=compact\ngrant=storage.read\ngrant=storage.write\n";
-        let mut bytes = [0; 4096];
-        let length = build_xapp(
-            legacy,
-            b"synthetic Notes executable",
-            b"",
-            b"",
-            b"",
-            &[0; SIGNATURE_BYTES],
-            &mut bytes,
-        )
-        .unwrap();
-        let signed_length = length - SIGNATURE_BYTES;
-        let signature = key.sign(&bytes[..signed_length]).to_bytes();
-        bytes[signed_length..length].copy_from_slice(&signature);
-        let package = &bytes[..length];
+        let signed_fixture = |manifest: &[u8], executable: &[u8]| {
+            let mut bytes = vec![0; 4096];
+            let length = build_xapp(
+                manifest,
+                executable,
+                b"",
+                b"",
+                b"",
+                &[0; SIGNATURE_BYTES],
+                &mut bytes,
+            )
+            .unwrap();
+            let signed_length = length - SIGNATURE_BYTES;
+            let signature = key.sign(&bytes[..signed_length]).to_bytes();
+            bytes[signed_length..length].copy_from_slice(&signature);
+            bytes.truncate(length);
+            bytes
+        };
+        let package_bytes = signed_fixture(legacy, b"synthetic Notes executable");
+        let package = package_bytes.as_slice();
         let mut owner = PackageServiceSessionOwner::new(Some(&public), PackageService::new());
         let policy = InstallPolicy {
             developer_mode: false,
@@ -720,7 +729,7 @@ mod tests {
         drop(index);
 
         let reopened_store = open_store();
-        let reopened = PackageServiceSessionOwner::restore_from_persistent_storage(
+        let mut reopened = PackageServiceSessionOwner::restore_from_persistent_storage(
             Some(&public),
             policy,
             &reopened_store,
@@ -736,13 +745,179 @@ mod tests {
             .capture_for_system_service(&installed_bytes, id)
             .unwrap();
         assert_eq!(installed.manifest_id(), id);
-        let manifest = PackageView::parse(&installed_bytes).unwrap().manifest();
+        let lease = reopened
+            .lease_for_system_service_dispatch(&installed)
+            .unwrap();
+        let home = PackageRegistryAdapter::new(lease.inventory());
+        let apps = home.list().unwrap();
+        let [app] = apps.as_slice() else {
+            panic!("expected only the installed fixture in Home");
+        };
+        assert_eq!(app.app_id, installed.app_id());
+        assert_eq!(app.manifest_name_fallback.as_deref(), Some("Signed Notes"));
+        assert_eq!(
+            app.launch_action,
+            TypedAction::LaunchApp {
+                app_id: installed.app_id(),
+            }
+        );
+        assert!(!app.availability.is_launchable());
+        let provider = PackageSecurityProvider::new(Some(&public), lease.inventory());
+        let inspection = provider.inspect(&installed_bytes).unwrap();
+        assert_eq!(
+            inspection.installation,
+            InstallationState::Installed {
+                generation: installed.generation(),
+            }
+        );
+        let other_package = signed_fixture(
+            b"id=com.nagi.sdk-fixture.other\nname=Other Signed App\nversion=0.1.0\nentry=other.napp\nsurfaces=compact\n",
+            b"synthetic uninstalled executable",
+        );
+        let other = provider.inspect(&other_package).unwrap();
+        assert_eq!(other.installation, InstallationState::NotInstalled);
+        assert_eq!(
+            reopened
+                .capture_for_system_service(&other_package, other.verified_package.manifest().id())
+                .unwrap_err(),
+            PackageServiceSessionOwnerError::NotInstalled
+        );
+        assert_eq!(home.list().unwrap(), apps);
+        let manifest = inspection.verified_package.manifest();
         assert_eq!(manifest.name(), b"Signed Notes");
         assert_eq!(manifest.version(), b"0.1.0");
         assert_eq!(manifest.entry(), b"notes.napp");
         assert!(manifest
             .grants()
             .eq([&b"storage.read"[..], &b"storage.write"[..]]));
+
+        let newer_bytes = signed_fixture(
+            b"id=com.nagi.sdk-fixture.notes\nname=Updated Signed Notes\nversion=0.2.0\nentry=notes.napp\nsurfaces=compact\ngrant=storage.read\n",
+            b"synthetic updated Notes executable",
+        );
+        let mut wrong_version = valid.clone();
+        wrong_version["version"] = json!("0.3.0");
+        let mut old_grants = valid.clone();
+        old_grants["version"] = json!("0.2.0");
+        for (invalid, failure) in [
+            (wrong_version, SdkManifestInstallError::VersionMismatch),
+            (old_grants, SdkManifestInstallError::CapabilitiesMismatch),
+        ] {
+            fs::write(&json_path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+            with_manifest_contract(&json_path, |sdk| {
+                assert_eq!(
+                    reopened
+                        .install_with_sdk_manifest(
+                            &newer_bytes,
+                            sdk,
+                            policy,
+                            &mut open_store(),
+                            &mut open_store(),
+                        )
+                        .unwrap_err(),
+                    failure
+                );
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                reopened
+                    .read_installed_system_service_package(id, &reopened_store)
+                    .unwrap(),
+                installed_bytes
+            );
+            assert!(reopened
+                .lease_for_system_service_dispatch(&installed)
+                .is_ok());
+        }
+
+        valid["version"] = json!("0.2.0");
+        valid["requestedCapabilities"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        fs::write(&json_path, serde_json::to_vec(&valid).unwrap()).unwrap();
+        with_manifest_contract(&json_path, |sdk| {
+            reopened
+                .install_with_sdk_manifest(
+                    &newer_bytes,
+                    sdk,
+                    policy,
+                    &mut open_store(),
+                    &mut open_store(),
+                )
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let current_bytes = reopened
+            .read_installed_system_service_package(id, &reopened_store)
+            .unwrap();
+        assert_eq!(current_bytes, newer_bytes);
+        let current = reopened
+            .capture_for_system_service(&current_bytes, id)
+            .unwrap();
+        assert_eq!(current.app_id(), installed.app_id());
+        assert!(current.generation() > installed.generation());
+        assert_eq!(
+            reopened.lease_for_system_service_dispatch(&installed).err(),
+            Some(PackageServiceSessionOwnerError::StaleGeneration {
+                captured: installed.generation(),
+                current: current.generation(),
+            })
+        );
+        assert_eq!(
+            reopened
+                .capture_for_system_service(&installed_bytes, id)
+                .unwrap_err(),
+            PackageServiceSessionOwnerError::InstalledPackageBytesMismatch
+        );
+        drop(reopened);
+        drop(reopened_store);
+
+        let reopened_after_update = open_store();
+        let owner_after_update = PackageServiceSessionOwner::restore_from_persistent_storage(
+            Some(&public),
+            policy,
+            &reopened_after_update,
+            &reopened_after_update,
+        )
+        .unwrap();
+        let persisted = owner_after_update
+            .read_installed_system_service_package(id, &reopened_after_update)
+            .unwrap();
+        assert_eq!(persisted, newer_bytes);
+        let restored = owner_after_update
+            .capture_for_system_service(&persisted, id)
+            .unwrap();
+        assert_eq!(restored.generation(), current.generation());
+        let lease = owner_after_update
+            .lease_for_system_service_dispatch(&restored)
+            .unwrap();
+        let [updated_app] = PackageRegistryAdapter::new(lease.inventory())
+            .list()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(updated_app.app_id, current.app_id());
+        assert_eq!(
+            updated_app.manifest_name_fallback.as_deref(),
+            Some("Updated Signed Notes")
+        );
+        let updated = PackageSecurityProvider::new(Some(&public), lease.inventory())
+            .inspect(&persisted)
+            .unwrap();
+        assert_eq!(
+            updated.installation,
+            InstallationState::Installed {
+                generation: current.generation(),
+            }
+        );
+        assert!(updated
+            .verified_package
+            .manifest()
+            .grants()
+            .eq([&b"storage.read"[..]]));
     }
 
     fn fixture(name: &str) -> Value {

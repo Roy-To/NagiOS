@@ -1,0 +1,59 @@
+name: Notes Linux storage owner regression
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/notes-linux-owner-host.yml
+      - user/nagi-init/src/linux_release_notes_owner.rs
+
+permissions:
+  contents: read
+
+jobs:
+  notes-linux-owner:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_BUILD_JOBS: 2
+      RUSTFLAGS: --cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build the release Linux test binary
+        shell: bash
+        run: |
+          rustup toolchain install nightly-2025-08-01 --profile minimal
+          build_receipt="$RUNNER_TEMP/notes-owner-build.jsonl"
+          cargo +nightly-2025-08-01 --config net.offline=false test \
+            --manifest-path user/nagi-init/Cargo.toml --locked --release \
+            --target x86_64-unknown-linux-gnu --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-app,linux-calendar-app,linux-notes-app,linux-settings-surface \
+            --bin nagi-init --no-run --message-format=json > "$build_receipt"
+          python3 - "$build_receipt" > "$RUNNER_TEMP/notes-owner-test-bin" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as receipt:
+              artifacts = [json.loads(line) for line in receipt]
+          paths = [x["executable"] for x in artifacts
+                   if x.get("reason") == "compiler-artifact"
+                   and x.get("executable")
+                   and x["target"]["name"] == "nagi-init"
+                   and x["profile"]["test"]]
+          if len(paths) != 1:
+              raise SystemExit("expected exactly one nagi-init test binary")
+          print(paths[0])
+          PY
+      - name: Run the exact regression on a synthetic profile volume
+        shell: bash
+        run: |
+          selector=linux_init::linux_release_desktop::notes_owner::tests::notes_autosave_owner_failure_preserves_revisions_and_references
+          binary="$(cat "$RUNNER_TEMP/notes-owner-test-bin")"
+          scratch="$(mktemp -d "$RUNNER_TEMP/notes-owner.XXXXXXXX")"
+          printf 'source=%s\n' "$GITHUB_SHA"
+          sha256sum "$binary"
+          log="$RUNNER_TEMP/notes-owner-test.log"
+          sudo env TMPDIR="$scratch" "$binary" --ignored --exact "$selector" | tee "$log"
+          test "$(grep -Fxc "test $selector ... ok" "$log")" = 1

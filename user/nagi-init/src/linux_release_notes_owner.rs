@@ -436,6 +436,146 @@ mod tests {
     use nagi_notes::{InMemoryNoteStore, NoteDocument, NoteStore, Timestamp};
     use std::net::Shutdown;
 
+    struct FixtureNotesAccess(
+        std::sync::Mutex<nagi_profile_volume_notes_owner::ProfileSnapshotStorage>,
+    );
+
+    impl NotesObjectAccess for FixtureNotesAccess {
+        fn with_notes_object<R>(
+            &self,
+            operation: impl FnOnce(&mut dyn NotesObjectIo) -> Result<R, StoreError>,
+        ) -> Result<R, StoreError> {
+            self.0
+                .lock()
+                .unwrap()
+                .with_active_snapshot(|key, storage| {
+                    operation(&mut C1NotesObjectIo {
+                        key,
+                        storage,
+                        read_revision: None,
+                    })
+                })
+                .map_err(|_| StoreError::SessionGateRejected)?
+        }
+    }
+
+    #[test]
+    #[ignore = "requires root on Linux to provision a synthetic profile volume"]
+    fn notes_autosave_owner_failure_preserves_revisions_and_references() {
+        use nagi_notes::{Block, BlockKind, NotesApp, SaveStatus};
+        use nagi_profile_volume_notes_owner::{ProfileSnapshotStorage, ProfileVolumeAppOwner};
+        use rustix::fs::{statx, AtFlags, StatxFlags};
+        use std::fs::{self, DirBuilder, File};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        use std::path::PathBuf;
+
+        struct TestDirectory(PathBuf);
+        impl Drop for TestDirectory {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let path =
+            std::env::temp_dir().join(format!("nagi-notes-autosave-owner-{}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let directory = TestDirectory(path);
+        let root = File::open(&directory.0).unwrap();
+        assert_eq!(root.metadata().unwrap().uid(), 0, "run as root");
+        let mount_id = statx(&root, c"", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+            .unwrap()
+            .stx_mnt_id;
+        assert_ne!(mount_id, 0);
+
+        let open_owner = || {
+            let mut owner = ProfileVolumeAppOwner::pending();
+            owner
+                .attach_linux_profile(
+                    &root,
+                    mount_id,
+                    &[0x42; 32],
+                    nagi_model::UserId(3),
+                    "profile_fixture",
+                    "principal_fixture",
+                )
+                .unwrap();
+            owner
+        };
+        let mut owner = open_owner();
+        let bundle = owner.issue_bundle().unwrap();
+        let object_id = bundle.notes_object_id();
+        bundle
+            .with_notes_object(NOTES_OBJECT_BUDGET, |mut object| {
+                let empty = nagi_notes::empty_profile_notes_object();
+                object.initialize(&empty, |bytes| {
+                    assert_eq!(bytes, empty);
+                    Ok(())
+                })
+            })
+            .unwrap()
+            .unwrap();
+        let open_store = |owner: &ProfileVolumeAppOwner| {
+            let bundle = owner.issue_bundle().unwrap();
+            assert_eq!(bundle.notes_object_id(), object_id);
+            Arc::new(ProfileNotesObjectStore::new(FixtureNotesAccess(
+                std::sync::Mutex::new(ProfileSnapshotStorage::open_notes(bundle).unwrap()),
+            )))
+        };
+        let store = open_store(&owner);
+        let app = NotesApp::new(store.clone());
+        let session = app.create_note("saved title").unwrap();
+        let reference = BlockKind::FileReference {
+            label: "synthetic reference".to_owned(),
+            object_id: ObjectId(0x42),
+        };
+        session
+            .append_block(Block::new(app.new_block_id(), reference.clone()))
+            .unwrap();
+        let first = session.flush().unwrap();
+        session.set_title("second title").unwrap();
+        let second = session.flush().unwrap();
+        assert_eq!((first.revision, second.revision), (1, 2));
+        drop(bundle);
+
+        owner.revoke().unwrap();
+        session.set_title("unsaved draft").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let failure = loop {
+            let status = session.status();
+            if let SaveStatus::Failed(error) = status {
+                break error;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "autosave did not fail: {status:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(failure.source, StoreError::SessionGateRejected);
+        assert!(session.is_dirty());
+        assert_eq!(session.note().title, "unsaved draft");
+        assert_eq!(session.note().revision, second.revision);
+        drop(session);
+        drop(app);
+        drop(store);
+        drop(owner);
+
+        let owner = open_owner();
+        let store = open_store(&owner);
+        let app = NotesApp::new(store.clone());
+        assert_eq!(store.load(first.id).unwrap(), Some(second.clone()));
+        assert_eq!(
+            store.load_revision(first.id, 1).unwrap(),
+            Some(first.clone())
+        );
+        assert_eq!(store.load_revision(first.id, 3).unwrap(), None);
+        let restored = app.restore_revision(first.id, 1).unwrap();
+        assert_eq!(restored.revision, 3);
+        assert_eq!(restored.title, first.title);
+        assert_eq!(restored.blocks[0].kind, reference);
+        assert_eq!(store.load_revision(first.id, 2).unwrap(), Some(second));
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ReplyBoundary {
         BeforeDispatch,
