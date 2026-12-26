@@ -9,6 +9,8 @@ use nagi_albert::navigation::{NavigationPhase, NavigationRequest};
 use nagi_albert::tabs::TabId;
 use nagi_albert::ui::{self, BrowserChromeAction as Action, BrowserChromeOutcome};
 
+use nagi_localization::{text, Locale};
+
 #[path = "../albert_preview/panels.rs"]
 mod panels;
 use panels::{Panel, PanelState};
@@ -141,7 +143,7 @@ struct Preview {
     engine: FakeEngine,
     tick: u64,
     panel: Option<PanelState>,
-    japanese: bool,
+    locale: Locale,
     pending: BTreeMap<TabId, NavigationRequest>,
 }
 
@@ -152,7 +154,7 @@ impl Preview {
             engine: FakeEngine::default(),
             tick: 0,
             panel: None,
-            japanese: false,
+            locale: Locale::EnUs,
             pending: BTreeMap::new(),
         }
     }
@@ -215,16 +217,13 @@ impl Preview {
 
     fn status_label(&self) -> &'static str {
         let phase = self.state.active_tab().map(|tab| tab.navigation().phase());
-        match (phase, self.japanese) {
-            (Some(NavigationPhase::Loading), false) => "Loading",
-            (Some(NavigationPhase::Loading), true) => "読み込み中",
-            (Some(NavigationPhase::Failed { .. }), false) => "Could not open",
-            (Some(NavigationPhase::Failed { .. }), true) => "開けません",
-            (Some(NavigationPhase::Completed), false) => "Loaded",
-            (Some(NavigationPhase::Completed), true) => "表示済み",
-            (_, false) => "Ready",
-            (_, true) => "待機中",
-        }
+        let key = match phase {
+            Some(NavigationPhase::Loading) => "albert.preview.loading",
+            Some(NavigationPhase::Failed { .. }) => "albert.preview.failed",
+            Some(NavigationPhase::Completed) => "albert.preview.loaded",
+            _ => "albert.preview.ready",
+        };
+        text(self.locale, key)
     }
 
     fn open_link(&mut self) -> Result<(), String> {
@@ -337,12 +336,12 @@ impl Preview {
             .and_then(|_| render_chrome(&mut frame, WIDTH, HEIGHT, STRIDE, &ui::view(&self.state)))
             .map_err(|e| format!("{e:?}"))?;
         if let Some(panel) = &self.panel {
-            panel.draw(&mut frame, &self.state, self.japanese);
+            panel.draw(&mut frame, &self.state, self.locale);
         }
         panels::draw_nav(
             &mut frame,
             self.panel.as_ref().map(|panel| panel.kind),
-            self.japanese,
+            self.locale,
         );
         draw_text(
             &mut frame,
@@ -370,8 +369,8 @@ impl Preview {
             return Ok(());
         }
         match line.split_whitespace().collect::<Vec<_>>().as_slice() {
-            ["language", language @ ("ja-JP" | "en-US")] => {
-                self.japanese = *language == "ja-JP";
+            ["language", language] => {
+                self.locale = Locale::parse(language).ok_or("unsupported fixture locale")?;
                 Ok(())
             }
             ["finish", result @ ("ok" | "failed")] => {
@@ -425,6 +424,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_footer_labels_are_available_in_the_shared_catalog() {
+        use nagi_localization::{text, Locale};
+
+        for (locale, names) in [
+            (Locale::EnUs, ["History", "Bookmarks", "Tabs", "Ready"]),
+            (
+                Locale::JaJp,
+                ["りれき", "お気に入り", "ページ一覧", "待機中"],
+            ),
+        ] {
+            let keys = [
+                "albert.preview.history",
+                "albert.bookmarks.title",
+                "albert.preview.tabs",
+                "albert.preview.ready",
+            ];
+            for (key, name) in keys.into_iter().zip(names) {
+                assert_eq!(text(locale, key), name);
+            }
+        }
+    }
 
     #[test]
     fn japanese_status_reports_loading_and_failure_without_replacing_the_page() {

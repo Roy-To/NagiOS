@@ -1,5 +1,6 @@
 use nagi_albert::browser_state::BrowserState;
 use nagi_albert::ui::{self, BrowserChromeAction as Action};
+use nagi_localization::{text, Locale};
 
 use super::{draw_text, paint_rect, HEIGHT, WIDTH};
 
@@ -26,15 +27,13 @@ impl Panel {
         }
     }
 
-    fn label(self, japanese: bool) -> &'static str {
-        match (self, japanese) {
-            (Self::History, false) => "History",
-            (Self::Bookmarks, false) => "Bookmarks",
-            (Self::Tabs, false) => "Tabs",
-            (Self::History, true) => "りれき",
-            (Self::Bookmarks, true) => "お気に入り",
-            (Self::Tabs, true) => "ページ一覧",
-        }
+    fn label(self, locale: Locale) -> &'static str {
+        let key = match self {
+            Self::History => "albert.preview.history",
+            Self::Bookmarks => "albert.bookmarks.title",
+            Self::Tabs => "albert.preview.tabs",
+        };
+        text(locale, key)
     }
 
     fn rows(self, state: &BrowserState) -> Vec<(String, Action)> {
@@ -123,7 +122,7 @@ impl PanelState {
             .map(|(_, action)| action)
     }
 
-    pub(super) fn draw(&self, pixels: &mut [u8], state: &BrowserState, japanese: bool) {
+    pub(super) fn draw(&self, pixels: &mut [u8], state: &BrowserState, locale: Locale) {
         paint_rect(
             pixels,
             0,
@@ -137,12 +136,12 @@ impl PanelState {
             12,
             69,
             WIDTH - 24,
-            self.kind.label(japanese),
+            self.kind.label(locale),
             [25, 52, 60, 255],
         );
         let rows = self.kind.rows(state);
         if rows.is_empty() {
-            let empty = if japanese { "なし" } else { "No entries" };
+            let empty = text(locale, "albert.preview.empty");
             draw_text(pixels, 12, ROW_Y + 3, WIDTH - 24, empty, [25, 52, 60, 255]);
         }
         for (index, (title, _)) in rows
@@ -160,7 +159,7 @@ impl PanelState {
     }
 }
 
-pub(super) fn draw_nav(pixels: &mut [u8], active: Option<Panel>, japanese: bool) {
+pub(super) fn draw_nav(pixels: &mut [u8], active: Option<Panel>, locale: Locale) {
     paint_rect(
         pixels,
         0,
@@ -185,7 +184,7 @@ pub(super) fn draw_nav(pixels: &mut [u8], active: Option<Panel>, japanese: bool)
             x + 4,
             NAV_Y + 3,
             NAV_WIDTH - 12,
-            panel.label(japanese),
+            panel.label(locale),
             [255; 4],
         );
     }
