@@ -228,7 +228,7 @@ impl<'a, S: PreferencesPersistence> ProductSettings<'a, S> {
     }
 
     pub(crate) fn handle_input(&mut self, input: ProductSettingsInput) -> ProductSettingsAction {
-        self.notice = None;
+        let dismissed_notice = self.notice.take().is_some();
         let code = match input {
             ProductSettingsInput::FocusNext => {
                 self.focus = (self.focus + 1) % ROWS.len();
@@ -246,7 +246,12 @@ impl<'a, S: PreferencesPersistence> ProductSettings<'a, S> {
             code,
             value: 1,
         });
-        self.apply(action)
+        let result = self.apply(action);
+        if dismissed_notice && matches!(result, ProductSettingsAction::Ignored) {
+            ProductSettingsAction::Redraw(self.preferences())
+        } else {
+            result
+        }
     }
 
     pub(crate) fn handle_pointer_motion(&mut self, x: u16, y: u16) -> ProductSettingsAction {

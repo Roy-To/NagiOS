@@ -364,7 +364,7 @@ impl PreferencesPersistence for ReloadRequiredStore {
 }
 
 #[test]
-fn direct_pointer_press_redraws_a_focus_change_while_reload_is_required() {
+fn pointer_and_key_redraw_when_dismissing_a_notice_during_reload_required() {
     let writes = Rc::new(Cell::new(0));
     let mut open = || {
         Ok(ReloadRequiredStore {
@@ -426,6 +426,18 @@ fn direct_pointer_press_redraws_a_focus_change_while_reload_is_required() {
         SettingsStatus::ReloadRequired
     );
     assert_eq!(settings.presentation().focus(), 1);
+    assert_eq!(writes.get(), 0);
+
+    settings.show_password_change_unavailable();
+    assert_eq!(
+        settings.handle_input(ProductSettingsInput::Activate),
+        ProductSettingsAction::Redraw(settings.preferences())
+    );
+    assert_eq!(settings.presentation().notice, None);
+    assert_eq!(
+        settings.presentation().status,
+        SettingsStatus::ReloadRequired
+    );
     assert_eq!(writes.get(), 0);
 }
 
