@@ -404,12 +404,49 @@ fn sensitive_metadata_cannot_store_raw_values_and_payload_state_is_explicit() {
         snapshot_id: None,
         reason: Some("no authorized snapshot reference".into()),
     });
+    safe_entry.metadata.insert(
+        "document.body".into(),
+        MetadataField {
+            sensitivity: FieldSensitivity::Sensitive,
+            disposition: FieldDisposition::Omitted,
+            value: None,
+            reason: None,
+        },
+    );
+    safe_entry.summary = HumanSummary::Public("Restored a note revision".into());
+    safe_entry.action_type.name = "revision.restore".into();
     safe_entry.validate().unwrap();
     ledger.append_entry(safe_entry).unwrap();
     let serialized = String::from_utf8(ledger.serialize().unwrap()).unwrap();
     assert!(!serialized.contains("secret body"));
     assert!(serialized.contains("redacted"));
     assert!(serialized.contains("unavailable"));
+    let reopened = ActivityLedger::from_json(serialized.as_bytes()).unwrap();
+    let entries = reopened
+        .query(&ActivityQuery {
+            target: Some(target("note-42")),
+            ..ActivityQuery::default()
+        })
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    let restored = &entries[0];
+    assert_eq!(restored.action_type.name, "revision.restore");
+    assert_eq!(
+        restored.metadata["clipboard.text"].disposition,
+        FieldDisposition::Redacted
+    );
+    assert_eq!(
+        restored.metadata["document.body"].disposition,
+        FieldDisposition::Omitted
+    );
+    assert!(restored
+        .metadata
+        .values()
+        .all(|field| field.value.is_none()));
+    assert_eq!(
+        restored.payload.as_ref().unwrap().availability,
+        PayloadAvailability::Unavailable
+    );
 }
 
 #[test]
