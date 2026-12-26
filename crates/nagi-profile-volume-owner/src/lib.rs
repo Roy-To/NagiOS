@@ -2049,9 +2049,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn refused_terminal_does_not_keep_the_old_user_files_root_active() {
-        let (mut owners, [_, _, _, terminal]) = app_storage_fixture();
+    fn attach_files_root_fixture(owners: &mut AppStorageOwners) -> ProfileFilesRoot {
         let (directory, _peer) = UnixStream::pair().unwrap();
         *owners.user_files() = ProfileVolumeAppOwner::verified_fixture_for(
             AppStorageKind::UserFiles,
@@ -2060,7 +2058,14 @@ mod tests {
             directory.into(),
             ObjectId(42),
         );
-        let files = owners.user_files().issue_files_root().unwrap();
+        owners.user_files().issue_files_root().unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refused_terminal_does_not_keep_the_old_user_files_root_active() {
+        let (mut owners, [_, _, _, terminal]) = app_storage_fixture();
+        let files = attach_files_root_fixture(&mut owners);
         assert_eq!(files.with_active_root(|_| 1), Ok(1));
 
         poison(&terminal);
@@ -2072,6 +2077,23 @@ mod tests {
         assert_eq!(
             owners.user_files().status(),
             ProfileVolumeNotesOwnerStatus::Pending
+        );
+        assert!(owners.terminal_is_refused());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_root_can_reattach_without_reactivating_the_ended_root() {
+        let (mut owners, [_, _, _, terminal]) = app_storage_fixture();
+        let old_root = attach_files_root_fixture(&mut owners);
+        poison(&terminal);
+        owners.end_for_next_session().unwrap();
+
+        let new_root = attach_files_root_fixture(&mut owners);
+        assert_eq!(new_root.with_active_root(|_| 1), Ok(1));
+        assert_eq!(
+            old_root.with_active_root(|_| panic!("old Files root reactivated")),
+            Err::<(), _>(ProfileVolumeNotesOwnerError::Ended)
         );
         assert!(owners.terminal_is_refused());
     }
