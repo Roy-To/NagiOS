@@ -9,7 +9,7 @@ use nagi_local_ai_channel::{
     read_frame, write_frame, Admission, Client, Failure, FrameError, Lifecycle, Message, Stage,
     Stop, Terminal,
 };
-use nagi_model::{MemoryAdmissionAccount, MemoryReservation};
+use nagi_model::{MemoryAdmissionAccount, MemoryMeasurement, MemoryReservation};
 use std::io::{self, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
@@ -62,16 +62,16 @@ fn failure(stream: &UnixStream, id: u64, reason: Failure) -> Result<(), FrameErr
     )
 }
 
-struct Work<'a> {
+struct Work<'a, M> {
     id: u64,
     deadline: Instant,
     hold: bool,
     inference: Option<llama::Inference>,
     // Drop the child before releasing its reservation on every exit path.
-    _reservation: Option<MemoryReservation<'a, admission::HostMemory>>,
+    _reservation: Option<MemoryReservation<'a, M>>,
 }
 
-impl Work<'_> {
+impl<M> Work<'_, M> {
     fn wait_time(&self, now: Instant) -> Duration {
         let left = self.deadline.saturating_duration_since(now);
         if self.hold {
@@ -94,8 +94,8 @@ impl Work<'_> {
     }
 }
 
-fn stop_work(
-    work: &mut Option<Work<'_>>,
+fn stop_work<M>(
+    work: &mut Option<Work<'_, M>>,
     lifecycle: &mut Lifecycle,
     id: u64,
 ) -> Result<(), FrameError> {
@@ -128,10 +128,24 @@ fn write_reply(
     Ok(())
 }
 
-fn serve(
+fn reject_before_start(
+    stream: &UnixStream,
+    lifecycle: &mut Lifecycle,
+    id: u64,
+    reason: Failure,
+) -> Result<(), FrameError> {
+    let now = Instant::now();
+    if !lifecycle.approve(id, Terminal::Failed(reason), now) {
+        return Err(FrameError::Invalid);
+    }
+    write_reply(stream, lifecycle, id, now)
+}
+
+fn serve<M: MemoryMeasurement>(
     stream: UnixStream,
     mut hold_first: bool,
     engine: Option<llama::Llama>,
+    measurement: M,
 ) -> Result<(), FrameError> {
     let mut reader = stream.try_clone().map_err(FrameError::Io)?;
     let (tx, rx) = mpsc::sync_channel(1);
@@ -144,7 +158,7 @@ fn serve(
     });
 
     let mut lifecycle = Lifecycle::default();
-    let resources = MemoryAdmissionAccount::new(admission::HostMemory, 0);
+    let resources = MemoryAdmissionAccount::new(measurement, 0);
     let mut work = None;
     loop {
         let now = Instant::now();
@@ -177,22 +191,30 @@ fn serve(
                             match admission::reserve(&resources, FIXTURE_MODEL_MINIMUM_BYTES) {
                                 Ok(token) => Some(token),
                                 Err(reason) => {
-                                    let now = Instant::now();
-                                    if !lifecycle.approve(id, Terminal::Failed(reason), now) {
-                                        return Err(FrameError::Invalid);
-                                    }
-                                    write_reply(&stream, &mut lifecycle, id, now)?;
+                                    reject_before_start(&stream, &mut lifecycle, id, reason)?;
                                     continue;
                                 }
                             }
                         } else {
                             None
                         };
-                        let inference = engine
+                        let inference = match engine
                             .as_ref()
                             .map(|engine| engine.start(prompt))
                             .transpose()
-                            .map_err(FrameError::Io)?;
+                        {
+                            Ok(inference) => inference,
+                            Err(_) => {
+                                drop(reservation);
+                                reject_before_start(
+                                    &stream,
+                                    &mut lifecycle,
+                                    id,
+                                    Failure::EngineExited,
+                                )?;
+                                continue;
+                            }
+                        };
                         let stage = if inference.is_some() {
                             Stage::LoadingModel
                         } else {
@@ -269,5 +291,52 @@ fn main() -> Result<(), FrameError> {
         .map_err(FrameError::Io)?;
     let stream = UnixStream::from(fd);
     stream.peer_addr().map_err(FrameError::Io)?;
-    serve(stream, hold_first, engine)
+    serve(stream, hold_first, engine, admission::HostMemory)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FixedMemory;
+    impl MemoryMeasurement for FixedMemory {
+        fn currently_available_bytes(&self) -> Option<u64> {
+            Some(FIXTURE_MODEL_MINIMUM_BYTES)
+        }
+    }
+
+    #[test]
+    fn engine_spawn_failure_is_a_terminal_reply_and_allows_the_next_request() {
+        use std::net::Shutdown;
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let worker = std::thread::spawn(move || {
+            serve(
+                server,
+                false,
+                Some(llama::Llama::missing_fixture_executable()),
+                FixedMemory,
+            )
+        });
+        for id in [1, 2] {
+            write_frame(
+                &mut client,
+                id,
+                &Message::Client(Client::Start("fixture".into())),
+            )
+            .unwrap();
+            assert_eq!(
+                read_frame(&mut client).unwrap(),
+                Some((
+                    id,
+                    Message::Terminal(Terminal::Failed(Failure::EngineExited))
+                ))
+            );
+        }
+        client.shutdown(Shutdown::Both).unwrap();
+        worker.join().unwrap().unwrap();
+    }
 }

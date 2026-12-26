@@ -16,6 +16,14 @@ pub struct Llama {
 }
 
 impl Llama {
+    #[cfg(test)]
+    pub fn missing_fixture_executable() -> Self {
+        Self {
+            executable: PathBuf::from("/dev/null/fixture-completion"),
+            model: PathBuf::from("/dev/null"),
+        }
+    }
+
     pub fn verify(executable: PathBuf, model: PathBuf) -> io::Result<Self> {
         if !cfg!(target_os = "linux") {
             return Err(io::ErrorKind::Unsupported.into());
