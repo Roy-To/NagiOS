@@ -1024,6 +1024,79 @@ fn host_backend_roundtrips_unicode_revisions_and_keeps_old_revision() {
 }
 
 #[test]
+fn host_service_restart_reopens_note_content_and_continues_editing() {
+    let sandbox = TempDirectory::new();
+    let note_id = {
+        let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
+        let app = make_app(
+            store,
+            Arc::new(RecordingActivity::default()),
+            Duration::from_secs(30),
+        );
+        let session = app.create_note("restart boundary").unwrap();
+        session
+            .append_block(Block::new(
+                app.new_block_id(),
+                BlockKind::Paragraph("written before restart".to_owned()),
+            ))
+            .unwrap();
+        session.set_tags(vec!["persisted".to_owned()]).unwrap();
+        let saved = session.flush().unwrap();
+        assert_eq!(saved.revision, 1);
+        app.close_note(saved.id).unwrap();
+        saved.id
+    };
+
+    {
+        let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
+        let app = NotesApp::with_providers(
+            store,
+            Arc::new(SequenceIds::new(500)),
+            Arc::new(TestClock::new()),
+            Arc::new(RecordingActivity::default()),
+            Duration::from_secs(30),
+        );
+        let reopened = app.open_note(note_id).unwrap();
+        assert_eq!(reopened.note().revision, 1);
+        assert_eq!(reopened.note().title, "restart boundary");
+        assert_eq!(reopened.note().tags, vec!["persisted".to_owned()]);
+        assert_eq!(
+            paragraph_text(&reopened.note()),
+            vec!["written before restart".to_owned()]
+        );
+
+        reopened
+            .append_block(Block::new(
+                app.new_block_id(),
+                BlockKind::Paragraph("written after restart".to_owned()),
+            ))
+            .unwrap();
+        reopened.set_title("resumed after restart").unwrap();
+        let saved = reopened.flush().unwrap();
+        assert_eq!(saved.revision, 2);
+        app.close_note(note_id).unwrap();
+    }
+
+    let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
+    let app = make_app(
+        store,
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let reopened = app.open_note(note_id).unwrap();
+    assert_eq!(reopened.note().revision, 2);
+    assert_eq!(reopened.note().title, "resumed after restart");
+    assert_eq!(reopened.note().tags, vec!["persisted".to_owned()]);
+    assert_eq!(
+        paragraph_text(&reopened.note()),
+        vec![
+            "written before restart".to_owned(),
+            "written after restart".to_owned()
+        ]
+    );
+}
+
+#[test]
 fn host_backend_handles_missing_and_corrupt_notes_without_falling_back_silently() {
     let sandbox = TempDirectory::new();
     let store = HostPreviewStore::open(sandbox.path()).unwrap();
