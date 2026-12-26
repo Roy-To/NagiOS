@@ -6,6 +6,7 @@ import json
 import math
 import re
 import shutil
+import stat
 import time
 from pathlib import Path
 
@@ -59,7 +60,10 @@ def with_workload(bundle, worker, output, extra_files=(), *, original_archive_sh
     extras = tuple(extra_files)
     extra_names = {name for name, _, _ in extras}
     workload_paths = {PRODUCT_INIT, "tmp/m28-workload"}
+    modes = {name: fields[1] for name, fields, _ in entries}
+    modes.update({name: mode for name, mode, _ in extras})
     if (workload_paths & names or extra_names & (names | workload_paths)
+            or ("tmp" in modes and not stat.S_ISDIR(modes["tmp"]))
             or len(extra_names) != len(extras)
             or any(name.startswith(path + "/")
                    for name in names | extra_names for path in workload_paths)):

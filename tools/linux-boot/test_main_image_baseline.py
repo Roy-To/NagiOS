@@ -274,7 +274,7 @@ class BaselineTest(unittest.TestCase):
             worker = root / "worker"
             worker.write_bytes(b"synthetic")
             for path in ("init", "nagi-m28-product-init", "nagi-m28-product-init/child",
-                         "tmp/m28-workload", "TRAILER!!!"):
+                         "tmp", "tmp/m28-workload", "TRAILER!!!"):
                 with self.subTest(path=path), self.assertRaisesRegex(ValueError, "workload paths"):
                     with_workload(root, worker, Path(tempfile.mkdtemp(dir=root)) / "derived",
                                   ((path, 0o100755, b"extra"),))
