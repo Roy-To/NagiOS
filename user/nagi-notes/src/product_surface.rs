@@ -655,12 +655,6 @@ impl NotesProductView {
     }
 
     fn control_labels(&self) -> Vec<(Option<u16>, &'static str)> {
-        if !(self.lists_notes()
-            || self.storage_state == ProductStorageState::NewDraft
-            || self.trash)
-        {
-            return Vec::new();
-        }
         if self.discard_asked {
             return vec![
                 (None, "product.pointer_keep"),
@@ -682,6 +676,9 @@ impl NotesProductView {
                 controls.push((Some(INPUT_KEY_TAB), "product.pointer_paragraph"));
             }
             return controls;
+        }
+        if !self.lists_notes() && !self.trash {
+            return vec![(Some(INPUT_KEY_ESCAPE), "product.pointer_close")];
         }
         let mut controls = Vec::new();
         if self.notes.len() > 1 {
@@ -2999,6 +2996,31 @@ mod tests {
         click(&mut view, &mut canvas, Some(INPUT_KEY_ESCAPE));
         assert!(!view.trash);
         assert_eq!(view.notes.len(), 2);
+    }
+
+    #[test]
+    fn notes_with_unavailable_storage_can_be_closed_with_the_pointer() {
+        for locale in [Locale::EnUs, Locale::JaJp] {
+            let mut view = NotesProductView::new(locale);
+            assert_eq!(view.storage_state, ProductStorageState::Unavailable);
+            let mut canvas = NotesProductCanvas::for_assignment(320, 200).unwrap();
+            view.draw(&mut canvas);
+            assert_eq!(view.pointer_controls.len(), 1);
+            let close = &view.pointer_controls[0];
+            assert_eq!(close.code, Some(INPUT_KEY_ESCAPE));
+            assert_eq!(
+                view.apply_input(SurfaceInputEvent {
+                    kind: SurfaceInputKind::PointerButton {
+                        x: close.target.x as u16,
+                        y: close.target.y as u16,
+                        button: 1,
+                        pressed: true,
+                    },
+                    ..key(0, false)
+                }),
+                ProductInputOutcome::Close
+            );
+        }
     }
 
     #[test]
