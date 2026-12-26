@@ -204,9 +204,11 @@ fn redraw(
             let (width, height) = (i32::from(width), i32::from(height));
             let (bounds, resource_scroll) = match owner {
                 Some(owner) => {
-                    let panes_height = owner.draw_overlay(canvas, width, height, locale);
+                    let strip = owner_view::OwnerView::pointer_strip_height(width, height);
+                    let panes_height = owner.draw_overlay(canvas, width, height - strip, locale);
                     let bounds = FilesCanvasRect::new(0, 0, width, panes_height);
                     owner.set_panes_bounds(bounds);
+                    owner.draw_pointer_controls(canvas, app, width, height, locale);
                     (bounds, owner.resource_scroll())
                 }
                 None => (FilesCanvasRect::new(0, 0, width, height), None),

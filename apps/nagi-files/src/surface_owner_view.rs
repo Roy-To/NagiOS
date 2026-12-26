@@ -33,6 +33,7 @@ pub(super) struct OwnerView {
     panes_bounds: Option<FilesCanvasRect>,
     resource_scroll: Option<usize>,
     wheel: VerticalWheel,
+    pointer_controls: Vec<(u16, FilesCanvasRect)>,
 }
 
 impl OwnerView {
@@ -50,6 +51,7 @@ impl OwnerView {
             panes_bounds: None,
             resource_scroll: None,
             wheel: VerticalWheel::default(),
+            pointer_controls: Vec::new(),
         }
     }
 
@@ -141,6 +143,74 @@ impl OwnerView {
         self.resource_scroll
     }
 
+    pub(super) fn pointer_strip_height(width: i32, height: i32) -> i32 {
+        if width >= 300 && height >= 130 {
+            20
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn draw_pointer_controls(
+        &mut self,
+        canvas: &mut impl FilesCanvas,
+        app: &FilesApp,
+        width: i32,
+        height: i32,
+        locale: Locale,
+    ) {
+        self.pointer_controls.clear();
+        let strip = Self::pointer_strip_height(width, height);
+        if strip == 0 {
+            return;
+        }
+        let focus_on_screen = self.panes_bounds.is_some_and(|bounds| {
+            crate::canvas::drawn_resources(bounds, &app.state.layout(), self.resource_scroll)
+                .iter()
+                .any(|entry| Some(entry.id) == app.state.focused)
+        });
+        let buttons: &[(u16, &str, &str, bool)] = if self.keys.name_input().is_some() {
+            &[(1, "Cancel", "取消", true), (28, "Apply", "確定", true)]
+        } else if self.keys.in_trash() {
+            &[
+                (1, "Back", "戻る", true),
+                (103, "<", "<", !self.trash.is_empty()),
+                (108, ">", ">", !self.trash.is_empty()),
+                (28, "Restore", "復元", !self.trash.is_empty()),
+            ]
+        } else {
+            &[
+                (14, "Up", "上へ", !app.state.location.is_root()),
+                (28, "Open", "開く", focus_on_screen),
+                (49, "New", "作成", true),
+                (20, "Bin", "ごみ箱", true),
+                (1, "Close", "閉じる", true),
+            ]
+        };
+        let y = height - strip;
+        canvas.fill_rect(FilesCanvasRect::new(0, y, width, strip), ColorRole::Canvas);
+        let cell = (width - 12) / buttons.len() as i32;
+        for (i, &(code, en, ja, enabled)) in buttons.iter().enumerate() {
+            if !enabled {
+                continue;
+            }
+            let x = 6 + i as i32 * cell;
+            let rect = FilesCanvasRect::new(x, y + 2, cell - 4, strip - 4);
+            canvas.fill_rect(rect, ColorRole::Surface);
+            canvas.frame_rect(rect, ColorRole::Border);
+            canvas.text(
+                FilesCanvasRect::new(rect.x + 4, rect.y + 2, rect.width - 8, rect.height - 4),
+                match locale {
+                    Locale::EnUs => en,
+                    Locale::JaJp => ja,
+                },
+                TypeRole::Caption,
+                ColorRole::TextSecondary,
+            );
+            self.pointer_controls.push((code, rect));
+        }
+    }
+
     fn scroll_resources(
         &mut self,
         app: &FilesApp,
@@ -181,10 +251,32 @@ impl OwnerView {
         if let SurfaceInputKind::PointerWheel { x, y, vertical, .. } = input.kind {
             return Ok(self.scroll_resources(app, input, x, y, vertical));
         }
+        let kind = match input.kind {
+            SurfaceInputKind::PointerButton {
+                button: 1,
+                pressed: true,
+                x,
+                y,
+            } => {
+                let (x, y) = (i32::from(x), i32::from(y));
+                if let Some(&(code, _)) = self.pointer_controls.iter().find(|&&(_, rect)| {
+                    (rect.x..rect.x + rect.width).contains(&x)
+                        && (rect.y..rect.y + rect.height).contains(&y)
+                }) {
+                    SurfaceInputKind::Key {
+                        code,
+                        pressed: true,
+                    }
+                } else {
+                    return self.select_pointer_row(app, x, y);
+                }
+            }
+            kind => kind,
+        };
         if let SurfaceInputKind::Key {
             code,
             pressed: true,
-        } = &input.kind
+        } = &kind
         {
             if self.keys.name_input().is_none() && !self.keys.in_trash() {
                 let focused_row = app
@@ -236,7 +328,7 @@ impl OwnerView {
                 }
             }
         }
-        let SurfaceInputKind::Key { code, pressed } = input.kind else {
+        let SurfaceInputKind::Key { code, pressed } = kind else {
             return Ok(InputDisposition::Unchanged);
         };
         let input = nagi_abi::InputEvent {
@@ -269,6 +361,35 @@ impl OwnerView {
             }
             self.rejected = true;
         }
+        Ok(InputDisposition::StateChanged)
+    }
+
+    fn select_pointer_row(
+        &mut self,
+        app: &mut FilesApp,
+        x: i32,
+        y: i32,
+    ) -> io::Result<InputDisposition> {
+        if self.keys.name_input().is_some() || self.keys.in_trash() {
+            return Ok(InputDisposition::Unchanged);
+        }
+        let Some(id) = self.panes_bounds.and_then(|bounds| {
+            crate::canvas::hit_test_scrolled_resource(
+                bounds,
+                &app.state.layout(),
+                x,
+                y,
+                self.resource_scroll,
+            )
+        }) else {
+            return Ok(InputDisposition::Unchanged);
+        };
+        app.state.select(id, false).map_err(|_| unexpected())?;
+        self.preview.clear();
+        self.rejected = false;
+        self.copy_conflict = false;
+        self.restore_conflict = false;
+        self.wheel = VerticalWheel::default();
         Ok(InputDisposition::StateChanged)
     }
 
@@ -593,6 +714,82 @@ mod tests {
                 pressed: true,
             },
         }
+    }
+
+    #[test]
+    fn primary_press_selects_the_drawn_resource_after_wheel_scroll() {
+        let (stream, _owner) = UnixStream::pair().unwrap();
+        let mut view = OwnerView::new(stream);
+        let mut app = FilesApp::new(Location::root());
+        let mut provider = InMemoryProvider::new();
+        for index in 0..8 {
+            provider
+                .insert_file(&Location::parse(&format!("row-{index}")).unwrap(), b"x")
+                .unwrap();
+        }
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        )]);
+        app.state.entries = FilesService::new(provider, rights)
+            .list(&Location::root())
+            .unwrap();
+        let original = app.state.entries[0].id;
+        app.state.select(original, false).unwrap();
+        view.set_panes_bounds(FilesCanvasRect::new(0, 0, 320, 110));
+        let click = |button, pressed, x, y| SurfaceInputEvent {
+            kind: SurfaceInputKind::PointerButton {
+                button,
+                pressed,
+                x,
+                y,
+            },
+            ..key_input(0)
+        };
+        let wheel = SurfaceInputEvent {
+            kind: SurfaceInputKind::PointerWheel {
+                x: 110,
+                y: 60,
+                horizontal: 0,
+                vertical: -120,
+            },
+            ..key_input(0)
+        };
+        view.on_input(&mut app, wheel).unwrap();
+        for input in [
+            click(2, true, 110, 60),
+            click(1, false, 110, 60),
+            click(1, true, 10, 60),
+        ] {
+            assert_eq!(
+                view.on_input(&mut app, input).unwrap(),
+                InputDisposition::Unchanged
+            );
+        }
+        assert_eq!(app.state.focused, Some(original));
+        let mut canvas = OverlayCanvas::default();
+        view.draw_pointer_controls(&mut canvas, &app, 320, 200, Locale::EnUs);
+        assert!(!canvas.texts.iter().any(|label| label == "Open"));
+        assert_eq!(
+            view.on_input(&mut app, click(1, true, 110, 60)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(app.state.focused, Some(app.state.entries[3].id));
+        assert_eq!(view.resource_scroll(), Some(3));
+        view.draw_pointer_controls(&mut canvas, &app, 320, 200, Locale::EnUs);
+        assert!(canvas.texts.iter().any(|label| label == "Open"));
+        let new = view
+            .pointer_controls
+            .iter()
+            .find(|(code, _)| *code == 49)
+            .unwrap()
+            .1;
+        assert_eq!(
+            view.on_input(&mut app, click(1, true, new.x as u16, new.y as u16))
+                .unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(view.name_input(), Some(("", false)));
     }
 
     #[test]
