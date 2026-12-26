@@ -54,12 +54,12 @@ pub(crate) fn wait_for_exit<App: Copy>(
     mut idle: impl FnMut() -> bool,
 ) -> bool {
     while choice.is_held() {
-        // Take the time before looking at the child, so there is always one
-        // look after the deadline. The worker may advance the phase meanwhile.
-        let looked_at = Instant::now();
         if !live() {
             break;
         }
+        // Revalidation can take time. Timestamp the child lookup so there is
+        // exactly one first look after the deadline.
+        let looked_at = Instant::now();
         let exited = match child() {
             ApplicationChildState::Live => false,
             ApplicationChildState::Exited => true,
