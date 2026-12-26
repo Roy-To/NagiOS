@@ -34,6 +34,7 @@ pub const FRAME_CHUNK_PAYLOAD_TYPE: &str = "nagi.desktop.frame-chunk@1";
 pub const FRAME_COMMIT_PAYLOAD_TYPE: &str = "nagi.desktop.frame-commit@1";
 pub const INPUT_EVENT_PAYLOAD_TYPE: &str = "nagi.desktop.input-event@1";
 pub const SURFACE_READY_PAYLOAD_TYPE: &str = "nagi.desktop.surface-ready@1";
+const WHEEL_SUPPORT_PAYLOAD_TYPE: &str = "nagi.desktop.pointer-wheel-support@1";
 
 const FRAME_BEGIN_BYTES: usize = 28;
 const FRAME_CHUNK_HEADER_BYTES: usize = 28;
@@ -1103,6 +1104,16 @@ impl SurfaceServer {
         if envelope.ordering.sequence != Some(expected_sequence) {
             return self.poison(SurfaceServerError::Contract(SurfaceError::InvalidEnvelope));
         }
+        if envelope.payload_type == WHEEL_SUPPORT_PAYLOAD_TYPE {
+            // This is the already authenticated child route. An opt-in is
+            // valid only as the first app event, before any frame.
+            if expected_sequence != 1 || !envelope.payload.is_empty() {
+                return self.poison(SurfaceServerError::Contract(SurfaceError::InvalidPayload));
+            }
+            self.lease.input_support = SurfaceInputSupport::PointerWheel;
+            self.last_app_sequence = expected_sequence;
+            return Ok(Some(false));
+        }
         let message = match decode_frame_message(&envelope) {
             Ok(message) => message,
             Err(error) => return self.poison(SurfaceServerError::Contract(error)),
@@ -1394,6 +1405,19 @@ impl<S: Read + Write> SurfaceClient<S> {
         self.last_input_sequence = event.sequence;
         self.last_focus_generation = event.focus_generation;
         Ok(Some(event))
+    }
+
+    /// Opt in before presenting or splitting the client. Call this only
+    /// when the launch environment is known to support wheel negotiation;
+    /// the default client exchange is unchanged for legacy environments.
+    pub fn advertise_pointer_wheel_support(&mut self) -> Result<(), SurfaceClientError> {
+        self.ensure_usable()?;
+        if self.ready.is_none() || self.next_event_sequence != 1 {
+            return Err(SurfaceClientError::Contract(
+                SurfaceError::InvalidInputEvent,
+            ));
+        }
+        self.write_app_event(WHEEL_SUPPORT_PAYLOAD_TYPE, &[])
     }
 
     pub fn into_inner(self) -> S {
@@ -2057,6 +2081,37 @@ mod tests {
         let frame = server.presented_frame().unwrap();
         assert_eq!((frame.frame_id, frame.width, frame.height), (1, 2, 2));
         assert_eq!(frame.pixels, [0x5a; 16]);
+    }
+
+    #[test]
+    fn surface_wheel_opt_in_is_read_before_the_first_frame() {
+        let (desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        let config = route_config();
+        let mut server = SurfaceServer::new(desktop_stream, owner(), config, assignment()).unwrap();
+        let mut client = SurfaceClient::new(app_stream, config);
+        server.initialize().unwrap();
+        client.initialize().unwrap();
+        server.focus(1).unwrap();
+        let wheel = SurfaceInputKind::PointerWheel {
+            x: 0,
+            y: 0,
+            horizontal: 0,
+            vertical: 120,
+        };
+        assert!(!server
+            .dispatch_input(InputSecurityMode::Ordinary, wheel)
+            .unwrap());
+        client.advertise_pointer_wheel_support().unwrap();
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert!(client.advertise_pointer_wheel_support().is_err());
+        client.present_frame(2, 2, &[0; 16]).unwrap();
+        for expected in [false, false, true] {
+            assert_eq!(server.receive_frame().unwrap(), Some(expected));
+        }
+        assert!(server
+            .dispatch_input(InputSecurityMode::Ordinary, wheel)
+            .unwrap());
+        assert_eq!(client.receive_input_event().unwrap().unwrap().kind, wheel);
     }
 
     #[test]
