@@ -18,6 +18,11 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::thread;
 
+#[allow(dead_code)]
+mod focus_outline {
+    include!("../../../../tests/fixtures/focus_outline.rs");
+}
+
 pub(super) const LOCALES: [Locale; 2] = [Locale::EnUs, Locale::JaJp];
 const KEY_A: u16 = 30;
 const KEY_S: u16 = 31;
@@ -300,6 +305,63 @@ fn typed_text_caret_and_focus_stay_visible_on_a_low_surface() {
                     assert!(closed.pixels.chunks_exact(4).all(|pixel| pixel != focus));
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn a_single_line_editor_draws_only_its_shared_focus_outline_and_caret() {
+    let size = (240, 44);
+    let (width, height) = (i32::from(size.0), i32::from(size.1));
+    let field_x = margin(size.0, size.1) + super::CARD_PADDING;
+    let field_width = width - 2 * field_x;
+    let line_height = super::GLYPH_HEIGHT;
+    let treatment = nagi_ui::focus_treatment();
+    for locale in LOCALES {
+        for edit in [INPUT_KEY_TAB, INPUT_KEY_ENTER] {
+            let mut view = open(locale, &[note(1, Some(""))]);
+            press(&mut view, edit);
+            press(&mut view, KEY_A);
+            press(&mut view, KEY_S);
+            // Give the compact render room for just one line of the field.
+            let canvas = show(&mut view, size);
+            let (text_x, y) = find(&canvas, "as", ColorRole::TextPrimary)
+                .expect("the edited field must be readable");
+            let mut expected: Vec<_> = focus_outline::mask(
+                width,
+                height,
+                (text_x + text_advance("as"), y - 1, 1, line_height + 2),
+            )
+            .collect();
+            for inset in 0..i32::from(treatment.width_px) {
+                let grow = i32::from(treatment.offset_px) + 1 + inset;
+                let outline = focus_outline::mask(
+                    width,
+                    height,
+                    (
+                        field_x - grow,
+                        y - grow,
+                        field_width + 2 * grow,
+                        line_height + 2 * grow,
+                    ),
+                );
+                for (expected, outline) in expected.iter_mut().zip(outline) {
+                    *expected |= outline;
+                }
+            }
+            let focus = role(treatment.color);
+            let actual = canvas.pixels.chunks_exact(4).map(|pixel| pixel == focus);
+            if let Some(index) = actual
+                .zip(expected)
+                .position(|(actual, expected)| actual != expected)
+            {
+                let column = index % width as usize;
+                let row = index / width as usize;
+                panic!("{locale:?}, edit key {edit}, unexpected pixel at ({column}, {row}), field ({field_x}, {y})");
+            }
+            discard(&mut view);
+            let closed = show(&mut view, size);
+            assert!(closed.pixels.chunks_exact(4).all(|pixel| pixel != focus));
         }
     }
 }
