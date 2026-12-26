@@ -224,9 +224,11 @@
       // The key that ends IME composition can already have isComposing=false.
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape" && fake.cancel()) event.preventDefault();
-      if (event.target === field && event.key === "Enter" && !event.shiftKey) {
+      if (event.key !== "Enter") return;
+      if (event.target === send && event.repeat) event.preventDefault();
+      if (event.target === field && !event.shiftKey) {
         event.preventDefault();
-        form.requestSubmit();
+        if (!event.repeat) form.requestSubmit();
       }
     });
     controls.append(send, stop, example);
