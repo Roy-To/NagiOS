@@ -196,3 +196,61 @@ fn delayed_detach_from_the_old_execution_preserves_the_republished_view() {
         Err(ContextError::StaleExecution)
     );
 }
+
+#[test]
+fn document_permissions_do_not_follow_the_object_into_the_selection_field() {
+    let mut session = ContextSession::open(OWNER, LOGICAL, OLD);
+    session
+        .publish(
+            OLD,
+            PublishedContext {
+                document: Some(DOCUMENT),
+                selection: None,
+            },
+        )
+        .unwrap();
+    let allow_document = |_, target| {
+        matches!(
+            target,
+            ContextTarget::Application | ContextTarget::Document(DOCUMENT)
+        )
+    };
+    assert_eq!(
+        session
+            .acquire(ContextFields::Objects, allow_document)
+            .unwrap()
+            .context
+            .document,
+        Some(DOCUMENT)
+    );
+
+    let selection_only = PublishedContext {
+        document: None,
+        selection: Some(DOCUMENT),
+    };
+    session.publish(OLD, selection_only).unwrap();
+    let mut checked = Vec::new();
+    let view = session
+        .acquire(ContextFields::Objects, |scope, target| {
+            checked.push(target);
+            allow_document(scope, target)
+        })
+        .unwrap();
+    assert_eq!(
+        checked,
+        [
+            ContextTarget::Application,
+            ContextTarget::Selection(DOCUMENT)
+        ]
+    );
+    assert_eq!(view.context, PublishedContext::default());
+    assert_eq!(
+        session
+            .acquire(ContextFields::Objects, |_, target| {
+                target == ContextTarget::Application || target == ContextTarget::Selection(DOCUMENT)
+            })
+            .unwrap()
+            .context,
+        selection_only
+    );
+}
