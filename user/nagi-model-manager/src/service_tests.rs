@@ -517,22 +517,45 @@ fn measured_pressure_unloads_and_recovery_permits_a_new_load() {
         ))
     );
     assert_eq!(service.backend().fake.load_count, 1);
+    assert_eq!(service.artifacts.opens.get(), 1);
+
+    service
+        .set_measured_resource_budget(measured_budget(MeasuredMemory::Unavailable))
+        .unwrap();
+    assert_eq!(
+        service.generate(
+            &ModelRequest {
+                request_id: 3,
+                ..request(&cap)
+            },
+            &NeverCancel,
+        ),
+        Err(ModelServiceError::MemoryAdmission(
+            MemoryAdmissionError::Unavailable
+        ))
+    );
+    assert_eq!(service.artifacts.opens.get(), 1);
+    assert_eq!(service.backend().fake.unload_count, 1);
+    assert_eq!(service.resource_report().loaded_model_sessions, 0);
 
     service
         .set_measured_resource_budget(measured_budget(MeasuredMemory::Available {
             available_bytes: minimum,
         }))
         .unwrap();
+    assert_eq!(service.artifacts.opens.get(), 1);
     service
         .generate(
             &ModelRequest {
-                request_id: 3,
+                request_id: 4,
                 ..request(&cap)
             },
             &NeverCancel,
         )
         .unwrap();
+    assert_eq!(service.artifacts.opens.get(), 2);
     assert_eq!(service.backend().fake.load_count, 2);
+    assert_eq!(service.resource_report().loaded_model_sessions, 1);
 }
 
 #[test]
