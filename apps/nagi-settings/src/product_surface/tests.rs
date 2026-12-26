@@ -451,6 +451,11 @@ fn initial_frame_uses_desktop_assigned_correlation_id_for_product_pointer_input(
         SurfaceReady, SurfaceServer,
     };
 
+    #[allow(dead_code)]
+    mod focus_outline {
+        include!("../../../../tests/fixtures/focus_outline.rs");
+    }
+
     let ready = SurfaceReady {
         surface_id: 9,
         surface_generation: 4,
@@ -483,15 +488,48 @@ fn initial_frame_uses_desktop_assigned_correlation_id_for_product_pointer_input(
     )
     .unwrap();
 
-    std::thread::scope(|scope| {
-        let frame = scope.spawn(|| {
-            while server.receive_frame().unwrap() != Some(true) {}
-            let frame = server.presented_frame().unwrap();
-            (frame.width, frame.height)
+    let focus_pixel = nagi_ui::color(ThemeMode::Light, ColorRole::Focus)
+        .to_pixel()
+        .to_le_bytes();
+    for row in 0..2 {
+        if row == 1 {
+            assert!(server
+                .dispatch_input(
+                    InputSecurityMode::Ordinary,
+                    SurfaceInputKind::Key {
+                        code: INPUT_KEY_TAB,
+                        pressed: true,
+                    },
+                )
+                .unwrap());
+            assert!(matches!(
+                surface.receive_input().unwrap(),
+                Some(ProductSettingsAction::Redraw(_))
+            ));
+        }
+        std::thread::scope(|scope| {
+            let frame = scope.spawn(|| {
+                while server.receive_frame().unwrap() != Some(true) {}
+                let frame = server.presented_frame().unwrap();
+                assert_eq!(
+                    (frame.width, frame.height),
+                    (ready.max_width, ready.max_height)
+                );
+                let mask = focus_outline::mask(
+                    i32::from(frame.width),
+                    i32::from(frame.height),
+                    (ROW_LEFT, ROWS_TOP + row * ROW_STEP, ROW_WIDTH, ROW_HEIGHT),
+                );
+                assert!(frame
+                    .pixels
+                    .chunks_exact(4)
+                    .zip(mask)
+                    .all(|(pixel, on_outline)| (pixel == focus_pixel) == on_outline));
+            });
+            surface.present_frame().unwrap();
+            frame.join().unwrap();
         });
-        surface.present_frame().unwrap();
-        assert_eq!(frame.join().unwrap(), (ready.max_width, ready.max_height));
-    });
+    }
 
     let close_button = |pressed| SurfaceInputKind::PointerButton {
         button: 1,
