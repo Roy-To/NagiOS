@@ -6,6 +6,10 @@ import re
 from boot_acceptance import _init_from_newc
 
 BUNDLE_FILES = ("kernel.bzImage", "initramfs.cpio", "system.raw", "data-template.raw")
+REQUIRED_CRITERIA = frozenset(
+    f"{stage}_{app}" for stage in ("reopened", "stored")
+    for app in ("notes", "calendar", "files")
+)
 SOURCE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 
@@ -40,7 +44,6 @@ def require_guest_check(result, identity):
             or result.get("source") != source or result.get("artifacts") != artifacts):
         raise ValueError("guest evidence does not match fixed source and artifacts")
     criteria = result.get("criteria")
-    if not isinstance(criteria, dict) or not criteria or any(
-        value is not True for value in criteria.values()
-    ):
+    if (not isinstance(criteria, dict) or set(criteria) != REQUIRED_CRITERIA
+            or any(value is not True for value in criteria.values())):
         raise ValueError("guest criteria were not all observed")

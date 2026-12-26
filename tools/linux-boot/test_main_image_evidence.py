@@ -39,7 +39,15 @@ class EvidenceTests(unittest.TestCase):
         identity = {"source": "a" * 40,
                     "artifacts": {name: "b" * 64 for name in (*BUNDLE_FILES, "init")}}
         result = {**identity, "scope": "development_guest", "passed": True,
-                  "criteria": {"data": True}}
+                  "criteria": {f"{stage}_{app}": True
+                               for stage in ("reopened", "stored")
+                               for app in ("notes", "calendar", "files")}}
         require_guest_check(result, identity)
+        for key in result["criteria"]:
+            missing = dict(result["criteria"])
+            missing.pop(key)
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                require_guest_check({**result, "criteria": missing}, identity)
+        invalid = dict(result["criteria"], stored_notes=False)
         with self.assertRaises(ValueError):
-            require_guest_check({**result, "criteria": {"data": False}}, identity)
+            require_guest_check({**result, "criteria": invalid}, identity)
