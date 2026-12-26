@@ -467,10 +467,13 @@ def power_cut(s: Scenario) -> dict[str, bool]:
     checks["Files item on Data after first cut stays saved"] = (
         not landed or ("cut-item" in view.files and "cut-item" in last.files)
     )
-    checks["note cut after saving is whole or absent"] = (
-        cut_note is None or (cut_note.body == "cut body" and not cut_note.deleted))
+    last_cut_note = last.note("cut note")
+    checks["note cut after saving is whole or absent"] = all(
+        note is None or (note.body == "cut body" and not note.deleted)
+        for note in (cut_note, last_cut_note)
+    )
     checks["note on Data after second cut stays saved"] = (
-        cut_note is None or last.note("cut note") == cut_note
+        cut_note is None or last_cut_note == cut_note
     )
     return checks
 

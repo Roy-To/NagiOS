@@ -189,3 +189,18 @@ class ScenarioEvidenceTests(unittest.TestCase):
                       patch.object(scenarios.time, "sleep")):
                     checks = scenarios.power_cut(scenario)
                 self.assertIs(checks["note on Data after second cut stays saved"], kept)
+
+    def test_a_note_first_seen_at_the_last_boot_still_requires_the_complete_body(self):
+        for note, correct in (
+            (None, True),
+            (Note("cut note", "cut body", False, 1), True),
+            (Note("cut note", "cut", False, 1), False),
+        ):
+            with self.subTest(note=note):
+                scenario = Mock(steps=[], info={})
+                views = [DataView(), DataView(), DataView(notes={"id": note} if note else {})]
+                with (patch.object(scenarios, "read_data", side_effect=views),
+                      patch.object(scenarios, "qmp_command"),
+                      patch.object(scenarios.time, "sleep")):
+                    checks = scenarios.power_cut(scenario)
+                self.assertIs(checks["note cut after saving is whole or absent"], correct)
