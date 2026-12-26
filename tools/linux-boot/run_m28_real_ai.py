@@ -219,8 +219,11 @@ class MeasurementFlow(Flow):
 BOOT_EXECUTABLES = ("nagi-m28-product-init", "nagi-m28-ai-completion")
 
 
-def verify_test_bundle(bundle, original, wrapper_sha, completion_sha):
+def verify_test_bundle(bundle, original, wrapper_sha, completion_sha, *, derived_archive_sha=None):
     archive = (bundle / "initramfs.cpio").read_bytes()
+    archive_sha = hashlib.sha256(archive).hexdigest()
+    if derived_archive_sha is not None and archive_sha != derived_archive_sha:
+        raise ValueError("measurement archive differs from the composed archive")
     init, records = _parse_newc_records(archive, retain_payloads=set(BOOT_EXECUTABLES))
     if hashlib.sha256(init).hexdigest() != wrapper_sha:
         raise ValueError("measurement init differs from its fixed input")
@@ -233,7 +236,7 @@ def verify_test_bundle(bundle, original, wrapper_sha, completion_sha):
                  if name != "initramfs.cpio"}
     if any(original[name] != digest for name, digest in immutable.items()):
         raise ValueError("measurement kernel, System or Data template changed")
-    return {**immutable, "initramfs.cpio": hashlib.sha256(archive).hexdigest()}
+    return {**immutable, "initramfs.cpio": archive_sha}
 
 
 def prepare(bundle, wrapper, completion, model, output, expected_source):
@@ -242,8 +245,13 @@ def prepare(bundle, wrapper, completion, model, output, expected_source):
     engine = completion.read_bytes()
     completion_sha = hashlib.sha256(engine).hexdigest()
     test_bundle = output / "bundle"
-    with_workload(bundle, wrapper, test_bundle, ((BOOT_EXECUTABLES[1], 0o100755, engine),))
-    test_artifacts = verify_test_bundle(test_bundle, original, wrapper_sha, completion_sha)
+    derived_archive_sha = with_workload(
+        bundle, wrapper, test_bundle, ((BOOT_EXECUTABLES[1], 0o100755, engine),),
+        original_archive_sha=original["initramfs.cpio"],
+    )
+    test_artifacts = verify_test_bundle(
+        test_bundle, original, wrapper_sha, completion_sha, derived_archive_sha=derived_archive_sha,
+    )
     pin = model_pin()
     model_disk = stage_model_disk(model, output / "model.raw", pin)
     return {
