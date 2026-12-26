@@ -375,6 +375,9 @@ impl PreferencesPersistence for Rc<PointerSettingsStore> {
         let count = self.writes.get() + 1;
         self.writes.set(count);
         if let Some(error) = self.next_save_error.take() {
+            if error == PreferencesError::OutcomeUnknown {
+                self.saved.set(Some(preferences));
+            }
             return Err(error);
         }
         self.saved.set(Some(preferences));
@@ -524,6 +527,53 @@ fn settings_pointer_reads_the_current_snapshot_before_retrying_a_conflicting_sav
     );
     assert_eq!(store.saved.get(), Some(updated));
     assert_eq!(store.writes.get(), 2);
+}
+
+#[test]
+fn settings_pointer_reloads_a_saved_choice_when_the_save_reply_is_lost() {
+    let store = Rc::new(PointerSettingsStore::default());
+    let initial = preferences(Locale::EnUs, ThemeMode::Light);
+    store.saved.set(Some(initial));
+    store
+        .next_save_error
+        .set(Some(PreferencesError::OutcomeUnknown));
+    let mirrored = Cell::new(None);
+    let mut open = || Ok(Rc::clone(&store));
+    let mut mirror = |locale| {
+        mirrored.set(Some(locale));
+        Ok(())
+    };
+    let mut change_password = |_: &[u8], _: &[u8]| PasswordResult::Unavailable;
+    let mut settings = ProductSettings::open(SettingsRuntime {
+        pre_login_locale: Locale::EnUs,
+        open: &mut open,
+        mirror_locale: &mut mirror,
+        change_password: &mut change_password,
+    });
+    let mut keyboard = ProductSettingsKeyboard::default();
+
+    let committed = preferences(Locale::JaJp, ThemeMode::Light);
+    assert_eq!(
+        settings.handle_surface_input(&mut keyboard, pointer_press(1)),
+        ProductSettingsAction::Redraw(initial)
+    );
+    assert_eq!(
+        settings.presentation().status,
+        SettingsStatus::ReloadRequired
+    );
+    assert_eq!(store.saved.get(), Some(committed));
+    assert_eq!(mirrored.get(), None);
+    assert_eq!(
+        settings.handle_surface_input(&mut keyboard, pointer_press(1)),
+        ProductSettingsAction::Ignored
+    );
+    assert_eq!(
+        settings.handle_surface_input(&mut keyboard, pointer_press(5)),
+        ProductSettingsAction::Redraw(committed)
+    );
+    assert_eq!(settings.presentation().status, SettingsStatus::Idle);
+    assert_eq!(store.writes.get(), 1);
+    assert_eq!(mirrored.get(), Some(Locale::JaJp));
 }
 
 #[test]
