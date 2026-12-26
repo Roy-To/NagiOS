@@ -1170,6 +1170,8 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
             self.root
                 .rename_without_replacement(&source_path, &trash_path)
                 .map_err(|error| map_destination_error(error).at(source.clone()))?;
+            #[cfg(test)]
+            super::save_crash_tests::interrupt_at("after owner-scoped trash move");
             state.trash = next;
             trashed
         };
@@ -1858,6 +1860,53 @@ mod tests {
                         let provider = OwnerScopedView::new(root, &recovery_reported);
                         assert!(provider.list_trash().unwrap().is_empty());
                         assert_eq!(provider.read_file(&location, 16).unwrap(), b"original");
+                    })
+                    .unwrap();
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_trash_reopens_after_move_with_original_location_and_id() {
+        use super::super::save_crash_tests::INTERRUPT_AT;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        const AFTER_MOVE: &str = "after owner-scoped trash move";
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_directory(Path::new("folder"))?;
+                root.create_file_new(Path::new("folder/item"), b"original")?;
+                Ok(())
+            },
+            |files_root| {
+                let location = Location::parse("folder/item").unwrap();
+                let recovery_reported = Cell::new(false);
+                let original = files_root
+                    .with_active_root(|root| {
+                        let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                        let original = provider.metadata(&location).unwrap();
+                        INTERRUPT_AT.with(|slot| slot.set(Some(AFTER_MOVE)));
+                        let result = catch_unwind(AssertUnwindSafe(|| provider.trash(&location)));
+                        assert!(result.is_err());
+                        assert_eq!(INTERRUPT_AT.with(|slot| slot.replace(None)), None);
+                        original
+                    })
+                    .unwrap();
+
+                let recovery_reported = Cell::new(false);
+                files_root
+                    .with_active_root(|root| {
+                        let mut reopened = OwnerScopedView::new(root, &recovery_reported);
+                        let entries = reopened.list_trash().unwrap();
+                        assert_eq!(entries.len(), 1);
+                        assert_eq!(entries[0].original_location, location);
+                        assert_eq!(entries[0].id, original.id);
+                        assert_eq!(
+                            reopened.restore(original.id).unwrap().child_location(),
+                            location
+                        );
+                        assert_eq!(reopened.read_file(&location, 16).unwrap(), b"original");
                     })
                     .unwrap();
             },
