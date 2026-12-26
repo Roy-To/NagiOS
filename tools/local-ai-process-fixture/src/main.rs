@@ -134,12 +134,18 @@ fn reject_before_start(
     lifecycle: &mut Lifecycle,
     id: u64,
     reason: Failure,
+    now: Instant,
 ) -> Result<(), FrameError> {
-    let now = Instant::now();
-    if !lifecycle.approve(id, Terminal::Failed(reason), now) {
+    if lifecycle.approve(id, Terminal::Failed(reason), now) {
+        return write_reply(stream, lifecycle, id, now);
+    }
+    // This path has no child. Only the matching work deadline can retire
+    // the request before replying and releasing the connection for reuse.
+    if lifecycle.expire(now) != Some(Stop::WorkDeadline(id)) || !lifecycle.confirm_stopped(id, now)
+    {
         return Err(FrameError::Invalid);
     }
-    write_reply(stream, lifecycle, id, now)
+    failure(stream, id, Failure::Deadline)
 }
 
 fn serve<M: MemoryMeasurement>(
@@ -211,7 +217,13 @@ fn serve_requests<M: MemoryMeasurement>(
                             match admission::reserve(&resources, FIXTURE_MODEL_MINIMUM_BYTES) {
                                 Ok(token) => Some(token),
                                 Err(reason) => {
-                                    reject_before_start(stream, &mut lifecycle, id, reason)?;
+                                    reject_before_start(
+                                        stream,
+                                        &mut lifecycle,
+                                        id,
+                                        reason,
+                                        Instant::now(),
+                                    )?;
                                     continue;
                                 }
                             }
@@ -231,6 +243,7 @@ fn serve_requests<M: MemoryMeasurement>(
                                     &mut lifecycle,
                                     id,
                                     Failure::EngineExited,
+                                    Instant::now(),
                                 )?;
                                 continue;
                             }
@@ -381,6 +394,33 @@ mod tests {
         }
         client.shutdown(Shutdown::Both).unwrap();
         worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn expiration_before_spawn_is_a_request_scoped_deadline() {
+        for elapsed in [Duration::ZERO, POLL] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let now = Instant::now();
+            let mut lifecycle = Lifecycle::default();
+            assert_eq!(lifecycle.start(1, now - elapsed), Admission::Accepted);
+            reject_before_start(&server, &mut lifecycle, 1, Failure::EngineExited, now).unwrap();
+            assert_eq!(
+                read_frame(&mut client).unwrap(),
+                Some((1, Message::Terminal(Terminal::Failed(Failure::Deadline))))
+            );
+            assert_eq!(lifecycle.start(2, now + WORK_LIMIT), Admission::Accepted);
+            reject_before_start(&server, &mut lifecycle, 2, Failure::EngineExited, now).unwrap();
+            assert_eq!(
+                read_frame(&mut client).unwrap(),
+                Some((
+                    2,
+                    Message::Terminal(Terminal::Failed(Failure::EngineExited))
+                ))
+            );
+        }
     }
 
     #[test]
