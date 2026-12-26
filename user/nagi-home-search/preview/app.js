@@ -160,19 +160,24 @@
     const hint = element("span", "search-hint", catalog("search.keyboard_help"));
     wrap.append(input, hint);
     const updateSearch = () => {
-      state.query = input.value;
+      const query = input.value;
+      if (query === state.query) return;
+      state.query = query;
       cancelActiveSearch();
       resetSearchResults();
       window.clearTimeout(state.debounce);
       const target = homeField ? document.getElementById("home-search-results") : document.getElementById("results");
-      if (homeField && !input.value.trim()) {
+      if (homeField && !query.trim()) {
         renderResults(target);
         return;
       }
       renderLoading(target);
-      state.debounce = window.setTimeout(() => runSearch(input.value, target), 120);
+      state.debounce = window.setTimeout(() => runSearch(query, target), 120);
     };
-    input.addEventListener("input", updateSearch);
+    input.addEventListener("input", (event) => {
+      if (!event.isComposing) updateSearch();
+    });
+    input.addEventListener("compositionend", updateSearch);
     input.addEventListener("keydown", (event) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Enter") {
