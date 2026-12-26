@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from boot_acceptance import _parse_newc_records
 from build_main_image import newc
-from run_main_image_flow import Flow, FlowError, qemu_argv
+from run_main_image_flow import DESKTOP_READY, Flow, FlowError, qemu_argv
 from run_m28_real_ai import (READY, STOPPED, MeasurementFlow, MeasurementGuest, run,
                             verify_test_bundle)
 
@@ -134,24 +134,53 @@ class MeasurementRunTest(unittest.TestCase):
 
     def test_initial_unlock_waits_for_the_owner_registration_commit(self):
         flow = object.__new__(MeasurementFlow)
+        flow.shot = Mock()
+        flow.password = "fixture text"
         guest = Mock()
         saved_marker = "NAGI_LINUX_OWNER_REGISTRATION_SAVED"
         guest.wait_for.side_effect = FlowError("owner registration did not commit")
-        with patch.object(Flow, "unlock") as unlock:
-            with self.assertRaisesRegex(FlowError, "owner registration did not commit"):
-                flow.unlock(guest, "after registration")
-            unlock.assert_not_called()
-            guest.wait_for.assert_called_once_with(saved_marker, 120)
-
-            guest.wait_for.side_effect = None
-            guest.lines.return_value = ["unrelated: " + saved_marker]
-            with self.assertRaisesRegex(FlowError, "not an exact record"):
-                flow.unlock(guest, "after registration")
-            unlock.assert_not_called()
-
-            guest.lines.return_value = [saved_marker]
+        with self.assertRaisesRegex(FlowError, "owner registration did not commit"):
             flow.unlock(guest, "after registration")
-            unlock.assert_called_once_with(guest, "after registration")
+        flow.shot.assert_not_called()
+        guest.type.assert_not_called()
+        guest.wait_for.assert_called_once_with(saved_marker, 120)
+
+        guest.wait_for.side_effect = None
+        guest.lines.return_value = [saved_marker]
+        flow.unlock(guest, "after registration")
+        guest.type.assert_called_once_with(flow.password)
+        guest.wait_for.assert_called_with(DESKTOP_READY, 120, after=1)
+
+    def test_desktop_wait_requires_an_exact_marker_after_submission(self):
+        guest = object.__new__(MeasurementGuest)
+        guest.process = Mock()
+        guest.process.poll.return_value = None
+        guest.lines = Mock(side_effect=[
+            [DESKTOP_READY],
+            [DESKTOP_READY, "unrelated " + DESKTOP_READY],
+            [DESKTOP_READY, "unrelated " + DESKTOP_READY, DESKTOP_READY],
+        ])
+        with patch("run_m28_real_ai.time.sleep"):
+            guest.wait_for(DESKTOP_READY, 120, after=1)
+        self.assertEqual(guest.lines.call_count, 3)
+
+    def test_post_reap_login_waits_for_a_new_frame_before_opening_notes(self):
+        flow = object.__new__(MeasurementFlow)
+        flow.password = "fixture text"
+        flow.reopened = {"notes": b"persisted note"}
+        flow.shot = Mock(side_effect=[b"desktop", b"persisted note"])
+        guest = Mock()
+        guest.lines.return_value = [DESKTOP_READY, STOPPED]
+
+        def wait(marker, timeout, **options):
+            if marker == DESKTOP_READY:
+                self.assertEqual(options, {"after": 2})
+                guest.keys.assert_called_once_with("ret")
+                flow.shot.assert_not_called()
+
+        guest.wait_for.side_effect = wait
+        self.assertTrue(flow.confirm_after_reap(guest))
+        self.assertEqual(guest.wait_for.call_count, 2)
 
     def test_open_sample_requires_the_settled_app_frame_before_engine_reap(self):
         sample = "nagi-m28-ai: sample mem_available_kib=4000 engine_rss_kib=2000 output_bytes=20"

@@ -18,7 +18,8 @@ from run_main_image_baseline import (
     BUNDLE_FILES, OPEN_SHOTS, TimedGuest, sha256_file, verify_bundle, with_workload,
 )
 from run_main_image_flow import (
-    DESKTOP_READY, REGISTRATION_READY, Flow, FlowError, saved_text, scrub_secret,
+    DESKTOP_READY, FAILURE_MARKERS, REGISTRATION_READY, Flow, FlowError, saved_text,
+    scrub_secret,
 )
 
 
@@ -70,6 +71,20 @@ class MeasurementGuest(TimedGuest):
                 raise FlowError(f"measurement worker failed at {stage} (errno {number})")
         return lines
 
+    def wait_for(self, marker, timeout, *, after=0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise FlowError(f"QEMU exited while waiting for {marker!r}")
+            lines = self.lines()[after:]
+            if marker in lines:
+                return
+            for failure in FAILURE_MARKERS:
+                if any(failure in line for line in lines):
+                    raise FlowError(f"guest reported {failure!r} while waiting for {marker!r}")
+            time.sleep(0.2)
+        raise FlowError(f"timed out after {timeout:.0f} s waiting for {marker!r}")
+
 
     def failure_progress(self):
         lines = self._complete_serial_lines()
@@ -91,9 +106,14 @@ class MeasurementFlow(Flow):
     def unlock(self, guest, when):
         if when == "after registration":
             guest.wait_for(REGISTRATION_SAVED, 120)
-            if REGISTRATION_SAVED not in guest.lines():
-                raise FlowError("owner registration marker was not an exact record")
-        super().unlock(guest, when)
+        self.shot(guest, "unlock", f"Unlock {when}")
+        self._submit_unlock(guest)
+
+    def _submit_unlock(self, guest):
+        after = len(guest.lines())
+        guest.type(self.password)
+        guest.keys("ret")
+        guest.wait_for(DESKTOP_READY, 120, after=after)
 
     def shot(self, guest, name, step):
         if name in OPEN_SHOTS:
@@ -128,18 +148,11 @@ class MeasurementFlow(Flow):
 
     def confirm_after_reap(self, guest):
         guest.wait_for(STOPPED, 400)
-        count = sum(DESKTOP_READY in line for line in guest.lines())
-        guest.type(self.password)
+        self._submit_unlock(guest)
+        desktop = self.shot(guest, "post-stop-desktop", "Desktop after engine reap")
         guest.keys("ret")
-        deadline = time.monotonic() + 120
-        while time.monotonic() < deadline:
-            if sum(DESKTOP_READY in line for line in guest.lines()) > count:
-                desktop = self.shot(guest, "post-stop-desktop", "Desktop after engine reap")
-                guest.keys("ret")
-                notes = self.shot(guest, "post-stop-notes", "Notes after engine reap")
-                return notes != desktop and notes == self.reopened["notes"]
-            time.sleep(0.1)
-        return False
+        notes = self.shot(guest, "post-stop-notes", "Notes after engine reap")
+        return notes != desktop and notes == self.reopened["notes"]
 
 
 BOOT_EXECUTABLES = ("nagi-m28-product-init", "nagi-m28-ai-completion")
