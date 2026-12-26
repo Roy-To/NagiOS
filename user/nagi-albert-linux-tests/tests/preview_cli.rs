@@ -151,3 +151,31 @@ click 24 177\n";
     assert_eq!(&unscrolled[page.clone()], &english_page[page.clone()]);
     assert_eq!(&opened[page.clone()], &japanese_page[page]);
 }
+
+#[test]
+fn pointer_back_retires_the_pending_request_without_blocking_the_next_page() {
+    let visits = "\
+address https://example.test/en\n\
+address https://example.test/ja\n\
+request https://example.test/will-be-abandoned\n";
+    let loading = render_preview(visits);
+    let after_back = format!("{visits}click 12 30\n");
+    let back = render_preview(&after_back);
+    let english = render_preview("address https://example.test/en\n");
+    let japanese = render_preview("address https://example.test/ja\n");
+    let page = 100 * RGB_STRIDE..160 * RGB_STRIDE;
+    let status = 187 * RGB_STRIDE..196 * RGB_STRIDE;
+    assert_eq!(&loading[page.clone()], &japanese[page.clone()]);
+    assert_eq!(&back[page.clone()], &english[page.clone()]);
+    assert_eq!(&back[status.clone()], &english[status]);
+
+    let discarded = run_preview(&format!("{after_back}finish ok\n"));
+    assert!(!discarded.status.success());
+    assert!(discarded.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&discarded.stderr).contains("no pending fixture request"));
+
+    let next = render_preview(&format!(
+        "{after_back}request https://example.test/ja\nfinish ok\n"
+    ));
+    assert_eq!(&next[page.clone()], &japanese[page]);
+}
