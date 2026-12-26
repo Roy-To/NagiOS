@@ -982,6 +982,54 @@ fn a_successful_sibling_exit_does_not_release_a_choice_held_for_home() {
 }
 
 #[test]
+fn a_clean_exit_after_the_first_expired_poll_does_not_release_the_choice() {
+    use super::super::{application_child_state_from_poll, poll_fd_is_quiet};
+    use nagi_init_spawn_contract::test_pidfd_for_existing_process;
+    use std::process::{Command, Stdio};
+
+    let choice = Choice::new();
+    let question = choice.ask("org.nagi.notes".into()).unwrap();
+    let now = Instant::now();
+    let delivered = now - 10 * SECOND;
+    choice.answer(question, Some(Shell::Notes), delivered);
+    assert!(choice.begin_delivery(delivered, ANSWER_LIMIT));
+    choice.answer_written(delivered);
+    assert!(choice.exit_limit().unwrap() < now);
+
+    let mut home = Command::new("/bin/sh")
+        .args(["-c", "read -r line; exit 0"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = home.stdin.take().unwrap();
+    let pidfd = test_pidfd_for_existing_process(home.id()).unwrap();
+    let fd = pidfd.as_raw_fd().unwrap();
+    let first_observation = Cell::new(None);
+    let idle = Cell::new(false);
+    let exited = wait_for_exit(
+        &choice,
+        || true,
+        || {
+            let observed = application_child_state_from_poll(poll_fd_is_quiet(fd));
+            first_observation.set(Some(matches!(observed, ApplicationChildState::Live)));
+            observed
+        },
+        || {
+            idle.set(true);
+            false
+        },
+    );
+    drop(input);
+    let status = home.wait().unwrap();
+
+    assert_eq!(first_observation.get(), Some(true));
+    assert!(!idle.get());
+    assert!(!exited);
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(choice.take(status.code()), None);
+}
+
+#[test]
 fn delivery_that_crosses_the_approval_deadline_keeps_the_choice() {
     let choice = Choice::new();
     let number = choice.ask("org.nagi.notes".into()).unwrap();
