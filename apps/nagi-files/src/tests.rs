@@ -847,6 +847,35 @@ fn sandbox_duplicate_keeps_a_leading_dot_and_does_not_replace_a_folder() {
 }
 
 #[test]
+fn duplicate_uses_the_first_exact_gap_and_keeps_the_final_extension() {
+    let mut service = memory_service();
+    let path = |name| Location::parse(name).unwrap();
+    let original = service
+        .provider_mut()
+        .insert_file(&path("report.final.txt"), b"source")
+        .unwrap();
+    for name in [
+        "report.final copy.txt",
+        "report.final copy 20.txt",
+        "report.final copy 02.txt",
+        "report.final copy 2.txt.backup",
+    ] {
+        service.provider_mut().insert_file(&path(name), b"existing").unwrap();
+    }
+
+    let (copied, _) = service
+        .duplicate(&original, Actor::User, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(copied.name.as_str(), "report.final copy 2.txt");
+    assert_ne!(copied.id, original.id);
+    assert_eq!(
+        service.read_file(&path("report.final copy 02.txt")).unwrap(),
+        b"existing"
+    );
+    assert_eq!(service.read_file(&copied.child_location()).unwrap(), b"source");
+}
+
+#[test]
 fn tags_are_resource_metadata_with_permission_checks_and_copy_identity_rules() {
     let mut service = memory_service();
     let source = service
