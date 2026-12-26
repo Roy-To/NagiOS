@@ -550,6 +550,7 @@ mod tests {
         Capture,
         Read,
         Commit,
+        AfterCommit,
         Reopen,
     }
     struct State {
@@ -713,11 +714,10 @@ mod tests {
             s.writes += 1;
             s.receipt = Some(e.clone());
             s.revision = e.committed_revision;
-            if s.ack_wrong {
-                Ok(s.revision + 1)
-            } else {
-                Ok(s.revision)
-            }
+            let ack = s.revision + u64::from(s.ack_wrong);
+            drop(s);
+            hook(&self.0, At::AfterCommit);
+            Ok(ack)
         }
         fn read(&mut self, _: &ModelId) -> Result<Option<ReceiptEnvelope>, ReceiptError> {
             hook(&self.0, At::Reopen);
@@ -1043,6 +1043,50 @@ mod tests {
             assert_eq!(s.borrow().writes, usize::from(wrong_ack));
         }
     }
+    #[test]
+    fn cancellation_after_durable_commit_requires_a_fresh_authorized_reopen() {
+        let (mut manager, state, manifest, cancel) = setup();
+        let candidate = capture(&mut manager, &manifest, &cancel);
+        state.borrow_mut().at = At::AfterCommit;
+        assert_eq!(
+            manager.commit_verified_install(&5, &manifest, candidate, &cancel),
+            Err(ReceiptError::RecoveryRequired)
+        );
+        {
+            let mut state = state.borrow_mut();
+            assert_eq!(state.writes, 1);
+            assert_eq!(state.revision, 11);
+            assert!(state.cancel);
+            state.at = At::None;
+            state.cancel = false;
+        }
+        assert_eq!(
+            manager.reopen_receipts(&5, &manifest, 11, &cancel),
+            Err(ReceiptError::RecoveryRequired)
+        );
+        drop(manager);
+
+        state.borrow_mut().current = 6;
+        let mut restarted = Manager::new(
+            Authority(state.clone()),
+            Artifacts(state.clone()),
+            Store(state.clone()),
+        );
+        let captures = state.borrow().captures;
+        let reads = state.borrow().reads;
+        assert_eq!(
+            restarted.reopen_receipts(&5, &manifest, 11, &cancel),
+            Err(ReceiptError::Denied)
+        );
+        assert_eq!(state.borrow().captures, captures);
+        assert_eq!(state.borrow().reads, reads);
+        let restored = restarted.reopen_receipts(&6, &manifest, 11, &cancel).unwrap();
+        assert_eq!(restored.committed_revision(), 11);
+        assert_eq!(restored.manifest(), &manifest);
+        assert!(state.borrow().reads > reads);
+        assert_eq!(state.borrow().writes, 1);
+    }
+
     #[test]
     fn final_store_revision_remains_readable_after_next_capture_overflows() {
         let (mut manager, state, manifest, cancel) = setup();
