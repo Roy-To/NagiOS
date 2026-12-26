@@ -1061,7 +1061,7 @@ impl FilesystemProvider for SandboxProvider {
         rename_without_replace(&source_parent, &source_name, &target_parent, name.as_str())
             .map_err(|error| map_destination_error(error).at(target_location.clone()))?;
         sync_directory_change(&target_parent, &target_location)?;
-        self.entry_from_directory(&parent, &target_parent, name)
+        self.entry_after_change(&parent, &target_parent, name)
     }
 
     fn copy(
@@ -1114,7 +1114,7 @@ impl FilesystemProvider for SandboxProvider {
             Ok(()) => {
                 sync_directory_change(&target_parent, &target_location)?;
                 sync_directory_change(&source_parent, source)?;
-                self.entry_from_directory(destination, &target_parent, name)
+                self.entry_after_change(destination, &target_parent, name)
             }
             #[cfg(not(target_os = "linux"))]
             Err(error) if is_cross_device(&error) => {
@@ -1140,7 +1140,7 @@ impl FilesystemProvider for SandboxProvider {
                                 FilesError::new(FilesErrorKind::PartialFailure).at(source.clone())
                             );
                         }
-                        self.entry_from_directory(destination, &target_parent, name)
+                        self.entry_after_change(destination, &target_parent, name)
                     }
                     Err(copy_error) => {
                         if self.remove_tree(&target_parent, name.as_str()).is_err() {
@@ -1280,6 +1280,7 @@ impl FilesystemProvider for SandboxProvider {
         self.persist_index(&self.trash)
             .map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(destination.clone()))?;
         self.metadata(destination)
+            .map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(destination.clone()))
     }
 
     fn permanently_delete(&mut self, id: ResourceId) -> Result<(), FilesError> {
@@ -1439,6 +1440,72 @@ mod save_crash_tests {
                 panic!("simulated interruption at {step}");
             }
         });
+    }
+
+    #[test]
+    fn rename_with_missing_readback_reports_partial_failure_and_retains_identity() {
+        let temp = TempSandbox::new();
+        let source = Location::parse("before.txt").unwrap();
+        let new_name = FileName::parse("after.txt").unwrap();
+        let target = Location::root().join(&new_name);
+        fs::write(temp.path().join(source.as_str()), b"original bytes").unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let original = provider.metadata(&source).unwrap().id;
+        FAIL_ENTRY_READBACK.set(true);
+        let failure = provider.rename(&source, &new_name).unwrap_err();
+        assert_eq!(failure.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(failure.location, Some(target.clone()));
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(
+            reopened.metadata(&source).unwrap_err().kind,
+            FilesErrorKind::NotFound
+        );
+        assert_eq!(reopened.metadata(&target).unwrap().id, original);
+        assert_eq!(reopened.read_file(&target, 32).unwrap(), b"original bytes");
+    }
+
+    #[test]
+    fn move_with_missing_readback_reports_partial_failure_at_the_new_parent() {
+        let temp = TempSandbox::new();
+        let source = Location::parse("source.txt").unwrap();
+        let parent = Location::parse("archive").unwrap();
+        let name = FileName::parse("moved.txt").unwrap();
+        let target = parent.join(&name);
+        fs::write(temp.path().join(source.as_str()), b"move fixture").unwrap();
+        fs::create_dir(temp.path().join(parent.as_str())).unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let original = provider.metadata(&source).unwrap().id;
+        FAIL_ENTRY_READBACK.set(true);
+        let failure = provider.move_item(&source, &parent, &name).unwrap_err();
+        assert_eq!(failure.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(failure.location, Some(target.clone()));
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert!(reopened
+            .list(&Location::root())
+            .unwrap()
+            .iter()
+            .all(|entry| entry.id != original));
+        assert_eq!(reopened.metadata(&target).unwrap().id, original);
+        assert_eq!(reopened.read_file(&target, 32).unwrap(), b"move fixture");
+    }
+
+    #[test]
+    fn restore_as_with_missing_readback_leaves_the_restored_bytes_and_same_id() {
+        let temp = TempSandbox::new();
+        let source = Location::parse("before.txt").unwrap();
+        let target = Location::parse("archive/restored.txt").unwrap();
+        fs::write(temp.path().join(source.as_str()), b"restore fixture").unwrap();
+        fs::create_dir(temp.path().join("archive")).unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let trashed = provider.trash(&source).unwrap();
+        FAIL_ENTRY_READBACK.set(true);
+        let failure = provider.restore_to(trashed.id, &target).unwrap_err();
+        assert_eq!(failure.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(failure.location, Some(target.clone()));
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert!(reopened.list_trash().unwrap().is_empty());
+        assert_eq!(reopened.metadata(&target).unwrap().id, trashed.id);
+        assert_eq!(reopened.read_file(&target, 32).unwrap(), b"restore fixture");
     }
 
     #[test]
