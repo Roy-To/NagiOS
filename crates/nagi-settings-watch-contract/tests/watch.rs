@@ -193,3 +193,41 @@ fn active_independent_scopes_with_matching_revisions_do_not_share_replay() {
     assert_eq!(current_second.settings.language, Language::EnUs);
     assert!(!current_second.settings.notifications);
 }
+
+#[test]
+fn restart_resnapshots_committed_values_before_replaying_new_changes() {
+    let mut previous = watch(1, 2);
+    previous.apply(Update::Notifications(false)).unwrap();
+    let saved = previous.snapshot();
+    let mut restarted = SettingsWatch::new(
+        NonZeroU64::new(2).unwrap(),
+        NonZeroUsize::new(2).unwrap(),
+        saved.settings,
+    );
+    let first_after_restart = restarted
+        .apply(Update::Model(ModelPreference::Standard))
+        .unwrap()
+        .unwrap();
+
+    let Changes::Resnapshot(recovered) = restarted.changes_since(saved.cursor) else {
+        panic!("a cursor from the former service must get a fresh snapshot");
+    };
+    assert_eq!(recovered.cursor, first_after_restart.cursor);
+    assert_eq!(
+        recovered.settings,
+        Settings {
+            notifications: false,
+            model: ModelPreference::Standard,
+            ..saved.settings
+        }
+    );
+
+    let next = restarted
+        .apply(Update::Language(Language::JaJp))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        restarted.changes_since(recovered.cursor),
+        Changes::Events(vec![next])
+    );
+}
