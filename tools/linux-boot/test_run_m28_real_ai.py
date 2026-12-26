@@ -343,6 +343,25 @@ class MeasurementRunTest(unittest.TestCase):
         self.assertEqual(flow.samples, {})
         self.assertEqual(flow.steps, [])
 
+    def test_stable_app_records_the_first_fresh_sample_and_final_frame(self):
+        sample = "nagi-m28-ai: sample mem_available_kib=4000 engine_rss_kib=2000 output_bytes=20"
+        flow = MeasurementFlow(Path("bundle"), Path("evidence"), "en")
+        guest = object.__new__(MeasurementGuest)
+        guest.last = b"desktop"
+        guest.run = Path("run")
+        guest.input_started = 0
+        guest.lines = Mock(side_effect=[[READY], [READY, sample], [READY, sample]])
+        guest.screen = Mock(side_effect=[b"first change", b"settings", b"settings", b"settings"])
+
+        with patch("run_m28_real_ai.time.monotonic", side_effect=count()), patch(
+            "run_main_image_flow.time.sleep"
+        ):
+            self.assertEqual(flow.shot(guest, "settings", "Settings open"), b"settings")
+        self.assertEqual(flow.samples, {"settings": (1, 1)})
+        self.assertEqual(len(flow.steps), 1)
+        self.assertEqual(flow.steps[0]["sha256"], hashlib.sha256(b"settings").hexdigest())
+        self.assertEqual(guest.screen.call_count, 4)
+
     def test_preflight_rejects_a_substituted_product_init_or_engine(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
