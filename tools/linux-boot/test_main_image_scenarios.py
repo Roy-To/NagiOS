@@ -133,3 +133,13 @@ class ScenarioEvidenceTests(unittest.TestCase):
             self.assertIs(result["passed"], False)
             self.assertIn("Data copy", result["error"])
             self.assertEqual(result["artifacts"], IDENTITY["artifacts"])
+
+    def test_pass_flag_does_not_override_failed_or_missing_observations(self):
+        for observations in ({}, {"stored": False}, {"stored": "unobserved"}, ["stored"]):
+            with self.subTest(observations=observations):
+                self.assertEqual(scenarios.exit_code("edits", {
+                    "passed": True, "locale": "en", "checks": observations,
+                }), 1)
+        self.assertEqual(scenarios.exit_code("edits", {
+            "passed": True, "locale": "en", "checks": {"stored": True},
+        }), 0)

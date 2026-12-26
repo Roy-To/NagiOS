@@ -1078,7 +1078,13 @@ def exit_code(name: str, result: dict) -> int:
     Prints a GitHub Actions warning for a known failure, and a notice when a
     known failure no longer fails.
     """
+    checks = result.get("checks")
+    if (not isinstance(checks, dict) or not checks
+            or any(type(observed) is not bool for observed in checks.values())):
+        return 1
     if result["passed"] is True:
+        if not all(checks.values()):
+            return 1
         if name in INTERMITTENT:
             issue = KNOWN_FAILURES[name][0]
             print(f"::notice::{name} ({result['locale']}) kept every key this run; "
@@ -1088,9 +1094,6 @@ def exit_code(name: str, result: dict) -> int:
             print(f"::notice::{name} passed; the failure from {issue} no longer shows")
         return 0
     issue, known = KNOWN_FAILURES.get(name, ("", set()))
-    checks = result.get("checks") or {}
-    if any(type(observed) is not bool for observed in checks.values()):
-        return 1
     failed = {check for check, ok in checks.items() if not ok}
     if failed and failed <= known and not result.get("error"):
         print(f"::warning::{name} ({result['locale']}) fails as known in {issue}: "
