@@ -323,3 +323,27 @@ fn pointer_ignores_the_tab_strip_gap_and_selects_an_inactive_tab_at_its_trailing
         "selecting the inactive tab changed the two-tab strip"
     );
 }
+
+#[test]
+fn pointer_page_link_does_not_replace_an_address_request_in_progress() {
+    let link_y = nagi_albert::chrome_surface::PAGE_TOP + 16;
+    let loading = "address https://example.test/en\nrequest https://example.test/pending\n";
+    let clicked = format!("{loading}click 20 {link_y}\n");
+    let pending = render_preview(loading);
+    assert!(
+        render_preview(&clicked) == pending,
+        "the content link changed the page while the address request owned navigation"
+    );
+
+    let completed = format!("{clicked}finish ok\n");
+    let expected = render_preview("address https://example.test/pending\n");
+    let page = 100 * RGB_STRIDE..160 * RGB_STRIDE;
+    let status = 187 * RGB_STRIDE..196 * RGB_STRIDE;
+    let loaded = render_preview(&completed);
+    assert!(loaded[page.clone()] == expected[page.clone()]);
+    assert!(loaded[status.clone()] == expected[status]);
+
+    let next = render_preview(&format!("{completed}click 20 {link_y}\n"));
+    let english = render_preview("address https://example.test/en\n");
+    assert!(next[page.clone()] == english[page]);
+}
