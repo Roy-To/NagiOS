@@ -50,9 +50,10 @@ workflows are unchanged, and the current image still supplies no descriptor 4.
 
 Status: **PARTIAL for 0.2-M26; Home's product client uses the crate, but PID 1 does not connect to it yet.**
 `crates/nagi-home-owner-channel` holds the frames, types, limits and message
-order for listing apps and opening one, between Home and PID 1. Search is not
-in it. It checks form only: PID 1 still has to decide whether an app is
-installed, startable and permitted.
+order for listing apps, opening one and searching files and notes, between Home
+and PID 1. It also keeps the order of the answers when a request overtakes a
+search. It checks form only: PID 1 still has to decide whether an app is
+installed, startable and permitted, and no search runs behind it yet.
 
 The contract is not final until its boundary review. The Home product feature
 depends on the crate and sends these frames when PID 1 supplies descriptor 4.
