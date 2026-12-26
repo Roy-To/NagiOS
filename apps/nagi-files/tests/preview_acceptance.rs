@@ -119,29 +119,16 @@ fn host_preview_requires_reopening_the_same_file_after_an_uncertain_save() {
     fs::write(sandbox.path().join("draft.txt"), b"original").unwrap();
     fs::write(sandbox.path().join("other.txt"), b"unrelated").unwrap();
 
-    // Restrict the preview child only. Ignore the size-limit signal so its
-    // normal I/O error path can report the result of a short write.
-    let mut preview = Command::new("sh")
-        .args([
-            "-c",
-            r#"trap '' XFSZ && ulimit -f 1 && exec "$@""#,
-            "files-preview-size-limit",
-            env!("CARGO_BIN_EXE_nagi-files-preview"),
-        ])
-        .arg(sandbox.path())
-        .args(["--allow", "enumerate,read,write"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    writeln!(
-        preview.stdin.take().unwrap(),
-        "select 1\nsave {}\nsave premature\nopen 2\nsave still premature\nopen 1\nsave recovered\nquit",
-        "x".repeat(8192)
-    )
-    .unwrap();
-    let output = preview.wait_with_output().unwrap();
+    let output = run_size_limited_preview(
+        sandbox.path(),
+        "enumerate,read,write",
+        "en-US",
+        format!(
+            "select 1\nsave {}\nsave premature\nopen 2\nsave still premature\nopen 1\nsave recovered\nquit\n",
+            "x".repeat(8192)
+        )
+        .as_bytes(),
+    );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{:?}", output.stderr);
     assert_eq!(stdout.matches("files.write applied").count(), 1, "{stdout}");
@@ -154,6 +141,61 @@ fn host_preview_requires_reopening_the_same_file_after_an_uncertain_save() {
     );
     assert_file_bytes(sandbox.path().join("draft.txt"), b"recovered");
     assert_file_bytes(sandbox.path().join("other.txt"), b"unrelated");
+}
+
+#[cfg(unix)]
+#[test]
+fn host_preview_failed_reopen_cannot_clear_an_uncertain_save() {
+    let sandbox = PreviewSandbox::new();
+    fs::write(sandbox.path().join("draft.txt"), b"original").unwrap();
+    let commands = format!(
+        "select 1\nsave {}\nrefresh\nopen 1\nsave premature\nquit\n",
+        "x".repeat(8192)
+    );
+    let output = run_size_limited_preview(
+        sandbox.path(),
+        "enumerate,write",
+        "ja-JP",
+        commands.as_bytes(),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(!stdout.contains("files.open applied"), "{stdout}");
+    assert!(!stdout.contains("files.write applied"), "{stdout}");
+    assert_eq!(
+        stdout
+            .matches("ファイルが変更された可能性があります。保存の前に開き直してください。")
+            .count(),
+        2,
+        "{stdout}"
+    );
+}
+
+#[cfg(unix)]
+fn run_size_limited_preview(
+    root: &Path,
+    permissions: &str,
+    locale: &str,
+    commands: &[u8],
+) -> std::process::Output {
+    // Restrict the preview child only. Ignore the size-limit signal so its
+    // normal I/O error path can report the result of a short write.
+    let mut preview = Command::new("sh")
+        .args([
+            "-c",
+            r#"trap '' XFSZ && ulimit -f 1 && exec "$@""#,
+            "files-preview-size-limit",
+            env!("CARGO_BIN_EXE_nagi-files-preview"),
+        ])
+        .arg(root)
+        .args(["--allow", permissions, "--locale", locale])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    preview.stdin.take().unwrap().write_all(commands).unwrap();
+    preview.wait_with_output().unwrap()
 }
 
 #[test]
