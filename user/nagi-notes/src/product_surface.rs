@@ -1187,6 +1187,7 @@ impl NotesProductView {
             Ok(()) => {
                 self.autosave = Autosave::default();
                 self.refusal = None;
+                self.discard_asked = false;
             }
             Err(refusal) => {
                 let retryable = self.retryable_write_failure && !self.outdated;
