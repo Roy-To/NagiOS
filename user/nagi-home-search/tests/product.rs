@@ -1342,6 +1342,30 @@ fn search_primary_press_opens_the_drawn_result() {
 }
 
 #[test]
+fn a_click_from_the_previous_search_draw_cannot_open_an_app_after_the_query_is_cleared() {
+    let mut desktop = Desktop::start((320, 200), Locale::EnUs, apps());
+    desktop.frame();
+    desktop.press(TAB);
+    desktop.press(FILES_INITIAL);
+    desktop.send(FILES_INITIAL, false);
+    let selected = desktop.press(DOWN);
+    let former_row = search_focus_row_bottom(&selected, 320);
+
+    desktop.send(BACKSPACE, true);
+    desktop.pointer_button(1, true, 12, former_row - 2);
+    desktop.send(BACKSPACE, false);
+    let cleared = desktop.frame();
+    assert_ne!(cleared, selected);
+
+    desktop.press(NOTES[0]);
+    desktop.send(NOTES[0], false);
+    let selected = desktop.press(DOWN);
+    let notes = search_focus_row_bottom(&selected, 320);
+    desktop.pointer_button(1, true, 12, notes - 2);
+    assert_eq!(desktop.end(), launch("org.nagi.notes"));
+}
+
+#[test]
 fn search_pointer_refusal_returns_to_home_and_opens_only_the_next_clicked_app() {
     let expected_refusal = refused_picture();
     let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
