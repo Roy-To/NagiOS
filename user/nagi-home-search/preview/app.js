@@ -220,17 +220,7 @@
       if (send.getAttribute("aria-disabled") === "true") return;
       if (!fake.ask(field.value, scenarios.value)) status.textContent = catalog("ask.invalid");
     });
-    form.addEventListener("keydown", (event) => {
-      // The key that ends IME composition can already have isComposing=false.
-      if (event.isComposing || event.keyCode === 229) return;
-      if (event.key === "Escape" && fake.cancel()) event.preventDefault();
-      if (event.key !== "Enter") return;
-      if (event.target === send && event.repeat) event.preventDefault();
-      if (event.target === field && !event.shiftKey) {
-        event.preventDefault();
-        if (!event.repeat) form.requestSubmit();
-      }
-    });
+    bindQuestionKeys(form, field, send, cancelQuestion);
     controls.append(send, stop, example);
     form.append(fieldLabel, field, resultLabel, scenarios, controls, status);
     panel.append(title, form);

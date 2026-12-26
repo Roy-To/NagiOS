@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { createFakeQuestion } = require("../ask.js");
+const { bindQuestionKeys, createFakeQuestion } = require("../ask.js");
 
 function fixture() {
   const pending = [];
@@ -65,4 +65,43 @@ test("leaving during loading stops the request before any generation", () => {
     { id: 2, phase: "generating" },
     { id: 2, phase: "answer" },
   ]);
+});
+
+
+test("question keyboard input keeps IME, multiline, and repeat from submitting", () => {
+  const field = {};
+  const send = {};
+  let keydown;
+  let submissions = 0;
+  let cancelled = 0;
+  const form = {
+    addEventListener(type, handler) {
+      assert.equal(type, "keydown");
+      keydown = handler;
+    },
+    requestSubmit() { submissions += 1; },
+  };
+  bindQuestionKeys(form, field, send, () => ++cancelled === 1);
+
+  function press(target, key, options = {}) {
+    let prevented = false;
+    keydown({ target, key, ...options, preventDefault() { prevented = true; } });
+    return prevented;
+  }
+
+  assert.equal(press(field, "Enter", { isComposing: true }), false);
+  assert.equal(press(field, "Enter", { keyCode: 229 }), false);
+  assert.equal(press(field, "Enter", { shiftKey: true }), false);
+  assert.equal(press(field, "Enter", { repeat: true }), true);
+  assert.equal(press(send, "Enter", { repeat: true }), true);
+  assert.equal(press(send, "Enter"), false);
+  assert.equal(submissions, 0);
+  assert.equal(press(field, "Enter"), true);
+  assert.equal(submissions, 1);
+
+  assert.equal(press(field, "Escape", { isComposing: true }), false);
+  assert.equal(cancelled, 0);
+  assert.equal(press(field, "Escape"), true);
+  assert.equal(press(field, "Escape"), false);
+  assert.equal(cancelled, 2);
 });
