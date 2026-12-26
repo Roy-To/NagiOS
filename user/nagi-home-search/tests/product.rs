@@ -1571,3 +1571,37 @@ fn late_home_owner_listing_populates_only_the_current_search_query() {
     end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
     assert_eq!(desktop.end(), SessionEnd::Opened);
 }
+
+#[test]
+fn search_pointer_opens_the_clicked_match_instead_of_the_keyboard_selection() {
+    let matching_apps = || {
+        RegistrySnapshot::new(vec![
+            app("org.nagi.first", "Finder", 1, AppAvailability::NagiRuntime),
+            app("org.nagi.second", "Folder", 2, AppAvailability::NagiRuntime),
+        ])
+        .unwrap()
+    };
+    let open_search = |desktop: &mut Desktop| {
+        desktop.frame();
+        desktop.press(TAB);
+        desktop.press(FILES_INITIAL);
+        desktop.send(FILES_INITIAL, false);
+        desktop.press(DOWN)
+    };
+    let mut keyboard = Desktop::start((320, 200), Locale::EnUs, matching_apps());
+    let mut pointer = Desktop::start((320, 200), Locale::EnUs, matching_apps());
+    let first = open_search(&mut pointer);
+    assert_eq!(first, open_search(&mut keyboard));
+    keyboard.send(ENTER, true);
+    let expected = keyboard.end();
+    assert!(
+        expected == launch("org.nagi.first") || expected == launch("org.nagi.second"),
+        "the keyboard did not open one of the two matching apps"
+    );
+
+    let second = pointer.press(DOWN);
+    let clicked = search_focus_row_bottom(&first, 320);
+    assert_ne!(clicked, search_focus_row_bottom(&second, 320));
+    pointer.pointer_button(1, true, 12, clicked - 2);
+    assert_eq!(pointer.end(), expected);
+}
