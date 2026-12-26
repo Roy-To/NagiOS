@@ -489,25 +489,37 @@ impl Session {
             }
     }
 
+    fn pointer_over_rows(&self, x: u16, y: u16) -> bool {
+        if self.search.is_some() {
+            self.search_targets.iter().any(|row| row.contains(x, y))
+        } else {
+            self.home_targets.iter().any(|row| row.contains(x, y))
+        }
+    }
+
     fn apply(&mut self, event: SurfaceInputEvent) -> Option<SessionEnd> {
+        if let SurfaceInputKind::PointerMotion { x, y } = event.kind {
+            if !self.pointer_over_rows(x, y) {
+                self.wheel = VerticalWheel::default();
+            }
+            return None;
+        }
         if let SurfaceInputKind::PointerWheel { x, y, vertical, .. } = event.kind {
-            if let Some(search) = self.search.as_mut() {
-                if self.search_targets.iter().any(|row| row.contains(x, y)) {
-                    self.draw_due |=
-                        search.scroll_wheel(&mut self.wheel, event.focus_generation, vertical);
-                } else {
-                    self.wheel = VerticalWheel::default();
-                }
-            } else if self.home_targets.iter().any(|row| row.contains(x, y)) {
-                self.draw_due |=
-                    self.home
-                        .scroll_wheel(&mut self.wheel, event.focus_generation, vertical);
+            if self.pointer_over_rows(x, y) {
+                self.draw_due |= match self.search.as_mut() {
+                    Some(search) => {
+                        search.scroll_wheel(&mut self.wheel, event.focus_generation, vertical)
+                    }
+                    None => {
+                        self.home
+                            .scroll_wheel(&mut self.wheel, event.focus_generation, vertical)
+                    }
+                };
             } else {
                 self.wheel = VerticalWheel::default();
             }
             return None;
         }
-
         if let SurfaceInputKind::PointerButton {
             button: 1,
             pressed: true,
@@ -645,7 +657,7 @@ mod tests {
         let y = (0..120)
             .find(|&y| session.home_targets[0].contains(x, y))
             .expect("drawn Home row");
-        let input = |x, sequence| SurfaceInputEvent {
+        let input = |x, sequence, vertical| SurfaceInputEvent {
             surface_id: 1,
             surface_generation: 1,
             focus_generation: 1,
@@ -654,13 +666,28 @@ mod tests {
                 x,
                 y,
                 horizontal: 0,
-                vertical: -360,
+                vertical,
             },
         };
 
-        assert_eq!(session.apply(input(0, 1)), None);
+        assert_eq!(session.apply(input(0, 1, -360)), None);
         assert!(session.settle().is_none());
-        assert_eq!(session.apply(input(x, 2)), None);
+        assert_eq!(session.apply(input(x, 2, -60)), None);
+        assert!(session.settle().is_none());
+
+        // Moving out of the list and back must leave no fractional scroll.
+        for (sequence, x) in [(3, 0), (4, x)] {
+            assert_eq!(
+                session.apply(SurfaceInputEvent {
+                    kind: SurfaceInputKind::PointerMotion { x, y },
+                    ..input(x, sequence, 0)
+                }),
+                None
+            );
+        }
+        assert_eq!(session.apply(input(x, 5, -60)), None);
+        assert!(session.settle().is_none());
+        assert_eq!(session.apply(input(x, 6, -360)), None);
         assert!(session.settle().is_some());
         let row = session
             .home_targets
