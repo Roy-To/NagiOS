@@ -55,13 +55,13 @@ Windows PowerShell:
 
 `doctor` は開発ホストのツールを調べます。`doctor --allow-missing` は
 不足依存の診断用で、通常の `doctor` やビルド／受け入れ確認の成功を
-代替しません。`fetch` はロックされた外部ソースを取得・検証するため、
-ネットワーク接続と大きな空き容量が必要になる場合があります。
+代替しません。`fetch` は `third_party/sources.lock` の smoltcp 固定情報を
+確認し、フォントキャッシュを準備します。キャッシュの準備にはネットワーク接続が
+必要になる場合があります。
 
-`build`、`test`、`lint` はホスト互換 Cargo package を対象にします。
-x86-64 ホストでは `nagi-kernel` を除く workspace を確認し、ARM64 など
-非 x86-64 ホストでは x86-64 syscall stub に依存しない明示的な package
-集合を確認します。
+`build`、`test`、`lint` は x86-64 ホストで Cargo workspace 全体を
+対象にします。ARM64 など非 x86-64 ホストでは、x86-64 syscall stub に
+依存しない明示的な package 集合を対象にします。
 
 Linux 開発イメージの起動には、署名済み initramfs、カーネル、System、
 実行用 Data コピーを記録した準備済み Task24 の `preflight.json` が必要です。
@@ -81,22 +81,20 @@ Data はバンドル内の書き込み可能なコピーを次回も使います
 開発イメージの起動構成は QEMU x86-64、q35、TCG、4 vCPU、8 GiB RAM
 です。旧独自カーネルの UEFI/OVMF 構成は当時の受け入れ記録に対応します。
 
-## 対象を絞ったゲスト受け入れ
+## 受け入れ試験の確認
 
-`./nagi --help` が現在の CLI コマンド一覧です。特に以下は QEMU ゲストを
-起動し、リポジトリ内の `out/logs/` にシリアルログを残します。
+`./nagi --help` で現在のコマンド一覧、`./nagi test --acceptance --list` で
+この checkout に登録された試験を確認できます。
 
-| コマンド | 確認対象 | 判定上の注意 |
-| --- | --- | --- |
-| `./nagi m17` | Servo が生成した最初の実フレームを Nagi Surface へ提示 | M17 の表示受け入れであり、Albert 全機能の完成を意味しません。 |
-| `./nagi m18` | Albert の QEMU 経由 HTTPS ページ描画 | クリップボード、ダウンロード／アップロード、IME テキスト合成、信頼済みサイト権限 UI などの未接続プロバイダーは別の不足として記録されています。 |
-| `./nagi m19` | Search スナップショットの VFS 再マウント／QEMU 再起動後の保持 | 現状のゲスト確認は固定 fixture です。認証済み検索サービスや実 Files/page producer の受け入れではありません。 |
-| `./nagi m22` | NH16 History archive、VFS のグループ移動と undo の再起動復旧 fixture | M21 の本番認可済み AI 操作や本番 Activity Ledger との統合を証明しません。 |
+```sh
+./nagi test --acceptance --list
+./nagi test --acceptance --host-only --ci
+```
 
-現在の実装状態と blocker は上の表だけから判断せず、必ず
-[`implementation_status.md`](../implementation_status.md) と対応する
-workstream を確認してください。QEMU の受け入れコマンドはビルドを含み、
-Servo/Mesa の取得・生成時には時間とディスク容量が必要です。
+現在登録されているのは M0 のホスト依存関係と launcher の試験です。
+`--ci` は対象リビジョンの結果を `out/test-results/` に JSON で記録します。
+旧ゲスト受け入れの記録と現在の未確認事項は
+[`implementation_status.md`](../implementation_status.md) と各 workstream を参照してください。
 
 ## SDK サンプル
 
@@ -147,7 +145,6 @@ cargo run --manifest-path tools/nagi-pkg/Cargo.toml --offline --locked -- \
 - Model Manager はモデル manifest、取得元 pin、成果物ハッシュ検証、
   provider-neutral runtime 契約を持ちます。現在の実装状態では Nagi 内の
   llama.cpp backend、モデル保管／ロードサービス、Granite 推論は未接続です。
-  `fetch` による llama.cpp ソース取得は、ゲスト推論の実装やモデル配布ではありません。
 - M21 の AI サービスは検証・実行境界と `file.search` adapter を持ちますが、
   production guest service と認証済み caller policy は未接続です。
   `app.launch`、`file.copy`、`file.move`、`system.volume.set` の本番 handler が
@@ -171,27 +168,26 @@ cargo run --manifest-path tools/nagi-pkg/Cargo.toml --offline --locked -- \
 
 1. コマンド全体、終了コード、ホスト OS/CPU、`rustc --version`、
    `./nagi doctor` の結果を保存します。
-2. CLI が表示した `out/logs/...` のパスを開き、最初の `FAIL` または
-   compiler error とその前後のトレースを確認します。
-3. 受け入れコマンドで確認する場合は、同じ QEMU 実行のシリアルログと
-   `Nagi ... PASS` marker の有無を記録します。PASS marker がない場合は、
-   コマンドが終了しただけで受け入れ成功としません。
+2. 端末出力と、CLI が出力先を表示した場合はそのファイルを確認します。
+   最初の `FAIL` またはコンパイルエラーの前後を保存します。
+3. ホスト試験は試験名と結果を記録します。開発イメージを QEMU で
+   起動した場合は、同じ実行のシリアルログと対象の `Nagi ... PASS`
+   マーカーの有無を記録します。
 4. CI で再現した場合は workflow run URL と commit SHA を添えます。
    ローカルの `out/logs/` は CI に自動添付されるとは限りません。
 
-主なログ名は次のとおりです（コマンドやソースにより追加ログもあります）。
+ログは実行時に CLI が表示した出力先を使います。登録済みの受け入れ試験では
+`--verbose` で採取した出力全体を確認できます。
 
-- M17: `out/logs/m17-first-boot.log`、`out/logs/m17-servo.log`
-- M18: `out/logs/m18-first-boot.log`、`out/logs/m18-albert.log`
-- M19: `out/logs/m19-vfs-objectid-bootstrap.log`、
-  `m19-vfs-objectid-initial.log`、`m19-vfs-objectid-restart.log`
-  （いずれも `out/logs/` 内）
-- M22: `out/logs/m22-history-bootstrap.log` と
-  `out/logs/m22-history-boot-*.log`
-
-現在の CLI には仕様書で定義された `nagi diagnose bundle` コマンドは
-ありません。利用可能なホスト診断は `./nagi doctor`、ゲスト診断は各受け入れ
-コマンドのシリアルログです。診断束が実装済みであるかのように案内しないでください。
+ホスト依存関係は `./nagi doctor`、ローカルの診断結果は
+`./nagi diagnostics`、検証結果は `./nagi verify` で確認できます。
+JSON を保全する場合は `./nagi diagnostics --json --output diagnostics.json`
+のように保存先を指定します。報告書を保存できた場合も、検証の判定は
+報告書の結果とコマンドの終了コードで確認します。
+ホストだけを確認する場合は `./nagi smoke --host-only` を使います。
+開発イメージの実行記録は `./nagi dev status`、検証と診断は
+`./nagi dev verify` と `./nagi dev diagnose` で確認できます。
+ゲストの挙動は、対象の実行で取得したシリアルログと照合してください。
 
 `./nagi clean` はリポジトリ内の生成物 `target/` と `out/` を削除します。
 ログ、QEMU の永続ディスク、生成した package/image が必要な場合は、
