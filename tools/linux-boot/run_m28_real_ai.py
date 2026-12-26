@@ -20,9 +20,20 @@ from run_main_image_baseline import (
 from run_main_image_flow import DESKTOP_READY, Flow, FlowError, saved_text, scrub_secret
 
 
+MEASUREMENT_VCPUS = 4
+
+
 class MeasurementGuest(TimedGuest):
     def launch_argv(self, bundle):
-        return super().launch_argv(bundle) + [
+        argv = super().launch_argv(bundle)
+        expected = {"-smp": str(MEASUREMENT_VCPUS), "-m": str(GUEST_MEMORY_MIB)}
+        for option, value in expected.items():
+            if argv.count(option) != 1:
+                raise ValueError("missing or repeated measurement machine parameter")
+            index = argv.index(option)
+            if argv[index + 1:index + 2] != [value]:
+                raise ValueError("QEMU arguments differ from the reported measurement machine")
+        return argv + [
             "-drive", "if=none,file=model.raw,format=raw,readonly=on,id=modeldisk",
             "-device", "virtio-blk-pci,drive=modeldisk",
         ]
@@ -140,7 +151,7 @@ def prepare(bundle, wrapper, completion, model, output, expected_source):
 def run(bundle, wrapper, completion, model, output, expected_source, prepare_only):
     output.mkdir(mode=0o700)
     result = {"scope": "test_only_guest", "source": expected_source, "passed": False,
-              "machine": {"vcpus": 4, "memory_mib": GUEST_MEMORY_MIB},
+              "machine": {"vcpus": MEASUREMENT_VCPUS, "memory_mib": GUEST_MEMORY_MIB},
               "engine": {"threads": 2, "context_tokens": 1024, "weight_repack": False},
               "guest_started": False, "prepared": False}
     evidence_dir = output / "evidence"

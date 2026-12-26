@@ -25,6 +25,17 @@ class MeasurementRunTest(unittest.TestCase):
             "-device", "virtio-blk-pci,drive=modeldisk",
         ])
 
+    def test_boot_arguments_must_match_the_reported_machine(self):
+        guest = object.__new__(MeasurementGuest)
+        bundle = Path("/tmp/bundle")
+        for flag, wrong in (("-m", "4096"), ("-smp", "2")):
+            args = qemu_argv(bundle)
+            args[args.index(flag) + 1] = wrong
+            with self.subTest(flag=flag), patch(
+                    "run_m28_real_ai.TimedGuest.launch_argv", return_value=args):
+                with self.assertRaisesRegex(ValueError, "measurement machine"):
+                    guest.launch_argv(bundle)
+
     def test_worker_failure_is_reported_without_waiting_for_a_success_marker(self):
         with tempfile.TemporaryDirectory() as tmp:
             guest = object.__new__(MeasurementGuest)
