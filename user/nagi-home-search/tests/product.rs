@@ -1492,3 +1492,33 @@ fn search_ignores_secondary_release_and_border_clicks_before_an_intended_open() 
     desktop.pointer_button(1, true, 12, notes - 2);
     assert_eq!(desktop.end(), launch("org.nagi.notes"));
 }
+
+#[test]
+fn search_pointer_keeps_one_owner_request_in_flight_until_the_surface_closes() {
+    let (home_owner, was_asked, owner) = owner_that_never_answers_an_open(Silence::Waits);
+    let mut desktop = start_owner(home_owner);
+    desktop.frame();
+    desktop.press(TAB);
+    desktop.press(FILES_INITIAL);
+    desktop.send(FILES_INITIAL, false);
+    let selected = desktop.press(DOWN);
+    let files = search_focus_row_bottom(&selected, 640);
+
+    desktop.pointer_button(1, true, 12, files - 2);
+    was_asked.recv_timeout(TIMEOUT).unwrap();
+    desktop.frame();
+    desktop.pointer_button(1, false, 12, files - 2);
+    desktop.pointer_button(1, true, 12, files - 2);
+    desktop.frame();
+
+    let Desktop { server, app } = desktop;
+    drop(server);
+    assert_eq!(
+        app.recv_timeout(TIMEOUT).unwrap().unwrap(),
+        SessionEnd::OpenUnanswered
+    );
+    assert!(
+        !owner.join().unwrap(),
+        "a repeat Search click reached the owner"
+    );
+}
