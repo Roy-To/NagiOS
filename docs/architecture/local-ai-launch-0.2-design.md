@@ -176,7 +176,7 @@ Ubuntu の試験専用イメージで、通常版 CPU runtime と Granite 4.2 3B
 | Files | 7,864,248 | 0.564 |
 | Settings | 7,862,380 | 0.661 |
 
-4アプリの表示中に生成が進み、OOM は観測されなかった。Notes、Calendar、Files の保存を Data から確認し、子を回収した後に Desktop で Notes を再度開けた。ここでの初回画面変化は、その後の安定判定が通った画像についてのみ報告する。
+4アプリの表示中に生成が進み、OOM は観測されなかった。Notes、Calendar、Files の保存を Data から確認し、子を回収した後に Desktop で Notes を再度開けた。初回画面変化の時間は、後続の安定判定にも成功したアプリについて報告する。
 
 固定ソースと受領票を次の組み合わせで照合する。受領票の SHA-256 は CI の標準出力にある JSON 1行を末尾改行なしで計算した値。
 
@@ -185,6 +185,16 @@ Ubuntu の試験専用イメージで、通常版 CPU runtime と Granite 4.2 3B
 | `cf65cef9e7078773e5136965c01a9243fb1ae768` | `f97dd5ecae19dc78c648dd3d9f285ac067ee02d356b5d6bd69be54095658fae2` |
 | `e8467a17acaadc96394ab2f3910e782e6e88c334` | `3601a1cfb548ccdf197cb80d81522d05cb9f8df8d4471e2d4e2d076c7c5ca2ed` |
 | `43cbc1d38c510e93bcef32cb83037011b55a0fbe` | `87202f35bf041c4cf0b75624ecb5dcbb59c1d217c4fcb8f83bff15042f076193` |
+| `0f8bb9ca8ebce9dffa1ae481a65a72e9278ed9df` | `b4aebe9fde6fa5d31048fd2af8e75afb6818463e58d1e84be053329a560b2fb5` |
+
+安定判定付き試験では、数値受領票にツールと試験入力の照合用 SHA-256 を含めた。
+
+| 入力 | SHA-256 |
+|---|---|
+| 完成済み completion | `d38eb52ed6373d87b8e0b7cb3aeb9a341eb81b177ea3e54c7a2ea6b8c16c12ee` |
+| モデルの元GGUF | `e0406663965846ae22a403456eb826ccce5f450840491f71952f18a7cb78e7d5` |
+| 読み取り専用モデルディスク | `d307c2c0c09ecad4c4a959368e8f422330daa9c32487513e30255a696066b83b` |
+| 計測用 initramfs.cpio | `6679ec14d2eaccdc6ce1351b85dd95692714a4e0c2995c7f3787e07006c0924a` |
 
 追試の測定コードでは、Login 認証、Session 確定、Desktop 初回描画が入力後に順に観測された場合だけアプリ計測に進む。先行した2つの試行は、Desktop 初回描画または通常の起動経路に存在しない登録完了マーカーを待つ段階で止まり、4アプリの計測値は得られなかった。 [Desktop 待機](https://github.com/Roy-To/NagiOS/actions/runs/51931484238/job/160561311179) [登録マーカー待機](https://github.com/Roy-To/NagiOS/actions/runs/51934129902/job/160569654443)
 
