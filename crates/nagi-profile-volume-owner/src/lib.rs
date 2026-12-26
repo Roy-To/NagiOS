@@ -1357,9 +1357,33 @@ mod tests {
             reopened.with_active_snapshot(|_, _| -> () { panic!("revoked provider invoked") }),
             Err(ProfileVolumeNotesOwnerError::Revoked)
         );
+        let saved_other = other_reopened
+            .with_active_snapshot(|key, storage| {
+                storage.compare_and_replace(key, Some(revision), b"other profile updated")
+            })
+            .unwrap();
+        let ConditionalWriteOutcome::Applied {
+            revision: other_revision,
+        } = saved_other
+        else {
+            panic!("the other profile's snapshot was not saved");
+        };
+        assert!(other_revision.get() > revision.get());
+        drop(other_reopened);
+        let mut other_reopened = open(&other_settings);
+        assert_eq!(
+            other_reopened.with_active_snapshot(|key, storage| storage.read(key)),
+            Ok(Ok(Some(Snapshot::new(
+                other_revision,
+                b"other profile updated".to_vec()
+            ))))
+        );
+
         drop(reopened);
         drop(settings);
         drop(notes);
+        drop(other_reopened);
+        drop(other_settings);
         fs::remove_dir_all(path).unwrap();
     }
 
