@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,3 +29,13 @@ class ScenarioEvidenceTests(unittest.TestCase):
                     self.assertEqual(scenarios.exit_code("fixture", {
                         "passed": False, "locale": "en", "checks": {"saved": recorded},
                     }), expected_exit)
+
+    def test_missing_data_template_produces_a_failure_receipt_without_boot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "output"
+            with patch.dict(scenarios.SCENARIOS, {"fixture": self.fail}):
+                result = scenarios.run_scenario("fixture", root, output, "ja")
+            self.assertIs(result["passed"], False)
+            self.assertIn("data-template.raw", result["error"])
+            self.assertEqual(json.loads((output / "result.json").read_text()), result)

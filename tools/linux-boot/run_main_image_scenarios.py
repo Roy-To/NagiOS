@@ -1005,10 +1005,10 @@ SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
 def run_scenario(name: str, bundle: Path, output: Path, locale: str) -> dict:
     s = Scenario(bundle, output, locale)
     s.run.mkdir(mode=0o700, parents=True)
-    shutil.copyfile(bundle / "data-template.raw", s.data)
     result: dict = {"scenario": name, "locale": locale, "steps": s.steps,
                     "note": "Scheduled check of main. Not 0.2 release acceptance."}
     try:
+        shutil.copyfile(bundle / "data-template.raw", s.data)
         checks = SCENARIOS[name](s)
         result["checks"] = checks
         if not checks or any(type(passed) is not bool for passed in checks.values()):
