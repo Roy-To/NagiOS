@@ -1295,6 +1295,60 @@ mod tests {
     }
 
     #[test]
+    fn moving_by_keyboard_reopens_the_same_resource_through_the_owner() {
+        let archive = Location::parse("archive").unwrap();
+        let document = Location::parse("document.txt").unwrap();
+        let mut provider = InMemoryProvider::new();
+        provider.insert_folder(&archive).unwrap();
+        provider.insert_file(&document, b"move fixture").unwrap();
+        let rights = CapabilitySet::from_grants([
+            CapabilityGrant::allow(Location::root(), CapabilityRight::Enumerate),
+            CapabilityGrant::allow(document.clone(), CapabilityRight::Read),
+            CapabilityGrant::allow(document, CapabilityRight::Move),
+            CapabilityGrant::allow(archive.clone(), CapabilityRight::Create),
+            CapabilityGrant::allow(
+                Location::parse("archive/document.txt").unwrap(),
+                CapabilityRight::Read,
+            ),
+        ]);
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            for _ in 0..5 {
+                let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+                let reply = dispatch(&mut service, request);
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+        });
+
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.refresh(&mut app, Location::root()).unwrap();
+        let folder = app.state.entries[0].id;
+        let source = app.state.entries[1].id;
+        app.state.select(source, false).unwrap();
+        view.on_input(&mut app, key_input(50)).unwrap(); // M
+        for code in [30, 19, 46, 35, 23, 47, 18] {
+            view.on_input(&mut app, key_input(code)).unwrap(); // archive
+        }
+        assert_eq!(view.name_input(), Some(("archive", false)));
+        view.on_input(&mut app, key_input(28)).unwrap(); // Enter
+        assert_eq!(app.state.entries.len(), 1);
+        assert!(app.state.selected.is_empty());
+
+        app.state.select(folder, false).unwrap();
+        view.on_input(&mut app, key_input(28)).unwrap();
+        assert_eq!(app.state.location, archive);
+        assert_eq!(app.state.entries[0].id, source);
+        app.state.select(source, false).unwrap();
+        view.on_input(&mut app, key_input(28)).unwrap();
+        assert_eq!(view.preview, ["move fixture"]);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn copy_to_a_folder_with_the_same_name_reports_a_conflict_on_the_surface() {
         let mut provider = InMemoryProvider::new();
         provider
