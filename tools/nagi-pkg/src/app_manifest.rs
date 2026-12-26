@@ -631,20 +631,40 @@ mod tests {
             assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
         }
 
-        let mut mismatched = valid.clone();
-        mismatched["version"] = json!("0.2.0");
-        fs::write(&json_path, serde_json::to_vec(&mismatched).unwrap()).unwrap();
-        with_manifest_contract(&json_path, |sdk| {
-            assert_eq!(
-                owner
-                    .install_with_sdk_manifest(package, sdk, policy, &mut blobs, &mut index)
-                    .unwrap_err(),
-                SdkManifestInstallError::VersionMismatch
-            );
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+        for (pointer, value, expected) in [
+            (
+                "/id",
+                json!("com.nagi.sdk-fixture.other"),
+                SdkManifestInstallError::IdentifierMismatch,
+            ),
+            (
+                "/version",
+                json!("0.2.0"),
+                SdkManifestInstallError::VersionMismatch,
+            ),
+            (
+                "/requestedCapabilities/1/id",
+                json!("files.search"),
+                SdkManifestInstallError::CapabilitiesMismatch,
+            ),
+        ] {
+            let mut mismatched = valid.clone();
+            *mismatched.pointer_mut(pointer).unwrap() = value;
+            fs::write(&json_path, serde_json::to_vec(&mismatched).unwrap()).unwrap();
+            load_manifest(&json_path).unwrap();
+            with_manifest_contract(&json_path, |sdk| {
+                assert_eq!(
+                    owner
+                        .install_with_sdk_manifest(package, sdk, policy, &mut blobs, &mut index)
+                        .unwrap_err(),
+                    expected,
+                    "{pointer}"
+                );
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+        }
 
         fs::write(&json_path, serde_json::to_vec(&valid).unwrap()).unwrap();
         let mut unsigned = [0; 4096];
