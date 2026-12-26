@@ -48,16 +48,17 @@ type. The Linux builds were type-checked. Product Linux and QEMU were not run.
 
 ## Home owner channel contract, version 1 — 2026-12-25
 
-Status: **PARTIAL for 0.2-M26; a contract crate that nothing uses yet.**
+Status: **PARTIAL for 0.2-M26; used by the feature-gated PID 1 launch path.**
 `crates/nagi-home-owner-channel` holds the frames, types, limits and message
 order for listing apps, opening one and searching files and notes, between Home
 and PID 1. It also keeps the order of the answers when a request overtakes a
 search. It checks form only: PID 1 still has to decide whether an app is
 installed, startable and permitted, and no search runs behind it yet.
 
-The contract is not final until its boundary review. Home and `nagi-init` do
-not depend on the crate, and no manifest or image changed. The tests ran on a
-macOS Host; product Linux and QEMU were not run.
+`nagi-init` enables the dependency with `linux-home-app` and the release
+Desktop starts the Home owner worker with that feature. The feature remains
+disabled for the product image and product acceptance is pending.
+The contract tests ran on macOS Host; product Linux and QEMU were not run.
 
 ## PID 1's reap receipt says how an app ended — 2026-12-25
 
