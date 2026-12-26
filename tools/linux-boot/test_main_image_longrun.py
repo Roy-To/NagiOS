@@ -2,7 +2,9 @@
 
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
+from run_main_image_flow import FlowError
 from run_main_image_longrun import LongRun
 
 
@@ -24,3 +26,16 @@ class TrendEvidenceTests(unittest.TestCase):
                 self.assertTrue(run.checks["open files does not grow with use"])
                 self.assertFalse(run.checks["open notes does not grow with use"])
                 self.assertEqual(report["open notes"], {"not judged": "incomplete samples"})
+
+
+class LongRunBootTests(unittest.TestCase):
+    def test_registration_failure_reaps_guest_and_keeps_original_error(self):
+        run = LongRun(Path("unused"), Path("unused"), "en", 11)
+        guest = Mock()
+        guest.stop.side_effect = OSError("no serial available")
+        run.s.boot = Mock(return_value=guest)
+        run.s.register = Mock(side_effect=FlowError("registration failed"))
+
+        with self.assertRaisesRegex(FlowError, "registration failed"):
+            run.start(1)
+        guest.stop.assert_called_once()

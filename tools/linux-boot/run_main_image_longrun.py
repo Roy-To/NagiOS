@@ -125,21 +125,28 @@ class LongRun:
         s = self.s
         started = time.monotonic()
         guest = s.boot()
-        timing: dict[str, float] = {"cycle": cycle}
-        if cycle == 1:
-            s.register(guest)
-        else:
-            timing["to display taken"] = wait_timed(guest, DISPLAY_READY, started, 120)
-            line = [line for line in guest.lines() if DISPLAY_READY in line][-1]
-            if not line.rstrip().endswith("result=ok"):
-                raise FlowError(f"the display did not start in cycle {cycle}: {line.strip()}")
-        self.unlock_screen = guest.settle(s.run / "pending.png")
-        guest.type(s.password)
-        unlock = time.monotonic()
-        guest.keys("ret")
-        timing["unlock to desktop"] = wait_timed(guest, DESKTOP_READY, unlock, 120)
-        guest.settle(s.run / "pending.png")
-        timing["qemu rss mib at desktop"] = round(rss_kib(guest) / 1024, 1)
+        try:
+            timing: dict[str, float] = {"cycle": cycle}
+            if cycle == 1:
+                s.register(guest)
+            else:
+                timing["to display taken"] = wait_timed(guest, DISPLAY_READY, started, 120)
+                line = [line for line in guest.lines() if DISPLAY_READY in line][-1]
+                if not line.rstrip().endswith("result=ok"):
+                    raise FlowError(f"the display did not start in cycle {cycle}: {line.strip()}")
+            self.unlock_screen = guest.settle(s.run / "pending.png")
+            guest.type(s.password)
+            unlock = time.monotonic()
+            guest.keys("ret")
+            timing["unlock to desktop"] = wait_timed(guest, DESKTOP_READY, unlock, 120)
+            guest.settle(s.run / "pending.png")
+            timing["qemu rss mib at desktop"] = round(rss_kib(guest) / 1024, 1)
+        except (FlowError, OSError, RuntimeError, TimeoutError) as startup_error:
+            try:
+                guest.stop()
+            except (OSError, RuntimeError, TimeoutError) as cleanup_error:
+                raise startup_error from cleanup_error
+            raise
         return guest, timing
 
     def open_app(self, guest: Guest, timing: dict, app: str, tab: bool) -> None:
