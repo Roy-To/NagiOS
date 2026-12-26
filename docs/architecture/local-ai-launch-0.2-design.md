@@ -15,7 +15,7 @@
 | G-5 | **そのままでは GitHub の Release に置けない。** [Release の1ファイルは 2 GiB 未満](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)で、Granite はそれを超える | 公開の手順 |
 | G-6 | 画面がない。デスクトップ、Home、Notes、Files、Settings のどれにも、AI に質問する入口や表示はない | `desktop_shell_model.rs`、各アプリの `src` |
 | G-7 | 起動画面は、アプリを1つずつ動かす作り。`launch` から戻った時点で子が1つでも残っていると、画面を止めて先へ進まない | `linux_release_desktop.rs` の `run`、`fence_app_cleanup` |
-| G-8 | 子に渡す一時領域は 16 MiB。署名つきパッケージの上限は 1 MiB。エンジンの実行ファイルがこれに入るかは測っていない（入らないと推測） | `linux_init.rs` の `SERVICE_TMPFS_OPTIONS`、`user/nagi-package` の `MAX_PACKAGE_BYTES` |
+| G-8 | 子に渡す一時領域は 16 MiB。署名つきパッケージの上限は 1 MiB。Host の実測では不要シンボル除去後も通常版 13,647,672 バイト、AVX2 版 13,980,312 バイト。両方とも現行パッケージ上限を超える | `linux_init.rs` の `SERVICE_TMPFS_OPTIONS`、`user/nagi-package` の `MAX_PACKAGE_BYTES` |
 | G-9 | 公開版の kernel は `CONFIG_MEMCG` が無効で、プロセスの組ごとにメモリの上限を決められない | `tools/linux-boot/kernel-pins/linux-6.18.65/x86_64.config` |
 | G-10 | 途中までの答えは返せない。manifest は `text.stream` を宣言しているが、エンジンのつなぎは `UnsupportedCapability` を返す | `granite-4.2-3b.json`、`llama_backend.rs` の `infer_stream` |
 | G-11 | ライセンスの記録が食い違う。manifest と `models.lock` は Apache-2.0・同意が必要、`model-assets.json` は表記なし・同意は不要・人の確認待ち | `docs/legal/model-assets.json` |
@@ -50,7 +50,7 @@ AI プロセス（隔離。nagi-model-manager ＋ llama.cpp）
 7. **メモリ。** PID 1 は読込み要求を OS Resource Manager に中継する。Model Manager は manifest の最低値を Resource Manager に渡す。Resource Manager は受入れごとの再計測、保留中の受入れ予約と前景予約の控除（下限 0）、最低値との照合、実ページ確保前の予約登録を一つの操作として行う。モデルと前景の要求を同じ管理下で直列化し、後続は先行分を控除した残りを使う。常駐モデルと現在の前景使用量は計測値に含まれるので再控除しない。Resource Manager は有効な予約と確保済みの予算 `MeasuredResourceBudget` を Model Manager に返す。Model Manager は実ページ確保後にその予約を一度だけ commit し、確保失敗・取消時は一度だけ cancel する。足りない、測れない、の2つは別の文で知らせる。測った後に減ることもあるので、AI プロセスの OOM の優先度（`oom_score_adj`）も上げる。ただし、これは止める相手を選ぶときの**目安**で、メモリの上限でも、AI プロセスが必ず先に止まる保証でもない。前面のアプリが止められることは残る。kernel の MEMCG が無効（G-9）なので、この設計にはメモリの使用量を強制的に抑える手段がない。守れたかどうかは E-8 と E-11 で判定する。守れなければ、強制の手段と受入条件を別の設計で決めるまで、A-6 の値を決めず、製品にも入れない。
 8. **記録。** 質問と答えは、ログにも Data にも残さない。残すのは、段階、理由の種類、かかった時間、トークン数だけ。
 
-RAM の必要量はまだ決まっていない。main にある最低 3 GiB・推奨 4 GiB は、試験用の manifest（`user/nagi-model-manager/tests/fixtures/granite-4.2-3b.json`）の仮の値で、[契約](model-runtime-and-store-contract.md)は配布の前に置き換えるものとしている。8 GiB の参照機で足りるかは、A-6 の計測と、確定した manifest ができるまでわからない。答えが出るまでの時間も不明で、特に KVM のない QEMU では実用にならないおそれがある（推測）。
+RAM の必要量はまだ決まっていない。main にある最低 3 GiB・推奨 4 GiB は、試験用の manifest（`user/nagi-model-manager/tests/fixtures/granite-4.2-3b.json`）の仮の値で、[契約](model-runtime-and-store-contract.md)は配布の前に置き換えるものとしている。8 GiB の参照機で足りるかは、A-6 の計測と、確定した manifest ができるまでわからない。Linux Host の時間は 7.1 に採録。KVM のない QEMU と参照機の時間は未計測。
 
 ## 4. モデルの置き場と確かめ方
 
@@ -127,3 +127,20 @@ A-1・A-2・A-3・A-6・A-7 は 2026-12-25 に本人代理（Claude）が設計�
 | A-5 | 配ってよいかと、条件への同意 | a：配布前に人がライセンスを確かめ、G-11 の食い違いを直す。初めて使うときに条件を画面で示し、同意を得る ／ b：確認なしで進める | **a**。確認は**本人**の判断が要る。同意をどこに保存するかは 4-5 の前に決める。それまでは、ログインごとに聞く |
 | A-6 | ほかの作業のために残すメモリと、時間の上限 | a：4-1 と E-11 で測ってから決める ／ b：先に仮の値を置く | **a**。M16 の空きメモリの設計でも、測るまで数値を決めないとしている |
 | A-7 | 1 MiB を超える実行ファイルの扱い | a：4-1 で大きさを測ってから、別の設計で決める ／ b：パッケージの上限を今上げる | **a**。上限は署名つきパッケージの形式の一部で、読む側すべてに影響する |
+
+
+### 7.1 Linux Host の実測と次の設計案
+
+[固定した Ubuntu Host の比較](https://github.com/Roy-To/NagiOS/actions/runs/51884980833)では、同じ Granite 4.2 3B（GGUF V3、Q4_K Medium、量子化版2）、GPU層0、context 1,024で条件ごとに3回実行した。次は4スレッドの中央値。CPUはAMD EPYC 9V74、利用可能4論理CPU。
+
+| 項目 | 通常版 | AVX2 版 |
+|---|---:|---:|
+| 最初の文字、26入力トークン | 6.32秒 | 0.68秒 |
+| 最初の文字、366入力トークン | 92.06秒 | 7.57秒 |
+| 26入力トークン時の生成速度 | 3.50 token/s | 16.39 token/s |
+| ピークRSS | 2,372,776 KiB | 3,846,424 KiB |
+| 不要シンボル除去後のELF | 13,647,672 バイト | 13,980,312 バイト |
+
+**A-6 の案。** AVX2 は速いが、同じ測定でピークRSSが 1,473,648 KiB 増えた。重みをCPU向けに並べ替えるバッファの影響を調べるため、同じAVX2 ELF・モデル・4スレッドで `--repack` と `--no-repack` を交互に使い、重みバッファの種類と大きさ、匿名／ファイル由来のRSS、読込み時間、最初の文字と生成速度を比較する。並べ替えを切っても応答時間と使用量が受入条件を満たす場合は、8 GiB 構成の候補にする。使用可能量の基準値は、E-11 で確かめる。C1 の基準負荷手順と組み合わせ、8 GiB・4 vCPU で Notes・Calendar・Files・Settings を開いて保存しながら、AIなしとAIの読込み／生成／解放でゲストの最小 `MemAvailable`、アプリの入力遅れ、失敗・OOM・停止対象を比較する。Host のRSSだけを8 GiBから差し引いた値で予約しない。計測と予約は既定どおり同じ Resource Manager 操作で行う。
+
+**A-7 の案。** 1つの配布に通常版とAVX2版を置く。不要シンボル除去後の2 ELFだけで計27,627,984バイト（約26.35 MiB、管理情報・署名・モデルを含まない）。現行の1 MiBアプリパッケージ上限を変更せず、別形式で検証済みの読み取り専用実行物として扱う方法を設計する。版と両ELFのダイジェスト、選択対象のCPU条件を同じ信頼できる配布情報に結び付け、起動時に既存の信頼境界で選ぶ。実測したAVX2 ELFの条件は AVX、AVX2、BMI2、F16C、FMA、SSE4.2。ゲストに見えるCPU機能とOSのAVX状態保存対応を検査し、すべて使える場合だけAVX2版を選ぶ。不明または不足なら通常版を選ぶ。選んだ実行物は通常の検証・隔離を通し、起動失敗時に検証を緩めない。配布形式、署名・格納先、8 GiBでの値は製品試験と設計判断の対象。
