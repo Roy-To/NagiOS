@@ -38,6 +38,11 @@ DESKTOP_STARTUP_MARKERS = {
     "desktop_entered": "nagi-init: release Desktop entered",
     "desktop_frame_committed": DESKTOP_READY,
 }
+REGISTRATION_DENIAL_PREFIX = "nagi-init: owner registration denied stage="
+REGISTRATION_DENIAL_STAGES = (
+    "c1-admission", "c1-c3-correlation", "c1-provision", "c3-continuation",
+    "c3-receipt", "console", "derive", "identity", "account-store", "locale-store",
+)
 LOGIN_FAILURE_DETAILS = {
     "nagi-init: release Login authentication denied": "Login authentication denied",
     "nagi-init: release Login throttle persistence unavailable": "Login throttle store unavailable",
@@ -115,7 +120,14 @@ class MeasurementGuest(TimedGuest):
 
     def failure_progress(self):
         lines = self._complete_serial_lines()
+        registration_denials = {}
+        for line in lines:
+            if line.startswith(REGISTRATION_DENIAL_PREFIX):
+                stage = line.removeprefix(REGISTRATION_DENIAL_PREFIX).partition(" ")[0]
+                if stage in REGISTRATION_DENIAL_STAGES:
+                    registration_denials[stage] = registration_denials.get(stage, 0) + 1
         return {
+            "registration_denials": registration_denials,
             "generation_started": READY in lines,
             "exact_reap_marker": STOPPED in lines,
             "generation_samples": sum(SAMPLE.fullmatch(line) is not None for line in lines),

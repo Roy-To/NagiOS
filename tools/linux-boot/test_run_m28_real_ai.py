@@ -94,6 +94,25 @@ class MeasurementRunTest(unittest.TestCase):
             })
             self.assertNotIn("unrelated", json.dumps(result))
 
+    def test_registration_denials_count_only_known_stages_and_discard_details(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guest = object.__new__(MeasurementGuest)
+            guest.serial = Path(tmp) / "serial.log"
+            guest.serial.write_text(
+                "nagi-init: owner registration denied stage=c1-provision error=private-detail\n"
+                "nagi-init: owner registration denied stage=c1-provision error=other-detail\n"
+                "nagi-init: owner registration denied stage=account-store\n"
+                "nagi-init: owner registration denied stage=account-store-extra\n"
+                "unrelated nagi-init: owner registration denied stage=identity\n"
+                "nagi-init: owner registration denied stage=console"
+            )
+            result = guest.failure_progress()
+            self.assertEqual(result["registration_denials"], {
+                "c1-provision": 2,
+                "account-store": 1,
+            })
+            self.assertNotIn("detail", json.dumps(result))
+
     def test_measurement_serial_waits_for_complete_records(self):
         with tempfile.TemporaryDirectory() as tmp:
             guest = object.__new__(MeasurementGuest)
