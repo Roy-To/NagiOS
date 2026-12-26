@@ -1,3 +1,18 @@
+## Security and authority dispositions recorded — 2026-12-26
+
+Status: **PARTIAL for 0.2-M29; the unresolved release boundary is explicit.**
+`docs/0.2/SECURITY_AUTHORITY_DISPOSITIONS.md` now records the public-safe
+security and authority items that remain open at the 2026-12-26 snapshot. It
+keeps caller/Session binding, revocation evidence, AI and app authority, the
+notification-action disposition, public and kernel contract guards, and the
+final release evidence as open. No item is closed because a Host test alone
+exists, and the document does not reproduce private reports or remediation
+steps.
+
+This is a documentation change only. M29.05 remains open and release-blocking
+until the release candidate has fixed evidence for every row. Product Linux,
+QEMU, and target security acceptance were not run.
+
 # PID 1's reap receipt says how an app ended — 2026-12-25
 
 Status: **PARTIAL for 0.2-M26; nothing reads the new value yet.** The receipt
