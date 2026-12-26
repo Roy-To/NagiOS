@@ -17,3 +17,18 @@ launch, sandboxing, resource admission and Session revalidation remain separate.
 
 Run `cargo test --locked --manifest-path tools/local-ai-process-fixture/Cargo.toml`
 on a Unix host. The deadline constants are fixture parameters only.
+
+## Isolated Linux llama.cpp exercise
+
+The optional Linux mode takes the trusted fixture paths as
+`--llama /path/to/llama-completion /path/to/granite.gguf`. The launcher builds
+the pinned executable and keeps it and the model in a private directory. The
+process checks the model size and SHA-256 before reading requests. A request
+starts a CPU-only completion child with the prompt on a pipe. Each request loads
+the model afresh. A stop acknowledgement requires the child to exit and be
+reaped. This mode uses neither a listener nor product service registration.
+
+The opt-in Linux test uses `NAGI_FIXTURE_LLAMA_COMPLETION` and
+`NAGI_FIXTURE_GRANITE`; it checks cancellation, a subsequent real answer, and
+process teardown. It reports combined load-and-generation time and answer
+size, without recording the prompt or answer text. This is a Host measurement.
