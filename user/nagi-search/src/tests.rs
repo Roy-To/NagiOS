@@ -618,6 +618,20 @@ fn failed_delete_preserves_links_and_membership_until_a_durable_retry() {
         Ok(vec![other])
     );
 
+    assert_eq!(
+        service.get_workspace(access(), group.workspace_id).as_ref(),
+        Some(&group)
+    );
+    let mut inaccessible = FixtureVisibility::default();
+    inaccessible.denied_objects.insert(id);
+    let filtered = SearchService::open(backend.clone(), inaccessible).unwrap();
+    assert_eq!(
+        filtered.search(access(), &query).unwrap(),
+        crate::SearchResponse::default()
+    );
+    assert!(filtered.get_object(access(), id).is_none());
+    drop(filtered);
+
     backend.set_fail_writes(false);
     assert_eq!(service.remove_record(id, 200), Ok(true));
     let persisted = codec::decode(&backend.load_snapshot().unwrap().unwrap()).unwrap();
