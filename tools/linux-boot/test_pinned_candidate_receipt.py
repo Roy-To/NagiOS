@@ -69,3 +69,15 @@ class PinnedReceiptTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "outcome"):
                 complete(path, 103, 1, "queued", {}, {}, {})
             self.assertFalse((path / "completed.json").exists())
+
+    def test_completion_rejects_missing_or_invalid_start_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            start = begin(path, "1" * 40, "2" * 40, 104, 1)
+            for changed in ({"state": "completed"}, {"source": "wrong"},
+                            {"workflow_source": None}, {"run_attempt": True}):
+                with self.subTest(changed=changed):
+                    (path / "started.json").write_text(json.dumps({**start, **changed}))
+                    with self.assertRaisesRegex(ValueError, "start receipt"):
+                        complete(path, 104, 1, "failed", {}, {}, {})
+                    self.assertFalse((path / "completed.json").exists())

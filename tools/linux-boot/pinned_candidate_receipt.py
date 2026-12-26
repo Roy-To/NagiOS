@@ -8,6 +8,7 @@ from main_image_evidence import BUNDLE_FILES, evidence, require_guest_check
 
 ARTIFACTS = {*BUNDLE_FILES, "init"}
 OUTCOMES = ("success", "failed")
+COMMIT_ID = re.compile("[0-9a-f]{40}")
 
 
 def read(path):
@@ -21,7 +22,7 @@ def write(path, value):
 
 
 def begin(directory, candidate, workflow, run, attempt):
-    if any(not re.fullmatch("[0-9a-f]{40}", sha) for sha in (candidate, workflow)):
+    if any(not COMMIT_ID.fullmatch(sha) for sha in (candidate, workflow)):
         raise ValueError("expected full Git commit IDs")
     if run < 1 or attempt < 1:
         raise ValueError("expected a positive run ID and attempt")
@@ -35,6 +36,12 @@ def complete(directory, run, attempt, outcome, build, flows, pins):
     if outcome not in OUTCOMES:
         raise ValueError("expected a terminal run outcome")
     start = read(directory / "started.json")
+    if (not isinstance(start, dict) or start.get("state") != "started"
+            or any(not isinstance(start.get(key), str) or not COMMIT_ID.fullmatch(start[key])
+                   for key in ("source", "workflow_source"))
+            or any(type(start.get(key)) is not int or start[key] < 1
+                   for key in ("run_id", "run_attempt"))):
+        raise ValueError("invalid start receipt")
     if (start["run_id"], start["run_attempt"]) != (run, attempt):
         raise ValueError("attempt differs from start receipt")
     verified = (
