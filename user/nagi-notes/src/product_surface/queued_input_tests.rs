@@ -91,6 +91,36 @@ fn product_session_draws_a_burst_of_typing_in_a_few_frames() {
     }
 }
 
+#[test]
+fn product_session_attempts_pending_save_when_surface_input_ends() {
+    use std::time::Duration;
+
+    let store = Arc::new(InMemoryNoteStore::new());
+    let initial = store.commit(&note(1, Some("body")), 0).unwrap();
+    let (app, stream) = UnixStream::pair().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (mut server, session) = desktop_after_start(app, stream, LOCALES[0], store.clone());
+    frame(&mut server).unwrap();
+    send(&mut server, INPUT_KEY_TAB, true);
+    frame(&mut server).unwrap();
+    send(&mut server, KEY_A, true);
+    frame(&mut server).unwrap();
+    assert_eq!(store.load(initial.id).unwrap(), Some(initial.clone()));
+
+    server.revoke().unwrap();
+    // Peer shutdown can race the client's cancellation of the same stream.
+    // The persisted draft is the assertion, independent of that I/O result.
+    let _surface_result = session.join().unwrap();
+    assert_eq!(
+        store.load_revision(initial.id, 1).unwrap(),
+        Some(initial.clone())
+    );
+    let saved = store.load(initial.id).unwrap().unwrap();
+    assert_eq!((saved.revision, saved.search_text().as_str()), (2, "bodya"));
+}
+
 type Session = thread::JoinHandle<std::io::Result<()>>;
 
 fn desktop_after_start(
