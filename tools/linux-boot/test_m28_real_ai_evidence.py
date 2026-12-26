@@ -11,11 +11,11 @@ from m28_real_ai_evidence import APPS, READY, STOPPED, assess, stage_model_disk
 
 class RealAiEvidenceTest(unittest.TestCase):
     def setUp(self):
-        self.lines = [READY, *[
+        self.lines = ["nagi-m28-ai: memory phase=before-load mem_available_kib=1200", READY, *[
             f"nagi-m28-ai: sample mem_available_kib={800 - i} "
             f"engine_rss_kib={200 + i} output_bytes={10 + i}" for i in range(4)
-        ], STOPPED]
-        self.apps = {app: (i, 0.25) for i, app in enumerate(APPS, 1)}
+        ], STOPPED, "nagi-m28-ai: memory phase=after-reap mem_available_kib=1100"]
+        self.apps = {app: (i, 0.25) for i, app in enumerate(APPS, 2)}
         self.stored = dict.fromkeys(("notes", "calendar", "files"), True)
 
     def test_reports_per_app_remaining_memory_and_low_water_mark(self):
@@ -23,13 +23,22 @@ class RealAiEvidenceTest(unittest.TestCase):
         self.assertTrue(result["passed"])
         self.assertEqual(result["minimum_available_kib_during_generation"], 797)
         self.assertEqual(result["app_memory"]["files"]["available_kib"], 798)
+        self.assertEqual(result["available_kib_before_load"], 1200)
+        self.assertEqual(result["available_kib_after_reap"], 1100)
 
     def test_requires_distinct_ordered_samples_inside_generation(self):
-        for index in (0, 2, 5):
+        for index in (0, 3, 6):
             sample = {**self.apps, "files": (index, 0.25)}
             self.assertFalse(assess(self.lines, sample, self.stored, True)["passed"])
         with self.assertRaises(ValueError):
             assess(self.lines[:-1], self.apps, self.stored, True)
+
+    def test_rejects_missing_repeated_or_out_of_order_memory_phases(self):
+        after = self.lines[-1]
+        for lines in (self.lines[1:], self.lines[:-1],
+                      self.lines + [after], [after] + self.lines[:-1]):
+            with self.subTest(lines=lines), self.assertRaises(ValueError):
+                assess(lines, self.apps, self.stored, True)
 
     def test_requires_real_output_progress_and_no_oom(self):
         stalled = [line.rsplit("=", 1)[0] + "=10" if "sample" in line else line

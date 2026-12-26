@@ -15,6 +15,8 @@ READY = "nagi-m28-ai: generation=started"
 STOPPED = "nagi-m28-ai: generation=stopped"
 SAMPLE = re.compile(r"nagi-m28-ai: sample mem_available_kib=([1-9][0-9]*) "
                     r"engine_rss_kib=([1-9][0-9]*) output_bytes=([1-9][0-9]*)")
+MEMORY_PHASE = re.compile(
+    r"nagi-m28-ai: memory phase=(before-load|after-reap) mem_available_kib=([1-9][0-9]*)")
 OOM = re.compile(r"out of memory|oom-kill|oom_reaper", re.I)
 MODEL_LOCK = Path(__file__).resolve().parents[2] / "third_party/models.lock"
 
@@ -50,6 +52,12 @@ def assess(lines, app_samples, stored, desktop_continued):
     stop = [i for i, line in enumerate(lines) if line == STOPPED]
     if len(start) != 1 or len(stop) != 1 or start[0] >= stop[0]:
         raise ValueError("expected one ordered generation and reap window")
+    phases = [(i, *match.groups()) for i, line in enumerate(lines)
+              if (match := MEMORY_PHASE.fullmatch(line))]
+    if (len(phases) != 2 or phases[0][1] != "before-load" or phases[1][1] != "after-reap"
+            or not phases[0][0] < start[0] < stop[0] < phases[1][0]):
+        raise ValueError("expected one memory sample before load and one after exact reap")
+
     samples = {}
     for i in range(start[0] + 1, stop[0]):
         match = SAMPLE.fullmatch(lines[i])
@@ -66,6 +74,8 @@ def assess(lines, app_samples, stored, desktop_continued):
     persistence = set(stored) == {"notes", "calendar", "files"} and all(stored.values())
     return {
         "no_guest_oom_seen": no_oom,
+        "available_kib_before_load": int(phases[0][2]),
+        "available_kib_after_reap": int(phases[1][2]),
         "generation_progress_during_app_flow": progress,
         "app_memory": {app: dict(samples[index], first_change_seconds=seconds)
                        for app, (index, seconds) in app_samples.items() if index in samples},

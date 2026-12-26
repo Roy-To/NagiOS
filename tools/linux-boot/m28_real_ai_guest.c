@@ -86,6 +86,9 @@ static void measure(void) {
     }
     int output[2];
     if (pipe2(output, O_CLOEXEC) < 0) fail(serial, "pipe");
+    unsigned long before_load = kib("/proc/meminfo", "MemAvailable:");
+    if (!before_load) fail(serial, "before-load-memory");
+    dprintf(serial, "nagi-m28-ai: memory phase=before-load mem_available_kib=%lu\n", before_load);
     pid_t child = fork();
     if (child < 0) fail(serial, "fork");
     if (child == 0) start_engine(output[1]);
@@ -144,7 +147,10 @@ static void measure(void) {
         fail(serial, "reap");
     }
     if (failure || !live_window) fail(serial, failure ? failure : "generation-deadline");
-    dprintf(serial, "nagi-m28-ai: generation=stopped\n");
+    unsigned long after_reap = kib("/proc/meminfo", "MemAvailable:");
+    if (!after_reap) fail(serial, "after-reap-memory");
+    dprintf(serial, "nagi-m28-ai: generation=stopped\n"
+            "nagi-m28-ai: memory phase=after-reap mem_available_kib=%lu\n", after_reap);
     _exit(0);
 }
 
