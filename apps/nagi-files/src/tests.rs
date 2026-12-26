@@ -5281,6 +5281,45 @@ fn sandbox_permanent_delete_requires_confirmation_and_removes_trash_data() {
 }
 
 #[test]
+fn sandbox_restore_records_applied_activity_without_claiming_a_trash_snapshot() {
+    let temp = TempSandbox::new();
+    let original = Location::parse("document.txt").unwrap();
+    fs::write(temp.path().join(original.as_str()), b"restored fixture contents").unwrap();
+    let mut provider = SandboxProvider::new(temp.path()).unwrap();
+    let id = provider.metadata(&original).unwrap().id;
+    let trash = provider.trash(&original).unwrap();
+    assert_eq!(trash.id, id);
+    drop(provider);
+
+    let activity = ActivityRecorder::default();
+    let checkpoint = CheckpointRecorder::default();
+    let mut service = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    )
+    .with_activity_sink(activity.clone())
+    .with_checkpoint_hook(checkpoint.clone());
+    let (restored, result) = service.restore(id, Actor::User).unwrap();
+    assert_eq!(restored.id, id);
+    assert_eq!(result.outcome, OperationOutcome::Applied);
+    assert!(matches!(result.checkpoint, HookStatus::Failed(_)));
+    assert!(checkpoint.0.lock().unwrap().is_empty());
+    let events = activity.0.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].transaction_id, result.transaction_id);
+    assert_eq!(events[0].action_id, "files.restore");
+    assert_eq!(events[0].target_resources.as_slice(), &[id]);
+    assert_eq!(events[0].destination.as_ref(), Some(&original));
+    assert_eq!(events[0].result, ActivityOutcome::Succeeded);
+    drop(service);
+
+    let reopened = SandboxProvider::new(temp.path()).unwrap();
+    assert_eq!(reopened.metadata(&original).unwrap().id, id);
+    assert_eq!(reopened.read_file(&original, 100).unwrap(), b"restored fixture contents");
+    assert!(reopened.list_trash().unwrap().is_empty());
+}
+
+#[test]
 fn sandbox_search_tracks_moved_duplicate_and_confirmed_permanent_delete() {
     let temp = TempSandbox::new();
     let source_path = Location::parse("report.txt").unwrap();
