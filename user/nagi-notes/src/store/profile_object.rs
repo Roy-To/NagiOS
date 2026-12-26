@@ -186,14 +186,7 @@ impl<P: NotesObjectAccess> NoteStore for ProfileNotesObjectStore<P> {
                 .ok_or(StoreError::RevisionOverflow)?;
             let mut saved = note.clone();
             saved.revision = revision;
-            let encoded = encode_stored_checked(&saved).map_err(StoreError::InvalidDocument)?;
-            let decoded = decode_stored(&encoded, &HostObjectIdSource::new())
-                .map_err(|_| StoreError::InvalidDocument("stored note is not representable"))?;
-            if decoded != saved || encoded.len() > super::MAX_STORED_NOTE_BYTES {
-                return Err(StoreError::InvalidDocument(
-                    "stored note is not canonical or exceeds 16 MiB",
-                ));
-            }
+            let encoded = super::encode_note_record(&saved)?;
             history.push(SavedRevision {
                 revision,
                 note: None,

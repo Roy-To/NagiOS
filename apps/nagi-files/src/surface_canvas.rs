@@ -105,39 +105,15 @@ impl FilesCanvas for FilesSurfaceCanvas {
     }
 
     fn frame_rect(&mut self, bounds: FilesCanvasRect, role: ColorRole) {
-        if bounds.width <= 0 || bounds.height <= 0 {
-            return;
-        }
-        self.fill_rect(
-            FilesCanvasRect::new(bounds.x, bounds.y, bounds.width, 1),
-            role,
+        nagi_ui::outline::paint_rect_outline(
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
+            |x, y, width, height| {
+                self.fill_rect(FilesCanvasRect::new(x, y, width, height), role);
+            },
         );
-        if bounds.height > 1 {
-            self.fill_rect(
-                FilesCanvasRect::new(
-                    bounds.x,
-                    bounds.y.saturating_add(bounds.height).saturating_sub(1),
-                    bounds.width,
-                    1,
-                ),
-                role,
-            );
-        }
-        self.fill_rect(
-            FilesCanvasRect::new(bounds.x, bounds.y, 1, bounds.height),
-            role,
-        );
-        if bounds.width > 1 {
-            self.fill_rect(
-                FilesCanvasRect::new(
-                    bounds.x.saturating_add(bounds.width).saturating_sub(1),
-                    bounds.y,
-                    1,
-                    bounds.height,
-                ),
-                role,
-            );
-        }
     }
 
     fn text(

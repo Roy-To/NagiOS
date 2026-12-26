@@ -277,7 +277,7 @@ fn glyph(byte: u8) -> Option<[u8; 7]> {
 mod tests {
     use super::{
         advance_for_char, draw_utf8, glyph_for_char, Glyph, JAPANESE_CELL_WIDTH,
-        JAPANESE_GLYPH_WIDTH,
+        JAPANESE_GLYPH_WIDTH, LATIN_CELL_WIDTH, LATIN_GLYPH_WIDTH,
     };
     use libnagi::{SURFACE_HEIGHT, SURFACE_WIDTH};
 
@@ -439,6 +439,66 @@ mod tests {
                 .filter(|&width| width > 0)
                 .position(|width| width >= 7);
             assert_eq!(bar, Some(expected), "wide stroke in {kana}");
+        }
+    }
+
+    /// The rows of one character as `draw_utf8` puts them on the screen.
+    fn drawn_latin(character: char) -> [u8; 7] {
+        let mut surface = vec![0; SURFACE_WIDTH as usize * SURFACE_HEIGHT as usize];
+        let mut bytes = [0; 4];
+        let text = character.encode_utf8(&mut bytes).as_bytes();
+        assert_eq!(draw_utf8(&mut surface, 0, 0, text, INK), LATIN_CELL_WIDTH);
+        core::array::from_fn(|row| {
+            (0..LATIN_GLYPH_WIDTH as usize).fold(0, |bits, column| {
+                let ink = surface[row * SURFACE_WIDTH as usize + column] == INK;
+                bits << 1 | u8::from(ink)
+            })
+        })
+    }
+
+    #[test]
+    fn letters_and_digits_from_the_fallback_table_are_upright() {
+        for (character, picture) in [
+            (
+                'v',
+                [
+                    "......", "......", "......", "#..#..", "#.#...", ".##...", ".##...",
+                ],
+            ),
+            (
+                '7',
+                [
+                    "......", "......", "####..", "..#...", "..#...", ".#....", ".#....",
+                ],
+            ),
+        ] {
+            let drawn = drawn_latin(character).map(|row| {
+                (0..LATIN_GLYPH_WIDTH)
+                    .map(|column| match row >> (LATIN_GLYPH_WIDTH - 1 - column) & 1 {
+                        0 => '.',
+                        _ => '#',
+                    })
+                    .collect::<String>()
+            });
+            assert_eq!(drawn, picture, "{character}");
+        }
+    }
+
+    #[test]
+    fn fallback_characters_stand_on_the_line_of_the_other_letters() {
+        // The hand-made letters end in the last row; so do these.
+        for character in "aenou0123456789jqv".chars() {
+            assert_ne!(drawn_latin(character)[6], 0, "{character}");
+        }
+        // Small letters stay below the top of the capitals and the digits.
+        for character in "aenouv".chars() {
+            assert_eq!(drawn_latin(character)[0], 0, "{character}");
+        }
+        // Marks that sit low, and marks that sit high.
+        for (low, high) in [(',', '\''), (',', '"'), (',', '^'), (';', '`')] {
+            let (low, high) = (drawn_latin(low), drawn_latin(high));
+            let first = |rows: [u8; 7]| rows.iter().position(|row| *row != 0);
+            assert!(first(low) > first(high));
         }
     }
 

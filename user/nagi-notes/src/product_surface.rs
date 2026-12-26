@@ -2034,13 +2034,9 @@ impl NotesProductCanvas {
     }
 
     fn frame_rect(&mut self, x: i32, y: i32, width: i32, height: i32, color: [u8; 4]) {
-        if width <= 0 || height <= 0 {
-            return;
-        }
-        self.fill_rect(x, y, width, 1, color);
-        self.fill_rect(x, y + height - 1, width, 1, color);
-        self.fill_rect(x, y, 1, height, color);
-        self.fill_rect(x + width - 1, y, 1, height, color);
+        nagi_ui::outline::paint_rect_outline(x, y, width, height, |x, y, width, height| {
+            self.fill_rect(x, y, width, height, color);
+        });
     }
 
     fn draw_text(&mut self, x: i32, y: i32, text: &str, scale: i32, color: [u8; 4]) {
