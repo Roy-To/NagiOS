@@ -866,6 +866,58 @@ fn workspace_action_adds_a_reference_without_moving_the_file() {
 }
 
 #[test]
+fn workspace_actions_use_the_same_resource_across_sandbox_rename_and_reopen() {
+    let temp = TempSandbox::new();
+    let source = Location::parse("project.txt").unwrap();
+    fs::write(temp.path().join(source.as_str()), b"kept body").unwrap();
+    let workspace = WorkspaceRecorder::default();
+    let references = workspace.0.clone();
+    let open = || {
+        FilesService::new(SandboxProvider::new(temp.path()).unwrap(), full_capabilities())
+            .with_workspace_sink(workspace.clone())
+    };
+    let mut service = open();
+    let original = service.metadata(&source).unwrap();
+    let added = FilesActionApi::execute(
+        &mut service,
+        FilesActionCall::AddToWorkspace {
+            resource: original.clone(),
+            workspace_id: "project".into(),
+        },
+        Actor::User,
+    )
+    .unwrap();
+    assert!(matches!(
+        added,
+        FilesActionResponse::WorkspaceReference(result) if result.reference == HookStatus::Recorded
+    ));
+    assert_eq!(*references.lock().unwrap(), [("project".into(), original.id)]);
+    let (renamed, _) = service
+        .rename(&original, &FileName::parse("new name.txt").unwrap(), Actor::User)
+        .unwrap();
+    drop(service);
+
+    let mut reopened = open();
+    let current = reopened.metadata(&renamed.child_location()).unwrap();
+    assert_eq!(current.id, original.id);
+    let removed = FilesActionApi::execute(
+        &mut reopened,
+        FilesActionCall::RemoveFromWorkspace {
+            resource: current.clone(),
+            workspace_id: "project".into(),
+        },
+        Actor::User,
+    )
+    .unwrap();
+    assert!(matches!(
+        removed,
+        FilesActionResponse::WorkspaceReference(result) if result.reference == HookStatus::Recorded
+    ));
+    assert!(references.lock().unwrap().is_empty());
+    assert_eq!(reopened.read_file(&current.child_location()).unwrap(), b"kept body");
+}
+
+#[test]
 fn workspace_action_reports_missing_provider_without_changing_resource() {
     let mut service = memory_service();
     let source = service
