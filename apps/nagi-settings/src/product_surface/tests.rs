@@ -389,6 +389,136 @@ fn direct_pointer_press_redraws_a_focus_change_while_reload_is_required() {
 }
 
 #[test]
+fn desktop_primary_press_uses_the_drawn_settings_row_and_preserves_the_action_gate() {
+    use nagi_desktop_surface_contract::SurfaceInputKind;
+
+    let writes = Rc::new(Cell::new(0));
+    let mut open = || {
+        Ok(ReloadRequiredStore {
+            writes: Rc::clone(&writes),
+        })
+    };
+    let mut mirror = |_locale| Ok(());
+    let mut change_password = |_current: &[u8], _next: &[u8]| PasswordResult::Unavailable;
+    let mut settings = ProductSettings::open(SettingsRuntime {
+        pre_login_locale: Locale::EnUs,
+        open: &mut open,
+        mirror_locale: &mut mirror,
+        change_password: &mut change_password,
+    });
+    let mut keyboard = ProductSettingsKeyboard::default();
+    let mut dispatch = |kind| settings.handle_surface_input(&mut keyboard, kind);
+
+    let press = |button, pressed, row| SurfaceInputKind::PointerButton {
+        button,
+        pressed,
+        x: ROW_LEFT as u16 + 4,
+        y: (ROWS_TOP + row * ROW_STEP + 2) as u16,
+    };
+    for event in [press(2, true, 1), press(1, false, 1), press(0x110, true, 1)] {
+        assert_eq!(dispatch(event), ProductSettingsAction::Ignored);
+    }
+    let original = preferences(Locale::EnUs, ThemeMode::Light);
+    assert_eq!(
+        dispatch(press(1, true, 1)),
+        ProductSettingsAction::Redraw(original)
+    );
+    assert_eq!(
+        dispatch(press(1, true, 4)),
+        ProductSettingsAction::PasswordChangeRequested
+    );
+    assert_eq!(dispatch(press(1, true, 6)), ProductSettingsAction::Close);
+    assert_eq!(writes.get(), 0);
+    assert_eq!(settings.presentation().focus(), 6);
+    assert_eq!(
+        settings.presentation().status,
+        SettingsStatus::ReloadRequired
+    );
+}
+
+#[cfg(all(
+    unix,
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "m10-desktop"
+))]
+#[test]
+fn initial_frame_uses_desktop_assigned_correlation_id_for_product_pointer_input() {
+    use std::os::unix::net::UnixStream;
+
+    use nagi_desktop_surface_contract::{
+        InputSecurityMode, SurfaceClientConfig, SurfaceInputKind, SurfaceOwnerBinding,
+        SurfaceReady, SurfaceServer,
+    };
+
+    let ready = SurfaceReady {
+        surface_id: 9,
+        surface_generation: 4,
+        max_width: PRODUCT_SETTINGS_WIDTH as u16,
+        max_height: PRODUCT_SETTINGS_HEIGHT as u16,
+    };
+    let config = SurfaceClientConfig {
+        app_id: crate::PRODUCT_SETTINGS_APP_ID,
+        desktop_id: crate::PRODUCT_DESKTOP_APP_ID,
+        correlation_id: ready.correlation_id(),
+    };
+    let binding = SurfaceOwnerBinding::new("settings-session", 44, 5, 9, 4).unwrap();
+    let (app, desktop) = UnixStream::pair().unwrap();
+    let mut server = SurfaceServer::new(desktop, binding, config, ready).unwrap();
+    server.initialize().unwrap();
+    server.focus(1).unwrap();
+
+    let mut open = || Ok(RejectedStore);
+    let mut mirror = |_| Ok(());
+    let mut change = |_: &[u8], _: &[u8]| PasswordResult::Unavailable;
+    let mut surface = ProductSettingsClient::connect_from_inherited(
+        SettingsRuntime {
+            pre_login_locale: Locale::EnUs,
+            open: &mut open,
+            mirror_locale: &mut mirror,
+            change_password: &mut change,
+        },
+        app,
+        crate::PRODUCT_SETTINGS_APP_IDENTIFIER,
+    )
+    .unwrap();
+
+    std::thread::scope(|scope| {
+        let frame = scope.spawn(|| {
+            while server.receive_frame().unwrap() != Some(true) {}
+            let frame = server.presented_frame().unwrap();
+            (frame.width, frame.height)
+        });
+        surface.present_frame().unwrap();
+        assert_eq!(frame.join().unwrap(), (ready.max_width, ready.max_height));
+    });
+
+    let close_button = |pressed| SurfaceInputKind::PointerButton {
+        button: 1,
+        pressed,
+        x: (ROW_LEFT + 4) as u16,
+        y: (ROWS_TOP + 6 * ROW_STEP + 2) as u16,
+    };
+    assert!(!server
+        .dispatch_input(InputSecurityMode::Secure, close_button(true))
+        .unwrap());
+    assert!(server
+        .dispatch_input(InputSecurityMode::Ordinary, close_button(false))
+        .unwrap());
+    assert_eq!(
+        surface.receive_input().unwrap(),
+        Some(ProductSettingsAction::Ignored)
+    );
+    assert!(server
+        .dispatch_input(InputSecurityMode::Ordinary, close_button(true))
+        .unwrap());
+    assert_eq!(
+        surface.receive_input().unwrap(),
+        Some(ProductSettingsAction::Close)
+    );
+}
+
+#[test]
 fn shift_tab_moves_focus_backward_and_tracks_both_shift_keys() {
     let mut keyboard = ProductSettingsKeyboard::default();
     assert_eq!(
