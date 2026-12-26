@@ -172,6 +172,50 @@ fn host_preview_failed_reopen_cannot_clear_an_uncertain_save() {
 }
 
 #[cfg(unix)]
+#[test]
+fn host_preview_needs_a_fresh_read_of_the_same_file_after_renaming_an_uncertain_save() {
+    let sandbox = PreviewSandbox::new();
+    let original = sandbox.path().join("draft.txt");
+    fs::write(&original, b"original").unwrap();
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let before = nagi_files::FilesystemProvider::metadata(
+        &provider, &Location::parse("draft.txt").unwrap(),
+    )
+    .unwrap();
+
+    let commands = format!(
+        concat!(
+            "select 1\nsave {}\nrename 1 renamed.txt\n",
+            "save premature\nopen 1\nsave recovered\nquit\n"
+        ),
+        "x".repeat(8192)
+    );
+    let output = run_size_limited_preview(
+        sandbox.path(),
+        "enumerate,read,write,rename",
+        "en-US",
+        commands.as_bytes(),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(stdout.contains("files.rename applied"), "{stdout}");
+    assert_eq!(
+        stdout
+            .matches("The file may have changed. Open it again before saving.")
+            .count(),
+        2,
+        "{stdout}"
+    );
+    assert_eq!(stdout.matches("files.write applied").count(), 1, "{stdout}");
+    assert!(!original.exists());
+    let reopened = SandboxProvider::new(sandbox.path()).unwrap();
+    let renamed = Location::parse("renamed.txt").unwrap();
+    let after = nagi_files::FilesystemProvider::metadata(&reopened, &renamed).unwrap();
+    assert_eq!(after.id, before.id);
+    assert_file_bytes(sandbox.path().join("renamed.txt"), b"recovered");
+}
+
+#[cfg(unix)]
 fn run_size_limited_preview(
     root: &Path,
     permissions: &str,
