@@ -795,6 +795,39 @@ mod tests {
             b"id=com.nagi.sdk-fixture.notes\nname=Updated Signed Notes\nversion=0.2.0\nentry=notes.napp\nsurfaces=compact\ngrant=storage.read\n",
             b"synthetic updated Notes executable",
         );
+        let mut incompatible_update = valid.clone();
+        incompatible_update["version"] = json!("0.3.0");
+        fs::write(
+            &json_path,
+            serde_json::to_vec(&incompatible_update).unwrap(),
+        )
+        .unwrap();
+        with_manifest_contract(&json_path, |sdk| {
+            assert_eq!(
+                reopened
+                    .install_with_sdk_manifest(
+                        &newer_bytes,
+                        sdk,
+                        policy,
+                        &mut open_store(),
+                        &mut open_store(),
+                    )
+                    .unwrap_err(),
+                SdkManifestInstallError::VersionMismatch
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            reopened
+                .read_installed_system_service_package(id, &reopened_store)
+                .unwrap(),
+            installed_bytes
+        );
+        assert!(reopened
+            .lease_for_system_service_dispatch(&installed)
+            .is_ok());
+
         valid["version"] = json!("0.2.0");
         valid["requestedCapabilities"]
             .as_array_mut()
