@@ -101,6 +101,56 @@ fn files_context_clears_when_the_provider_can_no_longer_refresh_the_selection() 
 }
 
 #[test]
+fn files_multiselect_publishes_only_the_focused_resource_with_an_exact_read_grant() {
+    let mut provider = InMemoryProvider::new();
+    let first = provider
+        .insert_file(&Location::parse("first.txt").unwrap(), b"first")
+        .unwrap();
+    let second = provider
+        .insert_file(&Location::parse("second.txt").unwrap(), b"second")
+        .unwrap();
+    let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+        Location::root(),
+        CapabilityRight::Enumerate,
+    )]);
+    let mut service = FilesService::new(provider, rights);
+    let mut files = FilesApp::new(Location::root());
+    let (scope, execution, first_object, mut context) = context_fixture();
+    let second_object = ObjectRevision {
+        object: ObjectId(304),
+        ..first_object
+    };
+
+    files.refresh(&mut service).unwrap();
+    files.state.select(first.id, false).unwrap();
+    files.state.select(second.id, true).unwrap();
+    assert_eq!(files.context_snapshot().selected_resources.len(), 2);
+    for (focused, mapped, permitted, expected) in [
+        (second.id, second_object, first_object, None),
+        (second.id, second_object, second_object, Some(second_object)),
+        (first.id, first_object, first_object, Some(first_object)),
+    ] {
+        files.state.select(focused, true).unwrap();
+        files
+            .publish_context(&mut FixturePublisher {
+                session: &mut context,
+                execution,
+                mapped: (focused, mapped),
+            })
+            .unwrap();
+        let view = context
+            .acquire(ContextFields::Objects, |owner, target| {
+                owner == scope
+                    && (target == ContextTarget::Application
+                        || target == ContextTarget::Selection(permitted))
+            })
+            .unwrap();
+        assert_eq!(view.context.selection, expected);
+        assert_eq!(view.context.document, None);
+    }
+}
+
+#[test]
 fn files_copy_requires_its_own_selection_read_permission() {
     let mut provider = InMemoryProvider::new();
     let original = provider
