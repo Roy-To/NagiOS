@@ -248,6 +248,25 @@ class LocalAiImageTests(unittest.TestCase):
             )
             self.assertEqual(fixture.verify(output, pin, 7, DEBUGFS).generation, 7)
 
+    def test_selection_rejects_a_complete_image_from_a_different_generation(self):
+        with tempfile.TemporaryDirectory() as root:
+            old = Path(root) / "active"
+            staged = Path(root) / "staged"
+            old_pin = fixture.create(old, 7, MKE2FS)
+            new_pin = fixture.create(staged, 8, MKE2FS)
+            mixed = Path(root) / "mixed"
+            mixed.mkdir()
+            shutil.copyfile(staged / fixture.DESCRIPTOR, mixed / fixture.DESCRIPTOR)
+            shutil.copyfile(old / fixture.system.IMAGE_NAME, mixed / fixture.system.IMAGE_NAME)
+            result = self.run_tool(
+                "select-runtime", str(mixed), "--descriptor-sha256", new_pin,
+                "--generation", "8", "--debugfs", DEBUGFS,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertEqual(fixture.verify(old, old_pin, 7, DEBUGFS).generation, 7)
+            self.assertEqual(fixture.verify(staged, new_pin, 8, DEBUGFS).generation, 8)
+
     def test_missing_image_rejects_fixture_without_creating_output(self):
         with tempfile.TemporaryDirectory() as root:
             output = Path(root) / "missing"
