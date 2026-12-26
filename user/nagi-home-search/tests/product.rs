@@ -38,6 +38,25 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 type End = Result<SessionEnd, SurfaceClientError>;
 
+fn surface_pair((max_width, max_height): (u16, u16)) -> (UnixStream, SurfaceServer) {
+    let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
+    desktop_stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let ready = SurfaceReady {
+        surface_id: 5,
+        surface_generation: 2,
+        max_width,
+        max_height,
+    };
+    let owner = SurfaceOwnerBinding::new("home-test-session", 40, 3, 5, 2).unwrap();
+    let config = SurfaceClientConfig {
+        app_id: nagi_sdk::AppId::from_identifier(APP_IDENTIFIER),
+        desktop_id: DESKTOP_SURFACE_APP_ID,
+        correlation_id: ready.correlation_id(),
+    };
+    let server = SurfaceServer::new(desktop_stream, owner, config, ready).unwrap();
+    (app_stream, server)
+}
+
 struct Desktop {
     server: SurfaceServer,
     app: Receiver<End>,
@@ -54,21 +73,7 @@ impl Desktop {
         registry: impl AppRegistry + 'static,
         capabilities: CapabilityContext,
     ) -> Self {
-        let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
-        desktop_stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-        let ready = SurfaceReady {
-            surface_id: 5,
-            surface_generation: 2,
-            max_width,
-            max_height,
-        };
-        let owner = SurfaceOwnerBinding::new("home-test-session", 40, 3, 5, 2).unwrap();
-        let config = SurfaceClientConfig {
-            app_id: nagi_sdk::AppId::from_identifier(APP_IDENTIFIER),
-            desktop_id: DESKTOP_SURFACE_APP_ID,
-            correlation_id: ready.correlation_id(),
-        };
-        let mut server = SurfaceServer::new(desktop_stream, owner, config, ready).unwrap();
+        let (app_stream, mut server) = surface_pair((max_width, max_height));
         server.initialize().unwrap();
         server.focus(1).unwrap();
         let (ended, app) = channel();
@@ -108,21 +113,7 @@ impl Desktop {
         owner_stream: UnixStream,
         capabilities: CapabilityContext,
     ) -> Self {
-        let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
-        desktop_stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-        let ready = SurfaceReady {
-            surface_id: 5,
-            surface_generation: 2,
-            max_width,
-            max_height,
-        };
-        let owner = SurfaceOwnerBinding::new("home-test-session", 40, 3, 5, 2).unwrap();
-        let config = SurfaceClientConfig {
-            app_id: nagi_sdk::AppId::from_identifier(APP_IDENTIFIER),
-            desktop_id: DESKTOP_SURFACE_APP_ID,
-            correlation_id: ready.correlation_id(),
-        };
-        let mut server = SurfaceServer::new(desktop_stream, owner, config, ready).unwrap();
+        let (app_stream, mut server) = surface_pair((max_width, max_height));
         let (ended, app) = channel();
         std::thread::spawn(move || {
             let _ = ended.send(run_owner_surface(
@@ -449,6 +440,172 @@ fn start_owner(owner: UnixStream) -> Desktop {
         owner,
         CapabilityContext::default(),
     )
+}
+
+#[cfg(target_os = "linux")]
+fn start_home_product(surface: UnixStream, owner: UnixStream) -> std::process::Child {
+    use std::os::fd::OwnedFd;
+    use std::process::{Command, Stdio};
+
+    // Assign the inherited streams in the child without changing parent descriptors.
+    Command::new("/bin/sh")
+        .args(["-c", r#"exec 3<&0 4<&1 0<&- 1>&-; exec "$@""#, "sh"])
+        .arg(env!("CARGO_BIN_EXE_nagi-home-product"))
+        .args(["--locale", "en-US"])
+        .stdin(Stdio::from(OwnedFd::from(surface)))
+        .stdout(Stdio::from(OwnedFd::from(owner)))
+        .spawn()
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_home(mut child: std::process::Child) -> std::process::ExitStatus {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("Home did not exit");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// U-7: the Linux executable counts the list wait from entry, even when the
+/// Desktop connection is delayed. Both connections use synthetic peers.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_product_draws_the_unavailable_list_within_its_first_picture_budget() {
+    use std::io::Read;
+
+    let expected = picture_from_owner_listing(Locale::EnUs, HomeResult::AppsUnavailable);
+    let (surface, mut desktop) = surface_pair((640, 480));
+    let (owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let started = Instant::now();
+    let child = start_home_product(surface, owner);
+
+    // Home starts the list request after the surface handshake. A new
+    // two-second budget at that point would exceed the first-frame limit.
+    std::thread::sleep(Duration::from_millis(1500));
+    desktop.initialize().unwrap();
+    desktop.focus(1).unwrap();
+    let mut end = OwnerEnd::new();
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+    while desktop.receive_frame().unwrap() != Some(true) {}
+    let drew_after = started.elapsed();
+    assert!(desktop.presented_frame().unwrap().pixels == expected);
+    assert!(
+        drew_after < Duration::from_secs(3),
+        "first picture arrived after {drew_after:?}"
+    );
+    assert_eq!(pid_one.read(&mut [0]).unwrap(), 0);
+
+    drop(desktop);
+    assert!(wait_for_home(child).success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_product_draws_a_timely_listing_after_a_delayed_surface_connection() {
+    let apps = vec![owner_app("org.nagi.notes", "Notes")];
+    let expected =
+        picture_from_owner_listing(Locale::EnUs, HomeResult::Apps { apps: apps.clone() });
+    let (surface, mut desktop) = surface_pair((640, 480));
+    let (owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let child = start_home_product(surface, owner);
+
+    // Complete the surface handshake late, with time left to answer the list.
+    std::thread::sleep(Duration::from_millis(1200));
+    desktop.initialize().unwrap();
+    desktop.focus(1).unwrap();
+    let mut end = OwnerEnd::new();
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+    end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
+    while desktop.receive_frame().unwrap() != Some(true) {}
+    assert!(desktop.presented_frame().unwrap().pixels == expected);
+
+    drop(desktop);
+    assert!(wait_for_home(child).success());
+}
+
+/// U-9 also checks the exit status of the executable that PID 1 launches.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_product_exit_status_distinguishes_answered_and_unanswered_opens() {
+    #[derive(Clone, Copy, Debug)]
+    enum Open {
+        None,
+        AwaitingReply,
+        DeadlineElapsed,
+        Refused,
+        Accepted,
+    }
+
+    for (open, exit_code) in [
+        (Open::None, 0),
+        (Open::AwaitingReply, 1),
+        (Open::DeadlineElapsed, 1),
+        (Open::Refused, 0),
+        (Open::Accepted, 0),
+    ] {
+        let (surface, mut desktop) = surface_pair((640, 480));
+        let (owner, mut pid_one) = UnixStream::pair().unwrap();
+        pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let child = start_home_product(surface, owner);
+
+        desktop.initialize().unwrap();
+        desktop.focus(1).unwrap();
+        let mut end = OwnerEnd::new();
+        assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+        let id = "org.nagi.files";
+        let apps = vec![owner_app(id, "Files")];
+        end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
+        while desktop.receive_frame().unwrap() != Some(true) {}
+
+        let press = |desktop: &mut SurfaceServer, code| {
+            assert!(desktop
+                .dispatch_input(
+                    InputSecurityMode::Ordinary,
+                    SurfaceInputKind::Key {
+                        code,
+                        pressed: true,
+                    },
+                )
+                .unwrap());
+        };
+        if !matches!(open, Open::None) {
+            press(&mut desktop, DOWN);
+            while desktop.receive_frame().unwrap() != Some(true) {}
+            let requested_at = Instant::now();
+            press(&mut desktop, ENTER);
+            assert_eq!(
+                end.receive(&mut pid_one).unwrap(),
+                HomeOperation::OpenApp { id: id.to_owned() }
+            );
+            match open {
+                Open::DeadlineElapsed => {
+                    while desktop.receive_frame().unwrap() != Some(true) {}
+                    assert!(requested_at.elapsed() >= Duration::from_secs(3));
+                }
+                Open::Refused => {
+                    end.reply(&mut pid_one, &HomeResult::OpenRefused).unwrap();
+                    while desktop.receive_frame().unwrap() != Some(true) {}
+                }
+                Open::Accepted => end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap(),
+                Open::AwaitingReply | Open::None => {}
+            }
+        }
+        if !matches!(open, Open::Accepted) {
+            press(&mut desktop, ESC);
+        }
+
+        assert_eq!(wait_for_home(child).code(), Some(exit_code), "{open:?}");
+    }
 }
 
 /// The picture after PID 1 refuses to open the first app.
