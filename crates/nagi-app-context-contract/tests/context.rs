@@ -20,40 +20,75 @@ const SELECTION: ObjectRevision = ObjectRevision {
 
 #[test]
 fn restart_restores_the_logical_session_without_restoring_live_context() {
+    const CHILD: &str = "NAGI_CONTEXT_CONTRACT_CHILD";
+    const TEST: &str = "restart_restores_the_logical_session_without_restoring_live_context";
+    if let Ok(id) = std::env::var(CHILD) {
+        let saved = LogicalSession {
+            scope: OWNER,
+            id: AppSessionId(id.parse().expect("synthetic logical session ID")),
+        };
+        let wrong_app = AppScope {
+            app: AppId(9),
+            ..OWNER
+        };
+        let wrong_profile = AppScope {
+            profile: NonZeroU64::new(9).unwrap(),
+            ..OWNER
+        };
+        for scope in [wrong_app, wrong_profile] {
+            assert!(matches!(
+                ContextSession::resume(saved, scope, NEW),
+                Err(ContextError::Denied)
+            ));
+        }
+        let mut resumed = ContextSession::resume(saved, OWNER, NEW).unwrap();
+        assert_eq!(resumed.checkpoint(), saved);
+        assert_eq!(
+            resumed.publish(OLD, PublishedContext::default()),
+            Err(ContextError::StaleExecution)
+        );
+        let mut checked = Vec::new();
+        let view = resumed
+            .acquire(ContextFields::Objects, |scope, target| {
+                assert_eq!(scope, OWNER);
+                checked.push(target);
+                true
+            })
+            .unwrap();
+        assert_eq!(view.session.id, LOGICAL);
+        assert_eq!(view.context, PublishedContext::default());
+        assert_eq!(checked, [ContextTarget::Application]);
+        return;
+    }
+
     let mut previous = ContextSession::open(OWNER, LOGICAL, OLD);
     previous
         .publish(
             OLD,
             PublishedContext {
                 document: Some(DOCUMENT),
-                selection: None,
+                selection: Some(SELECTION),
             },
         )
         .unwrap();
     let saved = previous.checkpoint();
-    let wrong_app = AppScope {
-        app: AppId(9),
-        ..OWNER
-    };
-    let wrong_profile = AppScope {
-        profile: NonZeroU64::new(9).unwrap(),
-        ..OWNER
-    };
-    assert!(ContextSession::resume(saved, wrong_app, NEW).is_err());
-    assert!(ContextSession::resume(saved, wrong_profile, NEW).is_err());
-
-    let mut resumed = ContextSession::resume(saved, OWNER, NEW).unwrap();
-    assert_eq!(resumed.checkpoint(), saved);
-    assert_eq!(
-        resumed.publish(OLD, PublishedContext::default()),
-        Err(ContextError::StaleExecution)
+    drop(previous);
+    // Pass only the logical ID as a fixture argument. The authenticated
+    // scope is supplied independently. This is not a storage encoding.
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST])
+        .env(CHILD, saved.id.0.to_string())
+        .output()
+        .expect("start the exact Host fixture");
+    assert!(
+        child.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
     );
-    assert_eq!(
-        resumed
-            .acquire(ContextFields::Objects, |_, _| true,)
-            .unwrap()
-            .context,
-        PublishedContext::default()
+    assert!(
+        String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+        "the child must run the selected fixture"
     );
 }
 
@@ -268,62 +303,6 @@ fn document_permissions_do_not_follow_the_object_into_the_selection_field() {
             .unwrap()
             .context,
         selection_only
-    );
-}
-
-#[test]
-fn checkpoint_restores_only_logical_identity_in_a_fresh_process() {
-    const CHILD: &str = "NAGI_CONTEXT_CONTRACT_CHILD";
-    const TEST: &str = "checkpoint_restores_only_logical_identity_in_a_fresh_process";
-    if let Ok(id) = std::env::var(CHILD) {
-        let saved = LogicalSession {
-            scope: OWNER,
-            id: AppSessionId(id.parse().expect("synthetic logical session ID")),
-        };
-        let resumed = ContextSession::resume(saved, OWNER, NEW).unwrap();
-        assert_eq!(resumed.checkpoint(), saved);
-        let mut checked = Vec::new();
-        let view = resumed
-            .acquire(ContextFields::Objects, |scope, target| {
-                assert_eq!(scope, OWNER);
-                checked.push(target);
-                true
-            })
-            .unwrap();
-        assert_eq!(view.session.id, LOGICAL);
-        assert_eq!(view.context, PublishedContext::default());
-        assert_eq!(checked, [ContextTarget::Application]);
-        return;
-    }
-
-    let mut previous = ContextSession::open(OWNER, LOGICAL, OLD);
-    previous
-        .publish(
-            OLD,
-            PublishedContext {
-                document: Some(DOCUMENT),
-                selection: Some(SELECTION),
-            },
-        )
-        .unwrap();
-    let saved = previous.checkpoint();
-    drop(previous);
-    // Pass only the logical ID as a fixture argument. The authenticated
-    // scope is supplied independently. This is not a storage encoding.
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", TEST])
-        .env(CHILD, saved.id.0.to_string())
-        .output()
-        .expect("start the exact Host fixture");
-    assert!(
-        child.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&child.stdout),
-        String::from_utf8_lossy(&child.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&child.stdout).contains("1 passed"),
-        "the child must run the selected fixture"
     );
 }
 
