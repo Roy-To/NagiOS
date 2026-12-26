@@ -128,6 +128,20 @@ impl SystemServiceLaunchLifecycle for LinuxBootServiceLifecycle {
     }
 }
 
+pub(super) fn log_service_observation(
+    admission: &SystemServiceRecoveryAdmission,
+    observation: super::linux_service_lifecycle_log::Observation,
+) {
+    super::log_pid1_stderr(format_args!(
+        "{}",
+        observation.line(
+            admission.service_id().as_str(),
+            admission.catalog_generation().get(),
+            admission.c3_launch_generation().get(),
+        )
+    ));
+}
+
 impl LinuxBootServiceOwner {
     fn new(
         package_store: &File,
@@ -337,6 +351,10 @@ impl LinuxBootServiceOwner {
         if admission.runtime_slot_binding() != &lifecycle.slot || lifecycle.process.is_some() {
             return Err(LaunchPortError::Rejected);
         }
+        log_service_observation(
+            admission,
+            super::linux_service_lifecycle_log::Observation::Starting,
+        );
         // SAFETY: the immutable executable is bound to this admission.
         // The Identity adapter is the C2 owner of the matching pending listener.
         let proof = unsafe {
@@ -778,12 +796,22 @@ impl AuthenticatedBootService<'_> {
     }
 
     pub(super) fn retire(mut self) -> io::Result<()> {
-        finish_without_c1(
+        let result = finish_without_c1(
             &mut self.owner,
             &self.admission,
             self.lifecycle,
             Some(&self.proof),
-        )
+        );
+        use super::linux_service_lifecycle_log::Observation;
+        log_service_observation(
+            &self.admission,
+            if result.is_ok() {
+                Observation::Stopped
+            } else {
+                Observation::Quarantined
+            },
+        );
+        result
     }
 }
 
