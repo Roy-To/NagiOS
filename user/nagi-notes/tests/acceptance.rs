@@ -1748,6 +1748,41 @@ fn albert_page_and_selection_reference_survives_host_persistence() {
 }
 
 #[test]
+fn copying_a_revision_keeps_the_albert_source_without_reusing_the_note_or_block_id() {
+    let sandbox = TempDirectory::new();
+    let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let session = app.create_note("source notes").unwrap();
+    let reference = restart_fixture_reference();
+    let block_id = app
+        .add_albert_reference(&session, reference.clone())
+        .unwrap();
+    let original = session.flush().unwrap();
+    session.delete_block(block_id).unwrap();
+    let latest = session.flush().unwrap();
+    app.close_note(original.id).unwrap();
+
+    let copy = app.restore_as_copy(original.id, original.revision).unwrap();
+    assert_ne!(copy.id, original.id);
+    let [copied_block] = copy.blocks.as_slice() else {
+        panic!("the copied revision must contain precisely one reference");
+    };
+    assert_ne!(copied_block.id, block_id);
+    assert_eq!(copied_block.kind, BlockKind::AlbertReference(reference));
+    assert_eq!(store.load(copy.id).unwrap(), Some(copy));
+    assert!(latest.blocks.is_empty());
+    assert_eq!(store.load(original.id).unwrap(), Some(latest));
+    assert_eq!(
+        store.load_revision(original.id, original.revision).unwrap(),
+        Some(original)
+    );
+}
+
+#[test]
 fn markdown_import_does_not_promote_unsafe_targets_to_clickable_references() {
     let imported = nagi_notes::import_markdown(
         ObjectId(71),
