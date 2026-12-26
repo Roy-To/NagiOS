@@ -81,12 +81,21 @@ fn capture_frame(fixture: &Fixture) -> Result<RgbaImage, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nagi_network_broker_contract::{Binding, Connected, Error, Request};
     use std::io::{self, BufRead, BufReader, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::sync::{Arc, Mutex};
 
     const BROKER_HOST: &str = "nagi-servo-probe.invalid";
     const BROKER_PORT: u16 = 18080;
+    const ADDRESS: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+    const BINDING: Binding = Binding {
+        peer: 1,
+        session: 2,
+        profile: 3,
+        grant: 4,
+        lease: 5,
+    };
 
     fn provide_fixture_connection() -> thread::JoinHandle<io::Result<()>> {
         let listener = TcpListener::bind("127.0.0.1:0").expect("loopback HTTP fixture");
@@ -101,12 +110,21 @@ mod tests {
             if host != BROKER_HOST || port != BROKER_PORT {
                 return Err(io::Error::from(io::ErrorKind::PermissionDenied));
             }
-            connection.lock().unwrap().take().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "test connection already consumed",
-                )
-            })
+            nagi_servo_broker_fixture::connect(
+                Request { host, port },
+                BINDING,
+                || BINDING,
+                || Ok(vec![ADDRESS]),
+                |endpoint| {
+                    let stream = connection
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .ok_or(Error::EndpointMismatch)?;
+                    Ok(Connected { endpoint, stream })
+                },
+            )
+            .map_err(|error| io::Error::other(format!("broker fixture rejected: {error:?}")))
         });
         assert!(servo::set_embedder_tcp_provider(provider).is_ok());
 

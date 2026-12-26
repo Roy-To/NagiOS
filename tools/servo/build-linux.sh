@@ -80,6 +80,12 @@ if [[ "$mode" == embed-probe ]]; then
     patch="$tools_dir/patches/0002-use-embedder-connected-tcp.patch"
     git apply --check "$patch"
     git apply "$patch"
+    mkdir -p crates
+    cp -R -- "$tools_dir/../../crates/nagi-network-broker-contract" crates/
+    cp -R -- "$tools_dir/../../user/nagi-servo-broker-fixture" .
+    patch="$tools_dir/patches/0003-register-broker-fixture.patch"
+    git apply --check "$patch"
+    git apply "$patch"
     cargo_command=(test --package nagi-servo-embed-probe --lib)
 fi
 actual_rust=$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)

@@ -1,0 +1,37 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -4,6 +4,8 @@
+     "components/media/examples",
+     "components/xpath",
+     "ffi/capi",
++    "crates/nagi-network-broker-contract",
++    "nagi-servo-broker-fixture",
+     "nagi-servo-embed-probe",
+     "ports/servoshell",
+     "tests/capi",
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -5580,10 +5580,23 @@
+ ]
+
+ [[package]]
++name = "nagi-network-broker-contract"
++version = "0.1.0"
++
++[[package]]
++name = "nagi-servo-broker-fixture"
++version = "0.1.0"
++dependencies = [
++ "nagi-network-broker-contract",
++]
++
++[[package]]
+ name = "nagi-servo-embed-probe"
+ version = "0.1.0"
+ dependencies = [
+  "dpi",
++ "nagi-network-broker-contract",
++ "nagi-servo-broker-fixture",
+  "rustls",
+  "servo",
+  "url",
