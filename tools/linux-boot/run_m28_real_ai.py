@@ -29,6 +29,9 @@ LOGIN_AUTHENTICATED = "nagi-init: release Login authenticated"
 LOGIN_COMMITTED = "nagi-init: release Login session committed"
 DESKTOP_STARTUP_MARKERS = {
     "registration_ready": REGISTRATION_READY,
+    "registration_language_input_accepted": "NAGI_LINUX_OWNER_LANGUAGE_INPUT_ACCEPTED",
+    "registration_language_confirmed": "NAGI_LINUX_OWNER_LANGUAGE_CONFIRMED",
+    "registration_language_frame_failed": "NAGI_LINUX_OWNER_LANGUAGE_FRAME_FAILED",
     "registration_form_presented": REGISTRATION_FORM_PRESENTED,
     "login_authenticated": LOGIN_AUTHENTICATED,
     "login_committed": LOGIN_COMMITTED,

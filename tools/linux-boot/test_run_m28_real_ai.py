@@ -71,6 +71,9 @@ class MeasurementRunTest(unittest.TestCase):
             guest.serial = Path(tmp) / "serial.log"
             guest.serial.write_text(
                 "NAGI_LINUX_OWNER_REGISTRATION_WAITING_FOR_INPUT\n"
+                "NAGI_LINUX_OWNER_LANGUAGE_INPUT_ACCEPTED\n"
+                "NAGI_LINUX_OWNER_LANGUAGE_CONFIRMED\n"
+                "unrelated NAGI_LINUX_OWNER_LANGUAGE_FRAME_FAILED\n"
                 "NAGI_LINUX_OWNER_LANGUAGE_FRAME_PRESENTED\n"
                 "nagi-init: release Login authenticated\n"
                 "nagi-init: release Login session committed\n"
@@ -80,6 +83,9 @@ class MeasurementRunTest(unittest.TestCase):
             result = guest.failure_progress()
             self.assertEqual(result["desktop_startup"], {
                 "registration_ready": True,
+                "registration_language_input_accepted": True,
+                "registration_language_confirmed": True,
+                "registration_language_frame_failed": False,
                 "registration_form_presented": True,
                 "login_authenticated": True,
                 "login_committed": True,
