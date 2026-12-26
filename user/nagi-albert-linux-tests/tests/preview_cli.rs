@@ -104,3 +104,24 @@ fn the_localized_bookmark_list_opens_the_japanese_page_from_a_drawn_row() {
     assert_ne!(&japanese_list[page.clone()], &reopened[page.clone()]);
     assert_eq!(&reopened[page.clone()], &direct[page]);
 }
+
+#[test]
+fn clicking_the_drawn_tab_rows_restores_each_pages_scroll_pixels() {
+    let render = |commands: &str| {
+        render_preview(&format!(
+            "language ja-JP\naddress https://example.test/en\nwheel -360\nkey ctrl 20\naddress https://example.test/ja\nwheel -240\n{commands}"
+        ))
+    };
+    let second = render("");
+    let list = render("click 180 177\n");
+    let first = render("click 180 177\nclick 42 93\n");
+    let second_again = render("click 180 177\nclick 42 93\nclick 180 177\nclick 42 109\n");
+
+    let page = 110 * RGB_STRIDE..160 * RGB_STRIDE;
+    let expected_first = render_preview("address https://example.test/en\nwheel -360\n");
+    let unscrolled = render_preview("address https://example.test/en\n");
+    assert_ne!(&list[page.clone()], &second[page.clone()]);
+    assert_ne!(&first[page.clone()], &unscrolled[page.clone()]);
+    assert_eq!(&first[page.clone()], &expected_first[page.clone()]);
+    assert_eq!(second_again, second);
+}
