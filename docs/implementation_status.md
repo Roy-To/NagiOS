@@ -1,14 +1,56 @@
+# Home stops waiting for its owner — 2026-12-25
+
+Status: **PARTIAL for 0.2-M26; PID 1 does not answer Home yet.** Home gives up
+on the app list 2 seconds after its process started, and on opening an app after
+3 seconds. It goes on reading keys and drawing while it waits. After a limit it
+closes the owner channel, says that the list could not be loaded or that the app
+could not be opened, and stays open.
+
+If Home ends without having read the answer to an open, it exits with a code
+other than 0, so PID 1 must not start the app. Both limits are first guesses, to
+be measured in boot tests. The tests ran on a macOS host against a simulated
+owner. Product Linux and QEMU were not run.
+
+# Home owner-channel client — 2026-12-25
+
+Status: **PARTIAL for 0.2-M26; client only, with no PID 1 connection yet.**
+`nagi-home-product` now adopts an optional connected AF_UNIX owner stream on
+descriptor 4 and uses `nagi-home-owner-channel` version 1 to list apps and send
+the selected app back. The product keeps its existing unreadable-list state
+when PID 1 supplies no owner stream or answers `apps_unavailable`; it renders a
+successful empty list separately. `open_refused` keeps Home open on that app
+with localized English and Japanese text, and `open_accepted` exits cleanly so
+PID 1 can start the app after Home is gone.
+
+A successful owner listing supplies Home's local `apps.discover` filter so the
+listed apps can be found in Search and sent back for opening; PID 1 still
+decides whether to accept the open. An unavailable listing supplies no search
+permission. Known Settings and Calendar IDs use the Home catalog's English and
+Japanese names instead of the owner-supplied manifest name.
+
+The Host tests cover both listing states, refusal followed by a different
+accepted app, search and opening through the owner channel, the unavailable
+listing remaining unauthorized, known-name localization in both languages,
+and the localized refusal status and its glyphs. The pinned
+`nightly-2025-08-01` aarch64 macOS Host passed 152 tests and warning-denied
+all-targets Clippy. The x86-64 Linux all-targets check passed; product Linux
+execution and QEMU were not run. PID 1, manifests, images, storage, Session and
+workflows are unchanged, and the current image still supplies no descriptor 4.
+
 ## Home owner channel contract, version 1 — 2026-12-25
 
-Status: **PARTIAL for 0.2-M26; a contract crate that nothing uses yet.**
+Status: **PARTIAL for 0.2-M26; used by the feature-gated Home client.**
 `crates/nagi-home-owner-channel` holds the frames, types, limits and message
-order for listing apps and opening one, between Home and PID 1. Search is not
-in it. It checks form only: PID 1 still has to decide whether an app is
-installed, startable and permitted.
+order for listing apps, opening one and searching files and notes, between Home
+and PID 1. It also keeps the order of the answers when a request overtakes a
+search. It checks form only: PID 1 still has to decide whether an app is
+installed, startable and permitted, and no search runs behind it yet.
 
-The contract is not final until its boundary review. Home and `nagi-init` do
-not depend on the crate, and no manifest or image changed. The tests ran on a
-macOS Host; product Linux and QEMU were not run.
+The Home product's `linux-product-entry` feature enables the dependency,
+and the Home surface uses the client to list and open apps. The PID 1
+responder and the package/image provision of the owner descriptor are still
+pending in this change.
+The contract tests ran on macOS Host; product Linux and QEMU were not run.
 
 # PID 1's reap receipt says how an app ended — 2026-12-25
 
@@ -118,6 +160,41 @@ x86-64 Linux when it or a local dependency changes, and fails if fewer tests
 pass than when it was added. It has a read-only token, uses no secrets and boots
 nothing. These are Host tests: they do not replace product Linux or QEMU
 acceptance, which were not run.
+
+## Recovery of an unfinished last C3 journal record — 2026-12-24
+
+Status: **PARTIAL; draft held until boundary review resumes, because this
+changes PID 1's journal.** Refs #1119, plan C (cause 1) and tests U-3 and U-4 in
+`docs/architecture/data-full-boot-1119-investigation.md`.
+
+When PID 1 opens the C3 slot journal and its last record was not completely
+written, it now removes that record, syncs the file and logs the removal. The
+existing prior-boot clearing then runs as usual. It does this only when:
+
+- the record is the last one in the file;
+- bytes are missing from it. A complete record that is damaged still stops, and
+  so does a damaged length that would reach over later records;
+- the last valid record names a boot other than the current one. A record from
+  the same boot, or one that names no boot, still stops.
+
+`user/nagi-init/src/c3_journal_tail.rs` decides the second point from the bytes
+and the last valid record's boot. The record format and the receipt rules are
+unchanged. A damaged length together with a damaged checksum looks like missing
+bytes, so the declared length is believed only when the record kind, the scope's
+own field lengths, the position of the boot ID and the part of the checksum that
+is present all agree with it. A complete record is mistaken for a cut one only if
+damage changes the length and also every one of these that would contradict it.
+
+This alone is not expected to bring back the observed `data-full-start` volume.
+Its record was cut short during a launch, after an earlier prior-boot clear that
+carried C1's previous operation. Clearing again does not carry that operation
+over, so the journal becomes readable but Identity is expected to refuse the
+unresolved operation. That is cause 2 and needs the D-4 decision. This comes from
+reading the code; it was not run.
+
+Not covered: a tail of zeros or other bytes that no append writes, a journal that
+holds only its first record before the unfinished one, and cause 2 (D-4). Tests
+T-5 to T-7, product Linux and QEMU were not run.
 
 ## C3 journal appends are all or nothing — 2026-12-24
 

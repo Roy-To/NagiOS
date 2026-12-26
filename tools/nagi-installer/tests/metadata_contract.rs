@@ -292,6 +292,53 @@ fn corrupted_staged_update_preserves_previous_inventory_and_accepts_retry() {
 }
 
 #[test]
+fn sdk_update_retains_app_data_and_keeps_inventory_aligned_with_the_active_package() {
+    let root = TestRoot::new();
+    let source = |version: &str| {
+        let metadata = AppSdkManifestAdapter.adapt(&manifest(version)).unwrap();
+        PackageSource::from_virtual_files(
+            metadata,
+            vec![VirtualFile {
+                path: ENTRY.into(),
+                contents: version.as_bytes().to_vec(),
+                executable: true,
+            }],
+        )
+        .unwrap()
+    };
+
+    let installer = Installer::open(&root.0).unwrap();
+    let old = installer.install(source("1.0.0")).unwrap();
+    let data = root.0.join("data").join(APP);
+    fs::create_dir_all(&data).unwrap();
+    let note = data.join("note.txt");
+    fs::write(&note, b"keep this note").unwrap();
+
+    let error = installer
+        .install_with(
+            source("2.0.0"),
+            &mut NoopPolicy,
+            &mut FailAt(FailurePoint::AfterActiveSwitch),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InjectedFailure);
+    drop(installer);
+
+    let reopened = Installer::open(&root.0).unwrap();
+    reopened.recover().unwrap();
+    assert_active(&reopened, "1.0.0");
+    assert_eq!(reopened.installed(APP).unwrap(), Some(old));
+    assert_eq!(fs::read(&note).unwrap(), b"keep this note");
+
+    let updated = reopened.install(source("2.0.0")).unwrap();
+    drop(reopened);
+    let reopened = Installer::open(&root.0).unwrap();
+    assert_active(&reopened, "2.0.0");
+    assert_eq!(reopened.installed(APP).unwrap(), Some(updated));
+    assert_eq!(fs::read(&note).unwrap(), b"keep this note");
+}
+
+#[test]
 fn sdk_adapter_preserves_the_manifest_rejection_reason() {
     use nagi_sdk::app_contract::{CapabilityRequest, ManifestDiagnostic};
 
