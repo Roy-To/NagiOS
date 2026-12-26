@@ -1,3 +1,20 @@
+## Public contracts exclude first-party-only APIs — 2026-12-26
+
+Status: **PARTIAL for 0.2-M17; Host contract inspection added.**
+`tests/test_public_contract.py` checks the public contract sources and generated
+bindings for concrete `org.nagi.*` or `com.nagi.*` application identifiers and
+public identifiers that expose the known first-party application names. The
+scope is `idl/application.nidl`, the generated Rust and C bindings, the
+hand-written Rust SDK entry point, and `sdk/rust/src/app_contract` production
+modules. Comments and test-only suffix modules remain allowed to use concrete
+applications as examples and fixtures.
+
+The negative controls inject app-specific Rust declarations, enum variants,
+re-exports, application IDs, C symbols, and IDL names and require the check to
+report each one. The live public contract has none. The Python host regression
+suite passed all 28 tests on the unchanged public API. Product Linux and QEMU
+acceptance were not run, and the wider 0.2-M17 milestone remains partial.
+
 ## Activity and Home Host acceptance evidence — 2026-12-26
 
 Status: **PARTIAL for 0.2-M25 and 0.2-M26; Host acceptance evidence added with
