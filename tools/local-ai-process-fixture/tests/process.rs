@@ -165,6 +165,26 @@ fn real_engine_cancels_then_completes_and_exits() {
 }
 
 #[test]
+fn invalid_profile_pair_is_rejected_before_model_and_transport_initialization() {
+    let output = Command::new(env!("CARGO_BIN_EXE_nagi-local-ai-process-fixture"))
+        .args([
+            "--llama-profiles",
+            "/usr/bin/true",
+            "/usr/bin/./true",
+            "/dev/null/unused-model",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostic.contains("two fixture CPU profiles must refer to distinct executables"));
+    assert!(!diagnostic.contains("completion-profile="));
+    assert!(!diagnostic.contains("unused-model"));
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 #[ignore = "requires both pinned Linux completion profiles, the pinned model and a fixed CPU profile"]
 fn real_engine_uses_the_expected_cpu_profile() {
