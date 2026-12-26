@@ -61,6 +61,42 @@ pass than when it was added. It has a read-only token, uses no secrets and boots
 nothing. These are Host tests: they do not replace product Linux or QEMU
 acceptance, which were not run.
 
+## PID 1 reads queued keys in batches — 2026-12-24
+
+Status: **PARTIAL; Host module tests only. Draft held until boundary review
+resumes, because this changes PID 1.** Refs #1128.
+
+While an app was open, the release Desktop loop in
+`user/nagi-init/src/linux_release_desktop.rs` read one evdev record per pass
+and could paint a whole frame before each read. One key edge is about three
+records and the kernel keeps 64 for this reader, so a slow painter could let
+the buffer overflow, and the kernel then drops everything unread.
+
+- Each pass now reads the records that are already waiting, in order, up to 64.
+  Only the first read may wait. The session, child and frame checks still run
+  once per pass, and the worker still checks the session for every key it sends.
+- Keys read before a sync loss are delivered first, then every key the app
+  still holds is released, so no key stays pressed.
+- A closing Escape ends the batch. Keys before it are handed to the app's
+  queue first; records after it stay unread for the Desktop, as before.
+- When the app closes, PID 1 logs `release app keyboard sync losses=N`. The
+  line holds the count only, including zero, never key codes or text.
+
+- If the keyboard cannot be read any more, the app closes as before, after the
+  keys read until then are handed to its queue.
+
+One behaviour differs: if an app exits by itself, the keys PID 1 has already
+read but the app has not handled are discarded with that app. That is up to one
+batch, plus what is still in the 16-key worker queue and the app's own channel.
+Before, the keys of that batch could reach the Desktop. The Desktop's own input loop, logout, authentication,
+Session, storage and permissions are unchanged.
+
+The seven new tests use a model of the 64-record kernel buffer. With the limit
+set back to one record, the model of typing 32 characters a second against an
+80 ms painter loses keys; with 64 it loses none. The 80 ms figure is an
+assumption, not a measurement. Product Linux and QEMU were not run, so whether
+the guest overflowed in #1128, and whether this fixes it, is unconfirmed.
+
 ## Files copy destination Japanese glyph coverage — 2026-12-24
 
 Status: **PARTIAL for 0.2-M07; the Files product wording now uses glyphs

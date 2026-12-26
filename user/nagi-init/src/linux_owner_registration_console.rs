@@ -612,7 +612,10 @@ pub(super) struct ConsoleKey {
 
 #[cfg(nagi_release_build)]
 pub(super) enum DesktopInput {
+    /// No record was waiting.
     Idle,
+    /// A record that is not a key edge was consumed; more may be waiting.
+    Other,
     Key(InputEvent),
     SyncLost,
 }
@@ -936,6 +939,16 @@ impl BootOwnerConsole {
         &mut self,
         timeout: std::time::Duration,
     ) -> io::Result<Option<ConsoleKey>> {
+        if self.poll_keyboard(timeout)? {
+            self.read_key_event()
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Whether a keyboard record can be read without blocking.
+    #[cfg(all(linux_task24_owner_co_location, linux_task24_initial_login_runtime))]
+    fn poll_keyboard(&self, timeout: std::time::Duration) -> io::Result<bool> {
         const POLLIN: i16 = 0x001;
         let mut descriptor = PollFd {
             fd: self.keyboard.as_raw_fd(),
@@ -949,18 +962,18 @@ impl BootOwnerConsole {
         if result < 0 {
             let error = io::Error::last_os_error();
             return if error.kind() == io::ErrorKind::Interrupted {
-                Ok(None)
+                Ok(false)
             } else {
                 Err(error)
             };
         }
         if result == 0 {
-            return Ok(None);
+            return Ok(false);
         }
         if descriptor.returned != POLLIN {
             return Err(io::Error::other("keyboard poll returned an invalid event"));
         }
-        self.read_key_event()
+        Ok(true)
     }
 
     #[cfg(all(
@@ -972,9 +985,12 @@ impl BootOwnerConsole {
         &mut self,
         timeout: std::time::Duration,
     ) -> io::Result<DesktopInput> {
-        match self.next_console_key_timeout(timeout) {
+        if !self.poll_keyboard(timeout)? {
+            return Ok(DesktopInput::Idle);
+        }
+        match self.read_key_event() {
             Ok(Some(key)) => Ok(DesktopInput::Key(key.event)),
-            Ok(None) => Ok(DesktopInput::Idle),
+            Ok(None) => Ok(DesktopInput::Other),
             Err(error)
                 if error
                     .get_ref()
