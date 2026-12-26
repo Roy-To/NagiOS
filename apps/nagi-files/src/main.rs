@@ -95,7 +95,7 @@ fn run() -> Result<(), String> {
         );
         if let Some(result) = common_result {
             if let Err(error) = result {
-                println!("{}", localized_error(locale, &error));
+                report_preview_error(&mut app, locale, &error);
             }
             continue;
         }
@@ -135,7 +135,7 @@ fn run() -> Result<(), String> {
             _ => Err(FilesError::new(FilesErrorKind::InvalidLocation)),
         };
         if let Err(error) = result {
-            println!("{}", localized_error(locale, &error));
+            report_preview_error(&mut app, locale, &error);
         }
     }
     Ok(())
@@ -465,4 +465,49 @@ fn report_operation(result: &nagi_files::OperationResult) {
 
 fn localized_error(locale: Locale, error: &FilesError) -> String {
     localization::error_message(locale, error)
+}
+
+fn report_preview_error(app: &mut FilesApp, locale: Locale, error: &FilesError) {
+    if error.kind == FilesErrorKind::PartialFailure {
+        app.state.navigate_to(app.state.location.clone());
+        app.state.load_state = nagi_files::ViewLoadState::Error(error.kind);
+    }
+    println!("{}", localized_error(locale, error));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nagi_files::{InMemoryProvider, ViewLoadState};
+
+    #[test]
+    fn preview_requires_a_fresh_listing_after_partial_failure() {
+        let mut provider = InMemoryProvider::new();
+        let folder = Location::parse("archive").unwrap();
+        provider.insert_folder(&folder).unwrap();
+        let location = Location::parse("archive/report.txt").unwrap();
+        let entry = provider.insert_file(&location, b"before").unwrap();
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            folder.clone(),
+            CapabilityRight::Enumerate,
+        )]);
+        let mut service = FilesService::new(provider, rights);
+        let mut app = FilesApp::new(folder.clone());
+        app.refresh(&mut service).unwrap();
+        app.state.select(entry.id, false).unwrap();
+
+        report_preview_error(&mut app, Locale::EnUs, &FilesError::new(FilesErrorKind::Conflict));
+        assert_eq!(app.state.focused, Some(entry.id));
+        report_preview_error(
+            &mut app, Locale::EnUs, &FilesError::new(FilesErrorKind::PartialFailure),
+        );
+        assert_eq!(app.state.location, folder);
+        assert!(app.state.entries.is_empty());
+        assert!(app.state.selected.is_empty());
+        assert_eq!(app.state.load_state, ViewLoadState::Error(FilesErrorKind::PartialFailure));
+
+        app.refresh(&mut service).unwrap();
+        assert_eq!(app.state.entries[0].id, entry.id);
+        assert_eq!(app.state.focused, None);
+    }
 }
