@@ -7,6 +7,7 @@ import unittest
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPSHandler, ProxyHandler, build_opener
 
+import local_https
 from local_https import PAGE_PATH, server
 
 
@@ -23,8 +24,8 @@ class LocalServerTests(unittest.TestCase):
                 "-addext", "subjectAltName=IP:127.0.0.1",
                 "-keyout", str(key), "-out", str(certificate),
             ], check=True, capture_output=True)
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            context.load_cert_chain(certificate, key)
+            context = local_https.server_context(certificate, key)
+            self.assertEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
             with server(page, context) as endpoint:
                 host, port = endpoint.server_address
                 self.assertEqual(host, "127.0.0.1")

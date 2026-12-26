@@ -7,7 +7,14 @@ import ssl
 PAGE_PATH = "/probe.html"
 
 
-def server(page, context=None):
+def server_context(certificate, key):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(certificate, key)
+    return context
+
+
+def server(page, context):
     content = page.read_bytes()
 
     class Handler(BaseHTTPRequestHandler):
@@ -22,8 +29,7 @@ def server(page, context=None):
             self.wfile.write(content)
 
     endpoint = HTTPServer(("127.0.0.1", 0), Handler)
-    if context is not None:
-        endpoint.socket = context.wrap_socket(endpoint.socket, server_side=True)
+    endpoint.socket = context.wrap_socket(endpoint.socket, server_side=True)
     return endpoint
 
 
@@ -32,9 +38,7 @@ def main():
     for name in ("page", "certificate", "key", "ready"):
         parser.add_argument(name, type=Path)
     args = parser.parse_args()
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(args.certificate, args.key)
-    with server(args.page, context) as endpoint:
+    with server(args.page, server_context(args.certificate, args.key)) as endpoint:
         with args.ready.open("x", encoding="ascii") as ready:
             ready.write(f"https://127.0.0.1:{endpoint.server_port}{PAGE_PATH}\n")
         endpoint.serve_forever()
