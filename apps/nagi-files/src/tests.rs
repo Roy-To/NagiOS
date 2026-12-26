@@ -918,6 +918,38 @@ fn workspace_actions_use_the_same_resource_across_sandbox_rename_and_reopen() {
 }
 
 #[test]
+fn workspace_actions_reject_a_stale_selection_after_same_name_replacement() {
+    let workspace = WorkspaceRecorder::default();
+    let references = workspace.0.clone();
+    let mut service = memory_service().with_workspace_sink(workspace);
+    let location = Location::parse("project.txt").unwrap();
+    let original = service.provider_mut().insert_file(&location, b"original").unwrap();
+    service.add_to_workspace(&original, "project", Actor::User).unwrap();
+    let (trashed, _) = service.trash(&original, Actor::User).unwrap();
+    let replacement = service.provider_mut().insert_file(&location, b"replacement").unwrap();
+
+    for call in [
+        FilesActionCall::AddToWorkspace {
+            resource: original.clone(),
+            workspace_id: "another project".into(),
+        },
+        FilesActionCall::RemoveFromWorkspace {
+            resource: original.clone(),
+            workspace_id: "project".into(),
+        },
+    ] {
+        assert_eq!(
+            FilesActionApi::execute(&mut service, call, Actor::User).unwrap_err().kind,
+            FilesErrorKind::Conflict
+        );
+    }
+    assert_eq!(*references.lock().unwrap(), [("project".into(), original.id)]);
+    assert_eq!(service.metadata(&location).unwrap().id, replacement.id);
+    assert_eq!(service.read_file(&location).unwrap(), b"replacement");
+    assert_eq!(service.list_trash().unwrap(), vec![trashed]);
+}
+
+#[test]
 fn workspace_action_reports_missing_provider_without_changing_resource() {
     let mut service = memory_service();
     let source = service
