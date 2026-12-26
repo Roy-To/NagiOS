@@ -1463,6 +1463,38 @@ mod save_crash_tests {
     }
 
     #[test]
+    fn trash_index_reopens_legacy_line_endings_without_rewriting_the_index() {
+        let temp = TempSandbox::new();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let mut trashed = Vec::new();
+        for (name, contents) in [("first", b"first".as_slice()), ("記録", b"second")] {
+            fs::write(temp.path().join(name), contents).unwrap();
+            let source = Location::parse(name).unwrap();
+            trashed.push((provider.trash(&source).unwrap(), contents));
+        }
+        drop(provider);
+
+        let index = temp.path().join(INTERNAL_DIR).join(INDEX_FILE);
+        let legacy = fs::read_to_string(&index)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        fs::write(&index, &legacy).unwrap();
+        let mut reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(reopened.list_trash().unwrap().len(), trashed.len());
+        assert_eq!(fs::read_to_string(&index).unwrap(), legacy);
+        for (item, contents) in trashed {
+            let entry = reopened.restore(item.id).unwrap();
+            assert_eq!(entry.id, item.id);
+            assert_eq!(
+                reopened.read_file(&entry.child_location(), 32).unwrap(),
+                contents
+            );
+        }
+    }
+
+    #[test]
     fn save_crash_trash_index_failure_leaves_original_in_place() {
         let temp = TempSandbox::new();
         fs::create_dir(temp.path().join("folder")).unwrap();
@@ -1898,15 +1930,12 @@ fn read_trash_index(
     if index_metadata.file_type().is_symlink() || !index_metadata.is_file() {
         return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
     }
-    let mut index_file = open_read_file(internal, INDEX_FILE)?;
-    let mut contents = String::new();
-    index_file
-        .read_to_string(&mut contents)
-        .map_err(map_io_error)?;
+    let index_file = BufReader::new(open_read_file(internal, INDEX_FILE)?);
     let mut items = Vec::new();
     let mut seen_ids = BTreeSet::new();
     let mut seen_names = BTreeSet::new();
-    for line in contents.lines() {
+    for line in index_file.lines() {
+        let line = line.map_err(map_io_error)?;
         let fields: Vec<_> = line.split('\t').collect();
         if fields.len() != 6 {
             return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
