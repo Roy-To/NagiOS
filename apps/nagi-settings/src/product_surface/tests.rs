@@ -443,7 +443,7 @@ fn desktop_primary_press_uses_the_drawn_settings_row_and_preserves_the_action_ga
     feature = "m10-desktop"
 ))]
 #[test]
-fn initial_frame_uses_desktop_assigned_correlation_id_for_product_pointer_input() {
+fn initial_frame_uses_desktop_assigned_correlation_id() {
     use std::os::unix::net::UnixStream;
 
     use nagi_desktop_surface_contract::{
