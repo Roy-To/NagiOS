@@ -337,7 +337,13 @@ class Flow:
                 guest = Guest(self.bundle, run, boot)
                 try:
                     outcome = phase(guest)
-                finally:
+                except BaseException:
+                    try:
+                        guest.stop()
+                    except (OSError, RuntimeError, TimeoutError) as cleanup_error:
+                        result["cleanup_error"] = str(cleanup_error)
+                    raise
+                else:
                     guest.stop()
             result["persisted"] = outcome
             result["saved_text"] = saved_text(run / "data.raw")

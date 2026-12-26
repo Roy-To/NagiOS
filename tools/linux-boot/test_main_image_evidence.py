@@ -127,3 +127,31 @@ class EvidenceTests(unittest.TestCase):
             guest.assert_not_called()
             self.assertIs(result["passed"], False)
             self.assertIn("Data copy", result["error"])
+
+    def test_guest_cleanup_cannot_hide_the_failed_boot(self):
+        from unittest.mock import patch
+        import run_main_image_flow as flow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bundle = base / "bundle"
+            bundle.mkdir()
+            initial = b"synthetic"
+            (bundle / "data-template.raw").write_bytes(initial)
+            identity = {"source": "a" * 40, "artifacts": {
+                "data-template.raw": hashlib.sha256(initial).hexdigest(),
+            }}
+            with (
+                patch.object(flow, "evidence", return_value=identity),
+                patch.object(flow, "Guest") as guest,
+                patch.object(flow.Flow, "first_boot",
+                             side_effect=flow.FlowError("guest stopped before READY")),
+                patch.object(flow.Flow, "second_boot") as second_boot,
+            ):
+                guest.return_value.stop.side_effect = OSError("serial capture unavailable")
+                result = flow.Flow(bundle, base / "report", "en").run()
+            guest.return_value.stop.assert_called_once_with()
+            second_boot.assert_not_called()
+            self.assertIs(result["passed"], False)
+            self.assertEqual(result["error"], "guest stopped before READY")
+            self.assertEqual(result["cleanup_error"], "serial capture unavailable")
