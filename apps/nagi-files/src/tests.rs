@@ -902,6 +902,49 @@ fn sandbox_agent_move_stops_before_checkpoint_when_activity_rejects_start() {
 }
 
 #[test]
+fn sandbox_agent_move_collision_records_failure_without_replacing_either_resource() {
+    let temp = TempSandbox::new();
+    let source_path = Location::parse("report.txt").unwrap();
+    let archive = Location::parse("archive").unwrap();
+    let occupied_path = Location::parse("archive/report.txt").unwrap();
+    fs::create_dir(temp.path().join(archive.as_str())).unwrap();
+    fs::write(temp.path().join(source_path.as_str()), b"source bytes").unwrap();
+    fs::write(temp.path().join(occupied_path.as_str()), b"destination bytes").unwrap();
+    let activity = ActivityRecorder::default();
+    let mut files = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    )
+    .with_activity_sink(activity.clone());
+    let source = files.metadata(&source_path).unwrap();
+    let occupied = files.metadata(&occupied_path).unwrap();
+
+    let error = files
+        .move_item(&source, &archive, &source.name, Actor::Agent)
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::Conflict);
+    drop(files);
+
+    let reopened = SandboxProvider::new(temp.path()).unwrap();
+    for (entry, expected) in [
+        (&source, b"source bytes".as_slice()),
+        (&occupied, b"destination bytes".as_slice()),
+    ] {
+        let path = entry.child_location();
+        assert_eq!(reopened.metadata(&path).unwrap().id, entry.id);
+        assert_eq!(reopened.read_file(&path, 32).unwrap(), expected);
+    }
+    let events = activity.0.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].result, ActivityOutcome::Started);
+    assert_eq!(events[1].result, ActivityOutcome::Failed(error.kind));
+    assert_eq!(events[1].transaction_id, events[0].transaction_id);
+    assert_eq!(events[1].source.as_ref(), Some(&source_path));
+    assert_eq!(events[1].destination.as_ref(), Some(&occupied_path));
+    assert_eq!(events[1].target_resources, vec![source.id]);
+}
+
+#[test]
 fn duplicate_action_has_its_own_action_id_and_preserves_the_source() {
     let mut service = memory_service();
     let source = service
