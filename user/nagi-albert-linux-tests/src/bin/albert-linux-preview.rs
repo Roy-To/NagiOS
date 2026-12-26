@@ -729,6 +729,28 @@ mod tests {
     }
 
     #[test]
+    fn clicking_the_first_visible_history_row_uses_the_scrolled_offset() {
+        let mut preview = Preview::new();
+        for page in 1..=8 {
+            preview
+                .command(&format!("address https://example.test/{page}"))
+                .unwrap();
+        }
+        preview.command("click 24 177").unwrap();
+        preview.command("wheel -720").unwrap();
+
+        let frame = preview.frame().unwrap();
+        let selected_row_pixel = 150 * STRIDE + 295 * 4;
+        assert_eq!(
+            &frame[selected_row_pixel..selected_row_pixel + 4],
+            &[192, 223, 220, 255]
+        );
+        preview.command("click 42 93").unwrap();
+        assert_eq!(preview.url(), "https://example.test/6");
+        assert!(preview.panel.is_none());
+    }
+
+    #[test]
     fn pointer_link_wheel_back_and_tab_use_the_existing_chrome() {
         let mut preview = Preview::new();
         let blank = preview.frame().unwrap();
