@@ -175,7 +175,7 @@ pub fn draw(frame: &SearchFrame, width: u16, height: u16) -> SearchImage {
         ColorRole::Danger,
     );
     let rows: Vec<_> = frame.rows.iter().map(list_row).collect();
-    let shows_selection = draw_rows(&mut canvas, &rows, y, bottom, text_width);
+    let shows_selection = draw_rows(&mut canvas, &rows, y, bottom, text_width, |_, _| {});
     SearchImage {
         width,
         height,
@@ -309,18 +309,42 @@ fn list_row(row: &SearchRow) -> ListRow<'_> {
     }
 }
 
+/// A readable row from the last drawn frame.
+pub(crate) struct RowTarget<Id> {
+    pub(crate) id: Id,
+    top: i32,
+    width: i32,
+}
+
+impl<Id> RowTarget<Id> {
+    pub(crate) fn contains(&self, x: u16, y: u16) -> bool {
+        (MARGIN..MARGIN + self.width).contains(&i32::from(x))
+            && (self.top..self.top + ROW_HEIGHT - 1).contains(&i32::from(y))
+    }
+}
+
 /// Draws the rows that fit, late enough to show the selected one. Returns
 /// whether that row and at least the start of its title are on the image.
-fn draw_rows(canvas: &mut Canvas, rows: &[ListRow], y: i32, bottom: i32, width: i32) -> bool {
+fn draw_rows(
+    canvas: &mut Canvas,
+    rows: &[ListRow],
+    y: i32,
+    bottom: i32,
+    width: i32,
+    mut target: impl FnMut(usize, i32),
+) -> bool {
     let visible = ((bottom - y) / ROW_HEIGHT).max(0) as usize;
     let selected = rows.iter().position(|row| row.selected);
     let first = selected.map_or(0, |index| (index + 1).saturating_sub(visible));
-    for (index, row) in (0..).zip(rows.iter().skip(first).take(visible)) {
-        draw_row(canvas, row, y + index * ROW_HEIGHT, width);
+    let mut shows_selection = false;
+    for (index, row) in rows.iter().enumerate().skip(first).take(visible) {
+        let top = y + (index - first) as i32 * ROW_HEIGHT;
+        if draw_row(canvas, row, top, width) {
+            shows_selection |= row.selected;
+            target(index, top);
+        }
     }
-    visible > 0
-        && selected
-            .is_some_and(|index| visible_title(rows[index].title, row_text_width(width)).is_some())
+    shows_selection
 }
 
 /// Room for text inside the selection frame of a row.
@@ -328,7 +352,7 @@ fn row_text_width(width: i32) -> i32 {
     width - 10
 }
 
-fn draw_row(canvas: &mut Canvas, row: &ListRow, y: i32, width: i32) {
+fn draw_row(canvas: &mut Canvas, row: &ListRow, y: i32, width: i32) -> bool {
     if row.selected {
         canvas.fill(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Surface);
         canvas.frame(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Focus);
@@ -339,11 +363,13 @@ fn draw_row(canvas: &mut Canvas, row: &ListRow, y: i32, width: i32) {
     } else {
         ColorRole::TextSecondary
     };
-    if let Some(title) = visible_title(row.title, room) {
-        canvas.text(x, y + 3, &title, title_role);
+    let title = visible_title(row.title, room);
+    if let Some(title) = &title {
+        canvas.text(x, y + 3, title, title_role);
     }
     let detail = shortened(&row.detail, room);
     canvas.text(x, y + 14, &detail, ColorRole::TextSecondary);
+    title.is_some()
 }
 
 /// Break text at spaces, or anywhere in text without them.

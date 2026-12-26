@@ -1,12 +1,13 @@
 //! Draws the Home app list with the rows, keys and text of the Search surface.
 
+use nagi_model::AppId;
 use nagi_ui::interaction::ComponentKind;
 use nagi_ui::{ColorRole, KeyboardOperation};
 
 use super::items::{plain_node, ScreenItem};
 use super::{
-    draw_keys, draw_lines, draw_rows, wrap, wrap_keys, Canvas, ListRow, SearchImage, LINE_PITCH,
-    MARGIN, ROW_HEIGHT,
+    draw_keys, draw_lines, draw_rows, wrap, wrap_keys, Canvas, ListRow, RowTarget, SearchImage,
+    LINE_PITCH, MARGIN, ROW_HEIGHT,
 };
 use crate::home_screen::{HomeFrame, HomePhase, HomeRow};
 
@@ -55,6 +56,14 @@ pub fn home_items(frame: &HomeFrame) -> Vec<ScreenItem> {
 /// key for Search first, then the title, the other keys and the status. A row,
 /// which has its own reason text, stays longest.
 pub fn draw_home(frame: &HomeFrame, width: u16, height: u16) -> SearchImage {
+    draw_home_with_targets(frame, width, height).0
+}
+
+pub(crate) fn draw_home_with_targets(
+    frame: &HomeFrame,
+    width: u16,
+    height: u16,
+) -> (SearchImage, Vec<RowTarget<AppId>>) {
     let mut canvas = Canvas::new(width, height);
     let (surface_width, surface_height) = (i32::from(width), i32::from(height));
     canvas.fill(0, 0, surface_width, surface_height, ColorRole::Canvas);
@@ -103,13 +112,23 @@ pub fn draw_home(frame: &HomeFrame, width: u16, height: u16) -> SearchImage {
         role,
     );
     let rows: Vec<_> = frame.rows.iter().map(list_row).collect();
-    let shows_selection = draw_rows(&mut canvas, &rows, y, bottom, text_width);
-    SearchImage {
-        width,
-        height,
-        rgba8: canvas.rgba8,
-        shows_selection,
-    }
+    let mut targets = Vec::new();
+    let shows_selection = draw_rows(&mut canvas, &rows, y, bottom, text_width, |index, top| {
+        targets.push(RowTarget {
+            id: frame.rows[index].app_id,
+            top,
+            width: text_width,
+        });
+    });
+    (
+        SearchImage {
+            width,
+            height,
+            rgba8: canvas.rgba8,
+            shows_selection,
+        },
+        targets,
+    )
 }
 
 fn list_row(row: &HomeRow) -> ListRow<'_> {

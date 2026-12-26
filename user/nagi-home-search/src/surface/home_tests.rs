@@ -612,3 +612,28 @@ fn every_message_home_can_show_has_glyphs() {
         }
     }
 }
+
+#[test]
+fn home_pointer_targets_follow_the_drawn_apps_after_scrolling() {
+    let mut screen = ready(Locale::EnUs, apps(9));
+    screen.handle_key(KeyCode::End);
+    let frame = screen.frame();
+    let (image, targets) = super::home::draw_home_with_targets(&frame, 320, 200);
+    assert_eq!(
+        targets.last().map(|hit| hit.id),
+        frame.rows.last().map(|row| row.app_id)
+    );
+    assert!(!targets.iter().any(|hit| hit.id == frame.rows[0].app_id));
+    for target in targets {
+        let row = frame
+            .rows
+            .iter()
+            .find(|row| row.app_id == target.id)
+            .unwrap();
+        let (x, y) = find(&image, &row.name, ColorRole::TextPrimary).unwrap();
+        assert!(target.contains(x as u16, y as u16), "{}", row.name);
+        assert!(!target.contains(0, y as u16));
+    }
+    let (_, tiny_targets) = super::home::draw_home_with_targets(&frame, 24, 200);
+    assert!(tiny_targets.is_empty());
+}
