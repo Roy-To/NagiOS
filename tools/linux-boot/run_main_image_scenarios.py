@@ -41,8 +41,9 @@ This is a scheduled check of main, not 0.2 release acceptance.
 from __future__ import annotations
 
 import argparse
-import os
+import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -1013,6 +1014,10 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_so
     try:
         result.update(evidence(bundle, expected_source))
         shutil.copyfile(bundle / "data-template.raw", s.data)
+        with s.data.open("rb") as data:
+            digest = hashlib.file_digest(data, "sha256").hexdigest()
+        if digest != result["artifacts"]["data-template.raw"]:
+            raise ValueError("initial Data copy differs from the verified template")
         checks = SCENARIOS[name](s)
         result["checks"] = checks
         if not checks or any(type(passed) is not bool for passed in checks.values()):

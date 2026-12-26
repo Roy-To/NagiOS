@@ -1,6 +1,7 @@
 """Host-only checks for scenario result classification."""
 
 import contextlib
+import hashlib
 import io
 import json
 import tempfile
@@ -12,6 +13,10 @@ import run_main_image_scenarios as scenarios
 
 
 SOURCE = "1" * 40
+FIXTURE = b"fixture"
+IDENTITY = {"source": SOURCE, "artifacts": {
+    "data-template.raw": hashlib.sha256(FIXTURE).hexdigest(),
+}}
 
 
 class ScenarioEvidenceTests(unittest.TestCase):
@@ -19,7 +24,7 @@ class ScenarioEvidenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "build.json").write_text('{"source": "unverified"}')
-            (root / "data-template.raw").write_bytes(b"fixture")
+            (root / "data-template.raw").write_bytes(FIXTURE)
             body = Mock(return_value={"saved": True})
             with patch.dict(scenarios.SCENARIOS, {"fixture": body}):
                 result = scenarios.run_scenario("fixture", root, root / "output", "en", SOURCE)
@@ -31,10 +36,10 @@ class ScenarioEvidenceTests(unittest.TestCase):
         for observations in ({}, {"saved": "unobserved"}, {"saved": True}):
             with self.subTest(observations=observations), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                (root / "data-template.raw").write_bytes(b"fixture")
+                (root / "data-template.raw").write_bytes(FIXTURE)
                 output = root / "output"
                 with (patch.dict(scenarios.SCENARIOS, {"fixture": lambda _: observations}),
-                      patch.object(scenarios, "evidence", return_value={"source": SOURCE, "artifacts": {}})):
+                      patch.object(scenarios, "evidence", return_value=IDENTITY)):
                     result = scenarios.run_scenario("fixture", root, output, "en", SOURCE)
                 self.assertEqual(result["source"], SOURCE)
                 self.assertEqual(result["scope"], "development_guest")
@@ -53,7 +58,7 @@ class ScenarioEvidenceTests(unittest.TestCase):
             root = Path(tmp)
             output = root / "output"
             with (patch.dict(scenarios.SCENARIOS, {"fixture": self.fail}),
-                  patch.object(scenarios, "evidence", return_value={"source": SOURCE, "artifacts": {}})):
+                  patch.object(scenarios, "evidence", return_value=IDENTITY)):
                 result = scenarios.run_scenario("fixture", root, output, "ja", SOURCE)
             self.assertIs(result["passed"], False)
             self.assertIn("data-template.raw", result["error"])
@@ -71,3 +76,18 @@ class ScenarioEvidenceTests(unittest.TestCase):
                     self.assertEqual(scenarios.exit_code("fixture", {
                         "passed": False, "locale": "en", "checks": checks, "error": error,
                     }), expected)
+
+    def test_copied_data_must_match_the_fixed_template_before_the_scenario(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "data-template.raw").write_bytes(FIXTURE)
+            body = Mock(return_value={"saved": True})
+            with (patch.dict(scenarios.SCENARIOS, {"fixture": body}),
+                  patch.object(scenarios, "evidence", return_value=IDENTITY),
+                  patch.object(scenarios.shutil, "copyfile",
+                               side_effect=lambda _source, dest: dest.write_bytes(b"wrong"))):
+                result = scenarios.run_scenario("fixture", root, root / "output", "en", SOURCE)
+            body.assert_not_called()
+            self.assertIs(result["passed"], False)
+            self.assertIn("Data copy", result["error"])
+            self.assertEqual(result["artifacts"], IDENTITY["artifacts"])
