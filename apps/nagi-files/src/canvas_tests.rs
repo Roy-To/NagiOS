@@ -381,12 +381,12 @@ fn hidden_resource_rows_do_not_accept_pointer_hits_at_the_pane_cutoff() {
     state.select(id, false).unwrap();
     let layout = state.layout();
 
-    for width in [44, 47] {
+    for width in [44, 47, 48, 142] {
         let bounds = FilesCanvasRect::new(0, 0, width, 200);
         let canvas = draw(&state, bounds, Locale::EnUs);
         assert!(!canvas.commands.iter().any(|command| matches!(
             command,
-            DrawCommand::Text(_, value, _, _) if value.contains("report.txt")
+            DrawCommand::Text(_, value, _, _) if value.starts_with("F: ")
         )));
         let resources = pane_bounds(bounds)[1];
         assert_eq!(
@@ -400,9 +400,9 @@ fn hidden_resource_rows_do_not_accept_pointer_hits_at_the_pane_cutoff() {
         );
     }
 
-    let bounds = FilesCanvasRect::new(0, 0, 48, 200);
+    let bounds = FilesCanvasRect::new(0, 0, 143, 200);
     let canvas = draw(&state, bounds, Locale::EnUs);
-    let row = row_bounds(&canvas, "F: report.txt").expect("the row is visible at width 48");
+    let row = row_bounds(&canvas, "F: report.txt").expect("the row is visible at width 143");
     assert_eq!(hit_test_resource(bounds, &layout, row.x, row.y), Some(id));
 }
 

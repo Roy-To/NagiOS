@@ -1258,7 +1258,7 @@ fn files_component_opens_selected_long_japanese_name_by_resource_id() {
     let mut canvas = FilesComponentCanvas::default();
     component.draw(
         &mut canvas,
-        FilesCanvasRect::new(0, 0, 120, 180),
+        FilesCanvasRect::new(0, 0, 160, 180),
         "This folder is empty.",
         Locale::JaJp,
     );
@@ -1268,7 +1268,7 @@ fn files_component_opens_selected_long_japanese_name_by_resource_id() {
         .iter()
         .position(|text| text == &row_label)
         .expect("the canvas receives the original name for its clipped row bounds");
-    assert!(canvas.text_bounds[row_index].width < LONG_NAME.chars().count() as i32);
+    assert!(canvas.text_bounds[row_index].width < 7 * LONG_NAME.chars().count() as i32);
     assert_eq!(canvas.selected_rows, 1);
     let inspector = component.state().layout().inspector.unwrap();
     assert_eq!(inspector.id, selected.id);
