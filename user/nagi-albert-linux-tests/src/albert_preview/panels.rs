@@ -2,7 +2,7 @@ use nagi_albert::browser_state::BrowserState;
 use nagi_albert::ui::{self, BrowserChromeAction as Action};
 use nagi_localization::{text, Locale};
 
-use super::{draw_text, paint_rect, HEIGHT, WIDTH};
+use super::{draw_text, paint_rect, wheel_row, HEIGHT, WIDTH};
 
 pub(super) const NAV_Y: u32 = 168;
 const NAV_SLOT_WIDTH: u32 = 84;
@@ -88,27 +88,46 @@ pub(super) fn panel_at(x: u32, y: u32) -> Option<Panel> {
 pub(super) struct PanelState {
     pub(super) kind: Panel,
     selected: usize,
+    wheel_remainder: i32,
 }
 
 impl PanelState {
     pub(super) fn new(kind: Panel) -> Self {
-        Self { kind, selected: 0 }
+        Self {
+            kind,
+            selected: 0,
+            wheel_remainder: 0,
+        }
     }
 
     fn first_visible(&self) -> usize {
         (self.selected + 1).saturating_sub(VISIBLE_ROWS)
     }
 
-    pub(super) fn move_by(&mut self, state: &BrowserState, rows: isize) {
+    fn last_row(&self, state: &BrowserState) -> usize {
         let count = match self.kind {
             Panel::History => state.history().len(),
             Panel::Bookmarks => state.bookmarks().entries().len(),
             Panel::Tabs => state.tabs().len(),
         };
+        count.saturating_sub(1)
+    }
+
+    pub(super) fn move_by(&mut self, state: &BrowserState, rows: isize) {
         self.selected = self
             .selected
             .saturating_add_signed(rows)
-            .min(count.saturating_sub(1));
+            .min(self.last_row(state));
+        self.wheel_remainder = 0;
+    }
+
+    pub(super) fn wheel(&mut self, state: &BrowserState, delta: i16) {
+        self.selected = wheel_row(
+            self.selected,
+            self.last_row(state),
+            &mut self.wheel_remainder,
+            delta,
+        );
     }
 
     pub(super) fn action(

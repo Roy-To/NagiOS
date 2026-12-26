@@ -46,9 +46,12 @@ impl FakeEngine {
     }
 
     fn wheel(&mut self, delta: i16) {
-        let units = self.wheel_remainder + i32::from(delta);
-        self.scroll = (i32::from(self.scroll) - units / 120).clamp(0, i32::from(MAX_SCROLL)) as u8;
-        self.wheel_remainder = units % 120;
+        self.scroll = wheel_row(
+            usize::from(self.scroll),
+            usize::from(MAX_SCROLL),
+            &mut self.wheel_remainder,
+            delta,
+        ) as u8;
     }
 
     fn page(&self, url: &str) -> Vec<u8> {
@@ -89,6 +92,18 @@ impl FakeEngine {
         }
         pixels
     }
+}
+
+fn wheel_row(current: usize, end: usize, remainder: &mut i32, delta: i16) -> usize {
+    let units = *remainder + i32::from(delta);
+    let next = current
+        .saturating_add_signed((-units / 120) as isize)
+        .min(end);
+    *remainder = units % 120;
+    if (next == 0 && *remainder > 0) || (next == end && *remainder < 0) {
+        *remainder = 0;
+    }
+    next
 }
 
 fn glyph(character: char) -> ([u16; 9], usize) {
@@ -343,7 +358,7 @@ impl Preview {
 
     fn wheel(&mut self, delta: i16) {
         if let Some(panel) = &mut self.panel {
-            panel.move_by(&self.state, -i32::from(delta) as isize / 120);
+            panel.wheel(&self.state, delta);
         } else if let Some(tab) = self.state.active_tab_id() {
             self.engines.entry(tab).or_default().wheel(delta);
         }
@@ -521,6 +536,26 @@ mod tests {
         preview.dispatch(Action::CloseTab(second)).unwrap();
         assert_eq!(preview.scroll(), 0);
         assert!(!preview.engines.contains_key(&second));
+    }
+
+    #[test]
+    fn wheel_keeps_half_notches_inside_a_page_or_list_and_reverses_at_the_edges() {
+        let mut preview = Preview::new();
+        preview.command("address https://example.test/en").unwrap();
+        preview.command("wheel 60").unwrap();
+        preview.command("wheel -120").unwrap();
+        assert_eq!(preview.scroll(), 1);
+        preview.command("wheel -1200").unwrap();
+        preview.command("wheel -60").unwrap();
+        preview.command("wheel 120").unwrap();
+        assert_eq!(preview.scroll(), MAX_SCROLL - 1);
+
+        preview.command("address https://example.test/ja").unwrap();
+        preview.command("panel history").unwrap();
+        preview.command("wheel -60").unwrap();
+        preview.command("wheel -60").unwrap();
+        preview.key(28, false, false).unwrap();
+        assert_eq!(preview.url(), FIRST_PAGE);
     }
 
     #[test]
