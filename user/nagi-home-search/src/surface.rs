@@ -16,6 +16,7 @@ use crate::search::SearchCategory;
 
 mod home;
 mod items;
+pub(crate) use home::home_items_with_refusal;
 pub use home::{draw_home, home_items};
 pub use items::{search_items, ScreenItem};
 
