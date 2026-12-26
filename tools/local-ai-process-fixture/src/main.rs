@@ -247,7 +247,10 @@ fn serve_requests<M: MemoryMeasurement>(
                             inference,
                             _reservation: reservation,
                         });
-                        send(stream, id, &Message::Stage(stage), now + WRITE_LIMIT)?;
+                        let ready = Instant::now();
+                        if lifecycle.stage_allowed(id, ready) {
+                            send(stream, id, &Message::Stage(stage), ready + WRITE_LIMIT)?;
+                        }
                     }
                     Admission::Busy => failure(stream, id, Failure::Busy)?,
                     Admission::Stale | Admission::Closed => return Err(FrameError::Invalid),
@@ -376,6 +379,39 @@ mod tests {
                 ))
             );
         }
+        client.shutdown(Shutdown::Both).unwrap();
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn admission_latency_does_not_spend_the_stage_write_budget() {
+        struct SlowMemory;
+        impl MemoryMeasurement for SlowMemory {
+            fn currently_available_bytes(&self) -> Option<u64> {
+                std::thread::sleep(WRITE_LIMIT + POLL);
+                Some(FIXTURE_MODEL_MINIMUM_BYTES)
+            }
+        }
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let worker = std::thread::spawn(move || {
+            serve(
+                server,
+                false,
+                Some(llama::Llama::synthetic_executable("/usr/bin/true".into())),
+                SlowMemory,
+            )
+        });
+        write_frame(&mut client, 1, &Message::Client(Client::Start("fixture".into()))).unwrap();
+        assert_eq!(
+            read_frame(&mut client).unwrap(),
+            Some((1, Message::Stage(Stage::LoadingModel)))
+        );
+        assert_eq!(
+            read_frame(&mut client).unwrap(),
+            Some((1, Message::Terminal(Terminal::Failed(Failure::EngineExited))))
+        );
         client.shutdown(Shutdown::Both).unwrap();
         worker.join().unwrap().unwrap();
     }

@@ -24,6 +24,14 @@ impl Llama {
         }
     }
 
+    #[cfg(test)]
+    pub fn synthetic_executable(executable: PathBuf) -> Self {
+        Self {
+            executable,
+            model: PathBuf::from("/dev/null"),
+        }
+    }
+
     pub fn verify(executable: PathBuf, model: PathBuf) -> io::Result<Self> {
         if !cfg!(target_os = "linux") {
             return Err(io::ErrorKind::Unsupported.into());
