@@ -1360,6 +1360,21 @@ mod tests {
         service.request_permanent_delete(trash.id).unwrap();
         service.request_permanent_delete(other_trash.id).unwrap();
 
+        let replacement = service
+            .provider_mut()
+            .insert_file(&original, b"replacement")
+            .unwrap();
+        assert_eq!(
+            service.restore(trash.id, Actor::User).unwrap_err().kind,
+            FilesErrorKind::Conflict
+        );
+        assert_eq!(service.pending_confirmations.len(), 3);
+        assert_eq!(service.provider.metadata(&original).unwrap().id, replacement.id);
+        service
+            .provider_mut()
+            .rename(&original, &FileName::parse("replacement.txt").unwrap())
+            .unwrap();
+
         let (restored, _) = service.restore(trash.id, Actor::User).unwrap();
         assert_eq!(restored.id, source.id);
         assert_eq!(restored.child_location(), original);
