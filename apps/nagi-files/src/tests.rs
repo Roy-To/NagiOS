@@ -936,12 +936,7 @@ fn files_component_lists_opens_and_draws_a_sandbox_provider_selection() {
     assert!(component.state().selected.contains(&id));
     assert_eq!(component.state().focused, Some(id));
     assert_eq!(
-        component
-            .state()
-            .layout()
-            .inspector
-            .as_ref()
-            .map(|entry| entry.id),
+        component.state().layout().inspector.as_ref().map(|entry| entry.id),
         Some(id)
     );
 
@@ -1045,11 +1040,7 @@ fn files_component_selects_explicit_resource_id_after_refresh_before_open() {
         .position(|entry| entry.id == target.id)
         .unwrap();
 
-    fs::write(
-        temp.path().join("a-arrival.txt"),
-        b"arrived before the old rows",
-    )
-    .unwrap();
+    fs::write(temp.path().join("a-arrival.txt"), b"arrived before the old rows").unwrap();
     component.refresh().unwrap();
     let new_row = component
         .state()
@@ -1057,10 +1048,7 @@ fn files_component_selects_explicit_resource_id_after_refresh_before_open() {
         .iter()
         .position(|entry| entry.id == target.id)
         .unwrap();
-    assert_ne!(
-        old_row, new_row,
-        "refresh changes the target's displayed row"
-    );
+    assert_ne!(old_row, new_row, "refresh changes the target's displayed row");
     assert_ne!(
         component.state().entries[old_row].id,
         target.id,
@@ -2123,15 +2111,19 @@ fn authorized_root_fd_is_marked_close_on_exec() {
     let root = File::open(temp.path()).unwrap();
     let flags = rustix::io::fcntl_getfd(&root).unwrap();
     rustix::io::fcntl_setfd(&root, flags & !rustix::io::FdFlags::CLOEXEC).unwrap();
-    assert!(!rustix::io::fcntl_getfd(&root)
-        .unwrap()
-        .contains(rustix::io::FdFlags::CLOEXEC));
+    assert!(
+        !rustix::io::fcntl_getfd(&root)
+            .unwrap()
+            .contains(rustix::io::FdFlags::CLOEXEC)
+    );
 
     crate::sandbox::ensure_close_on_exec(&root).unwrap();
 
-    assert!(rustix::io::fcntl_getfd(&root)
-        .unwrap()
-        .contains(rustix::io::FdFlags::CLOEXEC));
+    assert!(
+        rustix::io::fcntl_getfd(&root)
+            .unwrap()
+            .contains(rustix::io::FdFlags::CLOEXEC)
+    );
 }
 
 #[test]
@@ -2242,8 +2234,10 @@ fn files_component_renames_selected_resource_through_service() {
     assert_eq!(fresh_inspector.id, source_id);
     assert_eq!(fresh_inspector.name.as_str(), "z_after.txt");
     assert_eq!(fresh_inspector.tags, expected_tags);
-    let (fresh_contents, fresh_operation) =
-        fresh_component.open_selected(Actor::User).unwrap().unwrap();
+    let (fresh_contents, fresh_operation) = fresh_component
+        .open_selected(Actor::User)
+        .unwrap()
+        .unwrap();
     assert_eq!(fresh_contents, CONTENTS);
     assert_opened_resource(&fresh_operation, source_id);
 }
@@ -2971,7 +2965,9 @@ fn files_component_keeps_tags_and_contents_with_same_name_in_distinct_folders() 
     let right_location = Location::parse("right/report.txt").unwrap();
     let left_tags = vec!["left-only".to_owned(), "日本語".to_owned()];
     let mut seed_provider = SandboxProvider::new(temp.path()).unwrap();
-    let tagged_left = seed_provider.set_tags(&left_location, &left_tags).unwrap();
+    let tagged_left = seed_provider
+        .set_tags(&left_location, &left_tags)
+        .unwrap();
     let expected_right = seed_provider.metadata(&right_location).unwrap();
     assert_ne!(tagged_left.id, expected_right.id);
     drop(seed_provider);
@@ -2983,9 +2979,7 @@ fn files_component_keeps_tags_and_contents_with_same_name_in_distinct_folders() 
     let mut component = FilesComponent::new(service, Location::root());
     component.refresh().unwrap();
 
-    component
-        .navigate(Location::parse("left").unwrap())
-        .unwrap();
+    component.navigate(Location::parse("left").unwrap()).unwrap();
     let left = component.state().entries[0].clone();
     assert_eq!(left.id, tagged_left.id);
     assert_eq!(left.name.as_str(), FILE_NAME);
@@ -2998,9 +2992,7 @@ fn files_component_keeps_tags_and_contents_with_same_name_in_distinct_folders() 
     assert_eq!(opened_left, LEFT_CONTENTS);
     assert_eq!(left_operation.affected, vec![tagged_left.id]);
 
-    component
-        .navigate(Location::parse("right").unwrap())
-        .unwrap();
+    component.navigate(Location::parse("right").unwrap()).unwrap();
     let right = component.state().entries[0].clone();
     assert_eq!(right.id, expected_right.id);
     assert_eq!(right.name.as_str(), FILE_NAME);
@@ -4760,11 +4752,7 @@ fn sandbox_trash_persists_across_process_reopen_and_restores_resource_identity()
             .expect("parent process id")
             .parse::<u32>()
             .expect("valid parent process id");
-        assert_ne!(
-            std::process::id(),
-            parent_pid,
-            "child must be a new process"
-        );
+        assert_ne!(std::process::id(), parent_pid, "child must be a new process");
 
         let mut provider = SandboxProvider::new(PathBuf::from(root)).unwrap();
         let trash = provider.list_trash().unwrap();
@@ -4773,12 +4761,7 @@ fn sandbox_trash_persists_across_process_reopen_and_restores_resource_identity()
 
         let restored = provider.restore(trash[0].id).unwrap();
         assert_eq!(restored.id.to_string(), expected_id);
-        assert_eq!(
-            provider
-                .read_file(&location, crate::MAX_PREVIEW_BYTES)
-                .unwrap(),
-            CONTENTS
-        );
+        assert_eq!(provider.read_file(&location, crate::MAX_PREVIEW_BYTES).unwrap(), CONTENTS);
         return;
     }
 
@@ -4816,12 +4799,7 @@ fn sandbox_trash_persists_across_process_reopen_and_restores_resource_identity()
     let provider = SandboxProvider::new(temp.path()).unwrap();
     assert!(provider.list_trash().unwrap().is_empty());
     assert_eq!(provider.metadata(&location).unwrap().id, original.id);
-    assert_eq!(
-        provider
-            .read_file(&location, crate::MAX_PREVIEW_BYTES)
-            .unwrap(),
-        CONTENTS
-    );
+    assert_eq!(provider.read_file(&location, crate::MAX_PREVIEW_BYTES).unwrap(), CONTENTS);
 
     if std::env::var_os(HOLD_OPEN).is_some() {
         println!(
