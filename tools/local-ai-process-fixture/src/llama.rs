@@ -310,6 +310,28 @@ mod tests {
     }
 
     #[test]
+    fn engine_output_limit_counts_utf8_bytes_and_stops_after_one_extra_byte() {
+        let limit_reached = AtomicBool::new(false);
+        let answer = format!("{}日", "x".repeat(MAX_ANSWER_BYTES - "日".len()));
+        let captured = capture_output(answer.as_bytes(), &limit_reached).unwrap();
+        assert_eq!(captured.len(), MAX_ANSWER_BYTES);
+        assert!(!limit_reached.load(Ordering::Relaxed));
+        assert_eq!(
+            completed_reply(true, Ok(()), Ok(captured)),
+            Terminal::Answer(answer.clone())
+        );
+
+        let mut over_limit = io::Cursor::new(format!("{answer}日本語"));
+        let captured = capture_output(&mut over_limit, &limit_reached).unwrap();
+        assert!(limit_reached.load(Ordering::Relaxed));
+        assert_eq!(over_limit.position(), (MAX_ANSWER_BYTES + 1) as u64);
+        assert_eq!(
+            completed_reply(true, Ok(()), Ok(captured)),
+            Terminal::Failed(Failure::OutputTooLarge)
+        );
+    }
+
+    #[test]
     fn a_reaped_engine_returns_only_a_bounded_nonempty_answer() {
         assert_eq!(
             completed_reply(true, Ok(()), Err(io::ErrorKind::BrokenPipe.into())),
