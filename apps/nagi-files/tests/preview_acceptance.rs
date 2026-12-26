@@ -553,3 +553,44 @@ fn host_preview_requires_an_explicit_copy_or_move_destination() {
     assert_file_bytes(sandbox.path().join("report.txt"), b"keep at source");
     assert_file_bytes(sandbox.path().join("copied.txt"), b"keep at source");
 }
+
+#[test]
+fn host_preview_retains_identity_when_a_moved_file_is_trashed_and_restored() {
+    let sandbox = PreviewSandbox::new();
+    fs::create_dir(sandbox.path().join("archive")).unwrap();
+    fs::write(sandbox.path().join("report.txt"), b"persisted report").unwrap();
+    let path = Location::parse("report.txt").unwrap();
+    let destination = Location::parse("archive/報告 file.txt").unwrap();
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let original = provider.metadata(&path).unwrap().id;
+    drop(provider);
+
+    let first = run_host_preview(
+        sandbox.path(),
+        "read,enumerate,create,move,delete",
+        "move 2 archive 報告 file.txt\ncd archive\ntrash 1\nquit\n".as_bytes(),
+    );
+    let log = String::from_utf8_lossy(&first.stdout);
+    assert!(first.status.success(), "{log}");
+    assert_eq!(log.matches("files.move applied").count(), 1, "{log}");
+    assert_eq!(log.matches("files.delete applied").count(), 1, "{log}");
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let trash = provider.list_trash().unwrap();
+    assert_eq!(trash.len(), 1);
+    assert_eq!(trash[0].id, original);
+    assert_eq!(trash[0].original_location, destination);
+    drop(provider);
+
+    let second = run_host_preview(
+        sandbox.path(),
+        "read,enumerate,restore",
+        b"restore 1\ncd archive\nopen 1\nquit\n",
+    );
+    let log = String::from_utf8_lossy(&second.stdout);
+    assert!(second.status.success(), "{log}");
+    assert_eq!(log.matches("files.restore applied").count(), 1, "{log}");
+    assert!(log.contains("persisted report"), "{log}");
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    assert!(provider.list_trash().unwrap().is_empty());
+    assert_eq!(provider.metadata(&destination).unwrap().id, original);
+}
