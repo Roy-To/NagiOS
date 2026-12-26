@@ -1962,6 +1962,7 @@ mod tests {
     #[test]
     #[ignore = "requires root to create a Linux C1 Files owner fixture"]
     fn owner_scoped_search_filters_denied_matches_without_indexing_payload() {
+        use crate::owner_channel::{Reference, Reply, Request};
         use crate::{CapabilityGrant, CapabilityRight, FilesSearchProvider};
 
         let visible = Location::parse("visible-report.txt").unwrap();
@@ -1984,6 +1985,19 @@ mod tests {
                     assert_eq!(found.len(), 1);
                     assert_eq!(found[0].location, visible);
                     assert_eq!(found[0].resource_id, entry.id);
+                    let hit = &found[0];
+                    assert!(matches!(
+                        owner_channel_round_trip(
+                            files,
+                            Request::Read {
+                                resource: Reference {
+                                    location: hit.location.as_str().into(),
+                                    id: hit.resource_id.to_string(),
+                                },
+                            },
+                        ),
+                        Reply::Read { contents } if contents == b"unindexed body text"
+                    ));
                     assert!(search
                         .search(files, &Location::root(), "private-report.txt", 10)
                         .unwrap()
