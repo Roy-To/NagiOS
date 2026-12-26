@@ -15,6 +15,14 @@ use crate::home_screen::{HomeFrame, HomePhase, HomeRow};
 /// that cannot be started stay reachable, so their reason can be read. The text
 /// of an app is its name and how it can be started, or why it cannot.
 pub fn home_items(frame: &HomeFrame) -> Vec<ScreenItem> {
+    home_items_with_refusal(frame, false)
+}
+
+/// Accessibility items with the owner refusal known by [`HomeScreen`]. The
+/// public frame keeps its existing shape for callers that construct it.
+///
+/// [`HomeScreen`]: crate::HomeScreen
+pub(crate) fn home_items_with_refusal(frame: &HomeFrame, open_refused: bool) -> Vec<ScreenItem> {
     let (kind, name) = match frame.phase {
         HomePhase::Loading => (ComponentKind::ProgressIndicator, "home.loading"),
         HomePhase::Failed => (ComponentKind::ErrorState, "home.apps_error"),
@@ -30,6 +38,12 @@ pub fn home_items(frame: &HomeFrame) -> Vec<ScreenItem> {
         node: state,
         text: None,
     }];
+    if open_refused {
+        items.push(ScreenItem {
+            node: plain_node(ComponentKind::ErrorState, "home.open_refused"),
+            text: None,
+        });
+    }
     if frame.incomplete && !frame.rows.is_empty() {
         items.push(ScreenItem {
             node: plain_node(ComponentKind::ErrorState, "home.apps_incomplete"),
