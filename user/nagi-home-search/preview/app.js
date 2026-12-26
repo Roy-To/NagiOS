@@ -52,6 +52,7 @@
   const banner = document.getElementById("preview-banner");
   const dialog = document.getElementById("action-dialog");
   let cancelQuestion = () => {};
+  let questionPhase = null;
   const toast = document.getElementById("toast");
   const offlineFallback = {
     "home.load_error": "Home preview is unavailable.",
@@ -230,19 +231,23 @@
     stop.setAttribute("aria-disabled", "true");
     const status = element("p", "ask-status");
     status.setAttribute("role", "status");
-    if (draft.stopped) status.textContent = catalog("ask.stopped");
+    const showQuestionPhase = (phase) => {
+      questionPhase = phase;
+      status.textContent = phase ? catalog(`ask.${phase}`) : "";
+    };
+    showQuestionPhase(questionPhase);
     const fake = createFakeQuestion(({ phase }) => {
       const busy = phase === "loading" || phase === "generating";
       send.setAttribute("aria-disabled", String(busy));
       stop.setAttribute("aria-disabled", String(!busy));
-      status.textContent = catalog(`ask.${phase}`);
+      showQuestionPhase(phase);
     });
     cancelQuestion = () => fake.cancel();
     stop.addEventListener("click", cancelQuestion);
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       if (send.getAttribute("aria-disabled") === "true") return;
-      if (!fake.ask(field.value, scenarios.value)) status.textContent = catalog("ask.invalid");
+      if (!fake.ask(field.value, scenarios.value)) showQuestionPhase("invalid");
     });
     bindQuestionKeys(form, field, send, cancelQuestion);
     controls.append(send, stop, example);
@@ -600,12 +605,13 @@
   );
 
   function render(questionDraft) {
-    const stopped = cancelQuestion();
+    cancelQuestion();
     cancelQuestion = () => {};
+    if (!questionDraft) questionPhase = null;
     if (!state.home) return;
     banner.textContent = catalog("home.preview_notice");
     if (state.page === "search") renderSearch();
-    else renderHome({ ...questionDraft, stopped });
+    else renderHome(questionDraft);
   }
 
   async function refreshLocale() {
