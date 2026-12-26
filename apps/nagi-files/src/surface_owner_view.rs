@@ -407,6 +407,14 @@ impl OwnerView {
         app: &mut FilesApp,
         forward: bool,
     ) -> io::Result<InputDisposition> {
+        let page_available = if forward {
+            self.has_next_page
+        } else {
+            self.has_previous_page
+        };
+        if !page_available {
+            return Ok(InputDisposition::Unchanged);
+        }
         let entries = &app.state.entries;
         let edge = if forward {
             entries.last()
@@ -1141,10 +1149,7 @@ mod tests {
         let mut view = OwnerView::new(client);
         let mut app = FilesApp::new(Location::root());
         view.refresh(&mut app, Location::root()).unwrap();
-        let select_page = |view: &mut OwnerView, app: &mut FilesApp, label: &str, code| {
-            let mut canvas = OverlayCanvas::default();
-            view.draw_pointer_controls(&mut canvas, app, 320, 200, Locale::EnUs);
-            assert!(canvas.texts.contains(&label.to_string()));
+        let select_page = |view: &mut OwnerView, app: &mut FilesApp, code| {
             let target = view
                 .pointer_controls
                 .iter()
@@ -1165,8 +1170,11 @@ mod tests {
             )
             .unwrap()
         };
+        let mut canvas = OverlayCanvas::default();
+        view.draw_pointer_controls(&mut canvas, &app, 320, 200, Locale::EnUs);
+        assert!(canvas.texts.iter().any(|text| text == "Next"));
         assert_eq!(
-            select_page(&mut view, &mut app, "Next", 109),
+            select_page(&mut view, &mut app, POINTER_NEXT_PAGE),
             InputDisposition::StateChanged
         );
         assert_eq!(app.state.entries.first().unwrap().name.as_str(), "item-064");
@@ -1175,7 +1183,14 @@ mod tests {
             app.state.entries.first().map(|entry| entry.id)
         );
         assert_eq!(
-            select_page(&mut view, &mut app, "Prev", 104),
+            select_page(&mut view, &mut app, POINTER_NEXT_PAGE),
+            InputDisposition::Unchanged
+        );
+        let mut canvas = OverlayCanvas::default();
+        view.draw_pointer_controls(&mut canvas, &app, 320, 200, Locale::EnUs);
+        assert!(canvas.texts.iter().any(|text| text == "Prev"));
+        assert_eq!(
+            select_page(&mut view, &mut app, POINTER_PREVIOUS_PAGE),
             InputDisposition::StateChanged
         );
         assert_eq!(app.state.entries.first().unwrap().name.as_str(), "item-000");
