@@ -28,32 +28,34 @@ pub(crate) fn encode(state: &StoreState) -> Result<Vec<u8>, MetadataStoreError> 
     {
         return Err(MetadataStoreError::Capacity);
     }
-    let mut payload = Vec::new();
-    write_u32(&mut payload, state.records.len())?;
-    for record in state.records.values() {
-        write_record(&mut payload, record)?;
-    }
-    write_u32(&mut payload, state.relations.len())?;
-    for relation in &state.relations {
-        write_u64(&mut payload, relation.source.0);
-        payload.push(relation.kind as u8);
-        write_u64(&mut payload, relation.target.0);
-        payload.push(relation.provenance as u8);
-    }
-    write_u32(&mut payload, state.workspaces.len())?;
-    for workspace in state.workspaces.values() {
-        write_workspace(&mut payload, workspace)?;
-    }
-
-    if payload.len().saturating_add(HEADER_BYTES) > MAX_SNAPSHOT_BYTES {
-        return Err(MetadataStoreError::Capacity);
-    }
-    let mut output = Vec::with_capacity(HEADER_BYTES + payload.len());
+    let mut output = Vec::with_capacity(HEADER_BYTES);
     output.extend_from_slice(MAGIC);
     output.extend_from_slice(&CURRENT_STORE_VERSION.to_le_bytes());
-    output.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    output.extend_from_slice(&checksum(&payload).to_le_bytes());
-    output.extend_from_slice(&payload);
+    output.resize(HEADER_BYTES, 0);
+
+    write_u32(&mut output, state.records.len())?;
+    for record in state.records.values() {
+        write_record(&mut output, record)?;
+    }
+    write_u32(&mut output, state.relations.len())?;
+    for relation in &state.relations {
+        write_u64(&mut output, relation.source.0);
+        output.push(relation.kind as u8);
+        write_u64(&mut output, relation.target.0);
+        output.push(relation.provenance as u8);
+    }
+    write_u32(&mut output, state.workspaces.len())?;
+    for workspace in state.workspaces.values() {
+        write_workspace(&mut output, workspace)?;
+    }
+
+    if output.len() > MAX_SNAPSHOT_BYTES {
+        return Err(MetadataStoreError::Capacity);
+    }
+    let length = (output.len() - HEADER_BYTES) as u32;
+    let digest = checksum(&output[HEADER_BYTES..]);
+    output[10..14].copy_from_slice(&length.to_le_bytes());
+    output[14..22].copy_from_slice(&digest.to_le_bytes());
     Ok(output)
 }
 
