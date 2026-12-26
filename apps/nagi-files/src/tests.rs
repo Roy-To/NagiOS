@@ -4835,6 +4835,37 @@ fn sandbox_trash_persists_across_process_reopen_and_restores_resource_identity()
 }
 
 #[test]
+fn write_grant_without_read_does_not_capture_the_old_body_for_wayback() {
+    let sandbox = TempSandbox::new();
+    let item = Location::parse("private.txt").unwrap();
+    let path = sandbox.path().join(item.as_str());
+    fs::write(&path, b"original").unwrap();
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let original = provider.metadata(&item).unwrap();
+
+    let grants = CapabilitySet::from_grants([
+        CapabilityGrant::allow(item.clone(), CapabilityRight::Write),
+        CapabilityGrant::deny(item.clone(), CapabilityRight::Read),
+    ]);
+    let checkpoints = CheckpointRecorder::default();
+    let requests = checkpoints.0.clone();
+    let mut service = FilesService::new(provider, grants).with_checkpoint_hook(checkpoints);
+
+    let (saved, result) = service
+        .write_file(&original, b"updated", Actor::User)
+        .unwrap();
+    assert_eq!(saved.id, original.id);
+    assert_eq!(result.outcome, OperationOutcome::Applied);
+    assert!(matches!(result.checkpoint, HookStatus::Failed(_)));
+    assert!(requests.lock().unwrap().is_empty());
+    assert_eq!(
+        service.read_file(&item).unwrap_err().kind,
+        FilesErrorKind::PermissionDenied
+    );
+    assert_file_bytes(&path, b"updated");
+}
+
+#[test]
 fn sandbox_reloads_unindexed_trash_and_restores_the_payload() {
     let temp = TempSandbox::new();
     let internal = temp.path().join(".nagi-files");
