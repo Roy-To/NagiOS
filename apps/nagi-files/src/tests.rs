@@ -858,6 +858,50 @@ fn agent_mutation_fails_closed_when_activity_is_unavailable() {
 }
 
 #[test]
+fn sandbox_agent_move_stops_before_checkpoint_when_activity_rejects_start() {
+    struct RefusingActivity;
+    impl ActivitySink for RefusingActivity {
+        fn record(&mut self, event: &ActivityEvent) -> Result<(), String> {
+            assert_eq!(event.result, ActivityOutcome::Started);
+            Err("fixture refused the start record".into())
+        }
+    }
+
+    let temp = TempSandbox::new();
+    let source_path = Location::parse("report.txt").unwrap();
+    let archive = Location::parse("archive").unwrap();
+    fs::write(temp.path().join(source_path.as_str()), b"source bytes").unwrap();
+    fs::create_dir(temp.path().join(archive.as_str())).unwrap();
+    let checkpoint = CheckpointRecorder::default();
+    let mut files = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    )
+    .with_activity_sink(RefusingActivity)
+    .with_checkpoint_hook(checkpoint.clone());
+    let source = files.metadata(&source_path).unwrap();
+    let target = archive.join(&source.name);
+
+    let error = files
+        .move_item(&source, &archive, &source.name, Actor::Agent)
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::ActivityFailure);
+    assert!(checkpoint.0.lock().unwrap().is_empty());
+    drop(files);
+
+    let reopened = SandboxProvider::new(temp.path()).unwrap();
+    assert_eq!(reopened.metadata(&source_path).unwrap().id, source.id);
+    assert_eq!(
+        reopened.read_file(&source_path, 32).unwrap(),
+        b"source bytes"
+    );
+    assert_eq!(
+        reopened.metadata(&target).unwrap_err().kind,
+        FilesErrorKind::NotFound
+    );
+}
+
+#[test]
 fn duplicate_action_has_its_own_action_id_and_preserves_the_source() {
     let mut service = memory_service();
     let source = service
