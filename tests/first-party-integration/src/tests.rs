@@ -8,8 +8,10 @@ use nagi_files::{
     ResourceId,
 };
 use nagi_history::activity::{
-    ActionKind, ActivityAccessPolicy, ActivityDraft, ActivityEvent, ActivityQuery, Actor, ActorId,
-    ActorKind, CheckpointId, EventId, EventResult, RevisionId, Timestamp,
+    open_event_target, ActionKind, ActivityAccessPolicy, ActivityDraft, ActivityEvent,
+    ActivityQuery, ActivityReadStore, ActivityTargetOpenPolicy, ActivityTargetOpener, Actor,
+    ActorId, ActorKind, CheckpointId, EventId, EventResult, FailureCode, RevisionId,
+    TargetOpenError, TargetOpenRequest, Timestamp,
 };
 use nagi_history::wayback::{
     CheckpointAccessPolicy, CheckpointDraft, CheckpointObject, CheckpointOrigin, CheckpointReason,
@@ -709,6 +711,429 @@ fn notes_feed_search_activity_and_wayback_with_canonical_ids() {
     assert_eq!(checkpoints, 1);
     assert_eq!(revisions, 1);
     assert_eq!(host.notes.activity_failures(), 0);
+}
+
+#[test]
+fn activity_target_opens_the_real_notes_resource_after_policy_checks() {
+    struct SnapshotLedger(ActivityEvent);
+
+    impl ActivityReadStore for SnapshotLedger {
+        type QueryIter<'a>
+            = std::option::IntoIter<&'a ActivityEvent>
+        where
+            Self: 'a;
+
+        fn get_visible(
+            &self,
+            id: EventId,
+            viewer: Actor,
+            policy: &dyn ActivityAccessPolicy,
+        ) -> Option<&ActivityEvent> {
+            (self.0.id() == id && policy.can_read(viewer, &self.0)).then_some(&self.0)
+        }
+
+        fn query_visible<'a>(
+            &'a self,
+            _filter: ActivityQuery,
+            viewer: Actor,
+            policy: &'a dyn ActivityAccessPolicy,
+        ) -> Self::QueryIter<'a> {
+            policy
+                .can_read(viewer, &self.0)
+                .then_some(&self.0)
+                .into_iter()
+        }
+    }
+
+    struct AllowOnlyNote(ObjectId);
+
+    impl ActivityTargetOpenPolicy for AllowOnlyNote {
+        fn authorize_open(
+            &self,
+            viewer: Actor,
+            event: &ActivityEvent,
+            target: ObjectId,
+        ) -> Result<(), FailureCode> {
+            if viewer == crate::PREVIEW_USER
+                && target == self.0
+                && event.targets().any(|event_target| event_target == target)
+            {
+                Ok(())
+            } else {
+                Err(FailureCode::PermissionDenied)
+            }
+        }
+    }
+
+    struct DenyAllTargets;
+
+    impl ActivityTargetOpenPolicy for DenyAllTargets {
+        fn authorize_open(
+            &self,
+            _viewer: Actor,
+            _event: &ActivityEvent,
+            _target: ObjectId,
+        ) -> Result<(), FailureCode> {
+            Err(FailureCode::PermissionDenied)
+        }
+    }
+
+    struct RealNotesOpener<'a> {
+        notes: &'a NotesApp,
+        opened: Option<(TargetOpenRequest, nagi_notes::NoteDocument)>,
+    }
+
+    impl ActivityTargetOpener for RealNotesOpener<'_> {
+        fn open(&mut self, request: TargetOpenRequest) -> Result<(), FailureCode> {
+            let session = self
+                .notes
+                .open_note_by(ActivityOrigin::User, request.target())
+                .map_err(|error| match error {
+                    AppError::NotFound(_) | AppError::Deleted(_) => FailureCode::MissingObject,
+                    _ => FailureCode::BackendFailure,
+                })?;
+            self.opened = Some((request, session.note()));
+            Ok(())
+        }
+    }
+
+    let host = IntegratedHost::new().unwrap();
+    let note = create_note(&host, "Activity target note", "opened from Activity");
+    let event = {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let state = host.history.state.lock().unwrap();
+            let event = state
+                .activity
+                .query_visible(
+                    ActivityQuery::default(),
+                    crate::PREVIEW_USER,
+                    &PreviewActivityPolicy,
+                )
+                .find(|event| event.targets().any(|target| target == note.id))
+                .cloned();
+            drop(state);
+            if let Some(event) = event {
+                break event;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "created note Activity event was not recorded"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    host.notes.close_note(note.id).unwrap();
+
+    let ledger = SnapshotLedger(event.clone());
+    let mut opener = RealNotesOpener {
+        notes: &host.notes,
+        opened: None,
+    };
+    open_event_target(
+        &ledger,
+        event.id(),
+        0,
+        crate::PREVIEW_USER,
+        &PreviewActivityPolicy,
+        &AllowOnlyNote(note.id),
+        &mut opener,
+    )
+    .unwrap();
+    let (request, opened_note) = opener.opened.expect("real Notes opener was invoked");
+    assert_eq!(request.event_id(), event.id());
+    assert_eq!(request.actor(), crate::PREVIEW_USER);
+    assert_eq!(request.context(), event.context());
+    assert_eq!(request.target(), note.id);
+    assert_eq!(request.correlation_id(), event.correlation_id());
+    assert_eq!(opened_note.id, note.id);
+    assert_eq!(opened_note.revision, note.revision);
+
+    let mut denied = RealNotesOpener {
+        notes: &host.notes,
+        opened: None,
+    };
+    assert_eq!(
+        open_event_target(
+            &ledger,
+            event.id(),
+            0,
+            crate::PREVIEW_USER,
+            &PreviewActivityPolicy,
+            &DenyAllTargets,
+            &mut denied,
+        ),
+        Err(TargetOpenError::Denied(FailureCode::PermissionDenied))
+    );
+    assert!(denied.opened.is_none());
+}
+
+#[test]
+fn notes_restore_keeps_its_activity_and_exact_saved_revision() {
+    struct RestoreDirectory(std::path::PathBuf);
+    impl Drop for RestoreDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("nagi-c3-notes-restore-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let directory = RestoreDirectory(path);
+    let open_store = || -> Arc<dyn NoteStore> {
+        Arc::new(nagi_notes::HostPreviewStore::open(&directory.0).unwrap())
+    };
+    let store = open_store();
+    let history = crate::HostHistory::new(store.clone());
+    let app = NotesApp::with_providers(
+        store.clone(),
+        Arc::new(PreviewObjectIdAllocator::new()),
+        Arc::new(nagi_notes::SystemClock),
+        Arc::new(NotesActivityBridge(history.clone())),
+        Duration::from_secs(30),
+    );
+    let session = app.create_note("Restore test").unwrap();
+    session
+        .append_block(Block::new(
+            app.new_block_id(),
+            BlockKind::Paragraph("synthetic revision one".to_owned()),
+        ))
+        .unwrap();
+    let before = session.flush().unwrap();
+    session
+        .update_block(
+            before.blocks[0].id,
+            BlockKind::Paragraph("synthetic revision two".to_owned()),
+        )
+        .unwrap();
+    let second = session.flush().unwrap();
+    app.close_note(before.id).unwrap();
+    drop(session);
+
+    let next_revision = second.revision + 1;
+    assert_eq!(
+        app.restore_revision(before.id, next_revision),
+        Err(AppError::Store(StoreError::InvalidDocument(
+            "requested revision is unavailable",
+        )))
+    );
+    assert_eq!(store.load(before.id).unwrap(), Some(second.clone()));
+    assert_eq!(store.load_revision(before.id, next_revision).unwrap(), None);
+    assert_eq!(
+        history.note_snapshot_ref(before.id, next_revision).unwrap(),
+        None
+    );
+    {
+        let state = history.state.lock().unwrap();
+        let restore_event = state
+            .activity
+            .query_visible(
+                ActivityQuery::default().target(before.id),
+                crate::PREVIEW_USER,
+                &PreviewActivityPolicy,
+            )
+            .any(|event| event.action() == ActionKind::ObjectRestored);
+        assert!(!restore_event);
+    }
+
+    let restored = app.restore_revision(before.id, before.revision).unwrap();
+    assert_eq!(restored.revision, next_revision);
+    assert_eq!(restored.blocks, before.blocks);
+    assert_eq!(
+        store.load_revision(before.id, 2).unwrap(),
+        Some(second.clone())
+    );
+    let reference = history
+        .note_snapshot_ref(restored.id, restored.revision)
+        .unwrap()
+        .expect("restore is backed by the newly saved revision");
+    assert_eq!(
+        history.load_note_snapshot(reference).unwrap(),
+        Some(restored.clone())
+    );
+
+    assert_eq!(app.activity_failures(), 0);
+    drop(app);
+    drop(store);
+    let reopened = open_store();
+    assert_eq!(reopened.load(before.id).unwrap(), Some(restored.clone()));
+    assert_eq!(
+        reopened.load_revision(before.id, 1).unwrap(),
+        Some(before.clone())
+    );
+    assert_eq!(reopened.load_revision(before.id, 2).unwrap(), Some(second));
+
+    let reopened_app = Arc::new(NotesApp::new(reopened));
+    let allowed = NotesSearchAdapter::new(reopened_app.clone(), Arc::new(HostUserNotesPolicy));
+    let denied = NotesSearchAdapter::new(reopened_app, Arc::new(DenyNotes));
+    let find = |search: &NotesSearchAdapter, text| {
+        search
+            .search(&SearchQuery::new(
+                text,
+                SearchRequestId(1),
+                SearchContext::default(),
+                host_preview_capabilities(),
+                Locale::EnUs,
+            ))
+            .unwrap()
+    };
+    assert!(find(&allowed, "synthetic revision two").is_empty());
+    let matches = find(&allowed, "synthetic revision one");
+    assert_eq!(matches.len(), 1);
+    assert_eq!(
+        matches[0].identity,
+        nagi_home_search::SearchIdentity::Object(restored.id)
+    );
+
+    assert!(find(&denied, "synthetic revision one").is_empty());
+
+    let state = history.state.lock().unwrap();
+    let events: Vec<_> = state
+        .activity
+        .query_visible(
+            ActivityQuery::default().target(before.id),
+            crate::PREVIEW_USER,
+            &PreviewActivityPolicy,
+        )
+        .filter(|event| event.action() == ActionKind::ObjectRestored)
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].result(), EventResult::Succeeded);
+    assert_eq!(events[0].targets().collect::<Vec<_>>(), [before.id]);
+    assert_eq!(events[0].metadata().count(), 0);
+    // Restore has a durable revision but this provider supplies no inverse.
+    assert_eq!(
+        nagi_history::transaction::plan_undo(events[0], nagi_history::transaction::UndoPlanId(1)),
+        Err(nagi_history::transaction::UndoError::NotReversible)
+    );
+
+    let other_user = Actor::new(ActorId(2), ActorKind::User);
+    assert_ne!(other_user, crate::PREVIEW_USER);
+    assert_eq!(
+        state
+            .activity
+            .query_visible(
+                ActivityQuery::default().target(before.id),
+                other_user,
+                &PreviewActivityPolicy,
+            )
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn notes_activity_open_resolves_the_saved_object_with_notes_authority() {
+    use nagi_history::activity::{
+        open_event_target, ActivityTargetOpenPolicy, ActivityTargetOpener, FailureCode,
+        TargetOpenError, TargetOpenRequest,
+    };
+
+    struct NotesTargetPolicy<'a>(&'a dyn NotesActionPolicy);
+
+    impl ActivityTargetOpenPolicy for NotesTargetPolicy<'_> {
+        fn authorize_open(
+            &self,
+            _viewer: Actor,
+            _event: &ActivityEvent,
+            target: ObjectId,
+        ) -> Result<(), FailureCode> {
+            self.0
+                .authorize(ActionPrincipal::User, NotesActionKind::Get, Some(target))
+                .map_err(|_| FailureCode::PermissionDenied)
+        }
+    }
+
+    struct NotesTarget<'a> {
+        app: &'a NotesApp,
+        loaded: Option<NoteDocument>,
+    }
+
+    impl ActivityTargetOpener for NotesTarget<'_> {
+        fn open(&mut self, request: TargetOpenRequest) -> Result<(), FailureCode> {
+            self.loaded = Some(
+                self.app
+                    .get_note(request.target())
+                    .map_err(|_| FailureCode::MissingObject)?,
+            );
+            Ok(())
+        }
+    }
+
+    let host = IntegratedHost::new().unwrap();
+    let note = create_note(&host, "Saved note", "synthetic resource");
+    host.notes.close_note(note.id).unwrap();
+    let state = host.history.state.lock().unwrap();
+    let event = state
+        .activity
+        .query_visible(
+            ActivityQuery::default().target(note.id),
+            crate::PREVIEW_USER,
+            &PreviewActivityPolicy,
+        )
+        .find(|event| event.action() == ActionKind::ObjectCreated)
+        .unwrap();
+    let mut opener = NotesTarget {
+        app: &host.notes,
+        loaded: None,
+    };
+    let open = |viewer, policy, opener: &mut NotesTarget<'_>| {
+        open_event_target(
+            &state.activity,
+            event.id(),
+            0,
+            viewer,
+            &PreviewActivityPolicy,
+            &NotesTargetPolicy(policy),
+            opener,
+        )
+    };
+    let other_user = Actor::new(ActorId(2), ActorKind::User);
+    assert_eq!(
+        open(other_user, &HostUserNotesPolicy, &mut opener),
+        Err(TargetOpenError::EventUnavailable)
+    );
+    assert!(opener.loaded.is_none());
+    assert_eq!(
+        open(crate::PREVIEW_USER, &DenyNotes, &mut opener),
+        Err(TargetOpenError::Denied(FailureCode::PermissionDenied))
+    );
+    assert!(opener.loaded.is_none());
+    open(crate::PREVIEW_USER, &HostUserNotesPolicy, &mut opener).unwrap();
+    assert_eq!(opener.loaded, Some(note));
+}
+
+#[test]
+fn notes_restore_as_copy_keeps_reference_targets_and_distinct_history() {
+    let host = IntegratedHost::new().unwrap();
+    let session = host.notes.create_note("Referenced note").unwrap();
+    let target = ObjectId(0x42);
+    host.notes
+        .add_file_reference(&session, target, "synthetic link".to_owned())
+        .unwrap();
+    let original = session.flush().unwrap();
+    host.notes.close_note(original.id).unwrap();
+
+    let copy = host
+        .notes
+        .restore_as_copy(original.id, original.revision)
+        .unwrap();
+    assert_ne!(copy.id, original.id);
+    assert_ne!(copy.blocks[0].id, original.blocks[0].id);
+    assert_eq!(copy.blocks[0].kind, original.blocks[0].kind);
+    assert_eq!(host.notes.get_note(original.id).unwrap(), original);
+
+    for note in [original, copy] {
+        let reference = host
+            .history
+            .note_snapshot_ref(note.id, note.revision)
+            .unwrap()
+            .expect("saved note has a distinct history reference");
+        assert_eq!(
+            host.history.load_note_snapshot(reference).unwrap(),
+            Some(note)
+        );
+    }
 }
 
 #[test]
