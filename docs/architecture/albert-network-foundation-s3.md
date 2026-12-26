@@ -13,6 +13,21 @@
 
 #1179 §3 の宛先制限は、数値 IP 直接指定にも DNS の全応答にも適用する。ループバック、リンクローカル、プライベート、マルチキャスト、未指定、ブロードキャスト、予約範囲と、自機・選択リンク上の宛先は初期版では拒否する。IPv4 に正規化できる表記も同じ規則に通す。許可済みの IP を選んだ後は名前を引き直さない。名前解決と宛先分類の結果を、使用した lease 世代に結び付ける。接続開始直前と接続済み FD の引渡し直前はともに、同じ lease 世代と現在の利用者同意・live Session を再確認する。接続開始・引渡しの承認は lease 更新と同じ管理側で順序を確定し、接続待ちの間は更新を止めない。世代が違う場合は新規接続を始めず、すでに取得した FD は閉じて引き渡さない。宛先分類・同意・Session の確認ができない場合も同様とする。記録は結果種別と件数に限る。
 
+## 有線 DHCPv4 の候補比較
+
+Ubuntu AMD64 の固定パッケージから実行ファイルのバイト数と依存宣言を抽出した。いずれも評価用で、配布候補の Nagi バイナリとは別のビルド。
+
+| 項目 | NetworkManager 1.46.0-1ubuntu2.8 | BusyBox 1:1.36.1-6ubuntu3.1 の udhcpc |
+| --- | --- | --- |
+| 実行ファイル | `/usr/sbin/NetworkManager` 3,407,256 B | `/usr/bin/busybox` 846,608 B。全 applet を含む。udhcpc 単独ビルドは未計測。 |
+| 主な依存 | GLib、libnm、libudev、D-Bus システムバス、Netplan、polkit。固定パッケージの Depends を参照。 | 固定パッケージの Depends は libc6。取得したアドレス・経路・DNS の反映と通知には Nagi 側の連携が必要。 |
+| 常駐メモリ | 未測定。マネージャーと当該構成が必要とする常駐プロセスを測る。 | 未測定。更新を維持するクライアントと Nagi 側の連携プロセスを測る。 |
+| ライセンスの宣言 | パッケージの既定は GPL-2.0-or-later。ライブラリ等には別条件あり。 | パッケージは GPL-2.0-only。配布前に最終構成の条件を照合する。 |
+
+同じ Linux Host、選択した有線リンク、DHCPv4 設定で、取得直後と安定時、更新後の各段階を比較する。各構成の常駐プロセスの `/proc/PID/smaps_rollup` から RSS と PSS を採取し、合計 PSS とプロセスごとの RSS を記録する。共有基盤は共通条件と増分を分ける。未取得・期限切れ・再取得の結果と計測時の固定版も記録し、採用判断に渡す。
+
+照合したパッケージ SHA-256 は NetworkManager が `81aea426855ef11e234e365fa0b6e4e168b6ea3ecfe9582ed704dc736a0192a2`、BusyBox が `1b4d228ff9e4f07bd40d2532034296fd7cc176e0d53b8443b2060c9f261b7912`。[Ubuntu NetworkManager](https://packages.ubuntu.com/noble-updates/amd64/network-manager/download)、[Ubuntu BusyBox](https://packages.ubuntu.com/noble/amd64/busybox/download)
+
 ## 確認条件
 
 - 合成リンクで DHCP 成功・無応答・期限切れ・更新・抜線を再現し、オフラインで起動と Notes 保存が進むこと、旧経路で新規接続しないことを確認する。
