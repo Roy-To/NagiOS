@@ -163,7 +163,7 @@ fn an_old_revision_permission_cannot_authorize_the_republished_document() {
 }
 
 #[test]
-fn delayed_detach_from_the_old_execution_preserves_the_republished_view() {
+fn delayed_publish_and_detach_from_the_old_execution_preserve_the_live_view() {
     let previous = ContextSession::open(OWNER, LOGICAL, OLD);
     let saved = previous.checkpoint();
     let mut resumed = ContextSession::resume(saved, OWNER, NEW).unwrap();
@@ -173,6 +173,10 @@ fn delayed_detach_from_the_old_execution_preserves_the_republished_view() {
     };
     resumed.publish(NEW, live).unwrap();
 
+    assert_eq!(
+        resumed.publish(OLD, PublishedContext::default()),
+        Err(ContextError::StaleExecution)
+    );
     assert_eq!(resumed.detach(OLD), Err(ContextError::StaleExecution));
     assert_eq!(
         resumed.acquire(ContextFields::Objects, |_, _| true),
