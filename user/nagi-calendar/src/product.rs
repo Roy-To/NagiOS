@@ -74,6 +74,7 @@ struct AgendaSelection {
 #[cfg(unix)]
 struct AgendaProjection {
     day: Option<Date>,
+    wheel_generation: u64,
     source: Vec<Event>,
     events: Vec<Event>,
     occurrences: Vec<OccurrenceKey>,
@@ -84,6 +85,7 @@ impl AgendaProjection {
     fn new() -> Self {
         Self {
             day: None,
+            wheel_generation: 0,
             source: Vec::new(),
             events: Vec::new(),
             occurrences: Vec::new(),
@@ -101,11 +103,19 @@ impl AgendaProjection {
             return Ok(());
         }
         let (events, occurrences) = project_agenda_rows(source, day, policy, resolver)?;
+        // Keep fractional wheel input only while it refers to the same agenda.
+        if self.day != Some(day) || self.events != events || self.occurrences != occurrences {
+            self.wheel_generation = self.wheel_generation.wrapping_add(1);
+        }
         self.day = Some(day);
         self.source = source.to_vec();
         self.events = events;
         self.occurrences = occurrences;
         Ok(())
+    }
+
+    fn wheel_target(&self) -> WheelTarget {
+        WheelTarget::Agenda(self.wheel_generation)
     }
 
     fn reconcile(&self, selected: &mut Option<AgendaSelection>) -> Option<usize> {
@@ -709,7 +719,7 @@ impl CalendarProductRuntime {
                             .as_ref()
                             .map(|event| WheelTarget::Detail(event.id.clone(), event.revision))
                     } else if !pointer_rows.is_empty() {
-                        Some(WheelTarget::Agenda(day))
+                        Some(projection.wheel_target())
                     } else {
                         None
                     };
@@ -1173,14 +1183,13 @@ fn agenda_rows(
 #[cfg(all(test, unix))]
 #[test]
 fn pointer_wheel_restarts_when_periodic_refresh_replaces_its_target() {
-    let day = Date::new(2026, 12, 8).unwrap();
     let id = EventId::new("event_wheel").unwrap();
     let first = EventRevision::new(7).unwrap();
     let next = EventRevision::new(8).unwrap();
     for (before, after) in [
         (
             WheelTarget::Detail(id.clone(), first),
-            WheelTarget::Agenda(day),
+            WheelTarget::Agenda(1),
         ),
         (
             WheelTarget::Detail(id.clone(), first),
@@ -1201,7 +1210,7 @@ fn pointer_wheel_restarts_when_periodic_refresh_replaces_its_target() {
 #[cfg(unix)]
 #[derive(Clone, PartialEq, Eq)]
 enum WheelTarget {
-    Agenda(Date),
+    Agenda(u64),
     Detail(EventId, EventRevision),
 }
 
@@ -1868,6 +1877,38 @@ mod recurrence_display_tests {
         let local = policy.local_time(start).unwrap();
         u8::try_from((local.naive_micros() - local.date().epoch_days() * DAY) / (3_600 * SECOND))
             .unwrap()
+    }
+
+    #[test]
+    fn same_day_agenda_refresh_drops_the_previous_rows_wheel_remainder() {
+        use super::{set_wheel_target, AgendaProjection, VerticalWheel};
+
+        let (policy, resolver) = projection();
+        let day = date(21);
+        let mut source = [event(
+            day,
+            Recurrence {
+                frequency: Frequency::Daily,
+                interval: 1,
+                bound: RecurrenceBound::Count(3),
+            },
+        )];
+        let mut agenda = AgendaProjection::new();
+        let mut wheel = VerticalWheel::default();
+        let mut target = None;
+
+        agenda.refresh(&source, day, &policy, &resolver).unwrap();
+        set_wheel_target(&mut wheel, &mut target, Some(agenda.wheel_target()));
+        assert_eq!(wheel.scroll_position(1, -60, 0, 10), 0);
+
+        source[0].revision = EventRevision::new(8).unwrap();
+        agenda.refresh(&source, day, &policy, &resolver).unwrap();
+        set_wheel_target(&mut wheel, &mut target, Some(agenda.wheel_target()));
+        assert_eq!(wheel.scroll_position(1, -60, 0, 10), 0);
+
+        agenda.refresh(&source, day, &policy, &resolver).unwrap();
+        set_wheel_target(&mut wheel, &mut target, Some(agenda.wheel_target()));
+        assert_eq!(wheel.scroll_position(1, -60, 0, 10), 3);
     }
 
     #[test]
