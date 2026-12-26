@@ -620,6 +620,7 @@ impl OwnerView {
     }
 
     fn refresh_trash(&mut self) -> io::Result<()> {
+        self.trash.clear();
         let Reply::TrashListed { entries } = self.request(Request::List {
             directory: String::new(),
             trash: true,
@@ -1365,6 +1366,47 @@ mod tests {
         assert!(canvas.texts.iter().any(|line| {
             line == crate::localization::text(Locale::EnUs, "files.error.conflict").unwrap()
         }));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejected_trash_refresh_discards_the_previous_rows() {
+        use crate::FilesystemProvider;
+
+        let mut provider = InMemoryProvider::new();
+        let path = Location::parse("report.txt").unwrap();
+        provider.insert_file(&path, b"trash fixture").unwrap();
+        let trashed = provider.trash(&path).unwrap();
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        )]);
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            let first = read_message(&mut owner, MAX_REQUEST).unwrap();
+            let listed = dispatch(&mut service, first);
+            owner
+                .write_all(&encode_message(&listed, MAX_REPLY).unwrap())
+                .unwrap();
+            let next = read_message::<Request>(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(next, Request::List { trash: true, .. }));
+            owner
+                .write_all(&encode_message(&Reply::Rejected, MAX_REPLY).unwrap())
+                .unwrap();
+        });
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.on_input(&mut app, key_input(20)).unwrap(); // T
+        assert_eq!(view.trash[0].id, trashed.id);
+        view.on_input(&mut app, key_input(1)).unwrap(); // Escape
+        view.on_input(&mut app, key_input(20)).unwrap();
+        assert!(view.rejected);
+        assert!(view.trash.is_empty());
+        assert_eq!(
+            view.on_input(&mut app, key_input(28)).unwrap(),
+            InputDisposition::Unchanged
+        );
         server.join().unwrap();
     }
 
