@@ -274,6 +274,7 @@ struct NotesProductView {
     /// How the body was last drawn. The keys page through what is on screen.
     body_extent: BodyExtent,
     body_wheel_target: Option<WheelTarget>,
+    body_scrollbar: Option<WheelTarget>,
     pointer_controls: Vec<PointerControl>,
     body_wheel: VerticalWheel,
     /// The selected note was last drawn with what tells it from the others.
@@ -340,6 +341,7 @@ impl NotesProductView {
             body_scroll: 0,
             body_extent: BodyExtent::default(),
             body_wheel_target: None,
+            body_scrollbar: None,
             pointer_controls: Vec::new(),
             body_wheel: VerticalWheel::default(),
             named_on_screen: false,
@@ -449,6 +451,7 @@ impl NotesProductView {
         self.body_scroll = 0;
         self.body_extent = BodyExtent::default();
         self.body_wheel_target = None;
+        self.body_scrollbar = None;
         self.body_wheel = VerticalWheel::default();
         self.named_on_screen = false;
         let Some(summary) = self.notes.get(self.selected_index).cloned() else {
@@ -560,9 +563,10 @@ impl NotesProductView {
     fn apply_input(&mut self, event: SurfaceInputEvent) -> ProductInputOutcome {
         if let SurfaceInputKind::PointerWheel { x, y, vertical, .. } = event.kind {
             if !self.can_scroll_with_pointer()
-                || !self
-                    .body_wheel_target
-                    .is_some_and(|target| target.contains(x, y))
+                || ![self.body_wheel_target, self.body_scrollbar]
+                    .into_iter()
+                    .flatten()
+                    .any(|target| target.contains(x, y))
             {
                 self.body_wheel = VerticalWheel::default();
                 return ProductInputOutcome::Unchanged;
@@ -1307,6 +1311,9 @@ impl NotesProductView {
             self.body_wheel = VerticalWheel::default();
         }
         self.body_wheel_target = wheel_target;
+        self.body_scrollbar = shown
+            .body_scrollbar
+            .filter(|_| self.can_scroll_with_pointer());
         self.pointer_controls = shown.pointer_controls;
         self.named_on_screen = shown.names_note;
         if self.delete == DeleteState::Asked && shown.delete_question {
@@ -1842,6 +1849,7 @@ struct PointerControl {
 struct Shown {
     body: BodyExtent,
     body_wheel_target: Option<WheelTarget>,
+    body_scrollbar: Option<WheelTarget>,
     pointer_controls: Vec<PointerControl>,
     /// What names the note is on the screen.
     names_note: bool,
@@ -2068,6 +2076,7 @@ impl NotesProductCanvas {
         let primary = rgba(color(LIGHT_THEME, ColorRole::TextPrimary));
         let secondary = rgba(color(LIGHT_THEME, ColorRole::TextSecondary));
         let [title_field, _] = view.fields();
+        let mut body_scrollbar = None;
         for &(part, y) in &layout.rows {
             match part {
                 Part::Notice => self.draw_line(
@@ -2095,7 +2104,8 @@ impl NotesProductCanvas {
                     self.draw_line(line_x, y, &content.position, text_width, 1, secondary)
                 }
                 Part::Body => {
-                    self.draw_body(line_x, y, text_width, &content, &body, view.body_scroll)
+                    body_scrollbar =
+                        self.draw_body(line_x, y, text_width, &content, &body, view.body_scroll);
                 }
                 Part::Error => self.draw_lines(
                     line_x,
@@ -2179,6 +2189,7 @@ impl NotesProductCanvas {
         Shown {
             body: body.extent,
             body_wheel_target,
+            body_scrollbar,
             names_note,
             delete_question,
             discard_question,
@@ -2194,7 +2205,7 @@ impl NotesProductCanvas {
         content: &ScreenContent,
         body: &BodyLines,
         scroll: usize,
-    ) {
+    ) -> Option<WheelTarget> {
         let BodyExtent {
             visible_lines,
             max_scroll,
@@ -2232,9 +2243,7 @@ impl NotesProductCanvas {
         if editing && visible_lines > 0 {
             self.draw_focus_frame(x, y, width, height);
         }
-        if max_scroll > 0 {
-            self.draw_scroll_bar(x + width + 2, y, height, first_line, body);
-        }
+        (max_scroll > 0).then(|| self.draw_scroll_bar(x + width + 2, y, height, first_line, body))
     }
 
     /// Shows which part of the body is on screen, in the card's right padding.
@@ -2245,7 +2254,7 @@ impl NotesProductCanvas {
         height: i32,
         first_line: usize,
         body: &BodyLines,
-    ) {
+    ) -> WheelTarget {
         let extent = body.extent;
         let share = |lines: usize, of: usize, length: i32| {
             (i64::from(length) * lines as i64 / of.max(1) as i64) as i32
@@ -2256,6 +2265,12 @@ impl NotesProductCanvas {
         let thumb = rgba(color(LIGHT_THEME, ColorRole::TextSecondary));
         self.fill_rect(x, y, 2, height, track);
         self.fill_rect(x, y + offset, 2, bar, thumb);
+        WheelTarget {
+            x,
+            y,
+            width: 2,
+            height,
+        }
     }
 
     fn fill_rect(&mut self, x: i32, y: i32, width: i32, height: i32, color: [u8; 4]) {

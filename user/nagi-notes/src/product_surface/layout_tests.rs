@@ -982,3 +982,26 @@ fn wheel_notes_at(
         },
     })
 }
+
+#[test]
+fn notes_wheel_reaches_the_visible_scroll_track_but_not_its_outside_edge() {
+    let mut view = open(Locale::JaJp, &[note(1, Some(&numbered_lines()))]);
+    let canvas = show(&mut view, (320, 200));
+    let body = view.body_wheel_target.unwrap();
+    let track_x = body.x + body.width + 2;
+    let y = body.y + 1;
+    assert_eq!(
+        pixel(&canvas, track_x, y),
+        Some(role(ColorRole::TextSecondary))
+    );
+    assert_eq!(
+        wheel_notes_at(&mut view, track_x + 2, y, -120),
+        ProductInputOutcome::Unchanged
+    );
+    assert_eq!(view.body_scroll, 0);
+    assert_eq!(
+        wheel_notes_at(&mut view, track_x, y, -120),
+        ProductInputOutcome::Refresh
+    );
+    assert_eq!(view.body_scroll, 3);
+}
