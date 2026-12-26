@@ -2196,6 +2196,22 @@ mod tests {
     }
 
     #[test]
+    fn previously_refused_terminal_does_not_close_a_new_owners_terminal() {
+        let (mut original, [_, _, _, old]) = app_storage_fixture();
+        poison(&old);
+        original.end_for_next_session().unwrap();
+        let (replacement, [_, _, _, fresh]) = app_storage_fixture();
+
+        assert!(original.terminal_is_refused());
+        assert!(!replacement.terminal_is_refused());
+        assert_eq!(
+            old.with_active(|| panic!("refused Terminal bundle reactivated")),
+            Err::<(), _>(ProfileVolumeNotesOwnerError::Unavailable)
+        );
+        assert_eq!(fresh.with_active(|| 1), Ok(1));
+    }
+
+    #[test]
     fn any_other_failed_logout_still_stops() {
         for failed in 0..3 {
             let (mut owners, bundles) = app_storage_fixture();
