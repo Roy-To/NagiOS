@@ -610,12 +610,26 @@ impl SandboxProvider {
         }
     }
 
+    fn entry_after_change(
+        &self,
+        parent_location: &Location,
+        parent: &Dir,
+        name: &FileName,
+    ) -> Result<FileEntry, FilesError> {
+        self.entry_from_directory(parent_location, parent, name)
+            .map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(parent_location.join(name)))
+    }
+
     fn entry_from_directory(
         &self,
         parent_location: &Location,
         parent: &Dir,
         name: &FileName,
     ) -> Result<FileEntry, FilesError> {
+        #[cfg(test)]
+        if save_crash_tests::FAIL_ENTRY_READBACK.with(|flag| flag.replace(false)) {
+            return Err(FilesError::new(FilesErrorKind::NotFound).at(parent_location.join(name)));
+        }
         let metadata = parent
             .symlink_metadata(name.as_str())
             .map_err(|error| map_io_error(error).at(parent_location.join(name)))?;
@@ -1024,7 +1038,7 @@ impl FilesystemProvider for SandboxProvider {
             .create_dir(name.as_str())
             .map_err(|error| map_destination_error(error).at(target_location.clone()))?;
         sync_directory_change(&parent_dir, &target_location)?;
-        self.entry_from_directory(parent, &parent_dir, name)
+        self.entry_after_change(parent, &parent_dir, name)
     }
 
     fn rename(&mut self, source: &Location, name: &FileName) -> Result<FileEntry, FilesError> {
@@ -1398,7 +1412,24 @@ mod save_crash_tests {
 
     thread_local! {
         pub(super) static FAIL_DIRECTORY_SYNC: Cell<bool> = const { Cell::new(false) };
+        pub(super) static FAIL_ENTRY_READBACK: Cell<bool> = const { Cell::new(false) };
         pub(super) static INTERRUPT_AT: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    #[test]
+    fn create_with_missing_readback_reports_partial_failure_and_keeps_the_folder() {
+        let temp = TempSandbox::new();
+        let name = FileName::parse("new-folder").unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        FAIL_ENTRY_READBACK.set(true);
+        let failure = provider.create_folder(&Location::root(), &name).unwrap_err();
+        assert_eq!(failure.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(failure.location, Some(Location::root().join(&name)));
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(
+            reopened.metadata(&Location::root().join(&name)).unwrap().kind,
+            EntryKind::Folder
+        );
     }
 
     pub(super) fn interrupt_at(step: &'static str) {
