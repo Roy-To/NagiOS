@@ -2225,6 +2225,62 @@ mod tests {
 
     #[test]
     #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_restore_to_root_rechecks_the_fallback_destination() {
+        use crate::{Actor, CapabilityGrant, CapabilityRight, CapabilitySet};
+
+        let original = Location::parse("missing/document.txt").unwrap();
+        let fallback = Location::parse("document.txt").unwrap();
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_directory(Path::new("missing"))?;
+                root.create_file_new(Path::new(original.as_str()), b"document")?;
+                Ok(())
+            },
+            |root| {
+                let id = with_files_service(
+                    root,
+                    owner_grants(&[CapabilityRight::Read, CapabilityRight::Delete]),
+                    |files| {
+                        let entry = files.metadata(&original).unwrap();
+                        files.trash(&entry, Actor::User).unwrap().0.id
+                    },
+                );
+                root.with_active_root(|view| view.rmdir(Path::new("missing")))
+                    .unwrap()
+                    .unwrap();
+
+                let original_only = CapabilitySet::from_grants([
+                    CapabilityGrant::allow(original.clone(), CapabilityRight::Restore),
+                    CapabilityGrant::deny(fallback.clone(), CapabilityRight::Restore),
+                ]);
+                with_files_service(root, original_only, |files| {
+                    let error = files.restore(id, Actor::User).unwrap_err();
+                    assert_eq!(error.kind, FilesErrorKind::PermissionDenied);
+                    assert_eq!(error.location, Some(fallback.clone()));
+                });
+
+                with_files_service(
+                    root,
+                    owner_grants(&[CapabilityRight::Read, CapabilityRight::Restore]),
+                    |reopened| {
+                        assert_eq!(reopened.list_trash().unwrap()[0].id, id);
+                        assert_eq!(
+                            reopened.metadata(&fallback).unwrap_err().kind,
+                            FilesErrorKind::NotFound
+                        );
+                        let (restored, _) = reopened.restore(id, Actor::User).unwrap();
+                        assert_eq!(restored.child_location(), fallback);
+                        assert_eq!(restored.id, id);
+                        assert_eq!(reopened.read_file(&fallback).unwrap(), b"document");
+                        assert!(reopened.list_trash().unwrap().is_empty());
+                    },
+                );
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
     fn owner_scoped_reopen_requires_a_fresh_confirmation_before_permanent_delete() {
         use crate::{Actor, CapabilityRight};
 
