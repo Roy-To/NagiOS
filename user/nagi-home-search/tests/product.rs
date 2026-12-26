@@ -1366,6 +1366,34 @@ fn a_click_from_the_previous_search_draw_cannot_open_an_app_after_the_query_is_c
 }
 
 #[test]
+fn desktop_close_during_a_search_pointer_open_keeps_the_result_unanswered() {
+    let (home_owner, was_asked, owner) = owner_that_never_answers_an_open(Silence::Waits);
+    let mut desktop = start_owner(home_owner);
+    desktop.frame();
+    desktop.press(TAB);
+    desktop.press(FILES_INITIAL);
+    desktop.send(FILES_INITIAL, false);
+    let selected = desktop.press(DOWN);
+    let row = search_focus_row_bottom(&selected, 640);
+    desktop.pointer_button(1, true, 12, row - 2);
+    was_asked.recv_timeout(TIMEOUT).unwrap();
+    desktop.frame();
+
+    let Desktop { server, app } = desktop;
+    drop(server);
+    let closing = Instant::now();
+    assert_eq!(
+        app.recv_timeout(TIMEOUT).unwrap().unwrap(),
+        SessionEnd::OpenUnanswered
+    );
+    assert!(closing.elapsed() < Duration::from_secs(1));
+    assert!(
+        !owner.join().unwrap(),
+        "surface closure must not send another open"
+    );
+}
+
+#[test]
 fn search_pointer_refusal_returns_to_home_and_opens_only_the_next_clicked_app() {
     let expected_refusal = refused_picture();
     let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
