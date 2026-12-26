@@ -274,3 +274,30 @@ fn an_empty_bookmark_list_ignores_row_activation_and_restores_the_page_on_dismis
         "dismissing the list did not restore the previous scroll position"
     );
 }
+
+#[test]
+fn selecting_a_visible_tab_row_after_scrolling_uses_the_list_offset() {
+    let tabs = "\
+address https://example.test/en\n\
+key ctrl 20\naddress https://example.test/en\n\
+key ctrl 20\naddress https://example.test/ja\n\
+key ctrl 20\naddress https://example.test/en\n\
+key ctrl 20\naddress https://example.test/en\n\
+key ctrl 20\naddress https://example.test/en\n\
+key ctrl 20\naddress https://example.test/en\n\
+click 180 177\n";
+    let first_row = render_preview(&format!("{tabs}click 42 93\n"));
+    let scrolled_first_row = render_preview(&format!("{tabs}wheel -720\nclick 42 93\n"));
+    let english = render_preview("address https://example.test/en\n");
+    let japanese = render_preview("address https://example.test/ja\n");
+
+    let page = 100 * RGB_STRIDE..160 * RGB_STRIDE;
+    assert!(
+        first_row[page.clone()] == english[page.clone()],
+        "the first unscrolled row did not select the English page"
+    );
+    assert!(
+        scrolled_first_row[page.clone()] == japanese[page],
+        "scrolling did not move the Japanese tab into the first visible row"
+    );
+}
