@@ -443,19 +443,24 @@ fn start_owner(owner: UnixStream) -> Desktop {
 }
 
 #[cfg(target_os = "linux")]
-fn start_home_product(surface: UnixStream, owner: UnixStream) -> std::process::Child {
+fn home_product_command(surface: UnixStream, owner: UnixStream) -> std::process::Command {
     use std::os::fd::OwnedFd;
     use std::process::{Command, Stdio};
 
     // Assign the inherited streams in the child without changing parent descriptors.
-    Command::new("/bin/sh")
+    let mut command = Command::new("/bin/sh");
+    command
         .args(["-c", r#"exec 3<&0 4<&1 0<&- 1>&-; exec "$@""#, "sh"])
         .arg(env!("CARGO_BIN_EXE_nagi-home-product"))
         .args(["--locale", "en-US"])
         .stdin(Stdio::from(OwnedFd::from(surface)))
-        .stdout(Stdio::from(OwnedFd::from(owner)))
-        .spawn()
-        .unwrap()
+        .stdout(Stdio::from(OwnedFd::from(owner)));
+    command
+}
+
+#[cfg(target_os = "linux")]
+fn start_home_product(surface: UnixStream, owner: UnixStream) -> std::process::Child {
+    home_product_command(surface, owner).spawn().unwrap()
 }
 
 #[cfg(target_os = "linux")]
@@ -472,6 +477,144 @@ fn wait_for_home(mut child: std::process::Child) -> std::process::ExitStatus {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn executable_negotiates_wheel_and_clicks_the_app_revealed_by_scrolling() {
+    use nagi_desktop_surface_contract::POINTER_WHEEL_LAUNCH_ENV;
+
+    let (surface, mut desktop) = surface_pair((320, 120));
+    let (owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let child = home_product_command(surface, owner)
+        .env(POINTER_WHEEL_LAUNCH_ENV, "1")
+        .spawn()
+        .unwrap();
+
+    desktop.initialize().unwrap();
+    desktop.focus(1).unwrap();
+    let mut end = OwnerEnd::new();
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+    let apps: Vec<_> = (0..8)
+        .map(|index| {
+            owner_app(
+                &format!("org.nagi.fixture{index}"),
+                &format!("Fixture {index}"),
+            )
+        })
+        .collect();
+    let target = apps.last().unwrap().id.clone();
+    end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
+    while desktop.receive_frame().unwrap() != Some(true) {}
+
+    // The compact frame has room for only the first few apps. Scroll from
+    // inside its first row by seven notches, without any key input.
+    let wheel = SurfaceInputKind::PointerWheel {
+        x: 12,
+        y: 38,
+        horizontal: 0,
+        vertical: -7 * 120,
+    };
+    assert!(desktop
+        .dispatch_input(InputSecurityMode::Ordinary, wheel)
+        .unwrap());
+    while desktop.receive_frame().unwrap() != Some(true) {}
+    let pixels = &desktop.presented_frame().unwrap().pixels;
+    let row = home_focus_row_top(pixels, 320);
+    assert!(desktop
+        .dispatch_input(
+            InputSecurityMode::Ordinary,
+            SurfaceInputKind::PointerButton {
+                button: 1,
+                pressed: true,
+                x: 12,
+                y: row + 2,
+            },
+        )
+        .unwrap());
+    assert_eq!(
+        end.receive(&mut pid_one).unwrap(),
+        HomeOperation::OpenApp { id: target }
+    );
+    end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
+    while desktop.receive_frame().unwrap() != Some(true) {}
+    assert!(wait_for_home(child).success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn executable_without_wheel_opt_in_still_uses_primary_clicks() {
+    use nagi_desktop_surface_contract::POINTER_WHEEL_LAUNCH_ENV;
+
+    let (surface, mut desktop) = surface_pair((320, 200));
+    let (owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let child = home_product_command(surface, owner)
+        .env_remove(POINTER_WHEEL_LAUNCH_ENV)
+        .spawn()
+        .unwrap();
+
+    desktop.initialize().unwrap();
+    desktop.focus(1).unwrap();
+    let mut end = OwnerEnd::new();
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+    let apps = vec![
+        owner_app("org.nagi.notes", "Notes"),
+        owner_app("org.nagi.files", "Files"),
+    ];
+    end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
+    while desktop.receive_frame().unwrap() != Some(true) {}
+
+    let mut select_row = || {
+        assert!(desktop
+            .dispatch_input(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::Key {
+                    code: DOWN,
+                    pressed: true
+                },
+            )
+            .unwrap());
+        while desktop.receive_frame().unwrap() != Some(true) {}
+        home_focus_row_top(&desktop.presented_frame().unwrap().pixels, 320)
+    };
+    let notes = select_row();
+    let files = select_row();
+    let mode = InputSecurityMode::Ordinary;
+    assert!(!desktop
+        .dispatch_input(
+            mode,
+            SurfaceInputKind::PointerWheel {
+                x: 12,
+                y: notes + 2,
+                horizontal: 0,
+                vertical: -120,
+            },
+        )
+        .unwrap());
+    for (button, pressed, y) in [(2, true, notes), (1, false, notes), (1, true, files)] {
+        assert!(desktop
+            .dispatch_input(
+                mode,
+                SurfaceInputKind::PointerButton {
+                    button,
+                    pressed,
+                    x: 12,
+                    y: y + 2,
+                }
+            )
+            .unwrap());
+    }
+    assert_eq!(
+        end.receive(&mut pid_one).unwrap(),
+        HomeOperation::OpenApp {
+            id: "org.nagi.files".to_owned()
+        }
+    );
+    end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
+    while desktop.receive_frame().unwrap() != Some(true) {}
+    assert!(wait_for_home(child).success());
 }
 
 /// U-7: the Linux executable counts the list wait from entry, even when the
@@ -1138,4 +1281,68 @@ fn search_primary_press_opens_the_drawn_result() {
     assert_ne!(unselected[outline..outline + 4], focus);
     desktop.pointer_button(1, true, 12, row_bottom - 2);
     assert_eq!(desktop.end(), launch("org.nagi.files"));
+}
+
+#[test]
+fn search_pointer_refusal_returns_to_home_and_opens_only_the_next_clicked_app() {
+    let expected_refusal = refused_picture();
+    let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let owner = std::thread::spawn(move || {
+        let mut end = OwnerEnd::new();
+        assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+        let apps = vec![
+            owner_app("org.nagi.notes", "Notes"),
+            owner_app("org.nagi.files", "Files"),
+        ];
+        end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
+        for (id, result) in [
+            ("org.nagi.notes", HomeResult::OpenRefused),
+            ("org.nagi.files", HomeResult::OpenAccepted),
+        ] {
+            assert_eq!(
+                end.receive(&mut pid_one).unwrap(),
+                HomeOperation::OpenApp { id: id.to_owned() }
+            );
+            end.reply(&mut pid_one, &result).unwrap();
+        }
+    });
+
+    fn click_result(desktop: &mut Desktop, query: &[u16]) {
+        desktop.press(TAB);
+        for &code in query {
+            desktop.press(code);
+            desktop.send(code, false);
+        }
+        let selected = desktop.press(DOWN);
+        let focus = nagi_ui::color(nagi_ui::ThemeMode::Light, nagi_ui::ColorRole::Focus);
+        let focus = [focus.red, focus.green, focus.blue, focus.alpha];
+        let row_bottom = selected
+            .chunks_exact(640 * 4)
+            .rposition(|row| row[8 * 4..9 * 4] == focus)
+            .expect("selected search result outline") as u16;
+        assert!(row_bottom > 40);
+        desktop.pointer_button(1, true, 12, row_bottom - 2);
+    }
+
+    let mut desktop = start_owner(home_owner);
+    desktop.frame();
+    click_result(&mut desktop, &NOTES);
+    let first_picture = desktop.frame();
+    let refused = if first_picture == expected_refusal {
+        first_picture
+    } else {
+        desktop.frame()
+    };
+    assert!(
+        refused == expected_refusal,
+        "expected the Home refusal view"
+    );
+
+    let files_row = home_focus_row_top(&desktop.press(DOWN), 640);
+    desktop.pointer_button(1, false, 12, files_row + 2);
+    desktop.pointer_button(1, true, 12, files_row + 2);
+    desktop.frame();
+    assert_eq!(desktop.end(), SessionEnd::Opened);
+    owner.join().unwrap();
 }
