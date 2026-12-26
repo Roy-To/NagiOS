@@ -319,14 +319,15 @@ class Flow:
         expected_source = os.environ.get("GITHUB_SHA") or subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent,
             text=True).strip()
-        identity = evidence(self.bundle, expected_source)
         run = self.output / "run"
         run.mkdir(mode=0o700, parents=True)
-        shutil.copyfile(self.bundle / "data-template.raw", run / "data.raw")
-        result = {**identity, "scope": "development_guest", "passed": False,
+        result = {"scope": "development_guest", "passed": False,
                   "locale": self.locale, "steps": self.steps,
                   "note": "Scheduled check of main. Not 0.2 release acceptance."}
         try:
+            identity = evidence(self.bundle, expected_source)
+            result.update(identity)
+            shutil.copyfile(self.bundle / "data-template.raw", run / "data.raw")
             for boot, phase in ((1, self.first_boot), (2, self.second_boot)):
                 guest = Guest(self.bundle, run, boot)
                 try:

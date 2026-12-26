@@ -81,3 +81,25 @@ class EvidenceTests(unittest.TestCase):
             saved = json.loads((output / "result.json").read_text())
             self.assertIs(saved["passed"], False)
             self.assertIn("guest criteria were not all observed", saved["error"])
+
+    def test_failed_boot_preflight_writes_a_receipt_and_never_constructs_guest(self):
+        from unittest.mock import patch
+        import run_main_image_flow as flow
+
+        for failure in ("bundle", "data"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                bundle = root / "bundle"
+                bundle.mkdir()
+                identity = {"source": "a" * 40, "artifacts": {}}
+                with (
+                    patch.object(flow, "evidence", return_value=identity,
+                                 side_effect=ValueError("bad bundle") if failure == "bundle" else None),
+                    patch.object(flow, "Guest") as guest,
+                ):
+                    outcome = flow.Flow(bundle, root / "report", "en").run()
+                guest.assert_not_called()
+                self.assertIs(outcome["passed"], False)
+                self.assertIn("bad bundle" if failure == "bundle" else "data-template.raw",
+                              outcome["error"])
+                self.assertEqual(json.loads((root / "report/result.json").read_text()), outcome)
