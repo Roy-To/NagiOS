@@ -640,6 +640,14 @@ fn failed_delete_preserves_links_and_membership_until_a_durable_retry() {
     assert_eq!(persisted.workspaces[&group.workspace_id].objects, [other]);
     let reopened = SearchService::open(backend, FixtureVisibility::default()).unwrap();
     assert_eq!(reopened.get_object(access(), id), None);
+    assert_eq!(
+        reopened.search(access(), &query).unwrap(),
+        crate::SearchResponse::default()
+    );
+    assert_eq!(
+        reopened.related_objects(access(), other, RelationDirection::Incoming, 1, 10),
+        Ok(Vec::new())
+    );
     group.objects = vec![other];
     assert_eq!(
         reopened.get_workspace(access(), group.workspace_id),
