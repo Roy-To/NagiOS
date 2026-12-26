@@ -4723,6 +4723,53 @@ fn sandbox_copy_cancellation_creates_no_destination() {
 }
 
 #[test]
+fn sandbox_cancelled_recursive_copy_cleans_up_its_created_tree() {
+    let temp = TempSandbox::new();
+    let source_path = Location::parse("source").unwrap();
+    let replay = Location::parse("copy/sub/body.txt").unwrap();
+    let data = b"source data was written before the callback";
+    fs::create_dir_all(temp.path().join("source/sub")).unwrap();
+    fs::write(temp.path().join("source/sub/body.txt"), data).unwrap();
+    let mut files = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    );
+    let original = files.metadata(&source_path).unwrap();
+    let stop = CancellationToken::new();
+    let mut interrupted = false;
+    let error = files
+        .copy_cancellable(
+            &original,
+            &Location::root(),
+            &FileName::parse("copy").unwrap(),
+            Actor::User,
+            &stop,
+            || {
+                if fs::metadata(temp.path().join(replay.as_str())).is_ok_and(|m| m.len() > 0) {
+                    interrupted = true;
+                    return Err(crate::FilesError::new(FilesErrorKind::Cancelled));
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert!(interrupted, "the copy should have written the nested file");
+    assert_eq!(error.kind, FilesErrorKind::Cancelled);
+    drop(files);
+
+    let reopened = SandboxProvider::new(temp.path()).unwrap();
+    assert_eq!(reopened.metadata(&source_path).unwrap().id, original.id);
+    assert_eq!(
+        reopened
+            .metadata(&Location::parse("copy").unwrap())
+            .unwrap_err()
+            .kind,
+        FilesErrorKind::NotFound
+    );
+    assert_file_bytes(temp.path().join("source/sub/body.txt"), data);
+}
+
+#[test]
 fn sandbox_trash_persists_and_restore_preserves_resource_identity() {
     let temp = TempSandbox::new();
     fs::write(temp.path().join("restore.txt"), b"restore me").unwrap();
