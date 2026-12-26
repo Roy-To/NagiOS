@@ -175,7 +175,14 @@ impl InMemoryProvider {
         cancellation: &CancellationToken,
         mut check_active: impl FnMut() -> Result<(), FilesError>,
     ) -> Result<FileEntry, FilesError> {
-        check_active()?;
+        let mut poll = || {
+            check_active()?;
+            if cancellation.is_cancelled() {
+                return Err(FilesError::new(FilesErrorKind::Cancelled));
+            }
+            Ok(())
+        };
+        poll()?;
         if source.is_root() {
             return Err(FilesError::new(FilesErrorKind::InvalidLocation).at(source.clone()));
         }
@@ -190,10 +197,7 @@ impl InMemoryProvider {
         }
         let mut additions = Vec::new();
         for old_path in source_paths {
-            check_active()?;
-            if cancellation.is_cancelled() {
-                return Err(FilesError::new(FilesErrorKind::Cancelled));
-            }
+            poll()?;
             let node = self
                 .nodes
                 .get(&old_path)
@@ -214,7 +218,7 @@ impl InMemoryProvider {
                 },
             ));
         }
-        check_active()?;
+        poll()?;
         let root_entry_path = target.clone();
         for (path, node) in additions {
             self.nodes.insert(path, node);

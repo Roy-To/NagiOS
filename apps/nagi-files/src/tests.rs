@@ -5486,3 +5486,30 @@ fn in_memory_move_cannot_relocate_the_root() {
     assert_eq!(provider.list(&root).unwrap(), vec![original]);
     assert!(provider.list(&source).unwrap().is_empty());
 }
+
+#[test]
+fn in_memory_copy_checks_token_after_the_final_activity_poll() {
+    let mut provider = InMemoryProvider::new();
+    let root = Location::root();
+    let source = Location::parse("source").unwrap();
+    let original = provider.insert_file(&source, b"payload").unwrap();
+    let cancellation = CancellationToken::new();
+    let mut checks = 0;
+    let error = provider
+        .copy_cancellable(
+            &source,
+            &root,
+            &FileName::parse("copy").unwrap(),
+            &cancellation,
+            &mut || {
+                checks += 1;
+                if checks == 3 {
+                    cancellation.cancel();
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::Cancelled);
+    assert_eq!(provider.list(&root).unwrap(), vec![original]);
+}
