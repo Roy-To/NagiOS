@@ -138,3 +138,40 @@ impl SettingsWatch {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exhausted_revision_preserves_the_snapshot_and_last_replay_event() {
+        let mut watch = SettingsWatch::new(
+            NonZeroU64::MIN,
+            NonZeroUsize::MIN,
+            Settings {
+                language: Language::EnUs,
+                notifications: true,
+                model: ModelPreference::Automatic,
+            },
+        );
+        watch.current.cursor.revision = u64::MAX - 1;
+        let before = watch.snapshot();
+        let last_update = Update::Model(ModelPreference::Lite);
+        let last = watch.apply(last_update).unwrap().unwrap();
+        let final_snapshot = watch.snapshot();
+        assert_eq!(last.cursor.revision, u64::MAX);
+        assert_eq!(final_snapshot.settings.model, ModelPreference::Lite);
+
+        assert_eq!(
+            watch.apply(Update::Notifications(false)),
+            Err(RevisionExhausted)
+        );
+        assert_eq!(watch.apply(last_update), Ok(None));
+        assert_eq!(watch.snapshot(), final_snapshot);
+        assert_eq!(
+            watch.changes_since(before.cursor),
+            Changes::Events(vec![last])
+        );
+        assert_eq!(watch.changes_since(last.cursor), Changes::Events(vec![]));
+    }
+}
