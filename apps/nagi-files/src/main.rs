@@ -61,7 +61,7 @@ fn run() -> Result<(), String> {
     let search = FilesSearchProvider::default();
 
     println!(
-        "{} — sandbox: {} (host preview; Nagi target integration: not run)",
+        "{} - sandbox: {} (host preview; Nagi target integration: not run)",
         localization::text(locale, "files.title").unwrap_or("Files"),
         service.provider().sandbox_root().map_or_else(
             || "authorized directory FD".to_owned(),
@@ -454,7 +454,7 @@ fn print_search<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAuth
             record.kind,
             record
                 .size_bytes
-                .map_or("—".to_owned(), |n| format!("{n} B"))
+                .map_or("-".to_owned(), |n| format!("{n} B"))
         );
     }
     Ok(())
