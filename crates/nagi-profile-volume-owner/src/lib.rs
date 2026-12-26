@@ -1344,6 +1344,14 @@ mod tests {
                 b"settings payload".to_vec()
             ))))
         );
+        let mut other_reopened = open(&other_settings);
+        assert_eq!(
+            other_reopened.with_active_snapshot(|key, storage| storage.read(key)),
+            Ok(Ok(Some(Snapshot::new(
+                revision,
+                b"other profile payload".to_vec()
+            ))))
+        );
         settings.revoke().unwrap();
         assert_eq!(
             reopened.with_active_snapshot(|_, _| -> () { panic!("revoked provider invoked") }),
