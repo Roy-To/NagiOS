@@ -1310,3 +1310,187 @@ mod unit_tests {
         assert!(owner.is_quarantined());
     }
 }
+
+#[cfg(all(test, unix))]
+mod index_recovery_tests {
+    use super::*;
+    use crate::linux_package_persistence::LinuxInstalledPackagePersistence;
+    use ed25519_dalek::{Signer, SigningKey};
+    use nagi_package::{build_xapp, SIGNATURE_BYTES};
+    use std::{format, fs, os::unix::fs::MetadataExt, path::PathBuf};
+
+    const APP_ID: &[u8] = b"org.nagi.recovery-fixture";
+    const POLICY: InstallPolicy = InstallPolicy {
+        developer_mode: false,
+        require_signature: true,
+    };
+
+    struct StoreFixture(PathBuf);
+
+    impl StoreFixture {
+        fn new(scenario: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "nagi-index-recovery-{scenario}-{}",
+                std::process::id()
+            ));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn open(&self) -> LinuxInstalledPackagePersistence {
+            let root = fs::File::open(&self.0).unwrap();
+            let uid = root.metadata().unwrap().uid();
+            LinuxInstalledPackagePersistence::from_trusted_directory(root, uid).unwrap()
+        }
+    }
+
+    impl Drop for StoreFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct InterruptedIndex {
+        persistence: LinuxInstalledPackagePersistence,
+        commit_before_interrupt: bool,
+    }
+
+    impl durable_storage_sealed::DigestIndex for InterruptedIndex {}
+
+    impl InstalledPackageDigestIndex for InterruptedIndex {
+        fn replace_snapshot(
+            &mut self,
+            records: &[InstalledPackageDigestRecord],
+        ) -> Result<InstalledPackageDigestIndexCommit, InstalledPackageDigestIndexError> {
+            if self.commit_before_interrupt {
+                self.persistence.replace_snapshot(records)?;
+            }
+            Err(InstalledPackageDigestIndexError::OutcomeUnknown)
+        }
+
+        fn read_snapshot(
+            &self,
+            output: &mut [Option<InstalledPackageDigestRecord>],
+        ) -> Result<InstalledPackageDigestIndexReadback, InstalledPackageDigestIndexError> {
+            self.persistence.read_snapshot(output)
+        }
+    }
+
+    fn signed_fixture(key: &SigningKey, version: &str) -> Vec<u8> {
+        let manifest = format!(
+            "id=org.nagi.recovery-fixture\nname=Fixture\nversion={version}\nentry=fixture.elf\nsurfaces=compact\n"
+        );
+        let mut bytes = vec![0; 4096];
+        let size = build_xapp(
+            manifest.as_bytes(),
+            version.as_bytes(),
+            b"",
+            b"",
+            b"",
+            &[0; SIGNATURE_BYTES],
+            &mut bytes,
+        )
+        .unwrap();
+        let signed_len = size - SIGNATURE_BYTES;
+        let signature = key.sign(&bytes[..signed_len]).to_bytes();
+        bytes[signed_len..size].copy_from_slice(&signature);
+        bytes.truncate(size);
+        bytes
+    }
+
+    #[test]
+    fn interrupted_index_replace_without_a_commit_restores_the_old_signed_package() {
+        assert_index_recovery("before-commit", false);
+    }
+
+    #[test]
+    fn interrupted_index_replace_after_commit_restores_the_new_signed_package() {
+        assert_index_recovery("after-commit", true);
+    }
+
+    fn assert_index_recovery(scenario: &str, commit_before_interrupt: bool) {
+        let store = StoreFixture::new(scenario);
+        let key = SigningKey::from_bytes(&[0x31; 32]);
+        let public = key.verifying_key().to_bytes();
+        let before = signed_fixture(&key, "1.0.0");
+        let candidate = signed_fixture(&key, "2.0.0");
+        let mut owner = PackageServiceSessionOwner::new(Some(&public), PackageService::new());
+        owner
+            .install_with_persistent_storage(&before, POLICY, &mut store.open(), &mut store.open())
+            .unwrap();
+
+        let mut interrupted = InterruptedIndex {
+            persistence: store.open(),
+            commit_before_interrupt,
+        };
+        assert_eq!(
+            owner
+                .install_with_persistent_storage(
+                    &candidate,
+                    POLICY,
+                    &mut store.open(),
+                    &mut interrupted
+                )
+                .unwrap_err(),
+            PackageServiceSessionOwnerError::DigestIndexOutcomeUnknown
+        );
+        assert!(owner.is_quarantined());
+        assert_eq!(
+            owner.read_installed_system_service_package(APP_ID, &store.open()),
+            Err(PackageServiceSessionOwnerError::Quarantined)
+        );
+        drop(owner);
+
+        let persistence = store.open();
+        let mut restored = PackageServiceSessionOwner::restore_from_persistent_storage(
+            Some(&public),
+            POLICY,
+            &persistence,
+            &persistence,
+        )
+        .unwrap();
+        let bytes = restored
+            .read_installed_system_service_package(APP_ID, &persistence)
+            .unwrap();
+        let (expected_bytes, other_bytes, generation) = if commit_before_interrupt {
+            (&candidate, &before, 2)
+        } else {
+            (&before, &candidate, 1)
+        };
+        assert_eq!(&bytes, expected_bytes);
+        let snapshot = restored.capture_for_system_service(&bytes, APP_ID).unwrap();
+        assert_eq!(snapshot.generation(), generation);
+        assert_eq!(
+            restored
+                .capture_for_system_service(other_bytes, APP_ID)
+                .unwrap_err(),
+            PackageServiceSessionOwnerError::InstalledPackageBytesMismatch
+        );
+
+        if !commit_before_interrupt {
+            restored
+                .install_with_persistent_storage(
+                    &candidate,
+                    POLICY,
+                    &mut store.open(),
+                    &mut store.open(),
+                )
+                .unwrap();
+            drop(restored);
+            let persistence = store.open();
+            let reopened = PackageServiceSessionOwner::restore_from_persistent_storage(
+                Some(&public),
+                POLICY,
+                &persistence,
+                &persistence,
+            )
+            .unwrap();
+            let bytes = reopened
+                .read_installed_system_service_package(APP_ID, &persistence)
+                .unwrap();
+            assert_eq!(bytes, candidate);
+            let snapshot = reopened.capture_for_system_service(&bytes, APP_ID).unwrap();
+            assert_eq!(snapshot.generation(), 2);
+        }
+    }
+}
