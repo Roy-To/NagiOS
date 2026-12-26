@@ -189,7 +189,7 @@
     return wrap;
   }
 
-  function renderQuestion() {
+  function renderQuestion(draft) {
     const panel = element("section", "surface ask-panel");
     const title = element("h2", "", catalog("ask.title"));
     title.id = "ask-title";
@@ -201,6 +201,7 @@
     field.id = "ask-question";
     field.rows = 3;
     field.autocomplete = "off";
+    field.value = draft?.question ?? "";
     fieldLabel.htmlFor = field.id;
 
     const resultLabel = element("label", "", catalog("ask.scenario"));
@@ -213,6 +214,7 @@
       option.value = value;
       scenarios.append(option);
     }
+    if (draft?.scenario) scenarios.value = draft.scenario;
 
     const controls = element("div", "ask-controls");
     const example = element("button", "button button-quiet", catalog("ask.use_sample"));
@@ -248,7 +250,7 @@
     return panel;
   }
 
-  function renderHome() {
+  function renderHome(questionDraft) {
     app.replaceChildren();
     const heading = element("div", "page-heading");
     const titleBox = element("div");
@@ -350,7 +352,7 @@
     else section.append(emptyState(catalog("home.no_apps"), ""));
     app.append(section);
 
-    app.append(renderQuestion());
+    app.append(renderQuestion(questionDraft));
     updateNavigation();
     if (state.query.trim()) runSearch(state.query, document.getElementById("home-search-results"));
   }
@@ -596,20 +598,23 @@
     },
   );
 
-  function render() {
+  function render(questionDraft) {
     cancelQuestion();
     cancelQuestion = () => {};
     if (!state.home) return;
     banner.textContent = catalog("home.preview_notice");
     if (state.page === "search") renderSearch();
-    else renderHome();
+    else renderHome(questionDraft);
   }
 
   async function refreshLocale() {
     try {
       if (!await loadHome(localeSelect.value)) return;
       applyStaticLocalization();
-      render();
+      render({
+        question: document.getElementById("ask-question")?.value,
+        scenario: document.getElementById("ask-scenario")?.value,
+      });
     } catch {
       localeSelect.value = state.locale;
       notify(catalog("ui.language_load_error"));
