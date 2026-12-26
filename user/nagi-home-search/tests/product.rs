@@ -429,11 +429,26 @@ fn start_owner(owner: UnixStream) -> Desktop {
 /// U-9 also checks the exit status of the executable that PID 1 launches.
 #[cfg(target_os = "linux")]
 #[test]
-fn the_product_reports_unanswered_open_on_close_even_after_the_deadline() {
+fn the_product_exit_status_distinguishes_answered_and_unanswered_opens() {
     use std::os::fd::OwnedFd;
     use std::process::{Command, Stdio};
 
-    for (request_open, wait_for_refusal) in [(false, false), (true, false), (true, true)] {
+    #[derive(Clone, Copy, Debug)]
+    enum Open {
+        None,
+        AwaitingReply,
+        DeadlineElapsed,
+        Refused,
+        Accepted,
+    }
+
+    for (open, exit_code) in [
+        (Open::None, 0),
+        (Open::AwaitingReply, 1),
+        (Open::DeadlineElapsed, 1),
+        (Open::Refused, 0),
+        (Open::Accepted, 0),
+    ] {
         let (surface, mut desktop) = surface_pair((320, 200));
         let (owner, mut pid_one) = UnixStream::pair().unwrap();
         pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -467,19 +482,29 @@ fn the_product_reports_unanswered_open_on_close_even_after_the_deadline() {
                 )
                 .unwrap());
         };
-        if request_open {
+        if !matches!(open, Open::None) {
             let requested_at = Instant::now();
             press(&mut desktop, ENTER);
             assert_eq!(
                 end.receive(&mut pid_one).unwrap(),
                 HomeOperation::OpenApp { id: id.to_owned() }
             );
-            if wait_for_refusal {
-                while desktop.receive_frame().unwrap() != Some(true) {}
-                assert!(requested_at.elapsed() >= Duration::from_secs(3));
+            match open {
+                Open::DeadlineElapsed => {
+                    while desktop.receive_frame().unwrap() != Some(true) {}
+                    assert!(requested_at.elapsed() >= Duration::from_secs(3));
+                }
+                Open::Refused => {
+                    end.reply(&mut pid_one, &HomeResult::OpenRefused).unwrap();
+                    while desktop.receive_frame().unwrap() != Some(true) {}
+                }
+                Open::Accepted => end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap(),
+                Open::AwaitingReply | Open::None => {}
             }
         }
-        press(&mut desktop, ESC);
+        if !matches!(open, Open::Accepted) {
+            press(&mut desktop, ESC);
+        }
 
         let deadline = Instant::now() + TIMEOUT;
         let status = loop {
@@ -489,11 +514,11 @@ fn the_product_reports_unanswered_open_on_close_even_after_the_deadline() {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("Home did not exit after Escape, request_open={request_open}, wait_for_refusal={wait_for_refusal}");
+                panic!("Home did not exit for {open:?}");
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        assert_eq!(status.code(), Some(i32::from(request_open)));
+        assert_eq!(status.code(), Some(exit_code), "{open:?}");
     }
 }
 
