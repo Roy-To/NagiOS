@@ -4,7 +4,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::cmp::Ordering;
+use core::cmp::{Ordering, Reverse};
 
 use nagi_model::{AppId, AppSessionId, ObjectId, WorkspaceId};
 
@@ -928,24 +928,22 @@ fn match_workspace(
 }
 
 fn sort_hits(hits: &mut [SearchHit], sort: SearchSort) {
-    hits.sort_by(|left, right| match sort {
-        SearchSort::Relevance => relevance(right)
-            .cmp(&relevance(left))
-            .then_with(|| right.record.modified_at.cmp(&left.record.modified_at))
-            .then_with(|| left.record.object_id.cmp(&right.record.object_id)),
-        SearchSort::ModifiedNewest => right
-            .record
-            .modified_at
-            .cmp(&left.record.modified_at)
-            .then_with(|| left.record.object_id.cmp(&right.record.object_id)),
-        SearchSort::TitleAscending => left
-            .record
-            .title
-            .to_lowercase()
-            .cmp(&right.record.title.to_lowercase())
-            .then_with(|| left.record.object_id.cmp(&right.record.object_id)),
-        SearchSort::ObjectIdAscending => left.record.object_id.cmp(&right.record.object_id),
-    });
+    match sort {
+        SearchSort::Relevance => hits.sort_by_cached_key(|hit| {
+            (
+                Reverse(relevance(hit)),
+                Reverse(hit.record.modified_at),
+                hit.record.object_id,
+            )
+        }),
+        SearchSort::ModifiedNewest => {
+            hits.sort_by_key(|hit| (Reverse(hit.record.modified_at), hit.record.object_id))
+        }
+        SearchSort::TitleAscending => {
+            hits.sort_by_cached_key(|hit| (hit.record.title.to_lowercase(), hit.record.object_id))
+        }
+        SearchSort::ObjectIdAscending => hits.sort_by_key(|hit| hit.record.object_id),
+    }
 }
 
 fn relevance(hit: &SearchHit) -> u8 {
@@ -961,22 +959,26 @@ fn relevance(hit: &SearchHit) -> u8 {
 }
 
 fn sort_workspace_hits(hits: &mut [WorkspaceHit], sort: SearchSort) {
-    hits.sort_by(|left, right| {
-        let ordering = match sort {
-            SearchSort::Relevance => workspace_relevance(right)
-                .cmp(&workspace_relevance(left))
-                .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase())),
-            SearchSort::ModifiedNewest => right
-                .modified_at
-                .cmp(&left.modified_at)
-                .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase())),
-            SearchSort::TitleAscending => {
-                left.title.to_lowercase().cmp(&right.title.to_lowercase())
-            }
-            SearchSort::ObjectIdAscending => Ordering::Equal,
-        };
-        ordering.then_with(|| left.workspace_id.cmp(&right.workspace_id))
-    });
+    match sort {
+        SearchSort::Relevance => hits.sort_by_cached_key(|hit| {
+            (
+                Reverse(workspace_relevance(hit)),
+                hit.title.to_lowercase(),
+                hit.workspace_id,
+            )
+        }),
+        SearchSort::ModifiedNewest => hits.sort_by_cached_key(|hit| {
+            (
+                Reverse(hit.modified_at),
+                hit.title.to_lowercase(),
+                hit.workspace_id,
+            )
+        }),
+        SearchSort::TitleAscending => {
+            hits.sort_by_cached_key(|hit| (hit.title.to_lowercase(), hit.workspace_id))
+        }
+        SearchSort::ObjectIdAscending => hits.sort_by_key(|hit| hit.workspace_id),
+    }
 }
 
 fn workspace_relevance(hit: &WorkspaceHit) -> u8 {
