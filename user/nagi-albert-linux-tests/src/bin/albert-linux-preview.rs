@@ -294,13 +294,24 @@ impl Preview {
         Ok(())
     }
 
+    fn open_panel(&mut self, kind: Panel) {
+        if let Some(engine) = self
+            .state
+            .active_tab_id()
+            .and_then(|tab| self.engines.get_mut(&tab))
+        {
+            engine.wheel_remainder = 0;
+        }
+        self.panel = Some(PanelState::new(kind));
+    }
+
     fn click(&mut self, x: u32, y: u32) -> Result<(), String> {
         if let Some(kind) = panels::panel_at(x, y) {
-            self.panel = if self.panel.as_ref().is_some_and(|panel| panel.kind == kind) {
-                None
+            if self.panel.as_ref().is_some_and(|panel| panel.kind == kind) {
+                self.panel = None;
             } else {
-                Some(PanelState::new(kind))
-            };
+                self.open_panel(kind);
+            }
             return Ok(());
         }
         if self.panel.is_some() {
@@ -323,7 +334,7 @@ impl Preview {
             _ => None,
         };
         if let Some(kind) = panel {
-            self.panel = Some(PanelState::new(kind));
+            self.open_panel(kind);
             return Ok(());
         }
         if let Some(panel) = &mut self.panel {
@@ -420,7 +431,7 @@ impl Preview {
             }
             ["bookmark"] => self.dispatch(Action::AddBookmark),
             ["panel", name] => {
-                self.panel = Some(PanelState::new(Panel::parse(name).ok_or("unknown panel")?));
+                self.open_panel(Panel::parse(name).ok_or("unknown panel")?);
                 Ok(())
             }
             ["click", x, y] => self.click(
@@ -560,6 +571,30 @@ mod tests {
         preview.command("wheel -60").unwrap();
         preview.key(28, false, false).unwrap();
         assert_eq!(preview.url(), FIRST_PAGE);
+    }
+
+    #[test]
+    fn wheel_remainder_does_not_cross_between_page_and_list() {
+        for open in ["click 12 171", "key ctrl 35", "panel history"] {
+            let mut preview = Preview::new();
+            preview.command("address https://example.test/en").unwrap();
+            preview.command("address https://example.test/ja").unwrap();
+            preview.command("wheel -60").unwrap();
+            preview.command(open).unwrap();
+            assert!(preview.panel.is_some());
+            preview.command("wheel -60").unwrap();
+            preview.command("key 1").unwrap();
+            assert!(preview.panel.is_none());
+
+            preview.command("wheel -60").unwrap();
+            assert_eq!(
+                preview.scroll(),
+                0,
+                "page inherited a partial notch after {open}"
+            );
+            preview.command("wheel -60").unwrap();
+            assert_eq!(preview.scroll(), 1, "a fresh full notch must still scroll");
+        }
     }
 
     #[test]
