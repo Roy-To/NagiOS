@@ -172,7 +172,9 @@ impl Inference {
             let _ = self.join_input();
         }
         if self.output.is_some() {
-            self.join_output()?;
+            // Output is discarded on cancellation. An error draining the
+            // pipe cannot undo the already confirmed child exit.
+            let _ = self.join_output();
         }
         Ok(())
     }
@@ -203,6 +205,20 @@ impl Drop for Inference {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_confirms_a_reaped_child_even_if_the_output_pipe_failed() {
+        let child = Command::new("/usr/bin/true").spawn().unwrap();
+        let mut work = Inference {
+            child,
+            input: Some(thread::spawn(|| Err(io::ErrorKind::BrokenPipe.into()))),
+            output: Some(thread::spawn(|| Err(io::ErrorKind::BrokenPipe.into()))),
+        };
+        work.stop().expect("process is reaped despite pipe error");
+        assert!(work.child.try_wait().unwrap().is_some());
+        assert!(work.input.is_none());
+        assert!(work.output.is_none());
+    }
 
     #[test]
     fn a_reaped_engine_returns_only_a_bounded_nonempty_answer() {
