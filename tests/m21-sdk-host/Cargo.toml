@@ -1,0 +1,12 @@
+[package]
+name = "nagi-m21-sdk-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+libnagi = { path = "../../user/libnagi" }
+nagi-installer = { path = "../../tools/nagi-installer" }
+nagi-sdk = { path = "../../sdk/rust" }
+
+[workspace]
