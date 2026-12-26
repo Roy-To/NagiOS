@@ -1003,11 +1003,24 @@ fn dropping_the_service_unloads_once_and_unload_is_idempotent() {
     let mut service = service();
     let unloads = service.backend().unloads.clone();
     let cap = capability();
+    assert_eq!(service.artifacts.opens.get(), 0);
+    assert_eq!(service.backend().fake.load_count, 0);
     service.generate(&request(&cap), &NeverCancel).unwrap();
+    assert_eq!(service.artifacts.opens.get(), 1);
     service.unload().unwrap();
     service.unload().unwrap();
     assert_eq!(unloads.get(), 1);
-    service.generate(&request(&cap), &NeverCancel).unwrap();
+    assert_eq!(service.state(), LifecycleState::Unloaded);
+    assert_eq!(service.resource_report().loaded_model_sessions, 0);
+    assert_eq!(service.artifacts.opens.get(), 1);
+
+    for request_id in [2, 3] {
+        service
+            .generate(&ModelRequest { request_id, ..request(&cap) }, &NeverCancel)
+            .unwrap();
+        assert_eq!(service.artifacts.opens.get(), 2);
+        assert_eq!(service.backend().fake.load_count, 2);
+    }
     drop(service);
     assert_eq!(unloads.get(), 2);
 }
