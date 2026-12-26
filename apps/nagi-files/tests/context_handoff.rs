@@ -202,6 +202,66 @@ fn files_copy_requires_its_own_selection_read_permission() {
 }
 
 #[test]
+fn files_focus_after_trash_requires_a_grant_for_the_remaining_selection() {
+    let mut provider = InMemoryProvider::new();
+    let keep = provider
+        .insert_file(&Location::parse("keep.txt").unwrap(), b"keep")
+        .unwrap();
+    let removed = provider
+        .insert_file(&Location::parse("remove.txt").unwrap(), b"remove")
+        .unwrap();
+    let rights = CapabilitySet::from_grants(
+        [CapabilityRight::Enumerate, CapabilityRight::Delete]
+            .map(|right| CapabilityGrant::allow(Location::root(), right)),
+    );
+    let mut service = FilesService::new(provider, rights);
+    let mut files = FilesApp::new(Location::root());
+    let (scope, execution, removed_object, mut context) = context_fixture();
+    let kept_object = ObjectRevision {
+        object: ObjectId(304),
+        ..removed_object
+    };
+    let mut publish_and_read = |files: &FilesApp, mapped, permitted| {
+        files
+            .publish_context(&mut FixturePublisher {
+                session: &mut context,
+                execution,
+                mapped,
+            })
+            .unwrap();
+        context
+            .acquire(ContextFields::Objects, |owner, target| {
+                owner == scope
+                    && (target == ContextTarget::Application
+                        || target == ContextTarget::Selection(permitted))
+            })
+            .unwrap()
+            .context
+            .selection
+    };
+
+    files.refresh(&mut service).unwrap();
+    files.state.select(keep.id, false).unwrap();
+    files.state.select(removed.id, true).unwrap();
+    assert_eq!(
+        publish_and_read(&files, (removed.id, removed_object), removed_object),
+        Some(removed_object)
+    );
+    service.trash(&removed, nagi_files::Actor::User).unwrap();
+    files.refresh(&mut service).unwrap();
+    assert_eq!(files.state.focused, Some(keep.id));
+    assert_eq!(files.context_snapshot().selected_resources, [keep.id]);
+    assert_eq!(
+        publish_and_read(&files, (keep.id, kept_object), removed_object),
+        None
+    );
+    assert_eq!(
+        publish_and_read(&files, (keep.id, kept_object), kept_object),
+        Some(kept_object)
+    );
+}
+
+#[test]
 fn files_context_does_not_carry_a_selection_to_another_folder_with_the_same_name() {
     let mut provider = InMemoryProvider::new();
     let archive = Location::parse("archive").unwrap();
