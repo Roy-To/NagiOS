@@ -1,7 +1,11 @@
 //! Host-only contract fixture. No disk, service, credential or runtime adapter.
 //! The durable bytes below model an adapter's committed state, not real durability.
+use std::env;
+use std::fs;
+use std::process::Command;
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use nagi_capability::{
     AccessRequest, CapabilityDefinition, CapabilityId, CapabilityRegistry, CapabilityScope,
@@ -29,8 +33,12 @@ struct SharedStore(Arc<Mutex<State>>);
 
 impl SharedStore {
     fn new() -> Self {
+        Self::from_committed(PolicyDocument::new().to_json().unwrap())
+    }
+
+    fn from_committed(committed: String) -> Self {
         Self(Arc::new(Mutex::new(State {
-            committed: PolicyDocument::new().to_json().unwrap(),
+            committed,
             next_fault: Fault::None,
             operations: 0,
             commits: 0,
@@ -276,6 +284,70 @@ fn committed_revoke_and_explicit_deny_survive_failed_checks_and_reload() {
                 None
             );
         }
+    }
+}
+
+#[test]
+fn committed_revoke_and_explicit_deny_survive_a_fresh_host_process() {
+    const CHILD_STATE: &str = "NAGI_CAPABILITY_CHILD_STATE";
+    const CHILD_REVOKED: &str = "NAGI_CAPABILITY_CHILD_REVOKED";
+
+    if let Ok(path) = env::var(CHILD_STATE) {
+        let revoked = env::var(CHILD_REVOKED).as_deref() == Ok("1");
+        let store = SharedStore::new();
+        let mut eval = evaluator(store.clone());
+        let id = grant(&mut eval);
+        if revoked {
+            eval.revoke(id, context().now).unwrap();
+        } else {
+            eval.deny(
+                &request(),
+                GrantLifetime::Persistent,
+                GrantSource::Policy,
+                None,
+                UnixTimestamp::from_unix_seconds(2),
+                None,
+            )
+            .unwrap();
+        }
+        fs::write(path, store.bytes()).unwrap();
+        return;
+    }
+
+    for revoked in [false, true] {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = env::temp_dir().join(format!(
+            "nagi-capability-fresh-process-{}-{unique}-{revoked}",
+            std::process::id()
+        ));
+        let output = Command::new(env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("committed_revoke_and_explicit_deny_survive_a_fresh_host_process")
+            .arg("--nocapture")
+            .env(CHILD_STATE, &path)
+            .env(CHILD_REVOKED, if revoked { "1" } else { "0" })
+            .output()
+            .unwrap();
+        let committed = fs::read_to_string(&path).unwrap_or_default();
+        let _ = fs::remove_file(&path);
+        assert!(
+            output.status.success(),
+            "fresh Host process failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let mut restored = evaluator(SharedStore::from_committed(committed).reload());
+        let expected = if revoked {
+            DecisionReason::Revoked
+        } else {
+            DecisionReason::ExplicitlyDenied
+        };
+        assert_eq!(restored.explain(&request(), &context()).reason(), expected);
+        assert_eq!(restored.check(&request(), &context()).reason(), expected);
     }
 }
 

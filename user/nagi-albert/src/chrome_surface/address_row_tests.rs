@@ -33,6 +33,12 @@ fn selected_columns(frame: &[u8], width: u32) -> Vec<u32> {
         .collect()
 }
 
+/// First column right of the room for text in the drawn address field.
+fn text_end(state: &BrowserState, width: u32) -> u32 {
+    let field = address_rect(&ui::view(state), width);
+    field.x + field.width - 5
+}
+
 fn act(state: &mut BrowserState, action: BrowserChromeAction) -> BrowserChromeOutcome {
     ui::dispatch(state, action, 1).unwrap()
 }
@@ -189,10 +195,11 @@ fn selecting_a_long_address_shows_its_start_highlighted_across_the_field() {
     let focused = render(&ui::view(&state), 320);
     let selected = selected_columns(&focused, 320);
     assert_eq!(selected.first(), Some(&84));
-    assert_eq!(selected.last(), Some(&309));
+    let end = text_end(&state, 320);
+    assert_eq!(selected.last(), Some(&(end - 1)));
     // The same leading text is shown, so the host stays readable.
     for y in 27..39 {
-        for x in 84..310 {
+        for x in 84..end {
             assert_eq!(
                 pixel(&focused, 320, x, y) == ADDRESS_TEXT,
                 pixel(&idle, 320, x, y) == ADDRESS_TEXT,
@@ -221,7 +228,8 @@ fn a_composition_past_the_field_stays_visible_until_it_is_cancelled() {
     act(&mut state, compose("端末", 3..6));
     let selected = selected_columns(&render(&ui::view(&state), 320), 320);
     assert_eq!(selected.len() as u32, text_pixel_width("末"));
-    assert!(selected.iter().all(|x| (84..310).contains(x)));
+    let end = text_end(&state, 320);
+    assert!(selected.iter().all(|x| (84..end).contains(x)));
 
     // A preedit wider than the field still shows the end being typed.
     let long = "末".repeat(60);
@@ -229,7 +237,7 @@ fn a_composition_past_the_field_stays_visible_until_it_is_cancelled() {
     let wide = render(&ui::view(&state), 320);
     let caret = full_columns(&wide, 320, ADDRESS_TEXT);
     assert_eq!(caret.len(), 1);
-    assert!((290..314).contains(&caret[0]));
+    assert!((end - 20..end + 4).contains(&caret[0]));
 
     act(&mut state, BrowserChromeAction::CancelAddressComposition);
     assert_eq!(render(&ui::view(&state), 320), before);
@@ -242,8 +250,14 @@ fn editing_marks_never_leave_the_field() {
         &mut state,
         &format!("https://one.example/{}", "日".repeat(90)),
     );
-    for width in 60..=200 {
-        let idle = render(&ui::view(&state), width);
+    // A host that offers bookmarks leaves the address less room.
+    let toolbars = (60..=200).flat_map(|width| [(width, false), (width, true)]);
+    for (width, offers_bookmarks) in toolbars {
+        let offer = |mut view: BrowserChromeView| {
+            view.offers_bookmarks = offers_bookmarks;
+            view
+        };
+        let idle = render(&offer(ui::view(&state)), width);
         act(&mut state, BrowserChromeAction::FocusAddressBar);
         let selected = ui::view(&state);
         type_text(&mut state, "日本語https://nagi.example/path/to/page");
@@ -252,15 +266,15 @@ fn editing_marks_never_leave_the_field() {
         // selection must neither panic nor split a character.
         let mut replaced = typed.clone();
         replaced.address_text = "日本".to_owned();
-        for view in [selected, typed, replaced] {
+        for view in [selected, typed, replaced].map(offer) {
             let frame = render(&view, width);
-            let field = address_rect(width);
+            let field = address_rect(&view, width);
             for y in 20..CHROME_HEIGHT {
                 for x in 0..width {
                     let inside = (field.x + 1..(field.x + field.width).saturating_sub(1))
                         .contains(&x)
                         && (field.y + 1..field.y + field.height - 1).contains(&y);
-                    let border = address_field_contains(width, x, y) && !inside;
+                    let border = address_field_contains(&view, width, x, y) && !inside;
                     let expected = if border {
                         ACCENT
                     } else {

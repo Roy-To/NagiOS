@@ -50,6 +50,22 @@ impl LocalizationCatalog {
 }
 
 pub const MESSAGE_KEYS: &[&str] = &[
+    "ask.title",
+    "ask.question",
+    "ask.sample",
+    "ask.use_sample",
+    "ask.scenario",
+    "ask.answer_option",
+    "ask.send",
+    "ask.cancel",
+    "ask.loading",
+    "ask.generating",
+    "ask.unavailable",
+    "ask.insufficient",
+    "ask.stopped",
+    "ask.failed",
+    "ask.invalid",
+    "ask.answer",
     "home.title",
     "home.subtitle",
     "home.search_placeholder",
@@ -64,6 +80,7 @@ pub const MESSAGE_KEYS: &[&str] = &[
     "home.no_apps",
     "home.loading",
     "home.apps_error",
+    "home.open_refused",
     "home.apps_incomplete",
     "home.key_reload",
     "home.key_search",
@@ -135,6 +152,8 @@ pub const MESSAGE_KEYS: &[&str] = &[
     "app.files.description",
     "app.notes",
     "app.notes.description",
+    "app.settings",
+    "app.calendar",
     "app.terminal",
     "app.terminal.description",
     "app.activity",
@@ -151,6 +170,22 @@ pub const MESSAGE_KEYS: &[&str] = &[
 
 fn english(key: &str) -> Option<&'static str> {
     Some(match key {
+        "ask.title" => "Ask Home",
+        "ask.question" => "Your question",
+        "ask.sample" => "What can Home help with?",
+        "ask.use_sample" => "Use example question",
+        "ask.scenario" => "Preview result",
+        "ask.answer_option" => "Example answer",
+        "ask.send" => "Ask",
+        "ask.cancel" => "Stop",
+        "ask.loading" => "Loading the AI model…",
+        "ask.generating" => "Preparing an answer…",
+        "ask.unavailable" => "AI is unavailable.",
+        "ask.insufficient" => "There is not enough memory to answer.",
+        "ask.stopped" => "Answering stopped.",
+        "ask.failed" => "Could not answer the question.",
+        "ask.invalid" => "Enter a question of up to 1,024 UTF-8 bytes.",
+        "ask.answer" => "Example answer: Home lets you open apps and search for files and notes.",
         "home.title" => "Home",
         "home.subtitle" => "Pick up where you left off.",
         "home.search_placeholder" => "Search apps, files, notes, activity, and actions",
@@ -165,6 +200,7 @@ fn english(key: &str) -> Option<&'static str> {
         "home.no_apps" => "No apps are registered.",
         "home.loading" => "Loading…",
         "home.apps_error" => "The app list could not be loaded.",
+        "home.open_refused" => "This app could not be opened.",
         "home.apps_incomplete" => "Some apps could not be loaded.",
         "home.key_reload" => "Enter reload",
         "home.key_search" => "Tab search",
@@ -236,6 +272,8 @@ fn english(key: &str) -> Option<&'static str> {
         "app.files.description" => "Browse and organize Nagi resources.",
         "app.notes" => "Notes",
         "app.notes.description" => "Capture and connect notes with other work.",
+        "app.settings" => "Settings",
+        "app.calendar" => "Calendar",
         "app.terminal" => "Terminal",
         "app.terminal.description" => "Run commands through the Nagi user-space terminal.",
         "app.activity" => "Activity",
@@ -254,6 +292,22 @@ fn english(key: &str) -> Option<&'static str> {
 
 fn japanese(key: &str) -> Option<&'static str> {
     Some(match key {
+        "ask.title" => "Home に質問",
+        "ask.question" => "質問",
+        "ask.sample" => "Home では何ができますか？",
+        "ask.use_sample" => "例の質問を使う",
+        "ask.scenario" => "試作で表示する結果",
+        "ask.answer_option" => "回答例",
+        "ask.send" => "質問する",
+        "ask.cancel" => "停止",
+        "ask.loading" => "AI モデルを読み込んでいます…",
+        "ask.generating" => "回答を作っています…",
+        "ask.unavailable" => "AI を利用できません。",
+        "ask.insufficient" => "回答に必要なメモリが足りません。",
+        "ask.stopped" => "回答を停止しました。",
+        "ask.failed" => "質問に回答できませんでした。",
+        "ask.invalid" => "質問を UTF-8 で 1,024 バイト以内にしてください。",
+        "ask.answer" => "回答例：Home でアプリを開き、ファイルやメモを検索できます。",
         "home.title" => "ホーム",
         "home.subtitle" => "前回の作業を続けましょう。",
         "home.search_placeholder" => "アプリ、ファイル、ノート、履歴、アクションを検索",
@@ -268,6 +322,7 @@ fn japanese(key: &str) -> Option<&'static str> {
         "home.no_apps" => "アプリはまだありません。",
         "home.loading" => "読み込み中…",
         "home.apps_error" => "アプリの一覧を読み込めませんでした。",
+        "home.open_refused" => "このアプリを開けませんでした。",
         "home.apps_incomplete" => "読み込めなかったアプリがあります。",
         "home.key_reload" => "Enter 再読み込み",
         "home.key_search" => "Tab 検索",
@@ -339,6 +394,8 @@ fn japanese(key: &str) -> Option<&'static str> {
         "app.files.description" => "Nagi のリソースを参照・整理します。",
         "app.notes" => "ノート",
         "app.notes.description" => "ノートを記録し、他の作業と関連付けます。",
+        "app.settings" => "設定",
+        "app.calendar" => "カレンダー",
         "app.terminal" => "ターミナル",
         "app.terminal.description" => "Nagi のユーザー空間ターミナルでコマンドを実行します。",
         "app.activity" => "アクティビティ",
@@ -376,6 +433,19 @@ mod tests {
             catalog.resolve("unregistered.message", Locale::JaJp),
             "メッセージを表示できません"
         );
+    }
+
+    #[test]
+    fn settings_and_calendar_names_are_localized_for_home() {
+        let catalog = LocalizationCatalog;
+        let names = [
+            ("app.settings", "Settings", "設定"),
+            ("app.calendar", "Calendar", "カレンダー"),
+        ];
+        for (key, english, japanese) in names {
+            assert_eq!(catalog.resolve(key, Locale::EnUs), english);
+            assert_eq!(catalog.resolve(key, Locale::JaJp), japanese);
+        }
     }
 
     #[test]

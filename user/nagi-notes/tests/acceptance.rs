@@ -1507,6 +1507,77 @@ fn quick_note_capture_creates_a_real_persistable_document() {
 }
 
 #[test]
+fn albert_reference_roundtrips_through_public_action_and_fresh_host_view() {
+    let sandbox = TempDirectory::new();
+    let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
+    let producer = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let note_id = producer
+        .create_note("cross-app reference")
+        .unwrap()
+        .flush()
+        .unwrap()
+        .id;
+    producer.close_note(note_id).unwrap();
+    drop(producer);
+
+    let consumer = Arc::new(make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    ));
+    let executor = NotesActionExecutor::new(
+        consumer,
+        Arc::new(NotesSearchProvider::new(store.clone())),
+        Arc::new(SelectivePolicy {
+            denied_note: None,
+            deny_writes: false,
+        }),
+    );
+    let page_id = ObjectId(0xabc);
+    let block_id = ObjectId(0xdef);
+    let reference = AlbertReference {
+        page_id,
+        title: "Design page".to_owned(),
+        url: "https://example.invalid/design?part=2".to_owned(),
+        selection: Some("first line\nsecond line".to_owned()),
+    };
+    let result = executor
+        .execute(
+            ActionPrincipal::User,
+            NotesAction::AddReference {
+                note_id,
+                block: Block::new(block_id, BlockKind::AlbertReference(reference.clone())),
+            },
+        )
+        .unwrap();
+    let ActionResult::Document(document) = result else {
+        panic!("adding an Albert reference must return the edited document");
+    };
+    assert_eq!(
+        document.blocks[0],
+        Block::new(block_id, BlockKind::AlbertReference(reference.clone()))
+    );
+    assert_ne!(page_id, note_id);
+    assert_ne!(page_id, block_id);
+    drop(executor);
+
+    let restarted = make_app(
+        store,
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let reopened = restarted.open_note(note_id).unwrap();
+    assert_eq!(
+        reopened.note().blocks[0],
+        Block::new(block_id, BlockKind::AlbertReference(reference))
+    );
+}
+
+#[test]
 fn albert_page_and_selection_reference_survives_host_persistence() {
     let sandbox = TempDirectory::new();
     let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());

@@ -577,6 +577,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagi-home-owner-channel"
+version = "0.1.0"
+dependencies = [
+ "nagi-package",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nagi-i18n"
 version = "0.1.0"
 dependencies = [
@@ -656,6 +665,7 @@ dependencies = [
  "ed25519-dalek",
  "nagi-model",
  "nagi-package",
+ "nagi-sdk",
  "sha2",
 ]
 

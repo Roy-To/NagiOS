@@ -905,6 +905,7 @@ pub(super) fn run_release_login(
     identity_listener: &identity_listener::PendingIdentityListener,
     blobs: &dyn InstalledPackageBlobStore,
     storage: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+    startup_stop: &mut Option<super::linux_startup_stop::StartupStop>,
 ) -> Result<(), BackendError> {
     use super::linux_owner_registration_console::{
         task24_input::RequestRoute, BootOwnerConsole, UnlockInputOutcome,
@@ -921,8 +922,8 @@ pub(super) fn run_release_login(
         .map_err(|_| BackendError::Unavailable)?;
     let locale = recovered.system_locale();
     let mut unlock = crate::login_screen::LinuxOwnerUnlock::new(&name, locale);
-    console
-        .present_unlock(&unlock)
+    // Failing earlier than this leaves the reason for the caller to show.
+    super::linux_startup_stop::hand_over_display(startup_stop, || console.present_unlock(&unlock))
         .map_err(|_| BackendError::Unavailable)?;
     let consent = console
         .consent_connection()

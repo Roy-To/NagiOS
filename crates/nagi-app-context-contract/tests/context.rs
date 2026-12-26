@@ -1,0 +1,105 @@
+use nagi_app_context_contract::*;
+use nagi_model::{AppId, AppSessionId, ExecutionInstanceId, ObjectId};
+use std::num::NonZeroU64;
+
+const OWNER: AppScope = AppScope {
+    profile: NonZeroU64::MIN,
+    app: AppId(2),
+};
+const OLD: ExecutionInstanceId = ExecutionInstanceId(3);
+const NEW: ExecutionInstanceId = ExecutionInstanceId(4);
+const LOGICAL: AppSessionId = AppSessionId(5);
+const DOCUMENT: ObjectRevision = ObjectRevision {
+    object: ObjectId(6),
+    revision: NonZeroU64::MIN,
+};
+const SELECTION: ObjectRevision = ObjectRevision {
+    object: ObjectId(7),
+    revision: NonZeroU64::MIN,
+};
+
+#[test]
+fn restart_restores_the_logical_session_without_restoring_live_context() {
+    let mut previous = ContextSession::open(OWNER, LOGICAL, OLD);
+    previous
+        .publish(
+            OLD,
+            PublishedContext {
+                document: Some(DOCUMENT),
+                selection: None,
+            },
+        )
+        .unwrap();
+    let saved = previous.checkpoint();
+    let wrong_app = AppScope {
+        app: AppId(9),
+        ..OWNER
+    };
+    let wrong_profile = AppScope {
+        profile: NonZeroU64::new(9).unwrap(),
+        ..OWNER
+    };
+    assert!(ContextSession::resume(saved, wrong_app, NEW).is_err());
+    assert!(ContextSession::resume(saved, wrong_profile, NEW).is_err());
+
+    let mut resumed = ContextSession::resume(saved, OWNER, NEW).unwrap();
+    assert_eq!(resumed.checkpoint(), saved);
+    assert_eq!(
+        resumed.publish(OLD, PublishedContext::default()),
+        Err(ContextError::StaleExecution)
+    );
+    assert_eq!(
+        resumed
+            .acquire(ContextFields::Objects, |_, _| true,)
+            .unwrap()
+            .context,
+        PublishedContext::default()
+    );
+}
+
+#[test]
+fn acquisition_rechecks_permissions_and_discloses_only_requested_fields() {
+    let mut session = ContextSession::open(OWNER, LOGICAL, OLD);
+    session
+        .publish(
+            OLD,
+            PublishedContext {
+                document: Some(DOCUMENT),
+                selection: Some(SELECTION),
+            },
+        )
+        .unwrap();
+
+    let mut checked = Vec::new();
+    let view = session
+        .acquire(ContextFields::Application, |owner, target| {
+            assert_eq!(owner, OWNER);
+            checked.push(target);
+            true
+        })
+        .unwrap();
+    assert_eq!(checked, [ContextTarget::Application]);
+    assert_eq!(view.context, PublishedContext::default());
+
+    let filtered = session
+        .acquire(ContextFields::Objects, |_, target| {
+            matches!(
+                target,
+                ContextTarget::Application | ContextTarget::Document(DOCUMENT)
+            )
+        })
+        .unwrap();
+    assert_eq!(filtered.context.document, Some(DOCUMENT));
+    assert_eq!(filtered.context.selection, None);
+
+    let revoked = session.acquire(ContextFields::Objects, |_, target| {
+        assert_eq!(target, ContextTarget::Application);
+        false
+    });
+    assert_eq!(revoked, Err(ContextError::Denied));
+    session.detach(OLD).unwrap();
+    assert_eq!(
+        session.acquire(ContextFields::Objects, |_, _| true),
+        Err(ContextError::StaleExecution)
+    );
+}

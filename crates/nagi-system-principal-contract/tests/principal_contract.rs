@@ -17,8 +17,12 @@ mod owner_proof {
     use std::num::NonZeroU64;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
-    use std::sync::mpsc;
+    use std::sync::{mpsc, Mutex};
     use std::time::Duration;
+
+    // A concurrent subprocess can briefly hold a CLOEXEC socket between
+    // fork and exec. Keep that window outside the immediate last-close test.
+    static SPAWN_OR_LAST_CLOSE: Mutex<()> = Mutex::new(());
 
     fn current_uid_gid() -> (u32, u32) {
         // The owner of /proc/self is this process's real UID/GID; this avoids
@@ -75,6 +79,7 @@ mod owner_proof {
         let process_id = std::process::id();
         let process = process_pidfd(process_id);
         let record = launch_record(&process, 41);
+        let _no_spawn = SPAWN_OR_LAST_CLOSE.lock().unwrap();
         let (endpoint, peer) = UnixStream::pair().unwrap();
         let (uid, gid) = current_uid_gid();
 
@@ -132,12 +137,15 @@ mod owner_proof {
         use std::io::BufRead;
         let module = module_path!().split_once("::").unwrap().1;
         let helper = format!("{module}::endpoint_mismatch_waiting_child");
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "--nocapture", &helper])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn a distinct process for the endpoint mismatch case");
+        let mut child = {
+            let _no_last_close = SPAWN_OR_LAST_CLOSE.lock().unwrap();
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "--nocapture", &helper])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn a distinct process for the endpoint mismatch case")
+        };
         let mut output = io::BufReader::new(child.stdout.take().unwrap());
         let ready = (&mut output)
             .lines()

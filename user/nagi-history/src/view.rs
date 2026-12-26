@@ -1222,6 +1222,8 @@ fn copy_text(output: &mut [u8], offset: usize, text: &[u8]) -> Result<usize, Ren
 
 #[cfg(test)]
 mod tests {
+    use std::{string::String, vec::Vec};
+
     use super::*;
     use crate::activity::{
         ActionGroupId, ActivityDraft, ActivityLedger, ActivityQuery, ActorId, ActorKind, DeviceId,
@@ -1717,6 +1719,37 @@ mod tests {
         .unwrap();
         let detail = core::str::from_utf8(&detail[..length]).unwrap();
         assert!(detail.contains("Actor: User #2\n"));
+    }
+
+    #[test]
+    fn activity_view_distinguishes_the_four_required_actor_kinds() {
+        let cases = [
+            (ActorKind::User, "User", "ユーザー"),
+            (ActorKind::Agent, "AI assistant", "AIアシスタント"),
+            (ActorKind::Automation, "Automation", "自動処理"),
+            (ActorKind::System, "Nagi", "Nagi"),
+        ];
+        for locale in [UserLocale::EnUs, UserLocale::JaJp] {
+            let mut labels = Vec::new();
+            for (kind, english, japanese) in cases {
+                let mut output = [0; 64];
+                let length =
+                    render_actor(Actor::new(ActorId(20), kind), locale, &mut output).unwrap();
+                let label = core::str::from_utf8(&output[..length]).unwrap();
+                assert_eq!(
+                    label,
+                    if locale == UserLocale::EnUs {
+                        english
+                    } else {
+                        japanese
+                    }
+                );
+                labels.push(String::from(label));
+            }
+            labels.sort_unstable();
+            labels.dedup();
+            assert_eq!(labels.len(), 4);
+        }
     }
 
     #[test]

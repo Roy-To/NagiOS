@@ -1,3 +1,157 @@
+# Home stops waiting for its owner — 2026-12-25
+
+Status: **PARTIAL for 0.2-M26; PID 1 does not answer Home yet.** Home gives up
+on the app list 2 seconds after its process started, and on opening an app after
+3 seconds. It goes on reading keys and drawing while it waits. After a limit it
+closes the owner channel, says that the list could not be loaded or that the app
+could not be opened, and stays open.
+
+If Home ends without having read the answer to an open, it exits with a code
+other than 0, so PID 1 must not start the app. Both limits are first guesses, to
+be measured in boot tests. The tests ran on a macOS host against a simulated
+owner. Product Linux and QEMU were not run.
+
+# Home owner-channel client — 2026-12-25
+
+Status: **PARTIAL for 0.2-M26; client only, with no PID 1 connection yet.**
+`nagi-home-product` now adopts an optional connected AF_UNIX owner stream on
+descriptor 4 and uses `nagi-home-owner-channel` version 1 to list apps and send
+the selected app back. The product keeps its existing unreadable-list state
+when PID 1 supplies no owner stream or answers `apps_unavailable`; it renders a
+successful empty list separately. `open_refused` keeps Home open on that app
+with localized English and Japanese text, and `open_accepted` exits cleanly so
+PID 1 can start the app after Home is gone.
+
+A successful owner listing supplies Home's local `apps.discover` filter so the
+listed apps can be found in Search and sent back for opening; PID 1 still
+decides whether to accept the open. An unavailable listing supplies no search
+permission. Known Settings and Calendar IDs use the Home catalog's English and
+Japanese names instead of the owner-supplied manifest name.
+
+The Host tests cover both listing states, refusal followed by a different
+accepted app, search and opening through the owner channel, the unavailable
+listing remaining unauthorized, known-name localization in both languages,
+and the localized refusal status and its glyphs. The pinned
+`nightly-2025-08-01` aarch64 macOS Host passed 152 tests and warning-denied
+all-targets Clippy. The x86-64 Linux all-targets check passed; product Linux
+execution and QEMU were not run. PID 1, manifests, images, storage, Session and
+workflows are unchanged, and the current image still supplies no descriptor 4.
+
+# PID 1's side of the Home channel — 2026-12-25
+
+Status: **PARTIAL for 0.2-M26; nothing starts it yet.** A worker in PID 1 can
+answer Home's requests for the app list and for opening an app. It is behind the
+new `linux-home-app` feature, which no product build enables, and the launch
+code does not use it.
+
+- Home may use `apps.discover` and `apps.launch` without a decision by the user
+  (ADR 0076 in Draft #1172). The signed declaration and a fixed table are both
+  required, and a recorded refusal stands. No other app and no other capability
+  is exempt.
+- The launch thread holds the chosen app before Home is told. The app is given
+  out once, and only if Home was told and then exited with code 0 in time.
+- Home may not send its next request while a list or an open is unanswered. If
+  it does, the channel ends without an answer and nothing is opened.
+- Searches answer that files and notes are unavailable.
+
+The tests ran on an x86-64 macOS host in a private copy without the C1 Session
+type. The Linux builds were type-checked. Product Linux and QEMU were not run.
+
+## Home owner channel contract, version 1 — 2026-12-25
+
+Status: **PARTIAL for 0.2-M26; used by the feature-gated PID 1 responder.**
+`crates/nagi-home-owner-channel` holds the frames, types, limits and message
+order for listing apps, opening one and searching files and notes, between Home
+and PID 1. It also keeps the order of the answers when a request overtakes a
+search. It checks form only: PID 1 still has to decide whether an app is
+installed, startable and permitted, and no search runs behind it yet.
+
+`nagi-init` enables the dependency with `linux-home-app`, and the Home
+owner responder uses the crate. Release Desktop worker startup and the
+product image wiring are still pending in this change.
+The contract tests ran on macOS Host; product Linux and QEMU were not run.
+
+# PID 1's reap receipt says how an app ended — 2026-12-25
+
+Status: **PARTIAL for 0.2-M26; nothing reads the new value yet.** The receipt
+that PID 1 gets after reaping an app now also carries the exit code or the
+signal. It is still published only after the exact child was reaped, its record
+revoked and its lease retired. Opening the app chosen in Home will need exit
+code 0 (`docs/architecture/home-launch-0.2-design.md` in Draft #1172, step 3-1).
+
+The Linux builds were type-checked. The lifecycle tests ran on an x86-64 macOS
+host in a private copy with stubbed storage types. Product Linux and QEMU were
+not run, and no public CI job selects these tests.
+
+## Activity and Home Host acceptance evidence — 2026-12-26
+
+Status: **PARTIAL for 0.2-M25 and 0.2-M26; Host acceptance evidence added with
+no product-code change.**
+`tests/first-party-integration/tests/m25_m26_host_acceptance.rs` now explicitly
+checks that failed and partial Activity results have truthful English and
+Japanese wording (M25.02), Activity detail rendering omits redacted document
+content and sensitive byte counts (M25.09), and Home search removes a private
+provider result before returning results unless the caller has its visibility
+capability (M26.04). All three tests passed on the unchanged product code, which
+records these Host presentation and coordination behaviors as implemented.
+
+The pinned `nightly-2025-08-01` aarch64 macOS Host passed the first-party
+integration package's 35 library tests and three new acceptance tests, plus
+warning-denied all-targets Clippy. The Activity and Home milestones remain
+PARTIAL: no product Linux or QEMU acceptance was run. The tests-only change does
+not alter public APIs, manifests, wire formats, saved formats, permissions,
+authentication, Session, signing, `nagi-init`, or workflows.
+
+## Action wire rejection coverage — 2026-12-25
+
+Status: **PARTIAL for 0.2-M17; Host wire tests only.** The ADR 0045
+`action@1` codec now has explicit negative coverage for intent length prefixes
+above 127 bytes, an empty intent with trailing bytes, truncated and invalid
+UTF-8 intents, unknown result statuses, object IDs on non-success results,
+counts above the 15-object wire limit, inconsistent result lengths, and
+trailing result bytes. The exact 128-byte maximum intent round trip remains
+covered.
+
+The existing codec already rejected these malformed inputs, so no public API,
+wire format, product code, manifest, storage format, or package was changed.
+The pinned `nightly-2025-08-01` aarch64 macOS Host passed all four
+`nagi-action-ipc` library tests and warning-denied all-targets Clippy.
+Product Linux and QEMU were not run.
+
+## M17 action risk and common model coverage — 2026-12-25
+
+Status: **PARTIAL for 0.2-M17; Host evidence only.** The Files Action API now
+checks the catalogued descriptor's risk before dispatch. An `Unknown` risk
+returns `ConfirmationRequired` before the service can run, while the current
+`Read`, `Modify`, and `Destructive` descriptors retain their explicit dispatch
+paths. The regression also requires every current catalog entry to have an
+explicit risk and keeps permanent deletion destructive and confirmation-bound.
+
+M17.04 now has a public-contract regression showing that a first-party Notes
+identity gets no undeclared intent route and no implicit capability path: the
+same undeclared intent is rejected and the same capability request reaches the
+resolver and is denied for first-party and synthetic third-party identities.
+No product code or public contract was changed for this coverage.
+
+M17.05 now has a Host integration regression that performs a real Notes create
+and a real Files rename. Both operations advance the shared Activity,
+checkpoint, and revision stores, appear through `OpenActivityEvent`, and expose
+their checkpoints through `OpenCheckpoint`. The shared ObjectId plus the
+Activity/checkpoint action types are the common model exercised here; the test
+does not claim a new public Action schema.
+
+On the pinned `nightly-2025-08-01` aarch64 macOS Host, `nagi-files` passed 156
+library tests plus seven preview acceptance tests, `nagi-pkg` passed 24 unit
+tests (one existing artifact-dependent test ignored), three manifest CLI
+tests, six diagnostic tests, and two README-flow tests, and
+`nagi-first-party-integration` passed 35 library tests plus the new integration
+test. Warning-denied all-target Clippy passed for `nagi-pkg` and the integration
+crate; `nagi-files` passed with its three pre-existing warnings limited to the
+unchanged files and lint names. Targeted rustfmt and `git diff --check` passed.
+Public API, wire, storage format, manifest, workflow, authentication, Session,
+storage ownership, signatures, and `nagi-init` are unchanged. Product Linux and
+QEMU were not run.
+
 ## Home has a product executable and session — 2026-12-24
 
 Status: **PARTIAL for 0.2-M26; not packaged and not started by any image.**
@@ -25,6 +179,137 @@ x86-64 Linux when it or a local dependency changes, and fails if fewer tests
 pass than when it was added. It has a read-only token, uses no secrets and boots
 nothing. These are Host tests: they do not replace product Linux or QEMU
 acceptance, which were not run.
+
+## Recovery of an unfinished last C3 journal record — 2026-12-24
+
+Status: **PARTIAL; draft held until boundary review resumes, because this
+changes PID 1's journal.** Refs #1119, plan C (cause 1) and tests U-3 and U-4 in
+`docs/architecture/data-full-boot-1119-investigation.md`.
+
+When PID 1 opens the C3 slot journal and its last record was not completely
+written, it now removes that record, syncs the file and logs the removal. The
+existing prior-boot clearing then runs as usual. It does this only when:
+
+- the record is the last one in the file;
+- bytes are missing from it. A complete record that is damaged still stops, and
+  so does a damaged length that would reach over later records;
+- the last valid record names a boot other than the current one. A record from
+  the same boot, or one that names no boot, still stops.
+
+`user/nagi-init/src/c3_journal_tail.rs` decides the second point from the bytes
+and the last valid record's boot. The record format and the receipt rules are
+unchanged. A damaged length together with a damaged checksum looks like missing
+bytes, so the declared length is believed only when the record kind, the scope's
+own field lengths, the position of the boot ID and the part of the checksum that
+is present all agree with it. A complete record is mistaken for a cut one only if
+damage changes the length and also every one of these that would contradict it.
+
+This alone is not expected to bring back the observed `data-full-start` volume.
+Its record was cut short during a launch, after an earlier prior-boot clear that
+carried C1's previous operation. Clearing again does not carry that operation
+over, so the journal becomes readable but Identity is expected to refuse the
+unresolved operation. That is cause 2 and needs the D-4 decision. This comes from
+reading the code; it was not run.
+
+Not covered: a tail of zeros or other bytes that no append writes, a journal that
+holds only its first record before the unfinished one, and cause 2 (D-4). Tests
+T-5 to T-7, product Linux and QEMU were not run.
+
+## C3 journal appends are all or nothing — 2026-12-24
+
+Status: **PARTIAL; draft held until boundary review resumes, because this
+changes PID 1's journal.** Refs #1119, plan B (cause 1) and tests U-1 and U-2 in
+`docs/architecture/data-full-boot-1119-investigation.md`.
+
+A full Data volume could cut a C3 journal record short, and a record that cannot
+be read stops every later start. `user/nagi-init/src/c3_journal_append.rs` now
+appends a record in one of two ways:
+
+- PID 1 reserves the record's blocks first, without changing the file length. If
+  there is no room, nothing is written. A record that precedes its effect is
+  then `RejectedBeforeWrite`, and the effect does not run.
+- If the write itself stops midway, PID 1 restores and syncs the original
+  length. The result stays `Unknown`, so this start still stops.
+
+A record that follows an effect stays `Unknown` in both cases, and the same boot
+still cannot reuse an unfinished launch. The record format, the reader, the
+receipt rules and Identity storage are unchanged.
+
+Not covered: Data that already holds a cut-short record, power loss between the
+short write and the restore (both plan C), and cause 2 (plan B part 2, D-4). A
+start on a full volume still stops.
+
+Real ENOSPC on ext4, product Linux and QEMU were not run.
+
+## PID 1 shows why startup stopped — 2026-12-24
+
+Status: **PARTIAL; Host rendering and Linux type checks only. Draft held until
+boundary review resumes, because this changes PID 1.** Refs #1119, plan S in
+`docs/architecture/data-full-boot-1119-investigation.md`.
+
+When the release start stops before the login screen, PID 1 now draws one
+screen in English and Japanese and keeps it while it waits. The saved language
+is not readable that early, so both are shown. There are three reasons:
+
+- `data_full`: Data has too little space for a start. PID 1 reads the free
+  blocks after the stop and allows for ext4's internal reserve. The threshold
+  is an estimate and only chooses the message.
+- `previous_start_unconfirmed`: the C3 journal outcome is unknown, or Identity
+  recovery was rejected, and space is not the problem.
+- `other`: anything else before the login screen.
+
+The decision to stop, the fail-closed wait, the journal, receipts, Data and the
+login are unchanged. The screen never opens the keyboard. If it cannot be drawn,
+PID 1 logs that and waits as before.
+
+The reason is dropped only once the sign-in screen was drawn. Opening the
+keyboard or the display, or reading the owner's name, can fail before that, and
+those stops now show the reason too.
+
+Not covered: stops before the lifecycle starts (boot packages, System or Data
+mount) and failures after the login screen has taken over the display. The
+advice to free space works for a stopped Data volume only once the journal
+fixes (plans B and C) are in; until then #1119 still stops after space returns.
+In these messages `v` and `,` are drawn upside down until #1111 is merged.
+
+The three screens were rendered on a macOS arm64 Host. Product Linux and QEMU
+were not run, so the screen has not been seen on a booted system.
+
+## PID 1 reads queued keys in batches — 2026-12-24
+
+Status: **PARTIAL; Host module tests only. Draft held until boundary review
+resumes, because this changes PID 1.** Refs #1128.
+
+While an app was open, the release Desktop loop in
+`user/nagi-init/src/linux_release_desktop.rs` read one evdev record per pass
+and could paint a whole frame before each read. One key edge is about three
+records and the kernel keeps 64 for this reader, so a slow painter could let
+the buffer overflow, and the kernel then drops everything unread.
+
+- Each pass now reads the records that are already waiting, in order, up to 64.
+  Only the first read may wait. The session, child and frame checks still run
+  once per pass, and the worker still checks the session for every key it sends.
+- Keys read before a sync loss are delivered first, then every key the app
+  still holds is released, so no key stays pressed.
+- A closing Escape ends the batch. Keys before it are handed to the app's
+  queue first; records after it stay unread for the Desktop, as before.
+- When the app closes, PID 1 logs `release app keyboard sync losses=N`. The
+  line holds the count only, including zero, never key codes or text.
+
+- If the keyboard cannot be read any more, the app closes as before, after the
+  keys read until then are handed to its queue.
+
+One behaviour differs: if an app exits by itself, the keys PID 1 has already
+read but the app has not handled are discarded with that app. That is up to one
+batch, plus what is still in the 16-key worker queue and the app's own channel.
+Before, the keys of that batch could reach the Desktop. The Desktop's own input loop, logout, authentication,
+Session, storage and permissions are unchanged.
+
+The seven new tests use a model of the 64-record kernel buffer. With the limit
+set back to one record, the model of typing 32 characters a second against an
+80 ms painter loses keys; with 64 it loses none. The 80 ms figure is an
+assumption, not a measurement. Product Linux and QEMU were not run, so whether
+the guest overflowed in #1128, and whether this fixes it, is unconfirmed.
 
 ## Files copy destination Japanese glyph coverage — 2026-12-24
 

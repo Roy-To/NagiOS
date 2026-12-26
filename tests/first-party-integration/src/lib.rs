@@ -64,6 +64,7 @@ pub const WAYBACK_READ_CAPABILITY: &str = "wayback.read";
 const HOST_OBJECT_PREFIX: u64 = 0xf000_0000_0000_0000;
 const HOST_SEARCH_RESULT_LIMIT: usize = 100;
 const PREVIEW_USER: Actor = Actor::new(ActorId(1), ActorKind::User);
+const NOTE_ACTIVITY_TRANSACTION_NAMESPACE: u64 = 1 << 63;
 
 /// A single host-preview allocator is shared by Notes and Files so their
 /// canonical ObjectIds remain globally distinct inside this in-memory run.
@@ -163,6 +164,8 @@ struct HostHistoryState {
     file_snapshot_groups: HashMap<u64, Vec<HostFileSnapshot>>,
     file_snapshot_transactions: HashMap<u64, SnapshotBackendRef>,
     file_checkpoint_transactions: HashMap<u64, CheckpointId>,
+    note_activity_transactions: HashMap<(u64, u64), TransactionId>,
+    next_transaction_id: u64,
     next_snapshot_ref: u64,
 }
 
@@ -190,6 +193,8 @@ impl HostHistory {
                 file_snapshot_groups: HashMap::new(),
                 file_snapshot_transactions: HashMap::new(),
                 file_checkpoint_transactions: HashMap::new(),
+                note_activity_transactions: HashMap::new(),
+                next_transaction_id: 1,
                 next_snapshot_ref: 1,
             })),
             note_store,
@@ -330,6 +335,41 @@ impl HostHistory {
             if state.next_snapshot_ref == 0 || state.next_snapshot_ref == u64::MAX {
                 return Err("Wayback snapshot reference space exhausted".to_owned());
             }
+        } else if !state.activity.can_append() {
+            return Err("host preview Activity capacity exhausted".to_owned());
+        }
+        let transaction = if event.revision != 0
+            && matches!(
+                event.kind,
+                NotesActivityKind::Created
+                    | NotesActivityKind::Edited
+                    | NotesActivityKind::Renamed
+                    | NotesActivityKind::Saved
+            ) {
+            match state.note_activity_transactions.get(&revision_key).copied() {
+                Some(transaction) => Some(transaction),
+                None => {
+                    if state.next_transaction_id >= NOTE_ACTIVITY_TRANSACTION_NAMESPACE {
+                        return Err("host preview Activity transaction space exhausted".to_owned());
+                    }
+                    let transaction = TransactionId(
+                        NOTE_ACTIVITY_TRANSACTION_NAMESPACE | state.next_transaction_id,
+                    );
+                    state.next_transaction_id += 1;
+                    state
+                        .note_activity_transactions
+                        .insert(revision_key, transaction);
+                    Some(transaction)
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(transaction) = transaction {
+            draft = draft.with_transaction(transaction);
+        }
+
+        if new_revision {
             let backend_ref = SnapshotBackendRef(state.next_snapshot_ref);
             let prior = state.latest_note_revision.get(&event.object_id.0).copied();
             let parent = prior

@@ -1,14 +1,15 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use nagi_files::{
     Actor as FilesActor, CapabilitySet, FileName, FilesService, InMemoryProvider, Location,
     ResourceId,
 };
 use nagi_history::activity::{
-    ActionKind, ActivityAccessPolicy, ActivityDraft, Actor, ActorId, ActorKind, CheckpointId,
-    EventId, EventResult, RevisionId, Timestamp,
+    ActionKind, ActivityAccessPolicy, ActivityDraft, ActivityEvent, ActivityQuery, Actor, ActorId,
+    ActorKind, CheckpointId, EventId, EventResult, RevisionId, Timestamp,
 };
 use nagi_history::wayback::{
     CheckpointAccessPolicy, CheckpointDraft, CheckpointObject, CheckpointOrigin, CheckpointReason,
@@ -18,6 +19,7 @@ use nagi_history::{ActivityContext, AppSessionId, NodeId, SurfaceId};
 use nagi_home_search::actions::ActionAvailability;
 use nagi_home_search::search::{
     SearchContext, SearchIdentity, SearchProvider, SearchQuery, SearchRequestId, SearchResponse,
+    SearchResult,
 };
 use nagi_home_search::{Locale, TypedAction};
 use nagi_model::ObjectId;
@@ -454,6 +456,37 @@ fn files_search_uses_the_query_canonical_form_before_provider_filtering() {
 }
 
 #[test]
+fn files_exact_title_precedes_prefixes_and_opens_the_matched_object() {
+    let host = IntegratedHost::new().unwrap();
+    let resource = {
+        let mut files = host.files.lock().unwrap();
+        let provider = files.provider_mut();
+        insert_preview_file(provider, "受領票.txt の写し", b"prefix candidate").unwrap();
+        insert_preview_file(provider, "過去の受領票.txt", b"suffix candidate").unwrap();
+        insert_preview_file(provider, "受領票.txt", b"exact candidate").unwrap()
+    };
+    let object = host.files_objects.resolve(resource).unwrap();
+    let response = host.search("受領票.txt", Locale::JaJp).unwrap();
+    let files: Vec<_> = response
+        .results
+        .iter()
+        .filter(|result| result.provider_id.as_str() == "files")
+        .collect();
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0].identity, SearchIdentity::Object(object));
+    assert_eq!(files[0].title, "受領票.txt");
+    assert!(!files[0].is_fixture);
+    let action = files[0].action.as_ref().expect("typed Files action");
+    let crate::OpenedObject::File { entry, contents } =
+        host.open(action, &host_preview_capabilities()).unwrap()
+    else {
+        panic!("exact search result must open a file");
+    };
+    assert_eq!(entry.id, resource);
+    assert_eq!(contents, b"exact candidate");
+}
+
+#[test]
 fn files_search_returns_every_candidate_before_the_shared_result_limit() {
     let host = IntegratedHost::new().unwrap();
     let mut expected = Vec::new();
@@ -679,6 +712,89 @@ fn notes_feed_search_activity_and_wayback_with_canonical_ids() {
 }
 
 #[test]
+fn one_notes_edit_batch_is_grouped_in_one_shared_activity_transaction() {
+    let host = IntegratedHost::new().unwrap();
+    let session = host.notes.create_note("Grouped edit").unwrap();
+    let first = session.flush().unwrap();
+    let note_id = first.id;
+    let note_events = || {
+        let state = host.history.state.lock().unwrap();
+        state
+            .activity
+            .query_visible(
+                ActivityQuery::default().target(note_id),
+                crate::PREVIEW_USER,
+                &PreviewActivityPolicy,
+            )
+            .filter(|event| event.action() != ActionKind::CheckpointCreated)
+            .cloned()
+            .collect::<Vec<ActivityEvent>>()
+    };
+    let wait_for_note_events = |minimum| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let events = note_events();
+            if events.len() >= minimum {
+                return events;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Notes Activity count stalled at {}; expected at least {minimum}",
+                events.len()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    let first_batch = wait_for_note_events(2);
+    assert_eq!(first_batch.len(), 2);
+    let first_transaction = first_batch[0].transaction_id().unwrap();
+    assert!(first_batch
+        .iter()
+        .all(|event| event.transaction_id() == Some(first_transaction)));
+    let previous_ids = first_batch
+        .iter()
+        .map(ActivityEvent::id)
+        .collect::<Vec<_>>();
+
+    session.set_title("Grouped edit renamed").unwrap();
+    session
+        .append_block(Block::new(
+            host.notes.new_block_id(),
+            BlockKind::Paragraph("one committed body edit".into()),
+        ))
+        .unwrap();
+    let saved = session.flush().unwrap();
+    assert!(saved.revision > first.revision);
+
+    let later_batch = wait_for_note_events(5)
+        .into_iter()
+        .filter(|event| !previous_ids.contains(&event.id()))
+        .collect::<Vec<_>>();
+    assert_eq!(later_batch.len(), 3);
+    let edit_transaction = later_batch[0].transaction_id().unwrap();
+    assert_ne!(edit_transaction, first_transaction);
+    assert!(later_batch
+        .iter()
+        .all(|event| event.transaction_id() == Some(edit_transaction)));
+    let grouped_count = host
+        .history
+        .state
+        .lock()
+        .unwrap()
+        .activity
+        .query_visible(
+            ActivityQuery::default()
+                .target(note_id)
+                .transaction(edit_transaction),
+            crate::PREVIEW_USER,
+            &PreviewActivityPolicy,
+        )
+        .count();
+    assert_eq!(grouped_count, 3);
+}
+
+#[test]
 fn files_search_and_operations_use_real_service_and_share_activity() {
     let host = IntegratedHost::new().unwrap();
     let resource_id = {
@@ -837,6 +953,65 @@ fn files_read_authorized_rename_captures_a_real_wayback_snapshot() {
 }
 
 #[test]
+fn wayback_keeps_separate_prewrite_versions_for_one_files_resource() {
+    let host = IntegratedHost::new().unwrap();
+    let path = Location::parse("Versioned.txt").unwrap();
+    let (original_id, writes) = {
+        let mut files = host.files.lock().unwrap();
+        let id =
+            insert_preview_file(files.provider_mut(), path.as_str(), b"original payload").unwrap();
+        let original = files.metadata(&path).unwrap();
+        let (changed, first) = files
+            .write_file(&original, b"middle payload", FilesActor::User)
+            .unwrap();
+        let (latest, second) = files
+            .write_file(&changed, b"current payload", FilesActor::User)
+            .unwrap();
+        assert_eq!(latest.id, id);
+        assert_eq!(files.read_file(&path).unwrap(), b"current payload");
+        (id, [first, second])
+    };
+    assert_ne!(writes[0].transaction_id, writes[1].transaction_id);
+    let object = host.files_objects.resolve(original_id).unwrap();
+    let mut checkpoints = Vec::new();
+    for (write, input) in writes
+        .iter()
+        .zip([b"original payload".as_slice(), b"middle payload"])
+    {
+        assert!(matches!(
+            &write.checkpoint,
+            nagi_files::HookStatus::Created(_)
+        ));
+        let transaction = write.transaction_id.0;
+        let checkpoint = host
+            .history
+            .file_checkpoint_for_transaction(transaction)
+            .unwrap()
+            .unwrap();
+        let snapshots = host
+            .history
+            .file_snapshot_for_transaction(transaction)
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].location, path.as_str());
+        assert_eq!(snapshots[0].contents, input);
+        assert!(has_provider_identity(
+            &host.search("Versioned.txt", Locale::EnUs).unwrap(),
+            "files",
+            &SearchIdentity::Object(object),
+        ));
+        checkpoints.push(checkpoint);
+    }
+    assert_ne!(checkpoints[0], checkpoints[1]);
+    assert!(host
+        .search("middle payload", Locale::EnUs)
+        .unwrap()
+        .results
+        .is_empty());
+}
+
+#[test]
 fn failed_files_operation_is_recorded_as_failure_without_success_wording() {
     let host = IntegratedHost::new().unwrap();
     let source = Location::parse("source.txt").unwrap();
@@ -913,6 +1088,154 @@ fn home_registry_and_primary_search_paths_are_bilingual() {
         .results
         .iter()
         .any(|result| result.identity == nagi_home_search::SearchIdentity::Object(note.id)));
+}
+
+#[test]
+fn cross_app_internal_ids_remain_locale_neutral() {
+    let host = IntegratedHost::new().unwrap();
+    let capabilities = host_preview_capabilities();
+    let english_home = host
+        .home
+        .snapshot(Locale::EnUs, capabilities.clone())
+        .unwrap();
+    let japanese_home = host
+        .home
+        .snapshot(Locale::JaJp, capabilities.clone())
+        .unwrap();
+
+    assert_ne!(
+        host.home_apps(Locale::EnUs).unwrap(),
+        host.home_apps(Locale::JaJp).unwrap()
+    );
+    assert_eq!(english_home.apps, japanese_home.apps);
+    assert_eq!(english_home.quick_actions, japanese_home.quick_actions);
+    assert_eq!(english_home.search_action, japanese_home.search_action);
+    assert_eq!(english_home.intent_action, japanese_home.intent_action);
+
+    let note = create_note(
+        &host,
+        "locale-neutral-search note",
+        "shared Notes and Files boundary",
+    );
+    let file_resource = {
+        let mut files = host.files.lock().unwrap();
+        insert_preview_file(
+            files.provider_mut(),
+            "locale-neutral-search.txt",
+            b"shared boundary contents",
+        )
+        .unwrap()
+    };
+    let file_object = host.files_objects.resolve(file_resource).unwrap();
+
+    let english_search = host.search("locale-neutral-search", Locale::EnUs).unwrap();
+    let japanese_search = host.search("locale-neutral-search", Locale::JaJp).unwrap();
+    let english_note = boundary_result(&english_search, "notes", &note.id);
+    let japanese_note = boundary_result(&japanese_search, "notes", &note.id);
+    let english_file = boundary_result(&english_search, "files", &file_object);
+    let japanese_file = boundary_result(&japanese_search, "files", &file_object);
+    assert_same_result_identity(english_note, japanese_note);
+    assert_same_result_identity(english_file, japanese_file);
+
+    match host.open(
+        english_note.action.as_ref().expect("Notes open action"),
+        &capabilities,
+    ) {
+        Ok(crate::OpenedObject::Note(opened)) => assert_eq!(opened.note().id, note.id),
+        _ => panic!("English Home search must open the Notes object"),
+    }
+    match host.open(
+        japanese_note.action.as_ref().expect("Notes open action"),
+        &capabilities,
+    ) {
+        Ok(crate::OpenedObject::Note(opened)) => assert_eq!(opened.note().id, note.id),
+        _ => panic!("Japanese Home search must open the same Notes object"),
+    }
+    for result in [english_file, japanese_file] {
+        match host.open(
+            result.action.as_ref().expect("Files open action"),
+            &capabilities,
+        ) {
+            Ok(crate::OpenedObject::File { entry, contents }) => {
+                assert_eq!(entry.id, file_resource);
+                assert_eq!(contents, b"shared boundary contents");
+            }
+            _ => panic!("Home search must open the Files object"),
+        }
+    }
+
+    {
+        let mut files = host.files.lock().unwrap();
+        files
+            .create_folder(
+                &Location::root(),
+                &FileName::parse("Locale-neutral Files activity").unwrap(),
+                FilesActor::User,
+            )
+            .unwrap();
+    }
+
+    let activity_event_ids = |query: &str, locale: Locale| {
+        let response = host.search(query, locale).unwrap();
+        let mut ids = response
+            .results
+            .iter()
+            .filter_map(|result| {
+                (result.provider_id.as_str() == "activity")
+                    .then_some(result.action.as_ref())
+                    .flatten()
+            })
+            .filter_map(|action| match action {
+                TypedAction::OpenActivityEvent { event_id } => Some(event_id.get()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+    let english_created = activity_event_ids("Created an item", Locale::EnUs);
+    let japanese_created = activity_event_ids("項目を作成", Locale::JaJp);
+    assert_eq!(english_created.len(), 2);
+    assert_eq!(english_created, japanese_created);
+
+    let state = host.history.state.lock().unwrap();
+    let app_ids = state
+        .activity
+        .query_visible(
+            ActivityQuery::default(),
+            crate::PREVIEW_USER,
+            &crate::PreviewActivityPolicy,
+        )
+        .filter(|event| english_created.contains(&event.id().get()))
+        .map(|event| event.context().app_id)
+        .collect::<Vec<_>>();
+    assert!(app_ids.contains(&nagi_notes::APP_ID));
+    assert!(app_ids.contains(&crate::FILES_SERVICE_APP_ID));
+}
+
+fn boundary_result<'a>(
+    response: &'a SearchResponse,
+    provider: &str,
+    object_id: &ObjectId,
+) -> &'a SearchResult {
+    response
+        .results
+        .iter()
+        .find(|result| {
+            result.provider_id.as_str() == provider
+                && result.identity == SearchIdentity::Object(*object_id)
+        })
+        .unwrap_or_else(|| panic!("missing {provider} result for object {object_id:?}"))
+}
+
+fn assert_same_result_identity(left: &SearchResult, right: &SearchResult) {
+    assert_eq!(left.provider_id, right.provider_id);
+    assert_eq!(left.identity, right.identity);
+    assert_eq!(left.category, right.category);
+    assert_eq!(left.action, right.action);
+    assert_eq!(left.action_availability, right.action_availability);
+    assert_eq!(left.is_fixture, right.is_fixture);
 }
 
 struct DenyNotes;

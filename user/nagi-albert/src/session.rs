@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use crate::address_bar::normalize_address;
 use crate::bookmarks::{Bookmark, BookmarkId, BookmarkStore, MAX_BOOKMARKS};
-use crate::browser_state::BrowserState;
+use crate::browser_state::{BrowserState, BrowserStateError};
 use crate::clipboard::BrowserClipboard;
 use crate::downloads::DownloadsState;
 use crate::history::{HistoryEntry, HistoryEntryId, MAX_HISTORY_ENTRIES, MAX_HISTORY_TITLE_BYTES};
@@ -16,6 +16,7 @@ use crate::persistence::{
     MAX_RECORD_BYTES,
 };
 use crate::tabs::{Tab, TabId, MAX_TABS};
+use crate::ui::{self, BrowserChromeAction, BrowserChromeOutcome};
 use crate::uploads::UploadsState;
 
 const MAX_SESSION_HISTORY_REFERENCES: usize = 200;
@@ -88,6 +89,38 @@ impl PersistedSession {
 pub fn save(browser: &BrowserState, storage: &mut impl BrowserStorage) -> Result<(), StorageError> {
     let writes = largest_fitting_batch(browser, storage)?;
     storage.write_batch(&writes)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SavedActionError {
+    /// The browser refused the action.
+    Refused(BrowserStateError),
+    /// The bookmarks could not be stored and are as they were before.
+    NotSaved(StorageError),
+}
+
+/// [`ui::dispatch`] for a host that offers bookmarks: adding or removing one
+/// only counts once it is stored. The bookmarks share their storage with the
+/// tabs and the history, so a page within the bookmark limit may still not fit.
+pub fn dispatch_and_save_bookmarks(
+    browser: &mut BrowserState,
+    storage: &mut impl BrowserStorage,
+    action: BrowserChromeAction,
+    now: u64,
+) -> Result<BrowserChromeOutcome, SavedActionError> {
+    let before = matches!(
+        action,
+        BrowserChromeAction::AddBookmark | BrowserChromeAction::RemoveBookmark(_)
+    )
+    .then(|| browser.bookmarks.clone());
+    let outcome = ui::dispatch(browser, action, now).map_err(SavedActionError::Refused)?;
+    if let Some(before) = before {
+        if let Err(error) = save(browser, storage) {
+            browser.bookmarks = before;
+            return Err(SavedActionError::NotSaved(error));
+        }
+    }
+    Ok(outcome)
 }
 
 fn largest_fitting_batch(

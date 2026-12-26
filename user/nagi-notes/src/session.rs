@@ -9,8 +9,10 @@ use nagi_model::ObjectId;
 
 use crate::activity::{ActivityEvent, ActivityKind, ActivityOrigin, ActivitySink};
 use crate::domain::{Block, BlockKind, NoteDocument, Timestamp};
+#[cfg(unix)]
+use crate::owner_channel::{commit_frame_length, MAX_REQUEST};
 use crate::references::sanitize_reference_kind;
-use crate::store::{NoteStore, StoreError};
+use crate::store::{encode_note_record, NoteStore, StoreError};
 
 static SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -211,16 +213,19 @@ impl NoteSession {
     pub fn append_block_by(
         &self,
         origin: ActivityOrigin,
-        mut block: Block,
+        block: Block,
     ) -> Result<(), SessionError> {
-        sanitize_reference_kind(&mut block.kind);
-        self.mutate(origin, |note| {
-            if note.blocks.iter().any(|existing| existing.id == block.id) {
-                return Err(SessionError::DuplicateBlockId(block.id));
-            }
-            note.blocks.push(block);
-            Ok(true)
-        })
+        self.mutate(origin, append(block))
+    }
+
+    /// Append a block another app or agent sent, or leave the note unchanged
+    /// if it could not be saved with that block.
+    pub(crate) fn append_received_block(
+        &self,
+        origin: ActivityOrigin,
+        block: Block,
+    ) -> Result<(), SessionError> {
+        self.mutate(origin, if_storable(append(block)))
     }
 
     pub fn insert_block(&self, index: usize, block: Block) -> Result<(), SessionError> {
@@ -231,19 +236,19 @@ impl NoteSession {
         &self,
         origin: ActivityOrigin,
         index: usize,
-        mut block: Block,
+        block: Block,
     ) -> Result<(), SessionError> {
-        sanitize_reference_kind(&mut block.kind);
-        self.mutate(origin, |note| {
-            if index > note.blocks.len() {
-                return Err(SessionError::InvalidPosition);
-            }
-            if note.blocks.iter().any(|existing| existing.id == block.id) {
-                return Err(SessionError::DuplicateBlockId(block.id));
-            }
-            note.blocks.insert(index, block);
-            Ok(true)
-        })
+        self.mutate(origin, insert(index, block))
+    }
+
+    /// See [`Self::append_received_block`].
+    pub(crate) fn insert_received_block(
+        &self,
+        origin: ActivityOrigin,
+        index: usize,
+        block: Block,
+    ) -> Result<(), SessionError> {
+        self.mutate(origin, if_storable(insert(index, block)))
     }
 
     pub fn replace_blocks(&self, blocks: Vec<Block>) -> Result<(), SessionError> {
@@ -286,18 +291,19 @@ impl NoteSession {
         &self,
         origin: ActivityOrigin,
         id: ObjectId,
-        mut kind: BlockKind,
+        kind: BlockKind,
     ) -> Result<(), SessionError> {
-        sanitize_reference_kind(&mut kind);
-        self.mutate(origin, |note| {
-            let block = note.block_mut(id).ok_or(SessionError::BlockNotFound(id))?;
-            if block.kind == kind {
-                Ok(false)
-            } else {
-                block.kind = kind;
-                Ok(true)
-            }
-        })
+        self.mutate(origin, update(id, kind))
+    }
+
+    /// See [`Self::append_received_block`].
+    pub(crate) fn update_received_block(
+        &self,
+        origin: ActivityOrigin,
+        id: ObjectId,
+        kind: BlockKind,
+    ) -> Result<(), SessionError> {
+        self.mutate(origin, if_storable(update(id, kind)))
     }
 
     pub fn delete_block(&self, id: ObjectId) -> Result<(), SessionError> {
@@ -562,6 +568,81 @@ impl NoteSession {
     }
 }
 
+type Edited = Result<bool, SessionError>;
+
+fn append(mut block: Block) -> impl FnOnce(&mut NoteDocument) -> Edited {
+    sanitize_reference_kind(&mut block.kind);
+    move |note| {
+        if note.blocks.iter().any(|existing| existing.id == block.id) {
+            return Err(SessionError::DuplicateBlockId(block.id));
+        }
+        note.blocks.push(block);
+        Ok(true)
+    }
+}
+
+fn insert(index: usize, mut block: Block) -> impl FnOnce(&mut NoteDocument) -> Edited {
+    sanitize_reference_kind(&mut block.kind);
+    move |note| {
+        if index > note.blocks.len() {
+            return Err(SessionError::InvalidPosition);
+        }
+        if note.blocks.iter().any(|existing| existing.id == block.id) {
+            return Err(SessionError::DuplicateBlockId(block.id));
+        }
+        note.blocks.insert(index, block);
+        Ok(true)
+    }
+}
+
+fn update(id: ObjectId, mut kind: BlockKind) -> impl FnOnce(&mut NoteDocument) -> Edited {
+    sanitize_reference_kind(&mut kind);
+    move |note| {
+        let block = note.block_mut(id).ok_or(SessionError::BlockNotFound(id))?;
+        if block.kind == kind {
+            Ok(false)
+        } else {
+            block.kind = kind;
+            Ok(true)
+        }
+    }
+}
+
+/// Run an edit on a copy and keep it only if the note could then be saved. A
+/// failed save keeps its content for a retry, but content that can never be
+/// saved would also hold back every later edit of the note.
+fn if_storable(
+    edit: impl FnOnce(&mut NoteDocument) -> Edited,
+) -> impl FnOnce(&mut NoteDocument) -> Edited {
+    move |note| {
+        let mut edited = note.clone();
+        if !edit(&mut edited)? {
+            return Ok(false);
+        }
+        check_storable(edited.clone())
+            .map_err(|source| SessionError::SaveFailed(SaveError { source }))?;
+        *note = edited;
+        Ok(true)
+    }
+}
+
+/// Whether the note reads back the same after a save and is small enough for
+/// one. Saving changes the revision and the time, so both are measured at their
+/// longest; otherwise a note at the limit could outgrow it by being saved.
+fn check_storable(mut note: NoteDocument) -> Result<(), StoreError> {
+    note.revision = u64::MAX;
+    note.updated_at = Timestamp(u64::MAX);
+    let document = encode_note_record(&note)?;
+    // The product saves through this channel, whose limit is reached first.
+    #[cfg(unix)]
+    if !commit_frame_length(document).is_ok_and(|length| length <= MAX_REQUEST) {
+        return Err(StoreError::InvalidDocument("note exceeds one save request"));
+    }
+    #[cfg(not(unix))]
+    drop(document);
+    Ok(())
+}
+
 impl Drop for NoteSession {
     fn drop(&mut self) {
         if self.close().is_err() {
@@ -682,3 +763,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
+
+#[cfg(all(test, unix))]
+#[path = "session/received_limit_tests.rs"]
+mod received_limit_tests;

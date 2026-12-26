@@ -1023,8 +1023,8 @@ where
         })
     }
 
-    /// Revalidates the source and rechecks notification capability at the
-    /// moment a UI activates a descriptor. It only resolves descriptor
+    /// Revalidates the source and rechecks the caller's current Read and
+    /// ResolveAction capability at the moment a UI activates a descriptor. It only resolves descriptor
     /// availability; the source provider remains responsible for executing
     /// its operation under its own fresh capability checks.
     pub fn activate_action(
@@ -1040,10 +1040,27 @@ where
             .iter()
             .find(|record| record.id == id)
             .ok_or(NotificationError::NotFound)?;
+        let source = &record.source;
+        // A record the caller cannot read has the same external response as
+        // a missing record. Preserve the reason in internal diagnostics.
+        if !self
+            .adapters
+            .authorize(caller, &profile, Some(source), NotificationOperation::Read)
+            .allowed
+        {
+            self.emit(
+                &profile,
+                Some(id),
+                Some(source),
+                NotificationEventCode::CapabilityDenied,
+                Some(NotificationReasonCode::PermissionDenied),
+                1,
+            );
+            return Err(NotificationError::NotFound);
+        }
         if !record.visible_at(self.clock.now()) || record.lifecycle != LifecycleState::Active {
             return Err(NotificationError::Expired);
         }
-        let source = &record.source;
         let action = record
             .actions
             .iter()

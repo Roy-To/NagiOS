@@ -213,7 +213,7 @@ CI で走っていない根拠: 「ある」のうち M03.01 の `check --root .
 | M12.02 | 一部 | `rejects_traversal_and_unsigned_install_without_developer_mode`、`apps/nagi-settings` の `rejects_wrong_identity_name_version_entry_grants_surfaces_and_non_elf` | 一つの公開マニフェストで ID・版・権限の不正を拒否する |
 | M12.03 | ある | `rejects_duplicate_single_fields_duplicate_surfaces_and_missing_fields`、`tools/nagi-installer` の `duplicate_capabilities_in_prior_and_target_are_rejected_before_recovery_writes`（実行: CI） | なし |
 | M12.04 | 一部 | `user/nagi-package` は `tools/nagi-pkg` と `nagi-init-package-provider` が共有。`tools/nagi-installer` は SDK の別の型 | インストーラ・SDK・Home・Supervisor が同じ型を使う |
-| M12.05 | ない | 0.1 形式からの移行が見つからない | 0.1 のパッケージ形式の版付き移行 |
+| M12.05 | ない | 0.1.1 の XAPP v1 を現行 verifier に通し、未知形式を拒否する Host 対照 | 案：0.2 でも XAPP v1 を維持し、形式移行は設けない。製品のパッケージ受入は別途確認する |
 
 ### M13 App Supervisor と背景ジョブ
 
