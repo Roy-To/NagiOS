@@ -898,6 +898,47 @@ fn the_choice_survives_until_home_exited() {
     }
 }
 
+/// U-2: ship the exit result from the observed Home child into the held choice.
+#[test]
+fn real_home_child_status_starts_the_chosen_app_only_after_a_clean_exit() {
+    use super::super::{application_child_state_from_poll, poll_fd_is_quiet};
+    use nagi_init_spawn_contract::test_pidfd_for_existing_process;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+
+    for (script, exit_code, signal, expected) in [
+        ("read -r line; exit 0", Some(0), None, Some(Shell::Notes)),
+        ("read -r line; exit 1", Some(1), None, None),
+        (
+            "read -r line; kill -TERM $$",
+            None,
+            Some(libc::SIGTERM),
+            None,
+        ),
+    ] {
+        let choice = held(true);
+        let mut home = Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = home.stdin.take().unwrap();
+        let pidfd = test_pidfd_for_existing_process(home.id()).unwrap();
+        let fd = pidfd.as_raw_fd().unwrap();
+        let observe = || application_child_state_from_poll(poll_fd_is_quiet(fd));
+        let before = observe();
+        drop(input);
+        let exited = wait_for_exit(&choice, || true, observe, idle);
+        let status = home.wait().unwrap();
+
+        assert!(matches!(before, ApplicationChildState::Live));
+        assert!(exited);
+        assert_eq!((status.code(), status.signal()), (exit_code, signal));
+        assert_eq!(choice.take(status.code()), expected);
+        assert_eq!(choice.take(status.code()), None);
+    }
+}
+
 #[test]
 fn delivery_that_crosses_the_approval_deadline_keeps_the_choice() {
     let choice = Choice::new();
