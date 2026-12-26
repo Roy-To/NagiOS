@@ -5,6 +5,8 @@ on:
     paths:
       - '.github/workflows/files-model-runtime-linux-host.yml'
       - 'user/nagi-model-manager/**'
+      - 'crates/nagi-model/**'
+      - 'apps/nagi-files/**'
 
 permissions:
   contents: read
