@@ -130,8 +130,8 @@ impl LaunchGate {
     }
 }
 
-/// The private, single-writer owner of the transport and the admitted lease.
-/// The adapter keeps this owner alive until C3 has retired its exact child.
+/// C3's long-lived slot owns the admitted lease and the transport.
+/// Session-scoped callers borrow this slot and cannot drop its reservation.
 /// Trusted C1/C3 adapters supply admission and terminal receipts.
 struct LaunchOwner<Resources> {
     gate: LaunchGate,
@@ -198,6 +198,13 @@ impl<Resources> LaunchOwner<Resources> {
         self.channel.as_ref().map(deliver)
     }
 
+    fn session(&mut self, session: NonZeroU64) -> LaunchSession<'_, Resources> {
+        LaunchSession {
+            owner: self,
+            session,
+        }
+    }
+
     fn revoke(&mut self, session: NonZeroU64) {
         self.gate.revoke(session);
         if matches!(self.gate.slot, Slot::Child { session: owner, revoked: true, .. }
@@ -234,6 +241,33 @@ impl<Resources> LaunchOwner<Resources> {
 impl<Resources> Drop for LaunchOwner<Resources> {
     fn drop(&mut self) {
         self.close_channel();
+        // Losing the C3 slot without a terminal receipt is unrecoverable.
+        // Quarantine the outstanding lease for the process lifetime instead
+        // of making a possibly live child's resources available again.
+        if let Some(resources) = self.resources.take() {
+            std::mem::forget(resources);
+        }
+    }
+}
+
+struct LaunchSession<'owner, Resources> {
+    owner: &'owner mut LaunchOwner<Resources>,
+    session: NonZeroU64,
+}
+
+impl<Resources> LaunchSession<'_, Resources> {
+    fn with_channel<R>(
+        &self,
+        child: NonZeroU64,
+        deliver: impl FnOnce(&UnixStream) -> R,
+    ) -> Option<R> {
+        self.owner.with_channel(self.session, child, deliver)
+    }
+}
+
+impl<Resources> Drop for LaunchSession<'_, Resources> {
+    fn drop(&mut self) {
+        self.owner.revoke(self.session);
     }
 }
 
@@ -306,6 +340,58 @@ mod tests {
         assert!(!owner.no_child_created(ticket));
         assert!(owner.child_reaped(child));
         assert_eq!(releases.get(), 1);
+    }
+
+    #[test]
+    fn dropping_the_session_keeps_the_c3_lease_until_matching_terminal_receipts() {
+        use std::io::Read as _;
+
+        let releases = std::rc::Rc::new(std::cell::Cell::new(0));
+        let session = generation(1);
+        let child = generation(2);
+        let mut owner = LaunchOwner::enabled_for_draft();
+
+        let pending = owner
+            .reserve(session, Reservation(releases.clone()))
+            .unwrap();
+        drop(owner.session(session));
+        assert_eq!(releases.get(), 0);
+        assert!(owner.no_child_created(pending));
+
+        let active = owner
+            .reserve(session, Reservation(releases.clone()))
+            .unwrap();
+        let (transport, mut peer) = UnixStream::pair().unwrap();
+        assert_eq!(owner.child_started(active, child, transport), Ok(true));
+        {
+            let session = owner.session(session);
+            assert_eq!(session.with_channel(child, |_| ()), Some(()));
+        }
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        assert_eq!(releases.get(), 1);
+        assert!(!owner.no_child_created(active));
+        assert!(!owner.child_reaped(generation(3)));
+        assert_eq!(releases.get(), 1);
+        assert!(owner.child_reaped(child));
+        assert_eq!(releases.get(), 2);
+    }
+
+    #[test]
+    fn dropping_the_c3_owner_with_an_unconfirmed_attempt_fails_closed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+        struct PendingLease;
+        impl Drop for PendingLease {
+            fn drop(&mut self) {
+                RELEASED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let mut owner = LaunchOwner::enabled_for_draft();
+        owner.reserve(generation(1), PendingLease).unwrap();
+        drop(owner);
+        assert_eq!(RELEASED.load(Ordering::Relaxed), 0);
     }
 
     #[test]

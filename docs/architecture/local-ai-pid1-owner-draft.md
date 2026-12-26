@@ -18,8 +18,12 @@ pidfd ownership, exact reap, and quarantine behavior that the integration must
 preserve. The disabled-by-default owner adapter now holds the admitted
 resource lease and a real Unix transport, closes both transport directions
 on revocation (including a late start), and keeps the lease until the exact
-C3 reap or a matching no-child receipt. The caller must keep the owner alive
-until C3 has retired its child and deliver only inside the C1 live effect.
+C3 reap or a matching no-child receipt. C3 owns the long-lived slot. A
+short-lived Session borrows the slot and closes its transport when dropped;
+C3 can still retire the child afterward. Unexpected loss of the C3 slot
+itself quarantines any unresolved lease for the process lifetime rather
+than making its resources available again. Delivery stays inside the C1
+live effect.
 
 The adapter is exercised with real Unix sockets and a synthetic lease. The
 trusted C1, C3 and image owners still need to supply the production launch,
