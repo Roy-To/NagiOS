@@ -171,6 +171,40 @@ mod tests {
     }
 
     #[test]
+    fn replay_reconstructs_the_same_committed_snapshot_after_interleaved_updates() {
+        let mut watch = SettingsWatch::new(
+            NonZeroU64::MIN,
+            NonZeroUsize::new(3).unwrap(),
+            Settings {
+                language: Language::EnUs,
+                notifications: true,
+                model: ModelPreference::Automatic,
+            },
+        );
+        watch.apply(Update::Language(Language::JaJp)).unwrap();
+        let mut subscriber = watch.snapshot();
+        watch.apply(Update::Model(ModelPreference::Lite)).unwrap();
+        watch.apply(Update::Language(Language::EnUs)).unwrap();
+        assert_eq!(watch.apply(Update::Language(Language::EnUs)), Ok(None));
+        watch.apply(Update::Notifications(false)).unwrap();
+
+        let Changes::Events(changes) = watch.changes_since(subscriber.cursor) else {
+            panic!("all three committed updates are still retained");
+        };
+        assert_eq!(changes.len(), 3);
+        for change in changes {
+            assert_eq!(change.cursor.revision, subscriber.cursor.revision + 1);
+            change.update.apply(&mut subscriber.settings);
+            subscriber.cursor = change.cursor;
+        }
+        assert_eq!(subscriber, watch.snapshot());
+        assert_eq!(
+            watch.changes_since(subscriber.cursor),
+            Changes::Events(vec![])
+        );
+    }
+
+    #[test]
     fn exhausted_revision_preserves_the_snapshot_and_last_replay_event() {
         let mut watch = SettingsWatch::new(
             NonZeroU64::MIN,
