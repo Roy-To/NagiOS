@@ -1067,6 +1067,26 @@ mod tests {
         );
         assert_eq!(state.borrow().revision, revision);
         assert_eq!(state.borrow().writes, 1);
+
+        state.borrow_mut().commit_error = None;
+        let candidate = reopened
+            .capture_artifact(
+                &5,
+                &update,
+                update.license.terms_reference.as_deref(),
+                revision,
+                &cancel,
+            )
+            .unwrap();
+        let updated = reopened
+            .commit_verified_install(&5, &update, candidate, &cancel)
+            .unwrap();
+        assert_eq!(updated.committed_revision(), revision + 1);
+        assert_eq!(
+            reopened.reopen_receipts(&5, &update, revision + 1, &cancel),
+            Ok(updated)
+        );
+        assert_eq!(state.borrow().writes, 2);
     }
 
     #[test]
