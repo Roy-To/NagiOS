@@ -15,18 +15,19 @@ use std::thread::{self, JoinHandle};
 
 const MODEL_LOCK: &str = include_str!("../../../third_party/models.lock");
 
+fn executable_identity(path: &Path) -> io::Result<(u64, u64)> {
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the fixture needs a regular executable for each CPU profile",
+        ));
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
 pub fn validate_completion_pair(baseline: &Path, optimized: &Path) -> io::Result<()> {
-    let identity = |path: &Path| {
-        let metadata = fs::metadata(path)?;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the fixture needs a regular executable for each CPU profile",
-            ));
-        }
-        Ok((metadata.dev(), metadata.ino()))
-    };
-    if identity(baseline)? == identity(optimized)? {
+    if executable_identity(baseline)? == executable_identity(optimized)? {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "the two fixture CPU profiles must refer to distinct executables",
