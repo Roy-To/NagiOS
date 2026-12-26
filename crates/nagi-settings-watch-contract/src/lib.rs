@@ -118,6 +118,42 @@ impl SettingsWatch {
 
     /// Replay retained changes after the last applied cursor. A gap, future
     /// cursor, or different stream requires the subscriber to replace its view.
+    ///
+    /// Advance a local cursor only after applying the corresponding change.
+    /// On a resnapshot, replace both the values and cursor at the same time.
+    ///
+    /// ```
+    /// use nagi_settings_watch_contract::{
+    ///     Changes, Language, ModelPreference, Settings, SettingsWatch, Update,
+    /// };
+    /// use std::num::{NonZeroU64, NonZeroUsize};
+    ///
+    /// let initial = Settings {
+    ///     language: Language::EnUs,
+    ///     notifications: true,
+    ///     model: ModelPreference::Automatic,
+    /// };
+    /// let mut watch = SettingsWatch::new(NonZeroU64::MIN, NonZeroUsize::MIN, initial);
+    /// let mut subscriber = watch.snapshot();
+    /// watch.apply(Update::Notifications(false)).unwrap();
+    /// watch.apply(Update::Language(Language::JaJp)).unwrap();
+    ///
+    /// let Changes::Resnapshot(replacement) = watch.changes_since(subscriber.cursor) else {
+    ///     panic!("the first update fell out of retained history");
+    /// };
+    /// subscriber = replacement;
+    /// watch.apply(Update::Model(ModelPreference::Lite)).unwrap();
+    ///
+    /// let Changes::Events(events) = watch.changes_since(subscriber.cursor) else {
+    ///     panic!("the new model preference is still retained");
+    /// };
+    /// assert_eq!(events.len(), 1);
+    /// assert_eq!(events[0].update, Update::Model(ModelPreference::Lite));
+    /// // The subscriber applies the update before remembering its cursor.
+    /// subscriber.settings.model = ModelPreference::Lite;
+    /// subscriber.cursor = events[0].cursor;
+    /// assert_eq!(subscriber, watch.snapshot());
+    /// ```
     pub fn changes_since(&self, cursor: Cursor) -> Changes {
         let current = self.current.cursor;
         let oldest = self
