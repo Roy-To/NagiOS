@@ -100,6 +100,37 @@ class MeasurementPreflightTest(unittest.TestCase):
             fetch.assert_not_called()
 
 
+    def test_non_executable_inputs_are_rejected_before_model_download(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cache = root / "cache"
+            baseline = root / "baseline"
+            baseline.write_text("synthetic executable")
+            baseline.chmod(0o700)
+            nonexec = root / "nonexec"
+            nonexec.write_text("not executable")
+            for case in (
+                ["--server", str(nonexec)],
+                ["--server", str(root)],
+                ["--server", str(root / "missing")],
+                ["--server", str(baseline), "--matrix", "--avx2-server", str(nonexec)],
+            ):
+                with (
+                    self.subTest(case=case),
+                    patch.object(sys, "argv", ["measure-granite", str(cache), *case]),
+                    patch.object(module.platform, "system", return_value="Linux"),
+                    patch.object(module.platform, "machine", return_value="x86_64"),
+                    patch.object(module, "fetch_model") as fetch,
+                    contextlib.redirect_stderr(io.StringIO()) as diagnostic,
+                ):
+                    with self.assertRaises(SystemExit) as exit_status:
+                        module.main()
+                    self.assertEqual(exit_status.exception.code, 2)
+                    self.assertIn("regular executable", diagnostic.getvalue())
+                    self.assertFalse(cache.exists())
+                    fetch.assert_not_called()
+
+
 class CompletionMeasurementTest(unittest.TestCase):
     def consume(self, *events):
         wire = io.BytesIO(b"".join(b"data: " + json.dumps(event).encode() + b"\n" for event in events))

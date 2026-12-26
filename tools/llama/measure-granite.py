@@ -297,13 +297,23 @@ def main():
         parser.error("--avx2-server requires --matrix")
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         parser.error("measurements require an x86_64 Linux host")
+    def executable(path, argument):
+        try:
+            resolved = path.resolve(strict=True)
+            if resolved.is_file() and os.access(resolved, os.X_OK):
+                return resolved
+        except (OSError, RuntimeError):
+            pass
+        parser.error(f"{argument} must name a regular executable")
+
+    server = executable(args.server, "--server")
+    avx2_server = executable(args.avx2_server, "--avx2-server") if args.avx2_server else None
     lock_path = Path(__file__).resolve().parents[2] / "third_party/models.lock"
     with lock_path.open("rb") as lock:
         model = tomllib.load(lock)["models"]["granite_4_2_3b"]
     args.cache.mkdir(parents=True, exist_ok=True)
     model_file = args.model or fetch_model(args.cache, model)
     verify_model(model_file, model)
-    server = args.server.resolve(strict=True)
     report = {
         "machine": machine(), "context_tokens": 1024,
         "server_bytes": server.stat().st_size, "server_sha256": digest(server),
@@ -317,10 +327,10 @@ def main():
         report.update(measure_matrix(configs, model_file.resolve(), args.cache))
     elif args.matrix:
         servers = {"baseline": server}
-        if args.avx2_server:
+        if avx2_server is not None:
             if not AVX2_FLAGS.issubset(report["machine"]["cpu_flags"]):
                 parser.error("runner lacks required AVX2 profile flags")
-            servers["avx2"] = args.avx2_server.resolve(strict=True)
+            servers["avx2"] = avx2_server
         report["executables"] = {profile: {"bytes": path.stat().st_size, "sha256": digest(path)}
                                  for profile, path in servers.items()}
         configs = {(profile, threads): (binary, ()) for profile, binary in servers.items()
