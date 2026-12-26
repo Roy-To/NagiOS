@@ -34,6 +34,18 @@ class DescriptorAdmissionTests(unittest.TestCase):
                         staging.assert_not_called()
 
 
+    def test_malformed_storage_sections_fail_before_opening_the_image(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root)
+            for storage in ({}, {"system": {}, "verity": []}, {"system": [], "verity": {}}):
+                with self.subTest(storage=storage):
+                    raw = fixture.system.encode_metadata(fixture.descriptor(1, storage))
+                    (output / fixture.DESCRIPTOR).write_bytes(raw)
+                    with patch.object(fixture.tempfile, "TemporaryDirectory") as staging:
+                        with self.assertRaisesRegex(ValueError, "system and verity must be objects"):
+                            fixture.verify(output, fixture.digest(raw), 1, "unused-debugfs")
+                        staging.assert_not_called()
+
     def test_missing_or_wrong_length_image_does_not_create_staging(self):
         with tempfile.TemporaryDirectory() as root:
             output = Path(root)
