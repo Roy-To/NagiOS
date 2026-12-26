@@ -1009,8 +1009,11 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str) -> dict:
     result: dict = {"scenario": name, "locale": locale, "steps": s.steps,
                     "note": "Scheduled check of main. Not 0.2 release acceptance."}
     try:
-        result["checks"] = SCENARIOS[name](s)
-        result["passed"] = all(result["checks"].values())
+        checks = SCENARIOS[name](s)
+        result["checks"] = checks
+        if not checks or any(type(passed) is not bool for passed in checks.values()):
+            raise FlowError("scenario evidence is empty or contains non-boolean observations")
+        result["passed"] = all(checks.values())
     except (FlowError, DataError, OSError, RuntimeError, TimeoutError) as error:
         result["passed"] = False
         result["error"] = str(error)
@@ -1050,7 +1053,7 @@ def exit_code(name: str, result: dict) -> int:
     Prints a GitHub Actions warning for a known failure, and a notice when a
     known failure no longer fails.
     """
-    if result["passed"]:
+    if result["passed"] is True:
         if name in INTERMITTENT:
             issue = KNOWN_FAILURES[name][0]
             print(f"::notice::{name} ({result['locale']}) kept every key this run; "
@@ -1060,7 +1063,10 @@ def exit_code(name: str, result: dict) -> int:
             print(f"::notice::{name} passed; the failure from {issue} no longer shows")
         return 0
     issue, known = KNOWN_FAILURES.get(name, ("", set()))
-    failed = {check for check, ok in (result.get("checks") or {}).items() if not ok}
+    checks = result.get("checks") or {}
+    if any(type(observed) is not bool for observed in checks.values()):
+        return 1
+    failed = {check for check, ok in checks.items() if not ok}
     if failed and failed <= known and not result.get("error"):
         print(f"::warning::{name} ({result['locale']}) fails as known in {issue}: "
               + ", ".join(sorted(failed)))
