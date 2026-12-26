@@ -9,7 +9,8 @@ from pathlib import Path
 from boot_acceptance import _parse_newc_records
 from build_main_image import newc
 from run_main_image_baseline import (
-    DESKTOP_READY, assess, load_window, run, verify_bundle, verify_wrapped_bundle, with_workload,
+    DESKTOP_READY, assess, load_window, run, sha256_file, verify_bundle, verify_wrapped_bundle,
+    with_workload,
 )
 
 START = "nagi-m28: workload=started memory_mib=512 cpu_workers=1 io=initramfs"
@@ -105,6 +106,31 @@ class BaselineTest(unittest.TestCase):
             (bundle / "system.raw").write_bytes(b"changed")
             with self.assertRaises(ValueError):
                 verify_bundle(bundle, source)
+
+    def test_source_archive_digest_and_init_are_read_from_the_same_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            archive = bundle / "initramfs.cpio"
+            contents = dict.fromkeys(("kernel.bzImage", "system.raw", "data-template.raw"), b"fixed")
+            contents[archive.name] = newc([("init", 0o100755, b"original")], {})
+            for name, data in contents.items():
+                (bundle / name).write_bytes(data)
+            digests = {name: hashlib.sha256(data).hexdigest() for name, data in contents.items()}
+            source = "1" * 40
+            (bundle / "build.json").write_text(json.dumps(dict(
+                digests, source=source, init=hashlib.sha256(b"original").hexdigest(),
+            )))
+
+            def digest_then_change(path):
+                digest = sha256_file(path)
+                if path == archive:
+                    archive.write_bytes(newc([("init", 0o100755, b"changed")], {}))
+                return digest
+
+            with patch("run_main_image_baseline.sha256_file", digest_then_change):
+                artifacts = verify_bundle(bundle, source)
+            self.assertEqual(artifacts[archive.name], digests[archive.name])
+            self.assertEqual(artifacts["init"], hashlib.sha256(b"original").hexdigest())
 
     def test_preflight_refuses_changed_worker_or_product_init_in_derived_bundle(self):
         source = "1" * 40

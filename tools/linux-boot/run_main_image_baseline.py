@@ -119,8 +119,11 @@ def verify_bundle(bundle, expected_source):
         raise ValueError("bundle manifest must be a JSON object")
     if build.get("source") != expected_source:
         raise ValueError("bundle source differs from the expected source")
-    artifacts = {name: sha256_file(bundle / name) for name in BUNDLE_FILES}
-    init, _ = _parse_newc_records((bundle / "initramfs.cpio").read_bytes())
+    artifacts = {name: sha256_file(bundle / name)
+                 for name in BUNDLE_FILES if name != "initramfs.cpio"}
+    archive = (bundle / "initramfs.cpio").read_bytes()
+    artifacts["initramfs.cpio"] = hashlib.sha256(archive).hexdigest()
+    init, _ = _parse_newc_records(archive, retain_payloads=set())
     artifacts["init"] = hashlib.sha256(init).hexdigest()
     if any(build.get(name) != digest for name, digest in artifacts.items()):
         raise ValueError("bundle content differs from the build receipt")
