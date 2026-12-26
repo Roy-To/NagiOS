@@ -803,7 +803,7 @@ impl SandboxProvider {
         internal_dir
             .rename(TEMP_TAG_INDEX_FILE, internal_dir, TAG_INDEX_FILE)
             .map_err(map_io_error)?;
-        Ok(())
+        sync_directory_change(internal_dir, &Location::root())
     }
 
     fn verify_internal_directory(&self) -> Result<(), FilesError> {
@@ -997,6 +997,10 @@ impl FilesystemProvider for SandboxProvider {
             self.tags.insert(entry.id, tags.to_vec());
         }
         if let Err(error) = self.persist_tags() {
+            // A failed directory sync follows the rename. Keep the visible index state.
+            if error.kind == FilesErrorKind::PartialFailure {
+                return Err(error.at(location.clone()));
+            }
             match previous {
                 Some(previous) => {
                     self.tags.insert(entry.id, previous);
@@ -1155,6 +1159,9 @@ impl FilesystemProvider for SandboxProvider {
         let entry = self.metadata(source)?;
         let deleted_at = system_time_seconds(SystemTime::now());
         self.ensure_trash_dir()?;
+        if self.trash.iter().any(|item| item.entry.id == entry.id) {
+            return Err(FilesError::new(FilesErrorKind::Conflict).at(source.clone()));
+        }
         let trash_name = self.next_trash_name()?;
         let stored = StoredTrash {
             entry: TrashEntry {
@@ -1170,14 +1177,22 @@ impl FilesystemProvider for SandboxProvider {
             .trash_dir
             .as_ref()
             .ok_or_else(|| FilesError::new(FilesErrorKind::ProviderUnavailable))?;
+        let entry = stored.entry.clone();
+        let mut next = self.trash.clone();
+        next.push(stored);
+        // A row without a payload is ignored on reopen. Persist it before the
+        // move so that a moved payload always has its original location.
+        self.persist_index(&next)
+            .map_err(|error| error.at(source.clone()))?;
+        #[cfg(test)]
+        save_crash_tests::interrupt_at("before trash move");
         rename_without_replace(&source_parent, &source_name, trash_dir, &trash_name)
             .map_err(|error| map_destination_error(error).at(source.clone()))?;
-        let entry = stored.entry.clone();
-        self.trash.push(stored);
+        #[cfg(test)]
+        save_crash_tests::interrupt_at("after trash move");
+        self.trash = next;
         sync_directory_change(trash_dir, source)?;
         sync_directory_change(&source_parent, source)?;
-        self.persist_index(&self.trash)
-            .map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(source.clone()))?;
         Ok(entry)
     }
 
@@ -1375,7 +1390,123 @@ mod linux_rename_tests {
     }
 }
 
+#[cfg(test)]
+mod save_crash_tests {
+    use super::*;
+    use crate::tests::TempSandbox;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static FAIL_DIRECTORY_SYNC: Cell<bool> = const { Cell::new(false) };
+        pub(super) static INTERRUPT_AT: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn interrupt_at(step: &'static str) {
+        INTERRUPT_AT.with(|selected| {
+            if selected.get() == Some(step) {
+                selected.set(None);
+                panic!("simulated interruption at {step}");
+            }
+        });
+    }
+
+    #[test]
+    fn save_crash_tags_require_directory_sync_after_index_replacement() {
+        let temp = TempSandbox::new();
+        fs::write(temp.path().join("item"), b"item").unwrap();
+        let location = Location::parse("item").unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        provider.set_tags(&location, &["old".into()]).unwrap();
+
+        FAIL_DIRECTORY_SYNC.with(|flag| flag.set(true));
+        let result = provider.set_tags(&location, &["new".into()]);
+        let sync_attempted = FAIL_DIRECTORY_SYNC.with(|flag| !flag.replace(false));
+        assert!(sync_attempted);
+        assert_eq!(result.unwrap_err().kind, FilesErrorKind::PartialFailure);
+        assert_eq!(provider.metadata(&location).unwrap().tags, ["new"]);
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(reopened.metadata(&location).unwrap().tags, ["new"]);
+    }
+
+    #[test]
+    fn save_crash_trash_index_failure_leaves_original_in_place() {
+        let temp = TempSandbox::new();
+        fs::create_dir(temp.path().join("folder")).unwrap();
+        fs::write(temp.path().join("folder/item"), b"original").unwrap();
+        let internal = temp.path().join(INTERNAL_DIR);
+        fs::create_dir_all(internal.join(TRASH_DIR)).unwrap();
+        fs::create_dir(internal.join(TEMP_INDEX_FILE)).unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let location = Location::parse("folder/item").unwrap();
+
+        assert!(provider.trash(&location).is_err());
+        drop(provider);
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert!(reopened.list_trash().unwrap().is_empty());
+        assert_eq!(
+            fs::read(temp.path().join("folder/item")).unwrap(),
+            b"original"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_crash_trash_rejects_a_second_link_before_writing_a_duplicate_row() {
+        let temp = TempSandbox::new();
+        fs::write(temp.path().join("first"), b"original").unwrap();
+        fs::hard_link(temp.path().join("first"), temp.path().join("second")).unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+
+        let original = provider.trash(&Location::parse("first").unwrap()).unwrap();
+        let error = provider
+            .trash(&Location::parse("second").unwrap())
+            .unwrap_err();
+        assert_eq!(error.kind, FilesErrorKind::Conflict);
+        assert_eq!(fs::read(temp.path().join("second")).unwrap(), b"original");
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(reopened.list_trash().unwrap(), [original]);
+    }
+
+    #[test]
+    fn save_crash_trash_move_keeps_index_and_payload_consistent_on_reopen() {
+        for (step, moved) in [("before trash move", false), ("after trash move", true)] {
+            let temp = TempSandbox::new();
+            fs::create_dir(temp.path().join("folder")).unwrap();
+            fs::write(temp.path().join("folder/item"), b"original").unwrap();
+            let location = Location::parse("folder/item").unwrap();
+            let mut provider = SandboxProvider::new(temp.path()).unwrap();
+            let original = provider.metadata(&location).unwrap();
+
+            INTERRUPT_AT.with(|selected| selected.set(Some(step)));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                provider.trash(&location)
+            }));
+            assert!(result.is_err(), "{step}");
+            drop(provider);
+
+            let mut reopened = SandboxProvider::new(temp.path()).unwrap();
+            let entries = reopened.list_trash().unwrap();
+            if moved {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].original_location, location);
+                assert_eq!(entries[0].id, original.id);
+                reopened.restore(entries[0].id).unwrap();
+            } else {
+                assert!(entries.is_empty());
+            }
+            assert_eq!(
+                fs::read(temp.path().join("folder/item")).unwrap(),
+                b"original"
+            );
+        }
+    }
+}
+
 fn sync_directory_change(directory: &Dir, location: &Location) -> Result<(), FilesError> {
+    #[cfg(test)]
+    if save_crash_tests::FAIL_DIRECTORY_SYNC.with(|flag| flag.replace(false)) {
+        return Err(FilesError::new(FilesErrorKind::PartialFailure).at(location.clone()));
+    }
     #[cfg(target_os = "linux")]
     {
         sync_directory_change_with(directory, location, File::sync_all)
