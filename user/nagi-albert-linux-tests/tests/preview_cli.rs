@@ -66,3 +66,22 @@ fn finishing_a_request_in_another_tab_reports_an_error_and_emits_no_frame() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("no pending fixture request"));
 }
+
+#[test]
+fn switching_tabs_keeps_each_pending_navigation_with_its_own_tab() {
+    let render = |end: &str| {
+        render_preview(&format!(
+            "address https://example.test/en\nrequest https://example.test/ja\nkey ctrl 20\naddress https://example.test/ja\nrequest https://example.test/en\nfinish ok\n{end}"
+        ))
+    };
+    let second_tab = render("");
+    let first_pending = render("key ctrl 15\n");
+    let first_done = render("key ctrl 15\nfinish ok\n");
+
+    let page = 100 * RGB_STRIDE..160 * RGB_STRIDE;
+    let status = 187 * RGB_STRIDE..196 * RGB_STRIDE;
+    assert_eq!(&first_pending[page.clone()], &second_tab[page.clone()]);
+    assert_ne!(&first_done[page.clone()], &first_pending[page]);
+    assert_ne!(&first_pending[status.clone()], &second_tab[status.clone()]);
+    assert_eq!(&first_done[status.clone()], &second_tab[status]);
+}
