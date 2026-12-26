@@ -1835,6 +1835,87 @@ mod tests {
             .join("root")
     }
 
+    fn with_files_service<R>(
+        root: &ProfileFilesRoot,
+        capabilities: crate::CapabilitySet,
+        exercise: impl FnOnce(
+            &mut crate::FilesService<OwnerScopedView<'_, '_>, crate::CapabilitySet>,
+        ) -> R,
+    ) -> R {
+        let recovery_reported = Cell::new(false);
+        root.with_active_root(|view| {
+            let mut files = crate::FilesService::new(
+                OwnerScopedView::new(view, &recovery_reported),
+                capabilities,
+            );
+            exercise(&mut files)
+        })
+        .expect("enter the real Linux Files owner scope")
+    }
+
+    fn owner_grants(rights: &[crate::CapabilityRight]) -> crate::CapabilitySet {
+        crate::CapabilitySet::from_grants(
+            rights
+                .iter()
+                .copied()
+                .map(|right| crate::CapabilityGrant::allow(Location::root(), right)),
+        )
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_duplicate_and_move_preserve_content_and_the_copy_identity() {
+        use crate::{Actor, CapabilityRight};
+
+        let original = Location::parse("report.txt").unwrap();
+        let archive = Location::parse("archive").unwrap();
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_directory(Path::new(archive.as_str()))?;
+                root.create_file_new(Path::new(original.as_str()), b"original")?;
+                Ok(())
+            },
+            |root| {
+                let (original_id, copy_id, old_copy_path, moved_path) = with_files_service(
+                    root,
+                    owner_grants(&[
+                        CapabilityRight::Enumerate,
+                        CapabilityRight::Read,
+                        CapabilityRight::Create,
+                        CapabilityRight::Move,
+                    ]),
+                    |files| {
+                        let source = files.metadata(&original).unwrap();
+                        let (copy, _) = files
+                            .duplicate(&source, Actor::User, &CancellationToken::new())
+                            .unwrap();
+                        assert_ne!(source.id, copy.id);
+                        let (moved, _) = files
+                            .move_item(&copy, &archive, &copy.name, Actor::User)
+                            .unwrap();
+                        assert_eq!(moved.id, copy.id);
+                        (
+                            source.id,
+                            copy.id,
+                            copy.child_location(),
+                            moved.child_location(),
+                        )
+                    },
+                );
+                with_files_service(root, owner_grants(&[CapabilityRight::Read]), |reopened| {
+                    assert_eq!(reopened.metadata(&original).unwrap().id, original_id);
+                    assert_eq!(reopened.metadata(&moved_path).unwrap().id, copy_id);
+                    assert_eq!(reopened.read_file(&original).unwrap(), b"original");
+                    assert_eq!(reopened.read_file(&moved_path).unwrap(), b"original");
+                    assert_eq!(
+                        reopened.metadata(&old_copy_path).unwrap_err().kind,
+                        FilesErrorKind::NotFound
+                    );
+                });
+            },
+        );
+    }
+
     #[test]
     #[ignore = "requires root to create a Linux C1 Files owner fixture"]
     fn owner_scoped_trash_index_failure_leaves_original_in_place() {
