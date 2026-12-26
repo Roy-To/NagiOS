@@ -566,7 +566,8 @@ fn failed_snapshot_write_does_not_publish_in_memory_mutation() {
 fn failed_delete_preserves_links_and_membership_until_a_durable_retry() {
     let mut backend = MemoryBackend::default();
     let mut service = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
-    let record = public_record(1, "member");
+    let mut record = public_record(1, "member");
+    record.modified_at = Some(90);
     let id = record.object_id;
     let other = ObjectId(2);
     service.upsert_record(record.clone()).unwrap();
@@ -598,6 +599,20 @@ fn failed_delete_preserves_links_and_membership_until_a_durable_retry() {
         service.get_workspace(access(), group.workspace_id).as_ref(),
         Some(&group)
     );
+    assert_eq!(
+        service.related_objects(access(), id, RelationDirection::Outgoing, 1, 10),
+        Ok(vec![other])
+    );
+
+    drop(service);
+
+    let mut service = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    let query = SearchQuery {
+        text: Some("member".into()),
+        modified: Some(SearchTimeRange::new(Some(90), Some(90))),
+        ..SearchQuery::default()
+    };
+    assert_eq!(result_ids(&service.search(access(), &query).unwrap()), [id]);
     assert_eq!(
         service.related_objects(access(), id, RelationDirection::Outgoing, 1, 10),
         Ok(vec![other])
