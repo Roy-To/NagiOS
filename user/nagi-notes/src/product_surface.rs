@@ -261,6 +261,17 @@ struct Autosave {
 
 impl Autosave {
     fn edited(&mut self, now: Instant) {
+        if matches!(
+            self.failure,
+            Some(Refusal::TitleRequired | Refusal::Unsupported)
+        ) {
+            // The next edit may correct invalid input. A storage failure keeps
+            // its existing retry deadline or remains fenced.
+            self.first_edit = None;
+            self.retry_delay = None;
+            self.deadline = Some(now + Duration::from_secs(2));
+            return;
+        }
         let first = *self.first_edit.get_or_insert(now);
         if self.failure.is_none() {
             self.deadline =
@@ -3136,6 +3147,30 @@ mod tests {
             store.load(original.id).unwrap().unwrap().search_text(),
             "beforea"
         );
+    }
+
+    #[test]
+    fn product_autosave_rechecks_a_corrected_title() {
+        let store = Arc::new(InMemoryNoteStore::new());
+        let original = store
+            .commit(&NoteDocument::new(ObjectId(0x28), "a", Timestamp(1)), 0)
+            .unwrap();
+        let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+        view.apply_input(key(INPUT_KEY_ENTER, true));
+        view.apply_input(key(super::INPUT_KEY_BACKSPACE, true));
+        let now = std::time::Instant::now();
+        view.save_pending_draft(now);
+        assert_eq!(view.autosave.failure(), Some(super::Refusal::TitleRequired));
+        assert_eq!(view.autosave.deadline(), None);
+        view.apply_input(key(31, true));
+        let next = view
+            .autosave
+            .deadline()
+            .expect("corrected title is scheduled");
+        view.save_pending_draft(next);
+        assert_eq!(view.autosave.failure(), None);
+        assert_eq!(view.title_draft.as_deref(), Some("s"));
+        assert_eq!(store.load(original.id).unwrap().unwrap().title, "s");
     }
 
     #[test]
