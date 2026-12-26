@@ -216,9 +216,10 @@ class Flow:
         self.reopened: dict[str, bytes] = {}
         self.opened: dict[str, bytes] = {}
 
-    def shot(self, guest: Guest, name: str, step: str) -> bytes:
-        image = guest.settle(self.output / f"{len(self.steps) + 1:02d}-{name}.png")
-        self.steps.append({"step": step, "screen": f"{len(self.steps) + 1:02d}-{name}.png",
+    def shot(self, guest: Guest, name: str, step: str, *, require_stable: bool = False) -> bytes:
+        filename = f"{len(self.steps) + 1:02d}-{name}.png"
+        image = guest.settle(self.output / filename, require_stable=require_stable)
+        self.steps.append({"step": step, "screen": filename,
                            "sha256": hashlib.sha256(image).hexdigest()})
         return image
 

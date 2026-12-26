@@ -1,5 +1,6 @@
 """Exercise the boot image assembly and read-only model drive without QEMU."""
 import hashlib
+from itertools import count, cycle
 import json
 import shutil
 import tempfile
@@ -289,7 +290,7 @@ class MeasurementRunTest(unittest.TestCase):
                     else:
                         self.assertEqual(flow.shot(guest, "notes-empty", "Notes open"), "settled-app")
                         self.assertEqual(flow.samples["notes"][0], 1)
-                    settle.assert_called_once_with(guest, "notes-empty", "Notes open")
+                    settle.assert_called_once_with(guest, "notes-empty", "Notes open", require_stable=True)
 
     def test_strict_capture_requires_three_matching_dumps_before_deadline(self):
         for dumps, expected in (
@@ -323,6 +324,24 @@ class MeasurementRunTest(unittest.TestCase):
             with self.assertRaisesRegex(FlowError, "settled view returned to the prior frame"):
                 flow.shot(guest, "notes-empty", "Notes open")
         self.assertEqual(flow.samples, {})
+
+    def test_unstable_app_without_reap_is_not_credited_in_the_measurement(self):
+        sample = "nagi-m28-ai: sample mem_available_kib=4000 engine_rss_kib=2000 output_bytes=20"
+        flow = MeasurementFlow(Path("bundle"), Path("evidence"), "en")
+        guest = object.__new__(MeasurementGuest)
+        guest.last = b"desktop"
+        guest.run = Path("run")
+        guest.input_started = 0
+        guest.lines = Mock(side_effect=[[READY], [READY, sample]])
+        guest.screen = Mock(side_effect=cycle((b"frame A", b"frame B")))
+
+        with patch("run_m28_real_ai.time.monotonic", side_effect=count()), patch(
+            "run_main_image_flow.time.sleep"
+        ):
+            with self.assertRaisesRegex(FlowError, "did not settle"):
+                flow.shot(guest, "settings", "Settings open")
+        self.assertEqual(flow.samples, {})
+        self.assertEqual(flow.steps, [])
 
     def test_preflight_rejects_a_substituted_product_init_or_engine(self):
         with tempfile.TemporaryDirectory() as tmp:

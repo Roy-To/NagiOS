@@ -191,7 +191,7 @@ class MeasurementFlow(Flow):
                     raise FlowError(f"engine stopped during {name}")
                 for i in range(first_new_line, len(lines)):
                     if SAMPLE.fullmatch(lines[i]):
-                        image = super().shot(guest, name, step)
+                        image = super().shot(guest, name, step, require_stable=True)
                         if STOPPED in guest.lines():
                             raise FlowError(f"engine stopped before the settled view for {name}")
                         if image == prior_frame:
