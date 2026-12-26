@@ -176,13 +176,16 @@ def verify(output: Path, pin: str, generation: int, debugfs: str) -> VerifiedFix
             source.close()
             system.verify_image(image, system.encode_metadata(storage))
             for name, expected in PAYLOADS.items():
-                subprocess.run(
-                    [debugfs, "-R", f"dump /{name} {name}", str(image)],
-                    cwd=temporary, check=True, capture_output=True,
-                )
-                with (Path(temporary) / name).open("rb") as observed:
-                    if observed.read(len(expected) + 1) != expected:
+                command = [debugfs, "-R", f"cat /{name}", str(image)]
+                with subprocess.Popen(
+                    command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+                ) as readback:
+                    assert readback.stdout is not None
+                    if readback.stdout.read(len(expected) + 1) != expected:
+                        readback.kill()
                         raise ValueError(f"synthetic payload mismatch: {name}")
+                    if readback.wait() != 0:
+                        raise subprocess.CalledProcessError(readback.returncode, command)
     return VerifiedFixture(generation, pin)
 
 

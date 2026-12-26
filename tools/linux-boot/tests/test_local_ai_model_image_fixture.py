@@ -162,7 +162,8 @@ class LocalAiImageTests(unittest.TestCase):
             output = Path(root) / "created"
             pin = fixture.create(output, 7, MKE2FS)
             actual_verify = fixture.system.verify_image
-            actual_run = subprocess.run
+            actual_popen = subprocess.Popen
+            actual_open = Path.open
             observed = []
 
             def verify(image, metadata):
@@ -173,10 +174,20 @@ class LocalAiImageTests(unittest.TestCase):
 
             def readback(args, **kwargs):
                 self.assertEqual(Path(args[-1]), observed[0])
-                return actual_run(args, **kwargs)
+                self.assertEqual(list(observed[0].parent.iterdir()), observed)
+                self.assertTrue(args[2].startswith("cat /"))
+                return actual_popen(args, **kwargs)
 
-            with patch.object(fixture.system, "verify_image", side_effect=verify), patch.object(
-                    fixture.subprocess, "run", side_effect=readback):
+            def reject_extracted_payload(path, *args, **kwargs):
+                if observed and path.parent == observed[0].parent:
+                    self.assertNotIn(path.name, fixture.PAYLOADS)
+                return actual_open(path, *args, **kwargs)
+
+            with (
+                patch.object(Path, "open", reject_extracted_payload),
+                patch.object(fixture.system, "verify_image", side_effect=verify),
+                patch.object(fixture.subprocess, "Popen", side_effect=readback),
+            ):
                 fixture.verify(output, pin, 7, DEBUGFS)
             self.assertEqual(len(observed), 1)
             self.assertFalse(observed[0].exists())
