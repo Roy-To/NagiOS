@@ -29,11 +29,47 @@ RUST_PUBLIC_ITEM = re.compile(
 RUST_PUBLIC_FIELD = re.compile(r"\bpub\s+([A-Za-z_][A-Za-z0-9_]*)\s*:")
 RUST_PUBLIC_USE = re.compile(r"\bpub\s+use\s+([^;]+);")
 RUST_PUBLIC_BLOCK = re.compile(r"\bpub\s+(?:enum|trait)\b[^\{]*\{")
+RUST_CFG_TEST = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 
 
 def production_source(source: str) -> str:
-    """Drop test-only suffixes used by the public SDK contract modules."""
-    return source.split("#[cfg(test)]", 1)[0]
+    """Hide items marked test-only while retaining later production items."""
+    code = mask_strings(strip_comments(source))
+    output: list[str] = []
+    cursor = 0
+    for match in RUST_CFG_TEST.finditer(code):
+        if match.start() < cursor:
+            continue
+        item_end = rust_item_end(code, match.end())
+        output.append(source[cursor : match.start()])
+        output.append(
+            "".join(
+                character if character in "\r\n" else " "
+                for character in source[match.start() : item_end]
+            )
+        )
+        cursor = item_end
+    output.append(source[cursor:])
+    return "".join(output)
+
+
+def rust_item_end(source: str, start: int) -> int:
+    """Return the end of the first Rust item following an attribute."""
+    depth = 0
+    for index in range(start, len(source)):
+        current = source[index]
+        if depth == 0:
+            if current == ";":
+                return index + 1
+            if current == "{":
+                depth = 1
+        elif current == "{":
+            depth += 1
+        elif current == "}":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+    return len(source)
 
 
 def strip_comments(source: str) -> str:
@@ -47,11 +83,11 @@ def strip_comments(source: str) -> str:
         following = source[index + 1] if index + 1 < len(source) else ""
         if in_block_comment:
             if current == "*" and following == "/":
+                output.extend((" ", " "))
                 in_block_comment = False
                 index += 2
             else:
-                if current == "\n":
-                    output.append(current)
+                output.append(current if current in "\r\n" else " ")
                 index += 1
             continue
         if in_string:
@@ -67,10 +103,13 @@ def strip_comments(source: str) -> str:
         if current == "/" and following == "/":
             newline = source.find("\n", index + 2)
             if newline < 0:
+                output.extend(" " * (len(source) - index))
                 break
+            output.extend(" " * (newline - index))
             output.append("\n")
             index = newline + 1
         elif current == "/" and following == "*":
+            output.extend((" ", " "))
             in_block_comment = True
             index += 2
         else:
@@ -164,6 +203,27 @@ def public_contract_sources() -> list[tuple[Path, str]]:
 
 
 class PublicContractTests(unittest.TestCase):
+    def test_detector_resumes_after_test_only_rust_item(self) -> None:
+        source = '''
+            pub fn open_resource(value: ResourceId) {}
+
+            #[cfg(test)]
+            mod tests {
+                pub fn notes_fixture() {}
+            }
+
+            pub fn open_wayback_document() {}
+        '''
+
+        violations = contract_violations(source, "rust")
+
+        self.assertTrue(
+            any("open_wayback_document" in violation for violation in violations),
+            violations,
+        )
+        self.assertFalse(any("open_resource" in item for item in violations))
+        self.assertFalse(any("notes_fixture" in item for item in violations))
+
     def test_detector_rejects_app_specific_rust_surfaces(self) -> None:
         source = '''
             // Comments may discuss Files or Notes without defining API.

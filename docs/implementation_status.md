@@ -6,13 +6,16 @@ bindings for concrete `org.nagi.*` or `com.nagi.*` application identifiers and
 public identifiers that expose the known first-party application names. The
 scope is `idl/application.nidl`, the generated Rust and C bindings, the
 hand-written Rust SDK entry point, and `sdk/rust/src/app_contract` production
-modules. Comments and test-only suffix modules remain allowed to use concrete
-applications as examples and fixtures.
+modules. Comments and items marked `#[cfg(test)]` remain allowed to use concrete
+applications as examples and fixtures; production items after a test-only item
+remain in scope.
 
 The negative controls inject app-specific Rust declarations, enum variants,
 re-exports, application IDs, C symbols, and IDL names and require the check to
-report each one. The live public contract has none. The Python host regression
-suite passed all 28 tests on the unchanged public API. Product Linux and QEMU
+report each one. A Rust regression places a test-only module between production
+declarations and requires only the later production declaration to be reported.
+The live public contract has none. The Python host regression suite passed all
+29 tests on the unchanged public API. Product Linux and QEMU
 acceptance were not run, and the wider 0.2-M17 milestone remains partial.
 
 # PID 1's reap receipt says how an app ended — 2026-12-25
