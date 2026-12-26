@@ -2,7 +2,9 @@ name: Desktop pointer Linux Host
 
 on:
   push:
-    branches: [codex/w1-s2-pointer-*]
+    branches:
+      - codex/w1-s2-pointer-*
+      - codex/w1-s2-bundled-wheel-*
     paths:
       - .github/workflows/desktop-pointer-host.yml
       - crates/nagi-desktop-surface-contract/**
@@ -10,6 +12,9 @@ on:
       - user/nagi-init/src/linux_release_desktop*
       - user/nagi-init/src/linux_owner_registration_console*
       - user/nagi-init/src/desktop_shell_model.rs
+      - user/nagi-init/src/linux_init.rs
+      - user/nagi-notes/src/**
+      - apps/nagi-files/src/**
   workflow_dispatch:
 
 permissions:
@@ -34,3 +39,10 @@ jobs:
           cargo test --release --locked --manifest-path user/nagi-init/Cargo.toml
           --features desktop-login,linux-service-action-bridge,system-service-readiness,production-session
           --bin nagi-init -- linux_release_desktop::pointer:: desktop_pointer_opens_the_visible_tile_only_on_primary_press app_pointer_ignores_off_surface_clicks app_pointer_reevaluates_a_backpressured_report
+      - name: Run bundled application wheel tests
+        run: |
+          set -o pipefail
+          cargo test --locked --manifest-path user/nagi-notes/Cargo.toml --lib wheel_scrolls_visible_note_body_only_and_drops_old_focus_remainder | tee notes-wheel.log
+          grep -F 'test product_surface::tests::wheel_scrolls_visible_note_body_only_and_drops_old_focus_remainder ... ok' notes-wheel.log
+          cargo test --locked --manifest-path apps/nagi-files/Cargo.toml --lib wheel_scrolls_the_drawn_resources_without_changing_selection | tee files-wheel.log
+          grep -F 'test surface_session::owner_view::tests::wheel_scrolls_the_drawn_resources_without_changing_selection ... ok' files-wheel.log
