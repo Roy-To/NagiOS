@@ -298,6 +298,7 @@ pub(super) fn with_nonblocking_socket<T>(
     feature = "linux-notes-app",
     feature = "linux-calendar-app",
     feature = "linux-settings-surface",
+    feature = "linux-home-app",
     test
 ))]
 pub(super) mod files {
