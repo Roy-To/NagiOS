@@ -447,6 +447,7 @@ fn sensitive_metadata_cannot_store_raw_values_and_payload_state_is_explicit() {
         restored.payload.as_ref().unwrap().availability,
         PayloadAvailability::Unavailable
     );
+    assert_eq!(reopened.serialize().unwrap(), serialized.as_bytes());
 }
 
 #[test]
