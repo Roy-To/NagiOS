@@ -1085,6 +1085,71 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn sdk_manifest_consumer_is_not_called_when_the_cli_rejects_the_input() {
+        use super::{summarize_manifest, with_manifest_contract};
+
+        let path = temporary_path("consumer-diagnostics.json");
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        for (pointer, value, diagnostic) in [
+            (
+                "/id",
+                json!("invalid"),
+                "manifest.id must be a reverse-domain identifier",
+            ),
+            (
+                "/version",
+                json!("1.0.0-01"),
+                "manifest.version must be a semantic version",
+            ),
+            (
+                "/requestedCapabilities/1/id",
+                json!("files"),
+                "manifest.requestedCapabilities[1].id must be a namespaced capability ID",
+            ),
+            (
+                "/sdkContractVersion/minor",
+                json!(1),
+                "manifest.sdkContractVersion must be compatible with host 1.0 (requested 1.1)",
+            ),
+            (
+                "/displayName/ja-JP",
+                json!(42),
+                "manifest.displayName.ja-JP must be a string",
+            ),
+            (
+                "/backgroundServices/0/activation",
+                json!("unspecified"),
+                "manifest.backgroundServices[0].activation must be deferred, on-demand or system-event",
+            ),
+            (
+                "/stateCompatibility/minimumReadableVersion",
+                json!(3),
+                "manifest.stateCompatibility.minimumReadableVersion must not exceed currentVersion",
+            ),
+        ] {
+            let mut document = complete_manifest();
+            *document.pointer_mut(pointer).unwrap() = value;
+            fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+            let cli_error = load_manifest(&path).unwrap_err();
+            let consumer_error = with_manifest_contract::<()>(&path, |_| {
+                panic!("a rejected SDK manifest reached the consumer")
+            })
+            .unwrap_err();
+            assert_eq!(cli_error, diagnostic);
+            assert_eq!(consumer_error, cli_error);
+        }
+        fs::write(&path, serde_json::to_vec(&complete_manifest()).unwrap()).unwrap();
+        let expected = load_manifest(&path).unwrap();
+        let accepted = with_manifest_contract(&path, summarize_manifest).unwrap();
+        assert_eq!(accepted, expected);
+        fs::remove_file(path).unwrap();
+    }
+
     fn check(pointer: &str, value: Value, message: &str) {
         let mut document = complete_manifest();
         *document.pointer_mut(pointer).unwrap() = value;
