@@ -1330,6 +1330,21 @@ mod tests {
             view.on_input(&mut app, wheel(row.x as u16, -60)).unwrap(),
             InputDisposition::Unchanged
         );
+        for x in [0, row.x as u16] {
+            let motion = SurfaceInputEvent {
+                kind: SurfaceInputKind::PointerMotion { x, y: row.y as u16 },
+                ..key_input(0)
+            };
+            assert_eq!(
+                view.on_input(&mut app, motion).unwrap(),
+                InputDisposition::Unchanged
+            );
+        }
+        assert_eq!(
+            view.on_input(&mut app, wheel(row.x as u16, -60)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        assert_eq!(view.keys.trash_selection(&view.trash), Some(first_id));
         assert_eq!(
             view.on_input(&mut app, wheel(row.x as u16, -60)).unwrap(),
             InputDisposition::StateChanged
