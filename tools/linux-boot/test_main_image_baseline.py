@@ -3,6 +3,7 @@ import hashlib
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from boot_acceptance import _parse_newc_records
@@ -75,3 +76,39 @@ class BaselineTest(unittest.TestCase):
             (bundle / "system.raw").write_bytes(b"changed")
             with self.assertRaises(ValueError):
                 verify_bundle(bundle, source)
+
+    def test_preflight_refuses_changed_worker_or_product_init_in_derived_bundle(self):
+        source = "1" * 40
+        for product, worker in [(b"changed", b"synthetic"), (b"product", b"changed")]:
+            with self.subTest(product=product, worker=worker), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                bundle = root / "source"
+                bundle.mkdir()
+                contents = {
+                    "kernel.bzImage": b"kernel", "system.raw": b"system",
+                    "data-template.raw": b"data",
+                    "initramfs.cpio": newc([("init", 0o100755, b"product")], {}),
+                }
+                for name, value in contents.items():
+                    (bundle / name).write_bytes(value)
+                digests = {name: hashlib.sha256(value).hexdigest()
+                           for name, value in contents.items()}
+                digests["init"] = hashlib.sha256(b"product").hexdigest()
+                (bundle / "build.json").write_text(json.dumps(dict(digests, source=source)))
+                workload = root / "worker"
+                workload.write_bytes(b"synthetic")
+
+                def change_wrapped_archive(bundle, worker_path, output):
+                    with_workload(bundle, worker_path, output)
+                    (output / "initramfs.cpio").write_bytes(newc([
+                        ("init", 0o100755, worker),
+                        ("nagi-m28-product-init", 0o100755, product),
+                    ], {}))
+
+                with patch("run_main_image_baseline.with_workload", change_wrapped_archive), \
+                     patch("run_main_image_baseline.TimedGuest") as guest:
+                    result = run(bundle, workload, root / "result", "en", source)
+
+                guest.assert_not_called()
+                self.assertFalse(result["passed"])
+                self.assertEqual(result["error_type"], "ValueError")

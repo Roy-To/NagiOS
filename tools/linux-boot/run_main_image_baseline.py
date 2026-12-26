@@ -6,6 +6,7 @@ import json
 import math
 import re
 import shutil
+import stat
 import time
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from run_main_image_flow import (
     DESKTOP_READY, Flow, FlowError, Guest, saved_text, scrub_secret,
 )
 
+PRODUCT_INIT = "nagi-m28-product-init"
 BUNDLE_FILES = ("kernel.bzImage", "initramfs.cpio", "system.raw", "data-template.raw")
 START = "nagi-m28: workload=started memory_mib=512 cpu_workers=1 io=initramfs"
 STOP = "nagi-m28: workload=stopped signal=15"
@@ -49,9 +51,9 @@ def with_workload(bundle, worker, output):
         (output / name).symlink_to(bundle / name)
     _, entries = _parse_newc_records((bundle / "initramfs.cpio").read_bytes())
     names = {name for name, _, _ in entries}
-    if {"nagi-m28-product-init", "tmp/m28-workload"} & names:
+    if {PRODUCT_INIT, "tmp/m28-workload"} & names:
         raise ValueError("the workload paths already exist in the bundle")
-    files = [("nagi-m28-product-init" if name == "init" else name,
+    files = [(PRODUCT_INIT if name == "init" else name,
               fields[1], payload) for name, fields, payload in entries
              if name != "TRAILER!!!"]
     devices = {name: (fields[9], fields[10]) for name, fields, _ in entries
@@ -110,6 +112,33 @@ def verify_bundle(bundle, expected_source):
     return artifacts
 
 
+
+def verify_wrapped_bundle(bundle, original, worker_digest):
+    artifacts = {}
+    for name in BUNDLE_FILES:
+        if name == "initramfs.cpio":
+            continue
+        artifacts[name] = sha256_file(bundle / name)
+        if artifacts[name] != original[name]:
+            raise ValueError(f"wrapped bundle changes {name}")
+
+    archive = (bundle / "initramfs.cpio").read_bytes()
+    _, entries = _parse_newc_records(archive, retain_payloads={PRODUCT_INIT})
+    executables = {name: (mode[1], payload) for name, mode, payload in entries
+                   if name in ("init", PRODUCT_INIT)}
+    for name, digest in (("init", worker_digest), (PRODUCT_INIT, original["init"])):
+        mode, payload = executables.get(name, (0, b""))
+        if not stat.S_ISREG(mode) or not mode & stat.S_IXUSR:
+            raise ValueError(f"wrapped bundle is missing an executable {name}")
+        if hashlib.sha256(payload).hexdigest() != digest:
+            raise ValueError(f"wrapped bundle changes {name}")
+
+    artifacts["initramfs.cpio"] = hashlib.sha256(archive).hexdigest()
+    artifacts["workload"] = worker_digest
+    artifacts["product_init"] = original["init"]
+    return artifacts
+
+
 def run(bundle, worker, output, locale, expected_source):
     output.mkdir(mode=0o700)
     result = {"scope": "development_guest", "passed": False, "locale": locale,
@@ -121,10 +150,10 @@ def run(bundle, worker, output, locale, expected_source):
     try:
         result["original_artifacts"] = verify_bundle(bundle, expected_source)
         result["source"] = expected_source
+        worker_digest = sha256_file(worker)
         with_workload(bundle, worker, output / "bundle")
-        result["artifacts"] = {name: sha256_file(output / "bundle" / name)
-                               for name in BUNDLE_FILES}
-        result["artifacts"]["workload"] = sha256_file(worker)
+        result["artifacts"] = verify_wrapped_bundle(
+            output / "bundle", result["original_artifacts"], worker_digest)
         flow = Baseline(output / "bundle", output, locale)
         run_dir = data.parent
         run_dir.mkdir(mode=0o700)
