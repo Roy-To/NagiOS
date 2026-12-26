@@ -1986,20 +1986,30 @@ mod tests {
 
         let visible = Location::parse("visible-report.txt").unwrap();
         let denied = Location::parse("private-report.txt").unwrap();
+        let closed_folder = Location::parse("closed-folder").unwrap();
         with_owner_scoped_root(
             |_, root| {
                 root.create_file_new(Path::new(visible.as_str()), b"unindexed body text")?;
                 root.create_file_new(Path::new(denied.as_str()), b"denied read")?;
+                root.create_directory(Path::new(closed_folder.as_str()))?;
+                root.create_file_new(
+                    Path::new("closed-folder/nested-report.txt"),
+                    b"not found through the closed directory",
+                )?;
                 Ok(())
             },
             |root| {
                 let mut grants = owner_grants(&[CapabilityRight::Enumerate, CapabilityRight::Read]);
                 grants.grant(CapabilityGrant::deny(denied.clone(), CapabilityRight::Read));
+                grants.grant(CapabilityGrant::deny(
+                    closed_folder.clone(),
+                    CapabilityRight::Enumerate,
+                ));
                 with_files_service(root, grants, |files| {
                     let entry = files.metadata(&visible).unwrap();
                     let search = FilesSearchProvider::default();
                     let found = search
-                        .search(files, &Location::root(), "report", 10)
+                        .search(files, &Location::root(), "report", 1)
                         .unwrap();
                     assert_eq!(found.len(), 1);
                     assert_eq!(found[0].location, visible);
@@ -2019,6 +2029,10 @@ mod tests {
                     ));
                     assert!(search
                         .search(files, &Location::root(), "private-report.txt", 10)
+                        .unwrap()
+                        .is_empty());
+                    assert!(search
+                        .search(files, &Location::root(), "nested-report.txt", 10)
                         .unwrap()
                         .is_empty());
                     assert!(search
