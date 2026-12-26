@@ -1,3 +1,15 @@
+## Home owner channel contract, version 1 — 2026-12-25
+
+Status: **PARTIAL for 0.2-M26; a contract crate that nothing uses yet.**
+`crates/nagi-home-owner-channel` holds the frames, types, limits and message
+order for listing apps and opening one, between Home and PID 1. Search is not
+in it. It checks form only: PID 1 still has to decide whether an app is
+installed, startable and permitted.
+
+The contract is not final until its boundary review. Home and `nagi-init` do
+not depend on the crate, and no manifest or image changed. The tests ran on a
+macOS Host; product Linux and QEMU were not run.
+
 # PID 1's reap receipt says how an app ended — 2026-12-25
 
 Status: **PARTIAL for 0.2-M26; nothing reads the new value yet.** The receipt
