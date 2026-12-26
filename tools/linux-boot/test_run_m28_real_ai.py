@@ -1,0 +1,64 @@
+"""Exercise the boot image assembly and read-only model drive without QEMU."""
+import hashlib
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from boot_acceptance import _parse_newc_records
+from build_main_image import newc
+from run_main_image_flow import qemu_argv
+from run_m28_real_ai import MeasurementGuest, run
+
+
+class MeasurementRunTest(unittest.TestCase):
+    def test_measurement_only_adds_one_read_only_disk(self):
+        bundle = Path("/tmp/bundle")
+        base = qemu_argv(bundle)
+        guest = object.__new__(MeasurementGuest)
+        argv = guest.launch_argv(bundle)
+        self.assertEqual(argv[:-4], base)
+        self.assertEqual(argv[-4:], [
+            "-drive", "if=none,file=model.raw,format=raw,readonly=on,id=modeldisk",
+            "-device", "virtio-blk-pci,drive=modeldisk",
+        ])
+
+    @unittest.skipUnless(shutil.which("mke2fs"), "requires e2fsprogs")
+    def test_prepare_never_launches_and_keeps_original_boot_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "original"
+            bundle.mkdir()
+            payload = b"product-init"
+            files = {
+                "kernel.bzImage": b"kernel",
+                "initramfs.cpio": newc([("init", 0o100755, payload)], {}),
+                "system.raw": b"system", "data-template.raw": b"data",
+            }
+            for name, value in files.items():
+                (bundle / name).write_bytes(value)
+            hashes = {name: hashlib.sha256(value).hexdigest() for name, value in files.items()}
+            source = "1" * 40
+            (bundle / "build.json").write_text(json.dumps(
+                dict(hashes, source=source, init=hashlib.sha256(payload).hexdigest())))
+            for name in ("wrapper", "completion", "model"):
+                (root / name).write_bytes(name.encode())
+            pin = {"size_bytes": 5, "sha256": hashlib.sha256(b"model").hexdigest()}
+            output = root / "test"
+            with patch("run_m28_real_ai.model_pin", return_value=pin), patch(
+                    "run_m28_real_ai.MeasurementGuest") as guest:
+                report = run(bundle, root / "wrapper", root / "completion", root / "model",
+                             output, source, True)
+                guest.assert_not_called()
+            self.assertTrue(report["prepared"])
+            self.assertFalse(report["passed"])
+            self.assertFalse(report["guest_started"])
+            self.assertEqual({name: (bundle / name).read_bytes() for name in files}, files)
+            test_init, records = _parse_newc_records((output / "bundle/initramfs.cpio").read_bytes())
+            by_name = {name: data for name, _, data in records}
+            self.assertEqual(test_init, b"wrapper")
+            self.assertEqual(by_name["nagi-m28-product-init"], payload)
+            self.assertEqual(by_name["nagi-m28-ai-completion"], b"completion")
+            self.assertEqual(len(report["model_disk_sha256"]), 64)
