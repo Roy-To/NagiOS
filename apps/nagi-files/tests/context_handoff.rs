@@ -101,6 +101,57 @@ fn files_context_clears_when_the_provider_can_no_longer_refresh_the_selection() 
 }
 
 #[test]
+fn files_copy_requires_its_own_selection_read_permission() {
+    let mut provider = InMemoryProvider::new();
+    let original = provider
+        .insert_file(&Location::parse("report.txt").unwrap(), b"report")
+        .unwrap();
+    let rights = CapabilitySet::from_grants(
+        [CapabilityRight::Read, CapabilityRight::Create, CapabilityRight::Enumerate]
+            .map(|right| CapabilityGrant::allow(Location::root(), right)),
+    );
+    let mut service = FilesService::new(provider, rights);
+    let copy = service
+        .copy(
+            &original,
+            &Location::root(),
+            &nagi_files::FileName::parse("copy.txt").unwrap(),
+            nagi_files::Actor::User,
+            &nagi_files::CancellationToken::new(),
+        )
+        .unwrap()
+        .0;
+    assert_ne!(copy.id, original.id);
+    assert_eq!(service.read_file(&copy.child_location()).unwrap(), b"report");
+    let mut files = FilesApp::new(Location::root());
+    files.refresh(&mut service).unwrap();
+    files.state.select(copy.id, false).unwrap();
+
+    let (scope, execution, original_object, mut context) = context_fixture();
+    let copy_object = ObjectRevision {
+        object: ObjectId(304),
+        ..original_object
+    };
+    files
+        .publish_context(&mut FixturePublisher {
+            session: &mut context,
+            execution,
+            mapped: (copy.id, copy_object),
+        })
+        .unwrap();
+    for (permitted, expected) in [(original_object, None), (copy_object, Some(copy_object))] {
+        let view = context
+            .acquire(ContextFields::Objects, |owner, target| {
+                owner == scope
+                    && (target == ContextTarget::Application
+                        || target == ContextTarget::Selection(permitted))
+            })
+            .unwrap();
+        assert_eq!(view.context.selection, expected);
+    }
+}
+
+#[test]
 fn files_selection_requires_owner_mapping_and_a_fresh_context_read_grant() {
     let mut provider = InMemoryProvider::new();
     let known = provider
