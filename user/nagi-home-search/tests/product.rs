@@ -429,11 +429,11 @@ fn start_owner(owner: UnixStream) -> Desktop {
 /// U-9 also checks the exit status of the executable that PID 1 launches.
 #[cfg(target_os = "linux")]
 #[test]
-fn the_product_exits_unsuccessfully_when_closed_before_the_owner_answers() {
+fn the_product_reports_unanswered_open_on_close_even_after_the_deadline() {
     use std::os::fd::OwnedFd;
     use std::process::{Command, Stdio};
 
-    for open_pending in [false, true] {
+    for (request_open, wait_for_refusal) in [(false, false), (true, false), (true, true)] {
         let (surface, mut desktop) = surface_pair((320, 200));
         let (owner, mut pid_one) = UnixStream::pair().unwrap();
         pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -456,7 +456,7 @@ fn the_product_exits_unsuccessfully_when_closed_before_the_owner_answers() {
         end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
         while desktop.receive_frame().unwrap() != Some(true) {}
 
-        let mut press = |code| {
+        let press = |desktop: &mut SurfaceServer, code| {
             assert!(desktop
                 .dispatch_input(
                     InputSecurityMode::Ordinary,
@@ -467,14 +467,19 @@ fn the_product_exits_unsuccessfully_when_closed_before_the_owner_answers() {
                 )
                 .unwrap());
         };
-        if open_pending {
-            press(ENTER);
+        if request_open {
+            let requested_at = Instant::now();
+            press(&mut desktop, ENTER);
             assert_eq!(
                 end.receive(&mut pid_one).unwrap(),
                 HomeOperation::OpenApp { id: id.to_owned() }
             );
+            if wait_for_refusal {
+                while desktop.receive_frame().unwrap() != Some(true) {}
+                assert!(requested_at.elapsed() >= Duration::from_secs(3));
+            }
         }
-        press(ESC);
+        press(&mut desktop, ESC);
 
         let deadline = Instant::now() + TIMEOUT;
         let status = loop {
@@ -484,11 +489,11 @@ fn the_product_exits_unsuccessfully_when_closed_before_the_owner_answers() {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("Home did not exit after Escape, open_pending={open_pending}");
+                panic!("Home did not exit after Escape, request_open={request_open}, wait_for_refusal={wait_for_refusal}");
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        assert_eq!(status.code(), Some(i32::from(open_pending)));
+        assert_eq!(status.code(), Some(i32::from(request_open)));
     }
 }
 
