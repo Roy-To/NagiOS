@@ -43,6 +43,7 @@ desktop.files.search.empty=No results
 desktop.files.search.matches=Matches:
 desktop.files.search.unavailable=Search unavailable
 desktop.terminal.title=Terminal
+desktop.home.title=Home
 albert.permission.title=Site permission
 albert.permission.origin=Site
 albert.permission.feature=Feature
