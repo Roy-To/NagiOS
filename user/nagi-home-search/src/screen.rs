@@ -498,6 +498,43 @@ impl SearchScreen {
         };
     }
 
+    #[cfg(all(unix, feature = "linux-product-entry"))]
+    pub(crate) fn select_visible_result(&mut self, result_id: u64) -> bool {
+        let index = self
+            .visible()
+            .position(|result| result.result_id == result_id);
+        let Some(index) = index else {
+            return false;
+        };
+        if self.selected != Some(index) {
+            self.selected = Some(index);
+            self.refusal = None;
+        }
+        self.categories_focused = false;
+        true
+    }
+
+    #[cfg(all(unix, feature = "linux-product-entry"))]
+    pub(crate) fn scroll_wheel(
+        &mut self,
+        wheel: &mut nagi_desktop_surface_contract::VerticalWheel,
+        focus_generation: u64,
+        vertical: i16,
+    ) -> bool {
+        let Some(last) = self.visible().count().checked_sub(1) else {
+            return false;
+        };
+        let current = self.selected.unwrap_or(0);
+        let next = wheel.scroll_position(focus_generation, vertical, current, last);
+        if next == current {
+            return false;
+        }
+        self.selected = Some(next);
+        self.refusal = None;
+        self.categories_focused = false;
+        true
+    }
+
     pub fn selected_result(&self) -> Option<&SearchResult> {
         self.selected.and_then(|index| self.visible().nth(index))
     }

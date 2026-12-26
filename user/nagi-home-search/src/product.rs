@@ -4,27 +4,34 @@
 //! the user chose. It starts nothing and holds no authority: whoever runs it
 //! gives it the app list and decides what the action may do.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::os::unix::net::UnixStream;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nagi_desktop_surface_contract::{
-    SurfaceClient, SurfaceClientError, SurfaceInputEvent, SurfaceInputKind,
+    SurfaceClient, SurfaceClientError, SurfaceInputEvent, SurfaceInputKind, VerticalWheel,
 };
+use nagi_home_owner_channel::HomeApp as OwnerApp;
 use nagi_model::AppId;
+use nagi_ui::interaction::KeyCode;
 
 use crate::home::HomeData;
-use crate::registry::{AppDescriptor, AppSearchProvider};
-use crate::surface::{draw, draw_home, SearchImage};
+use crate::registry::{
+    AppAvailability, AppDescriptor, AppSearchProvider, IconMetadata, RegistrySnapshot,
+};
+use crate::surface::{draw_home_with_targets, draw_with_targets, RowTarget, SearchImage};
 use crate::{
-    AppRegistry, CapabilityContext, HomeController, HomeDataSource, HomeError, HomeKeyAction,
-    HomeScreen, Locale, RegistryError, SearchContext, SearchCoordinator, SearchKey,
+    AppRegistry, CapabilityContext, CapabilityId, HomeController, HomeDataSource, HomeError,
+    HomeKeyAction, HomeScreen, Locale, RegistryError, SearchContext, SearchCoordinator, SearchKey,
     SearchKeyAction, SearchScreen, TypedAction,
 };
 
 mod keys;
+mod owner;
 use keys::{Keys, Press};
+use owner::{Answer, OwnerLink};
 
 pub const APP_IDENTIFIER: &[u8] = b"org.nagi.home";
 
@@ -45,6 +52,12 @@ pub enum SessionEnd {
     SurfaceClosed,
     /// The user chose this. The caller applies its own checks before acting.
     Action(TypedAction),
+    /// PID 1 accepted the selected app and will start it after Home exits.
+    Opened,
+    /// Home ended without reading the answer to an open. PID 1 may have
+    /// accepted it, so the process must not exit with code 0: the user closed
+    /// Home and does not expect an app to start.
+    OpenUnanswered,
 }
 
 /// The app list while nothing hands one to the Home process. Home then says
@@ -55,6 +68,67 @@ pub struct NoAppList;
 impl AppRegistry for NoAppList {
     fn list(&self) -> Result<Vec<AppDescriptor>, RegistryError> {
         Err(RegistryError::BackendUnavailable)
+    }
+}
+
+#[derive(Clone)]
+struct RegisteredApps {
+    descriptors: Vec<AppDescriptor>,
+    identifiers: BTreeMap<u64, String>,
+}
+
+fn registered_apps(apps: &[OwnerApp]) -> Result<RegisteredApps, RegistryError> {
+    let descriptors = apps
+        .iter()
+        .enumerate()
+        .map(|(order, app)| owner_descriptor(app, order))
+        .collect();
+    let descriptors = RegistrySnapshot::new(descriptors)?.list()?;
+    let identifiers = apps
+        .iter()
+        .map(|app| (AppId::from_identifier(app.id.as_bytes()).0, app.id.clone()))
+        .collect();
+    Ok(RegisteredApps {
+        descriptors,
+        identifiers,
+    })
+}
+
+fn owner_descriptor(app: &OwnerApp, order: usize) -> AppDescriptor {
+    let app_id = AppId::from_identifier(app.id.as_bytes());
+    let (name_key, description_key, fallback) = match app.id.as_str() {
+        "org.nagi.files" => ("app.files", "app.files.description", None),
+        "org.nagi.notes" => ("app.notes", "app.notes.description", None),
+        "org.nagi.settings" => ("app.settings", "home.app_item", None),
+        "org.nagi.calendar" => ("app.calendar", "home.app_item", None),
+        "com.nagi.terminal" | "org.nagi.terminal" => {
+            ("app.terminal", "app.terminal.description", None)
+        }
+        _ => ("", "home.app_item", Some(app.name.as_str())),
+    };
+    let hash = app_id.0;
+    AppDescriptor {
+        app_id,
+        localization_name_key: name_key.to_owned(),
+        localization_description_key: description_key.to_owned(),
+        manifest_name_fallback: fallback.map(str::to_owned),
+        manifest_description_fallback: None,
+        icon: IconMetadata {
+            asset_key: format!("owner/{}", app.id),
+            fallback_glyph: app.name.chars().next().unwrap_or('?'),
+            accent_rgb: [
+                48 + ((hash >> 16) as u8 % 144),
+                48 + ((hash >> 8) as u8 % 144),
+                48 + (hash as u8 % 144),
+            ],
+        },
+        launcher_order: u16::try_from(order).unwrap_or(u16::MAX),
+        availability: AppAvailability::NagiRuntime,
+        // The owner has already decided and filters the list. PID 1 enforces
+        // Home's manifest grants when it supplies the channel.
+        launch_capability: None,
+        preview_route: None,
+        launch_action: TypedAction::LaunchApp { app_id },
     }
 }
 
@@ -75,53 +149,150 @@ pub fn run_surface(
     registry: Arc<dyn AppRegistry>,
     capabilities: CapabilityContext,
 ) -> Result<SessionEnd, SurfaceClientError> {
-    let (client, ready) = SurfaceClient::from_inherited_stream(stream, APP_IDENTIFIER)?;
-    let (mut frames, mut input, cancel) = client.into_split()?;
+    let queue = mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
+    run_surface_with(stream, locale, registry, None, capabilities, queue)
+}
+
+/// Runs Home with the inherited owner channel. The app list comes from the
+/// owner, and a selected app is sent back instead of ending with an unhandled
+/// typed action.
+///
+/// `started` is when the process started. Home gives up on the first list a
+/// fixed time after it, however long the surface took to connect.
+pub fn run_owner_surface(
+    started: Instant,
+    stream: UnixStream,
+    owner_stream: UnixStream,
+    locale: Locale,
+    capabilities: CapabilityContext,
+) -> Result<SessionEnd, SurfaceClientError> {
     let (sender, received) = mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
+    let owner = OwnerLink::start(owner_stream, started, sender.clone())
+        .map_err(SurfaceClientError::StreamClone)?;
+    let registry = owner.registry();
+    run_surface_with(
+        stream,
+        locale,
+        registry,
+        Some(owner),
+        capabilities,
+        (sender, received),
+    )
+}
+
+fn run_surface_with(
+    stream: UnixStream,
+    locale: Locale,
+    registry: Arc<dyn AppRegistry>,
+    owner: Option<OwnerLink>,
+    capabilities: CapabilityContext,
+    (sender, received): (mpsc::SyncSender<Incoming>, Receiver<Incoming>),
+) -> Result<SessionEnd, SurfaceClientError> {
+    let (mut client, ready) = SurfaceClient::from_inherited_stream(stream, APP_IDENTIFIER)?;
+    client.negotiate_launched_pointer_wheel()?;
+    let (mut frames, mut input, cancel) = client.into_split()?;
     let reader = std::thread::Builder::new()
         .name("nagi-home-input".to_owned())
         .spawn(move || loop {
             let message = input.receive_input_event();
             let last = !matches!(message, Ok(Some(_)));
-            if sender.send(message).is_err() || last {
+            if sender.send(Incoming::Input(message)).is_err() || last {
                 return;
             }
         })
         .map_err(SurfaceClientError::StreamClone)?;
 
     let size = (ready.max_width, ready.max_height);
-    let mut session = Session::new(size, locale, registry, capabilities);
-    let end = drive(&mut session, &received, |image| {
+    let mut session = Session::new(size, locale, registry, owner, capabilities);
+    let mut inbox = Inbox {
+        received,
+        held: VecDeque::new(),
+    };
+    let end = drive(&mut session, &mut inbox, |image| {
         frames
             .present_frame(image.width, image.height, &image.rgba8)
             .map(drop)
     });
-    // The reader may wait for room in the queue or for the stream.
-    drop(received);
+    // Both threads may wait for room in the queue or for their stream.
+    drop(inbox);
     let _ = cancel.cancel();
     let _ = reader.join();
-    end
+    let open_unanswered = session.owner.is_some_and(OwnerLink::finish);
+    match end {
+        Ok(SessionEnd::Closed | SessionEnd::SurfaceClosed) if open_unanswered => {
+            Ok(SessionEnd::OpenUnanswered)
+        }
+        end => end,
+    }
 }
 
 type Received = Result<Option<SurfaceInputEvent>, SurfaceClientError>;
 
+/// What the loop waits for.
+enum Incoming {
+    Input(Received),
+    Owner(Answer),
+}
+
+/// Everything that arrived, in order.
+struct Inbox {
+    received: Receiver<Incoming>,
+    /// Taken from the queue already, but to be handled later.
+    held: VecDeque<Incoming>,
+}
+
+impl Inbox {
+    fn next(&mut self) -> Incoming {
+        self.held.pop_front().unwrap_or_else(|| self.wait())
+    }
+
+    fn try_next(&mut self) -> Option<Incoming> {
+        self.held
+            .pop_front()
+            .or_else(|| self.received.try_recv().ok())
+    }
+
+    fn wait(&self) -> Incoming {
+        self.received.recv().unwrap_or(Incoming::Input(Ok(None)))
+    }
+}
+
 fn drive(
     session: &mut Session,
-    received: &Receiver<Received>,
+    inbox: &mut Inbox,
     mut present: impl FnMut(&SearchImage) -> Result<(), SurfaceClientError>,
 ) -> Result<SessionEnd, SurfaceClientError> {
-    let mut held_back: Option<Received> = None;
     loop {
         if let Some(image) = session.settle() {
             present(&image)?;
         }
-        let message = match held_back.take() {
-            Some(message) => message,
-            None => received.recv().unwrap_or(Ok(None)),
+        // Keys act on what the user sees, so they wait for the first picture.
+        // The limit on the first list bounds how many can gather.
+        let message = if session.drawn {
+            inbox.next()
+        } else {
+            inbox.wait()
         };
-        let Some(mut event) = message? else {
-            return Ok(SessionEnd::SurfaceClosed);
+        let mut event = match message {
+            Incoming::Owner(answer) => match session.receive_answer(answer) {
+                Some(end) => return Ok(end),
+                None => continue,
+            },
+            Incoming::Input(event) => match event? {
+                Some(event) => event,
+                None => return Ok(SessionEnd::SurfaceClosed),
+            },
         };
+        if !session.drawn {
+            if Keys::closes(&event) {
+                return Ok(SessionEnd::Closed);
+            }
+            // Pointer coordinates cannot refer to a Home row before it is drawn.
+            if matches!(event.kind, SurfaceInputKind::Key { .. }) {
+                inbox.held.push_back(Incoming::Input(Ok(Some(event))));
+            }
+            continue;
+        }
         // Typed text that already waits goes into one picture. Any other key
         // acts on what the user sees, so it gets its own.
         for taken in 1.. {
@@ -132,13 +303,15 @@ fn drive(
             if !only_text || taken == MAX_WAITING_INPUTS_PER_FRAME {
                 break;
             }
-            match received.try_recv() {
-                Ok(Ok(Some(next))) if session.only_edits_text(&next) => event = next,
-                Ok(other) => {
-                    held_back = Some(other);
+            match inbox.try_next() {
+                Some(Incoming::Input(Ok(Some(next)))) if session.only_edits_text(&next) => {
+                    event = next;
+                }
+                Some(other) => {
+                    inbox.held.push_front(other);
                     break;
                 }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                None => break,
             }
         }
     }
@@ -149,13 +322,19 @@ struct Session {
     locale: Locale,
     controller: HomeController,
     capabilities: CapabilityContext,
+    owner: Option<OwnerLink>,
     keys: Keys,
     home: HomeScreen,
+    home_targets: Vec<RowTarget<AppId>>,
+    wheel: VerticalWheel,
     /// Search while it covers Home.
     search: Option<SearchScreen>,
+    search_targets: Vec<RowTarget<u64>>,
     reload_due: bool,
     search_due: bool,
     draw_due: bool,
+    /// The first picture was drawn.
+    drawn: bool,
     /// The last picture had no room for the selected row.
     selection_unseen: bool,
 }
@@ -165,6 +344,7 @@ impl Session {
         size: (u16, u16),
         locale: Locale,
         registry: Arc<dyn AppRegistry>,
+        owner: Option<OwnerLink>,
         capabilities: CapabilityContext,
     ) -> Self {
         let app_search = AppSearchProvider::new(Arc::clone(&registry), false);
@@ -180,23 +360,31 @@ impl Session {
             locale,
             controller,
             capabilities,
+            owner,
             keys: Keys::default(),
             home: HomeScreen::new(locale),
+            home_targets: Vec::new(),
+            wheel: VerticalWheel::default(),
             search: None,
+            search_targets: Vec::new(),
             reload_due: true,
             search_due: false,
             draw_due: true,
+            drawn: false,
             selection_unseen: false,
         }
     }
 
     /// Does what the last keys asked for and returns the new picture, if any.
     fn settle(&mut self) -> Option<SearchImage> {
-        if std::mem::take(&mut self.reload_due) {
-            let snapshot = self
-                .controller
-                .snapshot(self.locale, self.capabilities.clone());
-            self.home.receive(snapshot);
+        if std::mem::take(&mut self.reload_due)
+            && !self.owner.as_mut().is_some_and(OwnerLink::ask_for_apps)
+        {
+            self.read_apps();
+        }
+        // The first picture shows the list, or that it could not be read.
+        if !self.drawn && self.owner.as_ref().is_some_and(OwnerLink::is_waiting) {
+            return None;
         }
         if std::mem::take(&mut self.search_due) {
             self.run_search();
@@ -209,16 +397,62 @@ impl Session {
             Some(search) => {
                 let frame = search.frame();
                 let selected = frame.rows.iter().any(|row| row.selected);
-                (draw(&frame, width, height), selected)
+                self.home_targets.clear();
+                let (image, targets) = draw_with_targets(&frame, width, height);
+                self.search_targets = targets;
+                (image, selected)
             }
             None => {
                 let frame = self.home.frame();
                 let selected = frame.rows.iter().any(|row| row.selected);
-                (draw_home(&frame, width, height), selected)
+                let (image, targets) = draw_home_with_targets(&frame, width, height);
+                self.search_targets.clear();
+                self.home_targets = targets;
+                (image, selected)
             }
         };
         self.selection_unseen = selected && !image.shows_selection;
+        self.drawn = true;
         Some(image)
+    }
+
+    fn read_apps(&mut self) {
+        let snapshot = self
+            .controller
+            .snapshot(self.locale, self.capabilities.clone());
+        // PID 1 already enforced apps.discover when it returned this list.
+        // Add the local filter that lets Home search what it was allowed
+        // to show. PID 1 remains responsible for accepting an open.
+        if snapshot.is_ok() && self.owner.is_some() {
+            self.capabilities.grant_visible(
+                CapabilityId::new("apps.discover").expect("static capability is valid"),
+            );
+        }
+        self.home.receive(snapshot);
+        self.wheel = VerticalWheel::default();
+        self.draw_due = true;
+    }
+
+    /// Takes what the owner answered, or that it did not in time.
+    fn receive_answer(&mut self, answer: Answer) -> Option<SessionEnd> {
+        match self.owner.as_mut()?.receive(answer) {
+            owner::Event::AppsSettled => {
+                self.read_apps();
+                // Search may have been opened during the wait, without apps.
+                self.search_due = self.search.is_some();
+            }
+            owner::Event::Opened => return Some(SessionEnd::Opened),
+            owner::Event::NotOpened(app_id) => self.show_not_opened(app_id),
+        }
+        None
+    }
+
+    fn show_not_opened(&mut self, app_id: AppId) {
+        self.search = None;
+        self.search_due = false;
+        self.home.receive_open_refused(app_id);
+        self.wheel = VerticalWheel::default();
+        self.draw_due = true;
     }
 
     fn run_search(&mut self) {
@@ -237,6 +471,7 @@ impl Session {
             // Only the app list is searched, so the answer is drawn at once
             // instead of a loading picture for every typed character.
             search.receive(request_id, self.controller.search(query));
+            self.wheel = VerticalWheel::default();
         }
     }
 
@@ -245,12 +480,59 @@ impl Session {
         self.search.is_some()
             && match event.kind {
                 SurfaceInputKind::Key { code, pressed } => !pressed || Keys::is_text(code),
+                SurfaceInputKind::PointerButton {
+                    button: 1,
+                    pressed: true,
+                    ..
+                }
+                | SurfaceInputKind::PointerWheel { .. } => false,
                 _ => true,
             }
     }
 
+    fn pointer_over_rows(&self, x: u16, y: u16) -> bool {
+        if self.search.is_some() {
+            self.search_targets.iter().any(|row| row.contains(x, y))
+        } else {
+            self.home_targets.iter().any(|row| row.contains(x, y))
+        }
+    }
+
     fn apply(&mut self, event: SurfaceInputEvent) -> Option<SessionEnd> {
+        if let SurfaceInputKind::PointerMotion { x, y } = event.kind {
+            if !self.pointer_over_rows(x, y) {
+                self.wheel = VerticalWheel::default();
+            }
+            return None;
+        }
+        if let SurfaceInputKind::PointerWheel { x, y, vertical, .. } = event.kind {
+            if self.pointer_over_rows(x, y) {
+                self.draw_due |= match self.search.as_mut() {
+                    Some(search) => {
+                        search.scroll_wheel(&mut self.wheel, event.focus_generation, vertical)
+                    }
+                    None => {
+                        self.home
+                            .scroll_wheel(&mut self.wheel, event.focus_generation, vertical)
+                    }
+                };
+            } else {
+                self.wheel = VerticalWheel::default();
+            }
+            return None;
+        }
+        if let SurfaceInputKind::PointerButton {
+            button: 1,
+            pressed: true,
+            x,
+            y,
+        } = event.kind
+        {
+            self.wheel = VerticalWheel::default();
+            return self.open_clicked_row(x, y);
+        }
         let press = self.keys.press(&event)?;
+        self.wheel = VerticalWheel::default();
         if press.is_enter() && self.selection_unseen {
             return None;
         }
@@ -259,6 +541,30 @@ impl Session {
         } else {
             self.apply_to_home(press)
         }
+    }
+
+    fn open_clicked_row(&mut self, x: u16, y: u16) -> Option<SessionEnd> {
+        let open = Press::Navigation(KeyCode::Enter);
+        if let Some(search) = self.search.as_mut() {
+            let target = self
+                .search_targets
+                .iter()
+                .find(|target| target.contains(x, y))?;
+            if search.select_visible_result(target.id) {
+                self.draw_due = true;
+                return self.apply_to_search(open);
+            }
+        } else {
+            let target = self
+                .home_targets
+                .iter()
+                .find(|target| target.contains(x, y))?;
+            if self.home.select_app(target.id) {
+                self.draw_due = true;
+                return self.apply_to_home(open);
+            }
+        }
+        None
     }
 
     fn apply_to_home(&mut self, press: Press) -> Option<SessionEnd> {
@@ -274,7 +580,7 @@ impl Session {
                 search.set_surface(self.size.0, self.size.1);
                 self.search = Some(search);
             }
-            HomeKeyAction::Launch(action) => return Some(SessionEnd::Action(action)),
+            HomeKeyAction::Launch(action) => return self.open(action),
             HomeKeyAction::Close => return Some(SessionEnd::Closed),
         }
         self.draw_due = true;
@@ -298,7 +604,7 @@ impl Session {
             SearchKeyAction::Ignored => return None,
             SearchKeyAction::Redraw => {}
             SearchKeyAction::Search => self.search_due = true,
-            SearchKeyAction::Open(action) => return Some(SessionEnd::Action(action)),
+            SearchKeyAction::Open(action) => return self.open(action),
             SearchKeyAction::Close => {
                 self.search = None;
                 self.search_due = false;
@@ -306,5 +612,279 @@ impl Session {
         }
         self.draw_due = true;
         None
+    }
+
+    fn open(&mut self, action: TypedAction) -> Option<SessionEnd> {
+        let TypedAction::LaunchApp { app_id } = action else {
+            return Some(SessionEnd::Action(action));
+        };
+        let Some(owner) = self.owner.as_mut() else {
+            return Some(SessionEnd::Action(action));
+        };
+        // Until the owner answers, Home stays usable and asks nothing else.
+        if !owner.is_waiting() && !owner.ask_to_open(app_id) {
+            self.show_not_opened(app_id);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_wheel_reveals_an_app_beyond_the_drawn_rows_without_opening_it() {
+        let apps = (0..8)
+            .map(|index| OwnerApp {
+                id: format!("org.nagi.fixture{index}"),
+                name: format!("Fixture {index}"),
+            })
+            .collect::<Vec<_>>();
+        let listing = registered_apps(&apps).unwrap();
+        let mut session = Session::new(
+            (320, 120),
+            Locale::EnUs,
+            Arc::new(RegistrySnapshot::new(listing.descriptors).unwrap()),
+            None,
+            CapabilityContext::default(),
+        );
+        assert!(session.settle().is_some());
+        let before = session.home_targets.len();
+        assert!(before > 0 && before < apps.len());
+        let offscreen = AppId::from_identifier(apps[7].id.as_bytes());
+        assert!(!session.home_targets.iter().any(|row| row.id == offscreen));
+        let x = 12;
+        let y = (0..120)
+            .find(|&y| session.home_targets[0].contains(x, y))
+            .expect("drawn Home row");
+        let input = |x, focus_generation, sequence, vertical| SurfaceInputEvent {
+            surface_id: 1,
+            surface_generation: 1,
+            focus_generation,
+            sequence,
+            kind: SurfaceInputKind::PointerWheel {
+                x,
+                y,
+                horizontal: 0,
+                vertical,
+            },
+        };
+
+        assert_eq!(session.apply(input(0, 1, 1, -360)), None);
+        assert!(session.settle().is_none());
+        assert_eq!(session.apply(input(x, 1, 2, -60)), None);
+        assert!(session.settle().is_none());
+
+        // Moving out of the list and back must leave no fractional scroll.
+        for (sequence, x) in [(3, 0), (4, x)] {
+            assert_eq!(
+                session.apply(SurfaceInputEvent {
+                    kind: SurfaceInputKind::PointerMotion { x, y },
+                    ..input(x, 1, sequence, 0)
+                }),
+                None
+            );
+        }
+        assert_eq!(session.apply(input(x, 1, 5, -60)), None);
+        assert!(session.settle().is_none());
+        // A half notch from the previous focus must not move the new selection.
+        assert_eq!(session.apply(input(x, 2, 6, -60)), None);
+        assert!(session.settle().is_none());
+        assert_eq!(session.apply(input(x, 2, 7, -360)), None);
+        assert!(session.settle().is_some());
+        let row = session
+            .home_targets
+            .iter()
+            .find(|row| row.id == offscreen)
+            .unwrap();
+        let y = (0..120).find(|&y| row.contains(x, y)).unwrap();
+        assert_eq!(
+            session.open_clicked_row(x, y),
+            Some(SessionEnd::Action(TypedAction::LaunchApp {
+                app_id: offscreen
+            }))
+        );
+    }
+
+    #[test]
+    fn owner_refusal_discards_fractional_wheel_input_from_the_previous_selection() {
+        let apps = (0..8)
+            .map(|index| OwnerApp {
+                id: format!("org.nagi.fixture{index}"),
+                name: format!("Fixture {index}"),
+            })
+            .collect::<Vec<_>>();
+        let listing = registered_apps(&apps).unwrap();
+        let mut session = Session::new(
+            (320, 160),
+            Locale::EnUs,
+            Arc::new(RegistrySnapshot::new(listing.descriptors).unwrap()),
+            None,
+            CapabilityContext::default(),
+        );
+        assert!(session.settle().is_some());
+        let wheel = |session: &Session, sequence| {
+            let x = 12;
+            let y = (0..160)
+                .find(|&y| session.home_targets[0].contains(x, y))
+                .unwrap();
+            SurfaceInputEvent {
+                surface_id: 1,
+                surface_generation: 1,
+                focus_generation: 1,
+                sequence,
+                kind: SurfaceInputKind::PointerWheel {
+                    x,
+                    y,
+                    horizontal: 0,
+                    vertical: -60,
+                },
+            }
+        };
+        assert_eq!(session.apply(wheel(&session, 1)), None);
+        assert!(session.settle().is_none());
+
+        let refused = AppId::from_identifier(apps[4].id.as_bytes());
+        session.show_not_opened(refused);
+        assert!(session.settle().is_some());
+        assert_eq!(session.apply(wheel(&session, 2)), None);
+        assert!(session.settle().is_none());
+        assert!(session
+            .home
+            .frame()
+            .rows
+            .iter()
+            .any(|row| row.selected && row.app_id == refused));
+    }
+
+    #[test]
+    fn search_wheel_reveals_matching_rows_beyond_the_viewport() {
+        let apps = (0..8)
+            .map(|index| OwnerApp {
+                id: format!("org.nagi.fixture{index}"),
+                name: format!("Fixture {index}"),
+            })
+            .collect::<Vec<_>>();
+        let listing = registered_apps(&apps).unwrap();
+        let registry = Arc::new(RegistrySnapshot::new(listing.descriptors).unwrap());
+        let capabilities =
+            CapabilityContext::from_visible_grants([CapabilityId::new("apps.discover").unwrap()]);
+        let mut session = Session::new((320, 160), Locale::EnUs, registry, None, capabilities);
+        session.settle();
+        assert_eq!(session.apply_to_home(Press::Navigation(KeyCode::Tab)), None);
+        session.search.as_mut().unwrap().set_query("Fixture");
+        session.search_due = true;
+        assert!(session.settle().is_some());
+        let frame = session.search.as_ref().unwrap().frame();
+        assert_eq!(frame.rows.len(), 8);
+        let last_id = frame.rows.last().unwrap().result_id;
+        assert!(session.search_targets.iter().all(|row| row.id != last_id));
+        let x = 12;
+        let y = (0..160)
+            .find(|&y| session.search_targets[0].contains(x, y))
+            .expect("drawn search result");
+        let input = |x, sequence| SurfaceInputEvent {
+            surface_id: 1,
+            surface_generation: 1,
+            focus_generation: 1,
+            sequence,
+            kind: SurfaceInputKind::PointerWheel {
+                x,
+                y,
+                horizontal: 0,
+                vertical: -360,
+            },
+        };
+
+        assert_eq!(session.apply(input(0, 1)), None);
+        assert!(session.settle().is_none());
+        assert_eq!(session.apply(input(x, 2)), None);
+        assert!(session.settle().is_some());
+        assert!(session.search_targets.iter().any(|row| row.id == last_id));
+        assert_eq!(
+            session.search.unwrap().selected_result().unwrap().result_id,
+            last_id
+        );
+    }
+
+    #[test]
+    fn clicks_before_the_first_picture_do_not_open_its_app() {
+        use nagi_home_owner_channel::HomeResult;
+
+        let files = OwnerApp {
+            id: "org.nagi.files".to_owned(),
+            name: "Files".to_owned(),
+        };
+        let listing = registered_apps(std::slice::from_ref(&files)).unwrap();
+        let mut control = Session::new(
+            (640, 480),
+            Locale::EnUs,
+            Arc::new(RegistrySnapshot::new(listing.descriptors).unwrap()),
+            None,
+            CapabilityContext::default(),
+        );
+        assert!(control.settle().is_some());
+        let x = 12;
+        let y = (0..480)
+            .find(|&y| control.home_targets[0].contains(x, y))
+            .expect("drawn Files row");
+        let (home, _pid_one) = UnixStream::pair().unwrap();
+        let (sender, received) = mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
+        let owner = OwnerLink::start(home, Instant::now(), sender.clone()).unwrap();
+        let mut session = Session::new(
+            (640, 480),
+            Locale::EnUs,
+            owner.registry(),
+            Some(owner),
+            CapabilityContext::default(),
+        );
+        let mut inbox = Inbox {
+            received,
+            held: VecDeque::new(),
+        };
+        let send_input = |sequence, kind| {
+            sender
+                .send(Incoming::Input(Ok(Some(SurfaceInputEvent {
+                    surface_id: 1,
+                    surface_generation: 1,
+                    focus_generation: 1,
+                    sequence,
+                    kind,
+                }))))
+                .unwrap()
+        };
+        send_input(
+            1,
+            SurfaceInputKind::PointerButton {
+                button: 1,
+                pressed: true,
+                x,
+                y,
+            },
+        );
+        sender
+            .send(Incoming::Owner(Ok(HomeResult::Apps { apps: vec![files] })))
+            .unwrap();
+        send_input(
+            2,
+            SurfaceInputKind::Key {
+                code: 1,
+                pressed: true,
+            },
+        );
+        let mut pictures = 0;
+        let end = drive(&mut session, &mut inbox, |_| {
+            pictures += 1;
+            Ok(())
+        })
+        .unwrap();
+        drop(inbox);
+        assert_eq!(end, SessionEnd::Closed);
+        assert!(pictures > 0);
+        assert!(
+            !session.owner.take().unwrap().finish(),
+            "undrawn click requested a launch"
+        );
     }
 }

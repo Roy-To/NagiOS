@@ -11,7 +11,7 @@ use nagi_abi::{INPUT_KEY_DOWN, INPUT_KEY_ESCAPE, INPUT_KEY_UP};
 use nagi_desktop_surface_contract::{SurfaceInputEvent, SurfaceInputKind};
 
 use crate::{
-    draw_three_pane,
+    canvas::draw_three_pane_at,
     localization::{self, Locale},
     FilesApp, FilesCanvasRect, FilesError, FilesErrorKind, FilesRgba8Canvas, FilesSurfaceAdapter,
     Location,
@@ -56,6 +56,11 @@ pub fn run_brokered_files_surface_session(
 fn run_surface(stream: UnixStream, locale: Locale, owner: Option<UnixStream>) -> io::Result<()> {
     let mut adapter = FilesSurfaceAdapter::from_inherited_stream(stream).map_err(surface_error)?;
     let ready = adapter.initialize().map_err(surface_error)?;
+    if owner.is_some() {
+        adapter
+            .negotiate_launched_pointer_wheel()
+            .map_err(surface_error)?;
+    }
     let mut canvas = FilesSurfaceCanvas::for_assignment(ready.max_width, ready.max_height)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty Files surface bounds"))?;
     let (mut presenter, mut reader, cancel) = adapter.into_split().map_err(surface_error)?;
@@ -89,7 +94,7 @@ fn run_surface(stream: UnixStream, locale: Locale, owner: Option<UnixStream>) ->
         result = redraw(
             &app,
             message,
-            owner.as_ref(),
+            owner.as_mut(),
             locale,
             &mut canvas,
             &mut presenter,
@@ -115,7 +120,7 @@ fn drive_surface(
     app: &mut FilesApp,
     owner: &mut Option<owner_view::OwnerView>,
     events_rx: &Receiver<InputWorkerMessage>,
-    mut redraw: impl FnMut(&FilesApp, Option<&owner_view::OwnerView>) -> io::Result<()>,
+    mut redraw: impl FnMut(&FilesApp, Option<&mut owner_view::OwnerView>) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut held_back = None;
     loop {
@@ -145,7 +150,7 @@ fn drive_surface(
                         gather_waiting_name_input(app, owner, events_rx, &mut held_back)?;
                     }
                 }
-                redraw(app, owner.as_ref())?;
+                redraw(app, owner.as_mut())?;
             }
             Ok(InputDisposition::Unchanged) => {}
             Err(error) => return Err(error),
@@ -187,7 +192,7 @@ fn gather_waiting_name_input(
 fn redraw(
     app: &FilesApp,
     empty_message: &str,
-    owner: Option<&owner_view::OwnerView>,
+    owner: Option<&mut owner_view::OwnerView>,
     locale: Locale,
     canvas: &mut FilesSurfaceCanvas,
     presenter: &mut crate::FilesSurfaceFramePresenter,
@@ -197,15 +202,24 @@ fn redraw(
         .render_and_present(canvas, |canvas| {
             let (width, height) = canvas.raster_size();
             let (width, height) = (i32::from(width), i32::from(height));
-            let panes_height = owner.map_or(height, |owner| {
-                owner.draw_overlay(canvas, width, height, locale)
-            });
-            draw_three_pane(
+            let (bounds, resource_scroll) = match owner {
+                Some(owner) => {
+                    let strip = owner.pointer_strip_height(width, height);
+                    let panes_height = owner.draw_overlay(canvas, width, height - strip, locale);
+                    let bounds = FilesCanvasRect::new(0, 0, width, panes_height);
+                    owner.set_panes_bounds(bounds);
+                    owner.draw_pointer_controls(canvas, app, width, height, locale);
+                    (bounds, owner.resource_scroll())
+                }
+                None => (FilesCanvasRect::new(0, 0, width, height), None),
+            };
+            draw_three_pane_at(
                 canvas,
-                FilesCanvasRect::new(0, 0, width, panes_height),
+                bounds,
                 &layout,
                 empty_message,
                 locale,
+                resource_scroll,
             );
         })
         .map(|_| ())

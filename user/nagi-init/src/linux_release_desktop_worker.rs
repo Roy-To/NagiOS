@@ -181,6 +181,13 @@ impl AppKeyInput {
         &mut self,
         worker: &SyncSender<AppKey>,
     ) -> Result<bool, mpsc::SendError<AppKey>> {
+        self.flush_with(|key| Ok(flush_input(&mut Some(key), worker)?.is_some()))
+    }
+
+    pub(super) fn flush_with<E>(
+        &mut self,
+        mut send: impl FnMut(AppKey) -> Result<bool, E>,
+    ) -> Result<bool, E> {
         loop {
             if self.pending.is_empty() {
                 if std::mem::take(&mut self.lost_after_pending) {
@@ -195,13 +202,12 @@ impl AppKeyInput {
                         }));
                 }
             }
-            let mut next = self.pending.front().copied();
-            if next.is_none() {
+            let Some(key) = self.pending.front().copied() else {
                 return Ok(true);
-            }
-            let Some(key) = flush_input(&mut next, worker)? else {
-                return Ok(false);
             };
+            if !send(key)? {
+                return Ok(false);
+            }
             self.pending.pop_front();
             if key.pressed {
                 self.pressed.insert(key.code);
@@ -255,6 +261,11 @@ impl<T> LatestFrame<T> {
         self.lock().terminal
     }
 
+    /// Recheck the frame stream at the delivery boundary, after dequeuing input.
+    pub(super) fn dispatch_if_current<R>(&self, dispatch: impl FnOnce() -> R) -> Option<R> {
+        (!self.is_terminal()).then(dispatch)
+    }
+
     fn lock(&self) -> MutexGuard<'_, LatestFrameState<T>> {
         self.0
             .lock()
@@ -291,6 +302,7 @@ pub(super) fn with_nonblocking_socket<T>(
     feature = "linux-files-app",
     feature = "linux-notes-app",
     feature = "linux-calendar-app",
+    feature = "linux-home-app",
     test
 ))]
 pub(super) mod files {
@@ -687,6 +699,29 @@ mod tests {
         input.queue(key(30, false));
         drop(receive);
         assert!(input.flush(&send).is_err());
+    }
+
+    #[test]
+    fn input_dequeued_before_the_last_frame_is_not_dispatched_after_it() {
+        let (send, input) = std::sync::mpsc::sync_channel(2);
+        let frames = LatestFrame::<()>::new();
+        let mut dispatched = Vec::new();
+        for event in [key(30, true), key(30, false)] {
+            send.send(event).unwrap();
+        }
+
+        let press = input.try_recv().unwrap();
+        assert_eq!(
+            frames.dispatch_if_current(|| dispatched.push(press)),
+            Some(())
+        );
+        let release = input.try_recv().unwrap();
+        frames.mark_terminal();
+        assert_eq!(
+            frames.dispatch_if_current(|| dispatched.push(release)),
+            None
+        );
+        assert_eq!(dispatched, [key(30, true)]);
     }
 
     #[test]

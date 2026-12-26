@@ -105,39 +105,15 @@ impl FilesCanvas for FilesSurfaceCanvas {
     }
 
     fn frame_rect(&mut self, bounds: FilesCanvasRect, role: ColorRole) {
-        if bounds.width <= 0 || bounds.height <= 0 {
-            return;
-        }
-        self.fill_rect(
-            FilesCanvasRect::new(bounds.x, bounds.y, bounds.width, 1),
-            role,
+        nagi_ui::outline::paint_rect_outline(
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
+            |x, y, width, height| {
+                self.fill_rect(FilesCanvasRect::new(x, y, width, height), role);
+            },
         );
-        if bounds.height > 1 {
-            self.fill_rect(
-                FilesCanvasRect::new(
-                    bounds.x,
-                    bounds.y.saturating_add(bounds.height).saturating_sub(1),
-                    bounds.width,
-                    1,
-                ),
-                role,
-            );
-        }
-        self.fill_rect(
-            FilesCanvasRect::new(bounds.x, bounds.y, 1, bounds.height),
-            role,
-        );
-        if bounds.width > 1 {
-            self.fill_rect(
-                FilesCanvasRect::new(
-                    bounds.x.saturating_add(bounds.width).saturating_sub(1),
-                    bounds.y,
-                    1,
-                    bounds.height,
-                ),
-                role,
-            );
-        }
     }
 
     fn text(
@@ -257,6 +233,79 @@ mod tests {
         FilesCanvas, FilesCanvasRect, FilesRgba8Canvas, FilesViewState, Location, ResourceId,
     };
     use nagi_ui::{ColorRole, TypeRole};
+
+    const SHELL_WIDTH: u16 = nagi_abi::SURFACE_WIDTH as u16;
+    const SHELL_HEIGHT: u16 = nagi_abi::SURFACE_HEIGHT as u16;
+
+    mod focus_outline {
+        include!("../../../tests/fixtures/focus_outline.rs");
+    }
+
+    #[test]
+    fn files_painter_matches_the_shared_focus_outline_reference() {
+        assert_eq!(u32::from(SHELL_WIDTH), focus_outline::SURFACE_WIDTH);
+        assert_eq!(u32::from(SHELL_HEIGHT), focus_outline::SURFACE_HEIGHT);
+        let (width, height) = (i32::from(SHELL_WIDTH), i32::from(SHELL_HEIGHT));
+        let focus = nagi_ui::color(nagi_ui::ThemeMode::Light, ColorRole::Focus)
+            .to_pixel()
+            .to_le_bytes();
+        for spec @ (x, y, w, h) in focus_outline::cases(width, height) {
+            let mut app = FilesSurfaceCanvas::for_assignment(SHELL_WIDTH, SHELL_HEIGHT).unwrap();
+            app.frame_rect(FilesCanvasRect::new(x, y, w, h), ColorRole::Focus);
+            for (actual, expected) in app
+                .rgba8_pixels()
+                .chunks_exact(4)
+                .zip(focus_outline::mask(width, height, spec))
+            {
+                assert_eq!(
+                    actual,
+                    if expected { focus } else { [0; 4] },
+                    "Files outline {spec:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn files_selection_moves_the_same_focus_outline_to_the_selected_row() {
+        let mut state = FilesViewState::new(Location::root());
+        state.entries = [(1, "First"), (2, "Second")]
+            .into_iter()
+            .map(|(id, name)| FileEntry {
+                id: ResourceId(id),
+                name: FileName::parse(name).unwrap(),
+                location: Location::root(),
+                kind: EntryKind::File,
+                size_bytes: Some(1),
+                created_at: None,
+                modified_at: None,
+                tags: Vec::new(),
+                availability: EntryAvailability::Available,
+            })
+            .collect();
+        let focus = nagi_ui::color(nagi_ui::ThemeMode::Light, ColorRole::Focus).to_pixel();
+        let bounds = FilesCanvasRect::new(0, 0, i32::from(SHELL_WIDTH), i32::from(SHELL_HEIGHT));
+
+        for (selection, row) in [(None, None), (Some(1), Some(44)), (Some(2), Some(62))] {
+            if let Some(selection) = selection {
+                state.select(ResourceId(selection), false).unwrap();
+            }
+            let mut app = FilesSurfaceCanvas::for_assignment(SHELL_WIDTH, SHELL_HEIGHT).unwrap();
+            draw_three_pane(&mut app, bounds, &state.layout(), "", Locale::EnUs);
+            let expected = focus_outline::mask(
+                bounds.width,
+                bounds.height,
+                (90, row.unwrap_or(0), 126, row.map_or(0, |_| 18)),
+            );
+            assert!(
+                app.rgba8_pixels()
+                    .chunks_exact(4)
+                    .zip(expected)
+                    .all(|(actual, expected)| (actual == focus.to_le_bytes()) == expected),
+                "unexpected focus pixels for row {selection:?}"
+            );
+        }
+    }
 
     #[test]
     fn japanese_text_renders_inside_its_clipped_rect() {

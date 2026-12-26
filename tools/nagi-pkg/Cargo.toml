@@ -13,5 +13,9 @@ ed25519-dalek = { version = "=2.1.1", default-features = false }
 serde = "=1.0.229"
 serde_json = "=1.0.151"
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+nagi-init-package-provider = { path = "../../user/nagi-init-package-provider" }
+nagi-home-search = { path = "../../user/nagi-home-search", default-features = false }
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("nagi"))'] }

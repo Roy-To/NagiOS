@@ -16,6 +16,9 @@ use crate::search::SearchCategory;
 
 mod home;
 mod items;
+#[cfg(all(unix, feature = "linux-product-entry"))]
+pub(crate) use home::draw_home_with_targets;
+pub(crate) use home::home_items_with_refusal;
 pub use home::{draw_home, home_items};
 pub use items::{search_items, ScreenItem};
 
@@ -114,6 +117,14 @@ pub(crate) fn strip_fits(tabs: &[CategoryTab], status: &str, width: u16, height:
 /// title first, then the keys, then the categories. The text field and the
 /// status stay longest; the status names the chosen category.
 pub fn draw(frame: &SearchFrame, width: u16, height: u16) -> SearchImage {
+    draw_with_targets(frame, width, height).0
+}
+
+pub(crate) fn draw_with_targets(
+    frame: &SearchFrame,
+    width: u16,
+    height: u16,
+) -> (SearchImage, Vec<RowTarget<u64>>) {
     let mut canvas = Canvas::new(width, height);
     let (surface_width, surface_height) = (i32::from(width), i32::from(height));
     canvas.fill(0, 0, surface_width, surface_height, ColorRole::Canvas);
@@ -175,13 +186,23 @@ pub fn draw(frame: &SearchFrame, width: u16, height: u16) -> SearchImage {
         ColorRole::Danger,
     );
     let rows: Vec<_> = frame.rows.iter().map(list_row).collect();
-    let shows_selection = draw_rows(&mut canvas, &rows, y, bottom, text_width);
-    SearchImage {
-        width,
-        height,
-        rgba8: canvas.rgba8,
-        shows_selection,
-    }
+    let mut targets = Vec::new();
+    let shows_selection = draw_rows(&mut canvas, &rows, y, bottom, text_width, |index, top| {
+        targets.push(RowTarget {
+            id: frame.rows[index].result_id,
+            top,
+            width: text_width,
+        });
+    });
+    (
+        SearchImage {
+            width,
+            height,
+            rgba8: canvas.rgba8,
+            shows_selection,
+        },
+        targets,
+    )
 }
 
 fn draw_field(canvas: &mut Canvas, frame: &SearchFrame, y: i32, width: i32, focused: bool) {
@@ -309,18 +330,42 @@ fn list_row(row: &SearchRow) -> ListRow<'_> {
     }
 }
 
+/// A readable row from the last drawn frame.
+pub(crate) struct RowTarget<Id> {
+    pub(crate) id: Id,
+    top: i32,
+    width: i32,
+}
+
+impl<Id> RowTarget<Id> {
+    pub(crate) fn contains(&self, x: u16, y: u16) -> bool {
+        (MARGIN..MARGIN + self.width).contains(&i32::from(x))
+            && (self.top..self.top + ROW_HEIGHT - 1).contains(&i32::from(y))
+    }
+}
+
 /// Draws the rows that fit, late enough to show the selected one. Returns
 /// whether that row and at least the start of its title are on the image.
-fn draw_rows(canvas: &mut Canvas, rows: &[ListRow], y: i32, bottom: i32, width: i32) -> bool {
+fn draw_rows(
+    canvas: &mut Canvas,
+    rows: &[ListRow],
+    y: i32,
+    bottom: i32,
+    width: i32,
+    mut target: impl FnMut(usize, i32),
+) -> bool {
     let visible = ((bottom - y) / ROW_HEIGHT).max(0) as usize;
     let selected = rows.iter().position(|row| row.selected);
     let first = selected.map_or(0, |index| (index + 1).saturating_sub(visible));
-    for (index, row) in (0..).zip(rows.iter().skip(first).take(visible)) {
-        draw_row(canvas, row, y + index * ROW_HEIGHT, width);
+    let mut shows_selection = false;
+    for (index, row) in rows.iter().enumerate().skip(first).take(visible) {
+        let top = y + (index - first) as i32 * ROW_HEIGHT;
+        if draw_row(canvas, row, top, width) {
+            shows_selection |= row.selected;
+            target(index, top);
+        }
     }
-    visible > 0
-        && selected
-            .is_some_and(|index| visible_title(rows[index].title, row_text_width(width)).is_some())
+    shows_selection
 }
 
 /// Room for text inside the selection frame of a row.
@@ -328,7 +373,7 @@ fn row_text_width(width: i32) -> i32 {
     width - 10
 }
 
-fn draw_row(canvas: &mut Canvas, row: &ListRow, y: i32, width: i32) {
+fn draw_row(canvas: &mut Canvas, row: &ListRow, y: i32, width: i32) -> bool {
     if row.selected {
         canvas.fill(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Surface);
         canvas.frame(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Focus);
@@ -339,11 +384,13 @@ fn draw_row(canvas: &mut Canvas, row: &ListRow, y: i32, width: i32) {
     } else {
         ColorRole::TextSecondary
     };
-    if let Some(title) = visible_title(row.title, room) {
-        canvas.text(x, y + 3, &title, title_role);
+    let title = visible_title(row.title, room);
+    if let Some(title) = &title {
+        canvas.text(x, y + 3, title, title_role);
     }
     let detail = shortened(&row.detail, room);
     canvas.text(x, y + 14, &detail, ColorRole::TextSecondary);
+    title.is_some()
 }
 
 /// Break text at spaces, or anywhere in text without them.
@@ -468,12 +515,9 @@ impl Canvas {
     }
 
     fn frame(&mut self, x: i32, y: i32, width: i32, height: i32, role: ColorRole) {
-        self.fill(x, y, width, 1, role);
-        self.fill(x, y + height - 1, width, 1, role);
-        if width > 0 {
-            self.fill(x, y, 1, height, role);
-            self.fill(x + width - 1, y, 1, height, role);
-        }
+        nagi_ui::outline::paint_rect_outline(x, y, width, height, |x, y, width, height| {
+            self.fill(x, y, width, height, role);
+        });
     }
 
     fn text(&mut self, mut x: i32, y: i32, value: &str, role: ColorRole) {

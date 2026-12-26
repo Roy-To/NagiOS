@@ -1,6 +1,7 @@
 use nagi_installer::{
     AppSdkManifestAdapter, ErrorKind, FailureInjector, FailurePoint, Installer, InstallerError,
-    ManifestAdapter, MetadataReferences, NoopPolicy, PackageMetadata, PackageSource, VirtualFile,
+    ManifestAdapter, MetadataReferences, NoFailureInjector, NoopPolicy, PackageMetadata,
+    PackageSource, VirtualFile,
 };
 use nagi_sdk::app_contract::{
     AppEntrypoint, AppIdentity, AppManifestContract, AppOrigin, AppStateVersion, ContractVersion,
@@ -289,4 +290,356 @@ fn corrupted_staged_update_preserves_previous_inventory_and_accepts_retry() {
 
     reopened.install(package("2.0.0").unwrap()).unwrap();
     assert_active(&reopened, "2.0.0");
+}
+
+fn sdk_package(version: &str) -> PackageSource {
+    sdk_package_for(APP, version)
+}
+
+fn sdk_package_for(app: &str, version: &str) -> PackageSource {
+    let contract = AppManifestContract {
+        identity: AppIdentity::new(app, version, AppOrigin::ThirdParty, None).unwrap(),
+        ..manifest(version)
+    };
+    let metadata = AppSdkManifestAdapter.adapt(&contract).unwrap();
+    PackageSource::from_virtual_files(
+        metadata,
+        vec![
+            VirtualFile {
+                path: ENTRY.into(),
+                contents: version.as_bytes().to_vec(),
+                executable: true,
+            },
+            VirtualFile {
+                path: "share/resource.txt".into(),
+                contents: b"synthetic resource".to_vec(),
+                executable: false,
+            },
+        ],
+    )
+    .unwrap()
+}
+
+#[test]
+fn partial_sdk_update_recovers_without_publishing_an_incomplete_package() {
+    let root = TestRoot::new();
+    let installer = Installer::open(&root.0).unwrap();
+    let old = installer.install(sdk_package("1.0.0")).unwrap();
+    let plan = installer.plan_install(sdk_package("2.0.0")).unwrap();
+    let partial = root.0.join(plan.staged_destination()).join("payload");
+    let candidate = root.0.join(plan.active_destination());
+
+    assert_eq!(
+        installer
+            .execute_install_with(
+                plan,
+                &mut NoopPolicy,
+                &mut FailAt(FailurePoint::AfterFirstStagedFile),
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InjectedFailure
+    );
+    let written = [ENTRY, "share/resource.txt"]
+        .iter()
+        .filter(|path| partial.join(path).is_file())
+        .count();
+    assert_eq!(written, 1);
+    assert!(!candidate.exists());
+    drop(installer);
+
+    let reopened = Installer::open(&root.0).unwrap();
+    reopened.recover().unwrap();
+    assert_eq!(reopened.installed(APP).unwrap(), Some(old));
+    assert_active(&reopened, "1.0.0");
+    assert!(!partial.exists());
+    assert!(!candidate.exists());
+    let installed = reopened.install(sdk_package("2.0.0")).unwrap();
+    assert_eq!(
+        fs::read(
+            reopened
+                .package_path(&installed)
+                .unwrap()
+                .join("share/resource.txt")
+        )
+        .unwrap(),
+        b"synthetic resource"
+    );
+    assert_active(&reopened, "2.0.0");
+}
+
+#[test]
+fn sdk_update_recovery_removes_a_promoted_package_before_inventory_switch() {
+    let root = TestRoot::new();
+    let installer = Installer::open(&root.0).unwrap();
+    let old = installer.install(sdk_package("1.0.0")).unwrap();
+    let inventory_path = root.0.join("inventory.json");
+    let before = fs::read(&inventory_path).unwrap();
+    let plan = installer.plan_install(sdk_package("2.0.0")).unwrap();
+    let candidate = root.0.join(plan.active_destination());
+    assert_eq!(
+        installer
+            .execute_install_with(
+                plan,
+                &mut NoopPolicy,
+                &mut FailAt(FailurePoint::BeforeActiveSwitch),
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InjectedFailure
+    );
+    assert_eq!(fs::read(candidate.join(ENTRY)).unwrap(), b"2.0.0");
+    assert_eq!(fs::read(&inventory_path).unwrap(), before);
+    drop(installer);
+
+    let reopened = Installer::open(&root.0).unwrap();
+    reopened.recover().unwrap();
+    assert_eq!(reopened.installed(APP).unwrap(), Some(old));
+    assert_active(&reopened, "1.0.0");
+    assert!(!candidate.exists());
+    assert_eq!(
+        fs::read_dir(root.0.join("transactions")).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn sdk_update_retains_app_data_and_keeps_inventory_aligned_with_the_active_package() {
+    let root = TestRoot::new();
+    let installer = Installer::open(&root.0).unwrap();
+    let old = installer.install(sdk_package("1.0.0")).unwrap();
+    let data = root.0.join("data").join(APP);
+    fs::create_dir_all(&data).unwrap();
+    let note = data.join("note.txt");
+    fs::write(&note, b"keep this note").unwrap();
+    #[cfg(unix)]
+    let original_identity = {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::metadata(&note).unwrap();
+        (metadata.dev(), metadata.ino())
+    };
+    let assert_data = |expected: &[u8]| {
+        assert_eq!(fs::read(&note).unwrap(), expected);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = fs::metadata(&note).unwrap();
+            assert_eq!((metadata.dev(), metadata.ino()), original_identity);
+        }
+    };
+
+    let error = installer
+        .install_with(
+            sdk_package("2.0.0"),
+            &mut NoopPolicy,
+            &mut FailAt(FailurePoint::AfterActiveSwitch),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InjectedFailure);
+    drop(installer);
+    assert_data(b"keep this note");
+
+    // The app can save new data before the installer runs recovery.
+    let edited = b"revision 2 saved after the interruption";
+    fs::write(&note, edited).unwrap();
+
+    let reopened = Installer::open(&root.0).unwrap();
+    reopened.recover().unwrap();
+    assert_active(&reopened, "1.0.0");
+    assert_eq!(reopened.installed(APP).unwrap(), Some(old));
+    assert_data(edited);
+    let recovered = reopened.inventory().unwrap();
+    reopened.recover().unwrap();
+    assert_eq!(reopened.inventory().unwrap(), recovered);
+    assert_data(edited);
+
+    let before_retry = b"revision 3 saved after recovery";
+    fs::write(&note, before_retry).unwrap();
+    let updated = reopened.install(sdk_package("2.0.0")).unwrap();
+    drop(reopened);
+    let reopened = Installer::open(&root.0).unwrap();
+    assert_active(&reopened, "2.0.0");
+    assert_eq!(reopened.installed(APP).unwrap(), Some(updated));
+    assert_data(before_retry);
+    assert_eq!(fs::read_dir(&data).unwrap().count(), 1);
+}
+
+#[test]
+fn rollback_restores_only_the_interrupted_sdk_update() {
+    const PEER: &str = "com.nagi.metadata-peer";
+    let root = TestRoot::new();
+    let installer = Installer::open(&root.0).unwrap();
+    let old = installer.install(sdk_package("1.0.0")).unwrap();
+    installer.install(sdk_package_for(PEER, "1.0.0")).unwrap();
+    let pending = installer.plan_install(sdk_package("2.0.0")).unwrap();
+    let peer = installer.install(sdk_package_for(PEER, "2.0.0")).unwrap();
+    let peer_entry = installer.package_path(&peer).unwrap().join(ENTRY);
+    let candidate = root.0.join(pending.active_destination());
+
+    assert_eq!(
+        installer
+            .execute_install_with(
+                pending,
+                &mut NoopPolicy,
+                &mut FailAt(FailurePoint::AfterActiveSwitch),
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InjectedFailure
+    );
+    drop(installer);
+
+    let reopened = Installer::open(&root.0).unwrap();
+    reopened.recover().unwrap();
+    assert_eq!(reopened.installed(APP).unwrap(), Some(old));
+    assert_eq!(reopened.installed(PEER).unwrap(), Some(peer.clone()));
+    assert_eq!(fs::read(&peer_entry).unwrap(), b"2.0.0");
+    assert!(!candidate.exists());
+    assert_eq!(reopened.inventory().unwrap().len(), 2);
+
+    let peer_data = root.0.join("data").join(PEER).join("revision");
+    fs::create_dir_all(peer_data.parent().unwrap()).unwrap();
+    fs::write(&peer_data, b"peer data after its committed update").unwrap();
+    let updated = reopened.install(sdk_package("2.0.0")).unwrap();
+    drop(reopened);
+
+    let again = Installer::open(&root.0).unwrap();
+    assert_eq!(again.installed(APP).unwrap(), Some(updated));
+    assert_eq!(again.installed(PEER).unwrap(), Some(peer));
+    assert_eq!(fs::read(peer_entry).unwrap(), b"2.0.0");
+    assert_eq!(
+        fs::read(peer_data).unwrap(),
+        b"peer data after its committed update"
+    );
+}
+
+#[test]
+fn sdk_plan_can_proceed_after_recovery_restores_its_original_base() {
+    let root = TestRoot::new();
+    let planner = Installer::open(&root.0).unwrap();
+    planner.install(sdk_package("1.0.0")).unwrap();
+    let pending = planner.plan_install(sdk_package("3.0.0")).unwrap();
+    let stale = planner.plan_install(sdk_package("4.0.0")).unwrap();
+    let stale_destination = root.0.join(stale.active_destination());
+
+    let writer = Installer::open(&root.0).unwrap();
+    let interrupted = writer.plan_install(sdk_package("2.0.0")).unwrap();
+    let rejected_payload = root.0.join(interrupted.active_destination());
+    assert_eq!(
+        writer
+            .execute_install_with(
+                interrupted,
+                &mut NoopPolicy,
+                &mut FailAt(FailurePoint::AfterActiveSwitch),
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InjectedFailure
+    );
+    assert!(rejected_payload.exists());
+    drop(writer);
+
+    // Executing the retained plan first recovers the interrupted writer.
+    planner
+        .execute_install_with(pending, &mut NoopPolicy, &mut NoFailureInjector)
+        .unwrap();
+    assert!(!rejected_payload.exists());
+    assert_active(&planner, "3.0.0");
+    let settled = planner.inventory().unwrap();
+    assert_eq!(
+        planner
+            .execute_install_with(stale, &mut NoopPolicy, &mut NoFailureInjector)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ConcurrentModification
+    );
+    assert_eq!(planner.inventory().unwrap(), settled);
+    assert!(!stale_destination.exists());
+    assert_eq!(fs::read_dir(root.0.join("staging")).unwrap().count(), 0);
+    assert_eq!(
+        fs::read_dir(root.0.join("transactions")).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn sdk_plan_cannot_reuse_a_same_version_reinstall_as_its_base() {
+    let root = TestRoot::new();
+    let planner = Installer::open(&root.0).unwrap();
+    let first = planner.install(sdk_package("1.0.0")).unwrap();
+    let stale = planner.plan_install(sdk_package("2.0.0")).unwrap();
+
+    let writer = Installer::open(&root.0).unwrap();
+    writer.uninstall(APP).unwrap();
+    let reinstalled = writer.install(sdk_package("1.0.0")).unwrap();
+    assert_eq!(reinstalled.version, first.version);
+    assert_ne!(reinstalled.transaction_id, first.transaction_id);
+    let before = writer.inventory().unwrap();
+
+    assert_eq!(
+        planner
+            .execute_install_with(stale, &mut NoopPolicy, &mut NoFailureInjector)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ConcurrentModification
+    );
+    assert_eq!(planner.installed(APP).unwrap(), Some(reinstalled));
+    assert_eq!(planner.inventory().unwrap(), before);
+    assert_active(&planner, "1.0.0");
+}
+
+#[test]
+fn sdk_adapter_preserves_the_manifest_rejection_reason() {
+    use nagi_sdk::app_contract::{CapabilityRequest, ManifestDiagnostic};
+
+    let mut invalid_target = manifest("1.0.0");
+    invalid_target.entrypoint.target = "../app.napp";
+    let capabilities = [CapabilityRequest {
+        id: "storage/read",
+        purpose_key: None,
+    }];
+    let mut invalid_capability = manifest("1.0.0");
+    invalid_capability.requested_capabilities = &capabilities;
+    for (candidate, expected) in [
+        (invalid_target, ManifestDiagnostic::InvalidTarget),
+        (
+            invalid_capability,
+            ManifestDiagnostic::InvalidCapabilityId(0),
+        ),
+    ] {
+        assert_eq!(candidate.validate_detailed(), Err(expected));
+        assert_eq!(
+            AppSdkManifestAdapter
+                .adapt(&candidate)
+                .unwrap_err()
+                .to_string(),
+            format!("SDK manifest: {expected}")
+        );
+    }
+}
+
+#[test]
+fn sdk_adapter_projects_the_installer_fields_from_the_same_manifest() {
+    use nagi_sdk::app_contract::CapabilityRequest;
+
+    let mut sdk = manifest("1.2.3");
+    sdk.requested_capabilities = &[
+        CapabilityRequest {
+            id: "storage.read",
+            purpose_key: None,
+        },
+        CapabilityRequest {
+            id: "files.search",
+            purpose_key: Some("permission.search"),
+        },
+    ];
+    let projected = AppSdkManifestAdapter.adapt(&sdk).unwrap();
+    assert_eq!(projected.app_id, sdk.identity.identifier());
+    assert_eq!(projected.version, sdk.identity.version());
+    assert_eq!(projected.manifest_schema_version, sdk.schema_version);
+    assert_eq!(projected.entrypoint, sdk.entrypoint.target);
+    assert_eq!(
+        projected.required_capabilities,
+        ["files.search", "storage.read"]
+    );
 }

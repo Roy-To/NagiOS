@@ -15,6 +15,7 @@ scheduled check of main, not 0.2 release acceptance.
 from __future__ import annotations
 
 import argparse
+import os
 import hashlib
 import json
 import secrets
@@ -24,6 +25,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from main_image_evidence import evidence, require_guest_check
 from main_image_data import DataError, read_data
 from run_qemu_child import qmp_command
 
@@ -85,10 +87,13 @@ class Guest:
         self.socket = run / "qmp.sock"
         self.socket.unlink(missing_ok=True)
         log = (run / f"qemu-boot{boot}.log").open("wb")
-        self.process = subprocess.Popen(qemu_argv(bundle), cwd=run, stdin=subprocess.DEVNULL,
+        self.process = subprocess.Popen(self.launch_argv(bundle), cwd=run, stdin=subprocess.DEVNULL,
                                         stdout=log, stderr=subprocess.STDOUT)
         log.close()
         self.last = b""
+
+    def launch_argv(self, bundle: Path) -> list[str]:
+        return qemu_argv(bundle)
 
     def lines(self) -> list[str]:
         if not self.serial.exists():
@@ -123,11 +128,11 @@ class Guest:
                     arguments={"filename": str(path), "format": "png"})
         return path.read_bytes()
 
-    def settle(self, path: Path, timeout: float = 20.0) -> bytes:
+    def settle(self, path: Path, timeout: float = 20.0, *, require_stable: bool = False) -> bytes:
         """Save the screen once it has changed from the last one and holds still.
 
         Three dumps half a second apart must match. A screen that never changes
-        is returned after the timeout, so the comparison step can report it.
+        is returned after the timeout unless the caller requires a stable capture.
         """
         deadline = time.monotonic() + timeout
         previous = self.screen(path)
@@ -135,10 +140,15 @@ class Guest:
         while time.monotonic() < deadline:
             time.sleep(0.5)
             current = self.screen(path)
+            if require_stable and time.monotonic() >= deadline:
+                break
             same = same + 1 if current == previous else 0
             if same >= 2 and current != self.last:
-                break
+                self.last = current
+                return current
             previous = current
+        if require_stable:
+            raise FlowError("screen did not settle before the capture deadline")
         self.last = previous
         return previous
 
@@ -206,9 +216,10 @@ class Flow:
         self.reopened: dict[str, bytes] = {}
         self.opened: dict[str, bytes] = {}
 
-    def shot(self, guest: Guest, name: str, step: str) -> bytes:
-        image = guest.settle(self.output / f"{len(self.steps) + 1:02d}-{name}.png")
-        self.steps.append({"step": step, "screen": f"{len(self.steps) + 1:02d}-{name}.png",
+    def shot(self, guest: Guest, name: str, step: str, *, require_stable: bool = False) -> bytes:
+        filename = f"{len(self.steps) + 1:02d}-{name}.png"
+        image = guest.settle(self.output / filename, require_stable=require_stable)
+        self.steps.append({"step": step, "screen": filename,
                            "sha256": hashlib.sha256(image).hexdigest()})
         return image
 
@@ -311,10 +322,15 @@ class Flow:
         return persisted
 
     def run(self) -> dict:
+        expected_source = os.environ.get("GITHUB_SHA") or subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent,
+            text=True).strip()
+        identity = evidence(self.bundle, expected_source)
         run = self.output / "run"
         run.mkdir(mode=0o700, parents=True)
         shutil.copyfile(self.bundle / "data-template.raw", run / "data.raw")
-        result = {"locale": self.locale, "steps": self.steps,
+        result = {**identity, "scope": "development_guest", "passed": False,
+                  "locale": self.locale, "steps": self.steps,
                   "note": "Scheduled check of main. Not 0.2 release acceptance."}
         try:
             for boot, phase in ((1, self.first_boot), (2, self.second_boot)):
@@ -325,8 +341,13 @@ class Flow:
                     guest.stop()
             result["persisted"] = outcome
             result["saved_text"] = saved_text(run / "data.raw")
-            result["passed"] = all(outcome.values()) and all(result["saved_text"].values())
-        except (FlowError, DataError, OSError, RuntimeError, TimeoutError) as error:
+            result["criteria"] = {
+                **{f"reopened_{name}": value for name, value in outcome.items()},
+                **{f"stored_{name}": value for name, value in result["saved_text"].items()},
+            }
+            require_guest_check({**result, "passed": True}, identity)
+            result["passed"] = True
+        except (FlowError, DataError, OSError, RuntimeError, TimeoutError, ValueError) as error:
             result["passed"] = False
             result["error"] = str(error)
         finally:

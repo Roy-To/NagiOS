@@ -140,6 +140,7 @@ struct Harness {
     authority: Arc<ToggleAuthority>,
     events: Arc<BoundedJobEventRecorder>,
     provider: Arc<CountingHandler>,
+    providers: Arc<JobProviderRegistry>,
     caller: CallerRef,
     handler: HandlerRef,
 }
@@ -167,7 +168,7 @@ impl Harness {
             clock.clone(),
             authority.clone(),
             events.clone(),
-            providers,
+            providers.clone(),
             SchedulerConfig::new(2, 1, 8).unwrap(),
         )
         .unwrap();
@@ -181,6 +182,7 @@ impl Harness {
             authority,
             events,
             provider,
+            providers,
             caller,
             handler,
         }
@@ -580,4 +582,87 @@ fn cancelling_prerequisite_observes_dependent_failure_policies() {
     );
     assert_eq!(harness.inspect(&cancelled).state(), &JobState::Cancelled);
     assert_eq!(harness.provider.calls.load(Ordering::SeqCst), 1);
+}
+
+fn run_host_fixture(test: &str) -> std::process::Output {
+    std::process::Command::new(std::env::current_exe().expect("Host acceptance executable"))
+        .args(["--ignored", "--exact", test, "--nocapture"])
+        .output()
+        .expect("run isolated Host fixture")
+}
+
+struct SampleProcessHandler {
+    reference: HandlerRef,
+}
+
+impl JobHandler for SampleProcessHandler {
+    fn handler_ref(&self) -> HandlerRef {
+        self.reference.clone()
+    }
+
+    fn supports_pause(&self) -> bool {
+        false
+    }
+
+    fn execute(&self, _: &mut HandlerContext) -> HandlerOutcome {
+        let output = run_host_fixture("sample_job_worker_process");
+        if output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("sample job: completed")
+        {
+            HandlerOutcome::Succeeded
+        } else {
+            HandlerOutcome::Failed(JobFailureCode::Permanent)
+        }
+    }
+}
+
+#[test]
+#[ignore = "launched by the Host manager acceptance case"]
+fn sample_job_worker_process() {
+    println!("sample job: completed");
+}
+
+#[test]
+#[ignore = "launched by the top-level Host acceptance case"]
+fn sample_job_manager_process() {
+    let harness = Harness::new();
+    let worker = HandlerRef::new(
+        OpaqueRef::new("operations").unwrap(),
+        OpaqueRef::new("sample-worker").unwrap(),
+        1,
+    )
+    .unwrap();
+    harness
+        .providers
+        .register(Arc::new(SampleProcessHandler {
+            reference: worker.clone(),
+        }))
+        .unwrap();
+    let id = harness.enqueue(JobRequest::new(worker));
+    assert_eq!(harness.inspect(&id).state(), &JobState::Queued);
+    let DispatchResult::Completed(completed) = harness.scheduler.dispatch_one().unwrap() else {
+        panic!("sample job did not settle");
+    };
+    assert_eq!(completed.id(), &id);
+    assert_eq!(completed.state(), &JobState::Succeeded);
+    assert_eq!(harness.inspect(&id).state(), &JobState::Succeeded);
+    assert_eq!(
+        harness.scheduler.dispatch_one().unwrap(),
+        DispatchResult::Idle
+    );
+    println!("sample manager: observed completed job");
+}
+
+#[test]
+fn host_manager_starts_a_background_worker_and_observes_completion() {
+    let output = run_host_fixture("sample_job_manager_process");
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("sample manager: observed completed job")
+    );
 }
