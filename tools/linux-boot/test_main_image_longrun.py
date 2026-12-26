@@ -1,11 +1,13 @@
 """Host tests for long-run criteria, without launching QEMU."""
 
+import hashlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from build_main_image import newc
 from run_main_image_flow import FlowError
 from run_main_image_longrun import LongRun
 
@@ -58,3 +60,32 @@ class LongRunBootTests(unittest.TestCase):
             self.assertIs(result["passed"], False)
             self.assertEqual(result["scope"], "development_guest")
             self.assertEqual(json.loads((output / "result.json").read_text()), result)
+
+    def test_data_copy_must_equal_the_verified_template_before_first_boot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            source = "1" * 40
+            contents = {"kernel.bzImage": b"kernel", "system.raw": b"system",
+                        "data-template.raw": b"data",
+                        "initramfs.cpio": newc([("init", 0o100755, b"init")], {})}
+            for name, data in contents.items():
+                (bundle / name).write_bytes(data)
+            digests = {name: hashlib.sha256(data).hexdigest()
+                       for name, data in dict(contents, init=b"init").items()}
+            (bundle / "build.json").write_text(json.dumps(dict(digests, source=source)))
+
+            output = root / "report"
+            output.mkdir()
+            run = LongRun(bundle, output, "en", 11)
+            run.cycle = Mock(side_effect=AssertionError("wrong Data reached a boot"))
+            with patch("run_main_image_longrun.shutil.copyfile",
+                       side_effect=lambda _template, data: data.write_bytes(b"wrong")):
+                result = run.run(source)
+
+            run.cycle.assert_not_called()
+            self.assertIs(result["passed"], False)
+            self.assertEqual(result["artifacts"], digests)
+            self.assertIn("Data copy", result["error"])
+            self.assertFalse((output / "run/data.raw").exists())

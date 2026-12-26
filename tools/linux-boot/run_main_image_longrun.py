@@ -35,6 +35,7 @@ check of main, not 0.2 release acceptance.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -321,6 +322,10 @@ class LongRun:
         try:
             result.update(evidence(s.bundle, expected_source))
             shutil.copyfile(s.bundle / "data-template.raw", s.data)
+            with s.data.open("rb") as data:
+                copied_digest = hashlib.file_digest(data, "sha256").hexdigest()
+            if copied_digest != result["artifacts"]["data-template.raw"]:
+                raise ValueError("initial Data copy differs from the verified template")
             for number in range(1, self.cycles + 1):
                 self.cycle(number)
             self.checks[f"everything from {self.cycles} cycles kept"] = True
