@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 1 ]]; then
-    echo "usage: $0 OUTPUT_DIRECTORY" >&2
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+    echo "usage: $0 OUTPUT_DIRECTORY [baseline|avx2]" >&2
     exit 2
 fi
 
@@ -11,6 +11,12 @@ here=$(cd -- "$(dirname -- "$0")" && pwd)
 source "$here/linux-musl.lock"
 mkdir -p -- "$1"
 out=$(cd -- "$1" && pwd)
+profile=${2:-baseline}
+case "$profile" in
+    baseline) vector=OFF; binary=llama-server ;;
+    avx2) vector=ON; binary=llama-server-avx2 ;;
+    *) echo "unsupported CPU profile" >&2; exit 2 ;;
+esac
 case "$(uname -s):$(uname -m)" in
     Linux:x86_64) zig_host=x86_64-linux; zig_sha=$ZIG_LINUX_SHA256 ;;
     Darwin:arm64) zig_host=aarch64-macos; zig_sha=$ZIG_MACOS_SHA256 ;;
@@ -62,6 +68,13 @@ CMAKE
 cmake -S "$build_root/llama.cpp-$LLAMA_REVISION" -B "$build_root/cmake" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$toolchain" -DCMAKE_BUILD_TYPE=Release \
     -DLLAMA_BUILD_COMMIT="$LLAMA_REVISION" -DLLAMA_BUILD_NUMBER=0 \
+    -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+    '-DCMAKE_C_FLAGS=-ffunction-sections -fdata-sections' \
+    '-DCMAKE_CXX_FLAGS=-ffunction-sections -fdata-sections' \
+    -DGGML_SSE42="$vector" -DGGML_AVX="$vector" -DGGML_AVX2="$vector" \
+    -DGGML_F16C="$vector" -DGGML_FMA="$vector" -DGGML_BMI2="$vector" \
+    -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF \
+    -DGGML_AVX512_BF16=OFF -DGGML_AVX_VNNI=OFF -DGGML_CPU_ALL_VARIANTS=OFF \
     -DBUILD_SHARED_LIBS=OFF -DGGML_STATIC=ON -DGGML_BACKEND_DL=OFF \
     -DGGML_NATIVE=OFF -DGGML_CPU=ON -DGGML_OPENMP=OFF -DGGML_BLAS=OFF \
     -DGGML_METAL=OFF -DGGML_ACCELERATE=OFF -DGGML_CUDA=OFF -DGGML_VULKAN=OFF \
@@ -71,7 +84,13 @@ cmake -S "$build_root/llama.cpp-$LLAMA_REVISION" -B "$build_root/cmake" -G Ninja
     -DLLAMA_BUILD_HTML=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_OPENSSL=OFF
 cmake --build "$build_root/cmake" --target llama-server --parallel "${BUILD_JOBS:-2}"
-install -m 0755 "$build_root/cmake/bin/llama-server" "$out/llama-server"
+printf '%s before_section_gc_bytes=' "$profile"
+wc -c < "$build_root/cmake/bin/llama-server"
+cmake -S "$build_root/llama.cpp-$LLAMA_REVISION" -B "$build_root/cmake" \
+    '-DCMAKE_EXE_LINKER_FLAGS=-static -Wl,--gc-sections'
+cmake --build "$build_root/cmake" --target llama-server --parallel "${BUILD_JOBS:-2}"
+install -m 0755 "$build_root/cmake/bin/llama-server" "$out/$binary"
+cp "$build_root/cmake/compile_commands.json" "$out/$profile-compile-commands.json"
 printf 'llama.cpp %s %s\n' "$LLAMA_VERSION" "$LLAMA_REVISION"
-wc -c "$out/llama-server"
-shasum -a 256 "$out/llama-server"
+wc -c "$out/$binary"
+shasum -a 256 "$out/$binary"

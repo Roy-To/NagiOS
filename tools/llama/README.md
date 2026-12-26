@@ -35,3 +35,27 @@ engine pin, and model pin. The server binds only to loopback and is stopped
 afterward. Generated text, binaries, model data, and diagnostic logs are kept
 off GitHub artifacts. Measurements apply to the reported Linux host. Product
 startup, isolation, and reference-machine behavior require separate acceptance.
+
+## Matched comparison
+
+On one Linux runner, build `baseline` and, when the runner supports the required
+flags, `avx2` by passing the profile as the second build argument. The workflow
+records the actual compiler flags. Both profiles leave AVX-512 disabled and use
+one static CPU backend. The upstream multi-variant dispatcher requires dynamic
+backends, which are disabled for these builds.
+
+```sh
+python3 tools/llama/measure-granite.py out/llama-linux-host \
+  --server out/llama-linux-host/llama-server \
+  --avx2-server out/llama-linux-host/llama-server-avx2 --matrix
+```
+
+The matrix runs three fresh processes per profile and thread count (2 and 4).
+Every process answers a short and a long English prompt, with prompt caching
+disabled and up to 16 output tokens. Case and prompt order vary between trials.
+The report includes prompt token counts, first-text times and their median and
+range, the runner's instruction flags, and GGUF format, quantization version
+and tensor types from the actual loader. The build reports executable bytes
+before and after linker section collection. The workflow also reports the sizes
+after removing debug sections and unnecessary symbols. Inference measures the
+post-link executable before stripping.
