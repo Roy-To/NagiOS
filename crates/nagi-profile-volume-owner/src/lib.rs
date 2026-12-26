@@ -2034,6 +2034,21 @@ mod tests {
     }
 
     #[test]
+    fn refused_terminal_bundle_stays_unavailable_after_other_apps_reattach() {
+        let (mut owners, [_, _, _, terminal]) = app_storage_fixture();
+        poison(&terminal);
+        owners.end_for_next_session().unwrap();
+
+        let notes = attach_fixture(&mut owners.notes);
+        assert_eq!(notes.with_active(|| 1), Ok(1));
+        assert_eq!(
+            terminal.with_active(|| panic!("old Terminal storage effect")),
+            Err::<(), _>(ProfileVolumeNotesOwnerError::Unavailable)
+        );
+        assert!(owners.terminal_is_refused());
+    }
+
+    #[test]
     fn any_other_failed_logout_still_stops() {
         for failed in 0..3 {
             let (mut owners, bundles) = app_storage_fixture();
