@@ -297,6 +297,7 @@ def main():
         parser.error("--avx2-server requires --matrix")
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         parser.error("measurements require an x86_64 Linux host")
+
     def executable(path, argument):
         try:
             resolved = path.resolve(strict=True)
@@ -308,6 +309,22 @@ def main():
 
     server = executable(args.server, "--server")
     avx2_server = executable(args.avx2_server, "--avx2-server") if args.avx2_server else None
+    machine_info = machine()
+    if (args.compare_repack or avx2_server is not None) and not AVX2_FLAGS.issubset(
+        machine_info["cpu_flags"]
+    ):
+        parser.error("runner lacks required AVX2 profile flags")
+    servers = {"baseline": server}
+    if avx2_server is not None:
+        servers["avx2"] = avx2_server
+    executables = {
+        profile: {"bytes": path.stat().st_size, "sha256": digest(path)}
+        for profile, path in servers.items()
+    }
+    baseline = executables["baseline"]
+    if avx2_server is not None and executables["avx2"]["sha256"] == baseline["sha256"]:
+        parser.error("the baseline and AVX2 profiles require different executables")
+
     lock_path = Path(__file__).resolve().parents[2] / "third_party/models.lock"
     with lock_path.open("rb") as lock:
         model = tomllib.load(lock)["models"]["granite_4_2_3b"]
@@ -315,24 +332,16 @@ def main():
     model_file = args.model or fetch_model(args.cache, model)
     verify_model(model_file, model)
     report = {
-        "machine": machine(), "context_tokens": 1024,
-        "server_bytes": server.stat().st_size, "server_sha256": digest(server),
+        "machine": machine_info, "context_tokens": 1024,
+        "server_bytes": baseline["bytes"], "server_sha256": baseline["sha256"],
         "model_revision": model["revision"], "model_sha256": model["sha256"],
     }
     if args.compare_repack:
-        if not AVX2_FLAGS.issubset(report["machine"]["cpu_flags"]):
-            parser.error("runner lacks required AVX2 profile flags")
         configs = {(mode, 4): (server, (flag,)) for mode, flag in (
             ("repack", "--repack"), ("no-repack", "--no-repack"))}
         report.update(measure_matrix(configs, model_file.resolve(), args.cache))
     elif args.matrix:
-        servers = {"baseline": server}
-        if avx2_server is not None:
-            if not AVX2_FLAGS.issubset(report["machine"]["cpu_flags"]):
-                parser.error("runner lacks required AVX2 profile flags")
-            servers["avx2"] = avx2_server
-        report["executables"] = {profile: {"bytes": path.stat().st_size, "sha256": digest(path)}
-                                 for profile, path in servers.items()}
+        report["executables"] = executables
         configs = {(profile, threads): (binary, ()) for profile, binary in servers.items()
                    for threads in (2, 4)}
         report.update(measure_matrix(configs, model_file.resolve(), args.cache))

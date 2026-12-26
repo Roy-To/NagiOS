@@ -131,6 +131,35 @@ class MeasurementPreflightTest(unittest.TestCase):
                     fetch.assert_not_called()
 
 
+    def test_matrix_rejects_two_names_for_the_same_binary_before_model_download(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cache = root / "cache"
+            baseline = root / "baseline"
+            optimized = root / "avx2"
+            for binary in (baseline, optimized):
+                binary.write_bytes(b"same synthetic binary")
+                binary.chmod(0o700)
+            args = [
+                "measure-granite", str(cache), "--matrix", "--server", str(baseline),
+                "--avx2-server", str(optimized),
+            ]
+            with (
+                patch.object(sys, "argv", args),
+                patch.object(module.platform, "system", return_value="Linux"),
+                patch.object(module.platform, "machine", return_value="x86_64"),
+                patch.object(module, "machine", return_value={"cpu_flags": module.AVX2_FLAGS}),
+                patch.object(module, "fetch_model") as fetch,
+                contextlib.redirect_stderr(io.StringIO()) as diagnostic,
+            ):
+                with self.assertRaises(SystemExit) as exit_status:
+                    module.main()
+            self.assertEqual(exit_status.exception.code, 2)
+            self.assertIn("different executables", diagnostic.getvalue())
+            self.assertFalse(cache.exists())
+            fetch.assert_not_called()
+
+
 class CompletionMeasurementTest(unittest.TestCase):
     def consume(self, *events):
         wire = io.BytesIO(b"".join(b"data: " + json.dumps(event).encode() + b"\n" for event in events))
