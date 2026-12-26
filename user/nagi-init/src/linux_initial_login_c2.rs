@@ -160,7 +160,7 @@ where
             .unwrap_or(PasswordResult::Unavailable)
     }
 
-    #[cfg(linux_task24_settings)]
+    #[cfg(any(linux_task24_settings, feature = "linux-settings-surface"))]
     pub(super) fn mirror_settings_locale(
         &self,
         lease: SessionLease,

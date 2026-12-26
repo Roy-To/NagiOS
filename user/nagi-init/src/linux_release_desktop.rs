@@ -55,6 +55,10 @@ mod notes_owner;
 #[path = "linux_release_calendar_owner.rs"]
 mod calendar_owner;
 
+#[cfg(feature = "linux-settings-surface")]
+#[path = "linux_release_settings_owner.rs"]
+mod settings_owner;
+
 #[cfg(feature = "linux-home-app")]
 #[path = "linux_release_home_owner.rs"]
 mod home_owner;
@@ -80,6 +84,10 @@ type AppCalendarBroker = Option<calendar_owner::CalendarBroker>;
 #[cfg(not(feature = "linux-calendar-app"))]
 type AppCalendarBroker = ();
 
+#[cfg(feature = "linux-settings-surface")]
+type AppSettingsBroker = Option<settings_owner::SettingsBroker>;
+#[cfg(not(feature = "linux-settings-surface"))]
+type AppSettingsBroker = ();
 #[cfg(feature = "linux-home-app")]
 type AppHomeBroker = Option<home_owner::HomeBroker<AppId>>;
 #[cfg(not(feature = "linux-home-app"))]
@@ -382,6 +390,8 @@ fn launch(
     let mut notes_attachment = None;
     #[cfg(feature = "linux-calendar-app")]
     let mut calendar_snapshot = None;
+    #[cfg(feature = "linux-settings-surface")]
+    let mut settings_snapshot = None;
     let filesystem_policy = match app {
         AppId::Files => {
             #[cfg(feature = "linux-files-app")]
@@ -434,6 +444,21 @@ fn launch(
                 )
                 .and_then(|root| root.into_process_storage(app_id))
                 .map_err(|_| BackendError::IdentityRejected)?;
+            #[cfg(feature = "linux-settings-surface")]
+            {
+                settings_snapshot = Some(
+                    authority
+                        .request_profile_snapshot(
+                            login_lease,
+                            storage,
+                            crate::profile_volume_notes_owner::ProfileSnapshotKind::Settings,
+                        )
+                        .map_err(|_| BackendError::IdentityRejected)?,
+                );
+                super::ProcessFilesystemPolicy::brokered_settings_with_owner_channel(root)
+                    .map_err(|_| BackendError::TransportFailure)?
+            }
+            #[cfg(not(feature = "linux-settings-surface"))]
             super::ProcessFilesystemPolicy::Application(root)
         }
         #[cfg(any(
@@ -595,6 +620,14 @@ fn launch(
         },
         None => None,
     };
+    #[cfg(feature = "linux-settings-surface")]
+    let settings_broker_input = match settings_snapshot {
+        Some(snapshot) => match surface.c3_pidfd().duplicate_for_authority() {
+            Ok(child) => Some((snapshot, child)),
+            Err(_) => return Err(abort_surface_setup(console, children, surface)),
+        },
+        None => None,
+    };
     #[cfg(feature = "linux-home-app")]
     let home_broker_input = if app == AppId::Home {
         match surface.c3_pidfd().duplicate_for_authority() {
@@ -616,6 +649,8 @@ fn launch(
         AppId::Notes => cfg!(feature = "linux-notes-app"),
         #[cfg(feature = "linux-calendar-app")]
         AppId::Calendar => true,
+        #[cfg(feature = "linux-settings-surface")]
+        AppId::Settings => true,
         #[cfg(feature = "linux-home-app")]
         AppId::Home => true,
         _ => false,
@@ -708,6 +743,52 @@ fn launch(
     };
     #[cfg(not(feature = "linux-calendar-app"))]
     let calendar_broker = ();
+    #[cfg(feature = "linux-settings-surface")]
+    let (settings_broker, settings_mirrors, owner_channel) = match settings_broker_input {
+        Some((snapshot, child)) => {
+            let Some(channel) = owner_channel else {
+                let mut display_cleared = clear_surface_view(console).is_ok();
+                retire_before_worker(
+                    console,
+                    &mut display_cleared,
+                    children,
+                    reaper,
+                    server,
+                    (snapshot, child),
+                );
+                if !display_cleared && clear_surface_view(console).is_err() {
+                    return Err(AppLaunchError::DisplayUnavailable);
+                }
+                return Err(BackendError::IdentityRejected.into());
+            };
+            match settings_owner::start(
+                snapshot,
+                Arc::clone(&worker_session),
+                channel.into_stream(),
+                child,
+            ) {
+                Ok((broker, mirrors)) => (Some(broker), Some(mirrors), None),
+                Err(owner) => {
+                    let mut display_cleared = clear_surface_view(console).is_ok();
+                    retire_before_worker(
+                        console,
+                        &mut display_cleared,
+                        children,
+                        reaper,
+                        server,
+                        owner,
+                    );
+                    if !display_cleared && clear_surface_view(console).is_err() {
+                        return Err(AppLaunchError::DisplayUnavailable);
+                    }
+                    return Err(BackendError::TransportFailure.into());
+                }
+            }
+        }
+        None => (None, None, owner_channel),
+    };
+    #[cfg(not(feature = "linux-settings-surface"))]
+    let settings_broker = ();
     #[cfg(feature = "linux-home-app")]
     let home_choice = Arc::new(home_owner::choice::Choice::new());
     #[cfg(feature = "linux-home-app")]
@@ -814,6 +895,10 @@ fn launch(
             if let Some(broker) = &calendar_broker {
                 broker.stop();
             }
+            #[cfg(feature = "linux-settings-surface")]
+            if let Some(broker) = &settings_broker {
+                broker.stop();
+            }
             #[cfg(feature = "linux-home-app")]
             if let Some(broker) = &home_broker {
                 broker.stop();
@@ -830,6 +915,7 @@ fn launch(
                         files_broker,
                         notes_broker,
                         calendar_broker,
+                        settings_broker,
                         home_broker,
                     ),
                 );
@@ -845,6 +931,7 @@ fn launch(
                         files_broker,
                         notes_broker,
                         calendar_broker,
+                        settings_broker,
                         home_broker,
                     ),
                 );
@@ -858,6 +945,7 @@ fn launch(
                 files_broker,
                 notes_broker,
                 calendar_broker,
+                settings_broker,
                 home_broker,
             );
             if !display_cleared {
@@ -915,6 +1003,15 @@ fn launch(
                 }
                 Ok(true) | Err(_) => break,
             }
+        }
+        // The login screen's locale copy needs the login authority, which only
+        // this thread holds.
+        #[cfg(feature = "linux-settings-surface")]
+        if let Some(request) = settings_mirrors
+            .as_ref()
+            .and_then(|mirrors| mirrors.try_recv().ok())
+        {
+            request.complete(|locale| authority.mirror_settings_locale(login_lease, locale));
         }
         // `false` closes the app.
         let show_frame = || {
@@ -1092,6 +1189,10 @@ fn launch(
     if let Some(broker) = &calendar_broker {
         broker.stop();
     }
+    #[cfg(feature = "linux-settings-surface")]
+    if let Some(broker) = &settings_broker {
+        broker.stop();
+    }
     #[cfg(feature = "linux-home-app")]
     if let Some(broker) = &home_broker {
         broker.stop();
@@ -1129,6 +1230,7 @@ fn launch(
                 files_broker,
                 notes_broker,
                 calendar_broker,
+                settings_broker,
                 home_broker,
             ),
         ),
@@ -1144,6 +1246,7 @@ fn launch(
                 files_broker,
                 notes_broker,
                 calendar_broker,
+                settings_broker,
                 home_broker,
             ),
         );
@@ -1157,6 +1260,7 @@ fn launch(
         files_broker,
         notes_broker,
         calendar_broker,
+        settings_broker,
         home_broker,
     );
     if !display_cleared {
@@ -1403,6 +1507,7 @@ fn retire_app(
     files_broker: AppFilesBroker,
     notes_broker: AppNotesBroker,
     calendar_broker: AppCalendarBroker,
+    settings_broker: AppSettingsBroker,
     home_broker: AppHomeBroker,
 ) -> Result<Option<ServiceExitStatus>, BackendError> {
     #[cfg(feature = "linux-files-app")]
@@ -1411,6 +1516,8 @@ fn retire_app(
     let mut notes_broker = notes_broker;
     #[cfg(feature = "linux-calendar-app")]
     let mut calendar_broker = calendar_broker;
+    #[cfg(feature = "linux-settings-surface")]
+    let mut settings_broker = settings_broker;
     #[cfg(feature = "linux-home-app")]
     let mut home_broker = home_broker;
     let result = (|| {
@@ -1450,6 +1557,21 @@ fn retire_app(
                 || {
                     super::log_pid1_stderr(format_args!(
                         "nagi-init: release Calendar worker still draining after exact child reap"
+                    ))
+                },
+                || {
+                    retry_clear.borrow_mut()();
+                },
+            );
+        }
+        #[cfg(feature = "linux-settings-surface")]
+        if let Some(broker) = settings_broker.as_mut() {
+            return broker.reap_and_wait(
+                reap,
+                Duration::from_secs(2),
+                || {
+                    super::log_pid1_stderr(format_args!(
+                        "nagi-init: release Settings worker still draining after exact child reap"
                     ))
                 },
                 || {
@@ -1511,6 +1633,7 @@ fn retire_app(
                 files_broker,
                 notes_broker,
                 calendar_broker,
+                settings_broker,
                 home_broker,
             ),
         ),
