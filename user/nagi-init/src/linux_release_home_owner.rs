@@ -301,8 +301,12 @@ impl<Session: LiveSession> OwnerIo<'_, Session> {
             }
             let result = self.session.with_live(|| {
                 self.check_child()?;
-                // The peer may close while C1 revalidates the Session.
+                // C1 revalidation may outlast the socket readiness and
+                // deadline observed outside this lease.
                 self.check_order()?;
+                if Instant::now() >= self.deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
                 operation(self.socket)
             })?;
             match result {

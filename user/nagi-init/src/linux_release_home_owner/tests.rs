@@ -519,6 +519,53 @@ fn a_home_that_does_not_end_well_opens_nothing() {
     assert_eq!(held(false).take(Some(0)), None);
 }
 
+#[test]
+fn deadline_is_checked_again_after_session_revalidation_before_writing() {
+    struct DelayedSession {
+        checks: Cell<usize>,
+        deadline: Instant,
+    }
+
+    impl LiveSession for DelayedSession {
+        fn with_live<R>(&self, effect: impl FnOnce() -> R) -> io::Result<R> {
+            let checks = self.checks.get() + 1;
+            self.checks.set(checks);
+            if checks == 2 {
+                // The socket is already writable when revalidation starts.
+                while Instant::now() < self.deadline {
+                    thread::sleep(self.deadline.saturating_duration_since(Instant::now()));
+                }
+            }
+            Ok(effect())
+        }
+    }
+
+    let (mut home, socket) = UnixStream::pair().unwrap();
+    home.set_nonblocking(true).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let (child, _peer) = UnixStream::pair().unwrap();
+    let deadline = Instant::now() + MARGIN;
+    let session = DelayedSession {
+        checks: Cell::new(0),
+        deadline,
+    };
+    let mut io = OwnerIo {
+        socket: &socket,
+        child_fd: child.as_raw_fd(),
+        stopped: &AtomicBool::new(false),
+        session: &session,
+        deadline,
+        next_may_come: false,
+    };
+    let result = io.write(b"reply");
+    assert_eq!(session.checks.get(), 2);
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(
+        home.read(&mut [0]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
 /// U-3: the answer cannot be written, because Home does not read or is gone.
 #[test]
 fn an_answer_that_was_not_written_opens_nothing() {
