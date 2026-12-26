@@ -534,14 +534,32 @@ fn snapshot_version_checksum_truncation_and_unknown_version_fail_closed() {
 
 #[test]
 fn failed_snapshot_write_does_not_publish_in_memory_mutation() {
-    let backend = MemoryBackend::default();
+    let mut backend = MemoryBackend::default();
+    let mut service = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    let existing = public_record(5, "confirmed");
+    service.upsert_record(existing.clone()).unwrap();
+    let saved = backend.load_snapshot().unwrap();
+
     backend.set_fail_writes(true);
-    let mut service = SearchService::open(backend, FixtureVisibility::default()).expect("open");
+    for id in [5, 6] {
+        assert_eq!(
+            service.upsert_record(public_record(id, "not committed")),
+            Err(MetadataStoreError::Backend(BackendError::Io))
+        );
+    }
+    assert_eq!(backend.load_snapshot().unwrap(), saved);
+    assert_eq!(service.get_object(access(), ObjectId(5)), Some(existing));
+    assert_eq!(service.get_object(access(), ObjectId(6)), None);
+
+    backend.set_fail_writes(false);
+    let replacement = public_record(5, "confirmed replacement");
+    service.upsert_record(replacement.clone()).unwrap();
+    let reopened = SearchService::open(backend, FixtureVisibility::default()).unwrap();
     assert_eq!(
-        service.upsert_record(public_record(5, "not committed")),
-        Err(MetadataStoreError::Backend(BackendError::Io))
+        reopened.get_object(access(), ObjectId(5)),
+        Some(replacement)
     );
-    assert_eq!(service.get_object(access(), ObjectId(5)), None);
+    assert_eq!(reopened.get_object(access(), ObjectId(6)), None);
 }
 
 #[test]

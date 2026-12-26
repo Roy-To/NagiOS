@@ -132,13 +132,23 @@ impl<B: SnapshotBackend> MetadataStore<B> {
             .validate()
             .map_err(MetadataStoreError::InvalidRecord)?;
         record.tombstoned_at = None;
-        let mut next = self.state.clone();
-        if !next.records.contains_key(&record.object_id) && next.records.len() >= MAX_OBJECT_RECORDS
-        {
+        let id = record.object_id;
+        if self.state.records.len() >= MAX_OBJECT_RECORDS && !self.state.records.contains_key(&id) {
             return Err(MetadataStoreError::Capacity);
         }
-        next.records.insert(record.object_id, record);
-        self.commit(next)
+        let previous = self.state.records.insert(id, record);
+        if let Err(error) = self.persist(codec::encode(&self.state)) {
+            match previous {
+                Some(record) => {
+                    self.state.records.insert(id, record);
+                }
+                None => {
+                    self.state.records.remove(&id);
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Delete leaves a durable tombstone, removes incident relations, and
@@ -329,12 +339,20 @@ impl<B: SnapshotBackend> MetadataStore<B> {
 
     fn commit(&mut self, next: StoreState) -> Result<(), MetadataStoreError> {
         self.ensure_writable()?;
-        let bytes = codec::encode(&next)?;
+        self.persist(codec::encode(&next))?;
+        self.state = next;
+        Ok(())
+    }
+
+    fn persist(
+        &mut self,
+        snapshot: Result<Vec<u8>, MetadataStoreError>,
+    ) -> Result<(), MetadataStoreError> {
+        let bytes = snapshot?;
         if let Err(error) = self.backend.write_snapshot(&bytes) {
             self.requires_reload |= error == BackendError::RecoveryRequired;
             return Err(MetadataStoreError::Backend(error));
         }
-        self.state = next;
         Ok(())
     }
 }
