@@ -773,25 +773,63 @@ mod tests {
     }
     #[test]
     fn synthetic_durable_commit_and_new_manager_reopen_rehash_actual_bytes() {
-        let (mut manager, s, m, c) = setup();
-        let candidate = capture(&mut manager, &m, &c);
-        assert!(s.borrow().reads > 1);
-        assert_eq!(s.borrow().writes, 0);
+        let (mut manager, state, manifest, cancel) = setup();
+        let candidate = capture(&mut manager, &manifest, &cancel);
+        assert!(state.borrow().reads > 1);
+        assert_eq!(state.borrow().writes, 0);
         let receipt = manager
-            .commit_verified_install(&5, &m, candidate, &c)
+            .commit_verified_install(&5, &manifest, candidate, &cancel)
             .unwrap();
-        assert_eq!(receipt.manifest(), &m);
-        assert_eq!(receipt.committed_revision(), 11);
+        let revision = receipt.committed_revision();
+        assert_eq!(revision, 11);
+        assert_eq!(receipt.manifest(), &manifest);
         assert_eq!(
             receipt.acknowledged_terms(),
-            m.license.terms_reference.as_deref()
+            manifest.license.terms_reference.as_deref()
         );
-        let prior = s.borrow().reads;
-        let mut restarted =
-            Manager::new(Authority(s.clone()), Artifacts(s.clone()), Store(s.clone()));
-        assert_eq!(restarted.reopen_receipts(&5, &m, 11, &c).unwrap(), receipt);
-        assert!(s.borrow().reads > prior);
-        assert_eq!(s.borrow().writes, 1);
+        drop(manager);
+        let mut restarted = Manager::new(
+            Authority(state.clone()),
+            Artifacts(state.clone()),
+            Store(state.clone()),
+        );
+
+        let previous_captures = state.borrow().captures;
+        state.borrow_mut().unavailable = true;
+        assert_eq!(
+            restarted.reopen_receipts(&5, &manifest, revision, &cancel),
+            Err(ReceiptError::Unavailable)
+        );
+        assert_eq!(state.borrow().captures, previous_captures);
+        state.borrow_mut().unavailable = false;
+        state.borrow_mut().read_error = true;
+        assert_eq!(
+            restarted.reopen_receipts(&5, &manifest, revision, &cancel),
+            Err(ReceiptError::Artifact(RuntimeError::ArtifactUnavailable))
+        );
+        assert_eq!(state.borrow().captures, previous_captures + 1);
+        state.borrow_mut().read_error = false;
+        state.borrow_mut().at = At::Read;
+        assert_eq!(
+            restarted.reopen_receipts(&5, &manifest, revision, &cancel),
+            Err(ReceiptError::Cancelled)
+        );
+        assert_eq!(state.borrow().captures, previous_captures + 2);
+        {
+            let mut state = state.borrow_mut();
+            state.at = At::None;
+            state.cancel = false;
+        }
+
+        let reads_before_retry = state.borrow().reads;
+        assert_eq!(
+            restarted.reopen_receipts(&5, &manifest, revision, &cancel),
+            Ok(receipt)
+        );
+        assert_eq!(state.borrow().captures, previous_captures + 3);
+        assert!(state.borrow().reads > reads_before_retry);
+        assert_eq!(state.borrow().writes, 1);
+        assert_eq!(state.borrow().revision, revision);
     }
     #[test]
     fn reopen_returns_one_verified_snapshot_and_rejects_revision_drift() {
@@ -1171,56 +1209,6 @@ mod tests {
         assert_eq!(state.borrow().writes, 2);
     }
 
-    #[test]
-    fn restart_can_retry_model_reopen_without_rewriting_the_registration() {
-        let (mut manager, state, manifest, cancel) = setup();
-        let candidate = capture(&mut manager, &manifest, &cancel);
-        let receipt = manager
-            .commit_verified_install(&5, &manifest, candidate, &cancel)
-            .unwrap();
-        let revision = receipt.committed_revision();
-        drop(manager);
-        let mut restarted = Manager::new(
-            Authority(state.clone()),
-            Artifacts(state.clone()),
-            Store(state.clone()),
-        );
-
-        let previous_captures = state.borrow().captures;
-        state.borrow_mut().unavailable = true;
-        assert_eq!(
-            restarted.reopen_receipts(&5, &manifest, revision, &cancel),
-            Err(ReceiptError::Unavailable)
-        );
-        assert_eq!(state.borrow().captures, previous_captures);
-        state.borrow_mut().unavailable = false;
-        state.borrow_mut().read_error = true;
-        assert_eq!(
-            restarted.reopen_receipts(&5, &manifest, revision, &cancel),
-            Err(ReceiptError::Artifact(RuntimeError::ArtifactUnavailable))
-        );
-        assert_eq!(state.borrow().captures, previous_captures + 1);
-        state.borrow_mut().read_error = false;
-        state.borrow_mut().at = At::Read;
-        assert_eq!(
-            restarted.reopen_receipts(&5, &manifest, revision, &cancel),
-            Err(ReceiptError::Cancelled)
-        );
-        assert_eq!(state.borrow().captures, previous_captures + 2);
-        {
-            let mut state = state.borrow_mut();
-            state.at = At::None;
-            state.cancel = false;
-        }
-
-        assert_eq!(
-            restarted.reopen_receipts(&5, &manifest, revision, &cancel),
-            Ok(receipt)
-        );
-        assert_eq!(state.borrow().captures, previous_captures + 3);
-        assert_eq!(state.borrow().writes, 1);
-        assert_eq!(state.borrow().revision, revision);
-    }
     #[test]
     fn reopen_requires_the_current_store_revision_but_accepts_an_older_receipt() {
         let (mut manager, state, manifest, cancel) = setup();
