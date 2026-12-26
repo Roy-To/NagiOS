@@ -992,7 +992,7 @@ fn structured_requests_keep_a_session_on_missing_schema_but_retire_it_on_bad_out
 }
 
 #[test]
-fn load_failure_leaves_no_resident_session() {
+fn load_failure_leaves_no_resident_session_and_a_retry_reopens_the_artifact() {
     let mut service = fixture_backend(vec![1], |backend| {
         backend.fake.load_error = Some(RuntimeError::LoadFailed)
     });
@@ -1003,6 +1003,26 @@ fn load_failure_leaves_no_resident_session() {
     );
     assert_eq!(service.state(), LifecycleState::Failed);
     assert_eq!(service.resource_report().loaded_model_sessions, 0);
+    assert_eq!(service.artifacts.opens.get(), 1);
+    assert_eq!(service.backend().fake.infer_count, 0);
+    assert_eq!(service.backend().unloads.get(), 0);
+
+    service
+        .runtime
+        .backend_mut_for_proof_test()
+        .fake
+        .load_error = None;
+    let reply = service
+        .generate(
+            &ModelRequest { request_id: 2, ..request(&cap) },
+            &NeverCancel,
+        )
+        .unwrap();
+    assert_eq!(reply.request_id, 2);
+    assert_eq!(service.artifacts.opens.get(), 2);
+    assert_eq!(service.backend().fake.infer_count, 1);
+    assert_eq!(service.resource_report().loaded_model_sessions, 1);
+    assert_eq!(service.state(), LifecycleState::Ready);
 }
 
 #[test]
