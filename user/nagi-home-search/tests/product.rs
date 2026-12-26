@@ -1605,3 +1605,35 @@ fn search_pointer_opens_the_clicked_match_instead_of_the_keyboard_selection() {
     pointer.pointer_button(1, true, 12, clicked - 2);
     assert_eq!(pointer.end(), expected);
 }
+
+#[test]
+fn unavailable_search_pointer_result_matches_keyboard_and_allows_a_new_query() {
+    let mut pointer = Desktop::start((320, 200), Locale::EnUs, apps());
+    let mut keyboard = Desktop::start((320, 200), Locale::EnUs, apps());
+    let select_calendar = |desktop: &mut Desktop| {
+        desktop.frame();
+        desktop.press(TAB);
+        desktop.press(46); // c
+        desktop.send(46, false);
+        desktop.press(DOWN)
+    };
+    let selected = select_calendar(&mut pointer);
+    assert_eq!(selected, select_calendar(&mut keyboard));
+    let calendar = search_focus_row_bottom(&selected, 320);
+    pointer.pointer_button(1, true, 12, calendar - 2);
+    let refused = pointer.frame();
+    assert_ne!(refused, selected);
+    assert_eq!(refused, keyboard.press(ENTER));
+
+    keyboard.press(ESC);
+    keyboard.send(ESC, false);
+    keyboard.send(ESC, true);
+    assert_eq!(keyboard.end(), SessionEnd::Closed);
+    pointer.press(BACKSPACE);
+    pointer.send(BACKSPACE, false);
+    pointer.press(FILES_INITIAL);
+    pointer.send(FILES_INITIAL, false);
+    let selected = pointer.press(DOWN);
+    pointer.pointer_button(1, true, 12, search_focus_row_bottom(&selected, 320) - 2);
+    assert_eq!(pointer.end(), launch("org.nagi.files"));
+}
