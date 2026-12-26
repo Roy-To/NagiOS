@@ -596,15 +596,40 @@ mod tests {
         let mut valid = nested_entry;
         valid["entrypoint"]["target"] = json!("notes.napp");
 
-        let mut invalid = valid.clone();
-        invalid["entrypoint"]["target"] = json!("../notes.napp");
-        fs::write(&json_path, serde_json::to_vec(&invalid).unwrap()).unwrap();
-        let cli_error = load_manifest(&json_path).unwrap_err();
-        let install_error = with_manifest_contract(&json_path, |_| -> Result<(), String> {
-            panic!("malformed SDK JSON reached the installer")
-        })
-        .unwrap_err();
-        assert_eq!(install_error, cli_error);
+        for (pointer, value, expected) in [
+            (
+                "/id",
+                json!("invalid"),
+                "id must be a reverse-domain identifier",
+            ),
+            (
+                "/version",
+                json!("1.0.0-01"),
+                "version must be a semantic version",
+            ),
+            (
+                "/entrypoint/target",
+                json!("../notes.napp"),
+                "entrypoint.target",
+            ),
+            (
+                "/requestedCapabilities/0/id",
+                json!("INVALID"),
+                "requestedCapabilities[0].id",
+            ),
+        ] {
+            let mut invalid = valid.clone();
+            *invalid.pointer_mut(pointer).unwrap() = value;
+            fs::write(&json_path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+            let cli_error = load_manifest(&json_path).unwrap_err();
+            assert!(cli_error.contains(expected), "{pointer}: {cli_error}");
+            let install_error = with_manifest_contract(&json_path, |_| -> Result<(), String> {
+                panic!("malformed SDK JSON reached the installer")
+            })
+            .unwrap_err();
+            assert_eq!(install_error, cli_error, "{pointer}");
+            assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+        }
 
         let mut mismatched = valid.clone();
         mismatched["version"] = json!("0.2.0");
