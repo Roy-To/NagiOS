@@ -18,6 +18,21 @@ MKE2FS = os.environ.get("NAGI_FIXTURE_MKE2FS") or shutil.which("mke2fs")
 DEBUGFS = os.environ.get("NAGI_FIXTURE_DEBUGFS") or shutil.which("debugfs")
 
 
+class DescriptorAdmissionTests(unittest.TestCase):
+    def test_descriptor_requires_objects_before_allocating_a_staging_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root)
+            path = output / fixture.DESCRIPTOR
+            for record in ([], {}, {"storage": []}):
+                with self.subTest(record=record):
+                    raw = fixture.system.encode_metadata(record)
+                    path.write_bytes(raw)
+                    with patch.object(fixture.tempfile, "TemporaryDirectory") as staging:
+                        with self.assertRaisesRegex(ValueError, "descriptor and storage must be objects"):
+                            fixture.verify(output, fixture.digest(raw), 1, "unused-debugfs")
+                        staging.assert_not_called()
+
+
 @unittest.skipUnless(MKE2FS and DEBUGFS, "e2fsprogs tools are required")
 class LocalAiImageTests(unittest.TestCase):
     def run_tool(self, *args):

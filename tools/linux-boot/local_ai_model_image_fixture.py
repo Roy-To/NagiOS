@@ -131,6 +131,8 @@ def verify(output: Path, pin: str, generation: int, debugfs: str) -> VerifiedFix
     if digest(raw) != pin:
         raise ValueError("fixture descriptor does not match the supplied pin")
     record = json.loads(raw)
+    if not isinstance(record, dict) or not isinstance(record.get("storage"), dict):
+        raise ValueError("fixture descriptor and storage must be objects")
     storage = record["storage"]
     if raw != system.encode_metadata(descriptor(generation, storage)):
         raise ValueError("fixture version, generation or payload contract mismatch")
