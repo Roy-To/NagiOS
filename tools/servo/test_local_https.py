@@ -1,0 +1,49 @@
+import ssl
+import subprocess
+import threading
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPSHandler, ProxyHandler, build_opener
+
+import local_https
+from local_https import PAGE_PATH, server
+
+
+class LocalServerTests(unittest.TestCase):
+    def test_serves_only_fixture_at_the_one_path(self):
+        with TemporaryDirectory() as tmp:
+            page = Path(tmp) / "page.html"
+            page.write_bytes(b"<h1>fixture</h1>")
+            certificate = Path(tmp) / "certificate.pem"
+            key = Path(tmp) / "key.pem"
+            subprocess.run([
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-days", "1", "-subj", "/CN=Servo local fixture",
+                "-addext", "subjectAltName=IP:127.0.0.1",
+                "-keyout", str(key), "-out", str(certificate),
+            ], check=True, capture_output=True)
+            context = local_https.server_context(certificate, key)
+            self.assertEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
+            with server(page, context) as endpoint:
+                host, port = endpoint.server_address
+                self.assertEqual(host, "127.0.0.1")
+                self.assertGreater(port, 0)
+                thread = threading.Thread(target=endpoint.serve_forever)
+                thread.start()
+                try:
+                    url = f"https://{host}:{port}"
+                    with self.assertRaises(URLError) as untrusted:
+                        build_opener(ProxyHandler({})).open(url + PAGE_PATH, timeout=5)
+                    self.assertIsInstance(untrusted.exception.reason, ssl.SSLCertVerificationError)
+                    trust = ssl.create_default_context(cafile=str(certificate))
+                    request = build_opener(ProxyHandler({}), HTTPSHandler(context=trust))
+                    with request.open(url + PAGE_PATH, timeout=5) as response:
+                        self.assertEqual(response.read(), page.read_bytes())
+                    with self.assertRaises(HTTPError) as failure:
+                        request.open(url + "/unexpected", timeout=5)
+                    self.assertEqual(failure.exception.code, 404)
+                finally:
+                    endpoint.shutdown()
+                    thread.join()
