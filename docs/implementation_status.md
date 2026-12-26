@@ -1,3 +1,293 @@
+## Home — 2026-12-26
+
+Status: **PARTIAL for 0.2-M26; Host workflows, previews and feature-gated launch
+only.** Covered PRs: #1211, #1220, #1176, #1170, #1181 and #1178.
+
+Home's owner launch path now has a Linux Host workflow that selects the seven
+owner tests from the `user/nagi-init` release build (#1211). With the
+`linux-home-app` feature, a Linux release Desktop can start Home, wait for exit
+code 0, and launch the chosen installed app once while handling expiry,
+cancellation, revocation and channel loss (#1176). Home also closes on Escape
+before the first paint and exposes owner refusal through accessibility alerts
+and status text (#1170). Lexical Home search continues to return local matches
+when the AI semantic provider is unavailable (#1181).
+
+The preview UI and JavaScript cover question, generation, answer and cancel
+states, correlated answers, unavailable/insufficient/failed outcomes,
+discarding late answers after cancellation, and English/Japanese labels
+(#1220). Coverage was added in
+`user/nagi-home-search/preview/tests/ask.test.cjs`,
+`user/nagi-home-search/src/surface/home_tests.rs`,
+`user/nagi-home-search/tests/product.rs`, and the Home and `nagi-search`
+fallback tests. The design-only PR #1178 clarifies that the two-second limit
+ends at the first check after the deadline. No real model or generated AI
+answer was run, and this launch path is not enabled in the default or product
+image. The Host tests were not run in this update; product Linux and QEMU were
+not run either.
+
+## Files — 2026-12-26
+
+Status: **PARTIAL; Host contract and sandbox tests only.** Covered PRs: #1248,
+#1247, #1240, #1189 and #1208.
+
+Files now renders pointer-strip controls and correct English/Japanese pointer
+labels, keeps hit testing aligned after wheel scrolling, and handles page moves
+and the owner cursor (#1248). Owner mapping and fresh context read grants let
+search place an exact match first and open the matching object; Wayback can
+also read a different pre-write version of the same resource (#1247). Sandbox
+search regression coverage follows moves, duplicates and confirmed permanent
+deletes (#1240). Crash consistency for sandbox trash persists the index before
+moving, syncs directories, reports tag-sync failure as `PartialFailure`,
+rejects duplicate hard links, and keeps the original when index persistence
+fails (#1189).
+
+The new `nagi-app-context-contract` crate models a continuing logical App
+Session, rebinding into another execution, rechecking permission on every read,
+and disclosing only requested fields (#1208). It is not connected to on-disk
+storage, wire transport or a product app. Coverage lives in
+`apps/nagi-files/tests/context_handoff.rs`,
+`apps/nagi-files/src/tests.rs`, `apps/nagi-files/src/sandbox/owner_scoped.rs`,
+`tests/first-party-integration/src/tests.rs`, and
+`crates/nagi-app-context-contract/tests/context.rs`, with a Linux Host
+workflow for the new crate. These Host tests were not run in this update;
+product Linux and QEMU were not run.
+
+## Notes — 2026-12-26
+
+Status: **PARTIAL; Host owner-boundary and renderer tests only.** Covered PRs:
+#1243, #1062 and #1102.
+
+Notes pointer controls now follow the visible view and the delete confirmation,
+and draw the preceding/following glyphs in both English and Japanese locales
+(#1243). Received blocks are limited to fit the owner channel's largest frame;
+refusal keeps unsaved edits, and unsafe file/image reference names are reduced
+to safe single lines (#1062). Markdown callouts now parse and render across
+quotes, code and paragraphs, including CRLF input and idempotent export/readback
+(#1102).
+
+Coverage was added in `user/nagi-notes/src/product_surface.rs`,
+`user/nagi-notes/src/session/received_limit_tests.rs`,
+`user/nagi-notes/tests/received_content.rs`, and
+`user/nagi-notes/tests/markdown_blocks.rs`. Product rendering is still not
+accepted on a product Linux image; these Host tests were not run in this update,
+and product Linux and QEMU were not run.
+
+## Calendar — 2026-12-26
+
+Status: **PARTIAL for Calendar product polish; Host rendering tests only.**
+Covered PR: #1245.
+
+Calendar now draws the pointer bar, maps clicks to the displayed row after
+wheel scrolling, and keeps unsaved editor text when the delete confirmation is
+opened. Its pointer and confirmation labels are available in English and
+Japanese.
+
+The cases were added under `user/nagi-calendar/src/initial_screen/tests.rs`
+and its `agenda_keys`, `detail` and `discard` test modules. The Host tests were
+not run in this update; product Linux and QEMU were not run.
+
+## Settings — 2026-12-26
+
+Status: **PARTIAL for the Settings watch contract and Host surface.** Covered
+PRs: #1249 and #1206.
+
+Desktop primary presses now use the drawn Settings row and preserve the action
+gate, while the first frame uses the desktop-assigned correlation ID (#1249).
+The new `nagi-settings-watch-contract` crate defines one revision stream for
+language, notification and model preferences, filters no-op updates, and
+forces a full snapshot after a retention gap or a new incarnation (#1206).
+Transport and product integration remain unimplemented.
+
+Coverage was added in
+`apps/nagi-settings/src/product_surface/tests.rs` and
+`crates/nagi-settings-watch-contract/tests/watch.rs`. These Host tests were not
+run in this update; product Linux and QEMU were not run.
+
+## Terminal — 2026-12-26
+
+Status: **PARTIAL for Desktop pointer routing; contract tests only.** Covered
+PR: #1197.
+
+The desktop surface contract now has an opt-in pointer-wheel path that rejects
+invalid frame shapes and attempts to bypass focus or secure input. Calendar and
+Settings ignore the wheel, while Terminal receives it as a pointer event.
+
+Contract and workflow coverage was added in
+`crates/nagi-desktop-surface-contract/src/lib.rs` and
+`.github/workflows/desktop-pointer-host.yml`; the Terminal and init-side surface
+adapters were updated to match. The Host tests were not run in this update;
+product Linux and QEMU were not run.
+
+## Packages and SDK — 2026-12-26
+
+Status: **PARTIAL for 0.2-M17/M21 package, SDK and notification authority;
+Host store and contract tests only.** Covered PRs: #1257, #1254, #1241,
+#1250, #1244, #1233, #1231, #1230, #1227, #1190, #1195 and #1264.
+
+#1257 adds a Host regression for a synthetic signed SDK update. The test
+reopens the installed inventory and checks that the existing Home adapter
+and launch verification observe the updated signed package. Product wiring
+for supplying SDK JSON and starting Home or the supervisor remains open.
+The Host integration sends validated SDK JSON to the signed-install path
+through the CLI parser. It checks that unsigned packages and mismatched
+entrypoints, versions or capabilities are rejected before saving (#1254).
+In that path, `install_with_sdk_manifest` checks the SDK identifier, version,
+entrypoint and capabilities against the signed XAPP manifest before writing
+to the store (#1241).
+
+Restored Session grants are fixed to principal, session and scope, and a
+finished service call cannot reuse a checked-out Unix stream (#1250). An
+incomplete write leaves an authenticated slot image on the confirmed slot and
+allows a complete retry (#1244). SDK manifest adaptation keeps rejection
+reasons and projects installer fields from the same manifest, with diagnostics
+for invalid public IDs, versions and capabilities (#1231); SDK update failures
+and successes preserve matching app data and active inventory (#1230). The XAPP
+reader accepts `0.1.1` signed bytes unchanged and rejects unknown XAPP formats
+even when signed (#1227). Font downloads retry temporary HTTP failures with
+backoff and `Retry-After` (seconds or HTTP date), report waits beyond the
+maximum, and avoid leaving partial files on permanent failure or checksum
+mismatch (#1190). Notification action activation rechecks current read and
+`ResolveAction` authority, treating unreadable items as not found and missing
+`ResolveAction` as permission denied (#1195). #1233 only records contract
+versions in `docs/0.2/PACKAGE_SDK_CONTRACT_VERSIONS.md`.
+
+Coverage was added in `tools/nagi-pkg/src/app_manifest.rs`,
+`user/nagi-init-package-provider/tests/package_trust.rs`,
+`tools/nagi-pkg/tests/manifest_diagnostics.rs`,
+`tools/nagi-installer/tests/metadata_contract.rs`,
+`crates/nagi-capability/tests/permission_flow.rs`, `crates/nagi-init-service-call`,
+and `tests/notification-core/acceptance.rs`, with slot-manifest and font
+download tests in their owning crates. The previously published Ubuntu CI
+for [#1257](https://github.com/Roy-To/NagiOS/actions/runs/51930365680) and
+[#1264](https://github.com/Roy-To/NagiOS/actions/runs/51943631243) succeeded.
+This documentation update did not rerun the tests. Product boot and formal
+System A/B acceptance remain open.
+
+## Local AI — 2026-12-26
+
+Status: **PARTIAL for 0.2-M28 local AI; Host contracts and development-guest
+measurement.** Covered PRs: #1255, #1237, #1222, #1177, #1225, #1212, #1223,
+#1203, #1198, #1191, #1193, #1199, #1258 and #1266.
+
+The isolated process fixture now handles engine-spawn failure, request
+deadlines, releasing reservations after delayed memory admission, stopping and
+reaping a child at the output limit, and verifying reap after pipe failure
+(#1255). The channel contract adds bounded wire frames and lifecycle tests for
+busy, cancel, write/stop deadlines, revocation and expiry, with no product
+integration (#1193). The memory-admission fixture uses only OS MemAvailable,
+reservation/release accounting, AVX2 feature and OS support checks, and
+distinguishes refusal from shortage (#1223). The launch-gate draft tests
+revocation, exact reap and the no-child-created case without enabling product
+launch (#1225). The synthetic local AI process fixture covers two requests in
+one process, busy/cancel/follow-up, timeout recovery, disconnect and malformed
+frames (#1198); the llama.cpp process fixture adds synthetic and ignored
+real-engine coverage for cancel, completion and exit (#1203). #1222 adds a
+synthetic read-only model image fixture, not a real GGUF, and #1177 is a design
+document only.
+
+Measurement work adds the Linux musl llama.cpp v1.2.0 lock/build and Granite
+measurement tooling (#1191), the Files model-runtime Linux Host workflow
+(#1212), a QEMU baseline load probe for four apps (#1199), and a QEMU M28
+four-app real-AI measurement bundle and guest workflow (#1237).
+[The fixed #1258 Ubuntu run](https://github.com/Roy-To/NagiOS/actions/runs/51940528661/job/160592238439)
+passed at `0f8bb9ca8ebce9dffa1ae481a65a72e9278ed9df`, merged as `63c39058`.
+The 4-vCPU, 8 GiB development guest measured real Granite 4.2 3B with
+Notes, Calendar, Files and Settings. Minimum available memory during
+generation was 7,861,920 KiB. The [measurement record](architecture/local-ai-launch-0.2-design.md)
+in #1266 preserves the run and receipt details. This documentation update
+did not rerun the workflows or Host tests. Product E-11 acceptance remains open.
+
+## Browser — 2026-12-26
+
+Status: **PARTIAL for browser feasibility and previews; Host probes and fake
+pages only.** Covered PRs: #1239, #1229, #1228, #1224, #1221, #1196, #1192 and
+#1089.
+
+The Albert Linux preview now has History, Bookmarks and Tabs panels, footer
+navigation, keyboard and wheel input, row clicks, and English/Japanese labels,
+using fixed in-memory fake pages rather than Servo or network content (#1239,
+#1221). A test-only Servo embedder patch supplies one loopback-connected TCP
+stream and never falls back to the normal resolver or connect path on refusal
+or exhaustion (#1229). The Servo embed probe renders an HTML frame into memory
+and verifies known pixels and a pointer-click pixel change under Xvfb/Mesa
+(#1228), with a crate and Linux Host workflow (#1224). The S-1 tooling adds a
+loopback HTTPS fixture and selected strace call counts without printing raw
+paths or arguments (#1192). #1196 is a design-only S-3 network proposal, and
+#1089 adds bookmark star/list/storage, newest-first selection and opening,
+second-delete removal, no confirmation carry across pages, and English/Japanese
+status/button coverage.
+
+The relevant probe, panel, bookmark and Python tests live with their crates and
+`tools/servo` fixtures. These are Host tests and were not run in this update.
+Servo's product isolation, mediated networking, Session/consent/lease/descriptor
+integration, HTTPS verification inside the product, and product Linux/QEMU
+acceptance were not run.
+
+## Compositor — 2026-12-26
+
+Status: **PARTIAL for Desktop input, focus painting and native fonts; Host
+fixtures and contract tests only.** Covered PRs: #1253, #1218, #1210, #1205,
+#1202, #1214, #1105, #1111 and #1260.
+
+Files and shell focus-outline painting is checked against a pixel fixture, with
+outlines following selection moves (#1253). Desktop pointer/wheel negotiation
+for Files and Notes includes pre-first-frame opt-in and keeps focus unchanged
+by scrolling (#1218); the `nagi.desktop.pointer-wheel-support@1` opt-in carries
+launch hints and lease input support and drops stale clicks accumulated during
+painting (#1210). Shell hit testing now uses visible tiles, starts apps only on
+primary press, and resets pointer routes (#1205). The Linux evdev reader
+handles `SYN_REPORT` boundaries, motion, buttons, high-resolution wheel and
+recovery from incomplete or oversized reports without publishing partial input
+(#1202). A shared `nagi_ui::outline::paint_rect_outline` now paints the same
+clipped and one-pixel outlines across Files, Calendar, Home, Notes and the shell
+(#1214).
+
+The bitmap font generator now checks the M/N/R stems, parenthesis and brace
+shapes, and unique printable ASCII glyphs (#1105), fallback Latin glyph upright
+baseline and lowercase placement (#1111), and Japanese glyphs for the three
+added characters (#1260). Coverage lives in the first-party focus/outline tests,
+desktop pointer and shell tests, evdev pointer tests, font generator Host tests
+and generated font data. The Host tests were not run in this update; product
+Linux and QEMU were not run.
+
+## Tests and CI — 2026-12-26
+
+Status: **PARTIAL for boot, authority, notification, service and release
+evidence; Host checks and workflows only.** Covered PRs: #1242, #1246, #1207,
+#1201, #1209, #1216, #1215, #1200, #1184, #1188, #1182, #1157, #1217, #1226 and
+#1194.
+
+Notification acceptance now checks that a fresh service instance restores read
+and dismissed state and verifies commit and retry conditions after save failure
+(#1242). The Host manager/worker process fixture starts background jobs and
+observes completion, with job-scheduler contract tests (#1246). The new kernel
+policy boundary test rejects downstream patches, patch commands, Nagi-specific
+Kconfig symbols and fragment/config disagreement, and checks the pinned kernel
+tree (#1207). The public-contract test rejects first-party-only identifiers and
+app-specific APIs in IDL, Rust and C public surfaces (#1201). #1209 publishes an
+open security/authority disposition ledger whose release conditions remain
+blocking, with tests that reassignment does not clear an open blocker.
+
+DHCP measurement tooling and a Linux Host workflow evaluate metrics without a
+real DHCP exchange (#1216). Pinned-candidate QEMU receipt scripts and a
+dispatch workflow record source, artifacts and outcomes (#1215), and main-image
+evidence checks source and artifact identity in the guest-flow runner (#1200);
+neither QEMU workflow was run. First-party integration tests check locale-
+independent internal IDs (#1184), a fresh Host process preserving committed
+revocation and explicit deny, the Albert reference public-action round trip,
+and shipped first-party manifest permissions (#1188), and Notes edit batches as
+one Activity transaction with English/Japanese actor distinctions (#1182).
+
+The C3 claim-carry tests confirm that a previous boot's Session terminal is
+settled once even after launch cancellation (#1157), and service
+restart-budget/lifecycle logs are linked to C1/C3 boot launch with Python log
+tests (#1217). The isolated DHCP link probe models address/router/DNS
+publication, renewal generations, link loss, timeout and stale events without
+sockets, packet parsing, routing or persistence (#1226). The principal
+contract test synchronizes the CLOEXEC race with a mutex without product code
+changes (#1194). These Host checks were not run in this update; product Linux
+and QEMU were not run.
+
 # Home stops waiting for its owner — 2026-12-25
 
 Status: **PARTIAL for 0.2-M26; PID 1 does not answer Home yet.** Home gives up
