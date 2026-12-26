@@ -222,6 +222,7 @@
     example.type = "button";
     example.addEventListener("click", () => {
       field.value = catalog("ask.sample");
+      clearQuestionError();
       field.focus();
     });
     const send = element("button", "button button-primary", catalog("ask.send"));
@@ -230,11 +231,23 @@
     stop.type = "button";
     stop.setAttribute("aria-disabled", "true");
     const status = element("p", "ask-status");
+    status.id = "ask-question-status";
     status.setAttribute("role", "status");
     const showQuestionPhase = (phase) => {
       questionPhase = phase;
       status.textContent = phase ? catalog(`ask.${phase}`) : "";
+      if (phase === "invalid") {
+        field.setAttribute("aria-invalid", "true");
+        field.setAttribute("aria-errormessage", status.id);
+      } else {
+        field.removeAttribute("aria-invalid");
+        field.removeAttribute("aria-errormessage");
+      }
     };
+    const clearQuestionError = () => {
+      if (questionPhase === "invalid") showQuestionPhase(null);
+    };
+    field.addEventListener("input", clearQuestionError);
     showQuestionPhase(questionPhase);
     const fake = createFakeQuestion(({ phase }) => {
       const busy = phase === "loading" || phase === "generating";
@@ -247,7 +260,10 @@
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       if (send.getAttribute("aria-disabled") === "true") return;
-      if (!fake.ask(field.value, scenarios.value)) showQuestionPhase("invalid");
+      if (!fake.ask(field.value, scenarios.value)) {
+        showQuestionPhase("invalid");
+        field.focus();
+      }
     });
     bindQuestionKeys(form, field, send, cancelQuestion);
     controls.append(send, stop, example);
