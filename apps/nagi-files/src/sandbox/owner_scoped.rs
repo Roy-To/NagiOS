@@ -502,17 +502,7 @@ impl<'root, 'report> OwnerScopedView<'root, 'report> {
 
     fn persist_tags(&self, state: &OwnerScopedState) -> Result<(), FilesError> {
         self.verify_internal_directory()?;
-        let mut contents = String::new();
-        for (id, tags) in &state.tags {
-            let encoded = tags
-                .iter()
-                .map(|tag| hex_encode(tag.as_bytes()))
-                .collect::<Vec<_>>()
-                .join(",");
-            use std::fmt::Write as _;
-            writeln!(contents, "{id}\t{encoded}")
-                .map_err(|_| FilesError::new(FilesErrorKind::ProviderFailure))?;
-        }
+        let contents = encode_tags_index(&state.tags)?;
         self.root
             .write_temp_and_replace(
                 &internal_path(TEMP_TAG_INDEX_FILE),
@@ -1273,6 +1263,24 @@ fn resource_id(metadata: FilesRootMetadata) -> ResourceId {
     ResourceId((u128::from(metadata.device) << 64) | u128::from(metadata.inode))
 }
 
+fn encode_tags_index(tags: &BTreeMap<ResourceId, Vec<String>>) -> Result<String, FilesError> {
+    let mut contents = String::new();
+    for (id, tags) in tags {
+        let encoded = tags
+            .iter()
+            .map(|tag| hex_encode(tag.as_bytes()))
+            .collect::<Vec<_>>()
+            .join(",");
+        use std::fmt::Write as _;
+        writeln!(contents, "{id}\t{encoded}")
+            .map_err(|_| FilesError::new(FilesErrorKind::ProviderFailure))?;
+        if contents.len() > MAX_METADATA_INDEX_BYTES {
+            return Err(FilesError::new(FilesErrorKind::ProviderFailure));
+        }
+    }
+    Ok(contents)
+}
+
 fn read_index_text(root: &FilesRootView<'_>, path: &Path) -> Result<Option<String>, FilesError> {
     let metadata = match root.metadata(path) {
         Ok(metadata) => metadata,
@@ -1586,6 +1594,21 @@ mod tests {
             .expect("set private Files fixture mode");
     }
 
+    #[test]
+    fn tag_index_rejects_content_above_read_limit() {
+        let mut tags = BTreeMap::new();
+        for index in 0..20_000 {
+            tags.insert(ResourceId(index), vec!["a".repeat(32)]);
+        }
+
+        assert!(matches!(
+            encode_tags_index(&tags)
+                .map(|_| ())
+                .map_err(|error| error.kind),
+            Err(FilesErrorKind::ProviderFailure)
+        ));
+    }
+
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum FakeCopyKind {
         Directory,
@@ -1833,6 +1856,60 @@ mod tests {
             .join("profile-files-v1")
             .join(PROFILE)
             .join("root")
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_tag_capacity_rejection_preserves_the_reopenable_index() {
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_directory(Path::new(INTERNAL_DIR))?;
+                root.create_file_new(Path::new("item"), b"body")?;
+                let item_id = resource_id(root.metadata(Path::new("item"))?);
+                let row_size =
+                    encode_tags_index(&BTreeMap::from([(ResourceId(0), vec!["a".repeat(32)])]))
+                        .unwrap()
+                        .len();
+                let mut tags = BTreeMap::new();
+                for index in 0..(MAX_METADATA_INDEX_BYTES / row_size - 1) {
+                    tags.insert(ResourceId(index as u128), vec!["a".repeat(32)]);
+                }
+                tags.insert(item_id, vec!["original".to_owned()]);
+                let index = encode_tags_index(&tags).unwrap();
+                root.create_file_new(&internal_path(TAG_INDEX_FILE), index.as_bytes())?;
+                Ok(())
+            },
+            |files_root| {
+                let item = Location::parse("item").unwrap();
+                let recovery_reported = Cell::new(false);
+                let initial = files_root
+                    .with_active_root(|root| {
+                        let initial = read_file(&root, &internal_path(TAG_INDEX_FILE)).unwrap();
+                        let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                        assert_eq!(provider.metadata(&item).unwrap().tags, ["original"]);
+                        let updated_tags = (0..20)
+                            .map(|index| format!("new-tag-{index:02}"))
+                            .collect::<Vec<_>>();
+                        assert_eq!(
+                            provider.set_tags(&item, &updated_tags).unwrap_err().kind,
+                            FilesErrorKind::ProviderFailure
+                        );
+                        assert_eq!(provider.metadata(&item).unwrap().tags, ["original"]);
+                        initial
+                    })
+                    .unwrap();
+                files_root
+                    .with_active_root(|root| {
+                        assert_eq!(
+                            read_file(&root, &internal_path(TAG_INDEX_FILE)).unwrap(),
+                            initial
+                        );
+                        let provider = OwnerScopedView::new(root, &recovery_reported);
+                        assert_eq!(provider.metadata(&item).unwrap().tags, ["original"]);
+                    })
+                    .unwrap();
+            },
+        );
     }
 
     #[test]
