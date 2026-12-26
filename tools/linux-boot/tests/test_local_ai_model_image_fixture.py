@@ -178,6 +178,19 @@ class LocalAiImageTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(result.stdout, "")
 
+    def test_descriptor_failure_leaves_the_output_available_for_retry(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "new"
+            sibling = Path(root) / "keep"
+            sibling.write_bytes(b"keep")
+            with patch.object(fixture, "read_descriptor", side_effect=OSError("fixture read failed")):
+                with self.assertRaisesRegex(OSError, "fixture read failed"):
+                    fixture.create(output, 7, MKE2FS)
+            self.assertFalse(output.exists())
+            self.assertEqual(sibling.read_bytes(), b"keep")
+            pin = fixture.create(output, 7, MKE2FS)
+            self.assertEqual(fixture.verify(output, pin, 7, DEBUGFS).generation, 7)
+
     def test_missing_image_rejects_fixture_without_creating_output(self):
         with tempfile.TemporaryDirectory() as root:
             output = Path(root) / "missing"

@@ -77,11 +77,22 @@ def create(output: Path, generation: int, mke2fs: str) -> str:
         for name, payload in PAYLOADS.items():
             (staging / name).write_bytes(payload)
         system.create_image(staging, output, system.MIN_DATA_BLOCKS, mke2fs)
-    storage = json.loads(read_descriptor(output / system.METADATA_NAME))
-    raw = system.encode_metadata(descriptor(generation, storage))
-    with (output / DESCRIPTOR).open("xb") as destination:
-        destination.write(raw)
-    (output / DESCRIPTOR).chmod(0o444)
+    descriptor_path = output / DESCRIPTOR
+    descriptor_created = False
+    try:
+        storage = json.loads(read_descriptor(output / system.METADATA_NAME))
+        raw = system.encode_metadata(descriptor(generation, storage))
+        with descriptor_path.open("xb") as destination:
+            descriptor_created = True
+            destination.write(raw)
+        descriptor_path.chmod(0o444)
+    except (OSError, ValueError, KeyboardInterrupt):
+        if descriptor_created:
+            descriptor_path.unlink()
+        (output / system.METADATA_NAME).unlink()
+        (output / system.IMAGE_NAME).unlink()
+        output.rmdir()
+        raise
     return digest(raw)
 
 
