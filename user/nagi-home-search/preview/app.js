@@ -1,6 +1,27 @@
 (() => {
   "use strict";
 
+  function createLatestHomeLoader(load, apply) {
+    let latest = 0;
+    return async (locale) => {
+      const request = ++latest;
+      try {
+        const payload = await load(locale);
+        if (request !== latest) return false;
+        apply(payload);
+        return true;
+      } catch (error) {
+        if (request !== latest) return false;
+        throw error;
+      }
+    };
+  }
+
+  if (typeof module !== "undefined") {
+    module.exports = { createLatestHomeLoader };
+    return;
+  }
+
   const categoryKeys = [
     ["everything", "search.category.everything"],
     ["apps", "search.category.apps"],
@@ -14,7 +35,6 @@
     locale: "en-US",
     strings: {},
     home: null,
-    homeRequest: 0,
     page: location.hash.startsWith("#/search") ? "search" : "home",
     query: new URLSearchParams(location.hash.split("?")[1] || "").get("q") || "",
     requestId: Date.now() * 1000,
@@ -560,25 +580,21 @@
     notify.timeout = window.setTimeout(() => toast.classList.remove("visible"), 2200);
   }
 
-  async function loadHome(locale = state.locale) {
-    const request = ++state.homeRequest;
-    try {
+  const loadHome = createLatestHomeLoader(
+    async (locale = state.locale) => {
       const response = await fetch(`/api/home?locale=${encodeURIComponent(locale)}`, { cache: "no-store" });
       if (!response.ok) throw new Error("home_request_failed");
-      const payload = await response.json();
-      if (request !== state.homeRequest) return false;
+      return response.json();
+    },
+    (payload) => {
       state.locale = payload.locale;
       state.home = payload;
       state.strings = payload.strings;
       document.documentElement.lang = payload.locale;
       banner.textContent = catalog("home.preview_notice");
       localeSelect.value = payload.locale;
-      return true;
-    } catch (error) {
-      if (request !== state.homeRequest) return false;
-      throw error;
-    }
-  }
+    },
+  );
 
   function render() {
     cancelQuestion();
