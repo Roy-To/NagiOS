@@ -398,11 +398,12 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_a_spawned_engine_releases_admission_for_the_next_answer() {
+    fn cancelling_and_rejecting_engine_output_release_admission_for_the_next_answer() {
         let fixture = TestEngine::new(
             r#"
 IFS= read -r prompt || exit 1
 if [ "$prompt" = hold ]; then exec /bin/sleep 30; fi
+if [ "$prompt" = fail ]; then printf '%s' 'discarded text'; exit 9; fi
 printf '%s' "$prompt"
 "#,
         );
@@ -414,7 +415,8 @@ printf '%s' "$prompt"
             std::thread::spawn(move || serve(server, false, Some(fixture.engine()), FixedMemory));
         for (id, prompt, expected) in [
             (1, "hold\n", Terminal::Failed(Failure::Cancelled)),
-            (2, "次の質問\n", Terminal::Answer("次の質問".into())),
+            (2, "fail\n", Terminal::Failed(Failure::EngineExited)),
+            (3, "次の質問\n", Terminal::Answer("次の質問".into())),
         ] {
             write_frame(
                 &mut client,
