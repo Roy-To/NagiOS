@@ -1,0 +1,11 @@
+[package]
+name = "nagi-local-ai-process-fixture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+nagi-local-ai-channel = { path = "../../crates/nagi-local-ai-channel" }
+
+[workspace]
+resolver = "2"

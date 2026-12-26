@@ -155,4 +155,97 @@ mod small_app_ascii_tests {
             }
         }
     }
+
+    /// Draw one glyph into the 320px surface and read back its 7x9 cell.
+    fn drawn_cell(byte: u8) -> [[bool; 7]; 9] {
+        let text = [byte];
+        let value = core::str::from_utf8(&text).expect("printable ASCII is UTF-8");
+        let (pixels, _, clipped_pixels) = draw_small_app_title(value);
+        assert_eq!(clipped_pixels, 0);
+        core::array::from_fn(|row| {
+            core::array::from_fn(|column| pixels[(CLIP_Y + row) * SURFACE_WIDTH + CLIP_X + column])
+        })
+    }
+
+    #[test]
+    fn capital_m_n_and_r_are_drawn_with_whole_stems() {
+        for byte in [b'M', b'N', b'R'] {
+            let cell = drawn_cell(byte);
+            let name = byte as char;
+            assert!(cell[0].iter().all(|pixel| !pixel), "{name} top margin");
+            assert!(cell[8].iter().all(|pixel| !pixel), "{name} baseline margin");
+            for (row, pixels) in cell.iter().enumerate().take(8).skip(1) {
+                assert!(pixels[0], "{name} left stem is missing in row {row}");
+                assert!(!pixels[6], "{name} touches the next cell in row {row}");
+            }
+        }
+        for byte in [b'M', b'N'] {
+            let cell = drawn_cell(byte);
+            let name = byte as char;
+            for (row, pixels) in cell.iter().enumerate().take(8).skip(1) {
+                assert!(pixels[4], "{name} right stem is missing in row {row}");
+                let ink = pixels.iter().filter(|pixel| **pixel).count();
+                assert!(ink < 5, "{name} is filled solid in row {row}");
+            }
+        }
+        // The legs of M are open below its middle strokes; R closes its bowl
+        // and then opens into a leg, unlike A, which starts with a point.
+        let m = drawn_cell(b'M');
+        assert!((1..4).all(|column| !m[7][column]));
+        let r = drawn_cell(b'R');
+        assert!(r[1][1] && r[1][2] && r[4][1] && r[4][2]);
+        assert!(!r[2][2] && !r[7][2] && r[7][3]);
+    }
+
+    #[test]
+    fn brackets_and_braces_are_drawn_as_different_shapes() {
+        for (left, right) in [
+            (b'(', b'{'),
+            (b']', b'}'),
+            (b')', b'}'),
+            (b')', b']'),
+            (b'[', b'{'),
+            (b'[', b'('),
+        ] {
+            let (a, b) = (drawn_cell(left), drawn_cell(right));
+            let different = (0..9)
+                .flat_map(|row| (0..7).map(move |column| (row, column)))
+                .filter(|&(row, column)| a[row][column] != b[row][column])
+                .count();
+            assert!(
+                different >= 4,
+                "{} and {} differ in only {different} pixels",
+                left as char,
+                right as char
+            );
+        }
+    }
+
+    #[test]
+    fn square_brackets_are_a_mirrored_pair() {
+        let (left, right) = (drawn_cell(b'['), drawn_cell(b']'));
+        for row in 0..9 {
+            for column in 0..3 {
+                assert_eq!(left[row][column], right[row][2 - column], "row {row}");
+            }
+        }
+        assert!(left[1][..3].iter().all(|pixel| *pixel), "upper arm");
+        assert!(left[8][..3].iter().all(|pixel| *pixel), "lower arm");
+        assert!((2..8).all(|row| left[row][0] && !left[row][1]), "open side");
+    }
+
+    #[test]
+    fn no_two_printable_ascii_glyphs_are_drawn_the_same() {
+        for left in 0x20_u8..=0x7e {
+            for right in left + 1..=0x7e {
+                assert_ne!(
+                    drawn_cell(left),
+                    drawn_cell(right),
+                    "{} and {} are drawn the same",
+                    left as char,
+                    right as char
+                );
+            }
+        }
+    }
 }
