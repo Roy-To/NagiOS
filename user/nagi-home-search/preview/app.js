@@ -36,7 +36,7 @@
     strings: {},
     home: null,
     page: location.hash.startsWith("#/search") ? "search" : "home",
-    query: new URLSearchParams(location.hash.split("?")[1] || "").get("q") || "",
+    query: searchQueryFromHash(),
     requestId: Date.now() * 1000,
     activeRequestId: null,
     searchAbort: null,
@@ -92,6 +92,10 @@
       svg.append(path);
     }
     return svg;
+  }
+
+  function searchQueryFromHash() {
+    return new URLSearchParams(location.hash.split("?")[1] || "").get("q") || "";
   }
 
   function navigate(page, query = state.query) {
@@ -640,16 +644,14 @@
   window.addEventListener("pagehide", () => cancelQuestion());
   window.addEventListener("hashchange", () => {
     const page = location.hash.startsWith("#/search") ? "search" : "home";
-    if (page === state.page) return;
+    const query = page === "search" ? searchQueryFromHash() : state.query;
+    if (page === state.page && query === state.query) return;
     window.clearTimeout(state.debounce);
     cancelActiveSearch();
     state.page = page;
+    state.query = query;
     state.category = "everything";
     state.selectedIndex = -1;
-    if (page === "search") {
-      const query = new URLSearchParams(location.hash.split("?")[1] || "").get("q") || "";
-      state.query = query;
-    }
     render();
   });
   document.addEventListener("keydown", (event) => {
