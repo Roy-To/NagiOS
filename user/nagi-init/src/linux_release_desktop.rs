@@ -807,6 +807,11 @@ fn launch(
                 frames.mark_terminal();
                 break;
             }
+            if displayed_frame.is_none() {
+                // Close the launch input boundary after painting, while no
+                // pointer report has been delivered to the new surface.
+                reset_pointer_route(pointer);
+            }
             displayed_frame = Some(frame);
         } else if displayed_frame.is_none() && Instant::now() >= first_frame_deadline {
             break;

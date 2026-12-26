@@ -279,6 +279,50 @@ mod linux {
         use std::os::fd::OwnedFd;
         use std::os::unix::net::UnixStream;
 
+        fn write_record(input: &mut UnixStream, kind: u16, code: u16, value: i32) {
+            let mut bytes = [0u8; 24];
+            bytes[16..18].copy_from_slice(&kind.to_ne_bytes());
+            bytes[18..20].copy_from_slice(&code.to_ne_bytes());
+            bytes[20..].copy_from_slice(&value.to_ne_bytes());
+            input.write_all(&bytes).unwrap();
+        }
+
+        #[test]
+        fn first_frame_pointer_boundary_discards_clicks_queued_during_paint() {
+            use super::super::{SurfaceInputKind, EV_KEY, EV_SYN, SYN_REPORT};
+
+            let (mut input, reader) = UnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            let mut pointer = Some(PointerDevice {
+                device: File::from(OwnedFd::from(reader)),
+                state: PointerState::new(20, 12),
+            });
+            write_record(&mut input, EV_KEY, BTN_LEFT, 1);
+            write_record(&mut input, EV_SYN, SYN_REPORT, 0);
+            write_record(&mut input, EV_KEY, BTN_LEFT, 0);
+            write_record(&mut input, EV_SYN, SYN_REPORT, 0);
+
+            super::super::super::reset_pointer_route(&mut pointer);
+            let pointer = pointer.as_mut().unwrap();
+            assert!(pointer.read_report().unwrap().is_none());
+
+            for pressed in [true, false] {
+                write_record(&mut input, EV_KEY, BTN_LEFT, i32::from(pressed));
+                write_record(&mut input, EV_SYN, SYN_REPORT, 0);
+                let report = pointer.read_report().unwrap().unwrap();
+                assert!(!report.reset);
+                assert_eq!(
+                    report.events,
+                    [SurfaceInputKind::PointerButton {
+                        button: 1,
+                        pressed,
+                        x: 10,
+                        y: 6,
+                    }]
+                );
+            }
+        }
+
         #[test]
         fn nonblocking_reader_waits_for_the_linux_report_delimiter() {
             let (mut input, reader) = UnixStream::pair().unwrap();
@@ -288,13 +332,6 @@ mod linux {
                 state: PointerState::new(20, 12),
             };
             assert!(pointer.read_report().unwrap().is_none());
-            let write_record = |input: &mut UnixStream, kind: u16, code: u16, value: i32| {
-                let mut bytes = [0u8; 24];
-                bytes[16..18].copy_from_slice(&kind.to_ne_bytes());
-                bytes[18..20].copy_from_slice(&code.to_ne_bytes());
-                bytes[20..].copy_from_slice(&value.to_ne_bytes());
-                input.write_all(&bytes).unwrap();
-            };
             write_record(&mut input, super::super::EV_REL, REL_X, 3);
             assert!(pointer.read_report().unwrap().is_none());
             write_record(
