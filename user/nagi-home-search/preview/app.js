@@ -641,6 +641,7 @@
     cancelQuestion = () => {};
     if (!questionDraft) questionPhase = null;
     if (!state.home) return;
+    if (dialog.open) closeDialog();
     banner.textContent = catalog("home.preview_notice");
     if (state.page === "search") renderSearch();
     else renderHome(questionDraft);
