@@ -161,6 +161,23 @@ class MeasurementPreflightTest(unittest.TestCase):
 
 
 class MeasurementEvidenceTest(unittest.TestCase):
+    def test_matrix_refuses_a_later_occupied_trial_before_starting_any_trial(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(module, "measure") as measure:
+            cache = Path(folder)
+            later = cache / "avx2-4-3"
+            later.mkdir()
+            evidence = later / "llama-server.log"
+            evidence.write_bytes(b"previous matrix evidence")
+            configs = {
+                ("baseline", 2): (Path("baseline"), ()),
+                ("avx2", 4): (Path("avx2"), ()),
+            }
+            with self.assertRaises(FileExistsError):
+                module.measure_matrix(configs, Path("model.gguf"), cache)
+            measure.assert_not_called()
+            self.assertEqual(list(cache.iterdir()), [later])
+            self.assertEqual(evidence.read_bytes(), b"previous matrix evidence")
+
     def test_exit_during_health_probe_does_not_count_as_ready(self):
         with (
             patch.object(module.subprocess, "Popen") as spawn,

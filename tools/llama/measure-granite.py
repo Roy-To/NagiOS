@@ -251,6 +251,15 @@ def gguf_metadata(log):
 def measure_matrix(configs, model, cache):
     cases = {key: [] for key in configs}
     metadata = {}
+    directories = {
+        (profile, threads, repeat): cache / f"{profile}-{threads}-{repeat + 1}"
+        for profile, threads in configs
+        for repeat in range(3)
+    }
+    for directory in directories.values():
+        log = directory / "llama-server.log"
+        if os.path.lexists(log):
+            raise FileExistsError(f"measurement log already exists: {log}")
     for repeat in range(3):
         # Alternate case order and prompt order on the same runner.
         order = list(cases)
@@ -258,7 +267,7 @@ def measure_matrix(configs, model, cache):
             order.reverse()
         for profile, threads in order:
             prompts = LENGTH_PROMPTS if repeat % 2 == 0 else LENGTH_PROMPTS[::-1]
-            trial = cache / f"{profile}-{threads}-{repeat + 1}"
+            trial = directories[profile, threads, repeat]
             trial.mkdir(exist_ok=True)
             server, engine_args = configs[profile, threads]
             result = measure(server, model, trial, threads, prompts, 16, engine_args)
