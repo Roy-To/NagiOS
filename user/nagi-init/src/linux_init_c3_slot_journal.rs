@@ -5,6 +5,9 @@
 //! incomplete or unreadable journal is `Unknown` and cannot run another
 //! effect. The journal is append-only so opaque operation IDs can be checked
 //! for exact replay after a process restart.
+//!
+//! One case is recovered on open: a last record that an earlier boot did not
+//! finish appending. See `recover_unfinished_append`.
 
 use crate::c3_system_service_recovery::RecoveryScopeSnapshot;
 use crate::task24_c3_journal_bootstrap_contract::{
@@ -30,6 +33,8 @@ use std::time::{Duration, Instant};
 #[path = "c3_journal_append.rs"]
 mod append;
 use append::{append_all_or_nothing, AppendError};
+#[path = "c3_journal_tail.rs"]
+mod tail;
 
 const JOURNAL_MAGIC: &[u8; 8] = b"NGIC3SL1";
 const JOURNAL_VERSION: u8 = 5;
@@ -814,9 +819,18 @@ impl C3SlotJournal {
     }
 
     fn verify_initialized(&self) -> Result<(), C3SlotJournalError> {
+        self.verify_initialized_with(linux_boot_id)
+    }
+
+    fn verify_initialized_with(
+        &self,
+        boot_id: impl FnOnce() -> Result<BootId, C3SlotJournalError>,
+    ) -> Result<(), C3SlotJournalError> {
         let _lock = self.lock_exclusive()?;
-        let scan = scan_journal(&self.path, &self.service_id, None)
-            .map_err(|_| C3SlotJournalError::Unknown)?;
+        let scan = match scan_journal(&self.path, &self.service_id, None) {
+            Ok(scan) => scan,
+            Err(()) => self.recover_unfinished_append(boot_id)?,
+        };
         if scan.initialized {
             Ok(())
         } else {
@@ -1062,6 +1076,44 @@ impl C3SlotJournal {
             c3_launch_generation,
             scope_binding_digest,
             state,
+            Some(deadline),
+            &Instant::now,
+            effect,
+        )
+    }
+
+    /// Clear the current launch, like `transition_next_until`. If C1 may still
+    /// hold the operation of an earlier boot, the record keeps naming it.
+    pub(super) fn transition_retired_until(
+        &self,
+        catalog_generation: NonZeroU64,
+        c3_launch_generation: NonZeroU64,
+        scope_binding_digest: [u8; 32],
+        deadline: Instant,
+        effect: impl FnOnce() -> io::Result<()>,
+    ) -> Result<C3DurableSlotReceipt, C3SlotJournalError> {
+        let _lock = self.lock_exclusive_until(deadline)?;
+        ensure_cleanup_deadline_not_expired(Some(deadline))?;
+        let mut scan = scan_journal(&self.path, &self.service_id, None)
+            .map_err(|_| C3SlotJournalError::Unknown)?;
+        ensure_cleanup_deadline_not_expired(Some(deadline))?;
+        let operation_id = scan
+            .highest_operation_id
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(C3SlotJournalError::Unknown)?;
+        let mut transition = C3SlotTransition::new(
+            &self.service_id,
+            catalog_generation,
+            c3_launch_generation,
+            scope_binding_digest,
+            operation_id,
+            C3SlotState::ClearedAndAbsent,
+        )?;
+        transition.c1_operation_id = scan.unsettled_c1_operation();
+        self.transition_scanned_with_deadline(
+            &mut scan,
+            transition,
             Some(deadline),
             &Instant::now,
             effect,
@@ -1649,12 +1701,13 @@ impl C3SlotJournal {
         } else {
             scan.reservation.is_none()
                 && row.operation_id > scan.highest_operation_id
-                && valid_transition(
-                    scan.current.as_ref().map(|record| &record.row),
-                    scan.highest_catalog_generation,
-                    scan.highest_c3_launch_generation,
-                    &row,
-                )
+                && (scan.is_claim_keeping_clear(&row)
+                    || valid_transition(
+                        scan.current.as_ref().map(|record| &record.row),
+                        scan.highest_catalog_generation,
+                        scan.highest_c3_launch_generation,
+                        &row,
+                    ))
         };
         if !is_valid
             || !valid_evidence_scope_pair(&row)
@@ -1843,10 +1896,21 @@ impl C3SlotJournal {
         let _lock = self.lock_exclusive()?;
         let mut scan = scan_journal(&self.path, &self.service_id, None)
             .map_err(|_| C3SlotJournalError::Unknown)?;
-        if scan.pending.is_some() || scan.reservation.is_some() || scan.occupied_record().is_some()
-        {
+        let blocked = scan.pending.is_some()
+            || scan.reservation.is_some()
+            || scan.occupied_record().is_some();
+        // A start that ended before C1 took over leaves a clear slot that still
+        // names an earlier operation. A clear is valid only in its own boot, so
+        // a later boot writes the next one.
+        let held = scan.claim_holding_clear().map(|record| record.boot_id);
+        let boot = if blocked || held.is_some() {
+            Some(boot_id()?)
+        } else {
+            None
+        };
+        if let Some(boot) = boot.filter(|_| blocked || held != Some(boot)) {
             let clear = scan
-                .prior_boot_clear_record(&self.service_id, boot_id()?)
+                .prior_boot_clear_record(&self.service_id, boot)
                 .ok_or(C3SlotJournalError::Unknown)?;
             scan = self
                 .append_and_readback(&clear.record, None)
@@ -1940,11 +2004,15 @@ impl C3SlotJournal {
         if scan.pending.is_some() || scan.reservation.is_some() {
             return C3SlotJournalReadback::Unknown;
         }
+        let keeps_claim = scan.current_keeps_claim;
         match scan.current {
             Some(mut record) => {
                 if record.kind == RecordKind::PriorBootClearedWithClaim {
                     record.row.c1_operation_id = 0;
                     record.row.scope_binding_digest = [0; 32];
+                } else if keeps_claim {
+                    // The operation belongs to an earlier launch, not this row.
+                    record.row.c1_operation_id = 0;
                 }
                 C3SlotJournalReadback::Committed(C3DurableSlotRowReadback {
                     service_id: record.row.service_id,
@@ -2155,6 +2223,61 @@ impl C3SlotJournal {
         }
         let result = result.ok_or(C3SlotJournalError::Unknown)?;
         Ok((result, receipt))
+    }
+
+    /// Drop a last record whose append did not finish, if an earlier boot left
+    /// it. The caller holds the journal lock.
+    ///
+    /// An effect runs only after its intent was written and read back. So an
+    /// unfinished intent had no effect, and an unfinished later record leaves
+    /// the same state as an intent alone. The prior-boot clearing that follows
+    /// already handles that state, because no child outlives its boot.
+    ///
+    /// Within one boot a child may still be running, so nothing is dropped when
+    /// the last valid record is from this boot or does not name its boot.
+    fn recover_unfinished_append(
+        &self,
+        boot_id: impl FnOnce() -> Result<BootId, C3SlotJournalError>,
+    ) -> Result<JournalScan, C3SlotJournalError> {
+        let unknown = |_| C3SlotJournalError::Unknown;
+        let mut file = open_existing_private_file(&self.path, false).map_err(unknown)?;
+        let (before, valid_len) = scan_journal_records(&mut file, &self.service_id, None)
+            .map_err(|()| C3SlotJournalError::Unknown)?;
+        let valid_len = valid_len.ok_or(C3SlotJournalError::Unknown)?;
+        let last_boot = before
+            .last_record
+            .as_ref()
+            .and_then(|record| record.boot_id)
+            .ok_or(C3SlotJournalError::Unknown)?;
+        if last_boot == boot_id()? {
+            return Err(C3SlotJournalError::Unknown);
+        }
+
+        file.seek(io::SeekFrom::Start(valid_len)).map_err(unknown)?;
+        let mut tail = Vec::new();
+        Read::take(&mut file, tail::MAX_RECORD_LEN as u64)
+            .read_to_end(&mut tail)
+            .map_err(unknown)?;
+        let next_revision = before
+            .last_revision
+            .checked_add(1)
+            .ok_or(C3SlotJournalError::Unknown)?;
+        if !tail::is_cut_short(&tail, &self.service_id, next_revision, &last_boot) {
+            return Err(C3SlotJournalError::Unknown);
+        }
+
+        file.set_len(valid_len).map_err(unknown)?;
+        file.sync_all().map_err(unknown)?;
+        super::log_pid1_stderr(format_args!(
+            "nagi-init: C3 slot journal dropped an unfinished last record after an earlier boot bytes={} revision={next_revision}",
+            tail.len()
+        ));
+        let after = scan_journal(&self.path, &self.service_id, None)
+            .map_err(|()| C3SlotJournalError::Unknown)?;
+        if after.last_record != before.last_record {
+            return Err(C3SlotJournalError::Unknown);
+        }
+        Ok(after)
     }
 
     fn lock_exclusive(&self) -> Result<ExclusiveFileLock, C3SlotJournalError> {
@@ -2618,9 +2741,52 @@ struct JournalScan {
     prior_boot_clear: Option<PriorBootClear>,
     quarantined_scope: Option<RecoveryScopeSnapshot>,
     quarantined_live: Option<JournalRecord>,
+    /// The Live record that the latest prior-boot clear named, for as long as
+    /// no later record names a C1 operation of its own. Until then C1 may still
+    /// hold that operation, however many starts were cancelled in between.
+    unsettled_live: Option<JournalRecord>,
+    /// The pending or current record clears a launch and keeps that claim.
+    pending_keeps_claim: bool,
+    current_keeps_claim: bool,
+    /// Scope of the launch that `current` cleared while keeping the claim.
+    retired_scope: Option<RecoveryScopeSnapshot>,
 }
 
 impl JournalScan {
+    fn unsettled_c1_operation(&self) -> Option<NonZeroU64> {
+        self.unsettled_live
+            .as_ref()
+            .and_then(|live| NonZeroU64::new(live.row.c1_operation_id))
+    }
+
+    /// Whether `next` clears the current launch, which C1 never took over, and
+    /// names the operation that C1 may still hold from an earlier boot.
+    fn is_claim_keeping_clear(&self, next: &JournalRow) -> bool {
+        let mut plain = next.clone();
+        plain.c1_operation_id = 0;
+        next.state == C3SlotState::ClearedAndAbsent
+            && self.unsettled_c1_operation() == NonZeroU64::new(next.c1_operation_id)
+            && next.c1_operation_id != 0
+            && self.reservation.is_none()
+            && self.current.as_ref().is_some_and(|current| {
+                current.row.state == C3SlotState::Live && current.row.c1_operation_id == 0
+            })
+            && valid_transition(
+                self.current.as_ref().map(|current| &current.row),
+                self.highest_catalog_generation,
+                self.highest_c3_launch_generation,
+                &plain,
+            )
+    }
+
+    /// The current record, if the slot is clear and it names an operation that
+    /// C1 may still hold.
+    fn claim_holding_clear(&self) -> Option<&JournalRecord> {
+        self.current.as_ref().filter(|current| {
+            self.current_keeps_claim || current.kind == RecordKind::PriorBootClearedWithClaim
+        })
+    }
+
     fn occupied_record(&self) -> Option<&JournalRecord> {
         self.current.as_ref().filter(|record| {
             matches!(
@@ -2640,7 +2806,8 @@ impl JournalScan {
             .pending
             .as_ref()
             .or(self.reservation.as_ref())
-            .or(occupied)?;
+            .or(occupied)
+            .or_else(|| self.claim_holding_clear())?;
         let prior_boot = newest.boot_id?;
         if prior_boot == current_boot
             || self
@@ -2658,11 +2825,14 @@ impl JournalScan {
                 .filter(|record| record.row.catalog_generation == self.highest_catalog_generation)
                 .and_then(|record| record.row.scope_snapshot.clone())
                 .or_else(|| {
-                    self.quarantined_scope.clone().or_else(|| {
-                        self.prior_boot_clear
-                            .as_ref()
-                            .and_then(|clear| clear.scope.clone())
-                    })
+                    self.quarantined_scope
+                        .clone()
+                        .or_else(|| self.retired_scope.clone())
+                        .or_else(|| {
+                            self.prior_boot_clear
+                                .as_ref()
+                                .and_then(|clear| clear.scope.clone())
+                        })
                 })
         });
         // Only an already committed Live binding can attest which C1
@@ -2687,7 +2857,10 @@ impl JournalScan {
                         .launch_evidence
                         .is_some_and(|evidence| evidence.state == LaunchEvidenceState::Running)
             })
-            .cloned();
+            .cloned()
+            // Otherwise this start ended before C1 took over, and the claim of
+            // the boot before it still stands.
+            .or_else(|| self.unsettled_live.clone());
         let correlation = correlated_live
             .as_ref()
             .map(|live| (live.row.c1_operation_id, live.row.scope_binding_digest));
@@ -2910,9 +3083,28 @@ fn scan_journal_file(
     service_id: &str,
     requested_operation_id: Option<NonZeroU64>,
 ) -> Result<JournalScan, ()> {
+    match scan_journal_records(file, service_id, requested_operation_id)? {
+        (scan, None) => Ok(scan),
+        (_, Some(_)) => Err(()),
+    }
+}
+
+/// Scan up to the end of the file or the first record that cannot be read. In
+/// the second case, also return where that record starts.
+fn scan_journal_records(
+    file: &mut File,
+    service_id: &str,
+    requested_operation_id: Option<NonZeroU64>,
+) -> Result<(JournalScan, Option<u64>), ()> {
     validate_private_file(file).map_err(|_| ())?;
     let mut scan = JournalScan::default();
-    while let Some(record) = read_record(file)? {
+    loop {
+        let start = file.stream_position().map_err(|_| ())?;
+        let record = match read_record(file) {
+            Ok(Some(record)) => record,
+            Ok(None) => break,
+            Err(()) => return Ok((scan, Some(start))),
+        };
         if record.row.service_id != service_id
             || record.revision
                 != scan
@@ -2968,9 +3160,13 @@ fn scan_journal_file(
                 scan.highest_operation_id = record.row.operation_id;
                 scan.highest_c3_launch_generation = record.row.c3_launch_generation;
                 scan.current = Some(record.clone());
+                scan.unsettled_live = expected.correlated_live.clone();
                 scan.prior_boot_clear = Some(expected);
                 scan.quarantined_scope = None;
                 scan.quarantined_live = None;
+                scan.pending_keeps_claim = false;
+                scan.current_keeps_claim = false;
+                scan.retired_scope = None;
             }
             RecordKind::Reservation => {
                 if scan.pending.is_some()
@@ -3034,7 +3230,10 @@ fn scan_journal_file(
                     } else {
                         record.row.operation_id > scan.highest_operation_id
                     };
-                let transition_is_valid = if reserved_transition || reserved_launch_identity_update
+                let keeps_claim = scan.is_claim_keeping_clear(&record.row);
+                let transition_is_valid = if reserved_transition
+                    || reserved_launch_identity_update
+                    || keeps_claim
                 {
                     true
                 } else if record.row.state == C3SlotState::Live && record.row.c1_operation_id == 0 {
@@ -3071,6 +3270,10 @@ fn scan_journal_file(
                         && record.row.launch_evidence.is_none()
                         && record.row.scope_snapshot.is_none();
                 }
+                if record.row.c1_operation_id != 0 && !keeps_claim {
+                    scan.unsettled_live = None;
+                }
+                scan.pending_keeps_claim = keeps_claim;
                 scan.pending = Some(record.clone());
             }
             RecordKind::Committed => {
@@ -3105,6 +3308,8 @@ fn scan_journal_file(
                         .as_ref()
                         .filter(|before| same_slot_binding(&before.row, &record.row))
                         .and_then(|before| before.row.scope_snapshot.clone())
+                        // The launch may have been retired just before.
+                        .or_else(|| scan.retired_scope.take())
                 } else {
                     None
                 };
@@ -3125,6 +3330,12 @@ fn scan_journal_file(
                 {
                     scan.prior_boot_clear = None;
                 }
+                scan.current_keeps_claim = std::mem::take(&mut scan.pending_keeps_claim);
+                scan.retired_scope = scan
+                    .current
+                    .as_ref()
+                    .filter(|_| scan.current_keeps_claim)
+                    .and_then(|before| before.row.scope_snapshot.clone());
                 scan.current = Some(record.clone());
             }
         }
@@ -3134,7 +3345,7 @@ fn scan_journal_file(
     if !scan.initialized {
         return Err(());
     }
-    Ok(scan)
+    Ok((scan, None))
 }
 
 fn committed_row_matches_intent(intent: &JournalRow, committed: &JournalRow) -> bool {
@@ -5856,6 +6067,465 @@ mod tests {
             journal.readback(),
             C3SlotJournalReadback::Committed(_)
         ));
+    }
+
+    /// The byte offset where each record of the journal ends.
+    fn record_ends(path: &std::path::Path) -> Vec<usize> {
+        let mut file = fs::File::open(path).unwrap();
+        let mut ends = Vec::new();
+        while super::read_record(&mut file).unwrap().is_some() {
+            ends.push(file.stream_position().unwrap() as usize);
+        }
+        ends
+    }
+
+    const LATER_BOOT: super::BootId = [0x7e; 16];
+
+    #[test]
+    fn an_unfinished_last_record_is_dropped_only_for_an_earlier_boot() {
+        let directory = TestDirectory::new();
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        reserved_live_launch(&journal, 1, || Ok(())).unwrap();
+        let whole = fs::read(&journal.path).unwrap();
+        let ends = record_ends(&journal.path);
+        // Genesis, reservation, intent, staged launch identity, completion.
+        assert_eq!(ends.len(), 5);
+
+        for last in 2..ends.len() {
+            let (start, end) = (ends[last - 1], ends[last]);
+            // Inside the header, the body and the checksum.
+            for cut in [start + 1, start + 62, start + 100, end - 32, end - 1] {
+                let label = format!("record {last} cut at {}", cut - start);
+                fs::write(&journal.path, &whole[..cut]).unwrap();
+                assert!(C3SlotJournal::open(&journal.path, SERVICE_ID).is_err());
+                assert_eq!(
+                    journal.verify_initialized_with(|| Err(C3SlotJournalError::Rejected)),
+                    Err(C3SlotJournalError::Rejected),
+                    "{label}"
+                );
+                assert_eq!(fs::read(&journal.path).unwrap(), whole[..cut], "{label}");
+
+                journal
+                    .verify_initialized_with(|| Ok(LATER_BOOT))
+                    .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+                assert_eq!(fs::read(&journal.path).unwrap(), whole[..start], "{label}");
+                // The slot is usable only after the usual prior-boot clearing.
+                assert!(journal.reserve_next_generation().is_err(), "{label}");
+                assert!(matches!(
+                    journal.readback_for_fresh_owner_with(|| Ok(LATER_BOOT)),
+                    Ok(C3SlotJournalReadback::Committed(ref row))
+                        if row.state() == C3SlotState::ClearedAndAbsent
+                ));
+                journal.reserve_next_generation().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn an_unfinished_last_record_of_the_same_boot_stays_unknown() {
+        let directory = TestDirectory::new();
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        reserved_live_launch(&journal, 1, || Ok(())).unwrap();
+        let whole = fs::read(&journal.path).unwrap();
+        for cut in [whole.len() - 1, whole.len() - 100] {
+            fs::write(&journal.path, &whole[..cut]).unwrap();
+            // The records name the boot that this test runs in.
+            assert_eq!(
+                journal.verify_initialized_with(super::linux_boot_id),
+                Err(C3SlotJournalError::Unknown)
+            );
+            assert_eq!(fs::read(&journal.path).unwrap(), whole[..cut]);
+        }
+    }
+
+    #[test]
+    fn an_unfinished_record_after_one_without_a_boot_id_stays_unknown() {
+        let directory = TestDirectory::new();
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        journal.reserve_next_generation().unwrap();
+        let whole = fs::read(&journal.path).unwrap();
+        let cut = &whole[..record_ends(&journal.path)[0] + 62];
+        fs::write(&journal.path, cut).unwrap();
+        assert_eq!(
+            journal.verify_initialized_with(|| Ok(LATER_BOOT)),
+            Err(C3SlotJournalError::Unknown)
+        );
+        assert_eq!(fs::read(&journal.path).unwrap(), cut);
+    }
+
+    #[test]
+    fn a_damaged_complete_record_stays_unknown_wherever_it_is() {
+        let directory = TestDirectory::new();
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        reserved_live_launch(&journal, 1, || Ok(())).unwrap();
+        let whole = fs::read(&journal.path).unwrap();
+        let ends = record_ends(&journal.path);
+        let mut start = 0;
+        for end in ends {
+            let scope_len_at =
+                start + super::HEADER_LEN + SERVICE_ID.len() + super::V5_LAUNCH_EVIDENCE_LEN;
+            // Checksum, body, and the length that says how much should follow.
+            for at in [end - 1, start + super::HEADER_LEN, scope_len_at + 1] {
+                let mut damaged = whole.clone();
+                damaged[at] ^= 0x20;
+                fs::write(&journal.path, &damaged).unwrap();
+                assert_eq!(
+                    journal.verify_initialized_with(|| Ok(LATER_BOOT)),
+                    Err(C3SlotJournalError::Unknown),
+                    "byte {at}"
+                );
+                assert_eq!(fs::read(&journal.path).unwrap(), damaged, "byte {at}");
+            }
+            // A longer length and a wrong checksum together look like a cut.
+            for more in [1, 40] {
+                let mut damaged = whole.clone();
+                damaged[scope_len_at] = damaged[scope_len_at].wrapping_add(more);
+                damaged[end - 1] ^= 0x20;
+                fs::write(&journal.path, &damaged).unwrap();
+                assert_eq!(
+                    journal.verify_initialized_with(|| Ok(LATER_BOOT)),
+                    Err(C3SlotJournalError::Unknown),
+                    "length +{more} at {scope_len_at}"
+                );
+                assert_eq!(fs::read(&journal.path).unwrap(), damaged);
+            }
+            start = end;
+        }
+    }
+
+    /// Records of the running boot become those of an earlier one.
+    fn end_boot(journal: &C3SlotJournal, name: u8) {
+        let current = super::linux_boot_id().unwrap();
+        rewrite_records(journal, |record| {
+            if record.boot_id == Some(current) {
+                record.boot_id = Some([name; 16]);
+            }
+        });
+    }
+
+    fn rewrite_records(journal: &C3SlotJournal, change: impl Fn(&mut super::JournalRecord)) {
+        let mut file = fs::File::open(&journal.path).unwrap();
+        let mut bytes = Vec::new();
+        while let Some(mut record) = super::read_record(&mut file).unwrap() {
+            change(&mut record);
+            bytes.extend(super::encode_record(&record).unwrap());
+        }
+        fs::write(&journal.path, bytes).unwrap();
+    }
+
+    struct Start {
+        clear: super::PriorBootClear,
+        scope: RecoveryScopeSnapshot,
+        instance: NonZeroU64,
+    }
+
+    /// Clear what the previous boot left, reserve and launch, as PID 1 does.
+    fn start(journal: &C3SlotJournal) -> Result<Start, C3SlotJournalError> {
+        journal.readback_for_fresh_owner()?;
+        let clear = journal
+            .latest_prior_boot_clear()?
+            .ok_or(C3SlotJournalError::Unknown)?;
+        let reservation = journal.reserve_next_generation()?;
+        let scope = scope_snapshot(reservation.launch_generation().get());
+        let instance = reservation.operation_id();
+        journal.transition_reserved_launch(
+            reservation,
+            scope.catalog_generation,
+            scope.binding_digest,
+            scope.clone(),
+            |stage| {
+                stage(4108)?;
+                Ok(4108)
+            },
+        )?;
+        Ok(Start {
+            clear,
+            scope,
+            instance,
+        })
+    }
+
+    fn retire(journal: &C3SlotJournal, start: &Start) -> Result<(), C3SlotJournalError> {
+        journal
+            .transition_retired_until(
+                start.scope.catalog_generation,
+                start.scope.c3_launch_generation,
+                start.scope.binding_digest,
+                Instant::now() + Duration::from_secs(5),
+                || Ok(()),
+            )
+            .map(|_| ())
+    }
+
+    fn claim(
+        journal: &C3SlotJournal,
+        scope: &RecoveryScopeSnapshot,
+        operation: u64,
+    ) -> Result<(), C3SlotJournalError> {
+        journal
+            .with_c1_correlated_live_receipt(
+                scope.catalog_generation,
+                scope.c3_launch_generation,
+                &scope.binding_digest,
+                C1RecoveryOperationCorrelation::new(nonzero(operation), scope.binding_digest),
+                || Ok(()),
+            )
+            .map(|_| ())
+    }
+
+    fn receipt(
+        journal: &C3SlotJournal,
+        start: &Start,
+        operation: u64,
+        digest: [u8; 32],
+    ) -> Result<super::PriorBootClearedReceipt, C3SlotJournalError> {
+        journal.read_prior_boot_cleared_receipt_until(
+            &start.clear,
+            &start.scope,
+            start.instance,
+            4108,
+            C1RecoveryOperationCorrelation::new(nonzero(operation), digest),
+            Instant::now() + Duration::from_secs(5),
+        )
+    }
+
+    /// Boot 1 launched generation 1, and C1 bound operation 77 to it.
+    fn journal_with_claim_from_boot_1(directory: &TestDirectory) -> C3SlotJournal {
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        reserved_live_launch(&journal, 1, || Ok(())).unwrap();
+        claim(&journal, &scope_snapshot(1), 77).unwrap();
+        end_boot(&journal, 1);
+        journal
+    }
+
+    fn assert_start_settles_the_claim_from_boot_1(journal: &C3SlotJournal, label: &str) {
+        use nagi_system_service_recovery_contract::{
+            C3DurablePriorBootClearedReceipt, C3DurableRecoverySlotReceipt,
+        };
+        let old = scope_snapshot(1);
+        let next = start(journal).unwrap_or_else(|error| panic!("{label}: {error:?}"));
+        let found = receipt(journal, &next, 77, old.binding_digest)
+            .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+        assert_eq!(found.c1_operation_id(), Some(nonzero(77)), "{label}");
+        assert_eq!(found.previous_boot_id(), &[1; 16], "{label}");
+        assert_eq!(
+            found.current_boot_id(),
+            &super::linux_boot_id().unwrap(),
+            "{label}"
+        );
+        assert_eq!(found.previous_c3_launch_instance_id(), nonzero(1));
+        assert_eq!(found.previous_scope().c3_launch_generation(), nonzero(1));
+        // Another operation or scope of C1 is still refused.
+        for (operation, digest) in [(78, old.binding_digest), (77, next.scope.binding_digest)] {
+            assert!(matches!(
+                receipt(journal, &next, operation, digest),
+                Err(C3SlotJournalError::Rejected)
+            ));
+        }
+    }
+
+    #[test]
+    fn cancelled_starts_keep_the_claim_of_an_earlier_boot() {
+        for cancelled in 0..4 {
+            let directory = TestDirectory::new();
+            let journal = journal_with_claim_from_boot_1(&directory);
+            for boot in 0..cancelled {
+                let cancelled = start(&journal).unwrap();
+                retire(&journal, &cancelled).unwrap();
+                let C3SlotJournalReadback::Committed(row) = journal.readback() else {
+                    panic!("a cancelled start must leave a readable row");
+                };
+                assert_eq!(row.state(), C3SlotState::ClearedAndAbsent);
+                assert_eq!(row.c1_operation_id(), None, "not this launch's operation");
+                end_boot(&journal, 2 + boot);
+            }
+            assert_start_settles_the_claim_from_boot_1(
+                &journal,
+                &format!("{cancelled} cancelled starts"),
+            );
+        }
+    }
+
+    #[test]
+    fn a_start_that_ran_out_of_space_anywhere_keeps_the_claim() {
+        // Appends: 0 clear, 1 reservation, 2 intent, 3 staged identity,
+        // 4 completion, 5 and 6 retirement.
+        for append in 0..=7 {
+            let directory = TestDirectory::new();
+            let journal = journal_with_claim_from_boot_1(&directory);
+            super::append::faults::fill_data_at_reserve(Some(append));
+            let result = start(&journal).and_then(|started| retire(&journal, &started));
+            super::append::faults::fill_data_at_reserve(None);
+            assert_eq!(result.is_ok(), append == 7, "append {append}");
+            let scan = super::scan_journal(&journal.path, SERVICE_ID, None).unwrap();
+            assert_eq!(scan.last_revision, 7 + append as u64, "append {append}");
+
+            end_boot(&journal, 2);
+            assert_start_settles_the_claim_from_boot_1(&journal, &format!("append {append}"));
+        }
+    }
+
+    #[test]
+    fn a_quarantined_start_keeps_the_claim() {
+        for launched in [false, true] {
+            let directory = TestDirectory::new();
+            let journal = journal_with_claim_from_boot_1(&directory);
+            if launched {
+                let second = start(&journal).unwrap();
+                journal
+                    .transition_next(
+                        second.scope.catalog_generation,
+                        second.scope.c3_launch_generation,
+                        second.scope.binding_digest,
+                        C3SlotState::Quarantined,
+                        || Ok(()),
+                    )
+                    .unwrap();
+            } else {
+                journal.readback_for_fresh_owner().unwrap();
+                let reservation = journal.reserve_next_generation().unwrap();
+                let scope = scope_snapshot(reservation.launch_generation().get());
+                journal
+                    .transition_reserved_quarantine(reservation, scope, || Ok(()))
+                    .unwrap();
+            }
+            end_boot(&journal, 2);
+            assert_start_settles_the_claim_from_boot_1(&journal, &format!("launched {launched}"));
+        }
+    }
+
+    #[test]
+    fn a_start_quarantined_after_it_was_retired_keeps_the_claim() {
+        let directory = TestDirectory::new();
+        let journal = journal_with_claim_from_boot_1(&directory);
+        let second = start(&journal).unwrap();
+        retire(&journal, &second).unwrap();
+        // The checks after the retirement failed, so PID 1 quarantines it.
+        journal
+            .transition_next(
+                second.scope.catalog_generation,
+                second.scope.c3_launch_generation,
+                second.scope.binding_digest,
+                C3SlotState::Quarantined,
+                || Ok(()),
+            )
+            .unwrap();
+        end_boot(&journal, 2);
+        assert_start_settles_the_claim_from_boot_1(&journal, "retired, then quarantined");
+    }
+
+    #[test]
+    fn a_later_claim_replaces_the_earlier_one_for_good() {
+        // C1 bound operation 78 in boot 2, or only began to.
+        for (retired, bound) in [(false, true), (true, true), (false, false)] {
+            let directory = TestDirectory::new();
+            let journal = journal_with_claim_from_boot_1(&directory);
+            let second = start(&journal).unwrap();
+            super::append::faults::fill_data_at_reserve((!bound).then_some(1));
+            assert_eq!(claim(&journal, &second.scope, 78).is_ok(), bound);
+            super::append::faults::fill_data_at_reserve(None);
+            if retired {
+                retire(&journal, &second).unwrap();
+            }
+            end_boot(&journal, 2);
+
+            let old = scope_snapshot(1).binding_digest;
+            match start(&journal) {
+                Ok(third) => {
+                    assert!(!retired);
+                    assert_eq!(third.clear.has_c1_claim(), bound);
+                    assert!(receipt(&journal, &third, 77, old).is_err());
+                    assert_eq!(
+                        receipt(&journal, &third, 78, second.scope.binding_digest).is_ok(),
+                        bound
+                    );
+                }
+                // An ordinary cleared row holds no proof, so this still stops.
+                Err(error) => {
+                    assert!(retired);
+                    assert_eq!(error, C3SlotJournalError::Unknown);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cleared_row_without_the_claim_still_stops() {
+        let directory = TestDirectory::new();
+        let journal = journal_with_claim_from_boot_1(&directory);
+        let second = start(&journal).unwrap();
+        // What a cancelled start wrote before it kept the claim.
+        journal
+            .transition_next(
+                second.scope.catalog_generation,
+                second.scope.c3_launch_generation,
+                second.scope.binding_digest,
+                C3SlotState::ClearedAndAbsent,
+                || Ok(()),
+            )
+            .unwrap();
+        end_boot(&journal, 2);
+        assert!(matches!(start(&journal), Err(C3SlotJournalError::Unknown)));
+        assert!(journal.latest_prior_boot_clear().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_kept_claim_is_cleared_once_per_boot() {
+        let directory = TestDirectory::new();
+        let journal = journal_with_claim_from_boot_1(&directory);
+        let second = start(&journal).unwrap();
+        retire(&journal, &second).unwrap();
+        // The boot that cancelled does not clear its own row.
+        let cancelled = fs::read(&journal.path).unwrap();
+        journal.readback_for_fresh_owner().unwrap();
+        assert_eq!(fs::read(&journal.path).unwrap(), cancelled);
+        assert!(journal.latest_prior_boot_clear().unwrap().is_none());
+
+        end_boot(&journal, 2);
+        assert!(journal
+            .readback_for_fresh_owner_with(|| Err(C3SlotJournalError::Unknown))
+            .is_err());
+        journal.readback_for_fresh_owner().unwrap();
+        let cleared = fs::read(&journal.path).unwrap();
+        journal.readback_for_fresh_owner().unwrap();
+        assert_eq!(fs::read(&journal.path).unwrap(), cleared);
+        assert!(journal
+            .latest_prior_boot_clear()
+            .unwrap()
+            .unwrap()
+            .has_c1_claim());
+    }
+
+    #[test]
+    fn a_cancelled_start_can_only_name_the_claim_it_inherited() {
+        let directory = TestDirectory::new();
+        let journal = journal_with_claim_from_boot_1(&directory);
+        let second = start(&journal).unwrap();
+        retire(&journal, &second).unwrap();
+        rewrite_records(&journal, |record| {
+            if record.row.c1_operation_id == 77
+                && record.row.c3_launch_generation == second.scope.c3_launch_generation.get()
+            {
+                record.row.c1_operation_id = 78;
+            }
+        });
+        assert!(matches!(journal.readback(), C3SlotJournalReadback::Unknown));
+
+        // Without an earlier claim, a retired launch names none.
+        let directory = TestDirectory::new();
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        reserved_live_launch(&journal, 1, || Ok(())).unwrap();
+        journal
+            .transition_retired_until(
+                nonzero(1),
+                nonzero(1),
+                scope_snapshot(1).binding_digest,
+                Instant::now() + Duration::from_secs(5),
+                || Ok(()),
+            )
+            .unwrap();
+        let scan = super::scan_journal(&journal.path, SERVICE_ID, None).unwrap();
+        assert_eq!(scan.last_record.unwrap().row.c1_operation_id, 0);
     }
 
     #[test]

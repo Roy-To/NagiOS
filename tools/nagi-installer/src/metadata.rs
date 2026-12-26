@@ -41,8 +41,8 @@ impl ManifestAdapter<AppManifestContract<'_>> for AppSdkManifestAdapter {
             });
         }
         manifest
-            .validate()
-            .map_err(|error| InstallerError::InvalidMetadata(format!("SDK manifest: {error:?}")))?;
+            .validate_detailed()
+            .map_err(|error| InstallerError::InvalidMetadata(format!("SDK manifest: {error}")))?;
 
         let required_capabilities = manifest
             .requested_capabilities

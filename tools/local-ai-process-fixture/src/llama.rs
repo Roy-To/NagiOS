@@ -1,0 +1,286 @@
+//! Trusted Linux fixture inputs. The test directory must be private and the
+//! pinned executable and verified model must stay immutable during the run.
+
+use nagi_local_ai_channel::{Failure, Terminal, MAX_ANSWER_BYTES};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::thread::{self, JoinHandle};
+
+const MODEL_LOCK: &str = include_str!("../../../third_party/models.lock");
+
+pub struct Llama {
+    executable: PathBuf,
+    model: PathBuf,
+}
+
+impl Llama {
+    #[cfg(test)]
+    pub fn missing_fixture_executable() -> Self {
+        Self {
+            executable: PathBuf::from("/dev/null/fixture-completion"),
+            model: PathBuf::from("/dev/null"),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn synthetic_executable(executable: PathBuf) -> Self {
+        Self {
+            executable,
+            model: PathBuf::from("/dev/null"),
+        }
+    }
+
+    pub fn verify(executable: PathBuf, model: PathBuf) -> io::Result<Self> {
+        if !cfg!(target_os = "linux") {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let executable = fs::canonicalize(executable)?;
+        let model = fs::canonicalize(model)?;
+        let entry = MODEL_LOCK
+            .split_once("[models.granite_4_2_3b]\n")
+            .and_then(|(_, rest)| rest.split("\n[").next())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let field = |key| {
+            entry.lines().find_map(|line| {
+                let (name, value) = line.split_once(" = ")?;
+                (name == key).then_some(value.trim_matches('"'))
+            })
+        };
+        let size = field("size_bytes")
+            .and_then(|size| size.parse::<u64>().ok())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let expected = field("sha256").ok_or(io::ErrorKind::InvalidData)?;
+        let file = File::open(&model)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() != size {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let digest = Command::new("/usr/bin/sha256sum")
+            .env_clear()
+            .stdin(file)
+            .output()?;
+        let digest_text = std::str::from_utf8(&digest.stdout).map_err(io::Error::other)?;
+        if !digest.status.success() || digest_text.split_whitespace().next() != Some(expected) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Self { executable, model })
+    }
+
+    pub fn start(&self, prompt: String) -> io::Result<Inference> {
+        let mut child = Command::new(&self.executable)
+            .env_clear()
+            .args(["--model"])
+            .arg(&self.model)
+            .args([
+                "--binary-file",
+                "/dev/stdin",
+                "--no-conversation",
+                "--offline",
+                "--no-escape",
+                "--no-display-prompt",
+                "--no-warmup",
+                "--no-repack",
+                // The pinned completion tool emits generated tokens at output
+                // verbosity. Pausing the logger also suppresses those tokens.
+                "--log-verbosity",
+                "0",
+                "--threads",
+                "2",
+                "--ctx-size",
+                "1024",
+                "--n-gpu-layers",
+                "0",
+                "--n-predict",
+                "16",
+                "--temp",
+                "0",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let input = thread::spawn(move || stdin.write_all(prompt.as_bytes()));
+        let output_too_large = Arc::new(AtomicBool::new(false));
+        let reported_limit = output_too_large.clone();
+        let output = thread::spawn(move || capture_output(stdout, &reported_limit));
+        Ok(Inference {
+            child,
+            input: Some(input),
+            output: Some(output),
+            output_too_large,
+        })
+    }
+}
+
+fn capture_output(output: impl Read, limit_reached: &AtomicBool) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    output
+        .take(MAX_ANSWER_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_ANSWER_BYTES {
+        limit_reached.store(true, Ordering::Relaxed);
+    }
+    Ok(bytes)
+}
+
+pub struct Inference {
+    child: Child,
+    input: Option<JoinHandle<io::Result<()>>>,
+    output: Option<JoinHandle<io::Result<Vec<u8>>>>,
+    output_too_large: Arc<AtomicBool>,
+}
+
+impl Inference {
+    fn join_input(&mut self) -> io::Result<()> {
+        self.input
+            .take()
+            .expect("input joined only once")
+            .join()
+            .map_err(|_| io::ErrorKind::Other)?
+    }
+
+    fn join_output(&mut self) -> io::Result<Vec<u8>> {
+        self.output
+            .take()
+            .expect("output joined only once")
+            .join()
+            .map_err(|_| io::ErrorKind::Other)?
+    }
+
+    pub fn result(&mut self) -> io::Result<Option<Terminal>> {
+        if self.output_too_large.load(Ordering::Relaxed) {
+            self.stop()?;
+            return Ok(Some(Terminal::Failed(Failure::OutputTooLarge)));
+        }
+        let Some(status) = self.child.try_wait()? else {
+            return Ok(None);
+        };
+        let input = self.join_input();
+        let output = self.join_output();
+        if !status.success() || input.is_err() || output.is_err() {
+            eprintln!(
+                "completion child status: {status}; input delivered: {}; output read: {}",
+                input.is_ok(),
+                output.is_ok()
+            );
+        }
+        Ok(Some(completed_reply(status.success(), input, output)))
+    }
+
+    pub fn stop(&mut self) -> io::Result<()> {
+        if self.child.try_wait()?.is_none() {
+            if let Err(error) = self.child.kill() {
+                if self.child.try_wait()?.is_none() {
+                    return Err(error);
+                }
+            }
+            self.child.wait()?;
+        }
+        // Stopping may break a pipe while the input writer is still active.
+        if self.input.is_some() {
+            let _ = self.join_input();
+        }
+        if self.output.is_some() {
+            // Output is discarded on cancellation. An error draining the
+            // pipe cannot undo the already confirmed child exit.
+            let _ = self.join_output();
+        }
+        Ok(())
+    }
+}
+
+fn completed_reply(success: bool, input: io::Result<()>, output: io::Result<Vec<u8>>) -> Terminal {
+    let Ok(output) = output else {
+        return Terminal::Failed(Failure::EngineExited);
+    };
+    if output.len() > MAX_ANSWER_BYTES {
+        return Terminal::Failed(Failure::OutputTooLarge);
+    }
+    if !success || input.is_err() {
+        return Terminal::Failed(Failure::EngineExited);
+    }
+    match String::from_utf8(output) {
+        Ok(text) if !text.trim().is_empty() => Terminal::Answer(text),
+        _ => Terminal::Failed(Failure::EngineExited),
+    }
+}
+
+impl Drop for Inference {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_confirms_a_reaped_child_even_if_the_output_pipe_failed() {
+        let child = Command::new("/usr/bin/true").spawn().unwrap();
+        let mut work = Inference {
+            child,
+            input: Some(thread::spawn(|| Err(io::ErrorKind::BrokenPipe.into()))),
+            output: Some(thread::spawn(|| Err(io::ErrorKind::BrokenPipe.into()))),
+            output_too_large: Arc::new(AtomicBool::new(false)),
+        };
+        work.stop().expect("process is reaped despite pipe error");
+        assert!(work.child.try_wait().unwrap().is_some());
+        assert!(work.input.is_none());
+        assert!(work.output.is_none());
+    }
+
+    #[test]
+    fn oversized_output_stops_a_still_running_child() {
+        let mut work = Inference {
+            child: Command::new("/bin/sleep").arg("10").spawn().unwrap(),
+            input: Some(thread::spawn(|| Ok(()))),
+            output: None,
+            output_too_large: Arc::new(AtomicBool::new(false)),
+        };
+        let data = vec![b'x'; MAX_ANSWER_BYTES + 2];
+        let captured = capture_output(data.as_slice(), &work.output_too_large).unwrap();
+        assert_eq!(captured.len(), MAX_ANSWER_BYTES + 1);
+        work.output = Some(thread::spawn(move || Ok(captured)));
+        assert!(work.child.try_wait().unwrap().is_none());
+        assert_eq!(
+            work.result().unwrap(),
+            Some(Terminal::Failed(Failure::OutputTooLarge))
+        );
+        assert!(work.child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn a_reaped_engine_returns_only_a_bounded_nonempty_answer() {
+        assert_eq!(
+            completed_reply(true, Ok(()), Err(io::ErrorKind::BrokenPipe.into())),
+            Terminal::Failed(Failure::EngineExited)
+        );
+        for bytes in [vec![0xff], b" \t\n".to_vec()] {
+            assert_eq!(
+                completed_reply(true, Ok(()), Ok(bytes)),
+                Terminal::Failed(Failure::EngineExited)
+            );
+        }
+        assert_eq!(
+            completed_reply(true, Ok(()), Ok(vec![b'x'; MAX_ANSWER_BYTES + 1])),
+            Terminal::Failed(Failure::OutputTooLarge)
+        );
+        assert_eq!(
+            completed_reply(false, Ok(()), Ok(b"discard".to_vec())),
+            Terminal::Failed(Failure::EngineExited)
+        );
+        assert_eq!(
+            completed_reply(true, Ok(()), Ok(b"answer".to_vec())),
+            Terminal::Answer("answer".into())
+        );
+    }
+}

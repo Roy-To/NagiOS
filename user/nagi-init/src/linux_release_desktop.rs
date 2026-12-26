@@ -10,25 +10,30 @@ use super::linux_task24_endpoint_launch::{revoke_login_record, BootLoginIssuer};
 use super::linux_x86_64_process::LinuxProcessOs;
 use super::{
     spawn_with_supervisor, BackendError, C3ApplicationExactReapReceipt,
-    C3ApplicationProcessIdentity, ProcessLifecycle,
+    C3ApplicationProcessIdentity, ProcessLifecycle, ServiceExitStatus,
 };
 use crate::desktop_shell_model::{AppId, ShellAction, ShellModel};
 use crate::profile_volume_notes_owner::AppStorageOwners;
+#[cfg(feature = "linux-home-app")]
+use crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard;
 use libnagi::launch::{LaunchPlacement, LaunchRecord};
 use nagi_desktop_surface_contract::{
     InputSecurityMode, SurfaceFrame, SurfaceInputKind, SurfaceServer, SurfaceServerError,
 };
+#[cfg(feature = "linux-home-app")]
+use nagi_init_package_provider::package_trust::InstalledPackageInventory;
 use nagi_init_package_provider::package_trust::{
     InstalledPackageBlobStore, PackageSecurityProvider, PackageServiceSessionOwner,
     PackageServiceSessionOwnerError,
 };
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
 use nagi_service_contract::ServiceId;
+use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const APP_CLOSE_INPUT_DRAIN: Duration = Duration::from_secs(1);
@@ -50,6 +55,13 @@ mod notes_owner;
 #[path = "linux_release_calendar_owner.rs"]
 mod calendar_owner;
 
+#[cfg(feature = "linux-home-app")]
+#[path = "linux_release_home_owner.rs"]
+mod home_owner;
+
+#[path = "linux_release_pointer.rs"]
+mod pointer;
+
 #[path = "linux_release_desktop_worker.rs"]
 mod worker;
 
@@ -67,6 +79,27 @@ type AppNotesBroker = ();
 type AppCalendarBroker = Option<calendar_owner::CalendarBroker>;
 #[cfg(not(feature = "linux-calendar-app"))]
 type AppCalendarBroker = ();
+
+#[cfg(feature = "linux-home-app")]
+type AppHomeBroker = Option<home_owner::HomeBroker<AppId>>;
+#[cfg(not(feature = "linux-home-app"))]
+type AppHomeBroker = ();
+
+/// The apps that this build can start, by the ID of their signed package.
+const STARTABLE: &[(AppId, &str)] = &[
+    (AppId::Notes, "org.nagi.notes"),
+    #[cfg(feature = "linux-files-app")]
+    (AppId::Files, "org.nagi.files"),
+    #[cfg(any(linux_task24_settings, feature = "linux-settings-surface"))]
+    (AppId::Settings, "org.nagi.settings"),
+    #[cfg(any(
+        all(linux_task24_calendar_app, not(nagi_release_build)),
+        feature = "linux-calendar-app"
+    ))]
+    (AppId::Calendar, "org.nagi.calendar"),
+    #[cfg(feature = "linux-home-app")]
+    (AppId::Home, "org.nagi.home"),
+];
 
 type AppLifecycle = ProcessLifecycle<LinuxProcessOs, ServiceId, LaunchRecord>;
 
@@ -100,6 +133,10 @@ pub(super) fn run(
         .desktop_session(login_lease)
         .map_err(|_| BackendError::IdentityRejected)?;
     let mut model = ShellModel::new(locale);
+    let mut pointer = pointer::PointerDevice::open(
+        libnagi::SURFACE_WIDTH as u16,
+        libnagi::SURFACE_HEIGHT as u16,
+    );
     let mut children = AppLifecycle::new(LinuxProcessOs);
     let mut placement_id = 1u64;
     console.begin_desktop_display_observation();
@@ -112,23 +149,53 @@ pub(super) fn run(
         desktop
             .with_live_session_effect(|_| ())
             .map_err(|_| release_login_revoked("before_input", "session"))?;
-        let input = console
-            .next_desktop_input(Duration::from_millis(50))
-            .map_err(|_| BackendError::Unavailable)?;
-        check_desktop_liveness(boot, &mut login_live, "after_input")?;
-        let event = match input {
-            DesktopInput::Idle | DesktopInput::Other => continue,
-            DesktopInput::SyncLost => {
-                // The shell uses only press edges and has no held-key state.
-                // Repaint its current focus; the console discards to SYN_REPORT.
-                render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?;
-                continue;
+        let report = match pointer.as_mut().map(pointer::PointerDevice::read_report) {
+            Some(Ok(report)) => report,
+            Some(Err(_)) => {
+                pointer = None;
+                None
             }
-            DesktopInput::Key(event) => event,
+            None => None,
         };
-        let action = desktop
-            .with_live_session_effect(|_| model.on_key(event))
-            .map_err(|_| release_login_revoked("desktop_input", "session"))?;
+        let received_pointer = report.is_some();
+        let pointer_action = if let Some(report) = report {
+            check_desktop_liveness(boot, &mut login_live, "after_pointer")?;
+            desktop
+                .with_live_session_effect(|_| shell_pointer_action(&mut model, report))
+                .map_err(|_| release_login_revoked("desktop_pointer", "session"))?
+        } else {
+            ShellAction::Ignored
+        };
+        let action = if matches!(pointer_action, ShellAction::Launch(_)) {
+            pointer_action
+        } else {
+            let wait = if received_pointer {
+                0
+            } else if pointer.is_some() {
+                10
+            } else {
+                50
+            };
+            let input = console
+                .next_desktop_input(Duration::from_millis(wait))
+                .map_err(|_| BackendError::Unavailable)?;
+            check_desktop_liveness(boot, &mut login_live, "after_input")?;
+            match input {
+                DesktopInput::Idle | DesktopInput::Other => pointer_action,
+                // The shell uses only press edges, so only its focus needs repainting.
+                DesktopInput::SyncLost => ShellAction::Redraw,
+                DesktopInput::Key(event) => {
+                    let key_action = desktop
+                        .with_live_session_effect(|_| model.on_key(event))
+                        .map_err(|_| release_login_revoked("desktop_input", "session"))?;
+                    if key_action == ShellAction::Ignored {
+                        pointer_action
+                    } else {
+                        key_action
+                    }
+                }
+            }
+        };
         match action {
             ShellAction::Ignored => {}
             ShellAction::Redraw => {
@@ -136,41 +203,91 @@ pub(super) fn run(
             }
             ShellAction::Logout => return Ok(UserLogout(())),
             ShellAction::Launch(app) => {
-                placement_id = placement_id
-                    .checked_add(1)
-                    .ok_or(BackendError::Unavailable)?;
-                match launch(
-                    app,
-                    placement_id,
-                    &desktop,
-                    authority,
-                    login_lease,
-                    packages,
-                    blobs,
-                    storage,
-                    locale,
-                    &mut children,
-                    console,
-                    || {
-                        login_live()
-                            && matches!(boot.poll_task24_required_identity_exit(), Ok(false))
-                    },
-                ) {
-                    Ok(()) if children.active_len() == 0 => {}
-                    Err(AppLaunchError::DisplayUnavailable) => {
-                        return Err(BackendError::Unavailable);
-                    }
-                    Err(AppLaunchError::Backend(error)) if children.active_len() == 0 => {
-                        super::log_pid1_stderr(format_args!(
-                            "nagi-init: release application rejected ({error:?})"
-                        ));
-                    }
-                    _ => fence_app_cleanup(console, false, (children, ())),
-                }
-                check_desktop_liveness(boot, &mut login_live, "after_app")?;
+                let mut open = |app| {
+                    reset_pointer_route(&mut pointer);
+                    placement_id = placement_id
+                        .checked_add(1)
+                        .ok_or(BackendError::Unavailable)?;
+                    let chosen = match launch(
+                        app,
+                        placement_id,
+                        &desktop,
+                        authority,
+                        login_lease,
+                        packages,
+                        blobs,
+                        storage,
+                        locale,
+                        &mut children,
+                        console,
+                        &mut pointer,
+                        || {
+                            login_live()
+                                && matches!(boot.poll_task24_required_identity_exit(), Ok(false))
+                        },
+                    ) {
+                        Ok(chosen) if children.active_len() == 0 => chosen,
+                        Err(AppLaunchError::DisplayUnavailable) => {
+                            return Err(BackendError::Unavailable);
+                        }
+                        Err(AppLaunchError::Backend(error)) if children.active_len() == 0 => {
+                            super::log_pid1_stderr(format_args!(
+                                "nagi-init: release application rejected ({error:?})"
+                            ));
+                            None
+                        }
+                        _ => fence_app_cleanup(console, false, (&mut children, ())),
+                    };
+                    reset_pointer_route(&mut pointer);
+                    check_desktop_liveness(boot, &mut login_live, "after_app")?;
+                    Ok(chosen)
+                };
+                // Without Home there is never a second app.
+                #[cfg(feature = "linux-home-app")]
+                home_owner::launching::open_in_turn(app, &mut open)?;
+                #[cfg(not(feature = "linux-home-app"))]
+                let _: Option<AppId> = open(app)?;
                 render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?;
             }
         }
+    }
+}
+
+fn reset_pointer_route(pointer: &mut Option<pointer::PointerDevice>) {
+    if pointer
+        .as_mut()
+        .is_some_and(|device| device.reset_route().is_err())
+    {
+        *pointer = None;
+    }
+}
+
+fn shell_pointer_action(model: &mut ShellModel, report: pointer::Report) -> ShellAction {
+    if report.reset {
+        return ShellAction::Ignored;
+    }
+    let mut redraw = false;
+    for event in report.events {
+        let action = match event {
+            SurfaceInputKind::PointerMotion { x, y } => model.pointer_motion(x, y),
+            SurfaceInputKind::PointerButton {
+                button,
+                pressed,
+                x,
+                y,
+            } => model.pointer_button(button, pressed, x, y),
+            _ => ShellAction::Ignored,
+        };
+        match action {
+            ShellAction::Launch(_) => return action,
+            ShellAction::Redraw => redraw = true,
+            _ => {}
+        }
+    }
+    if redraw {
+        ShellAction::Redraw
+    } else {
+        ShellAction::Ignored
     }
 }
 
@@ -196,6 +313,8 @@ fn check_desktop_liveness(
     }
 }
 
+/// Runs one app until it ended and its screen was cleared. The result is the
+/// app that the user chose in Home, and `None` for every other app.
 #[allow(clippy::too_many_arguments)]
 fn launch(
     app: AppId,
@@ -209,21 +328,13 @@ fn launch(
     locale: nagi_localization::Locale,
     children: &mut AppLifecycle,
     console: &mut BootOwnerConsole,
+    pointer: &mut Option<pointer::PointerDevice>,
     mut login_live: impl FnMut() -> bool,
-) -> Result<(), AppLaunchError> {
-    let id: &str = match app {
-        AppId::Notes => "org.nagi.notes",
-        AppId::Files => "org.nagi.files",
-        #[cfg(any(linux_task24_settings, feature = "linux-settings-surface"))]
-        AppId::Settings => "org.nagi.settings",
-        #[cfg(any(
-            all(linux_task24_calendar_app, not(nagi_release_build)),
-            feature = "linux-calendar-app"
-        ))]
-        AppId::Calendar => "org.nagi.calendar",
-        #[allow(unreachable_patterns)]
-        _ => return Err(BackendError::Unavailable.into()),
-    };
+) -> Result<Option<AppId>, AppLaunchError> {
+    let id = STARTABLE
+        .iter()
+        .find_map(|(startable, id)| (*startable == app).then_some(*id))
+        .ok_or(BackendError::Unavailable)?;
     let app_id = nagi_sdk::AppId::from_identifier(id.as_bytes());
     let bytes = packages
         .read_installed_system_service_package(id.as_bytes(), blobs)
@@ -329,6 +440,15 @@ fn launch(
             }
             #[cfg(not(feature = "linux-calendar-app"))]
             super::ProcessFilesystemPolicy::Application(root)
+        }
+        #[cfg(feature = "linux-home-app")]
+        AppId::Home => {
+            let session = authority
+                .desktop_session_revalidation(login_lease)
+                .map(AuthorizedAppStorageSessionGuard::without_storage)
+                .map_err(|_| BackendError::Revoked)?;
+            super::ProcessFilesystemPolicy::brokered_home_with_owner_channel(session)
+                .map_err(|_| BackendError::TransportFailure)?
         }
         #[allow(unreachable_patterns)]
         _ => return Err(BackendError::Unavailable.into()),
@@ -450,6 +570,15 @@ fn launch(
         },
         None => None,
     };
+    #[cfg(feature = "linux-home-app")]
+    let home_broker_input = if app == AppId::Home {
+        match surface.c3_pidfd().duplicate_for_authority() {
+            Ok(child) => Some((*surface.c3_owner().launch_record(), child)),
+            Err(_) => return Err(abort_surface_setup(console, children, surface)),
+        }
+    } else {
+        None
+    };
     if surface.initialize().is_err() {
         return Err(abort_surface_setup(console, children, surface));
     }
@@ -462,6 +591,8 @@ fn launch(
         AppId::Notes => cfg!(feature = "linux-notes-app"),
         #[cfg(feature = "linux-calendar-app")]
         AppId::Calendar => true,
+        #[cfg(feature = "linux-home-app")]
+        AppId::Home => true,
         _ => false,
     };
     if owner_channel.is_some() != expects_owner_channel {
@@ -552,6 +683,49 @@ fn launch(
     };
     #[cfg(not(feature = "linux-calendar-app"))]
     let calendar_broker = ();
+    #[cfg(feature = "linux-home-app")]
+    let home_choice = Arc::new(home_owner::choice::Choice::new());
+    #[cfg(feature = "linux-home-app")]
+    let home_record = home_broker_input.as_ref().map(|(record, _)| *record);
+    #[cfg(feature = "linux-home-app")]
+    let (home_broker, owner_channel) = match (home_broker_input, owner_channel) {
+        (Some((record, child)), Some(channel)) => {
+            let apps = installed_apps(&package_security, &bytes);
+            if apps.is_none() {
+                super::log_pid1_stderr(format_args!(
+                    "nagi-init: release Home app list unavailable"
+                ));
+            }
+            match home_owner::start(
+                apps,
+                record,
+                Arc::clone(&home_choice),
+                Arc::clone(&worker_session),
+                channel.into_stream(),
+                child,
+            ) {
+                Ok(broker) => (Some(broker), None),
+                Err(owner) => {
+                    let mut display_cleared = clear_surface_view(console).is_ok();
+                    retire_before_worker(
+                        console,
+                        &mut display_cleared,
+                        children,
+                        reaper,
+                        server,
+                        owner,
+                    );
+                    if !display_cleared && clear_surface_view(console).is_err() {
+                        return Err(AppLaunchError::DisplayUnavailable);
+                    }
+                    return Err(BackendError::TransportFailure.into());
+                }
+            }
+        }
+        (_, owner_channel) => (None, owner_channel),
+    };
+    #[cfg(not(feature = "linux-home-app"))]
+    let home_broker = ();
     #[cfg(feature = "linux-notes-app")]
     let notes_broker = match notes_broker_input.zip(owner_channel) {
         Some(((attachment, session, child), channel)) => {
@@ -581,6 +755,8 @@ fn launch(
     let (input_tx, inputs) = mpsc::sync_channel(16);
     let frames = Arc::new(worker::LatestFrame::new());
     let worker_frames = Arc::clone(&frames);
+    let displayed_bounds = Arc::new(Mutex::new(None));
+    let worker_bounds = Arc::clone(&displayed_bounds);
     let worker_observer = Arc::clone(&observer);
     let (returned, returned_rx) = mpsc::sync_channel(1);
     let worker = match worker::start_with_input(server, |start| {
@@ -594,6 +770,7 @@ fn launch(
                         &worker_session,
                         inputs,
                         &worker_frames,
+                        &worker_bounds,
                     ));
                 }
             })
@@ -612,6 +789,10 @@ fn launch(
             if let Some(broker) = &calendar_broker {
                 broker.stop();
             }
+            #[cfg(feature = "linux-home-app")]
+            if let Some(broker) = &home_broker {
+                broker.stop();
+            }
             let mut display_cleared = clear_surface_view(console).is_ok();
             if worker.is_some_and(|worker| worker.join().is_err()) {
                 fence_app_cleanup(
@@ -624,6 +805,7 @@ fn launch(
                         files_broker,
                         notes_broker,
                         calendar_broker,
+                        home_broker,
                     ),
                 );
             }
@@ -638,6 +820,7 @@ fn launch(
                         files_broker,
                         notes_broker,
                         calendar_broker,
+                        home_broker,
                     ),
                 );
             }
@@ -650,6 +833,7 @@ fn launch(
                 files_broker,
                 notes_broker,
                 calendar_broker,
+                home_broker,
             );
             if !display_cleared {
                 display_cleared = clear_surface_view(console).is_ok();
@@ -665,6 +849,7 @@ fn launch(
     let mut displayed_frame = None;
     let mut worker_return = None;
     let mut key_input = worker::AppKeyInput::default();
+    let mut pointer_pending = VecDeque::new();
     let mut close_deadline = None;
     let mut keyboard_sync_losses = 0u64;
     let mut surface_live = || {
@@ -691,7 +876,10 @@ fn launch(
             Err(mpsc::TryRecvError::Empty) => {}
         }
         if let Some(deadline) = close_deadline {
-            match key_input.finish_close(&input_tx, deadline, Instant::now()) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            match key_input.flush_with(|key| send_app_key(&input_tx, key)) {
                 Ok(false) => {
                     std::thread::park_timeout(
                         deadline
@@ -703,30 +891,68 @@ fn launch(
                 Ok(true) | Err(_) => break,
             }
         }
-        if let Some(frame) = frames.take() {
+        // `false` closes the app.
+        let show_frame = || {
+            let Some(frame) = frames.take() else {
+                return displayed_frame.is_some() || Instant::now() < first_frame_deadline;
+            };
             if !login_live()
                 || reaper.c1_session_is_live().is_err()
                 || application_child_state(&reaper) != ApplicationChildState::Live
                 || frames.is_terminal()
             {
                 frames.mark_terminal();
-                break;
+                return false;
             }
-            if present_frame(console, desktop, &frame, &mut login_live, &mut surface_live).is_err()
             {
-                break;
+                // Publish the dimensions in the same critical section as the
+                // visible update. The worker routes raw pointer reports under
+                // this lock immediately before its nonblocking send.
+                let Ok(mut bounds) = displayed_bounds.lock() else {
+                    return false;
+                };
+                *bounds = None;
+                if present_frame(console, desktop, &frame, &mut login_live, &mut surface_live)
+                    .is_err()
+                {
+                    return false;
+                }
+                *bounds = Some((frame.width, frame.height));
             }
             if application_child_state(&reaper) != ApplicationChildState::Live
                 || frames.is_terminal()
             {
                 frames.mark_terminal();
-                break;
+                return false;
+            }
+            if displayed_frame.is_none() {
+                // Close the launch input boundary after painting, while no
+                // pointer report has been delivered to the new surface.
+                reset_pointer_route(pointer);
             }
             displayed_frame = Some(frame);
-        } else if displayed_frame.is_none() && Instant::now() >= first_frame_deadline {
+            true
+        };
+        // Once an app is held, Home gets no more keys and shows no new frame.
+        // Other apps never ask, so their frames and keys are not affected.
+        #[cfg(feature = "linux-home-app")]
+        let Some(sent) = home_owner::launching::take_turn(
+            &home_choice,
+            |id| openable(id, home_record.as_ref()?, &package_security, &bytes),
+            show_frame,
+            || key_input.flush_with(|key| send_app_key(&input_tx, key)),
+        ) else {
             break;
-        }
-        match key_input.flush(&input_tx) {
+        };
+        #[cfg(not(feature = "linux-home-app"))]
+        let sent = {
+            let mut show_frame = show_frame;
+            if !show_frame() {
+                break;
+            }
+            key_input.flush_with(|key| send_app_key(&input_tx, key))
+        };
+        match sent {
             Ok(true) => {}
             Ok(false) => {
                 // Backpressure the evdev reader without tearing down the app.
@@ -734,6 +960,34 @@ fn launch(
                 continue;
             }
             Err(_) => break,
+        }
+        // Keys already read precede the next pointer report. Do not read
+        // another keyboard or pointer batch while this report is pending.
+        let pointer_reset = if pointer_pending.is_empty() {
+            if let (Some(device), Some(_)) = (pointer.as_mut(), displayed_frame.as_ref()) {
+                match device.read_report() {
+                    Ok(Some(report)) => {
+                        pointer_pending.extend(report.events);
+                        report.reset
+                    }
+                    Ok(None) => false,
+                    Err(_) => {
+                        *pointer = None;
+                        break;
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        match flush_pointer(&mut pointer_pending, &input_tx) {
+            Ok(true) => {}
+            Ok(false) if !pointer_reset => continue,
+            // A release after synchronization loss must reach the worker or
+            // this surface is retired. It must not retain a pressed button.
+            Ok(false) | Err(_) => break,
         }
         // A frame can take longer to paint than several keys take to type.
         // Read everything that queued up meanwhile, or the kernel's bounded
@@ -788,6 +1042,19 @@ fn launch(
     // Never carry a copied app frame past its worker or child lifetime.
     frames.mark_terminal();
     let displayed_any_frame = displayed_frame.take().is_some();
+    // While Home exits by itself, neither its channel nor its screen is cut off.
+    // Without a held app this returns at once.
+    #[cfg(feature = "linux-home-app")]
+    let home_exited = home_owner::launching::wait_for_exit(
+        &home_choice,
+        || login_live() && reaper.c1_session_is_live().is_ok(),
+        || application_child_state(&reaper),
+        || {
+            console
+                .next_desktop_input(Duration::from_millis(10))
+                .is_ok()
+        },
+    );
 
     // Stop acceptance and mark the channel terminal before waiting on I/O or
     // painting the neutral frame. The worker may still be inside a C1 read.
@@ -802,6 +1069,10 @@ fn launch(
     }
     #[cfg(feature = "linux-calendar-app")]
     if let Some(broker) = &calendar_broker {
+        broker.stop();
+    }
+    #[cfg(feature = "linux-home-app")]
+    if let Some(broker) = &home_broker {
         broker.stop();
     }
     let cancelled = reaper.cancel_pending_io().is_ok();
@@ -837,6 +1108,7 @@ fn launch(
                 files_broker,
                 notes_broker,
                 calendar_broker,
+                home_broker,
             ),
         ),
     };
@@ -851,6 +1123,7 @@ fn launch(
                 files_broker,
                 notes_broker,
                 calendar_broker,
+                home_broker,
             ),
         );
     }
@@ -863,6 +1136,7 @@ fn launch(
         files_broker,
         notes_broker,
         calendar_broker,
+        home_broker,
     );
     if !display_cleared {
         display_cleared = clear_surface_view(console).is_ok();
@@ -870,13 +1144,77 @@ fn launch(
     if !display_cleared {
         return Err(AppLaunchError::DisplayUnavailable);
     }
-    retired?;
+    let exit_status = retired?;
+    // Home may close its screen with a key still unread, which the surface
+    // worker reports as an error. How Home exited decides instead.
+    #[cfg(feature = "linux-home-app")]
+    if let Some(status) = exit_status.filter(|_| home_exited) {
+        if let Some(chosen) = home_choice.take(status.exit_code) {
+            return Ok(Some(chosen));
+        }
+    }
+    #[cfg(not(feature = "linux-home-app"))]
+    let _ = exit_status;
     outcome?;
     if displayed_any_frame {
-        Ok(())
+        Ok(None)
     } else {
         Err(BackendError::Unavailable.into())
     }
+}
+
+/// The apps that Home may show and open: installed, and startable by this
+/// build. `None` when the installed list cannot be read. `home` is Home's own
+/// verified package.
+#[cfg(feature = "linux-home-app")]
+fn installed_apps<Inventory: InstalledPackageInventory>(
+    packages: &PackageSecurityProvider<'_, Inventory>,
+    home: &[u8],
+) -> Option<Vec<nagi_home_owner_channel::HomeApp>> {
+    let placeholder = nagi_package::InstalledPackage {
+        manifest: nagi_package::PackageView::parse(home).ok()?.manifest(),
+        generation: 0,
+    };
+    let mut installed = [placeholder; nagi_package::MAX_SLOTS];
+    let count = packages.list_installed(&mut installed).ok()?;
+    Some(home_owner::listed_apps(
+        installed[..count]
+            .iter()
+            .map(|package| (package.manifest.id(), package.manifest.name())),
+        |id| startable(id).is_some(),
+    ))
+}
+
+#[cfg(feature = "linux-home-app")]
+fn startable(id: &str) -> Option<AppId> {
+    STARTABLE
+        .iter()
+        .find_map(|(app, startable)| (*startable == id).then_some(*app))
+}
+
+/// Checks an app at the moment Home asks for it. An earlier list proves nothing.
+#[cfg(feature = "linux-home-app")]
+fn openable<Inventory: InstalledPackageInventory>(
+    id: &str,
+    home: &LaunchRecord,
+    packages: &PackageSecurityProvider<'_, Inventory>,
+    home_package: &[u8],
+) -> Option<AppId> {
+    use home_owner::grants;
+
+    let check = crate::supervisor::check_grant(home.app_id, home.app_session_id, grants::LAUNCH);
+    let listed = grants::permitted(home.app_id, grants::LAUNCH, check)
+        && installed_apps(packages, home_package)?
+            .iter()
+            .any(|app| app.id == id);
+    if !listed {
+        // The ID came from Home, so it stays out of the log.
+        super::log_pid1_stderr(format_args!(
+            "nagi-init: release Home open refused ({check:?})"
+        ));
+        return None;
+    }
+    startable(id)
 }
 
 pub(super) fn clear_surface_view(console: &mut BootOwnerConsole) -> io::Result<()> {
@@ -955,6 +1293,11 @@ fn escape_closes_application(app: AppId, code: u16, value: i32) -> bool {
     }
     #[cfg(feature = "linux-calendar-app")]
     if app == AppId::Calendar {
+        return false;
+    }
+    // Escape closes Home's search before it closes Home.
+    #[cfg(feature = "linux-home-app")]
+    if app == AppId::Home {
         return false;
     }
     let _ = app;
@@ -1039,13 +1382,16 @@ fn retire_app(
     files_broker: AppFilesBroker,
     notes_broker: AppNotesBroker,
     calendar_broker: AppCalendarBroker,
-) -> Result<(), BackendError> {
+    home_broker: AppHomeBroker,
+) -> Result<Option<ServiceExitStatus>, BackendError> {
     #[cfg(feature = "linux-files-app")]
     let mut files_broker = files_broker;
     #[cfg(feature = "linux-notes-app")]
     let mut notes_broker = notes_broker;
     #[cfg(feature = "linux-calendar-app")]
     let mut calendar_broker = calendar_broker;
+    #[cfg(feature = "linux-home-app")]
+    let mut home_broker = home_broker;
     let result = (|| {
         // C3 polling and the owner worker drain share one retry cadence.
         let retry_clear = std::cell::RefCell::new(pending_display_clear(console, display_cleared));
@@ -1060,6 +1406,21 @@ fn retire_app(
             }
         };
         // Each launch has at most one app-specific owner channel.
+        #[cfg(feature = "linux-home-app")]
+        if let Some(broker) = home_broker.as_mut() {
+            return broker.reap_and_wait(
+                reap,
+                Duration::from_secs(2),
+                || {
+                    super::log_pid1_stderr(format_args!(
+                        "nagi-init: release Home worker still draining after exact child reap"
+                    ))
+                },
+                || {
+                    retry_clear.borrow_mut()();
+                },
+            );
+        }
         #[cfg(feature = "linux-calendar-app")]
         if let Some(broker) = calendar_broker.as_mut() {
             return broker.reap_and_wait(
@@ -1114,7 +1475,10 @@ fn retire_app(
         && reaper.retry_application_channel_close()
             == C2DesktopApplicationChannelCloseState::Unknown;
     match result {
-        Ok(true) if !close_unconfirmed => Ok(()),
+        Ok(true) if !close_unconfirmed => Ok(reaper
+            .c3_owner()
+            .exact_reap_receipt()
+            .map(|receipt| receipt.exit_status())),
         Ok(false) if !close_unconfirmed => Err(BackendError::TransportFailure),
         _ => fence_app_cleanup(
             console,
@@ -1126,6 +1490,7 @@ fn retire_app(
                 files_broker,
                 notes_broker,
                 calendar_broker,
+                home_broker,
             ),
         ),
     }
@@ -1188,12 +1553,100 @@ fn retire_surface(
     )
 }
 
+#[derive(Default)]
+struct AppPointerRoute {
+    held: u8,
+}
+
+impl AppPointerRoute {
+    fn route(
+        &mut self,
+        event: SurfaceInputKind,
+        bounds: Option<(u16, u16)>,
+    ) -> Option<SurfaceInputKind> {
+        if matches!(event, SurfaceInputKind::Key { .. }) {
+            return Some(event);
+        }
+        let (width, height) = bounds?;
+        self.map(event, width, height)
+    }
+
+    fn map(
+        &mut self,
+        event: SurfaceInputKind,
+        width: u16,
+        height: u16,
+    ) -> Option<SurfaceInputKind> {
+        match event {
+            SurfaceInputKind::PointerButton {
+                button,
+                pressed,
+                x,
+                y,
+            } if (1..=3).contains(&button) => {
+                let bit = 1 << (button - 1);
+                if pressed {
+                    if x >= width || y >= height {
+                        return None;
+                    }
+                    self.held |= bit;
+                    Some(event)
+                } else if self.held & bit != 0 {
+                    self.held &= !bit;
+                    // A held button released outside the image still needs
+                    // its release on the same surface to avoid sticking.
+                    Some(SurfaceInputKind::PointerButton {
+                        button,
+                        pressed,
+                        x: x.min(width.saturating_sub(1)),
+                        y: y.min(height.saturating_sub(1)),
+                    })
+                } else {
+                    None
+                }
+            }
+            SurfaceInputKind::PointerMotion { x, y }
+            | SurfaceInputKind::PointerWheel { x, y, .. }
+                if x < width && y < height =>
+            {
+                Some(event)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn send_app_key(
+    sender: &mpsc::SyncSender<SurfaceInputKind>,
+    key: worker::AppKey,
+) -> Result<bool, mpsc::SendError<SurfaceInputKind>> {
+    let event = SurfaceInputKind::Key {
+        code: key.code,
+        pressed: key.pressed,
+    };
+    Ok(worker::flush_input(&mut Some(event), sender)?.is_some())
+}
+
+fn flush_pointer(
+    events: &mut VecDeque<SurfaceInputKind>,
+    sender: &mpsc::SyncSender<SurfaceInputKind>,
+) -> Result<bool, mpsc::SendError<SurfaceInputKind>> {
+    while let Some(event) = events.front().copied() {
+        if worker::flush_input(&mut Some(event), sender)?.is_none() {
+            return Ok(false);
+        }
+        events.pop_front();
+    }
+    Ok(true)
+}
+
 fn surface_worker(
     mut server: SurfaceServer,
     observer: Arc<UnixStream>,
     session: &nagi_identity_session::SessionLeaseRevalidationHandle,
-    input: Receiver<worker::AppKey>,
+    input: Receiver<SurfaceInputKind>,
     frames: &worker::LatestFrame<SurfaceFrame>,
+    displayed_bounds: &Mutex<Option<(u16, u16)>>,
 ) -> (SurfaceServer, Result<(), BackendError>) {
     let _terminal = worker::LatestFrameTerminalGuard::new(frames);
     let outcome = (|| {
@@ -1203,19 +1656,26 @@ fn surface_worker(
         server
             .focus(1)
             .map_err(|_| BackendError::TransportFailure)?;
-        while session.check_live().is_ok() {
+        let mut pointer_route = AppPointerRoute::default();
+        while !frames.is_terminal() && session.check_live().is_ok() {
             match input.try_recv() {
-                Ok(key) => {
-                    let event = SurfaceInputKind::Key {
-                        code: key.code,
-                        pressed: key.pressed,
-                    };
+                Ok(event) => {
+                    let bounds = displayed_bounds
+                        .lock()
+                        .map_err(|_| BackendError::Unavailable)?;
                     // The worker owns all reads and writes on this endpoint.
                     // Set nonblocking only for the bounded input send, then
                     // restore the existing timed frame reads on this socket.
                     let dispatched = worker::with_nonblocking_socket(&observer, || {
                         session.with_live_session_effect(|| {
-                            server.dispatch_input(InputSecurityMode::Ordinary, event)
+                            frames
+                                .dispatch_if_current(|| {
+                                    let Some(event) = pointer_route.route(event, *bounds) else {
+                                        return Ok(false);
+                                    };
+                                    server.dispatch_input(InputSecurityMode::Ordinary, event)
+                                })
+                                .unwrap_or(Ok(false))
                         })
                     })
                     .map_err(|_| BackendError::TransportFailure)?
@@ -1403,6 +1863,137 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
+    fn app_pointer_reevaluates_a_backpressured_report_after_frame_shrinks() {
+        use super::{flush_pointer, AppPointerRoute, SurfaceInputKind::*};
+        use std::{collections::VecDeque, sync::mpsc};
+
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let fill = Key {
+            code: 7,
+            pressed: true,
+        };
+        sender.try_send(fill).unwrap();
+        let stale_click = PointerButton {
+            button: 1,
+            pressed: true,
+            x: 70,
+            y: 20,
+        };
+        let stale_wheel = PointerWheel {
+            x: 70,
+            y: 20,
+            horizontal: 0,
+            vertical: -120,
+        };
+        let mut pending = VecDeque::from([stale_click, stale_wheel]);
+        let mut route = AppPointerRoute::default();
+        assert!(route.route(stale_click, Some((100, 50))).is_some());
+        assert!(!flush_pointer(&mut pending, &sender).unwrap());
+        assert_eq!(receiver.recv().unwrap(), fill);
+
+        let shrunk = Some((40, 15));
+        for _ in 0..2 {
+            flush_pointer(&mut pending, &sender).unwrap();
+            assert_eq!(route.route(receiver.recv().unwrap(), shrunk), None);
+        }
+        assert!(pending.is_empty());
+        assert_eq!(
+            route.route(
+                PointerButton {
+                    button: 1,
+                    pressed: false,
+                    x: 70,
+                    y: 20
+                },
+                shrunk
+            ),
+            Some(PointerButton {
+                button: 1,
+                pressed: false,
+                x: 39,
+                y: 14
+            }),
+        );
+        let new_click = PointerButton {
+            button: 1,
+            pressed: true,
+            x: 3,
+            y: 4,
+        };
+        assert_eq!(route.route(new_click, shrunk), Some(new_click));
+    }
+
+    #[test]
+    fn app_pointer_ignores_off_surface_clicks_and_preserves_a_drag_release() {
+        use super::{AppPointerRoute, SurfaceInputKind::*};
+        let mut route = AppPointerRoute::default();
+        assert_eq!(
+            route.map(
+                PointerButton {
+                    button: 1,
+                    pressed: true,
+                    x: 20,
+                    y: 1
+                },
+                20,
+                10
+            ),
+            None
+        );
+        assert_eq!(
+            route.map(
+                PointerButton {
+                    button: 1,
+                    pressed: false,
+                    x: 1,
+                    y: 1
+                },
+                20,
+                10
+            ),
+            None
+        );
+        let press = PointerButton {
+            button: 1,
+            pressed: true,
+            x: 1,
+            y: 1,
+        };
+        assert_eq!(route.map(press, 20, 10), Some(press));
+        assert_eq!(
+            route.map(
+                PointerButton {
+                    button: 1,
+                    pressed: false,
+                    x: 32,
+                    y: 10
+                },
+                20,
+                10
+            ),
+            Some(PointerButton {
+                button: 1,
+                pressed: false,
+                x: 19,
+                y: 9
+            })
+        );
+        assert_eq!(
+            route.map(
+                PointerWheel {
+                    x: 20,
+                    y: 1,
+                    horizontal: 0,
+                    vertical: 120
+                },
+                20,
+                10
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn login_exit_after_frame_preparation_prevents_commit() {
         let committed = Cell::new(false);
         let mut login_live = || false;
@@ -1476,6 +2067,8 @@ mod tests {
         );
         #[cfg(feature = "linux-calendar-app")]
         assert!(!escape_closes_application(AppId::Calendar, escape, 1));
+        #[cfg(feature = "linux-home-app")]
+        assert!(!escape_closes_application(AppId::Home, escape, 1));
         #[cfg(any(nagi_release_build, feature = "linux-files-desktop"))]
         assert!(!escape_closes_application(AppId::Files, escape, 1));
     }
