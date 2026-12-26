@@ -526,3 +526,30 @@ fn host_preview_clears_moved_selection_after_nested_parent_return() {
         .join(SIBLING_NAME)
         .is_file());
 }
+
+#[test]
+fn host_preview_requires_an_explicit_copy_or_move_destination() {
+    let sandbox = PreviewSandbox::new();
+    fs::write(sandbox.path().join("report.txt"), b"keep at source").unwrap();
+    let output = run_host_preview(
+        sandbox.path(),
+        "read,enumerate,create,move",
+        b"copy 1  copied.txt\nmove 1  moved.txt\nquit\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(!stdout.contains("files.copy applied"), "{stdout}");
+    assert!(!stdout.contains("files.move applied"), "{stdout}");
+    assert_file_bytes(sandbox.path().join("report.txt"), b"keep at source");
+    assert!(!sandbox.path().join("copied.txt").exists());
+    assert!(!sandbox.path().join("moved.txt").exists());
+
+    let output = run_host_preview(
+        sandbox.path(),
+        "read,enumerate,create",
+        b"copy 1 . copied.txt\nquit\n",
+    );
+    assert!(output.status.success());
+    assert_file_bytes(sandbox.path().join("report.txt"), b"keep at source");
+    assert_file_bytes(sandbox.path().join("copied.txt"), b"keep at source");
+}
