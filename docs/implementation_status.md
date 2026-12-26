@@ -1,3 +1,27 @@
+## Home owner channel contract, version 1 — 2026-12-25
+
+Status: **PARTIAL for 0.2-M26; a contract crate that nothing uses yet.**
+`crates/nagi-home-owner-channel` holds the frames, types, limits and message
+order for listing apps and opening one, between Home and PID 1. Search is not
+in it. It checks form only: PID 1 still has to decide whether an app is
+installed, startable and permitted.
+
+The contract is not final until its boundary review. Home and `nagi-init` do
+not depend on the crate, and no manifest or image changed. The tests ran on a
+macOS Host; product Linux and QEMU were not run.
+
+# PID 1's reap receipt says how an app ended — 2026-12-25
+
+Status: **PARTIAL for 0.2-M26; nothing reads the new value yet.** The receipt
+that PID 1 gets after reaping an app now also carries the exit code or the
+signal. It is still published only after the exact child was reaped, its record
+revoked and its lease retired. Opening the app chosen in Home will need exit
+code 0 (`docs/architecture/home-launch-0.2-design.md` in Draft #1172, step 3-1).
+
+The Linux builds were type-checked. The lifecycle tests ran on an x86-64 macOS
+host in a private copy with stubbed storage types. Product Linux and QEMU were
+not run, and no public CI job selects these tests.
+
 ## Activity and Home Host acceptance evidence — 2026-12-26
 
 Status: **PARTIAL for 0.2-M25 and 0.2-M26; Host acceptance evidence added with
@@ -32,6 +56,40 @@ wire format, product code, manifest, storage format, or package was changed.
 The pinned `nightly-2025-08-01` aarch64 macOS Host passed all four
 `nagi-action-ipc` library tests and warning-denied all-targets Clippy.
 Product Linux and QEMU were not run.
+
+## M17 action risk and common model coverage — 2026-12-25
+
+Status: **PARTIAL for 0.2-M17; Host evidence only.** The Files Action API now
+checks the catalogued descriptor's risk before dispatch. An `Unknown` risk
+returns `ConfirmationRequired` before the service can run, while the current
+`Read`, `Modify`, and `Destructive` descriptors retain their explicit dispatch
+paths. The regression also requires every current catalog entry to have an
+explicit risk and keeps permanent deletion destructive and confirmation-bound.
+
+M17.04 now has a public-contract regression showing that a first-party Notes
+identity gets no undeclared intent route and no implicit capability path: the
+same undeclared intent is rejected and the same capability request reaches the
+resolver and is denied for first-party and synthetic third-party identities.
+No product code or public contract was changed for this coverage.
+
+M17.05 now has a Host integration regression that performs a real Notes create
+and a real Files rename. Both operations advance the shared Activity,
+checkpoint, and revision stores, appear through `OpenActivityEvent`, and expose
+their checkpoints through `OpenCheckpoint`. The shared ObjectId plus the
+Activity/checkpoint action types are the common model exercised here; the test
+does not claim a new public Action schema.
+
+On the pinned `nightly-2025-08-01` aarch64 macOS Host, `nagi-files` passed 156
+library tests plus seven preview acceptance tests, `nagi-pkg` passed 24 unit
+tests (one existing artifact-dependent test ignored), three manifest CLI
+tests, six diagnostic tests, and two README-flow tests, and
+`nagi-first-party-integration` passed 35 library tests plus the new integration
+test. Warning-denied all-target Clippy passed for `nagi-pkg` and the integration
+crate; `nagi-files` passed with its three pre-existing warnings limited to the
+unchanged files and lint names. Targeted rustfmt and `git diff --check` passed.
+Public API, wire, storage format, manifest, workflow, authentication, Session,
+storage ownership, signatures, and `nagi-init` are unchanged. Product Linux and
+QEMU were not run.
 
 ## Home has a product executable and session — 2026-12-24
 

@@ -301,7 +301,7 @@ impl NotesActionExecutor {
             }
             NotesAction::AppendBlock { note_id, block } => {
                 let session = self.app.open_note_by(origin, note_id)?;
-                session.append_block_by(origin, block)?;
+                session.append_received_block(origin, block)?;
                 Ok(ActionResult::Document(session.flush()?))
             }
             NotesAction::InsertBlock {
@@ -310,7 +310,7 @@ impl NotesActionExecutor {
                 block,
             } => {
                 let session = self.app.open_note_by(origin, note_id)?;
-                session.insert_block_by(origin, index, block)?;
+                session.insert_received_block(origin, index, block)?;
                 Ok(ActionResult::Document(session.flush()?))
             }
             NotesAction::UpdateBlock {
@@ -319,7 +319,7 @@ impl NotesActionExecutor {
                 kind,
             } => {
                 let session = self.app.open_note_by(origin, note_id)?;
-                session.update_block_by(origin, block_id, kind)?;
+                session.update_received_block(origin, block_id, kind)?;
                 Ok(ActionResult::Document(session.flush()?))
             }
             NotesAction::DeleteBlock { note_id, block_id } => {
@@ -346,7 +346,7 @@ impl NotesActionExecutor {
                         .map_err(ActionError::Policy)?;
                 }
                 let session = self.app.open_note_by(origin, note_id)?;
-                session.append_block_by(origin, block)?;
+                session.append_received_block(origin, block)?;
                 Ok(ActionResult::Document(session.flush()?))
             }
             NotesAction::RemoveReference { note_id, block_id } => {
