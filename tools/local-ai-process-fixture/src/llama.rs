@@ -65,7 +65,10 @@ impl Llama {
                 "--no-escape",
                 "--no-display-prompt",
                 "--no-warmup",
-                "--log-disable",
+                // The pinned completion tool emits generated tokens at output
+                // verbosity. Pausing the logger also suppresses those tokens.
+                "--log-verbosity",
+                "0",
                 "--threads",
                 "2",
                 "--ctx-size",
@@ -131,11 +134,18 @@ impl Inference {
         let reply = if output.len() > MAX_ANSWER_BYTES {
             Terminal::Failed(Failure::OutputTooLarge)
         } else if !status.success() || input.is_err() {
+            eprintln!(
+                "completion child status: {status}; input delivered: {}",
+                input.is_ok()
+            );
             Terminal::Failed(Failure::EngineExited)
         } else {
             match String::from_utf8(output) {
                 Ok(text) if !text.trim().is_empty() => Terminal::Answer(text),
-                _ => Terminal::Failed(Failure::EngineExited),
+                _ => {
+                    eprintln!("completion child returned no usable text");
+                    Terminal::Failed(Failure::EngineExited)
+                }
             }
         };
         Ok(Some(reply))
