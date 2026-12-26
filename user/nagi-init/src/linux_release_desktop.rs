@@ -58,6 +58,9 @@ mod calendar_owner;
 #[path = "linux_release_home_owner.rs"]
 mod home_owner;
 
+#[path = "linux_release_pointer.rs"]
+mod pointer;
+
 #[path = "linux_release_desktop_worker.rs"]
 mod worker;
 
