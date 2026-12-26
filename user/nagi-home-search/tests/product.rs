@@ -904,6 +904,54 @@ fn home_primary_press_keeps_one_owner_request_in_flight() {
 }
 
 #[test]
+fn home_primary_press_on_an_unavailable_app_matches_keyboard_refusal() {
+    let mut pointer = Desktop::start((320, 200), Locale::EnUs, apps());
+    let mut keyboard = Desktop::start((320, 200), Locale::EnUs, apps());
+    pointer.frame();
+    keyboard.frame();
+    for _ in 0..2 {
+        pointer.press(DOWN);
+        keyboard.press(DOWN);
+    }
+    let chosen = pointer.press(DOWN);
+    assert_eq!(keyboard.press(DOWN), chosen);
+
+    let calendar = home_focus_row_top(&chosen, 320);
+    pointer.pointer_button(1, true, 12, calendar + 2);
+    let refused = pointer.frame();
+    assert_ne!(refused, chosen);
+    assert_eq!(refused, keyboard.press(ENTER));
+
+    let files = home_focus_row_top(&pointer.press(UP), 320);
+    pointer.pointer_button(1, true, 12, files + 2);
+    assert_eq!(pointer.end(), launch("org.nagi.files"));
+    keyboard.send(ESC, true);
+    assert_eq!(keyboard.end(), SessionEnd::Closed);
+}
+
+#[test]
+fn home_does_not_open_an_app_from_a_secure_pointer_press() {
+    let mut desktop = Desktop::start((320, 200), Locale::EnUs, apps());
+    desktop.frame();
+    let notes = home_focus_row_top(&desktop.press(DOWN), 320);
+    assert!(!desktop
+        .server
+        .dispatch_input(
+            InputSecurityMode::Secure,
+            SurfaceInputKind::PointerButton {
+                button: 1,
+                pressed: true,
+                x: 12,
+                y: notes + 2,
+            },
+        )
+        .unwrap());
+    let files = home_focus_row_top(&desktop.press(DOWN), 320);
+    desktop.pointer_button(1, true, 12, files + 2);
+    assert_eq!(desktop.end(), launch("org.nagi.files"));
+}
+
+#[test]
 fn search_primary_press_opens_the_drawn_result() {
     let mut desktop = Desktop::start((320, 200), Locale::EnUs, apps());
     desktop.frame();
@@ -931,17 +979,6 @@ fn search_primary_press_opens_the_drawn_result() {
     let unselected = desktop.press(38);
     let outline = (usize::from(row_bottom) * 320 + 8) * 4;
     assert_ne!(unselected[outline..outline + 4], focus);
-    assert!(desktop
-        .server
-        .dispatch_input(
-            InputSecurityMode::Ordinary,
-            SurfaceInputKind::PointerButton {
-                button: 1,
-                pressed: true,
-                x: 12,
-                y: row_bottom - 2,
-            },
-        )
-        .unwrap());
+    desktop.pointer_button(1, true, 12, row_bottom - 2);
     assert_eq!(desktop.end(), launch("org.nagi.files"));
 }
