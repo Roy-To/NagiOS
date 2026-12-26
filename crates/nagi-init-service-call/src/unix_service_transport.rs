@@ -779,6 +779,42 @@ mod tests {
     }
 
     #[test]
+    fn a_completed_call_cannot_reuse_the_checked_out_stream() {
+        let (client_stream, peer_stream) = UnixStream::pair().unwrap();
+        let peer = respond_once(
+            peer_stream,
+            b"first reply",
+            "candidate.echo.reply@1",
+            NIPC_DESTINATION,
+            NIPC_SOURCE,
+        );
+        let (transport, provider) = transport(
+            client_stream,
+            Duration::from_secs(2),
+            ExplicitTestMapping { reject: false },
+        );
+        let client = ServiceClient::new(Arc::new(transport));
+        let first = svc_request(48, b"first call");
+        let response = poll_ready(client.call(first.clone(), CancellationToken::new()));
+        assert_eq!(
+            ready_response(&first, response).result().unwrap(),
+            b"first reply"
+        );
+        peer.join().unwrap();
+
+        let second = svc_request(49, b"second call");
+        let response = poll_ready(client.call(second.clone(), CancellationToken::new()));
+        assert_eq!(
+            ready_response(&second, response)
+                .result()
+                .unwrap_err()
+                .code(),
+            IpcErrorCode::Unavailable
+        );
+        assert_eq!(provider.checked_out.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn missing_peer_authority_fails_closed_without_dispatch() {
         let transport = UnixNipcServiceTransport::without_peer_authority(
             Arc::new(ExplicitTestMapping { reject: false }),
