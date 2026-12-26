@@ -621,6 +621,27 @@ fn run_product_to_its_end(
     drive: impl FnOnce(&mut dyn FnMut(&[u16]) -> InitialFrame),
     last: &[u16],
 ) -> (MemoryOwner, std::io::Result<()>) {
+    let key = |code: u16| SurfaceInputKind::Key {
+        code: code & !RELEASED,
+        pressed: code & RELEASED == 0,
+    };
+    let last: Vec<_> = last.iter().copied().map(key).collect();
+    run_product_with_inputs(
+        size,
+        owner,
+        |next_frame| {
+            drive(&mut |codes| next_frame(&codes.iter().copied().map(key).collect::<Vec<_>>()))
+        },
+        &last,
+    )
+}
+
+fn run_product_with_inputs(
+    size: (u16, u16),
+    owner: MemoryOwner,
+    drive: impl FnOnce(&mut dyn FnMut(&[SurfaceInputKind]) -> InitialFrame),
+    last: &[SurfaceInputKind],
+) -> (MemoryOwner, std::io::Result<()>) {
     let (owner_client, mut owner_stream) = UnixStream::pair().unwrap();
     let owner_thread = std::thread::spawn(move || {
         let mut provider = owner;
@@ -653,12 +674,8 @@ fn run_product_to_its_end(
         runtime.run_agenda(Locale::EnUs)
     });
 
-    let mut next_frame = |keys: &[u16]| {
-        for &code in keys {
-            let kind = SurfaceInputKind::Key {
-                code: code & !RELEASED,
-                pressed: code & RELEASED == 0,
-            };
+    let mut next_frame = |inputs: &[SurfaceInputKind]| {
+        for &kind in inputs {
             assert!(server
                 .dispatch_input(InputSecurityMode::Ordinary, kind)
                 .unwrap());
@@ -673,11 +690,7 @@ fn run_product_to_its_end(
     };
     drive(&mut next_frame);
 
-    for &code in last {
-        let kind = SurfaceInputKind::Key {
-            code,
-            pressed: true,
-        };
+    for &kind in last {
         server
             .dispatch_input(InputSecurityMode::Ordinary, kind)
             .unwrap();

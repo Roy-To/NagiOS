@@ -20,7 +20,9 @@ use nagi_calendar_core::{
 };
 
 #[cfg(unix)]
-use crate::initial_screen::{DetailMode, EditorError};
+use crate::initial_screen::{
+    pointer_bar, pointer_contains, DetailMode, EditorError, POINTER_BAR_HEIGHT,
+};
 #[cfg(unix)]
 use nagi_calendar_core::model::{OccurrenceKey, Schedule, ZoneContext};
 #[cfg(unix)]
@@ -34,7 +36,7 @@ use nagi_calendar_input_adapter::{CalendarEditor, CalendarKey, EditorAction};
 #[cfg(unix)]
 use nagi_desktop_surface_contract::{
     SurfaceClient, SurfaceClientError, SurfaceFrameWriter, SurfaceInputCancel, SurfaceInputKind,
-    SurfaceInputReceiver, SurfaceReady,
+    SurfaceInputReceiver, SurfaceReady, VerticalWheel,
 };
 #[cfg(unix)]
 use nagi_localization::Locale;
@@ -426,8 +428,9 @@ impl CalendarProductRuntime {
     pub fn from_inherited_stream(
         stream: UnixStream,
     ) -> core::result::Result<Self, SurfaceClientError> {
-        let (client, ready) =
+        let (mut client, ready) =
             SurfaceClient::from_inherited_stream(stream, PRODUCT_CALENDAR_IDENTIFIER)?;
+        client.negotiate_launched_pointer_wheel()?;
         let (frame_writer, input_receiver, cancel) = client.into_split()?;
         Ok(Self {
             ready,
@@ -570,6 +573,7 @@ impl CalendarProductRuntime {
         let mut detail_mode = DetailMode::Read;
         let mut detail_scroll = 0;
         let mut shift = HeldShift::default();
+        let mut wheel = VerticalWheel::default();
         let (frame_writer, input_receiver, cancel) = (
             &mut self.ports.frame_writer,
             &mut self.ports.input_receiver,
@@ -599,6 +603,8 @@ impl CalendarProductRuntime {
                     }
                     let mut names_event = false;
                     let mut shows_selection = false;
+                    let mut pointer_rows = Vec::new();
+                    let mut pointer_controls = Vec::new();
                     let frame = if let Some(current_editor) = editor.as_ref() {
                         crate::initial_screen::event_editor(
                             ready,
@@ -631,8 +637,14 @@ impl CalendarProductRuntime {
                             .refresh(&events, day, &policy, &recurrence_resolver)
                             .map_err(calendar_ui_error)?;
                         let selected_index = projection.reconcile(&mut selected);
+                        let mut content_ready = ready;
+                        let show_bar = ready.max_width >= 160 && ready.max_height >= 150;
+                        if show_bar {
+                            content_ready.max_height =
+                                ready.max_height.min(200) - POINTER_BAR_HEIGHT;
+                        }
                         let view = crate::initial_screen::agenda_with_selected_index(
-                            ready,
+                            content_ready,
                             locale,
                             day,
                             clock_missing,
@@ -641,7 +653,21 @@ impl CalendarProductRuntime {
                             &policy,
                         );
                         shows_selection = view.shows_selection;
-                        view.frame
+                        pointer_rows = view.pointer_rows;
+                        let mut frame = view.frame;
+                        if show_bar {
+                            pointer_controls = pointer_bar(
+                                &mut frame,
+                                locale,
+                                &[
+                                    (105, "<", "<"),
+                                    (106, ">", ">"),
+                                    (49, "New", "新規"),
+                                    (1, "Close", "閉じる"),
+                                ],
+                            );
+                        }
+                        frame
                     };
                     let frame_changed = last_frame.as_ref().is_none_or(|previous| {
                         previous.width != frame.width
@@ -742,13 +768,72 @@ impl CalendarProductRuntime {
                         continue;
                     }
 
-                    let SurfaceInputKind::Key {
-                        code,
-                        pressed: true,
-                    } = input.kind
-                    else {
+                    if let SurfaceInputKind::PointerWheel { x, y, vertical, .. } = input.kind {
+                        if pointer_rows
+                            .iter()
+                            .any(|&(_, rect)| pointer_contains(rect, x, y))
+                            && projection.source == events
+                        {
+                            if let Some(current) = projection.reconcile(&mut selected) {
+                                let next = wheel.scroll_position(
+                                    input.focus_generation,
+                                    vertical,
+                                    current,
+                                    projection.events.len() - 1,
+                                );
+                                selected = Some(selection_at(
+                                    &projection.events,
+                                    &projection.occurrences,
+                                    next,
+                                ));
+                            }
+                        } else {
+                            wheel = VerticalWheel::default();
+                        }
                         continue;
+                    }
+
+                    let code = match input.kind {
+                        SurfaceInputKind::Key {
+                            code,
+                            pressed: true,
+                        } => code,
+                        SurfaceInputKind::PointerButton {
+                            button: 1,
+                            pressed: true,
+                            x,
+                            y,
+                        } => {
+                            if let Some(&(index, _)) = pointer_rows
+                                .iter()
+                                .find(|&&(_, rect)| pointer_contains(rect, x, y))
+                            {
+                                // The row indices refer to the drawn projection. A changed
+                                // snapshot must be drawn before a click can use its rows.
+                                if projection.source != events
+                                    || projection.events[index].draft.title.trim().is_empty()
+                                {
+                                    continue;
+                                }
+                                selected = Some(selection_at(
+                                    &projection.events,
+                                    &projection.occurrences,
+                                    index,
+                                ));
+                                shows_selection = true;
+                                28
+                            } else if let Some(&(code, _)) = pointer_controls
+                                .iter()
+                                .find(|&&(_, rect)| pointer_contains(rect, x, y))
+                            {
+                                code
+                            } else {
+                                continue;
+                            }
+                        }
+                        _ => continue,
                     };
+                    wheel = VerticalWheel::default();
 
                     if let Some(mut current_editor) = editor.take() {
                         let Some(key) = editor_key(code, shift.is_held()) else {

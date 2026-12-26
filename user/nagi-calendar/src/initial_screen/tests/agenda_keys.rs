@@ -1,6 +1,7 @@
 //! The keys the agenda names, and what it is to assistive technology.
 
 use super::*;
+use crate::initial_screen::{agenda_with_selected_index, pointer_contains};
 use nagi_ui::AccessibleRole;
 
 const DAY: &str = "calendar.agenda_key.day";
@@ -108,4 +109,79 @@ fn the_agenda_is_a_list_or_an_empty_state_with_the_drawn_texts() {
             }
         }
     }
+}
+
+#[test]
+fn pointer_rows_match_the_visible_slice_and_exclude_the_list_border() {
+    let (_, events) = stored(6, "");
+    let day = Date::new(2026, 12, 8).unwrap();
+    let policy = DisplayPolicy::tokyo().unwrap();
+    for height in [200, 30] {
+        let view = agenda_with_selected_index(
+            ready(320, height),
+            Locale::EnUs,
+            day,
+            false,
+            &events,
+            Some(5),
+            &policy,
+        );
+        assert!(!view.pointer_rows.is_empty(), "height {height}");
+        assert_eq!(view.pointer_rows.last().unwrap().0, 5);
+        for (index, row) in &view.pointer_rows {
+            assert!(pointer_contains(
+                *row,
+                (row.x + 1) as u16,
+                (row.y + 1) as u16
+            ));
+            assert!(!pointer_contains(
+                *row,
+                (row.x - 1) as u16,
+                (row.y + 1) as u16
+            ));
+            assert!(find(
+                &view.frame,
+                &events[*index].draft.title,
+                ColorRole::TextPrimary
+            )
+            .is_some());
+        }
+    }
+}
+
+#[test]
+fn primary_click_opens_the_event_whose_title_is_drawn() {
+    let (snapshot, events) = stored(3, "");
+    let (owner, ended) = run_product_with_inputs(
+        (320, 200),
+        MemoryOwner::new(snapshot),
+        |next_frame| {
+            let _ = next_frame(&[]);
+            let agenda = next_frame(&[SurfaceInputKind::Key {
+                code: 108,
+                pressed: true,
+            }]);
+            let title = &events[1].draft.title;
+            let (x, y) = find(&agenda, title, ColorRole::TextPrimary).unwrap();
+            let click = |button, pressed| SurfaceInputKind::PointerButton {
+                button,
+                pressed,
+                x: x as u16,
+                y: y as u16,
+            };
+            let detail = next_frame(&[click(2, true), click(1, false), click(1, true)]);
+            assert!(find(&detail, title, ColorRole::TextPrimary).is_some());
+            assert!(find(&detail, &events[0].draft.title, ColorRole::TextPrimary).is_none());
+            let _ = next_frame(&[SurfaceInputKind::Key {
+                code: 1,
+                pressed: true,
+            }]);
+        },
+        &[SurfaceInputKind::Key {
+            code: 1,
+            pressed: true,
+        }],
+    );
+    ended.unwrap();
+    assert_eq!(owner.writes, 0);
 }
