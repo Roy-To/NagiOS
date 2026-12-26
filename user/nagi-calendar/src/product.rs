@@ -863,9 +863,7 @@ impl CalendarProductRuntime {
                             {
                                 // The row indices refer to the drawn projection. A changed
                                 // snapshot must be drawn before a click can use its rows.
-                                if projection.source != events
-                                    || projection.events[index].draft.title.trim().is_empty()
-                                {
+                                if projection.source != events {
                                     continue;
                                 }
                                 selected = Some(selection_at(

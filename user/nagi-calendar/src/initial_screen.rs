@@ -257,12 +257,13 @@ pub(super) fn agenda_with_selected_index(
     let screen = agenda_screen(rows.is_empty());
     let heading = format!("{} {}", text(locale, screen.name.as_str()), full_date(day));
     let selected_index = selected_index.filter(|&index| index < rows.len());
-    let names_selection = selected_index.is_some_and(|index| {
-        let room = i32::from(width) - 2 * (8 + ROW_PADDING);
-        !shown_start(&rows[index].draft.title, room)
+    let title_room = i32::from(width) - 2 * (8 + ROW_PADDING);
+    let names_row = |index: usize| {
+        !shown_start(&rows[index].draft.title, title_room)
             .trim()
             .is_empty()
-    });
+    };
+    let names_selection = selected_index.is_some_and(names_row);
     let hint_width = i32::from(width) - 16;
     // The hint is only drawn along with the selected row, never alone.
     let hint: Vec<String> = wrap_hint(
@@ -393,7 +394,7 @@ pub(super) fn agenda_with_selected_index(
     // Give up lines around the list until something of it fits, then the time
     // in each row. The key hint goes last: the detail also shows the time, but
     // nothing else names the keys.
-    let (canvas, shown, pointer_rows) = [
+    let (canvas, shown, mut pointer_rows) = [
         (AgendaLines::All, false),
         (AgendaLines::HeadingAndHint, false),
         (AgendaLines::Hint, false),
@@ -404,6 +405,7 @@ pub(super) fn agenda_with_selected_index(
     .map(draw)
     .find(|(_, shown, _)| *shown > 0)
     .unwrap_or_else(|| draw((AgendaLines::None, true)));
+    pointer_rows.retain(|&(index, _)| names_row(index));
 
     AgendaView {
         frame: InitialFrame {

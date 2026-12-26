@@ -150,6 +150,39 @@ fn pointer_rows_match_the_visible_slice_and_exclude_the_list_border() {
 }
 
 #[test]
+fn a_pointer_cannot_open_a_row_whose_title_does_not_fit() {
+    let (snapshot, events) = stored(1, "");
+    for height in [100, 20] {
+        let view = draw((34, height), Locale::EnUs, &events);
+        assert!(!view.shows_selection);
+        assert!(
+            view.pointer_rows.is_empty(),
+            "unnamed row is actionable at {height}px"
+        );
+    }
+    let real_click = SurfaceInputKind::PointerButton {
+        button: 1,
+        pressed: true,
+        x: 10,
+        y: 6,
+    };
+    let escape = SurfaceInputKind::Key {
+        code: 1,
+        pressed: true,
+    };
+    let (owner, ended) = run_product_with_inputs(
+        (34, 20),
+        MemoryOwner::new(snapshot),
+        |next_frame| {
+            let _ = next_frame(&[]);
+        },
+        &[real_click, escape],
+    );
+    ended.unwrap();
+    assert_eq!(owner.writes, 0);
+}
+
+#[test]
 fn primary_click_opens_the_event_whose_title_is_drawn() {
     let (snapshot, events) = stored(3, "");
     let (owner, ended) = run_product_with_inputs(
