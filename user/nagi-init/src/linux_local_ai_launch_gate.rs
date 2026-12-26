@@ -5,13 +5,13 @@ use std::num::NonZeroU64;
 use std::os::unix::net::UnixStream;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct LaunchTicket {
+pub(super) struct LaunchTicket {
     session: NonZeroU64,
     attempt: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Admission {
+pub(super) enum Admission {
     Disabled,
     Occupied,
     Stale,
@@ -136,7 +136,7 @@ impl<Child: Eq> LaunchGate<Child> {
 /// C3's long-lived slot owns the admitted lease and the transport.
 /// Session-scoped callers borrow this slot and cannot drop its reservation.
 /// Trusted C1/C3 adapters supply admission and terminal receipts.
-struct LaunchOwner<Resources, Child> {
+pub(super) struct LaunchOwner<Resources, Child> {
     gate: LaunchGate<Child>,
     resources: Option<Resources>,
     channel: Option<UnixStream>,
@@ -153,7 +153,7 @@ impl<Resources, Child> Default for LaunchOwner<Resources, Child> {
 }
 
 impl<Resources, Child: Eq> LaunchOwner<Resources, Child> {
-    fn enabled_for_draft() -> Self {
+    pub(super) fn enabled_for_draft() -> Self {
         Self {
             gate: LaunchGate::enabled_for_draft(),
             resources: None,
@@ -161,7 +161,7 @@ impl<Resources, Child: Eq> LaunchOwner<Resources, Child> {
         }
     }
 
-    fn reserve(
+    pub(super) fn reserve(
         &mut self,
         session: NonZeroU64,
         resources: Resources,
@@ -172,7 +172,7 @@ impl<Resources, Child: Eq> LaunchOwner<Resources, Child> {
     }
 
     /// A rejected or late channel is closed before the caller stops its child.
-    fn child_started(
+    pub(super) fn child_started(
         &mut self,
         receipt: LaunchTicket,
         child: Child,
@@ -208,7 +208,7 @@ impl<Resources, Child: Eq> LaunchOwner<Resources, Child> {
         }
     }
 
-    fn revoke(&mut self, session: NonZeroU64) {
+    pub(super) fn revoke(&mut self, session: NonZeroU64) {
         self.gate.revoke(session);
         if matches!(self.gate.slot, Slot::Child { session: owner, revoked: true, .. }
             if owner == session)
@@ -217,7 +217,7 @@ impl<Resources, Child: Eq> LaunchOwner<Resources, Child> {
         }
     }
 
-    fn no_child_created(&mut self, receipt: LaunchTicket) -> bool {
+    pub(super) fn no_child_created(&mut self, receipt: LaunchTicket) -> bool {
         if !self.gate.no_child_created(receipt) {
             return false;
         }
@@ -225,7 +225,7 @@ impl<Resources, Child: Eq> LaunchOwner<Resources, Child> {
         true
     }
 
-    fn child_reaped(&mut self, child: &Child) -> bool {
+    pub(super) fn child_reaped(&mut self, child: &Child) -> bool {
         if !self.gate.child_reaped(child) {
             return false;
         }
