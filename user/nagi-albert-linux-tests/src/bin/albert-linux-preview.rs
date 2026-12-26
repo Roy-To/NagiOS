@@ -340,7 +340,7 @@ impl Preview {
         if let Some(panel) = &mut self.panel {
             match code {
                 1 => self.panel = None,
-                28 | 96 => return self.activate_panel(None),
+                28 | 96 if !control && !shifted => return self.activate_panel(None),
                 103 => panel.move_by(&self.state, -1),
                 108 => panel.move_by(&self.state, 1),
                 _ => {}
@@ -637,6 +637,27 @@ mod tests {
             assert!(preview.panel.is_none(), "{kind:?} stayed open");
             assert_eq!(preview.url(), FIRST_PAGE);
             assert_eq!(preview.frame().unwrap(), page);
+        }
+    }
+
+    #[test]
+    fn modified_enter_does_not_activate_an_albert_list_row() {
+        let mut preview = Preview::new();
+        preview.command("address https://example.test/en").unwrap();
+        preview.command("bookmark").unwrap();
+        preview.command("address https://example.test/ja").unwrap();
+        for (control, shifted) in [(true, false), (false, true), (true, true)] {
+            preview.key(48, true, false).unwrap();
+            preview.key(28, control, shifted).unwrap();
+            assert_eq!(
+                preview.panel.as_ref().map(|panel| panel.kind),
+                Some(Panel::Bookmarks)
+            );
+            assert_eq!(preview.url(), SECOND_PAGE);
+            preview.key(96, false, false).unwrap();
+            assert_eq!(preview.url(), FIRST_PAGE);
+            assert!(preview.panel.is_none());
+            preview.command("address https://example.test/ja").unwrap();
         }
     }
 
