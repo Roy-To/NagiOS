@@ -150,13 +150,10 @@ impl SearchProvider for NotesSearchProvider {
                 .filter(|tag| contains_terms(tag, &terms))
                 .cloned()
                 .collect::<Vec<_>>();
-            let matching_blocks = note
+            let block_texts = note
                 .blocks
                 .iter()
-                .filter_map(|block| {
-                    let text = block.search_text();
-                    contains_terms(&text, &terms).then_some((block.id, text))
-                })
+                .map(|block| (block.id, block.search_text()))
                 .collect::<Vec<_>>();
             if title_matches || !matching_tags.is_empty() {
                 hits.push(SearchHit {
@@ -174,7 +171,12 @@ impl SearchProvider for NotesSearchProvider {
                     tags: note.tags.clone(),
                 });
             }
-            for (block_id, text) in &matching_blocks {
+            let mut direct_match = title_matches || !matching_tags.is_empty();
+            for (block_id, text) in &block_texts {
+                if !contains_terms(text, &terms) {
+                    continue;
+                }
+                direct_match = true;
                 hits.push(SearchHit {
                     object_id: note.id,
                     block_id: Some(*block_id),
@@ -186,10 +188,14 @@ impl SearchProvider for NotesSearchProvider {
                     tags: note.tags.clone(),
                 });
             }
-            let direct_match =
-                title_matches || !matching_tags.is_empty() || !matching_blocks.is_empty();
             if !direct_match {
-                let text = note_search_text(&note);
+                let body = block_texts
+                    .iter()
+                    .map(|(_, text)| text.as_str())
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let text = note_search_text(&note, &body);
                 if contains_terms(&text, &terms) {
                     hits.push(SearchHit {
                         object_id: note.id,
@@ -227,10 +233,9 @@ fn contains_terms(text: &str, terms: &[String]) -> bool {
 /// Search evidence spread across a note's title, tags and blocks. The public
 /// hit keeps its existing note title and stable object identity; a distributed
 /// match has no single block id.
-fn note_search_text(note: &crate::domain::NoteDocument) -> String {
-    let body = note.search_text();
+fn note_search_text(note: &crate::domain::NoteDocument, body: &str) -> String {
     let tags = note.tags.join(" ");
-    [note.title.as_str(), tags.as_str(), body.as_str()]
+    [note.title.as_str(), tags.as_str(), body]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
