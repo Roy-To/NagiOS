@@ -14,6 +14,7 @@
     locale: "en-US",
     strings: {},
     home: null,
+    homeRequest: 0,
     page: location.hash.startsWith("#/search") ? "search" : "home",
     query: new URLSearchParams(location.hash.split("?")[1] || "").get("q") || "",
     requestId: Date.now() * 1000,
@@ -559,15 +560,24 @@
     notify.timeout = window.setTimeout(() => toast.classList.remove("visible"), 2200);
   }
 
-  async function loadHome() {
-    const response = await fetch(`/api/home?locale=${encodeURIComponent(state.locale)}`, { cache: "no-store" });
-    if (!response.ok) throw new Error("home_request_failed");
-    const payload = await response.json();
-    state.home = payload;
-    state.strings = payload.strings;
-    document.documentElement.lang = payload.locale;
-    banner.textContent = catalog("home.preview_notice");
-    localeSelect.value = payload.locale;
+  async function loadHome(locale = state.locale) {
+    const request = ++state.homeRequest;
+    try {
+      const response = await fetch(`/api/home?locale=${encodeURIComponent(locale)}`, { cache: "no-store" });
+      if (!response.ok) throw new Error("home_request_failed");
+      const payload = await response.json();
+      if (request !== state.homeRequest) return false;
+      state.locale = payload.locale;
+      state.home = payload;
+      state.strings = payload.strings;
+      document.documentElement.lang = payload.locale;
+      banner.textContent = catalog("home.preview_notice");
+      localeSelect.value = payload.locale;
+      return true;
+    } catch (error) {
+      if (request !== state.homeRequest) return false;
+      throw error;
+    }
   }
 
   function render() {
@@ -580,13 +590,17 @@
   }
 
   async function refreshLocale() {
-    state.locale = localeSelect.value;
-    await loadHome();
-    applyStaticLocalization();
-    render();
+    try {
+      if (!await loadHome(localeSelect.value)) return;
+      applyStaticLocalization();
+      render();
+    } catch {
+      localeSelect.value = state.locale;
+      notify(catalog("ui.language_load_error"));
+    }
   }
 
-  localeSelect.addEventListener("change", () => refreshLocale().catch(() => notify(catalog("ui.language_load_error"))));
+  localeSelect.addEventListener("change", refreshLocale);
   document.getElementById("dialog-close").addEventListener("click", closeDialog);
   document.getElementById("dialog-done").addEventListener("click", closeDialog);
   dialog.addEventListener("click", (event) => {
@@ -612,7 +626,8 @@
   });
 
   loadHome()
-    .then(() => {
+    .then((loaded) => {
+      if (!loaded) return;
       applyStaticLocalization();
       render();
     })
