@@ -1918,6 +1918,44 @@ mod tests {
 
     #[test]
     #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_search_filters_denied_matches_without_indexing_payload() {
+        use crate::{CapabilityGrant, CapabilityRight, FilesSearchProvider};
+
+        let visible = Location::parse("visible-report.txt").unwrap();
+        let denied = Location::parse("private-report.txt").unwrap();
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_file_new(Path::new(visible.as_str()), b"unindexed body text")?;
+                root.create_file_new(Path::new(denied.as_str()), b"denied read")?;
+                Ok(())
+            },
+            |root| {
+                let mut grants = owner_grants(&[CapabilityRight::Enumerate, CapabilityRight::Read]);
+                grants.grant(CapabilityGrant::deny(denied.clone(), CapabilityRight::Read));
+                with_files_service(root, grants, |files| {
+                    let entry = files.metadata(&visible).unwrap();
+                    let search = FilesSearchProvider::default();
+                    let found = search
+                        .search(files, &Location::root(), "report", 10)
+                        .unwrap();
+                    assert_eq!(found.len(), 1);
+                    assert_eq!(found[0].location, visible);
+                    assert_eq!(found[0].resource_id, entry.id);
+                    assert!(search
+                        .search(files, &Location::root(), "private-report.txt", 10)
+                        .unwrap()
+                        .is_empty());
+                    assert!(search
+                        .search(files, &Location::root(), "unindexed body text", 10)
+                        .unwrap()
+                        .is_empty());
+                });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
     fn owner_scoped_trash_index_failure_leaves_original_in_place() {
         with_owner_scoped_root(
             |_, root| {
