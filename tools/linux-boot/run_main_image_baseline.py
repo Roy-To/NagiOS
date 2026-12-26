@@ -38,8 +38,10 @@ def assess(lines, timings, saved, continued):
     no_oom = not any(re.search(r"out of memory|oom-kill|oom_reaper", row, re.I)
                      for row in lines)
     all_samples = set(timings) == set(APPS) and all(
-        math.isfinite(t) and t >= 0 for t in timings.values())
-    persistence = set(saved) == {"notes", "calendar", "files"} and all(saved.values())
+        type(t) in (int, float) and math.isfinite(t) and t >= 0 for t in timings.values())
+    persistence = set(saved) == {"notes", "calendar", "files"} and all(
+        stored is True for stored in saved.values())
+    continued = continued is True
     return {"no_guest_oom_seen": no_oom, "app_first_change_seconds": timings,
             "stored": saved, "desktop_continued_after_synthetic_stop": continued,
             "passed": no_oom and all_samples and persistence and continued}

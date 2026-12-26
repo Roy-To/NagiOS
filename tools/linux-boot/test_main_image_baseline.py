@@ -35,6 +35,17 @@ class BaselineTest(unittest.TestCase):
         self.assertFalse(assess([START, STOP], APPS, saved, False)["passed"])
         self.assertFalse(assess([START, STOP], {"notes": 0.1}, saved, True)["passed"])
 
+    def test_only_numeric_measurements_and_positive_readbacks_qualify(self):
+        saved = dict.fromkeys(("notes", "calendar", "files"), True)
+        for samples, stored, continued in (
+            (dict(APPS, notes=True), saved, True),
+            (dict(APPS, notes="0.1"), saved, True),
+            (APPS, dict(saved, notes="unobserved"), True),
+            (APPS, saved, "unobserved"),
+        ):
+            with self.subTest(samples=samples, stored=stored, continued=continued):
+                self.assertIs(assess([START, STOP], samples, stored, continued)["passed"], False)
+
     def test_wrapper_keeps_the_product_init_and_single_trailer(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
