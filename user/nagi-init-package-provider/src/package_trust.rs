@@ -1320,6 +1320,7 @@ mod index_recovery_tests {
     use std::{format, fs, os::unix::fs::MetadataExt, path::PathBuf};
 
     const APP_ID: &[u8] = b"org.nagi.recovery-fixture";
+    const PEER_ID: &[u8] = b"org.nagi.recovery-peer";
     const POLICY: InstallPolicy = InstallPolicy {
         developer_mode: false,
         require_signature: true,
@@ -1376,9 +1377,10 @@ mod index_recovery_tests {
         }
     }
 
-    fn signed_fixture(key: &SigningKey, version: &str) -> Vec<u8> {
+    fn signed_fixture(key: &SigningKey, id: &[u8], version: &str) -> Vec<u8> {
+        let id = core::str::from_utf8(id).unwrap();
         let manifest = format!(
-            "id=org.nagi.recovery-fixture\nname=Fixture\nversion={version}\nentry=fixture.elf\nsurfaces=compact\n"
+            "id={id}\nname=Fixture\nversion={version}\nentry=fixture.elf\nsurfaces=compact\n"
         );
         let mut bytes = vec![0; 4096];
         let size = build_xapp(
@@ -1412,11 +1414,19 @@ mod index_recovery_tests {
         let store = StoreFixture::new(scenario);
         let key = SigningKey::from_bytes(&[0x31; 32]);
         let public = key.verifying_key().to_bytes();
-        let before = signed_fixture(&key, "1.0.0");
-        let candidate = signed_fixture(&key, "2.0.0");
+        let before = signed_fixture(&key, APP_ID, "1.0.0");
+        let candidate = signed_fixture(&key, APP_ID, "2.0.0");
+        let peer = signed_fixture(&key, PEER_ID, "1.0.0");
         let mut owner = PackageServiceSessionOwner::new(Some(&public), PackageService::new());
         owner
             .install_with_persistent_storage(&before, POLICY, &mut store.open(), &mut store.open())
+            .unwrap();
+        owner
+            .install_with_persistent_storage(&peer, POLICY, &mut store.open(), &mut store.open())
+            .unwrap();
+        let old_peer_snapshot = owner.capture_for_system_service(&peer, PEER_ID).unwrap();
+        owner
+            .lease_for_system_service_dispatch(&old_peer_snapshot)
             .unwrap();
 
         let mut interrupted = InterruptedIndex {
@@ -1439,6 +1449,10 @@ mod index_recovery_tests {
             owner.read_installed_system_service_package(APP_ID, &store.open()),
             Err(PackageServiceSessionOwnerError::Quarantined)
         );
+        assert!(matches!(
+            owner.lease_for_system_service_dispatch(&old_peer_snapshot),
+            Err(PackageServiceSessionOwnerError::PackageDigestUnavailable)
+        ));
         drop(owner);
 
         let persistence = store.open();
@@ -1453,13 +1467,28 @@ mod index_recovery_tests {
             .read_installed_system_service_package(APP_ID, &persistence)
             .unwrap();
         let (expected_bytes, other_bytes, generation) = if commit_before_interrupt {
-            (&candidate, &before, 2)
+            (&candidate, &before, 3)
         } else {
             (&before, &candidate, 1)
         };
         assert_eq!(&bytes, expected_bytes);
         let snapshot = restored.capture_for_system_service(&bytes, APP_ID).unwrap();
         assert_eq!(snapshot.generation(), generation);
+        assert_eq!(
+            restored
+                .read_installed_system_service_package(PEER_ID, &persistence)
+                .unwrap(),
+            peer
+        );
+        assert!(matches!(
+            restored.lease_for_system_service_dispatch(&old_peer_snapshot),
+            Err(PackageServiceSessionOwnerError::OwnerMismatch)
+        ));
+        let peer_snapshot = restored.capture_for_system_service(&peer, PEER_ID).unwrap();
+        assert_eq!(peer_snapshot.generation(), 2);
+        restored
+            .lease_for_system_service_dispatch(&peer_snapshot)
+            .unwrap();
         assert_eq!(
             restored
                 .capture_for_system_service(other_bytes, APP_ID)
@@ -1476,21 +1505,34 @@ mod index_recovery_tests {
                     &mut store.open(),
                 )
                 .unwrap();
-            drop(restored);
-            let persistence = store.open();
-            let reopened = PackageServiceSessionOwner::restore_from_persistent_storage(
-                Some(&public),
+        }
+
+        let peer_update = signed_fixture(&key, PEER_ID, "2.0.0");
+        restored
+            .install_with_persistent_storage(
+                &peer_update,
                 POLICY,
-                &persistence,
-                &persistence,
+                &mut store.open(),
+                &mut store.open(),
             )
             .unwrap();
+        drop(restored);
+        let persistence = store.open();
+        let reopened = PackageServiceSessionOwner::restore_from_persistent_storage(
+            Some(&public),
+            POLICY,
+            &persistence,
+            &persistence,
+        )
+        .unwrap();
+        for (id, expected_bytes, generation) in [(APP_ID, candidate, 3), (PEER_ID, peer_update, 4)]
+        {
             let bytes = reopened
-                .read_installed_system_service_package(APP_ID, &persistence)
+                .read_installed_system_service_package(id, &persistence)
                 .unwrap();
-            assert_eq!(bytes, candidate);
-            let snapshot = reopened.capture_for_system_service(&bytes, APP_ID).unwrap();
-            assert_eq!(snapshot.generation(), 2);
+            assert_eq!(bytes, expected_bytes);
+            let snapshot = reopened.capture_for_system_service(&bytes, id).unwrap();
+            assert_eq!(snapshot.generation(), generation);
         }
     }
 }
