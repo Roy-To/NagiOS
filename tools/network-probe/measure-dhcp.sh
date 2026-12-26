@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run as root in a fresh net and mount namespace on a disposable Ubuntu runner.
 set -euo pipefail
+trap 'printf "DHCP fixture failed at line %s (exit %s)\n" "$LINENO" "$?" >&2' ERR
+export LC_ALL=C
 client=$1
 root=$2
 mkdir -m 700 "$root"
@@ -37,7 +39,7 @@ unshare --net -- bash -euc '
     ip link set peer0 up
     exec dnsmasq --keep-in-foreground --conf-file=/dev/null --port=0 --bind-interfaces \
         --interface=peer0 --dhcp-range=192.0.2.10,192.0.2.10,255.255.255.0,10m \
-        --dhcp-option=3 --dhcp-option=6 --log-dhcp --dhcp-leasefile="$1/leases"
+        --dhcp-option=3 --dhcp-option=6 --log-dhcp --log-facility=- --dhcp-leasefile="$1/leases"
 ' _ "$root" >server.log 2>&1 &
 server=$!
 for _ in {1..100}; do
@@ -56,7 +58,10 @@ for _ in {1..100}; do
     kill -0 "$server"
     sleep 0.05
 done
-grep -Fq 'DHCP, IP range' server.log
+if ! grep -Fq 'DHCP, IP range' server.log; then
+    echo "dnsmasq did not announce its DHCP range before the readiness deadline" >&2
+    exit 1
+fi
 
 cat > lease.sh <<'SCRIPT'
 #!/bin/sh
