@@ -53,15 +53,14 @@ impl<'a> Painter<'a> {
     }
 
     pub fn frame(&mut self, rect: Rect, color: u32) {
-        self.fill(Rect::new(rect.x, rect.y, rect.width, 1), color);
-        self.fill(
-            Rect::new(rect.x, rect.y + rect.height - 1, rect.width, 1),
-            color,
-        );
-        self.fill(Rect::new(rect.x, rect.y, 1, rect.height), color);
-        self.fill(
-            Rect::new(rect.x + rect.width - 1, rect.y, 1, rect.height),
-            color,
+        nagi_ui::outline::paint_rect_outline(
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            |x, y, width, height| {
+                self.fill(Rect::new(x, y, width, height), color);
+            },
         );
     }
 

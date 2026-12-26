@@ -1,0 +1,352 @@
+//! Home's side of the owner channel.
+//!
+//! A thread waits for each answer, so Home goes on reading keys and drawing.
+//! Every request has a deadline. When it passes, or the channel breaks, the
+//! channel is closed and an answer that comes later is never used.
+
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use nagi_home_owner_channel::{HomeEnd, HomeOperation, HomeResult};
+use nagi_model::AppId;
+
+use super::{registered_apps, Incoming, RegisteredApps};
+use crate::registry::AppDescriptor;
+use crate::{AppRegistry, RegistryError};
+
+/// How long Home waits for the app list. The first wait counts from the start
+/// of the process: PID 1 closes an app that has drawn nothing after 3 seconds,
+/// and loading, connecting and drawing share that time.
+///
+/// Both limits are first guesses, to be measured on the product. See
+/// `docs/architecture/home-launch-0.2-design.md`, section 4.
+const LIST_LIMIT: Duration = Duration::from_secs(2);
+/// Longer than PID 1 may take, so Home does not report an open that PID 1
+/// accepted in time as failed.
+const OPEN_LIMIT: Duration = Duration::from_secs(3);
+
+/// What came of one request. Any error has ended the channel.
+pub(super) type Answer = io::Result<HomeResult>;
+
+pub(super) enum Event {
+    /// The registry now has the list, or has none to give.
+    AppsSettled,
+    Opened,
+    NotOpened(AppId),
+}
+
+struct Request {
+    operation: HomeOperation,
+    deadline: Instant,
+}
+
+#[derive(Clone, Copy)]
+enum Waiting {
+    Apps,
+    Open(AppId),
+}
+
+/// The list that the owner gave. It is read once and kept.
+#[derive(Default)]
+struct OwnerApps(Mutex<Option<RegisteredApps>>);
+
+impl OwnerApps {
+    fn identifier(&self, app_id: AppId) -> Option<String> {
+        let apps = self.0.lock().ok()?;
+        apps.as_ref()?.identifiers.get(&app_id.0).cloned()
+    }
+
+    fn is_known(&self) -> bool {
+        self.0.lock().is_ok_and(|apps| apps.is_some())
+    }
+}
+
+impl AppRegistry for OwnerApps {
+    fn list(&self) -> Result<Vec<AppDescriptor>, RegistryError> {
+        let apps = self.0.lock().ok();
+        apps.and_then(|apps| Some(apps.as_ref()?.descriptors.clone()))
+            .ok_or(RegistryError::BackendUnavailable)
+    }
+}
+
+pub(super) struct OwnerLink {
+    apps: Arc<OwnerApps>,
+    /// `None` once the channel has ended.
+    requests: Option<mpsc::Sender<Request>>,
+    waiting: Option<Waiting>,
+    /// When to give up on the first list. Taken by the first request.
+    first_list_deadline: Option<Instant>,
+    /// An open was sent and its answer was not read.
+    open_unanswered: bool,
+    /// Ends a wait that Home no longer needs.
+    stream: UnixStream,
+    thread: JoinHandle<()>,
+}
+
+impl OwnerLink {
+    pub(super) fn start(
+        stream: UnixStream,
+        started: Instant,
+        answers: SyncSender<Incoming>,
+    ) -> io::Result<Self> {
+        let (requests, asked) = mpsc::channel::<Request>();
+        let channel = stream.try_clone()?;
+        let thread = std::thread::Builder::new()
+            .name("nagi-home-owner".to_owned())
+            .spawn(move || {
+                let mut end = HomeEnd::new();
+                for Request {
+                    operation,
+                    deadline,
+                } in asked
+                {
+                    let mut limited = Limited {
+                        stream: &channel,
+                        deadline,
+                    };
+                    let answer = call_until(&mut end, &mut limited, &operation, deadline);
+                    let ended = matches!(answer, Err(_) | Ok(HomeResult::OpenAccepted));
+                    if ended {
+                        let _ = channel.shutdown(Shutdown::Both);
+                    }
+                    if answers.send(Incoming::Owner(answer)).is_err() || ended {
+                        return;
+                    }
+                }
+            })?;
+        Ok(Self {
+            apps: Arc::default(),
+            requests: Some(requests),
+            waiting: None,
+            first_list_deadline: Some(started + LIST_LIMIT),
+            open_unanswered: false,
+            stream,
+            thread,
+        })
+    }
+
+    pub(super) fn registry(&self) -> Arc<dyn AppRegistry> {
+        self.apps.clone()
+    }
+
+    pub(super) fn is_waiting(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    /// Whether the list was asked for. It is not when it is known already, or
+    /// when the owner cannot be asked.
+    pub(super) fn ask_for_apps(&mut self) -> bool {
+        if self.apps.is_known() {
+            return false;
+        }
+        let deadline = self
+            .first_list_deadline
+            .take()
+            .unwrap_or_else(|| Instant::now() + LIST_LIMIT);
+        self.ask(HomeOperation::ListApps, deadline, Waiting::Apps)
+    }
+
+    /// Whether the owner was asked to open the app.
+    pub(super) fn ask_to_open(&mut self, app_id: AppId) -> bool {
+        let Some(id) = self.apps.identifier(app_id) else {
+            return false;
+        };
+        let deadline = Instant::now() + OPEN_LIMIT;
+        let asked = self.ask(
+            HomeOperation::OpenApp { id },
+            deadline,
+            Waiting::Open(app_id),
+        );
+        self.open_unanswered |= asked;
+        asked
+    }
+
+    fn ask(&mut self, operation: HomeOperation, deadline: Instant, waiting: Waiting) -> bool {
+        let request = Request {
+            operation,
+            deadline,
+        };
+        let asked = self.waiting.is_none()
+            && self
+                .requests
+                .as_ref()
+                .is_some_and(|requests| requests.send(request).is_ok());
+        if asked {
+            self.waiting = Some(waiting);
+        }
+        asked
+    }
+
+    pub(super) fn receive(&mut self, answer: Answer) -> Event {
+        let waiting = self.waiting.take();
+        if answer.is_err() {
+            self.requests = None;
+        }
+        // The channel lets through only an answer that fits the request.
+        let Some(Waiting::Open(app_id)) = waiting else {
+            if let Ok(HomeResult::Apps { apps }) = answer {
+                if let (Ok(apps), Ok(mut known)) = (registered_apps(&apps), self.apps.0.lock()) {
+                    *known = Some(apps);
+                }
+            }
+            return Event::AppsSettled;
+        };
+        if answer.is_ok() {
+            self.open_unanswered = false;
+        }
+        match answer {
+            Ok(HomeResult::OpenAccepted) => Event::Opened,
+            _ => Event::NotOpened(app_id),
+        }
+    }
+
+    /// Closes the channel. Whether an open was sent and its answer not read.
+    pub(super) fn finish(self) -> bool {
+        drop(self.requests);
+        let _ = self.stream.shutdown(Shutdown::Both);
+        let _ = self.thread.join();
+        self.open_unanswered
+    }
+}
+
+/// The clock is read again once the whole answer is here. The thread may have
+/// been held up after `Limited` last read it.
+fn call_until(
+    end: &mut HomeEnd,
+    stream: &mut (impl Read + Write),
+    operation: &HomeOperation,
+    deadline: Instant,
+) -> Answer {
+    let result = end.call(stream, operation)?;
+    remaining(deadline)?;
+    Ok(result)
+}
+
+/// The time left. `TimedOut` when there is none.
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(ErrorKind::TimedOut.into());
+    }
+    Ok(remaining)
+}
+
+/// The stream until a deadline that covers the whole request and its answer.
+struct Limited<'a> {
+    stream: &'a UnixStream,
+    deadline: Instant,
+}
+
+impl Read for Limited<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        unless_peer_left(
+            self.stream
+                .set_read_timeout(Some(remaining(self.deadline)?)),
+        )?;
+        let mut stream = self.stream;
+        stream.read(bytes)
+    }
+}
+
+impl Write for Limited<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        unless_peer_left(
+            self.stream
+                .set_write_timeout(Some(remaining(self.deadline)?)),
+        )?;
+        let mut stream = self.stream;
+        stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// macOS refuses a timeout once the peer has closed. Nothing waits then: what
+/// the peer sent can still be read. Linux accepts the timeout.
+fn unless_peer_left(set: io::Result<()>) -> io::Result<()> {
+    match set {
+        Err(error) if error.kind() == ErrorKind::InvalidInput => Ok(()),
+        set => set,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nagi_home_owner_channel::OwnerEnd;
+
+    /// A thread that is held up between its last look at the clock and the
+    /// read of the answer, which is there by then.
+    struct HeldUp {
+        stream: UnixStream,
+        until: Instant,
+        reads_before: usize,
+    }
+
+    impl Read for HeldUp {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            if self.reads_before == 0 {
+                std::thread::sleep(self.until.saturating_duration_since(Instant::now()));
+            }
+            self.reads_before = self.reads_before.saturating_sub(1);
+            self.stream.read(bytes)
+        }
+    }
+
+    impl Write for HeldUp {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.stream.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Calls the owner, which accepts at once, with the read number `held_up`
+    /// ending `late` after the deadline or, without it, in time.
+    fn open_with(held_up: usize, late: Option<Duration>) -> Answer {
+        let (home, mut owner) = UnixStream::pair().unwrap();
+        let answering = std::thread::spawn(move || {
+            let mut end = OwnerEnd::new();
+            end.receive(&mut owner).unwrap();
+            end.reply(&mut owner, &HomeResult::OpenAccepted).unwrap();
+            owner
+        });
+        let now = Instant::now();
+        let deadline = match late {
+            Some(_) => now + Duration::from_millis(50),
+            None => now + Duration::from_secs(60),
+        };
+        let mut stream = HeldUp {
+            stream: home,
+            until: late.map_or(now, |late| deadline + late),
+            reads_before: held_up,
+        };
+        let operation = HomeOperation::OpenApp {
+            id: "org.nagi.notes".into(),
+        };
+        let answer = call_until(&mut HomeEnd::new(), &mut stream, &operation, deadline);
+        answering.join().unwrap();
+        answer
+    }
+
+    #[test]
+    fn an_answer_read_after_the_deadline_is_not_used() {
+        assert_eq!(open_with(0, None).unwrap(), HomeResult::OpenAccepted);
+        // The length of the frame, and then the frame itself.
+        for held_up in [0, 1] {
+            for late in [Duration::ZERO, Duration::from_millis(20)] {
+                let error = open_with(held_up, Some(late)).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::TimedOut);
+            }
+        }
+    }
+}
