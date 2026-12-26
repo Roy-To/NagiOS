@@ -147,6 +147,20 @@ class MeasurementRunTest(unittest.TestCase):
             self.assertEqual(flow.shot(guest, "create-account", "create owner"), b"account form")
             capture.assert_called_once_with(guest, "create-account", "create owner")
 
+    def test_unchanged_registration_frame_refuses_the_initial_unlock_input(self):
+        flow = MeasurementFlow(Path("bundle"), Path("evidence"), "en")
+        guest = Mock()
+        guest.lines.return_value = [READY]
+        with patch.object(Flow, "shot", side_effect=[b"filled form", b"filled form", b"unlock"]):
+            flow.shot(guest, "create-account-filled", "filled form")
+            with self.assertRaisesRegex(FlowError, "registration form did not change"):
+                flow.unlock(guest, "after registration")
+            guest.type.assert_not_called()
+
+            flow.unlock(guest, "after registration")
+            guest.type.assert_called_once_with(flow.password)
+            guest.wait_for.assert_called_once_with(DESKTOP_READY, 120, after=1)
+
     def test_desktop_wait_requires_an_exact_marker_after_submission(self):
         guest = object.__new__(MeasurementGuest)
         guest.process = Mock()

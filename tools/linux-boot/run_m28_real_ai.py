@@ -115,9 +115,15 @@ class MeasurementFlow(Flow):
     def __init__(self, bundle, output, locale):
         super().__init__(bundle, output, locale)
         self.samples = {}
+        self.registration_form = None
 
     def unlock(self, guest, when):
-        self.shot(guest, "unlock", f"Unlock {when}")
+        frame = self.shot(guest, "unlock", f"Unlock {when}")
+        if when == "after registration":
+            if self.registration_form is None:
+                raise FlowError("registration form was not captured")
+            if frame == self.registration_form:
+                raise FlowError("registration form did not change after submission")
         self._submit_unlock(guest)
 
     def _submit_unlock(self, guest):
@@ -155,6 +161,8 @@ class MeasurementFlow(Flow):
                 time.sleep(0.05)
             raise FlowError(f"no fresh generation sample for {name}")
         image = super().shot(guest, name, step)
+        if name == "create-account-filled":
+            self.registration_form = image
         if name == "desktop":
             guest.wait_for(READY, 610)
         return image
