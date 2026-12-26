@@ -74,3 +74,16 @@ selected calls and this fixture run.
 The active checkout used to prepare these scripts is macOS arm64. A usable
 x86-64 Linux host with pinned native dependencies is needed for the build and
 measurements.
+
+## Loopback HTTPS fixture
+
+The separate Ubuntu probe runs Servo and a one-page HTTPS server in a fresh
+network namespace whose only interface is loopback. The test generates a
+short-lived CA and a leaf certificate for 127.0.0.1, uses the test CA through
+the Linux trust input, and keeps chain and name validation enabled. Its two
+checks are a successful GET of the fixture and byte-identical PNGs from the
+local file and HTTPS render. A host test of the fixture server independently
+checks trust rejection, verified retrieval and the single allowed path.
+
+Success here is GNU Host evidence. It supplies no evidence of static musl,
+brokered product networking or the production isolation policy.

@@ -72,3 +72,14 @@ jobs:
           cat "$report/elf.txt"
           python3 -B tools/servo/trace_summary.py "$report/trace.txt"
           df -Pk "$RUNNER_TEMP"
+      - name: Render a fixture from a loopback-only HTTPS server
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/servo-s1"
+          report="$RUNNER_TEMP/servo-s1-https"
+          python3 -B -m unittest discover -s tools/servo -p test_local_https.py
+          sudo --preserve-env=RUNNER_TEMP unshare --net bash -euc '
+            ip link set lo up
+            exec runuser -u "$1" -- xvfb-run -a tools/servo/probe-local-https.sh "$2" "$3"
+          ' _ "$(id -un)" "$work/target/x86_64-unknown-linux-gnu/release/servoshell" "$report"
