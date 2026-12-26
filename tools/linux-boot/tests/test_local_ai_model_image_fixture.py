@@ -158,6 +158,26 @@ class LocalAiImageTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "nonzero unsigned"):
                         fixture.verify(output, "0" * 64, generation, DEBUGFS)
 
+    def test_baseline_is_not_selected_from_an_image_missing_the_optimized_artifact(self):
+        with tempfile.TemporaryDirectory() as root:
+            staging = Path(root) / "sources"
+            staging.mkdir()
+            for name in ("model.gguf", "engine-x86_64"):
+                (staging / name).write_bytes(fixture.PAYLOADS[name])
+            output = Path(root) / "incomplete"
+            fixture.system.create_image(staging, output, fixture.system.MIN_DATA_BLOCKS, MKE2FS)
+            storage = json.loads((output / fixture.system.METADATA_NAME).read_bytes())
+            descriptor = fixture.system.encode_metadata(fixture.descriptor(3, storage))
+            (output / fixture.DESCRIPTOR).write_bytes(descriptor)
+
+            result = self.run_tool(
+                "select-runtime", str(output),
+                "--descriptor-sha256", fixture.digest(descriptor),
+                "--generation", "3", "--debugfs", DEBUGFS,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+
     def test_missing_image_rejects_fixture_without_creating_output(self):
         with tempfile.TemporaryDirectory() as root:
             output = Path(root) / "missing"
