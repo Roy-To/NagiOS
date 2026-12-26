@@ -139,6 +139,51 @@ fn host_preview_identifies_the_permanent_delete_target_before_confirming() {
 }
 
 #[test]
+fn host_preview_deletes_only_the_confirmed_trash_identity_after_reopen() {
+    let sandbox = PreviewSandbox::new();
+    fs::create_dir(sandbox.path().join("archive")).unwrap();
+    fs::write(sandbox.path().join("report.txt"), b"first").unwrap();
+    fs::write(sandbox.path().join("archive/report.txt"), b"second").unwrap();
+    let first = Location::parse("report.txt").unwrap();
+    let second = Location::parse("archive/report.txt").unwrap();
+    let mut provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let target = provider.trash(&first).unwrap();
+    let remaining = provider.trash(&second).unwrap();
+    let listing = provider.list_trash().unwrap();
+    let index = listing.iter().position(|item| item.id == target.id).unwrap() + 1;
+    drop(provider);
+
+    let command = format!("delete-permanently {index}\n");
+    let output = run_host_preview(
+        sandbox.path(),
+        "enumerate,permanent-delete",
+        command.as_bytes(),
+    );
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("files.delete_permanently applied"));
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    assert_eq!(provider.list_trash().unwrap(), listing);
+    drop(provider);
+
+    let command = format!("{command}yes\nquit\n");
+    let output = run_host_preview(
+        sandbox.path(),
+        "enumerate,permanent-delete",
+        command.as_bytes(),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert_eq!(stdout.matches("files.delete_permanently applied").count(), 1, "{stdout}");
+    assert!(stdout.contains("checkpoint: NotApplicable; reversible: Irreversible"), "{stdout}");
+    let mut provider = SandboxProvider::new(sandbox.path()).unwrap();
+    assert_eq!(provider.list_trash().unwrap(), vec![remaining.clone()]);
+    let restored = provider.restore(remaining.id).unwrap();
+    assert_eq!(restored.id, remaining.id);
+    assert_file_bytes(sandbox.path().join(second.as_str()), b"second");
+    assert!(!sandbox.path().join(first.as_str()).exists());
+}
+
+#[test]
 fn host_preview_saves_and_reopens_the_focused_file_in_one_session() {
     const FILE_NAME: &str = "draft.txt";
     const ORIGINAL: &str = "original body\n";
