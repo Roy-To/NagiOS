@@ -61,6 +61,177 @@ pass than when it was added. It has a read-only token, uses no secrets and boots
 nothing. These are Host tests: they do not replace product Linux or QEMU
 acceptance, which were not run.
 
+## Boot tests can end a Session while Terminal is open — 2026-12-25
+
+Status: **PARTIAL; draft held until boundary review resumes. Test inputs only.**
+P4b of `docs/architecture/terminal-0.2-launch-design.md`, which lists the two
+kernel arguments. One revokes the Session when F12 is pressed in an open
+Terminal. The other makes sign-out find that Terminal's storage could not be
+ended.
+
+Only a release PID 1 built with `--cfg linux_dev_terminal_session_end` contains
+them. No image build sets it, and a test checks that. The inputs were
+type-checked for Linux and their own logic was tested on a macOS Host. The
+image that uses them (P7), product Linux and QEMU were not done.
+
+## The release Desktop can open Terminal — 2026-12-24
+
+Status: **PARTIAL; draft held until boundary review resumes.** P4 and P5 of
+`docs/architecture/terminal-0.2-launch-design.md`. Behind the PID 1 feature
+`linux-terminal-app`, which no image enables yet, and the package is not on the
+installed list (P6). So users do not see Terminal yet.
+
+With the feature, the Desktop shows a Terminal tile after Settings and before
+Sign out, named "Terminal" in both languages. Opening it starts the signed
+package with UID/GID 65528, the same isolation as the other apps and its own
+storage area at `/data`. It has no channel to PID 1 besides the surface. `exit`
+or Escape closes it.
+
+If its storage could not be closed at an earlier sign-out, Terminal does not
+open until the next boot. The reason is only in the PID 1 log, as decided for
+0.2 on 2026-12-24. Product Linux, QEMU and the Terminal scenarios were not
+done.
+
+## Terminal has its own storage on Data — 2026-12-24
+
+Status: **PARTIAL; draft held until boundary review resumes.** P3 of
+`docs/architecture/terminal-0.2-launch-design.md`. The area is created when
+Terminal is first opened, which needs the launch described above.
+
+The profile volume has one more kind, Terminal, laid out like Settings and
+Calendar: `profile-terminal-v1`, its own markers and UID/GID 65528. Existing
+areas keep their format. PID 1 can hand the area only to `org.nagi.terminal`
+and only for the signed-in Session. Sign-out and Session revocation close it
+like the others; its contents stay.
+
+Terminal problems do not stop other apps (T-19, Q6 option b). Only a request for
+Terminal prepares its area. If only Terminal's area cannot be closed at
+sign-out, the unlock screen still appears, PID 1 logs it, and Terminal storage
+is refused until the next boot. A failure in any other area still stops as
+before.
+
+Product Linux, QEMU and scenarios T-19, T-20a and T-20b were not run.
+
+## The release Desktop uses the saved language and theme — 2026-12-24
+
+Status: **PARTIAL; draft held until boundary review resumes.** PR 6 of
+`docs/architecture/settings-persistence-0.2-design.md`.
+
+The release Desktop reads the owner's saved Settings right after sign-in, before
+its first frame, and again when Settings closes. It then draws in that language
+and theme and starts later apps in that language. If Settings are missing,
+unreadable or hold an unknown value, the matching current value stays and the
+Desktop keeps running.
+
+At the same two moments PID 1 compares the login screen's own copy of the
+language with the saved one and writes it again if they differ, so a copy that
+failed earlier is repaired. After sign-out the login screen reads that copy
+again instead of using the language from startup.
+
+Notes, Files and Calendar still take only the language, not the theme, and the
+login screen stays Light (K-4). The Settings area on Data is now reserved at the
+first sign-in rather than when Settings is first opened; if that fails, the
+current values stay. Boot tests B-1 to B-7, product Linux and QEMU were not run.
+
+## PID 1 stores Settings for the release Settings app — 2026-12-24
+
+Status: **PARTIAL; draft held until boundary review resumes, because PID 1 now
+hands Settings a storage channel.** PR 5 of
+`docs/architecture/settings-persistence-0.2-design.md`.
+
+The release Desktop now gives the Settings child FD 4, as it does for Calendar,
+and serves it with `linux_release_settings_owner.rs`:
+
+- **Read** returns the owner's stored Settings snapshot.
+- **Replace** is refused unless the snapshot is complete, has a language and
+  theme this version knows, and directly follows the expected revision. Storage
+  then compares that revision with the current one.
+- **Mirror** copies the language in the *stored* snapshot, not one the app names,
+  for the next login screen. The Desktop loop does it through the existing
+  Session-checked `mirror_settings_locale`, now also built with
+  `linux-settings-surface`.
+
+Closing Settings during a save waits for the write to finish. After the Session
+or the child is lost, the app gets no "applied" reply. The storage format,
+manifest and signing are unchanged.
+
+Applying the saved values to the Desktop is the section above. Boot tests B-1 to
+B-7, product Linux and QEMU were not run.
+
+## The previous C1 operation survives a cancelled start — 2026-12-24
+
+Status: **PARTIAL; draft held until boundary review resumes, because this
+changes which receipts PID 1's journal gives to C1.** Refs #1119, cause 2 (D-4)
+in `docs/architecture/data-full-boot-1119-investigation.md`.
+
+After a reboot, the first start clears the slot and tells C1 which operation the
+earlier boot left open. If that start ended before C1 took over, the next one no
+longer knew the operation, and Identity refused every later start, even with
+space freed. The journal now keeps naming that operation:
+
+- when PID 1 cancels a start, the cleared row carries the operation number;
+- the prior-boot clear of the next boot carries it, whether the start before it
+  was cancelled, cut off at any of its records, quarantined, or stopped right
+  after its own clear.
+
+It is carried only while no later record names a C1 operation. The first record
+that does, even an intent alone, ends it for good. The row must name exactly the
+operation it inherited, or the journal is unreadable.
+
+**Receipt rule change:** `previous_boot_id` can now be two or more boots back.
+Everything else that ties a receipt together is unchanged: the clear belongs to
+the current boot, the launch right after it is the live one, and operation and
+scope digest must equal what C1 holds. C1's code is unchanged. It already accepts
+the same prior-boot settlement again and refuses any other. The record layout is
+unchanged, but a PID 1 without this change cannot read a cancelled row that
+carries an operation, so going back to an older image after one stops the start.
+
+**Text on the stop screen:** "Free up space on Data, then start again" is meant
+to be true for new stops once #1149, #1151, #1152, #1153 and this change are all
+in. That is from the code and host tests, not from a booted system.
+
+Not covered: a volume on which an older build already wrote a cancelled row
+without the operation still stops (D-7); so does a start whose Identity process
+exited by itself before C1 took over, because that row is written elsewhere.
+A start that stopped after C1 saved the intent for its own new operation, but
+before the journal named it, is refused by C1 as well.
+Tests T-2, T-5 and T-10, product Linux and QEMU were not run.
+
+## Recovery of an unfinished last C3 journal record — 2026-12-24
+
+Status: **PARTIAL; draft held until boundary review resumes, because this
+changes PID 1's journal.** Refs #1119, plan C (cause 1) and tests U-3 and U-4 in
+`docs/architecture/data-full-boot-1119-investigation.md`.
+
+When PID 1 opens the C3 slot journal and its last record was not completely
+written, it now removes that record, syncs the file and logs the removal. The
+existing prior-boot clearing then runs as usual. It does this only when:
+
+- the record is the last one in the file;
+- bytes are missing from it. A complete record that is damaged still stops, and
+  so does a damaged length that would reach over later records;
+- the last valid record names a boot other than the current one. A record from
+  the same boot, or one that names no boot, still stops.
+
+`user/nagi-init/src/c3_journal_tail.rs` decides the second point from the bytes
+and the last valid record's boot. The record format and the receipt rules are
+unchanged. A damaged length together with a damaged checksum looks like missing
+bytes, so the declared length is believed only when the record kind, the scope's
+own field lengths, the position of the boot ID and the part of the checksum that
+is present all agree with it. A complete record is mistaken for a cut one only if
+damage changes the length and also every one of these that would contradict it.
+
+This alone is not expected to bring back the observed `data-full-start` volume.
+Its record was cut short during a launch, after an earlier prior-boot clear that
+carried C1's previous operation. Clearing again does not carry that operation
+over, so the journal becomes readable but Identity is expected to refuse the
+unresolved operation. That is cause 2, covered by the section above. This comes from
+reading the code; it was not run.
+
+Not covered: a tail of zeros or other bytes that no append writes, a journal that
+holds only its first record before the unfinished one, and cause 2 (D-4). Tests
+T-5 to T-7, product Linux and QEMU were not run.
+
 ## C3 journal appends are all or nothing — 2026-12-24
 
 Status: **PARTIAL; draft held until boundary review resumes, because this

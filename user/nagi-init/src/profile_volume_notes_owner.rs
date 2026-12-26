@@ -24,13 +24,13 @@ use nagi_identity_session::{
 pub(crate) use nagi_profile_volume_notes_owner::{
     ProfileVolumeNotesBundle, ProfileVolumeNotesOwnerError, ProfileVolumeNotesOwnerStatus,
     CALENDAR_APP_GID, CALENDAR_APP_UID, NOTES_APP_GID, NOTES_APP_UID, SETTINGS_APP_GID,
-    SETTINGS_APP_UID, USER_FILES_APP_GID, USER_FILES_APP_UID,
+    SETTINGS_APP_UID, TERMINAL_APP_GID, TERMINAL_APP_UID, USER_FILES_APP_GID, USER_FILES_APP_UID,
 };
 
 #[cfg(linux_task24_initial_login_runtime)]
 use nagi_profile_volume_notes_owner::{
     AppStorageKind, NotesObject, ProfileVolumeAppProcessRoot, ProfileVolumeNotesAppProcessRoot,
-    CALENDAR_APP_ID, SETTINGS_APP_ID,
+    CALENDAR_APP_ID, SETTINGS_APP_ID, TERMINAL_APP_ID,
 };
 
 /// Data root selected by the trusted volume owner. Opening a directory
@@ -535,6 +535,48 @@ pub(crate) enum ProfileSnapshotKind {
 pub(crate) enum ProfileAppProcessRootKind {
     Settings,
     Calendar,
+    #[cfg_attr(
+        not(all(nagi_release_build, feature = "linux-terminal-app")),
+        allow(dead_code)
+    )]
+    Terminal,
+}
+
+#[cfg(linux_task24_initial_login_runtime)]
+impl ProfileAppProcessRootKind {
+    fn storage_kind(self) -> AppStorageKind {
+        match self {
+            Self::Settings => AppStorageKind::Settings,
+            Self::Calendar => AppStorageKind::Calendar,
+            Self::Terminal => AppStorageKind::Terminal,
+        }
+    }
+
+    fn app_id(self) -> nagi_model::AppId {
+        nagi_model::AppId::from_identifier(
+            match self {
+                Self::Settings => SETTINGS_APP_ID,
+                Self::Calendar => CALENDAR_APP_ID,
+                Self::Terminal => TERMINAL_APP_ID,
+            }
+            .as_bytes(),
+        )
+    }
+
+    /// Only the app this root was issued for may receive it.
+    fn permits(self, app_id: nagi_model::AppId, root: AppStorageKind) -> bool {
+        app_id == self.app_id() && root == self.storage_kind()
+    }
+}
+
+/// Whether issuing `requested` also attaches `owner`.
+///
+/// A release launch must not provision or depend on a sibling app's root.
+/// Development attaches the siblings together, but never Terminal, whose
+/// failure must not stop another app.
+#[cfg(linux_task24_initial_login_runtime)]
+fn attaches_with(owner: AppStorageKind, requested: AppStorageKind) -> bool {
+    owner == requested || !(cfg!(nagi_release_build) || owner == AppStorageKind::Terminal)
 }
 
 #[cfg(linux_task24_initial_login_runtime)]
@@ -708,25 +750,7 @@ impl AuthorizedProfileAppProcessRoot {
         self,
         app_id: nagi_model::AppId,
     ) -> Result<AuthorizedAppStorageRoot, ProfileVolumeNotesOwnerError> {
-        let expected = match self.kind {
-            ProfileAppProcessRootKind::Settings => {
-                nagi_model::AppId::from_identifier(SETTINGS_APP_ID.as_bytes())
-            }
-            ProfileAppProcessRootKind::Calendar => {
-                nagi_model::AppId::from_identifier(CALENDAR_APP_ID.as_bytes())
-            }
-        };
-        if app_id != expected
-            || self.root.kind()
-                != match self.kind {
-                    ProfileAppProcessRootKind::Settings => {
-                        nagi_profile_volume_notes_owner::AppStorageKind::Settings
-                    }
-                    ProfileAppProcessRootKind::Calendar => {
-                        nagi_profile_volume_notes_owner::AppStorageKind::Calendar
-                    }
-                }
-        {
+        if !self.kind.permits(app_id, self.root.kind()) {
             return Err(ProfileVolumeNotesOwnerError::ForeignAttachment);
         }
         let directory = self
@@ -737,6 +761,7 @@ impl AuthorizedProfileAppProcessRoot {
         let owner = match self.kind {
             ProfileAppProcessRootKind::Settings => AuthorizedAppStorageOwner::Settings(self),
             ProfileAppProcessRootKind::Calendar => AuthorizedAppStorageOwner::Calendar(self),
+            ProfileAppProcessRootKind::Terminal => AuthorizedAppStorageOwner::Terminal(self),
         };
         Ok(AuthorizedAppStorageRoot {
             app_id,
@@ -754,6 +779,7 @@ enum AuthorizedAppStorageOwner {
     Notes(AuthorizedNotesAppProcessRoot),
     Settings(AuthorizedProfileAppProcessRoot),
     Calendar(AuthorizedProfileAppProcessRoot),
+    Terminal(AuthorizedProfileAppProcessRoot),
 }
 
 #[cfg(linux_task24_initial_login_runtime)]
@@ -764,7 +790,9 @@ impl AuthorizedAppStorageOwner {
         match self {
             Self::Files(owner) => &owner.revalidation,
             Self::Notes(owner) => &owner.revalidation,
-            Self::Settings(owner) | Self::Calendar(owner) => &owner.revalidation,
+            Self::Settings(owner) | Self::Calendar(owner) | Self::Terminal(owner) => {
+                &owner.revalidation
+            }
         }
     }
 }
@@ -1014,15 +1042,13 @@ impl AppStorageOwners {
         use ProfileVolumeNotesOwnerError::Unavailable;
 
         validate_c1_revalidation_binding(caller, identity, revalidation)?;
-        let app_storage_kind = match kind {
-            ProfileAppProcessRootKind::Settings => AppStorageKind::Settings,
-            ProfileAppProcessRootKind::Calendar => AppStorageKind::Calendar,
-        };
+        let app_storage_kind = kind.storage_kind();
         self.attach_session_profile(caller, identity, app_storage_kind)?;
         let boot_volume = self.boot_volume.as_ref().ok_or(Unavailable)?;
         let owner = match kind {
             ProfileAppProcessRootKind::Settings => self.inner.settings(),
             ProfileAppProcessRootKind::Calendar => self.inner.calendar(),
+            ProfileAppProcessRootKind::Terminal => self.inner.terminal(),
         };
         if owner.kind() != app_storage_kind {
             return Err(ProfileVolumeNotesOwnerError::ForeignAttachment);
@@ -1061,9 +1087,8 @@ impl AppStorageOwners {
         }
         let user = identity.user_id().ok_or(Unavailable)?;
         for owner in self.inner.owners_mut() {
-            // A release launch must not provision or depend on a sibling app's
-            // root. UserFiles is attached separately by its own caller.
-            if cfg!(nagi_release_build) && owner.kind() != requested {
+            // UserFiles is attached separately by its own caller.
+            if !attaches_with(owner.kind(), requested) {
                 continue;
             }
             if owner.status() == ProfileVolumeNotesOwnerStatus::Pending {
@@ -1097,15 +1122,28 @@ impl AppStorageOwners {
 
     /// Close the old Session's scoped attachments while holding the same
     /// boot-verified Data root for the next independently authorized Session.
+    /// If only Terminal's cannot be closed, Terminal storage is refused until
+    /// the next boot and the other apps go on.
     #[cfg(nagi_release_build)]
     pub(crate) fn end_session_for_release_unlock(
         &mut self,
     ) -> Result<(), ProfileVolumeNotesOwnerError> {
         self.verified_boot_volume()
             .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?;
-        self.inner.end()?;
-        self.inner = nagi_profile_volume_notes_owner::AppStorageOwners::pending();
-        Ok(())
+        #[cfg(linux_dev_terminal_session_end)]
+        {
+            use crate::terminal_session_end_entry::{end_only_terminal, selected, Entry};
+            if matches!(selected(), Ok(Some(Entry::FailStorageEnd))) {
+                end_only_terminal(&mut self.inner);
+                eprintln!("NAGI_DEV_TERMINAL_STORAGE_END_FAILED");
+            }
+        }
+        self.inner.end_for_next_session()
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(crate) fn terminal_is_refused(&self) -> bool {
+        self.inner.terminal_is_refused()
     }
 
     pub(crate) fn end(&mut self) -> Result<(), ProfileVolumeNotesOwnerError> {
@@ -1151,6 +1189,43 @@ mod c1_session_binding_tests {
                 ..expected
             }
         ));
+    }
+}
+
+#[cfg(all(test, linux_task24_initial_login_runtime))]
+mod app_process_root_tests {
+    use super::*;
+
+    #[test]
+    fn a_process_root_goes_only_to_the_app_it_was_issued_for() {
+        use ProfileAppProcessRootKind::{Calendar, Settings, Terminal};
+        let apps = [
+            (Settings, "org.nagi.settings", AppStorageKind::Settings),
+            (Calendar, "org.nagi.calendar", AppStorageKind::Calendar),
+            (Terminal, "org.nagi.terminal", AppStorageKind::Terminal),
+        ];
+        for (kind, _, _) in apps {
+            for (other, app, _) in apps {
+                for (root_of, _, root) in apps {
+                    let app_id = nagi_model::AppId::from_identifier(app.as_bytes());
+                    assert_eq!(
+                        kind.permits(app_id, root),
+                        other == kind && root_of == kind,
+                        "{kind:?} {app} {root:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_storage_is_attached_only_for_terminal() {
+        use AppStorageKind::{Calendar, Notes, Settings, Terminal, UserFiles};
+        assert!(attaches_with(Terminal, Terminal));
+        for requested in [Notes, Settings, Calendar, UserFiles] {
+            assert!(!attaches_with(Terminal, requested), "{requested:?}");
+        }
+        assert_eq!(attaches_with(Notes, Settings), !cfg!(nagi_release_build));
     }
 }
 

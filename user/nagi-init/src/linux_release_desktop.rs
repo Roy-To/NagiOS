@@ -31,6 +31,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(all(linux_dev_terminal_session_end, not(feature = "linux-terminal-app")))]
+compile_error!("linux_dev_terminal_session_end requires linux-terminal-app");
+
 const APP_CLOSE_INPUT_DRAIN: Duration = Duration::from_secs(1);
 const DISPLAY_CLEAR_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -50,6 +53,14 @@ mod notes_owner;
 #[path = "linux_release_calendar_owner.rs"]
 mod calendar_owner;
 
+#[cfg(feature = "linux-settings-surface")]
+#[path = "linux_release_settings_owner.rs"]
+mod settings_owner;
+
+#[cfg(feature = "linux-settings-surface")]
+#[path = "linux_release_saved_settings.rs"]
+mod saved_settings;
+
 #[path = "linux_release_desktop_worker.rs"]
 mod worker;
 
@@ -67,6 +78,11 @@ type AppNotesBroker = ();
 type AppCalendarBroker = Option<calendar_owner::CalendarBroker>;
 #[cfg(not(feature = "linux-calendar-app"))]
 type AppCalendarBroker = ();
+
+#[cfg(feature = "linux-settings-surface")]
+type AppSettingsBroker = Option<settings_owner::SettingsBroker>;
+#[cfg(not(feature = "linux-settings-surface"))]
+type AppSettingsBroker = ();
 
 type AppLifecycle = ProcessLifecycle<LinuxProcessOs, ServiceId, LaunchRecord>;
 
@@ -96,10 +112,26 @@ pub(super) fn run(
     mut login_live: impl FnMut() -> bool,
 ) -> Result<UserLogout, BackendError> {
     eprintln!("nagi-init: release Desktop entered");
+    // A mistyped test entry must not pass for a run without one.
+    #[cfg(linux_dev_terminal_session_end)]
+    crate::terminal_session_end_entry::selected().map_err(|_| BackendError::ProtocolViolation)?;
     let desktop = authority
         .desktop_session(login_lease)
         .map_err(|_| BackendError::IdentityRejected)?;
     let mut model = ShellModel::new(locale);
+    #[cfg(feature = "linux-settings-surface")]
+    let mut preferences = crate::settings_store::preferences::Preferences {
+        locale,
+        theme: nagi_ui::ThemeMode::Light,
+    };
+    #[cfg(feature = "linux-settings-surface")]
+    apply_saved_settings(
+        &mut model,
+        &mut preferences,
+        authority,
+        login_lease,
+        storage,
+    );
     let mut children = AppLifecycle::new(LinuxProcessOs);
     let mut placement_id = 1u64;
     console.begin_desktop_display_observation();
@@ -148,7 +180,7 @@ pub(super) fn run(
                     packages,
                     blobs,
                     storage,
-                    locale,
+                    model.locale(),
                     &mut children,
                     console,
                     || {
@@ -168,10 +200,45 @@ pub(super) fn run(
                     _ => fence_app_cleanup(console, false, (children, ())),
                 }
                 check_desktop_liveness(boot, &mut login_live, "after_app")?;
+                // Its worker has finished, so this reads the last save.
+                #[cfg(feature = "linux-settings-surface")]
+                if app == AppId::Settings {
+                    apply_saved_settings(
+                        &mut model,
+                        &mut preferences,
+                        authority,
+                        login_lease,
+                        storage,
+                    );
+                }
                 render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?;
             }
         }
     }
+}
+
+#[cfg(feature = "linux-settings-surface")]
+fn apply_saved_settings(
+    model: &mut ShellModel,
+    preferences: &mut crate::settings_store::preferences::Preferences,
+    authority: &BootLoginIssuer<'_>,
+    login_lease: super::pid1_live_peer_supplier::SessionLease,
+    storage: &mut AppStorageOwners,
+) {
+    let snapshot = authority
+        .request_profile_snapshot(
+            login_lease,
+            storage,
+            crate::profile_volume_notes_owner::ProfileSnapshotKind::Settings,
+        )
+        .ok();
+    *preferences = saved_settings::refresh(
+        *preferences,
+        snapshot,
+        || authority.system_locale(),
+        |locale| authority.mirror_settings_locale(login_lease, locale),
+    );
+    model.apply_preferences(*preferences);
 }
 
 pub(super) fn release_login_revoked(stage: &'static str, cause: &'static str) -> BackendError {
@@ -221,6 +288,8 @@ fn launch(
             feature = "linux-calendar-app"
         ))]
         AppId::Calendar => "org.nagi.calendar",
+        #[cfg(feature = "linux-terminal-app")]
+        AppId::Terminal => "org.nagi.terminal",
         #[allow(unreachable_patterns)]
         _ => return Err(BackendError::Unavailable.into()),
     };
@@ -246,6 +315,8 @@ fn launch(
     let mut notes_attachment = None;
     #[cfg(feature = "linux-calendar-app")]
     let mut calendar_snapshot = None;
+    #[cfg(feature = "linux-settings-surface")]
+    let mut settings_snapshot = None;
     let filesystem_policy = match app {
         AppId::Files => {
             #[cfg(feature = "linux-files-app")]
@@ -298,6 +369,21 @@ fn launch(
                 )
                 .and_then(|root| root.into_process_storage(app_id))
                 .map_err(|_| BackendError::IdentityRejected)?;
+            #[cfg(feature = "linux-settings-surface")]
+            {
+                settings_snapshot = Some(
+                    authority
+                        .request_profile_snapshot(
+                            login_lease,
+                            storage,
+                            crate::profile_volume_notes_owner::ProfileSnapshotKind::Settings,
+                        )
+                        .map_err(|_| BackendError::IdentityRejected)?,
+                );
+                super::ProcessFilesystemPolicy::brokered_settings_with_owner_channel(root)
+                    .map_err(|_| BackendError::TransportFailure)?
+            }
+            #[cfg(not(feature = "linux-settings-surface"))]
             super::ProcessFilesystemPolicy::Application(root)
         }
         #[cfg(any(
@@ -328,6 +414,24 @@ fn launch(
                     .map_err(|_| BackendError::TransportFailure)?
             }
             #[cfg(not(feature = "linux-calendar-app"))]
+            super::ProcessFilesystemPolicy::Application(root)
+        }
+        #[cfg(feature = "linux-terminal-app")]
+        AppId::Terminal => {
+            if storage.terminal_is_refused() {
+                super::log_pid1_stderr(format_args!(
+                    "nagi-init: Terminal was not opened: its storage could not be closed at an earlier sign-out; restart to use it"
+                ));
+                return Err(BackendError::Unavailable.into());
+            }
+            let root = authority
+                .request_profile_app_process_root(
+                    login_lease,
+                    storage,
+                    crate::profile_volume_notes_owner::ProfileAppProcessRootKind::Terminal,
+                )
+                .and_then(|root| root.into_process_storage(app_id))
+                .map_err(|_| BackendError::IdentityRejected)?;
             super::ProcessFilesystemPolicy::Application(root)
         }
         #[allow(unreachable_patterns)]
@@ -450,6 +554,14 @@ fn launch(
         },
         None => None,
     };
+    #[cfg(feature = "linux-settings-surface")]
+    let settings_broker_input = match settings_snapshot {
+        Some(snapshot) => match surface.c3_pidfd().duplicate_for_authority() {
+            Ok(child) => Some((snapshot, child)),
+            Err(_) => return Err(abort_surface_setup(console, children, surface)),
+        },
+        None => None,
+    };
     if surface.initialize().is_err() {
         return Err(abort_surface_setup(console, children, surface));
     }
@@ -462,6 +574,8 @@ fn launch(
         AppId::Notes => cfg!(feature = "linux-notes-app"),
         #[cfg(feature = "linux-calendar-app")]
         AppId::Calendar => true,
+        #[cfg(feature = "linux-settings-surface")]
+        AppId::Settings => true,
         _ => false,
     };
     if owner_channel.is_some() != expects_owner_channel {
@@ -552,6 +666,52 @@ fn launch(
     };
     #[cfg(not(feature = "linux-calendar-app"))]
     let calendar_broker = ();
+    #[cfg(feature = "linux-settings-surface")]
+    let (settings_broker, settings_mirrors, owner_channel) = match settings_broker_input {
+        Some((snapshot, child)) => {
+            let Some(channel) = owner_channel else {
+                let mut display_cleared = clear_surface_view(console).is_ok();
+                retire_before_worker(
+                    console,
+                    &mut display_cleared,
+                    children,
+                    reaper,
+                    server,
+                    (snapshot, child),
+                );
+                if !display_cleared && clear_surface_view(console).is_err() {
+                    return Err(AppLaunchError::DisplayUnavailable);
+                }
+                return Err(BackendError::IdentityRejected.into());
+            };
+            match settings_owner::start(
+                snapshot,
+                Arc::clone(&worker_session),
+                channel.into_stream(),
+                child,
+            ) {
+                Ok((broker, mirrors)) => (Some(broker), Some(mirrors), None),
+                Err(owner) => {
+                    let mut display_cleared = clear_surface_view(console).is_ok();
+                    retire_before_worker(
+                        console,
+                        &mut display_cleared,
+                        children,
+                        reaper,
+                        server,
+                        owner,
+                    );
+                    if !display_cleared && clear_surface_view(console).is_err() {
+                        return Err(AppLaunchError::DisplayUnavailable);
+                    }
+                    return Err(BackendError::TransportFailure.into());
+                }
+            }
+        }
+        None => (None, None, owner_channel),
+    };
+    #[cfg(not(feature = "linux-settings-surface"))]
+    let settings_broker = ();
     #[cfg(feature = "linux-notes-app")]
     let notes_broker = match notes_broker_input.zip(owner_channel) {
         Some(((attachment, session, child), channel)) => {
@@ -612,6 +772,10 @@ fn launch(
             if let Some(broker) = &calendar_broker {
                 broker.stop();
             }
+            #[cfg(feature = "linux-settings-surface")]
+            if let Some(broker) = &settings_broker {
+                broker.stop();
+            }
             let mut display_cleared = clear_surface_view(console).is_ok();
             if worker.is_some_and(|worker| worker.join().is_err()) {
                 fence_app_cleanup(
@@ -624,6 +788,7 @@ fn launch(
                         files_broker,
                         notes_broker,
                         calendar_broker,
+                        settings_broker,
                     ),
                 );
             }
@@ -638,6 +803,7 @@ fn launch(
                         files_broker,
                         notes_broker,
                         calendar_broker,
+                        settings_broker,
                     ),
                 );
             }
@@ -650,6 +816,7 @@ fn launch(
                 files_broker,
                 notes_broker,
                 calendar_broker,
+                settings_broker,
             );
             if !display_cleared {
                 display_cleared = clear_surface_view(console).is_ok();
@@ -667,6 +834,11 @@ fn launch(
     let mut key_input = worker::AppKeyInput::default();
     let mut close_deadline = None;
     let mut keyboard_sync_losses = 0u64;
+    #[cfg(linux_dev_terminal_session_end)]
+    let mut test_revocation = crate::terminal_session_end_entry::RevokeWhileOpen::new(
+        crate::terminal_session_end_entry::selected().ok().flatten(),
+        app == AppId::Terminal,
+    );
     let mut surface_live = || {
         application_surface_is_live(
             frames.is_terminal(),
@@ -702,6 +874,15 @@ fn launch(
                 }
                 Ok(true) | Err(_) => break,
             }
+        }
+        // The login screen's locale copy needs the login authority, which only
+        // this thread holds.
+        #[cfg(feature = "linux-settings-surface")]
+        if let Some(request) = settings_mirrors
+            .as_ref()
+            .and_then(|mirrors| mirrors.try_recv().ok())
+        {
+            request.complete(|locale| authority.mirror_settings_locale(login_lease, locale));
         }
         if let Some(frame) = frames.take() {
             if !login_live()
@@ -745,6 +926,12 @@ fn launch(
                 Ok(match console.next_desktop_input(wait)? {
                     DesktopInput::Idle => worker::KeyRecord::Quiet,
                     DesktopInput::Other => worker::KeyRecord::Other,
+                    #[cfg(linux_dev_terminal_session_end)]
+                    DesktopInput::Key(event)
+                        if test_revocation.takes_key(event.code, event.value == 1) =>
+                    {
+                        worker::KeyRecord::Quiet
+                    }
                     DesktopInput::Key(event) => worker::KeyRecord::Key(worker::AppKey {
                         code: event.code,
                         pressed: event.value == 1,
@@ -783,6 +970,18 @@ fn launch(
             }
             worker::KeyBatchEnd::Quiet | worker::KeyBatchEnd::Limit => {}
         }
+        // Nothing else here reacts to it: the loop condition must notice.
+        #[cfg(linux_dev_terminal_session_end)]
+        if test_revocation.run(|| {
+            authority
+                .finish_release_session(
+                    login_lease,
+                    super::linux_initial_login_c2::ReleaseSessionEnd::Revoked,
+                )
+                .is_ok()
+        }) {
+            super::log_pid1_stderr(format_args!("NAGI_DEV_TERMINAL_SESSION_REVOKED"));
+        }
     }
 
     // Never carry a copied app frame past its worker or child lifetime.
@@ -802,6 +1001,10 @@ fn launch(
     }
     #[cfg(feature = "linux-calendar-app")]
     if let Some(broker) = &calendar_broker {
+        broker.stop();
+    }
+    #[cfg(feature = "linux-settings-surface")]
+    if let Some(broker) = &settings_broker {
         broker.stop();
     }
     let cancelled = reaper.cancel_pending_io().is_ok();
@@ -837,6 +1040,7 @@ fn launch(
                 files_broker,
                 notes_broker,
                 calendar_broker,
+                settings_broker,
             ),
         ),
     };
@@ -851,6 +1055,7 @@ fn launch(
                 files_broker,
                 notes_broker,
                 calendar_broker,
+                settings_broker,
             ),
         );
     }
@@ -863,6 +1068,7 @@ fn launch(
         files_broker,
         notes_broker,
         calendar_broker,
+        settings_broker,
     );
     if !display_cleared {
         display_cleared = clear_surface_view(console).is_ok();
@@ -1039,6 +1245,7 @@ fn retire_app(
     files_broker: AppFilesBroker,
     notes_broker: AppNotesBroker,
     calendar_broker: AppCalendarBroker,
+    settings_broker: AppSettingsBroker,
 ) -> Result<(), BackendError> {
     #[cfg(feature = "linux-files-app")]
     let mut files_broker = files_broker;
@@ -1046,6 +1253,8 @@ fn retire_app(
     let mut notes_broker = notes_broker;
     #[cfg(feature = "linux-calendar-app")]
     let mut calendar_broker = calendar_broker;
+    #[cfg(feature = "linux-settings-surface")]
+    let mut settings_broker = settings_broker;
     let result = (|| {
         // C3 polling and the owner worker drain share one retry cadence.
         let retry_clear = std::cell::RefCell::new(pending_display_clear(console, display_cleared));
@@ -1068,6 +1277,21 @@ fn retire_app(
                 || {
                     super::log_pid1_stderr(format_args!(
                         "nagi-init: release Calendar worker still draining after exact child reap"
+                    ))
+                },
+                || {
+                    retry_clear.borrow_mut()();
+                },
+            );
+        }
+        #[cfg(feature = "linux-settings-surface")]
+        if let Some(broker) = settings_broker.as_mut() {
+            return broker.reap_and_wait(
+                reap,
+                Duration::from_secs(2),
+                || {
+                    super::log_pid1_stderr(format_args!(
+                        "nagi-init: release Settings worker still draining after exact child reap"
                     ))
                 },
                 || {
@@ -1126,6 +1350,7 @@ fn retire_app(
                 files_broker,
                 notes_broker,
                 calendar_broker,
+                settings_broker,
             ),
         ),
     }

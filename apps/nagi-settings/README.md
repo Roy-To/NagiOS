@@ -9,16 +9,18 @@ shared `DESKTOP_SURFACE_APP_ID` routing constant, which the release Desktop
 also supplies. C2 remains responsible for authenticating the channel owner;
 the routing value grants no authority. The app requests no package grants.
 
-The signed-in Settings implementation currently runs inside PID 1, where the
-normal caller supplies `SettingsRuntime` callbacks backed by the C1 live
-Session and Settings-only snapshot. A separate process does not inherit those
-Rust callbacks or the Session capability. No C1 app-process callback contract
-is present in this source tree, so this binary uses an unavailable provider,
-rejects writes and locale mirroring, and keeps Settings open while explaining
-that password change is unavailable from this surface in this version.
-It never opens a path or derives authority from a `libnagi` Session. Do not
-connect it to product storage until C1 supplies the same-Session root and
-callback boundary and C3 wires that owner input into this process.
+In the release Desktop, PID 1 also passes a connected AF_UNIX stream on
+inherited FD 4. It is bound to this one child and to the signed-in owner's
+Settings snapshot, and carries only the bounded requests of
+`crates/nagi-settings-owner-channel`: read, replace, and copy the stored
+language for the next login screen. The app names no object, profile, path or
+Session. PID 1 checks every replacement before it is stored
+(`user/nagi-init/src/linux_release_settings_owner.rs`). Without FD 4 the app
+uses an unavailable provider and rejects reads, writes and the language copy.
+
+Password change is not available from this surface in this version; Settings
+stays open and says so. The app never opens a path or derives authority from a
+`libnagi` Session.
 
 C3's assigned Settings UID/GID is 65530. That is process-owner metadata, not a
 manifest grant; the XAPP manifest therefore remains grant-free.
