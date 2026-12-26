@@ -8,8 +8,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 TOOL = Path(__file__).resolve().parents[1] / "local_ai_model_image_fixture.py"
+sys.path.insert(0, str(TOOL.parent))
+import local_ai_model_image_fixture as fixture
 MKE2FS = os.environ.get("NAGI_FIXTURE_MKE2FS") or shutil.which("mke2fs")
 DEBUGFS = os.environ.get("NAGI_FIXTURE_DEBUGFS") or shutil.which("debugfs")
 
@@ -45,6 +48,31 @@ class LocalAiImageTests(unittest.TestCase):
                 stream.seek(1024)
                 stream.write(bytes([original[0] ^ 1]))
             self.assertNotEqual(verify(pin, "7").returncode, 0)
+
+    def test_integrity_check_and_payload_readback_use_the_same_private_snapshot(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "created"
+            pin = fixture.create(output, 7, MKE2FS)
+            actual_verify = fixture.system.verify_image
+            actual_run = subprocess.run
+            observed = []
+
+            def verify(image, metadata):
+                self.assertNotEqual(image.parent, output)
+                self.assertEqual(image.stat().st_mode & 0o777, 0o400)
+                observed.append(image)
+                return actual_verify(image, metadata)
+
+            def readback(args, **kwargs):
+                self.assertEqual(Path(args[-1]), observed[0])
+                return actual_run(args, **kwargs)
+
+            with patch.object(fixture.system, "verify_image", side_effect=verify), patch.object(
+                    fixture.subprocess, "run", side_effect=readback):
+                fixture.verify(output, pin, 7, DEBUGFS)
+            self.assertEqual(len(observed), 1)
+            self.assertFalse(observed[0].exists())
+            self.assertTrue((output / fixture.system.IMAGE_NAME).is_file())
 
     def test_missing_image_rejects_fixture_without_creating_output(self):
         with tempfile.TemporaryDirectory() as root:
