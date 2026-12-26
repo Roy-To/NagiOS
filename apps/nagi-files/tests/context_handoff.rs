@@ -262,6 +262,63 @@ fn files_focus_after_trash_requires_a_grant_for_the_remaining_selection() {
 }
 
 #[test]
+fn files_reopen_keeps_the_logical_session_but_requires_a_new_live_selection() {
+    let mut provider = InMemoryProvider::new();
+    let resource = provider
+        .insert_file(&Location::parse("report.txt").unwrap(), b"report")
+        .unwrap();
+    let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+        Location::root(),
+        CapabilityRight::Enumerate,
+    )]);
+    let mut service = FilesService::new(provider, rights);
+    let mut original_files = FilesApp::new(Location::root());
+    let (scope, original_execution, object, mut original_context) = context_fixture();
+    original_files.refresh(&mut service).unwrap();
+    original_files.state.select(resource.id, false).unwrap();
+    original_files
+        .publish_context(&mut FixturePublisher {
+            session: &mut original_context,
+            execution: original_execution,
+            mapped: (resource.id, object),
+        })
+        .unwrap();
+    let saved = original_context.checkpoint();
+    drop(original_context);
+    let replacement_execution = ExecutionInstanceId(305);
+    let mut resumed = ContextSession::resume(saved, scope, replacement_execution).unwrap();
+    let allow = |owner, target| {
+        owner == scope
+            && (target == ContextTarget::Application || target == ContextTarget::Selection(object))
+    };
+
+    let mut files = FilesApp::new(Location::root());
+    files.refresh(&mut service).unwrap();
+    assert!(original_files
+        .publish_context(&mut FixturePublisher {
+            session: &mut resumed,
+            execution: original_execution,
+            mapped: (resource.id, object),
+        })
+        .is_err());
+    for selected in [false, true] {
+        if selected {
+            files.state.select(resource.id, false).unwrap();
+        }
+        files
+            .publish_context(&mut FixturePublisher {
+                session: &mut resumed,
+                execution: replacement_execution,
+                mapped: (resource.id, object),
+            })
+            .unwrap();
+        let view = resumed.acquire(ContextFields::Objects, allow).unwrap();
+        assert_eq!(view.session, saved);
+        assert_eq!(view.context.selection, selected.then_some(object));
+    }
+}
+
+#[test]
 fn files_context_does_not_carry_a_selection_to_another_folder_with_the_same_name() {
     let mut provider = InMemoryProvider::new();
     let archive = Location::parse("archive").unwrap();
