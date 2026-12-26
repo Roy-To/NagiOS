@@ -1003,21 +1003,27 @@ fn a_surface_too_low_for_a_row_never_starts_the_unseen_app() {
 }
 
 #[test]
-fn primary_click_on_the_drawn_home_search_button_matches_tab() {
+fn pointer_round_trip_between_home_and_search_matches_the_keyboard() {
     let size = (320, 200);
     for locale in [Locale::EnUs, Locale::JaJp] {
         let mut pointer = Desktop::start(size, locale, apps());
         let mut keyboard = Desktop::start(size, locale, apps());
-        let home = pointer.frame();
-        assert_eq!(keyboard.frame(), home);
+        assert_eq!(pointer.frame(), keyboard.frame());
+        let home = pointer.press(DOWN);
+        assert_eq!(keyboard.press(DOWN), home);
         let border = nagi_ui::color(nagi_ui::ThemeMode::Light, nagi_ui::ColorRole::Border);
         let border = [border.red, border.green, border.blue, border.alpha];
         let footer_button_top = size.1 - 16;
-        let footer = &home[usize::from(footer_button_top) * usize::from(size.0) * 4..];
-        let left = footer[..usize::from(size.0) * 4]
-            .chunks_exact(4)
-            .position(|pixel| pixel == border)
-            .expect("the Search button is drawn") as u16;
+        let footer_button_left = |image: &[u8]| {
+            image
+                .chunks_exact(usize::from(size.0) * 4)
+                .nth(usize::from(footer_button_top))
+                .unwrap()
+                .chunks_exact(4)
+                .position(|pixel| pixel == border)
+                .expect("the footer button is drawn") as u16
+        };
+        let left = footer_button_left(&home);
 
         pointer.pointer_button(1, true, left - 1, footer_button_top);
         pointer.pointer_button(1, false, left, footer_button_top);
@@ -1027,9 +1033,14 @@ fn primary_click_on_the_drawn_home_search_button_matches_tab() {
         assert_ne!(search, home);
         assert_eq!(pointer.frame(), search);
 
+        let close_left = footer_button_left(&search);
+        pointer.pointer_button(1, false, close_left, footer_button_top);
+        pointer.pointer_button(1, true, close_left, footer_button_top);
+        assert_eq!(pointer.frame(), home);
+        assert_eq!(keyboard.press(ESC), home);
+        keyboard.send(ESC, false);
+
         for mut desktop in [pointer, keyboard] {
-            assert_eq!(desktop.press(ESC), home);
-            desktop.send(ESC, false);
             desktop.send(ESC, true);
             assert_eq!(desktop.end(), SessionEnd::Closed);
         }

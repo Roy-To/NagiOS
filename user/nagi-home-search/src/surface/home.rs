@@ -6,8 +6,8 @@ use nagi_ui::{ColorRole, KeyboardOperation};
 
 use super::items::{plain_node, ScreenItem};
 use super::{
-    draw_keys, draw_lines, draw_rows, width_of, wrap, wrap_keys, Canvas, ListRow, RowTarget,
-    SearchImage, GLYPH_HEIGHT, LINE_PITCH, MARGIN, ROW_HEIGHT,
+    draw_footer_button, draw_keys, draw_lines, draw_rows, width_of, wrap, wrap_keys, Canvas,
+    FooterTarget, ListRow, RowTarget, SearchImage, LINE_PITCH, MARGIN, ROW_HEIGHT,
 };
 use crate::home_screen::{HomeFrame, HomePhase, HomeRow};
 
@@ -73,33 +73,11 @@ pub fn draw_home(frame: &HomeFrame, width: u16, height: u16) -> SearchImage {
     draw_home_with_targets(frame, width, height).0
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct SearchEntryTarget {
-    left: i32,
-    top: i32,
-    width: i32,
-}
-
-impl SearchEntryTarget {
-    const PADDING: i32 = 2;
-    const HEIGHT: i32 = GLYPH_HEIGHT + 2 * Self::PADDING;
-
-    #[cfg(all(unix, feature = "linux-product-entry"))]
-    pub(crate) fn contains(self, x: u16, y: u16) -> bool {
-        (self.left..self.left + self.width).contains(&i32::from(x))
-            && (self.top..self.top + Self::HEIGHT).contains(&i32::from(y))
-    }
-}
-
 pub(crate) fn draw_home_with_targets(
     frame: &HomeFrame,
     width: u16,
     height: u16,
-) -> (
-    SearchImage,
-    Vec<RowTarget<AppId>>,
-    Option<SearchEntryTarget>,
-) {
+) -> (SearchImage, Vec<RowTarget<AppId>>, Option<FooterTarget>) {
     let mut canvas = Canvas::new(width, height);
     let (surface_width, surface_height) = (i32::from(width), i32::from(height));
     canvas.fill(0, 0, surface_width, surface_height, ColorRole::Canvas);
@@ -137,32 +115,8 @@ pub(crate) fn draw_home_with_targets(
     if show_keys {
         bottom -= keys_height;
         if show_search_entry {
-            if let Some(prefix) = keys
-                .last()
-                .and_then(|line| line.strip_suffix(&frame.search_key))
-            {
-                let padding = SearchEntryTarget::PADDING;
-                let target = SearchEntryTarget {
-                    left: MARGIN + width_of(prefix) - padding,
-                    top: bottom + (keys.len() as i32 - 1) * LINE_PITCH,
-                    width: width_of(&frame.search_key) + 2 * padding,
-                };
-                canvas.fill(
-                    target.left,
-                    target.top,
-                    target.width,
-                    SearchEntryTarget::HEIGHT,
-                    ColorRole::Surface,
-                );
-                canvas.frame(
-                    target.left,
-                    target.top,
-                    target.width,
-                    SearchEntryTarget::HEIGHT,
-                    ColorRole::Border,
-                );
-                search_entry = Some(target);
-            }
+            search_entry =
+                draw_footer_button(&mut canvas, &keys, bottom, text_width, &frame.search_key);
         }
         draw_keys(&mut canvas, &keys, bottom);
     }
