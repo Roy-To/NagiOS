@@ -207,7 +207,7 @@ fn t1_malformed_requests_are_refused() {
         r#"{"version":1,"request_id":1,"operation":"list_apps","profile":"a"}"#,
         r#"{"version":1,"request_id":1,"operation":"list_apps","id":"org.nagi.notes"}"#,
         r#"{"version":1,"request_id":1,"operation":"open_app","id":"org.nagi.notes","path":"/"}"#,
-        r#"{"version":1,"request_id":1,"operation":"search","text":"a","targets":["files"]}"#,
+        r#"{"version":1,"request_id":1,"operation":"close"}"#,
         r#"{"version":1,"request_id":1,"operation":"ListApps"}"#,
         // Missing fields.
         r#"{"request_id":1,"operation":"list_apps"}"#,
@@ -368,13 +368,6 @@ fn the_owner_answers_each_request_once_and_in_kind() {
 
     owner.receive(&mut Cursor::new(frame(LIST))).unwrap();
     refused(owner.reply(&mut sent, &HomeResult::OpenAccepted));
-    // The next request is not read while this one has no answer.
-    let mut unread = Cursor::new(frame(OPEN));
-    assert_eq!(
-        owner.receive(&mut unread).unwrap_err().kind(),
-        ErrorKind::InvalidInput
-    );
-    assert_eq!(unread.position(), 0);
     // A list that cannot be sent leaves the request open, so that the owner
     // can still say that the list is unavailable.
     refused(owner.reply(

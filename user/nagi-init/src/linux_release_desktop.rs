@@ -24,11 +24,12 @@ use nagi_init_package_provider::package_trust::{
 };
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
 use nagi_service_contract::ServiceId;
+use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const APP_CLOSE_INPUT_DRAIN: Duration = Duration::from_secs(1);
@@ -57,6 +58,9 @@ mod settings_owner;
 #[cfg(feature = "linux-settings-surface")]
 #[path = "linux_release_saved_settings.rs"]
 mod saved_settings;
+
+#[path = "linux_release_pointer.rs"]
+mod pointer;
 
 #[path = "linux_release_desktop_worker.rs"]
 mod worker;
@@ -126,6 +130,10 @@ pub(super) fn run(
         login_lease,
         storage,
     );
+    let mut pointer = pointer::PointerDevice::open(
+        libnagi::SURFACE_WIDTH as u16,
+        libnagi::SURFACE_HEIGHT as u16,
+    );
     let mut children = AppLifecycle::new(LinuxProcessOs);
     let mut placement_id = 1u64;
     console.begin_desktop_display_observation();
@@ -138,23 +146,53 @@ pub(super) fn run(
         desktop
             .with_live_session_effect(|_| ())
             .map_err(|_| release_login_revoked("before_input", "session"))?;
-        let input = console
-            .next_desktop_input(Duration::from_millis(50))
-            .map_err(|_| BackendError::Unavailable)?;
-        check_desktop_liveness(boot, &mut login_live, "after_input")?;
-        let event = match input {
-            DesktopInput::Idle | DesktopInput::Other => continue,
-            DesktopInput::SyncLost => {
-                // The shell uses only press edges and has no held-key state.
-                // Repaint its current focus; the console discards to SYN_REPORT.
-                render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?;
-                continue;
+        let report = match pointer.as_mut().map(pointer::PointerDevice::read_report) {
+            Some(Ok(report)) => report,
+            Some(Err(_)) => {
+                pointer = None;
+                None
             }
-            DesktopInput::Key(event) => event,
+            None => None,
         };
-        let action = desktop
-            .with_live_session_effect(|_| model.on_key(event))
-            .map_err(|_| release_login_revoked("desktop_input", "session"))?;
+        let received_pointer = report.is_some();
+        let pointer_action = if let Some(report) = report {
+            check_desktop_liveness(boot, &mut login_live, "after_pointer")?;
+            desktop
+                .with_live_session_effect(|_| shell_pointer_action(&mut model, report))
+                .map_err(|_| release_login_revoked("desktop_pointer", "session"))?
+        } else {
+            ShellAction::Ignored
+        };
+        let action = if matches!(pointer_action, ShellAction::Launch(_)) {
+            pointer_action
+        } else {
+            let wait = if received_pointer {
+                0
+            } else if pointer.is_some() {
+                10
+            } else {
+                50
+            };
+            let input = console
+                .next_desktop_input(Duration::from_millis(wait))
+                .map_err(|_| BackendError::Unavailable)?;
+            check_desktop_liveness(boot, &mut login_live, "after_input")?;
+            match input {
+                DesktopInput::Idle | DesktopInput::Other => pointer_action,
+                // The shell uses only press edges, so only its focus needs repainting.
+                DesktopInput::SyncLost => ShellAction::Redraw,
+                DesktopInput::Key(event) => {
+                    let key_action = desktop
+                        .with_live_session_effect(|_| model.on_key(event))
+                        .map_err(|_| release_login_revoked("desktop_input", "session"))?;
+                    if key_action == ShellAction::Ignored {
+                        pointer_action
+                    } else {
+                        key_action
+                    }
+                }
+            }
+        };
         match action {
             ShellAction::Ignored => {}
             ShellAction::Redraw => {
@@ -162,6 +200,7 @@ pub(super) fn run(
             }
             ShellAction::Logout => return Ok(UserLogout(())),
             ShellAction::Launch(app) => {
+                reset_pointer_route(&mut pointer);
                 placement_id = placement_id
                     .checked_add(1)
                     .ok_or(BackendError::Unavailable)?;
@@ -177,6 +216,7 @@ pub(super) fn run(
                     model.locale(),
                     &mut children,
                     console,
+                    &mut pointer,
                     || {
                         login_live()
                             && matches!(boot.poll_task24_required_identity_exit(), Ok(false))
@@ -193,6 +233,7 @@ pub(super) fn run(
                     }
                     _ => fence_app_cleanup(console, false, (children, ())),
                 }
+                reset_pointer_route(&mut pointer);
                 check_desktop_liveness(boot, &mut login_live, "after_app")?;
                 // Its worker has finished, so this reads the last save.
                 #[cfg(feature = "linux-settings-surface")]
@@ -235,6 +276,44 @@ fn apply_saved_settings(
     model.apply_preferences(*preferences);
 }
 
+fn reset_pointer_route(pointer: &mut Option<pointer::PointerDevice>) {
+    if pointer
+        .as_mut()
+        .is_some_and(|device| device.reset_route().is_err())
+    {
+        *pointer = None;
+    }
+}
+
+fn shell_pointer_action(model: &mut ShellModel, report: pointer::Report) -> ShellAction {
+    if report.reset {
+        return ShellAction::Ignored;
+    }
+    let mut redraw = false;
+    for event in report.events {
+        let action = match event {
+            SurfaceInputKind::PointerMotion { x, y } => model.pointer_motion(x, y),
+            SurfaceInputKind::PointerButton {
+                button,
+                pressed,
+                x,
+                y,
+            } => model.pointer_button(button, pressed, x, y),
+            _ => ShellAction::Ignored,
+        };
+        match action {
+            ShellAction::Launch(_) => return action,
+            ShellAction::Redraw => redraw = true,
+            _ => {}
+        }
+    }
+    if redraw {
+        ShellAction::Redraw
+    } else {
+        ShellAction::Ignored
+    }
+}
+
 pub(super) fn release_login_revoked(stage: &'static str, cause: &'static str) -> BackendError {
     super::log_pid1_stderr(format_args!(
         "nagi-init: release Login revoked stage={stage} cause={cause}"
@@ -270,6 +349,7 @@ fn launch(
     locale: nagi_localization::Locale,
     children: &mut AppLifecycle,
     console: &mut BootOwnerConsole,
+    pointer: &mut Option<pointer::PointerDevice>,
     mut login_live: impl FnMut() -> bool,
 ) -> Result<(), AppLaunchError> {
     let id: &str = match app {
@@ -715,6 +795,8 @@ fn launch(
     let (input_tx, inputs) = mpsc::sync_channel(16);
     let frames = Arc::new(worker::LatestFrame::new());
     let worker_frames = Arc::clone(&frames);
+    let displayed_bounds = Arc::new(Mutex::new(None));
+    let worker_bounds = Arc::clone(&displayed_bounds);
     let worker_observer = Arc::clone(&observer);
     let (returned, returned_rx) = mpsc::sync_channel(1);
     let worker = match worker::start_with_input(server, |start| {
@@ -728,6 +810,7 @@ fn launch(
                         &worker_session,
                         inputs,
                         &worker_frames,
+                        &worker_bounds,
                     ));
                 }
             })
@@ -806,6 +889,7 @@ fn launch(
     let mut displayed_frame = None;
     let mut worker_return = None;
     let mut key_input = worker::AppKeyInput::default();
+    let mut pointer_pending = VecDeque::new();
     let mut close_deadline = None;
     let mut keyboard_sync_losses = 0u64;
     let mut surface_live = || {
@@ -832,7 +916,10 @@ fn launch(
             Err(mpsc::TryRecvError::Empty) => {}
         }
         if let Some(deadline) = close_deadline {
-            match key_input.finish_close(&input_tx, deadline, Instant::now()) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            match key_input.flush_with(|key| send_app_key(&input_tx, key)) {
                 Ok(false) => {
                     std::thread::park_timeout(
                         deadline
@@ -862,9 +949,20 @@ fn launch(
                 frames.mark_terminal();
                 break;
             }
-            if present_frame(console, desktop, &frame, &mut login_live, &mut surface_live).is_err()
             {
-                break;
+                // Publish the dimensions in the same critical section as the
+                // visible update. The worker routes raw pointer reports under
+                // this lock immediately before its nonblocking send.
+                let Ok(mut bounds) = displayed_bounds.lock() else {
+                    break;
+                };
+                *bounds = None;
+                if present_frame(console, desktop, &frame, &mut login_live, &mut surface_live)
+                    .is_err()
+                {
+                    break;
+                }
+                *bounds = Some((frame.width, frame.height));
             }
             if application_child_state(&reaper) != ApplicationChildState::Live
                 || frames.is_terminal()
@@ -872,11 +970,16 @@ fn launch(
                 frames.mark_terminal();
                 break;
             }
+            if displayed_frame.is_none() {
+                // Close the launch input boundary after painting, while no
+                // pointer report has been delivered to the new surface.
+                reset_pointer_route(pointer);
+            }
             displayed_frame = Some(frame);
         } else if displayed_frame.is_none() && Instant::now() >= first_frame_deadline {
             break;
         }
-        match key_input.flush(&input_tx) {
+        match key_input.flush_with(|key| send_app_key(&input_tx, key)) {
             Ok(true) => {}
             Ok(false) => {
                 // Backpressure the evdev reader without tearing down the app.
@@ -884,6 +987,34 @@ fn launch(
                 continue;
             }
             Err(_) => break,
+        }
+        // Keys already read precede the next pointer report. Do not read
+        // another keyboard or pointer batch while this report is pending.
+        let pointer_reset = if pointer_pending.is_empty() {
+            if let (Some(device), Some(_)) = (pointer.as_mut(), displayed_frame.as_ref()) {
+                match device.read_report() {
+                    Ok(Some(report)) => {
+                        pointer_pending.extend(report.events);
+                        report.reset
+                    }
+                    Ok(None) => false,
+                    Err(_) => {
+                        *pointer = None;
+                        break;
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        match flush_pointer(&mut pointer_pending, &input_tx) {
+            Ok(true) => {}
+            Ok(false) if !pointer_reset => continue,
+            // A release after synchronization loss must reach the worker or
+            // this surface is retired. It must not retain a pressed button.
+            Ok(false) | Err(_) => break,
         }
         // A frame can take longer to paint than several keys take to type.
         // Read everything that queued up meanwhile, or the kernel's bounded
@@ -1364,12 +1495,100 @@ fn retire_surface(
     )
 }
 
+#[derive(Default)]
+struct AppPointerRoute {
+    held: u8,
+}
+
+impl AppPointerRoute {
+    fn route(
+        &mut self,
+        event: SurfaceInputKind,
+        bounds: Option<(u16, u16)>,
+    ) -> Option<SurfaceInputKind> {
+        if matches!(event, SurfaceInputKind::Key { .. }) {
+            return Some(event);
+        }
+        let (width, height) = bounds?;
+        self.map(event, width, height)
+    }
+
+    fn map(
+        &mut self,
+        event: SurfaceInputKind,
+        width: u16,
+        height: u16,
+    ) -> Option<SurfaceInputKind> {
+        match event {
+            SurfaceInputKind::PointerButton {
+                button,
+                pressed,
+                x,
+                y,
+            } if (1..=3).contains(&button) => {
+                let bit = 1 << (button - 1);
+                if pressed {
+                    if x >= width || y >= height {
+                        return None;
+                    }
+                    self.held |= bit;
+                    Some(event)
+                } else if self.held & bit != 0 {
+                    self.held &= !bit;
+                    // A held button released outside the image still needs
+                    // its release on the same surface to avoid sticking.
+                    Some(SurfaceInputKind::PointerButton {
+                        button,
+                        pressed,
+                        x: x.min(width.saturating_sub(1)),
+                        y: y.min(height.saturating_sub(1)),
+                    })
+                } else {
+                    None
+                }
+            }
+            SurfaceInputKind::PointerMotion { x, y }
+            | SurfaceInputKind::PointerWheel { x, y, .. }
+                if x < width && y < height =>
+            {
+                Some(event)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn send_app_key(
+    sender: &mpsc::SyncSender<SurfaceInputKind>,
+    key: worker::AppKey,
+) -> Result<bool, mpsc::SendError<SurfaceInputKind>> {
+    let event = SurfaceInputKind::Key {
+        code: key.code,
+        pressed: key.pressed,
+    };
+    Ok(worker::flush_input(&mut Some(event), sender)?.is_some())
+}
+
+fn flush_pointer(
+    events: &mut VecDeque<SurfaceInputKind>,
+    sender: &mpsc::SyncSender<SurfaceInputKind>,
+) -> Result<bool, mpsc::SendError<SurfaceInputKind>> {
+    while let Some(event) = events.front().copied() {
+        if worker::flush_input(&mut Some(event), sender)?.is_none() {
+            return Ok(false);
+        }
+        events.pop_front();
+    }
+    Ok(true)
+}
+
 fn surface_worker(
     mut server: SurfaceServer,
     observer: Arc<UnixStream>,
     session: &nagi_identity_session::SessionLeaseRevalidationHandle,
-    input: Receiver<worker::AppKey>,
+    input: Receiver<SurfaceInputKind>,
     frames: &worker::LatestFrame<SurfaceFrame>,
+    displayed_bounds: &Mutex<Option<(u16, u16)>>,
 ) -> (SurfaceServer, Result<(), BackendError>) {
     let _terminal = worker::LatestFrameTerminalGuard::new(frames);
     let outcome = (|| {
@@ -1379,18 +1598,24 @@ fn surface_worker(
         server
             .focus(1)
             .map_err(|_| BackendError::TransportFailure)?;
-        while session.check_live().is_ok() {
+        let mut pointer_route = AppPointerRoute::default();
+        while !frames.is_terminal() && session.check_live().is_ok() {
             match input.try_recv() {
-                Ok(key) => {
-                    let event = SurfaceInputKind::Key {
-                        code: key.code,
-                        pressed: key.pressed,
-                    };
+                Ok(event) => {
+                    let bounds = displayed_bounds
+                        .lock()
+                        .map_err(|_| BackendError::Unavailable)?;
                     // The worker owns all reads and writes on this endpoint.
                     // Set nonblocking only for the bounded input send, then
                     // restore the existing timed frame reads on this socket.
                     let dispatched = worker::with_nonblocking_socket(&observer, || {
                         session.with_live_session_effect(|| {
+                            if frames.is_terminal() {
+                                return Ok(false);
+                            }
+                            let Some(event) = pointer_route.route(event, *bounds) else {
+                                return Ok(false);
+                            };
                             server.dispatch_input(InputSecurityMode::Ordinary, event)
                         })
                     })
@@ -1577,6 +1802,137 @@ mod tests {
     };
     use crate::desktop_shell_model::AppId;
     use std::cell::Cell;
+
+    #[test]
+    fn app_pointer_reevaluates_a_backpressured_report_after_frame_shrinks() {
+        use super::{flush_pointer, AppPointerRoute, SurfaceInputKind::*};
+        use std::{collections::VecDeque, sync::mpsc};
+
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let fill = Key {
+            code: 7,
+            pressed: true,
+        };
+        sender.try_send(fill).unwrap();
+        let stale_click = PointerButton {
+            button: 1,
+            pressed: true,
+            x: 70,
+            y: 20,
+        };
+        let stale_wheel = PointerWheel {
+            x: 70,
+            y: 20,
+            horizontal: 0,
+            vertical: -120,
+        };
+        let mut pending = VecDeque::from([stale_click, stale_wheel]);
+        let mut route = AppPointerRoute::default();
+        assert!(route.route(stale_click, Some((100, 50))).is_some());
+        assert!(!flush_pointer(&mut pending, &sender).unwrap());
+        assert_eq!(receiver.recv().unwrap(), fill);
+
+        let shrunk = Some((40, 15));
+        for _ in 0..2 {
+            flush_pointer(&mut pending, &sender).unwrap();
+            assert_eq!(route.route(receiver.recv().unwrap(), shrunk), None);
+        }
+        assert!(pending.is_empty());
+        assert_eq!(
+            route.route(
+                PointerButton {
+                    button: 1,
+                    pressed: false,
+                    x: 70,
+                    y: 20
+                },
+                shrunk
+            ),
+            Some(PointerButton {
+                button: 1,
+                pressed: false,
+                x: 39,
+                y: 14
+            }),
+        );
+        let new_click = PointerButton {
+            button: 1,
+            pressed: true,
+            x: 3,
+            y: 4,
+        };
+        assert_eq!(route.route(new_click, shrunk), Some(new_click));
+    }
+
+    #[test]
+    fn app_pointer_ignores_off_surface_clicks_and_preserves_a_drag_release() {
+        use super::{AppPointerRoute, SurfaceInputKind::*};
+        let mut route = AppPointerRoute::default();
+        assert_eq!(
+            route.map(
+                PointerButton {
+                    button: 1,
+                    pressed: true,
+                    x: 20,
+                    y: 1
+                },
+                20,
+                10
+            ),
+            None
+        );
+        assert_eq!(
+            route.map(
+                PointerButton {
+                    button: 1,
+                    pressed: false,
+                    x: 1,
+                    y: 1
+                },
+                20,
+                10
+            ),
+            None
+        );
+        let press = PointerButton {
+            button: 1,
+            pressed: true,
+            x: 1,
+            y: 1,
+        };
+        assert_eq!(route.map(press, 20, 10), Some(press));
+        assert_eq!(
+            route.map(
+                PointerButton {
+                    button: 1,
+                    pressed: false,
+                    x: 32,
+                    y: 10
+                },
+                20,
+                10
+            ),
+            Some(PointerButton {
+                button: 1,
+                pressed: false,
+                x: 19,
+                y: 9
+            })
+        );
+        assert_eq!(
+            route.map(
+                PointerWheel {
+                    x: 20,
+                    y: 1,
+                    horizontal: 0,
+                    vertical: 120
+                },
+                20,
+                10
+            ),
+            None
+        );
+    }
 
     #[test]
     fn login_exit_after_frame_preparation_prevents_commit() {

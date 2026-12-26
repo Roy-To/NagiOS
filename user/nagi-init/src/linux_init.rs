@@ -88,6 +88,9 @@ mod linux_c3_boot_launch;
 #[path = "linux_mount_prerequisites/mod.rs"]
 mod linux_mount_prerequisites;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "linux_service_lifecycle_log.rs"]
+mod linux_service_lifecycle_log;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use linux_mount_prerequisites::VerifiedDataRoot;
 #[cfg(all(target_arch = "x86_64", feature = "m10-desktop"))]
 #[path = "linux_package_identity.rs"]
@@ -1958,7 +1961,7 @@ fn wait_for_exec_ack(
 struct ProcessLaunch<'a, ServiceId> {
     service: ServiceId,
     executable: ExecutablePayload<'a>,
-    /// Arguments after argv[0]. The Linux child receives an empty environment.
+    /// Arguments after argv[0]. Only release app surfaces receive a fixed capability hint.
     arguments: &'a [&'a str],
     /// Numeric Linux credentials for this process only; they do not create a
     /// Nagi identity or grant application consent.
@@ -8779,6 +8782,47 @@ mod linux_x86_64_process {
                 .map(|argument| argument.as_ptr())
                 .collect::<Vec<_>>();
             argv.push(ptr::null());
+            #[cfg(all(
+                nagi_release_build,
+                linux_boot_owner_registration,
+                linux_task24_owner_co_location,
+                linux_task24_initial_login_runtime,
+                feature = "desktop-login",
+                feature = "system-service-readiness",
+                not(linux_dev_preview_smoke)
+            ))]
+            let wheel_hint = (endpoint_policy == ProcessEndpointPolicy::ApplicationSurfaceChannel)
+                .then(|| {
+                    std::ffi::CString::new(format!(
+                        "{}=1",
+                        nagi_desktop_surface_contract::POINTER_WHEEL_LAUNCH_ENV
+                    ))
+                    .expect("fixed surface capability contains no NUL")
+                });
+            #[cfg(all(
+                nagi_release_build,
+                linux_boot_owner_registration,
+                linux_task24_owner_co_location,
+                linux_task24_initial_login_runtime,
+                feature = "desktop-login",
+                feature = "system-service-readiness",
+                not(linux_dev_preview_smoke)
+            ))]
+            let envp = [
+                wheel_hint
+                    .as_ref()
+                    .map_or(ptr::null(), |hint| hint.as_ptr()),
+                ptr::null(),
+            ];
+            #[cfg(not(all(
+                nagi_release_build,
+                linux_boot_owner_registration,
+                linux_task24_owner_co_location,
+                linux_task24_initial_login_runtime,
+                feature = "desktop-login",
+                feature = "system-service-readiness",
+                not(linux_dev_preview_smoke)
+            )))]
             let envp = [ptr::null()];
 
             let null_fd = open_null()?;
