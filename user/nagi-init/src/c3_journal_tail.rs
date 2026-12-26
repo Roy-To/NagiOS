@@ -117,10 +117,10 @@ fn looks_like_later_header(bytes: &[u8], service_id: &str, revision: u64) -> boo
     if !matches!(bytes.get(8), Some(&JOURNAL_VERSION | &BOOT_JOURNAL_VERSION)) {
         return false;
     }
-    let state_matches = match (bytes.get(9), bytes.get(10)) {
-        (Some(1 | 2), Some(1..=3)) | (Some(3), Some(0)) | (Some(5 | 6), Some(2)) => true,
-        _ => false,
-    };
+    let state_matches = matches!(
+        (bytes.get(9), bytes.get(10)),
+        (Some(1 | 2), Some(1..=3)) | (Some(3), Some(0)) | (Some(5 | 6), Some(2))
+    );
     let Some(found_revision) = bytes.get(13..21) else {
         return false;
     };
