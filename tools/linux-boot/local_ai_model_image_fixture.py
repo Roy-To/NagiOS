@@ -85,7 +85,9 @@ def create(output: Path, generation: int, mke2fs: str) -> str:
         with descriptor_path.open("xb") as destination:
             descriptor_created = True
             destination.write(raw)
-        descriptor_path.chmod(0o444)
+            destination.flush()
+            os.fchmod(destination.fileno(), 0o444)
+            os.fsync(destination.fileno())
     except (OSError, ValueError, KeyboardInterrupt):
         if descriptor_created:
             descriptor_path.unlink()

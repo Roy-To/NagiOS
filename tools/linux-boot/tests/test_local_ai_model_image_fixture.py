@@ -191,6 +191,22 @@ class LocalAiImageTests(unittest.TestCase):
             pin = fixture.create(output, 7, MKE2FS)
             self.assertEqual(fixture.verify(output, pin, 7, DEBUGFS).generation, 7)
 
+    def test_descriptor_sync_failure_does_not_publish_a_generation(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "new"
+            actual_fsync = os.fsync
+
+            def fail_descriptor(fd):
+                path = output / fixture.DESCRIPTOR
+                if path.exists() and os.path.samestat(os.fstat(fd), path.stat()):
+                    raise OSError("fixture descriptor sync failed")
+                return actual_fsync(fd)
+
+            with patch.object(fixture.os, "fsync", side_effect=fail_descriptor):
+                with self.assertRaisesRegex(OSError, "fixture descriptor sync failed"):
+                    fixture.create(output, 7, MKE2FS)
+            self.assertFalse(output.exists())
+
     def test_missing_image_rejects_fixture_without_creating_output(self):
         with tempfile.TemporaryDirectory() as root:
             output = Path(root) / "missing"
