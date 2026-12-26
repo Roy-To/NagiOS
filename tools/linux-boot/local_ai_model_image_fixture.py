@@ -141,16 +141,16 @@ def verify(output: Path, pin: str, generation: int, debugfs: str) -> VerifiedFix
     size = storage["system"]["size_bytes"]
     if type(size) is not int or not 0 < size <= 2 * system.MIN_DATA_BLOCKS * system.DATA_BLOCK_SIZE:
         raise ValueError("fixture image length exceeds the geometry limit")
+    fd = os.open(output / system.IMAGE_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        metadata = os.fstat(source.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != size:
+            raise ValueError("fixture image is not a regular file of the expected size")
+        contents = source.read(size + 1)
+    if len(contents) != size:
+        raise ValueError("fixture image length changed during staging")
     with tempfile.TemporaryDirectory(prefix="model-image-readback-") as temporary:
         image = Path(temporary) / system.IMAGE_NAME
-        fd = os.open(output / system.IMAGE_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as source:
-            metadata = os.fstat(source.fileno())
-            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != size:
-                raise ValueError("fixture image is not a regular file of the expected size")
-            contents = source.read(size + 1)
-        if len(contents) != size:
-            raise ValueError("fixture image length changed during staging")
         image.write_bytes(contents)
         image.chmod(0o400)
         system.verify_image(image, system.encode_metadata(storage))

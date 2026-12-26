@@ -33,6 +33,25 @@ class DescriptorAdmissionTests(unittest.TestCase):
                         staging.assert_not_called()
 
 
+    def test_missing_or_wrong_length_image_does_not_create_staging(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root)
+            image = output / fixture.system.IMAGE_NAME
+            storage = {
+                "system": {"size_bytes": 16},
+                "verity": {"num_data_blocks": fixture.system.MIN_DATA_BLOCKS},
+            }
+            raw = fixture.system.encode_metadata(fixture.descriptor(1, storage))
+            (output / fixture.DESCRIPTOR).write_bytes(raw)
+            with patch.object(fixture.tempfile, "TemporaryDirectory") as staging:
+                with self.assertRaises(FileNotFoundError):
+                    fixture.verify(output, fixture.digest(raw), 1, "unused-debugfs")
+                image.write_bytes(b"short")
+                with self.assertRaisesRegex(ValueError, "expected size"):
+                    fixture.verify(output, fixture.digest(raw), 1, "unused-debugfs")
+                staging.assert_not_called()
+
+
 @unittest.skipUnless(MKE2FS and DEBUGFS, "e2fsprogs tools are required")
 class LocalAiImageTests(unittest.TestCase):
     def run_tool(self, *args):
