@@ -1862,10 +1862,23 @@ mod tests {
         )
     }
 
+    fn owner_channel_round_trip<P: FilesystemProvider, A: crate::CapabilityAuthorizer>(
+        files: &mut crate::FilesService<P, A>,
+        request: crate::owner_channel::Request,
+    ) -> crate::owner_channel::Reply {
+        use crate::owner_channel::{dispatch, encode_message, read_message, MAX_REPLY, MAX_REQUEST};
+
+        let request = encode_message(&request, MAX_REQUEST).unwrap();
+        let reply = dispatch(files, read_message(request.as_slice(), MAX_REQUEST).unwrap());
+        let reply = encode_message(&reply, MAX_REPLY).unwrap();
+        read_message(reply.as_slice(), MAX_REPLY).unwrap()
+    }
+
     #[test]
     #[ignore = "requires root to create a Linux C1 Files owner fixture"]
     fn owner_scoped_duplicate_and_move_preserve_content_and_the_copy_identity() {
-        use crate::{Actor, CapabilityRight};
+        use crate::owner_channel::{Reference, Reply, Request};
+        use crate::CapabilityRight;
 
         let original = Location::parse("report.txt").unwrap();
         let archive = Location::parse("archive").unwrap();
@@ -1886,27 +1899,57 @@ mod tests {
                     ]),
                     |files| {
                         let source = files.metadata(&original).unwrap();
-                        let (copy, _) = files
-                            .duplicate(&source, Actor::User, &CancellationToken::new())
-                            .unwrap();
-                        assert_ne!(source.id, copy.id);
-                        let (moved, _) = files
-                            .move_item(&copy, &archive, &copy.name, Actor::User)
-                            .unwrap();
+                        let Reply::Changed { entry: copy } = owner_channel_round_trip(
+                            files,
+                            Request::Duplicate {
+                                resource: Reference {
+                                    location: original.as_str().into(),
+                                    id: source.id.to_string(),
+                                },
+                            },
+                        ) else {
+                            panic!("duplicate did not return the new Files entry");
+                        };
+                        assert_ne!(source.id.to_string(), copy.id);
+                        let old_copy_path = Location::parse(&copy.name).unwrap();
+                        let Reply::Changed { entry: moved } = owner_channel_round_trip(
+                            files,
+                            Request::Move {
+                                resource: Reference {
+                                    location: old_copy_path.as_str().into(),
+                                    id: copy.id.clone(),
+                                },
+                                destination: archive.as_str().into(),
+                                name: copy.name.clone(),
+                            },
+                        ) else {
+                            panic!("move did not return the moved Files entry");
+                        };
                         assert_eq!(moved.id, copy.id);
+                        assert_eq!(moved.parent, archive.as_str());
                         (
                             source.id,
                             copy.id,
-                            copy.child_location(),
-                            moved.child_location(),
+                            old_copy_path,
+                            archive.join(&FileName::parse(&moved.name).unwrap()),
                         )
                     },
                 );
                 with_files_service(root, owner_grants(&[CapabilityRight::Read]), |reopened| {
                     assert_eq!(reopened.metadata(&original).unwrap().id, original_id);
-                    assert_eq!(reopened.metadata(&moved_path).unwrap().id, copy_id);
+                    assert!(matches!(
+                        owner_channel_round_trip(
+                            reopened,
+                            Request::Read {
+                                resource: Reference {
+                                    location: moved_path.as_str().into(),
+                                    id: copy_id,
+                                },
+                            },
+                        ),
+                        Reply::Read { contents } if contents == b"original"
+                    ));
                     assert_eq!(reopened.read_file(&original).unwrap(), b"original");
-                    assert_eq!(reopened.read_file(&moved_path).unwrap(), b"original");
                     assert_eq!(
                         reopened.metadata(&old_copy_path).unwrap_err().kind,
                         FilesErrorKind::NotFound
