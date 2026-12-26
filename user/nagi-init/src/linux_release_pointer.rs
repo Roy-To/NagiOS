@@ -529,6 +529,42 @@ mod linux {
         }
 
         #[test]
+        fn a_refused_launch_discards_old_clicks_before_the_desktop_can_receive_input() {
+            use super::super::super::with_application_pointer_route;
+            use super::super::{SurfaceInputKind, EV_KEY, EV_REL, EV_SYN, SYN_REPORT};
+
+            let (mut input, reader) = UnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            let mut pointer = Some(PointerDevice {
+                device: File::from(OwnedFd::from(reader)),
+                state: PointerState::new(20, 12),
+            });
+            let refused = with_application_pointer_route(&mut pointer, |_| {
+                write_record(&mut input, EV_KEY, BTN_LEFT, 1);
+                write_record(&mut input, EV_SYN, SYN_REPORT, 0);
+                write_record(&mut input, EV_REL, REL_X, 5);
+                Ok::<Option<()>, ()>(None)
+            });
+
+            assert_eq!(refused, Ok(None));
+            let pointer = pointer.as_mut().unwrap();
+            assert!(pointer.read_report().unwrap().is_none());
+            write_record(&mut input, EV_KEY, BTN_LEFT, 1);
+            write_record(&mut input, EV_SYN, SYN_REPORT, 0);
+            let report = pointer.read_report().unwrap().unwrap();
+            assert!(!report.reset);
+            assert_eq!(
+                report.events,
+                [SurfaceInputKind::PointerButton {
+                    button: 1,
+                    pressed: true,
+                    x: 10,
+                    y: 6,
+                }]
+            );
+        }
+
+        #[test]
         fn returning_from_an_app_releases_a_pointer_that_disconnected_during_the_launch() {
             use super::super::super::with_application_pointer_route;
 
