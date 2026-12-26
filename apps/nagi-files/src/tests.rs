@@ -926,6 +926,57 @@ fn duplicate_action_has_its_own_action_id_and_preserves_the_source() {
 }
 
 #[test]
+fn sandbox_agent_duplicate_reports_completion_log_failure_after_a_confirmed_copy() {
+    struct RefuseCompletion(Arc<Mutex<Vec<ActivityEvent>>>);
+    impl ActivitySink for RefuseCompletion {
+        fn record(&mut self, event: &ActivityEvent) -> Result<(), String> {
+            self.0.lock().unwrap().push(event.clone());
+            if event.result == ActivityOutcome::Started {
+                Ok(())
+            } else {
+                Err("fixture could not record completion".into())
+            }
+        }
+    }
+
+    let temp = TempSandbox::new();
+    let source_path = Location::parse("source.txt").unwrap();
+    fs::write(temp.path().join(source_path.as_str()), b"original body").unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut files = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    )
+    .with_activity_sink(RefuseCompletion(events.clone()));
+    let source = files.metadata(&source_path).unwrap();
+    let (copy, operation) = files
+        .duplicate(&source, Actor::Agent, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(operation.outcome, OperationOutcome::Applied);
+    assert_eq!(
+        operation.activity,
+        HookStatus::Failed("fixture could not record completion".into())
+    );
+    assert_ne!(source.id, copy.id);
+    drop(files);
+
+    let reopened = SandboxProvider::new(temp.path()).unwrap();
+    for entry in [&source, &copy] {
+        let path = entry.child_location();
+        assert_eq!(reopened.metadata(&path).unwrap().id, entry.id);
+        assert_eq!(reopened.read_file(&path, 32).unwrap(), b"original body");
+    }
+
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].result, ActivityOutcome::Started);
+    assert_eq!(events[1].result, ActivityOutcome::Succeeded);
+    assert!(events.iter().all(|event| {
+        event.transaction_id == operation.transaction_id && event.action_id == "files.duplicate"
+    }));
+}
+
+#[test]
 fn tags_are_resource_metadata_with_permission_checks_and_copy_identity_rules() {
     let mut service = memory_service();
     let source = service
