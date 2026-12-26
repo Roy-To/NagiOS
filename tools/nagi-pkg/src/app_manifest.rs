@@ -563,21 +563,26 @@ mod tests {
         let key = SigningKey::from_bytes(&[9; 32]);
         let public = key.verifying_key().to_bytes();
         let legacy = b"id=com.nagi.sdk-fixture.notes\nname=Signed Notes\nversion=0.1.0\nentry=notes.napp\nsurfaces=compact\ngrant=storage.read\ngrant=storage.write\n";
-        let mut bytes = [0; 4096];
-        let length = build_xapp(
-            legacy,
-            b"synthetic Notes executable",
-            b"",
-            b"",
-            b"",
-            &[0; SIGNATURE_BYTES],
-            &mut bytes,
-        )
-        .unwrap();
-        let signed_length = length - SIGNATURE_BYTES;
-        let signature = key.sign(&bytes[..signed_length]).to_bytes();
-        bytes[signed_length..length].copy_from_slice(&signature);
-        let package = &bytes[..length];
+        let signed_fixture = |manifest: &[u8], executable: &[u8]| {
+            let mut bytes = vec![0; 4096];
+            let length = build_xapp(
+                manifest,
+                executable,
+                b"",
+                b"",
+                b"",
+                &[0; SIGNATURE_BYTES],
+                &mut bytes,
+            )
+            .unwrap();
+            let signed_length = length - SIGNATURE_BYTES;
+            let signature = key.sign(&bytes[..signed_length]).to_bytes();
+            bytes[signed_length..length].copy_from_slice(&signature);
+            bytes.truncate(length);
+            bytes
+        };
+        let package_bytes = signed_fixture(legacy, b"synthetic Notes executable");
+        let package = package_bytes.as_slice();
         let mut owner = PackageServiceSessionOwner::new(Some(&public), PackageService::new());
         let policy = InstallPolicy {
             developer_mode: false,
@@ -765,6 +770,19 @@ mod tests {
                 generation: installed.generation(),
             }
         );
+        let other_package = signed_fixture(
+            b"id=com.nagi.sdk-fixture.other\nname=Other Signed App\nversion=0.1.0\nentry=other.napp\nsurfaces=compact\n",
+            b"synthetic uninstalled executable",
+        );
+        let other = provider.inspect(&other_package).unwrap();
+        assert_eq!(other.installation, InstallationState::NotInstalled);
+        assert_eq!(
+            reopened
+                .capture_for_system_service(&other_package, other.verified_package.manifest().id())
+                .unwrap_err(),
+            PackageServiceSessionOwnerError::NotInstalled
+        );
+        assert_eq!(home.list().unwrap(), apps);
         let manifest = inspection.verified_package.manifest();
         assert_eq!(manifest.name(), b"Signed Notes");
         assert_eq!(manifest.version(), b"0.1.0");
