@@ -5009,6 +5009,22 @@ fn sandbox_search_rebuilds_from_the_reopened_files_store() {
     assert_eq!(trash_entries.len(), 1);
     assert_eq!(trash_entries[0].id, trashed.id);
     assert_eq!(trash_entries[0].original_location, renamed_location);
+
+    let final_name = FileName::parse("restored-title.txt").unwrap();
+    let (restored, _) = files
+        .restore_as(trashed.id, &root, &final_name, Actor::User)
+        .unwrap();
+    assert_eq!(restored.id, id);
+    drop(files);
+
+    let mut files = reopen();
+    let hits = search.search(&mut files, &root, "title", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].resource_id, id);
+    assert_eq!(hits[0].title, final_name.as_str());
+    assert_eq!(hits[0].location, root.join(&final_name));
+    assert_eq!(files.read_file(&hits[0].location).unwrap(), contents);
+    assert!(files.list_trash().unwrap().is_empty());
 }
 
 #[test]
