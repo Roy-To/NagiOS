@@ -2033,6 +2033,15 @@ enum ProcessFilesystemPolicy {
         linux_task24_initial_login_runtime
     ))]
     BrokeredCalendarWithOwnerChannel(C3ApplicationCalendarChannelPolicy),
+    /// Settings keeps its C1-authorized app root and receives a separate
+    /// per-child FD4 channel to PID 1's snapshot worker.
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "linux-settings-surface",
+        linux_task24_initial_login_runtime
+    ))]
+    BrokeredSettingsWithOwnerChannel(C3ApplicationSettingsChannelPolicy),
 }
 
 impl ProcessFilesystemPolicy {
@@ -2055,6 +2064,13 @@ impl ProcessFilesystemPolicy {
                 linux_task24_initial_login_runtime
             ))]
             Self::BrokeredCalendarWithOwnerChannel(_) => true,
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                feature = "linux-settings-surface",
+                linux_task24_initial_login_runtime
+            ))]
+            Self::BrokeredSettingsWithOwnerChannel(_) => true,
             Self::Inherited | Self::PrivateTmpfs => false,
         }
     }
@@ -2071,6 +2087,13 @@ impl ProcessFilesystemPolicy {
                 linux_task24_initial_login_runtime
             ))]
             Self::BrokeredCalendarWithOwnerChannel(policy) => Some(policy.storage()),
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                feature = "linux-settings-surface",
+                linux_task24_initial_login_runtime
+            ))]
+            Self::BrokeredSettingsWithOwnerChannel(policy) => Some(policy.storage()),
             _ => None,
         }
     }
@@ -2100,6 +2123,20 @@ impl ProcessFilesystemPolicy {
     ) -> std::io::Result<Self> {
         Ok(Self::BrokeredCalendarWithOwnerChannel(
             C3ApplicationCalendarChannelPolicy::new(storage)?,
+        ))
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "linux-settings-surface",
+        linux_task24_initial_login_runtime
+    ))]
+    fn brokered_settings_with_owner_channel(
+        storage: crate::profile_volume_notes_owner::AuthorizedAppStorageRoot,
+    ) -> std::io::Result<Self> {
+        Ok(Self::BrokeredSettingsWithOwnerChannel(
+            C3ApplicationSettingsChannelPolicy::new(storage)?,
         ))
     }
 }
@@ -2136,6 +2173,14 @@ use linux_x86_64_process::SealedC3ApplicationNotesChannelPolicy as C3Application
 ))]
 use linux_x86_64_process::SealedC3ApplicationCalendarChannelPolicy as C3ApplicationCalendarChannelPolicy;
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "linux-settings-surface",
+    linux_task24_initial_login_runtime
+))]
+use linux_x86_64_process::SealedC3ApplicationSettingsChannelPolicy as C3ApplicationSettingsChannelPolicy;
+
 #[cfg(target_os = "linux")]
 struct ProcessEndpointResources {
     pidfd: nagi_init_spawn_contract::SpawnedProcessPidfd,
@@ -2148,12 +2193,13 @@ mod c3_application_owner_channel_tests {
 
     #[test]
     fn typed_owner_channel_keeps_the_same_spawn_pair_and_fixed_app_id() {
-        for (calendar, identifier) in [
-            (false, b"org.nagi.notes".as_slice()),
-            (true, b"org.nagi.calendar".as_slice()),
+        for identifier in [
+            b"org.nagi.notes".as_slice(),
+            b"org.nagi.calendar",
+            b"org.nagi.settings",
         ] {
             let (mut child_endpoint, mut owner_endpoint, app_id) =
-                super::linux_x86_64_process::test_owner_channel_parts(calendar);
+                super::linux_x86_64_process::test_owner_channel_parts(identifier);
             assert_eq!(
                 app_id,
                 nagi_model::AppId::from_identifier(identifier),
@@ -4031,6 +4077,7 @@ mod linux_x86_64_process {
     enum SealedC3ApplicationOwnerChannelKind {
         Notes,
         Calendar,
+        Settings,
     }
 
     impl SealedC3ApplicationOwnerChannelKind {
@@ -4038,6 +4085,7 @@ mod linux_x86_64_process {
             match self {
                 Self::Notes => nagi_model::AppId::from_identifier(b"org.nagi.notes"),
                 Self::Calendar => nagi_model::AppId::from_identifier(b"org.nagi.calendar"),
+                Self::Settings => nagi_model::AppId::from_identifier(b"org.nagi.settings"),
             }
         }
     }
@@ -4148,6 +4196,38 @@ mod linux_x86_64_process {
                 storage,
                 channel: SealedC3ApplicationOwnerChannelPair::new(
                     SealedC3ApplicationOwnerChannelKind::Calendar,
+                )?,
+            })
+        }
+
+        pub(super) fn storage(
+            &self,
+        ) -> &crate::profile_volume_notes_owner::AuthorizedAppStorageRoot {
+            &self.storage
+        }
+
+        pub(super) fn app_id(&self) -> nagi_model::AppId {
+            self.channel.app_id()
+        }
+    }
+
+    /// Settings' exact C1 app root and its FD4 pair, kept together like
+    /// Calendar's from prepare to the same child's ownership transfer.
+    #[cfg(all(feature = "linux-settings-surface", linux_task24_initial_login_runtime))]
+    pub(super) struct SealedC3ApplicationSettingsChannelPolicy {
+        storage: crate::profile_volume_notes_owner::AuthorizedAppStorageRoot,
+        channel: SealedC3ApplicationOwnerChannelPair,
+    }
+
+    #[cfg(all(feature = "linux-settings-surface", linux_task24_initial_login_runtime))]
+    impl SealedC3ApplicationSettingsChannelPolicy {
+        pub(super) fn new(
+            storage: crate::profile_volume_notes_owner::AuthorizedAppStorageRoot,
+        ) -> io::Result<Self> {
+            Ok(Self {
+                storage,
+                channel: SealedC3ApplicationOwnerChannelPair::new(
+                    SealedC3ApplicationOwnerChannelKind::Settings,
                 )?,
             })
         }
@@ -4364,18 +4444,19 @@ mod linux_x86_64_process {
 
     #[cfg(test)]
     pub(super) fn test_owner_channel_parts(
-        calendar: bool,
+        identifier: &[u8],
     ) -> (
         std::os::unix::net::UnixStream,
         std::os::unix::net::UnixStream,
         nagi_model::AppId,
     ) {
-        let pair = if calendar {
-            SealedC3ApplicationOwnerChannelPair::new(SealedC3ApplicationOwnerChannelKind::Calendar)
-        } else {
-            SealedC3ApplicationOwnerChannelPair::new(SealedC3ApplicationOwnerChannelKind::Notes)
-        }
-        .expect("the C3 test socket pair should be created");
+        let kind = match identifier {
+            b"org.nagi.calendar" => SealedC3ApplicationOwnerChannelKind::Calendar,
+            b"org.nagi.settings" => SealedC3ApplicationOwnerChannelKind::Settings,
+            _ => SealedC3ApplicationOwnerChannelKind::Notes,
+        };
+        let pair = SealedC3ApplicationOwnerChannelPair::new(kind)
+            .expect("the C3 test socket pair should be created");
         let app_id = pair.app_id();
         let (child_endpoint, owner_handoff) = pair.into_test_parts();
         (child_endpoint, owner_handoff.into_stream(), app_id)
@@ -8597,6 +8678,25 @@ mod linux_x86_64_process {
                     }
                     policy.channel.child_endpoint.as_raw_fd()
                 }
+                #[cfg(all(
+                    target_os = "linux",
+                    target_arch = "x86_64",
+                    feature = "linux-settings-surface",
+                    linux_task24_initial_login_runtime
+                ))]
+                ProcessFilesystemPolicy::BrokeredSettingsWithOwnerChannel(policy) => {
+                    use std::os::fd::AsRawFd;
+                    if policy.app_id() != nagi_model::AppId::from_identifier(b"org.nagi.settings")
+                        || policy.storage.app_id() != policy.app_id()
+                        || LinuxExecutionIdentity::for_application(policy.storage.app_id())
+                            != Some(execution_identity)
+                        || endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel
+                        || policy.storage.session_is_live().is_err()
+                    {
+                        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                    }
+                    policy.channel.child_endpoint.as_raw_fd()
+                }
                 _ => -1,
             };
             let private_filesystem =
@@ -8840,6 +8940,17 @@ mod linux_x86_64_process {
                             linux_task24_initial_login_runtime
                         ))]
                         ProcessFilesystemPolicy::BrokeredCalendarWithOwnerChannel(policy) => {
+                            child.app_storage = Some(policy.storage);
+                            child.application_owner_channel =
+                                Some(policy.channel.into_owner_handoff());
+                        }
+                        #[cfg(all(
+                            target_os = "linux",
+                            target_arch = "x86_64",
+                            feature = "linux-settings-surface",
+                            linux_task24_initial_login_runtime
+                        ))]
+                        ProcessFilesystemPolicy::BrokeredSettingsWithOwnerChannel(policy) => {
                             child.app_storage = Some(policy.storage);
                             child.application_owner_channel =
                                 Some(policy.channel.into_owner_handoff());
@@ -9372,6 +9483,20 @@ where
         ))]
         ProcessFilesystemPolicy::BrokeredCalendarWithOwnerChannel(policy) => {
             if policy.app_id() != AppId::from_identifier(b"org.nagi.calendar")
+                || policy.storage().app_id() != policy.app_id()
+            {
+                return Err(BackendError::IdentityRejected);
+            }
+            (policy.storage().app_id(), policy.storage().session_guard())
+        }
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            feature = "linux-settings-surface",
+            linux_task24_initial_login_runtime
+        ))]
+        ProcessFilesystemPolicy::BrokeredSettingsWithOwnerChannel(policy) => {
+            if policy.app_id() != AppId::from_identifier(b"org.nagi.settings")
                 || policy.storage().app_id() != policy.app_id()
             {
                 return Err(BackendError::IdentityRejected);

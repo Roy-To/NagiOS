@@ -100,14 +100,20 @@ impl ShellModel {
         self.locale
     }
 
-    #[cfg(all(linux_task24_settings, not(nagi_release_build)))]
+    #[cfg(any(
+        all(linux_task24_settings, not(nagi_release_build)),
+        all(nagi_release_build, feature = "linux-settings-surface")
+    ))]
     pub(super) fn apply_preferences(
         &mut self,
         preferences: crate::settings_store::preferences::Preferences,
     ) {
         self.locale = preferences.locale;
         self.theme = preferences.theme;
-        self.settings = true;
+        #[cfg(all(linux_task24_settings, not(nagi_release_build)))]
+        {
+            self.settings = true;
+        }
     }
 
     pub(super) fn on_key(&mut self, event: InputEvent) -> ShellAction {
@@ -281,6 +287,35 @@ mod tests {
             model.on_key(key(INPUT_KEY_ENTER, 1)),
             ShellAction::Launch(routes.last().expect("Notes route exists").0)
         );
+    }
+
+    #[cfg(all(nagi_release_build, feature = "linux-settings-surface"))]
+    #[test]
+    fn saved_settings_change_the_language_and_theme_but_not_the_focus() {
+        let render = |model: &ShellModel| {
+            let mut pixels = vec![0; 320 * 200];
+            model.render(&mut Painter::new(&mut pixels));
+            pixels
+        };
+        let mut model = ShellModel::new(Locale::EnUs);
+        model.on_key(key(INPUT_KEY_TAB, 1));
+        let focus = model.focus;
+        let mut seen = vec![render(&model)];
+        for (locale, theme) in [
+            (Locale::EnUs, ThemeMode::Dark),
+            (Locale::JaJp, ThemeMode::Dark),
+            (Locale::JaJp, ThemeMode::Light),
+        ] {
+            model.apply_preferences(crate::settings_store::preferences::Preferences {
+                locale,
+                theme,
+            });
+            assert_eq!(model.locale(), locale);
+            assert_eq!(model.focus, focus);
+            let pixels = render(&model);
+            assert!(!seen.contains(&pixels));
+            seen.push(pixels);
+        }
     }
 
     #[test]
