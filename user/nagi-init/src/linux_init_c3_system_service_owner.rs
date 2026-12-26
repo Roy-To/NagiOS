@@ -4100,6 +4100,20 @@ fn poll_and_record_absence_until(
                 status.exit_code, status.signal
             ));
         }
+        if let (Some(launch), Some(status)) = (&observed_launch, exact_exit) {
+            let event = super::linux_service_lifecycle_log::Observation::from_exit(
+                status.exit_code,
+                status.signal,
+            );
+            super::log_pid1_stderr(format_args!(
+                "{}",
+                event.line(
+                    &launch.scope.service_id,
+                    launch.scope.catalog_generation.get(),
+                    launch.scope.c3_launch_generation.get(),
+                )
+            ));
+        }
         record_current_absent_after_reap(state, deadline, observed_launch.as_ref(), exact_exit)?;
     }
     result

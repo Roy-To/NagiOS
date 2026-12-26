@@ -1,0 +1,120 @@
+name: Minagi pinned development candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Full 40-character commit from main
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Separate candidates may run concurrently. GitHub retains up to 100 waiting
+# dispatches per candidate instead of replacing the previous pending request.
+concurrency:
+  group: minagi-pinned-candidate-${{ inputs.candidate }}
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  candidate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 105
+    env:
+      CANDIDATE: ${{ inputs.candidate }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check pinned source and record start
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$CANDIDATE" "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git worktree add --detach "$RUNNER_TEMP/candidate" "$CANDIDATE"
+          test "$(git -C "$RUNNER_TEMP/candidate" rev-parse HEAD)" = "$CANDIDATE"
+          mkdir "$RUNNER_TEMP/receipt"
+          python3 -B tools/linux-boot/pinned_candidate_receipt.py begin "$RUNNER_TEMP/receipt" \
+            "$CANDIDATE" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+      - name: Retain the start even if the runner does not finish
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: candidate-start-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipt/started.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Install test-only tools and verify the receipt helper
+        id: setup
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s tools/linux-boot -p test_pinned_candidate_receipt.py
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y qemu-system-x86 e2fsprogs openssl musl-tools
+          rustup toolchain install nightly-2025-08-01 --profile minimal \
+            --component rust-src --target x86_64-unknown-linux-musl
+          cargo +nightly-2025-08-01 run --locked --manifest-path tools/nagi-bootstrap/Cargo.toml \
+            -p nagi-bootstrap -- fetch
+      - name: Fetch fixed public kernel inputs
+        id: inputs
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          mkdir public-inputs
+          cd public-inputs
+          base=https://github.com/Roy-To/NagiOS/releases/download/v0.1.1
+          for asset in kernel.bzImage initramfs.cpio; do
+            curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+              --output "$asset" "$base/$asset"
+          done
+          sha256sum --check <<'SUMS'
+          e060d113779af47b1a03b3ac5a82d3faf654ecee9b36d1bd62233a348cacb55e  kernel.bzImage
+          ff38c0ab1d744741848454ac5ce1e931045d4a9eaa8249732152cfad3d68e023  initramfs.cpio
+          SUMS
+      - name: Build from the pinned source and verify the bundle
+        id: build
+        run: |
+          set -euo pipefail
+          python3 -B tools/linux-boot/build_main_image.py "$RUNNER_TEMP/candidate" \
+            "$RUNNER_TEMP/public-inputs" "$RUNNER_TEMP/work" "$RUNNER_TEMP/bundle"
+          git -C "$RUNNER_TEMP/candidate" diff --exit-code
+          python3 -B tools/linux-boot/pinned_candidate_receipt.py verify "$RUNNER_TEMP/bundle" "$CANDIDATE"
+      - name: Run the English development guest flow
+        id: en
+        env:
+          GITHUB_SHA: ${{ inputs.candidate }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/flows"
+          python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/en" --locale en
+      - name: Run the Japanese development guest flow
+        id: ja
+        if: '!cancelled() && steps.build.outcome == ''success'''
+        env:
+          GITHUB_SHA: ${{ inputs.candidate }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/flows"
+          python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/ja" --locale ja
+      - name: Record the completed outcome
+        if: '!cancelled()'
+        run: |
+          set -euo pipefail
+          test -f "$RUNNER_TEMP/receipt/started.json" || exit 0
+          outcome=failed
+          if [[ "${{ steps.en.outcome }}" == success && "${{ steps.ja.outcome }}" == success ]]; then
+            outcome=success
+          fi
+          python3 -B tools/linux-boot/pinned_candidate_receipt.py complete "$RUNNER_TEMP/receipt" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" --outcome "$outcome" \
+            --bundle "$RUNNER_TEMP/bundle" --flows "$RUNNER_TEMP/flows"
+      - name: Retain only the structured outcome
+        if: '!cancelled()'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: candidate-complete-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipt/completed.json
+          if-no-files-found: ignore
+          retention-days: 14
