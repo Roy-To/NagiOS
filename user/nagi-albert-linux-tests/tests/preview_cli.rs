@@ -200,3 +200,33 @@ request https://example.test/pending\n";
     assert!(stale.stdout.is_empty());
     assert!(String::from_utf8_lossy(&stale.stderr).contains("no pending fixture request"));
 }
+
+#[test]
+fn pointer_reload_retries_the_failed_displayed_address() {
+    let before = "\
+language ja-JP\n\
+address https://example.test/en\n\
+wheel -360\n\
+request https://example.test/ja\n\
+finish failed\n";
+    let failed = render_preview(before);
+    let reloaded = render_preview(&format!("{before}click 64 30\n"));
+    let english = render_preview("language ja-JP\naddress https://example.test/en\nwheel -360\n");
+    let japanese = render_preview("language ja-JP\naddress https://example.test/ja\n");
+
+    let page = 100 * RGB_STRIDE..160 * RGB_STRIDE;
+    assert!(
+        failed[page.clone()] == english[page.clone()],
+        "failed load changed the current page"
+    );
+    assert!(
+        reloaded[page.clone()] == japanese[page],
+        "Reload did not reach the requested Japanese page"
+    );
+    let status = 187 * RGB_STRIDE..196 * RGB_STRIDE;
+    assert_ne!(&failed[status.clone()], &reloaded[status.clone()]);
+    assert!(
+        reloaded[status.clone()] == japanese[status],
+        "Reload did not display the completed status"
+    );
+}
