@@ -4755,6 +4755,8 @@ fn sandbox_cancelled_recursive_copy_cleans_up_its_created_tree() {
     let original = files.metadata(&source_path).unwrap();
     let stop = CancellationToken::new();
     let mut interrupted = false;
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    let destination_path = temp.path().join("copy");
     let error = files
         .copy_cancellable(
             &original,
@@ -4764,7 +4766,10 @@ fn sandbox_cancelled_recursive_copy_cleans_up_its_created_tree() {
             &stop,
             || {
                 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-                let copied = copy_in_progress_has_bytes(&temp, Some("sub/body.txt"));
+                let copied = {
+                    assert!(!destination_path.exists());
+                    copy_in_progress_has_bytes(&temp, Some("sub/body.txt"))
+                };
                 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
                 let copied = fs::metadata(temp.path().join(replay.as_str())).is_ok_and(|m| m.len() > 0);
                 if copied {
@@ -4789,6 +4794,11 @@ fn sandbox_cancelled_recursive_copy_cleans_up_its_created_tree() {
         FilesErrorKind::NotFound
     );
     assert_file_bytes(temp.path().join("source/sub/body.txt"), data);
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    assert_eq!(
+        fs::read_dir(temp.path().join(".nagi-files")).unwrap().count(),
+        0
+    );
 }
 
 #[test]
@@ -4848,6 +4858,12 @@ fn sandbox_partial_file_copy_can_retry_with_separate_activity_outcomes() {
         assert_eq!(reopened.metadata(&path).unwrap().id, entry.id);
         assert_eq!(reopened.read_file(&path, bytes.len()).unwrap(), bytes);
     }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    assert_eq!(
+        fs::read_dir(temp.path().join(".nagi-files")).unwrap().count(),
+        0
+    );
 
     let events = activity.0.lock().unwrap();
     assert_eq!(events.len(), 4);
