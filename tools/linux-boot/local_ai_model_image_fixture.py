@@ -12,12 +12,14 @@ from pathlib import Path
 import stat
 import subprocess
 import tempfile
+from typing import BinaryIO
 
 import release_system_image as system
 
 DESCRIPTOR = "model-image.fixture.json"
 SCHEMA = "nagi-local-ai-image-fixture-v1"
 MAX_DESCRIPTOR = 16 * 1024
+READBACK_CHUNK_BYTES = 256 * 1024
 PAYLOADS = {
     "model.gguf": b"Nagi synthetic model fixture, not a real GGUF\n",
     "engine-x86_64": b"Nagi synthetic baseline engine, not executable code\n",
@@ -125,6 +127,20 @@ class VerifiedFixture:
         }
 
 
+def stage_image(source: BinaryIO, destination: Path, size: int) -> None:
+    remaining = size
+    with destination.open("xb") as staged:
+        while remaining:
+            chunk = source.read(min(remaining, READBACK_CHUNK_BYTES))
+            if not chunk:
+                raise ValueError("fixture image length changed during staging")
+            staged.write(chunk)
+            remaining -= len(chunk)
+        if source.read(1):
+            raise ValueError("fixture image length changed during staging")
+        os.fchmod(staged.fileno(), 0o400)
+
+
 def verify(output: Path, pin: str, generation: int, debugfs: str) -> VerifiedFixture:
     require_generation(generation)
     raw = read_descriptor(output / DESCRIPTOR)
@@ -146,22 +162,19 @@ def verify(output: Path, pin: str, generation: int, debugfs: str) -> VerifiedFix
         metadata = os.fstat(source.fileno())
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != size:
             raise ValueError("fixture image is not a regular file of the expected size")
-        contents = source.read(size + 1)
-    if len(contents) != size:
-        raise ValueError("fixture image length changed during staging")
-    with tempfile.TemporaryDirectory(prefix="model-image-readback-") as temporary:
-        image = Path(temporary) / system.IMAGE_NAME
-        image.write_bytes(contents)
-        image.chmod(0o400)
-        system.verify_image(image, system.encode_metadata(storage))
-        for name, expected in PAYLOADS.items():
-            subprocess.run(
-                [debugfs, "-R", f"dump /{name} {name}", str(image)],
-                cwd=temporary, check=True, capture_output=True,
-            )
-            with (Path(temporary) / name).open("rb") as observed:
-                if observed.read(len(expected) + 1) != expected:
-                    raise ValueError(f"synthetic payload mismatch: {name}")
+        with tempfile.TemporaryDirectory(prefix="model-image-readback-") as temporary:
+            image = Path(temporary) / system.IMAGE_NAME
+            stage_image(source, image, size)
+            source.close()
+            system.verify_image(image, system.encode_metadata(storage))
+            for name, expected in PAYLOADS.items():
+                subprocess.run(
+                    [debugfs, "-R", f"dump /{name} {name}", str(image)],
+                    cwd=temporary, check=True, capture_output=True,
+                )
+                with (Path(temporary) / name).open("rb") as observed:
+                    if observed.read(len(expected) + 1) != expected:
+                        raise ValueError(f"synthetic payload mismatch: {name}")
     return VerifiedFixture(generation, pin)
 
 

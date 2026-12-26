@@ -1,6 +1,7 @@
 """Exercise the synthetic local AI image with actual e2fsprogs tools."""
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -50,6 +51,33 @@ class DescriptorAdmissionTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "expected size"):
                     fixture.verify(output, fixture.digest(raw), 1, "unused-debugfs")
                 staging.assert_not_called()
+
+
+class ReadbackStagingTests(unittest.TestCase):
+    def test_image_staging_is_chunked_and_requires_exactly_the_expected_bytes(self):
+        class RecordingSource(io.BytesIO):
+            def __init__(self, data):
+                super().__init__(data)
+                self.requests = []
+
+            def read(self, size=-1):
+                self.requests.append(size)
+                return super().read(size)
+
+        chunk = fixture.READBACK_CHUNK_BYTES
+        contents = b"a" * chunk + b"tail"
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            source = RecordingSource(contents)
+            staged = root / "valid"
+            fixture.stage_image(source, staged, len(contents))
+            self.assertEqual(source.requests, [chunk, 4, 1])
+            self.assertEqual(staged.read_bytes(), contents)
+            self.assertEqual(staged.stat().st_mode & 0o777, 0o400)
+            for name, data in (("short", contents[:-1]), ("long", contents + b"x")):
+                with self.subTest(name=name):
+                    with self.assertRaisesRegex(ValueError, "length changed during staging"):
+                        fixture.stage_image(RecordingSource(data), root / name, len(contents))
 
 
 @unittest.skipUnless(MKE2FS and DEBUGFS, "e2fsprogs tools are required")
