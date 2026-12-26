@@ -5168,6 +5168,34 @@ fn memory_restore_as_preserves_nested_identity_and_refuses_overwrite() {
 }
 
 #[test]
+fn memory_restore_falls_back_only_when_the_original_parent_is_missing() {
+    let mut service = memory_service();
+    let parent = Location::parse("old").unwrap();
+    let source = Location::parse("old/item.txt").unwrap();
+    let provider = service.provider_mut();
+    provider.insert_folder(&parent).unwrap();
+    let original = provider.insert_file(&source, b"payload").unwrap();
+    let item = provider.trash(&source).unwrap();
+    let deleted_parent = provider.trash(&parent).unwrap();
+    provider.insert_file(&parent, b"replacement").unwrap();
+
+    let error = service.restore(item.id, Actor::User).unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::NotDirectory);
+    assert_eq!(service.read_file(&parent).unwrap(), b"replacement");
+    service.provider_mut().trash(&parent).unwrap();
+
+    let (restored, operation) = service.restore(item.id, Actor::User).unwrap();
+    assert_eq!(operation.outcome, OperationOutcome::Applied);
+    assert!(restored.location.is_root());
+    assert_eq!(restored.id, original.id);
+    let restored_path = restored.location.join(&restored.name);
+    assert_eq!(service.read_file(&restored_path).unwrap(), b"payload");
+    let trash = service.list_trash().unwrap();
+    assert!(trash.iter().all(|item| item.id != original.id));
+    assert!(trash.contains(&deleted_parent));
+}
+
+#[test]
 fn operation_preconditions_distinguish_reversible_and_irreversible_actions() {
     assert_eq!(
         OperationKind::Trash.reversibility(),

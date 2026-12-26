@@ -440,6 +440,20 @@ impl FilesystemProvider for InMemoryProvider {
         self.restore_to(id, &destination)
     }
 
+    fn restore_destination(&self, item: &TrashEntry) -> Result<Location, FilesError> {
+        let original = &item.original_location;
+        let parent = original
+            .parent()
+            .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidLocation))?;
+        match self.require_folder(&parent) {
+            Ok(()) => Ok(original.clone()),
+            Err(error) if error.kind == FilesErrorKind::NotFound => {
+                Ok(Location::root().join(&Self::resolve_name(original)?))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn restore_to(
         &mut self,
         id: ResourceId,
