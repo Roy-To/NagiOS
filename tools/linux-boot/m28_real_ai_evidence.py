@@ -11,6 +11,7 @@ from pathlib import Path
 
 from run_main_image_baseline import APPS, sha256_file
 
+GUEST_MEMORY_MIB = 8192
 READY = "nagi-m28-ai: generation=started"
 STOPPED = "nagi-m28-ai: generation=stopped"
 SAMPLE = re.compile(r"nagi-m28-ai: sample mem_available_kib=([1-9][0-9]*) "
@@ -63,11 +64,20 @@ def assess(lines, app_samples, stored, desktop_continued):
             or not phases[0][0] < start[0] < stop[0] < phases[1][0]):
         raise ValueError("expected one memory sample before load and one after exact reap")
 
+    before, after = (int(phase[2]) for phase in phases)
+    if max(before, after) > GUEST_MEMORY_MIB * 1024:
+        raise ValueError("guest memory phase exceeds the machine allocation")
     samples = {}
+    previous_output = 0
     for i in range(start[0] + 1, stop[0]):
         match = SAMPLE.fullmatch(lines[i])
         if match is not None:
             available, rss, emitted = map(int, match.groups())
+            if max(available, rss) > GUEST_MEMORY_MIB * 1024:
+                raise ValueError("guest memory sample exceeds the machine allocation")
+            if emitted < previous_output:
+                raise ValueError("engine output count decreased during the generation window")
+            previous_output = emitted
             samples[i] = {"available_kib": available, "engine_rss_kib": rss,
                           "output_bytes": emitted}
     order = [app_samples[app][0] for app in APPS] if set(app_samples) == set(APPS) else []
@@ -79,8 +89,8 @@ def assess(lines, app_samples, stored, desktop_continued):
     persistence = set(stored) == {"notes", "calendar", "files"} and all(stored.values())
     return {
         "no_guest_oom_seen": no_oom,
-        "available_kib_before_load": int(phases[0][2]),
-        "available_kib_after_reap": int(phases[1][2]),
+        "available_kib_before_load": before,
+        "available_kib_after_reap": after,
         "generation_progress_during_app_flow": progress,
         "app_memory": {app: dict(samples[index], first_change_seconds=seconds)
                        for app, (index, seconds) in app_samples.items() if index in samples},

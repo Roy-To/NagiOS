@@ -40,6 +40,18 @@ class RealAiEvidenceTest(unittest.TestCase):
             with self.subTest(lines=lines), self.assertRaises(ValueError):
                 assess(lines, self.apps, self.stored, True)
 
+    def test_rejects_impossible_memory_and_a_restarted_output_counter(self):
+        for index, old, new in (
+            (0, "1200", "8388609"),
+            (2, "mem_available_kib=800", "mem_available_kib=8388609"),
+            (3, "engine_rss_kib=201", "engine_rss_kib=8388609"),
+            (4, "output_bytes=12", "output_bytes=8"),
+        ):
+            lines = list(self.lines)
+            lines[index] = lines[index].replace(old, new)
+            with self.subTest(index=index, value=new), self.assertRaises(ValueError):
+                assess(lines, self.apps, self.stored, True)
+
     def test_requires_real_output_progress_and_no_oom(self):
         stalled = [line.rsplit("=", 1)[0] + "=10" if "sample" in line else line
                    for line in self.lines]

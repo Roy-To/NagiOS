@@ -11,7 +11,9 @@ import time
 from pathlib import Path
 
 from boot_acceptance import _parse_newc_records
-from m28_real_ai_evidence import READY, SAMPLE, STOPPED, assess, model_pin, stage_model_disk
+from m28_real_ai_evidence import (
+    GUEST_MEMORY_MIB, READY, SAMPLE, STOPPED, assess, model_pin, stage_model_disk,
+)
 from run_main_image_baseline import (
     BUNDLE_FILES, OPEN_SHOTS, TimedGuest, sha256_file, verify_bundle, with_workload,
 )
@@ -129,7 +131,7 @@ def prepare(bundle, wrapper, completion, model, output, expected_source):
 def run(bundle, wrapper, completion, model, output, expected_source, prepare_only):
     output.mkdir(mode=0o700)
     result = {"scope": "test_only_guest", "source": expected_source, "passed": False,
-              "machine": {"vcpus": 4, "memory_mib": 8192},
+              "machine": {"vcpus": 4, "memory_mib": GUEST_MEMORY_MIB},
               "engine": {"threads": 2, "context_tokens": 1024, "weight_repack": False},
               "guest_started": False, "prepared": False}
     evidence_dir = output / "evidence"
