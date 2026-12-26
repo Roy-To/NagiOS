@@ -156,11 +156,15 @@ def verify(output: Path, pin: str, generation: int, debugfs: str) -> VerifiedFix
     verity = storage.get("verity")
     if not isinstance(image_metadata, dict) or not isinstance(verity, dict):
         raise ValueError("fixture system and verity must be objects")
-    if verity.get("num_data_blocks") != system.MIN_DATA_BLOCKS:
+    blocks = verity.get("num_data_blocks")
+    if type(blocks) is not int or blocks != system.MIN_DATA_BLOCKS:
         raise ValueError("unexpected fixture geometry")
     size = image_metadata.get("size_bytes")
-    if type(size) is not int or not 0 < size <= 2 * system.MIN_DATA_BLOCKS * system.DATA_BLOCK_SIZE:
-        raise ValueError("fixture image length exceeds the geometry limit")
+    expected_size = (
+        blocks * system.DATA_BLOCK_SIZE + system._expected_tree_blocks(blocks) * system.HASH_BLOCK_SIZE
+    )
+    if type(size) is not int or size != expected_size:
+        raise ValueError("fixture image length does not match its geometry")
     fd = os.open(output / system.IMAGE_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as source:
         metadata = os.fstat(source.fileno())

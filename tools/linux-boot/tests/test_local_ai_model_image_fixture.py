@@ -46,13 +46,34 @@ class DescriptorAdmissionTests(unittest.TestCase):
                             fixture.verify(output, fixture.digest(raw), 1, "unused-debugfs")
                         staging.assert_not_called()
 
+    def test_declared_length_must_match_fixed_image_geometry_before_staging(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root)
+            blocks = fixture.system.MIN_DATA_BLOCKS
+            size = blocks * fixture.system.DATA_BLOCK_SIZE
+            storage = {"system": {"size_bytes": size}, "verity": {"num_data_blocks": blocks}}
+            raw = fixture.system.encode_metadata(fixture.descriptor(1, storage))
+            (output / fixture.DESCRIPTOR).write_bytes(raw)
+            with (output / fixture.system.IMAGE_NAME).open("wb") as image:
+                image.truncate(size)
+            with patch.object(fixture.tempfile, "TemporaryDirectory") as staging:
+                with self.assertRaisesRegex(ValueError, "length does not match"):
+                    fixture.verify(output, fixture.digest(raw), 1, "unused-debugfs")
+                staging.assert_not_called()
+
     def test_missing_or_wrong_length_image_does_not_create_staging(self):
         with tempfile.TemporaryDirectory() as root:
             output = Path(root)
             image = output / fixture.system.IMAGE_NAME
+            system = fixture.system
+            blocks = system.MIN_DATA_BLOCKS
+            size = (
+                blocks * system.DATA_BLOCK_SIZE
+                + system._expected_tree_blocks(blocks) * system.HASH_BLOCK_SIZE
+            )
             storage = {
-                "system": {"size_bytes": 16},
-                "verity": {"num_data_blocks": fixture.system.MIN_DATA_BLOCKS},
+                "system": {"size_bytes": size},
+                "verity": {"num_data_blocks": blocks},
             }
             raw = fixture.system.encode_metadata(fixture.descriptor(1, storage))
             (output / fixture.DESCRIPTOR).write_bytes(raw)
