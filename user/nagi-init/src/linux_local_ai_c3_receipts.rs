@@ -103,6 +103,62 @@ mod tests {
     };
 
     #[test]
+    fn revoked_late_start_holds_shared_memory_admission_until_c3_finishes() {
+        use nagi_model::{MeasuredMemory, MemoryAdmissionAccount, MemoryMeasurement};
+
+        struct FixedAvailable;
+        impl MemoryMeasurement for FixedAvailable {
+            fn currently_available_bytes(&self) -> Option<u64> {
+                Some(10)
+            }
+        }
+
+        let memory = MemoryAdmissionAccount::new(FixedAvailable, 2);
+        let mut disabled = C3LocalAiOwner::<_, u64>::default();
+        assert_eq!(
+            disabled.reserve(SESSION, memory.reserve(8).unwrap()),
+            Err(Admission::Disabled)
+        );
+        let mut owner = C3LocalAiOwner {
+            launch: LaunchOwner::enabled_for_draft(),
+        };
+        let ticket = owner.reserve(SESSION, memory.reserve(8).unwrap()).unwrap();
+        owner.revoke(SESSION);
+
+        let identity = test_identity(74);
+        let proof = test_pidfd_for_identity(identity.clone());
+        let (transport, mut peer) = UnixStream::pair().unwrap();
+        assert_eq!(
+            owner.attach_spawn(ticket, &proof, RECORD, transport),
+            Ok(false)
+        );
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        assert!(memory.reserve(1).is_err());
+        assert!(!owner.consume_terminal(ExactProcessTerminalResult {
+            process_instance: identity.clone(),
+            record: RECORD,
+            gate_disposition: Some(LaunchGateDisposition::Unknown),
+            state: ExactTerminalState::Unknown,
+        }));
+        assert!(memory.reserve(1).is_err());
+
+        let mut ledger = TerminalResultLedger::default();
+        ledger.reserve_completion_slot().unwrap();
+        ledger.push_complete(
+            identity.clone(),
+            RECORD,
+            EXIT,
+            Some(LaunchGateDisposition::Unknown),
+        );
+        assert!(owner.consume_terminal(ledger.take_complete(&identity, RECORD).unwrap().unwrap()));
+        assert_eq!(
+            memory.measured_memory(),
+            MeasuredMemory::Available { available_bytes: 8 }
+        );
+        assert!(memory.reserve(8).is_ok());
+    }
+
+    #[test]
     fn only_the_matching_complete_c3_receipt_retires_the_ai_reservation() {
         let releases = Rc::new(Cell::new(0));
         let mut owner = C3LocalAiOwner {
