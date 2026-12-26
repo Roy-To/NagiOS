@@ -5,22 +5,20 @@ use std::num::NonZeroU64;
 use std::os::unix::net::UnixStream;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct LaunchTicket {
+pub(super) struct LaunchTicket {
     session: NonZeroU64,
     attempt: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Admission {
+pub(super) enum Admission {
     Disabled,
     Occupied,
     Stale,
     Exhausted,
 }
 
-#[derive(Default)]
-enum Slot {
-    #[default]
+enum Slot<Child> {
     Empty,
     Starting {
         ticket: LaunchTicket,
@@ -28,19 +26,28 @@ enum Slot {
     },
     Child {
         session: NonZeroU64,
-        generation: NonZeroU64,
+        child: Child,
         revoked: bool,
     },
 }
 
-#[derive(Default)]
-struct LaunchGate {
+struct LaunchGate<Child> {
     enabled: bool,
     last_attempt: u64,
-    slot: Slot,
+    slot: Slot<Child>,
 }
 
-impl LaunchGate {
+impl<Child> Default for LaunchGate<Child> {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            last_attempt: 0,
+            slot: Slot::Empty,
+        }
+    }
+}
+
+impl<Child: Eq> LaunchGate<Child> {
     fn enabled_for_draft() -> Self {
         Self {
             enabled: true,
@@ -73,11 +80,7 @@ impl LaunchGate {
 
     /// The C3 adapter supplies the exact verified generation. False means
     /// that the adapter must stop and reap this child without publishing it.
-    fn child_started(
-        &mut self,
-        receipt: LaunchTicket,
-        generation: NonZeroU64,
-    ) -> Result<bool, Admission> {
+    fn child_started(&mut self, receipt: LaunchTicket, child: Child) -> Result<bool, Admission> {
         let Slot::Starting { ticket, revoked } = self.slot else {
             return Err(Admission::Stale);
         };
@@ -86,7 +89,7 @@ impl LaunchGate {
         }
         self.slot = Slot::Child {
             session: ticket.session,
-            generation,
+            child,
             revoked,
         };
         Ok(!revoked)
@@ -115,14 +118,14 @@ impl LaunchGate {
     }
 
     /// Check inside the existing C1 live-effect before delivering a reply.
-    fn may_publish(&self, session: NonZeroU64, child: NonZeroU64) -> bool {
-        matches!(self.slot, Slot::Child { session: owner, generation, revoked: false }
-            if owner == session && generation == child)
+    fn may_publish(&self, session: NonZeroU64, child: &Child) -> bool {
+        matches!(&self.slot, Slot::Child { session: owner, child: bound, revoked: false }
+            if *owner == session && bound == child)
     }
 
     /// Called only after the owning C3 lifecycle consumes a matching reap.
-    fn child_reaped(&mut self, child: NonZeroU64) -> bool {
-        if !matches!(self.slot, Slot::Child { generation, .. } if generation == child) {
+    fn child_reaped(&mut self, child: &Child) -> bool {
+        if !matches!(&self.slot, Slot::Child { child: bound, .. } if bound == child) {
             return false;
         }
         self.slot = Slot::Empty;
@@ -133,13 +136,13 @@ impl LaunchGate {
 /// C3's long-lived slot owns the admitted lease and the transport.
 /// Session-scoped callers borrow this slot and cannot drop its reservation.
 /// Trusted C1/C3 adapters supply admission and terminal receipts.
-struct LaunchOwner<Resources> {
-    gate: LaunchGate,
+pub(super) struct LaunchOwner<Resources, Child> {
+    gate: LaunchGate<Child>,
     resources: Option<Resources>,
     channel: Option<UnixStream>,
 }
 
-impl<Resources> Default for LaunchOwner<Resources> {
+impl<Resources, Child> Default for LaunchOwner<Resources, Child> {
     fn default() -> Self {
         Self {
             gate: LaunchGate::default(),
@@ -149,8 +152,8 @@ impl<Resources> Default for LaunchOwner<Resources> {
     }
 }
 
-impl<Resources> LaunchOwner<Resources> {
-    fn enabled_for_draft() -> Self {
+impl<Resources, Child: Eq> LaunchOwner<Resources, Child> {
+    pub(super) fn enabled_for_draft() -> Self {
         Self {
             gate: LaunchGate::enabled_for_draft(),
             resources: None,
@@ -158,7 +161,7 @@ impl<Resources> LaunchOwner<Resources> {
         }
     }
 
-    fn reserve(
+    pub(super) fn reserve(
         &mut self,
         session: NonZeroU64,
         resources: Resources,
@@ -169,10 +172,10 @@ impl<Resources> LaunchOwner<Resources> {
     }
 
     /// A rejected or late channel is closed before the caller stops its child.
-    fn child_started(
+    pub(super) fn child_started(
         &mut self,
         receipt: LaunchTicket,
-        child: NonZeroU64,
+        child: Child,
         channel: UnixStream,
     ) -> Result<bool, Admission> {
         let published = self.gate.child_started(receipt, child);
@@ -189,7 +192,7 @@ impl<Resources> LaunchOwner<Resources> {
     fn with_channel<R>(
         &self,
         session: NonZeroU64,
-        child: NonZeroU64,
+        child: &Child,
         deliver: impl FnOnce(&UnixStream) -> R,
     ) -> Option<R> {
         if !self.gate.may_publish(session, child) {
@@ -198,14 +201,14 @@ impl<Resources> LaunchOwner<Resources> {
         self.channel.as_ref().map(deliver)
     }
 
-    fn session(&mut self, session: NonZeroU64) -> LaunchSession<'_, Resources> {
+    fn session(&mut self, session: NonZeroU64) -> LaunchSession<'_, Resources, Child> {
         LaunchSession {
             owner: self,
             session,
         }
     }
 
-    fn revoke(&mut self, session: NonZeroU64) {
+    pub(super) fn revoke(&mut self, session: NonZeroU64) {
         self.gate.revoke(session);
         if matches!(self.gate.slot, Slot::Child { session: owner, revoked: true, .. }
             if owner == session)
@@ -214,7 +217,7 @@ impl<Resources> LaunchOwner<Resources> {
         }
     }
 
-    fn no_child_created(&mut self, receipt: LaunchTicket) -> bool {
+    pub(super) fn no_child_created(&mut self, receipt: LaunchTicket) -> bool {
         if !self.gate.no_child_created(receipt) {
             return false;
         }
@@ -222,7 +225,7 @@ impl<Resources> LaunchOwner<Resources> {
         true
     }
 
-    fn child_reaped(&mut self, child: NonZeroU64) -> bool {
+    pub(super) fn child_reaped(&mut self, child: &Child) -> bool {
         if !self.gate.child_reaped(child) {
             return false;
         }
@@ -230,7 +233,9 @@ impl<Resources> LaunchOwner<Resources> {
         self.resources.take();
         true
     }
+}
 
+impl<Resources, Child> LaunchOwner<Resources, Child> {
     fn close_channel(&mut self) {
         if let Some(channel) = self.channel.take() {
             let _ = channel.shutdown(Shutdown::Both);
@@ -238,7 +243,7 @@ impl<Resources> LaunchOwner<Resources> {
     }
 }
 
-impl<Resources> Drop for LaunchOwner<Resources> {
+impl<Resources, Child> Drop for LaunchOwner<Resources, Child> {
     fn drop(&mut self) {
         self.close_channel();
         // Losing the C3 slot without a terminal receipt is unrecoverable.
@@ -250,22 +255,18 @@ impl<Resources> Drop for LaunchOwner<Resources> {
     }
 }
 
-struct LaunchSession<'owner, Resources> {
-    owner: &'owner mut LaunchOwner<Resources>,
+struct LaunchSession<'owner, Resources, Child: Eq> {
+    owner: &'owner mut LaunchOwner<Resources, Child>,
     session: NonZeroU64,
 }
 
-impl<Resources> LaunchSession<'_, Resources> {
-    fn with_channel<R>(
-        &self,
-        child: NonZeroU64,
-        deliver: impl FnOnce(&UnixStream) -> R,
-    ) -> Option<R> {
+impl<Resources, Child: Eq> LaunchSession<'_, Resources, Child> {
+    fn with_channel<R>(&self, child: &Child, deliver: impl FnOnce(&UnixStream) -> R) -> Option<R> {
         self.owner.with_channel(self.session, child, deliver)
     }
 }
 
-impl<Resources> Drop for LaunchSession<'_, Resources> {
+impl<Resources, Child: Eq> Drop for LaunchSession<'_, Resources, Child> {
     fn drop(&mut self) {
         self.owner.revoke(self.session);
     }
@@ -303,7 +304,7 @@ mod tests {
             .unwrap();
         assert_eq!(owner.child_started(ticket, child, stream), Ok(true));
         let mut clone = owner
-            .with_channel(session, child, |channel| channel.try_clone().unwrap())
+            .with_channel(session, &child, |channel| channel.try_clone().unwrap())
             .unwrap();
         clone.write_all(b"x").unwrap();
         let mut one = [0];
@@ -311,14 +312,14 @@ mod tests {
         assert_eq!(one, *b"x");
 
         owner.revoke(session);
-        assert!(owner.with_channel(session, child, |_| ()).is_none());
+        assert!(owner.with_channel(session, &child, |_| ()).is_none());
         assert_eq!(peer.read(&mut one).unwrap(), 0);
         assert!(clone.write_all(b"y").is_err());
-        assert!(!owner.child_reaped(unrelated));
+        assert!(!owner.child_reaped(&unrelated));
         assert_eq!(releases.get(), 0);
-        assert!(owner.child_reaped(child));
+        assert!(owner.child_reaped(&child));
         assert_eq!(releases.get(), 1);
-        assert!(!owner.child_reaped(child));
+        assert!(!owner.child_reaped(&child));
     }
 
     #[test]
@@ -338,7 +339,7 @@ mod tests {
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
         assert_eq!(releases.get(), 0);
         assert!(!owner.no_child_created(ticket));
-        assert!(owner.child_reaped(child));
+        assert!(owner.child_reaped(&child));
         assert_eq!(releases.get(), 1);
     }
 
@@ -365,14 +366,14 @@ mod tests {
         assert_eq!(owner.child_started(active, child, transport), Ok(true));
         {
             let session = owner.session(session);
-            assert_eq!(session.with_channel(child, |_| ()), Some(()));
+            assert_eq!(session.with_channel(&child, |_| ()), Some(()));
         }
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
         assert_eq!(releases.get(), 1);
         assert!(!owner.no_child_created(active));
-        assert!(!owner.child_reaped(generation(3)));
+        assert!(!owner.child_reaped(&generation(3)));
         assert_eq!(releases.get(), 1);
-        assert!(owner.child_reaped(child));
+        assert!(owner.child_reaped(&child));
         assert_eq!(releases.get(), 2);
     }
 
@@ -388,7 +389,7 @@ mod tests {
             }
         }
 
-        let mut owner = LaunchOwner::enabled_for_draft();
+        let mut owner = LaunchOwner::<_, NonZeroU64>::enabled_for_draft();
         owner.reserve(generation(1), PendingLease).unwrap();
         drop(owner);
         assert_eq!(RELEASED.load(Ordering::Relaxed), 0);
@@ -398,7 +399,7 @@ mod tests {
     fn stale_no_child_receipt_cannot_drop_a_newer_reservation() {
         let releases = std::rc::Rc::new(std::cell::Cell::new(0));
         let session = generation(1);
-        let mut owner = LaunchOwner::enabled_for_draft();
+        let mut owner = LaunchOwner::<_, NonZeroU64>::enabled_for_draft();
         let old = owner
             .reserve(session, Reservation(releases.clone()))
             .unwrap();
@@ -414,7 +415,7 @@ mod tests {
 
     #[test]
     fn default_gate_rejects_before_accepting_a_session() {
-        let mut gate = LaunchGate::default();
+        let mut gate = LaunchGate::<NonZeroU64>::default();
         assert_eq!(gate.reserve(generation(1)), Err(Admission::Disabled));
     }
 
@@ -427,10 +428,10 @@ mod tests {
         let ticket = gate.reserve(session).unwrap();
         gate.revoke(session);
         assert_eq!(gate.child_started(ticket, old), Ok(false));
-        assert!(!gate.may_publish(session, old));
-        assert!(!gate.child_reaped(unrelated));
+        assert!(!gate.may_publish(session, &old));
+        assert!(!gate.child_reaped(&unrelated));
         assert_eq!(gate.reserve(session), Err(Admission::Occupied));
-        assert!(gate.child_reaped(old));
+        assert!(gate.child_reaped(&old));
         gate.reserve(session).unwrap();
     }
 
@@ -442,10 +443,10 @@ mod tests {
         let ticket = gate.reserve(session).unwrap();
         assert_eq!(gate.child_started(ticket, child), Ok(true));
         gate.revoke(generation(3));
-        assert!(gate.may_publish(session, child));
+        assert!(gate.may_publish(session, &child));
         gate.revoke(session);
-        assert!(!gate.may_publish(session, child));
-        assert!(gate.child_reaped(child));
+        assert!(!gate.may_publish(session, &child));
+        assert!(gate.child_reaped(&child));
         gate.reserve(generation(3)).unwrap();
     }
 

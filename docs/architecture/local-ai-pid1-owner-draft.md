@@ -25,11 +25,16 @@ itself quarantines any unresolved lease for the process lifetime rather
 than making its resources available again. Delivery stays inside the C1
 live effect.
 
-The adapter is exercised with real Unix sockets and a synthetic lease. The
-trusted C1, C3 and image owners still need to supply the production launch,
-descriptor and terminal receipts. The adapter does not register a PID 1
-service or change the sandbox. Owner IDs remain local correlation values,
-supplied by those trusted adapters. This keeps product
-enablement contingent on review of the real C1/C3 and image descriptor
-integration, including Linux behavior with an expired Session, a missing
-model, a delayed start, and a child that refuses to exit.
+The C3 candidate binds the launch to the opaque spawn instance and the
+existing launch record. Only a `Complete` result from the C3 terminal ledger
+with its exec-gate disposition can retire the resources. An observed exit,
+an unknown result, a reused numeric PID, or another launch record cannot
+retire the slot. The adapter does not create a second reaper or send signals.
+An uncertain exec-gate release still requires complete C3 cleanup before
+retirement.
+
+The candidate tests use real Unix sockets, synthetic C3 identities and a
+fixed memory measurement with the shared Resource Manager admission account.
+The authenticated C1 entrance, trusted image handles, real C3 spawn and
+runtime measurements are still integration inputs. The candidate does not
+register a PID 1 service or change the sandbox.

@@ -2081,6 +2081,10 @@ mod pid1_child_reaper;
 #[path = "pid1_terminal_result.rs"]
 mod pid1_terminal_result;
 
+#[cfg(test)]
+#[path = "linux_local_ai_c3_receipts.rs"]
+mod linux_local_ai_c3_receipts;
+
 #[path = "pid1_owned_launch_lease.rs"]
 mod pid1_owned_launch_lease;
 #[path = "process_lifecycle_exact_child_source.rs"]
