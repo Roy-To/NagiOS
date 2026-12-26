@@ -139,6 +139,27 @@ fn a_cancel_for_another_request_keeps_the_active_request_running() {
 }
 
 #[test]
+fn repeating_a_cancel_does_not_repeat_the_terminal_reply() {
+    let mut fixture = Fixture::start(true);
+    fixture.start_work(1);
+    fixture.send(1, Client::Cancel);
+    assert_eq!(
+        fixture.next(),
+        (1, Message::Terminal(Terminal::Failed(Failure::Cancelled)))
+    );
+    fixture.send(1, Client::Cancel);
+    fixture.start_work(2);
+    assert_eq!(
+        fixture.next(),
+        (
+            2,
+            Message::Terminal(Terminal::Answer("synthetic answer".into()))
+        )
+    );
+    fixture.disconnect_and_wait(true);
+}
+
+#[test]
 fn held_work_expires_and_next_question_can_finish() {
     let mut fixture = Fixture::start(true);
     fixture.start_work(1);
