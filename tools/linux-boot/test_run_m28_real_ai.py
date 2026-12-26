@@ -36,6 +36,22 @@ class MeasurementRunTest(unittest.TestCase):
             with self.assertRaisesRegex(FlowError, r"invalid failure marker"):
                 guest.lines()
 
+    def test_failure_progress_records_only_known_markers_and_sample_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guest = object.__new__(MeasurementGuest)
+            guest.serial = Path(tmp) / "serial.log"
+            guest.serial.write_text(
+                "nagi-m28-ai: generation=started\n"
+                "nagi-m28-ai: sample mem_available_kib=4000 engine_rss_kib=2000 output_bytes=20\n"
+                "arbitrary guest output\n"
+                "nagi-m28-ai: failed stage=engine-exited-early errno=0\n"
+            )
+            result = guest.failure_progress()
+            self.assertTrue(result["generation_started"])
+            self.assertFalse(result["exact_reap_marker"])
+            self.assertEqual(result["generation_samples"], 1)
+            self.assertNotIn("arbitrary", json.dumps(result))
+
     def test_preflight_rejects_a_substituted_product_init_or_engine(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

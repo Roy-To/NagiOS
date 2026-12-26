@@ -39,6 +39,15 @@ class MeasurementGuest(TimedGuest):
         return lines
 
 
+    def failure_progress(self):
+        lines = super().lines()
+        return {
+            "generation_started": READY in lines,
+            "exact_reap_marker": STOPPED in lines,
+            "generation_samples": sum(SAMPLE.fullmatch(line) is not None for line in lines),
+        }
+
+
 class MeasurementFlow(Flow):
     def __init__(self, bundle, output, locale):
         super().__init__(bundle, output, locale)
@@ -137,6 +146,7 @@ def run(bundle, wrapper, completion, model, output, expected_source, prepare_onl
     evidence_dir = output / "evidence"
     data = evidence_dir / "run/data.raw"
     flow = None
+    guest = None
     try:
         result.update(prepare(bundle, wrapper, completion, model, output, expected_source))
         result["prepared"] = True
@@ -161,6 +171,12 @@ def run(bundle, wrapper, completion, model, output, expected_source, prepare_onl
         result["error_type"] = type(error).__name__
         if isinstance(error, FlowError):
             result["error"] = str(error)
+        if guest is not None:
+            try:
+                result["failure_progress"] = guest.failure_progress()
+                result["failure_progress"]["app_frames_sampled"] = len(flow.samples)
+            except OSError:
+                result["failure_progress"] = None
     finally:
         data.unlink(missing_ok=True)
         if flow is not None:
