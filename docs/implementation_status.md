@@ -7,6 +7,9 @@ the initial attempt, waiting 1, 2 and 4 seconds between them when no valid
 `Retry-After` header is present. A 429 or 503 response's delay-seconds or
 HTTP-date value is treated as a minimum wait for that retry. A value that would
 extend the wait beyond four seconds stops the fetch with a diagnostic instead.
+Header dumps are parsed as bytes, so an unrelated non-UTF-8 field cannot hide a
+valid value; only the final response's `Retry-After` field is interpreted as
+strict ASCII.
 HTTP failures such as 404 and 500, an inability to start curl, and every other
 failure stop without a retry.
 
@@ -16,7 +19,7 @@ a checksum mismatch removes the partial file and fails immediately without
 fetching it again. Cache hits continue to be verified. No workflow, public API,
 manifest, wire format, saved format, package, or product runtime code changed.
 
-The pinned `nightly-2025-08-01` aarch64 macOS Host passed all 153
+The pinned `nightly-2025-08-01` aarch64 macOS Host passed all 154
 `nagi-bootstrap` library tests, its 34 CLI integration tests and six run-receipt
 tests, warning-denied all-targets Clippy, rustfmt, and a real `./nagi fetch`
 that re-downloaded and verified a missing pinned font artifact. Product Linux
