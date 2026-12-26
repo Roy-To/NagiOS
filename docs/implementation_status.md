@@ -39,16 +39,18 @@ workflows are unchanged, and the current image still supplies no descriptor 4.
 
 ## Home owner channel contract, version 1 — 2026-12-25
 
-Status: **PARTIAL for 0.2-M26; a contract crate that nothing uses yet.**
+Status: **PARTIAL for 0.2-M26; used by the feature-gated Home client.**
 `crates/nagi-home-owner-channel` holds the frames, types, limits and message
 order for listing apps, opening one and searching files and notes, between Home
 and PID 1. It also keeps the order of the answers when a request overtakes a
 search. It checks form only: PID 1 still has to decide whether an app is
 installed, startable and permitted, and no search runs behind it yet.
 
-The contract is not final until its boundary review. Home and `nagi-init` do
-not depend on the crate, and no manifest or image changed. The tests ran on a
-macOS Host; product Linux and QEMU were not run.
+The Home product's `linux-product-entry` feature enables the dependency,
+and the Home surface uses the client to list and open apps. The PID 1
+responder and the package/image provision of the owner descriptor are still
+pending in this change.
+The contract tests ran on macOS Host; product Linux and QEMU were not run.
 
 # PID 1's reap receipt says how an app ended — 2026-12-25
 
