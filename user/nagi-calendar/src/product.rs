@@ -20,7 +20,9 @@ use nagi_calendar_core::{
 };
 
 #[cfg(unix)]
-use crate::initial_screen::{DetailMode, EditorError};
+use crate::initial_screen::{
+    pointer_bar, pointer_contains, pointer_content, DetailMode, EditorError,
+};
 #[cfg(unix)]
 use nagi_calendar_core::model::{OccurrenceKey, Schedule, ZoneContext};
 #[cfg(unix)]
@@ -34,7 +36,7 @@ use nagi_calendar_input_adapter::{CalendarEditor, CalendarKey, EditorAction};
 #[cfg(unix)]
 use nagi_desktop_surface_contract::{
     SurfaceClient, SurfaceClientError, SurfaceFrameWriter, SurfaceInputCancel, SurfaceInputKind,
-    SurfaceInputReceiver, SurfaceReady,
+    SurfaceInputReceiver, SurfaceReady, VerticalWheel,
 };
 #[cfg(unix)]
 use nagi_localization::Locale;
@@ -426,8 +428,9 @@ impl CalendarProductRuntime {
     pub fn from_inherited_stream(
         stream: UnixStream,
     ) -> core::result::Result<Self, SurfaceClientError> {
-        let (client, ready) =
+        let (mut client, ready) =
             SurfaceClient::from_inherited_stream(stream, PRODUCT_CALENDAR_IDENTIFIER)?;
+        client.negotiate_launched_pointer_wheel()?;
         let (frame_writer, input_receiver, cancel) = client.into_split()?;
         Ok(Self {
             ready,
@@ -570,6 +573,7 @@ impl CalendarProductRuntime {
         let mut detail_mode = DetailMode::Read;
         let mut detail_scroll = 0;
         let mut shift = HeldShift::default();
+        let mut wheel = VerticalWheel::default();
         let (frame_writer, input_receiver, cancel) = (
             &mut self.ports.frame_writer,
             &mut self.ports.input_receiver,
@@ -577,6 +581,8 @@ impl CalendarProductRuntime {
         );
         let store = &mut self.store;
         let ready = self.ready;
+        let pointer_ready = pointer_content(ready);
+        let content_ready = pointer_ready.unwrap_or(ready);
         let (input_sender, input_events) = std::sync::mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
 
         std::thread::scope(|scope| {
@@ -599,9 +605,11 @@ impl CalendarProductRuntime {
                     }
                     let mut names_event = false;
                     let mut shows_selection = false;
-                    let frame = if let Some(current_editor) = editor.as_ref() {
-                        crate::initial_screen::event_editor(
-                            ready,
+                    let mut pointer_rows = Vec::new();
+                    let mut detail_wheel = None;
+                    let (mut frame, controls) = if let Some(current_editor) = editor.as_ref() {
+                        let frame = crate::initial_screen::event_editor(
+                            content_ready,
                             locale,
                             current_editor.editor(),
                             current_editor.is_create(),
@@ -610,10 +618,26 @@ impl CalendarProductRuntime {
                                 .filter(|error| *error == EditorError::DiscardAsked)
                                 .or(current_editor.outdated(detail.as_ref()))
                                 .or(editor_error),
-                        )
+                        );
+                        let choices = if editor_error == Some(EditorError::DiscardAsked) {
+                            [
+                                (0, "calendar.pointer.keep"),
+                                (0, ""),
+                                (0, ""),
+                                (1, "calendar.pointer.discard"),
+                            ]
+                        } else {
+                            [
+                                (1, "calendar.pointer.cancel"),
+                                (108, "calendar.pointer.next_field"),
+                                (103, "calendar.pointer.previous_field"),
+                                (28, "calendar.pointer.save"),
+                            ]
+                        };
+                        (frame, choices)
                     } else if let Some(event) = detail.as_ref() {
                         let view = crate::initial_screen::event_detail(
-                            ready,
+                            content_ready,
                             locale,
                             event,
                             &policy,
@@ -624,15 +648,40 @@ impl CalendarProductRuntime {
                         if detail_mode == DetailMode::Read {
                             // The text may have become shorter since.
                             detail_scroll = detail_scroll.min(view.max_scroll);
+                            if view.max_scroll > 0 {
+                                detail_wheel =
+                                    Some((view.frame.width, view.frame.height, view.max_scroll));
+                            }
                         }
-                        view.frame
+                        let choices = match detail_mode {
+                            DetailMode::Read => [
+                                (1, "calendar.pointer.back"),
+                                (18, "calendar.pointer.edit"),
+                                (32, "calendar.pointer.delete"),
+                                (0, ""),
+                            ],
+                            DetailMode::ConfirmDelete => [
+                                (1, "calendar.pointer.cancel"),
+                                (0, ""),
+                                (0, ""),
+                                if names_event {
+                                    (28, "calendar.pointer.confirm_delete")
+                                } else {
+                                    (0, "")
+                                },
+                            ],
+                            DetailMode::DeleteFailed => {
+                                [(1, "calendar.pointer.back"), (0, ""), (0, ""), (0, "")]
+                            }
+                        };
+                        (view.frame, choices)
                     } else {
                         projection
                             .refresh(&events, day, &policy, &recurrence_resolver)
                             .map_err(calendar_ui_error)?;
                         let selected_index = projection.reconcile(&mut selected);
                         let view = crate::initial_screen::agenda_with_selected_index(
-                            ready,
+                            content_ready,
                             locale,
                             day,
                             clock_missing,
@@ -641,8 +690,20 @@ impl CalendarProductRuntime {
                             &policy,
                         );
                         shows_selection = view.shows_selection;
-                        view.frame
+                        pointer_rows = view.pointer_rows;
+                        (
+                            view.frame,
+                            [
+                                (105, "calendar.pointer.previous_day"),
+                                (106, "calendar.pointer.next_day"),
+                                (49, "calendar.pointer.new"),
+                                (1, "calendar.pointer.close"),
+                            ],
+                        )
                     };
+                    let pointer_controls = pointer_ready
+                        .map(|_| pointer_bar(&mut frame, locale, &controls))
+                        .unwrap_or_default();
                     let frame_changed = last_frame.as_ref().is_none_or(|previous| {
                         previous.width != frame.width
                             || previous.height != frame.height
@@ -710,7 +771,16 @@ impl CalendarProductRuntime {
                         detail_mode = DetailMode::Read;
                         screen_changed = true;
                     }
-                    if screen_changed {
+                    if screen_changed
+                        || (editor.is_none()
+                            && shown != detail
+                            && matches!(
+                                input.kind,
+                                SurfaceInputKind::PointerButton { .. }
+                                    | SurfaceInputKind::PointerWheel { .. }
+                            ))
+                    {
+                        wheel = VerticalWheel::default();
                         continue;
                     }
 
@@ -742,13 +812,85 @@ impl CalendarProductRuntime {
                         continue;
                     }
 
-                    let SurfaceInputKind::Key {
-                        code,
-                        pressed: true,
-                    } = input.kind
-                    else {
+                    if let SurfaceInputKind::PointerWheel { x, y, vertical, .. } = input.kind {
+                        if let Some((_, _, max_scroll)) =
+                            detail_wheel.filter(|&(width, height, _)| x < width && y < height)
+                        {
+                            detail_scroll = wheel.scroll_position(
+                                input.focus_generation,
+                                vertical,
+                                detail_scroll,
+                                max_scroll,
+                            );
+                        } else if pointer_rows
+                            .iter()
+                            .any(|&(_, rect)| pointer_contains(rect, x, y))
+                            && projection.source == events
+                        {
+                            if let Some(current) = projection.reconcile(&mut selected) {
+                                let next = wheel.scroll_position(
+                                    input.focus_generation,
+                                    vertical,
+                                    current,
+                                    projection.events.len() - 1,
+                                );
+                                selected = Some(selection_at(
+                                    &projection.events,
+                                    &projection.occurrences,
+                                    next,
+                                ));
+                            }
+                        } else {
+                            wheel = VerticalWheel::default();
+                        }
                         continue;
+                    }
+
+                    let code = match input.kind {
+                        SurfaceInputKind::Key {
+                            code,
+                            pressed: true,
+                        } => code,
+                        SurfaceInputKind::PointerButton {
+                            button: 1,
+                            pressed: true,
+                            x,
+                            y,
+                        } => {
+                            if let Some(&(index, _)) = pointer_rows
+                                .iter()
+                                .find(|&&(_, rect)| pointer_contains(rect, x, y))
+                            {
+                                // The row indices refer to the drawn projection. A changed
+                                // snapshot must be drawn before a click can use its rows.
+                                if projection.source != events
+                                    || projection.events[index].draft.title.trim().is_empty()
+                                {
+                                    continue;
+                                }
+                                selected = Some(selection_at(
+                                    &projection.events,
+                                    &projection.occurrences,
+                                    index,
+                                ));
+                                shows_selection = true;
+                                28
+                            } else if let Some(&(code, _)) = pointer_controls
+                                .iter()
+                                .find(|&&(_, rect)| pointer_contains(rect, x, y))
+                            {
+                                if code == 0 {
+                                    editor_error = None;
+                                    continue;
+                                }
+                                code
+                            } else {
+                                continue;
+                            }
+                        }
+                        _ => continue,
                     };
+                    wheel = VerticalWheel::default();
 
                     if let Some(mut current_editor) = editor.take() {
                         let Some(key) = editor_key(code, shift.is_held()) else {
@@ -768,7 +910,8 @@ impl CalendarProductRuntime {
                                 // Escape must not answer a question that is not
                                 // on the screen, so without room for it the
                                 // input stays until it is saved or removed.
-                                if crate::initial_screen::can_ask_to_discard(ready, locale) {
+                                if crate::initial_screen::can_ask_to_discard(content_ready, locale)
+                                {
                                     editor_error = Some(EditorError::DiscardAsked);
                                 }
                             }
