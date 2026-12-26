@@ -556,7 +556,7 @@ mod tests {
     struct State {
         identity: u128,
         unavailable: bool,
-        read_error: bool,
+        read_error_from: Option<u64>,
         current: u64,
         epoch: u64,
         locked: bool,
@@ -635,7 +635,7 @@ mod tests {
             hook(&self.shared, At::Read);
             let mut s = self.shared.borrow_mut();
             s.reads += 1;
-            if s.read_error {
+            if s.read_error_from.is_some_and(|start| offset >= start) {
                 return Err(ArtifactReadError::Unavailable);
             }
             let start = offset as usize;
@@ -736,7 +736,7 @@ mod tests {
         let s = Rc::new(RefCell::new(State {
             identity: 17,
             unavailable: false,
-            read_error: false,
+            read_error_from: None,
             current: 5,
             epoch: 1,
             locked: false,
@@ -802,19 +802,33 @@ mod tests {
         );
         assert_eq!(state.borrow().captures, previous_captures);
         state.borrow_mut().unavailable = false;
-        state.borrow_mut().read_error = true;
+        state.borrow_mut().read_error_from = Some(0);
         assert_eq!(
             restarted.reopen_receipts(&5, &manifest, revision, &cancel),
             Err(ReceiptError::Artifact(RuntimeError::ArtifactUnavailable))
         );
         assert_eq!(state.borrow().captures, previous_captures + 1);
-        state.borrow_mut().read_error = false;
+
+        // The storage reader returns at most 113 bytes per call. A mid-stream
+        // failure must discard the verified view and leave the receipt intact.
+        state.borrow_mut().read_error_from = Some(226);
+        let reads_before_partial_failure = state.borrow().reads;
+        assert_eq!(
+            restarted.reopen_receipts(&5, &manifest, revision, &cancel),
+            Err(ReceiptError::Artifact(RuntimeError::ArtifactUnavailable))
+        );
+        assert_eq!(state.borrow().reads, reads_before_partial_failure + 3);
+        assert_eq!(state.borrow().captures, previous_captures + 2);
+        assert_eq!(state.borrow().writes, 1);
+        assert_eq!(state.borrow().revision, revision);
+
+        state.borrow_mut().read_error_from = None;
         state.borrow_mut().at = At::Read;
         assert_eq!(
             restarted.reopen_receipts(&5, &manifest, revision, &cancel),
             Err(ReceiptError::Cancelled)
         );
-        assert_eq!(state.borrow().captures, previous_captures + 2);
+        assert_eq!(state.borrow().captures, previous_captures + 3);
         {
             let mut state = state.borrow_mut();
             state.at = At::None;
@@ -826,7 +840,7 @@ mod tests {
             restarted.reopen_receipts(&5, &manifest, revision, &cancel),
             Ok(receipt)
         );
-        assert_eq!(state.borrow().captures, previous_captures + 3);
+        assert_eq!(state.borrow().captures, previous_captures + 4);
         assert!(state.borrow().reads > reads_before_retry);
         assert_eq!(state.borrow().writes, 1);
         assert_eq!(state.borrow().revision, revision);
@@ -1390,7 +1404,7 @@ mod tests {
             manager.commit_verified_install(&5, &m, candidate, &c).err(),
             Some(ReceiptError::Stale)
         );
-        s.borrow_mut().read_error = true;
+        s.borrow_mut().read_error_from = Some(0);
         assert_eq!(
             manager
                 .capture_artifact(&5, &m, m.license.terms_reference.as_deref(), 10, &c)
