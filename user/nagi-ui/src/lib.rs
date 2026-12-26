@@ -14,6 +14,7 @@ pub mod dialog;
 pub mod focus;
 pub mod interaction;
 pub mod layout;
+pub mod outline;
 pub mod text;
 pub mod tokens;
 

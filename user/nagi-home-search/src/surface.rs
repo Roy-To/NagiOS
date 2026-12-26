@@ -468,12 +468,9 @@ impl Canvas {
     }
 
     fn frame(&mut self, x: i32, y: i32, width: i32, height: i32, role: ColorRole) {
-        self.fill(x, y, width, 1, role);
-        self.fill(x, y + height - 1, width, 1, role);
-        if width > 0 {
-            self.fill(x, y, 1, height, role);
-            self.fill(x + width - 1, y, 1, height, role);
-        }
+        nagi_ui::outline::paint_rect_outline(x, y, width, height, |x, y, width, height| {
+            self.fill(x, y, width, height, role);
+        });
     }
 
     fn text(&mut self, mut x: i32, y: i32, value: &str, role: ColorRole) {

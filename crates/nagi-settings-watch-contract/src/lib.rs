@@ -1,0 +1,140 @@
+//! Provisional in-memory M11 change stream for a single resolved settings scope.
+//! The caller owns access checks and feeds committed values into this stream.
+
+#![forbid(unsafe_code)]
+
+use std::collections::VecDeque;
+use std::num::{NonZeroU64, NonZeroUsize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    EnUs,
+    JaJp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelPreference {
+    Automatic,
+    Standard,
+    Lite,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub language: Language,
+    pub notifications: bool,
+    pub model: ModelPreference,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Update {
+    Language(Language),
+    Notifications(bool),
+    Model(ModelPreference),
+}
+
+impl Update {
+    fn apply(self, settings: &mut Settings) {
+        match self {
+            Self::Language(value) => settings.language = value,
+            Self::Notifications(value) => settings.notifications = value,
+            Self::Model(value) => settings.model = value,
+        }
+    }
+}
+
+/// Progress in one stream. A cursor carries no right to read the scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    stream: NonZeroU64,
+    revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub cursor: Cursor,
+    pub settings: Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub cursor: Cursor,
+    pub update: Update,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Changes {
+    Events(Vec<Change>),
+    Resnapshot(Snapshot),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RevisionExhausted;
+
+pub struct SettingsWatch {
+    current: Snapshot,
+    history_limit: NonZeroUsize,
+    history: VecDeque<Change>,
+}
+
+impl SettingsWatch {
+    /// The owner supplies a distinct stream ID for each scope and incarnation.
+    pub fn new(stream: NonZeroU64, history_limit: NonZeroUsize, initial: Settings) -> Self {
+        Self {
+            current: Snapshot {
+                cursor: Cursor {
+                    stream,
+                    revision: 0,
+                },
+                settings: initial,
+            },
+            history_limit,
+            history: VecDeque::new(),
+        }
+    }
+
+    /// Start a subscription at an atomic snapshot of settings and revision.
+    pub fn snapshot(&self) -> Snapshot {
+        self.current
+    }
+
+    /// Record a committed update. Equal values do not move the revision.
+    pub fn apply(&mut self, update: Update) -> Result<Option<Change>, RevisionExhausted> {
+        let mut settings = self.current.settings;
+        update.apply(&mut settings);
+        if settings == self.current.settings {
+            return Ok(None);
+        }
+        let mut cursor = self.current.cursor;
+        cursor.revision = cursor.revision.checked_add(1).ok_or(RevisionExhausted)?;
+        self.current = Snapshot { cursor, settings };
+        let change = Change { cursor, update };
+        if self.history.len() == self.history_limit.get() {
+            self.history.pop_front();
+        }
+        self.history.push_back(change);
+        Ok(Some(change))
+    }
+
+    /// Replay retained changes after the last applied cursor. A gap, future
+    /// cursor, or different stream requires the subscriber to replace its view.
+    pub fn changes_since(&self, cursor: Cursor) -> Changes {
+        let current = self.current.cursor;
+        let oldest = self
+            .history
+            .front()
+            .map_or(current.revision, |change| change.cursor.revision - 1);
+        if cursor.stream != current.stream
+            || !(oldest..=current.revision).contains(&cursor.revision)
+        {
+            return Changes::Resnapshot(self.current);
+        }
+        Changes::Events(
+            self.history
+                .iter()
+                .filter(|change| change.cursor.revision > cursor.revision)
+                .copied()
+                .collect(),
+        )
+    }
+}

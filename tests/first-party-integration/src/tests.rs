@@ -19,6 +19,7 @@ use nagi_history::{ActivityContext, AppSessionId, NodeId, SurfaceId};
 use nagi_home_search::actions::ActionAvailability;
 use nagi_home_search::search::{
     SearchContext, SearchIdentity, SearchProvider, SearchQuery, SearchRequestId, SearchResponse,
+    SearchResult,
 };
 use nagi_home_search::{Locale, TypedAction};
 use nagi_model::ObjectId;
@@ -997,6 +998,154 @@ fn home_registry_and_primary_search_paths_are_bilingual() {
         .results
         .iter()
         .any(|result| result.identity == nagi_home_search::SearchIdentity::Object(note.id)));
+}
+
+#[test]
+fn cross_app_internal_ids_remain_locale_neutral() {
+    let host = IntegratedHost::new().unwrap();
+    let capabilities = host_preview_capabilities();
+    let english_home = host
+        .home
+        .snapshot(Locale::EnUs, capabilities.clone())
+        .unwrap();
+    let japanese_home = host
+        .home
+        .snapshot(Locale::JaJp, capabilities.clone())
+        .unwrap();
+
+    assert_ne!(
+        host.home_apps(Locale::EnUs).unwrap(),
+        host.home_apps(Locale::JaJp).unwrap()
+    );
+    assert_eq!(english_home.apps, japanese_home.apps);
+    assert_eq!(english_home.quick_actions, japanese_home.quick_actions);
+    assert_eq!(english_home.search_action, japanese_home.search_action);
+    assert_eq!(english_home.intent_action, japanese_home.intent_action);
+
+    let note = create_note(
+        &host,
+        "locale-neutral-search note",
+        "shared Notes and Files boundary",
+    );
+    let file_resource = {
+        let mut files = host.files.lock().unwrap();
+        insert_preview_file(
+            files.provider_mut(),
+            "locale-neutral-search.txt",
+            b"shared boundary contents",
+        )
+        .unwrap()
+    };
+    let file_object = host.files_objects.resolve(file_resource).unwrap();
+
+    let english_search = host.search("locale-neutral-search", Locale::EnUs).unwrap();
+    let japanese_search = host.search("locale-neutral-search", Locale::JaJp).unwrap();
+    let english_note = boundary_result(&english_search, "notes", &note.id);
+    let japanese_note = boundary_result(&japanese_search, "notes", &note.id);
+    let english_file = boundary_result(&english_search, "files", &file_object);
+    let japanese_file = boundary_result(&japanese_search, "files", &file_object);
+    assert_same_result_identity(english_note, japanese_note);
+    assert_same_result_identity(english_file, japanese_file);
+
+    match host.open(
+        english_note.action.as_ref().expect("Notes open action"),
+        &capabilities,
+    ) {
+        Ok(crate::OpenedObject::Note(opened)) => assert_eq!(opened.note().id, note.id),
+        _ => panic!("English Home search must open the Notes object"),
+    }
+    match host.open(
+        japanese_note.action.as_ref().expect("Notes open action"),
+        &capabilities,
+    ) {
+        Ok(crate::OpenedObject::Note(opened)) => assert_eq!(opened.note().id, note.id),
+        _ => panic!("Japanese Home search must open the same Notes object"),
+    }
+    for result in [english_file, japanese_file] {
+        match host.open(
+            result.action.as_ref().expect("Files open action"),
+            &capabilities,
+        ) {
+            Ok(crate::OpenedObject::File { entry, contents }) => {
+                assert_eq!(entry.id, file_resource);
+                assert_eq!(contents, b"shared boundary contents");
+            }
+            _ => panic!("Home search must open the Files object"),
+        }
+    }
+
+    {
+        let mut files = host.files.lock().unwrap();
+        files
+            .create_folder(
+                &Location::root(),
+                &FileName::parse("Locale-neutral Files activity").unwrap(),
+                FilesActor::User,
+            )
+            .unwrap();
+    }
+
+    let activity_event_ids = |query: &str, locale: Locale| {
+        let response = host.search(query, locale).unwrap();
+        let mut ids = response
+            .results
+            .iter()
+            .filter_map(|result| {
+                (result.provider_id.as_str() == "activity")
+                    .then_some(result.action.as_ref())
+                    .flatten()
+            })
+            .filter_map(|action| match action {
+                TypedAction::OpenActivityEvent { event_id } => Some(event_id.get()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+    let english_created = activity_event_ids("Created an item", Locale::EnUs);
+    let japanese_created = activity_event_ids("項目を作成", Locale::JaJp);
+    assert_eq!(english_created.len(), 2);
+    assert_eq!(english_created, japanese_created);
+
+    let state = host.history.state.lock().unwrap();
+    let app_ids = state
+        .activity
+        .query_visible(
+            ActivityQuery::default(),
+            crate::PREVIEW_USER,
+            &crate::PreviewActivityPolicy,
+        )
+        .filter(|event| english_created.contains(&event.id().get()))
+        .map(|event| event.context().app_id)
+        .collect::<Vec<_>>();
+    assert!(app_ids.contains(&nagi_notes::APP_ID));
+    assert!(app_ids.contains(&crate::FILES_SERVICE_APP_ID));
+}
+
+fn boundary_result<'a>(
+    response: &'a SearchResponse,
+    provider: &str,
+    object_id: &ObjectId,
+) -> &'a SearchResult {
+    response
+        .results
+        .iter()
+        .find(|result| {
+            result.provider_id.as_str() == provider
+                && result.identity == SearchIdentity::Object(*object_id)
+        })
+        .unwrap_or_else(|| panic!("missing {provider} result for object {object_id:?}"))
+}
+
+fn assert_same_result_identity(left: &SearchResult, right: &SearchResult) {
+    assert_eq!(left.provider_id, right.provider_id);
+    assert_eq!(left.identity, right.identity);
+    assert_eq!(left.category, right.category);
+    assert_eq!(left.action, right.action);
+    assert_eq!(left.action_availability, right.action_availability);
+    assert_eq!(left.is_fixture, right.is_fixture);
 }
 
 struct DenyNotes;

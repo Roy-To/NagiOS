@@ -114,9 +114,9 @@ impl InputTranslator {
         }
         events.push(match event.kind {
             SurfaceInputKind::Key { code, pressed } => InputEvent::Key { code, pressed },
-            SurfaceInputKind::PointerMotion { .. } | SurfaceInputKind::PointerButton { .. } => {
-                InputEvent::Pointer
-            }
+            SurfaceInputKind::PointerMotion { .. }
+            | SurfaceInputKind::PointerButton { .. }
+            | SurfaceInputKind::PointerWheel { .. } => InputEvent::Pointer,
         });
         events
     }
