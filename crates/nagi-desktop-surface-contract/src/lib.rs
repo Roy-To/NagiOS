@@ -34,6 +34,10 @@ pub const FRAME_CHUNK_PAYLOAD_TYPE: &str = "nagi.desktop.frame-chunk@1";
 pub const FRAME_COMMIT_PAYLOAD_TYPE: &str = "nagi.desktop.frame-commit@1";
 pub const INPUT_EVENT_PAYLOAD_TYPE: &str = "nagi.desktop.input-event@1";
 pub const SURFACE_READY_PAYLOAD_TYPE: &str = "nagi.desktop.surface-ready@1";
+/// The release launcher sets this exact variable on supported app surfaces.
+pub const POINTER_WHEEL_LAUNCH_ENV: &str = "NAGI_DESKTOP_POINTER_WHEEL";
+
+const WHEEL_SUPPORT_PAYLOAD_TYPE: &str = "nagi.desktop.pointer-wheel-support@1";
 
 const FRAME_BEGIN_BYTES: usize = 28;
 const FRAME_CHUNK_HEADER_BYTES: usize = 28;
@@ -391,6 +395,41 @@ pub enum SurfaceInputKind {
         horizontal: i16,
         vertical: i16,
     },
+}
+
+/// Accumulates high-resolution vertical wheel reports within one focus.
+#[derive(Debug, Default)]
+pub struct VerticalWheel {
+    generation: u64,
+    remainder: i32,
+}
+
+impl VerticalWheel {
+    /// Move three rows per notch within the viewport and discard only
+    /// the remainder pointing past the resulting edge.
+    pub fn scroll_position(
+        &mut self,
+        generation: u64,
+        delta: i16,
+        current: usize,
+        max_scroll: usize,
+    ) -> usize {
+        if generation != self.generation {
+            self.generation = generation;
+            self.remainder = 0;
+        }
+        let units = self.remainder + i32::from(delta);
+        let movement = -3 * (units / 120) as isize;
+        let next = current
+            .min(max_scroll)
+            .saturating_add_signed(movement)
+            .min(max_scroll);
+        self.remainder = units % 120;
+        if (next == 0 && self.remainder > 0) || (next == max_scroll && self.remainder < 0) {
+            self.remainder = 0;
+        }
+        next
+    }
 }
 
 /// Compatibility selected for the authenticated surface at launch. Legacy
@@ -1103,6 +1142,16 @@ impl SurfaceServer {
         if envelope.ordering.sequence != Some(expected_sequence) {
             return self.poison(SurfaceServerError::Contract(SurfaceError::InvalidEnvelope));
         }
+        if envelope.payload_type == WHEEL_SUPPORT_PAYLOAD_TYPE {
+            // This is the already authenticated child route. An opt-in is
+            // valid only as the first app event, before any frame.
+            if expected_sequence != 1 || !envelope.payload.is_empty() {
+                return self.poison(SurfaceServerError::Contract(SurfaceError::InvalidPayload));
+            }
+            self.lease.input_support = SurfaceInputSupport::PointerWheel;
+            self.last_app_sequence = expected_sequence;
+            return Ok(Some(false));
+        }
         let message = match decode_frame_message(&envelope) {
             Ok(message) => message,
             Err(error) => return self.poison(SurfaceServerError::Contract(error)),
@@ -1394,6 +1443,35 @@ impl<S: Read + Write> SurfaceClient<S> {
         self.last_input_sequence = event.sequence;
         self.last_focus_generation = event.focus_generation;
         Ok(Some(event))
+    }
+
+    /// Opt in before presenting or splitting the client. Call this only
+    /// when the launch environment is known to support wheel negotiation;
+    /// the default client exchange is unchanged for legacy environments.
+    pub fn advertise_pointer_wheel_support(&mut self) -> Result<(), SurfaceClientError> {
+        self.ensure_usable()?;
+        if self.ready.is_none() || self.next_event_sequence != 1 {
+            return Err(SurfaceClientError::Contract(
+                SurfaceError::InvalidInputEvent,
+            ));
+        }
+        self.write_app_event(WHEEL_SUPPORT_PAYLOAD_TYPE, &[])
+    }
+
+    /// Advertise only when the sealed release launch environment identifies
+    /// a Desktop that understands the initial capability event.
+    pub fn negotiate_launched_pointer_wheel(&mut self) -> Result<(), SurfaceClientError> {
+        self.negotiate_pointer_wheel(std::env::var_os(POINTER_WHEEL_LAUNCH_ENV).as_deref())
+    }
+
+    fn negotiate_pointer_wheel(
+        &mut self,
+        launch_hint: Option<&std::ffi::OsStr>,
+    ) -> Result<(), SurfaceClientError> {
+        if launch_hint == Some(std::ffi::OsStr::new("1")) {
+            self.advertise_pointer_wheel_support()?;
+        }
+        Ok(())
     }
 
     pub fn into_inner(self) -> S {
@@ -2057,6 +2135,61 @@ mod tests {
         let frame = server.presented_frame().unwrap();
         assert_eq!((frame.frame_id, frame.width, frame.height), (1, 2, 2));
         assert_eq!(frame.pixels, [0x5a; 16]);
+    }
+
+    #[test]
+    fn wheel_launch_hint_leaves_legacy_surface_frame_exchange_unchanged() {
+        for value in [
+            None,
+            Some(std::ffi::OsStr::new("0")),
+            Some(std::ffi::OsStr::new("01")),
+        ] {
+            let (desktop_stream, app_stream) = UnixStream::pair().unwrap();
+            let config = route_config();
+            let mut server =
+                SurfaceServer::new(desktop_stream, owner(), config, assignment()).unwrap();
+            let mut client = SurfaceClient::new(app_stream, config);
+            server.initialize().unwrap();
+            client.initialize().unwrap();
+            client.negotiate_pointer_wheel(value).unwrap();
+            client.present_frame(2, 2, &[0; 16]).unwrap();
+            for expected in [false, false, true] {
+                assert_eq!(server.receive_frame().unwrap(), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn surface_wheel_opt_in_is_read_before_the_first_frame() {
+        let (desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        let config = route_config();
+        let mut server = SurfaceServer::new(desktop_stream, owner(), config, assignment()).unwrap();
+        let mut client = SurfaceClient::new(app_stream, config);
+        server.initialize().unwrap();
+        client.initialize().unwrap();
+        server.focus(1).unwrap();
+        let wheel = SurfaceInputKind::PointerWheel {
+            x: 0,
+            y: 0,
+            horizontal: 0,
+            vertical: 120,
+        };
+        assert!(!server
+            .dispatch_input(InputSecurityMode::Ordinary, wheel)
+            .unwrap());
+        client
+            .negotiate_pointer_wheel(Some(std::ffi::OsStr::new("1")))
+            .unwrap();
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert!(client.advertise_pointer_wheel_support().is_err());
+        client.present_frame(2, 2, &[0; 16]).unwrap();
+        for expected in [false, false, true] {
+            assert_eq!(server.receive_frame().unwrap(), Some(expected));
+        }
+        assert!(server
+            .dispatch_input(InputSecurityMode::Ordinary, wheel)
+            .unwrap());
+        assert_eq!(client.receive_input_event().unwrap().unwrap().kind, wheel);
     }
 
     #[test]
