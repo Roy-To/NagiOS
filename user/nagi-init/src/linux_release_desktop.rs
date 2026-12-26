@@ -50,6 +50,9 @@ mod notes_owner;
 #[path = "linux_release_calendar_owner.rs"]
 mod calendar_owner;
 
+#[path = "linux_release_pointer.rs"]
+mod pointer;
+
 #[path = "linux_release_desktop_worker.rs"]
 mod worker;
 
