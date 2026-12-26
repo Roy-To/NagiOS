@@ -322,30 +322,46 @@ fn a_rejected_manual_save_keeps_the_warning_and_retries_after_five_seconds() {
 fn successful_autosave_dismisses_the_discard_question() {
     use nagi_abi::INPUT_KEY_ESCAPE;
 
-    let store = Arc::new(InMemoryNoteStore::new());
-    let initial = store.commit(&note(1, Some("body")), 0).unwrap();
-    let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
-    press(&mut view, INPUT_KEY_TAB);
-    press(&mut view, KEY_A);
-    assert_eq!(
-        press(&mut view, INPUT_KEY_ESCAPE),
-        ProductInputOutcome::Refresh
-    );
-    assert!(view.discard_asked);
+    for (field, expected_title, expected_body) in [
+        (INPUT_KEY_ENTER, "Titlea", "body"),
+        (INPUT_KEY_TAB, "Title", "bodya"),
+    ] {
+        let store = Arc::new(InMemoryNoteStore::new());
+        let initial = store.commit(&note(1, Some("body")), 0).unwrap();
+        let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+        press(&mut view, field);
+        press(&mut view, KEY_A);
+        assert!(view.has_unsaved_text());
+        assert_eq!(
+            press(&mut view, INPUT_KEY_ESCAPE),
+            ProductInputOutcome::Refresh
+        );
+        assert!(view.discard_asked);
 
-    let deadline = view.autosave.deadline().unwrap();
-    view.save_pending_draft(deadline);
-    assert!(!view.discard_asked);
-    assert!(view.body_draft.is_some());
-    assert_eq!(
-        press(&mut view, INPUT_KEY_ESCAPE),
-        ProductInputOutcome::Refresh
-    );
-    assert!(view.body_draft.is_none());
+        let deadline = view.autosave.deadline().unwrap();
+        view.save_pending_draft(deadline);
+        assert!(!view.discard_asked);
+        assert!(!view.has_unsaved_text());
+        assert_eq!(view.title_draft.is_some(), field == INPUT_KEY_ENTER);
+        assert_eq!(view.body_draft.is_some(), field == INPUT_KEY_TAB);
+        assert_eq!(
+            press(&mut view, INPUT_KEY_ESCAPE),
+            ProductInputOutcome::Refresh
+        );
+        assert!(view.title_draft.is_none());
+        assert!(view.body_draft.is_none());
 
-    let saved = store.load(initial.id).unwrap().unwrap();
-    assert_eq!((saved.revision, saved.search_text().as_str()), (2, "bodya"));
-    assert_eq!(store.load_revision(initial.id, 1).unwrap(), Some(initial));
+        let saved = store.load(initial.id).unwrap().unwrap();
+        assert_eq!(
+            (
+                saved.revision,
+                saved.title.as_str(),
+                saved.search_text().as_str()
+            ),
+            (2, expected_title, expected_body)
+        );
+        assert_eq!(store.load_revision(initial.id, 1).unwrap(), Some(initial));
+    }
 }
 
 #[test]
