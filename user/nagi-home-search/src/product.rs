@@ -286,7 +286,10 @@ fn drive(
             if Keys::closes(&event) {
                 return Ok(SessionEnd::Closed);
             }
-            inbox.held.push_back(Incoming::Input(Ok(Some(event))));
+            // Pointer coordinates cannot refer to a Home row before it is drawn.
+            if matches!(event.kind, SurfaceInputKind::Key { .. }) {
+                inbox.held.push_back(Incoming::Input(Ok(Some(event))));
+            }
             continue;
         }
         // Typed text that already waits goes into one picture. Any other key
@@ -584,5 +587,90 @@ impl Session {
             self.show_not_opened(app_id);
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clicks_before_the_first_picture_do_not_open_its_app() {
+        use nagi_home_owner_channel::HomeResult;
+
+        let files = OwnerApp {
+            id: "org.nagi.files".to_owned(),
+            name: "Files".to_owned(),
+        };
+        let listing = registered_apps(std::slice::from_ref(&files)).unwrap();
+        let mut control = Session::new(
+            (640, 480),
+            Locale::EnUs,
+            Arc::new(RegistrySnapshot::new(listing.descriptors).unwrap()),
+            None,
+            CapabilityContext::default(),
+        );
+        assert!(control.settle().is_some());
+        let x = 12;
+        let y = (0..480)
+            .find(|&y| control.home_targets[0].contains(x, y))
+            .expect("drawn Files row");
+        let (home, _pid_one) = UnixStream::pair().unwrap();
+        let (sender, received) = mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
+        let owner = OwnerLink::start(home, Instant::now(), sender.clone()).unwrap();
+        let mut session = Session::new(
+            (640, 480),
+            Locale::EnUs,
+            owner.registry(),
+            Some(owner),
+            CapabilityContext::default(),
+        );
+        let mut inbox = Inbox {
+            received,
+            held: VecDeque::new(),
+        };
+        let send_input = |sequence, kind| {
+            sender
+                .send(Incoming::Input(Ok(Some(SurfaceInputEvent {
+                    surface_id: 1,
+                    surface_generation: 1,
+                    focus_generation: 1,
+                    sequence,
+                    kind,
+                }))))
+                .unwrap()
+        };
+        send_input(
+            1,
+            SurfaceInputKind::PointerButton {
+                button: 1,
+                pressed: true,
+                x,
+                y,
+            },
+        );
+        sender
+            .send(Incoming::Owner(Ok(HomeResult::Apps { apps: vec![files] })))
+            .unwrap();
+        send_input(
+            2,
+            SurfaceInputKind::Key {
+                code: 1,
+                pressed: true,
+            },
+        );
+        let mut pictures = 0;
+        let end = drive(&mut session, &mut inbox, |_| {
+            pictures += 1;
+            Ok(())
+        })
+        .unwrap();
+        drop(inbox);
+        assert_eq!(end, SessionEnd::Closed);
+        assert!(pictures > 0);
+        assert!(
+            !session.owner.take().unwrap().finish(),
+            "undrawn click requested a launch"
+        );
     }
 }
