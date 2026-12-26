@@ -279,6 +279,7 @@ fn serve_requests<M: MemoryMeasurement>(
                         if lifecycle.stage_allowed(id, ready) {
                             send(stream, id, &Message::Stage(stage), ready + WRITE_LIMIT)?;
                         }
+                        continue;
                     }
                     Admission::Busy => failure(stream, id, Failure::Busy)?,
                     Admission::Stale | Admission::Closed => return Err(FrameError::Invalid),
@@ -291,26 +292,27 @@ fn serve_requests<M: MemoryMeasurement>(
                 }
             }
             Ok(Ok(Some(_))) => return Err(FrameError::Invalid),
-            Err(RecvTimeoutError::Timeout) => {
-                let Some(active) = work.as_mut() else {
-                    continue;
-                };
-                let now = Instant::now();
-                let id = active.id;
-                if !lifecycle.stage_allowed(id, now) {
-                    continue;
-                }
-                let Some(answer) = active.result().map_err(FrameError::Io)? else {
-                    continue;
-                };
-                let ready = Instant::now();
-                if !lifecycle.approve(id, answer, ready) {
-                    continue;
-                }
-                work = None;
-                write_reply(stream, &mut lifecycle, id, ready)?;
-            }
+            Err(RecvTimeoutError::Timeout) => {}
         }
+
+        // Check for completion even if incoming frames keep the queue busy.
+        // A matching cancel or disconnect is handled above before publishing.
+        let Some(active) = work.as_mut() else {
+            continue;
+        };
+        let id = active.id;
+        if !lifecycle.stage_allowed(id, Instant::now()) {
+            continue;
+        }
+        let Some(answer) = active.result().map_err(FrameError::Io)? else {
+            continue;
+        };
+        let ready = Instant::now();
+        if !lifecycle.approve(id, answer, ready) {
+            continue;
+        }
+        work = None;
+        write_reply(stream, &mut lifecycle, id, ready)?;
     }
 }
 
@@ -434,6 +436,38 @@ printf '%s' "$prompt"
         }
         client.shutdown(Shutdown::Both).unwrap();
         worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn buffered_unrelated_cancels_do_not_defer_completed_work() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        for (id, request) in [
+            (1, Client::Start("first".into())),
+            (10, Client::Cancel),
+            (2, Client::Start("second".into())),
+            (11, Client::Cancel),
+        ] {
+            tx.send(Ok(Some((id, Message::Client(request))))).unwrap();
+        }
+        tx.send(Ok(None)).unwrap();
+        serve_requests(&server, &rx, false, None, FixedMemory, WORK_LIMIT).unwrap();
+        for id in [1, 2] {
+            assert_eq!(
+                read_frame(&mut client).unwrap(),
+                Some((id, Message::Stage(Stage::Generating)))
+            );
+            assert_eq!(
+                read_frame(&mut client).unwrap(),
+                Some((
+                    id,
+                    Message::Terminal(Terminal::Answer("synthetic answer".into()))
+                ))
+            );
+        }
     }
 
     #[test]

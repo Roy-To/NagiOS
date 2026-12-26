@@ -303,7 +303,9 @@ mod tests {
         let limit = output_too_large.clone();
         let mut work = Inference {
             child,
-            input: Some(thread::spawn(move || stdin.write_all(&vec![b'x'; 1024 * 1024]))),
+            input: Some(thread::spawn(move || {
+                stdin.write_all(&vec![b'x'; 1024 * 1024])
+            })),
             output: Some(thread::spawn(move || capture_output(stdout, &limit))),
             output_too_large,
         };
