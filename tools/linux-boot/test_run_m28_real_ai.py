@@ -136,6 +136,7 @@ class MeasurementRunTest(unittest.TestCase):
                 data = b"fixture template"
                 (root / "data-template.raw").write_bytes(data)
                 flow = Mock(bundle=root, password="fixture text", samples={})
+                flow.registration_screenshots.return_value = {"account_form": True}
                 if startup_fails:
                     flow.first_boot.side_effect = FlowError("Desktop frame not observed")
                 guest = Mock()
@@ -155,7 +156,24 @@ class MeasurementRunTest(unittest.TestCase):
                     self.assertEqual(report["error"], "Desktop frame not observed")
                 else:
                     self.assertEqual(report["error_type"], "FileNotFoundError")
+                self.assertEqual(report["failure_progress"]["registration_screenshots"],
+                                 {"account_form": True})
                 self.assertNotIn("serial snapshot unavailable", json.dumps(report))
+
+    def test_registration_screenshots_expose_only_fixed_capture_flags(self):
+        flow = MeasurementFlow(Path("bundle"), Path("evidence"), "en")
+        guest = Mock()
+        guest.settle.side_effect = [b"language image", b"form image", FlowError("capture failed")]
+        flow.shot(guest, "language", "language selection")
+        flow.shot(guest, "create-account", "create account form")
+        with self.assertRaisesRegex(FlowError, "capture failed"):
+            flow.shot(guest, "create-account-filled", "form not captured")
+        self.assertEqual(flow.registration_screenshots(), {
+            "language_selection": True,
+            "account_form": True,
+            "filled_account_form": False,
+            "unlock_candidate": False,
+        })
 
     def test_registration_form_waits_for_the_release_language_frame(self):
         flow = object.__new__(MeasurementFlow)

@@ -38,6 +38,12 @@ DESKTOP_STARTUP_MARKERS = {
     "desktop_entered": "nagi-init: release Desktop entered",
     "desktop_frame_committed": DESKTOP_READY,
 }
+REGISTRATION_SCREENSHOTS = {
+    "language_selection": "language.png",
+    "account_form": "create-account.png",
+    "filled_account_form": "create-account-filled.png",
+    "unlock_candidate": "unlock.png",
+}
 REGISTRATION_DENIAL_PREFIX = "nagi-init: owner registration denied stage="
 REGISTRATION_DENIAL_STAGES = (
     "c1-admission", "c1-c3-correlation", "c1-provision", "c3-continuation",
@@ -142,6 +148,11 @@ class MeasurementFlow(Flow):
         super().__init__(bundle, output, locale)
         self.samples = {}
         self.registration_form = None
+
+    def registration_screenshots(self):
+        # Flow records a shot only after the frame has been captured and saved.
+        names = {step["screen"].partition("-")[2] for step in self.steps}
+        return {key: name in names for key, name in REGISTRATION_SCREENSHOTS.items()}
 
     def unlock(self, guest, when):
         frame = self.shot(guest, "unlock", f"Unlock {when}")
@@ -287,6 +298,7 @@ def run(bundle, wrapper, completion, model, output, expected_source, prepare_onl
             try:
                 result["failure_progress"] = guest.failure_progress()
                 result["failure_progress"]["app_frames_sampled"] = len(flow.samples)
+                result["failure_progress"]["registration_screenshots"] = flow.registration_screenshots()
             except OSError:
                 result["failure_progress"] = None
     finally:
