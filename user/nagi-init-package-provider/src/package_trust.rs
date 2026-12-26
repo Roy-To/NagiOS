@@ -11,6 +11,7 @@ use nagi_package::{
     InstallPolicy, InstalledPackage, PackageError, PackageManifest, PackageService, PackageView,
     MAX_PACKAGE_BYTES, MAX_SLOTS,
 };
+use nagi_sdk::app_contract::{AppManifestContract, ManifestDiagnostic};
 use sha2::{Digest, Sha256};
 
 /// An authoritative inventory read can be unavailable or internally invalid.
@@ -440,6 +441,17 @@ pub enum PackageServiceSessionOwnerError {
     PackageBlobReadbackMismatch,
 }
 
+/// A rejected SDK sidecar never contributes to installed authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SdkManifestInstallError {
+    Package(PackageServiceSessionOwnerError),
+    InvalidManifest(ManifestDiagnostic),
+    IdentifierMismatch,
+    VersionMismatch,
+    EntrypointMismatch,
+    CapabilitiesMismatch,
+}
+
 #[must_use = "retain the snapshot and validate it through its owning session before use"]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OwnedPackageInventorySnapshot {
@@ -637,6 +649,62 @@ impl<'key> PackageServiceSessionOwner<'key> {
         let report = self.install(bytes, policy)?;
         self.replace_and_readback_digest_index(index)?;
         Ok(report)
+    }
+
+    /// Install a signed package accompanied by a decoded public SDK manifest.
+    /// Only the signed package is persisted and used as launch authority.
+    /// The sidecar's display-only fields are neither copied nor trusted here.
+    pub fn install_with_sdk_manifest(
+        &mut self,
+        bytes: &[u8],
+        sdk: &AppManifestContract<'_>,
+        policy: InstallPolicy,
+        blobs: &mut dyn InstalledPackageBlobStore,
+        index: &mut dyn InstalledPackageDigestIndex,
+    ) -> Result<nagi_package::InstallReport, SdkManifestInstallError> {
+        use SdkManifestInstallError as Error;
+
+        self.ensure_not_quarantined().map_err(Error::Package)?;
+        let trusted_key = self.trusted_key.ok_or(Error::Package(
+            PackageServiceSessionOwnerError::TrustUnavailable,
+        ))?;
+        let package = PackageView::parse(bytes)
+            .map_err(|error| Error::Package(PackageServiceSessionOwnerError::Package(error)))?;
+        if !package.is_signed_by(trusted_key) {
+            let error = if package.signature().is_empty() {
+                PackageError::SignatureRequired
+            } else {
+                PackageError::InvalidSignature
+            };
+            return Err(Error::Package(PackageServiceSessionOwnerError::Package(
+                error,
+            )));
+        }
+
+        sdk.validate_detailed().map_err(Error::InvalidManifest)?;
+        let signed = package.manifest();
+        if sdk.identity.identifier().as_bytes() != signed.id() {
+            return Err(Error::IdentifierMismatch);
+        }
+        if sdk.identity.version().as_bytes() != signed.version() {
+            return Err(Error::VersionMismatch);
+        }
+        if sdk.entrypoint.target.as_bytes() != signed.entry() {
+            return Err(Error::EntrypointMismatch);
+        }
+        let requested = sdk.requested_capabilities;
+        if signed.grants().count() != requested.len()
+            || !signed.grants().all(|id| {
+                requested
+                    .iter()
+                    .any(|capability| capability.id.as_bytes() == id)
+            })
+        {
+            return Err(Error::CapabilitiesMismatch);
+        }
+
+        self.install_with_persistent_storage(bytes, policy, blobs, index)
+            .map_err(Error::Package)
     }
 
     /// Production install order: authenticate first, persist and read back the
