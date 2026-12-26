@@ -1395,6 +1395,15 @@ fn desktop_close_during_a_search_pointer_open_keeps_the_result_unanswered() {
 
 #[test]
 fn search_pointer_refusal_returns_to_home_and_opens_only_the_next_clicked_app() {
+    assert_pointer_open_after_search_refusal(false);
+}
+
+#[test]
+fn search_pointer_refusal_allows_a_fresh_click_on_the_same_app_from_home() {
+    assert_pointer_open_after_search_refusal(true);
+}
+
+fn assert_pointer_open_after_search_refusal(retry_same_app: bool) {
     let expected_refusal = refused_picture();
     let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
     pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -1406,9 +1415,14 @@ fn search_pointer_refusal_returns_to_home_and_opens_only_the_next_clicked_app() 
             owner_app("org.nagi.files", "Files"),
         ];
         end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
+        let next_app = if retry_same_app {
+            "org.nagi.notes"
+        } else {
+            "org.nagi.files"
+        };
         for (id, result) in [
             ("org.nagi.notes", HomeResult::OpenRefused),
-            ("org.nagi.files", HomeResult::OpenAccepted),
+            (next_app, HomeResult::OpenAccepted),
         ] {
             assert_eq!(
                 end.receive(&mut pid_one).unwrap(),
@@ -1443,9 +1457,14 @@ fn search_pointer_refusal_returns_to_home_and_opens_only_the_next_clicked_app() 
         "expected the Home refusal view"
     );
 
-    let files_row = home_focus_row_top(&desktop.press(DOWN), 640);
-    desktop.pointer_button(1, false, 12, files_row + 2);
-    desktop.pointer_button(1, true, 12, files_row + 2);
+    let chosen = if retry_same_app {
+        refused
+    } else {
+        desktop.press(DOWN)
+    };
+    let row = home_focus_row_top(&chosen, 640);
+    desktop.pointer_button(1, false, 12, row + 2);
+    desktop.pointer_button(1, true, 12, row + 2);
     desktop.frame();
     assert_eq!(desktop.end(), SessionEnd::Opened);
     owner.join().unwrap();
