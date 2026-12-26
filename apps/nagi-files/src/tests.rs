@@ -1262,12 +1262,14 @@ fn files_component_opens_selected_long_japanese_name_by_resource_id() {
         "This folder is empty.",
         Locale::JaJp,
     );
-    let row_label = format!("F: {LONG_NAME}");
     let row_index = canvas
         .texts
         .iter()
-        .position(|text| text == &row_label)
-        .expect("the canvas receives the original name for its clipped row bounds");
+        .position(|text| {
+            text.strip_prefix("F: …")
+                .is_some_and(|tail| !tail.is_empty() && LONG_NAME.ends_with(tail))
+        })
+        .expect("the canvas receives a shortened name with the original suffix");
     assert!(canvas.text_bounds[row_index].width < 7 * LONG_NAME.chars().count() as i32);
     assert_eq!(canvas.selected_rows, 1);
     let inspector = component.state().layout().inspector.unwrap();

@@ -334,9 +334,15 @@ fn draw_resources(
         if layout.focused == Some(entry.id) {
             canvas.frame_rect(row, ColorRole::Focus);
         }
-        let value = format!("{} {}", kind_marker(entry.kind), entry.name);
+        let text_bounds = FilesCanvasRect::new(row.x + 4, row.y, row.width - 8, row.height);
+        let marker = kind_marker(entry.kind);
+        let name = fit_caption_tail(
+            entry.name.as_str(),
+            text_bounds.width - caption_width(marker) - caption_advance(' '),
+        );
+        let value = format!("{marker} {name}");
         canvas.text(
-            FilesCanvasRect::new(row.x + 4, row.y, (row.width - 8).max(0), row.height),
+            text_bounds,
             &value,
             TypeRole::Caption,
             ColorRole::TextPrimary,
