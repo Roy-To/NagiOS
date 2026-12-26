@@ -2,12 +2,14 @@
 """Measure real Granite generation alongside the ordinary M28 four-app flow."""
 
 import argparse
+import hashlib
 import json
 import shutil
 import subprocess
 import time
 from pathlib import Path
 
+from boot_acceptance import _parse_newc_records
 from m28_real_ai_evidence import READY, SAMPLE, STOPPED, assess, model_pin, stage_model_disk
 from run_main_image_baseline import (
     BUNDLE_FILES, OPEN_SHOTS, TimedGuest, sha256_file, verify_bundle, with_workload,
@@ -77,18 +79,41 @@ class MeasurementFlow(Flow):
         return False
 
 
+BOOT_EXECUTABLES = ("nagi-m28-product-init", "nagi-m28-ai-completion")
+
+
+def verify_test_bundle(bundle, original, wrapper_sha, completion_sha):
+    archive = (bundle / "initramfs.cpio").read_bytes()
+    init, records = _parse_newc_records(archive, retain_payloads=set(BOOT_EXECUTABLES))
+    if hashlib.sha256(init).hexdigest() != wrapper_sha:
+        raise ValueError("measurement init differs from its fixed input")
+    expected = dict(zip(BOOT_EXECUTABLES, (original["init"], completion_sha)))
+    actual = {name: hashlib.sha256(payload).hexdigest() for name, fields, payload in records
+              if name in expected and fields[1] == 0o100755}
+    if actual != expected:
+        raise ValueError("retained product init or completion differs from its fixed input")
+    immutable = {name: sha256_file(bundle / name) for name in BUNDLE_FILES
+                 if name != "initramfs.cpio"}
+    if any(original[name] != digest for name, digest in immutable.items()):
+        raise ValueError("measurement kernel, System or Data template changed")
+    return {**immutable, "initramfs.cpio": hashlib.sha256(archive).hexdigest()}
+
+
 def prepare(bundle, wrapper, completion, model, output, expected_source):
     original = verify_bundle(bundle, expected_source)
+    wrapper_sha = sha256_file(wrapper)
+    engine = completion.read_bytes()
+    completion_sha = hashlib.sha256(engine).hexdigest()
+    test_bundle = output / "bundle"
+    with_workload(bundle, wrapper, test_bundle, ((BOOT_EXECUTABLES[1], 0o100755, engine),))
+    test_artifacts = verify_test_bundle(test_bundle, original, wrapper_sha, completion_sha)
     pin = model_pin()
     model_disk = stage_model_disk(model, output / "model.raw", pin)
-    with_workload(bundle, wrapper, output / "bundle", (
-        ("nagi-m28-ai-completion", 0o100755, completion.read_bytes()),
-    ))
     return {
         "original_artifacts": original,
-        "test_artifacts": {name: sha256_file(output / "bundle" / name) for name in BUNDLE_FILES},
-        "wrapper_sha256": sha256_file(wrapper),
-        "completion_sha256": sha256_file(completion),
+        "test_artifacts": test_artifacts,
+        "wrapper_sha256": wrapper_sha,
+        "completion_sha256": completion_sha,
         "model_source_sha256": pin["sha256"],
         "model_disk_sha256": model_disk,
     }

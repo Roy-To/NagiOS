@@ -78,6 +78,7 @@ jobs:
           test "${#roots[@]}" -eq 1
           cmake --build "${roots[0]}" --target llama-completion --parallel 2
           binary="${roots[0]}/bin/llama-completion"
+          strip --strip-unneeded "$binary"
           program_headers=$(readelf -l "$binary")
           dynamic_entries=$(readelf -d "$binary")
           if grep -q INTERP <<< "$program_headers" || grep -q NEEDED <<< "$dynamic_entries"; then

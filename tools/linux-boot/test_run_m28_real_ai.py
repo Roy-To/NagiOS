@@ -10,7 +10,7 @@ from unittest.mock import patch
 from boot_acceptance import _parse_newc_records
 from build_main_image import newc
 from run_main_image_flow import qemu_argv
-from run_m28_real_ai import MeasurementGuest, run
+from run_m28_real_ai import MeasurementGuest, run, verify_test_bundle
 
 
 class MeasurementRunTest(unittest.TestCase):
@@ -24,6 +24,32 @@ class MeasurementRunTest(unittest.TestCase):
             "-drive", "if=none,file=model.raw,format=raw,readonly=on,id=modeldisk",
             "-device", "virtio-blk-pci,drive=modeldisk",
         ])
+
+    def test_preflight_rejects_a_substituted_product_init_or_engine(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            immutable = {name: b"fixed " + name.encode() for name in
+                         ("kernel.bzImage", "system.raw", "data-template.raw")}
+            for name, contents in immutable.items():
+                (root / name).write_bytes(contents)
+            original = {name: hashlib.sha256(contents).hexdigest()
+                        for name, contents in immutable.items()}
+            original["init"] = hashlib.sha256(b"product").hexdigest()
+            entries = [("init", 0o100755, b"wrapper"),
+                       ("nagi-m28-product-init", 0o100755, b"product"),
+                       ("nagi-m28-ai-completion", 0o100755, b"completion")]
+            archive = root / "initramfs.cpio"
+            archive.write_bytes(newc(entries, {}))
+            self.assertIn("initramfs.cpio", verify_test_bundle(
+                root, original, hashlib.sha256(b"wrapper").hexdigest(),
+                hashlib.sha256(b"completion").hexdigest()))
+            for index, (name, mode, _) in enumerate(entries):
+                tampered = list(entries)
+                tampered[index] = (name, mode, b"other executable")
+                archive.write_bytes(newc(tampered, {}))
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    verify_test_bundle(root, original, hashlib.sha256(b"wrapper").hexdigest(),
+                                       hashlib.sha256(b"completion").hexdigest())
 
     @unittest.skipUnless(shutil.which("mke2fs"), "requires e2fsprogs")
     def test_prepare_never_launches_and_keeps_original_boot_artifacts(self):
