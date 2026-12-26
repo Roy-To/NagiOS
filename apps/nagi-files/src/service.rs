@@ -1411,6 +1411,34 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_provider_keeps_trash_until_the_user_confirms_again() {
+        let (mut service, trashed) = trash_confirmation_fixture();
+        let challenge = service.request_permanent_delete(trashed.id).unwrap();
+        service.provider_mut().set_unavailable("offline");
+        assert_eq!(
+            service
+                .confirm_permanent_delete(challenge.clone(), Actor::User)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::ProviderUnavailable
+        );
+
+        service.provider_mut().set_available();
+        assert_eq!(service.provider().list_trash().unwrap(), vec![trashed]);
+        service
+            .confirm_permanent_delete(challenge.clone(), Actor::User)
+            .unwrap();
+        assert!(service.provider().list_trash().unwrap().is_empty());
+        assert_eq!(
+            service
+                .confirm_permanent_delete(challenge, Actor::User)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::InvalidConfirmation
+        );
+    }
+
+    #[test]
     fn restoring_a_file_retires_its_pending_delete_confirmations() {
         let mut service = FilesService::new(
             InMemoryProvider::new(),
