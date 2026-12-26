@@ -7,10 +7,11 @@ use std::{
     ops::Range,
     os::unix::net::UnixStream,
     sync::{
-        mpsc::{self, Receiver, TryRecvError},
+        mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
         Arc,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -120,6 +121,9 @@ pub fn run_product_surface_session_with_store(
     let result = drive_surface(&mut view, &events, |view| {
         view.render_and_present(&mut canvas, &mut presenter)
     });
+    // A normal teardown may still have a live storage owner. The store's
+    // existing Session and write-outcome checks apply during the final attempt.
+    view.save_pending_draft(Instant::now());
     // Dropping the queue releases a reader that waits for room in it, and the
     // cancellation one that waits for the stream.
     drop(events);
@@ -141,8 +145,25 @@ fn drive_surface(
     draw(view)?;
     let mut undrawn_keys = 0;
     loop {
+        if view
+            .autosave
+            .deadline()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            view.save_pending_draft(Instant::now());
+            draw(view)?;
+            undrawn_keys = 0;
+        }
         let message = if undrawn_keys == 0 {
-            events.recv().ok()
+            if let Some(deadline) = view.autosave.deadline() {
+                match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(message) => Some(message),
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => None,
+                }
+            } else {
+                events.recv().ok()
+            }
         } else {
             match events.try_recv() {
                 Ok(message) => Some(message),
@@ -230,6 +251,41 @@ impl Refusal {
     }
 }
 
+#[derive(Default)]
+struct Autosave {
+    first_edit: Option<Instant>,
+    deadline: Option<Instant>,
+    retry_delay: Option<Duration>,
+    failure: Option<Refusal>,
+}
+
+impl Autosave {
+    fn edited(&mut self, now: Instant) {
+        let first = *self.first_edit.get_or_insert(now);
+        if self.failure.is_none() {
+            self.deadline =
+                Some((now + Duration::from_secs(2)).min(first + Duration::from_secs(10)));
+        }
+    }
+
+    fn failed(&mut self, now: Instant, refusal: Refusal, retryable: bool) {
+        let delay = self.retry_delay.map_or(Duration::from_secs(5), |last| {
+            (last * 2).min(Duration::from_secs(60))
+        });
+        self.failure = Some(refusal);
+        self.retry_delay = Some(delay);
+        self.deadline = retryable.then_some(now + delay);
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    fn failure(&self) -> Option<Refusal> {
+        self.failure
+    }
+}
+
 struct NotesProductView {
     localizer: Localizer,
     store: Option<Arc<dyn NoteStore>>,
@@ -249,6 +305,8 @@ struct NotesProductView {
     caret_column: Option<i32>,
     refusal: Option<Refusal>,
     write_outcome_unknown: bool,
+    retryable_write_failure: bool,
+    autosave: Autosave,
     /// Escape was pressed on changed text. Pressed again at once it discards the
     /// text; any other key takes the question off the screen.
     discard_asked: bool,
@@ -324,6 +382,8 @@ impl NotesProductView {
             caret_column: None,
             refusal: None,
             write_outcome_unknown: false,
+            retryable_write_failure: false,
+            autosave: Autosave::default(),
             discard_asked: false,
             delete: DeleteState::Idle,
             trash: false,
@@ -429,6 +489,7 @@ impl NotesProductView {
         self.title_draft = None;
         self.body_draft = None;
         self.refusal = None;
+        self.autosave = Autosave::default();
         self.reload_if_outdated();
         ProductInputOutcome::Refresh
     }
@@ -798,6 +859,7 @@ impl NotesProductView {
                 }
                 draft.insert(caret, character);
                 self.place_caret(caret + character.len_utf8());
+                self.autosave.edited(Instant::now());
                 self.refusal = None;
                 return ProductInputOutcome::Refresh;
             }
@@ -807,6 +869,7 @@ impl NotesProductView {
         }
         draft.replace_range(removed.clone(), "");
         self.place_caret(removed.start);
+        self.autosave.edited(Instant::now());
         self.refusal = None;
         ProductInputOutcome::Refresh
     }
@@ -975,30 +1038,86 @@ impl NotesProductView {
     }
 
     fn commit_title_draft(&mut self) -> ProductInputOutcome {
-        let Some(title) = self.title_draft.clone() else {
+        if self.title_draft.is_none() {
             return ProductInputOutcome::Unchanged;
+        }
+        match self.save_title_draft() {
+            Ok(()) => self.end_edit(),
+            Err(refusal) => self.refuse(refusal),
+        }
+    }
+
+    fn save_title_draft(&mut self) -> Result<(), Refusal> {
+        let Some(title) = self.title_draft.clone() else {
+            return Ok(());
         };
-        let Some(current) = self.selected_document.clone() else {
-            return self.refuse(Refusal::Unconfirmed);
-        };
-        let Some(store) = self.store.clone() else {
-            return self.refuse(Refusal::Unconfirmed);
-        };
+        let current = self.selected_document.clone().ok_or(Refusal::Unconfirmed)?;
+        let store = self.store.clone().ok_or(Refusal::Unconfirmed)?;
         if title.trim().is_empty() {
-            return self.refuse(Refusal::TitleRequired);
+            return Err(Refusal::TitleRequired);
         }
         if !self.new_note_draft && title == current.title {
-            // Editing starts from the saved title, so nothing was changed.
-            return self.end_edit();
+            return Ok(());
         }
         let mut candidate = current.clone();
         candidate.title = title;
-        if let Err(refusal) = self.finish_revisioned_edit(&store, &current, candidate) {
-            return self.refuse(refusal);
+        self.finish_revisioned_edit(&store, &current, candidate)
+    }
+
+    fn save_pending_draft(&mut self, now: Instant) {
+        if !self.has_unsaved_text() {
+            self.autosave = Autosave::default();
+            return;
         }
-        self.title_draft = None;
-        self.refusal = None;
-        ProductInputOutcome::Refresh
+        self.retryable_write_failure = false;
+        let result = if self.title_draft.is_some() {
+            self.save_title_draft()
+        } else {
+            self.save_body_draft_in_place()
+        };
+        match result {
+            Ok(()) => {
+                self.autosave = Autosave::default();
+                self.refusal = None;
+            }
+            Err(refusal) => {
+                let retryable = self.retryable_write_failure && !self.outdated;
+                self.autosave.failed(now, refusal, retryable);
+            }
+        }
+    }
+
+    // Keep the field being edited usable even if a saved paragraph was inserted
+    // or erased. A later edit to an erased paragraph inserts it at the same place.
+    fn save_body_draft_in_place(&mut self) -> Result<(), Refusal> {
+        let insertion_anchor = self.body_draft.as_ref().and_then(|(id, _)| {
+            let blocks = &self.selected_document.as_ref()?.blocks;
+            let index = blocks.iter().position(|block| block.id == *id)?;
+            index.checked_sub(1).map(|previous| blocks[previous].id)
+        });
+        self.save_body_draft()?;
+        if let Some((id, draft)) = &mut self.body_draft {
+            let saved = self
+                .selected_document
+                .as_ref()
+                .and_then(|note| note.blocks.iter().find(|block| block.id == *id));
+            if let Some(crate::Block {
+                kind: BlockKind::Paragraph(body),
+                ..
+            }) = saved
+            {
+                self.new_paragraph_below = None;
+                if *draft != *body {
+                    *draft = body.clone();
+                    self.caret = draft.len();
+                }
+            } else {
+                self.new_paragraph_below = insertion_anchor.or(self.new_paragraph_below);
+                draft.clear();
+                self.caret = 0;
+            }
+        }
+        Ok(())
     }
 
     fn commit_body_draft(&mut self) -> ProductInputOutcome {
@@ -1067,6 +1186,7 @@ impl NotesProductView {
             return Err(Refusal::Unconfirmed);
         }
         let saved = self.commit_confirmed(store, current, candidate)?;
+        self.autosave = Autosave::default();
 
         if let Some(summary) = self.notes.iter_mut().find(|summary| summary.id == saved.id) {
             summary.title = saved.title.clone();
@@ -1128,11 +1248,16 @@ impl NotesProductView {
         let mut expected_readback = candidate.clone();
         expected_readback.revision = next_revision;
 
+        self.retryable_write_failure = false;
         let refusal = match store.commit(&candidate, current.revision) {
             Ok(saved) if saved == expected_readback => return Ok(saved),
             Err(crate::StoreError::OutcomeUnknown) => {
                 self.write_outcome_unknown = true;
                 return Err(Refusal::Unconfirmed);
+            }
+            Err(crate::StoreError::SnapshotNotApplied) => {
+                self.retryable_write_failure = true;
+                Refusal::Unconfirmed
             }
             Err(crate::StoreError::InvalidDocument(_)) => Refusal::Unsupported,
             Ok(_) | Err(_) => Refusal::Unconfirmed,
@@ -1178,7 +1303,7 @@ impl NotesProductView {
     }
 
     fn field(&self, name: &'static str, enabled: bool, focused: bool) -> AccessibleField {
-        let refusal = self.refusal.filter(|_| focused);
+        let refusal = self.autosave.failure().or(self.refusal).filter(|_| focused);
         AccessibleField {
             control: AccessibleNode {
                 role: role_for_component(ComponentKind::TextField),
@@ -1521,14 +1646,24 @@ impl<'a> ScreenContent<'a> {
             caret,
             error: match view.delete {
                 _ if asking => wrap_text(text("product.delete_confirm"), text_width),
-                _ if view.discard_asked => wrap_text(text("product.discard_confirm"), text_width),
+                _ if view.discard_asked => {
+                    let mut warning = wrap_text(text("product.discard_confirm"), text_width);
+                    if let Some(failure) = view.autosave.failure() {
+                        warning.extend(wrap_text(text(failure.message()), text_width));
+                    }
+                    warning
+                }
                 DeleteState::Rejected if view.trash => {
                     wrap_text(text("product.restore_rejected"), text_width)
                 }
                 DeleteState::Rejected => wrap_text(text("product.delete_rejected"), text_width),
-                _ => view.refusal.map_or_else(Vec::new, |refusal| {
-                    wrap_text(text(refusal.message()), text_width)
-                }),
+                _ => view
+                    .autosave
+                    .failure()
+                    .or(view.refusal)
+                    .map_or_else(Vec::new, |refusal| {
+                        wrap_text(text(refusal.message()), text_width)
+                    }),
             },
             lead_hint: wrap_entries(&lead_hint, text_width),
             key_hints: wrap_entries(&key_hints, text_width),
@@ -2961,6 +3096,115 @@ mod tests {
         assert_eq!(saved.title, "Saved title");
         assert_eq!(saved.revision, initial.revision + 1);
         assert_eq!(saved.search_text(), "existing bodyas");
+    }
+
+    #[test]
+    fn product_autosave_saves_dirty_body_without_another_input() {
+        let store = Arc::new(InMemoryNoteStore::new());
+        let mut original = NoteDocument::new(ObjectId(0x25), "Saved title", Timestamp(1));
+        original.blocks.push(Block::new(
+            ObjectId(0x125),
+            BlockKind::Paragraph("before".to_owned()),
+        ));
+        let original = store.commit(&original, 0).unwrap();
+        let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender.send(Ok(Some(key(INPUT_KEY_TAB, true)))).unwrap();
+        sender.send(Ok(Some(key(30, true)))).unwrap();
+        let mut sender = Some(sender);
+        let start = std::time::Instant::now();
+        super::drive_surface(&mut view, &receiver, |view| {
+            if view
+                .selected_document
+                .as_ref()
+                .is_some_and(|note| note.revision == 2)
+            {
+                assert!(view.body_draft.is_some());
+                assert_eq!(view.caret, "beforea".len());
+                sender.take();
+            } else {
+                assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            store.load_revision(original.id, 1).unwrap(),
+            Some(original.clone())
+        );
+        assert_eq!(
+            store.load(original.id).unwrap().unwrap().search_text(),
+            "beforea"
+        );
+    }
+
+    #[test]
+    fn product_autosave_keeps_the_draft_and_never_retries_an_unknown_write() {
+        let seed = InMemoryNoteStore::new();
+        let mut initial = NoteDocument::new(ObjectId(0x27), "Saved title", Timestamp(1));
+        initial.blocks.push(Block::new(
+            ObjectId(0x127),
+            BlockKind::Paragraph("before".to_owned()),
+        ));
+        let initial = seed.commit(&initial, 0).unwrap();
+        let store = Arc::new(BodyReadbackUnknownStore {
+            inner: seed,
+            commits: AtomicUsize::new(0),
+        });
+        let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+        view.apply_input(key(INPUT_KEY_TAB, true));
+        view.apply_input(key(30, true));
+        let now = std::time::Instant::now();
+        view.save_pending_draft(now);
+        assert_eq!(view.autosave.failure(), Some(super::Refusal::Unconfirmed));
+        assert_eq!(view.autosave.deadline(), None);
+        view.apply_input(key(31, true));
+        assert_eq!(view.autosave.failure(), Some(super::Refusal::Unconfirmed));
+        assert_eq!(view.body_draft.as_ref().unwrap().1, "beforeas");
+        // Even the final attempt on teardown cannot resend this write.
+        view.save_pending_draft(now + std::time::Duration::from_secs(60));
+        assert_eq!(store.commits.load(Ordering::SeqCst), 1);
+        assert_eq!(view.selected_document.as_ref(), Some(&initial));
+        assert_eq!(
+            store.load(initial.id).unwrap().unwrap().search_text(),
+            "beforea"
+        );
+    }
+
+    #[test]
+    fn product_autosave_uses_idle_and_continuous_input_deadlines() {
+        let start = std::time::Instant::now();
+        let mut autosave = super::Autosave::default();
+        autosave.edited(start);
+        assert_eq!(
+            autosave.deadline(),
+            Some(start + std::time::Duration::from_secs(2))
+        );
+        for second in 1..=9 {
+            autosave.edited(start + std::time::Duration::from_secs(second));
+        }
+        assert_eq!(
+            autosave.deadline(),
+            Some(start + std::time::Duration::from_secs(10))
+        );
+    }
+
+    #[test]
+    fn product_autosave_failure_backs_off_and_new_input_does_not_hide_it() {
+        let start = std::time::Instant::now();
+        let mut autosave = super::Autosave::default();
+        autosave.edited(start);
+        let mut attempted = start + std::time::Duration::from_secs(2);
+        for delay in [5, 10, 20, 40, 60, 60] {
+            autosave.failed(attempted, super::Refusal::Unconfirmed, true);
+            autosave.edited(attempted + std::time::Duration::from_secs(1));
+            assert_eq!(autosave.failure(), Some(super::Refusal::Unconfirmed));
+            attempted += std::time::Duration::from_secs(delay);
+            assert_eq!(autosave.deadline(), Some(attempted));
+        }
+        autosave.failed(attempted, super::Refusal::Unconfirmed, false);
+        assert_eq!(autosave.deadline(), None);
+        assert_eq!(autosave.failure(), Some(super::Refusal::Unconfirmed));
     }
 
     #[test]
