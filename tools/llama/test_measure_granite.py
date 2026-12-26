@@ -38,6 +38,17 @@ class LoaderMetadataTest(unittest.TestCase):
             },
         )
 
+    def test_weight_buffers_distinguish_mapping_from_repack(self):
+        log = (
+            "load_tensors:   CPU_Mapped model buffer size =  740.25 MiB\n"
+            "load_tensors:   CPU_REPACK model buffer size = 1392.00 MiB\n"
+            "llama_context:         CPU compute buffer size =    8.00 MiB\n"
+        )
+        self.assertEqual(module.weight_buffers(log), {
+            "CPU_Mapped": 740.25,
+            "CPU_REPACK": 1392.00,
+        })
+
 
 if __name__ == "__main__":
     unittest.main()

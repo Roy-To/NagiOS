@@ -22,57 +22,25 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Build and inspect static CPU profiles
+      - name: Build and inspect the AVX2 binary
         run: |
           set -euo pipefail
           output="$RUNNER_TEMP/files-llama"
           df -h "$RUNNER_TEMP"
-          tools/llama/build-linux-musl.sh "$output" baseline
-          # The optimized executable is only built and run when the runner
-          # exposes all instructions enabled by that CPU profile.
-          if python3 -c 'from pathlib import Path; lines = Path("/proc/cpuinfo").read_text().splitlines(); flags = [set(line.split(":", 1)[1].split()) for line in lines if line.split(":", 1)[0].strip() == "flags"]; raise SystemExit(not flags or not {"avx", "avx2", "bmi2", "f16c", "fma", "sse4_2"} <= set.intersection(*flags))'; then
-            tools/llama/build-linux-musl.sh "$output" avx2
+          python3 -c 'from pathlib import Path; lines = Path("/proc/cpuinfo").read_text().splitlines(); flags = [set(line.split(":", 1)[1].split()) for line in lines if line.split(":", 1)[0].strip() == "flags"]; raise SystemExit(not flags or not {"avx", "avx2", "bmi2", "f16c", "fma", "sse4_2"} <= set.intersection(*flags))'
+          tools/llama/build-linux-musl.sh "$output" avx2
+          binary="$output/llama-server-avx2"
+          readelf -h "$binary"
+          headers=$(readelf -l "$binary")
+          entries=$(readelf -d "$binary")
+          if grep -q INTERP <<< "$headers" || grep -q NEEDED <<< "$entries"; then
+            echo "Expected a static AVX2 executable" >&2
+            exit 1
           fi
-          for binary in "$output/llama-server" "$output/llama-server-avx2"; do
-            [[ -x "$binary" ]] || continue
-            readelf -h "$binary"
-            readelf -h "$binary" | grep -q 'Advanced Micro Devices X86-64'
-            if readelf -l "$binary" | grep -q INTERP; then
-              echo "Unexpected ELF interpreter" >&2
-              exit 1
-            fi
-            if readelf -d "$binary" | grep -q NEEDED; then
-              echo "Unexpected shared dependency" >&2
-              exit 1
-            fi
-            "$binary" --version
-            cp "$binary" "$binary.no-debug"
-            strip --strip-debug "$binary.no-debug"
-            cp "$binary.no-debug" "$binary.stripped"
-            strip --strip-unneeded "$binary.stripped"
-            wc -c "$binary" "$binary.no-debug" "$binary.stripped"
-          done
-          python3 - "$output" <<'PYFLAGS'
-          import json, shlex, sys
-          from pathlib import Path
-          for path in sorted(Path(sys.argv[1]).glob("*-compile-commands.json")):
-              commands = json.loads(path.read_text())
-              cpu = [entry for entry in commands if "/ggml-cpu/" in entry["file"]]
-              assert cpu
-              flags = sorted({arg for entry in cpu for arg in shlex.split(entry["command"])
-                              if arg.startswith(("-mavx", "-mfma", "-mf16c", "-mbmi", "-msse"))})
-              assert ("-mavx2" in flags) == path.name.startswith("avx2-")
-              assert not any(flag.startswith("-mavx512") for flag in flags)
-              print(f"{path.name}: {flags}")
-          PYFLAGS
-      - name: Measure three repeats per CPU, thread count and prompt size
+      - name: Compare weight repacking on the same AVX2 executable
         run: |
           set -euo pipefail
           output="$RUNNER_TEMP/files-llama"
-          args=(--server "$output/llama-server" --matrix)
-          if [[ -x "$output/llama-server-avx2" ]]; then
-            args+=(--avx2-server "$output/llama-server-avx2")
-          else
-            echo "AVX2 profile unavailable on this runner"
-          fi
-          python3 tools/llama/measure-granite.py "$output" "${args[@]}"
+          python3 -B tools/llama/test_measure_granite.py
+          python3 tools/llama/measure-granite.py "$output" \
+            --server "$output/llama-server-avx2" --compare-repack

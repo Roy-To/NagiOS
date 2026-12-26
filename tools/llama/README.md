@@ -59,3 +59,12 @@ and tensor types from the actual loader. The build reports executable bytes
 before and after linker section collection. The workflow also reports the sizes
 after removing debug sections and unnecessary symbols. Inference measures the
 post-link executable before stripping.
+
+For a controlled comparison of weight repacking, build only the AVX2 profile
+and run `measure-granite.py CACHE --server AVX2_BINARY --compare-repack` on a
+compatible x86_64 Linux host. Both variants use the same binary and fixed model
+at four threads. The report contains model buffer sizes from the loader and
+process memory at readiness and after both prompts. The anonymous and
+file-backed memory samples are point-in-time readings, while VmHWM records the
+process RSS high-water mark. The earlier CPU and thread matrix remains
+available via `--matrix`.

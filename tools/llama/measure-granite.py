@@ -28,6 +28,7 @@ LENGTH_PROMPTS = (
 )
 CPU_FLAGS = frozenset(("avx", "avx2", "bmi2", "f16c", "fma", "sse4_2",
                        "avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl"))
+AVX2_FLAGS = {"avx", "avx2", "bmi2", "f16c", "fma", "sse4_2"}
 OPENER = build_opener(ProxyHandler({}))
 
 
@@ -136,7 +137,24 @@ def machine():
     }
 
 
-def measure(server, model, cache, threads=2, prompts=PROMPTS, output_limit=64):
+def memory_status(pid):
+    requested = {"VmHWM", "VmRSS", "RssAnon", "RssFile", "RssShmem"}
+    result = {}
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        key, _, values = line.partition(":")
+        if key in requested:
+            result[key] = int(values.split()[0])
+    return result
+
+
+def weight_buffers(log):
+    return {
+        name: float(size)
+        for name, size in re.findall(r"^.*:\s+(\S+) model buffer size =\s+(\d+\.\d+) MiB$", log, re.MULTILINE)
+    }
+
+
+def measure(server, model, cache, threads=2, prompts=PROMPTS, output_limit=64, engine_args=()):
     # Reserve a loopback port for selection and release it before server bind.
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -145,7 +163,7 @@ def measure(server, model, cache, threads=2, prompts=PROMPTS, output_limit=64):
     args = [
         str(server), "--model", str(model), "--host", "127.0.0.1", "--port", str(port),
         "--n-gpu-layers", "0", "--threads", str(threads), "--ctx-size", "1024",
-        "--parallel", "1", "--no-webui", "--no-warmup", "--log-verbosity", "4",
+        "--parallel", "1", "--no-webui", "--no-warmup", "--log-verbosity", "4", *engine_args,
     ]
     with (cache / "llama-server.log").open("wb") as log:
         started = time.monotonic()
@@ -153,6 +171,7 @@ def measure(server, model, cache, threads=2, prompts=PROMPTS, output_limit=64):
         try:
             wait_ready(url, process)
             ready = time.monotonic()
+            ready_memory = memory_status(process.pid)
             results = []
             for label, question in prompts:
                 template_request = {"messages": [{"role": "user", "content": question}]}
@@ -161,11 +180,12 @@ def measure(server, model, cache, threads=2, prompts=PROMPTS, output_limit=64):
                 metrics = completion(url, prompt, output_limit)
                 metrics.update(prompt=label, sequence=len(results) + 1)
                 results.append(metrics)
-            status = Path(f"/proc/{process.pid}/status").read_text().splitlines()
-            peak = next(int(line.split()[1]) for line in status if line.startswith("VmHWM:"))
+            end_memory = memory_status(process.pid)
             return {
                 "server_ready_seconds": round(ready - started, 4),
-                "server_peak_rss_kib": peak,
+                "server_peak_rss_kib": end_memory["VmHWM"],
+                "ready_memory_kib": ready_memory,
+                "end_memory_kib": end_memory,
                 "requests": results,
             }
         finally:
@@ -195,8 +215,8 @@ def gguf_metadata(log):
     }
 
 
-def measure_matrix(servers, model, cache):
-    cases = {(profile, threads): [] for profile in servers for threads in (2, 4)}
+def measure_matrix(configs, model, cache):
+    cases = {key: [] for key in configs}
     metadata = {}
     for repeat in range(3):
         # Alternate case order and prompt order on the same runner.
@@ -207,10 +227,12 @@ def measure_matrix(servers, model, cache):
             prompts = LENGTH_PROMPTS if repeat % 2 == 0 else LENGTH_PROMPTS[::-1]
             trial = cache / f"{profile}-{threads}-{repeat + 1}"
             trial.mkdir(exist_ok=True)
-            result = measure(servers[profile], model, trial, threads, prompts, 16)
+            server, engine_args = configs[profile, threads]
+            result = measure(server, model, trial, threads, prompts, 16, engine_args)
+            log = (trial / "llama-server.log").read_text(errors="replace")
+            result["weight_buffers_mib"] = weight_buffers(log)
             cases[profile, threads].append(result)
             if profile not in metadata:
-                log = (trial / "llama-server.log").read_text(errors="replace")
                 metadata[profile] = gguf_metadata(log)
     matrix = []
     for (profile, threads), trials in cases.items():
@@ -233,7 +255,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cache", type=Path)
     parser.add_argument("--server", type=Path, required=True)
-    parser.add_argument("--matrix", action="store_true", help="compare thread counts and prompt sizes")
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument("--matrix", action="store_true", help="compare thread counts and prompt sizes")
+    comparison.add_argument("--compare-repack", action="store_true",
+                            help="compare weight repacking on the same AVX2 executable")
     parser.add_argument("--avx2-server", type=Path, help="include verified AVX2 executable in the matrix")
     parser.add_argument("--model", type=Path, help="use a local model that matches the lock")
     args = parser.parse_args()
@@ -253,16 +278,23 @@ def main():
     }
     if args.avx2_server and not args.matrix:
         parser.error("--avx2-server requires --matrix")
-    if args.matrix:
+    if args.compare_repack:
+        if not AVX2_FLAGS.issubset(report["machine"]["cpu_flags"]):
+            parser.error("runner lacks required AVX2 profile flags")
+        configs = {(mode, 4): (server, (flag,)) for mode, flag in (
+            ("repack", "--repack"), ("no-repack", "--no-repack"))}
+        report.update(measure_matrix(configs, model_file.resolve(), args.cache))
+    elif args.matrix:
         servers = {"baseline": server}
         if args.avx2_server:
-            required = {"avx", "avx2", "bmi2", "f16c", "fma", "sse4_2"}
-            if not required.issubset(report["machine"]["cpu_flags"]):
+            if not AVX2_FLAGS.issubset(report["machine"]["cpu_flags"]):
                 parser.error("runner lacks required AVX2 profile flags")
             servers["avx2"] = args.avx2_server.resolve(strict=True)
         report["executables"] = {profile: {"bytes": path.stat().st_size, "sha256": digest(path)}
                                  for profile, path in servers.items()}
-        report.update(measure_matrix(servers, model_file.resolve(), args.cache))
+        configs = {(profile, threads): (binary, ()) for profile, binary in servers.items()
+                   for threads in (2, 4)}
+        report.update(measure_matrix(configs, model_file.resolve(), args.cache))
     else:
         result = measure(server, model_file.resolve(), args.cache)
         for request in result["requests"]:
