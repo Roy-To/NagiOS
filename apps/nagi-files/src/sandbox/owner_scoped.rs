@@ -1882,10 +1882,12 @@ mod tests {
 
         let original = Location::parse("report.txt").unwrap();
         let archive = Location::parse("archive").unwrap();
+        let occupied = Location::parse("archive/report.txt").unwrap();
         with_owner_scoped_root(
             |_, root| {
                 root.create_directory(Path::new(archive.as_str()))?;
                 root.create_file_new(Path::new(original.as_str()), b"original")?;
+                root.create_file_new(Path::new(occupied.as_str()), b"keep destination")?;
                 Ok(())
             },
             |root| {
@@ -1912,6 +1914,22 @@ mod tests {
                         };
                         assert_ne!(source.id.to_string(), copy.id);
                         let old_copy_path = Location::parse(&copy.name).unwrap();
+                        assert!(matches!(
+                            owner_channel_round_trip(
+                                files,
+                                Request::Move {
+                                    resource: Reference {
+                                        location: old_copy_path.as_str().into(),
+                                        id: copy.id.clone(),
+                                    },
+                                    destination: archive.as_str().into(),
+                                    name: original.file_name().unwrap().into(),
+                                },
+                            ),
+                            Reply::Rejected
+                        ));
+                        assert_eq!(files.read_file(&occupied).unwrap(), b"keep destination");
+                        assert_eq!(files.metadata(&old_copy_path).unwrap().id.to_string(), copy.id);
                         let Reply::Changed { entry: moved } = owner_channel_round_trip(
                             files,
                             Request::Move {
@@ -1950,6 +1968,7 @@ mod tests {
                         Reply::Read { contents } if contents == b"original"
                     ));
                     assert_eq!(reopened.read_file(&original).unwrap(), b"original");
+                    assert_eq!(reopened.read_file(&occupied).unwrap(), b"keep destination");
                     assert_eq!(
                         reopened.metadata(&old_copy_path).unwrap_err().kind,
                         FilesErrorKind::NotFound
