@@ -953,6 +953,65 @@ fn files_read_authorized_rename_captures_a_real_wayback_snapshot() {
 }
 
 #[test]
+fn wayback_keeps_separate_prewrite_versions_for_one_files_resource() {
+    let host = IntegratedHost::new().unwrap();
+    let path = Location::parse("Versioned.txt").unwrap();
+    let (original_id, writes) = {
+        let mut files = host.files.lock().unwrap();
+        let id =
+            insert_preview_file(files.provider_mut(), path.as_str(), b"original payload").unwrap();
+        let original = files.metadata(&path).unwrap();
+        let (changed, first) = files
+            .write_file(&original, b"middle payload", FilesActor::User)
+            .unwrap();
+        let (latest, second) = files
+            .write_file(&changed, b"current payload", FilesActor::User)
+            .unwrap();
+        assert_eq!(latest.id, id);
+        assert_eq!(files.read_file(&path).unwrap(), b"current payload");
+        (id, [first, second])
+    };
+    assert_ne!(writes[0].transaction_id, writes[1].transaction_id);
+    let object = host.files_objects.resolve(original_id).unwrap();
+    let mut checkpoints = Vec::new();
+    for (write, input) in writes
+        .iter()
+        .zip([b"original payload".as_slice(), b"middle payload"])
+    {
+        assert!(matches!(
+            &write.checkpoint,
+            nagi_files::HookStatus::Created(_)
+        ));
+        let transaction = write.transaction_id.0;
+        let checkpoint = host
+            .history
+            .file_checkpoint_for_transaction(transaction)
+            .unwrap()
+            .unwrap();
+        let snapshots = host
+            .history
+            .file_snapshot_for_transaction(transaction)
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].location, path.as_str());
+        assert_eq!(snapshots[0].contents, input);
+        assert!(has_provider_identity(
+            &host.search("Versioned.txt", Locale::EnUs).unwrap(),
+            "files",
+            &SearchIdentity::Object(object),
+        ));
+        checkpoints.push(checkpoint);
+    }
+    assert_ne!(checkpoints[0], checkpoints[1]);
+    assert!(host
+        .search("middle payload", Locale::EnUs)
+        .unwrap()
+        .results
+        .is_empty());
+}
+
+#[test]
 fn failed_files_operation_is_recorded_as_failure_without_success_wording() {
     let host = IntegratedHost::new().unwrap();
     let source = Location::parse("source.txt").unwrap();
