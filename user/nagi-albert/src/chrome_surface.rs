@@ -4,7 +4,14 @@ use crate::permission_prompt::{
     PermissionPromptAction, PermissionPromptView, PromptLayout, MAX_PROMPT_ORIGIN_BYTES,
     PROMPT_ACTIONS,
 };
-use crate::ui::BrowserChromeView;
+use crate::ui::{BrowserChromeView, PageBookmark};
+
+#[path = "../../nagi-init/src/font_japanese_generated.rs"]
+#[allow(dead_code)] // The browser uses only the Japanese table.
+mod generated_font;
+
+mod bookmark_list;
+pub use bookmark_list::render_bookmark_list;
 
 const TOOLBAR_HEIGHT: u32 = 48;
 /// Status strip (load status dot and page title) below the toolbar.
@@ -18,6 +25,7 @@ const ADDRESS_BG: [u8; 3] = [245, 248, 249];
 const ADDRESS_TEXT: [u8; 3] = [24, 39, 48];
 const SELECTION_BG: [u8; 3] = [158, 219, 207];
 const ICON: [u8; 3] = [214, 226, 230];
+const DISABLED_ICON: [u8; 3] = [84, 102, 116];
 const ACCENT: [u8; 3] = [49, 180, 154];
 const INVALID: [u8; 3] = [202, 62, 73];
 const BORDER: [u8; 3] = [70, 88, 102];
@@ -295,7 +303,8 @@ pub fn render_chrome(
     draw_back_icon(frame, width, height, stride, 12, 31, view.can_go_back);
     draw_forward_icon(frame, width, height, stride, 37, 31, view.can_go_forward);
     draw_reload_icon(frame, width, height, stride, 62, 31, view.loading);
-    let address = address_rect(width);
+    bookmark_list::draw_bookmark_buttons(frame, width, height, stride, view);
+    let address = address_rect(view, width);
     fill(frame, width, height, stride, address, ADDRESS_BG);
     stroke(
         frame,
@@ -749,18 +758,40 @@ pub fn place_page(
 }
 
 /// The address field. Drawing and hit testing share this rectangle.
-fn address_rect(width: u32) -> Rect {
+fn address_rect(view: &BrowserChromeView, width: u32) -> Rect {
+    let buttons = [
+        bookmark_button_x(view, width),
+        bookmark_list_button_x(view, width),
+    ];
+    let right = buttons.into_iter().flatten().min().unwrap_or(width);
     Rect {
         x: 79,
         y: 23,
-        width: width.saturating_sub(84),
+        width: right.saturating_sub(84),
         height: 20,
     }
 }
 
+pub(crate) const TOOLBAR_BUTTON_WIDTH: u32 = 18;
+/// Narrower toolbars keep their room for the address.
+const MIN_BOOKMARK_TOOLBAR_WIDTH: u32 = 200;
+
+/// Left edge of the button that saves the page or takes it out again.
+pub(crate) fn bookmark_button_x(view: &BrowserChromeView, width: u32) -> Option<u32> {
+    let buttons = 1 + u32::from(view.offers_bookmark_list);
+    (view.offers_bookmarks && width >= MIN_BOOKMARK_TOOLBAR_WIDTH)
+        .then(|| width - 2 - buttons * TOOLBAR_BUTTON_WIDTH)
+}
+
+/// Left edge of the button that opens the list of saved pages.
+pub(crate) fn bookmark_list_button_x(view: &BrowserChromeView, width: u32) -> Option<u32> {
+    (view.offers_bookmark_list && width >= MIN_BOOKMARK_TOOLBAR_WIDTH)
+        .then(|| width - 2 - TOOLBAR_BUTTON_WIDTH)
+}
+
 /// Whether a surface point lies on the drawn address field.
-pub(crate) fn address_field_contains(width: u32, x: u32, y: u32) -> bool {
-    address_rect(width).contains(x, y)
+pub(crate) fn address_field_contains(view: &BrowserChromeView, width: u32, x: u32, y: u32) -> bool {
+    address_rect(view, width).contains(x, y)
 }
 
 /// Draw the address and, while it is being edited, its selection or caret.
@@ -966,10 +997,9 @@ fn draw_text(
         if cursor.saturating_add(glyph_width) > x.saturating_add(max_width) {
             break;
         }
-        let pixel_width = if is_japanese_glyph(character) { 7 } else { 5 };
         for (row, bits) in bitmap.iter().enumerate() {
-            for column in 0..pixel_width {
-                if bits & (1 << (pixel_width - 1 - column)) != 0 {
+            for column in 0..glyph_width {
+                if bits & (1 << (glyph_width - 1 - column)) != 0 {
                     fill(
                         frame,
                         width,
@@ -977,7 +1007,7 @@ fn draw_text(
                         stride,
                         Rect {
                             x: cursor + column,
-                            y: y + row as u32,
+                            y: (y + row as u32).saturating_sub(1),
                             width: 1,
                             height: 1,
                         },
@@ -1027,16 +1057,22 @@ fn draw_title(
     }
 }
 
-fn glyph_metrics(character: char) -> ([u8; 7], u32, u32) {
-    if let Some(bitmap) = japanese_glyph(character) {
-        (bitmap, 7, 8)
-    } else {
-        (ascii_glyph(character), 5, 6)
+/// The bitmap, its width and the width of its cell. Bitmaps start one row above
+/// the text position, where only the taller Japanese glyphs have pixels.
+fn glyph_metrics(character: char) -> ([u16; 9], u32, u32) {
+    let japanese = generated_font::JAPANESE_GLYPHS;
+    let code = character as u32;
+    match japanese.binary_search_by_key(&code, |(value, _)| *value) {
+        // The browser has a narrower ellipsis of its own.
+        Ok(index) if character != '…' => (japanese[index].1, 9, 10),
+        _ => {
+            let mut rows = [0; 9];
+            for (row, bits) in rows[1..].iter_mut().zip(ascii_glyph(character)) {
+                *row = bits.into();
+            }
+            (rows, 5, 6)
+        }
     }
-}
-
-fn is_japanese_glyph(character: char) -> bool {
-    japanese_glyph(character).is_some()
 }
 
 #[allow(clippy::too_many_arguments)] // Coordinates and row layout are bounds-checked together.
@@ -1254,75 +1290,6 @@ fn ascii_glyph(character: char) -> [u8; 7] {
     }
 }
 
-/// Seven-pixel glyphs used by the first-party Japanese permission prompt.
-/// The glyph set is intentionally local to this UI surface and covers every
-/// Japanese label rendered by that prompt.
-fn japanese_glyph(character: char) -> Option<[u8; 7]> {
-    Some(match character {
-        'サ' => [0x14, 0x14, 0x7f, 0x14, 0x24, 0x44, 0x04],
-        'イ' => [0x08, 0x10, 0x10, 0x30, 0x10, 0x10, 0x10],
-        'ト' => [0x08, 0x08, 0x08, 0x3e, 0x08, 0x08, 0x08],
-        '機' => [0x28, 0x7e, 0x28, 0x3e, 0x2a, 0x3e, 0x2a],
-        '能' => [0x7e, 0x42, 0x5a, 0x42, 0x5a, 0x42, 0x7e],
-        '許' => [0x48, 0x7e, 0x08, 0x3e, 0x08, 0x08, 0x08],
-        '可' => [0x7f, 0x41, 0x5d, 0x55, 0x55, 0x5d, 0x41],
-        '拒' => [0x08, 0x7f, 0x08, 0x3e, 0x22, 0x22, 0x3e],
-        '否' => [0x7f, 0x09, 0x09, 0x7f, 0x09, 0x09, 0x7f],
-        '取' => [0x12, 0x7f, 0x12, 0x3e, 0x2a, 0x3e, 0x2a],
-        '消' => [0x08, 0x7f, 0x08, 0x3e, 0x2a, 0x3e, 0x2a],
-        '権' => [0x28, 0x7e, 0x28, 0x7f, 0x49, 0x7f, 0x49],
-        '限' => [0x7f, 0x41, 0x5d, 0x55, 0x5d, 0x41, 0x7f],
-        '位' => [0x20, 0x2e, 0x2a, 0x3e, 0x2a, 0x2a, 0x2e],
-        '置' => [0x7f, 0x08, 0x7f, 0x41, 0x5d, 0x41, 0x7f],
-        '情' => [0x08, 0x7f, 0x08, 0x7f, 0x49, 0x7f, 0x49],
-        '報' => [0x7f, 0x49, 0x7f, 0x08, 0x3e, 0x2a, 0x3e],
-        'カ' => [0x08, 0x14, 0x22, 0x7f, 0x02, 0x04, 0x08],
-        'メ' => [0x10, 0x2a, 0x1c, 0x08, 0x14, 0x22, 0x00],
-        'ラ' => [0x1c, 0x08, 0x08, 0x7f, 0x02, 0x04, 0x08],
-        'マ' => [0x1c, 0x08, 0x08, 0x7f, 0x08, 0x08, 0x14],
-        'ク' => [0x10, 0x28, 0x28, 0x7e, 0x01, 0x02, 0x04],
-        '通' => [0x08, 0x3e, 0x2a, 0x3e, 0x08, 0x7f, 0x08],
-        '知' => [0x3e, 0x22, 0x3e, 0x08, 0x7f, 0x49, 0x7f],
-        'リ' => [0x42, 0x42, 0x42, 0x42, 0x42, 0x44, 0x38],
-        'ッ' => [0x00, 0x08, 0x1c, 0x2a, 0x08, 0x08, 0x08],
-        'プ' => [0x12, 0x2a, 0x1c, 0x08, 0x08, 0x08, 0x08],
-        '読' => [0x48, 0x7e, 0x08, 0x3e, 0x2a, 0x3e, 0x2a],
-        '書' => [0x7f, 0x08, 0x3e, 0x2a, 0x3e, 0x08, 0x7f],
-        '込' => [0x10, 0x1f, 0x11, 0x15, 0x13, 0x11, 0x10],
-        'フ' => [0x7e, 0x02, 0x02, 0x02, 0x04, 0x08, 0x10],
-        'ァ' => [0x08, 0x3e, 0x08, 0x08, 0x04, 0x04, 0x08],
-        'ル' => [0x42, 0x42, 0x42, 0x42, 0x42, 0x44, 0x38],
-        '選' => [0x3e, 0x12, 0x7f, 0x2a, 0x3e, 0x08, 0x1c],
-        '択' => [0x3e, 0x04, 0x7f, 0x24, 0x3e, 0x04, 0x0c],
-        'ダ' => [0x08, 0x14, 0x22, 0x7f, 0x02, 0x24, 0x48],
-        'ウ' => [0x08, 0x3e, 0x22, 0x22, 0x22, 0x24, 0x08],
-        'ン' => [0x08, 0x08, 0x04, 0x08, 0x10, 0x22, 0x42],
-        'ロ' => [0x7f, 0x41, 0x41, 0x41, 0x41, 0x41, 0x7f],
-        'ー' => [0x00, 0x00, 0x3e, 0x00, 0x00, 0x00, 0x00],
-        'ド' => [0x12, 0x2a, 0x1c, 0x08, 0x08, 0x08, 0x08],
-        '音' => [0x08, 0x7f, 0x08, 0x3e, 0x2a, 0x3e, 0x08],
-        '声' => [0x7f, 0x08, 0x3e, 0x22, 0x3e, 0x08, 0x7f],
-        '末' => [0x08, 0x08, 0x7f, 0x08, 0x18, 0x28, 0x48],
-        '端' => [0x28, 0x7e, 0x28, 0x3e, 0x2a, 0x3e, 0x28],
-        '背' => [0x7e, 0x42, 0x5a, 0x42, 0x7e, 0x08, 0x7f],
-        '景' => [0x7e, 0x42, 0x5a, 0x42, 0x7e, 0x08, 0x3e],
-        '同' => [0x7f, 0x41, 0x5d, 0x55, 0x5d, 0x41, 0x7f],
-        '期' => [0x28, 0x7e, 0x28, 0x7f, 0x2a, 0x3e, 0x2a],
-        '永' => [0x08, 0x1c, 0x2a, 0x08, 0x1c, 0x2a, 0x48],
-        '続' => [0x28, 0x7e, 0x28, 0x3e, 0x2a, 0x7f, 0x08],
-        '保' => [0x20, 0x2e, 0x2a, 0x3e, 0x2a, 0x2e, 0x20],
-        '存' => [0x08, 0x7f, 0x08, 0x3e, 0x2a, 0x3e, 0x08],
-        '画' => [0x7f, 0x41, 0x5d, 0x55, 0x5d, 0x41, 0x7f],
-        '面' => [0x7f, 0x41, 0x5d, 0x55, 0x5d, 0x41, 0x7f],
-        '維' => [0x28, 0x7e, 0x28, 0x7f, 0x49, 0x7f, 0x49],
-        '持' => [0x08, 0x7f, 0x08, 0x3e, 0x2a, 0x3e, 0x08],
-        'ゲ' => [0x10, 0x2a, 0x1c, 0x08, 0x24, 0x42, 0x00],
-        'ム' => [0x08, 0x08, 0x14, 0x14, 0x22, 0x22, 0x41],
-        'パ' => [0x12, 0x2a, 0x1c, 0x08, 0x08, 0x08, 0x08],
-        _ => return None,
-    })
-}
-
 #[cfg(test)]
 mod permission_prompt_tests;
 
@@ -1331,6 +1298,10 @@ mod address_row_tests;
 #[cfg(test)]
 mod file_picker_tests;
 
+#[cfg(test)]
+mod bookmark_tests;
+#[cfg(test)]
+mod japanese_text_tests;
 #[cfg(test)]
 mod tab_status_tests;
 
@@ -1358,7 +1329,7 @@ mod tests {
         );
         assert_eq!(&frame[0..4], &[TAB_BG[0], TAB_BG[1], TAB_BG[2], 255]);
         assert_eq!(
-            &frame[(30 * width + 300) * 4..(30 * width + 300) * 4 + 4],
+            &frame[(30 * width + 280) * 4..(30 * width + 280) * 4 + 4],
             &[ADDRESS_BG[0], ADDRESS_BG[1], ADDRESS_BG[2], 255]
         );
         // The chrome owns rows above PAGE_TOP and never draws page rows.

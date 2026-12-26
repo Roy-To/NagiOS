@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    echo "usage: $0 WORK_DIR x86_64-unknown-linux-musl|x86_64-unknown-linux-gnu" >&2
+    exit 2
+}
+
+[[ $# == 2 ]] || usage
+case "$2" in
+    x86_64-unknown-linux-musl|x86_64-unknown-linux-gnu) target=$2 ;;
+    *) usage ;;
+esac
+if [[ $(uname -sm) != "Linux x86_64" ]]; then
+    echo 'This build requires an x86-64 Linux host.' >&2
+    exit 1
+fi
+
+tools_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+# shellcheck source=source.env
+source "$tools_dir/source.env"
+mkdir -p -- "$1"
+work=$(cd -- "$1" && pwd -P)
+disk_floor_kib=60000000
+if [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
+    disk_floor_kib=5000000
+fi
+df -Pk "$work"
+if (( $(df -Pk "$work" | awk 'NR == 2 {print $4}') < disk_floor_kib )); then
+    echo "S-1 needs at least $disk_floor_kib KiB of free space." >&2
+    exit 1
+fi
+
+if [[ $target == *-musl ]]; then
+    : "${MUSL_SYSROOT:?Provide the prepared musl sysroot with target native libraries}"
+    : "${MUSL_CC:?Provide the musl C compiler}"
+    : "${MUSL_CXX:?Provide the musl C++ compiler}"
+    : "${MUSL_PKG_CONFIG_LIBDIR:?Provide the sysroot package-config search directories}"
+    [[ -d "$MUSL_SYSROOT" && "$MUSL_SYSROOT" != / ]]
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$MUSL_CXX"
+    export CC_x86_64_unknown_linux_musl="$MUSL_CC" CXX_x86_64_unknown_linux_musl="$MUSL_CXX"
+    export PKG_CONFIG_SYSROOT_DIR_x86_64_unknown_linux_musl="$MUSL_SYSROOT"
+    export PKG_CONFIG_LIBDIR_x86_64_unknown_linux_musl="$MUSL_PKG_CONFIG_LIBDIR"
+    export PKG_CONFIG_PATH_x86_64_unknown_linux_musl=""
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-C target-feature=+crt-static'
+fi
+
+archive="$work/servo-$SERVO_REV.tar.gz"
+verify_archive() {
+    printf '%s  %s\n' "$SERVO_SHA256" "$1" | sha256sum --check --status
+}
+if [[ ! -f "$archive" ]]; then
+    partial=$(mktemp "$work/servo-download.XXXXXXXX")
+    curl --fail --silent --show-error --location --proto '=https' \
+        --output "$partial" "https://codeload.github.com/servo/servo/tar.gz/$SERVO_REV"
+    verify_archive "$partial" || { echo 'Servo source SHA-256 mismatch.' >&2; exit 1; }
+    mv -- "$partial" "$archive"
+fi
+verify_archive "$archive" || { echo 'Servo source SHA-256 mismatch.' >&2; exit 1; }
+
+# Build from a fresh verified extraction. Keep the target directory to allow a
+# continuation without depending on a previously modified source checkout.
+source_dir=$(mktemp -d "$work/source.XXXXXXXX")
+tar -xzf "$archive" --strip-components=1 -C "$source_dir"
+cd -- "$source_dir"
+actual_rust=$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)
+[[ "$actual_rust" == "$SERVO_RUST" ]] || { echo 'Servo Rust pin mismatch.' >&2; exit 1; }
+rustup run "$SERVO_RUST" rustc --version
+export CARGO_TARGET_DIR="$work/target" CARGO_BUILD_JOBS=2
+export CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_INCREMENTAL=false
+
+# Keep resources built in, omit Servo's optional multiprocess mode and JIT.
+# A successful build alone does not establish static linking or compatibility.
+child=
+cargo_pid=
+stop_build() {
+    if [[ -n "$child" ]]; then kill -TERM "$child" 2>/dev/null || true; fi
+    if [[ -n "$cargo_pid" ]]; then kill -TERM -- "-$cargo_pid" 2>/dev/null || true; fi
+}
+trap 'stop_build; exit 130' INT TERM
+log=$(mktemp "$work/build-$target.XXXXXXXX.log")
+setsid timeout --foreground --signal=TERM --kill-after=60s 12h rustup run "$SERVO_RUST" cargo build \
+    --locked --release --target "$target" --package servoshell --bin servoshell \
+    --no-default-features --features bundled >"$log" 2>&1 &
+cargo_pid=$!
+# Monitor the same filesystem during Cargo's build and keep the failure log.
+while kill -0 "$cargo_pid" 2>/dev/null; do
+    if (( $(df -Pk "$work" | awk 'NR == 2 {print $4}') < disk_floor_kib )); then
+        echo "S-1 hit the $disk_floor_kib KiB disk floor. Build log: $log" >&2
+        stop_build
+        wait "$cargo_pid" || true
+        exit 1
+    fi
+    sleep 5 &
+    child=$!
+    wait "$child"
+    child=
+done
+wait "$cargo_pid" || { echo "Servo build failed. Build log: $log" >&2; exit 1; }
+printf 'Servo %s (%s)\nBinary: %s\nBuild log: %s\n' "$SERVO_REV" "$target" \
+    "$CARGO_TARGET_DIR/$target/release/servoshell" "$log"

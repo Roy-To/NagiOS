@@ -1,0 +1,36 @@
+name: Desktop pointer Linux Host
+
+on:
+  push:
+    branches: [codex/w1-s2-pointer-*]
+    paths:
+      - .github/workflows/desktop-pointer-host.yml
+      - crates/nagi-desktop-surface-contract/**
+      - user/nagi-init/src/linux_release_pointer*
+      - user/nagi-init/src/linux_release_desktop*
+      - user/nagi-init/src/linux_owner_registration_console*
+      - user/nagi-init/src/desktop_shell_model.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pointer-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Run the surface contract
+        run: cargo test --locked -p nagi-desktop-surface-contract
+      - name: Run the Linux pointer reader tests
+        env:
+          RUSTFLAGS: --cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer
+        run: >
+          cargo test --release --locked --manifest-path user/nagi-init/Cargo.toml
+          --features desktop-login,linux-service-action-bridge,system-service-readiness,production-session
+          --bin nagi-init -- linux_release_desktop::pointer::

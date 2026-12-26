@@ -1,0 +1,47 @@
+name: Files model runtime contracts on Linux Host
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/files-model-runtime-linux-host.yml'
+      - 'user/nagi-model-manager/**'
+      - 'crates/nagi-model/**'
+      - 'apps/nagi-files/**'
+
+permissions:
+  contents: read
+
+jobs:
+  model-runtime-contracts:
+    if: github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Exercise model receipt, residency, and unavailable backend contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          selectors=(
+            receipts::tests::synthetic_durable_commit_and_new_manager_reopen_rehash_actual_bytes
+            service::tests::dropping_the_service_unloads_once_and_unload_is_idempotent
+            service::tests::construction_and_selection_do_not_open_or_load_a_model
+            runtime::tests::exposes_backend_health_and_resource_reporting_and_handles_unavailable_backend
+          )
+          for selector in "${selectors[@]}"; do
+            result=$(cargo test --locked -p nagi-model-manager --lib -- "$selector" --exact)
+            printf '%s\n' "$result"
+            grep -Fq '1 passed; 0 failed' <<< "$result"
+          done
+      - name: Exercise the independent Files provider with no provisioned model
+        shell: bash
+        run: |
+          set -euo pipefail
+          result=$(cargo test --locked --manifest-path apps/nagi-files/Cargo.toml --lib \
+            -- tests::sandbox_trash_persists_across_process_reopen_and_restores_resource_identity --exact)
+          printf '%s\n' "$result"
+          grep -Fq '1 passed; 0 failed' <<< "$result"
