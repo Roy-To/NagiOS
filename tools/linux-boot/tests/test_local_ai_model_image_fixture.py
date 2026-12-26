@@ -50,6 +50,18 @@ class LocalAiImageTests(unittest.TestCase):
                 stream.write(bytes([original[0] ^ 1]))
             self.assertNotEqual(verify(pin, "7").returncode, 0)
 
+    def test_descriptor_is_read_only_as_a_regular_fixture_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "image"
+            pin = fixture.create(output, 7, MKE2FS)
+            descriptor = output / fixture.DESCRIPTOR
+            raw_descriptor = descriptor.read_bytes()
+            descriptor.rename(output / "descriptor.saved")
+            descriptor.symlink_to("descriptor.saved")
+            with self.assertRaises((OSError, ValueError)):
+                fixture.verify(output, pin, 7, DEBUGFS)
+            self.assertEqual((output / "descriptor.saved").read_bytes(), raw_descriptor)
+
     def test_integrity_check_and_payload_readback_use_the_same_private_snapshot(self):
         with tempfile.TemporaryDirectory() as root:
             output = Path(root) / "created"

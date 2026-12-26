@@ -52,7 +52,13 @@ def descriptor(generation: int, storage: dict) -> dict:
 
 
 def read_descriptor(path: Path) -> bytes:
-    with path.open("rb") as source:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        metadata = os.fstat(source.fileno())
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError("fixture descriptor is not a regular file")
+        if metadata.st_size > MAX_DESCRIPTOR:
+            raise ValueError("fixture descriptor exceeds its size limit")
         raw = source.read(MAX_DESCRIPTOR + 1)
     if len(raw) > MAX_DESCRIPTOR:
         raise ValueError("fixture descriptor exceeds its size limit")
