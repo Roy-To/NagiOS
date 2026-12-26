@@ -788,6 +788,35 @@ fn duplicate_action_has_its_own_action_id_and_preserves_the_source() {
 }
 
 #[test]
+fn duplicate_uses_the_last_available_name_and_rejects_an_exhausted_directory() {
+    let mut service = memory_service();
+    let source = service
+        .provider_mut()
+        .insert_file(&Location::parse("日本語.txt").unwrap(), b"source")
+        .unwrap();
+    let first = Location::parse("日本語 copy.txt").unwrap();
+    let first_entry = service.provider_mut().insert_file(&first, b"existing").unwrap();
+    for suffix in 2..1000 {
+        let path = Location::parse(&format!("日本語 copy {suffix}.txt")).unwrap();
+        service.provider_mut().insert_file(&path, b"existing").unwrap();
+    }
+    let (last, _) = service
+        .duplicate(&source, Actor::User, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(last.name.as_str(), "日本語 copy 1000.txt");
+    assert_eq!(service.read_file(&last.child_location()).unwrap(), b"source");
+    let before = service.list(&Location::root()).unwrap();
+    let failure = service
+        .duplicate(&source, Actor::User, &CancellationToken::new())
+        .unwrap_err();
+    assert_eq!(failure.kind, FilesErrorKind::Conflict);
+    assert_eq!(service.list(&Location::root()).unwrap(), before);
+    assert_eq!(service.metadata(&first).unwrap().id, first_entry.id);
+    assert_eq!(service.read_file(&first).unwrap(), b"existing");
+    assert_eq!(service.read_file(&source.child_location()).unwrap(), b"source");
+}
+
+#[test]
 fn tags_are_resource_metadata_with_permission_checks_and_copy_identity_rules() {
     let mut service = memory_service();
     let source = service
