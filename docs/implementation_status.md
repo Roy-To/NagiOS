@@ -19,15 +19,8 @@ descriptor 4 and uses `nagi-home-owner-channel` version 1 to list apps and send
 the selected app back. The product keeps its existing unreadable-list state
 when PID 1 supplies no owner stream or answers `apps_unavailable`; it renders a
 successful empty list separately. `open_refused` keeps Home open on that app
-with localized English and Japanese text and an accessible error state that
-clears when the selection changes; `open_accepted` exits cleanly so
+with localized English and Japanese text, and `open_accepted` exits cleanly so
 PID 1 can start the app after Home is gone.
-
-The public `HomeFrame` keeps its existing fields and struct-literal shape.
-`HomeScreen::items()` carries the screen's owner-refusal state into the
-accessibility items and adds the localized Alert only for that refusal; it is
-removed when the selection changes. The existing frame-only `home_items`
-function remains available for callers that construct a frame directly.
 
 A successful owner listing supplies Home's local `apps.discover` filter so the
 listed apps can be found in Search and sent back for opening; PID 1 still
@@ -38,28 +31,26 @@ Japanese names instead of the owner-supplied manifest name.
 The Host tests cover both listing states, refusal followed by a different
 accepted app, search and opening through the owner channel, the unavailable
 listing remaining unauthorized, known-name localization in both languages,
-the localized refusal status and its glyphs, the existing `HomeFrame`
-initializer shape, and Escape closing Home before the first picture while the
-owner is still answering. The pinned `nightly-2025-08-01` aarch64 macOS Host
-passed 164 tests and warning-denied
+and the localized refusal status and its glyphs. The pinned
+`nightly-2025-08-01` aarch64 macOS Host passed 152 tests and warning-denied
 all-targets Clippy. The x86-64 Linux all-targets check passed; product Linux
 execution and QEMU were not run. PID 1, manifests, images, storage, Session and
 workflows are unchanged, and the current image still supplies no descriptor 4.
 
 ## Home owner channel contract, version 1 — 2026-12-25
 
-Status: **PARTIAL for 0.2-M26; Home's product client uses the crate, but PID 1 does not connect to it yet.**
+Status: **PARTIAL for 0.2-M26; used by the feature-gated Home client.**
 `crates/nagi-home-owner-channel` holds the frames, types, limits and message
 order for listing apps, opening one and searching files and notes, between Home
 and PID 1. It also keeps the order of the answers when a request overtakes a
 search. It checks form only: PID 1 still has to decide whether an app is
 installed, startable and permitted, and no search runs behind it yet.
 
-The contract is not final until its boundary review. The Home product feature
-depends on the crate and sends these frames when PID 1 supplies descriptor 4.
-PID 1 does not depend on the crate yet, and no package manifest or image
-provides descriptor 4. The tests ran on a macOS Host; product Linux and QEMU
-were not run.
+The Home product's `linux-product-entry` feature enables the dependency,
+and the Home surface uses the client to list and open apps. The PID 1
+responder and the package/image provision of the owner descriptor are still
+pending in this change.
+The contract tests ran on macOS Host; product Linux and QEMU were not run.
 
 # PID 1's reap receipt says how an app ended — 2026-12-25
 
