@@ -472,6 +472,51 @@ fn settings_pointer_reads_the_current_snapshot_before_retrying_a_conflicting_sav
     assert_eq!(store.writes.get(), 2);
 }
 
+#[test]
+fn settings_reload_button_retries_language_sync_without_saving_again() {
+    let store = Rc::new(PointerSettingsStore::default());
+    let mirrors = Cell::new(0);
+    let mut open = || Ok(Rc::clone(&store));
+    let mut mirror = |locale| {
+        assert_eq!(locale, Locale::JaJp);
+        let attempts = mirrors.get() + 1;
+        mirrors.set(attempts);
+        if attempts == 1 {
+            Err(std::io::Error::other("fixture mirror unavailable"))
+        } else {
+            Ok(())
+        }
+    };
+    let mut change_password = |_: &[u8], _: &[u8]| PasswordResult::Unavailable;
+    let mut settings = ProductSettings::open(SettingsRuntime {
+        pre_login_locale: Locale::EnUs,
+        open: &mut open,
+        mirror_locale: &mut mirror,
+        change_password: &mut change_password,
+    });
+    let mut keyboard = ProductSettingsKeyboard::default();
+    let saved = preferences(Locale::JaJp, ThemeMode::Light);
+    assert_eq!(
+        settings.handle_surface_input(&mut keyboard, pointer_press(1)),
+        ProductSettingsAction::Redraw(saved)
+    );
+    assert_eq!(
+        settings.presentation().status,
+        SettingsStatus::LocaleSyncFailed
+    );
+    assert_eq!(store.saved.get(), Some(saved));
+    assert_eq!(store.writes.get(), 1);
+
+    assert_eq!(
+        settings.handle_surface_input(&mut keyboard, pointer_press(5)),
+        ProductSettingsAction::Redraw(saved)
+    );
+    assert_eq!(settings.presentation().status, SettingsStatus::Idle);
+    assert_eq!(settings.presentation().focus(), 5);
+    assert_eq!(mirrors.get(), 2);
+    assert_eq!(store.writes.get(), 1);
+}
+
 impl PreferencesPersistence for ReloadRequiredStore {
     fn reload(&mut self) -> Result<ReadPreferences, PreferencesError> {
         Err(PreferencesError::Conflict)
