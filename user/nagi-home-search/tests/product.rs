@@ -150,6 +150,21 @@ impl Desktop {
         assert!(sent.unwrap());
     }
 
+    fn pointer_button(&mut self, button: u16, pressed: bool, x: u16, y: u16) {
+        assert!(self
+            .server
+            .dispatch_input(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::PointerButton {
+                    button,
+                    pressed,
+                    x,
+                    y,
+                },
+            )
+            .unwrap());
+    }
+
     /// Presses a key and returns the picture it leads to.
     fn press(&mut self, code: u16) -> Vec<u8> {
         self.send(code, true);
@@ -842,40 +857,50 @@ fn a_surface_closed_by_the_desktop_ends_the_session() {
     );
 }
 
+fn home_focus_row_top(pixels: &[u8], width: usize) -> u16 {
+    let focus = nagi_ui::color(nagi_ui::ThemeMode::Light, nagi_ui::ColorRole::Focus);
+    let focus = [focus.red, focus.green, focus.blue, focus.alpha];
+    pixels
+        .chunks_exact(width * 4)
+        .position(|row| row[8 * 4..9 * 4] == focus)
+        .expect("selected app outline") as u16
+}
+
 #[test]
 fn home_primary_press_opens_the_drawn_app_by_identity() {
     let mut desktop = Desktop::start((320, 200), Locale::EnUs, apps());
     desktop.frame();
-    let focus = nagi_ui::color(nagi_ui::ThemeMode::Light, nagi_ui::ColorRole::Focus);
-    let focus = [focus.red, focus.green, focus.blue, focus.alpha];
-    let row_top = |pixels: &[u8]| {
-        pixels
-            .chunks_exact(320 * 4)
-            .position(|row| row[8 * 4..9 * 4] == focus)
-            .expect("selected app outline") as u16
-    };
-    let notes = row_top(&desktop.press(DOWN));
-    let files = row_top(&desktop.press(DOWN));
+    let notes = home_focus_row_top(&desktop.press(DOWN), 320);
+    let files = home_focus_row_top(&desktop.press(DOWN), 320);
     for (button, pressed, x, y) in [
         (2, true, 12, notes + 2),
         (1, false, 12, notes + 2),
         (1, true, 0, notes + 2),
         (1, true, 12, files + 2),
     ] {
-        assert!(desktop
-            .server
-            .dispatch_input(
-                InputSecurityMode::Ordinary,
-                SurfaceInputKind::PointerButton {
-                    button,
-                    pressed,
-                    x,
-                    y
-                },
-            )
-            .unwrap());
+        desktop.pointer_button(button, pressed, x, y);
     }
     assert_eq!(desktop.end(), launch("org.nagi.files"));
+}
+
+#[test]
+fn home_primary_press_keeps_one_owner_request_in_flight() {
+    let (home_owner, was_asked, owner) = owner_that_never_answers_an_open(Silence::Waits);
+    let mut desktop = start_owner(home_owner);
+    desktop.frame();
+    let notes = home_focus_row_top(&desktop.press(DOWN), 640);
+    let files = home_focus_row_top(&desktop.press(DOWN), 640);
+
+    desktop.pointer_button(1, true, 12, notes + 2);
+    was_asked.recv_timeout(TIMEOUT).unwrap();
+    desktop.frame();
+    desktop.pointer_button(1, false, 12, notes + 2);
+    desktop.pointer_button(1, true, 12, files + 2);
+    desktop.frame();
+    desktop.send(ESC, true);
+
+    assert_eq!(desktop.end(), SessionEnd::OpenUnanswered);
+    assert!(!owner.join().unwrap(), "a second click reached the owner");
 }
 
 #[test]
