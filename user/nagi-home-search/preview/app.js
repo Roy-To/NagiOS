@@ -264,6 +264,9 @@
       if (!cancelQuestion()) showQuestionPhase(null);
     };
     field.addEventListener("input", resetQuestionOutcome);
+    scenarios.addEventListener("change", () => {
+      if (questionPhase !== "invalid") resetQuestionOutcome();
+    });
     showQuestionPhase(questionPhase);
     const fake = createFakeQuestion(({ phase }) => {
       const busy = phase === "loading" || phase === "generating";
