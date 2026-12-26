@@ -358,17 +358,17 @@ def edits(s: Scenario) -> dict[str, bool]:
         # A restore counts only if Data showed the move to the trash first.
         "restored note kept": restored is not None and not restored.deleted
         and any(note.deleted for note in view.revisions("restore note"))
-        and s.evidence["note moved to the trash before the restore"],
+        and s.evidence.get("note moved to the trash before the restore") is True,
         "deleted note stays in the trash": gone is not None and gone.deleted,
         "event edited": view.event("Moved event!") and not view.event("first event"),
         "deleted event gone": not view.event("cancel event")
-        and s.evidence["event saved before it was deleted"],
+        and s.evidence.get("event saved before it was deleted") is True,
         "item renamed": "z-renamed" in view.files and "c-rename-me" not in view.files,
         "restored item kept": "a-restore" in view.files
-        and s.evidence["a-restore moved to the trash"],
+        and s.evidence.get("a-restore moved to the trash") is True,
         "deleted item in the trash": "0-trash" not in view.files and len(view.trash) == 1
-        and s.evidence["0-trash created before it was moved to the trash"]
-        and s.evidence["0-trash moved to the trash"],
+        and s.evidence.get("0-trash created before it was moved to the trash") is True
+        and s.evidence.get("0-trash moved to the trash") is True,
     })
     s.info["Files trash entries at the end"] = sorted(view.trash)
     return checks

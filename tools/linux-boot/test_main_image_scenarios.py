@@ -287,3 +287,17 @@ class ScenarioEvidenceTests(unittest.TestCase):
                 with patch.object(scenarios, "read_data", return_value=DataView()):
                     checks = scenarios.edits(scenario)
                 self.assertIs(checks["signed out before reboot"], signed_out)
+
+    def test_edit_restore_requires_an_explicit_intermediate_observation(self):
+        for recorded in (None, False, "unobserved", True):
+            with self.subTest(recorded=recorded):
+                scenario = Mock(password="fixture-password", evidence={}, info={})
+                if recorded is not None:
+                    scenario.evidence["note moved to the trash before the restore"] = recorded
+                view = DataView(
+                    notes={"id": Note("restore note", "kept", False, 3)},
+                    history={"id": [Note("restore note", "kept", True, 2)]},
+                )
+                with patch.object(scenarios, "read_data", return_value=view):
+                    checks = scenarios.edits(scenario)
+                self.assertIs(checks["restored note kept"], recorded is True)
