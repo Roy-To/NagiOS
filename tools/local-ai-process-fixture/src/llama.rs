@@ -65,6 +65,7 @@ impl Llama {
                 "--no-escape",
                 "--no-display-prompt",
                 "--no-warmup",
+                "--no-repack",
                 // The pinned completion tool emits generated tokens at output
                 // verbosity. Pausing the logger also suppresses those tokens.
                 "--log-verbosity",

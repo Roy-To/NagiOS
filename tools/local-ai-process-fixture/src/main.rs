@@ -2,12 +2,14 @@
 
 #![forbid(unsafe_code)]
 
+mod admission;
 mod llama;
 
 use nagi_local_ai_channel::{
     read_frame, write_frame, Admission, Client, Failure, FrameError, Lifecycle, Message, Stage,
     Stop, Terminal,
 };
+use nagi_model::{MemoryAdmissionAccount, MemoryReservation};
 use std::io::{self, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
@@ -17,6 +19,8 @@ use std::time::{Duration, Instant};
 const WORK_LIMIT: Duration = Duration::from_secs(2);
 const LLAMA_WORK_LIMIT: Duration = Duration::from_secs(150);
 const POLL: Duration = Duration::from_millis(20);
+// Granite's existing fixture minimum, pending E-11 product measurements.
+const FIXTURE_MODEL_MINIMUM_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 const WRITE_LIMIT: Duration = Duration::from_millis(500);
 
 struct DeadlineWriter<'a> {
@@ -58,14 +62,16 @@ fn failure(stream: &UnixStream, id: u64, reason: Failure) -> Result<(), FrameErr
     )
 }
 
-struct Work {
+struct Work<'a> {
     id: u64,
     deadline: Instant,
     hold: bool,
     inference: Option<llama::Inference>,
+    // Drop the child before releasing its reservation on every exit path.
+    _reservation: Option<MemoryReservation<'a, admission::HostMemory>>,
 }
 
-impl Work {
+impl Work<'_> {
     fn wait_time(&self, now: Instant) -> Duration {
         let left = self.deadline.saturating_duration_since(now);
         if self.hold {
@@ -89,7 +95,7 @@ impl Work {
 }
 
 fn stop_work(
-    work: &mut Option<Work>,
+    work: &mut Option<Work<'_>>,
     lifecycle: &mut Lifecycle,
     id: u64,
 ) -> Result<(), FrameError> {
@@ -102,6 +108,22 @@ fn stop_work(
     }
     if !lifecycle.confirm_stopped(id, Instant::now()) {
         return Err(FrameError::Invalid);
+    }
+    Ok(())
+}
+
+fn write_reply(
+    stream: &UnixStream,
+    lifecycle: &mut Lifecycle,
+    id: u64,
+    now: Instant,
+) -> Result<(), FrameError> {
+    let terminal = lifecycle
+        .begin_write(id, now, WRITE_LIMIT)
+        .ok_or(FrameError::Invalid)?;
+    let sent = send(stream, id, &Message::Terminal(terminal), now + WRITE_LIMIT);
+    if !lifecycle.finish_write(id, Instant::now(), sent.is_ok()) {
+        return sent.and(Err(FrameError::Io(io::ErrorKind::TimedOut.into())));
     }
     Ok(())
 }
@@ -122,7 +144,8 @@ fn serve(
     });
 
     let mut lifecycle = Lifecycle::default();
-    let mut work: Option<Work> = None;
+    let resources = MemoryAdmissionAccount::new(admission::HostMemory, 0);
+    let mut work = None;
     loop {
         let now = Instant::now();
         if let Some(Stop::WorkDeadline(id)) = lifecycle.expire(now) {
@@ -150,6 +173,21 @@ fn serve(
                     };
                 match lifecycle.start(id, deadline) {
                     Admission::Accepted => {
+                        let reservation = if engine.is_some() {
+                            match admission::reserve(&resources, FIXTURE_MODEL_MINIMUM_BYTES) {
+                                Ok(token) => Some(token),
+                                Err(reason) => {
+                                    let now = Instant::now();
+                                    if !lifecycle.approve(id, Terminal::Failed(reason), now) {
+                                        return Err(FrameError::Invalid);
+                                    }
+                                    write_reply(&stream, &mut lifecycle, id, now)?;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         let inference = engine
                             .as_ref()
                             .map(|engine| engine.start(prompt))
@@ -165,6 +203,7 @@ fn serve(
                             deadline,
                             hold: std::mem::take(&mut hold_first),
                             inference,
+                            _reservation: reservation,
                         });
                         send(&stream, id, &Message::Stage(stage), now + WRITE_LIMIT)?;
                     }
@@ -196,18 +235,7 @@ fn serve(
                     continue;
                 }
                 work = None;
-                let terminal = lifecycle
-                    .begin_write(id, ready, WRITE_LIMIT)
-                    .ok_or(FrameError::Invalid)?;
-                let sent = send(
-                    &stream,
-                    id,
-                    &Message::Terminal(terminal),
-                    ready + WRITE_LIMIT,
-                );
-                if !lifecycle.finish_write(id, Instant::now(), sent.is_ok()) {
-                    return sent.and(Err(FrameError::Io(io::ErrorKind::TimedOut.into())));
-                }
+                write_reply(&stream, &mut lifecycle, id, ready)?;
             }
         }
     }
@@ -222,6 +250,17 @@ fn main() -> Result<(), FrameError> {
             false,
             Some(llama::Llama::verify(executable.into(), model.into()).map_err(FrameError::Io)?),
         ),
+        [flag, baseline, optimized, model] if flag == "--llama-profiles" => {
+            let chosen = if admission::avx2_available() {
+                optimized
+            } else {
+                baseline
+            };
+            (
+                false,
+                Some(llama::Llama::verify(chosen.into(), model.into()).map_err(FrameError::Io)?),
+            )
+        }
         _ => return Err(FrameError::Invalid),
     };
     let fd = io::stdin()
