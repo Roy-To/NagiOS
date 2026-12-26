@@ -920,7 +920,7 @@ pub(super) fn run_release_login(
     let name = recovered
         .release_owner_login_name(&mut console)
         .map_err(|_| BackendError::Unavailable)?;
-    let locale = recovered.system_locale();
+    let mut locale = recovered.system_locale();
     let mut unlock = crate::login_screen::LinuxOwnerUnlock::new(&name, locale);
     // Failing earlier than this leaves the reason for the caller to show.
     super::linux_startup_stop::hand_over_display(startup_stop, || console.present_unlock(&unlock))
@@ -1120,6 +1120,8 @@ pub(super) fn run_release_login(
                                 .checked_add(1)
                                 .ok_or(BackendError::Unavailable)?;
                             drop(attached);
+                            // Settings may have changed it during this Session.
+                            locale = authority.system_locale().unwrap_or(locale);
                             unlock = crate::login_screen::LinuxOwnerUnlock::new(&name, locale);
                             unlock.resume_throttle(
                                 authority
