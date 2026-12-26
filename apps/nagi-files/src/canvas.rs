@@ -409,7 +409,7 @@ fn draw_inspector(
 
     let size = entry
         .size_bytes
-        .map_or_else(|| "—".to_owned(), |bytes| format!("{bytes} B"));
+        .map_or_else(|| "-".to_owned(), |bytes| format!("{bytes} B"));
     if !draw_inspector_pair(
         canvas,
         bounds,

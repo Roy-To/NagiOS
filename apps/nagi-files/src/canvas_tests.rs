@@ -473,3 +473,25 @@ fn long_inspector_locations_fit_the_value_width_and_keep_their_terminal_text() {
         }
     }
 }
+
+#[test]
+fn unknown_size_uses_a_supported_placeholder_in_every_locale() {
+    for locale in [Locale::EnUs, Locale::JaJp] {
+        let mut state = FilesViewState::new(Location::root());
+        let mut entry = text_file(45, "unknown-size.bin");
+        entry.size_bytes = None;
+        state.entries.push(entry);
+        state.select(ResourceId(45), false).unwrap();
+
+        let canvas = draw(&state, FilesCanvasRect::new(0, 0, 320, 200), locale);
+        assert!(canvas.commands.iter().any(|command| matches!(
+            command,
+            DrawCommand::Text(_, value, TypeRole::Caption, ColorRole::TextPrimary)
+                if value == "-"
+        )));
+        assert!(!canvas.commands.iter().any(|command| matches!(
+            command,
+            DrawCommand::Text(_, value, _, _) if value.contains('—')
+        )));
+    }
+}
