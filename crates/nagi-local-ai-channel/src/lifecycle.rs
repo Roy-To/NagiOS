@@ -4,6 +4,8 @@
 use crate::{Failure, Terminal, MAX_ANSWER_BYTES};
 use std::time::{Duration, Instant};
 
+const STOP_LIMIT: Duration = Duration::from_secs(1);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admission {
     Accepted,
@@ -18,6 +20,7 @@ pub enum Stop {
     Revoked(u64),
     WorkDeadline(u64),
     SendDeadline(u64),
+    StopDeadline(u64),
 }
 
 #[derive(Default)]
@@ -37,15 +40,20 @@ enum State {
         id: u64,
         deadline: Instant,
     },
+    Stopping {
+        id: u64,
+        deadline: Instant,
+    },
     Closed,
 }
 
 impl State {
     fn id(&self) -> Option<u64> {
         match self {
-            Self::Running { id, .. } | Self::Approved { id, .. } | Self::Sending { id, .. } => {
-                Some(*id)
-            }
+            Self::Running { id, .. }
+            | Self::Approved { id, .. }
+            | Self::Sending { id, .. }
+            | Self::Stopping { id, .. } => Some(*id),
             Self::Idle | Self::Closed => None,
         }
     }
@@ -82,6 +90,7 @@ impl Lifecycle {
         matches!(self.state, State::Running { id: active, deadline } if active == id && now < deadline)
     }
 
+    /// Call only once the engine has completed the request and released its work.
     pub fn approve(&mut self, id: u64, reply: Terminal, now: Instant) -> bool {
         let State::Running {
             id: active,
@@ -158,15 +167,42 @@ impl Lifecycle {
         accepted
     }
 
-    pub fn cancel(&mut self, id: u64) -> Option<Stop> {
+    pub fn cancel(&mut self, id: u64, now: Instant) -> Option<Stop> {
         if self.state.id() != Some(id) {
             return None;
         }
-        self.state = match self.state {
-            State::Sending { .. } => State::Closed,
-            _ => State::Idle,
-        };
+        match self.state {
+            State::Running { .. } => self.begin_stop(id, now),
+            State::Approved { .. } => self.state = State::Idle,
+            State::Sending { .. } => self.state = State::Closed,
+            State::Stopping { .. } | State::Closed | State::Idle => return None,
+        }
         Some(Stop::Cancelled(id))
+    }
+
+    fn begin_stop(&mut self, id: u64, now: Instant) {
+        self.state = match now.checked_add(STOP_LIMIT) {
+            Some(deadline) => State::Stopping { id, deadline },
+            None => State::Closed,
+        };
+    }
+
+    /// The trusted engine owner calls this after verifying that this request
+    /// can no longer execute on the engine. A late or unrelated acknowledgement
+    /// never permits another request.
+    pub fn confirm_stopped(&mut self, id: u64, now: Instant) -> bool {
+        let State::Stopping {
+            id: active,
+            deadline,
+        } = self.state
+        else {
+            return false;
+        };
+        if active != id || now >= deadline {
+            return false;
+        }
+        self.state = State::Idle;
+        true
     }
 
     /// Revocation is terminal even on an idle channel and takes priority over
@@ -179,15 +215,21 @@ impl Lifecycle {
 
     pub fn expire(&mut self, now: Instant) -> Option<Stop> {
         match self.state {
-            State::Running { id, deadline } | State::Approved { id, deadline, .. }
-                if now >= deadline =>
-            {
+            State::Running { id, deadline } if now >= deadline => {
+                self.begin_stop(id, now);
+                Some(Stop::WorkDeadline(id))
+            }
+            State::Approved { id, deadline, .. } if now >= deadline => {
                 self.state = State::Idle;
                 Some(Stop::WorkDeadline(id))
             }
             State::Sending { id, deadline } if now >= deadline => {
                 self.state = State::Closed;
                 Some(Stop::SendDeadline(id))
+            }
+            State::Stopping { id, deadline } if now >= deadline => {
+                self.state = State::Closed;
+                Some(Stop::StopDeadline(id))
             }
             _ => None,
         }
