@@ -998,6 +998,16 @@ fn sdk_manifest_must_match_signed_install_fields_before_the_store_changes() {
         Err(Error::InvalidManifest(ManifestDiagnostic::InvalidTarget))
     ));
 
+    let different_grants = [
+        CapabilityRequest {
+            id: "storage.read",
+            purpose_key: None,
+        },
+        CapabilityRequest {
+            id: "files.move",
+            purpose_key: None,
+        },
+    ];
     for (candidate, expected) in [
         (
             AppManifestContract {
@@ -1033,6 +1043,13 @@ fn sdk_manifest_must_match_signed_install_fields_before_the_store_changes() {
         (
             AppManifestContract {
                 requested_capabilities: &sdk.requested_capabilities[..1],
+                ..sdk
+            },
+            Error::CapabilitiesMismatch,
+        ),
+        (
+            AppManifestContract {
+                requested_capabilities: &different_grants,
                 ..sdk
             },
             Error::CapabilitiesMismatch,
