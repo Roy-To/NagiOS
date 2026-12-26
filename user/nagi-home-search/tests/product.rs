@@ -443,19 +443,24 @@ fn start_owner(owner: UnixStream) -> Desktop {
 }
 
 #[cfg(target_os = "linux")]
-fn start_home_product(surface: UnixStream, owner: UnixStream) -> std::process::Child {
+fn home_product_command(surface: UnixStream, owner: UnixStream) -> std::process::Command {
     use std::os::fd::OwnedFd;
     use std::process::{Command, Stdio};
 
     // Assign the inherited streams in the child without changing parent descriptors.
-    Command::new("/bin/sh")
+    let mut command = Command::new("/bin/sh");
+    command
         .args(["-c", r#"exec 3<&0 4<&1 0<&- 1>&-; exec "$@""#, "sh"])
         .arg(env!("CARGO_BIN_EXE_nagi-home-product"))
         .args(["--locale", "en-US"])
         .stdin(Stdio::from(OwnedFd::from(surface)))
-        .stdout(Stdio::from(OwnedFd::from(owner)))
-        .spawn()
-        .unwrap()
+        .stdout(Stdio::from(OwnedFd::from(owner)));
+    command
+}
+
+#[cfg(target_os = "linux")]
+fn start_home_product(surface: UnixStream, owner: UnixStream) -> std::process::Child {
+    home_product_command(surface, owner).spawn().unwrap()
 }
 
 #[cfg(target_os = "linux")]
@@ -472,6 +477,144 @@ fn wait_for_home(mut child: std::process::Child) -> std::process::ExitStatus {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn executable_negotiates_wheel_and_clicks_the_app_revealed_by_scrolling() {
+    use nagi_desktop_surface_contract::POINTER_WHEEL_LAUNCH_ENV;
+
+    let (surface, mut desktop) = surface_pair((320, 120));
+    let (owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let child = home_product_command(surface, owner)
+        .env(POINTER_WHEEL_LAUNCH_ENV, "1")
+        .spawn()
+        .unwrap();
+
+    desktop.initialize().unwrap();
+    desktop.focus(1).unwrap();
+    let mut end = OwnerEnd::new();
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+    let apps: Vec<_> = (0..8)
+        .map(|index| {
+            owner_app(
+                &format!("org.nagi.fixture{index}"),
+                &format!("Fixture {index}"),
+            )
+        })
+        .collect();
+    let target = apps.last().unwrap().id.clone();
+    end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
+    while desktop.receive_frame().unwrap() != Some(true) {}
+
+    // The compact frame has room for only the first few apps. Scroll from
+    // inside its first row by seven notches, without any key input.
+    let wheel = SurfaceInputKind::PointerWheel {
+        x: 12,
+        y: 38,
+        horizontal: 0,
+        vertical: -7 * 120,
+    };
+    assert!(desktop
+        .dispatch_input(InputSecurityMode::Ordinary, wheel)
+        .unwrap());
+    while desktop.receive_frame().unwrap() != Some(true) {}
+    let pixels = &desktop.presented_frame().unwrap().pixels;
+    let row = home_focus_row_top(pixels, 320);
+    assert!(desktop
+        .dispatch_input(
+            InputSecurityMode::Ordinary,
+            SurfaceInputKind::PointerButton {
+                button: 1,
+                pressed: true,
+                x: 12,
+                y: row + 2,
+            },
+        )
+        .unwrap());
+    assert_eq!(
+        end.receive(&mut pid_one).unwrap(),
+        HomeOperation::OpenApp { id: target }
+    );
+    end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
+    while desktop.receive_frame().unwrap() != Some(true) {}
+    assert!(wait_for_home(child).success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn executable_without_wheel_opt_in_still_uses_primary_clicks() {
+    use nagi_desktop_surface_contract::POINTER_WHEEL_LAUNCH_ENV;
+
+    let (surface, mut desktop) = surface_pair((320, 200));
+    let (owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let child = home_product_command(surface, owner)
+        .env_remove(POINTER_WHEEL_LAUNCH_ENV)
+        .spawn()
+        .unwrap();
+
+    desktop.initialize().unwrap();
+    desktop.focus(1).unwrap();
+    let mut end = OwnerEnd::new();
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+    let apps = vec![
+        owner_app("org.nagi.notes", "Notes"),
+        owner_app("org.nagi.files", "Files"),
+    ];
+    end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
+    while desktop.receive_frame().unwrap() != Some(true) {}
+
+    let mut select_row = || {
+        assert!(desktop
+            .dispatch_input(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::Key {
+                    code: DOWN,
+                    pressed: true
+                },
+            )
+            .unwrap());
+        while desktop.receive_frame().unwrap() != Some(true) {}
+        home_focus_row_top(&desktop.presented_frame().unwrap().pixels, 320)
+    };
+    let notes = select_row();
+    let files = select_row();
+    let mode = InputSecurityMode::Ordinary;
+    assert!(!desktop
+        .dispatch_input(
+            mode,
+            SurfaceInputKind::PointerWheel {
+                x: 12,
+                y: notes + 2,
+                horizontal: 0,
+                vertical: -120,
+            },
+        )
+        .unwrap());
+    for (button, pressed, y) in [(2, true, notes), (1, false, notes), (1, true, files)] {
+        assert!(desktop
+            .dispatch_input(
+                mode,
+                SurfaceInputKind::PointerButton {
+                    button,
+                    pressed,
+                    x: 12,
+                    y: y + 2,
+                }
+            )
+            .unwrap());
+    }
+    assert_eq!(
+        end.receive(&mut pid_one).unwrap(),
+        HomeOperation::OpenApp {
+            id: "org.nagi.files".to_owned()
+        }
+    );
+    end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
+    while desktop.receive_frame().unwrap() != Some(true) {}
+    assert!(wait_for_home(child).success());
 }
 
 /// U-7: the Linux executable counts the list wait from entry, even when the
@@ -733,11 +876,12 @@ fn a_surface_that_closes_before_the_list_comes_ends_home_at_once() {
 }
 
 #[test]
-fn a_list_that_was_unavailable_can_be_asked_for_again() {
+fn a_refreshed_owner_list_accepts_a_click_on_the_newly_drawn_app() {
     let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
     let mut desktop = start_owner(home_owner);
     let mut end = OwnerEnd::new();
-    end.receive(&mut pid_one).unwrap();
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
     end.reply(&mut pid_one, &HomeResult::AppsUnavailable)
         .unwrap();
     let failed = desktop.frame();
@@ -750,13 +894,35 @@ fn a_list_that_was_unavailable_can_be_asked_for_again() {
         .unwrap();
     let listed = desktop.frame();
     assert!(listed == picture_from_owner_listing(Locale::EnUs, HomeResult::Apps { apps }));
+
+    let files = home_focus_row_top(&desktop.press(DOWN), 640);
+    desktop.pointer_button(1, true, 12, files + 2);
+    assert_eq!(
+        end.receive(&mut pid_one).unwrap(),
+        HomeOperation::OpenApp {
+            id: "org.nagi.files".to_owned()
+        }
+    );
+    end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
+    desktop.frame();
+    assert_eq!(desktop.end(), SessionEnd::Opened);
 }
 
 /// The text typed while the list was on its way is searched again in it.
 #[test]
 fn a_search_opened_before_the_list_comes_finds_its_apps() {
+    open_search_result_after_list_refresh(false);
+}
+
+#[test]
+fn a_search_result_from_the_late_owner_list_can_be_clicked() {
+    open_search_result_after_list_refresh(true);
+}
+
+fn open_search_result_after_list_refresh(pointer: bool) {
     let apps = vec![owner_app("org.nagi.files", "Files")];
     let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
     let mut desktop = start_owner(home_owner);
     let mut end = OwnerEnd::new();
     end.receive(&mut pid_one).unwrap();
@@ -770,8 +936,14 @@ fn a_search_opened_before_the_list_comes_finds_its_apps() {
     end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
     assert!(desktop.frame() != nothing_found);
 
-    desktop.press(DOWN);
-    desktop.send(ENTER, true);
+    let selected = desktop.press(DOWN);
+    if pointer {
+        let row = search_focus_row_bottom(&selected, 640);
+        desktop.pointer_button(1, true, 12, row - 2);
+        desktop.frame();
+    } else {
+        desktop.send(ENTER, true);
+    }
     let id = "org.nagi.files".to_owned();
     assert_eq!(
         end.receive(&mut pid_one).unwrap(),
@@ -1068,6 +1240,17 @@ fn home_focus_row_top(pixels: &[u8], width: usize) -> u16 {
         .expect("selected app outline") as u16
 }
 
+fn search_focus_row_bottom(pixels: &[u8], width: usize) -> u16 {
+    let focus = nagi_ui::color(nagi_ui::ThemeMode::Light, nagi_ui::ColorRole::Focus);
+    let focus = [focus.red, focus.green, focus.blue, focus.alpha];
+    let row = pixels
+        .chunks_exact(width * 4)
+        .rposition(|row| row[8 * 4..9 * 4] == focus)
+        .expect("selected result outline") as u16;
+    assert!(row > 40, "focus outline should be below the search field");
+    row
+}
+
 #[test]
 fn home_primary_press_opens_the_drawn_app_by_identity() {
     let mut desktop = Desktop::start((320, 200), Locale::EnUs, apps());
@@ -1154,6 +1337,31 @@ fn home_does_not_open_an_app_from_a_secure_pointer_press() {
 }
 
 #[test]
+fn home_ignores_clicks_while_unfocused_and_accepts_a_new_click_on_return() {
+    let mut desktop = Desktop::start((320, 200), Locale::EnUs, apps());
+    desktop.frame();
+    let notes = home_focus_row_top(&desktop.press(DOWN), 320);
+    desktop.server.blur(2).unwrap();
+    assert!(!desktop
+        .server
+        .dispatch_input(
+            InputSecurityMode::Ordinary,
+            SurfaceInputKind::PointerButton {
+                button: 1,
+                pressed: true,
+                x: 12,
+                y: notes + 2,
+            },
+        )
+        .unwrap());
+
+    desktop.server.focus(3).unwrap();
+    let files = home_focus_row_top(&desktop.press(DOWN), 320);
+    desktop.pointer_button(1, true, 12, files + 2);
+    assert_eq!(desktop.end(), launch("org.nagi.files"));
+}
+
+#[test]
 fn search_primary_press_opens_the_drawn_result() {
     let mut desktop = Desktop::start((320, 200), Locale::EnUs, apps());
     desktop.frame();
@@ -1166,14 +1374,7 @@ fn search_primary_press_opens_the_drawn_result() {
     let selected = desktop.press(DOWN);
     let focus = nagi_ui::color(nagi_ui::ThemeMode::Light, nagi_ui::ColorRole::Focus);
     let focus = [focus.red, focus.green, focus.blue, focus.alpha];
-    let row_bottom = selected
-        .chunks_exact(320 * 4)
-        .rposition(|row| row[8 * 4..9 * 4] == focus)
-        .expect("selected result outline") as u16;
-    assert!(
-        row_bottom > 40,
-        "focus outline should be below the search field"
-    );
+    let row_bottom = search_focus_row_bottom(&selected, 320);
     // Editing the query drops selection. Restoring it draws the same result,
     // so the press must select the result before the existing open action runs.
     desktop.press(BACKSPACE);
@@ -1183,4 +1384,320 @@ fn search_primary_press_opens_the_drawn_result() {
     assert_ne!(unselected[outline..outline + 4], focus);
     desktop.pointer_button(1, true, 12, row_bottom - 2);
     assert_eq!(desktop.end(), launch("org.nagi.files"));
+}
+
+#[test]
+fn a_click_from_the_previous_search_draw_cannot_open_an_app_after_the_query_is_cleared() {
+    let mut desktop = Desktop::start((320, 200), Locale::EnUs, apps());
+    desktop.frame();
+    desktop.press(TAB);
+    desktop.press(FILES_INITIAL);
+    desktop.send(FILES_INITIAL, false);
+    let selected = desktop.press(DOWN);
+    let former_row = search_focus_row_bottom(&selected, 320);
+
+    desktop.send(BACKSPACE, true);
+    desktop.pointer_button(1, true, 12, former_row - 2);
+    desktop.send(BACKSPACE, false);
+    let cleared = desktop.frame();
+    assert_ne!(cleared, selected);
+
+    desktop.press(NOTES[0]);
+    desktop.send(NOTES[0], false);
+    let selected = desktop.press(DOWN);
+    let notes = search_focus_row_bottom(&selected, 320);
+    desktop.pointer_button(1, true, 12, notes - 2);
+    assert_eq!(desktop.end(), launch("org.nagi.notes"));
+}
+
+#[test]
+fn desktop_close_during_a_search_pointer_open_keeps_the_result_unanswered() {
+    let (home_owner, was_asked, owner) = owner_that_never_answers_an_open(Silence::Waits);
+    let mut desktop = start_owner(home_owner);
+    desktop.frame();
+    desktop.press(TAB);
+    desktop.press(FILES_INITIAL);
+    desktop.send(FILES_INITIAL, false);
+    let selected = desktop.press(DOWN);
+    let row = search_focus_row_bottom(&selected, 640);
+    desktop.pointer_button(1, true, 12, row - 2);
+    was_asked.recv_timeout(TIMEOUT).unwrap();
+    desktop.frame();
+
+    let Desktop { server, app } = desktop;
+    drop(server);
+    let closing = Instant::now();
+    assert_eq!(
+        app.recv_timeout(TIMEOUT).unwrap().unwrap(),
+        SessionEnd::OpenUnanswered
+    );
+    assert!(closing.elapsed() < Duration::from_secs(1));
+    assert!(
+        !owner.join().unwrap(),
+        "surface closure must not send another open"
+    );
+}
+
+#[test]
+fn search_pointer_refusal_returns_to_home_and_opens_only_the_next_clicked_app() {
+    assert_pointer_open_after_search_refusal(false);
+}
+
+#[test]
+fn search_pointer_refusal_allows_a_fresh_click_on_the_same_app_from_home() {
+    assert_pointer_open_after_search_refusal(true);
+}
+
+fn assert_pointer_open_after_search_refusal(retry_same_app: bool) {
+    let expected_refusal = refused_picture();
+    let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let owner = std::thread::spawn(move || {
+        let mut end = OwnerEnd::new();
+        assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+        let apps = vec![
+            owner_app("org.nagi.notes", "Notes"),
+            owner_app("org.nagi.files", "Files"),
+        ];
+        end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
+        let next_app = if retry_same_app {
+            "org.nagi.notes"
+        } else {
+            "org.nagi.files"
+        };
+        for (id, result) in [
+            ("org.nagi.notes", HomeResult::OpenRefused),
+            (next_app, HomeResult::OpenAccepted),
+        ] {
+            assert_eq!(
+                end.receive(&mut pid_one).unwrap(),
+                HomeOperation::OpenApp { id: id.to_owned() }
+            );
+            end.reply(&mut pid_one, &result).unwrap();
+        }
+    });
+
+    fn click_result(desktop: &mut Desktop, query: &[u16]) {
+        desktop.press(TAB);
+        for &code in query {
+            desktop.press(code);
+            desktop.send(code, false);
+        }
+        let selected = desktop.press(DOWN);
+        let row_bottom = search_focus_row_bottom(&selected, 640);
+        desktop.pointer_button(1, true, 12, row_bottom - 2);
+    }
+
+    let mut desktop = start_owner(home_owner);
+    desktop.frame();
+    click_result(&mut desktop, &NOTES);
+    let first_picture = desktop.frame();
+    let refused = if first_picture == expected_refusal {
+        first_picture
+    } else {
+        desktop.frame()
+    };
+    assert!(
+        refused == expected_refusal,
+        "expected the Home refusal view"
+    );
+
+    let chosen = if retry_same_app {
+        refused
+    } else {
+        desktop.press(DOWN)
+    };
+    let row = home_focus_row_top(&chosen, 640);
+    desktop.pointer_button(1, false, 12, row + 2);
+    desktop.pointer_button(1, true, 12, row + 2);
+    desktop.frame();
+    assert_eq!(desktop.end(), SessionEnd::Opened);
+    owner.join().unwrap();
+}
+
+#[test]
+fn search_ignores_secondary_release_and_border_clicks_before_an_intended_open() {
+    let mut desktop = Desktop::start((320, 200), Locale::EnUs, apps());
+    desktop.frame();
+    desktop.press(TAB);
+    desktop.press(FILES_INITIAL);
+    desktop.send(FILES_INITIAL, false);
+    let selected = desktop.press(DOWN);
+    let files = search_focus_row_bottom(&selected, 320);
+    for (button, pressed, x) in [(2, true, 12), (1, false, 12), (1, true, 0)] {
+        desktop.pointer_button(button, pressed, x, files - 2);
+    }
+
+    desktop.press(BACKSPACE);
+    desktop.send(BACKSPACE, false);
+    desktop.press(NOTES[0]);
+    desktop.send(NOTES[0], false);
+    let selected = desktop.press(DOWN);
+    let notes = search_focus_row_bottom(&selected, 320);
+    desktop.pointer_button(1, true, 12, notes - 2);
+    assert_eq!(desktop.end(), launch("org.nagi.notes"));
+}
+
+#[test]
+fn search_pointer_keeps_one_owner_request_in_flight_until_the_surface_closes() {
+    let (home_owner, was_asked, owner) = owner_that_never_answers_an_open(Silence::Waits);
+    let mut desktop = start_owner(home_owner);
+    desktop.frame();
+    desktop.press(TAB);
+    desktop.press(FILES_INITIAL);
+    desktop.send(FILES_INITIAL, false);
+    let selected = desktop.press(DOWN);
+    let files = search_focus_row_bottom(&selected, 640);
+
+    desktop.pointer_button(1, true, 12, files - 2);
+    was_asked.recv_timeout(TIMEOUT).unwrap();
+    desktop.frame();
+    desktop.pointer_button(1, false, 12, files - 2);
+    desktop.pointer_button(1, true, 12, files - 2);
+    desktop.frame();
+
+    let Desktop { server, app } = desktop;
+    drop(server);
+    assert_eq!(
+        app.recv_timeout(TIMEOUT).unwrap().unwrap(),
+        SessionEnd::OpenUnanswered
+    );
+    assert!(
+        !owner.join().unwrap(),
+        "a repeat Search click reached the owner"
+    );
+}
+
+#[test]
+fn late_home_owner_listing_populates_only_the_current_search_query() {
+    let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut desktop = start_owner(home_owner);
+    let mut end = OwnerEnd::new();
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+    end.reply(&mut pid_one, &HomeResult::AppsUnavailable)
+        .unwrap();
+    desktop.frame();
+
+    desktop.press(ENTER);
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+    desktop.press(TAB);
+    desktop.press(FILES_INITIAL);
+    desktop.send(FILES_INITIAL, false);
+    desktop.press(BACKSPACE);
+    desktop.send(BACKSPACE, false);
+    let pending_notes = desktop.press(NOTES[0]);
+    desktop.send(NOTES[0], false);
+
+    end.reply(
+        &mut pid_one,
+        &HomeResult::Apps {
+            apps: vec![
+                owner_app("org.nagi.files", "Files"),
+                owner_app("org.nagi.notes", "Notes"),
+            ],
+        },
+    )
+    .unwrap();
+    let notes = desktop.frame();
+    assert!(
+        notes != pending_notes,
+        "the delayed listing did not populate Search"
+    );
+    let selected = desktop.press(DOWN);
+    desktop.pointer_button(1, true, 12, search_focus_row_bottom(&selected, 640) - 2);
+    desktop.frame();
+    assert_eq!(
+        end.receive(&mut pid_one).unwrap(),
+        HomeOperation::OpenApp {
+            id: "org.nagi.notes".to_owned()
+        }
+    );
+    end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
+    assert_eq!(desktop.end(), SessionEnd::Opened);
+}
+
+#[test]
+fn search_pointer_opens_the_clicked_match_instead_of_the_keyboard_selection() {
+    let matching_apps = || {
+        RegistrySnapshot::new(vec![
+            app("org.nagi.first", "Finder", 1, AppAvailability::NagiRuntime),
+            app("org.nagi.second", "Folder", 2, AppAvailability::NagiRuntime),
+        ])
+        .unwrap()
+    };
+    let open_search = |desktop: &mut Desktop| {
+        desktop.frame();
+        desktop.press(TAB);
+        desktop.press(FILES_INITIAL);
+        desktop.send(FILES_INITIAL, false);
+        desktop.press(DOWN)
+    };
+    let mut keyboard = Desktop::start((320, 200), Locale::EnUs, matching_apps());
+    let mut pointer = Desktop::start((320, 200), Locale::EnUs, matching_apps());
+    let first = open_search(&mut pointer);
+    assert_eq!(first, open_search(&mut keyboard));
+    keyboard.send(ENTER, true);
+    let expected = keyboard.end();
+    assert!(
+        expected == launch("org.nagi.first") || expected == launch("org.nagi.second"),
+        "the keyboard did not open one of the two matching apps"
+    );
+
+    let second = pointer.press(DOWN);
+    let clicked = search_focus_row_bottom(&first, 320);
+    assert_ne!(clicked, search_focus_row_bottom(&second, 320));
+    pointer.pointer_button(1, true, 12, clicked - 2);
+    assert_eq!(pointer.end(), expected);
+}
+
+#[test]
+fn unavailable_search_pointer_result_matches_keyboard_and_allows_a_new_query() {
+    let mut pointer = Desktop::start((320, 200), Locale::EnUs, apps());
+    let mut keyboard = Desktop::start((320, 200), Locale::EnUs, apps());
+    let select_calendar = |desktop: &mut Desktop| {
+        desktop.frame();
+        desktop.press(TAB);
+        desktop.press(46); // c
+        desktop.send(46, false);
+        desktop.press(DOWN)
+    };
+    let selected = select_calendar(&mut pointer);
+    assert_eq!(selected, select_calendar(&mut keyboard));
+    let calendar = search_focus_row_bottom(&selected, 320);
+    pointer.pointer_button(1, true, 12, calendar - 2);
+    let refused = pointer.frame();
+    assert_ne!(refused, selected);
+    assert_eq!(refused, keyboard.press(ENTER));
+
+    keyboard.press(ESC);
+    keyboard.send(ESC, false);
+    keyboard.send(ESC, true);
+    assert_eq!(keyboard.end(), SessionEnd::Closed);
+    pointer.press(BACKSPACE);
+    pointer.send(BACKSPACE, false);
+    pointer.press(FILES_INITIAL);
+    pointer.send(FILES_INITIAL, false);
+    let selected = pointer.press(DOWN);
+    pointer.pointer_button(1, true, 12, search_focus_row_bottom(&selected, 320) - 2);
+    assert_eq!(pointer.end(), launch("org.nagi.files"));
+}
+
+#[test]
+fn leaving_search_restores_home_and_clicks_the_intended_home_row() {
+    let mut desktop = Desktop::start((320, 200), Locale::JaJp, apps());
+    desktop.frame();
+    let notes = home_focus_row_top(&desktop.press(DOWN), 320);
+    let files = desktop.press(DOWN);
+    assert_ne!(notes, home_focus_row_top(&files, 320));
+
+    desktop.press(TAB);
+    desktop.press(FILES_INITIAL);
+    desktop.send(FILES_INITIAL, false);
+    let search = desktop.press(DOWN);
+    assert_ne!(search, files);
+    let restored = desktop.press(ESC);
+    assert_eq!(restored, files);
+    desktop.pointer_button(1, true, 12, notes + 2);
+    assert_eq!(desktop.end(), launch("org.nagi.notes"));
 }
