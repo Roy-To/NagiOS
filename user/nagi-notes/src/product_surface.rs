@@ -569,6 +569,7 @@ impl NotesProductView {
 
     /// Pages through the body, keeping one line in view as a point of reference.
     fn scroll_body(&mut self, code: u16) -> ProductInputOutcome {
+        self.body_wheel = VerticalWheel::default();
         let page = self.body_extent.visible_lines.saturating_sub(1).max(1);
         let lines = if code == INPUT_KEY_PAGE_UP {
             -(page as isize)
@@ -688,7 +689,6 @@ impl NotesProductView {
                     } else {
                         INPUT_KEY_PAGE_DOWN
                     };
-                    self.body_wheel = VerticalWheel::default();
                     return self.scroll_body(page);
                 }
                 let Some(control) = self

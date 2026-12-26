@@ -1041,6 +1041,34 @@ fn leaving_the_notes_body_with_the_pointer_drops_the_partial_wheel_notch() {
 }
 
 #[test]
+fn paging_with_the_keyboard_does_not_carry_a_partial_wheel_notch() {
+    let mut view = open(Locale::EnUs, &[note(1, Some(&numbered_lines()))]);
+    let size = (320, 200);
+    show(&mut view, size);
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Unchanged
+    );
+    assert_eq!(
+        press(&mut view, INPUT_KEY_PAGE_DOWN),
+        ProductInputOutcome::Refresh
+    );
+    show(&mut view, size);
+    let page = view.body_scroll;
+    assert!(page + 3 < view.body_extent.max_scroll);
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Unchanged
+    );
+    assert_eq!(view.body_scroll, page);
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Refresh
+    );
+    assert_eq!(view.body_scroll, page + 3);
+}
+
+#[test]
 fn primary_click_pages_notes_above_or_below_the_drawn_scroll_thumb() {
     let mut view = open(Locale::EnUs, &[note(1, Some(&numbered_lines()))]);
     let size = (320, 200);
