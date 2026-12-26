@@ -290,6 +290,33 @@ mod tests {
     }
 
     #[test]
+    fn stopping_reaps_a_live_child_with_both_pipes_open() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let output_too_large = Arc::new(AtomicBool::new(false));
+        let limit = output_too_large.clone();
+        let mut work = Inference {
+            child,
+            input: Some(thread::spawn(move || stdin.write_all(&vec![b'x'; 1024 * 1024]))),
+            output: Some(thread::spawn(move || capture_output(stdout, &limit))),
+            output_too_large,
+        };
+        let started = std::time::Instant::now();
+        assert!(work.child.try_wait().unwrap().is_none());
+        work.stop().unwrap();
+        assert!(work.child.try_wait().unwrap().is_some());
+        assert!(work.input.is_none());
+        assert!(work.output.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
     fn oversized_output_stops_a_still_running_child() {
         let mut work = Inference {
             child: Command::new("/bin/sleep").arg("10").spawn().unwrap(),
