@@ -542,6 +542,81 @@ fn executable_negotiates_wheel_and_clicks_the_app_revealed_by_scrolling() {
     assert!(wait_for_home(child).success());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn executable_without_wheel_opt_in_still_uses_primary_clicks() {
+    use nagi_desktop_surface_contract::POINTER_WHEEL_LAUNCH_ENV;
+
+    let (surface, mut desktop) = surface_pair((320, 200));
+    let (owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let child = home_product_command(surface, owner)
+        .env_remove(POINTER_WHEEL_LAUNCH_ENV)
+        .spawn()
+        .unwrap();
+
+    desktop.initialize().unwrap();
+    desktop.focus(1).unwrap();
+    let mut end = OwnerEnd::new();
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+    let apps = vec![
+        owner_app("org.nagi.notes", "Notes"),
+        owner_app("org.nagi.files", "Files"),
+    ];
+    end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
+    while desktop.receive_frame().unwrap() != Some(true) {}
+
+    let mut select_row = || {
+        assert!(desktop
+            .dispatch_input(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::Key {
+                    code: DOWN,
+                    pressed: true
+                },
+            )
+            .unwrap());
+        while desktop.receive_frame().unwrap() != Some(true) {}
+        home_focus_row_top(&desktop.presented_frame().unwrap().pixels, 320)
+    };
+    let notes = select_row();
+    let files = select_row();
+    let mode = InputSecurityMode::Ordinary;
+    assert!(!desktop
+        .dispatch_input(
+            mode,
+            SurfaceInputKind::PointerWheel {
+                x: 12,
+                y: notes + 2,
+                horizontal: 0,
+                vertical: -120,
+            },
+        )
+        .unwrap());
+    for (button, pressed, y) in [(2, true, notes), (1, false, notes), (1, true, files)] {
+        assert!(desktop
+            .dispatch_input(
+                mode,
+                SurfaceInputKind::PointerButton {
+                    button,
+                    pressed,
+                    x: 12,
+                    y: y + 2,
+                }
+            )
+            .unwrap());
+    }
+    assert_eq!(
+        end.receive(&mut pid_one).unwrap(),
+        HomeOperation::OpenApp {
+            id: "org.nagi.files".to_owned()
+        }
+    );
+    end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
+    while desktop.receive_frame().unwrap() != Some(true) {}
+    assert!(wait_for_home(child).success());
+}
+
 /// U-7: the Linux executable counts the list wait from entry, even when the
 /// Desktop connection is delayed. Both connections use synthetic peers.
 #[cfg(target_os = "linux")]
