@@ -371,6 +371,8 @@ def edits(s: Scenario) -> dict[str, bool]:
         and s.evidence.get("0-trash moved to the trash") is True,
     })
     s.info["Files trash entries at the end"] = sorted(view.trash)
+    s.info["e2fsck repairs"] = view.repairs
+    checks["no file system damage after edits"] = not view.repairs
     return checks
 
 

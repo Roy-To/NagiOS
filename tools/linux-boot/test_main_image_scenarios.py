@@ -301,3 +301,13 @@ class ScenarioEvidenceTests(unittest.TestCase):
                 with patch.object(scenarios, "read_data", return_value=view):
                     checks = scenarios.edits(scenario)
                 self.assertIs(checks["restored note kept"], recorded is True)
+
+    def test_edit_reboot_reports_filesystem_damage_even_if_the_objects_are_readable(self):
+        for repairs, clean in (([], True), (["fixture: inode repaired"], False)):
+            with self.subTest(clean=clean):
+                scenario = Mock(password="fixture-password", evidence={}, info={})
+                view = DataView(files={"z-renamed"}, repairs=repairs)
+                with patch.object(scenarios, "read_data", return_value=view):
+                    checks = scenarios.edits(scenario)
+                self.assertIs(checks["item renamed"], True)
+                self.assertIs(checks["no file system damage after edits"], clean)
