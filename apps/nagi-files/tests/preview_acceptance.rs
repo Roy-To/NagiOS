@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use nagi_files::{
     Actor, CapabilityGrant, CapabilityRight, CapabilitySet, FilesCanvas, FilesCanvasRect,
-    FilesComponent, FilesErrorKind, FilesService, Location, SandboxProvider,
+    FilesComponent, FilesErrorKind, FilesService, FilesystemProvider, Location, SandboxProvider,
 };
 use nagi_ui::{ColorRole, TypeRole};
 
@@ -110,6 +110,32 @@ impl FilesCanvas for FilesCanvasCapture {
     ) {
         self.texts.push(value.to_owned());
     }
+}
+
+#[test]
+fn host_preview_identifies_the_permanent_delete_target_before_confirming() {
+    let sandbox = PreviewSandbox::new();
+    fs::create_dir(sandbox.path().join("archive")).unwrap();
+    fs::write(sandbox.path().join("archive/report.txt"), b"archived").unwrap();
+    let target = Location::parse("archive/report.txt").unwrap();
+    let mut provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let trashed = provider.trash(&target).unwrap();
+    drop(provider);
+
+    let output = run_host_preview(
+        sandbox.path(),
+        "enumerate,permanent-delete",
+        b"delete-permanently 1\nn\nquit\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("This cannot be undone. \"archive/report.txt\" [y/N]"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("files.delete_permanently applied"), "{stdout}");
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    assert_eq!(provider.list_trash().unwrap(), vec![trashed]);
 }
 
 #[test]
