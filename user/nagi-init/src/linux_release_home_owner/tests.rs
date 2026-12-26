@@ -401,6 +401,15 @@ fn a_lost_session_or_child_gets_no_answer() {
 /// Linux Host: the exact child exits while the launch thread is deciding.
 #[test]
 fn a_real_child_exit_ends_a_pending_open_without_a_reply() {
+    real_child_exit_ends_a_pending_open_without_a_reply(1);
+}
+
+#[test]
+fn a_clean_home_exit_does_not_release_an_unanswered_choice() {
+    real_child_exit_ends_a_pending_open_without_a_reply(0);
+}
+
+fn real_child_exit_ends_a_pending_open_without_a_reply(exit_code: i32) {
     use nagi_init_spawn_contract::test_pidfd_for_existing_process;
     use std::process::{Command, Stdio};
 
@@ -415,7 +424,8 @@ fn a_real_child_exit_ends_a_pending_open_without_a_reply() {
         session: FakeSession(Arc::new(AtomicBool::new(true))),
     };
     let mut child = Command::new("/bin/sh")
-        .args(["-c", "read -r line"])
+        .args(["-c", "read -r line; exit \"$1\"", "home-fixture"])
+        .arg(exit_code.to_string())
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -448,7 +458,7 @@ fn a_real_child_exit_ends_a_pending_open_without_a_reply() {
         };
         drop(stdin);
         let status = child.wait().unwrap();
-        assert!(!status.success(), "the fixture exited on EOF");
+        assert_eq!(status.code(), Some(exit_code), "the fixture exited on EOF");
         request.unwrap();
         let (number, _) = question.expect("open was pending before the child exited");
         assert!(end.receive(&mut home).is_err());
