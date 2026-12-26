@@ -1213,7 +1213,7 @@ where
         self.identity.change_owner_password(lease, current, next)
     }
 
-    #[cfg(linux_task24_settings)]
+    #[cfg(any(linux_task24_settings, feature = "linux-settings-surface"))]
     pub(in crate::linux_init) fn mirror_settings_locale(
         &self,
         lease: super::super::pid1_live_peer_supplier::SessionLease,

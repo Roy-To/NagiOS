@@ -1,0 +1,233 @@
+//! What the release Desktop takes from the owner's saved Settings.
+
+use std::io;
+
+use nagi_localization::Locale;
+
+use crate::settings_store::preferences::{
+    Preferences, ReadPreferences, SettingsSnapshotScope, SettingsStore,
+};
+
+/// Read the saved Settings after sign-in or after Settings closed. Anything
+/// missing or unreadable leaves the matching value in `current`.
+///
+/// The login screen reads its own copy of the language. If that copy differs
+/// from the saved language, as after a failed copy, write it again.
+pub(super) fn refresh<Scope: SettingsSnapshotScope>(
+    current: Preferences,
+    scope: Option<Scope>,
+    login_locale: impl FnOnce() -> Option<Locale>,
+    mirror: impl FnOnce(Locale) -> io::Result<()>,
+) -> Preferences {
+    let saved = scope.map(|scope| SettingsStore::new(scope).reload());
+    let (preferences, invalid_locale, invalid_theme) = match saved {
+        Some(Ok(ReadPreferences::Restored {
+            preferences,
+            invalid_locale,
+            invalid_theme,
+        })) => (preferences, invalid_locale, invalid_theme),
+        Some(Ok(ReadPreferences::Missing)) => return current,
+        Some(Err(_)) | None => {
+            log("saved Settings unavailable; keeping the current ones");
+            return current;
+        }
+    };
+    if !invalid_locale
+        && login_locale() != Some(preferences.locale)
+        && mirror(preferences.locale).is_err()
+    {
+        log("login screen language copy failed");
+    }
+    Preferences {
+        locale: if invalid_locale {
+            current.locale
+        } else {
+            preferences.locale
+        },
+        theme: if invalid_theme {
+            current.theme
+        } else {
+            preferences.theme
+        },
+    }
+}
+
+fn log(message: &str) {
+    super::super::log_pid1_stderr(format_args!("nagi-init: release Desktop {message}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings_store::codec::encode_replacement;
+    use nagi_model::ObjectId;
+    use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, Snapshot, SnapshotStorage};
+    use nagi_ui::ThemeMode;
+    use std::cell::Cell;
+
+    const CURRENT: Preferences = Preferences {
+        locale: Locale::EnUs,
+        theme: ThemeMode::Light,
+    };
+    const SAVED: Preferences = Preferences {
+        locale: Locale::JaJp,
+        theme: ThemeMode::Dark,
+    };
+
+    struct Stored(Result<Option<Vec<u8>>, ()>);
+
+    impl SettingsSnapshotScope for Stored {
+        type StorageError = ();
+        type ScopeError = ();
+
+        fn with_settings_storage<R, F>(&mut self, operation: F) -> Result<R, ()>
+        where
+            F: FnOnce(ObjectId, &mut dyn SnapshotStorage<Error = ()>) -> R,
+        {
+            Ok(operation(ObjectId(7), self))
+        }
+    }
+
+    impl SnapshotStorage for Stored {
+        type Error = ();
+
+        fn read(&self, _: ObjectId) -> Result<Option<Snapshot>, ()> {
+            let bytes = self.0.clone()?;
+            Ok(bytes.map(|bytes| Snapshot::new(Revision::new(1).unwrap(), bytes)))
+        }
+
+        fn compare_and_replace(
+            &mut self,
+            _: ObjectId,
+            _: Option<Revision>,
+            _: &[u8],
+        ) -> ConditionalWriteOutcome<()> {
+            panic!("the Desktop never writes Settings");
+        }
+    }
+
+    fn saved() -> Vec<u8> {
+        encode_replacement(None, SAVED.locale, SAVED.theme)
+            .unwrap()
+            .1
+    }
+
+    /// Valid English and Light settings with `from` replaced by `to`.
+    fn saved_with(from: &str, to: &str) -> Vec<u8> {
+        let mut bytes = encode_replacement(None, CURRENT.locale, CURRENT.theme)
+            .unwrap()
+            .1;
+        let payload = String::from_utf8(bytes.split_off(32)).unwrap();
+        let payload = payload.replace(from, to);
+        let checksum = !payload.bytes().fold(!0_u32, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+                (crc >> 1) ^ (0x82f6_3b78 & 0_u32.wrapping_sub(crc & 1))
+            })
+        });
+        bytes[24..28].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes[28..32].copy_from_slice(&checksum.to_le_bytes());
+        bytes.extend_from_slice(payload.as_bytes());
+        bytes
+    }
+
+    #[test]
+    fn saved_language_and_theme_replace_the_current_ones() {
+        let applied = refresh(
+            CURRENT,
+            Some(Stored(Ok(Some(saved())))),
+            || Some(SAVED.locale),
+            |_| panic!("the login screen already has this language"),
+        );
+        assert_eq!(applied, SAVED);
+    }
+
+    #[test]
+    fn missing_or_unreadable_settings_keep_the_current_ones() {
+        let mut damaged = saved();
+        *damaged.last_mut().unwrap() ^= 1;
+        for (name, scope) in [
+            ("not issued", None),
+            ("missing", Some(Stored(Ok(None)))),
+            ("unreadable", Some(Stored(Err(())))),
+            ("damaged", Some(Stored(Ok(Some(damaged))))),
+        ] {
+            let kept = refresh(
+                SAVED,
+                scope,
+                || panic!("{name}: nothing to compare"),
+                |_| panic!("{name}: nothing to copy"),
+            );
+            assert_eq!(kept, SAVED, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_value_keeps_only_its_own_current_value() {
+        // Start from values other than the decoder's English and Light.
+        let theme_only = refresh(
+            SAVED,
+            Some(Stored(Ok(Some(saved_with("en-US", "xx-XX"))))),
+            || panic!("an unknown language is never compared"),
+            |_| panic!("an unknown language is never copied"),
+        );
+        assert_eq!(
+            theme_only,
+            Preferences {
+                locale: SAVED.locale,
+                theme: CURRENT.theme
+            }
+        );
+        let locale_only = refresh(
+            SAVED,
+            Some(Stored(Ok(Some(saved_with("light", "blue"))))),
+            || Some(CURRENT.locale),
+            |_| panic!("the login screen already has this language"),
+        );
+        assert_eq!(
+            locale_only,
+            Preferences {
+                locale: CURRENT.locale,
+                theme: SAVED.theme
+            }
+        );
+    }
+
+    #[test]
+    fn a_failed_login_screen_copy_is_written_again_until_it_succeeds() {
+        let copy = Cell::new(Some(Locale::EnUs));
+        let attempts = Cell::new(0);
+        let mut current = CURRENT;
+        // The second refresh starts from the applied language, so comparing
+        // with that instead of the copy itself would never retry.
+        for (works, expected) in [(false, 1), (true, 2), (true, 2)] {
+            current = refresh(
+                current,
+                Some(Stored(Ok(Some(saved())))),
+                || copy.get(),
+                |locale| {
+                    attempts.set(attempts.get() + 1);
+                    if !works {
+                        return Err(io::ErrorKind::StorageFull.into());
+                    }
+                    copy.set(Some(locale));
+                    Ok(())
+                },
+            );
+            assert_eq!(current, SAVED);
+            assert_eq!(attempts.get(), expected);
+        }
+        assert_eq!(copy.get(), Some(SAVED.locale));
+
+        copy.set(None);
+        refresh(
+            current,
+            Some(Stored(Ok(Some(saved())))),
+            || copy.get(),
+            |locale| {
+                copy.set(Some(locale));
+                Ok(())
+            },
+        );
+        assert_eq!(copy.get(), Some(SAVED.locale), "a missing copy");
+    }
+}
