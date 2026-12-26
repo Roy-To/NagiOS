@@ -502,7 +502,11 @@ impl NotesProductView {
         let max_scroll = self.body_extent.max_scroll;
         let current = self.body_scroll.min(max_scroll);
         let next = current.saturating_add_signed(lines).min(max_scroll);
-        if next == current {
+        self.set_body_scroll(next)
+    }
+
+    fn set_body_scroll(&mut self, next: usize) -> ProductInputOutcome {
+        if next == self.body_scroll.min(self.body_extent.max_scroll) {
             return ProductInputOutcome::Unchanged;
         }
         self.body_scroll = next;
@@ -551,8 +555,13 @@ impl NotesProductView {
                 self.body_wheel = VerticalWheel::default();
                 return ProductInputOutcome::Unchanged;
             }
-            let notches = self.body_wheel.notches(event.focus_generation, vertical);
-            return self.scroll_body_by(-3 * notches as isize);
+            let next = self.body_wheel.scroll_position(
+                event.focus_generation,
+                vertical,
+                self.body_scroll,
+                self.body_extent.max_scroll,
+            );
+            return self.set_body_scroll(next);
         }
 
         let SurfaceInputKind::Key { code, pressed } = event.kind else {
@@ -2689,14 +2698,28 @@ mod tests {
         );
         assert_eq!(view.body_scroll, 0);
         assert_eq!(
+            view.apply_input(wheel(15, 60, 2)),
+            ProductInputOutcome::Unchanged
+        );
+        assert_eq!(
+            view.apply_input(wheel(15, -120, 2)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(view.body_scroll, 3);
+        assert_eq!(
             view.apply_input(wheel(15, -32768, 2)),
             ProductInputOutcome::Refresh
         );
         assert_eq!(view.body_scroll, 8);
         assert_eq!(
-            view.apply_input(wheel(15, -120, 2)),
+            view.apply_input(wheel(15, -60, 2)),
             ProductInputOutcome::Unchanged
         );
+        assert_eq!(
+            view.apply_input(wheel(15, 120, 2)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(view.body_scroll, 5);
     }
 
     #[test]

@@ -159,17 +159,13 @@ impl OwnerView {
             self.wheel = VerticalWheel::default();
             return InputDisposition::Unchanged;
         };
-        let notches = self.wheel.notches(event.focus_generation, vertical);
-        if notches == 0 {
-            return InputDisposition::Unchanged;
-        }
         let current = self
             .resource_scroll
             .unwrap_or_else(|| crate::canvas::focused_resource_scroll(bounds, &app.state.layout()))
             .min(max_scroll);
-        let next = current
-            .saturating_add_signed(-3 * notches as isize)
-            .min(max_scroll);
+        let next =
+            self.wheel
+                .scroll_position(event.focus_generation, vertical, current, max_scroll);
         if next == current {
             return InputDisposition::Unchanged;
         }
@@ -655,14 +651,34 @@ mod tests {
         assert!(canvas.texts.iter().any(|text| text.ends_with("row-3")));
 
         assert_eq!(
+            view.on_input(&mut app, wheel(110, 120)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(view.resource_scroll, Some(0));
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, 60)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, -120)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(view.resource_scroll, Some(3));
+
+        assert_eq!(
             view.on_input(&mut app, wheel(110, -32768)).unwrap(),
             InputDisposition::StateChanged
         );
         assert_eq!(view.resource_scroll, Some(5));
         assert_eq!(
-            view.on_input(&mut app, wheel(110, -120)).unwrap(),
+            view.on_input(&mut app, wheel(110, -60)).unwrap(),
             InputDisposition::Unchanged
         );
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, 120)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(view.resource_scroll, Some(2));
     }
 
     #[test]

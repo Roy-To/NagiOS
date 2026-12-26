@@ -405,15 +405,30 @@ pub struct VerticalWheel {
 }
 
 impl VerticalWheel {
-    /// Signed whole notches, positive up.
-    pub fn notches(&mut self, generation: u64, delta: i16) -> i32 {
+    /// Move three rows per notch within the viewport and discard only
+    /// the remainder pointing past the resulting edge.
+    pub fn scroll_position(
+        &mut self,
+        generation: u64,
+        delta: i16,
+        current: usize,
+        max_scroll: usize,
+    ) -> usize {
         if generation != self.generation {
             self.generation = generation;
             self.remainder = 0;
         }
         let units = self.remainder + i32::from(delta);
+        let movement = -3 * (units / 120) as isize;
+        let next = current
+            .min(max_scroll)
+            .saturating_add_signed(movement)
+            .min(max_scroll);
         self.remainder = units % 120;
-        units / 120
+        if (next == 0 && self.remainder > 0) || (next == max_scroll && self.remainder < 0) {
+            self.remainder = 0;
+        }
+        next
     }
 }
 
