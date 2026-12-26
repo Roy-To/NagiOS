@@ -1061,14 +1061,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn reopening_the_two_slot_archive_reads_the_latest_confirmed_activity() {
-        let directory = ActivityDirectory::new();
-        let root = &directory.0;
+    fn write_prepared_and_committed_activity(root: &std::path::Path) -> u64 {
         let (mut ledger, sequence) = new_move_ledger();
         let mut archive = [0; MAX_ACTIVITY_ARCHIVE_BYTES];
         let length = ledger.serialize_recoverable(&mut archive).unwrap();
-        ActivityLedgerArchiveBackend::new(FileStore(root.clone()))
+        ActivityLedgerArchiveBackend::new(FileStore(root.to_path_buf()))
             .write_archive(&archive[..length])
             .unwrap();
 
@@ -1076,10 +1073,19 @@ mod tests {
             .transition(sequence, ActivityOutcome::Committed)
             .unwrap();
         let length = ledger.serialize_recoverable(&mut archive).unwrap();
-        ActivityLedgerArchiveBackend::new(FileStore(root.clone()))
+        ActivityLedgerArchiveBackend::new(FileStore(root.to_path_buf()))
             .write_archive(&archive[..length])
             .unwrap();
 
+        sequence
+    }
+
+    #[test]
+    fn reopening_the_two_slot_archive_reads_the_latest_confirmed_activity() {
+        let directory = ActivityDirectory::new();
+        let root = &directory.0;
+        let sequence = write_prepared_and_committed_activity(root);
+        let mut archive = [0; MAX_ACTIVITY_ARCHIVE_BYTES];
         let mut reopened = ActivityLedgerArchiveBackend::new(FileStore(root.clone()));
         let length = reopened.load_archive(&mut archive).unwrap().unwrap();
         let loaded = ActivityLedger::restore_recoverable(&archive[..length]).unwrap();
@@ -1091,6 +1097,31 @@ mod tests {
             record.outcomes(),
             &[ActivityOutcome::Prepared, ActivityOutcome::Committed],
         );
+    }
+
+    #[test]
+    fn reopening_activity_after_an_interrupted_write_keeps_the_previous_generation() {
+        let directory = ActivityDirectory::new();
+        let root = &directory.0;
+        let sequence = write_prepared_and_committed_activity(root);
+        let store = FileStore(root.clone());
+        let newest = store.slot_path(ArchiveSlot::B);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(newest)
+            .unwrap()
+            .set_len(SLOT_HEADER_BYTES as u64)
+            .unwrap();
+
+        let mut reopened = ActivityLedgerArchiveBackend::new(store);
+        let mut archive = [0; MAX_ACTIVITY_ARCHIVE_BYTES];
+        let length = reopened.load_archive(&mut archive).unwrap().unwrap();
+        let loaded = ActivityLedger::restore_recoverable(&archive[..length]).unwrap();
+        let record = loaded.record_at(0).unwrap();
+        assert_eq!(record.sequence(), sequence);
+        assert_eq!(record.context(), CONTEXT);
+        assert_eq!(record.object_ids(), OBJECTS);
+        assert_eq!(record.outcomes(), &[ActivityOutcome::Prepared]);
     }
 
     #[test]
