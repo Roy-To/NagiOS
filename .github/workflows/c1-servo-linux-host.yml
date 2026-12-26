@@ -30,13 +30,14 @@ jobs:
           uname -sm
           lscpu
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y clang libclang-dev cmake \
+          sudo apt-get install --no-install-recommends -y clang libclang-dev llvm cmake \
             g++ gperf pkg-config libasound2-dev libdbus-1-dev libegl-dev libgl-dev \
             libgl1-mesa-dri libglib2.0-dev libfontconfig1-dev libfreetype-dev \
             libharfbuzz-dev libudev-dev libunwind-dev libvulkan1 libx11-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
             libxmu-dev m4 zlib1g-dev strace time xvfb xauth
-          dpkg-query -W -f='${Package}=${Version}\n' 'libclang*' 'libgl*' libudev-dev libfontconfig1-dev
+          llvm-objdump --version
+          dpkg-query -W -f='${Package}=${Version}\n' llvm 'libclang*' 'libgl*' libudev-dev libfontconfig1-dev
           source tools/servo/source.env
           rustup toolchain install "$SERVO_RUST" --profile minimal
           df -Pk "$RUNNER_TEMP"
