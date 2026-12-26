@@ -631,6 +631,43 @@ impl std::fmt::Display for KeyboardEventsLost {
 
 impl std::error::Error for KeyboardEventsLost {}
 
+/// The reason PID 1 stopped, drawn once. It never opens the keyboard, so no
+/// input can reach it. Dropping it gives the display back to the kernel text.
+#[cfg(all(
+    nagi_release_build,
+    linux_boot_identity_runtime,
+    linux_boot_owner_registration,
+    linux_task24_owner_co_location,
+    linux_task24_initial_login_runtime,
+    feature = "system-service-readiness"
+))]
+pub(super) struct StartupStopScreen {
+    _display_vt_mode: registration_vt_mode::DisplayVtModeLease,
+    _framebuffer: Framebuffer,
+}
+
+#[cfg(all(
+    nagi_release_build,
+    linux_boot_identity_runtime,
+    linux_boot_owner_registration,
+    linux_task24_owner_co_location,
+    linux_task24_initial_login_runtime,
+    feature = "system-service-readiness"
+))]
+impl StartupStopScreen {
+    pub(super) fn show(stop: super::linux_startup_stop::StartupStop) -> io::Result<Self> {
+        let mut framebuffer = Framebuffer::open()?;
+        let display_vt_mode = registration_vt_mode::DisplayVtModeLease::enter_graphics()?;
+        let mut pixels = vec![0; (SURFACE_WIDTH * SURFACE_HEIGHT) as usize];
+        stop.render(&mut crate::ui::Painter::new(&mut pixels));
+        framebuffer.present(&pixels)?;
+        Ok(Self {
+            _display_vt_mode: display_vt_mode,
+            _framebuffer: framebuffer,
+        })
+    }
+}
+
 pub(super) struct BootOwnerConsole {
     // Drop this first so the prior VT mode is restored while the framebuffer
     // and the other owner-console resources are still retained.

@@ -61,6 +61,40 @@ pass than when it was added. It has a read-only token, uses no secrets and boots
 nothing. These are Host tests: they do not replace product Linux or QEMU
 acceptance, which were not run.
 
+## PID 1 shows why startup stopped — 2026-12-24
+
+Status: **PARTIAL; Host rendering and Linux type checks only. Draft held until
+boundary review resumes, because this changes PID 1.** Refs #1119, plan S in
+`docs/architecture/data-full-boot-1119-investigation.md`.
+
+When the release start stops before the login screen, PID 1 now draws one
+screen in English and Japanese and keeps it while it waits. The saved language
+is not readable that early, so both are shown. There are three reasons:
+
+- `data_full`: Data has too little space for a start. PID 1 reads the free
+  blocks after the stop and allows for ext4's internal reserve. The threshold
+  is an estimate and only chooses the message.
+- `previous_start_unconfirmed`: the C3 journal outcome is unknown, or Identity
+  recovery was rejected, and space is not the problem.
+- `other`: anything else before the login screen.
+
+The decision to stop, the fail-closed wait, the journal, receipts, Data and the
+login are unchanged. The screen never opens the keyboard. If it cannot be drawn,
+PID 1 logs that and waits as before.
+
+The reason is dropped only once the sign-in screen was drawn. Opening the
+keyboard or the display, or reading the owner's name, can fail before that, and
+those stops now show the reason too.
+
+Not covered: stops before the lifecycle starts (boot packages, System or Data
+mount) and failures after the login screen has taken over the display. The
+advice to free space works for a stopped Data volume only once the journal
+fixes (plans B and C) are in; until then #1119 still stops after space returns.
+In these messages `v` and `,` are drawn upside down until #1111 is merged.
+
+The three screens were rendered on a macOS arm64 Host. Product Linux and QEMU
+were not run, so the screen has not been seen on a booted system.
+
 ## PID 1 reads queued keys in batches — 2026-12-24
 
 Status: **PARTIAL; Host module tests only. Draft held until boundary review
