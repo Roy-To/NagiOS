@@ -86,3 +86,22 @@ fn changed_lease_after_dial_drops_the_outcome() {
     assert!(matches!(result, Err(Error::BindingChanged)));
     assert!(dropped.get());
 }
+
+#[test]
+fn binding_change_during_resolution_never_dials() {
+    let current = Cell::new(BINDING);
+    let result = connect::<()>(
+        REQUEST,
+        BINDING,
+        || current.get(),
+        || {
+            current.set(Binding {
+                session: BINDING.session + 1,
+                ..BINDING
+            });
+            Ok(vec![ADDRESS])
+        },
+        |_| panic!("must not dial after the session changes"),
+    );
+    assert_eq!(result, Err(Error::BindingChanged));
+}
