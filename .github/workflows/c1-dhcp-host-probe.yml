@@ -1,0 +1,57 @@
+name: C1 Ubuntu DHCP client comparison
+
+on:
+  pull_request:
+    paths:
+      - tools/network-probe/**
+      - .github/workflows/c1-dhcp-host-probe.yml
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify and install the two fixed Ubuntu packages
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          base=https://launchpad.net/ubuntu/+archive/primary/+files
+          curl -fLsS --retry 2 --max-time 90 "$base/network-manager_1.46.0-1ubuntu2.8_amd64.deb" -o NetworkManager.deb
+          curl -fLsS --retry 2 --max-time 90 "$base/busybox_1.36.1-6ubuntu3.1_amd64.deb" -o busybox.deb
+          curl -fLsS --retry 2 --max-time 90 "$base/libnm0_1.46.0-1ubuntu2.8_amd64.deb" -o libnm0.deb
+          sha256sum --check <<'SUMS'
+          81aea426855ef11e234e365fa0b6e4e168b6ea3ecfe9582ed704dc736a0192a2  NetworkManager.deb
+          1b4d228ff9e4f07bd40d2532034296fd7cc176e0d53b8443b2060c9f261b7912  busybox.deb
+          600dcf34ee60e99605e33b120545a71a3039e5dab3df114ff05aa207e7d41240  libnm0.deb
+          SUMS
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --allow-downgrades -y \
+            ./NetworkManager.deb ./libnm0.deb ./busybox.deb dnsmasq-base dbus iproute2
+          dpkg-query -W network-manager libnm0 busybox dnsmasq-base dbus iproute2
+          test "$(dpkg-query -W -f='${Version}' network-manager)" = 1.46.0-1ubuntu2.8
+          test "$(dpkg-query -W -f='${Version}' libnm0)" = 1.46.0-1ubuntu2.8
+          test "$(dpkg-query -W -f='${Version}' busybox)" = 1:1.36.1-6ubuntu3.1
+      - name: Measure on the same runner with a fresh virtual link per sample
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s tools/network-probe
+          uname -sm
+          for repeat in 1 2 3; do
+            for client in NetworkManager udhcpc; do
+              printf 'client=%s repeat=%s\n' "$client" "$repeat"
+              report="$RUNNER_TEMP/dhcp-$client-$repeat"
+              if ! sudo unshare --mount --net -- "$PWD/tools/network-probe/measure-dhcp.sh" "$client" "$report"; then
+                for log in client server bus; do
+                  if sudo test -f "$report/$log.log"; then sudo tail -n 35 "$report/$log.log"; fi
+                done
+                exit 1
+              fi
+            done
+          done
