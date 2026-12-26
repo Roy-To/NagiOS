@@ -712,7 +712,7 @@ fn a_refused_restore_keeps_the_current_note_and_both_saved_revisions() {
     candidate.title = "current".to_owned();
     let current = store.inner.commit(&candidate, earlier.revision).unwrap();
     let activity = Arc::new(RecordingActivity::default());
-    let app = make_app(store.clone(), activity, Duration::from_secs(30));
+    let app = make_app(store.clone(), activity.clone(), Duration::from_secs(30));
 
     assert!(matches!(
         app.restore_revision(earlier.id, earlier.revision),
@@ -729,6 +729,7 @@ fn a_refused_restore_keeps_the_current_note_and_both_saved_revisions() {
         Some(current)
     );
     assert_eq!(store.load_revision(earlier.id, 3).unwrap(), None);
+    assert!(activity.0.lock().unwrap().is_empty());
 }
 
 #[test]
