@@ -265,6 +265,13 @@ impl HomeScreen {
             search_key: text("home.key_search"),
         }
     }
+
+    /// Accessibility items for the current frame. Unlike the frame-only
+    /// helper in the surface module, this includes the owner's refusal as an
+    /// alert while the list remains visible.
+    pub fn items(&self) -> Vec<crate::surface::ScreenItem> {
+        crate::surface::home_items_with_refusal(&self.frame(), self.open_refused)
+    }
 }
 
 /// An action that names another app is never offered, whatever the registry says.

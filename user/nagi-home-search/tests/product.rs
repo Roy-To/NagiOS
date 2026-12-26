@@ -534,6 +534,24 @@ fn keys_pressed_before_the_first_picture_act_on_it() {
 }
 
 #[test]
+fn escape_closes_home_before_the_first_picture_arrives() {
+    let (home_owner, _pid_one) = UnixStream::pair().unwrap();
+    let mut desktop = Desktop::start_owner(
+        (640, 480),
+        Locale::EnUs,
+        home_owner,
+        CapabilityContext::default(),
+    );
+    desktop.send(ESC, true);
+    let closing = Instant::now();
+    assert_eq!(desktop.end(), SessionEnd::Closed);
+    assert!(
+        closing.elapsed() < Duration::from_secs(1),
+        "Escape waited for the owner's list deadline"
+    );
+}
+
+#[test]
 fn a_surface_that_closes_before_the_list_comes_ends_home_at_once() {
     let (home_owner, _pid_one) = UnixStream::pair().unwrap();
     let Desktop { server, app } = start_owner(home_owner);
