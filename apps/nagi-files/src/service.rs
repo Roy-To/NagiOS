@@ -1038,14 +1038,23 @@ where
         let checkpoint = self.checkpoint_before(&intent);
         match self.provider.restore_to(trash_id, &destination) {
             Ok(entry) => {
+                self.retire_delete_confirmations(trash_id);
                 let result = self.success(&intent, vec![entry.id], checkpoint);
                 Ok((entry, result))
             }
             Err(error) => {
+                if error.kind == FilesErrorKind::PartialFailure {
+                    self.retire_delete_confirmations(trash_id);
+                }
                 self.failure(&intent, &error);
                 Err(error)
             }
         }
+    }
+
+    fn retire_delete_confirmations(&mut self, trash_id: ResourceId) {
+        self.pending_confirmations
+            .retain(|_, pending| pending.trash_id != trash_id);
     }
 
     fn request_permanent_delete(
@@ -1323,6 +1332,37 @@ fn available_copy_name(original: &FileName, entries: &[FileEntry]) -> Result<Fil
 mod tests {
     use super::*;
     use crate::{CapabilityGrant, CapabilitySet, InMemoryProvider};
+
+    #[test]
+    fn restoring_a_file_retires_its_pending_delete_confirmations() {
+        let mut service = FilesService::new(
+            InMemoryProvider::new(),
+            CapabilitySet::from_grants(
+                [CapabilityRight::Delete, CapabilityRight::Restore, CapabilityRight::PermanentDelete]
+                    .map(|right| CapabilityGrant::allow(Location::root(), right)),
+            ),
+        );
+        let original = Location::parse("restore.txt").unwrap();
+        let source = service.provider_mut().insert_file(&original, b"restore").unwrap();
+        let other = service
+            .provider_mut()
+            .insert_file(&Location::parse("other.txt").unwrap(), b"other")
+            .unwrap();
+        let (trash, _) = service.trash(&source, Actor::User).unwrap();
+        let (other_trash, _) = service.trash(&other, Actor::User).unwrap();
+        service.request_permanent_delete(trash.id).unwrap();
+        service.request_permanent_delete(trash.id).unwrap();
+        service.request_permanent_delete(other_trash.id).unwrap();
+
+        let (restored, _) = service.restore(trash.id, Actor::User).unwrap();
+        assert_eq!(restored.id, source.id);
+        assert_eq!(restored.child_location(), original);
+        assert_eq!(service.pending_confirmations.len(), 1);
+        assert_eq!(
+            service.pending_confirmations.values().next().unwrap().trash_id,
+            other_trash.id
+        );
+    }
 
     #[test]
     fn pending_permanent_delete_confirmations_are_bounded() {
