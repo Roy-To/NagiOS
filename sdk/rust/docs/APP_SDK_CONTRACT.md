@@ -192,6 +192,13 @@ invalid resolver result. It does not create policy, issue handles, widen rights,
 or assume app owner authority. The lifecycle only reaches `Ready` after a
 resolved or empty request set is reported.
 
+When the signed installer receives a decoded SDK sidecar, it checks its
+identifier, version, entrypoint target, and declared capabilities against
+the authenticated XAPP manifest before writing to the package store. The
+signed manifest remains the source for Home and Supervisor launch and
+authority decisions. SDK-only metadata may be used as untrusted display
+data. Including the SDK JSON in the signed package is a 0.3 candidate.
+
 ## Independent version policy
 
 These numbers have separate purposes and migration rules:

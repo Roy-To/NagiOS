@@ -48,6 +48,59 @@ const ROW_PADDING: i32 = 8;
 const DETAIL_LINE_PITCH: i32 = GLYPH_HEIGHT + 2;
 const DETAIL_TIGHT_GAP: i32 = 4;
 
+const POINTER_BAR_HEIGHT: u16 = 20;
+
+pub(super) fn pointer_content(ready: SurfaceReady) -> Option<SurfaceReady> {
+    (ready.max_width >= 280 && ready.max_height >= 150).then(|| SurfaceReady {
+        max_height: ready.max_height.min(DEFAULT_HEIGHT) - POINTER_BAR_HEIGHT,
+        ..ready
+    })
+}
+
+pub(super) fn pointer_contains(rect: AgendaCanvasRect, x: u16, y: u16) -> bool {
+    (rect.x..rect.x + rect.width).contains(&i32::from(x))
+        && (rect.y..rect.y + rect.height).contains(&i32::from(y))
+}
+
+/// Extends the content frame with a row of controls and returns its hit targets.
+pub(super) fn pointer_bar(
+    frame: &mut InitialFrame,
+    locale: Locale,
+    labels: &[(u16, &str); 4],
+) -> Vec<(u16, AgendaCanvasRect)> {
+    let mut bar = Canvas::new(frame.width, POINTER_BAR_HEIGHT);
+    bar.fill(
+        0,
+        0,
+        i32::from(frame.width),
+        i32::from(POINTER_BAR_HEIGHT),
+        rgba(ColorRole::Canvas),
+    );
+    let mut targets = Vec::new();
+    let slot_width = (i32::from(frame.width) - 16) / labels.len() as i32;
+    for (index, &(code, key)) in labels.iter().enumerate() {
+        if key.is_empty() {
+            continue;
+        }
+        let label = text(locale, key);
+        let width = slot_width - 4;
+        if label.is_empty() || width < text_width(label) + 8 {
+            continue;
+        }
+        let x = 8 + index as i32 * slot_width;
+        bar.fill(x, 2, width, 16, rgba(ColorRole::Surface));
+        bar.frame(x, 2, width, 16, rgba(ColorRole::Border));
+        bar.text(x + 4, 5, label, rgba(ColorRole::TextSecondary));
+        targets.push((
+            code,
+            AgendaCanvasRect::new(x, i32::from(frame.height) + 2, width, 16),
+        ));
+    }
+    frame.height += POINTER_BAR_HEIGHT;
+    frame.rgba8.extend(bar.rgba8);
+    targets
+}
+
 pub(super) struct InitialFrame {
     pub width: u16,
     pub height: u16,
@@ -108,6 +161,7 @@ pub(super) fn unavailable(ready: SurfaceReady, locale: Locale) -> InitialFrame {
 
 pub(super) struct AgendaView {
     pub frame: InitialFrame,
+    pub pointer_rows: Vec<(usize, AgendaCanvasRect)>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub screen: AccessibleNode,
     /// Whether the selected event and at least the start of its title are on
@@ -258,6 +312,7 @@ pub(super) fn agenda_with_selected_index(
             bottom = hint_y - if lines == AgendaLines::All { 10 } else { 3 };
         }
 
+        let mut pointer_rows = Vec::new();
         // The number of rows or, for an empty day, of messages that fit.
         let shown = if let Some(message) = screen.description {
             let y = (top + 16).min(bottom - GLYPH_HEIGHT);
@@ -294,9 +349,10 @@ pub(super) fn agenda_with_selected_index(
                     color(ThemeMode::Light, ColorRole::TextPrimary),
                     TypeRole::Body,
                 );
+                pointer_rows.push((index, row));
                 row.y += COMPACT_ROW_HEIGHT;
             }
-            visible
+            pointer_rows.len()
         } else {
             let bounds = AgendaCanvasRect::new(8, top, i32::from(width) - 16, bottom - top);
             canvas.fill_rect(bounds, color(ThemeMode::Light, ColorRole::Canvas));
@@ -319,6 +375,7 @@ pub(super) fn agenda_with_selected_index(
                     bounds.width,
                     row_height,
                 );
+                pointer_rows.push((index, row_bounds));
                 render_agenda_row(
                     &mut canvas,
                     row_bounds,
@@ -331,12 +388,12 @@ pub(super) fn agenda_with_selected_index(
             }
             count
         };
-        (canvas, shown)
+        (canvas, shown, pointer_rows)
     };
     // Give up lines around the list until something of it fits, then the time
     // in each row. The key hint goes last: the detail also shows the time, but
     // nothing else names the keys.
-    let (canvas, shown) = [
+    let (canvas, shown, pointer_rows) = [
         (AgendaLines::All, false),
         (AgendaLines::HeadingAndHint, false),
         (AgendaLines::Hint, false),
@@ -345,7 +402,7 @@ pub(super) fn agenda_with_selected_index(
     ]
     .into_iter()
     .map(draw)
-    .find(|&(_, shown)| shown > 0)
+    .find(|(_, shown, _)| *shown > 0)
     .unwrap_or_else(|| draw((AgendaLines::None, true)));
 
     AgendaView {
@@ -356,6 +413,7 @@ pub(super) fn agenda_with_selected_index(
         },
         screen,
         shows_selection: shown > 0 && names_selection,
+        pointer_rows,
     }
 }
 

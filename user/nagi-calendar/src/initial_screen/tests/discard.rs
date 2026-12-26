@@ -51,7 +51,13 @@ fn escape_asks_before_it_discards_and_another_key_keeps_the_input() {
             let asked = next_frame(&[ESCAPE]);
             assert!(asks(&asked));
             // Everything above the message stays as it was.
-            let fields = 320 * 4 * 150;
+            let (_, message_y) = find(
+                &asked,
+                text(Locale::EnUs, QUESTION),
+                ColorRole::TextSecondary,
+            )
+            .unwrap();
+            let fields = usize::from(asked.width) * 4 * message_y as usize;
             assert!(asked.rgba8[..fields] == typed.rgba8[..fields]);
 
             // Typing goes on, and Escape asks again.

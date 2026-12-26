@@ -37,19 +37,38 @@ all-targets Clippy. The x86-64 Linux all-targets check passed; product Linux
 execution and QEMU were not run. PID 1, manifests, images, storage, Session and
 workflows are unchanged, and the current image still supplies no descriptor 4.
 
+# PID 1's side of the Home channel — 2026-12-25
+
+Status: **PARTIAL for 0.2-M26; nothing starts it yet.** A worker in PID 1 can
+answer Home's requests for the app list and for opening an app. It is behind the
+new `linux-home-app` feature, which no product build enables, and the launch
+code does not use it.
+
+- Home may use `apps.discover` and `apps.launch` without a decision by the user
+  (ADR 0076 in Draft #1172). The signed declaration and a fixed table are both
+  required, and a recorded refusal stands. No other app and no other capability
+  is exempt.
+- The launch thread holds the chosen app before Home is told. The app is given
+  out once, and only if Home was told and then exited with code 0 in time.
+- Home may not send its next request while a list or an open is unanswered. If
+  it does, the channel ends without an answer and nothing is opened.
+- Searches answer that files and notes are unavailable.
+
+The tests ran on an x86-64 macOS host in a private copy without the C1 Session
+type. The Linux builds were type-checked. Product Linux and QEMU were not run.
+
 ## Home owner channel contract, version 1 — 2026-12-25
 
-Status: **PARTIAL for 0.2-M26; used by the feature-gated Home client.**
+Status: **PARTIAL for 0.2-M26; used by the feature-gated PID 1 responder.**
 `crates/nagi-home-owner-channel` holds the frames, types, limits and message
 order for listing apps, opening one and searching files and notes, between Home
 and PID 1. It also keeps the order of the answers when a request overtakes a
 search. It checks form only: PID 1 still has to decide whether an app is
 installed, startable and permitted, and no search runs behind it yet.
 
-The Home product's `linux-product-entry` feature enables the dependency,
-and the Home surface uses the client to list and open apps. The PID 1
-responder and the package/image provision of the owner descriptor are still
-pending in this change.
+`nagi-init` enables the dependency with `linux-home-app`, and the Home
+owner responder uses the crate. Release Desktop worker startup and the
+product image wiring are still pending in this change.
 The contract tests ran on macOS Host; product Linux and QEMU were not run.
 
 # PID 1's reap receipt says how an app ended — 2026-12-25

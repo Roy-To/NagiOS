@@ -476,6 +476,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagi-home-owner-channel"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nagi-identity-session"
 version = "0.1.0"
 dependencies = [
@@ -515,6 +523,7 @@ dependencies = [
  "nagi-files",
  "nagi-files-c1-session-consumer",
  "nagi-history",
+ "nagi-home-owner-channel",
  "nagi-identity-session",
  "nagi-init-package-provider",
  "nagi-init-service-call",
@@ -556,6 +565,7 @@ version = "0.1.0"
 dependencies = [
  "nagi-model",
  "nagi-package",
+ "nagi-sdk",
  "sha2",
 ]
 
