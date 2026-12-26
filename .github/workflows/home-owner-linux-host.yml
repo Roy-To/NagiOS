@@ -1,0 +1,47 @@
+name: Home owner Linux Host
+
+on:
+  push:
+    branches: [codex/w1-home-linux-host-20261226]
+    paths:
+      - .github/workflows/home-owner-linux-host.yml
+      - user/nagi-init/src/linux_release_home_owner.rs
+      - user/nagi-init/src/linux_release_home_owner/**
+      - user/nagi-init/src/linux_release_desktop.rs
+      - crates/nagi-home-owner-channel/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  owner-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: 2
+      RUSTFLAGS: --cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Run U-1 through U-6 Home owner tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_args=(--release --locked --manifest-path user/nagi-init/Cargo.toml
+            --features linux-home-app,linux-service-action-bridge,system-service-readiness,production-session
+            --bin nagi-init)
+          namespace=linux_init::linux_release_desktop::home_owner::tests
+          cargo test "${test_args[@]}" -- --list > "$RUNNER_TEMP/home-owner-tests.txt"
+          for test_name in \
+            the_choice_survives_until_home_exited \
+            the_wait_for_home_is_limited \
+            an_answer_that_was_not_written_opens_nothing \
+            the_wait_ends_at_once_when_anything_is_lost \
+            a_full_key_queue_does_not_delay_the_answer \
+            a_late_check_is_a_refusal_and_changes_nothing_later \
+            a_real_child_exit_ends_a_pending_open_without_a_reply; do
+            grep -Fx "${namespace}::${test_name}: test" "$RUNNER_TEMP/home-owner-tests.txt"
+          done
+          cargo test "${test_args[@]}" -- "$namespace"
