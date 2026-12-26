@@ -1411,6 +1411,58 @@ mod save_crash_tests {
     }
 
     #[test]
+    fn partially_applied_restore_retires_only_its_delete_confirmations() {
+        use crate::{Actor, CapabilityGrant, CapabilityRight, CapabilitySet, FilesService};
+
+        let temp = TempSandbox::new();
+        fs::write(temp.path().join("restore.txt"), b"restore").unwrap();
+        fs::write(temp.path().join("other.txt"), b"other").unwrap();
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        let grants = CapabilitySet::from_grants(
+            [CapabilityRight::Delete, CapabilityRight::Restore, CapabilityRight::PermanentDelete]
+                .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let mut service = FilesService::new(provider, grants);
+        let restore = Location::parse("restore.txt").unwrap();
+        let source = service.provider().metadata(&restore).unwrap();
+        let other = service
+            .provider()
+            .metadata(&Location::parse("other.txt").unwrap())
+            .unwrap();
+        let (trash, _) = service.trash(&source, Actor::User).unwrap();
+        let (other_trash, _) = service.trash(&other, Actor::User).unwrap();
+        let stale = [
+            service.request_permanent_delete(trash.id).unwrap(),
+            service.request_permanent_delete(trash.id).unwrap(),
+        ];
+        let other_confirmation = service.request_permanent_delete(other_trash.id).unwrap();
+
+        FAIL_DIRECTORY_SYNC.with(|fault| fault.set(true));
+        let result = service.restore(trash.id, Actor::User);
+        FAIL_DIRECTORY_SYNC.with(|fault| fault.set(false));
+
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(error.location, Some(restore.clone()));
+        assert_eq!(service.provider().metadata(&restore).unwrap().id, source.id);
+        assert_eq!(service.provider().list_trash().unwrap(), vec![other_trash]);
+        for challenge in stale {
+            assert_eq!(
+                service
+                    .confirm_permanent_delete(challenge, Actor::User)
+                    .unwrap_err()
+                    .kind,
+                FilesErrorKind::InvalidConfirmation
+            );
+        }
+        service
+            .confirm_permanent_delete(other_confirmation, Actor::User)
+            .unwrap();
+        assert!(service.provider().list_trash().unwrap().is_empty());
+        assert_eq!(service.provider().read_file(&restore, 32).unwrap(), b"restore");
+    }
+
+    #[test]
     fn save_crash_tags_require_directory_sync_after_index_replacement() {
         let temp = TempSandbox::new();
         fs::write(temp.path().join("item"), b"item").unwrap();
