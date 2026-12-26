@@ -1102,6 +1102,34 @@ fn notes_restore_activity_is_searchable_only_in_its_time_window() {
             .count(),
         0
     );
+
+    use nagi_history::wayback::CheckpointQuery;
+    let checkpoint_query = CheckpointQuery::default()
+        .object(restored.id)
+        .time_range(window(3, 4));
+    let checkpoints = state
+        .checkpoints
+        .query_visible(
+            checkpoint_query,
+            crate::PREVIEW_USER,
+            &PreviewCheckpointPolicy,
+        )
+        .collect::<Vec<_>>();
+    assert_eq!(checkpoints.len(), 1);
+    assert_eq!(checkpoints[0].created_at(), records[0].occurred_at());
+    assert_eq!(
+        state
+            .checkpoints
+            .query_visible(checkpoint_query, other_user, &PreviewCheckpointPolicy)
+            .count(),
+        0
+    );
+    let reference = checkpoints[0].backend_ref();
+    drop(state);
+    assert_eq!(
+        history.load_note_snapshot(reference).unwrap(),
+        Some(restored)
+    );
 }
 
 #[test]
