@@ -465,6 +465,37 @@ mod linux {
         }
 
         #[test]
+        fn returning_from_an_app_releases_a_pointer_that_disconnected_during_the_launch() {
+            use super::super::super::with_application_pointer_route;
+
+            let (mut input, reader) = UnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            let mut pointer = Some(PointerDevice {
+                device: File::from(OwnedFd::from(reader)),
+                state: PointerState::new(20, 12),
+            });
+
+            let chosen = with_application_pointer_route(&mut pointer, |route| {
+                assert!(route.is_some());
+                // A device can disappear with an unfinished report still in flight.
+                write_record(&mut input, super::super::EV_REL, REL_X, 5);
+                drop(input);
+                Ok::<_, ()>(Some("selected app"))
+            });
+            assert_eq!(chosen, Ok(Some("selected app")));
+            assert!(
+                pointer.is_none(),
+                "the next surface would inherit a disconnected device"
+            );
+
+            let next = with_application_pointer_route(&mut pointer, |route| {
+                assert!(route.is_none());
+                Ok::<_, ()>(())
+            });
+            assert_eq!(next, Ok(()));
+        }
+
+        #[test]
         fn nonblocking_reader_waits_for_the_linux_report_delimiter() {
             let (mut input, reader) = UnixStream::pair().unwrap();
             reader.set_nonblocking(true).unwrap();
