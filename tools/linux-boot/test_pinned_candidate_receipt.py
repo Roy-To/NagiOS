@@ -1,0 +1,46 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from pinned_candidate_receipt import begin, complete
+
+
+class PinnedReceiptTests(unittest.TestCase):
+    def test_incomplete_or_other_attempt_does_not_finish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            start = begin(path, "1" * 40, "2" * 40, 100, 1)
+            self.assertEqual(start["state"], "started")
+            self.assertFalse((path / "completed.json").exists())
+            with self.assertRaises(ValueError):
+                complete(path, 100, 2, "failed", {}, {}, {})
+            self.assertFalse((path / "completed.json").exists())
+
+    def test_success_requires_all_fixed_artifacts_and_two_guest_flows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            source = "1" * 40
+            build = {"source": source, **{
+                name: "a" * 64 for name in (
+                    "kernel.bzImage", "initramfs.cpio", "system.raw",
+                    "data-template.raw", "init",
+                )
+            }}
+            begin(path, source, "2" * 40, 101, 1)
+            with self.assertRaises(ValueError):
+                complete(path, 101, 1, "success", build, {"en": True}, {})
+            pins = {name: value for name, value in build.items() if name != "source"}
+            complete(path, 101, 1, "success", build, {"en": True, "ja": True}, pins)
+            result = json.loads((path / "completed.json").read_text())
+            self.assertEqual(result["scope"], "development_guest")
+            self.assertEqual(result["artifacts"], pins)
+            self.assertFalse(result["release_accepted"])
+
+    def test_failure_receipt_does_not_claim_guest_or_require_a_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            begin(path, "1" * 40, "2" * 40, 102, 1)
+            result = complete(path, 102, 1, "failed", {}, {}, {})
+            self.assertEqual(result["outcome"], "failed")
+            self.assertFalse(result["release_accepted"])
