@@ -1068,6 +1068,56 @@ mod tests {
         assert_eq!(state.borrow().revision, revision);
         assert_eq!(state.borrow().writes, 1);
     }
+
+    #[test]
+    fn reopened_model_registration_requires_a_new_receipt_for_updated_terms() {
+        let (mut manager, state, original, cancel) = setup();
+        let initial = capture(&mut manager, &original, &cancel);
+        let receipt = manager
+            .commit_verified_install(&5, &original, initial, &cancel)
+            .unwrap();
+        let revision = receipt.committed_revision();
+        drop(manager);
+
+        let mut updated = original.clone();
+        updated.license.terms_reference = Some("https://example.test/model-terms/2".into());
+        let mut reopened = Manager::new(
+            Authority(state.clone()),
+            Artifacts(state.clone()),
+            Store(state.clone()),
+        );
+        let captures = state.borrow().captures;
+        assert_eq!(
+            reopened.reopen_receipts(&5, &updated, revision, &cancel),
+            Err(ReceiptError::Corrupt)
+        );
+        assert!(matches!(
+            reopened.capture_artifact(
+                &5,
+                &updated,
+                receipt.acknowledged_terms(),
+                revision,
+                &cancel
+            ),
+            Err(ReceiptError::TermsRequired)
+        ));
+        assert_eq!(state.borrow().captures, captures);
+        assert_eq!(state.borrow().writes, 1);
+
+        let terms = updated.license.terms_reference.as_deref();
+        let candidate = reopened
+            .capture_artifact(&5, &updated, terms, revision, &cancel)
+            .unwrap();
+        let fresh = reopened
+            .commit_verified_install(&5, &updated, candidate, &cancel)
+            .unwrap();
+        assert_eq!(fresh.acknowledged_terms(), terms);
+        assert_eq!(
+            reopened.reopen_receipts(&5, &updated, fresh.committed_revision(), &cancel),
+            Ok(fresh)
+        );
+        assert_eq!(state.borrow().writes, 2);
+    }
     #[test]
     fn reopen_requires_the_current_store_revision_but_accepts_an_older_receipt() {
         let (mut manager, state, manifest, cancel) = setup();
