@@ -140,6 +140,12 @@ fn canonical_dns_name(name: &str) -> bool {
     };
     name.len() <= 253
         && top_level.bytes().any(|c| c.is_ascii_lowercase())
+        && !name.split('.').all(|label| {
+            label.bytes().all(|c| c.is_ascii_digit())
+                || label.strip_prefix("0x").is_some_and(|digits| {
+                    !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_hexdigit())
+                })
+        })
         && name.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63

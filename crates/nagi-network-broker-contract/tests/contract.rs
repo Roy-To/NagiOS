@@ -82,6 +82,8 @@ fn numeric_and_alternate_names_never_bypass_destination_checks() {
         "::ffff:127.0.0.1",
         "localhost",
         "0x7f000001",
+        "0x1.2.0x3.0x4",
+        "1.2.3.0xff",
     ] {
         assert!(matches!(
             prepare(
