@@ -81,22 +81,20 @@ Data はバンドル内の書き込み可能なコピーを次回も使います
 開発イメージの起動構成は QEMU x86-64、q35、TCG、4 vCPU、8 GiB RAM
 です。旧独自カーネルの UEFI/OVMF 構成は当時の受け入れ記録に対応します。
 
-## 対象を絞ったゲスト受け入れ
+## 受け入れ試験の確認
 
-`./nagi --help` が現在の CLI コマンド一覧です。特に以下は QEMU ゲストを
-起動し、リポジトリ内の `out/logs/` にシリアルログを残します。
+`./nagi --help` で現在のコマンド一覧、`./nagi test --acceptance --list` で
+この checkout に登録された試験を確認できます。
 
-| コマンド | 確認対象 | 判定上の注意 |
-| --- | --- | --- |
-| `./nagi m17` | Servo が生成した最初の実フレームを Nagi Surface へ提示 | M17 の表示受け入れであり、Albert 全機能の完成を意味しません。 |
-| `./nagi m18` | Albert の QEMU 経由 HTTPS ページ描画 | クリップボード、ダウンロード／アップロード、IME テキスト合成、信頼済みサイト権限 UI などの未接続プロバイダーは別の不足として記録されています。 |
-| `./nagi m19` | Search スナップショットの VFS 再マウント／QEMU 再起動後の保持 | 現状のゲスト確認は固定 fixture です。認証済み検索サービスや実 Files/page producer の受け入れではありません。 |
-| `./nagi m22` | NH16 History archive、VFS のグループ移動と undo の再起動復旧 fixture | M21 の本番認可済み AI 操作や本番 Activity Ledger との統合を証明しません。 |
+```sh
+./nagi test --acceptance --list
+./nagi test --acceptance --host-only --ci
+```
 
-現在の実装状態と blocker は上の表だけから判断せず、必ず
-[`implementation_status.md`](../implementation_status.md) と対応する
-workstream を確認してください。QEMU の受け入れコマンドはビルドを含み、
-Servo/Mesa の取得・生成時には時間とディスク容量が必要です。
+現在登録されているのは M0 のホスト依存関係と launcher の試験です。
+`--ci` は対象リビジョンの結果を `out/test-results/` に JSON で記録します。
+旧ゲスト受け入れの記録と現在の未確認事項は
+[`implementation_status.md`](../implementation_status.md) と各 workstream を参照してください。
 
 ## SDK サンプル
 
@@ -179,15 +177,8 @@ cargo run --manifest-path tools/nagi-pkg/Cargo.toml --offline --locked -- \
 4. CI で再現した場合は workflow run URL と commit SHA を添えます。
    ローカルの `out/logs/` は CI に自動添付されるとは限りません。
 
-主なログ名は次のとおりです（コマンドやソースにより追加ログもあります）。
-
-- M17: `out/logs/m17-first-boot.log`、`out/logs/m17-servo.log`
-- M18: `out/logs/m18-first-boot.log`、`out/logs/m18-albert.log`
-- M19: `out/logs/m19-vfs-objectid-bootstrap.log`、
-  `m19-vfs-objectid-initial.log`、`m19-vfs-objectid-restart.log`
-  （いずれも `out/logs/` 内）
-- M22: `out/logs/m22-history-bootstrap.log` と
-  `out/logs/m22-history-boot-*.log`
+ログは実行時に CLI が表示した出力先を使います。登録済みの受け入れ試験では
+`--verbose` で採取した出力全体を確認できます。
 
 現在の CLI には仕様書で定義された `nagi diagnose bundle` コマンドは
 ありません。利用可能なホスト診断は `./nagi doctor`、ゲスト診断は各受け入れ
