@@ -1,0 +1,106 @@
+//! Host only. Product measurement and foreground reservation are OS-owned.
+
+use nagi_local_ai_channel::Failure;
+use nagi_model::{
+    MemoryAdmissionAccount, MemoryAdmissionError, MemoryMeasurement, MemoryReservation,
+};
+
+pub struct HostMemory;
+
+impl MemoryMeasurement for HostMemory {
+    fn currently_available_bytes(&self) -> Option<u64> {
+        parse_available(&std::fs::read_to_string("/proc/meminfo").ok()?)
+    }
+}
+
+fn parse_available(status: &str) -> Option<u64> {
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    let mut fields = line.split_whitespace();
+    let kib = fields.next()?.parse::<u64>().ok()?;
+    if fields.next()? != "kB" || fields.next().is_some() {
+        return None;
+    }
+    kib.checked_mul(1024)
+}
+
+pub fn reserve<M: MemoryMeasurement>(
+    account: &MemoryAdmissionAccount<M>,
+    required: u64,
+) -> Result<MemoryReservation<'_, M>, Failure> {
+    account.reserve(required).map_err(|error| match error {
+        MemoryAdmissionError::Unavailable => Failure::MemoryUnavailable,
+        MemoryAdmissionError::Insufficient { .. } => Failure::InsufficientMemory,
+    })
+}
+
+fn supports_optimized(flags: [bool; 6]) -> bool {
+    flags.into_iter().all(|present| present)
+}
+
+pub fn avx2_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // The standard runtime detector accounts for OS support for AVX state.
+        supports_optimized([
+            std::is_x86_feature_detected!("avx"),
+            std::is_x86_feature_detected!("avx2"),
+            std::is_x86_feature_detected!("bmi2"),
+            std::is_x86_feature_detected!("f16c"),
+            std::is_x86_feature_detected!("fma"),
+            std::is_x86_feature_detected!("sse4.2"),
+        ])
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    supports_optimized([false; 6])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_avx2_and_os_feature_is_needed() {
+        assert!(supports_optimized([true; 6]));
+        for missing in 0..6 {
+            let mut features = [true; 6];
+            features[missing] = false;
+            assert!(!supports_optimized(features));
+        }
+    }
+
+    #[test]
+    fn reservation_distinguishes_denial_and_releases_on_idle() {
+        struct Sample(Option<u64>);
+        impl MemoryMeasurement for Sample {
+            fn currently_available_bytes(&self) -> Option<u64> {
+                self.0
+            }
+        }
+        let missing = MemoryAdmissionAccount::new(Sample(None), 2);
+        assert_eq!(reserve(&missing, 8).err(), Some(Failure::MemoryUnavailable));
+        let available = MemoryAdmissionAccount::new(Sample(Some(10)), 2);
+        let held = reserve(&available, 8).unwrap();
+        assert_eq!(
+            reserve(&available, 1).err(),
+            Some(Failure::InsufficientMemory)
+        );
+        drop(held);
+        assert!(reserve(&available, 8).is_ok());
+    }
+
+    #[test]
+    fn memory_is_read_from_the_os_available_field_only() {
+        assert_eq!(
+            parse_available("MemFree: 22 kB\nMemAvailable: 1536 kB\n"),
+            Some(1572864)
+        );
+        assert_eq!(parse_available("MemFree: 2000 kB\n"), None);
+        assert_eq!(parse_available("MemAvailable: 1536 MB\n"), None);
+        assert_eq!(
+            parse_available("MemAvailable: 18446744073709551615 kB\n"),
+            None
+        );
+    }
+}

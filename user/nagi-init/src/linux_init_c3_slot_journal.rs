@@ -5,6 +5,9 @@
 //! incomplete or unreadable journal is `Unknown` and cannot run another
 //! effect. The journal is append-only so opaque operation IDs can be checked
 //! for exact replay after a process restart.
+//!
+//! One case is recovered on open: a last record that an earlier boot did not
+//! finish appending. See `recover_unfinished_append`.
 
 use crate::c3_system_service_recovery::RecoveryScopeSnapshot;
 use crate::task24_c3_journal_bootstrap_contract::{
@@ -26,6 +29,12 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+#[path = "c3_journal_append.rs"]
+mod append;
+use append::{append_all_or_nothing, AppendError};
+#[path = "c3_journal_tail.rs"]
+mod tail;
 
 const JOURNAL_MAGIC: &[u8; 8] = b"NGIC3SL1";
 const JOURNAL_VERSION: u8 = 5;
@@ -810,9 +819,18 @@ impl C3SlotJournal {
     }
 
     fn verify_initialized(&self) -> Result<(), C3SlotJournalError> {
+        self.verify_initialized_with(linux_boot_id)
+    }
+
+    fn verify_initialized_with(
+        &self,
+        boot_id: impl FnOnce() -> Result<BootId, C3SlotJournalError>,
+    ) -> Result<(), C3SlotJournalError> {
         let _lock = self.lock_exclusive()?;
-        let scan = scan_journal(&self.path, &self.service_id, None)
-            .map_err(|_| C3SlotJournalError::Unknown)?;
+        let scan = match scan_journal(&self.path, &self.service_id, None) {
+            Ok(scan) => scan,
+            Err(()) => self.recover_unfinished_append(boot_id)?,
+        };
         if scan.initialized {
             Ok(())
         } else {
@@ -896,7 +914,7 @@ impl C3SlotJournal {
         };
         let scan = self
             .append_and_readback(&record, None)
-            .map_err(|_| C3SlotJournalError::Unknown)?;
+            .map_err(before_effect)?;
         if scan.reservation.as_ref() != Some(&record) {
             return Err(C3SlotJournalError::Unknown);
         }
@@ -1699,7 +1717,7 @@ impl C3SlotJournal {
                 cleanup_deadline,
                 now,
             )
-            .map_err(|_| C3SlotJournalError::Unknown)?;
+            .map_err(before_effect)?;
         ensure_cleanup_deadline_not_expired_at(cleanup_deadline, now)?;
         if scan.pending.as_ref() != Some(&intent) {
             return Err(C3SlotJournalError::Unknown);
@@ -1846,7 +1864,7 @@ impl C3SlotJournal {
                 .ok_or(C3SlotJournalError::Unknown)?;
             scan = self
                 .append_and_readback(&clear.record, None)
-                .map_err(|_| C3SlotJournalError::Unknown)?;
+                .map_err(before_effect)?;
         } else if scan.prior_boot_clear.is_some() {
             // A prior process may have returned a sync error after writing the frame.
             let file = open_existing_private_file(&self.path, true)
@@ -2153,6 +2171,61 @@ impl C3SlotJournal {
         Ok((result, receipt))
     }
 
+    /// Drop a last record whose append did not finish, if an earlier boot left
+    /// it. The caller holds the journal lock.
+    ///
+    /// An effect runs only after its intent was written and read back. So an
+    /// unfinished intent had no effect, and an unfinished later record leaves
+    /// the same state as an intent alone. The prior-boot clearing that follows
+    /// already handles that state, because no child outlives its boot.
+    ///
+    /// Within one boot a child may still be running, so nothing is dropped when
+    /// the last valid record is from this boot or does not name its boot.
+    fn recover_unfinished_append(
+        &self,
+        boot_id: impl FnOnce() -> Result<BootId, C3SlotJournalError>,
+    ) -> Result<JournalScan, C3SlotJournalError> {
+        let unknown = |_| C3SlotJournalError::Unknown;
+        let mut file = open_existing_private_file(&self.path, false).map_err(unknown)?;
+        let (before, valid_len) = scan_journal_records(&mut file, &self.service_id, None)
+            .map_err(|()| C3SlotJournalError::Unknown)?;
+        let valid_len = valid_len.ok_or(C3SlotJournalError::Unknown)?;
+        let last_boot = before
+            .last_record
+            .as_ref()
+            .and_then(|record| record.boot_id)
+            .ok_or(C3SlotJournalError::Unknown)?;
+        if last_boot == boot_id()? {
+            return Err(C3SlotJournalError::Unknown);
+        }
+
+        file.seek(io::SeekFrom::Start(valid_len)).map_err(unknown)?;
+        let mut tail = Vec::new();
+        Read::take(&mut file, tail::MAX_RECORD_LEN as u64)
+            .read_to_end(&mut tail)
+            .map_err(unknown)?;
+        let next_revision = before
+            .last_revision
+            .checked_add(1)
+            .ok_or(C3SlotJournalError::Unknown)?;
+        if !tail::is_cut_short(&tail, &self.service_id, next_revision, &last_boot) {
+            return Err(C3SlotJournalError::Unknown);
+        }
+
+        file.set_len(valid_len).map_err(unknown)?;
+        file.sync_all().map_err(unknown)?;
+        super::log_pid1_stderr(format_args!(
+            "nagi-init: C3 slot journal dropped an unfinished last record after an earlier boot bytes={} revision={next_revision}",
+            tail.len()
+        ));
+        let after = scan_journal(&self.path, &self.service_id, None)
+            .map_err(|()| C3SlotJournalError::Unknown)?;
+        if after.last_record != before.last_record {
+            return Err(C3SlotJournalError::Unknown);
+        }
+        Ok(after)
+    }
+
     fn lock_exclusive(&self) -> Result<ExclusiveFileLock, C3SlotJournalError> {
         self.lock_exclusive_with_timeout(DEFAULT_JOURNAL_LOCK_WAIT)
     }
@@ -2185,7 +2258,7 @@ impl C3SlotJournal {
         &self,
         record: &JournalRecord,
         requested_operation_id: Option<NonZeroU64>,
-    ) -> Result<JournalScan, ()> {
+    ) -> Result<JournalScan, AppendError> {
         self.append_and_readback_with_deadline(record, requested_operation_id, None, &Instant::now)
     }
 
@@ -2195,35 +2268,36 @@ impl C3SlotJournal {
         requested_operation_id: Option<NonZeroU64>,
         cleanup_deadline: Option<Instant>,
         now: &dyn Fn() -> Instant,
-    ) -> Result<JournalScan, ()> {
+    ) -> Result<JournalScan, AppendError> {
         if ensure_cleanup_deadline_not_expired_at(cleanup_deadline, now).is_err() {
-            return Err(());
+            return Err(AppendError::Unknown);
         }
-        let mut file = open_existing_private_file(&self.path, true).map_err(|_| ())?;
-        validate_private_file(&file).map_err(|_| ())?;
+        let mut file =
+            open_existing_private_file(&self.path, true).map_err(|_| AppendError::Unknown)?;
+        validate_private_file(&file).map_err(|_| AppendError::Unknown)?;
         if ensure_cleanup_deadline_not_expired_at(cleanup_deadline, now).is_err() {
-            return Err(());
+            return Err(AppendError::Unknown);
         }
-        let encoded = encode_record(record)?;
+        let encoded = encode_record(record).map_err(|_| AppendError::Unknown)?;
         if ensure_cleanup_deadline_not_expired_at(cleanup_deadline, now).is_err() {
-            return Err(());
+            return Err(AppendError::Unknown);
         }
-        file.write_all(&encoded).map_err(|_| ())?;
-        file.sync_all().map_err(|_| ())?;
+        append_all_or_nothing(&mut file, &encoded)?;
         if ensure_cleanup_deadline_not_expired_at(cleanup_deadline, now).is_err() {
-            return Err(());
+            return Err(AppendError::Unknown);
         }
         drop(file);
 
-        let scan = scan_journal(&self.path, &self.service_id, requested_operation_id)?;
+        let scan = scan_journal(&self.path, &self.service_id, requested_operation_id)
+            .map_err(|_| AppendError::Unknown)?;
         if ensure_cleanup_deadline_not_expired_at(cleanup_deadline, now).is_err() {
-            return Err(());
+            return Err(AppendError::Unknown);
         }
         if scan.last_record.as_ref() != Some(record) {
-            return Err(());
+            return Err(AppendError::Unknown);
         }
         match record.kind {
-            RecordKind::Genesis => Err(()),
+            RecordKind::Genesis => Err(AppendError::Unknown),
             RecordKind::Reservation if scan.reservation.as_ref() == Some(record) => Ok(scan),
             RecordKind::Intent if scan.pending.as_ref() == Some(record) => Ok(scan),
             RecordKind::Committed
@@ -2233,8 +2307,17 @@ impl C3SlotJournal {
             {
                 Ok(scan)
             }
-            _ => Err(()),
+            _ => Err(AppendError::Unknown),
         }
+    }
+}
+
+/// Only for a record that precedes its effect. Once an effect has run, a
+/// record that could not be written leaves the outcome unknown.
+fn before_effect(error: AppendError) -> C3SlotJournalError {
+    match error {
+        AppendError::RejectedBeforeWrite => C3SlotJournalError::RejectedBeforeWrite,
+        AppendError::Unknown => C3SlotJournalError::Unknown,
     }
 }
 
@@ -2896,9 +2979,28 @@ fn scan_journal_file(
     service_id: &str,
     requested_operation_id: Option<NonZeroU64>,
 ) -> Result<JournalScan, ()> {
+    match scan_journal_records(file, service_id, requested_operation_id)? {
+        (scan, None) => Ok(scan),
+        (_, Some(_)) => Err(()),
+    }
+}
+
+/// Scan up to the end of the file or the first record that cannot be read. In
+/// the second case, also return where that record starts.
+fn scan_journal_records(
+    file: &mut File,
+    service_id: &str,
+    requested_operation_id: Option<NonZeroU64>,
+) -> Result<(JournalScan, Option<u64>), ()> {
     validate_private_file(file).map_err(|_| ())?;
     let mut scan = JournalScan::default();
-    while let Some(record) = read_record(file)? {
+    loop {
+        let start = file.stream_position().map_err(|_| ())?;
+        let record = match read_record(file) {
+            Ok(Some(record)) => record,
+            Ok(None) => break,
+            Err(()) => return Ok((scan, Some(start))),
+        };
         if record.row.service_id != service_id
             || record.revision
                 != scan
@@ -3120,7 +3222,7 @@ fn scan_journal_file(
     if !scan.initialized {
         return Err(());
     }
-    Ok(scan)
+    Ok((scan, None))
 }
 
 fn committed_row_matches_intent(intent: &JournalRow, committed: &JournalRow) -> bool {
@@ -5724,6 +5826,248 @@ mod tests {
             .is_err());
         assert_eq!(clock_reads.load(Ordering::SeqCst), 3);
         assert_eq!(fs::metadata(&journal.path).unwrap().len(), initial_len);
+    }
+
+    /// Launch once, with Data full from the given append on. Appends are:
+    /// 0 reservation, 1 intent, 2 staged launch identity, 3 completion.
+    fn launch_with_data_full_at(
+        journal: &C3SlotJournal,
+        append: usize,
+    ) -> (Result<(), C3SlotJournalError>, bool) {
+        let mut effect_ran = false;
+        super::append::faults::fill_data_at_reserve(Some(append));
+        let result = journal.reserve_next_generation().and_then(|reservation| {
+            let scope = scope_snapshot(reservation.launch_generation().get());
+            journal
+                .transition_reserved_launch(
+                    reservation,
+                    scope.catalog_generation,
+                    scope.binding_digest,
+                    scope,
+                    |stage| {
+                        effect_ran = true;
+                        stage(4107)?;
+                        Ok(4107)
+                    },
+                )
+                .map(|_| ())
+        });
+        super::append::faults::fill_data_at_reserve(None);
+        (result, effect_ran)
+    }
+
+    #[test]
+    fn a_full_volume_leaves_whole_records_and_only_rejects_before_an_effect() {
+        for append in 0..4 {
+            let directory = TestDirectory::new();
+            let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+            let (result, effect_ran) = launch_with_data_full_at(&journal, append);
+            let expected = if append < 2 {
+                C3SlotJournalError::RejectedBeforeWrite
+            } else {
+                C3SlotJournalError::Unknown
+            };
+            assert_eq!(result, Err(expected), "append {append}");
+            assert_eq!(effect_ran, append >= 2, "append {append}");
+
+            let scan = super::scan_journal(&journal.path, SERVICE_ID, None).unwrap();
+            assert_eq!(scan.last_revision, 1 + append as u64, "append {append}");
+            // A later boot clears what this one left, once there is room.
+            let next_boot = journal.readback_for_fresh_owner_with(|| Ok([0x7e; 16]));
+            assert!(
+                !matches!(next_boot, Ok(C3SlotJournalReadback::Unknown) | Err(_)),
+                "append {append}"
+            );
+            journal.reserve_next_generation().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_full_volume_does_not_let_the_same_boot_reuse_an_unfinished_launch() {
+        for append in 1..4 {
+            let directory = TestDirectory::new();
+            let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+            launch_with_data_full_at(&journal, append).0.unwrap_err();
+            assert!(matches!(
+                journal.reserve_next_generation(),
+                Err(C3SlotJournalError::Unknown)
+            ));
+            assert!(journal.readback_for_fresh_owner().is_err());
+        }
+    }
+
+    #[test]
+    fn a_record_cut_short_on_disk_is_removed_and_the_journal_stays_readable() {
+        struct ShortWrite(fs::File, usize);
+        impl Write for ShortWrite {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if self.1 == 0 {
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
+                let count = self.0.write(&data[..self.1.min(data.len())])?;
+                self.1 -= count;
+                Ok(count)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.flush()
+            }
+        }
+        impl super::append::AppendTarget for ShortWrite {
+            fn length(&self) -> io::Result<u64> {
+                super::append::AppendTarget::length(&self.0)
+            }
+            fn reserve(&mut self, _: u64, _: u64) -> io::Result<()> {
+                Ok(())
+            }
+            fn truncate(&mut self, length: u64) -> io::Result<()> {
+                self.0.set_len(length)
+            }
+            fn sync(&mut self) -> io::Result<()> {
+                self.0.sync_all()
+            }
+        }
+
+        let directory = TestDirectory::new();
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        reserved_live_launch(&journal, 1, || Ok(())).unwrap();
+        let before = fs::read(&journal.path).unwrap();
+        let record = super::encode_record(&super::genesis_record(SERVICE_ID)).unwrap();
+        for written in [0, 1, 62, record.len() - 1] {
+            let file = super::open_existing_private_file(&journal.path, true).unwrap();
+            assert_eq!(
+                super::append_all_or_nothing(&mut ShortWrite(file, written), &record),
+                Err(super::AppendError::Unknown)
+            );
+            assert_eq!(fs::read(&journal.path).unwrap(), before);
+        }
+        assert!(matches!(
+            journal.readback(),
+            C3SlotJournalReadback::Committed(_)
+        ));
+    }
+
+    /// The byte offset where each record of the journal ends.
+    fn record_ends(path: &std::path::Path) -> Vec<usize> {
+        let mut file = fs::File::open(path).unwrap();
+        let mut ends = Vec::new();
+        while super::read_record(&mut file).unwrap().is_some() {
+            ends.push(file.stream_position().unwrap() as usize);
+        }
+        ends
+    }
+
+    const LATER_BOOT: super::BootId = [0x7e; 16];
+
+    #[test]
+    fn an_unfinished_last_record_is_dropped_only_for_an_earlier_boot() {
+        let directory = TestDirectory::new();
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        reserved_live_launch(&journal, 1, || Ok(())).unwrap();
+        let whole = fs::read(&journal.path).unwrap();
+        let ends = record_ends(&journal.path);
+        // Genesis, reservation, intent, staged launch identity, completion.
+        assert_eq!(ends.len(), 5);
+
+        for last in 2..ends.len() {
+            let (start, end) = (ends[last - 1], ends[last]);
+            // Inside the header, the body and the checksum.
+            for cut in [start + 1, start + 62, start + 100, end - 32, end - 1] {
+                let label = format!("record {last} cut at {}", cut - start);
+                fs::write(&journal.path, &whole[..cut]).unwrap();
+                assert!(C3SlotJournal::open(&journal.path, SERVICE_ID).is_err());
+                assert_eq!(
+                    journal.verify_initialized_with(|| Err(C3SlotJournalError::Rejected)),
+                    Err(C3SlotJournalError::Rejected),
+                    "{label}"
+                );
+                assert_eq!(fs::read(&journal.path).unwrap(), whole[..cut], "{label}");
+
+                journal
+                    .verify_initialized_with(|| Ok(LATER_BOOT))
+                    .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+                assert_eq!(fs::read(&journal.path).unwrap(), whole[..start], "{label}");
+                // The slot is usable only after the usual prior-boot clearing.
+                assert!(journal.reserve_next_generation().is_err(), "{label}");
+                assert!(matches!(
+                    journal.readback_for_fresh_owner_with(|| Ok(LATER_BOOT)),
+                    Ok(C3SlotJournalReadback::Committed(ref row))
+                        if row.state() == C3SlotState::ClearedAndAbsent
+                ));
+                journal.reserve_next_generation().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn an_unfinished_last_record_of_the_same_boot_stays_unknown() {
+        let directory = TestDirectory::new();
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        reserved_live_launch(&journal, 1, || Ok(())).unwrap();
+        let whole = fs::read(&journal.path).unwrap();
+        for cut in [whole.len() - 1, whole.len() - 100] {
+            fs::write(&journal.path, &whole[..cut]).unwrap();
+            // The records name the boot that this test runs in.
+            assert_eq!(
+                journal.verify_initialized_with(super::linux_boot_id),
+                Err(C3SlotJournalError::Unknown)
+            );
+            assert_eq!(fs::read(&journal.path).unwrap(), whole[..cut]);
+        }
+    }
+
+    #[test]
+    fn an_unfinished_record_after_one_without_a_boot_id_stays_unknown() {
+        let directory = TestDirectory::new();
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        journal.reserve_next_generation().unwrap();
+        let whole = fs::read(&journal.path).unwrap();
+        let cut = &whole[..record_ends(&journal.path)[0] + 62];
+        fs::write(&journal.path, cut).unwrap();
+        assert_eq!(
+            journal.verify_initialized_with(|| Ok(LATER_BOOT)),
+            Err(C3SlotJournalError::Unknown)
+        );
+        assert_eq!(fs::read(&journal.path).unwrap(), cut);
+    }
+
+    #[test]
+    fn a_damaged_complete_record_stays_unknown_wherever_it_is() {
+        let directory = TestDirectory::new();
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        reserved_live_launch(&journal, 1, || Ok(())).unwrap();
+        let whole = fs::read(&journal.path).unwrap();
+        let ends = record_ends(&journal.path);
+        let mut start = 0;
+        for end in ends {
+            let scope_len_at =
+                start + super::HEADER_LEN + SERVICE_ID.len() + super::V5_LAUNCH_EVIDENCE_LEN;
+            // Checksum, body, and the length that says how much should follow.
+            for at in [end - 1, start + super::HEADER_LEN, scope_len_at + 1] {
+                let mut damaged = whole.clone();
+                damaged[at] ^= 0x20;
+                fs::write(&journal.path, &damaged).unwrap();
+                assert_eq!(
+                    journal.verify_initialized_with(|| Ok(LATER_BOOT)),
+                    Err(C3SlotJournalError::Unknown),
+                    "byte {at}"
+                );
+                assert_eq!(fs::read(&journal.path).unwrap(), damaged, "byte {at}");
+            }
+            // A longer length and a wrong checksum together look like a cut.
+            for more in [1, 40] {
+                let mut damaged = whole.clone();
+                damaged[scope_len_at] = damaged[scope_len_at].wrapping_add(more);
+                damaged[end - 1] ^= 0x20;
+                fs::write(&journal.path, &damaged).unwrap();
+                assert_eq!(
+                    journal.verify_initialized_with(|| Ok(LATER_BOOT)),
+                    Err(C3SlotJournalError::Unknown),
+                    "length +{more} at {scope_len_at}"
+                );
+                assert_eq!(fs::read(&journal.path).unwrap(), damaged);
+            }
+            start = end;
+        }
     }
 
     #[test]

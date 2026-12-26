@@ -64,6 +64,7 @@ pub const MESSAGE_KEYS: &[&str] = &[
     "home.no_apps",
     "home.loading",
     "home.apps_error",
+    "home.open_refused",
     "home.apps_incomplete",
     "home.key_reload",
     "home.key_search",
@@ -135,6 +136,8 @@ pub const MESSAGE_KEYS: &[&str] = &[
     "app.files.description",
     "app.notes",
     "app.notes.description",
+    "app.settings",
+    "app.calendar",
     "app.terminal",
     "app.terminal.description",
     "app.activity",
@@ -165,6 +168,7 @@ fn english(key: &str) -> Option<&'static str> {
         "home.no_apps" => "No apps are registered.",
         "home.loading" => "Loading…",
         "home.apps_error" => "The app list could not be loaded.",
+        "home.open_refused" => "This app could not be opened.",
         "home.apps_incomplete" => "Some apps could not be loaded.",
         "home.key_reload" => "Enter reload",
         "home.key_search" => "Tab search",
@@ -236,6 +240,8 @@ fn english(key: &str) -> Option<&'static str> {
         "app.files.description" => "Browse and organize Nagi resources.",
         "app.notes" => "Notes",
         "app.notes.description" => "Capture and connect notes with other work.",
+        "app.settings" => "Settings",
+        "app.calendar" => "Calendar",
         "app.terminal" => "Terminal",
         "app.terminal.description" => "Run commands through the Nagi user-space terminal.",
         "app.activity" => "Activity",
@@ -268,6 +274,7 @@ fn japanese(key: &str) -> Option<&'static str> {
         "home.no_apps" => "アプリはまだありません。",
         "home.loading" => "読み込み中…",
         "home.apps_error" => "アプリの一覧を読み込めませんでした。",
+        "home.open_refused" => "このアプリを開けませんでした。",
         "home.apps_incomplete" => "読み込めなかったアプリがあります。",
         "home.key_reload" => "Enter 再読み込み",
         "home.key_search" => "Tab 検索",
@@ -339,6 +346,8 @@ fn japanese(key: &str) -> Option<&'static str> {
         "app.files.description" => "Nagi のリソースを参照・整理します。",
         "app.notes" => "ノート",
         "app.notes.description" => "ノートを記録し、他の作業と関連付けます。",
+        "app.settings" => "設定",
+        "app.calendar" => "カレンダー",
         "app.terminal" => "ターミナル",
         "app.terminal.description" => "Nagi のユーザー空間ターミナルでコマンドを実行します。",
         "app.activity" => "アクティビティ",
@@ -376,6 +385,19 @@ mod tests {
             catalog.resolve("unregistered.message", Locale::JaJp),
             "メッセージを表示できません"
         );
+    }
+
+    #[test]
+    fn settings_and_calendar_names_are_localized_for_home() {
+        let catalog = LocalizationCatalog;
+        let names = [
+            ("app.settings", "Settings", "設定"),
+            ("app.calendar", "Calendar", "カレンダー"),
+        ];
+        for (key, english, japanese) in names {
+            assert_eq!(catalog.resolve(key, Locale::EnUs), english);
+            assert_eq!(catalog.resolve(key, Locale::JaJp), japanese);
+        }
     }
 
     #[test]

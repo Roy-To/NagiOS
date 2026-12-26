@@ -1,0 +1,10 @@
+[package]
+name = "nagi-app-context-contract"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+nagi-model = { path = "../nagi-model" }
+
+[workspace]
