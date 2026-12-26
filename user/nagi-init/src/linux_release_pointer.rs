@@ -302,7 +302,7 @@ mod linux {
             write_record(&mut input, EV_KEY, BTN_LEFT, 0);
             write_record(&mut input, EV_SYN, SYN_REPORT, 0);
 
-            super::super::super::reset_pointer_route(&mut pointer);
+            super::super::super::prepare_pointer_for_displayed_frame(&mut pointer, false);
             let pointer = pointer.as_mut().unwrap();
             assert!(pointer.read_report().unwrap().is_none());
 
@@ -321,6 +321,237 @@ mod linux {
                     }]
                 );
             }
+        }
+
+        #[test]
+        fn first_frame_pointer_boundary_discards_old_wheel_and_incomplete_motion() {
+            use super::super::super::prepare_pointer_for_displayed_frame;
+            use super::super::{
+                SurfaceInputKind, EV_REL, EV_SYN, REL_WHEEL, REL_WHEEL_HI_RES, SYN_REPORT,
+            };
+
+            let (mut input, reader) = UnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            let mut pointer = Some(PointerDevice {
+                device: File::from(OwnedFd::from(reader)),
+                state: PointerState::new(20, 12),
+            });
+            write_record(&mut input, EV_REL, REL_X, 9);
+            write_record(&mut input, EV_REL, REL_WHEEL_HI_RES, 45);
+            assert!(pointer.as_mut().unwrap().read_report().unwrap().is_none());
+
+            // Finish the old report while the first frame is painting.
+            write_record(&mut input, EV_SYN, SYN_REPORT, 0);
+            prepare_pointer_for_displayed_frame(&mut pointer, false);
+
+            write_record(&mut input, EV_REL, REL_X, -2);
+            write_record(&mut input, EV_REL, REL_WHEEL, -1);
+            write_record(&mut input, EV_REL, REL_WHEEL_HI_RES, -35);
+            write_record(&mut input, EV_SYN, SYN_REPORT, 0);
+            prepare_pointer_for_displayed_frame(&mut pointer, true);
+
+            let device = pointer.as_mut().unwrap();
+            let report = device.read_report().unwrap().unwrap();
+            assert!(!report.reset);
+            assert_eq!(
+                report.events,
+                [
+                    SurfaceInputKind::PointerMotion { x: 8, y: 6 },
+                    SurfaceInputKind::PointerWheel {
+                        x: 8,
+                        y: 6,
+                        horizontal: 0,
+                        vertical: -35,
+                    },
+                ],
+            );
+            assert!(device.read_report().unwrap().is_none());
+        }
+
+        #[test]
+        fn home_then_selected_app_drain_old_input_before_launch_first_frame_and_return() {
+            use super::super::super::{
+                flush_pointer, prepare_pointer_for_displayed_frame, with_application_pointer_route,
+                AppPointerRoute,
+            };
+            use super::super::{SurfaceInputKind, EV_KEY, EV_SYN, SYN_REPORT};
+            use nagi_desktop_surface_contract::{
+                InputSecurityMode, SurfaceClient, SurfaceClientConfig, SurfaceOwnerBinding,
+                SurfaceReady, SurfaceServer,
+            };
+            use std::collections::VecDeque;
+            use std::sync::mpsc::sync_channel;
+            use std::time::Duration;
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            enum Surface {
+                Home,
+                Selected,
+            }
+
+            let (mut input, reader) = UnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            let mut pointer = Some(PointerDevice {
+                device: File::from(OwnedFd::from(reader)),
+                state: PointerState::new(20, 12),
+            });
+            let mut edge = |pressed| {
+                write_record(&mut input, EV_KEY, BTN_LEFT, i32::from(pressed));
+                write_record(&mut input, EV_SYN, SYN_REPORT, 0);
+            };
+            let mut opened = Vec::new();
+            edge(true); // Queued on the Desktop before Home launches.
+            let open = |app| {
+                let next = with_application_pointer_route(&mut pointer, |pointer| {
+                    assert!(pointer.as_mut().unwrap().read_report().unwrap().is_none());
+                    opened.push(app);
+
+                    edge(true); // Arrives while this app is painting its first frame.
+                    prepare_pointer_for_displayed_frame(pointer, false);
+                    assert!(pointer.as_mut().unwrap().read_report().unwrap().is_none());
+
+                    edge(true);
+                    prepare_pointer_for_displayed_frame(pointer, true);
+                    let report = pointer.as_mut().unwrap().read_report().unwrap().unwrap();
+                    assert!(!report.reset);
+                    let surface_id = (opened.len() + 1) as u64;
+                    let ready = SurfaceReady {
+                        surface_id,
+                        surface_generation: 1,
+                        max_width: 20,
+                        max_height: 12,
+                    };
+                    let binding = SurfaceOwnerBinding::new(
+                        "home-switch-fixture",
+                        surface_id as u32,
+                        1,
+                        surface_id,
+                        1,
+                    )
+                    .unwrap();
+                    let app_name: &[u8] = match app {
+                        Surface::Home => b"org.nagi.home",
+                        Surface::Selected => b"org.nagi.notes",
+                    };
+                    let config = SurfaceClientConfig {
+                        app_id: nagi_sdk::AppId::from_identifier(app_name),
+                        desktop_id: nagi_sdk::AppId::from_identifier(b"org.nagi.desktop"),
+                        correlation_id: ready.correlation_id(),
+                    };
+                    let (desktop_wire, app_wire) = UnixStream::pair().unwrap();
+                    app_wire
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut server =
+                        SurfaceServer::new(desktop_wire, binding, config, ready).unwrap();
+                    let mut client = SurfaceClient::new(app_wire, config);
+                    server.initialize().unwrap();
+                    server.focus(1).unwrap();
+                    client.initialize().unwrap();
+
+                    let (sender, receiver) = sync_channel(4);
+                    let mut pending = VecDeque::from(report.events);
+                    assert!(flush_pointer(&mut pending, &sender).unwrap());
+                    let mut route = AppPointerRoute::default();
+                    for raw in receiver.try_iter() {
+                        if let Some(event) = route.route(raw, Some((20, 12))) {
+                            assert!(server
+                                .dispatch_input(InputSecurityMode::Ordinary, event)
+                                .unwrap());
+                        }
+                    }
+                    drop(server);
+
+                    let received = client.receive_input_event().unwrap().unwrap();
+                    assert_eq!(received.surface_id, surface_id);
+                    assert_eq!(
+                        received.kind,
+                        SurfaceInputKind::PointerButton {
+                            button: 1,
+                            pressed: true,
+                            x: 10,
+                            y: 6,
+                        }
+                    );
+                    assert!(client.receive_input_event().unwrap().is_none());
+
+                    // Release queued before the old surface returns.
+                    edge(false);
+                    Ok::<_, ()>((app == Surface::Home).then_some(Surface::Selected))
+                })?;
+                assert!(pointer.as_mut().unwrap().read_report().unwrap().is_none());
+                if next.is_some() {
+                    edge(true); // Queued between Home and the selected launch.
+                }
+                Ok::<_, ()>(next)
+            };
+            #[cfg(feature = "linux-home-app")]
+            super::super::super::home_owner::launching::open_in_turn(Surface::Home, open).unwrap();
+            #[cfg(not(feature = "linux-home-app"))]
+            {
+                // This also exercises both input boundaries in the default
+                // Desktop pointer Host job, which does not build Home.
+                let mut open = open;
+                let selected = open(Surface::Home).unwrap().unwrap();
+                assert_eq!(open(selected), Ok(None));
+            }
+            assert_eq!(opened, [Surface::Home, Surface::Selected]);
+        }
+
+        #[test]
+        fn pointer_route_disables_input_when_its_pending_report_budget_is_exhausted() {
+            use super::super::super::with_application_pointer_route;
+
+            let (mut input, reader) = UnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            let mut pointer = Some(PointerDevice {
+                device: File::from(OwnedFd::from(reader)),
+                state: PointerState::new(20, 12),
+            });
+            // Write the SYN_REPORT records together so the Unix stream cannot
+            // fill its send buffer with one allocation per record.
+            let queued_reports = [0; 24 * (4 * MAX_RECORDS + 1)];
+            input.write_all(&queued_reports).unwrap();
+
+            let opened = with_application_pointer_route(&mut pointer, |route| {
+                assert!(
+                    route.is_none(),
+                    "a launch inherited a device whose old input could not drain"
+                );
+                Ok::<_, ()>(true)
+            });
+            assert_eq!(opened, Ok(true));
+            assert!(pointer.is_none());
+        }
+
+        #[test]
+        fn returning_from_an_app_releases_a_pointer_that_disconnected_during_the_launch() {
+            use super::super::super::with_application_pointer_route;
+
+            let (mut input, reader) = UnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            let mut pointer = Some(PointerDevice {
+                device: File::from(OwnedFd::from(reader)),
+                state: PointerState::new(20, 12),
+            });
+
+            let chosen = with_application_pointer_route(&mut pointer, |route| {
+                assert!(route.is_some());
+                // A device can disappear with an unfinished report still in flight.
+                write_record(&mut input, super::super::EV_REL, REL_X, 5);
+                drop(input);
+                Ok::<_, ()>(Some("selected app"))
+            });
+            assert_eq!(chosen, Ok(Some("selected app")));
+            assert!(
+                pointer.is_none(),
+                "the next surface would inherit a disconnected device"
+            );
+
+            let next = with_application_pointer_route(&mut pointer, |route| {
+                assert!(route.is_none());
+                Ok::<_, ()>(())
+            });
+            assert_eq!(next, Ok(()));
         }
 
         #[test]
