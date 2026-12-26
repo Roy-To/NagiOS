@@ -48,8 +48,18 @@ class MeasurementGuest(TimedGuest):
             "-device", "virtio-blk-pci,drive=modeldisk",
         ]
 
+    def _complete_serial_lines(self):
+        try:
+            data = self.serial.read_bytes()
+        except FileNotFoundError:
+            return []
+        complete = data.rpartition(b"\n")[0]
+        if not complete:
+            return []
+        return [line.removesuffix("\r") for line in complete.decode(errors="replace").split("\n")]
+
     def lines(self):
-        lines = super().lines()
+        lines = self._complete_serial_lines()
         for line in reversed(lines):
             if line.startswith("nagi-m28-ai: failed "):
                 failure = re.fullmatch(r"nagi-m28-ai: failed stage=([a-z-]{1,40}) errno=([0-9]{1,5})", line)
@@ -61,7 +71,7 @@ class MeasurementGuest(TimedGuest):
 
 
     def failure_progress(self):
-        lines = super().lines()
+        lines = self._complete_serial_lines()
         return {
             "generation_started": READY in lines,
             "exact_reap_marker": STOPPED in lines,

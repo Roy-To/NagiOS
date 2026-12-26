@@ -88,6 +88,22 @@ class MeasurementRunTest(unittest.TestCase):
             })
             self.assertNotIn("unrelated", json.dumps(result))
 
+    def test_measurement_serial_waits_for_complete_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guest = object.__new__(MeasurementGuest)
+            guest.serial = Path(tmp) / "serial.log"
+            guest.serial.write_bytes((READY + "\r\nnagi-m28-ai: failed stage=read-only").encode())
+            self.assertEqual(guest.lines(), [READY])
+            self.assertTrue(guest.failure_progress()["generation_started"])
+
+            with guest.serial.open("ab") as stream:
+                stream.write(b"-model errno=19\r\n")
+            with self.assertRaisesRegex(FlowError, r"read-only-model.*19"):
+                guest.lines()
+
+            guest.serial.write_text(READY)
+            self.assertFalse(guest.failure_progress()["generation_started"])
+
     def test_open_sample_requires_the_settled_app_frame_before_engine_reap(self):
         sample = "nagi-m28-ai: sample mem_available_kib=4000 engine_rss_kib=2000 output_bytes=20"
         for stopped in (False, True):
