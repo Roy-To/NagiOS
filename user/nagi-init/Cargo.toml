@@ -31,8 +31,8 @@ linux-calendar-app = [
     "dep:nagi-desktop-surface-contract",
     "nagi-calendar-product/linux-product-entry",
 ]
-# PID 1's side of the Home owner channel. No launch uses it yet, and no product
-# build enables it.
+# Home on the release Desktop, and PID 1's side of its owner channel. No product
+# build enables it, and no image contains Home.
 linux-home-app = ["desktop-login", "dep:nagi-home-owner-channel"]
 system-service-readiness = []
 production-session = []
