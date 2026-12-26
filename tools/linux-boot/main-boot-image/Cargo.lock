@@ -164,6 +164,7 @@ version = "0.1.0"
 dependencies = [
  "nagi-model",
  "nagi-package",
+ "nagi-sdk",
  "sha2",
 ]
 
@@ -191,6 +192,13 @@ name = "nagi-package"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "nagi-model",
+]
+
+[[package]]
+name = "nagi-sdk"
+version = "0.1.0"
+dependencies = [
  "nagi-model",
 ]
 
