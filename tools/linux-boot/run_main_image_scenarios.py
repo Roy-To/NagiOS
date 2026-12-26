@@ -469,6 +469,9 @@ def power_cut(s: Scenario) -> dict[str, bool]:
     )
     checks["note cut after saving is whole or absent"] = (
         cut_note is None or (cut_note.body == "cut body" and not cut_note.deleted))
+    checks["note on Data after second cut stays saved"] = (
+        cut_note is None or last.note("cut note") == cut_note
+    )
     return checks
 
 
