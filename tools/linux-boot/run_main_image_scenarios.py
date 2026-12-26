@@ -1078,6 +1078,8 @@ def exit_code(name: str, result: dict) -> int:
     Prints a GitHub Actions warning for a known failure, and a notice when a
     known failure no longer fails.
     """
+    if result.get("error") or result.get("cleanup failures"):
+        return 1
     checks = result.get("checks")
     if (not isinstance(checks, dict) or not checks
             or any(type(observed) is not bool for observed in checks.values())):
@@ -1095,7 +1097,7 @@ def exit_code(name: str, result: dict) -> int:
         return 0
     issue, known = KNOWN_FAILURES.get(name, ("", set()))
     failed = {check for check, ok in checks.items() if not ok}
-    if failed and failed <= known and not result.get("error"):
+    if failed and failed <= known:
         print(f"::warning::{name} ({result['locale']}) fails as known in {issue}: "
               + ", ".join(sorted(failed)))
         return 0

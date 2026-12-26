@@ -143,3 +143,12 @@ class ScenarioEvidenceTests(unittest.TestCase):
         self.assertEqual(scenarios.exit_code("edits", {
             "passed": True, "locale": "en", "checks": {"stored": True},
         }), 0)
+
+    def test_cleanup_failure_cannot_be_excused_as_a_known_product_failure(self):
+        with patch.dict(scenarios.KNOWN_FAILURES, {"fixture": ("#1", {"saved"})}):
+            for passed, checks in ((False, {"saved": False}), (True, {"saved": True})):
+                with self.subTest(passed=passed), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(scenarios.exit_code("fixture", {
+                        "passed": passed, "locale": "en", "checks": checks,
+                        "cleanup failures": ["archive serial-boot1.log"],
+                    }), 1)
