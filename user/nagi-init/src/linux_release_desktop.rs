@@ -10,14 +10,18 @@ use super::linux_task24_endpoint_launch::{revoke_login_record, BootLoginIssuer};
 use super::linux_x86_64_process::LinuxProcessOs;
 use super::{
     spawn_with_supervisor, BackendError, C3ApplicationExactReapReceipt,
-    C3ApplicationProcessIdentity, ProcessLifecycle,
+    C3ApplicationProcessIdentity, ProcessLifecycle, ServiceExitStatus,
 };
 use crate::desktop_shell_model::{AppId, ShellAction, ShellModel};
 use crate::profile_volume_notes_owner::AppStorageOwners;
+#[cfg(feature = "linux-home-app")]
+use crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard;
 use libnagi::launch::{LaunchPlacement, LaunchRecord};
 use nagi_desktop_surface_contract::{
     InputSecurityMode, SurfaceFrame, SurfaceInputKind, SurfaceServer, SurfaceServerError,
 };
+#[cfg(feature = "linux-home-app")]
+use nagi_init_package_provider::package_trust::InstalledPackageInventory;
 use nagi_init_package_provider::package_trust::{
     InstalledPackageBlobStore, PackageSecurityProvider, PackageServiceSessionOwner,
     PackageServiceSessionOwnerError,
@@ -88,6 +92,26 @@ type AppCalendarBroker = ();
 type AppSettingsBroker = Option<settings_owner::SettingsBroker>;
 #[cfg(not(feature = "linux-settings-surface"))]
 type AppSettingsBroker = ();
+#[cfg(feature = "linux-home-app")]
+type AppHomeBroker = Option<home_owner::HomeBroker<AppId>>;
+#[cfg(not(feature = "linux-home-app"))]
+type AppHomeBroker = ();
+
+/// The apps that this build can start, by the ID of their signed package.
+const STARTABLE: &[(AppId, &str)] = &[
+    (AppId::Notes, "org.nagi.notes"),
+    #[cfg(feature = "linux-files-app")]
+    (AppId::Files, "org.nagi.files"),
+    #[cfg(any(linux_task24_settings, feature = "linux-settings-surface"))]
+    (AppId::Settings, "org.nagi.settings"),
+    #[cfg(any(
+        all(linux_task24_calendar_app, not(nagi_release_build)),
+        feature = "linux-calendar-app"
+    ))]
+    (AppId::Calendar, "org.nagi.calendar"),
+    #[cfg(feature = "linux-home-app")]
+    (AppId::Home, "org.nagi.home"),
+];
 
 type AppLifecycle = ProcessLifecycle<LinuxProcessOs, ServiceId, LaunchRecord>;
 
@@ -204,52 +228,61 @@ pub(super) fn run(
             }
             ShellAction::Logout => return Ok(UserLogout(())),
             ShellAction::Launch(app) => {
-                reset_pointer_route(&mut pointer);
-                placement_id = placement_id
-                    .checked_add(1)
-                    .ok_or(BackendError::Unavailable)?;
-                match launch(
-                    app,
-                    placement_id,
-                    &desktop,
-                    authority,
-                    login_lease,
-                    packages,
-                    blobs,
-                    storage,
-                    model.locale(),
-                    &mut children,
-                    console,
-                    &mut pointer,
-                    || {
-                        login_live()
-                            && matches!(boot.poll_task24_required_identity_exit(), Ok(false))
-                    },
-                ) {
-                    Ok(()) if children.active_len() == 0 => {}
-                    Err(AppLaunchError::DisplayUnavailable) => {
-                        return Err(BackendError::Unavailable);
-                    }
-                    Err(AppLaunchError::Backend(error)) if children.active_len() == 0 => {
-                        super::log_pid1_stderr(format_args!(
-                            "nagi-init: release application rejected ({error:?})"
-                        ));
-                    }
-                    _ => fence_app_cleanup(console, false, (children, ())),
-                }
-                reset_pointer_route(&mut pointer);
-                check_desktop_liveness(boot, &mut login_live, "after_app")?;
-                // Its worker has finished, so this reads the last save.
-                #[cfg(feature = "linux-settings-surface")]
-                if app == AppId::Settings {
-                    apply_saved_settings(
-                        &mut model,
-                        &mut preferences,
+                let mut open = |app| {
+                    reset_pointer_route(&mut pointer);
+                    placement_id = placement_id
+                        .checked_add(1)
+                        .ok_or(BackendError::Unavailable)?;
+                    let chosen = match launch(
+                        app,
+                        placement_id,
+                        &desktop,
                         authority,
                         login_lease,
+                        packages,
+                        blobs,
                         storage,
-                    );
-                }
+                        model.locale(),
+                        &mut children,
+                        console,
+                        &mut pointer,
+                        || {
+                            login_live()
+                                && matches!(boot.poll_task24_required_identity_exit(), Ok(false))
+                        },
+                    ) {
+                        Ok(chosen) if children.active_len() == 0 => chosen,
+                        Err(AppLaunchError::DisplayUnavailable) => {
+                            return Err(BackendError::Unavailable);
+                        }
+                        Err(AppLaunchError::Backend(error)) if children.active_len() == 0 => {
+                            super::log_pid1_stderr(format_args!(
+                                "nagi-init: release application rejected ({error:?})"
+                            ));
+                            None
+                        }
+                        _ => fence_app_cleanup(console, false, (&mut children, ())),
+                    };
+                    reset_pointer_route(&mut pointer);
+                    check_desktop_liveness(boot, &mut login_live, "after_app")?;
+                    // Its worker has finished, so this reads the last save.
+                    #[cfg(feature = "linux-settings-surface")]
+                    if app == AppId::Settings {
+                        apply_saved_settings(
+                            &mut model,
+                            &mut preferences,
+                            authority,
+                            login_lease,
+                            storage,
+                        );
+                    }
+                    Ok(chosen)
+                };
+                // Without Home there is never a second app.
+                #[cfg(feature = "linux-home-app")]
+                home_owner::launching::open_in_turn(app, &mut open)?;
+                #[cfg(not(feature = "linux-home-app"))]
+                let _: Option<AppId> = open(app)?;
                 render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?;
             }
         }
@@ -340,6 +373,8 @@ fn check_desktop_liveness(
     }
 }
 
+/// Runs one app until it ended and its screen was cleared. The result is the
+/// app that the user chose in Home, and `None` for every other app.
 #[allow(clippy::too_many_arguments)]
 fn launch(
     app: AppId,
@@ -355,20 +390,11 @@ fn launch(
     console: &mut BootOwnerConsole,
     pointer: &mut Option<pointer::PointerDevice>,
     mut login_live: impl FnMut() -> bool,
-) -> Result<(), AppLaunchError> {
-    let id: &str = match app {
-        AppId::Notes => "org.nagi.notes",
-        AppId::Files => "org.nagi.files",
-        #[cfg(any(linux_task24_settings, feature = "linux-settings-surface"))]
-        AppId::Settings => "org.nagi.settings",
-        #[cfg(any(
-            all(linux_task24_calendar_app, not(nagi_release_build)),
-            feature = "linux-calendar-app"
-        ))]
-        AppId::Calendar => "org.nagi.calendar",
-        #[allow(unreachable_patterns)]
-        _ => return Err(BackendError::Unavailable.into()),
-    };
+) -> Result<Option<AppId>, AppLaunchError> {
+    let id = STARTABLE
+        .iter()
+        .find_map(|(startable, id)| (*startable == app).then_some(*id))
+        .ok_or(BackendError::Unavailable)?;
     let app_id = nagi_sdk::AppId::from_identifier(id.as_bytes());
     let bytes = packages
         .read_installed_system_service_package(id.as_bytes(), blobs)
@@ -491,6 +517,15 @@ fn launch(
             }
             #[cfg(not(feature = "linux-calendar-app"))]
             super::ProcessFilesystemPolicy::Application(root)
+        }
+        #[cfg(feature = "linux-home-app")]
+        AppId::Home => {
+            let session = authority
+                .desktop_session_revalidation(login_lease)
+                .map(AuthorizedAppStorageSessionGuard::without_storage)
+                .map_err(|_| BackendError::Revoked)?;
+            super::ProcessFilesystemPolicy::brokered_home_with_owner_channel(session)
+                .map_err(|_| BackendError::TransportFailure)?
         }
         #[allow(unreachable_patterns)]
         _ => return Err(BackendError::Unavailable.into()),
@@ -620,6 +655,15 @@ fn launch(
         },
         None => None,
     };
+    #[cfg(feature = "linux-home-app")]
+    let home_broker_input = if app == AppId::Home {
+        match surface.c3_pidfd().duplicate_for_authority() {
+            Ok(child) => Some((*surface.c3_owner().launch_record(), child)),
+            Err(_) => return Err(abort_surface_setup(console, children, surface)),
+        }
+    } else {
+        None
+    };
     if surface.initialize().is_err() {
         return Err(abort_surface_setup(console, children, surface));
     }
@@ -634,6 +678,8 @@ fn launch(
         AppId::Calendar => true,
         #[cfg(feature = "linux-settings-surface")]
         AppId::Settings => true,
+        #[cfg(feature = "linux-home-app")]
+        AppId::Home => true,
         _ => false,
     };
     if owner_channel.is_some() != expects_owner_channel {
@@ -770,6 +816,49 @@ fn launch(
     };
     #[cfg(not(feature = "linux-settings-surface"))]
     let settings_broker = ();
+    #[cfg(feature = "linux-home-app")]
+    let home_choice = Arc::new(home_owner::choice::Choice::new());
+    #[cfg(feature = "linux-home-app")]
+    let home_record = home_broker_input.as_ref().map(|(record, _)| *record);
+    #[cfg(feature = "linux-home-app")]
+    let (home_broker, owner_channel) = match (home_broker_input, owner_channel) {
+        (Some((record, child)), Some(channel)) => {
+            let apps = installed_apps(&package_security, &bytes);
+            if apps.is_none() {
+                super::log_pid1_stderr(format_args!(
+                    "nagi-init: release Home app list unavailable"
+                ));
+            }
+            match home_owner::start(
+                apps,
+                record,
+                Arc::clone(&home_choice),
+                Arc::clone(&worker_session),
+                channel.into_stream(),
+                child,
+            ) {
+                Ok(broker) => (Some(broker), None),
+                Err(owner) => {
+                    let mut display_cleared = clear_surface_view(console).is_ok();
+                    retire_before_worker(
+                        console,
+                        &mut display_cleared,
+                        children,
+                        reaper,
+                        server,
+                        owner,
+                    );
+                    if !display_cleared && clear_surface_view(console).is_err() {
+                        return Err(AppLaunchError::DisplayUnavailable);
+                    }
+                    return Err(BackendError::TransportFailure.into());
+                }
+            }
+        }
+        (_, owner_channel) => (None, owner_channel),
+    };
+    #[cfg(not(feature = "linux-home-app"))]
+    let home_broker = ();
     #[cfg(feature = "linux-notes-app")]
     let notes_broker = match notes_broker_input.zip(owner_channel) {
         Some(((attachment, session, child), channel)) => {
@@ -837,6 +926,10 @@ fn launch(
             if let Some(broker) = &settings_broker {
                 broker.stop();
             }
+            #[cfg(feature = "linux-home-app")]
+            if let Some(broker) = &home_broker {
+                broker.stop();
+            }
             let mut display_cleared = clear_surface_view(console).is_ok();
             if worker.is_some_and(|worker| worker.join().is_err()) {
                 fence_app_cleanup(
@@ -850,6 +943,7 @@ fn launch(
                         notes_broker,
                         calendar_broker,
                         settings_broker,
+                        home_broker,
                     ),
                 );
             }
@@ -865,6 +959,7 @@ fn launch(
                         notes_broker,
                         calendar_broker,
                         settings_broker,
+                        home_broker,
                     ),
                 );
             }
@@ -878,6 +973,7 @@ fn launch(
                 notes_broker,
                 calendar_broker,
                 settings_broker,
+                home_broker,
             );
             if !display_cleared {
                 display_cleared = clear_surface_view(console).is_ok();
@@ -944,27 +1040,31 @@ fn launch(
         {
             request.complete(|locale| authority.mirror_settings_locale(login_lease, locale));
         }
-        if let Some(frame) = frames.take() {
+        // `false` closes the app.
+        let show_frame = || {
+            let Some(frame) = frames.take() else {
+                return displayed_frame.is_some() || Instant::now() < first_frame_deadline;
+            };
             if !login_live()
                 || reaper.c1_session_is_live().is_err()
                 || application_child_state(&reaper) != ApplicationChildState::Live
                 || frames.is_terminal()
             {
                 frames.mark_terminal();
-                break;
+                return false;
             }
             {
                 // Publish the dimensions in the same critical section as the
                 // visible update. The worker routes raw pointer reports under
                 // this lock immediately before its nonblocking send.
                 let Ok(mut bounds) = displayed_bounds.lock() else {
-                    break;
+                    return false;
                 };
                 *bounds = None;
                 if present_frame(console, desktop, &frame, &mut login_live, &mut surface_live)
                     .is_err()
                 {
-                    break;
+                    return false;
                 }
                 *bounds = Some((frame.width, frame.height));
             }
@@ -972,7 +1072,7 @@ fn launch(
                 || frames.is_terminal()
             {
                 frames.mark_terminal();
-                break;
+                return false;
             }
             if displayed_frame.is_none() {
                 // Close the launch input boundary after painting, while no
@@ -980,10 +1080,28 @@ fn launch(
                 reset_pointer_route(pointer);
             }
             displayed_frame = Some(frame);
-        } else if displayed_frame.is_none() && Instant::now() >= first_frame_deadline {
+            true
+        };
+        // Once an app is held, Home gets no more keys and shows no new frame.
+        // Other apps never ask, so their frames and keys are not affected.
+        #[cfg(feature = "linux-home-app")]
+        let Some(sent) = home_owner::launching::take_turn(
+            &home_choice,
+            |id| openable(id, home_record.as_ref()?, &package_security, &bytes),
+            show_frame,
+            || key_input.flush_with(|key| send_app_key(&input_tx, key)),
+        ) else {
             break;
-        }
-        match key_input.flush_with(|key| send_app_key(&input_tx, key)) {
+        };
+        #[cfg(not(feature = "linux-home-app"))]
+        let sent = {
+            let mut show_frame = show_frame;
+            if !show_frame() {
+                break;
+            }
+            key_input.flush_with(|key| send_app_key(&input_tx, key))
+        };
+        match sent {
             Ok(true) => {}
             Ok(false) => {
                 // Backpressure the evdev reader without tearing down the app.
@@ -1073,6 +1191,19 @@ fn launch(
     // Never carry a copied app frame past its worker or child lifetime.
     frames.mark_terminal();
     let displayed_any_frame = displayed_frame.take().is_some();
+    // While Home exits by itself, neither its channel nor its screen is cut off.
+    // Without a held app this returns at once.
+    #[cfg(feature = "linux-home-app")]
+    let home_exited = home_owner::launching::wait_for_exit(
+        &home_choice,
+        || login_live() && reaper.c1_session_is_live().is_ok(),
+        || application_child_state(&reaper),
+        || {
+            console
+                .next_desktop_input(Duration::from_millis(10))
+                .is_ok()
+        },
+    );
 
     // Stop acceptance and mark the channel terminal before waiting on I/O or
     // painting the neutral frame. The worker may still be inside a C1 read.
@@ -1091,6 +1222,10 @@ fn launch(
     }
     #[cfg(feature = "linux-settings-surface")]
     if let Some(broker) = &settings_broker {
+        broker.stop();
+    }
+    #[cfg(feature = "linux-home-app")]
+    if let Some(broker) = &home_broker {
         broker.stop();
     }
     let cancelled = reaper.cancel_pending_io().is_ok();
@@ -1127,6 +1262,7 @@ fn launch(
                 notes_broker,
                 calendar_broker,
                 settings_broker,
+                home_broker,
             ),
         ),
     };
@@ -1142,6 +1278,7 @@ fn launch(
                 notes_broker,
                 calendar_broker,
                 settings_broker,
+                home_broker,
             ),
         );
     }
@@ -1155,6 +1292,7 @@ fn launch(
         notes_broker,
         calendar_broker,
         settings_broker,
+        home_broker,
     );
     if !display_cleared {
         display_cleared = clear_surface_view(console).is_ok();
@@ -1162,13 +1300,77 @@ fn launch(
     if !display_cleared {
         return Err(AppLaunchError::DisplayUnavailable);
     }
-    retired?;
+    let exit_status = retired?;
+    // Home may close its screen with a key still unread, which the surface
+    // worker reports as an error. How Home exited decides instead.
+    #[cfg(feature = "linux-home-app")]
+    if let Some(status) = exit_status.filter(|_| home_exited) {
+        if let Some(chosen) = home_choice.take(status.exit_code) {
+            return Ok(Some(chosen));
+        }
+    }
+    #[cfg(not(feature = "linux-home-app"))]
+    let _ = exit_status;
     outcome?;
     if displayed_any_frame {
-        Ok(())
+        Ok(None)
     } else {
         Err(BackendError::Unavailable.into())
     }
+}
+
+/// The apps that Home may show and open: installed, and startable by this
+/// build. `None` when the installed list cannot be read. `home` is Home's own
+/// verified package.
+#[cfg(feature = "linux-home-app")]
+fn installed_apps<Inventory: InstalledPackageInventory>(
+    packages: &PackageSecurityProvider<'_, Inventory>,
+    home: &[u8],
+) -> Option<Vec<nagi_home_owner_channel::HomeApp>> {
+    let placeholder = nagi_package::InstalledPackage {
+        manifest: nagi_package::PackageView::parse(home).ok()?.manifest(),
+        generation: 0,
+    };
+    let mut installed = [placeholder; nagi_package::MAX_SLOTS];
+    let count = packages.list_installed(&mut installed).ok()?;
+    Some(home_owner::listed_apps(
+        installed[..count]
+            .iter()
+            .map(|package| (package.manifest.id(), package.manifest.name())),
+        |id| startable(id).is_some(),
+    ))
+}
+
+#[cfg(feature = "linux-home-app")]
+fn startable(id: &str) -> Option<AppId> {
+    STARTABLE
+        .iter()
+        .find_map(|(app, startable)| (*startable == id).then_some(*app))
+}
+
+/// Checks an app at the moment Home asks for it. An earlier list proves nothing.
+#[cfg(feature = "linux-home-app")]
+fn openable<Inventory: InstalledPackageInventory>(
+    id: &str,
+    home: &LaunchRecord,
+    packages: &PackageSecurityProvider<'_, Inventory>,
+    home_package: &[u8],
+) -> Option<AppId> {
+    use home_owner::grants;
+
+    let check = crate::supervisor::check_grant(home.app_id, home.app_session_id, grants::LAUNCH);
+    let listed = grants::permitted(home.app_id, grants::LAUNCH, check)
+        && installed_apps(packages, home_package)?
+            .iter()
+            .any(|app| app.id == id);
+    if !listed {
+        // The ID came from Home, so it stays out of the log.
+        super::log_pid1_stderr(format_args!(
+            "nagi-init: release Home open refused ({check:?})"
+        ));
+        return None;
+    }
+    startable(id)
 }
 
 pub(super) fn clear_surface_view(console: &mut BootOwnerConsole) -> io::Result<()> {
@@ -1247,6 +1449,11 @@ fn escape_closes_application(app: AppId, code: u16, value: i32) -> bool {
     }
     #[cfg(feature = "linux-calendar-app")]
     if app == AppId::Calendar {
+        return false;
+    }
+    // Escape closes Home's search before it closes Home.
+    #[cfg(feature = "linux-home-app")]
+    if app == AppId::Home {
         return false;
     }
     let _ = app;
@@ -1332,7 +1539,8 @@ fn retire_app(
     notes_broker: AppNotesBroker,
     calendar_broker: AppCalendarBroker,
     settings_broker: AppSettingsBroker,
-) -> Result<(), BackendError> {
+    home_broker: AppHomeBroker,
+) -> Result<Option<ServiceExitStatus>, BackendError> {
     #[cfg(feature = "linux-files-app")]
     let mut files_broker = files_broker;
     #[cfg(feature = "linux-notes-app")]
@@ -1341,6 +1549,8 @@ fn retire_app(
     let mut calendar_broker = calendar_broker;
     #[cfg(feature = "linux-settings-surface")]
     let mut settings_broker = settings_broker;
+    #[cfg(feature = "linux-home-app")]
+    let mut home_broker = home_broker;
     let result = (|| {
         // C3 polling and the owner worker drain share one retry cadence.
         let retry_clear = std::cell::RefCell::new(pending_display_clear(console, display_cleared));
@@ -1355,6 +1565,21 @@ fn retire_app(
             }
         };
         // Each launch has at most one app-specific owner channel.
+        #[cfg(feature = "linux-home-app")]
+        if let Some(broker) = home_broker.as_mut() {
+            return broker.reap_and_wait(
+                reap,
+                Duration::from_secs(2),
+                || {
+                    super::log_pid1_stderr(format_args!(
+                        "nagi-init: release Home worker still draining after exact child reap"
+                    ))
+                },
+                || {
+                    retry_clear.borrow_mut()();
+                },
+            );
+        }
         #[cfg(feature = "linux-calendar-app")]
         if let Some(broker) = calendar_broker.as_mut() {
             return broker.reap_and_wait(
@@ -1424,7 +1649,10 @@ fn retire_app(
         && reaper.retry_application_channel_close()
             == C2DesktopApplicationChannelCloseState::Unknown;
     match result {
-        Ok(true) if !close_unconfirmed => Ok(()),
+        Ok(true) if !close_unconfirmed => Ok(reaper
+            .c3_owner()
+            .exact_reap_receipt()
+            .map(|receipt| receipt.exit_status())),
         Ok(false) if !close_unconfirmed => Err(BackendError::TransportFailure),
         _ => fence_app_cleanup(
             console,
@@ -1437,6 +1665,7 @@ fn retire_app(
                 notes_broker,
                 calendar_broker,
                 settings_broker,
+                home_broker,
             ),
         ),
     }
@@ -1614,13 +1843,14 @@ fn surface_worker(
                     // restore the existing timed frame reads on this socket.
                     let dispatched = worker::with_nonblocking_socket(&observer, || {
                         session.with_live_session_effect(|| {
-                            if frames.is_terminal() {
-                                return Ok(false);
-                            }
-                            let Some(event) = pointer_route.route(event, *bounds) else {
-                                return Ok(false);
-                            };
-                            server.dispatch_input(InputSecurityMode::Ordinary, event)
+                            frames
+                                .dispatch_if_current(|| {
+                                    let Some(event) = pointer_route.route(event, *bounds) else {
+                                        return Ok(false);
+                                    };
+                                    server.dispatch_input(InputSecurityMode::Ordinary, event)
+                                })
+                                .unwrap_or(Ok(false))
                         })
                     })
                     .map_err(|_| BackendError::TransportFailure)?
@@ -2012,6 +2242,8 @@ mod tests {
         );
         #[cfg(feature = "linux-calendar-app")]
         assert!(!escape_closes_application(AppId::Calendar, escape, 1));
+        #[cfg(feature = "linux-home-app")]
+        assert!(!escape_closes_application(AppId::Home, escape, 1));
         #[cfg(any(nagi_release_build, feature = "linux-files-desktop"))]
         assert!(!escape_closes_application(AppId::Files, escape, 1));
     }
