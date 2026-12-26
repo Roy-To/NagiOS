@@ -1036,12 +1036,15 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_so
                 (s.run / leftover).unlink(missing_ok=True)
             except OSError:
                 cleanup_failures.append(f"remove {leftover}")
+        for log in s.run.glob("serial-boot*.log"):
+            try:
+                shutil.move(log, output / log.name)
+            except OSError:
+                cleanup_failures.append(f"archive {log.name}")
         if cleanup_failures:
             result["passed"] = False
             result["cleanup failures"] = cleanup_failures
-            result.setdefault("error", "could not remove scenario scratch files")
-        for log in s.run.glob("serial-boot*.log"):
-            shutil.move(log, output / log.name)
+            result.setdefault("error", "could not finalize scenario artifacts")
         leaked = scrub_secret(output, s.password)
         if leaked:
             result["passed"] = False

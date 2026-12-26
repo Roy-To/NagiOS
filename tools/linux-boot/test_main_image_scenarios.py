@@ -54,6 +54,26 @@ class ScenarioEvidenceTests(unittest.TestCase):
             self.assertEqual(result["cleanup failures"], ["remove pending.png"])
             self.assertEqual(json.loads((output / "result.json").read_text()), result)
 
+    def test_serial_move_failure_marks_receipt_failed_and_preserves_serial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "data-template.raw").write_bytes(FIXTURE)
+            output = root / "output"
+
+            def observed(scenario):
+                (scenario.run / "serial-boot1.log").write_text("fixture serial")
+                return {"saved": True}
+
+            with (patch.dict(scenarios.SCENARIOS, {"fixture": observed}),
+                  patch.object(scenarios, "evidence", return_value=IDENTITY),
+                  patch.object(scenarios.shutil, "move", side_effect=OSError("move failed"))):
+                result = scenarios.run_scenario("fixture", root, output, "en", SOURCE)
+            self.assertIs(result["passed"], False)
+            self.assertEqual(result["checks"], {"saved": True})
+            self.assertEqual(result["cleanup failures"], ["archive serial-boot1.log"])
+            self.assertEqual((output / "run/serial-boot1.log").read_text(), "fixture serial")
+            self.assertEqual(json.loads((output / "result.json").read_text()), result)
+
     def test_empty_or_non_boolean_observations_never_pass(self):
         for observations in ({}, {"saved": "unobserved"}, {"saved": True}):
             with self.subTest(observations=observations), tempfile.TemporaryDirectory() as tmp:
