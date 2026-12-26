@@ -522,6 +522,119 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn validated_sdk_json_reaches_the_signed_install_without_a_second_parser() {
+        use super::with_manifest_contract;
+        use ed25519_dalek::{Signer, SigningKey};
+        use nagi_init_package_provider::{
+            linux_package_persistence::LinuxInstalledPackagePersistence,
+            package_trust::{PackageServiceSessionOwner, SdkManifestInstallError},
+        };
+        use nagi_package::{build_xapp, InstallPolicy, PackageService, SIGNATURE_BYTES};
+        use std::os::unix::fs::MetadataExt;
+
+        struct TestRoot(PathBuf);
+        impl Drop for TestRoot {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = TestRoot(temporary_path("signed-sdk-install"));
+        fs::create_dir(&root.0).unwrap();
+        let store = root.0.join("store");
+        fs::create_dir(&store).unwrap();
+        let open_store = || {
+            let file = fs::File::open(&store).unwrap();
+            let uid = file.metadata().unwrap().uid();
+            LinuxInstalledPackagePersistence::from_trusted_directory(file, uid).unwrap()
+        };
+        let mut blobs = open_store();
+        let mut index = open_store();
+        let key = SigningKey::from_bytes(&[9; 32]);
+        let public = key.verifying_key().to_bytes();
+        let mut bytes = [0; 4096];
+        let length = build_xapp(
+            b"id=com.nagi.sdk-fixture.notes\nname=Signed Notes\nversion=0.1.0\nentry=notes.napp\nsurfaces=compact\ngrant=storage.read\ngrant=storage.write\n",
+            b"synthetic Notes executable",
+            b"",
+            b"",
+            b"",
+            &[0; SIGNATURE_BYTES],
+            &mut bytes,
+        ).unwrap();
+        let signed_length = length - SIGNATURE_BYTES;
+        let signature = key.sign(&bytes[..signed_length]).to_bytes();
+        bytes[signed_length..length].copy_from_slice(&signature);
+        let package = &bytes[..length];
+        let mut owner = PackageServiceSessionOwner::new(Some(&public), PackageService::new());
+        let policy = InstallPolicy {
+            developer_mode: false,
+            require_signature: true,
+        };
+        let json_path = root.0.join("manifest.json");
+        let nested_entry = fixture("notes.json");
+        fs::write(&json_path, serde_json::to_vec(&nested_entry).unwrap()).unwrap();
+        with_manifest_contract(&json_path, |sdk| {
+            assert_eq!(
+                owner
+                    .install_with_sdk_manifest(package, sdk, policy, &mut blobs, &mut index)
+                    .unwrap_err(),
+                SdkManifestInstallError::EntrypointMismatch
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+        let mut valid = nested_entry;
+        valid["entrypoint"]["target"] = json!("notes.napp");
+
+        let mut invalid = valid.clone();
+        invalid["entrypoint"]["target"] = json!("../notes.napp");
+        fs::write(&json_path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        let cli_error = load_manifest(&json_path).unwrap_err();
+        let install_error = with_manifest_contract(&json_path, |_| -> Result<(), String> {
+            panic!("malformed SDK JSON reached the installer")
+        })
+        .unwrap_err();
+        assert_eq!(install_error, cli_error);
+
+        let mut mismatched = valid.clone();
+        mismatched["version"] = json!("0.2.0");
+        fs::write(&json_path, serde_json::to_vec(&mismatched).unwrap()).unwrap();
+        with_manifest_contract(&json_path, |sdk| {
+            assert_eq!(
+                owner
+                    .install_with_sdk_manifest(package, sdk, policy, &mut blobs, &mut index)
+                    .unwrap_err(),
+                SdkManifestInstallError::VersionMismatch
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+
+        fs::write(&json_path, serde_json::to_vec(&valid).unwrap()).unwrap();
+        with_manifest_contract(&json_path, |sdk| {
+            assert_eq!(sdk.display_name.ja_jp, Some("メモ例"));
+            assert_eq!(sdk.intents[0].id, "notes.open-note");
+            assert_eq!(sdk.background_services[0].id, "notes.indexer");
+            assert_eq!(
+                sdk.requested_capabilities[1].purpose_key,
+                Some("notes.write_purpose")
+            );
+            owner
+                .install_with_sdk_manifest(package, sdk, policy, &mut blobs, &mut index)
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let installed = owner
+            .capture_for_system_service(package, b"com.nagi.sdk-fixture.notes")
+            .unwrap();
+        assert_eq!(installed.manifest_id(), b"com.nagi.sdk-fixture.notes");
+    }
+
     fn fixture(name: &str) -> Value {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../sdk/rust/fixtures/manifests")
