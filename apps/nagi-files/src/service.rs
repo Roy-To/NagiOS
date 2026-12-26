@@ -1387,6 +1387,30 @@ mod tests {
     }
 
     #[test]
+    fn a_previous_delete_confirmation_cannot_delete_a_retrashed_resource() {
+        let (mut service, trashed) = trash_confirmation_fixture();
+        let previous = service.request_permanent_delete(trashed.id).unwrap();
+        let (restored, _) = service.restore(trashed.id, Actor::User).unwrap();
+        let (retrashed, _) = service.trash(&restored, Actor::User).unwrap();
+        assert_eq!(retrashed.id, trashed.id);
+
+        assert_eq!(
+            service
+                .confirm_permanent_delete(previous, Actor::User)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::InvalidConfirmation
+        );
+        assert_eq!(service.provider().list_trash().unwrap(), vec![retrashed.clone()]);
+        let (restored_again, _) = service.restore(retrashed.id, Actor::User).unwrap();
+        assert_eq!(restored_again.id, restored.id);
+        assert_eq!(
+            service.provider().read_file(&restored_again.child_location(), 32).unwrap(),
+            b"report"
+        );
+    }
+
+    #[test]
     fn restoring_a_file_retires_its_pending_delete_confirmations() {
         let mut service = FilesService::new(
             InMemoryProvider::new(),
