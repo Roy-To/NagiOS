@@ -750,6 +750,63 @@ fn checkpoint_failure_is_visible_and_does_not_fake_checkpoint_success() {
 }
 
 #[test]
+fn sandbox_rename_without_read_right_does_not_capture_a_wayback_snapshot() {
+    let temp = TempSandbox::new();
+    let old = Location::parse("old").unwrap();
+    fs::write(temp.path().join(old.as_str()), b"private fixture body").unwrap();
+    let mut grants = full_capabilities();
+    grants.grant(CapabilityGrant::deny(old, CapabilityRight::Read));
+
+    let reopened =
+        rename_without_checkpoint(&temp, grants, "checkpoint read permission unavailable");
+    assert_eq!(
+        reopened
+            .read_file(&Location::parse("new").unwrap(), 1024)
+            .unwrap(),
+        b"private fixture body"
+    );
+}
+
+fn rename_without_checkpoint(
+    temp: &TempSandbox,
+    grants: CapabilitySet,
+    expected_refusal: &str,
+) -> SandboxProvider {
+    let old = Location::parse("old").unwrap();
+    let new = Location::parse("new").unwrap();
+    let provider = SandboxProvider::new(temp.path()).unwrap();
+    // A fixture supplies the current reference even when this caller has only
+    // permission to rename it. The product service still checks both rights.
+    let original = provider.metadata(&old).unwrap();
+    let activity = ActivityRecorder::default();
+    let checkpoints = CheckpointRecorder::default();
+    let mut files = FilesService::new(provider, grants)
+        .with_activity_sink(activity.clone())
+        .with_checkpoint_hook(checkpoints.clone());
+    let (moved, result) = files
+        .rename(&original, &FileName::parse("new").unwrap(), Actor::User)
+        .unwrap();
+    assert_eq!(moved.id, original.id);
+    assert!(matches!(
+        result.checkpoint, HookStatus::Failed(reason) if reason.contains(expected_refusal)
+    ));
+    assert!(checkpoints.0.lock().unwrap().is_empty());
+    let activity = activity.0.lock().unwrap();
+    assert_eq!(activity.len(), 1);
+    assert_eq!(activity[0].transaction_id, result.transaction_id);
+    assert_eq!(activity[0].result, ActivityOutcome::Succeeded);
+    drop(files);
+
+    let reopened = SandboxProvider::new(temp.path()).unwrap();
+    assert_eq!(reopened.metadata(&new).unwrap().id, original.id);
+    assert_eq!(
+        reopened.metadata(&old).unwrap_err().kind,
+        FilesErrorKind::NotFound
+    );
+    reopened
+}
+
+#[test]
 fn agent_mutation_fails_closed_when_activity_is_unavailable() {
     let mut service = memory_service();
     let error = service
