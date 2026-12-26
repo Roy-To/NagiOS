@@ -142,7 +142,10 @@ pub fn run_product_surface_session_with_store(
     let reader_result = reader
         .join()
         .map_err(|_| io::Error::other("Notes surface input reader panicked"));
-    save_result.and(result).and(cancel_result).and(reader_result)
+    save_result
+        .and(result)
+        .and(cancel_result)
+        .and(reader_result)
 }
 
 /// Applies the keys in the order they came. Text that is already waiting is
