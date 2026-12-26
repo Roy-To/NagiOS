@@ -444,11 +444,7 @@
       renderResults(target);
       return;
     }
-    if (state.searchAbort) state.searchAbort.abort();
-    const previousRequestId = state.activeRequestId;
-    if (previousRequestId !== null) {
-      fetch(`/api/cancel?request_id=${previousRequestId}`, { method: "POST" }).catch(() => {});
-    }
+    cancelActiveSearch();
     const requestId = ++state.requestId;
     const abort = new AbortController();
     state.searchAbort = abort;
@@ -468,6 +464,11 @@
     } catch (error) {
       if (abort.signal.aborted || requestId !== state.activeRequestId || error.name === "AbortError") return;
       target.replaceChildren(emptyState(catalog("search.error"), ""));
+    } finally {
+      if (state.activeRequestId === requestId) {
+        state.searchAbort = null;
+        state.activeRequestId = null;
+      }
     }
   }
 
