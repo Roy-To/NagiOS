@@ -301,3 +301,25 @@ click 180 177\n";
         "scrolling did not move the Japanese tab into the first visible row"
     );
 }
+
+#[test]
+fn pointer_ignores_the_tab_strip_gap_and_selects_an_inactive_tab_at_its_trailing_edge() {
+    let tabs = "address https://example.test/en\nkey ctrl 20\naddress https://example.test/ja\n";
+    let second = render_preview(tabs);
+    let gap_click = render_preview(&format!("{tabs}click 90 10\n"));
+    assert!(gap_click == second, "the gap changed the selected tab");
+
+    let click_first = format!("{tabs}click 82 10\n");
+    let first = render_preview(&click_first);
+    let english = render_preview("address https://example.test/en\n");
+    let page = 100 * RGB_STRIDE..160 * RGB_STRIDE;
+    assert!(
+        first[page.clone()] == english[page],
+        "the trailing edge of an inactive tab did not select it"
+    );
+    let second_again = render_preview(&format!("{click_first}key ctrl 15\n"));
+    assert!(
+        second_again == second,
+        "selecting the inactive tab changed the two-tab strip"
+    );
+}
