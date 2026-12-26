@@ -172,3 +172,12 @@ h1 { margin: 0; font: 700 36px/1.15 Manrope, "Yu Gothic", sans-serif; letter-spa
   .search-toolbar { align-items: flex-start; flex-direction: column; }
   .intent-card { align-items: flex-start; flex-direction: column; }
 }
+
+.ask-panel { margin-top: 24px; padding: 20px; }
+.ask-panel h2 { margin: 0 0 12px; }
+.ask-form { display: grid; gap: 8px; }
+.ask-field { width: 100%; box-sizing: border-box; padding: 10px; font: inherit; }
+.ask-form select { justify-self: start; max-width: 100%; font: inherit; }
+.ask-controls { display: flex; flex-wrap: wrap; gap: 8px; }
+.ask-controls [aria-disabled="true"] { opacity: .55; cursor: default; }
+.ask-status { min-height: 1.4em; margin: 2px 0 0; }
