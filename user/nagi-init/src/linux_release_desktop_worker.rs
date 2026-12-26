@@ -1,7 +1,8 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// Transfer the input only after the worker has started, so a failed launch
 /// cannot drop it along with the thread closure.
@@ -84,45 +85,130 @@ pub(super) struct AppKey {
     pub(super) pressed: bool,
 }
 
+/// One pass reads no more than the kernel can hold for this reader, so a key
+/// that never stops cannot postpone the liveness checks or the next frame.
+pub(super) const KEY_BATCH_RECORDS: usize = 64;
+
+/// One keyboard read. `Other` consumed a record that is not a key edge, so
+/// more records may follow; `Quiet` found nothing to read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum KeyRecord {
+    Quiet,
+    Other,
+    Key(AppKey),
+    SyncLost,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum KeyBatchEnd {
+    Quiet,
+    Limit,
+    SyncLost,
+    Close,
+    /// The keyboard could not be read. Keys read before that are still queued.
+    Failed,
+}
+
 #[derive(Default)]
 pub(super) struct AppKeyInput {
-    pending: Option<AppKey>,
+    pending: VecDeque<AppKey>,
     pressed: BTreeSet<u16>,
     resetting: bool,
+    lost_after_pending: bool,
 }
 
 impl AppKeyInput {
     pub(super) fn queue(&mut self, key: AppKey) {
-        debug_assert!(self.pending.is_none() && !self.resetting);
-        self.pending = Some(key);
+        debug_assert!(!self.resetting && !self.lost_after_pending);
+        self.pending.push_back(key);
+    }
+
+    /// Queue the records that are already waiting, in order. Only the first
+    /// read may wait. The batch stops at a sync loss, and at a key that closes
+    /// the app: that key is consumed and everything after it stays unread.
+    ///
+    /// Call this only after `flush` returned `true`, which bounds the queue to
+    /// one batch.
+    pub(super) fn read_batch(
+        &mut self,
+        wait: Duration,
+        closes_app: impl Fn(AppKey) -> bool,
+        mut read: impl FnMut(Duration) -> io::Result<KeyRecord>,
+    ) -> KeyBatchEnd {
+        debug_assert!(self.pending.is_empty());
+        let mut wait = wait;
+        for _ in 0..KEY_BATCH_RECORDS {
+            match read(std::mem::take(&mut wait)) {
+                Ok(KeyRecord::Quiet) => return KeyBatchEnd::Quiet,
+                Ok(KeyRecord::Other) => {}
+                Ok(KeyRecord::Key(key)) if closes_app(key) => return KeyBatchEnd::Close,
+                Ok(KeyRecord::Key(key)) => self.queue(key),
+                Ok(KeyRecord::SyncLost) => {
+                    // The keys read before the loss are intact and go first.
+                    self.lost_after_pending = true;
+                    return KeyBatchEnd::SyncLost;
+                }
+                Err(_) => return KeyBatchEnd::Failed,
+            }
+        }
+        KeyBatchEnd::Limit
     }
 
     pub(super) fn reset_after_sync_loss(&mut self) {
         // Key events already accepted by the FIFO precede the synthetic
         // releases. A key still held only in the producer was never sent.
-        self.pending = None;
+        self.pending.clear();
         self.resetting = !self.pressed.is_empty();
     }
 
+    /// Forward the remaining keys in order until they are handed off or the
+    /// close deadline expires. The caller then cancels I/O and retires the app.
+    pub(super) fn finish_close(
+        &mut self,
+        worker: &SyncSender<AppKey>,
+        deadline: Instant,
+        now: Instant,
+    ) -> Result<bool, mpsc::SendError<AppKey>> {
+        if now >= deadline {
+            return Ok(true);
+        }
+        self.flush(worker)
+    }
+
+    /// Hand over queued keys until the worker queue is full. Returns `true`
+    /// once nothing is left, including the releases that follow a sync loss.
     pub(super) fn flush(
         &mut self,
         worker: &SyncSender<AppKey>,
     ) -> Result<bool, mpsc::SendError<AppKey>> {
-        if self.resetting && self.pending.is_none() {
-            self.pending = self.pressed.first().map(|&code| AppKey {
-                code,
-                pressed: false,
-            });
-        }
-        if let Some(key) = flush_input(&mut self.pending, worker)? {
+        loop {
+            if self.pending.is_empty() {
+                if std::mem::take(&mut self.lost_after_pending) {
+                    self.reset_after_sync_loss();
+                }
+                self.resetting &= !self.pressed.is_empty();
+                if self.resetting {
+                    self.pending
+                        .extend(self.pressed.first().map(|&code| AppKey {
+                            code,
+                            pressed: false,
+                        }));
+                }
+            }
+            let mut next = self.pending.front().copied();
+            if next.is_none() {
+                return Ok(true);
+            }
+            let Some(key) = flush_input(&mut next, worker)? else {
+                return Ok(false);
+            };
+            self.pending.pop_front();
             if key.pressed {
                 self.pressed.insert(key.code);
             } else {
                 self.pressed.remove(&key.code);
             }
         }
-        self.resetting &= !self.pressed.is_empty();
-        Ok(self.pending.is_none() && !self.resetting)
     }
 }
 
@@ -316,10 +402,293 @@ pub(super) mod files {
 mod tests {
     use super::{
         flush_input, start_with_input, wait_for_return, with_nonblocking_socket, AppKey,
-        AppKeyInput, LatestFrame,
+        AppKeyInput, KeyBatchEnd, KeyRecord, LatestFrame, KEY_BATCH_RECORDS,
     };
+    use std::collections::VecDeque;
     use std::io;
     use std::thread;
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_millis(10);
+    const SHIFT: u16 = 42;
+    const ESCAPE: u16 = 1;
+
+    const fn key(code: u16, pressed: bool) -> AppKey {
+        AppKey { code, pressed }
+    }
+
+    /// The kernel's evdev client buffer: unread records are thrown away and
+    /// replaced by one loss marker when a new record does not fit.
+    #[derive(Default)]
+    struct Evdev {
+        records: VecDeque<KeyRecord>,
+        waits: Vec<Duration>,
+    }
+
+    impl Evdev {
+        const CAPACITY: usize = 64;
+
+        fn push(&mut self, record: KeyRecord) {
+            if self.records.len() == Self::CAPACITY {
+                self.records.clear();
+                self.records.push_back(KeyRecord::SyncLost);
+            }
+            self.records.push_back(record);
+        }
+
+        /// One key edge as a PS/2 keyboard reports it: scan code, key, sync.
+        fn edge(&mut self, edge: AppKey) {
+            self.push(KeyRecord::Other);
+            self.push(KeyRecord::Key(edge));
+            self.push(KeyRecord::Other);
+        }
+
+        fn read(&mut self, wait: Duration) -> io::Result<KeyRecord> {
+            self.waits.push(wait);
+            Ok(self.records.pop_front().unwrap_or(KeyRecord::Quiet))
+        }
+    }
+
+    fn read_all(input: &mut AppKeyInput, evdev: &mut Evdev) -> KeyBatchEnd {
+        input.read_batch(WAIT, |_| false, |wait| evdev.read(wait))
+    }
+
+    #[test]
+    fn queued_records_are_read_in_order_up_to_the_batch_limit() {
+        assert_eq!(KEY_BATCH_RECORDS, 64);
+        let edges: Vec<_> = (0..KEY_BATCH_RECORDS as u16 + 1)
+            .map(|index| key(100 + index / 2, index % 2 == 0))
+            .collect();
+        let mut evdev = Evdev::default();
+        evdev
+            .records
+            .extend(edges.iter().copied().map(KeyRecord::Key));
+        let (send, receive) = std::sync::mpsc::sync_channel(KEY_BATCH_RECORDS + 1);
+        let mut input = AppKeyInput::default();
+
+        assert_eq!(read_all(&mut input, &mut evdev), KeyBatchEnd::Limit);
+        assert_eq!(evdev.records.len(), 1, "the 65th record stays queued");
+        assert!(input.flush(&send).unwrap());
+        assert_eq!(
+            receive.try_iter().collect::<Vec<_>>(),
+            edges[..KEY_BATCH_RECORDS]
+        );
+
+        assert_eq!(read_all(&mut input, &mut evdev), KeyBatchEnd::Quiet);
+        assert!(input.flush(&send).unwrap());
+        assert_eq!(
+            receive.try_iter().collect::<Vec<_>>(),
+            edges[KEY_BATCH_RECORDS..]
+        );
+    }
+
+    #[test]
+    fn only_the_first_record_of_a_batch_is_waited_for() {
+        let mut evdev = Evdev::default();
+        evdev.edge(key(30, true));
+        let mut input = AppKeyInput::default();
+        assert_eq!(read_all(&mut input, &mut evdev), KeyBatchEnd::Quiet);
+        assert_eq!(
+            evdev.waits,
+            [WAIT, Duration::ZERO, Duration::ZERO, Duration::ZERO]
+        );
+
+        let (send, _receive) = std::sync::mpsc::sync_channel(1);
+        assert!(input.flush(&send).unwrap());
+        evdev.waits.clear();
+        assert_eq!(read_all(&mut input, &mut evdev), KeyBatchEnd::Quiet);
+        assert_eq!(evdev.waits, [WAIT], "an idle keyboard is polled once");
+    }
+
+    #[test]
+    fn a_slow_painter_keeps_every_key_typed_at_32_characters_a_second() {
+        // Virtual time: every pass paints for 80 ms before it reads. Each
+        // character is a press and a release, six records, every 31.25 ms.
+        let mut evdev = Evdev::default();
+        let mut input = AppKeyInput::default();
+        let (send, receive) = std::sync::mpsc::sync_channel(16);
+        let typed: Vec<_> = (0..500u16)
+            .flat_map(|index| [key(index, true), key(index, false)])
+            .collect();
+        let (mut sent, mut received, mut losses) = (0, Vec::new(), 0);
+        for pass in 1..=2_000u64 {
+            while sent < typed.len() && sent as u64 * 15_625 <= pass * 80_000 {
+                evdev.edge(typed[sent]);
+                sent += 1;
+            }
+            if input.flush(&send).unwrap()
+                && read_all(&mut input, &mut evdev) == KeyBatchEnd::SyncLost
+            {
+                losses += 1;
+            }
+            received.extend(receive.try_iter());
+        }
+        assert_eq!(losses, 0);
+        assert!(
+            received == typed,
+            "{} of {} edges",
+            received.len(),
+            typed.len()
+        );
+    }
+
+    #[test]
+    fn close_drain_stops_at_deadline_with_a_full_worker_queue() {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let first = key(30, true);
+        let pending = key(30, false);
+        send.try_send(first).unwrap();
+        let mut input = AppKeyInput::default();
+        input.queue(pending);
+
+        let now = super::Instant::now();
+        let deadline = now + WAIT;
+        assert!(!input.finish_close(&send, deadline, now).unwrap());
+        assert!(input.finish_close(&send, deadline, deadline).unwrap());
+        assert_eq!(receive.try_recv().unwrap(), first);
+        assert!(receive.try_recv().is_err());
+    }
+
+    #[test]
+    fn close_drain_preserves_input_order_when_the_worker_makes_progress() {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let mut input = AppKeyInput::default();
+        let mut evdev = Evdev::default();
+        let edges = [key(30, true), key(30, false)];
+        for edge in edges {
+            evdev.edge(edge);
+        }
+        evdev.edge(key(ESCAPE, true));
+        evdev.edge(key(48, true));
+        assert_eq!(
+            input.read_batch(WAIT, |key| key.code == ESCAPE, |wait| evdev.read(wait)),
+            KeyBatchEnd::Close
+        );
+
+        let now = super::Instant::now();
+        let deadline = now + WAIT;
+        assert!(!input.finish_close(&send, deadline, now).unwrap());
+        assert_eq!(receive.try_recv().unwrap(), edges[0]);
+        assert!(input.finish_close(&send, deadline, now).unwrap());
+        assert_eq!(receive.try_recv().unwrap(), edges[1]);
+        assert!(receive.try_recv().is_err());
+        assert!(evdev.records.contains(&KeyRecord::Key(key(48, true))));
+    }
+
+    #[test]
+    fn a_full_worker_queue_keeps_the_rest_of_the_batch_in_order() {
+        let mut evdev = Evdev::default();
+        let edges = [key(30, true), key(48, true), key(30, false), key(48, false)];
+        for edge in edges {
+            evdev.edge(edge);
+        }
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let mut input = AppKeyInput::default();
+        assert_eq!(read_all(&mut input, &mut evdev), KeyBatchEnd::Quiet);
+        for (index, edge) in edges.into_iter().enumerate() {
+            assert_eq!(input.flush(&send).unwrap(), index == edges.len() - 1);
+            assert_eq!(receive.try_recv().unwrap(), edge);
+        }
+        assert!(input.flush(&send).unwrap());
+        assert!(receive.try_recv().is_err());
+    }
+
+    #[test]
+    fn sync_loss_delivers_the_keys_read_before_it_then_releases_the_held_ones() {
+        let mut evdev = Evdev::default();
+        evdev.edge(key(SHIFT, true));
+        evdev.edge(key(30, true));
+        evdev.edge(key(30, false));
+        evdev.edge(key(48, true));
+        evdev.push(KeyRecord::SyncLost);
+        evdev.edge(key(46, true));
+        // A one-slot queue also covers a loss that waits behind the batch.
+        for capacity in [1, 16] {
+            let mut evdev = Evdev {
+                records: evdev.records.clone(),
+                waits: Vec::new(),
+            };
+            let (send, receive) = std::sync::mpsc::sync_channel(capacity);
+            let mut input = AppKeyInput::default();
+            let mut received = Vec::new();
+            assert_eq!(read_all(&mut input, &mut evdev), KeyBatchEnd::SyncLost);
+            assert_eq!(evdev.records.len(), 3, "nothing after the loss is read");
+            while !input.flush(&send).unwrap() {
+                received.extend(receive.try_iter());
+            }
+            assert_eq!(read_all(&mut input, &mut evdev), KeyBatchEnd::Quiet);
+            while !input.flush(&send).unwrap() {
+                received.extend(receive.try_iter());
+            }
+            received.extend(receive.try_iter());
+            assert_eq!(
+                received,
+                [
+                    key(SHIFT, true),
+                    key(30, true),
+                    key(30, false),
+                    key(48, true),
+                    key(SHIFT, false),
+                    key(48, false),
+                    key(46, true),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_closing_key_ends_the_batch_and_leaves_later_keys_for_the_desktop() {
+        let mut evdev = Evdev::default();
+        evdev.edge(key(28, true));
+        evdev.edge(key(ESCAPE, true));
+        evdev.edge(key(ESCAPE, false));
+        let (send, receive) = std::sync::mpsc::sync_channel(16);
+        let mut input = AppKeyInput::default();
+        let end = input.read_batch(
+            WAIT,
+            |key| key.code == ESCAPE && key.pressed,
+            |wait| evdev.read(wait),
+        );
+        assert_eq!(end, KeyBatchEnd::Close);
+        assert!(input.flush(&send).unwrap());
+        assert_eq!(receive.try_iter().collect::<Vec<_>>(), [key(28, true)]);
+        assert_eq!(
+            evdev.records,
+            [
+                KeyRecord::Other,
+                KeyRecord::Other,
+                KeyRecord::Key(key(ESCAPE, false)),
+                KeyRecord::Other
+            ]
+        );
+    }
+
+    #[test]
+    fn a_read_error_or_a_finished_worker_ends_input_after_the_keys_already_read() {
+        let mut input = AppKeyInput::default();
+        let mut reads = 0;
+        let end = input.read_batch(
+            WAIT,
+            |_| false,
+            |_| {
+                reads += 1;
+                match reads {
+                    1 => Ok(KeyRecord::Key(key(30, true))),
+                    _ => Err(io::Error::other("keyboard is gone")),
+                }
+            },
+        );
+        assert_eq!(end, KeyBatchEnd::Failed);
+        assert_eq!(reads, 2);
+
+        let (send, receive) = std::sync::mpsc::sync_channel(16);
+        assert!(input.flush(&send).unwrap());
+        assert_eq!(receive.try_iter().collect::<Vec<_>>(), [key(30, true)]);
+
+        input.queue(key(30, false));
+        drop(receive);
+        assert!(input.flush(&send).is_err());
+    }
 
     #[test]
     fn files_reaps_the_child_while_the_data_worker_is_blocked() {

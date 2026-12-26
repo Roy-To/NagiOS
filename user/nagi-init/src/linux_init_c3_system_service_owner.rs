@@ -3381,6 +3381,36 @@ fn exact_durable_receipt(
         && receipt.state() == state
 }
 
+/// Lets a caller recognize an unknown journal outcome without reading its
+/// text. Both formats stay the ones a plain string error had.
+struct C3JournalOutcomeUnknown;
+
+impl C3JournalOutcomeUnknown {
+    const MESSAGE: &'static str = "C3 slot journal outcome is unknown; slot reuse is disabled";
+}
+
+impl std::fmt::Display for C3JournalOutcomeUnknown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(Self::MESSAGE)
+    }
+}
+
+impl std::fmt::Debug for C3JournalOutcomeUnknown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(Self::MESSAGE, formatter)
+    }
+}
+
+impl std::error::Error for C3JournalOutcomeUnknown {}
+
+/// Whether the saved start records could not be confirmed.
+#[cfg(any(test, nagi_release_build))]
+pub(super) fn is_c3_journal_outcome_unknown(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<C3JournalOutcomeUnknown>())
+}
+
 pub(super) fn c3_journal_io_error(error: C3SlotJournalError) -> io::Error {
     let (kind, message) = match error {
         C3SlotJournalError::InvalidInput => (
@@ -3399,12 +3429,31 @@ pub(super) fn c3_journal_io_error(error: C3SlotJournalError) -> io::Error {
             io::ErrorKind::AlreadyExists,
             "C3 slot journal rejected an operation replay",
         ),
-        C3SlotJournalError::Unknown => (
-            io::ErrorKind::Other,
-            "C3 slot journal outcome is unknown; slot reuse is disabled",
-        ),
+        C3SlotJournalError::Unknown => {
+            return io::Error::other(C3JournalOutcomeUnknown);
+        }
     };
     io::Error::new(kind, message)
+}
+
+#[cfg(test)]
+#[test]
+fn only_an_unknown_journal_outcome_is_recognized_and_its_text_is_unchanged() {
+    let unknown = c3_journal_io_error(C3SlotJournalError::Unknown);
+    assert!(is_c3_journal_outcome_unknown(&unknown));
+    let plain = io::Error::other(C3JournalOutcomeUnknown::MESSAGE);
+    assert_eq!(unknown.kind(), plain.kind());
+    assert_eq!(unknown.to_string(), plain.to_string());
+    assert_eq!(format!("{unknown:?}"), format!("{plain:?}"));
+    assert!(!is_c3_journal_outcome_unknown(&plain));
+    for error in [
+        C3SlotJournalError::InvalidInput,
+        C3SlotJournalError::RejectedBeforeWrite,
+        C3SlotJournalError::Rejected,
+        C3SlotJournalError::Replay,
+    ] {
+        assert!(!is_c3_journal_outcome_unknown(&c3_journal_io_error(error)));
+    }
 }
 
 fn validate_quiescent_retired_state(state: &OwnerState) -> io::Result<()> {

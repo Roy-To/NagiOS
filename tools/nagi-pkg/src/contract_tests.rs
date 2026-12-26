@@ -1,7 +1,7 @@
 use crate::app_manifest::load_manifest;
 use nagi_sdk::app_contract::{
     invoke_graceful_shutdown, resolve_capabilities, restore_state, validate_intent, AppError,
-    AppIdentity, AppRegistry, AppStateBackend, AppStateNamespace, AppStateVersion,
+    AppIdentity, AppOrigin, AppRegistry, AppStateBackend, AppStateNamespace, AppStateVersion,
     CapabilityDecision, CapabilityRequest, CapabilityResolver, CorrelationId, DeepLink, ErrorCode,
     ErrorEnvelope, GracefulShutdownHook, Intent, IntentDeclaration, IpcEnvelope, LifecycleEvent,
     LifecycleEventKind, LifecycleMachine, LifecycleState, MessageKind, OrderingMetadata, RequestId,
@@ -237,6 +237,73 @@ fn public_contract_runs_manifest_to_intent_state_and_shutdown_flow() {
         .apply(event(LifecycleEventKind::Terminated))
         .unwrap();
     assert_eq!(lifecycle.state(), LifecycleState::Terminated);
+}
+
+#[test]
+fn first_party_identity_has_no_undeclared_intent_or_capability_path() {
+    let notes = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../sdk/rust/fixtures/manifests/notes.json");
+    let first_party = load_manifest(&notes).expect("first-party notes contract manifest");
+    assert_eq!(first_party.origin, AppOrigin::FirstParty);
+
+    let third_party = AppIdentity::new(
+        "com.example.notes",
+        "0.1.0",
+        AppOrigin::ThirdParty,
+        Some("com.example"),
+    )
+    .expect("synthetic third-party identity");
+    assert_ne!(third_party.app_id(), first_party.app_id);
+
+    let declaration = IntentDeclaration {
+        id: "notes.open-note",
+        version: 1,
+        payload_type: "nagi.note-reference@1",
+        route_id: Some("open-note"),
+    };
+    let undeclared_secret_intent = Intent {
+        id: "notes.internal-admin",
+        version: 1,
+        target_app: Some(first_party.app_id),
+        source_app: third_party.app_id(),
+        correlation_id: CorrelationId([8; 16]),
+        payload_type: "nagi.note-reference@1",
+        payload: b"not a declared route",
+        deep_link: Some(
+            DeepLink::parse("nagi://com.nagi.sdk-fixture.notes/internal-admin").unwrap(),
+        ),
+    };
+    assert_eq!(
+        validate_intent(
+            &undeclared_secret_intent,
+            &first_party.identifier,
+            &[declaration]
+        ),
+        Err(AppError::new(ErrorCode::UnsupportedIntent))
+    );
+
+    struct DenyEveryIdentity;
+    impl CapabilityResolver for DenyEveryIdentity {
+        fn resolve(
+            &mut self,
+            _app_id: AppId,
+            requested: &[CapabilityRequest<'_>],
+        ) -> Result<CapabilityDecision, AppError> {
+            assert!(!requested.is_empty());
+            Ok(CapabilityDecision::Denied)
+        }
+    }
+
+    let request = [CapabilityRequest {
+        id: "storage.write",
+        purpose_key: Some("notes.write_purpose"),
+    }];
+    for app_id in [first_party.app_id, third_party.app_id()] {
+        assert_eq!(
+            resolve_capabilities(&mut DenyEveryIdentity, app_id, &request),
+            Err(AppError::new(ErrorCode::PermissionDenied))
+        );
+    }
 }
 
 #[test]
