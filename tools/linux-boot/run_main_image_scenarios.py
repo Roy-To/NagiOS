@@ -1030,8 +1030,16 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_so
         # Kept on failure too, to show how far the run got on Data.
         result["seen on Data during the run"] = s.evidence
         result["recorded"] = s.info
+        cleanup_failures = []
         for leftover in ("data.raw", "pending.png", "serial.log", "qmp.sock"):
-            (s.run / leftover).unlink(missing_ok=True)
+            try:
+                (s.run / leftover).unlink(missing_ok=True)
+            except OSError:
+                cleanup_failures.append(f"remove {leftover}")
+        if cleanup_failures:
+            result["passed"] = False
+            result["cleanup failures"] = cleanup_failures
+            result.setdefault("error", "could not remove scenario scratch files")
         for log in s.run.glob("serial-boot*.log"):
             shutil.move(log, output / log.name)
         leaked = scrub_secret(output, s.password)

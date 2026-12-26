@@ -32,6 +32,28 @@ class ScenarioEvidenceTests(unittest.TestCase):
             self.assertIs(result["passed"], False)
             self.assertIn("source", result["error"])
 
+    def test_cleanup_failure_preserves_the_original_failure_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "data-template.raw").write_bytes(FIXTURE)
+            output = root / "output"
+            real_unlink = Path.unlink
+
+            def unlink(path, *args, **kwargs):
+                if path == output / "run/pending.png":
+                    raise PermissionError("scratch image could not be removed")
+                return real_unlink(path, *args, **kwargs)
+
+            body = Mock(side_effect=scenarios.FlowError("readback did not finish"))
+            with (patch.dict(scenarios.SCENARIOS, {"fixture": body}),
+                  patch.object(scenarios, "evidence", return_value=IDENTITY),
+                  patch.object(Path, "unlink", unlink)):
+                result = scenarios.run_scenario("fixture", root, output, "en", SOURCE)
+            self.assertIs(result["passed"], False)
+            self.assertEqual(result["error"], "readback did not finish")
+            self.assertEqual(result["cleanup failures"], ["remove pending.png"])
+            self.assertEqual(json.loads((output / "result.json").read_text()), result)
+
     def test_empty_or_non_boolean_observations_never_pass(self):
         for observations in ({}, {"saved": "unobserved"}, {"saved": True}):
             with self.subTest(observations=observations), tempfile.TemporaryDirectory() as tmp:
