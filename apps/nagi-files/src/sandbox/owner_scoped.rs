@@ -2048,6 +2048,18 @@ mod tests {
                         .unwrap()
                         .is_empty());
                 });
+                let read_grants =
+                    owner_grants(&[CapabilityRight::Read, CapabilityRight::Enumerate]);
+                with_files_service(root, read_grants, |reopened| {
+                    let nested = Location::parse("closed-folder/nested-report.txt").unwrap();
+                    let entry = reopened.metadata(&nested).unwrap();
+                    let found = FilesSearchProvider::default()
+                        .search(reopened, &closed_folder, "nested-report.txt", 10)
+                        .unwrap();
+                    assert_eq!(found.len(), 1);
+                    assert_eq!(found[0].location, nested);
+                    assert_eq!(found[0].resource_id, entry.id);
+                });
             },
         );
     }
