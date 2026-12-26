@@ -1034,6 +1034,57 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn sdk_manifest_consumer_receives_ordered_declarations_and_optional_fields() {
+        use super::with_manifest_document;
+        use nagi_sdk::app_contract::{
+            BackgroundServiceDeclaration, CapabilityRequest, IntentDeclaration, ResourceReference,
+        };
+
+        with_manifest_document(&complete_manifest(), |contract| {
+            assert_eq!(
+                contract.resources,
+                [ResourceReference {
+                    id: "files.icon",
+                    uri: "appres://icons/files.svg",
+                    media_type: Some("image/svg+xml"),
+                }]
+            );
+            assert_eq!(
+                contract.intents,
+                [IntentDeclaration {
+                    id: "notes.open-note",
+                    version: 1,
+                    payload_type: "nagi.note-reference@1",
+                    route_id: Some("open-note"),
+                }]
+            );
+            assert_eq!(
+                contract.requested_capabilities,
+                [
+                    CapabilityRequest {
+                        id: "storage.read",
+                        purpose_key: Some("notes.read_purpose"),
+                    },
+                    CapabilityRequest {
+                        id: "storage.write",
+                        purpose_key: Some("notes.write_purpose"),
+                    },
+                ]
+            );
+            assert_eq!(
+                contract.background_services,
+                [BackgroundServiceDeclaration {
+                    id: "notes.indexer",
+                    entrypoint: "bin/indexer.napp",
+                    activation: "deferred",
+                }]
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
     fn check(pointer: &str, value: Value, message: &str) {
         let mut document = complete_manifest();
         *document.pointer_mut(pointer).unwrap() = value;
