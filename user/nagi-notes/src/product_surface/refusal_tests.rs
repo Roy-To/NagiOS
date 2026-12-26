@@ -402,3 +402,21 @@ fn discard_question_survives_an_autosave_refusal_until_the_retry_succeeds() {
     let saved = store.load(original.id).unwrap().unwrap();
     assert_eq!((saved.revision, saved.search_text().as_str()), (2, "bodya"));
 }
+
+#[test]
+fn moving_past_a_normalized_noop_starts_a_fresh_autosave_window() {
+    use std::time::{Duration, Instant};
+
+    through_owner(Locale::EnUs, &[note(1, Some(""))], |view, store| {
+        press(view, INPUT_KEY_TAB);
+        press(view, INPUT_KEY_SPACE);
+        assert!(view.autosave.deadline().is_some());
+        assert_eq!(press(view, INPUT_KEY_TAB), ProductInputOutcome::Refresh);
+        assert_eq!(view.autosave.deadline(), None);
+        assert_eq!(revision_and_text(store, 1), (1, String::new()));
+
+        let next_edit = Instant::now();
+        press(view, KEY_A);
+        assert!(view.autosave.deadline().unwrap() >= next_edit + Duration::from_secs(2));
+    });
+}

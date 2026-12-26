@@ -1070,6 +1070,7 @@ impl NotesProductView {
         if let Err(refusal) = self.save_body_draft() {
             return self.refuse_draft_save(Instant::now(), refusal);
         }
+        self.autosave = Autosave::default();
         if self.outdated {
             // The paragraphs on the screen are not those the storage has.
             return self.end_edit();
