@@ -817,6 +817,36 @@ fn duplicate_uses_the_last_available_name_and_rejects_an_exhausted_directory() {
 }
 
 #[test]
+fn sandbox_duplicate_keeps_a_leading_dot_and_does_not_replace_a_folder() {
+    let temp = TempSandbox::new();
+    fs::write(temp.path().join(".資料"), b"source").unwrap();
+    fs::create_dir(temp.path().join(".資料 copy")).unwrap();
+    fs::write(temp.path().join(".資料 copy/held"), b"folder member").unwrap();
+    let source_path = Location::parse(".資料").unwrap();
+    let folder_path = Location::parse(".資料 copy").unwrap();
+    let provider = SandboxProvider::new(temp.path()).unwrap();
+    let folder_id = provider.metadata(&folder_path).unwrap().id;
+    let mut service = FilesService::new(provider, full_capabilities());
+    let source = service.metadata(&source_path).unwrap();
+
+    let (copy, operation) = service
+        .duplicate(&source, Actor::User, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(operation.affected, vec![copy.id]);
+    assert_ne!(copy.id, source.id);
+    assert_eq!(copy.name.as_str(), ".資料 copy 2");
+    drop(service);
+
+    let provider = SandboxProvider::new(temp.path()).unwrap();
+    assert_eq!(provider.metadata(&source_path).unwrap().id, source.id);
+    assert_eq!(provider.metadata(&folder_path).unwrap().id, folder_id);
+    assert_eq!(provider.metadata(&copy.child_location()).unwrap().id, copy.id);
+    assert_file_bytes(temp.path().join(".資料"), b"source");
+    assert_file_bytes(temp.path().join(".資料 copy/held"), b"folder member");
+    assert_file_bytes(temp.path().join(".資料 copy 2"), b"source");
+}
+
+#[test]
 fn tags_are_resource_metadata_with_permission_checks_and_copy_identity_rules() {
     let mut service = memory_service();
     let source = service
