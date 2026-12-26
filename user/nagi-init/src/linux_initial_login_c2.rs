@@ -160,7 +160,7 @@ where
             .unwrap_or(PasswordResult::Unavailable)
     }
 
-    #[cfg(linux_task24_settings)]
+    #[cfg(any(linux_task24_settings, feature = "linux-settings-surface"))]
     pub(super) fn mirror_settings_locale(
         &self,
         lease: SessionLease,
@@ -170,6 +170,14 @@ where
             Ok(self.verifier.store_system_locale(locale.code()))
         })
         .map_err(|_| std::io::Error::other("Settings session unavailable"))?
+    }
+
+    /// The login screen's own copy of the system language.
+    #[cfg(any(nagi_release_build, feature = "linux-settings-surface"))]
+    pub(super) fn system_locale(&self) -> Option<nagi_localization::Locale> {
+        self.verifier
+            .load_system_locale()
+            .and_then(nagi_localization::Locale::parse)
     }
 
     pub(super) fn reset_login_failures(&self) -> std::io::Result<()> {
