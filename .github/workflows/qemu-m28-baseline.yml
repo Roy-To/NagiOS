@@ -1,0 +1,60 @@
+name: Minagi M28 baseline load probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: minagi-m28-baseline-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  baseline:
+    name: Build and measure a private M28 test bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y qemu-system-x86 e2fsprogs openssl musl-tools
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install nightly-2025-08-01 --profile minimal \
+            --component rust-src --component clippy --target x86_64-unknown-linux-musl
+          cargo +nightly-2025-08-01 run --locked --manifest-path tools/nagi-bootstrap/Cargo.toml \
+            -p nagi-bootstrap -- fetch
+      - name: Fetch and verify the published v0.1.1 kernel and its modules
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir v011
+          cd v011
+          base=https://github.com/Roy-To/NagiOS/releases/download/v0.1.1
+          for asset in kernel.bzImage initramfs.cpio; do
+            curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+              --output "$asset" "$base/$asset"
+          done
+          sha256sum --check <<'SUMS'
+          e060d113779af47b1a03b3ac5a82d3faf654ecee9b36d1bd62233a348cacb55e  kernel.bzImage
+          ff38c0ab1d744741848454ac5ce1e931045d4a9eaa8249732152cfad3d68e023  initramfs.cpio
+          SUMS
+      - name: Build the boot bundle from this commit with a throwaway key
+        run: |
+          python3 -B tools/linux-boot/build_main_image.py . "$RUNNER_TEMP/v011" \
+            "$RUNNER_TEMP/work" "$RUNNER_TEMP/bundle"
+          git diff --exit-code
+          cat "$RUNNER_TEMP/bundle/build.json"
+      - name: Run host checks and build the synthetic guest workload
+        run: |
+          python3 -B -m unittest discover -s tools/linux-boot -p test_main_image_baseline.py
+          musl-gcc -std=c11 -Wall -Wextra -Werror -O2 -static \
+            tools/linux-boot/m28_baseline_guest.c -o "$RUNNER_TEMP/m28-workload"
+      - name: Measure the four-app baseline under load
+        run: |
+          python3 -B tools/linux-boot/run_main_image_baseline.py "$RUNNER_TEMP/bundle" \
+            "$RUNNER_TEMP/m28-workload" "$RUNNER_TEMP/m28-result"
