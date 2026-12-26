@@ -4850,6 +4850,60 @@ fn sandbox_trash_persists_across_process_reopen_and_restores_resource_identity()
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn existing_file_save_preserves_tags_and_same_root_hard_link_identity() {
+    #[derive(Default)]
+    struct SaveCheckpoint(Arc<Mutex<Vec<crate::CheckpointSnapshot>>>);
+
+    impl CheckpointHook for SaveCheckpoint {
+        fn checkpoint_before(&mut self, _: &WaybackCheckpointRequest) -> Result<String, String> {
+            Err("expected an existing file snapshot".into())
+        }
+
+        fn checkpoint_before_with_snapshots(
+            &mut self,
+            _: &WaybackCheckpointRequest,
+            snapshots: &[crate::CheckpointSnapshot],
+        ) -> Result<String, String> {
+            self.0.lock().unwrap().extend_from_slice(snapshots);
+            Ok("save-checkpoint".into())
+        }
+    }
+
+    let sandbox = TempSandbox::new();
+    let location = Location::parse("item.txt").unwrap();
+    let alias = Location::parse("alias.txt").unwrap();
+    let path = sandbox.path().join(location.as_str());
+    let alias_path = sandbox.path().join(alias.as_str());
+    fs::write(&path, b"the original longer body").unwrap();
+    fs::hard_link(&path, &alias_path).unwrap();
+
+    let mut provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let original = provider.set_tags(&location, &["kept".to_owned()]).unwrap();
+    let checkpoint = SaveCheckpoint::default();
+    let captured = checkpoint.0.clone();
+    let mut service =
+        FilesService::new(provider, full_capabilities()).with_checkpoint_hook(checkpoint);
+    let (saved, result) = service.write_file(&original, b"short", Actor::User).unwrap();
+    assert_eq!(saved.id, original.id);
+    assert_eq!(result.checkpoint, HookStatus::Created("save-checkpoint".into()));
+    let snapshots = captured.lock().unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].resource_id, original.id);
+    assert_eq!(snapshots[0].location, location);
+    assert_eq!(snapshots[0].contents, b"the original longer body");
+    drop(service);
+
+    let reopened = SandboxProvider::new(sandbox.path()).unwrap();
+    for path in [&location, &alias] {
+        let entry = reopened.metadata(path).unwrap();
+        assert_eq!(entry.id, original.id);
+        assert_eq!(entry.tags, ["kept"]);
+        assert_eq!(reopened.read_file(path, 32).unwrap(), b"short");
+    }
+}
+
 #[test]
 fn write_grant_without_read_does_not_capture_the_old_body_for_wayback() {
     let sandbox = TempSandbox::new();
