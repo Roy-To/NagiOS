@@ -15,12 +15,13 @@ use nagi_desktop_surface_contract::{
 };
 use nagi_home_owner_channel::HomeApp as OwnerApp;
 use nagi_model::AppId;
+use nagi_ui::interaction::KeyCode;
 
 use crate::home::HomeData;
 use crate::registry::{
     AppAvailability, AppDescriptor, AppSearchProvider, IconMetadata, RegistrySnapshot,
 };
-use crate::surface::{draw, draw_home, SearchImage};
+use crate::surface::{draw, draw_home_with_targets, RowTarget, SearchImage};
 use crate::{
     AppRegistry, CapabilityContext, CapabilityId, HomeController, HomeDataSource, HomeError,
     HomeKeyAction, HomeScreen, Locale, RegistryError, SearchContext, SearchCoordinator, SearchKey,
@@ -317,6 +318,7 @@ struct Session {
     owner: Option<OwnerLink>,
     keys: Keys,
     home: HomeScreen,
+    home_targets: Vec<RowTarget<AppId>>,
     /// Search while it covers Home.
     search: Option<SearchScreen>,
     reload_due: bool,
@@ -352,6 +354,7 @@ impl Session {
             owner,
             keys: Keys::default(),
             home: HomeScreen::new(locale),
+            home_targets: Vec::new(),
             search: None,
             reload_due: true,
             search_due: false,
@@ -383,12 +386,15 @@ impl Session {
             Some(search) => {
                 let frame = search.frame();
                 let selected = frame.rows.iter().any(|row| row.selected);
+                self.home_targets.clear();
                 (draw(&frame, width, height), selected)
             }
             None => {
                 let frame = self.home.frame();
                 let selected = frame.rows.iter().any(|row| row.selected);
-                (draw_home(&frame, width, height), selected)
+                let (image, targets) = draw_home_with_targets(&frame, width, height);
+                self.home_targets = targets;
+                (image, selected)
             }
         };
         self.selection_unseen = selected && !image.shows_selection;
@@ -462,6 +468,25 @@ impl Session {
     }
 
     fn apply(&mut self, event: SurfaceInputEvent) -> Option<SessionEnd> {
+        if let SurfaceInputKind::PointerButton {
+            button: 1,
+            pressed: true,
+            x,
+            y,
+        } = event.kind
+        {
+            if self.search.is_none() {
+                let target = self
+                    .home_targets
+                    .iter()
+                    .find(|target| target.contains(x, y))?;
+                if self.home.select_app(target.id) {
+                    self.draw_due = true;
+                    return self.apply_to_home(Press::Navigation(KeyCode::Enter));
+                }
+            }
+            return None;
+        }
         let press = self.keys.press(&event)?;
         if press.is_enter() && self.selection_unseen {
             return None;

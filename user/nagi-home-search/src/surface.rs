@@ -16,6 +16,8 @@ use crate::search::SearchCategory;
 
 mod home;
 mod items;
+#[cfg(all(unix, feature = "linux-product-entry"))]
+pub(crate) use home::draw_home_with_targets;
 pub use home::{draw_home, home_items};
 pub use items::{search_items, ScreenItem};
 

@@ -822,3 +822,39 @@ fn a_surface_closed_by_the_desktop_ends_the_session() {
         SessionEnd::SurfaceClosed
     );
 }
+
+#[test]
+fn home_primary_press_opens_the_drawn_app_by_identity() {
+    let mut desktop = Desktop::start((320, 200), Locale::EnUs, apps());
+    desktop.frame();
+    let focus = nagi_ui::color(nagi_ui::ThemeMode::Light, nagi_ui::ColorRole::Focus);
+    let focus = [focus.red, focus.green, focus.blue, focus.alpha];
+    let row_top = |pixels: &[u8]| {
+        pixels
+            .chunks_exact(320 * 4)
+            .position(|row| row[8 * 4..9 * 4] == focus)
+            .expect("selected app outline") as u16
+    };
+    let notes = row_top(&desktop.press(DOWN));
+    let files = row_top(&desktop.press(DOWN));
+    for (button, pressed, x, y) in [
+        (2, true, 12, notes + 2),
+        (1, false, 12, notes + 2),
+        (1, true, 0, notes + 2),
+        (1, true, 12, files + 2),
+    ] {
+        assert!(desktop
+            .server
+            .dispatch_input(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::PointerButton {
+                    button,
+                    pressed,
+                    x,
+                    y
+                },
+            )
+            .unwrap());
+    }
+    assert_eq!(desktop.end(), launch("org.nagi.files"));
+}

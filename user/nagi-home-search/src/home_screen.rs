@@ -179,6 +179,19 @@ impl HomeScreen {
         HomeKeyAction::Redraw
     }
 
+    #[cfg(all(unix, feature = "linux-product-entry"))]
+    pub(crate) fn select_app(&mut self, id: AppId) -> bool {
+        if !self.apps.iter().any(|app| app.descriptor.app_id == id) {
+            return false;
+        }
+        if self.selected != Some(id) {
+            self.selected = Some(id);
+            self.refused = false;
+            self.open_refused = false;
+        }
+        true
+    }
+
     fn selected_index(&self) -> Option<usize> {
         let selected = self.selected?;
         self.apps
