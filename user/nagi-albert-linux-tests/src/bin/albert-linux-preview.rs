@@ -673,7 +673,12 @@ mod tests {
         let mut preview = Preview::new();
         preview.command("address https://example.test/en").unwrap();
         let page = preview.frame().unwrap();
-        for command in ["key shift 28", "key shift 96", "key ctrl 28", "key ctrl shift 96"] {
+        for command in [
+            "key shift 28",
+            "key shift 96",
+            "key ctrl 28",
+            "key ctrl shift 96",
+        ] {
             preview.command(command).unwrap();
             assert_eq!(preview.url(), FIRST_PAGE, "{command}");
             assert_eq!(preview.frame().unwrap(), page);

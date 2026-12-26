@@ -1,11 +1,11 @@
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 const WIDTH: usize = 320;
 const HEIGHT: usize = 200;
 const RGB_STRIDE: usize = WIDTH * 3;
 
-fn render_preview(commands: &str) -> Vec<u8> {
+fn run_preview(commands: &str) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_albert-linux-preview"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -18,7 +18,11 @@ fn render_preview(commands: &str) -> Vec<u8> {
         .expect("open preview stdin")
         .write_all(commands.as_bytes())
         .expect("send the fixture commands");
-    let output = child.wait_with_output().expect("read the rendered frame");
+    child.wait_with_output().expect("read the preview output")
+}
+
+fn render_preview(commands: &str) -> Vec<u8> {
+    let output = run_preview(commands);
     assert!(
         output.status.success(),
         "{}",
@@ -51,4 +55,14 @@ fn failed_navigation_preserves_the_rendered_page_in_the_cli() {
     let status = 187 * RGB_STRIDE..196 * RGB_STRIDE;
     assert_ne!(&loading[status.clone()], &failed[status.clone()]);
     assert_ne!(&failed[status.clone()], &completed[status]);
+}
+
+#[test]
+fn finishing_a_request_in_another_tab_reports_an_error_and_emits_no_frame() {
+    let output = run_preview(
+        "address https://example.test/ja\nrequest https://example.test/en\nkey ctrl 20\nfinish ok\n",
+    );
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no pending fixture request"));
 }
