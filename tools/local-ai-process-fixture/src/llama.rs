@@ -6,6 +6,10 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::thread::{self, JoinHandle};
 
 const MODEL_LOCK: &str = include_str!("../../../third_party/models.lock");
@@ -16,6 +20,22 @@ pub struct Llama {
 }
 
 impl Llama {
+    #[cfg(test)]
+    pub fn missing_fixture_executable() -> Self {
+        Self {
+            executable: PathBuf::from("/dev/null/fixture-completion"),
+            model: PathBuf::from("/dev/null"),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn synthetic_executable(executable: PathBuf) -> Self {
+        Self {
+            executable,
+            model: PathBuf::from("/dev/null"),
+        }
+    }
+
     pub fn verify(executable: PathBuf, model: PathBuf) -> io::Result<Self> {
         if !cfg!(target_os = "linux") {
             return Err(io::ErrorKind::Unsupported.into());
@@ -88,25 +108,34 @@ impl Llama {
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let input = thread::spawn(move || stdin.write_all(prompt.as_bytes()));
-        let output = thread::spawn(move || {
-            let mut bytes = Vec::new();
-            stdout
-                .take(MAX_ANSWER_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            Ok(bytes)
-        });
+        let output_too_large = Arc::new(AtomicBool::new(false));
+        let reported_limit = output_too_large.clone();
+        let output = thread::spawn(move || capture_output(stdout, &reported_limit));
         Ok(Inference {
             child,
             input: Some(input),
             output: Some(output),
+            output_too_large,
         })
     }
+}
+
+fn capture_output(output: impl Read, limit_reached: &AtomicBool) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    output
+        .take(MAX_ANSWER_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_ANSWER_BYTES {
+        limit_reached.store(true, Ordering::Relaxed);
+    }
+    Ok(bytes)
 }
 
 pub struct Inference {
     child: Child,
     input: Option<JoinHandle<io::Result<()>>>,
     output: Option<JoinHandle<io::Result<Vec<u8>>>>,
+    output_too_large: Arc<AtomicBool>,
 }
 
 impl Inference {
@@ -127,29 +156,23 @@ impl Inference {
     }
 
     pub fn result(&mut self) -> io::Result<Option<Terminal>> {
+        if self.output_too_large.load(Ordering::Relaxed) {
+            self.stop()?;
+            return Ok(Some(Terminal::Failed(Failure::OutputTooLarge)));
+        }
         let Some(status) = self.child.try_wait()? else {
             return Ok(None);
         };
         let input = self.join_input();
-        let output = self.join_output()?;
-        let reply = if output.len() > MAX_ANSWER_BYTES {
-            Terminal::Failed(Failure::OutputTooLarge)
-        } else if !status.success() || input.is_err() {
+        let output = self.join_output();
+        if !status.success() || input.is_err() || output.is_err() {
             eprintln!(
-                "completion child status: {status}; input delivered: {}",
-                input.is_ok()
+                "completion child status: {status}; input delivered: {}; output read: {}",
+                input.is_ok(),
+                output.is_ok()
             );
-            Terminal::Failed(Failure::EngineExited)
-        } else {
-            match String::from_utf8(output) {
-                Ok(text) if !text.trim().is_empty() => Terminal::Answer(text),
-                _ => {
-                    eprintln!("completion child returned no usable text");
-                    Terminal::Failed(Failure::EngineExited)
-                }
-            }
-        };
-        Ok(Some(reply))
+        }
+        Ok(Some(completed_reply(status.success(), input, output)))
     }
 
     pub fn stop(&mut self) -> io::Result<()> {
@@ -166,14 +189,98 @@ impl Inference {
             let _ = self.join_input();
         }
         if self.output.is_some() {
-            self.join_output()?;
+            // Output is discarded on cancellation. An error draining the
+            // pipe cannot undo the already confirmed child exit.
+            let _ = self.join_output();
         }
         Ok(())
+    }
+}
+
+fn completed_reply(success: bool, input: io::Result<()>, output: io::Result<Vec<u8>>) -> Terminal {
+    let Ok(output) = output else {
+        return Terminal::Failed(Failure::EngineExited);
+    };
+    if output.len() > MAX_ANSWER_BYTES {
+        return Terminal::Failed(Failure::OutputTooLarge);
+    }
+    if !success || input.is_err() {
+        return Terminal::Failed(Failure::EngineExited);
+    }
+    match String::from_utf8(output) {
+        Ok(text) if !text.trim().is_empty() => Terminal::Answer(text),
+        _ => Terminal::Failed(Failure::EngineExited),
     }
 }
 
 impl Drop for Inference {
     fn drop(&mut self) {
         let _ = self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_confirms_a_reaped_child_even_if_the_output_pipe_failed() {
+        let child = Command::new("/usr/bin/true").spawn().unwrap();
+        let mut work = Inference {
+            child,
+            input: Some(thread::spawn(|| Err(io::ErrorKind::BrokenPipe.into()))),
+            output: Some(thread::spawn(|| Err(io::ErrorKind::BrokenPipe.into()))),
+            output_too_large: Arc::new(AtomicBool::new(false)),
+        };
+        work.stop().expect("process is reaped despite pipe error");
+        assert!(work.child.try_wait().unwrap().is_some());
+        assert!(work.input.is_none());
+        assert!(work.output.is_none());
+    }
+
+    #[test]
+    fn oversized_output_stops_a_still_running_child() {
+        let mut work = Inference {
+            child: Command::new("/bin/sleep").arg("10").spawn().unwrap(),
+            input: Some(thread::spawn(|| Ok(()))),
+            output: None,
+            output_too_large: Arc::new(AtomicBool::new(false)),
+        };
+        let data = vec![b'x'; MAX_ANSWER_BYTES + 2];
+        let captured = capture_output(data.as_slice(), &work.output_too_large).unwrap();
+        assert_eq!(captured.len(), MAX_ANSWER_BYTES + 1);
+        work.output = Some(thread::spawn(move || Ok(captured)));
+        assert!(work.child.try_wait().unwrap().is_none());
+        assert_eq!(
+            work.result().unwrap(),
+            Some(Terminal::Failed(Failure::OutputTooLarge))
+        );
+        assert!(work.child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn a_reaped_engine_returns_only_a_bounded_nonempty_answer() {
+        assert_eq!(
+            completed_reply(true, Ok(()), Err(io::ErrorKind::BrokenPipe.into())),
+            Terminal::Failed(Failure::EngineExited)
+        );
+        for bytes in [vec![0xff], b" \t\n".to_vec()] {
+            assert_eq!(
+                completed_reply(true, Ok(()), Ok(bytes)),
+                Terminal::Failed(Failure::EngineExited)
+            );
+        }
+        assert_eq!(
+            completed_reply(true, Ok(()), Ok(vec![b'x'; MAX_ANSWER_BYTES + 1])),
+            Terminal::Failed(Failure::OutputTooLarge)
+        );
+        assert_eq!(
+            completed_reply(false, Ok(()), Ok(b"discard".to_vec())),
+            Terminal::Failed(Failure::EngineExited)
+        );
+        assert_eq!(
+            completed_reply(true, Ok(()), Ok(b"answer".to_vec())),
+            Terminal::Answer("answer".into())
+        );
     }
 }

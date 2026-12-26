@@ -114,6 +114,16 @@ pub(crate) fn hit_test_resource(
     x: i32,
     y: i32,
 ) -> Option<ResourceId> {
+    hit_test_scrolled_resource(bounds, layout, x, y, None)
+}
+
+pub(crate) fn hit_test_scrolled_resource(
+    bounds: FilesCanvasRect,
+    layout: &FilesLayout,
+    x: i32,
+    y: i32,
+    scroll: Option<usize>,
+) -> Option<ResourceId> {
     if bounds.width <= 0 || bounds.height <= 0 {
         return None;
     }
@@ -123,12 +133,34 @@ pub(crate) fn hit_test_resource(
         return None;
     }
     let row_index = ((y - rows_top) / ROW_HEIGHT) as usize;
-    let entry = layout
-        .resources
-        .get(first_visible_resource(resources, layout) + row_index)?;
+    let entry = drawn_resources(bounds, layout, scroll).get(row_index)?;
     let row = resource_row_bounds(resources, row_index)?;
     (x >= row.x && x < row.x + row.width && y >= row.y && y < row.y + row.height)
         .then_some(entry.id)
+}
+
+/// The same resource slice is used by the renderer, click targets and actions.
+pub(crate) fn drawn_resources(
+    bounds: FilesCanvasRect,
+    layout: &FilesLayout,
+    scroll: Option<usize>,
+) -> &[FileEntry] {
+    resource_slice(pane_bounds(bounds)[1], layout, scroll)
+}
+
+fn resource_slice(
+    resources: FilesCanvasRect,
+    layout: &FilesLayout,
+    scroll: Option<usize>,
+) -> &[FileEntry] {
+    let rows = visible_row_count(resources);
+    if !resource_rows_are_drawn(resources) || rows == 0 {
+        return &[];
+    }
+    let first = scroll
+        .map(|scroll| scroll.min(layout.resources.len().saturating_sub(rows)))
+        .unwrap_or_else(|| first_visible_resource(resources, layout));
+    &layout.resources[first..first.saturating_add(rows).min(layout.resources.len())]
 }
 
 pub(crate) fn resource_wheel_scroll(
@@ -286,11 +318,10 @@ fn draw_resources(
         return;
     }
 
-    let rows = visible_row_count(bounds);
-    let first = resource_scroll
-        .map(|scroll| scroll.min(layout.resources.len().saturating_sub(rows)))
-        .unwrap_or_else(|| first_visible_resource(bounds, layout));
-    for (index, entry) in layout.resources.iter().skip(first).take(rows).enumerate() {
+    for (index, entry) in resource_slice(bounds, layout, resource_scroll)
+        .iter()
+        .enumerate()
+    {
         let Some(row) = resource_row_bounds(bounds, index) else {
             continue;
         };
