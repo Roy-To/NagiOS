@@ -1380,6 +1380,18 @@ mod tests {
         assert_eq!(first.revision.get(), 1);
         assert_eq!(first.bytes, legacy_bytes);
 
+        assert_eq!(fs::read(&object_path).unwrap(), legacy_bytes);
+        drop(storage);
+        let mut storage = ProfileSnapshotStorage::open_notes(
+            issue_fixture(&owner, "profile_notes_owner_test").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            storage.with_active_snapshot(|key, provider| provider.read(key)),
+            Ok(Ok(Some(first.clone())))
+        );
+        assert_eq!(fs::read(&object_path).unwrap(), legacy_bytes);
+
         let stale = storage
             .with_active_snapshot(|key, provider| {
                 assert_eq!(
