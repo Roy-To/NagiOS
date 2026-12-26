@@ -1674,6 +1674,68 @@ fn files_component_refresh_shows_external_entry_and_keeps_selection_inspector() 
 }
 
 #[test]
+fn files_component_displays_failed_navigation_until_a_successful_read() {
+    let temp = TempSandbox::new();
+    fs::create_dir(temp.path().join("available")).unwrap();
+    let service = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    );
+    let mut component = FilesComponent::new(service, Location::root());
+    let missing = Location::parse("missing").unwrap();
+    let failure = component.navigate(missing).unwrap_err();
+    assert_eq!(failure.kind, FilesErrorKind::NotFound);
+    let mut canvas = FilesComponentCanvas::default();
+    let bounds = FilesCanvasRect::new(0, 0, 640, 360);
+    let error = localization::error_message(Locale::EnUs, &failure);
+    component.draw(&mut canvas, bounds, "This folder is empty.", Locale::EnUs);
+    assert!(canvas.texts.contains(&error));
+    assert!(!canvas.texts.iter().any(|text| text == "This folder is empty."));
+
+    assert!(component.navigate_parent().unwrap());
+    let mut recovered = FilesComponentCanvas::default();
+    component.draw(
+        &mut recovered,
+        bounds,
+        "This folder is empty.",
+        Locale::EnUs,
+    );
+    assert!(!recovered.texts.contains(&error));
+    assert_eq!(component.state().entries[0].name.as_str(), "available");
+    component
+        .navigate(Location::parse("available").unwrap())
+        .unwrap();
+    let mut empty = FilesComponentCanvas::default();
+    component.draw(&mut empty, bounds, "This folder is empty.", Locale::EnUs);
+    assert!(empty.texts.iter().any(|text| text == "This folder is empty."));
+}
+
+#[test]
+fn files_component_displays_failure_returning_to_a_removed_parent() {
+    let temp = TempSandbox::new();
+    fs::create_dir_all(temp.path().join("parent/child")).unwrap();
+    let service = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    );
+    let mut component = FilesComponent::new(service, Location::parse("parent/child").unwrap());
+    component.refresh().unwrap();
+    fs::remove_dir(temp.path().join("parent/child")).unwrap();
+    fs::remove_dir(temp.path().join("parent")).unwrap();
+    let failure = component.navigate_parent().unwrap_err();
+    assert_eq!(failure.kind, FilesErrorKind::NotFound);
+    let mut canvas = FilesComponentCanvas::default();
+    component.draw(
+        &mut canvas,
+        FilesCanvasRect::new(0, 0, 640, 360),
+        "This folder is empty.",
+        Locale::JaJp,
+    );
+    let error = localization::error_message(Locale::JaJp, &failure);
+    assert!(canvas.texts.contains(&error));
+}
+
+#[test]
 fn files_component_refresh_prunes_removed_selection_and_inspector() {
     let temp = TempSandbox::new();
     fs::write(temp.path().join("a-retained.txt"), b"still present").unwrap();
