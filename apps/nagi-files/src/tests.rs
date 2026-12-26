@@ -5089,6 +5089,55 @@ fn sandbox_permanent_delete_requires_confirmation_and_removes_trash_data() {
 }
 
 #[test]
+fn sandbox_permanent_delete_reports_index_failure_and_consumes_confirmation() {
+    let temp = TempSandbox::new();
+    let location = Location::parse("erase.txt").unwrap();
+    fs::write(temp.path().join(location.as_str()), b"erase").unwrap();
+    let activity = ActivityRecorder::default();
+    let mut service = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    )
+    .with_activity_sink(activity.clone());
+    let source = service.metadata(&location).unwrap();
+    let (trash, _) = service.trash(&source, Actor::User).unwrap();
+    let challenge = service.request_permanent_delete(trash.id).unwrap();
+    let replay = challenge.clone();
+    let internal = temp.path().join(".nagi-files");
+    let committed_index = fs::read(internal.join("trash-index-v1")).unwrap();
+    fs::create_dir(internal.join("trash-index-v1.tmp")).unwrap();
+
+    let error = service
+        .confirm_permanent_delete(challenge, Actor::User)
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::PartialFailure);
+    assert_eq!(
+        service
+            .confirm_permanent_delete(replay, Actor::User)
+            .unwrap_err()
+            .kind,
+        FilesErrorKind::InvalidConfirmation
+    );
+    assert!(service.list_trash().unwrap().is_empty());
+    assert_eq!(
+        fs::read(internal.join("trash-index-v1")).unwrap(),
+        committed_index
+    );
+    assert_eq!(fs::read_dir(internal.join("trash")).unwrap().count(), 0);
+    let events = activity.0.lock().unwrap();
+    let deletes: Vec<_> = events
+        .iter()
+        .filter(|event| event.action_id == OperationKind::PermanentDelete.action_id())
+        .collect();
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0].target_resources, [trash.id]);
+    assert_eq!(
+        deletes[0].result,
+        ActivityOutcome::Failed(FilesErrorKind::PartialFailure)
+    );
+}
+
+#[test]
 fn sandbox_search_tracks_moved_duplicate_and_confirmed_permanent_delete() {
     let temp = TempSandbox::new();
     let source_path = Location::parse("report.txt").unwrap();
