@@ -443,6 +443,9 @@ impl Preview {
                 Ok(())
             }
             ["key", code] => self.key(code.parse().map_err(|_| "invalid key code")?, false, false),
+            ["key", "shift", code] => {
+                self.key(code.parse().map_err(|_| "invalid key code")?, false, true)
+            }
             ["key", "ctrl", code] => {
                 self.key(code.parse().map_err(|_| "invalid key code")?, true, false)
             }
@@ -646,9 +649,9 @@ mod tests {
         preview.command("address https://example.test/en").unwrap();
         preview.command("bookmark").unwrap();
         preview.command("address https://example.test/ja").unwrap();
-        for (control, shifted) in [(true, false), (false, true), (true, true)] {
-            preview.key(48, true, false).unwrap();
-            preview.key(28, control, shifted).unwrap();
+        for modified_enter in ["key ctrl 28", "key shift 28", "key ctrl shift 28"] {
+            preview.command("key ctrl 48").unwrap();
+            preview.command(modified_enter).unwrap();
             assert_eq!(
                 preview.panel.as_ref().map(|panel| panel.kind),
                 Some(Panel::Bookmarks)
