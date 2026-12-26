@@ -61,3 +61,56 @@ class PinnedReceiptTests(unittest.TestCase):
             result = complete(path, 102, 1, "failed", {}, {}, {})
             self.assertEqual(result["outcome"], "failed")
             self.assertFalse(result["release_accepted"])
+
+    def test_invalid_completion_outcome_cannot_create_a_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            begin(path, "1" * 40, "2" * 40, 103, 1)
+            with self.assertRaisesRegex(ValueError, "outcome"):
+                complete(path, 103, 1, "queued", {}, {}, {})
+            self.assertFalse((path / "completed.json").exists())
+
+    def test_completion_rejects_missing_or_invalid_start_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            start = begin(path, "1" * 40, "2" * 40, 104, 1)
+            for changed in ({"state": "completed"}, {"source": "wrong"},
+                            {"workflow_source": None}, {"run_attempt": True}):
+                with self.subTest(changed=changed):
+                    (path / "started.json").write_text(json.dumps({**start, **changed}))
+                    with self.assertRaisesRegex(ValueError, "start receipt"):
+                        complete(path, 104, 1, "failed", {}, {}, {})
+                    self.assertFalse((path / "completed.json").exists())
+
+    def test_failed_outer_run_does_not_credit_unverified_guest_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            begin(path, "1" * 40, "2" * 40, 105, 1)
+            result = complete(path, 105, 1, "failed", {}, {
+                "en": {"locale": "en", "scope": "host_fixture", "passed": True},
+                "ja": {"locale": "ja", "scope": "development_guest", "passed": True},
+            }, {})
+            self.assertEqual(result["guest_flows"], {"en": False, "ja": False})
+            self.assertEqual(result["scope"], "incomplete")
+
+    def test_unreadable_guest_result_still_allows_an_incomplete_receipt(self):
+        from unittest.mock import patch
+        from pinned_candidate_receipt import main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            receipts = path / "receipts"
+            flows = path / "flows"
+            receipts.mkdir()
+            (flows / "ja").mkdir(parents=True)
+            (flows / "ja/result.json").write_text('{"passed":')
+            begin(receipts, "1" * 40, "2" * 40, 106, 1)
+            argv = ["receipt", "complete", str(receipts), "106", "1",
+                    "--outcome", "failed", "--bundle", str(path / "bundle"),
+                    "--flows", str(flows)]
+            with patch("sys.argv", argv):
+                main()
+            result = json.loads((receipts / "completed.json").read_text())
+            self.assertEqual(result["outcome"], "failed")
+            self.assertEqual(result["guest_flows"], {"ja": False})
+            self.assertEqual(result["scope"], "incomplete")
