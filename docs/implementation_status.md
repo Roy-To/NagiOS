@@ -37,43 +37,15 @@ all-targets Clippy. The x86-64 Linux all-targets check passed; product Linux
 execution and QEMU were not run. PID 1, manifests, images, storage, Session and
 workflows are unchanged, and the current image still supplies no descriptor 4.
 
-# PID 1 can start Home and the app chosen in it — 2026-12-25
+# PID 1's side of the Home channel — 2026-12-25
 
-Status: **PARTIAL for 0.2-M26; behind `linux-home-app`, which no product build
-enables, and no image contains Home.** With the feature, the release Desktop has
-a Home tile at the lower left. Notes is still selected first, and Home comes last
-in the Tab order.
-
-- Home runs as UID and GID 65527 with an empty private root and no storage. PID 1
-  stops it when the C1 Session ends. Escape goes to Home.
-- PID 1 checks an app again when Home asks to open it, before it draws a frame
-  and again after it, even if drawing failed. Once the app is held, Home gets no
-  more keys and shows no new frame. If Home asks while a frame is drawn and that
-  takes more than a second, the answer is "refused" and Home can ask again.
-- PID 1 then leaves Home alone for up to two seconds. It cannot see when Home
-  exited, only that it has, so Home is in time if it has exited when PID 1 first
-  looks after the limit. A lost Session or login ends the wait at once.
-- The chosen app starts only after Home exited by itself with code 0, was reaped
-  and its screen was cleared. It passes every launch check, and the Desktop
-  follows it. After a failure the user is back on the Desktop, with one
-  exception that holds for every app: if the screen cannot be cleared, nothing is
-  opened and the Desktop ends with an error instead of being drawn again.
-
-The two-second limits are guesses until a boot test measures them. The waiting,
-the order of the two launches, the tile and the identity were tested on an x86-64
-macOS host in private copies. The launch code itself was only type-checked for
-Linux. Product Linux and QEMU were not run, so U-1, U-2, U-4, U-8 and U-9 of
-`docs/architecture/home-launch-0.2-design.md` are still open there. That PID 1
-answers Home while the key queue is full (U-5) was tested on the same host.
-
-## PID 1's side of the Home channel — 2026-12-25
-
-Status: **PARTIAL for 0.2-M26.** A worker in PID 1 answers Home's requests for
-the app list and for opening an app. It is behind the `linux-home-app` feature,
-which no product build enables.
+Status: **PARTIAL for 0.2-M26; nothing starts it yet.** A worker in PID 1 can
+answer Home's requests for the app list and for opening an app. It is behind the
+new `linux-home-app` feature, which no product build enables, and the launch
+code does not use it.
 
 - Home may use `apps.discover` and `apps.launch` without a decision by the user
-  (ADR 0076). The signed declaration and a fixed table are both
+  (ADR 0076 in Draft #1172). The signed declaration and a fixed table are both
   required, and a recorded refusal stands. No other app and no other capability
   is exempt.
 - The launch thread holds the chosen app before Home is told. The app is given
@@ -87,25 +59,25 @@ type. The Linux builds were type-checked. Product Linux and QEMU were not run.
 
 ## Home owner channel contract, version 1 — 2026-12-25
 
-Status: **PARTIAL for 0.2-M26; used by the feature-gated PID 1 launch path.**
+Status: **PARTIAL for 0.2-M26; used by the feature-gated PID 1 responder.**
 `crates/nagi-home-owner-channel` holds the frames, types, limits and message
 order for listing apps, opening one and searching files and notes, between Home
 and PID 1. It also keeps the order of the answers when a request overtakes a
 search. It checks form only: PID 1 still has to decide whether an app is
 installed, startable and permitted, and no search runs behind it yet.
 
-`nagi-init` enables the dependency with `linux-home-app` and the release
-Desktop starts the Home owner worker with that feature. The feature remains
-disabled for the product image and product acceptance is pending.
+`nagi-init` enables the dependency with `linux-home-app`, and the Home
+owner responder uses the crate. Release Desktop worker startup and the
+product image wiring are still pending in this change.
 The contract tests ran on macOS Host; product Linux and QEMU were not run.
 
-## PID 1's reap receipt says how an app ended — 2026-12-25
+# PID 1's reap receipt says how an app ended — 2026-12-25
 
-Status: **PARTIAL for 0.2-M26; only Home's launch reads the new value.** The receipt
+Status: **PARTIAL for 0.2-M26; nothing reads the new value yet.** The receipt
 that PID 1 gets after reaping an app now also carries the exit code or the
 signal. It is still published only after the exact child was reaped, its record
-revoked and its lease retired. Opening the app chosen in Home needs exit code 0
-(`docs/architecture/home-launch-0.2-design.md`, step 3-1).
+revoked and its lease retired. Opening the app chosen in Home will need exit
+code 0 (`docs/architecture/home-launch-0.2-design.md` in Draft #1172, step 3-1).
 
 The Linux builds were type-checked. The lifecycle tests ran on an x86-64 macOS
 host in a private copy with stubbed storage types. Product Linux and QEMU were
@@ -207,6 +179,41 @@ x86-64 Linux when it or a local dependency changes, and fails if fewer tests
 pass than when it was added. It has a read-only token, uses no secrets and boots
 nothing. These are Host tests: they do not replace product Linux or QEMU
 acceptance, which were not run.
+
+## Recovery of an unfinished last C3 journal record — 2026-12-24
+
+Status: **PARTIAL; draft held until boundary review resumes, because this
+changes PID 1's journal.** Refs #1119, plan C (cause 1) and tests U-3 and U-4 in
+`docs/architecture/data-full-boot-1119-investigation.md`.
+
+When PID 1 opens the C3 slot journal and its last record was not completely
+written, it now removes that record, syncs the file and logs the removal. The
+existing prior-boot clearing then runs as usual. It does this only when:
+
+- the record is the last one in the file;
+- bytes are missing from it. A complete record that is damaged still stops, and
+  so does a damaged length that would reach over later records;
+- the last valid record names a boot other than the current one. A record from
+  the same boot, or one that names no boot, still stops.
+
+`user/nagi-init/src/c3_journal_tail.rs` decides the second point from the bytes
+and the last valid record's boot. The record format and the receipt rules are
+unchanged. A damaged length together with a damaged checksum looks like missing
+bytes, so the declared length is believed only when the record kind, the scope's
+own field lengths, the position of the boot ID and the part of the checksum that
+is present all agree with it. A complete record is mistaken for a cut one only if
+damage changes the length and also every one of these that would contradict it.
+
+This alone is not expected to bring back the observed `data-full-start` volume.
+Its record was cut short during a launch, after an earlier prior-boot clear that
+carried C1's previous operation. Clearing again does not carry that operation
+over, so the journal becomes readable but Identity is expected to refuse the
+unresolved operation. That is cause 2 and needs the D-4 decision. This comes from
+reading the code; it was not run.
+
+Not covered: a tail of zeros or other bytes that no append writes, a journal that
+holds only its first record before the unfinished one, and cause 2 (D-4). Tests
+T-5 to T-7, product Linux and QEMU were not run.
 
 ## C3 journal appends are all or nothing — 2026-12-24
 
