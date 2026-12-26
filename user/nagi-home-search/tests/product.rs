@@ -1292,6 +1292,31 @@ fn home_does_not_open_an_app_from_a_secure_pointer_press() {
 }
 
 #[test]
+fn home_ignores_clicks_while_unfocused_and_accepts_a_new_click_on_return() {
+    let mut desktop = Desktop::start((320, 200), Locale::EnUs, apps());
+    desktop.frame();
+    let notes = home_focus_row_top(&desktop.press(DOWN), 320);
+    desktop.server.blur(2).unwrap();
+    assert!(!desktop
+        .server
+        .dispatch_input(
+            InputSecurityMode::Ordinary,
+            SurfaceInputKind::PointerButton {
+                button: 1,
+                pressed: true,
+                x: 12,
+                y: notes + 2,
+            },
+        )
+        .unwrap());
+
+    desktop.server.focus(3).unwrap();
+    let files = home_focus_row_top(&desktop.press(DOWN), 320);
+    desktop.pointer_button(1, true, 12, files + 2);
+    assert_eq!(desktop.end(), launch("org.nagi.files"));
+}
+
+#[test]
 fn search_primary_press_opens_the_drawn_result() {
     let mut desktop = Desktop::start((320, 200), Locale::EnUs, apps());
     desktop.frame();
