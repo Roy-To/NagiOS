@@ -355,6 +355,87 @@ mod tests {
         }
     }
 
+    struct TestEngine(std::path::PathBuf);
+
+    impl TestEngine {
+        fn new(script: &str) -> Self {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let directory = std::env::temp_dir().join(format!(
+                "nagi-files-m16-engine-{}-{unique}",
+                std::process::id()
+            ));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&directory)
+                .unwrap();
+            let fixture = Self(directory);
+            let mut executable = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o700)
+                .open(fixture.0.join("completion"))
+                .unwrap();
+            writeln!(executable, "#!/bin/sh\n{script}").unwrap();
+            fixture
+        }
+
+        fn engine(&self) -> llama::Llama {
+            llama::Llama::synthetic_executable(self.0.join("completion"))
+        }
+    }
+
+    impl Drop for TestEngine {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0.join("completion"));
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn cancelling_a_spawned_engine_releases_admission_for_the_next_answer() {
+        let fixture = TestEngine::new(
+            r#"
+IFS= read -r prompt || exit 1
+if [ "$prompt" = hold ]; then exec /bin/sleep 30; fi
+printf '%s' "$prompt"
+"#,
+        );
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let worker =
+            std::thread::spawn(move || serve(server, false, Some(fixture.engine()), FixedMemory));
+        for (id, prompt, expected) in [
+            (1, "hold\n", Terminal::Failed(Failure::Cancelled)),
+            (2, "次の質問\n", Terminal::Answer("次の質問".into())),
+        ] {
+            write_frame(
+                &mut client,
+                id,
+                &Message::Client(Client::Start(prompt.into())),
+            )
+            .unwrap();
+            assert_eq!(
+                read_frame(&mut client).unwrap(),
+                Some((id, Message::Stage(Stage::LoadingModel)))
+            );
+            if id == 1 {
+                write_frame(&mut client, id, &Message::Client(Client::Cancel)).unwrap();
+            }
+            assert_eq!(
+                read_frame(&mut client).unwrap(),
+                Some((id, Message::Terminal(expected)))
+            );
+        }
+        client.shutdown(Shutdown::Both).unwrap();
+        worker.join().unwrap().unwrap();
+    }
+
     #[test]
     fn rejecting_a_wrong_direction_frame_closes_the_connection_in_process() {
         let (mut client, server) = UnixStream::pair().unwrap();
