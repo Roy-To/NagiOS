@@ -78,3 +78,52 @@ fn retention_gap_and_new_incarnation_require_a_fresh_snapshot() {
         Changes::Resnapshot(new_owner.snapshot()),
     );
 }
+
+#[test]
+fn a_slow_subscriber_resnapshots_without_disturbing_an_up_to_date_subscriber() {
+    let mut service = watch(1, 2);
+    let slow = service.snapshot();
+    let first = service
+        .apply(Update::Notifications(false))
+        .unwrap()
+        .unwrap();
+    let second = service
+        .apply(Update::Language(Language::JaJp))
+        .unwrap()
+        .unwrap();
+    let third = service
+        .apply(Update::Model(ModelPreference::Lite))
+        .unwrap()
+        .unwrap();
+
+    let Changes::Resnapshot(recovered) = service.changes_since(slow.cursor) else {
+        panic!("the slow subscriber lost the first update");
+    };
+    assert_eq!(recovered.cursor, third.cursor);
+    assert_eq!(
+        recovered.settings,
+        Settings {
+            language: Language::JaJp,
+            notifications: false,
+            model: ModelPreference::Lite,
+        }
+    );
+    assert_eq!(
+        service.changes_since(first.cursor),
+        Changes::Events(vec![second, third])
+    );
+    assert_eq!(
+        service.changes_since(recovered.cursor),
+        Changes::Events(vec![])
+    );
+
+    let next = service.apply(Update::Notifications(true)).unwrap().unwrap();
+    assert_eq!(
+        service.changes_since(recovered.cursor),
+        Changes::Events(vec![next])
+    );
+    assert_eq!(
+        service.changes_since(second.cursor),
+        Changes::Events(vec![third, next])
+    );
+}
