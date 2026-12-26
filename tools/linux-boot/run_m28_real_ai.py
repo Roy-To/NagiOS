@@ -17,10 +17,20 @@ from m28_real_ai_evidence import (
 from run_main_image_baseline import (
     BUNDLE_FILES, OPEN_SHOTS, TimedGuest, sha256_file, verify_bundle, with_workload,
 )
-from run_main_image_flow import DESKTOP_READY, Flow, FlowError, saved_text, scrub_secret
+from run_main_image_flow import (
+    DESKTOP_READY, REGISTRATION_READY, Flow, FlowError, saved_text, scrub_secret,
+)
 
 
 MEASUREMENT_VCPUS = 4
+DESKTOP_STARTUP_MARKERS = {
+    "registration_ready": REGISTRATION_READY,
+    "registration_saved": "NAGI_LINUX_OWNER_REGISTRATION_SAVED",
+    "login_authenticated": "nagi-init: release Login authenticated",
+    "login_committed": "nagi-init: release Login session committed",
+    "desktop_entered": "nagi-init: release Desktop entered",
+    "desktop_frame_committed": DESKTOP_READY,
+}
 
 
 class MeasurementGuest(TimedGuest):
@@ -56,6 +66,9 @@ class MeasurementGuest(TimedGuest):
             "generation_started": READY in lines,
             "exact_reap_marker": STOPPED in lines,
             "generation_samples": sum(SAMPLE.fullmatch(line) is not None for line in lines),
+            "desktop_startup": {
+                name: marker in lines for name, marker in DESKTOP_STARTUP_MARKERS.items()
+            },
         }
 
 

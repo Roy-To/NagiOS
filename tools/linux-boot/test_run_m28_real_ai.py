@@ -65,6 +65,29 @@ class MeasurementRunTest(unittest.TestCase):
             self.assertEqual(result["generation_samples"], 1)
             self.assertNotIn("arbitrary", json.dumps(result))
 
+    def test_failure_progress_distinguishes_login_commit_from_desktop_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guest = object.__new__(MeasurementGuest)
+            guest.serial = Path(tmp) / "serial.log"
+            guest.serial.write_text(
+                "NAGI_LINUX_OWNER_REGISTRATION_WAITING_FOR_INPUT\n"
+                "NAGI_LINUX_OWNER_REGISTRATION_SAVED\n"
+                "nagi-init: release Login authenticated\n"
+                "nagi-init: release Login session committed\n"
+                "nagi-init: release Desktop entered\n"
+                "unrelated text containing nagi-init: release Desktop initial frame committed\n"
+            )
+            result = guest.failure_progress()
+            self.assertEqual(result["desktop_startup"], {
+                "registration_ready": True,
+                "registration_saved": True,
+                "login_authenticated": True,
+                "login_committed": True,
+                "desktop_entered": True,
+                "desktop_frame_committed": False,
+            })
+            self.assertNotIn("unrelated", json.dumps(result))
+
     def test_open_sample_requires_the_settled_app_frame_before_engine_reap(self):
         sample = "nagi-m28-ai: sample mem_available_kib=4000 engine_rss_kib=2000 output_bytes=20"
         for stopped in (False, True):
