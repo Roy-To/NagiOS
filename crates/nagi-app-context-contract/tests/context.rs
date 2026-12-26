@@ -103,3 +103,61 @@ fn acquisition_rechecks_permissions_and_discloses_only_requested_fields() {
         Err(ContextError::StaleExecution)
     );
 }
+
+#[test]
+fn an_old_revision_permission_cannot_authorize_the_republished_document() {
+    let mut session = ContextSession::open(OWNER, LOGICAL, OLD);
+    let changed = ObjectRevision {
+        revision: NonZeroU64::new(2).unwrap(),
+        ..DOCUMENT
+    };
+    let allowed_at_first = |_, target| {
+        matches!(
+            target,
+            ContextTarget::Application | ContextTarget::Document(DOCUMENT)
+        )
+    };
+    session
+        .publish(
+            OLD,
+            PublishedContext {
+                document: Some(DOCUMENT),
+                selection: None,
+            },
+        )
+        .unwrap();
+    let first = session
+        .acquire(ContextFields::Objects, allowed_at_first)
+        .unwrap();
+    assert_eq!(first.context.document, Some(DOCUMENT));
+
+    session
+        .publish(
+            OLD,
+            PublishedContext {
+                document: Some(changed),
+                selection: None,
+            },
+        )
+        .unwrap();
+    let mut checked = Vec::new();
+    let filtered = session
+        .acquire(ContextFields::Objects, |scope, target| {
+            checked.push(target);
+            allowed_at_first(scope, target)
+        })
+        .unwrap();
+    assert_eq!(
+        checked,
+        [ContextTarget::Application, ContextTarget::Document(changed)]
+    );
+    assert_eq!(filtered.context.document, None);
+    assert_eq!(filtered.session, first.session);
+
+    let authorized = session
+        .acquire(ContextFields::Objects, |_, target| {
+            target == ContextTarget::Application || target == ContextTarget::Document(changed)
+        })
+        .unwrap();
+    assert_eq!(authorized.context.document, Some(changed));
+}
