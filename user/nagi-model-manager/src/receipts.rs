@@ -1029,6 +1029,45 @@ mod tests {
             Some(ReceiptError::Corrupt)
         );
     }
+
+    #[test]
+    fn update_capacity_failure_leaves_the_previous_model_registration_reopenable() {
+        let (mut manager, state, original, cancel) = setup();
+        let candidate = capture(&mut manager, &original, &cancel);
+        let installed = manager
+            .commit_verified_install(&5, &original, candidate, &cancel)
+            .unwrap();
+        let revision = installed.committed_revision();
+        let mut update = original.clone();
+        update.version = "next-release".into();
+        let candidate = manager
+            .capture_artifact(
+                &5,
+                &update,
+                update.license.terms_reference.as_deref(),
+                revision,
+                &cancel,
+            )
+            .unwrap();
+        state.borrow_mut().commit_error = Some(ReceiptError::Capacity);
+        assert_eq!(
+            manager.commit_verified_install(&5, &update, candidate, &cancel),
+            Err(ReceiptError::Capacity)
+        );
+        drop(manager);
+
+        let mut reopened = Manager::new(
+            Authority(state.clone()),
+            Artifacts(state.clone()),
+            Store(state.clone()),
+        );
+        assert_eq!(
+            reopened.reopen_receipts(&5, &original, revision, &cancel),
+            Ok(installed)
+        );
+        assert_eq!(state.borrow().revision, revision);
+        assert_eq!(state.borrow().writes, 1);
+    }
     #[test]
     fn reopen_requires_the_current_store_revision_but_accepts_an_older_receipt() {
         let (mut manager, state, manifest, cancel) = setup();
