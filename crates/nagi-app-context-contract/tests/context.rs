@@ -92,6 +92,18 @@ fn acquisition_rechecks_permissions_and_discloses_only_requested_fields() {
     assert_eq!(filtered.context.document, Some(DOCUMENT));
     assert_eq!(filtered.context.selection, None);
 
+    let selection_only = session
+        .acquire(ContextFields::Objects, |_, target| {
+            matches!(
+                target,
+                ContextTarget::Application | ContextTarget::Selection(SELECTION)
+            )
+        })
+        .unwrap();
+    assert_eq!(selection_only.context.document, None);
+    assert_eq!(selection_only.context.selection, Some(SELECTION));
+    assert_eq!(selection_only.session, filtered.session);
+
     let revoked = session.acquire(ContextFields::Objects, |_, target| {
         assert_eq!(target, ContextTarget::Application);
         false
