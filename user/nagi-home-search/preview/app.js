@@ -234,8 +234,11 @@
     const example = element("button", "button button-quiet", catalog("ask.use_sample"));
     example.type = "button";
     example.addEventListener("click", () => {
-      field.value = catalog("ask.sample");
-      clearQuestionError();
+      const sample = catalog("ask.sample");
+      if (field.value !== sample) {
+        field.value = sample;
+        resetQuestionOutcome();
+      }
       field.focus();
     });
     const send = element("button", "button button-primary", catalog("ask.send"));
@@ -257,10 +260,10 @@
         field.removeAttribute("aria-errormessage");
       }
     };
-    const clearQuestionError = () => {
-      if (questionPhase === "invalid") showQuestionPhase(null);
+    const resetQuestionOutcome = () => {
+      if (!cancelQuestion()) showQuestionPhase(null);
     };
-    field.addEventListener("input", clearQuestionError);
+    field.addEventListener("input", resetQuestionOutcome);
     showQuestionPhase(questionPhase);
     const fake = createFakeQuestion(({ phase }) => {
       const busy = phase === "loading" || phase === "generating";
