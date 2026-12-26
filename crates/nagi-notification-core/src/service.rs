@@ -1040,10 +1040,27 @@ where
             .iter()
             .find(|record| record.id == id)
             .ok_or(NotificationError::NotFound)?;
+        let source = &record.source;
+        // A record the caller cannot read has the same external response as
+        // a missing record. Preserve the reason in internal diagnostics.
+        if !self
+            .adapters
+            .authorize(caller, &profile, Some(source), NotificationOperation::Read)
+            .allowed
+        {
+            self.emit(
+                &profile,
+                Some(id),
+                Some(source),
+                NotificationEventCode::CapabilityDenied,
+                Some(NotificationReasonCode::PermissionDenied),
+                1,
+            );
+            return Err(NotificationError::NotFound);
+        }
         if !record.visible_at(self.clock.now()) || record.lifecycle != LifecycleState::Active {
             return Err(NotificationError::Expired);
         }
-        let source = &record.source;
         let action = record
             .actions
             .iter()
@@ -1059,24 +1076,6 @@ where
                 1,
             );
             return Err(NotificationError::SourceRejected);
-        }
-        // The caller must still be allowed to see this notification now. A
-        // missing Read is recorded like other read denials, separately from a
-        // missing ResolveAction; the caller gets the same answer for both.
-        if !self
-            .adapters
-            .authorize(caller, &profile, Some(source), NotificationOperation::Read)
-            .allowed
-        {
-            self.emit(
-                &profile,
-                Some(id),
-                Some(source),
-                NotificationEventCode::CapabilityDenied,
-                Some(NotificationReasonCode::PermissionDenied),
-                1,
-            );
-            return Err(NotificationError::PermissionDenied);
         }
         if !self
             .adapters

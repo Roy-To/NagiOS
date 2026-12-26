@@ -39,8 +39,9 @@ or locale policy. User text must carry an explicit sensitivity classification.
   authority. Activation revalidates the source and the caller's current Read
   and ResolveAction capability before checking provider availability; the
   notification service does not execute the action. A missing Read is recorded
-  as `CapabilityDenied` and a missing ResolveAction as `ActionDenied`; the
-  caller receives `PermissionDenied` for both.
+  as `CapabilityDenied` and returns `NotFound`, the same reply as an absent
+  record. A missing ResolveAction is recorded as `ActionDenied` and returns
+  `PermissionDenied` after the caller's Read check succeeds.
 
 ## Persistence and privacy
 

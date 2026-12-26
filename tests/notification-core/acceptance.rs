@@ -3301,10 +3301,13 @@ fn assert_activation_denial_is_recorded_as(
     let open = ActionId::new("notes.open").unwrap();
     diagnostics.events.borrow_mut().clear();
     shared.0.borrow_mut().denied = vec![denied];
-    // The caller sees the same answer whichever permission is missing.
+    let response = match denied {
+        NotificationOperation::Read => NotificationError::NotFound,
+        _ => NotificationError::PermissionDenied,
+    };
     assert_eq!(
         service.activate_action(&caller("A"), id, &open),
-        Err(NotificationError::PermissionDenied)
+        Err(response)
     );
     assert_eq!(shared.0.borrow().action_provider_calls, 0);
     let events = diagnostics.events.borrow().clone();
@@ -3320,6 +3323,50 @@ fn assert_activation_denial_is_recorded_as(
     shared.0.borrow_mut().denied.clear();
     assert!(service.activate_action(&caller("A"), id, &open).is_ok());
     assert_eq!(shared.0.borrow().action_provider_calls, 1);
+}
+
+#[test]
+fn m14_05_action_activation_does_not_expose_unreadable_notification_state() {
+    let (mut service, shared, clock, _, _) = make_service(StoreQuota::default());
+    let publish_record = |service: &mut _| {
+        publish(
+            service,
+            "A",
+            request(
+                "app.notes",
+                public_text("title"),
+                public_text("body"),
+                Priority::Normal,
+                Some(Timestamp(200)),
+                None,
+                vec![action("notes.open")],
+            ),
+        )
+    };
+    let active = publish_record(&mut service);
+    let dismissed = publish_record(&mut service);
+    service.dismiss(&caller("A"), dismissed).unwrap();
+    let missing = NotificationId::new([0xff; MAX_NOTIFICATION_ID_BYTES]).unwrap();
+    let open = ActionId::new("notes.open").unwrap();
+    let no_action = ActionId::new("notes.missing").unwrap();
+    shared.0.borrow_mut().denied = vec![NotificationOperation::Read];
+    for (id, action_id) in [
+        (active, &open),
+        (active, &no_action),
+        (dismissed, &open),
+        (missing, &open),
+    ] {
+        assert_eq!(
+            service.activate_action(&caller("A"), id, action_id),
+            Err(NotificationError::NotFound)
+        );
+    }
+    clock.set(201);
+    assert_eq!(
+        service.activate_action(&caller("A"), active, &open),
+        Err(NotificationError::NotFound)
+    );
+    assert_eq!(shared.0.borrow().action_provider_calls, 0);
 }
 
 #[test]
