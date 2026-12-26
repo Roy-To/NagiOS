@@ -21,8 +21,13 @@ tools_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
 source "$tools_dir/source.env"
 mkdir -p -- "$1"
 work=$(cd -- "$1" && pwd -P)
-if (( $(df -Pk "$work" | awk 'NR == 2 {print $4}') < 60000000 )); then
-    echo 'Less than 60 GB of disk space is available for S-1.' >&2
+disk_floor_kib=60000000
+if [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
+    disk_floor_kib=5000000
+fi
+df -Pk "$work"
+if (( $(df -Pk "$work" | awk 'NR == 2 {print $4}') < disk_floor_kib )); then
+    echo "S-1 needs at least $disk_floor_kib KiB of free space." >&2
     exit 1
 fi
 
@@ -62,6 +67,7 @@ actual_rust=$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)
 [[ "$actual_rust" == "$SERVO_RUST" ]] || { echo 'Servo Rust pin mismatch.' >&2; exit 1; }
 rustup run "$SERVO_RUST" rustc --version
 export CARGO_TARGET_DIR="$work/target" CARGO_BUILD_JOBS=2
+export CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_INCREMENTAL=false
 
 # Keep resources built in, omit Servo's optional multiprocess mode and JIT.
 # A successful build alone does not establish static linking or compatibility.
@@ -73,14 +79,14 @@ stop_build() {
 }
 trap 'stop_build; exit 130' INT TERM
 log=$(mktemp "$work/build-$target.XXXXXXXX.log")
-setsid timeout --signal=TERM --kill-after=60s 12h rustup run "$SERVO_RUST" cargo build \
+setsid timeout --foreground --signal=TERM --kill-after=60s 12h rustup run "$SERVO_RUST" cargo build \
     --locked --release --target "$target" --package servoshell --bin servoshell \
     --no-default-features --features bundled >"$log" 2>&1 &
 cargo_pid=$!
 # Monitor the same filesystem during Cargo's build and keep the failure log.
 while kill -0 "$cargo_pid" 2>/dev/null; do
-    if (( $(df -Pk "$work" | awk 'NR == 2 {print $4}') < 60000000 )); then
-        echo "S-1 hit the 60 GB disk floor. Build log: $log" >&2
+    if (( $(df -Pk "$work" | awk 'NR == 2 {print $4}') < disk_floor_kib )); then
+        echo "S-1 hit the $disk_floor_kib KiB disk floor. Build log: $log" >&2
         stop_build
         wait "$cargo_pid" || true
         exit 1

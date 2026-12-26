@@ -19,7 +19,7 @@ patches targeted the old OS and are outside this upstream probe.
 
 ## Prepare and build
 
-Use an x86-64 Linux host and an SSD work directory with at least 60 GB free.
+Use an x86-64 Linux host and an SSD work directory with at least 60 GB free for local work. The approved GitHub-hosted Ubuntu probe uses a 5,000,000 KiB stop floor and records actual runner disk space.
 Install the pinned Rust toolchain and the selected target from the official
 Rust distribution. Provision Servo's native dependencies from trusted distribution
 repositories and record their exact versions. See the [upstream Linux build
