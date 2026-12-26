@@ -1139,3 +1139,67 @@ fn search_primary_press_opens_the_drawn_result() {
     desktop.pointer_button(1, true, 12, row_bottom - 2);
     assert_eq!(desktop.end(), launch("org.nagi.files"));
 }
+
+#[test]
+fn search_pointer_refusal_returns_to_home_and_opens_only_the_next_clicked_app() {
+    let expected_refusal = refused_picture();
+    let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let owner = std::thread::spawn(move || {
+        let mut end = OwnerEnd::new();
+        assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+        let apps = vec![
+            owner_app("org.nagi.notes", "Notes"),
+            owner_app("org.nagi.files", "Files"),
+        ];
+        end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
+        for (id, result) in [
+            ("org.nagi.notes", HomeResult::OpenRefused),
+            ("org.nagi.files", HomeResult::OpenAccepted),
+        ] {
+            assert_eq!(
+                end.receive(&mut pid_one).unwrap(),
+                HomeOperation::OpenApp { id: id.to_owned() }
+            );
+            end.reply(&mut pid_one, &result).unwrap();
+        }
+    });
+
+    fn click_result(desktop: &mut Desktop, query: &[u16]) {
+        desktop.press(TAB);
+        for &code in query {
+            desktop.press(code);
+            desktop.send(code, false);
+        }
+        let selected = desktop.press(DOWN);
+        let focus = nagi_ui::color(nagi_ui::ThemeMode::Light, nagi_ui::ColorRole::Focus);
+        let focus = [focus.red, focus.green, focus.blue, focus.alpha];
+        let row_bottom = selected
+            .chunks_exact(640 * 4)
+            .rposition(|row| row[8 * 4..9 * 4] == focus)
+            .expect("selected search result outline") as u16;
+        assert!(row_bottom > 40);
+        desktop.pointer_button(1, true, 12, row_bottom - 2);
+    }
+
+    let mut desktop = start_owner(home_owner);
+    desktop.frame();
+    click_result(&mut desktop, &NOTES);
+    let first_picture = desktop.frame();
+    let refused = if first_picture == expected_refusal {
+        first_picture
+    } else {
+        desktop.frame()
+    };
+    assert!(
+        refused == expected_refusal,
+        "expected the Home refusal view"
+    );
+
+    let files_row = home_focus_row_top(&desktop.press(DOWN), 640);
+    desktop.pointer_button(1, false, 12, files_row + 2);
+    desktop.pointer_button(1, true, 12, files_row + 2);
+    desktop.frame();
+    assert_eq!(desktop.end(), SessionEnd::Opened);
+    owner.join().unwrap();
+}
