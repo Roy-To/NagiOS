@@ -977,11 +977,13 @@ fn sandbox_agent_move_collision_records_failure_without_replacing_either_resourc
     )
     .unwrap();
     let activity = ActivityRecorder::default();
+    let checkpoint = CheckpointRecorder::default();
     let mut files = FilesService::new(
         SandboxProvider::new(temp.path()).unwrap(),
         full_capabilities(),
     )
-    .with_activity_sink(activity.clone());
+    .with_activity_sink(activity.clone())
+    .with_checkpoint_hook(checkpoint.clone());
     let source = files.metadata(&source_path).unwrap();
     let occupied = files.metadata(&occupied_path).unwrap();
 
@@ -1008,6 +1010,11 @@ fn sandbox_agent_move_collision_records_failure_without_replacing_either_resourc
     assert_eq!(events[1].source.as_ref(), Some(&source_path));
     assert_eq!(events[1].destination.as_ref(), Some(&occupied_path));
     assert_eq!(events[1].target_resources, vec![source.id]);
+    let snapshots = checkpoint.0.lock().unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].transaction_id, events[1].transaction_id);
+    assert_eq!(snapshots[0].source.as_ref(), Some(&source_path));
+    assert_eq!(snapshots[0].affected, vec![source.id]);
 }
 
 #[test]
