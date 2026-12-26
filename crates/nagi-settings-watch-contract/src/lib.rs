@@ -129,13 +129,11 @@ impl SettingsWatch {
         {
             return Changes::Resnapshot(self.current);
         }
-        Changes::Events(
-            self.history
-                .iter()
-                .filter(|change| change.cursor.revision > cursor.revision)
-                .copied()
-                .collect(),
-        )
+        // Every effective revision has one event, so this offset is at most
+        // the length of the retained deque even when revision numbers are large.
+        let start = usize::try_from(cursor.revision - oldest)
+            .expect("replay offset fits within the retained history");
+        Changes::Events(self.history.range(start..).copied().collect())
     }
 }
 
