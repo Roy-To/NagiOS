@@ -864,21 +864,31 @@ impl CalendarProductRuntime {
                         continue;
                     }
 
+                    let detail_scroll_at = |x, y| {
+                        detail_wheel
+                            .filter(|&(width, height, _)| x < width && y < height)
+                            .map(|(_, _, max_scroll)| max_scroll)
+                    };
+                    let agenda_scroll_at = |x, y| {
+                        pointer_rows
+                            .iter()
+                            .any(|&(_, rect)| pointer_contains(rect, x, y))
+                    };
+                    if let SurfaceInputKind::PointerMotion { x, y } = input.kind {
+                        if detail_scroll_at(x, y).is_none() && !agenda_scroll_at(x, y) {
+                            wheel = VerticalWheel::default();
+                        }
+                        continue;
+                    }
                     if let SurfaceInputKind::PointerWheel { x, y, vertical, .. } = input.kind {
-                        if let Some((_, _, max_scroll)) =
-                            detail_wheel.filter(|&(width, height, _)| x < width && y < height)
-                        {
+                        if let Some(max_scroll) = detail_scroll_at(x, y) {
                             detail_scroll = wheel.scroll_position(
                                 input.focus_generation,
                                 vertical,
                                 detail_scroll,
                                 max_scroll,
                             );
-                        } else if pointer_rows
-                            .iter()
-                            .any(|&(_, rect)| pointer_contains(rect, x, y))
-                            && projection.source == events
-                        {
+                        } else if agenda_scroll_at(x, y) && projection.source == events {
                             if let Some(current) = projection.reconcile(&mut selected) {
                                 let next = wheel.scroll_position(
                                     input.focus_generation,

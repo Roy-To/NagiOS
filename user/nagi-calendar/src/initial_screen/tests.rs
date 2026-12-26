@@ -642,6 +642,17 @@ fn run_product_with_inputs(
     drive: impl FnOnce(&mut dyn FnMut(&[SurfaceInputKind]) -> InitialFrame),
     last: &[SurfaceInputKind],
 ) -> (MemoryOwner, std::io::Result<()>) {
+    run_product_with_final_inputs(size, owner, |next_frame| {
+        drive(next_frame);
+        last.to_vec()
+    })
+}
+
+fn run_product_with_final_inputs(
+    size: (u16, u16),
+    owner: MemoryOwner,
+    drive: impl FnOnce(&mut dyn FnMut(&[SurfaceInputKind]) -> InitialFrame) -> Vec<SurfaceInputKind>,
+) -> (MemoryOwner, std::io::Result<()>) {
     let (owner_client, mut owner_stream) = UnixStream::pair().unwrap();
     let owner_thread = std::thread::spawn(move || {
         let mut provider = owner;
@@ -695,9 +706,9 @@ fn run_product_with_inputs(
             rgba8: frame.pixels.clone(),
         }
     };
-    drive(&mut next_frame);
+    let last = drive(&mut next_frame);
 
-    for &kind in last {
+    for &kind in &last {
         server
             .dispatch_input(InputSecurityMode::Ordinary, kind)
             .unwrap();
