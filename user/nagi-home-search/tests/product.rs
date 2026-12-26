@@ -22,6 +22,7 @@ use nagi_home_search::{
 use nagi_model::AppId;
 
 const ESC: u16 = 1;
+const BACKSPACE: u16 = 14;
 const TAB: u16 = 15;
 const ENTER: u16 = 28;
 const LEFT_SHIFT: u16 = 42;
@@ -856,5 +857,48 @@ fn home_primary_press_opens_the_drawn_app_by_identity() {
             )
             .unwrap());
     }
+    assert_eq!(desktop.end(), launch("org.nagi.files"));
+}
+
+#[test]
+fn search_primary_press_opens_the_drawn_result() {
+    let mut desktop = Desktop::start((320, 200), Locale::EnUs, apps());
+    desktop.frame();
+    desktop.press(TAB);
+    for code in [33, 23, 38] {
+        // f, i, l
+        desktop.press(code);
+        desktop.send(code, false);
+    }
+    let selected = desktop.press(DOWN);
+    let focus = nagi_ui::color(nagi_ui::ThemeMode::Light, nagi_ui::ColorRole::Focus);
+    let focus = [focus.red, focus.green, focus.blue, focus.alpha];
+    let row_bottom = selected
+        .chunks_exact(320 * 4)
+        .rposition(|row| row[8 * 4..9 * 4] == focus)
+        .expect("selected result outline") as u16;
+    assert!(
+        row_bottom > 40,
+        "focus outline should be below the search field"
+    );
+    // Editing the query drops selection. Restoring it draws the same result,
+    // so the press must select the result before the existing open action runs.
+    desktop.press(BACKSPACE);
+    desktop.send(BACKSPACE, false);
+    let unselected = desktop.press(38);
+    let outline = (usize::from(row_bottom) * 320 + 8) * 4;
+    assert_ne!(unselected[outline..outline + 4], focus);
+    assert!(desktop
+        .server
+        .dispatch_input(
+            InputSecurityMode::Ordinary,
+            SurfaceInputKind::PointerButton {
+                button: 1,
+                pressed: true,
+                x: 12,
+                y: row_bottom - 2,
+            },
+        )
+        .unwrap());
     assert_eq!(desktop.end(), launch("org.nagi.files"));
 }

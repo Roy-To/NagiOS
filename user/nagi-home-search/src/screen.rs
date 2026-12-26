@@ -498,6 +498,22 @@ impl SearchScreen {
         };
     }
 
+    #[cfg(all(unix, feature = "linux-product-entry"))]
+    pub(crate) fn select_visible_result(&mut self, result_id: u64) -> bool {
+        let index = self
+            .visible()
+            .position(|result| result.result_id == result_id);
+        let Some(index) = index else {
+            return false;
+        };
+        if self.selected != Some(index) {
+            self.selected = Some(index);
+            self.refusal = None;
+        }
+        self.categories_focused = false;
+        true
+    }
+
     pub fn selected_result(&self) -> Option<&SearchResult> {
         self.selected.and_then(|index| self.visible().nth(index))
     }

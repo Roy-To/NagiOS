@@ -116,6 +116,14 @@ pub(crate) fn strip_fits(tabs: &[CategoryTab], status: &str, width: u16, height:
 /// title first, then the keys, then the categories. The text field and the
 /// status stay longest; the status names the chosen category.
 pub fn draw(frame: &SearchFrame, width: u16, height: u16) -> SearchImage {
+    draw_with_targets(frame, width, height).0
+}
+
+pub(crate) fn draw_with_targets(
+    frame: &SearchFrame,
+    width: u16,
+    height: u16,
+) -> (SearchImage, Vec<RowTarget<u64>>) {
     let mut canvas = Canvas::new(width, height);
     let (surface_width, surface_height) = (i32::from(width), i32::from(height));
     canvas.fill(0, 0, surface_width, surface_height, ColorRole::Canvas);
@@ -177,13 +185,23 @@ pub fn draw(frame: &SearchFrame, width: u16, height: u16) -> SearchImage {
         ColorRole::Danger,
     );
     let rows: Vec<_> = frame.rows.iter().map(list_row).collect();
-    let shows_selection = draw_rows(&mut canvas, &rows, y, bottom, text_width, |_, _| {});
-    SearchImage {
-        width,
-        height,
-        rgba8: canvas.rgba8,
-        shows_selection,
-    }
+    let mut targets = Vec::new();
+    let shows_selection = draw_rows(&mut canvas, &rows, y, bottom, text_width, |index, top| {
+        targets.push(RowTarget {
+            id: frame.rows[index].result_id,
+            top,
+            width: text_width,
+        });
+    });
+    (
+        SearchImage {
+            width,
+            height,
+            rgba8: canvas.rgba8,
+            shows_selection,
+        },
+        targets,
+    )
 }
 
 fn draw_field(canvas: &mut Canvas, frame: &SearchFrame, y: i32, width: i32, focused: bool) {

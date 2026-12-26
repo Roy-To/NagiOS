@@ -21,7 +21,7 @@ use crate::home::HomeData;
 use crate::registry::{
     AppAvailability, AppDescriptor, AppSearchProvider, IconMetadata, RegistrySnapshot,
 };
-use crate::surface::{draw, draw_home_with_targets, RowTarget, SearchImage};
+use crate::surface::{draw_home_with_targets, draw_with_targets, RowTarget, SearchImage};
 use crate::{
     AppRegistry, CapabilityContext, CapabilityId, HomeController, HomeDataSource, HomeError,
     HomeKeyAction, HomeScreen, Locale, RegistryError, SearchContext, SearchCoordinator, SearchKey,
@@ -321,6 +321,7 @@ struct Session {
     home_targets: Vec<RowTarget<AppId>>,
     /// Search while it covers Home.
     search: Option<SearchScreen>,
+    search_targets: Vec<RowTarget<u64>>,
     reload_due: bool,
     search_due: bool,
     draw_due: bool,
@@ -356,6 +357,7 @@ impl Session {
             home: HomeScreen::new(locale),
             home_targets: Vec::new(),
             search: None,
+            search_targets: Vec::new(),
             reload_due: true,
             search_due: false,
             draw_due: true,
@@ -387,12 +389,15 @@ impl Session {
                 let frame = search.frame();
                 let selected = frame.rows.iter().any(|row| row.selected);
                 self.home_targets.clear();
-                (draw(&frame, width, height), selected)
+                let (image, targets) = draw_with_targets(&frame, width, height);
+                self.search_targets = targets;
+                (image, selected)
             }
             None => {
                 let frame = self.home.frame();
                 let selected = frame.rows.iter().any(|row| row.selected);
                 let (image, targets) = draw_home_with_targets(&frame, width, height);
+                self.search_targets.clear();
                 self.home_targets = targets;
                 (image, selected)
             }
@@ -463,6 +468,11 @@ impl Session {
         self.search.is_some()
             && match event.kind {
                 SurfaceInputKind::Key { code, pressed } => !pressed || Keys::is_text(code),
+                SurfaceInputKind::PointerButton {
+                    button: 1,
+                    pressed: true,
+                    ..
+                } => false,
                 _ => true,
             }
     }
@@ -475,17 +485,7 @@ impl Session {
             y,
         } = event.kind
         {
-            if self.search.is_none() {
-                let target = self
-                    .home_targets
-                    .iter()
-                    .find(|target| target.contains(x, y))?;
-                if self.home.select_app(target.id) {
-                    self.draw_due = true;
-                    return self.apply_to_home(Press::Navigation(KeyCode::Enter));
-                }
-            }
-            return None;
+            return self.open_clicked_row(x, y);
         }
         let press = self.keys.press(&event)?;
         if press.is_enter() && self.selection_unseen {
@@ -496,6 +496,30 @@ impl Session {
         } else {
             self.apply_to_home(press)
         }
+    }
+
+    fn open_clicked_row(&mut self, x: u16, y: u16) -> Option<SessionEnd> {
+        let open = Press::Navigation(KeyCode::Enter);
+        if let Some(search) = self.search.as_mut() {
+            let target = self
+                .search_targets
+                .iter()
+                .find(|target| target.contains(x, y))?;
+            if search.select_visible_result(target.id) {
+                self.draw_due = true;
+                return self.apply_to_search(open);
+            }
+        } else {
+            let target = self
+                .home_targets
+                .iter()
+                .find(|target| target.contains(x, y))?;
+            if self.home.select_app(target.id) {
+                self.draw_due = true;
+                return self.apply_to_home(open);
+            }
+        }
+        None
     }
 
     fn apply_to_home(&mut self, press: Press) -> Option<SessionEnd> {
