@@ -425,13 +425,25 @@ impl OwnerView {
         self.rejected = false;
         self.copy_conflict = false;
         self.restore_conflict = false;
-        self.load_page(
+        let result = self.load_page(
             app,
             app.state.location.clone(),
             after,
             before,
             Some(!forward),
-        )?;
+        );
+        if let Err(error) = result {
+            if error.kind() != io::ErrorKind::PermissionDenied {
+                return Err(error);
+            }
+            app.state.navigate_to(app.state.location.clone());
+            app.state.load_state = ViewLoadState::Error(crate::FilesErrorKind::PermissionDenied);
+            self.has_previous_page = false;
+            self.has_next_page = false;
+            self.resource_scroll = None;
+            self.wheel = VerticalWheel::default();
+            self.rejected = true;
+        }
         Ok(InputDisposition::StateChanged)
     }
 
@@ -1233,6 +1245,55 @@ mod tests {
         assert_eq!(
             view.on_input(&mut app, key_input(1)).unwrap(),
             InputDisposition::Close
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejected_page_clears_the_cached_listing_and_shows_permission_feedback() {
+        let mut provider = InMemoryProvider::new();
+        for index in 0..=crate::DIRECTORY_PAGE_SIZE {
+            let item = Location::parse(&format!("item-{index:03}")).unwrap();
+            provider.insert_file(&item, b"x").unwrap();
+        }
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        )]);
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            let initial = read_message(&mut owner, MAX_REQUEST).unwrap();
+            let first = dispatch(&mut service, initial);
+            owner
+                .write_all(&encode_message(&first, MAX_REPLY).unwrap())
+                .unwrap();
+            let next = read_message::<Request>(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(next, Request::List { after: Some(_), .. }));
+            owner
+                .write_all(&encode_message(&Reply::Rejected, MAX_REPLY).unwrap())
+                .unwrap();
+        });
+
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.refresh(&mut app, Location::root()).unwrap();
+        app.state
+            .select(app.state.entries.last().unwrap().id, false)
+            .unwrap();
+        assert_eq!(
+            view.on_input(&mut app, key_input(108)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert!(app.state.entries.is_empty());
+        assert_eq!(app.state.focused, None);
+        let mut canvas = OverlayCanvas::default();
+        view.draw_overlay(&mut canvas, 320, 160, Locale::EnUs);
+        let message = crate::localization::text(Locale::EnUs, "files.error.permission").unwrap();
+        assert!(canvas.texts.iter().any(|line| line == message));
+        assert_eq!(
+            view.on_input(&mut app, key_input(108)).unwrap(),
+            InputDisposition::Unchanged
         );
         server.join().unwrap();
     }
