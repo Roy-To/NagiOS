@@ -1,5 +1,6 @@
 """The real-AI receipt requires overlap, generation, persistence and engine reap."""
 import hashlib
+import json
 import shutil
 import subprocess
 import tempfile
@@ -40,6 +41,28 @@ class RealAiEvidenceTest(unittest.TestCase):
             with self.subTest(lines=lines), self.assertRaises(ValueError):
                 assess(lines, self.apps, self.stored, True)
 
+    def test_rejects_impossible_memory_and_a_restarted_output_counter(self):
+        for index, old, new in (
+            (0, "1200", "8388609"),
+            (2, "mem_available_kib=800", "mem_available_kib=8388609"),
+            (3, "engine_rss_kib=201", "engine_rss_kib=8388609"),
+            (4, "output_bytes=12", "output_bytes=8"),
+        ):
+            lines = list(self.lines)
+            lines[index] = lines[index].replace(old, new)
+            with self.subTest(index=index, value=new), self.assertRaises(ValueError):
+                assess(lines, self.apps, self.stored, True)
+
+    def test_invalid_app_timing_is_not_published_as_a_measurement(self):
+        for seconds in (float("nan"), float("inf"), -0.01):
+            with self.subTest(seconds=seconds):
+                apps = {**self.apps, "files": (4, seconds)}
+                result = assess(self.lines, apps, self.stored, True)
+                self.assertFalse(result["passed"])
+                self.assertNotIn("files", result["app_memory"])
+                self.assertIn("notes", result["app_memory"])
+                json.dumps(result, allow_nan=False)
+
     def test_requires_real_output_progress_and_no_oom(self):
         stalled = [line.rsplit("=", 1)[0] + "=10" if "sample" in line else line
                    for line in self.lines]
@@ -48,6 +71,30 @@ class RealAiEvidenceTest(unittest.TestCase):
                                 self.apps, self.stored, True)["passed"])
         self.assertFalse(assess(self.lines, self.apps, self.stored, False)["passed"])
         self.assertFalse(assess(self.lines, self.apps, {}, True)["passed"])
+
+    def test_receipt_requires_boolean_persistence_and_continuation_evidence(self):
+        for stored, continued in (
+            ({**self.stored, "files": "unknown"}, True),
+            ({**self.stored, "unexpected": True}, True),
+            (self.stored, "unknown"),
+        ):
+            with self.subTest(stored=stored, continued=continued):
+                result = assess(self.lines, self.apps, stored, continued)
+                self.assertIs(result["passed"], False)
+                self.assertEqual(set(result["stored"]), {"notes", "calendar", "files"})
+                self.assertTrue(all(isinstance(item, bool) for item in result["stored"].values()))
+                self.assertIs(result["desktop_continued_after_engine_reap"], continued is True)
+
+    def test_rejects_malformed_or_out_of_window_memory_samples(self):
+        sample = self.lines[2]
+        for lines in (
+            self.lines[:-2] + [sample.split(" output_bytes=")[0]] + self.lines[-2:],
+            self.lines[:-2] + [sample.replace("kib=800", "kib=0")] + self.lines[-2:],
+            self.lines + [sample],
+            self.lines + ["nagi-m28-ai: memory phase=after-reap mem_available_kib=invalid"],
+        ):
+            with self.subTest(extra=lines[-3:]), self.assertRaises(ValueError):
+                assess(lines, self.apps, self.stored, True)
 
     @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"),
                          "requires e2fsprogs")
