@@ -185,3 +185,103 @@ fn primary_click_opens_the_event_whose_title_is_drawn() {
     ended.unwrap();
     assert_eq!(owner.writes, 0);
 }
+
+#[test]
+fn calendar_buttons_confirm_delete_and_keep_unsaved_editor_text() {
+    fn click(frame: &InitialFrame, label: &str) -> SurfaceInputKind {
+        let (x, y) = find(frame, label, ColorRole::TextSecondary)
+            .filter(|&(_, y)| y >= 180)
+            .unwrap_or_else(|| panic!("missing Calendar pointer button {label}"));
+        SurfaceInputKind::PointerButton {
+            button: 1,
+            pressed: true,
+            x: x as u16,
+            y: y as u16,
+        }
+    }
+
+    let (snapshot, _) = stored(1, "");
+    let (owner, ended) = run_product_with_inputs(
+        (320, 200),
+        MemoryOwner::new(snapshot),
+        |next_frame| {
+            let agenda = next_frame(&[]);
+            let form = next_frame(&[click(&agenda, "New")]);
+            let typed = next_frame(&[SurfaceInputKind::Key {
+                code: 30,
+                pressed: true,
+            }]);
+            assert!(find(&typed, "a", ColorRole::TextPrimary).is_some());
+            let question = next_frame(&[click(&typed, "Cancel")]);
+            let kept = next_frame(&[click(&question, "Keep")]);
+            assert_eq!(kept.rgba8, typed.rgba8);
+            let question = next_frame(&[click(&kept, "Cancel")]);
+            let agenda = next_frame(&[click(&question, "Discard")]);
+            assert_eq!(agenda.width, form.width);
+
+            let detail = next_frame(&[SurfaceInputKind::Key {
+                code: 28,
+                pressed: true,
+            }]);
+            let question = next_frame(&[click(&detail, "Delete")]);
+            let restored = next_frame(&[click(&question, "Cancel")]);
+            assert_eq!(restored.rgba8, detail.rgba8);
+            let question = next_frame(&[click(&restored, "Delete")]);
+            let empty = next_frame(&[click(&question, "Confirm")]);
+            assert!(find(
+                &empty,
+                text(Locale::EnUs, "calendar.empty"),
+                ColorRole::TextSecondary
+            )
+            .is_some());
+        },
+        &[SurfaceInputKind::PointerButton {
+            button: 1,
+            pressed: true,
+            x: 240,
+            y: 187,
+        }],
+    );
+    ended.unwrap();
+    assert_eq!(owner.writes, 1);
+}
+
+#[test]
+fn wheel_moves_the_visible_agenda_and_detail_without_writing() {
+    let (snapshot, events) = stored(5, &"agenda details ".repeat(50));
+    let initial_title = &events[0].draft.title;
+    let next_title = &events[3].draft.title;
+    let wheel = |x, y| SurfaceInputKind::PointerWheel {
+        x,
+        y,
+        horizontal: 0,
+        vertical: -120,
+    };
+    let escape = SurfaceInputKind::Key {
+        code: 1,
+        pressed: true,
+    };
+    let (owner, ended) = run_product_with_inputs(
+        (320, 200),
+        MemoryOwner::new(snapshot),
+        |next_frame| {
+            let start = next_frame(&[]);
+            let (x, y) = find(&start, initial_title, ColorRole::TextPrimary).unwrap();
+            let scrolled = next_frame(&[wheel(0, 0), wheel(x as u16, y as u16)]);
+            assert_selected_row_visible(&scrolled, &events[3], "one notch moves three rows");
+            let (x, y) = find(&scrolled, next_title, ColorRole::TextPrimary).unwrap();
+            let detail = next_frame(&[SurfaceInputKind::PointerButton {
+                button: 1,
+                pressed: true,
+                x: x as u16,
+                y: y as u16,
+            }]);
+            let later = next_frame(&[wheel(80, 90)]);
+            assert_ne!(detail.rgba8, later.rgba8);
+            assert_eq!(next_frame(&[escape]).rgba8, scrolled.rgba8);
+        },
+        &[escape],
+    );
+    ended.unwrap();
+    assert_eq!(owner.writes, 0);
+}

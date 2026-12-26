@@ -48,7 +48,14 @@ const ROW_PADDING: i32 = 8;
 const DETAIL_LINE_PITCH: i32 = GLYPH_HEIGHT + 2;
 const DETAIL_TIGHT_GAP: i32 = 4;
 
-pub(super) const POINTER_BAR_HEIGHT: u16 = 20;
+const POINTER_BAR_HEIGHT: u16 = 20;
+
+pub(super) fn pointer_content(ready: SurfaceReady) -> Option<SurfaceReady> {
+    (ready.max_width >= 280 && ready.max_height >= 150).then(|| SurfaceReady {
+        max_height: ready.max_height.min(DEFAULT_HEIGHT) - POINTER_BAR_HEIGHT,
+        ..ready
+    })
+}
 
 pub(super) fn pointer_contains(rect: AgendaCanvasRect, x: u16, y: u16) -> bool {
     (rect.x..rect.x + rect.width).contains(&i32::from(x))
@@ -59,7 +66,7 @@ pub(super) fn pointer_contains(rect: AgendaCanvasRect, x: u16, y: u16) -> bool {
 pub(super) fn pointer_bar(
     frame: &mut InitialFrame,
     locale: Locale,
-    labels: &[(u16, &str, &str)],
+    labels: &[(u16, &str, &str); 4],
 ) -> Vec<(u16, AgendaCanvasRect)> {
     let mut bar = Canvas::new(frame.width, POINTER_BAR_HEIGHT);
     bar.fill(
@@ -77,7 +84,7 @@ pub(super) fn pointer_bar(
             Locale::JaJp => japanese,
         };
         let width = slot_width - 4;
-        if width < text_width(label) + 8 {
+        if label.is_empty() || width < text_width(label) + 8 {
             continue;
         }
         let x = 8 + index as i32 * slot_width;

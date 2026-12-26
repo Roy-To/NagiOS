@@ -21,7 +21,7 @@ use nagi_calendar_core::{
 
 #[cfg(unix)]
 use crate::initial_screen::{
-    pointer_bar, pointer_contains, DetailMode, EditorError, POINTER_BAR_HEIGHT,
+    pointer_bar, pointer_contains, pointer_content, DetailMode, EditorError,
 };
 #[cfg(unix)]
 use nagi_calendar_core::model::{OccurrenceKey, Schedule, ZoneContext};
@@ -581,6 +581,8 @@ impl CalendarProductRuntime {
         );
         let store = &mut self.store;
         let ready = self.ready;
+        let pointer_ready = pointer_content(ready);
+        let content_ready = pointer_ready.unwrap_or(ready);
         let (input_sender, input_events) = std::sync::mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
 
         std::thread::scope(|scope| {
@@ -604,10 +606,10 @@ impl CalendarProductRuntime {
                     let mut names_event = false;
                     let mut shows_selection = false;
                     let mut pointer_rows = Vec::new();
-                    let mut pointer_controls = Vec::new();
-                    let frame = if let Some(current_editor) = editor.as_ref() {
-                        crate::initial_screen::event_editor(
-                            ready,
+                    let mut detail_wheel = None;
+                    let (mut frame, controls) = if let Some(current_editor) = editor.as_ref() {
+                        let frame = crate::initial_screen::event_editor(
+                            content_ready,
                             locale,
                             current_editor.editor(),
                             current_editor.is_create(),
@@ -616,10 +618,26 @@ impl CalendarProductRuntime {
                                 .filter(|error| *error == EditorError::DiscardAsked)
                                 .or(current_editor.outdated(detail.as_ref()))
                                 .or(editor_error),
-                        )
+                        );
+                        let choices = if editor_error == Some(EditorError::DiscardAsked) {
+                            [
+                                (0, "Keep", "続ける"),
+                                (0, "", ""),
+                                (0, "", ""),
+                                (1, "Discard", "破棄"),
+                            ]
+                        } else {
+                            [
+                                (1, "Cancel", "取消"),
+                                (108, "Field >", "次へ"),
+                                (103, "< Field", "戻る"),
+                                (28, "Save", "保存"),
+                            ]
+                        };
+                        (frame, choices)
                     } else if let Some(event) = detail.as_ref() {
                         let view = crate::initial_screen::event_detail(
-                            ready,
+                            content_ready,
                             locale,
                             event,
                             &policy,
@@ -630,19 +648,38 @@ impl CalendarProductRuntime {
                         if detail_mode == DetailMode::Read {
                             // The text may have become shorter since.
                             detail_scroll = detail_scroll.min(view.max_scroll);
+                            if view.max_scroll > 0 {
+                                detail_wheel =
+                                    Some((view.frame.width, view.frame.height, view.max_scroll));
+                            }
                         }
-                        view.frame
+                        let choices = match detail_mode {
+                            DetailMode::Read => [
+                                (1, "Back", "戻る"),
+                                (18, "Edit", "編集"),
+                                (32, "Delete", "削除"),
+                                (0, "", ""),
+                            ],
+                            DetailMode::ConfirmDelete => [
+                                (1, "Cancel", "取消"),
+                                (0, "", ""),
+                                (0, "", ""),
+                                if names_event {
+                                    (28, "Confirm", "削除する")
+                                } else {
+                                    (0, "", "")
+                                },
+                            ],
+                            DetailMode::DeleteFailed => {
+                                [(1, "Back", "戻る"), (0, "", ""), (0, "", ""), (0, "", "")]
+                            }
+                        };
+                        (view.frame, choices)
                     } else {
                         projection
                             .refresh(&events, day, &policy, &recurrence_resolver)
                             .map_err(calendar_ui_error)?;
                         let selected_index = projection.reconcile(&mut selected);
-                        let mut content_ready = ready;
-                        let show_bar = ready.max_width >= 160 && ready.max_height >= 150;
-                        if show_bar {
-                            content_ready.max_height =
-                                ready.max_height.min(200) - POINTER_BAR_HEIGHT;
-                        }
                         let view = crate::initial_screen::agenda_with_selected_index(
                             content_ready,
                             locale,
@@ -654,21 +691,19 @@ impl CalendarProductRuntime {
                         );
                         shows_selection = view.shows_selection;
                         pointer_rows = view.pointer_rows;
-                        let mut frame = view.frame;
-                        if show_bar {
-                            pointer_controls = pointer_bar(
-                                &mut frame,
-                                locale,
-                                &[
-                                    (105, "<", "<"),
-                                    (106, ">", ">"),
-                                    (49, "New", "新規"),
-                                    (1, "Close", "閉じる"),
-                                ],
-                            );
-                        }
-                        frame
+                        (
+                            view.frame,
+                            [
+                                (105, "<", "<"),
+                                (106, ">", ">"),
+                                (49, "New", "新規"),
+                                (1, "Close", "閉じる"),
+                            ],
+                        )
                     };
+                    let pointer_controls = pointer_ready
+                        .map(|_| pointer_bar(&mut frame, locale, &controls))
+                        .unwrap_or_default();
                     let frame_changed = last_frame.as_ref().is_none_or(|previous| {
                         previous.width != frame.width
                             || previous.height != frame.height
@@ -736,7 +771,16 @@ impl CalendarProductRuntime {
                         detail_mode = DetailMode::Read;
                         screen_changed = true;
                     }
-                    if screen_changed {
+                    if screen_changed
+                        || (editor.is_none()
+                            && shown != detail
+                            && matches!(
+                                input.kind,
+                                SurfaceInputKind::PointerButton { .. }
+                                    | SurfaceInputKind::PointerWheel { .. }
+                            ))
+                    {
+                        wheel = VerticalWheel::default();
                         continue;
                     }
 
@@ -769,7 +813,16 @@ impl CalendarProductRuntime {
                     }
 
                     if let SurfaceInputKind::PointerWheel { x, y, vertical, .. } = input.kind {
-                        if pointer_rows
+                        if let Some((_, _, max_scroll)) =
+                            detail_wheel.filter(|&(width, height, _)| x < width && y < height)
+                        {
+                            detail_scroll = wheel.scroll_position(
+                                input.focus_generation,
+                                vertical,
+                                detail_scroll,
+                                max_scroll,
+                            );
+                        } else if pointer_rows
                             .iter()
                             .any(|&(_, rect)| pointer_contains(rect, x, y))
                             && projection.source == events
@@ -826,6 +879,10 @@ impl CalendarProductRuntime {
                                 .iter()
                                 .find(|&&(_, rect)| pointer_contains(rect, x, y))
                             {
+                                if code == 0 {
+                                    editor_error = None;
+                                    continue;
+                                }
                                 code
                             } else {
                                 continue;
@@ -853,7 +910,8 @@ impl CalendarProductRuntime {
                                 // Escape must not answer a question that is not
                                 // on the screen, so without room for it the
                                 // input stays until it is saved or removed.
-                                if crate::initial_screen::can_ask_to_discard(ready, locale) {
+                                if crate::initial_screen::can_ask_to_discard(content_ready, locale)
+                                {
                                     editor_error = Some(EditorError::DiscardAsked);
                                 }
                             }

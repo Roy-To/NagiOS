@@ -1,6 +1,6 @@
 use super::{
-    agenda, editor_form, event_detail, event_editor, glyph, rgba, unavailable, wrap_hint,
-    wrap_text, AgendaView, DetailMode, EditorError, InitialFrame,
+    agenda, editor_form, event_detail, event_editor, glyph, pointer_content, rgba, unavailable,
+    wrap_hint, wrap_text, AgendaView, DetailMode, EditorError, InitialFrame,
 };
 use crate::owner_channel::{dispatch_request, read_request, write_reply, CalendarOwnerClient};
 use crate::product::CalendarProductRuntime;
@@ -663,7 +663,14 @@ fn run_product_with_inputs(
         desktop_id: AppId::from_identifier(b"org.nagi.desktop"),
         correlation_id: ready.correlation_id(),
     };
-    let mut server = SurfaceServer::new(desktop, binding, config, ready).unwrap();
+    let mut server = SurfaceServer::with_input_support(
+        desktop,
+        binding,
+        config,
+        ready,
+        nagi_desktop_surface_contract::SurfaceInputSupport::PointerWheel,
+    )
+    .unwrap();
     server.initialize().unwrap();
     server.focus(1).unwrap();
     let app = std::thread::spawn(move || {
@@ -706,6 +713,13 @@ fn run_product_with_inputs(
     (owner_thread.join().unwrap(), ended)
 }
 
+/// Product frames may include a pointer toolbar below the renderer's content.
+fn product_content_matches(frame: &InitialFrame, rendered: &InitialFrame) -> bool {
+    frame.width == rendered.width
+        && frame.height >= rendered.height
+        && frame.rgba8.starts_with(&rendered.rgba8)
+}
+
 #[test]
 fn product_agenda_keeps_the_selection_visible_and_opens_that_event() {
     const UP: u16 = 103;
@@ -726,10 +740,17 @@ fn product_agenda_keeps_the_selection_visible_and_opens_that_event() {
                 assert_selected_row_visible(&next_frame(&[DOWN]), event, "down");
             }
             let detail = next_frame(&[ENTER]);
-            let expected =
-                event_detail(ready, Locale::EnUs, &rows[3], &policy, DetailMode::Read, 0);
+            let content = pointer_content(ready).unwrap_or(ready);
+            let expected = event_detail(
+                content,
+                Locale::EnUs,
+                &rows[3],
+                &policy,
+                DetailMode::Read,
+                0,
+            );
             assert!(
-                detail.rgba8 == expected.frame.rgba8,
+                product_content_matches(&detail, &expected.frame),
                 "Enter opened another event"
             );
             assert_selected_row_visible(&next_frame(&[ESCAPE]), &rows[3], "back from detail");
