@@ -164,6 +164,22 @@ class MeasurementRunTest(unittest.TestCase):
             guest.wait_for(DESKTOP_READY, 120, after=1)
         self.assertEqual(guest.lines.call_count, 3)
 
+    def test_desktop_wait_reports_the_current_login_rejection_without_serial_text(self):
+        guest = object.__new__(MeasurementGuest)
+        guest.process = Mock()
+        guest.process.poll.return_value = None
+        guest.lines = Mock(side_effect=[
+            ["nagi-init: release Login authentication denied",
+             "unrelated: nagi-init: release Login authentication denied"],
+            ["nagi-init: release Login authentication denied",
+             "unrelated: nagi-init: release Login authentication denied",
+             "nagi-init: release Login session rejected stage=commit"],
+        ])
+        with patch("run_m28_real_ai.time.sleep"):
+            with self.assertRaisesRegex(FlowError, r"Login session rejected at commit"):
+                guest.wait_for(DESKTOP_READY, 120, after=1)
+        self.assertEqual(guest.lines.call_count, 2)
+
     def test_post_reap_login_waits_for_a_new_frame_before_opening_notes(self):
         flow = object.__new__(MeasurementFlow)
         flow.password = "fixture text"

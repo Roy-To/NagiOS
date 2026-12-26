@@ -33,6 +33,14 @@ DESKTOP_STARTUP_MARKERS = {
     "desktop_entered": "nagi-init: release Desktop entered",
     "desktop_frame_committed": DESKTOP_READY,
 }
+LOGIN_FAILURE_DETAILS = {
+    "nagi-init: release Login authentication denied": "Login authentication denied",
+    "nagi-init: release Login throttle persistence unavailable": "Login throttle store unavailable",
+    **{
+        f"nagi-init: release Login session rejected stage={stage}": f"Login session rejected at {stage}"
+        for stage in ("stage", "commit", "checked-context", "revalidation", "rollback")
+    },
+}
 
 
 class MeasurementGuest(TimedGuest):
@@ -79,6 +87,11 @@ class MeasurementGuest(TimedGuest):
             lines = self.lines()[after:]
             if marker in lines:
                 return
+            if marker == DESKTOP_READY:
+                for line in reversed(lines):
+                    detail = LOGIN_FAILURE_DETAILS.get(line)
+                    if detail is not None:
+                        raise FlowError(detail)
             for failure in FAILURE_MARKERS:
                 if any(failure in line for line in lines):
                     raise FlowError(f"guest reported {failure!r} while waiting for {marker!r}")
