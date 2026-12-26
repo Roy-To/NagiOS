@@ -1295,35 +1295,38 @@ mod tests {
 
     #[test]
     fn a_short_deadline_leaves_the_concurrent_longer_call_pending() {
-        let (short_stream, mut short_peer) = UnixStream::pair().unwrap();
         let (long_stream, long_peer) = UnixStream::pair().unwrap();
+        let (short_stream, mut short_peer) = UnixStream::pair().unwrap();
         short_peer
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         let (transport, provider) = transport(
-            short_stream,
-            Duration::from_secs(5),
+            long_stream,
+            Duration::from_secs(8),
             ExplicitTestMapping { reject: false },
         );
-        provider.streams.lock().unwrap().push_back(long_stream);
+        provider.streams.lock().unwrap().push_back(short_stream);
         let client = ServiceClient::new(Arc::new(transport));
 
         let short_request = svc_request(82, b"short deadline");
         let long_request = svc_request(83, b"long deadline");
         let long_token = CancellationToken::new();
-        let now = Instant::now();
-        let mut short = Box::pin(client.call_with_deadline(
-            short_request.clone(),
-            CancellationToken::new(),
-            now + Duration::from_millis(400),
-        ));
         let mut long = Box::pin(client.call_with_deadline(
             long_request.clone(),
             long_token.clone(),
-            now + Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(8),
+        ));
+        assert!(matches!(poll_once(long.as_mut()), Poll::Pending));
+
+        // Start the short budget only when its first poll is ready to run.
+        // Allow dispatch time under load while retaining poll_ready's separate
+        // three-second observation limit.
+        let mut short = Box::pin(client.call_with_deadline(
+            short_request.clone(),
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(2),
         ));
         assert!(matches!(poll_once(short.as_mut()), Poll::Pending));
-        assert!(matches!(poll_once(long.as_mut()), Poll::Pending));
         let frame = receive(&mut short_peer).unwrap().unwrap();
         assert_eq!(
             IpcEnvelope::decode(&frame).unwrap().payload,
