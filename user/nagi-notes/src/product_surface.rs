@@ -550,12 +550,16 @@ impl NotesProductView {
                     || typed_character(code, self.shift.is_held()).is_some())
     }
 
+    fn can_scroll_with_pointer(&self) -> bool {
+        self.title_draft.is_none()
+            && self.body_draft.is_none()
+            && self.delete == DeleteState::Idle
+            && !self.discard_asked
+    }
+
     fn apply_input(&mut self, event: SurfaceInputEvent) -> ProductInputOutcome {
         if let SurfaceInputKind::PointerWheel { x, y, vertical, .. } = event.kind {
-            if self.title_draft.is_some()
-                || self.body_draft.is_some()
-                || self.delete != DeleteState::Idle
-                || self.discard_asked
+            if !self.can_scroll_with_pointer()
                 || !self
                     .body_wheel_target
                     .is_some_and(|target| target.contains(x, y))
@@ -1296,7 +1300,13 @@ impl NotesProductView {
             shown = canvas.render(self);
         }
         self.body_extent = shown.body;
-        self.body_wheel_target = shown.body_wheel_target;
+        let wheel_target = shown
+            .body_wheel_target
+            .filter(|_| self.can_scroll_with_pointer());
+        if self.body_wheel_target != wheel_target {
+            self.body_wheel = VerticalWheel::default();
+        }
+        self.body_wheel_target = wheel_target;
         self.pointer_controls = shown.pointer_controls;
         self.named_on_screen = shown.names_note;
         if self.delete == DeleteState::Asked && shown.delete_question {

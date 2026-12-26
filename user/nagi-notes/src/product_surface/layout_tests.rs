@@ -928,3 +928,57 @@ fn a_title_of_spaces_only_is_not_saved() {
     assert_eq!(view.title_draft.as_deref(), Some("  "));
     assert!(store.list(true).unwrap().is_empty());
 }
+
+#[test]
+fn notes_discards_wheel_remainder_when_leaving_and_returning_to_read_mode() {
+    let mut view = open(Locale::EnUs, &[note(1, Some(&numbered_lines()))]);
+    let size = (320, 200);
+    show(&mut view, size);
+    assert!(view.body_extent.max_scroll >= 3);
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Unchanged
+    );
+    press(&mut view, INPUT_KEY_TAB);
+    show(&mut view, size);
+    assert!(view.body_draft.is_some());
+    press(&mut view, INPUT_KEY_ESCAPE);
+    show(&mut view, size);
+    assert!(view.body_draft.is_none());
+
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Unchanged
+    );
+    assert_eq!(view.body_scroll, 0);
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Refresh
+    );
+    assert_eq!(view.body_scroll, 3);
+}
+
+fn wheel_over_notes_body(view: &mut NotesProductView, vertical: i16) -> ProductInputOutcome {
+    let target = view.body_wheel_target.expect("scrollable body");
+    wheel_notes_at(view, target.x, target.y, vertical)
+}
+
+fn wheel_notes_at(
+    view: &mut NotesProductView,
+    x: i32,
+    y: i32,
+    vertical: i16,
+) -> ProductInputOutcome {
+    view.apply_input(SurfaceInputEvent {
+        surface_id: 1,
+        surface_generation: 1,
+        focus_generation: 1,
+        sequence: 1,
+        kind: SurfaceInputKind::PointerWheel {
+            x: x as u16,
+            y: y as u16,
+            horizontal: 0,
+            vertical,
+        },
+    })
+}
