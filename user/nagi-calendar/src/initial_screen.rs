@@ -49,9 +49,11 @@ const DETAIL_LINE_PITCH: i32 = GLYPH_HEIGHT + 2;
 const DETAIL_TIGHT_GAP: i32 = 4;
 
 const POINTER_BAR_HEIGHT: u16 = 20;
+const POINTER_FULL_WIDTH: u16 = 280;
+const POINTER_MIN_WIDTH: u16 = 128;
 
 pub(super) fn pointer_content(ready: SurfaceReady) -> Option<SurfaceReady> {
-    (ready.max_width >= 280 && ready.max_height >= 150).then(|| SurfaceReady {
+    (ready.max_width >= POINTER_MIN_WIDTH && ready.max_height >= 150).then(|| SurfaceReady {
         max_height: ready.max_height.min(DEFAULT_HEIGHT) - POINTER_BAR_HEIGHT,
         ..ready
     })
@@ -77,7 +79,19 @@ pub(super) fn pointer_bar(
         rgba(ColorRole::Canvas),
     );
     let mut targets = Vec::new();
-    let slot_width = (i32::from(frame.width) - 16) / labels.len() as i32;
+    // Narrow screens still let the user leave the current view. In the discard
+    // prompt, retain Keep instead of putting Discard in the sole control.
+    let compact;
+    let labels = if frame.width < POINTER_FULL_WIDTH {
+        compact = labels
+            .iter()
+            .copied()
+            .find(|&(code, key)| code == 1 || key == "calendar.pointer.keep");
+        compact.as_slice()
+    } else {
+        labels.as_slice()
+    };
+    let slot_width = (i32::from(frame.width) - 16) / labels.len().max(1) as i32;
     for (index, &(code, key)) in labels.iter().enumerate() {
         if key.is_empty() {
             continue;

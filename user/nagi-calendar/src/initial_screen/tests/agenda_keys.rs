@@ -353,6 +353,72 @@ fn agenda_pointer_footer_draws_catalog_labels_in_both_languages() {
 }
 
 #[test]
+fn narrow_calendar_keeps_a_safe_pointer_exit_in_each_view() {
+    use crate::initial_screen::{pointer_bar, pointer_content};
+
+    let ready = SurfaceReady {
+        surface_id: 1,
+        surface_generation: 1,
+        max_width: 260,
+        max_height: 200,
+    };
+    let content = pointer_content(ready).expect("a compact footer can fit");
+    for (choices, expected) in [
+        (
+            [
+                (105, "calendar.pointer.previous_day"),
+                (106, "calendar.pointer.next_day"),
+                (49, "calendar.pointer.new"),
+                (1, "calendar.pointer.close"),
+            ],
+            1,
+        ),
+        (
+            [
+                (1, "calendar.pointer.cancel"),
+                (108, "calendar.pointer.next_field"),
+                (103, "calendar.pointer.previous_field"),
+                (28, "calendar.pointer.save"),
+            ],
+            1,
+        ),
+        (
+            [
+                (0, "calendar.pointer.keep"),
+                (0, ""),
+                (0, ""),
+                (1, "calendar.pointer.discard"),
+            ],
+            0,
+        ),
+    ] {
+        for locale in [Locale::EnUs, Locale::JaJp] {
+            let mut frame = InitialFrame {
+                width: content.max_width,
+                height: content.max_height,
+                rgba8: vec![
+                    0;
+                    usize::from(content.max_width) * usize::from(content.max_height) * 4
+                ],
+            };
+            let targets = pointer_bar(&mut frame, locale, &choices);
+            let [(code, bounds)] = targets.as_slice() else {
+                panic!("the compact footer should expose one safe control");
+            };
+            assert_eq!(*code, expected);
+            assert_eq!(frame.height, ready.max_height);
+            let label = choices
+                .iter()
+                .find(|&&(code, _)| code == expected)
+                .unwrap()
+                .1;
+            let (x, y) = find(&frame, text(locale, label), ColorRole::TextSecondary).unwrap();
+            assert!(pointer_contains(*bounds, x as u16, y as u16));
+        }
+    }
+}
+
+#[test]
 fn editor_pointer_targets_use_the_fields_drawn_at_each_surface_size() {
     use crate::initial_screen::event_editor_view;
 
