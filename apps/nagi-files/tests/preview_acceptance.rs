@@ -594,3 +594,37 @@ fn host_preview_retains_identity_when_a_moved_file_is_trashed_and_restored() {
     assert!(provider.list_trash().unwrap().is_empty());
     assert_eq!(provider.metadata(&destination).unwrap().id, original);
 }
+
+#[test]
+fn host_preview_duplicate_preserves_an_occupied_sibling_and_requires_create() {
+    let sandbox = PreviewSandbox::new();
+    let source = Location::parse("report.txt").unwrap();
+    let occupied = Location::parse("report copy.txt").unwrap();
+    let copy = Location::parse("report copy 2.txt").unwrap();
+    fs::write(sandbox.path().join(source.as_str()), b"source text").unwrap();
+    fs::write(sandbox.path().join(occupied.as_str()), b"occupied").unwrap();
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let original = provider.metadata(&source).unwrap().id;
+    let reserved = provider.metadata(&occupied).unwrap().id;
+    drop(provider);
+
+    let commands = b"duplicate 2\nquit\n";
+    let denied = run_host_preview(sandbox.path(), "read,enumerate", commands);
+    assert!(denied.status.success());
+    assert!(!String::from_utf8_lossy(&denied.stdout).contains("files.duplicate applied"));
+    assert!(!sandbox.path().join(copy.as_str()).exists());
+
+    let allowed = run_host_preview(sandbox.path(), "read,enumerate,create", commands);
+    let stdout = String::from_utf8_lossy(&allowed.stdout);
+    assert!(allowed.status.success(), "{stdout}");
+    assert_eq!(stdout.matches("files.duplicate applied").count(), 1, "{stdout}");
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    assert_eq!(provider.metadata(&source).unwrap().id, original);
+    assert_eq!(provider.metadata(&occupied).unwrap().id, reserved);
+    let copied = provider.metadata(&copy).unwrap().id;
+    assert_ne!(copied, original);
+    assert_ne!(copied, reserved);
+    assert_file_bytes(sandbox.path().join(source.as_str()), b"source text");
+    assert_file_bytes(sandbox.path().join(occupied.as_str()), b"occupied");
+    assert_file_bytes(sandbox.path().join(copy.as_str()), b"source text");
+}
