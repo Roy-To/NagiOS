@@ -2048,6 +2048,34 @@ mod tests {
         assert!(owners.terminal_is_refused());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refused_terminal_does_not_keep_the_old_user_files_root_active() {
+        let (mut owners, [_, _, _, terminal]) = app_storage_fixture();
+        let (directory, _peer) = UnixStream::pair().unwrap();
+        *owners.user_files() = ProfileVolumeAppOwner::verified_fixture_for(
+            AppStorageKind::UserFiles,
+            "principal",
+            "profile",
+            directory.into(),
+            ObjectId(42),
+        );
+        let files = owners.user_files().issue_files_root().unwrap();
+        assert_eq!(files.with_active_root(|_| 1), Ok(1));
+
+        poison(&terminal);
+        owners.end_for_next_session().unwrap();
+        assert_eq!(
+            files.with_active_root(|_| panic!("old Files root effect")),
+            Err::<(), _>(ProfileVolumeNotesOwnerError::Ended)
+        );
+        assert_eq!(
+            owners.user_files().status(),
+            ProfileVolumeNotesOwnerStatus::Pending
+        );
+        assert!(owners.terminal_is_refused());
+    }
+
     #[test]
     fn any_other_failed_logout_still_stops() {
         for failed in 0..3 {
