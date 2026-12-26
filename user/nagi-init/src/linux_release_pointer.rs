@@ -371,9 +371,17 @@ mod linux {
         #[test]
         fn home_then_selected_app_drain_old_input_before_launch_first_frame_and_return() {
             use super::super::super::{
-                prepare_pointer_for_displayed_frame, with_application_pointer_route,
+                flush_pointer, prepare_pointer_for_displayed_frame, with_application_pointer_route,
+                AppPointerRoute,
             };
             use super::super::{SurfaceInputKind, EV_KEY, EV_SYN, SYN_REPORT};
+            use nagi_desktop_surface_contract::{
+                InputSecurityMode, SurfaceClient, SurfaceClientConfig, SurfaceOwnerBinding,
+                SurfaceReady, SurfaceServer,
+            };
+            use std::collections::VecDeque;
+            use std::sync::mpsc::sync_channel;
+            use std::time::Duration;
             #[derive(Clone, Copy, Debug, PartialEq, Eq)]
             enum Surface {
                 Home,
@@ -405,15 +413,66 @@ mod linux {
                     prepare_pointer_for_displayed_frame(pointer, true);
                     let report = pointer.as_mut().unwrap().read_report().unwrap().unwrap();
                     assert!(!report.reset);
+                    let surface_id = (opened.len() + 1) as u64;
+                    let ready = SurfaceReady {
+                        surface_id,
+                        surface_generation: 1,
+                        max_width: 20,
+                        max_height: 12,
+                    };
+                    let binding = SurfaceOwnerBinding::new(
+                        "home-switch-fixture",
+                        surface_id as u32,
+                        1,
+                        surface_id,
+                        1,
+                    )
+                    .unwrap();
+                    let app_name: &[u8] = match app {
+                        Surface::Home => b"org.nagi.home",
+                        Surface::Selected => b"org.nagi.notes",
+                    };
+                    let config = SurfaceClientConfig {
+                        app_id: nagi_sdk::AppId::from_identifier(app_name),
+                        desktop_id: nagi_sdk::AppId::from_identifier(b"org.nagi.desktop"),
+                        correlation_id: ready.correlation_id(),
+                    };
+                    let (desktop_wire, app_wire) = UnixStream::pair().unwrap();
+                    app_wire
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut server =
+                        SurfaceServer::new(desktop_wire, binding, config, ready).unwrap();
+                    let mut client = SurfaceClient::new(app_wire, config);
+                    server.initialize().unwrap();
+                    server.focus(1).unwrap();
+                    client.initialize().unwrap();
+
+                    let (sender, receiver) = sync_channel(4);
+                    let mut pending = VecDeque::from(report.events);
+                    assert!(flush_pointer(&mut pending, &sender).unwrap());
+                    let mut route = AppPointerRoute::default();
+                    for raw in receiver.try_iter() {
+                        if let Some(event) = route.route(raw, Some((20, 12))) {
+                            assert!(server
+                                .dispatch_input(InputSecurityMode::Ordinary, event)
+                                .unwrap());
+                        }
+                    }
+                    drop(server);
+
+                    let received = client.receive_input_event().unwrap().unwrap();
+                    assert_eq!(received.surface_id, surface_id);
                     assert_eq!(
-                        report.events,
-                        [SurfaceInputKind::PointerButton {
+                        received.kind,
+                        SurfaceInputKind::PointerButton {
                             button: 1,
                             pressed: true,
                             x: 10,
                             y: 6,
-                        }]
+                        }
                     );
+                    assert!(client.receive_input_event().unwrap().is_none());
 
                     // Release queued before the old surface returns.
                     edge(false);
