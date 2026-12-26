@@ -337,3 +337,59 @@ fn sdk_update_retains_app_data_and_keeps_inventory_aligned_with_the_active_packa
     assert_eq!(reopened.installed(APP).unwrap(), Some(updated));
     assert_eq!(fs::read(&note).unwrap(), b"keep this note");
 }
+
+#[test]
+fn sdk_adapter_preserves_the_manifest_rejection_reason() {
+    use nagi_sdk::app_contract::{CapabilityRequest, ManifestDiagnostic};
+
+    let mut invalid_target = manifest("1.0.0");
+    invalid_target.entrypoint.target = "../app.napp";
+    let capabilities = [CapabilityRequest {
+        id: "storage/read",
+        purpose_key: None,
+    }];
+    let mut invalid_capability = manifest("1.0.0");
+    invalid_capability.requested_capabilities = &capabilities;
+    for (candidate, expected) in [
+        (invalid_target, ManifestDiagnostic::InvalidTarget),
+        (
+            invalid_capability,
+            ManifestDiagnostic::InvalidCapabilityId(0),
+        ),
+    ] {
+        assert_eq!(candidate.validate_detailed(), Err(expected));
+        assert_eq!(
+            AppSdkManifestAdapter
+                .adapt(&candidate)
+                .unwrap_err()
+                .to_string(),
+            format!("SDK manifest: {expected}")
+        );
+    }
+}
+
+#[test]
+fn sdk_adapter_projects_the_installer_fields_from_the_same_manifest() {
+    use nagi_sdk::app_contract::CapabilityRequest;
+
+    let mut sdk = manifest("1.2.3");
+    sdk.requested_capabilities = &[
+        CapabilityRequest {
+            id: "storage.read",
+            purpose_key: None,
+        },
+        CapabilityRequest {
+            id: "files.search",
+            purpose_key: Some("permission.search"),
+        },
+    ];
+    let projected = AppSdkManifestAdapter.adapt(&sdk).unwrap();
+    assert_eq!(projected.app_id, sdk.identity.identifier());
+    assert_eq!(projected.version, sdk.identity.version());
+    assert_eq!(projected.manifest_schema_version, sdk.schema_version);
+    assert_eq!(projected.entrypoint, sdk.entrypoint.target);
+    assert_eq!(
+        projected.required_capabilities,
+        ["files.search", "storage.read"]
+    );
+}
