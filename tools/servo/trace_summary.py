@@ -8,11 +8,13 @@ import re
 
 CALLS = (
     "clone", "clone3", "fork", "vfork", "sendmsg", "sendmmsg",
-    "io_uring_setup", "io_uring_enter", "io_uring_register",
+    "io_uring_setup", "io_uring_enter", "io_uring_register", "pidfd_getfd",
 )
 LINE = re.compile(r"^(\d+)\s+(.+)$")
 START = re.compile(r"^(\w+)\(")
 RESUMED = re.compile(r"^<\.\.\. (\w+) resumed>(.*)$")
+CLONE_FLAGS = re.compile(r"(?:[{,]\s*)flags=([^,}\s)]+)")
+CLONE_FLAG_NAME = re.compile(r"(?:CLONE_|SIG)[A-Z0-9_]+")
 RESULT = re.compile(r"^(-?\d+)(?:\s+([A-Z][A-Z0-9]+)\b)?")
 
 
@@ -29,9 +31,15 @@ def category(name, call):
     if name not in ("clone", "clone3"):
         return name
     args = call.rpartition(" = ")[0] or call
-    if "flags=" not in args:
+    match = CLONE_FLAGS.search(args)
+    if match is None:
         return name + "_unknown"
-    return name + ("_thread" if "CLONE_THREAD" in args else "_process")
+    flags = match[1].split("|")
+    if "CLONE_THREAD" in flags:
+        return name + "_thread"
+    if "..." in args or (flags != ["0"] and not all(CLONE_FLAG_NAME.fullmatch(flag) for flag in flags)):
+        return name + "_unknown"
+    return name + "_process"
 
 
 def summarize(lines):
