@@ -1311,7 +1311,7 @@ mod unit_tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod index_recovery_tests {
     use super::*;
     use crate::linux_package_persistence::LinuxInstalledPackagePersistence;
