@@ -295,6 +295,20 @@ impl OwnerView {
         }
     }
 
+    fn resource_wheel_target(
+        &self,
+        app: &FilesApp,
+        x: u16,
+        y: u16,
+    ) -> Option<(FilesCanvasRect, usize)> {
+        let bounds = self
+            .panes_bounds
+            .filter(|_| self.keys.name_input().is_none())?;
+        let max_scroll =
+            crate::canvas::resource_wheel_scroll(bounds, x, y, app.state.entries.len())?;
+        Some((bounds, max_scroll))
+    }
+
     fn scroll_resources(
         &mut self,
         app: &FilesApp,
@@ -303,13 +317,7 @@ impl OwnerView {
         y: u16,
         vertical: i16,
     ) -> InputDisposition {
-        let bounds = self
-            .panes_bounds
-            .filter(|_| self.keys.name_input().is_none() && !self.keys.in_trash());
-        let Some((bounds, max_scroll)) = bounds.and_then(|bounds| {
-            crate::canvas::resource_wheel_scroll(bounds, x, y, app.state.entries.len())
-                .map(|max_scroll| (bounds, max_scroll))
-        }) else {
+        let Some((bounds, max_scroll)) = self.resource_wheel_target(app, x, y) else {
             self.wheel = VerticalWheel::default();
             return InputDisposition::Unchanged;
         };
@@ -327,6 +335,10 @@ impl OwnerView {
         InputDisposition::StateChanged
     }
 
+    fn trash_wheel_target(&self, x: u16, y: u16) -> bool {
+        self.keys.name_input().is_none() && self.trash_row_at(i32::from(x), i32::from(y)).is_some()
+    }
+
     fn scroll_trash(
         &mut self,
         event: SurfaceInputEvent,
@@ -334,9 +346,7 @@ impl OwnerView {
         y: u16,
         vertical: i16,
     ) -> InputDisposition {
-        if self.keys.name_input().is_some()
-            || self.trash_row_at(i32::from(x), i32::from(y)).is_none()
-        {
+        if !self.trash_wheel_target(x, y) {
             self.wheel = VerticalWheel::default();
             return InputDisposition::Unchanged;
         }
@@ -360,6 +370,17 @@ impl OwnerView {
         app: &mut FilesApp,
         input: SurfaceInputEvent,
     ) -> io::Result<InputDisposition> {
+        if let SurfaceInputKind::PointerMotion { x, y } = input.kind {
+            let over_rows = if self.keys.in_trash() {
+                self.trash_wheel_target(x, y)
+            } else {
+                self.resource_wheel_target(app, x, y).is_some()
+            };
+            if !over_rows {
+                self.wheel = VerticalWheel::default();
+            }
+            return Ok(InputDisposition::Unchanged);
+        }
         if let SurfaceInputKind::PointerWheel { x, y, vertical, .. } = input.kind {
             return Ok(if self.keys.in_trash() {
                 self.scroll_trash(input, x, y, vertical)
@@ -1091,6 +1112,20 @@ mod tests {
             view.on_input(&mut app, wheel(10, -120)).unwrap(),
             InputDisposition::Unchanged
         );
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, -60)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        for x in [10, 110] {
+            let motion = SurfaceInputEvent {
+                kind: SurfaceInputKind::PointerMotion { x, y: 60 },
+                ..key_input(0)
+            };
+            assert_eq!(
+                view.on_input(&mut app, motion).unwrap(),
+                InputDisposition::Unchanged
+            );
+        }
         assert_eq!(
             view.on_input(&mut app, wheel(110, -60)).unwrap(),
             InputDisposition::Unchanged
