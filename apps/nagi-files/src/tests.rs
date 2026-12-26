@@ -4815,18 +4815,10 @@ fn sandbox_trash_persists_across_process_reopen_and_restores_resource_identity()
 #[test]
 fn sandbox_reloads_unindexed_trash_and_restores_the_payload() {
     let temp = TempSandbox::new();
-    fs::write(temp.path().join("recover.txt"), b"recover me").unwrap();
     let internal = temp.path().join(".nagi-files");
     fs::create_dir_all(internal.join("trash")).unwrap();
-    let blocked_index = internal.join("trash-index-v1.tmp");
-    fs::create_dir(&blocked_index).unwrap();
-    let mut provider = SandboxProvider::new(temp.path()).unwrap();
-    let error = provider
-        .trash(&Location::parse("recover.txt").unwrap())
-        .unwrap_err();
-    assert_eq!(error.kind, FilesErrorKind::PartialFailure);
-    drop(provider);
-    fs::remove_dir(blocked_index).unwrap();
+    // Model a payload moved by an older writer that did not commit an index.
+    fs::write(internal.join("trash/1-1700000000"), b"recover me").unwrap();
     let index = internal.join("trash-index-v1");
 
     let mut reopened = SandboxProvider::new(temp.path()).unwrap();
