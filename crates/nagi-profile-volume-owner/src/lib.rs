@@ -1427,6 +1427,8 @@ mod tests {
                 current_revision: Some(Revision::new(2).unwrap())
             }
         );
+        let migrated_bytes = fs::read(&object_path).unwrap();
+        assert!(migrated_bytes.starts_with(b"NAGSNP01"));
         drop(storage);
 
         let mut reopened = ProfileSnapshotStorage::open_notes(
@@ -1440,6 +1442,7 @@ mod tests {
                 b"updated-index".to_vec()
             ))))
         );
+        assert_eq!(fs::read(&object_path).unwrap(), migrated_bytes);
         owner.revoke().unwrap();
         assert_eq!(
             reopened.with_active_snapshot(|_, _| -> () { panic!("revoked Notes snapshot used") }),
