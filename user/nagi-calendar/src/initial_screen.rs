@@ -66,7 +66,7 @@ pub(super) fn pointer_contains(rect: AgendaCanvasRect, x: u16, y: u16) -> bool {
 pub(super) fn pointer_bar(
     frame: &mut InitialFrame,
     locale: Locale,
-    labels: &[(u16, &str, &str); 4],
+    labels: &[(u16, &str); 4],
 ) -> Vec<(u16, AgendaCanvasRect)> {
     let mut bar = Canvas::new(frame.width, POINTER_BAR_HEIGHT);
     bar.fill(
@@ -78,11 +78,11 @@ pub(super) fn pointer_bar(
     );
     let mut targets = Vec::new();
     let slot_width = (i32::from(frame.width) - 16) / labels.len() as i32;
-    for (index, &(code, english, japanese)) in labels.iter().enumerate() {
-        let label = match locale {
-            Locale::EnUs => english,
-            Locale::JaJp => japanese,
-        };
+    for (index, &(code, key)) in labels.iter().enumerate() {
+        if key.is_empty() {
+            continue;
+        }
+        let label = text(locale, key);
         let width = slot_width - 4;
         if label.is_empty() || width < text_width(label) + 8 {
             continue;

@@ -621,17 +621,17 @@ impl CalendarProductRuntime {
                         );
                         let choices = if editor_error == Some(EditorError::DiscardAsked) {
                             [
-                                (0, "Keep", "続ける"),
-                                (0, "", ""),
-                                (0, "", ""),
-                                (1, "Discard", "破棄"),
+                                (0, "calendar.pointer.keep"),
+                                (0, ""),
+                                (0, ""),
+                                (1, "calendar.pointer.discard"),
                             ]
                         } else {
                             [
-                                (1, "Cancel", "取消"),
-                                (108, "Field >", "次へ"),
-                                (103, "< Field", "戻る"),
-                                (28, "Save", "保存"),
+                                (1, "calendar.pointer.cancel"),
+                                (108, "calendar.pointer.next_field"),
+                                (103, "calendar.pointer.previous_field"),
+                                (28, "calendar.pointer.save"),
                             ]
                         };
                         (frame, choices)
@@ -655,23 +655,23 @@ impl CalendarProductRuntime {
                         }
                         let choices = match detail_mode {
                             DetailMode::Read => [
-                                (1, "Back", "戻る"),
-                                (18, "Edit", "編集"),
-                                (32, "Delete", "削除"),
-                                (0, "", ""),
+                                (1, "calendar.pointer.back"),
+                                (18, "calendar.pointer.edit"),
+                                (32, "calendar.pointer.delete"),
+                                (0, ""),
                             ],
                             DetailMode::ConfirmDelete => [
-                                (1, "Cancel", "取消"),
-                                (0, "", ""),
-                                (0, "", ""),
+                                (1, "calendar.pointer.cancel"),
+                                (0, ""),
+                                (0, ""),
                                 if names_event {
-                                    (28, "Confirm", "削除する")
+                                    (28, "calendar.pointer.confirm_delete")
                                 } else {
-                                    (0, "", "")
+                                    (0, "")
                                 },
                             ],
                             DetailMode::DeleteFailed => {
-                                [(1, "Back", "戻る"), (0, "", ""), (0, "", ""), (0, "", "")]
+                                [(1, "calendar.pointer.back"), (0, ""), (0, ""), (0, "")]
                             }
                         };
                         (view.frame, choices)
@@ -694,10 +694,10 @@ impl CalendarProductRuntime {
                         (
                             view.frame,
                             [
-                                (105, "<", "<"),
-                                (106, ">", ">"),
-                                (49, "New", "新規"),
-                                (1, "Close", "閉じる"),
+                                (105, "calendar.pointer.previous_day"),
+                                (106, "calendar.pointer.next_day"),
+                                (49, "calendar.pointer.new"),
+                                (1, "calendar.pointer.close"),
                             ],
                         )
                     };

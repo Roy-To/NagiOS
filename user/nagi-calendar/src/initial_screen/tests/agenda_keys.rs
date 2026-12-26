@@ -188,7 +188,8 @@ fn primary_click_opens_the_event_whose_title_is_drawn() {
 
 #[test]
 fn calendar_buttons_confirm_delete_and_keep_unsaved_editor_text() {
-    fn click(frame: &InitialFrame, label: &str) -> SurfaceInputKind {
+    fn click(frame: &InitialFrame, key: &str) -> SurfaceInputKind {
+        let label = text(Locale::EnUs, key);
         let (x, y) = find(frame, label, ColorRole::TextSecondary)
             .filter(|&(_, y)| y >= 180)
             .unwrap_or_else(|| panic!("missing Calendar pointer button {label}"));
@@ -206,28 +207,28 @@ fn calendar_buttons_confirm_delete_and_keep_unsaved_editor_text() {
         MemoryOwner::new(snapshot),
         |next_frame| {
             let agenda = next_frame(&[]);
-            let form = next_frame(&[click(&agenda, "New")]);
+            let form = next_frame(&[click(&agenda, "calendar.pointer.new")]);
             let typed = next_frame(&[SurfaceInputKind::Key {
                 code: 30,
                 pressed: true,
             }]);
             assert!(find(&typed, "a", ColorRole::TextPrimary).is_some());
-            let question = next_frame(&[click(&typed, "Cancel")]);
-            let kept = next_frame(&[click(&question, "Keep")]);
+            let question = next_frame(&[click(&typed, "calendar.pointer.cancel")]);
+            let kept = next_frame(&[click(&question, "calendar.pointer.keep")]);
             assert_eq!(kept.rgba8, typed.rgba8);
-            let question = next_frame(&[click(&kept, "Cancel")]);
-            let agenda = next_frame(&[click(&question, "Discard")]);
+            let question = next_frame(&[click(&kept, "calendar.pointer.cancel")]);
+            let agenda = next_frame(&[click(&question, "calendar.pointer.discard")]);
             assert_eq!(agenda.width, form.width);
 
             let detail = next_frame(&[SurfaceInputKind::Key {
                 code: 28,
                 pressed: true,
             }]);
-            let question = next_frame(&[click(&detail, "Delete")]);
-            let restored = next_frame(&[click(&question, "Cancel")]);
+            let question = next_frame(&[click(&detail, "calendar.pointer.delete")]);
+            let restored = next_frame(&[click(&question, "calendar.pointer.cancel")]);
             assert_eq!(restored.rgba8, detail.rgba8);
-            let question = next_frame(&[click(&restored, "Delete")]);
-            let empty = next_frame(&[click(&question, "Confirm")]);
+            let question = next_frame(&[click(&restored, "calendar.pointer.delete")]);
+            let empty = next_frame(&[click(&question, "calendar.pointer.confirm_delete")]);
             assert!(find(
                 &empty,
                 text(Locale::EnUs, "calendar.empty"),
@@ -284,4 +285,36 @@ fn wheel_moves_the_visible_agenda_and_detail_without_writing() {
     );
     ended.unwrap();
     assert_eq!(owner.writes, 0);
+}
+
+#[test]
+fn agenda_pointer_footer_draws_catalog_labels_in_both_languages() {
+    use crate::initial_screen::pointer_bar;
+
+    let controls = [
+        (105, "calendar.pointer.previous_day"),
+        (106, "calendar.pointer.next_day"),
+        (49, "calendar.pointer.new"),
+        (1, "calendar.pointer.close"),
+    ];
+    for (locale, captions) in [
+        (Locale::EnUs, ["<", ">", "New", "Close"]),
+        (Locale::JaJp, ["<", ">", "新規", "閉じる"]),
+    ] {
+        let mut frame = InitialFrame {
+            width: 320,
+            height: 0,
+            rgba8: Vec::new(),
+        };
+        let targets = pointer_bar(&mut frame, locale, &controls);
+        assert_eq!(targets.len(), controls.len());
+        for (((code, key), expected), (target_code, target)) in
+            controls.into_iter().zip(captions).zip(targets)
+        {
+            assert_eq!(target_code, code);
+            assert_eq!(text(locale, key), expected);
+            let (x, y) = find(&frame, expected, ColorRole::TextSecondary).unwrap();
+            assert!(pointer_contains(target, x as u16, y as u16));
+        }
+    }
 }
