@@ -792,10 +792,14 @@ mod tests {
             .eq([&b"storage.read"[..], &b"storage.write"[..]]));
 
         let newer_bytes = signed_fixture(
-            b"id=com.nagi.sdk-fixture.notes\nname=Updated Signed Notes\nversion=0.2.0\nentry=notes.napp\nsurfaces=compact\ngrant=storage.read\ngrant=storage.write\n",
+            b"id=com.nagi.sdk-fixture.notes\nname=Updated Signed Notes\nversion=0.2.0\nentry=notes.napp\nsurfaces=compact\ngrant=storage.read\n",
             b"synthetic updated Notes executable",
         );
         valid["version"] = json!("0.2.0");
+        valid["requestedCapabilities"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
         fs::write(&json_path, serde_json::to_vec(&valid).unwrap()).unwrap();
         with_manifest_contract(&json_path, |sdk| {
             reopened
@@ -845,6 +849,20 @@ mod tests {
             updated_app.manifest_name_fallback.as_deref(),
             Some("Updated Signed Notes")
         );
+        let updated = PackageSecurityProvider::new(Some(&public), lease.inventory())
+            .inspect(&current_bytes)
+            .unwrap();
+        assert_eq!(
+            updated.installation,
+            InstallationState::Installed {
+                generation: current.generation(),
+            }
+        );
+        assert!(updated
+            .verified_package
+            .manifest()
+            .grants()
+            .eq([&b"storage.read"[..]]));
     }
 
     fn fixture(name: &str) -> Value {
