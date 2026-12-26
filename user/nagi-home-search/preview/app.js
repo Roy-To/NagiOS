@@ -38,7 +38,7 @@
     home: null,
     page: initialSearch === null ? "home" : "search",
     query: initialSearch ?? "",
-    requestId: Date.now() * 1000,
+    requestId: 0,
     activeRequestId: null,
     searchAbort: null,
     results: [],
@@ -479,7 +479,10 @@
       return;
     }
     cancelActiveSearch();
-    const requestId = ++state.requestId;
+    // The preview server compares IDs across tabs. Use the time at submission
+    // so a tab that has been open longer can still issue newer requests.
+    const requestId = Math.max(state.requestId + 1, Date.now() * 1000);
+    state.requestId = requestId;
     const abort = new AbortController();
     state.searchAbort = abort;
     state.activeRequestId = requestId;
