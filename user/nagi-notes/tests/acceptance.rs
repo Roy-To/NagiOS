@@ -1783,6 +1783,40 @@ fn copying_a_revision_keeps_the_albert_source_without_reusing_the_note_or_block_
 }
 
 #[test]
+fn stored_albert_references_keep_page_only_empty_and_multiline_selections_distinct() {
+    let sandbox = TempDirectory::new();
+    let app = make_app(
+        Arc::new(HostPreviewStore::open(sandbox.path()).unwrap()),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let session = app.create_note("source selection variants").unwrap();
+    for selection in [None, Some(""), Some("第一行\n\nsecond line\n")] {
+        let reference = AlbertReference {
+            selection: selection.map(str::to_owned),
+            ..restart_fixture_reference()
+        };
+        app.add_albert_reference(&session, reference).unwrap();
+    }
+    session
+        .append_block(Block::new(
+            app.new_block_id(),
+            BlockKind::Quote("a distinct following block".to_owned()),
+        ))
+        .unwrap();
+    let saved = session.flush().unwrap();
+    app.close_note(saved.id).unwrap();
+    drop(app);
+
+    let reopened = HostPreviewStore::open(sandbox.path())
+        .unwrap()
+        .load(saved.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reopened.blocks, saved.blocks);
+}
+
+#[test]
 fn markdown_import_does_not_promote_unsafe_targets_to_clickable_references() {
     let imported = nagi_notes::import_markdown(
         ObjectId(71),
