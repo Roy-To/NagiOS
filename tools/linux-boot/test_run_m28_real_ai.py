@@ -104,6 +104,34 @@ class MeasurementRunTest(unittest.TestCase):
             guest.serial.write_text(READY)
             self.assertFalse(guest.failure_progress()["generation_started"])
 
+    def test_guest_cleanup_does_not_hide_the_primary_startup_failure(self):
+        for startup_fails in (False, True):
+            with self.subTest(startup_fails=startup_fails), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                data = b"fixture template"
+                (root / "data-template.raw").write_bytes(data)
+                flow = Mock(bundle=root, password="fixture text", samples={})
+                if startup_fails:
+                    flow.first_boot.side_effect = FlowError("Desktop frame not observed")
+                guest = Mock()
+                guest.stop.side_effect = FileNotFoundError("serial snapshot unavailable")
+                guest.failure_progress.return_value = {"generation_started": True}
+                with patch("run_m28_real_ai.prepare", return_value={
+                    "original_artifacts": {"data-template.raw": hashlib.sha256(data).hexdigest()},
+                }), patch("run_m28_real_ai.MeasurementFlow", return_value=flow), patch(
+                    "run_m28_real_ai.MeasurementGuest", return_value=guest
+                ):
+                    report = run(root, root / "wrapper", root / "completion", root / "model",
+                                 root / "out", "1" * 40, False)
+                self.assertFalse(report["passed"])
+                self.assertEqual(report["guest_cleanup_error_type"], "FileNotFoundError")
+                if startup_fails:
+                    self.assertEqual(report["error_type"], "FlowError")
+                    self.assertEqual(report["error"], "Desktop frame not observed")
+                else:
+                    self.assertEqual(report["error_type"], "FileNotFoundError")
+                self.assertNotIn("serial snapshot unavailable", json.dumps(report))
+
     def test_open_sample_requires_the_settled_app_frame_before_engine_reap(self):
         sample = "nagi-m28-ai: sample mem_available_kib=4000 engine_rss_kib=2000 output_bytes=20"
         for stopped in (False, True):

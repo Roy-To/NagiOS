@@ -198,11 +198,18 @@ def run(bundle, wrapper, completion, model, output, expected_source, prepare_onl
         (data.parent / "model.raw").symlink_to(output / "model.raw")
         guest = MeasurementGuest(flow.bundle, data.parent, 1)
         result["guest_started"] = True
+        flow_completed = False
         try:
             flow.first_boot(guest)
             continued = flow.confirm_after_reap(guest)
+            flow_completed = True
         finally:
-            guest.stop()
+            try:
+                guest.stop()
+            except (OSError, RuntimeError) as cleanup_error:
+                result["guest_cleanup_error_type"] = type(cleanup_error).__name__
+                if flow_completed:
+                    raise
         result.update(assess(guest.lines(), flow.samples, saved_text(data), continued))
     except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError) as error:
         result["error_type"] = type(error).__name__
