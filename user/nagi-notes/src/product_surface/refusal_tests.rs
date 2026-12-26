@@ -403,6 +403,46 @@ fn autosave_refuses_to_replace_a_newer_owner_revision() {
 }
 
 #[test]
+fn autosave_retry_stops_when_the_owner_commits_a_newer_revision() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let inner = InMemoryNoteStore::new();
+    let original = inner.commit(&note(1, Some("body")), 0).unwrap();
+    let store = Arc::new(FullStore {
+        inner,
+        full: AtomicBool::new(true),
+    });
+    with_owner_channel(Locale::EnUs, store, |view, store| {
+        press(view, INPUT_KEY_ENTER);
+        press(view, KEY_A);
+
+        let attempt = view.autosave.deadline().unwrap();
+        view.save_pending_draft(attempt);
+        let retry = view.autosave.deadline().unwrap();
+        assert_eq!(retry, attempt + Duration::from_secs(5));
+        assert_eq!(store.load(original.id).unwrap(), Some(original.clone()));
+
+        let mut other_edit = original.clone();
+        other_edit.title = "Other writer".to_owned();
+        let newer = store.inner.commit(&other_edit, 1).unwrap();
+        store.full.store(false, Ordering::SeqCst);
+
+        view.save_pending_draft(retry);
+        assert_eq!(view.autosave.deadline(), None);
+        assert_reason(view, Some("product.save_rejected"));
+        assert_eq!(view.title_draft.as_deref(), Some("Titlea"));
+        assert_eq!(store.load(original.id).unwrap(), Some(newer.clone()));
+        assert_eq!(store.load_revision(original.id, 1).unwrap(), Some(original));
+        assert_eq!(store.load_revision(newer.id, 3).unwrap(), None);
+
+        assert_eq!(discard(view), ProductInputOutcome::Refresh);
+        assert_eq!(view.selected_document.as_ref(), Some(&newer));
+        assert_reason(view, None);
+    });
+}
+
+#[test]
 fn discard_question_survives_an_autosave_refusal_until_the_retry_succeeds() {
     use nagi_abi::INPUT_KEY_ESCAPE;
     use std::sync::atomic::{AtomicBool, Ordering};
