@@ -1023,6 +1023,37 @@ fn an_exit_just_before_the_limit_counts() {
     assert_eq!(choice.take(Some(0)), None);
 }
 
+#[test]
+fn home_must_have_exited_on_the_first_lookup_after_slow_revalidation() {
+    for exited_at_first_lookup in [false, true] {
+        let choice = delivered_at(Instant::now() - (2 * SECOND - MARGIN));
+        let deadline = choice.exit_limit().unwrap();
+        let revalidate = || {
+            thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            true
+        };
+        let looks = Cell::new(0);
+        let child = || {
+            assert!(Instant::now() >= deadline);
+            looks.set(looks.get() + 1);
+            if exited_at_first_lookup || looks.get() > 1 {
+                EXITED
+            } else {
+                LIVE
+            }
+        };
+        assert_eq!(
+            wait_for_exit(&choice, revalidate, child, || true),
+            exited_at_first_lookup
+        );
+        assert_eq!(looks.get(), 1);
+        assert_eq!(
+            choice.take(Some(0)),
+            exited_at_first_lookup.then_some(Shell::Notes)
+        );
+    }
+}
+
 /// U-4: a lost Session or login, an unknown child and a broken keyboard end the
 /// wait at once, whether or not Home was told.
 #[test]

@@ -218,20 +218,6 @@ impl AppKeyInput {
     }
 }
 
-/// The next key for the app. A key that is still queued when the app may show
-/// no more frames is thrown away.
-pub(super) fn next_key<Key, Frame>(
-    input: &Receiver<Key>,
-    frames: &LatestFrame<Frame>,
-) -> Result<Key, mpsc::TryRecvError> {
-    loop {
-        let key = input.try_recv()?;
-        if !frames.is_terminal() {
-            return Ok(key);
-        }
-    }
-}
-
 struct LatestFrameState<T> {
     frame: Option<T>,
     terminal: bool,
@@ -273,6 +259,11 @@ impl<T> LatestFrame<T> {
 
     pub(super) fn is_terminal(&self) -> bool {
         self.lock().terminal
+    }
+
+    /// Recheck the frame stream at the delivery boundary, after dequeuing input.
+    pub(super) fn dispatch_if_current<R>(&self, dispatch: impl FnOnce() -> R) -> Option<R> {
+        (!self.is_terminal()).then(dispatch)
     }
 
     fn lock(&self) -> MutexGuard<'_, LatestFrameState<T>> {
@@ -421,7 +412,7 @@ pub(super) mod files {
 #[cfg(test)]
 mod tests {
     use super::{
-        flush_input, next_key, start_with_input, wait_for_return, with_nonblocking_socket, AppKey,
+        flush_input, start_with_input, wait_for_return, with_nonblocking_socket, AppKey,
         AppKeyInput, KeyBatchEnd, KeyRecord, LatestFrame, KEY_BATCH_RECORDS,
     };
     use std::collections::VecDeque;
@@ -711,22 +702,26 @@ mod tests {
     }
 
     #[test]
-    fn queued_keys_are_dropped_after_the_last_frame() {
-        use std::sync::mpsc::{sync_channel, TryRecvError};
-
-        let (send, input) = sync_channel(16);
+    fn input_dequeued_before_the_last_frame_is_not_dispatched_after_it() {
+        let (send, input) = std::sync::mpsc::sync_channel(2);
         let frames = LatestFrame::<()>::new();
-        for key in 1..=3 {
-            send.send(key).unwrap();
+        let mut dispatched = Vec::new();
+        for event in [key(30, true), key(30, false)] {
+            send.send(event).unwrap();
         }
-        assert_eq!(next_key(&input, &frames), Ok(1));
+
+        let press = input.try_recv().unwrap();
+        assert_eq!(
+            frames.dispatch_if_current(|| dispatched.push(press)),
+            Some(())
+        );
+        let release = input.try_recv().unwrap();
         frames.mark_terminal();
-        assert_eq!(next_key(&input, &frames), Err(TryRecvError::Empty));
-        assert_eq!(next_key(&input, &frames), Err(TryRecvError::Empty));
-        assert!(input.try_recv().is_err(), "nothing is left in the queue");
-        drop(send);
-        let ended = next_key(&input, &frames);
-        assert_eq!(ended, Err(TryRecvError::Disconnected));
+        assert_eq!(
+            frames.dispatch_if_current(|| dispatched.push(release)),
+            None
+        );
+        assert_eq!(dispatched, [key(30, true)]);
     }
 
     #[test]
