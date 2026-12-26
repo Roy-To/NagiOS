@@ -652,6 +652,7 @@ fn files_rename_trash_and_restore_replace_search_candidates() {
 fn notes_feed_search_activity_and_wayback_with_canonical_ids() {
     let host = IntegratedHost::new().unwrap();
     let note = create_note(&host, "統合ノート Integration", "横断検索 searchable body");
+    host.notes.close_note(note.id).unwrap();
 
     let japanese = host.search("横断検索", Locale::JaJp).unwrap();
     let note_result = japanese
