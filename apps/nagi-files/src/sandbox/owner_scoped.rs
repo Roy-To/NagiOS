@@ -2014,6 +2014,7 @@ mod tests {
     #[test]
     #[ignore = "requires root to create a Linux C1 Files owner fixture"]
     fn owner_scoped_confirmed_delete_records_irreversible_activity_without_a_checkpoint() {
+        use crate::owner_channel::{Reply, Request};
         use crate::{
             ActivityEvent, ActivityOutcome, ActivitySink, Actor, CapabilityRight, CheckpointHook,
             CheckpointSnapshot, FilesService, HookStatus, Reversibility, WaybackCheckpointRequest,
@@ -2049,6 +2050,12 @@ mod tests {
 
         let removed = Location::parse("remove.txt").unwrap();
         let untouched = Location::parse("keep.txt").unwrap();
+        let list_trash = || Request::List {
+            directory: String::new(),
+            trash: true,
+            after: None,
+            before: None,
+        };
         with_owner_scoped_root(
             |_, root| {
                 root.create_file_new(Path::new(removed.as_str()), b"before deletion")?;
@@ -2080,7 +2087,12 @@ mod tests {
                             HookStatus::Created("fixture-checkpoint".into())
                         );
                         let challenge = files.request_permanent_delete(trash.id).unwrap();
-                        assert_eq!(files.list_trash().unwrap().len(), 1);
+                        assert!(matches!(
+                            owner_channel_round_trip(&mut files, list_trash()),
+                            Reply::TrashListed { entries }
+                                if entries.len() == 1 && entries[0].id == trash.id.to_string()
+                                    && entries[0].original == removed.as_str()
+                        ));
                         let deleted = files
                             .confirm_permanent_delete(challenge.clone(), Actor::User)
                             .unwrap();
@@ -2110,6 +2122,12 @@ mod tests {
                 assert_eq!(captured.len(), 1);
                 assert_eq!(captured[0].resource_id, source_id);
                 assert_eq!(captured[0].contents, b"before deletion");
+                with_files_service(root, owner_grants(&[CapabilityRight::Enumerate]), |files| {
+                    assert!(matches!(
+                        owner_channel_round_trip(files, list_trash()),
+                        Reply::TrashListed { entries } if entries.is_empty()
+                    ));
+                });
                 root.with_active_root(|view| {
                     assert!(view.list(&internal_path(TRASH_DIR)).unwrap().is_empty());
                     assert_eq!(
