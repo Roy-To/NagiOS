@@ -991,6 +991,165 @@ mod tests {
         document
     }
 
+    #[test]
+    fn sdk_manifest_consumer_receives_identity_display_and_state_fields() {
+        use super::with_manifest_document;
+        use nagi_sdk::app_contract::{
+            AppEntrypoint, AppOrigin, AppStateVersion, DisplayName, EntrypointKind,
+            StateCompatibility, APP_MANIFEST_SCHEMA_VERSION, SDK_CONTRACT_VERSION,
+        };
+
+        with_manifest_document(&complete_manifest(), |contract| {
+            assert_eq!(contract.schema_version, APP_MANIFEST_SCHEMA_VERSION);
+            assert_eq!(contract.sdk_contract_version, SDK_CONTRACT_VERSION);
+            assert_eq!(contract.identity.identifier(), "com.nagi.sdk-fixture.notes");
+            assert_eq!(contract.identity.version(), "0.1.0");
+            assert_eq!(contract.identity.origin(), AppOrigin::FirstParty);
+            assert_eq!(contract.identity.publisher_id(), Some("com.nagi"));
+            assert_eq!(
+                contract.display_name,
+                DisplayName {
+                    en_us: "Notes Fixture",
+                    ja_jp: Some("メモ例"),
+                }
+            );
+            assert_eq!(contract.supported_locales, ["en-US", "ja-JP"]);
+            assert_eq!(contract.icon, Some("appres://.icon.svg"));
+            assert_eq!(
+                contract.entrypoint,
+                AppEntrypoint {
+                    kind: EntrypointKind::Native,
+                    target: "bin/notes.napp",
+                }
+            );
+            assert_eq!(
+                contract.state,
+                StateCompatibility {
+                    current: AppStateVersion(2),
+                    minimum_readable: AppStateVersion(1),
+                }
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn sdk_manifest_consumer_receives_ordered_declarations_and_optional_fields() {
+        use super::with_manifest_document;
+        use nagi_sdk::app_contract::{
+            BackgroundServiceDeclaration, CapabilityRequest, IntentDeclaration, ResourceReference,
+        };
+
+        with_manifest_document(&complete_manifest(), |contract| {
+            assert_eq!(
+                contract.resources,
+                [ResourceReference {
+                    id: "files.icon",
+                    uri: "appres://icons/files.svg",
+                    media_type: Some("image/svg+xml"),
+                }]
+            );
+            assert_eq!(
+                contract.intents,
+                [IntentDeclaration {
+                    id: "notes.open-note",
+                    version: 1,
+                    payload_type: "nagi.note-reference@1",
+                    route_id: Some("open-note"),
+                }]
+            );
+            assert_eq!(
+                contract.requested_capabilities,
+                [
+                    CapabilityRequest {
+                        id: "storage.read",
+                        purpose_key: Some("notes.read_purpose"),
+                    },
+                    CapabilityRequest {
+                        id: "storage.write",
+                        purpose_key: Some("notes.write_purpose"),
+                    },
+                ]
+            );
+            assert_eq!(
+                contract.background_services,
+                [BackgroundServiceDeclaration {
+                    id: "notes.indexer",
+                    entrypoint: "bin/indexer.napp",
+                    activation: "deferred",
+                }]
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn sdk_manifest_consumer_is_not_called_when_the_cli_rejects_the_input() {
+        use super::{summarize_manifest, with_manifest_contract};
+
+        let path = temporary_path("consumer-diagnostics.json");
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        for (pointer, value, diagnostic) in [
+            (
+                "/id",
+                json!("invalid"),
+                "manifest.id must be a reverse-domain identifier",
+            ),
+            (
+                "/version",
+                json!("1.0.0-01"),
+                "manifest.version must be a semantic version",
+            ),
+            (
+                "/requestedCapabilities/1/id",
+                json!("files"),
+                "manifest.requestedCapabilities[1].id must be a namespaced capability ID",
+            ),
+            (
+                "/sdkContractVersion/minor",
+                json!(1),
+                "manifest.sdkContractVersion must be compatible with host 1.0 (requested 1.1)",
+            ),
+            (
+                "/displayName/ja-JP",
+                json!(42),
+                "manifest.displayName.ja-JP must be a string",
+            ),
+            (
+                "/backgroundServices/0/activation",
+                json!("unspecified"),
+                "manifest.backgroundServices[0].activation must be deferred, on-demand or system-event",
+            ),
+            (
+                "/stateCompatibility/minimumReadableVersion",
+                json!(3),
+                "manifest.stateCompatibility.minimumReadableVersion must not exceed currentVersion",
+            ),
+        ] {
+            let mut document = complete_manifest();
+            *document.pointer_mut(pointer).unwrap() = value;
+            fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+            let cli_error = load_manifest(&path).unwrap_err();
+            let consumer_error = with_manifest_contract::<()>(&path, |_| {
+                panic!("a rejected SDK manifest reached the consumer")
+            })
+            .unwrap_err();
+            assert_eq!(cli_error, diagnostic);
+            assert_eq!(consumer_error, cli_error);
+        }
+        fs::write(&path, serde_json::to_vec(&complete_manifest()).unwrap()).unwrap();
+        let expected = load_manifest(&path).unwrap();
+        let accepted = with_manifest_contract(&path, summarize_manifest).unwrap();
+        assert_eq!(accepted, expected);
+        fs::remove_file(path).unwrap();
+    }
+
     fn check(pointer: &str, value: Value, message: &str) {
         let mut document = complete_manifest();
         *document.pointer_mut(pointer).unwrap() = value;
