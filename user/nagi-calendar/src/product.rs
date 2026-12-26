@@ -20,6 +20,9 @@ use nagi_calendar_core::{
 };
 
 #[cfg(unix)]
+use nagi_calendar_canvas_adapter::AgendaCanvasRect;
+
+#[cfg(unix)]
 use crate::initial_screen::{
     pointer_bar, pointer_contains, pointer_content, DetailMode, EditorError,
 };
@@ -429,6 +432,7 @@ pub struct CalendarProductRuntime {
     store: ProductCalendarStore,
     c1_provider_connected: bool,
     calendar_id: Option<CalendarId>,
+    unavailable_close: Option<AgendaCanvasRect>,
 }
 
 #[cfg(unix)]
@@ -452,6 +456,7 @@ impl CalendarProductRuntime {
             store: ProductCalendarStore::Unavailable,
             c1_provider_connected: false,
             calendar_id: None,
+            unavailable_close: None,
         })
     }
 
@@ -473,15 +478,30 @@ impl CalendarProductRuntime {
                 "Calendar agenda renderer requires the C1 snapshot provider",
             ));
         }
-        let frame = crate::initial_screen::unavailable(self.ready, locale);
-        self.ports
+        self.unavailable_close = None;
+        let content = pointer_content(self.ready);
+        let mut frame = crate::initial_screen::unavailable(content.unwrap_or(self.ready), locale);
+        let close = content.and_then(|_| {
+            pointer_bar(
+                &mut frame,
+                locale,
+                &[(0, ""), (0, ""), (0, ""), (1, "calendar.pointer.close")],
+            )
+            .into_iter()
+            .next()
+            .map(|(_, bounds)| bounds)
+        });
+        let sequence = self
+            .ports
             .frame_writer
             .present_frame(frame.width, frame.height, &frame.rgba8)
-            .map_err(surface_bootstrap_error)
+            .map_err(surface_bootstrap_error)?;
+        self.unavailable_close = close;
+        Ok(sequence)
     }
 
-    /// Keep the initial screen alive until the focused user presses Escape or
-    /// the Desktop closes the assigned surface channel.
+    /// Keep the initial screen alive until the focused user presses Escape,
+    /// clicks Close or the Desktop closes the assigned surface channel.
     pub fn wait_until_closed(&mut self) -> io::Result<()> {
         loop {
             match self
@@ -491,13 +511,21 @@ impl CalendarProductRuntime {
                 .map_err(surface_bootstrap_error)?
             {
                 Some(event)
-                    if matches!(
-                        event.kind,
-                        nagi_desktop_surface_contract::SurfaceInputKind::Key {
+                    if match event.kind {
+                        SurfaceInputKind::Key {
                             code: 1,
-                            pressed: true
-                        }
-                    ) =>
+                            pressed: true,
+                        } => true,
+                        SurfaceInputKind::PointerButton {
+                            button: 1,
+                            pressed: true,
+                            x,
+                            y,
+                        } => self
+                            .unavailable_close
+                            .is_some_and(|bounds| pointer_contains(bounds, x, y)),
+                        _ => false,
+                    } =>
                 {
                     self.ports.cancel.cancel()?;
                     return Ok(());
