@@ -9,6 +9,8 @@ pub(super) enum Observation {
     Crashed,
     ExitUnknown,
     Quarantined,
+    Retired,
+    RetirementUnresolved,
 }
 
 impl Observation {
@@ -33,6 +35,8 @@ impl Observation {
             Self::Crashed => "crashed",
             Self::ExitUnknown => "exit_unknown",
             Self::Quarantined => "quarantined",
+            Self::Retired => "retired",
+            Self::RetirementUnresolved => "retirement_unresolved",
         };
         Line {
             service,
@@ -40,6 +44,18 @@ impl Observation {
             launch_generation,
             event,
         }
+    }
+}
+
+/// A boot owner may attempt one admitted reservation, even if launch fails.
+#[derive(Default)]
+pub(super) struct BootLaunchReservation {
+    attempted: bool,
+}
+
+impl BootLaunchReservation {
+    pub(super) fn try_reserve(&mut self) -> bool {
+        !std::mem::replace(&mut self.attempted, true)
     }
 }
 
@@ -79,11 +95,37 @@ mod tests {
             (Observation::Starting, "starting"),
             (Observation::Ready, "ready"),
             (Observation::Stopped, "stopped"),
+            (Observation::Retired, "retired"),
             (Observation::Crashed, "crashed"),
             (Observation::Quarantined, "quarantined"),
         ] {
             assert_eq!(state.line("nagi.identity", 2, 3).to_string(),
                 format!("nagi-init: service-lifecycle service=nagi.identity catalog_generation=2 launch_generation=3 event={label}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::{BootLaunchReservation, Observation};
+
+    #[test]
+    fn failed_launch_attempt_still_consumes_the_boot_reservation() {
+        let mut reservation = BootLaunchReservation::default();
+        assert!(reservation.try_reserve());
+        // The process may fail before readiness or after an exact reap. The
+        // owner keeps its reservation state in either case.
+        assert!(!reservation.try_reserve());
+        assert!(!reservation.try_reserve());
+        assert!(BootLaunchReservation::default().try_reserve());
+    }
+
+    #[test]
+    fn unresolved_retirement_does_not_claim_quarantine() {
+        assert_eq!(
+            Observation::RetirementUnresolved
+                .line("nagi.identity", 1, 1).to_string(),
+            "nagi-init: service-lifecycle service=nagi.identity catalog_generation=1 launch_generation=1 event=retirement_unresolved"
+        );
     }
 }
