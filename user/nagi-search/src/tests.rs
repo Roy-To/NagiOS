@@ -1777,6 +1777,13 @@ fn m19_acceptance_indexes_filters_restarts_and_researches_stable_objects() {
     let page_id = ObjectId(0x1902);
     let hidden_id = ObjectId(0x1903);
     let workspace_id = WorkspaceId(0x1910);
+    let capped_query = SearchQuery {
+        text: Some("Quarterly budget".into()),
+        modified: Some(SearchTimeRange::new(Some(170), Some(170))),
+        sort: SearchSort::TitleAscending,
+        limit: 1,
+        ..SearchQuery::default()
+    };
 
     {
         let mut service =
@@ -1818,8 +1825,12 @@ fn m19_acceptance_indexes_filters_restarts_and_researches_stable_objects() {
             .expect("map page producer record");
         service.upsert_record(page).expect("index page");
 
+        let mut hidden = public_record(hidden_id.0, "Quarterly budget restricted");
+        hidden.visibility = VisibilityScope::SourceApplication;
+        hidden.source_app = access().app_id;
+        hidden.modified_at = Some(170);
         service
-            .upsert_record(public_record(hidden_id.0, "Quarterly budget restricted"))
+            .upsert_record(hidden)
             .expect("index restricted record");
 
         let mut workspace = WorkspaceProducerAdapter
@@ -1848,7 +1859,22 @@ fn m19_acceptance_indexes_filters_restarts_and_researches_stable_objects() {
                 },
             )
             .expect("search indexed data");
-        assert_eq!(result_ids(&initial), [page_id, file_id, hidden_id]);
+        assert_eq!(result_ids(&initial), [page_id, hidden_id, file_id]);
+        let capped = service.search(access(), &capped_query).unwrap();
+        assert_eq!(result_ids(&capped), [hidden_id]);
+    }
+
+    {
+        let service =
+            SearchService::open(HostFileBackend::new(&path), FixtureVisibility::default())
+                .expect("restart with the original visibility policy");
+        let owning_app = service.search(access(), &capped_query).unwrap();
+        assert_eq!(result_ids(&owning_app), [hidden_id]);
+
+        let other_app = AccessContext::for_application(AppId(8), AppSessionId(80));
+        let visible = service.search(other_app, &capped_query).unwrap();
+        assert_eq!(result_ids(&visible), [page_id]);
+        assert!(service.get_object(other_app, hidden_id).is_none());
     }
 
     let filtered = FixtureVisibility {
@@ -1873,6 +1899,30 @@ fn m19_acceptance_indexes_filters_restarts_and_researches_stable_objects() {
             .objects
             .iter()
             .all(|hit| !hit.record.title.contains("restricted")));
+
+        let exact_at_boundary = |title: &str| {
+            service
+                .search(
+                    access(),
+                    &SearchQuery {
+                        text: Some(title.into()),
+                        modified: Some(SearchTimeRange::new(Some(170), Some(170))),
+                        ..SearchQuery::default()
+                    },
+                )
+                .expect("search an exact title at the persisted time boundary")
+        };
+        let visible = exact_at_boundary("Quarterly budget review");
+        assert_eq!(result_ids(&visible), [page_id]);
+        assert!(visible.objects[0]
+            .rationale
+            .contains(&SearchMatch::TitleExact));
+        let hidden = exact_at_boundary("Quarterly budget restricted");
+        assert_eq!(hidden, exact_at_boundary("Quarterly budget nonexistent"));
+        assert_eq!(hidden, crate::SearchResponse::default());
+
+        let capped = service.search(access(), &capped_query).unwrap();
+        assert_eq!(result_ids(&capped), [page_id]);
 
         let metadata = service
             .search(
