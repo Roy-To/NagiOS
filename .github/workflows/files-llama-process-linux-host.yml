@@ -1,0 +1,78 @@
+name: Files isolated llama.cpp process on Linux Host
+
+on:
+  pull_request:
+    paths:
+      - 'tools/local-ai-process-fixture/**'
+      - 'crates/nagi-local-ai-channel/**'
+      - '.github/workflows/files-llama-process-linux-host.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: local-ai-linux-host-measurement
+  cancel-in-progress: false
+
+jobs:
+  isolated-process:
+    if: github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: b819dc7c0f5ca7b48ef88576e5cfb3753ff00164
+          path: files-llama-build-input
+          persist-credentials: false
+      - name: Build the pinned CPU-only musl completion executable
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/files-llama-process"
+          df -h "$RUNNER_TEMP"
+          files-llama-build-input/tools/llama/build-linux-musl.sh "$output"
+          roots=("$output"/build.*/cmake)
+          test "${#roots[@]}" -eq 1
+          cmake --build "${roots[0]}" --target llama-completion --parallel 2
+          binary="${roots[0]}/bin/llama-completion"
+          readelf -h "$binary"
+          program_headers=$(readelf -l "$binary")
+          dynamic_entries=$(readelf -d "$binary")
+          if grep -q INTERP <<< "$program_headers" || grep -q NEEDED <<< "$dynamic_entries"; then
+            echo "Expected a static completion executable" >&2
+            exit 1
+          fi
+          sha256sum "$binary"
+          wc -c "$binary"
+          printf 'NAGI_FIXTURE_LLAMA_COMPLETION=%s\n' "$binary" >> "$GITHUB_ENV"
+      - name: Download and verify the pinned model
+        run: |
+          set -euo pipefail
+          python3 -B - "$RUNNER_TEMP/files-llama-process" <<'PY'
+          import os
+          from pathlib import Path
+          import sys
+          import tomllib
+          sys.path.insert(0, "files-llama-build-input/tools/llama")
+          import importlib
+          benchmark = importlib.import_module("measure-granite")
+          with Path("third_party/models.lock").open("rb") as lock:
+              model = tomllib.load(lock)["models"]["granite_4_2_3b"]
+          cache = Path(sys.argv[1])
+          cache.chmod(0o700)
+          path = benchmark.fetch_model(cache, model)
+          benchmark.verify_model(path, model)
+          with Path(os.environ["GITHUB_ENV"]).open("a") as env:
+              env.write(f"NAGI_FIXTURE_GRANITE={path}\n")
+          PY
+      - name: Exercise the synthetic and real inherited channel
+        env:
+          CARGO_BUILD_JOBS: '2'
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path tools/local-ai-process-fixture/Cargo.toml
+          cargo test --locked --manifest-path tools/local-ai-process-fixture/Cargo.toml \
+            --test process real_engine_cancels_then_completes_and_exits -- --exact --ignored --nocapture
