@@ -70,6 +70,14 @@ def read_descriptor(path: Path) -> bytes:
     return raw
 
 
+def sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def create(output: Path, generation: int, mke2fs: str) -> str:
     require_generation(generation)
     with tempfile.TemporaryDirectory(prefix="model-image-fixture-") as temporary:
@@ -88,6 +96,8 @@ def create(output: Path, generation: int, mke2fs: str) -> str:
             destination.flush()
             os.fchmod(destination.fileno(), 0o444)
             os.fsync(destination.fileno())
+        sync_directory(output)
+        sync_directory(output.parent)
     except (OSError, ValueError, KeyboardInterrupt):
         if descriptor_created:
             descriptor_path.unlink()

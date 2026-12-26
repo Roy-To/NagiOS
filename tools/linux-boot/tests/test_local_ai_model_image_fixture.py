@@ -207,6 +207,28 @@ class LocalAiImageTests(unittest.TestCase):
                     fixture.create(output, 7, MKE2FS)
             self.assertFalse(output.exists())
 
+    def test_parent_sync_failure_does_not_publish_a_generation(self):
+        with tempfile.TemporaryDirectory() as root:
+            parent = Path(root)
+            output = parent / "new"
+            actual_fsync = os.fsync
+            synced_directories = []
+
+            def fail_parent(fd):
+                metadata = os.fstat(fd)
+                if os.path.samestat(metadata, output.stat()):
+                    synced_directories.append(output)
+                if os.path.samestat(metadata, parent.stat()):
+                    synced_directories.append(parent)
+                    raise OSError("fixture parent sync failed")
+                return actual_fsync(fd)
+
+            with patch.object(fixture.os, "fsync", side_effect=fail_parent):
+                with self.assertRaisesRegex(OSError, "fixture parent sync failed"):
+                    fixture.create(output, 7, MKE2FS)
+            self.assertEqual(synced_directories, [output, parent])
+            self.assertFalse(output.exists())
+
     def test_missing_image_rejects_fixture_without_creating_output(self):
         with tempfile.TemporaryDirectory() as root:
             output = Path(root) / "missing"
