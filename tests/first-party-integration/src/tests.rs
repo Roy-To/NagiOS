@@ -1118,6 +1118,9 @@ fn notes_restore_as_copy_keeps_reference_targets_and_distinct_history() {
         .notes
         .restore_as_copy(original.id, original.revision)
         .unwrap();
+    // The copy's flush waits for storage. Closing also joins its Activity worker.
+    let closed_copy = host.notes.close_note(copy.id).unwrap();
+    assert_eq!(closed_copy, copy);
     assert_ne!(copy.id, original.id);
     assert_ne!(copy.blocks[0].id, original.blocks[0].id);
     assert_eq!(copy.blocks[0].kind, original.blocks[0].kind);
