@@ -248,7 +248,12 @@ def measure_matrix(configs, model, cache):
                            for key in ("input_tokens", "first_text_seconds", "completion_seconds",
                                        "output_tokens", "output_tokens_per_second")}
         matrix.append(line)
-    return {"gguf": metadata, "matrix": matrix, "output_limit": 16}
+    return {
+        "gguf": metadata,
+        "matrix": matrix,
+        "thread_counts": sorted({threads for _, threads in configs}),
+        "output_limit": 16,
+    }
 
 
 def main():
@@ -272,7 +277,7 @@ def main():
     verify_model(model_file, model)
     server = args.server.resolve(strict=True)
     report = {
-        "machine": machine(), "threads": 2, "context_tokens": 1024,
+        "machine": machine(), "context_tokens": 1024,
         "server_bytes": server.stat().st_size, "server_sha256": digest(server),
         "model_revision": model["revision"], "model_sha256": model["sha256"],
     }
@@ -296,7 +301,8 @@ def main():
                    for threads in (2, 4)}
         report.update(measure_matrix(configs, model_file.resolve(), args.cache))
     else:
-        result = measure(server, model_file.resolve(), args.cache)
+        report["threads"] = 2
+        result = measure(server, model_file.resolve(), args.cache, threads=report["threads"])
         for request in result["requests"]:
             request["language"] = request.pop("prompt")
         report.update(result)

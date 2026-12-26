@@ -1,6 +1,8 @@
 """Tests for parsing the pinned llama.cpp loader output."""
 
 import importlib.util
+import tempfile
+from unittest.mock import patch
 from pathlib import Path
 import unittest
 
@@ -48,6 +50,30 @@ class LoaderMetadataTest(unittest.TestCase):
             "CPU_Mapped": 740.25,
             "CPU_REPACK": 1392.00,
         })
+
+    def test_matrix_threads_come_from_the_cases_run(self):
+        sample = {
+            "server_ready_seconds": 1,
+            "server_peak_rss_kib": 1,
+            "requests": [
+                dict(prompt=label, input_tokens=1, first_text_seconds=1, completion_seconds=1,
+                     output_tokens=1, output_tokens_per_second=1)
+                for label in ("short", "long")
+            ],
+        }
+
+        def measure(_server, _model, trial, _threads, _prompts, _limit, _args):
+            (trial / "llama-server.log").write_text("")
+            return dict(sample)
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(module, "measure", measure):
+            report = module.measure_matrix(
+                {("repack", 4): (None, ()), ("no-repack", 4): (None, ())},
+                None,
+                Path(folder),
+            )
+        self.assertEqual(report["thread_counts"], [4])
+        self.assertEqual([case["threads"] for case in report["matrix"]], [4, 4])
 
 
 if __name__ == "__main__":
