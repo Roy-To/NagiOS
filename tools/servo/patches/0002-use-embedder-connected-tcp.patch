@@ -1,0 +1,56 @@
+--- a/components/net/connector.rs
++++ b/components/net/connector.rs
+@@ -40,6 +40,19 @@
+ /// ALPN identifier for HTTP/2 (RFC 7540 §3.1).
+ pub const ALPN_H2: &str = "h2";
+
++pub type EmbedderTcpProvider =
++    dyn Fn(&str, u16) -> io::Result<std::net::TcpStream> + Send + Sync;
++
++static EMBEDDER_TCP_PROVIDER: std::sync::OnceLock<Arc<EmbedderTcpProvider>> =
++    std::sync::OnceLock::new();
++
++/// Must be set before creating Servo in the dedicated embedder process.
++pub fn set_embedder_tcp_provider(
++    provider: Arc<EmbedderTcpProvider>,
++) -> Result<(), Arc<EmbedderTcpProvider>> {
++    EMBEDDER_TCP_PROVIDER.set(provider)
++}
++
+ #[derive(Clone)]
+ pub struct ServoHttpConnector {
+     inner: HyperHttpConnector,
+@@ -62,6 +75,23 @@
+         std::pin::Pin<Box<dyn Future<Output = Result<TokioIo<TcpStream>, ConnectionError>> + Send>>;
+
+     fn call(&mut self, dest: Destination) -> Self::Future {
++        if let Some(provider) = EMBEDDER_TCP_PROVIDER.get() {
++            return Box::pin(async move {
++                let host = dest.host().ok_or_else(|| {
++                    ConnectionError::HttpError("TCP destination has no host".into())
++                })?;
++                let port = dest.port_u16().unwrap_or_else(|| {
++                    if dest.scheme_str() == Some("https") { 443 } else { 80 }
++                });
++                let stream = provider(host, port)
++                    .and_then(|stream| {
++                        stream.set_nonblocking(true)?;
++                        TcpStream::from_std(stream)
++                    })
++                    .map_err(|error| ConnectionError::HttpError(error.to_string()))?;
++                Ok(TokioIo::new(stream))
++            });
++        }
+         // Perform host replacement when making the actual TCP connection.
+         let mut new_dest = dest.clone();
+         let mut parts = dest.into_parts();
+--- a/components/servo/lib.rs
++++ b/components/servo/lib.rs
+@@ -69,6 +69,7 @@
+ pub use media::{
+     GlApi as MediaGlApi, GlContext as MediaGlContext, NativeDisplay as MediaNativeDisplay,
+ };
++pub use net::connector::{EmbedderTcpProvider, set_embedder_tcp_provider};
+ pub use net::image_cache::should_panic_hook_suppress_termination;
+ pub use net_traits::CookieSource;
+ // This API should probably not be exposed in this way. Instead there should be a fully
