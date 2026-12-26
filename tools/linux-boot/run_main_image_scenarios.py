@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -837,7 +838,10 @@ def sends_keep_up(sends: list[tuple[float, float]], text: str, hold_ms: int) -> 
     time inside that call, so the next call must start no earlier than the
     previous call's end plus the time QEMU spends playing that key.
     """
-    if len(sends) != len(text):
+    if len(sends) != len(text) or any(
+        not (math.isfinite(begin) and math.isfinite(end) and begin <= end)
+        for begin, end in sends
+    ):
         return False
     return all(begin >= previous_end + qemu_key_ms(char, hold_ms) / 1000
                for (begin, _), (_, previous_end), char in zip(sends[1:], sends, text))
