@@ -105,3 +105,15 @@ fn binding_change_during_resolution_never_dials() {
     );
     assert_eq!(result, Err(Error::BindingChanged));
 }
+
+#[test]
+fn resolver_failure_does_not_attempt_a_connection() {
+    let result = connect::<()>(
+        REQUEST,
+        BINDING,
+        || BINDING,
+        || Err(Error::DestinationDenied),
+        |_| panic!("must not dial after name resolution failed"),
+    );
+    assert_eq!(result, Err(Error::DestinationDenied));
+}
