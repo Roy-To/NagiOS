@@ -282,6 +282,9 @@ fn drive(
             },
         };
         if !session.drawn {
+            if Keys::closes(&event) {
+                return Ok(SessionEnd::Closed);
+            }
             inbox.held.push_back(Incoming::Input(Ok(Some(event))));
             continue;
         }
