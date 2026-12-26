@@ -261,6 +261,11 @@ impl<T> LatestFrame<T> {
         self.lock().terminal
     }
 
+    /// Recheck the frame stream at the delivery boundary, after dequeuing input.
+    pub(super) fn dispatch_if_current<R>(&self, dispatch: impl FnOnce() -> R) -> Option<R> {
+        (!self.is_terminal()).then(dispatch)
+    }
+
     fn lock(&self) -> MutexGuard<'_, LatestFrameState<T>> {
         self.0
             .lock()
@@ -694,6 +699,29 @@ mod tests {
         input.queue(key(30, false));
         drop(receive);
         assert!(input.flush(&send).is_err());
+    }
+
+    #[test]
+    fn input_dequeued_before_the_last_frame_is_not_dispatched_after_it() {
+        let (send, input) = std::sync::mpsc::sync_channel(2);
+        let frames = LatestFrame::<()>::new();
+        let mut dispatched = Vec::new();
+        for event in [key(30, true), key(30, false)] {
+            send.send(event).unwrap();
+        }
+
+        let press = input.try_recv().unwrap();
+        assert_eq!(
+            frames.dispatch_if_current(|| dispatched.push(press)),
+            Some(())
+        );
+        let release = input.try_recv().unwrap();
+        frames.mark_terminal();
+        assert_eq!(
+            frames.dispatch_if_current(|| dispatched.push(release)),
+            None
+        );
+        assert_eq!(dispatched, [key(30, true)]);
     }
 
     #[test]

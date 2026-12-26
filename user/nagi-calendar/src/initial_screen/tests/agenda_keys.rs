@@ -1,6 +1,7 @@
 //! The keys the agenda names, and what it is to assistive technology.
 
 use super::*;
+use crate::initial_screen::{agenda_with_selected_index, pointer_contains};
 use nagi_ui::AccessibleRole;
 
 const DAY: &str = "calendar.agenda_key.day";
@@ -106,6 +107,214 @@ fn the_agenda_is_a_list_or_an_empty_state_with_the_drawn_texts() {
                 let message = text(locale, key.as_str());
                 assert!(find(&view.frame, message, ColorRole::TextSecondary).is_some());
             }
+        }
+    }
+}
+
+#[test]
+fn pointer_rows_match_the_visible_slice_and_exclude_the_list_border() {
+    let (_, events) = stored(6, "");
+    let day = Date::new(2026, 12, 8).unwrap();
+    let policy = DisplayPolicy::tokyo().unwrap();
+    for height in [200, 30] {
+        let view = agenda_with_selected_index(
+            ready(320, height),
+            Locale::EnUs,
+            day,
+            false,
+            &events,
+            Some(5),
+            &policy,
+        );
+        assert!(!view.pointer_rows.is_empty(), "height {height}");
+        assert_eq!(view.pointer_rows.last().unwrap().0, 5);
+        for (index, row) in &view.pointer_rows {
+            assert!(pointer_contains(
+                *row,
+                (row.x + 1) as u16,
+                (row.y + 1) as u16
+            ));
+            assert!(!pointer_contains(
+                *row,
+                (row.x - 1) as u16,
+                (row.y + 1) as u16
+            ));
+            assert!(find(
+                &view.frame,
+                &events[*index].draft.title,
+                ColorRole::TextPrimary
+            )
+            .is_some());
+        }
+    }
+}
+
+#[test]
+fn primary_click_opens_the_event_whose_title_is_drawn() {
+    let (snapshot, events) = stored(3, "");
+    let (owner, ended) = run_product_with_inputs(
+        (320, 200),
+        MemoryOwner::new(snapshot),
+        |next_frame| {
+            let _ = next_frame(&[]);
+            let agenda = next_frame(&[SurfaceInputKind::Key {
+                code: 108,
+                pressed: true,
+            }]);
+            let title = &events[1].draft.title;
+            let (x, y) = find(&agenda, title, ColorRole::TextPrimary).unwrap();
+            let click = |button, pressed| SurfaceInputKind::PointerButton {
+                button,
+                pressed,
+                x: x as u16,
+                y: y as u16,
+            };
+            let detail = next_frame(&[click(2, true), click(1, false), click(1, true)]);
+            assert!(find(&detail, title, ColorRole::TextPrimary).is_some());
+            assert!(find(&detail, &events[0].draft.title, ColorRole::TextPrimary).is_none());
+            let _ = next_frame(&[SurfaceInputKind::Key {
+                code: 1,
+                pressed: true,
+            }]);
+        },
+        &[SurfaceInputKind::Key {
+            code: 1,
+            pressed: true,
+        }],
+    );
+    ended.unwrap();
+    assert_eq!(owner.writes, 0);
+}
+
+#[test]
+fn calendar_buttons_confirm_delete_and_keep_unsaved_editor_text() {
+    fn click(frame: &InitialFrame, key: &str) -> SurfaceInputKind {
+        let label = text(Locale::EnUs, key);
+        let (x, y) = find(frame, label, ColorRole::TextSecondary)
+            .filter(|&(_, y)| y >= 180)
+            .unwrap_or_else(|| panic!("missing Calendar pointer button {label}"));
+        SurfaceInputKind::PointerButton {
+            button: 1,
+            pressed: true,
+            x: x as u16,
+            y: y as u16,
+        }
+    }
+
+    let (snapshot, _) = stored(1, "");
+    let (owner, ended) = run_product_with_inputs(
+        (320, 200),
+        MemoryOwner::new(snapshot),
+        |next_frame| {
+            let agenda = next_frame(&[]);
+            let form = next_frame(&[click(&agenda, "calendar.pointer.new")]);
+            let typed = next_frame(&[SurfaceInputKind::Key {
+                code: 30,
+                pressed: true,
+            }]);
+            assert!(find(&typed, "a", ColorRole::TextPrimary).is_some());
+            let question = next_frame(&[click(&typed, "calendar.pointer.cancel")]);
+            let kept = next_frame(&[click(&question, "calendar.pointer.keep")]);
+            assert_eq!(kept.rgba8, typed.rgba8);
+            let question = next_frame(&[click(&kept, "calendar.pointer.cancel")]);
+            let agenda = next_frame(&[click(&question, "calendar.pointer.discard")]);
+            assert_eq!(agenda.width, form.width);
+
+            let detail = next_frame(&[SurfaceInputKind::Key {
+                code: 28,
+                pressed: true,
+            }]);
+            let question = next_frame(&[click(&detail, "calendar.pointer.delete")]);
+            let restored = next_frame(&[click(&question, "calendar.pointer.cancel")]);
+            assert_eq!(restored.rgba8, detail.rgba8);
+            let question = next_frame(&[click(&restored, "calendar.pointer.delete")]);
+            let empty = next_frame(&[click(&question, "calendar.pointer.confirm_delete")]);
+            assert!(find(
+                &empty,
+                text(Locale::EnUs, "calendar.empty"),
+                ColorRole::TextSecondary
+            )
+            .is_some());
+        },
+        &[SurfaceInputKind::PointerButton {
+            button: 1,
+            pressed: true,
+            x: 240,
+            y: 187,
+        }],
+    );
+    ended.unwrap();
+    assert_eq!(owner.writes, 1);
+}
+
+#[test]
+fn wheel_moves_the_visible_agenda_and_detail_without_writing() {
+    let (snapshot, events) = stored(5, &"agenda details ".repeat(50));
+    let initial_title = &events[0].draft.title;
+    let next_title = &events[3].draft.title;
+    let wheel = |x, y| SurfaceInputKind::PointerWheel {
+        x,
+        y,
+        horizontal: 0,
+        vertical: -120,
+    };
+    let escape = SurfaceInputKind::Key {
+        code: 1,
+        pressed: true,
+    };
+    let (owner, ended) = run_product_with_inputs(
+        (320, 200),
+        MemoryOwner::new(snapshot),
+        |next_frame| {
+            let start = next_frame(&[]);
+            let (x, y) = find(&start, initial_title, ColorRole::TextPrimary).unwrap();
+            let scrolled = next_frame(&[wheel(0, 0), wheel(x as u16, y as u16)]);
+            assert_selected_row_visible(&scrolled, &events[3], "one notch moves three rows");
+            let (x, y) = find(&scrolled, next_title, ColorRole::TextPrimary).unwrap();
+            let detail = next_frame(&[SurfaceInputKind::PointerButton {
+                button: 1,
+                pressed: true,
+                x: x as u16,
+                y: y as u16,
+            }]);
+            let later = next_frame(&[wheel(80, 90)]);
+            assert_ne!(detail.rgba8, later.rgba8);
+            assert_eq!(next_frame(&[escape]).rgba8, scrolled.rgba8);
+        },
+        &[escape],
+    );
+    ended.unwrap();
+    assert_eq!(owner.writes, 0);
+}
+
+#[test]
+fn agenda_pointer_footer_draws_catalog_labels_in_both_languages() {
+    use crate::initial_screen::pointer_bar;
+
+    let controls = [
+        (105, "calendar.pointer.previous_day"),
+        (106, "calendar.pointer.next_day"),
+        (49, "calendar.pointer.new"),
+        (1, "calendar.pointer.close"),
+    ];
+    for (locale, captions) in [
+        (Locale::EnUs, ["<", ">", "New", "Close"]),
+        (Locale::JaJp, ["<", ">", "新規", "閉じる"]),
+    ] {
+        let mut frame = InitialFrame {
+            width: 320,
+            height: 0,
+            rgba8: Vec::new(),
+        };
+        let targets = pointer_bar(&mut frame, locale, &controls);
+        assert_eq!(targets.len(), controls.len());
+        for (((code, key), expected), (target_code, target)) in
+            controls.into_iter().zip(captions).zip(targets)
+        {
+            assert_eq!(target_code, code);
+            assert_eq!(text(locale, key), expected);
+            let (x, y) = find(&frame, expected, ColorRole::TextSecondary).unwrap();
+            assert!(pointer_contains(target, x as u16, y as u16));
         }
     }
 }
