@@ -51,3 +51,33 @@ class EvidenceTests(unittest.TestCase):
         invalid = dict(result["criteria"], stored_notes=False)
         with self.assertRaises(ValueError):
             require_guest_check({**result, "criteria": invalid}, identity)
+
+    def test_incomplete_observation_exits_unsuccessfully_and_saves_failure(self):
+        from unittest.mock import patch
+        import run_main_image_flow as flow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bundle = base / "bundle"
+            output = base / "output"
+            bundle.mkdir()
+            (bundle / "data-template.raw").write_bytes(b"synthetic")
+            identity = {"source": "a" * 40,
+                        "artifacts": {name: "b" * 64 for name in (*BUNDLE_FILES, "init")}}
+            with (
+                patch.object(flow, "evidence", return_value=identity),
+                patch.object(flow, "Guest") as guest,
+                patch.object(flow.Flow, "first_boot"),
+                patch.object(flow.Flow, "second_boot", return_value={"notes": True}),
+                patch.object(flow, "saved_text", return_value={
+                    "notes": True, "calendar": True, "files": True,
+                }),
+                patch("sys.argv", ["flow", str(bundle), str(output), "--locale", "en"]),
+                self.assertRaises(SystemExit) as termination,
+            ):
+                flow.main()
+            self.assertEqual(termination.exception.code, 1)
+            self.assertEqual(guest.call_count, 2)
+            saved = json.loads((output / "result.json").read_text())
+            self.assertIs(saved["passed"], False)
+            self.assertIn("guest criteria were not all observed", saved["error"])
