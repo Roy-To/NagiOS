@@ -288,7 +288,7 @@ pub fn render_three_pane(layout: &FilesLayout, empty_message: &str, locale: Loca
                     "{size_label}: {}",
                     entry
                         .size_bytes
-                        .map_or("—".to_owned(), |n| format!("{n} B"))
+                        .map_or("-".to_owned(), |n| format!("{n} B"))
                 ),
                 format!("{location_label}: {}", entry.location),
             ]
@@ -368,6 +368,16 @@ mod tests {
         assert!(rendered.contains("種類: ファイル"), "{rendered}");
         assert!(rendered.contains("サイズ: 12 B"), "{rendered}");
         assert!(rendered.contains("場所: /"), "{rendered}");
+    }
+
+    #[test]
+    fn render_three_pane_uses_a_supported_placeholder_for_unknown_size() {
+        let mut layout = selected_layout();
+        layout.inspector.as_mut().unwrap().size_bytes = None;
+        for (locale, size_label) in [(Locale::EnUs, "Size"), (Locale::JaJp, "サイズ")] {
+            let rendered = render_three_pane(&layout, "", locale);
+            assert!(rendered.contains(&format!("{size_label}: -")), "{rendered}");
+        }
     }
 
     #[test]
