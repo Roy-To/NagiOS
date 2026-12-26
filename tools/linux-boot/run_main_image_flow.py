@@ -15,6 +15,7 @@ scheduled check of main, not 0.2 release acceptance.
 from __future__ import annotations
 
 import argparse
+import os
 import hashlib
 import json
 import secrets
@@ -24,6 +25,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from main_image_evidence import evidence, require_guest_check
 from main_image_data import DataError, read_data
 from run_qemu_child import qmp_command
 
@@ -311,10 +313,15 @@ class Flow:
         return persisted
 
     def run(self) -> dict:
+        expected_source = os.environ.get("GITHUB_SHA") or subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent,
+            text=True).strip()
+        identity = evidence(self.bundle, expected_source)
         run = self.output / "run"
         run.mkdir(mode=0o700, parents=True)
         shutil.copyfile(self.bundle / "data-template.raw", run / "data.raw")
-        result = {"locale": self.locale, "steps": self.steps,
+        result = {**identity, "scope": "development_guest",
+                  "locale": self.locale, "steps": self.steps,
                   "note": "Scheduled check of main. Not 0.2 release acceptance."}
         try:
             for boot, phase in ((1, self.first_boot), (2, self.second_boot)):
@@ -325,7 +332,13 @@ class Flow:
                     guest.stop()
             result["persisted"] = outcome
             result["saved_text"] = saved_text(run / "data.raw")
-            result["passed"] = all(outcome.values()) and all(result["saved_text"].values())
+            result["criteria"] = {
+                **{f"reopened_{name}": value for name, value in outcome.items()},
+                **{f"stored_{name}": value for name, value in result["saved_text"].items()},
+            }
+            result["passed"] = all(result["criteria"].values())
+            if result["passed"]:
+                require_guest_check(result, identity)
         except (FlowError, DataError, OSError, RuntimeError, TimeoutError) as error:
             result["passed"] = False
             result["error"] = str(error)
