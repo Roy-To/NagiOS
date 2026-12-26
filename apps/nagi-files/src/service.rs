@@ -1130,8 +1130,14 @@ where
         self.begin_agent_operation(&intent)?;
         let checkpoint = HookStatus::NotApplicable;
         match self.provider.permanently_delete(pending.trash_id) {
-            Ok(()) => Ok(self.success(&intent, vec![item.id], checkpoint)),
+            Ok(()) => {
+                self.retire_delete_confirmations(pending.trash_id);
+                Ok(self.success(&intent, vec![item.id], checkpoint))
+            }
             Err(error) => {
+                if error.kind == FilesErrorKind::PartialFailure {
+                    self.retire_delete_confirmations(pending.trash_id);
+                }
                 self.failure(&intent, &error);
                 Err(error)
             }
@@ -1400,6 +1406,7 @@ mod tests {
                 .kind,
             FilesErrorKind::InvalidConfirmation
         );
+        service.request_permanent_delete(other_trash.id).unwrap();
         let current = latest.unwrap();
         service
             .confirm_permanent_delete(current.clone(), Actor::User)
@@ -1410,6 +1417,11 @@ mod tests {
                 .unwrap_err()
                 .kind,
             FilesErrorKind::InvalidConfirmation
+        );
+        assert_eq!(service.pending_confirmations.len(), 1);
+        assert_eq!(
+            service.pending_confirmations.values().next().unwrap().trash_id,
+            other_trash.id
         );
         assert_eq!(service.provider.list_trash().unwrap(), vec![other_trash]);
     }
