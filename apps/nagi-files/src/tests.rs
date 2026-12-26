@@ -4722,10 +4722,28 @@ fn sandbox_copy_cancellation_creates_no_destination() {
     assert_file_bytes(temp.path().join("source/file.txt"), b"contents");
 }
 
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn copy_in_progress_has_bytes(temp: &TempSandbox, nested: Option<&str>) -> bool {
+    let Ok(work) = fs::read_dir(temp.path().join(".nagi-files")) else {
+        return false;
+    };
+    work.filter_map(Result::ok).any(|entry| {
+        if !entry.file_name().to_string_lossy().starts_with("copy-work-") {
+            return false;
+        }
+        let mut path = entry.path().join("payload");
+        if let Some(nested) = nested {
+            path.push(nested);
+        }
+        fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0)
+    })
+}
+
 #[test]
 fn sandbox_cancelled_recursive_copy_cleans_up_its_created_tree() {
     let temp = TempSandbox::new();
     let source_path = Location::parse("source").unwrap();
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
     let replay = Location::parse("copy/sub/body.txt").unwrap();
     let data = b"source data was written before the callback";
     fs::create_dir_all(temp.path().join("source/sub")).unwrap();
@@ -4745,7 +4763,11 @@ fn sandbox_cancelled_recursive_copy_cleans_up_its_created_tree() {
             Actor::User,
             &stop,
             || {
-                if fs::metadata(temp.path().join(replay.as_str())).is_ok_and(|m| m.len() > 0) {
+                #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+                let copied = copy_in_progress_has_bytes(&temp, Some("sub/body.txt"));
+                #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+                let copied = fs::metadata(temp.path().join(replay.as_str())).is_ok_and(|m| m.len() > 0);
+                if copied {
                     interrupted = true;
                     return Err(crate::FilesError::new(FilesErrorKind::Cancelled));
                 }
@@ -4792,7 +4814,11 @@ fn sandbox_partial_file_copy_can_retry_with_separate_activity_outcomes() {
             Actor::Agent,
             &CancellationToken::new(),
             || {
-                if fs::metadata(temp.path().join(target_path.as_str())).is_ok_and(|m| m.len() > 0) {
+                #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+                let copied = copy_in_progress_has_bytes(&temp, None);
+                #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+                let copied = fs::metadata(temp.path().join(target_path.as_str())).is_ok_and(|m| m.len() > 0);
+                if copied {
                     return Err(crate::FilesError::new(FilesErrorKind::ProviderUnavailable));
                 }
                 Ok(())

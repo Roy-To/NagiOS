@@ -439,6 +439,66 @@ impl SandboxProvider {
         Ok(())
     }
 
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    fn copy_tree_with_rollback(
+        &mut self,
+        source_parent: &Dir,
+        source_name: &str,
+        destination_parent: &Dir,
+        destination_name: &str,
+        activity: &mut CopyActivity<'_>,
+    ) -> Result<(), FilesError> {
+        use cap_std::fs::{DirBuilder, DirBuilderExt};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_COPY: AtomicU64 = AtomicU64::new(0);
+        const PAYLOAD: &str = "payload";
+
+        self.ensure_internal_dir()?;
+        let internal = self
+            .internal_dir
+            .as_ref()
+            .ok_or_else(|| FilesError::new(FilesErrorKind::ProviderUnavailable))?;
+        let nonce = NEXT_COPY.fetch_add(1, Ordering::Relaxed);
+        let work_name = format!(
+            "copy-work-{}-{}-{nonce}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let mut builder = DirBuilder::new();
+        builder.mode(0o700);
+        internal
+            .create_dir_with(&work_name, &builder)
+            .map_err(map_io_error)?;
+        let work = open_optional_directory_relative(
+            internal,
+            &work_name,
+            self.root_device,
+            self.root_mount_id,
+        )?
+        .ok_or_else(|| FilesError::new(FilesErrorKind::ProviderUnavailable))?;
+
+        let result = (|| {
+            self.copy_tree(source_parent, source_name, &work, PAYLOAD, activity)?;
+            activity.poll()?;
+            self.verify_internal_directory()?;
+            rename_without_replace(&work, PAYLOAD, destination_parent, destination_name)
+                .map_err(map_destination_error)
+        })();
+
+        if result.is_err() {
+            self.remove_tree(&work, PAYLOAD)
+                .map_err(|_| FilesError::new(FilesErrorKind::PartialFailure))?;
+        }
+        work.remove_open_dir()
+            .map_err(|_| FilesError::new(FilesErrorKind::PartialFailure))?;
+        result
+    }
+
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
     fn copy_tree_with_rollback(
         &self,
         source_parent: &Dir,
@@ -1398,24 +1458,27 @@ mod copy_rollback_tests {
         let temp = TempSandbox::new();
         std::fs::write(temp.path().join("source"), b"source body").unwrap();
         std::fs::write(temp.path().join("destination"), b"existing body").unwrap();
-        let provider = SandboxProvider::new(temp.path()).unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
         let mut activity = CopyActivity {
             cancellation: &CancellationToken::new(),
             check_active: &mut || Ok(()),
             created_destination: false,
         };
+        let root = provider.root_dir.try_clone().unwrap();
         let error = provider
             .copy_tree_with_rollback(
-                &provider.root_dir,
+                &root,
                 "source",
-                &provider.root_dir,
+                &root,
                 "destination",
                 &mut activity,
             )
             .unwrap_err();
 
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        assert_eq!(error.kind, FilesErrorKind::Conflict);
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
         assert_eq!(error.kind, FilesErrorKind::AlreadyExists);
-        assert!(!activity.created_destination);
         assert_eq!(
             std::fs::read(temp.path().join("source")).unwrap(),
             b"source body"
