@@ -19,11 +19,15 @@ impl Fixture {
     }
 
     fn start_with(args: &[&str], timeout: Duration) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nagi-local-ai-process-fixture"));
+        command.args(args);
+        Self::start_command(command, timeout)
+    }
+
+    fn start_command(mut command: Command, timeout: Duration) -> Self {
         let (connection, child_socket) = UnixStream::pair().unwrap();
         connection.set_read_timeout(Some(timeout)).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_nagi-local-ai-process-fixture"));
         command.stdin(Stdio::from(OwnedFd::from(child_socket)));
-        command.args(args);
         Self {
             connection,
             child: command.spawn().unwrap(),
@@ -157,6 +161,49 @@ fn real_engine_cancels_then_completes_and_exits() {
     let engine = std::env::var("NAGI_FIXTURE_LLAMA_COMPLETION").unwrap();
     let model = std::env::var("NAGI_FIXTURE_GRANITE").unwrap();
     let mut fixture = Fixture::start_with(&["--llama", &engine, &model], Duration::from_secs(180));
+    exercise_real_engine(&mut fixture);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires both pinned Linux completion profiles, the pinned model and a fixed CPU profile"]
+fn real_engine_uses_the_expected_cpu_profile() {
+    use std::io::Read;
+
+    let baseline = std::env::var("NAGI_FIXTURE_LLAMA_COMPLETION").unwrap();
+    let avx2 = std::env::var("NAGI_FIXTURE_LLAMA_AVX2_COMPLETION").unwrap();
+    let model = std::env::var("NAGI_FIXTURE_GRANITE").unwrap();
+    let expected = std::env::var("NAGI_FIXTURE_EXPECTED_CPU_PROFILE").unwrap();
+    assert!(matches!(expected.as_str(), "baseline" | "avx2"));
+    assert_ne!(
+        std::fs::canonicalize(&baseline).unwrap(),
+        std::fs::canonicalize(&avx2).unwrap()
+    );
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nagi-local-ai-process-fixture"));
+    command
+        .args(["--llama-profiles", &baseline, &avx2, &model])
+        .stderr(Stdio::piped());
+    let mut fixture = Fixture::start_command(command, Duration::from_secs(180));
+    exercise_real_engine(&mut fixture);
+
+    let mut diagnostics = String::new();
+    fixture
+        .child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut diagnostics)
+        .unwrap();
+    let profile = diagnostics
+        .lines()
+        .filter_map(|line| line.strip_prefix("nagi-ai-fixture: completion-profile="))
+        .collect::<Vec<_>>();
+    assert_eq!(profile, [expected]);
+}
+
+#[cfg(target_os = "linux")]
+fn exercise_real_engine(fixture: &mut Fixture) {
     fixture.send(
         1,
         Client::Start("Write a short explanation of rain.".into()),
