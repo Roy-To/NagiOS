@@ -950,6 +950,45 @@ fn workspace_actions_reject_a_stale_selection_after_same_name_replacement() {
 }
 
 #[test]
+fn workspace_remove_refusal_is_recorded_and_preserves_the_existing_reference() {
+    struct AddOnly(WorkspaceRecorder);
+
+    impl WorkspaceReferenceSink for AddOnly {
+        fn add_reference(&mut self, workspace: &str, id: crate::ResourceId) -> Result<(), String> {
+            self.0.add_reference(workspace, id)
+        }
+    }
+
+    let workspace = WorkspaceRecorder::default();
+    let references = workspace.0.clone();
+    let activity = ActivityRecorder::default();
+    let events = activity.0.clone();
+    let mut service = memory_service()
+        .with_workspace_sink(AddOnly(workspace))
+        .with_activity_sink(activity);
+    let location = Location::parse("project.txt").unwrap();
+    let entry = service.provider_mut().insert_file(&location, b"content").unwrap();
+    service.add_to_workspace(&entry, "project", Actor::User).unwrap();
+
+    let error = service
+        .remove_from_workspace(&entry, "project", Actor::User)
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::WorkspaceUnavailable);
+    assert_eq!(*references.lock().unwrap(), [("project".into(), entry.id)]);
+    assert_eq!(service.metadata(&location).unwrap().id, entry.id);
+    assert_eq!(service.read_file(&location).unwrap(), b"content");
+
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].result, ActivityOutcome::Succeeded);
+    assert_eq!(events[1].action_id, "files.remove_from_workspace");
+    assert_eq!(
+        events[1].result,
+        ActivityOutcome::Failed(FilesErrorKind::WorkspaceUnavailable)
+    );
+}
+
+#[test]
 fn workspace_action_reports_missing_provider_without_changing_resource() {
     let mut service = memory_service();
     let source = service
