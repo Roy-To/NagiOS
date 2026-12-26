@@ -508,6 +508,32 @@ fn the_product_draws_the_unavailable_list_within_its_first_picture_budget() {
     assert!(wait_for_home(child).success());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn the_product_keeps_a_timely_listing_when_the_surface_connects_later() {
+    let apps = vec![owner_app("org.nagi.notes", "Notes")];
+    let expected =
+        picture_from_owner_listing(Locale::EnUs, HomeResult::Apps { apps: apps.clone() });
+    let (surface, mut desktop) = surface_pair((640, 480));
+    let (owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let child = start_home_product(surface, owner);
+    let mut end = OwnerEnd::new();
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+    end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
+
+    // Start the surface after the list deadline has passed. The owner reply
+    // was timely and must still supply the first rendered application list.
+    std::thread::sleep(Duration::from_millis(2200));
+    desktop.initialize().unwrap();
+    desktop.focus(1).unwrap();
+    while desktop.receive_frame().unwrap() != Some(true) {}
+    assert!(desktop.presented_frame().unwrap().pixels == expected);
+
+    drop(desktop);
+    assert!(wait_for_home(child).success());
+}
+
 /// U-9 also checks the exit status of the executable that PID 1 launches.
 #[cfg(target_os = "linux")]
 #[test]
