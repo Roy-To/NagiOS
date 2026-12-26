@@ -21,6 +21,8 @@ const OVERLAY_CAPTION_HEIGHT: i32 = 16;
 const OVERLAY_LINE_HEIGHT: i32 = 12;
 const MAX_TRASH_VISIBLE_LINES: usize = 7;
 const POINTER_ROW_HEIGHT: i32 = 20;
+const POINTER_FULL_WIDTH: i32 = 300;
+const POINTER_COMPACT_WIDTH: i32 = 72;
 const POINTER_PREVIOUS_PAGE: u16 = 104;
 const POINTER_NEXT_PAGE: u16 = 109;
 
@@ -150,13 +152,16 @@ impl OwnerView {
     }
 
     pub(super) fn pointer_strip_height(&self, width: i32, height: i32) -> i32 {
-        let rows = if self.keys.name_input().is_some() || self.keys.in_trash() {
+        let rows = if width < POINTER_FULL_WIDTH
+            || self.keys.name_input().is_some()
+            || self.keys.in_trash()
+        {
             1
         } else {
             2
         };
         let strip = rows * POINTER_ROW_HEIGHT;
-        if width >= 300 && height - strip >= 110 {
+        if width >= POINTER_COMPACT_WIDTH && height - strip >= 110 {
             strip
         } else {
             0
@@ -176,13 +181,25 @@ impl OwnerView {
         if strip == 0 {
             return;
         }
+        let y = height - strip;
+        canvas.fill_rect(FilesCanvasRect::new(0, y, width, strip), ColorRole::Canvas);
+        if width < POINTER_FULL_WIDTH {
+            let label = if self.keys.name_input().is_some() {
+                "files.pointer.cancel"
+            } else if self.keys.in_trash() {
+                "files.pointer.back"
+            } else {
+                "files.pointer.close"
+            };
+            self.draw_pointer_row(canvas, width, y, locale, &[(1, label, true)]);
+            return;
+        }
+
         let focus_on_screen = self.panes_bounds.is_some_and(|bounds| {
             crate::canvas::drawn_resources(bounds, &app.state.layout(), self.resource_scroll)
                 .iter()
                 .any(|entry| Some(entry.id) == app.state.focused)
         });
-        let y = height - strip;
-        canvas.fill_rect(FilesCanvasRect::new(0, y, width, strip), ColorRole::Canvas);
         if self.keys.name_input().is_some() {
             self.draw_pointer_row(
                 canvas,
@@ -853,6 +870,51 @@ mod tests {
                 pressed: true,
             },
         }
+    }
+
+    #[test]
+    fn narrow_files_view_keeps_a_pointer_exit_from_browsing_and_name_input() {
+        let (stream, _owner) = UnixStream::pair().unwrap();
+        let mut view = OwnerView::new(stream);
+        let mut app = FilesApp::new(Location::root());
+        let press_visible_button = |view: &mut OwnerView, app: &mut FilesApp, label| {
+            let mut canvas = OverlayCanvas::default();
+            assert_eq!(view.pointer_strip_height(260, 200), POINTER_ROW_HEIGHT);
+            view.draw_pointer_controls(&mut canvas, app, 260, 200, Locale::JaJp);
+            assert_eq!(
+                canvas.texts,
+                [crate::localization::text(Locale::JaJp, label).unwrap()]
+            );
+            let [(code, bounds)] = view.pointer_controls.as_slice() else {
+                panic!("expected a single visible pointer control");
+            };
+            assert_eq!(*code, 1);
+            let input = SurfaceInputEvent {
+                kind: SurfaceInputKind::PointerButton {
+                    button: 1,
+                    pressed: true,
+                    x: bounds.x as u16,
+                    y: bounds.y as u16,
+                },
+                ..key_input(0)
+            };
+            view.on_input(app, input).unwrap()
+        };
+
+        assert_eq!(
+            view.on_input(&mut app, key_input(49)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert!(view.name_input().is_some());
+        assert_eq!(
+            press_visible_button(&mut view, &mut app, "files.pointer.cancel"),
+            InputDisposition::StateChanged
+        );
+        assert!(view.name_input().is_none());
+        assert_eq!(
+            press_visible_button(&mut view, &mut app, "files.pointer.close"),
+            InputDisposition::Close
+        );
     }
 
     #[test]
