@@ -162,3 +162,34 @@ fn unchanged_settings_do_not_evict_the_only_retained_change() {
         Changes::Events(vec![back])
     );
 }
+
+#[test]
+fn active_independent_scopes_with_matching_revisions_do_not_share_replay() {
+    let mut first = watch(10, 2);
+    let mut second = watch(11, 2);
+    let original_second = second.snapshot();
+    let first_change = first
+        .apply(Update::Language(Language::JaJp))
+        .unwrap()
+        .unwrap();
+    let second_change = second.apply(Update::Notifications(false)).unwrap().unwrap();
+    let current_first = first.snapshot();
+    let current_second = second.snapshot();
+
+    assert_eq!(
+        first.changes_since(second_change.cursor),
+        Changes::Resnapshot(current_first)
+    );
+    assert_eq!(
+        second.changes_since(first_change.cursor),
+        Changes::Resnapshot(current_second)
+    );
+    assert_eq!(
+        second.changes_since(original_second.cursor),
+        Changes::Events(vec![second_change])
+    );
+    assert_eq!(current_first.settings.language, Language::JaJp);
+    assert!(current_first.settings.notifications);
+    assert_eq!(current_second.settings.language, Language::EnUs);
+    assert!(!current_second.settings.notifications);
+}
