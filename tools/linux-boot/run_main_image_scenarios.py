@@ -41,6 +41,7 @@ This is a scheduled check of main, not 0.2 release acceptance.
 from __future__ import annotations
 
 import argparse
+import os
 import json
 import re
 import shutil
@@ -52,6 +53,7 @@ from pathlib import Path
 from typing import Callable
 
 from main_image_data import DataError, DataView, read_data, repairs
+from main_image_evidence import evidence
 from run_main_image_flow import (
     DESKTOP_READY, DISPLAY_READY, REGISTRATION_READY, FlowError, Guest, next_app, scrub_secret,
 )
@@ -1002,19 +1004,21 @@ SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
 }
 
 
-def run_scenario(name: str, bundle: Path, output: Path, locale: str) -> dict:
+def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_source: str) -> dict:
     s = Scenario(bundle, output, locale)
     s.run.mkdir(mode=0o700, parents=True)
-    result: dict = {"scenario": name, "locale": locale, "steps": s.steps,
+    result: dict = {"scope": "development_guest", "scenario": name,
+                    "locale": locale, "steps": s.steps,
                     "note": "Scheduled check of main. Not 0.2 release acceptance."}
     try:
+        result.update(evidence(bundle, expected_source))
         shutil.copyfile(bundle / "data-template.raw", s.data)
         checks = SCENARIOS[name](s)
         result["checks"] = checks
         if not checks or any(type(passed) is not bool for passed in checks.values()):
             raise FlowError("scenario evidence is empty or contains non-boolean observations")
         result["passed"] = all(checks.values())
-    except (FlowError, DataError, OSError, RuntimeError, TimeoutError) as error:
+    except (FlowError, DataError, OSError, RuntimeError, TimeoutError, ValueError) as error:
         result["passed"] = False
         result["error"] = str(error)
     finally:
@@ -1041,7 +1045,12 @@ def main() -> None:
     parser.add_argument("--locale", choices=("en", "ja"), required=True)
     args = parser.parse_args()
     args.output.mkdir(mode=0o700)
-    result = run_scenario(args.scenario, args.bundle.resolve(), args.output.resolve(), args.locale)
+    expected_source = os.environ.get("GITHUB_SHA") or subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, text=True,
+    ).strip()
+    result = run_scenario(
+        args.scenario, args.bundle.resolve(), args.output.resolve(), args.locale, expected_source,
+    )
     print(json.dumps({key: result.get(key)
                       for key in ("scenario", "locale", "passed", "checks", "error")}))
     sys.exit(exit_code(args.scenario, result))
