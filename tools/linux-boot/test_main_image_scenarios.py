@@ -39,3 +39,16 @@ class ScenarioEvidenceTests(unittest.TestCase):
             self.assertIs(result["passed"], False)
             self.assertIn("data-template.raw", result["error"])
             self.assertEqual(json.loads((output / "result.json").read_text()), result)
+
+    def test_only_known_explicit_failures_are_exempt(self):
+        with patch.dict(scenarios.KNOWN_FAILURES, {"fixture": ("#1", {"saved"})}):
+            for checks, error, expected in (
+                ({"saved": False, "booted": True}, None, 0),
+                ({"saved": False, "booted": False}, None, 1),
+                ({"saved": False}, "test stops before readback", 1),
+                ({}, None, 1),
+            ):
+                with self.subTest(checks=checks, error=error), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(scenarios.exit_code("fixture", {
+                        "passed": False, "locale": "en", "checks": checks, "error": error,
+                    }), expected)
