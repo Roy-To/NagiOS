@@ -885,6 +885,31 @@ mod tests {
         assert_eq!(s.borrow().writes, 0);
     }
     #[test]
+    fn changed_bytes_after_verification_cannot_be_committed() {
+        let (mut manager, state, manifest, cancel) = setup();
+        let candidate = capture(&mut manager, &manifest, &cancel);
+        let offset = state.borrow().bytes.len() - 113;
+        let original = state.borrow().bytes[offset];
+        state.borrow_mut().bytes[offset] = original.wrapping_add(1);
+
+        assert_eq!(
+            manager.commit_verified_install(&5, &manifest, candidate, &cancel),
+            Err(ReceiptError::Artifact(RuntimeError::IntegrityMismatch))
+        );
+        assert_eq!(state.borrow().revision, 10);
+        assert!(state.borrow().receipt.is_none());
+        assert_eq!(state.borrow().writes, 0);
+
+        state.borrow_mut().bytes[offset] = original;
+        let candidate = capture(&mut manager, &manifest, &cancel);
+        let receipt = manager
+            .commit_verified_install(&5, &manifest, candidate, &cancel)
+            .unwrap();
+        assert_eq!(receipt.committed_revision(), 11);
+        assert_eq!(state.borrow().writes, 1);
+    }
+
+    #[test]
     fn wrong_length_terms_identity_and_current_manifest_never_publish() {
         let (mut manager, s, m, c) = setup();
         assert_eq!(
