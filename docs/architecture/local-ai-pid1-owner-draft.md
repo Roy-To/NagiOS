@@ -15,9 +15,17 @@ test crate and does not register a PID 1 service or connect Home.
 
 `linux_init_c3_system_service_owner.rs` provides the existing revoke-before-stop,
 pidfd ownership, exact reap, and quarantine behavior that the integration must
-preserve. The draft test model does not mint C1/C3 authority, perform launch,
-change the sandbox, or pass real descriptors. Its owner IDs are local
-correlation values, supplied by the trusted adapters. This keeps product
+preserve. The disabled-by-default owner adapter now holds the admitted
+resource lease and a real Unix transport, closes both transport directions
+on revocation (including a late start), and keeps the lease until the exact
+C3 reap or a matching no-child receipt. The caller must keep the owner alive
+until C3 has retired its child and deliver only inside the C1 live effect.
+
+The adapter is exercised with real Unix sockets and a synthetic lease. The
+trusted C1, C3 and image owners still need to supply the production launch,
+descriptor and terminal receipts. The adapter does not register a PID 1
+service or change the sandbox. Owner IDs remain local correlation values,
+supplied by those trusted adapters. This keeps product
 enablement contingent on review of the real C1/C3 and image descriptor
 integration, including Linux behavior with an expired Session, a missing
 model, a delayed start, and a child that refuses to exit.

@@ -1,6 +1,8 @@
 //! Draft sequencing contract for a future PID 1 local AI adapter.
 
+use std::net::Shutdown;
 use std::num::NonZeroU64;
+use std::os::unix::net::UnixStream;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LaunchTicket {
@@ -128,6 +130,113 @@ impl LaunchGate {
     }
 }
 
+/// The private, single-writer owner of the transport and the admitted lease.
+/// The adapter keeps this owner alive until C3 has retired its exact child.
+/// Trusted C1/C3 adapters supply admission and terminal receipts.
+struct LaunchOwner<Resources> {
+    gate: LaunchGate,
+    resources: Option<Resources>,
+    channel: Option<UnixStream>,
+}
+
+impl<Resources> Default for LaunchOwner<Resources> {
+    fn default() -> Self {
+        Self {
+            gate: LaunchGate::default(),
+            resources: None,
+            channel: None,
+        }
+    }
+}
+
+impl<Resources> LaunchOwner<Resources> {
+    fn enabled_for_draft() -> Self {
+        Self {
+            gate: LaunchGate::enabled_for_draft(),
+            resources: None,
+            channel: None,
+        }
+    }
+
+    fn reserve(
+        &mut self,
+        session: NonZeroU64,
+        resources: Resources,
+    ) -> Result<LaunchTicket, Admission> {
+        let ticket = self.gate.reserve(session)?;
+        self.resources = Some(resources);
+        Ok(ticket)
+    }
+
+    /// A rejected or late channel is closed before the caller stops its child.
+    fn child_started(
+        &mut self,
+        receipt: LaunchTicket,
+        child: NonZeroU64,
+        channel: UnixStream,
+    ) -> Result<bool, Admission> {
+        let published = self.gate.child_started(receipt, child);
+        if published == Ok(true) {
+            self.channel = Some(channel);
+        } else {
+            let _ = channel.shutdown(Shutdown::Both);
+        }
+        published
+    }
+
+    /// Call only inside the existing C1 live effect. The callback may perform
+    /// bounded delivery and must not wait for engine output.
+    fn with_channel<R>(
+        &self,
+        session: NonZeroU64,
+        child: NonZeroU64,
+        deliver: impl FnOnce(&UnixStream) -> R,
+    ) -> Option<R> {
+        if !self.gate.may_publish(session, child) {
+            return None;
+        }
+        self.channel.as_ref().map(deliver)
+    }
+
+    fn revoke(&mut self, session: NonZeroU64) {
+        self.gate.revoke(session);
+        if matches!(self.gate.slot, Slot::Child { session: owner, revoked: true, .. }
+            if owner == session)
+        {
+            self.close_channel();
+        }
+    }
+
+    fn no_child_created(&mut self, receipt: LaunchTicket) -> bool {
+        if !self.gate.no_child_created(receipt) {
+            return false;
+        }
+        self.resources.take();
+        true
+    }
+
+    fn child_reaped(&mut self, child: NonZeroU64) -> bool {
+        if !self.gate.child_reaped(child) {
+            return false;
+        }
+        self.close_channel();
+        self.resources.take();
+        true
+    }
+
+    fn close_channel(&mut self) {
+        if let Some(channel) = self.channel.take() {
+            let _ = channel.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+impl<Resources> Drop for LaunchOwner<Resources> {
+    fn drop(&mut self) {
+        self.close_channel();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,6 +244,86 @@ mod tests {
 
     fn generation(value: u64) -> NonZeroU64 {
         NonZeroU64::new(value).unwrap()
+    }
+
+    struct Reservation(std::rc::Rc<std::cell::Cell<usize>>);
+
+    impl Drop for Reservation {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[test]
+    fn revocation_shuts_down_the_real_channel_but_holds_reservation_until_exact_reap() {
+        use std::io::{Read as _, Write as _};
+
+        let releases = std::rc::Rc::new(std::cell::Cell::new(0));
+        let session = generation(1);
+        let child = generation(2);
+        let unrelated = generation(3);
+        let (stream, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut owner = LaunchOwner::enabled_for_draft();
+        let ticket = owner
+            .reserve(session, Reservation(releases.clone()))
+            .unwrap();
+        assert_eq!(owner.child_started(ticket, child, stream), Ok(true));
+        let mut clone = owner
+            .with_channel(session, child, |channel| channel.try_clone().unwrap())
+            .unwrap();
+        clone.write_all(b"x").unwrap();
+        let mut one = [0];
+        peer.read_exact(&mut one).unwrap();
+        assert_eq!(one, *b"x");
+
+        owner.revoke(session);
+        assert!(owner.with_channel(session, child, |_| ()).is_none());
+        assert_eq!(peer.read(&mut one).unwrap(), 0);
+        assert!(clone.write_all(b"y").is_err());
+        assert!(!owner.child_reaped(unrelated));
+        assert_eq!(releases.get(), 0);
+        assert!(owner.child_reaped(child));
+        assert_eq!(releases.get(), 1);
+        assert!(!owner.child_reaped(child));
+    }
+
+    #[test]
+    fn revoked_start_closes_its_late_channel_and_retains_resources() {
+        use std::io::Read as _;
+
+        let releases = std::rc::Rc::new(std::cell::Cell::new(0));
+        let session = generation(1);
+        let child = generation(2);
+        let (stream, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut owner = LaunchOwner::enabled_for_draft();
+        let ticket = owner
+            .reserve(session, Reservation(releases.clone()))
+            .unwrap();
+        owner.revoke(session);
+        assert_eq!(owner.child_started(ticket, child, stream), Ok(false));
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        assert_eq!(releases.get(), 0);
+        assert!(!owner.no_child_created(ticket));
+        assert!(owner.child_reaped(child));
+        assert_eq!(releases.get(), 1);
+    }
+
+    #[test]
+    fn stale_no_child_receipt_cannot_drop_a_newer_reservation() {
+        let releases = std::rc::Rc::new(std::cell::Cell::new(0));
+        let session = generation(1);
+        let mut owner = LaunchOwner::enabled_for_draft();
+        let old = owner
+            .reserve(session, Reservation(releases.clone()))
+            .unwrap();
+        assert!(owner.no_child_created(old));
+        let new = owner
+            .reserve(session, Reservation(releases.clone()))
+            .unwrap();
+        assert!(!owner.no_child_created(old));
+        assert_eq!(releases.get(), 1);
+        assert!(owner.no_child_created(new));
+        assert_eq!(releases.get(), 2);
     }
 
     #[test]
