@@ -349,6 +349,81 @@ struct ReloadRequiredStore {
     writes: Rc<Cell<usize>>,
 }
 
+#[derive(Default)]
+struct PointerSettingsStore {
+    saved: Cell<Option<Preferences>>,
+    writes: Cell<u64>,
+    next_save_error: Cell<Option<PreferencesError>>,
+}
+
+impl PreferencesPersistence for Rc<PointerSettingsStore> {
+    fn reload(&mut self) -> Result<ReadPreferences, PreferencesError> {
+        Ok(match self.saved.get() {
+            Some(preferences) => ReadPreferences::Restored {
+                preferences,
+                invalid_locale: false,
+                invalid_theme: false,
+            },
+            None => ReadPreferences::Missing,
+        })
+    }
+
+    fn save(
+        &mut self,
+        preferences: Preferences,
+    ) -> Result<nagi_persistence_contract::Revision, PreferencesError> {
+        let count = self.writes.get() + 1;
+        self.writes.set(count);
+        if let Some(error) = self.next_save_error.take() {
+            return Err(error);
+        }
+        self.saved.set(Some(preferences));
+        Ok(nagi_persistence_contract::Revision::new(count).unwrap())
+    }
+}
+
+fn pointer_press(row: i32) -> nagi_desktop_surface_contract::SurfaceInputKind {
+    nagi_desktop_surface_contract::SurfaceInputKind::PointerButton {
+        button: 1,
+        pressed: true,
+        x: (ROW_LEFT + 4) as u16,
+        y: (ROWS_TOP + row * ROW_STEP + 2) as u16,
+    }
+}
+
+#[test]
+fn settings_pointer_saves_the_visible_language_and_theme_choices() {
+    let store = Rc::new(PointerSettingsStore::default());
+    let mirrors = Cell::new(0);
+    let mut open = || Ok(Rc::clone(&store));
+    let mut mirror = |locale| {
+        assert_eq!(locale, Locale::JaJp);
+        mirrors.set(mirrors.get() + 1);
+        Ok(())
+    };
+    let mut change_password = |_: &[u8], _: &[u8]| PasswordResult::Unavailable;
+    let mut settings = ProductSettings::open(SettingsRuntime {
+        pre_login_locale: Locale::EnUs,
+        open: &mut open,
+        mirror_locale: &mut mirror,
+        change_password: &mut change_password,
+    });
+    let mut keyboard = ProductSettingsKeyboard::default();
+    for (row, theme, writes) in [(1, ThemeMode::Light, 1), (3, ThemeMode::Dark, 2)] {
+        let expected = preferences(Locale::JaJp, theme);
+        assert_eq!(
+            settings.handle_surface_input(&mut keyboard, pointer_press(row)),
+            ProductSettingsAction::Redraw(expected)
+        );
+        let shown = settings.presentation();
+        assert_eq!(shown.status, SettingsStatus::Idle);
+        assert_eq!(shown.focus(), row as usize);
+        assert_eq!(store.saved.get(), Some(expected));
+        assert_eq!(store.writes.get(), writes);
+        assert_eq!(mirrors.get(), writes);
+    }
+}
+
 impl PreferencesPersistence for ReloadRequiredStore {
     fn reload(&mut self) -> Result<ReadPreferences, PreferencesError> {
         Err(PreferencesError::Conflict)
