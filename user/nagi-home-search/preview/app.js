@@ -169,11 +169,10 @@
       if (query === state.query) return;
       state.query = query;
       cancelActiveSearch();
-      resetSearchResults();
       window.clearTimeout(state.debounce);
       const target = homeField ? document.getElementById("home-search-results") : document.getElementById("results");
-      if (homeField && !query.trim()) {
-        renderResults(target);
+      if (!query.trim()) {
+        runSearch(query, target);
         return;
       }
       renderLoading(target);
