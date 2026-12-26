@@ -113,6 +113,23 @@ impl FilesCanvas for FilesCanvasCapture {
 }
 
 #[test]
+fn host_preview_displays_empty_only_after_a_successful_directory_read() {
+    let sandbox = PreviewSandbox::new();
+    fs::create_dir(sandbox.path().join("available")).unwrap();
+    let output = run_host_preview(
+        sandbox.path(),
+        "enumerate",
+        b"cd missing\nup\ncd available\nquit\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    let (_, after_missing) = stdout.split_once("Home / missing").unwrap();
+    let (failed, after_available) = after_missing.split_once("Home / available").unwrap();
+    assert!(!failed.contains("This folder is empty."), "{failed}");
+    assert!(after_available.contains("This folder is empty."), "{after_available}");
+}
+
+#[test]
 fn host_preview_saves_and_reopens_the_focused_file_in_one_session() {
     const FILE_NAME: &str = "draft.txt";
     const ORIGINAL: &str = "original body\n";

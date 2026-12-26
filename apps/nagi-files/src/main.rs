@@ -171,6 +171,12 @@ fn parse_rights(value: &str) -> Result<Vec<CapabilityRight>, String> {
 
 fn render(app: &FilesApp, locale: Locale) {
     let layout = app.state.layout();
+    let message = match app.state.load_state {
+        nagi_files::ViewLoadState::Error(kind) => localized_error(locale, &FilesError::new(kind)),
+        _ => localization::text(locale, "files.empty")
+            .unwrap_or("This folder is empty.")
+            .to_owned(),
+    };
     let here = app
         .state
         .breadcrumbs
@@ -179,14 +185,7 @@ fn render(app: &FilesApp, locale: Locale) {
         .collect::<Vec<_>>()
         .join(" / ");
     println!("\n{here}");
-    println!(
-        "{}",
-        render_three_pane(
-            &layout,
-            localization::text(locale, "files.empty").unwrap_or("This folder is empty."),
-            locale
-        )
-    );
+    println!("{}", render_three_pane(&layout, &message, locale));
 }
 
 fn print_help() {
