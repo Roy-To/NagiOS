@@ -1025,6 +1025,15 @@ fn host_backend_roundtrips_unicode_revisions_and_keeps_old_revision() {
 
 #[test]
 fn host_service_restart_reopens_note_content_and_continues_editing() {
+    const CHILD_STORE: &str = "NAGI_NOTES_HOST_RESTART_CHILD_STORE";
+    const CHILD_NOTE: &str = "NAGI_NOTES_HOST_RESTART_CHILD_NOTE";
+    const TEST: &str = "host_service_restart_reopens_note_content_and_continues_editing";
+    if let Some(path) = std::env::var_os(CHILD_STORE) {
+        let id = std::env::var(CHILD_NOTE).unwrap().parse().unwrap();
+        reopen_and_edit_saved_host_note(std::path::Path::new(&path), ObjectId(id));
+        return;
+    }
+
     let sandbox = TempDirectory::new();
     let note_id = {
         let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
@@ -1047,35 +1056,22 @@ fn host_service_restart_reopens_note_content_and_continues_editing() {
         saved.id
     };
 
-    {
-        let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
-        let app = NotesApp::with_providers(
-            store,
-            Arc::new(SequenceIds::new(500)),
-            Arc::new(TestClock::new()),
-            Arc::new(RecordingActivity::default()),
-            Duration::from_secs(30),
-        );
-        let reopened = app.open_note(note_id).unwrap();
-        assert_eq!(reopened.note().revision, 1);
-        assert_eq!(reopened.note().title, "restart boundary");
-        assert_eq!(reopened.note().tags, vec!["persisted".to_owned()]);
-        assert_eq!(
-            paragraph_text(&reopened.note()),
-            vec!["written before restart".to_owned()]
-        );
-
-        reopened
-            .append_block(Block::new(
-                app.new_block_id(),
-                BlockKind::Paragraph("written after restart".to_owned()),
-            ))
-            .unwrap();
-        reopened.set_title("resumed after restart").unwrap();
-        let saved = reopened.flush().unwrap();
-        assert_eq!(saved.revision, 2);
-        app.close_note(note_id).unwrap();
-    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST])
+        .env(CHILD_STORE, sandbox.path())
+        .env(CHILD_NOTE, note_id.0.to_string())
+        .output()
+        .expect("start the exact Notes Host fixture");
+    assert!(
+        child.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+        "the child must run the Notes Host fixture"
+    );
 
     let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
     let app = make_app(
@@ -1094,6 +1090,36 @@ fn host_service_restart_reopens_note_content_and_continues_editing() {
             "written after restart".to_owned()
         ]
     );
+}
+
+fn reopen_and_edit_saved_host_note(path: &std::path::Path, note_id: ObjectId) {
+    let store = Arc::new(HostPreviewStore::open(path).unwrap());
+    let app = NotesApp::with_providers(
+        store,
+        Arc::new(SequenceIds::new(500)),
+        Arc::new(TestClock::new()),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let reopened = app.open_note(note_id).unwrap();
+    assert_eq!(reopened.note().revision, 1);
+    assert_eq!(reopened.note().title, "restart boundary");
+    assert_eq!(reopened.note().tags, vec!["persisted".to_owned()]);
+    assert_eq!(
+        paragraph_text(&reopened.note()),
+        vec!["written before restart".to_owned()]
+    );
+
+    reopened
+        .append_block(Block::new(
+            app.new_block_id(),
+            BlockKind::Paragraph("written after restart".to_owned()),
+        ))
+        .unwrap();
+    reopened.set_title("resumed after restart").unwrap();
+    let saved = reopened.flush().unwrap();
+    assert_eq!(saved.revision, 2);
+    app.close_note(note_id).unwrap();
 }
 
 #[test]
