@@ -8,7 +8,7 @@
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,15 +38,29 @@ pub(super) struct SettingsOwner<Scope, Session> {
     mirrors: SyncSender<LocaleMirrorRequest>,
 }
 
+const MIRROR_QUEUED: u8 = 0;
+const MIRROR_STARTED: u8 = 1;
+const MIRROR_CANCELLED: u8 = 2;
+
 /// A stored locale for the Desktop loop to copy for the next login screen.
 pub(super) struct LocaleMirrorRequest {
     locale: Locale,
     reply: SyncSender<bool>,
+    deadline: Instant,
+    state: Arc<AtomicU8>,
 }
 
 impl LocaleMirrorRequest {
     pub(super) fn complete(self, store: impl FnOnce(Locale) -> io::Result<()>) {
-        let _ = self.reply.try_send(store(self.locale).is_ok());
+        let started = self.state.compare_exchange(
+            MIRROR_QUEUED,
+            MIRROR_STARTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        let stored =
+            started.is_ok() && Instant::now() < self.deadline && store(self.locale).is_ok();
+        let _ = self.reply.try_send(stored);
     }
 }
 
@@ -200,21 +214,50 @@ fn mirror_locale<Session: LiveSession>(
     locale: Locale,
 ) -> io::Result<bool> {
     let (reply, done) = sync_channel(1);
+    let deadline = Instant::now() + MIRROR_BUDGET;
+    let state = Arc::new(AtomicU8::new(MIRROR_QUEUED));
     if mirrors
-        .try_send(LocaleMirrorRequest { locale, reply })
+        .try_send(LocaleMirrorRequest {
+            locale,
+            reply,
+            deadline,
+            state: Arc::clone(&state),
+        })
         .is_err()
     {
         return Ok(false);
     }
-    let deadline = Instant::now() + MIRROR_BUDGET;
     loop {
-        io.check_owner()?;
-        match done.recv_timeout(POLL_SLICE) {
+        if let Err(error) = io.check_owner() {
+            cancel_queued_mirror(&state);
+            return Err(error);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match done.recv_timeout(POLL_SLICE.min(remaining)) {
             Ok(stored) => return Ok(stored),
             Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
-            Err(_) => return Ok(false),
+            Err(_) => {
+                if cancel_queued_mirror(&state) {
+                    return Ok(false);
+                }
+                // Storage may already have started. Close this connection
+                // without a definite failure reply, using the existing
+                // transport-error path for a reply that cannot be confirmed.
+                return Err(io::Error::other("Settings locale copy outcome is unknown"));
+            }
         }
     }
+}
+
+fn cancel_queued_mirror(state: &AtomicU8) -> bool {
+    state
+        .compare_exchange(
+            MIRROR_QUEUED,
+            MIRROR_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
 }
 
 trait LiveSession {

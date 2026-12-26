@@ -466,6 +466,50 @@ fn nothing_is_mirrored_without_a_valid_stored_locale() {
 }
 
 #[test]
+fn a_timed_out_locale_copy_does_not_write_when_desktop_catches_up() {
+    let scope = Scope::new(Some(snapshot(1, first(Locale::JaJp, ThemeMode::Dark))));
+    let mut served = serve_scope(&scope);
+    served.send(&SettingsOwnerRequest::MirrorStoredLocale);
+    let request = served
+        .mirrors
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(served.reply().unwrap(), SettingsOwnerReply::MirrorFailed);
+
+    let mut saved = Locale::EnUs;
+    request.complete(|locale| {
+        saved = locale;
+        Ok(())
+    });
+    assert_eq!(saved, Locale::EnUs);
+}
+
+#[test]
+fn a_locale_copy_started_before_the_deadline_has_no_definite_timeout_reply() {
+    let scope = Scope::new(Some(snapshot(1, first(Locale::JaJp, ThemeMode::Dark))));
+    let mut served = serve_scope(&scope);
+    served.send(&SettingsOwnerRequest::MirrorStoredLocale);
+    let request = served
+        .mirrors
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap();
+    let (started, running) = sync_channel(0);
+    let (finish, finish_rx) = sync_channel(0);
+    let desktop = thread::spawn(move || {
+        request.complete(|_| {
+            started.send(()).unwrap();
+            finish_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            Ok(())
+        });
+    });
+    running.recv_timeout(Duration::from_secs(10)).unwrap();
+    let reply = served.reply();
+    finish.send(()).unwrap();
+    desktop.join().unwrap();
+    assert!(reply.is_err());
+}
+
+#[test]
 fn a_closing_desktop_does_not_leave_a_mirror_waiting() {
     let scope = Scope::new(Some(snapshot(1, first(Locale::JaJp, ThemeMode::Dark))));
     // The Desktop loop has ended, so nothing takes requests any more.
