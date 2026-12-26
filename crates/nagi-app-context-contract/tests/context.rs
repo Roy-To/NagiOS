@@ -310,3 +310,37 @@ fn checkpoint_restores_only_logical_identity_in_a_fresh_process() {
         "the child must run the selected fixture"
     );
 }
+
+#[test]
+fn retiring_one_view_keeps_another_logical_session_for_the_same_app() {
+    let next_id = AppSessionId(8);
+    let mut first = ContextSession::open(OWNER, LOGICAL, OLD);
+    let mut second = ContextSession::open(OWNER, next_id, NEW);
+    let first_view = PublishedContext {
+        document: Some(DOCUMENT),
+        selection: None,
+    };
+    let second_view = PublishedContext {
+        document: Some(SELECTION),
+        selection: None,
+    };
+    first.publish(OLD, first_view).unwrap();
+    second.publish(NEW, second_view).unwrap();
+
+    first.detach(OLD).unwrap();
+    assert_eq!(
+        first.acquire(ContextFields::Objects, |_, _| true),
+        Err(ContextError::StaleExecution)
+    );
+    let second = second
+        .acquire(ContextFields::Objects, |owner, target| {
+            owner == OWNER
+                && matches!(
+                    target,
+                    ContextTarget::Application | ContextTarget::Document(SELECTION)
+                )
+        })
+        .unwrap();
+    assert_eq!(second.session.id, next_id);
+    assert_eq!(second.context, second_view);
+}
