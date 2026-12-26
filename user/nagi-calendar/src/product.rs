@@ -574,6 +574,7 @@ impl CalendarProductRuntime {
         let mut detail_scroll = 0;
         let mut shift = HeldShift::default();
         let mut wheel = VerticalWheel::default();
+        let mut wheel_target = None;
         let (frame_writer, input_receiver, cancel) = (
             &mut self.ports.frame_writer,
             &mut self.ports.input_receiver,
@@ -703,6 +704,17 @@ impl CalendarProductRuntime {
                             ],
                         )
                     };
+                    let rendered_wheel_target = if detail_wheel.is_some() {
+                        detail
+                            .as_ref()
+                            .map(|event| WheelTarget::Detail(event.id.clone(), event.revision))
+                    } else if !pointer_rows.is_empty() {
+                        Some(WheelTarget::Agenda(day))
+                    } else {
+                        None
+                    };
+                    set_wheel_target(&mut wheel, &mut wheel_target, rendered_wheel_target);
+
                     let pointer_controls = pointer_ready
                         .map(|_| pointer_bar(&mut frame, locale, &controls))
                         .unwrap_or_default();
@@ -1156,6 +1168,53 @@ fn agenda_rows(
     resolver: &dyn TimeZoneResolver,
 ) -> nagi_calendar_core::Result<Vec<Event>> {
     project_agenda_rows(events, day, policy, resolver).map(|(events, _)| events)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn pointer_wheel_restarts_when_periodic_refresh_replaces_its_target() {
+    let day = Date::new(2026, 12, 8).unwrap();
+    let id = EventId::new("event_wheel").unwrap();
+    let first = EventRevision::new(7).unwrap();
+    let next = EventRevision::new(8).unwrap();
+    for (before, after) in [
+        (
+            WheelTarget::Detail(id.clone(), first),
+            WheelTarget::Agenda(day),
+        ),
+        (
+            WheelTarget::Detail(id.clone(), first),
+            WheelTarget::Detail(id, next),
+        ),
+    ] {
+        let mut wheel = VerticalWheel::default();
+        let mut target = None;
+        set_wheel_target(&mut wheel, &mut target, Some(before));
+        assert_eq!(wheel.scroll_position(1, -60, 0, 10), 0);
+        set_wheel_target(&mut wheel, &mut target, Some(after.clone()));
+        assert_eq!(wheel.scroll_position(1, -60, 0, 10), 0);
+        set_wheel_target(&mut wheel, &mut target, Some(after));
+        assert_eq!(wheel.scroll_position(1, -60, 0, 10), 3);
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, PartialEq, Eq)]
+enum WheelTarget {
+    Agenda(Date),
+    Detail(EventId, EventRevision),
+}
+
+#[cfg(unix)]
+fn set_wheel_target(
+    wheel: &mut VerticalWheel,
+    active: &mut Option<WheelTarget>,
+    rendered: Option<WheelTarget>,
+) {
+    if *active != rendered {
+        *wheel = VerticalWheel::default();
+        *active = rendered;
+    }
 }
 
 #[cfg(unix)]
