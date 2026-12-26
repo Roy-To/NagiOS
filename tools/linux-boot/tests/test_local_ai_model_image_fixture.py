@@ -106,6 +106,22 @@ class ReadbackStagingTests(unittest.TestCase):
                 fixture.readback_payload(command, b"model", "model.gguf")
         self.assertEqual([child.poll() for child in children], [-signal.SIGKILL])
 
+    def test_exact_payload_with_closed_stdout_still_requires_child_exit(self):
+        command = [
+            sys.executable, "-c",
+            "import os, time; os.write(1, b'model'); os.close(1); time.sleep(30)",
+        ]
+        wait = subprocess.Popen.wait
+        with (
+            patch.object(fixture, "DEBUGFS_READBACK_SECONDS", 1),
+            patch.object(subprocess.Popen, "wait", autospec=True, side_effect=wait) as waits,
+        ):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                fixture.readback_payload(command, b"model", "model.gguf")
+        timed_waits = [call for call in waits.call_args_list if call.kwargs.get("timeout") is not None]
+        self.assertEqual(len(timed_waits), 1)
+        self.assertEqual(timed_waits[0].args[0].poll(), -signal.SIGKILL)
+
     def test_image_staging_is_chunked_and_requires_exactly_the_expected_bytes(self):
         class RecordingSource(io.BytesIO):
             def __init__(self, data):
