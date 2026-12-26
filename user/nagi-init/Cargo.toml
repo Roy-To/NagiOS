@@ -6,7 +6,11 @@ build = "build.rs"
 publish = false
 
 [features]
-linux-settings-surface = ["m10-desktop", "dep:nagi-desktop-surface-contract"]
+linux-settings-surface = [
+    "m10-desktop",
+    "dep:nagi-desktop-surface-contract",
+    "dep:nagi-settings-owner-channel",
+]
 linux-files-desktop = [
     "dep:nagi-files",
     "dep:nagi-files-c1-session-consumer",
@@ -30,6 +34,13 @@ linux-calendar-app = [
     "desktop-login",
     "dep:nagi-desktop-surface-contract",
     "nagi-calendar-product/linux-product-entry",
+]
+# Product Terminal launch. The app keeps its files in its own storage area,
+# mounted at /data, and has no owner channel.
+linux-terminal-app = [
+    "desktop-login",
+    "m10-desktop",
+    "dep:nagi-desktop-surface-contract",
 ]
 system-service-readiness = []
 production-session = []
@@ -136,6 +147,7 @@ nagi-peer-authenticated-connection = { path = "../../crates/nagi-peer-authentica
 nagi-c2-accepted-connection-proof-contract = { path = "../../crates/nagi-c2-accepted-connection-proof-contract", features = ["c2-issuer"] }
 nagi-init-spawn-contract = { path = "../../crates/nagi-init-spawn-contract" }
 nagi-linux-account-verifier = { path = "../nagi-linux-account-verifier" }
+nagi-settings-owner-channel = { path = "../../crates/nagi-settings-owner-channel", optional = true }
 nagi-profile-volume-notes-owner = { path = "../../crates/nagi-profile-volume-owner" }
 nagi-data-boot-selection = { path = "../../crates/nagi-data-boot-selection" }
 nagi-system-principal-contract = { path = "../../crates/nagi-system-principal-contract" }

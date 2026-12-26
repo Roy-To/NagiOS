@@ -22,6 +22,8 @@ pub(super) enum AppId {
     Files,
     #[cfg(any(linux_task24_settings, feature = "linux-settings-surface"))]
     Settings,
+    #[cfg(all(nagi_release_build, feature = "linux-terminal-app"))]
+    Terminal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +85,8 @@ const FILES_TILE: Rect = Rect::new(112, 104, 96, 70);
     all(nagi_release_build, feature = "linux-calendar-app")
 )))]
 const NOTES_TILE: Rect = Rect::new(167, 24, 145, 70);
+#[cfg(all(nagi_release_build, feature = "linux-terminal-app"))]
+const TERMINAL_TILE: Rect = Rect::new(216, 104, 96, 70);
 const LOGOUT_BUTTON: Rect = Rect::new(244, 1, 74, 18);
 
 impl ShellModel {
@@ -100,14 +104,20 @@ impl ShellModel {
         self.locale
     }
 
-    #[cfg(all(linux_task24_settings, not(nagi_release_build)))]
+    #[cfg(any(
+        all(linux_task24_settings, not(nagi_release_build)),
+        all(nagi_release_build, feature = "linux-settings-surface")
+    ))]
     pub(super) fn apply_preferences(
         &mut self,
         preferences: crate::settings_store::preferences::Preferences,
     ) {
         self.locale = preferences.locale;
         self.theme = preferences.theme;
-        self.settings = true;
+        #[cfg(all(linux_task24_settings, not(nagi_release_build)))]
+        {
+            self.settings = true;
+        }
     }
 
     pub(super) fn on_key(&mut self, event: InputEvent) -> ShellAction {
@@ -130,6 +140,8 @@ impl ShellModel {
                         all(nagi_release_build, feature = "linux-settings-surface")
                     ))]
                     ShellFocus::App(AppId::Settings),
+                    #[cfg(all(nagi_release_build, feature = "linux-terminal-app"))]
+                    ShellFocus::App(AppId::Terminal),
                     ShellFocus::Logout,
                 ];
                 let current = order
@@ -217,6 +229,14 @@ impl ShellModel {
             self.focus == ShellFocus::App(AppId::Settings),
             self.theme,
         );
+        #[cfg(all(nagi_release_build, feature = "linux-terminal-app"))]
+        draw_window(
+            painter,
+            TERMINAL_TILE,
+            nagi_localization::text(self.locale, "desktop.terminal.title").as_bytes(),
+            self.focus == ShellFocus::App(AppId::Terminal),
+            self.theme,
+        );
         #[cfg(all(linux_task24_settings, not(nagi_release_build)))]
         if self.settings {
             draw_window(
@@ -254,7 +274,38 @@ mod tests {
         routes.push((AppId::Files, FILES_TILE));
         #[cfg(all(nagi_release_build, feature = "linux-settings-surface"))]
         routes.push((AppId::Settings, SETTINGS_TILE));
+        #[cfg(all(nagi_release_build, feature = "linux-terminal-app"))]
+        routes.push((AppId::Terminal, TERMINAL_TILE));
         routes
+    }
+
+    #[test]
+    fn tiles_stay_on_screen_and_apart() {
+        let mut tiles: Vec<Rect> = visible_routes().iter().map(|(_, tile)| *tile).collect();
+        tiles.push(LOGOUT_BUTTON);
+        for (index, tile) in tiles.iter().enumerate() {
+            assert!(tile.x >= 0 && tile.x + tile.width <= 320);
+            assert!(tile.y >= 0 && tile.y + tile.height <= 200);
+            for other in &tiles[index + 1..] {
+                assert!(
+                    tile.x + tile.width <= other.x
+                        || other.x + other.width <= tile.x
+                        || tile.y + tile.height <= other.y
+                        || other.y + other.height <= tile.y
+                );
+            }
+        }
+    }
+
+    #[cfg(all(nagi_release_build, feature = "linux-terminal-app"))]
+    #[test]
+    fn terminal_has_the_same_name_in_both_languages() {
+        for locale in [Locale::EnUs, Locale::JaJp] {
+            assert_eq!(
+                nagi_localization::text(locale, "desktop.terminal.title"),
+                "Terminal"
+            );
+        }
     }
 
     #[test]
@@ -281,6 +332,35 @@ mod tests {
             model.on_key(key(INPUT_KEY_ENTER, 1)),
             ShellAction::Launch(routes.last().expect("Notes route exists").0)
         );
+    }
+
+    #[cfg(all(nagi_release_build, feature = "linux-settings-surface"))]
+    #[test]
+    fn saved_settings_change_the_language_and_theme_but_not_the_focus() {
+        let render = |model: &ShellModel| {
+            let mut pixels = vec![0; 320 * 200];
+            model.render(&mut Painter::new(&mut pixels));
+            pixels
+        };
+        let mut model = ShellModel::new(Locale::EnUs);
+        model.on_key(key(INPUT_KEY_TAB, 1));
+        let focus = model.focus;
+        let mut seen = vec![render(&model)];
+        for (locale, theme) in [
+            (Locale::EnUs, ThemeMode::Dark),
+            (Locale::JaJp, ThemeMode::Dark),
+            (Locale::JaJp, ThemeMode::Light),
+        ] {
+            model.apply_preferences(crate::settings_store::preferences::Preferences {
+                locale,
+                theme,
+            });
+            assert_eq!(model.locale(), locale);
+            assert_eq!(model.focus, focus);
+            let pixels = render(&model);
+            assert!(!seen.contains(&pixels));
+            seen.push(pixels);
+        }
     }
 
     #[test]

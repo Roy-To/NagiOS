@@ -1,0 +1,137 @@
+# Runs PID 1 component tests that the other workflows build but never select.
+# Test only: read-only token, no secrets, no release artifacts, no guest boot.
+name: PID 1 release component tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/pid1-release-parts.yml
+      - rust-toolchain.toml
+      - crates/nagi-desktop-surface-contract/**
+      - crates/nagi-identity-session/**
+      - crates/nagi-profile-volume-owner/**
+      - crates/nagi-settings-owner-channel/**
+      - user/nagi-init/**
+      - user/nagi-localization/**
+      - user/nagi-ui/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/pid1-release-parts.yml
+      - rust-toolchain.toml
+      - crates/nagi-desktop-surface-contract/**
+      - crates/nagi-identity-session/**
+      - crates/nagi-profile-volume-owner/**
+      - crates/nagi-settings-owner-channel/**
+      - user/nagi-init/**
+      - user/nagi-localization/**
+      - user/nagi-ui/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pid1-release-parts-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_BUILD_JOBS: 4
+
+jobs:
+  release-desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install nightly-2025-08-01 --profile minimal
+      - name: Test the release Desktop, app owners, and startup stop screen
+        shell: bash
+        env:
+          RUSTFLAGS: --cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime
+        run: |
+          log="$RUNNER_TEMP/release-desktop.log"
+          cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
+            --locked --release --target x86_64-unknown-linux-gnu --no-default-features \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-app,linux-calendar-app,linux-notes-app,linux-settings-surface,linux-terminal-app \
+            --bin nagi-init -- --color never \
+            linux_init::linux_release_desktop:: \
+            linux_init::linux_startup_stop:: \
+            profile_volume_notes_owner:: \
+            desktop_shell_model:: | tee "$log"
+          # A renamed or compiled-out test must fail here, not vanish.
+          desktop=linux_init::linux_release_desktop
+          stop=linux_init::linux_startup_stop::tests
+          expected=(
+            desktop_shell_model::tests::terminal_has_the_same_name_in_both_languages
+            profile_volume_notes_owner::app_process_root_tests::a_process_root_goes_only_to_the_app_it_was_issued_for
+            profile_volume_notes_owner::app_process_root_tests::terminal_storage_is_attached_only_for_terminal
+            "$stop::free_space_inside_the_ext4_reserve_is_reported_as_full"
+            "$stop::a_stop_with_enough_space_names_the_previous_start_only_when_that_failed"
+            "$stop::the_reason_is_kept_until_the_next_screen_was_drawn"
+            "$stop::every_message_exists_and_fits_its_panel_in_both_languages"
+            "$stop::each_reason_draws_its_own_text_in_both_panels"
+            "$desktop::worker::tests::queued_records_are_read_in_order_up_to_the_batch_limit"
+            "$desktop::worker::tests::only_the_first_record_of_a_batch_is_waited_for"
+            "$desktop::worker::tests::a_slow_painter_keeps_every_key_typed_at_32_characters_a_second"
+            "$desktop::worker::tests::a_full_worker_queue_keeps_the_rest_of_the_batch_in_order"
+            "$desktop::worker::tests::sync_loss_delivers_the_keys_read_before_it_then_releases_the_held_ones"
+            "$desktop::worker::tests::a_closing_key_ends_the_batch_and_leaves_later_keys_for_the_desktop"
+            "$desktop::worker::tests::a_read_error_or_a_finished_worker_ends_input_after_the_keys_already_read"
+            "$desktop::saved_settings::tests::saved_language_and_theme_replace_the_current_ones"
+            "$desktop::saved_settings::tests::missing_or_unreadable_settings_keep_the_current_ones"
+            "$desktop::saved_settings::tests::an_unknown_value_keeps_only_its_own_current_value"
+            "$desktop::saved_settings::tests::a_failed_login_screen_copy_is_written_again_until_it_succeeds"
+            "$desktop::settings_owner::tests::a_child_saves_and_reads_back_its_settings"
+            "$desktop::settings_owner::tests::invalid_replacements_never_reach_storage"
+            "$desktop::settings_owner::tests::unsupported_values_are_rejected"
+            "$desktop::settings_owner::tests::write_results_keep_their_meaning"
+            "$desktop::settings_owner::tests::a_lost_session_or_child_never_gets_an_applied_reply"
+            "$desktop::settings_owner::tests::closing_during_a_save_waits_for_its_result"
+            "$desktop::settings_owner::tests::the_stored_locale_is_mirrored"
+            "$desktop::settings_owner::tests::nothing_is_mirrored_without_a_valid_stored_locale"
+            "$desktop::settings_owner::tests::a_closing_desktop_does_not_leave_a_mirror_waiting"
+            "$desktop::settings_owner::tests::malformed_requests_close_the_channel"
+          )
+          missing=0
+          for name in "${expected[@]}"; do
+            if [[ "$(grep -Fxc "test $name ... ok" "$log")" != 1 ]]; then
+              printf '::error::Expected exactly one success for %s\n' "$name"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+  storage-and-identity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install nightly-2025-08-01 --profile minimal
+      - name: Test app storage across sign-out
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/app-storage.log"
+          tests=(
+            tests::logout_ends_every_bundle_and_lets_every_app_attach_again
+            tests::a_failed_terminal_logout_refuses_only_terminal_until_restart
+            tests::any_other_failed_logout_still_stops
+          )
+          cargo +nightly-2025-08-01 test --manifest-path crates/nagi-profile-volume-owner/Cargo.toml \
+            --locked --lib -- --color never --exact "${tests[@]}" | tee "$log"
+          for name in "${tests[@]}"; do grep -Fx "test $name ... ok" "$log"; done
+      - name: Test that a prior boot's claim is settled once
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/identity-claim.log"
+          name=service::durable_store_failure_tests::a_prior_boot_terminal_is_settled_once_across_cancelled_starts
+          cargo +nightly-2025-08-01 test --manifest-path crates/nagi-identity-session/Cargo.toml \
+            --features system-service-recovery-contract,linux-interactive-account \
+            --locked --lib -- --color never --exact "$name" | tee "$log"
+          grep -Fx "test $name ... ok" "$log"
