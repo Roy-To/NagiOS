@@ -35,6 +35,71 @@ impl ContextPublisher for FixturePublisher<'_> {
     }
 }
 
+fn context_fixture() -> (AppScope, ExecutionInstanceId, ObjectRevision, ContextSession) {
+    let scope = AppScope {
+        profile: NonZeroU64::MIN,
+        app: AppId(300),
+    };
+    let execution = ExecutionInstanceId(302);
+    let object = ObjectRevision {
+        object: ObjectId(303),
+        revision: NonZeroU64::MIN,
+    };
+    (
+        scope,
+        execution,
+        object,
+        ContextSession::open(scope, AppSessionId(301), execution),
+    )
+}
+
+#[test]
+fn files_context_clears_when_the_provider_can_no_longer_refresh_the_selection() {
+    let mut provider = InMemoryProvider::new();
+    let original = provider
+        .insert_file(&Location::parse("report.txt").unwrap(), b"report")
+        .unwrap();
+    let capabilities = CapabilitySet::from_grants([CapabilityGrant::allow(
+        Location::root(),
+        CapabilityRight::Enumerate,
+    )]);
+    let mut service = FilesService::new(provider, capabilities);
+    let mut files = FilesApp::new(Location::root());
+    let (scope, execution, object, mut context) = context_fixture();
+    let allow = |owner, target| {
+        owner == scope
+            && (target == ContextTarget::Application || target == ContextTarget::Selection(object))
+    };
+    let mut publish = |files: &FilesApp| {
+        files
+            .publish_context(&mut FixturePublisher {
+                session: &mut context,
+                execution,
+                mapped: (original.id, object),
+            })
+            .unwrap();
+        context.acquire(ContextFields::Objects, allow).unwrap().context
+    };
+
+    files.refresh(&mut service).unwrap();
+    files.state.select(original.id, false).unwrap();
+    assert_eq!(publish(&files).selection, Some(object));
+
+    service.provider_mut().set_unavailable("offline");
+    assert_eq!(
+        files.refresh(&mut service).unwrap_err().kind,
+        nagi_files::FilesErrorKind::ProviderUnavailable
+    );
+    assert!(files.state.entries.is_empty());
+    assert_eq!(publish(&files), PublishedContext::default());
+
+    service.provider_mut().set_available();
+    files.refresh(&mut service).unwrap();
+    assert_eq!(publish(&files), PublishedContext::default());
+    files.state.select(original.id, false).unwrap();
+    assert_eq!(publish(&files).selection, Some(object));
+}
+
 #[test]
 fn files_selection_requires_owner_mapping_and_a_fresh_context_read_grant() {
     let mut provider = InMemoryProvider::new();
