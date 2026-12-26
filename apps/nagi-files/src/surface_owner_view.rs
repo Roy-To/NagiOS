@@ -310,13 +310,49 @@ impl OwnerView {
         InputDisposition::StateChanged
     }
 
+    fn scroll_trash(
+        &mut self,
+        event: SurfaceInputEvent,
+        x: u16,
+        y: u16,
+        vertical: i16,
+    ) -> InputDisposition {
+        if self.keys.name_input().is_some()
+            || self.trash_row_at(i32::from(x), i32::from(y)).is_none()
+        {
+            self.wheel = VerticalWheel::default();
+            return InputDisposition::Unchanged;
+        }
+        let Some(id) = self.keys.trash_selection(&self.trash) else {
+            return InputDisposition::Unchanged;
+        };
+        let Some(current) = self.trash.iter().position(|entry| entry.id == id) else {
+            return InputDisposition::Unchanged;
+        };
+        let next = self.wheel.scroll_position(
+            event.focus_generation,
+            vertical,
+            current,
+            self.trash.len() - 1,
+        );
+        if self.keys.select_trash(&self.trash, self.trash[next].id) {
+            InputDisposition::StateChanged
+        } else {
+            InputDisposition::Unchanged
+        }
+    }
+
     pub(super) fn on_input(
         &mut self,
         app: &mut FilesApp,
         input: SurfaceInputEvent,
     ) -> io::Result<InputDisposition> {
         if let SurfaceInputKind::PointerWheel { x, y, vertical, .. } = input.kind {
-            return Ok(self.scroll_resources(app, input, x, y, vertical));
+            return Ok(if self.keys.in_trash() {
+                self.scroll_trash(input, x, y, vertical)
+            } else {
+                self.scroll_resources(app, input, x, y, vertical)
+            });
         }
         let kind = match input.kind {
             SurfaceInputKind::PointerButton {
@@ -1139,6 +1175,35 @@ mod tests {
             InputDisposition::StateChanged
         );
         assert_eq!(view.keys.trash_selection(&view.trash), Some(first_id));
+
+        view.draw_overlay(&mut canvas, 320, 180, Locale::EnUs);
+        let (_, row) = view.trash_pointer_rows[0];
+        let wheel = |x, vertical| SurfaceInputEvent {
+            kind: SurfaceInputKind::PointerWheel {
+                x,
+                y: row.y as u16,
+                horizontal: 0,
+                vertical,
+            },
+            ..key_input(0)
+        };
+        assert_eq!(
+            view.on_input(&mut app, wheel(0, -120)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        assert_eq!(view.keys.trash_selection(&view.trash), Some(first_id));
+        assert_eq!(
+            view.on_input(&mut app, wheel(row.x as u16, -60)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        assert_eq!(
+            view.on_input(&mut app, wheel(row.x as u16, -60)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(
+            view.keys.trash_selection(&view.trash),
+            Some(crate::ResourceId(4))
+        );
 
         view.keys.begin_restore_as(
             id,
