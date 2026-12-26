@@ -856,6 +856,24 @@ fn activity_target_opens_the_real_notes_resource_after_policy_checks() {
         Err(TargetOpenError::Denied(FailureCode::PermissionDenied))
     );
     assert!(denied.opened.is_none());
+
+    let other_user = Actor::new(ActorId(2), ActorKind::User);
+    assert_ne!(other_user, crate::PREVIEW_USER);
+    for event_id in [event.id(), EventId(event.id().0 + 1)] {
+        assert_eq!(
+            open_event_target(
+                &ledger,
+                event_id,
+                0,
+                other_user,
+                &PreviewActivityPolicy,
+                &AllowOnlyNote(note.id),
+                &mut denied,
+            ),
+            Err(TargetOpenError::EventUnavailable)
+        );
+        assert!(denied.opened.is_none());
+    }
 }
 
 #[test]
