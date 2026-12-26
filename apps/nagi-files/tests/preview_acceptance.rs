@@ -114,9 +114,10 @@ impl FilesCanvas for FilesCanvasCapture {
 
 #[cfg(unix)]
 #[test]
-fn host_preview_does_not_describe_a_partially_written_save_as_a_bad_path() {
+fn host_preview_requires_reopening_the_same_file_after_an_uncertain_save() {
     let sandbox = PreviewSandbox::new();
     fs::write(sandbox.path().join("draft.txt"), b"original").unwrap();
+    fs::write(sandbox.path().join("other.txt"), b"unrelated").unwrap();
 
     // Restrict the preview child only. Ignore the size-limit signal so its
     // normal I/O error path can report the result of a short write.
@@ -136,18 +137,23 @@ fn host_preview_does_not_describe_a_partially_written_save_as_a_bad_path() {
         .unwrap();
     writeln!(
         preview.stdin.take().unwrap(),
-        "select 1\nsave {}\nquit",
+        "select 1\nsave {}\nsave premature\nopen 2\nsave still premature\nopen 1\nsave recovered\nquit",
         "x".repeat(8192)
     )
     .unwrap();
     let output = preview.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{:?}", output.stderr);
-    assert!(!stdout.contains("files.write applied"), "{stdout}");
-    assert!(
-        stdout.contains("The file may have changed. Open it again before saving."),
+    assert_eq!(stdout.matches("files.write applied").count(), 1, "{stdout}");
+    assert_eq!(
+        stdout
+            .matches("The file may have changed. Open it again before saving.")
+            .count(),
+        3,
         "{stdout}"
     );
+    assert_file_bytes(sandbox.path().join("draft.txt"), b"recovered");
+    assert_file_bytes(sandbox.path().join("other.txt"), b"unrelated");
 }
 
 #[test]
