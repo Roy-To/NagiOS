@@ -799,31 +799,21 @@ fn activity_target_opens_the_real_notes_resource_after_policy_checks() {
 
     let host = IntegratedHost::new().unwrap();
     let note = create_note(&host, "Activity target note", "opened from Activity");
-    let event = {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let state = host.history.state.lock().unwrap();
-            let event = state
-                .activity
-                .query_visible(
-                    ActivityQuery::default(),
-                    crate::PREVIEW_USER,
-                    &PreviewActivityPolicy,
-                )
-                .find(|event| event.targets().any(|target| target == note.id))
-                .cloned();
-            drop(state);
-            if let Some(event) = event {
-                break event;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "created note Activity event was not recorded"
-            );
-            thread::sleep(Duration::from_millis(1));
-        }
-    };
     host.notes.close_note(note.id).unwrap();
+    let event = host
+        .history
+        .state
+        .lock()
+        .unwrap()
+        .activity
+        .query_visible(
+            ActivityQuery::default().target(note.id),
+            crate::PREVIEW_USER,
+            &PreviewActivityPolicy,
+        )
+        .find(|event| event.action() == ActionKind::ObjectCreated)
+        .cloned()
+        .expect("created note Activity event was not recorded");
 
     let ledger = SnapshotLedger(event.clone());
     let mut opener = RealNotesOpener {
