@@ -729,7 +729,7 @@ mod tests {
         drop(index);
 
         let reopened_store = open_store();
-        let reopened = PackageServiceSessionOwner::restore_from_persistent_storage(
+        let mut reopened = PackageServiceSessionOwner::restore_from_persistent_storage(
             Some(&public),
             policy,
             &reopened_store,
@@ -790,6 +790,48 @@ mod tests {
         assert!(manifest
             .grants()
             .eq([&b"storage.read"[..], &b"storage.write"[..]]));
+
+        let newer_bytes = signed_fixture(
+            b"id=com.nagi.sdk-fixture.notes\nname=Updated Signed Notes\nversion=0.2.0\nentry=notes.napp\nsurfaces=compact\ngrant=storage.read\ngrant=storage.write\n",
+            b"synthetic updated Notes executable",
+        );
+        valid["version"] = json!("0.2.0");
+        fs::write(&json_path, serde_json::to_vec(&valid).unwrap()).unwrap();
+        with_manifest_contract(&json_path, |sdk| {
+            reopened
+                .install_with_sdk_manifest(
+                    &newer_bytes,
+                    sdk,
+                    policy,
+                    &mut open_store(),
+                    &mut open_store(),
+                )
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let current_bytes = reopened
+            .read_installed_system_service_package(id, &reopened_store)
+            .unwrap();
+        assert_eq!(current_bytes, newer_bytes);
+        let current = reopened
+            .capture_for_system_service(&current_bytes, id)
+            .unwrap();
+        assert_eq!(current.app_id(), installed.app_id());
+        assert!(current.generation() > installed.generation());
+        let lease = reopened
+            .lease_for_system_service_dispatch(&current)
+            .unwrap();
+        let [updated_app] = PackageRegistryAdapter::new(lease.inventory())
+            .list()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(updated_app.app_id, current.app_id());
+        assert_eq!(
+            updated_app.manifest_name_fallback.as_deref(),
+            Some("Updated Signed Notes")
+        );
     }
 
     fn fixture(name: &str) -> Value {
