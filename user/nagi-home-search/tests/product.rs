@@ -1469,3 +1469,26 @@ fn assert_pointer_open_after_search_refusal(retry_same_app: bool) {
     assert_eq!(desktop.end(), SessionEnd::Opened);
     owner.join().unwrap();
 }
+
+#[test]
+fn search_ignores_secondary_release_and_border_clicks_before_an_intended_open() {
+    let mut desktop = Desktop::start((320, 200), Locale::EnUs, apps());
+    desktop.frame();
+    desktop.press(TAB);
+    desktop.press(FILES_INITIAL);
+    desktop.send(FILES_INITIAL, false);
+    let selected = desktop.press(DOWN);
+    let files = search_focus_row_bottom(&selected, 320);
+    for (button, pressed, x) in [(2, true, 12), (1, false, 12), (1, true, 0)] {
+        desktop.pointer_button(button, pressed, x, files - 2);
+    }
+
+    desktop.press(BACKSPACE);
+    desktop.send(BACKSPACE, false);
+    desktop.press(NOTES[0]);
+    desktop.send(NOTES[0], false);
+    let selected = desktop.press(DOWN);
+    let notes = search_focus_row_bottom(&selected, 320);
+    desktop.pointer_button(1, true, 12, notes - 2);
+    assert_eq!(desktop.end(), launch("org.nagi.notes"));
+}
