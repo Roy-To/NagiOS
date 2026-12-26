@@ -55,16 +55,16 @@
 
 | 判定 | 項目数 |
 | --- | --- |
-| ある | 60 |
-| 一部 | 117 |
+| ある | 59 |
+| 一部 | 118 |
 | ない | 26 |
 | 合計 | 203 |
 
-「推測」と書いた項目は 16 件で、上の数に含まれます。「ある」のうち 27 件は、項目の文面が target を求めていないと判断し、Host の試験だけで「ある」としたものです（表では「なし（Host のみ）」と書いています）。
+「推測」と書いた項目は 16 件で、上の数に含まれます。「ある」のうち 26 件は、項目の文面が target を求めていないと判断し、Host の試験だけで「ある」としたものです（表では「なし（Host のみ）」と書いています）。
 
-12/24 の版から、12/26 の固定 `main` で実行できる Host 上の条件がそろった9項目を「ある」に上げました。M06.05、M17.02、M17.03、M17.05、M19.06、M24.06、M25.01、M26.06は「一部」から、M17.04は「ない」からです。M11.05は版付き変更通知の単体契約と試験が入ったため「一部」にしました。AI・Home・Settingsの製品接続、target での再起動、負荷、実機描画を求める行は、Host 試験が増えても「一部」のままです。
+12/24 の版から、12/26 の固定 `main` で実行できる Host 上の条件がそろった8項目を「ある」に上げました。M06.05、M17.02、M17.03、M17.05、M19.06、M24.06、M25.01、M26.06です。M11.05は版付き変更通知の単体契約と試験が入ったため「一部」にしました。M17.04は、未宣言の intent と capability が迂回できないこと、および配布 manifest が明示権限だけを宣言することを Host で確かめましたが、公開 IDL や C/Rust binding を含む公開契約全体は点検していないため「一部」のままです。AI・Home・Settingsの製品接続、target での再起動、負荷、実機描画を求める行は、Host 試験が増えても「一部」のままです。
 
-「ある」の 60 件のうち、M00.04 は承認の文書で確かめる項目で、試験はありません。残りの 59 件は、根拠の試験を実行して通った記録があります。そのうち 49 件はリンクのある実行（CI と起動試験）で、10 件（M03.01と今回の9項目）は固定 main の点検実行 L または 12/24 の手元実行だけです。
+「ある」の 59 件のうち、M00.04 は承認の文書で確かめる項目で、試験はありません。残りの 58 件は、根拠の試験を実行して通った記録があります。そのうち 49 件はリンクのある実行（CI と起動試験）で、9 件（M03.01と今回の8項目）は固定 main の点検実行 L または 12/24 の手元実行だけです。
 
 大きく足りないところ:
 
@@ -241,7 +241,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | M14.02 | ない | target の通知サービスが見つからない | Linux 上のサービスで発行・照会・既読・却下 |
 | M14.03 | 一部 | `profiles_are_isolated_for_query_update_and_action`。#1072 で足した Host の試験（NT で通過） | target での確認 |
 | M14.04 | 一部 | `sensitive_content_is_redacted_before_storage_query_ui_export_and_diagnostics`。#1072 の試験と、復元・移行した記録に平文の非公開値があれば拒む #1083 の試験（NT で通過） | target での確認 |
-| M14.05 | 一部 | `action_resolution_revalidates_source_and_permission_without_executing_payload` に加え、#1195 の `m14_05_action_activation_does_not_expose_unreadable_notification_state` ほか4件が、操作時に現在の Read と ResolveAction を確かめ、未読の存在・期限・状態を同じ NotFound に隠し、実行を呼ばないことを確認した（実行: L） | target での確認 |
+| M14.05 | 一部 | `action_resolution_revalidates_source_and_permission_without_executing_payload` に加え、#1195 の `m14_05_action_activation_does_not_expose_unreadable_notification_state` ほか4件が、操作時に現在の Read と ResolveAction を確かめ、現在の Read 権限で読めない通知の存在・期限・状態を同じ NotFound に隠し、実行を呼ばないことを確認した（実行: L） | target での確認 |
 | M14.06 | 一部 | `quiet_focus_policy_permit_defer_suppress_and_provider_failure_are_explicit`。#1072 で足した Host の試験（NT で通過） | 実際の集中モード設定との接続 |
 | M14.07 | 一部 | `atomic_commit_rejects_stale_writers_and_nonconsecutive_generations`、`corrupt_store_recovers_to_read_only_empty_state_without_inventing_records` | サービスとして再起動後も状態が残ることを確かめる |
 | M14.08 | ない | UI アダプタが見つからない | 代表的な通知を UI に表示する |
@@ -278,7 +278,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | M17.01 | 一部 | `apps/nagi-files` の `memory_copy_move_and_rename_preserve_expected_identity`、`user/nagi-search` の `existing_stable_object_id_survives_rename_and_file_store_restart` | 共通モデルの版付き安定 ID を Files と Notes で揃える |
 | M17.02 | ある（Host のみ） | `crates/nagi-action-ipc` の `intent_round_trips_and_rejects_malformed_payloads`、`intent_rejects_every_invalid_length_and_encoding_shape`、`result_rejects_unknown_status_invalid_counts_and_trailing_bytes` が、長さ・UTF-8・状態・件数・末尾バイトの不正を拒む（#1183。実行: L） | なし（Host のみ） |
 | M17.03 | ある（Host のみ） | `apps/nagi-files/src/action_api.rs` の `unknown_action_risk_requires_confirmation_before_dispatch` は `ActionRisk::Unknown` を配送せず確認を要求する。Files の呼出しは配送前に catalog の危険度を引き直す（#1186。実行: L） | なし（Host のみ） |
-| M17.04 | ある（Host のみ） | `tools/nagi-pkg/src/contract_tests.rs` の `first_party_identity_has_no_undeclared_intent_or_capability_path` が、宣言にない intent と capability の迂回を拒み、`user/nagi-package` の `shipped_first_party_manifests_declare_only_explicit_authority` が配布 manifest の明示権限を固定した（#1186。実行: L） | なし（Host のみ） |
+| M17.04 | 一部 | `tools/nagi-pkg/src/contract_tests.rs` の `first_party_identity_has_no_undeclared_intent_or_capability_path` が、宣言にない intent と capability の迂回を拒み、`user/nagi-package` の `shipped_first_party_manifests_declare_only_explicit_authority` が配布 manifest の明示権限を固定した（#1186。実行: L） | 公開 IDL と C/Rust binding を点検し、公開契約に純正アプリ専用 API がないことを確認する |
 | M17.05 | ある（Host のみ） | `tests/first-party-integration/tests/m17_common_model.rs` の `notes_and_files_mutations_share_activity_and_checkpoint_actions` が、Notes 作成と Files 改名を同じ Activity/Checkpoint の型付き Action で辿る（#1186。実行: L） | なし（Host のみ） |
 
 ### M18 Activity / Transaction / Revision / Checkpoint / Wayback
@@ -468,5 +468,5 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 - テスト名と中身の一部から判定しました。試験が項目の条件をすべて満たしているかは、一つずつ深くは読んでいません。
 - 「ない」は「今回の探し方では見つからなかった」という意味です。別の名前で実装がある可能性があります。独立レビューの指摘を受け、`tests/<名前>/` の下にあって `#[path]` で各クレートに取り込まれている試験も含め、リポジトリ全体の関数名から「推測」の項目を探し直しました。
 - 開いている PR（12/26 の時点では診断 #1180、Home の配布経路 #1170、取得再試行 #1190、ローカル AI の設計 #1177 など）の中身は判定に入れていません。
-- 12/26 の見直しでは、12/24 以降に `main` へ入った差分のうち、点検表の項目に当たるものだけを読み直しました。判定を上げた9項目は固定 `main` の焦点試験 L を通しています。それ以外の「一部」「ない」は 12/24 の判定と根拠を保っています。
+- 12/26 の見直しでは、12/24 以降に `main` へ入った差分のうち、点検表の項目に当たるものだけを読み直しました。判定を上げた8項目は固定 `main` の焦点試験 L を通しています。それ以外の「一部」「ない」は 12/24 の判定と根拠を保っています。
 - 対応表自体が REVIEW NOTE / PROVISIONAL です。対応表が変われば判定も変わります。
