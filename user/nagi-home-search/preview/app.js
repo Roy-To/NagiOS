@@ -490,7 +490,8 @@
       const response = await fetch(`/api/search?${params}`, { signal: abort.signal, cache: "no-store" });
       if (!response.ok) throw new Error("search_request_failed");
       const payload = await response.json();
-      if (abort.signal.aborted || payload.requestId !== state.activeRequestId) return;
+      if (abort.signal.aborted || requestId !== state.activeRequestId) return;
+      if (payload.requestId !== requestId) throw new Error("search_reply_uncorrelated");
       state.results = payload.results;
       state.providerIssues = payload.providerIssues;
       state.strings = payload.strings;
