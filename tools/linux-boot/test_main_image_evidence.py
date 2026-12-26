@@ -64,6 +64,7 @@ class EvidenceTests(unittest.TestCase):
             (bundle / "data-template.raw").write_bytes(b"synthetic")
             identity = {"source": "a" * 40,
                         "artifacts": {name: "b" * 64 for name in (*BUNDLE_FILES, "init")}}
+            identity["artifacts"]["data-template.raw"] = hashlib.sha256(b"synthetic").hexdigest()
             with (
                 patch.object(flow, "evidence", return_value=identity),
                 patch.object(flow, "Guest") as guest,
@@ -81,3 +82,95 @@ class EvidenceTests(unittest.TestCase):
             saved = json.loads((output / "result.json").read_text())
             self.assertIs(saved["passed"], False)
             self.assertIn("guest criteria were not all observed", saved["error"])
+
+    def test_failed_boot_preflight_writes_a_receipt_and_never_constructs_guest(self):
+        from unittest.mock import patch
+        import run_main_image_flow as flow
+
+        for failure in ("bundle", "data"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                bundle = root / "bundle"
+                bundle.mkdir()
+                identity = {"source": "a" * 40, "artifacts": {}}
+                with (
+                    patch.object(flow, "evidence", return_value=identity,
+                                 side_effect=ValueError("bad bundle") if failure == "bundle" else None),
+                    patch.object(flow, "Guest") as guest,
+                ):
+                    outcome = flow.Flow(bundle, root / "report", "en").run()
+                guest.assert_not_called()
+                self.assertIs(outcome["passed"], False)
+                self.assertIn("bad bundle" if failure == "bundle" else "data-template.raw",
+                              outcome["error"])
+                self.assertEqual(json.loads((root / "report/result.json").read_text()), outcome)
+
+    def test_an_unverified_data_copy_cannot_be_used_to_boot(self):
+        from unittest.mock import patch
+        import run_main_image_flow as flow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bundle = base / "bundle"
+            bundle.mkdir()
+            (bundle / "data-template.raw").write_bytes(b"verified")
+            identity = {"source": "a" * 40, "artifacts": {
+                "data-template.raw": hashlib.sha256(b"verified").hexdigest(),
+            }}
+            with (
+                patch.object(flow, "evidence", return_value=identity),
+                patch.object(flow, "Guest") as guest,
+                patch.object(flow.shutil, "copyfile",
+                             side_effect=lambda _src, dest: dest.write_bytes(b"wrong")),
+            ):
+                result = flow.Flow(bundle, base / "report", "en").run()
+            guest.assert_not_called()
+            self.assertIs(result["passed"], False)
+            self.assertIn("Data copy", result["error"])
+
+    def test_guest_cleanup_cannot_hide_the_failed_boot(self):
+        from unittest.mock import patch
+        import run_main_image_flow as flow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bundle = base / "bundle"
+            bundle.mkdir()
+            initial = b"synthetic"
+            (bundle / "data-template.raw").write_bytes(initial)
+            identity = {"source": "a" * 40, "artifacts": {
+                "data-template.raw": hashlib.sha256(initial).hexdigest(),
+            }}
+            with (
+                patch.object(flow, "evidence", return_value=identity),
+                patch.object(flow, "Guest") as guest,
+                patch.object(flow.Flow, "first_boot",
+                             side_effect=flow.FlowError("guest stopped before READY")),
+                patch.object(flow.Flow, "second_boot") as second_boot,
+            ):
+                guest.return_value.stop.side_effect = OSError("serial capture unavailable")
+                result = flow.Flow(bundle, base / "report", "en").run()
+            guest.return_value.stop.assert_called_once_with()
+            second_boot.assert_not_called()
+            self.assertIs(result["passed"], False)
+            self.assertEqual(result["error"], "guest stopped before READY")
+            self.assertEqual(result["cleanup_error"], "serial capture unavailable")
+
+    def test_a_nonobject_bundle_manifest_fails_with_a_receipt(self):
+        from unittest.mock import patch
+        import run_main_image_flow as flow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            (bundle / "build.json").write_text("[]")
+            with (
+                patch.dict(flow.os.environ, {"GITHUB_SHA": "a" * 40}),
+                patch.object(flow, "Guest") as guest,
+            ):
+                result = flow.Flow(bundle, root / "report", "en").run()
+            guest.assert_not_called()
+            self.assertIs(result["passed"], False)
+            self.assertEqual(result["error"], "bundle manifest must be a JSON object")
+            self.assertEqual(json.loads((root / "report/result.json").read_text()), result)

@@ -2036,6 +2036,24 @@ enum ProcessFilesystemPolicy {
         linux_task24_initial_login_runtime
     ))]
     BrokeredCalendarWithOwnerChannel(C3ApplicationCalendarChannelPolicy),
+    /// Settings keeps its C1-authorized app root and receives a separate
+    /// per-child FD4 channel to PID 1's snapshot worker.
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "linux-settings-surface",
+        linux_task24_initial_login_runtime
+    ))]
+    BrokeredSettingsWithOwnerChannel(C3ApplicationSettingsChannelPolicy),
+    /// Home stores nothing: a private tmpfs root, the C1 Session it runs in
+    /// and its FD4 channel.
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "linux-home-app",
+        linux_task24_initial_login_runtime
+    ))]
+    BrokeredHomeWithOwnerChannel(C3ApplicationHomeChannelPolicy),
 }
 
 impl ProcessFilesystemPolicy {
@@ -2058,6 +2076,21 @@ impl ProcessFilesystemPolicy {
                 linux_task24_initial_login_runtime
             ))]
             Self::BrokeredCalendarWithOwnerChannel(_) => true,
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                feature = "linux-settings-surface",
+                linux_task24_initial_login_runtime
+            ))]
+            Self::BrokeredSettingsWithOwnerChannel(_) => true,
+
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                feature = "linux-home-app",
+                linux_task24_initial_login_runtime
+            ))]
+            Self::BrokeredHomeWithOwnerChannel(_) => true,
             Self::Inherited | Self::PrivateTmpfs => false,
         }
     }
@@ -2074,6 +2107,13 @@ impl ProcessFilesystemPolicy {
                 linux_task24_initial_login_runtime
             ))]
             Self::BrokeredCalendarWithOwnerChannel(policy) => Some(policy.storage()),
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                feature = "linux-settings-surface",
+                linux_task24_initial_login_runtime
+            ))]
+            Self::BrokeredSettingsWithOwnerChannel(policy) => Some(policy.storage()),
             _ => None,
         }
     }
@@ -2103,6 +2143,34 @@ impl ProcessFilesystemPolicy {
     ) -> std::io::Result<Self> {
         Ok(Self::BrokeredCalendarWithOwnerChannel(
             C3ApplicationCalendarChannelPolicy::new(storage)?,
+        ))
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "linux-settings-surface",
+        linux_task24_initial_login_runtime
+    ))]
+    fn brokered_settings_with_owner_channel(
+        storage: crate::profile_volume_notes_owner::AuthorizedAppStorageRoot,
+    ) -> std::io::Result<Self> {
+        Ok(Self::BrokeredSettingsWithOwnerChannel(
+            C3ApplicationSettingsChannelPolicy::new(storage)?,
+        ))
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "linux-home-app",
+        linux_task24_initial_login_runtime
+    ))]
+    fn brokered_home_with_owner_channel(
+        session: crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard,
+    ) -> std::io::Result<Self> {
+        Ok(Self::BrokeredHomeWithOwnerChannel(
+            C3ApplicationHomeChannelPolicy::new(session)?,
         ))
     }
 }
@@ -2139,6 +2207,22 @@ use linux_x86_64_process::SealedC3ApplicationNotesChannelPolicy as C3Application
 ))]
 use linux_x86_64_process::SealedC3ApplicationCalendarChannelPolicy as C3ApplicationCalendarChannelPolicy;
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "linux-settings-surface",
+    linux_task24_initial_login_runtime
+))]
+use linux_x86_64_process::SealedC3ApplicationSettingsChannelPolicy as C3ApplicationSettingsChannelPolicy;
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "linux-home-app",
+    linux_task24_initial_login_runtime
+))]
+use linux_x86_64_process::SealedC3ApplicationHomeChannelPolicy as C3ApplicationHomeChannelPolicy;
+
 #[cfg(target_os = "linux")]
 struct ProcessEndpointResources {
     pidfd: nagi_init_spawn_contract::SpawnedProcessPidfd,
@@ -2151,12 +2235,13 @@ mod c3_application_owner_channel_tests {
 
     #[test]
     fn typed_owner_channel_keeps_the_same_spawn_pair_and_fixed_app_id() {
-        for (calendar, identifier) in [
-            (false, b"org.nagi.notes".as_slice()),
-            (true, b"org.nagi.calendar".as_slice()),
+        for identifier in [
+            b"org.nagi.notes".as_slice(),
+            b"org.nagi.calendar",
+            b"org.nagi.settings",
         ] {
             let (mut child_endpoint, mut owner_endpoint, app_id) =
-                super::linux_x86_64_process::test_owner_channel_parts(calendar);
+                super::linux_x86_64_process::test_owner_channel_parts(identifier);
             assert_eq!(
                 app_id,
                 nagi_model::AppId::from_identifier(identifier),
@@ -2429,7 +2514,17 @@ impl LinuxExecutionIdentity {
         gid: APP_CALENDAR_GID,
     };
 
+    #[cfg(feature = "linux-home-app")]
+    const APP_HOME: Self = Self {
+        uid: APP_HOME_UID,
+        gid: APP_HOME_GID,
+    };
+
     fn for_application(app_id: nagi_model::AppId) -> Option<Self> {
+        #[cfg(feature = "linux-home-app")]
+        if app_id == nagi_model::AppId::from_identifier(b"org.nagi.home") {
+            return Some(Self::APP_HOME);
+        }
         if app_id == nagi_model::AppId::from_identifier(b"org.nagi.notes") {
             Some(Self::APP_NOTES)
         } else if app_id == nagi_model::AppId::from_identifier(b"com.nagi.notes") {
@@ -4039,6 +4134,9 @@ mod linux_x86_64_process {
     enum SealedC3ApplicationOwnerChannelKind {
         Notes,
         Calendar,
+        Settings,
+        #[cfg(feature = "linux-home-app")]
+        Home,
     }
 
     impl SealedC3ApplicationOwnerChannelKind {
@@ -4046,6 +4144,9 @@ mod linux_x86_64_process {
             match self {
                 Self::Notes => nagi_model::AppId::from_identifier(b"org.nagi.notes"),
                 Self::Calendar => nagi_model::AppId::from_identifier(b"org.nagi.calendar"),
+                Self::Settings => nagi_model::AppId::from_identifier(b"org.nagi.settings"),
+                #[cfg(feature = "linux-home-app")]
+                Self::Home => nagi_model::AppId::from_identifier(b"org.nagi.home"),
             }
         }
     }
@@ -4171,6 +4272,70 @@ mod linux_x86_64_process {
         }
     }
 
+    /// Settings' exact C1 app root and its FD4 pair, kept together like
+    /// Calendar's from prepare to the same child's ownership transfer.
+    #[cfg(all(feature = "linux-settings-surface", linux_task24_initial_login_runtime))]
+    pub(super) struct SealedC3ApplicationSettingsChannelPolicy {
+        storage: crate::profile_volume_notes_owner::AuthorizedAppStorageRoot,
+        channel: SealedC3ApplicationOwnerChannelPair,
+    }
+
+    #[cfg(all(feature = "linux-settings-surface", linux_task24_initial_login_runtime))]
+    impl SealedC3ApplicationSettingsChannelPolicy {
+        pub(super) fn new(
+            storage: crate::profile_volume_notes_owner::AuthorizedAppStorageRoot,
+        ) -> io::Result<Self> {
+            Ok(Self {
+                storage,
+                channel: SealedC3ApplicationOwnerChannelPair::new(
+                    SealedC3ApplicationOwnerChannelKind::Settings,
+                )?,
+            })
+        }
+
+        pub(super) fn storage(
+            &self,
+        ) -> &crate::profile_volume_notes_owner::AuthorizedAppStorageRoot {
+            &self.storage
+        }
+
+        pub(super) fn app_id(&self) -> nagi_model::AppId {
+            self.channel.app_id()
+        }
+    }
+
+    /// Home's Session and its FD4 pair. There is no storage in it, and the
+    /// Session guard only says whether Home may still run.
+    #[cfg(all(feature = "linux-home-app", linux_task24_initial_login_runtime))]
+    pub(super) struct SealedC3ApplicationHomeChannelPolicy {
+        session: crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard,
+        channel: SealedC3ApplicationOwnerChannelPair,
+    }
+
+    #[cfg(all(feature = "linux-home-app", linux_task24_initial_login_runtime))]
+    impl SealedC3ApplicationHomeChannelPolicy {
+        pub(super) fn new(
+            session: crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard,
+        ) -> io::Result<Self> {
+            Ok(Self {
+                session,
+                channel: SealedC3ApplicationOwnerChannelPair::new(
+                    SealedC3ApplicationOwnerChannelKind::Home,
+                )?,
+            })
+        }
+
+        pub(super) fn app_id(&self) -> nagi_model::AppId {
+            self.channel.app_id()
+        }
+
+        pub(super) fn session_guard(
+            &self,
+        ) -> crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard {
+            self.session.clone()
+        }
+    }
+
     /// Opaque C3-minted FD 4 endpoint. Only this module can construct one;
     /// C2 receives it by consuming the exact live-child handoff.
     pub(super) struct SealedC3ApplicationOwnerChannelHandoff {
@@ -4213,7 +4378,10 @@ mod linux_x86_64_process {
 
         /// The exit code, or the signal that ended the child. A child that
         /// PID 1 had to kill reports the signal.
-        #[cfg_attr(not(test), expect(dead_code, reason = "Home's launch reads it next"))]
+        #[cfg_attr(
+            not(any(test, feature = "linux-home-app")),
+            expect(dead_code, reason = "only Home's launch reads it")
+        )]
         pub(super) fn exit_status(&self) -> ServiceExitStatus {
             self.exit_status
         }
@@ -4380,18 +4548,19 @@ mod linux_x86_64_process {
 
     #[cfg(test)]
     pub(super) fn test_owner_channel_parts(
-        calendar: bool,
+        identifier: &[u8],
     ) -> (
         std::os::unix::net::UnixStream,
         std::os::unix::net::UnixStream,
         nagi_model::AppId,
     ) {
-        let pair = if calendar {
-            SealedC3ApplicationOwnerChannelPair::new(SealedC3ApplicationOwnerChannelKind::Calendar)
-        } else {
-            SealedC3ApplicationOwnerChannelPair::new(SealedC3ApplicationOwnerChannelKind::Notes)
-        }
-        .expect("the C3 test socket pair should be created");
+        let kind = match identifier {
+            b"org.nagi.calendar" => SealedC3ApplicationOwnerChannelKind::Calendar,
+            b"org.nagi.settings" => SealedC3ApplicationOwnerChannelKind::Settings,
+            _ => SealedC3ApplicationOwnerChannelKind::Notes,
+        };
+        let pair = SealedC3ApplicationOwnerChannelPair::new(kind)
+            .expect("the C3 test socket pair should be created");
         let app_id = pair.app_id();
         let (child_endpoint, owner_handoff) = pair.into_test_parts();
         (child_endpoint, owner_handoff.into_stream(), app_id)
@@ -8099,6 +8268,11 @@ mod linux_x86_64_process {
         #[cfg(all(feature = "linux-notes-app", linux_task24_initial_login_runtime))]
         notes_broker_attachment:
             Option<std::sync::Arc<crate::profile_volume_notes_owner::AuthorizedNotesAttachment>>,
+        /// The Session of an app that has no storage. PID 1 stops the child
+        /// when it ends, as for the storage and brokers above.
+        #[cfg(all(feature = "linux-home-app", linux_task24_initial_login_runtime))]
+        storageless_session:
+            Option<crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard>,
         app_storage_revocation_sent: bool,
         endpoint: Option<StdOwnedFd>,
         application_owner_channel: Option<C3ApplicationOwnerChannelHandoff>,
@@ -8613,6 +8787,42 @@ mod linux_x86_64_process {
                     }
                     policy.channel.child_endpoint.as_raw_fd()
                 }
+                #[cfg(all(
+                    target_os = "linux",
+                    target_arch = "x86_64",
+                    feature = "linux-settings-surface",
+                    linux_task24_initial_login_runtime
+                ))]
+                ProcessFilesystemPolicy::BrokeredSettingsWithOwnerChannel(policy) => {
+                    use std::os::fd::AsRawFd;
+                    if policy.app_id() != nagi_model::AppId::from_identifier(b"org.nagi.settings")
+                        || policy.storage.app_id() != policy.app_id()
+                        || LinuxExecutionIdentity::for_application(policy.storage.app_id())
+                            != Some(execution_identity)
+                        || endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel
+                        || policy.storage.session_is_live().is_err()
+                    {
+                        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                    }
+                    policy.channel.child_endpoint.as_raw_fd()
+                }
+
+                #[cfg(all(
+                    target_os = "linux",
+                    target_arch = "x86_64",
+                    feature = "linux-home-app",
+                    linux_task24_initial_login_runtime
+                ))]
+                ProcessFilesystemPolicy::BrokeredHomeWithOwnerChannel(policy) => {
+                    use std::os::fd::AsRawFd;
+                    if execution_identity != LinuxExecutionIdentity::APP_HOME
+                        || endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel
+                        || policy.session.with_live_session_effect(|| ()).is_err()
+                    {
+                        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                    }
+                    policy.channel.child_endpoint.as_raw_fd()
+                }
                 _ => -1,
             };
             let private_filesystem =
@@ -8854,6 +9064,11 @@ mod linux_x86_64_process {
                             linux_task24_initial_login_runtime
                         ))]
                         notes_broker_attachment: None,
+                        #[cfg(all(
+                            feature = "linux-home-app",
+                            linux_task24_initial_login_runtime
+                        ))]
+                        storageless_session: None,
                         app_storage_revocation_sent: false,
                         endpoint: None,
                         application_owner_channel: None,
@@ -8898,6 +9113,29 @@ mod linux_x86_64_process {
                         ))]
                         ProcessFilesystemPolicy::BrokeredCalendarWithOwnerChannel(policy) => {
                             child.app_storage = Some(policy.storage);
+                            child.application_owner_channel =
+                                Some(policy.channel.into_owner_handoff());
+                        }
+                        #[cfg(all(
+                            target_os = "linux",
+                            target_arch = "x86_64",
+                            feature = "linux-settings-surface",
+                            linux_task24_initial_login_runtime
+                        ))]
+                        ProcessFilesystemPolicy::BrokeredSettingsWithOwnerChannel(policy) => {
+                            child.app_storage = Some(policy.storage);
+                            child.application_owner_channel =
+                                Some(policy.channel.into_owner_handoff());
+                        }
+
+                        #[cfg(all(
+                            target_os = "linux",
+                            target_arch = "x86_64",
+                            feature = "linux-home-app",
+                            linux_task24_initial_login_runtime
+                        ))]
+                        ProcessFilesystemPolicy::BrokeredHomeWithOwnerChannel(policy) => {
+                            child.storageless_session = Some(policy.session);
                             child.application_owner_channel =
                                 Some(policy.channel.into_owner_handoff());
                         }
@@ -9105,12 +9343,21 @@ mod linux_x86_64_process {
                 child.raw.notes_broker_session.take();
                 return Ok(Some(status));
             }
+            #[cfg(all(feature = "linux-home-app", linux_task24_initial_login_runtime))]
+            let storageless_session_ended = child
+                .raw
+                .storageless_session
+                .as_ref()
+                .is_some_and(|session| session.with_live_session_effect(|| ()).is_err());
+            #[cfg(not(all(feature = "linux-home-app", linux_task24_initial_login_runtime)))]
+            let storageless_session_ended = false;
             if !child.raw.app_storage_revocation_sent
-                && (child
-                    .raw
-                    .app_storage
-                    .as_ref()
-                    .is_some_and(|root| root.session_is_live().is_err())
+                && (storageless_session_ended
+                    || child
+                        .raw
+                        .app_storage
+                        .as_ref()
+                        .is_some_and(|root| root.session_is_live().is_err())
                     || child
                         .raw
                         .files_broker_session
@@ -9365,6 +9612,10 @@ fn backend_error_for_package_session_owner(error: PackageServiceSessionOwnerErro
     all(target_os = "linux", target_arch = "x86_64", feature = "m10-desktop")
 ))]
 fn app_receives_system_locale_argument(app_id: &nagi_model::AppId) -> bool {
+    #[cfg(feature = "linux-home-app")]
+    if app_id == &nagi_model::AppId::from_identifier(b"org.nagi.home") {
+        return true;
+    }
     app_id == &nagi_model::AppId::from_identifier(b"org.nagi.files")
         || app_id == &nagi_model::AppId::from_identifier(b"org.nagi.notes")
         || app_id == &nagi_model::AppId::from_identifier(b"org.nagi.calendar")
@@ -9434,6 +9685,30 @@ where
                 return Err(BackendError::IdentityRejected);
             }
             (policy.storage().app_id(), policy.storage().session_guard())
+        }
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            feature = "linux-settings-surface",
+            linux_task24_initial_login_runtime
+        ))]
+        ProcessFilesystemPolicy::BrokeredSettingsWithOwnerChannel(policy) => {
+            if policy.app_id() != AppId::from_identifier(b"org.nagi.settings")
+                || policy.storage().app_id() != policy.app_id()
+            {
+                return Err(BackendError::IdentityRejected);
+            }
+            (policy.storage().app_id(), policy.storage().session_guard())
+        }
+
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            feature = "linux-home-app",
+            linux_task24_initial_login_runtime
+        ))]
+        ProcessFilesystemPolicy::BrokeredHomeWithOwnerChannel(policy) => {
+            (policy.app_id(), policy.session_guard())
         }
         _ => return Err(BackendError::IdentityRejected),
     };
@@ -9810,6 +10085,11 @@ const APP_SETTINGS_UID: u32 = crate::profile_volume_notes_owner::SETTINGS_APP_UI
 const APP_SETTINGS_GID: u32 = crate::profile_volume_notes_owner::SETTINGS_APP_GID;
 const APP_CALENDAR_UID: u32 = crate::profile_volume_notes_owner::CALENDAR_APP_UID;
 const APP_CALENDAR_GID: u32 = crate::profile_volume_notes_owner::CALENDAR_APP_GID;
+// Home has no storage on Data, so only C3 needs its identity.
+#[cfg(feature = "linux-home-app")]
+const APP_HOME_UID: u32 = 65_527;
+#[cfg(feature = "linux-home-app")]
+const APP_HOME_GID: u32 = 65_527;
 #[cfg(all(linux_dev_preview_smoke, target_os = "linux", target_arch = "x86_64"))]
 const DEV_INPUT_PATH: &str = "/run/nagi/dev-service.runtime";
 #[cfg(all(linux_dev_preview_smoke, target_os = "linux", target_arch = "x86_64"))]
@@ -15520,6 +15800,29 @@ mod tests {
         assert!(app_receives_system_locale_argument(&settings));
         assert!(!app_receives_system_locale_argument(&identity));
         assert!(!app_receives_system_locale_argument(&other_settings));
+    }
+
+    #[test]
+    fn home_has_its_own_identity_and_locale_only_with_its_feature() {
+        let home = AppId::from_identifier(b"org.nagi.home");
+        let enabled = cfg!(feature = "linux-home-app");
+        assert_eq!(app_receives_system_locale_argument(&home), enabled);
+        let identity = LinuxExecutionIdentity::for_application(home);
+        assert_eq!(identity.is_some(), enabled);
+        if let Some(identity) = identity {
+            assert_eq!((identity.uid, identity.gid), (65_527, 65_527));
+            for other in [
+                LinuxExecutionIdentity::APP_NOTES,
+                LinuxExecutionIdentity::APP_FILES,
+                LinuxExecutionIdentity::APP_SETTINGS,
+                LinuxExecutionIdentity::APP_CALENDAR,
+                LinuxExecutionIdentity::DEV_NOTES_DESKTOP,
+                LinuxExecutionIdentity::DEV_SERVICE,
+            ] {
+                assert_ne!(identity.uid, other.uid);
+                assert_ne!(identity.gid, other.gid);
+            }
+        }
     }
 
     #[test]

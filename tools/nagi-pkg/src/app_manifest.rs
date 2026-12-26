@@ -27,6 +27,13 @@ pub struct ValidatedManifest {
 }
 
 pub fn load_manifest(path: &Path) -> Result<ValidatedManifest, String> {
+    with_manifest_contract(path, summarize_manifest)
+}
+
+fn with_manifest_contract<T>(
+    path: &Path,
+    consume: impl FnOnce(&AppManifestContract<'_>) -> Result<T, String>,
+) -> Result<T, String> {
     let file = File::open(path).map_err(|error| format!("manifest cannot be opened: {error}"))?;
     let mut limited: Take<File> = file.take(MAX_APP_MANIFEST_BYTES + 1);
     let mut bytes = Vec::new();
@@ -45,7 +52,7 @@ pub fn load_manifest(path: &Path) -> Result<ValidatedManifest, String> {
             error.column()
         )
     })?;
-    validate_manifest_document(&document)
+    with_manifest_document(&document, consume)
 }
 
 struct UniqueJsonValue(Value);
@@ -129,7 +136,15 @@ impl<'de> Visitor<'de> for UniqueJsonVisitor {
     }
 }
 
+#[cfg(test)]
 fn validate_manifest_document(document: &Value) -> Result<ValidatedManifest, String> {
+    with_manifest_document(document, summarize_manifest)
+}
+
+fn with_manifest_document<T>(
+    document: &Value,
+    consume: impl FnOnce(&AppManifestContract<'_>) -> Result<T, String>,
+) -> Result<T, String> {
     let root = object(document, "manifest")?;
     ensure_fields(
         root,
@@ -365,13 +380,18 @@ fn validate_manifest_document(document: &Value) -> Result<ValidatedManifest, Str
         .validate_detailed()
         .map_err(|error| error.to_string())?;
 
+    consume(&contract)
+}
+
+fn summarize_manifest(contract: &AppManifestContract<'_>) -> Result<ValidatedManifest, String> {
+    let identity = contract.identity;
     Ok(ValidatedManifest {
         app_id: identity.app_id(),
-        identifier: identifier.to_owned(),
-        version: app_version.to_owned(),
-        origin,
-        publisher_id: publisher_id.map(str::to_owned),
-        sdk_contract_version,
+        identifier: identity.identifier().to_owned(),
+        version: identity.version().to_owned(),
+        origin: identity.origin(),
+        publisher_id: identity.publisher_id().map(str::to_owned),
+        sdk_contract_version: contract.sdk_contract_version,
     })
 }
 
@@ -502,6 +522,404 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn validated_sdk_json_reaches_the_signed_install_without_a_second_parser() {
+        use super::with_manifest_contract;
+        use ed25519_dalek::{Signer, SigningKey};
+        use nagi_home_search::{
+            actions::TypedAction,
+            registry::{AppRegistry, PackageRegistryAdapter},
+        };
+        use nagi_init_package_provider::{
+            linux_package_persistence::LinuxInstalledPackagePersistence,
+            package_trust::{
+                InstallationState, PackageSecurityProvider, PackageServiceSessionOwner,
+                PackageServiceSessionOwnerError, SdkManifestInstallError,
+            },
+        };
+        use nagi_package::{
+            build_xapp, InstallPolicy, PackageError, PackageService, SIGNATURE_BYTES,
+        };
+        use std::os::unix::fs::MetadataExt;
+
+        struct TestRoot(PathBuf);
+        impl Drop for TestRoot {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = TestRoot(temporary_path("signed-sdk-install"));
+        fs::create_dir(&root.0).unwrap();
+        let store = root.0.join("store");
+        fs::create_dir(&store).unwrap();
+        let open_store = || {
+            let file = fs::File::open(&store).unwrap();
+            let uid = file.metadata().unwrap().uid();
+            LinuxInstalledPackagePersistence::from_trusted_directory(file, uid).unwrap()
+        };
+        let mut blobs = open_store();
+        let mut index = open_store();
+        let key = SigningKey::from_bytes(&[9; 32]);
+        let public = key.verifying_key().to_bytes();
+        let legacy = b"id=com.nagi.sdk-fixture.notes\nname=Signed Notes\nversion=0.1.0\nentry=notes.napp\nsurfaces=compact\ngrant=storage.read\ngrant=storage.write\n";
+        let signed_fixture = |manifest: &[u8], executable: &[u8]| {
+            let mut bytes = vec![0; 4096];
+            let length = build_xapp(
+                manifest,
+                executable,
+                b"",
+                b"",
+                b"",
+                &[0; SIGNATURE_BYTES],
+                &mut bytes,
+            )
+            .unwrap();
+            let signed_length = length - SIGNATURE_BYTES;
+            let signature = key.sign(&bytes[..signed_length]).to_bytes();
+            bytes[signed_length..length].copy_from_slice(&signature);
+            bytes.truncate(length);
+            bytes
+        };
+        let package_bytes = signed_fixture(legacy, b"synthetic Notes executable");
+        let package = package_bytes.as_slice();
+        let mut owner = PackageServiceSessionOwner::new(Some(&public), PackageService::new());
+        let policy = InstallPolicy {
+            developer_mode: false,
+            require_signature: true,
+        };
+        let json_path = root.0.join("manifest.json");
+        let nested_entry = fixture("notes.json");
+        fs::write(&json_path, serde_json::to_vec(&nested_entry).unwrap()).unwrap();
+        with_manifest_contract(&json_path, |sdk| {
+            assert_eq!(
+                owner
+                    .install_with_sdk_manifest(package, sdk, policy, &mut blobs, &mut index)
+                    .unwrap_err(),
+                SdkManifestInstallError::EntrypointMismatch
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+        let mut valid = nested_entry;
+        valid["entrypoint"]["target"] = json!("notes.napp");
+
+        for (pointer, value, expected) in [
+            (
+                "/id",
+                json!("invalid"),
+                "id must be a reverse-domain identifier",
+            ),
+            (
+                "/version",
+                json!("1.0.0-01"),
+                "version must be a semantic version",
+            ),
+            (
+                "/entrypoint/target",
+                json!("../notes.napp"),
+                "entrypoint.target",
+            ),
+            (
+                "/requestedCapabilities/0/id",
+                json!("INVALID"),
+                "requestedCapabilities[0].id",
+            ),
+        ] {
+            let mut invalid = valid.clone();
+            *invalid.pointer_mut(pointer).unwrap() = value;
+            fs::write(&json_path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+            let cli_error = load_manifest(&json_path).unwrap_err();
+            assert!(cli_error.contains(expected), "{pointer}: {cli_error}");
+            let install_error = with_manifest_contract(&json_path, |_| -> Result<(), String> {
+                panic!("malformed SDK JSON reached the installer")
+            })
+            .unwrap_err();
+            assert_eq!(install_error, cli_error, "{pointer}");
+            assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+        }
+
+        for (pointer, value, expected) in [
+            (
+                "/id",
+                json!("com.nagi.sdk-fixture.other"),
+                SdkManifestInstallError::IdentifierMismatch,
+            ),
+            (
+                "/version",
+                json!("0.2.0"),
+                SdkManifestInstallError::VersionMismatch,
+            ),
+            (
+                "/requestedCapabilities/1/id",
+                json!("files.search"),
+                SdkManifestInstallError::CapabilitiesMismatch,
+            ),
+        ] {
+            let mut mismatched = valid.clone();
+            *mismatched.pointer_mut(pointer).unwrap() = value;
+            fs::write(&json_path, serde_json::to_vec(&mismatched).unwrap()).unwrap();
+            load_manifest(&json_path).unwrap();
+            with_manifest_contract(&json_path, |sdk| {
+                assert_eq!(
+                    owner
+                        .install_with_sdk_manifest(package, sdk, policy, &mut blobs, &mut index)
+                        .unwrap_err(),
+                    expected,
+                    "{pointer}"
+                );
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+        }
+
+        fs::write(&json_path, serde_json::to_vec(&valid).unwrap()).unwrap();
+        let mut unsigned = [0; 4096];
+        let unsigned_length = build_xapp(
+            legacy,
+            b"synthetic Notes executable",
+            b"",
+            b"",
+            b"",
+            &[],
+            &mut unsigned,
+        )
+        .unwrap();
+        with_manifest_contract(&json_path, |sdk| {
+            assert_eq!(
+                owner
+                    .install_with_sdk_manifest(
+                        &unsigned[..unsigned_length],
+                        sdk,
+                        InstallPolicy {
+                            developer_mode: true,
+                            require_signature: false
+                        },
+                        &mut blobs,
+                        &mut index,
+                    )
+                    .unwrap_err(),
+                SdkManifestInstallError::Package(PackageServiceSessionOwnerError::Package(
+                    PackageError::SignatureRequired
+                ))
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+
+        with_manifest_contract(&json_path, |sdk| {
+            assert_eq!(sdk.display_name.ja_jp, Some("メモ例"));
+            assert_eq!(sdk.intents[0].id, "notes.open-note");
+            assert_eq!(sdk.background_services[0].id, "notes.indexer");
+            assert_eq!(
+                sdk.requested_capabilities[1].purpose_key,
+                Some("notes.write_purpose")
+            );
+            owner
+                .install_with_sdk_manifest(package, sdk, policy, &mut blobs, &mut index)
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        drop(owner);
+        drop(blobs);
+        drop(index);
+
+        let reopened_store = open_store();
+        let mut reopened = PackageServiceSessionOwner::restore_from_persistent_storage(
+            Some(&public),
+            policy,
+            &reopened_store,
+            &reopened_store,
+        )
+        .unwrap();
+        let id = b"com.nagi.sdk-fixture.notes";
+        let installed_bytes = reopened
+            .read_installed_system_service_package(id, &reopened_store)
+            .unwrap();
+        assert_eq!(installed_bytes, package);
+        let installed = reopened
+            .capture_for_system_service(&installed_bytes, id)
+            .unwrap();
+        assert_eq!(installed.manifest_id(), id);
+        let lease = reopened
+            .lease_for_system_service_dispatch(&installed)
+            .unwrap();
+        let home = PackageRegistryAdapter::new(lease.inventory());
+        let apps = home.list().unwrap();
+        let [app] = apps.as_slice() else {
+            panic!("expected only the installed fixture in Home");
+        };
+        assert_eq!(app.app_id, installed.app_id());
+        assert_eq!(app.manifest_name_fallback.as_deref(), Some("Signed Notes"));
+        assert_eq!(
+            app.launch_action,
+            TypedAction::LaunchApp {
+                app_id: installed.app_id(),
+            }
+        );
+        assert!(!app.availability.is_launchable());
+        let provider = PackageSecurityProvider::new(Some(&public), lease.inventory());
+        let inspection = provider.inspect(&installed_bytes).unwrap();
+        assert_eq!(
+            inspection.installation,
+            InstallationState::Installed {
+                generation: installed.generation(),
+            }
+        );
+        let other_package = signed_fixture(
+            b"id=com.nagi.sdk-fixture.other\nname=Other Signed App\nversion=0.1.0\nentry=other.napp\nsurfaces=compact\n",
+            b"synthetic uninstalled executable",
+        );
+        let other = provider.inspect(&other_package).unwrap();
+        assert_eq!(other.installation, InstallationState::NotInstalled);
+        assert_eq!(
+            reopened
+                .capture_for_system_service(&other_package, other.verified_package.manifest().id())
+                .unwrap_err(),
+            PackageServiceSessionOwnerError::NotInstalled
+        );
+        assert_eq!(home.list().unwrap(), apps);
+        let manifest = inspection.verified_package.manifest();
+        assert_eq!(manifest.name(), b"Signed Notes");
+        assert_eq!(manifest.version(), b"0.1.0");
+        assert_eq!(manifest.entry(), b"notes.napp");
+        assert!(manifest
+            .grants()
+            .eq([&b"storage.read"[..], &b"storage.write"[..]]));
+
+        let newer_bytes = signed_fixture(
+            b"id=com.nagi.sdk-fixture.notes\nname=Updated Signed Notes\nversion=0.2.0\nentry=notes.napp\nsurfaces=compact\ngrant=storage.read\n",
+            b"synthetic updated Notes executable",
+        );
+        let mut wrong_version = valid.clone();
+        wrong_version["version"] = json!("0.3.0");
+        let mut old_grants = valid.clone();
+        old_grants["version"] = json!("0.2.0");
+        for (invalid, failure) in [
+            (wrong_version, SdkManifestInstallError::VersionMismatch),
+            (old_grants, SdkManifestInstallError::CapabilitiesMismatch),
+        ] {
+            fs::write(&json_path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+            with_manifest_contract(&json_path, |sdk| {
+                assert_eq!(
+                    reopened
+                        .install_with_sdk_manifest(
+                            &newer_bytes,
+                            sdk,
+                            policy,
+                            &mut open_store(),
+                            &mut open_store(),
+                        )
+                        .unwrap_err(),
+                    failure
+                );
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                reopened
+                    .read_installed_system_service_package(id, &reopened_store)
+                    .unwrap(),
+                installed_bytes
+            );
+            assert!(reopened
+                .lease_for_system_service_dispatch(&installed)
+                .is_ok());
+        }
+
+        valid["version"] = json!("0.2.0");
+        valid["requestedCapabilities"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        fs::write(&json_path, serde_json::to_vec(&valid).unwrap()).unwrap();
+        with_manifest_contract(&json_path, |sdk| {
+            reopened
+                .install_with_sdk_manifest(
+                    &newer_bytes,
+                    sdk,
+                    policy,
+                    &mut open_store(),
+                    &mut open_store(),
+                )
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let current_bytes = reopened
+            .read_installed_system_service_package(id, &reopened_store)
+            .unwrap();
+        assert_eq!(current_bytes, newer_bytes);
+        let current = reopened
+            .capture_for_system_service(&current_bytes, id)
+            .unwrap();
+        assert_eq!(current.app_id(), installed.app_id());
+        assert!(current.generation() > installed.generation());
+        assert_eq!(
+            reopened.lease_for_system_service_dispatch(&installed).err(),
+            Some(PackageServiceSessionOwnerError::StaleGeneration {
+                captured: installed.generation(),
+                current: current.generation(),
+            })
+        );
+        assert_eq!(
+            reopened
+                .capture_for_system_service(&installed_bytes, id)
+                .unwrap_err(),
+            PackageServiceSessionOwnerError::InstalledPackageBytesMismatch
+        );
+        drop(reopened);
+        drop(reopened_store);
+
+        let reopened_after_update = open_store();
+        let owner_after_update = PackageServiceSessionOwner::restore_from_persistent_storage(
+            Some(&public),
+            policy,
+            &reopened_after_update,
+            &reopened_after_update,
+        )
+        .unwrap();
+        let persisted = owner_after_update
+            .read_installed_system_service_package(id, &reopened_after_update)
+            .unwrap();
+        assert_eq!(persisted, newer_bytes);
+        let restored = owner_after_update
+            .capture_for_system_service(&persisted, id)
+            .unwrap();
+        assert_eq!(restored.generation(), current.generation());
+        let lease = owner_after_update
+            .lease_for_system_service_dispatch(&restored)
+            .unwrap();
+        let [updated_app] = PackageRegistryAdapter::new(lease.inventory())
+            .list()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(updated_app.app_id, current.app_id());
+        assert_eq!(
+            updated_app.manifest_name_fallback.as_deref(),
+            Some("Updated Signed Notes")
+        );
+        let updated = PackageSecurityProvider::new(Some(&public), lease.inventory())
+            .inspect(&persisted)
+            .unwrap();
+        assert_eq!(
+            updated.installation,
+            InstallationState::Installed {
+                generation: current.generation(),
+            }
+        );
+        assert!(updated
+            .verified_package
+            .manifest()
+            .grants()
+            .eq([&b"storage.read"[..]]));
+    }
+
     fn fixture(name: &str) -> Value {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../sdk/rust/fixtures/manifests")
@@ -571,6 +989,165 @@ mod tests {
         document["resources"] = fixture("files.json")["resources"].take();
         document["icon"] = json!("appres://.icon.svg");
         document
+    }
+
+    #[test]
+    fn sdk_manifest_consumer_receives_identity_display_and_state_fields() {
+        use super::with_manifest_document;
+        use nagi_sdk::app_contract::{
+            AppEntrypoint, AppOrigin, AppStateVersion, DisplayName, EntrypointKind,
+            StateCompatibility, APP_MANIFEST_SCHEMA_VERSION, SDK_CONTRACT_VERSION,
+        };
+
+        with_manifest_document(&complete_manifest(), |contract| {
+            assert_eq!(contract.schema_version, APP_MANIFEST_SCHEMA_VERSION);
+            assert_eq!(contract.sdk_contract_version, SDK_CONTRACT_VERSION);
+            assert_eq!(contract.identity.identifier(), "com.nagi.sdk-fixture.notes");
+            assert_eq!(contract.identity.version(), "0.1.0");
+            assert_eq!(contract.identity.origin(), AppOrigin::FirstParty);
+            assert_eq!(contract.identity.publisher_id(), Some("com.nagi"));
+            assert_eq!(
+                contract.display_name,
+                DisplayName {
+                    en_us: "Notes Fixture",
+                    ja_jp: Some("メモ例"),
+                }
+            );
+            assert_eq!(contract.supported_locales, ["en-US", "ja-JP"]);
+            assert_eq!(contract.icon, Some("appres://.icon.svg"));
+            assert_eq!(
+                contract.entrypoint,
+                AppEntrypoint {
+                    kind: EntrypointKind::Native,
+                    target: "bin/notes.napp",
+                }
+            );
+            assert_eq!(
+                contract.state,
+                StateCompatibility {
+                    current: AppStateVersion(2),
+                    minimum_readable: AppStateVersion(1),
+                }
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn sdk_manifest_consumer_receives_ordered_declarations_and_optional_fields() {
+        use super::with_manifest_document;
+        use nagi_sdk::app_contract::{
+            BackgroundServiceDeclaration, CapabilityRequest, IntentDeclaration, ResourceReference,
+        };
+
+        with_manifest_document(&complete_manifest(), |contract| {
+            assert_eq!(
+                contract.resources,
+                [ResourceReference {
+                    id: "files.icon",
+                    uri: "appres://icons/files.svg",
+                    media_type: Some("image/svg+xml"),
+                }]
+            );
+            assert_eq!(
+                contract.intents,
+                [IntentDeclaration {
+                    id: "notes.open-note",
+                    version: 1,
+                    payload_type: "nagi.note-reference@1",
+                    route_id: Some("open-note"),
+                }]
+            );
+            assert_eq!(
+                contract.requested_capabilities,
+                [
+                    CapabilityRequest {
+                        id: "storage.read",
+                        purpose_key: Some("notes.read_purpose"),
+                    },
+                    CapabilityRequest {
+                        id: "storage.write",
+                        purpose_key: Some("notes.write_purpose"),
+                    },
+                ]
+            );
+            assert_eq!(
+                contract.background_services,
+                [BackgroundServiceDeclaration {
+                    id: "notes.indexer",
+                    entrypoint: "bin/indexer.napp",
+                    activation: "deferred",
+                }]
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn sdk_manifest_consumer_is_not_called_when_the_cli_rejects_the_input() {
+        use super::{summarize_manifest, with_manifest_contract};
+
+        let path = temporary_path("consumer-diagnostics.json");
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        for (pointer, value, diagnostic) in [
+            (
+                "/id",
+                json!("invalid"),
+                "manifest.id must be a reverse-domain identifier",
+            ),
+            (
+                "/version",
+                json!("1.0.0-01"),
+                "manifest.version must be a semantic version",
+            ),
+            (
+                "/requestedCapabilities/1/id",
+                json!("files"),
+                "manifest.requestedCapabilities[1].id must be a namespaced capability ID",
+            ),
+            (
+                "/sdkContractVersion/minor",
+                json!(1),
+                "manifest.sdkContractVersion must be compatible with host 1.0 (requested 1.1)",
+            ),
+            (
+                "/displayName/ja-JP",
+                json!(42),
+                "manifest.displayName.ja-JP must be a string",
+            ),
+            (
+                "/backgroundServices/0/activation",
+                json!("unspecified"),
+                "manifest.backgroundServices[0].activation must be deferred, on-demand or system-event",
+            ),
+            (
+                "/stateCompatibility/minimumReadableVersion",
+                json!(3),
+                "manifest.stateCompatibility.minimumReadableVersion must not exceed currentVersion",
+            ),
+        ] {
+            let mut document = complete_manifest();
+            *document.pointer_mut(pointer).unwrap() = value;
+            fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+            let cli_error = load_manifest(&path).unwrap_err();
+            let consumer_error = with_manifest_contract::<()>(&path, |_| {
+                panic!("a rejected SDK manifest reached the consumer")
+            })
+            .unwrap_err();
+            assert_eq!(cli_error, diagnostic);
+            assert_eq!(consumer_error, cli_error);
+        }
+        fs::write(&path, serde_json::to_vec(&complete_manifest()).unwrap()).unwrap();
+        let expected = load_manifest(&path).unwrap();
+        let accepted = with_manifest_contract(&path, summarize_manifest).unwrap();
+        assert_eq!(accepted, expected);
+        fs::remove_file(path).unwrap();
     }
 
     fn check(pointer: &str, value: Value, message: &str) {

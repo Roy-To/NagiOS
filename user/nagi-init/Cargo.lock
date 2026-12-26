@@ -545,6 +545,7 @@ dependencies = [
  "nagi-search",
  "nagi-search-ipc",
  "nagi-service-contract",
+ "nagi-settings-owner-channel",
  "nagi-slot-manifest",
  "nagi-system-principal-contract",
  "nagi-system-service-launch",
@@ -565,6 +566,7 @@ version = "0.1.0"
 dependencies = [
  "nagi-model",
  "nagi-package",
+ "nagi-sdk",
  "sha2",
 ]
 
@@ -719,6 +721,14 @@ name = "nagi-service-contract"
 version = "0.1.0"
 dependencies = [
  "nagi-capability",
+]
+
+[[package]]
+name = "nagi-settings-owner-channel"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
