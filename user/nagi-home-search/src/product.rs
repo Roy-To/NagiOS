@@ -451,6 +451,7 @@ impl Session {
         self.search = None;
         self.search_due = false;
         self.home.receive_open_refused(app_id);
+        self.wheel = VerticalWheel::default();
         self.draw_due = true;
     }
 
@@ -701,6 +702,57 @@ mod tests {
                 app_id: offscreen
             }))
         );
+    }
+
+    #[test]
+    fn owner_refusal_discards_fractional_wheel_input_from_the_previous_selection() {
+        let apps = (0..8)
+            .map(|index| OwnerApp {
+                id: format!("org.nagi.fixture{index}"),
+                name: format!("Fixture {index}"),
+            })
+            .collect::<Vec<_>>();
+        let listing = registered_apps(&apps).unwrap();
+        let mut session = Session::new(
+            (320, 160),
+            Locale::EnUs,
+            Arc::new(RegistrySnapshot::new(listing.descriptors).unwrap()),
+            None,
+            CapabilityContext::default(),
+        );
+        assert!(session.settle().is_some());
+        let wheel = |session: &Session, sequence| {
+            let x = 12;
+            let y = (0..160)
+                .find(|&y| session.home_targets[0].contains(x, y))
+                .unwrap();
+            SurfaceInputEvent {
+                surface_id: 1,
+                surface_generation: 1,
+                focus_generation: 1,
+                sequence,
+                kind: SurfaceInputKind::PointerWheel {
+                    x,
+                    y,
+                    horizontal: 0,
+                    vertical: -60,
+                },
+            }
+        };
+        assert_eq!(session.apply(wheel(&session, 1)), None);
+        assert!(session.settle().is_none());
+
+        let refused = AppId::from_identifier(apps[4].id.as_bytes());
+        session.show_not_opened(refused);
+        assert!(session.settle().is_some());
+        assert_eq!(session.apply(wheel(&session, 2)), None);
+        assert!(session.settle().is_none());
+        assert!(session
+            .home
+            .frame()
+            .rows
+            .iter()
+            .any(|row| row.selected && row.app_id == refused));
     }
 
     #[test]
