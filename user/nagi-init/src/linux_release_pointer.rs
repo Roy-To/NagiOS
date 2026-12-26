@@ -324,6 +324,51 @@ mod linux {
         }
 
         #[test]
+        fn first_frame_pointer_boundary_discards_old_wheel_and_incomplete_motion() {
+            use super::super::super::prepare_pointer_for_displayed_frame;
+            use super::super::{
+                SurfaceInputKind, EV_REL, EV_SYN, REL_WHEEL, REL_WHEEL_HI_RES, SYN_REPORT,
+            };
+
+            let (mut input, reader) = UnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            let mut pointer = Some(PointerDevice {
+                device: File::from(OwnedFd::from(reader)),
+                state: PointerState::new(20, 12),
+            });
+            write_record(&mut input, EV_REL, REL_X, 9);
+            write_record(&mut input, EV_REL, REL_WHEEL_HI_RES, 45);
+            assert!(pointer.as_mut().unwrap().read_report().unwrap().is_none());
+
+            // Finish the old report while the first frame is painting.
+            write_record(&mut input, EV_SYN, SYN_REPORT, 0);
+            prepare_pointer_for_displayed_frame(&mut pointer, false);
+
+            write_record(&mut input, EV_REL, REL_X, -2);
+            write_record(&mut input, EV_REL, REL_WHEEL, -1);
+            write_record(&mut input, EV_REL, REL_WHEEL_HI_RES, -35);
+            write_record(&mut input, EV_SYN, SYN_REPORT, 0);
+            prepare_pointer_for_displayed_frame(&mut pointer, true);
+
+            let device = pointer.as_mut().unwrap();
+            let report = device.read_report().unwrap().unwrap();
+            assert!(!report.reset);
+            assert_eq!(
+                report.events,
+                [
+                    SurfaceInputKind::PointerMotion { x: 8, y: 6 },
+                    SurfaceInputKind::PointerWheel {
+                        x: 8,
+                        y: 6,
+                        horizontal: 0,
+                        vertical: -35,
+                    },
+                ],
+            );
+            assert!(device.read_report().unwrap().is_none());
+        }
+
+        #[test]
         fn home_then_selected_app_drain_old_input_before_launch_first_frame_and_return() {
             use super::super::super::{
                 prepare_pointer_for_displayed_frame, with_application_pointer_route,
