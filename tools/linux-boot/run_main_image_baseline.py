@@ -53,8 +53,11 @@ def with_workload(bundle, worker, output, extra_files=()):
         (output / name).symlink_to(bundle / name)
     _, entries = _parse_newc_records((bundle / "initramfs.cpio").read_bytes())
     names = {name for name, _, _ in entries}
-    if ({PRODUCT_INIT, "tmp/m28-workload"} |
-            {name for name, _, _ in extra_files}) & names:
+    extras = tuple(extra_files)
+    extra_names = {name for name, _, _ in extras}
+    workload_paths = {PRODUCT_INIT, "tmp/m28-workload"}
+    if (workload_paths & names or extra_names & (names | workload_paths)
+            or len(extra_names) != len(extras)):
         raise ValueError("the workload paths already exist in the bundle")
     files = [(PRODUCT_INIT if name == "init" else name,
               fields[1], payload) for name, fields, payload in entries
@@ -62,7 +65,7 @@ def with_workload(bundle, worker, output, extra_files=()):
     devices = {name: (fields[9], fields[10]) for name, fields, _ in entries
                if fields[1] & 0o170000 in (0o020000, 0o060000)}
     files.append(("init", 0o100755, worker.read_bytes()))
-    (output / "initramfs.cpio").write_bytes(newc(files + list(extra_files), devices))
+    (output / "initramfs.cpio").write_bytes(newc(files + list(extras), devices))
 
 
 class TimedGuest(Guest):

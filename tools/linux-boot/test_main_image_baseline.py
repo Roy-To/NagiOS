@@ -204,3 +204,14 @@ class BaselineTest(unittest.TestCase):
             self.assertNotEqual(launched["initramfs.cpio"], digests["initramfs.cpio"])
             self.assertEqual(json.loads((output / "result.json").read_text()), result)
             self.assertFalse((output / "run/data.raw").exists())
+
+    def test_wrapper_refuses_extra_paths_that_collide_with_its_own_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "initramfs.cpio").write_bytes(newc([("init", 0o100755, b"product")], {}))
+            worker = root / "worker"
+            worker.write_bytes(b"synthetic")
+            for path in ("init", "nagi-m28-product-init", "tmp/m28-workload", "TRAILER!!!"):
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, "workload paths"):
+                    with_workload(root, worker, Path(tempfile.mkdtemp(dir=root)) / "derived",
+                                  ((path, 0o100755, b"extra"),))
