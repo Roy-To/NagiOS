@@ -442,6 +442,68 @@ fn pointer_and_key_redraw_when_dismissing_a_notice_during_reload_required() {
 }
 
 #[test]
+fn settings_pointer_focus_outline_moves_only_at_the_drawn_row_edges() {
+    use nagi_desktop_surface_contract::SurfaceInputKind;
+
+    for locale in [Locale::EnUs, Locale::JaJp] {
+        let mut open = || Ok(RejectedStore);
+        let mut mirror = |_| Ok(());
+        let mut change_password = |_: &[u8], _: &[u8]| PasswordResult::Unavailable;
+        let mut settings = ProductSettings::open(SettingsRuntime {
+            pre_login_locale: locale,
+            open: &mut open,
+            mirror_locale: &mut mirror,
+            change_password: &mut change_password,
+        });
+        let mut keyboard = ProductSettingsKeyboard::default();
+        let focus_rects = |settings: &ProductSettings<'_, RejectedStore>| {
+            draw(settings.presentation())
+                .commands
+                .into_iter()
+                .filter_map(|command| match command {
+                    DrawCommand::Frame(bounds, ColorRole::Focus) => Some(bounds),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            focus_rects(&settings),
+            [ProductCanvasRect::new(8, 24, 304, 18)]
+        );
+        assert_eq!(
+            settings.handle_surface_input(
+                &mut keyboard,
+                SurfaceInputKind::PointerMotion { x: 311, y: 161 }
+            ),
+            ProductSettingsAction::Redraw(settings.preferences())
+        );
+        let close_outline = [ProductCanvasRect::new(8, 144, 304, 18)];
+        assert_eq!(focus_rects(&settings), close_outline);
+        for (x, y) in [(312, 25), (7, 25), (8, 42)] {
+            assert_eq!(
+                settings
+                    .handle_surface_input(&mut keyboard, SurfaceInputKind::PointerMotion { x, y }),
+                ProductSettingsAction::Ignored
+            );
+            assert_eq!(focus_rects(&settings), close_outline);
+        }
+        assert_eq!(
+            settings.handle_surface_input(
+                &mut keyboard,
+                SurfaceInputKind::PointerButton {
+                    button: 1,
+                    pressed: true,
+                    x: 8,
+                    y: 144
+                }
+            ),
+            ProductSettingsAction::Close
+        );
+    }
+}
+
+#[test]
 fn desktop_primary_press_uses_the_drawn_settings_row_and_preserves_the_action_gate() {
     use nagi_desktop_surface_contract::SurfaceInputKind;
 
