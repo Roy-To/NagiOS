@@ -185,7 +185,7 @@ def edits(s: Scenario) -> dict[str, bool]:
     guest = s.boot()
     try:
         s.register(guest)
-        s.shot(guest, "unlock", "Unlock after registration")
+        unlock_frame = s.shot(guest, "unlock", "Unlock after registration")
         guest.type("wrong" + s.password[:5])
         guest.keys("ret")
         guest.wait_for(LOGIN_DENIED, 60)
@@ -324,7 +324,8 @@ def edits(s: Scenario) -> dict[str, bool]:
         guest.keys("tab", "tab")  # Settings, then Sign out
         guest.pause()
         guest.keys("ret")
-        s.shot(guest, "signed-out", "signed out")
+        frame = s.shot(guest, "signed-out", "screen after sign-out request")
+        checks["signed out before reboot"] = bool(unlock_frame) and frame == unlock_frame
     finally:
         guest.stop()
 

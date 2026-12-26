@@ -271,3 +271,19 @@ class ScenarioEvidenceTests(unittest.TestCase):
         ):
             with self.subTest(sends=sends):
                 self.assertFalse(scenarios.sends_keep_up(sends, "ab", 7))
+
+    def test_edits_requires_the_unlock_frame_after_sign_out(self):
+        for frame, signed_out in ((b"unlock", True), (b"desktop", False)):
+            with self.subTest(signed_out=signed_out):
+                scenario = Mock(password="fixture-password", evidence={}, info={})
+                scenario.evidence = dict.fromkeys((
+                    "note moved to the trash before the restore", "event saved before it was deleted",
+                    "a-restore moved to the trash", "0-trash created before it was moved to the trash",
+                    "0-trash moved to the trash",
+                ), True)
+                scenario.shot.side_effect = lambda _guest, name, _step: (
+                    b"unlock" if name == "unlock" else frame
+                )
+                with patch.object(scenarios, "read_data", return_value=DataView()):
+                    checks = scenarios.edits(scenario)
+                self.assertIs(checks["signed out before reboot"], signed_out)
