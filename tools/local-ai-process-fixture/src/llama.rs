@@ -63,6 +63,7 @@ impl Llama {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let executable = fs::canonicalize(executable)?;
+        executable_identity(&executable)?;
         let model = fs::canonicalize(model)?;
         let entry = MODEL_LOCK
             .split_once("[models.granite_4_2_3b]\n")
