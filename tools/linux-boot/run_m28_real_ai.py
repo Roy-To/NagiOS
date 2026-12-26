@@ -25,11 +25,13 @@ from run_main_image_flow import (
 
 MEASUREMENT_VCPUS = 4
 REGISTRATION_FORM_PRESENTED = "NAGI_LINUX_OWNER_LANGUAGE_FRAME_PRESENTED"
+LOGIN_AUTHENTICATED = "nagi-init: release Login authenticated"
+LOGIN_COMMITTED = "nagi-init: release Login session committed"
 DESKTOP_STARTUP_MARKERS = {
     "registration_ready": REGISTRATION_READY,
     "registration_form_presented": REGISTRATION_FORM_PRESENTED,
-    "login_authenticated": "nagi-init: release Login authenticated",
-    "login_committed": "nagi-init: release Login session committed",
+    "login_authenticated": LOGIN_AUTHENTICATED,
+    "login_committed": LOGIN_COMMITTED,
     "desktop_entered": "nagi-init: release Desktop entered",
     "desktop_frame_committed": DESKTOP_READY,
 }
@@ -86,6 +88,15 @@ class MeasurementGuest(TimedGuest):
                 raise FlowError(f"QEMU exited while waiting for {marker!r}")
             lines = self.lines()[after:]
             if marker in lines:
+                if marker == DESKTOP_READY:
+                    frame = lines.index(DESKTOP_READY)
+                    try:
+                        authenticated = lines.index(LOGIN_AUTHENTICATED, 0, frame)
+                        lines.index(LOGIN_COMMITTED, authenticated + 1, frame)
+                    except ValueError:
+                        raise FlowError(
+                            "Desktop frame arrived without ordered Login authentication and Session commit"
+                        ) from None
                 return
             if marker == DESKTOP_READY:
                 for line in reversed(lines):

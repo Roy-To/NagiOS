@@ -168,11 +168,29 @@ class MeasurementRunTest(unittest.TestCase):
         guest.lines = Mock(side_effect=[
             [DESKTOP_READY],
             [DESKTOP_READY, "unrelated " + DESKTOP_READY],
-            [DESKTOP_READY, "unrelated " + DESKTOP_READY, DESKTOP_READY],
+            [DESKTOP_READY, "unrelated " + DESKTOP_READY,
+             "nagi-init: release Login authenticated",
+             "nagi-init: release Login session committed", DESKTOP_READY],
         ])
         with patch("run_m28_real_ai.time.sleep"):
             guest.wait_for(DESKTOP_READY, 120, after=1)
         self.assertEqual(guest.lines.call_count, 3)
+
+    def test_desktop_frame_without_an_ordered_release_login_is_rejected(self):
+        guest = object.__new__(MeasurementGuest)
+        guest.process = Mock()
+        guest.process.poll.return_value = None
+        authenticated = "nagi-init: release Login authenticated"
+        committed = "nagi-init: release Login session committed"
+        for history in (
+            [authenticated, committed, DESKTOP_READY],
+            [DESKTOP_READY, committed, authenticated, DESKTOP_READY],
+        ):
+            with self.subTest(history=history):
+                guest.lines = Mock(return_value=history)
+                after = history.index(DESKTOP_READY) if len(history) == 3 else 1
+                with self.assertRaisesRegex(FlowError, "without ordered Login authentication"):
+                    guest.wait_for(DESKTOP_READY, 120, after=after)
 
     def test_desktop_wait_reports_the_current_login_rejection_without_serial_text(self):
         guest = object.__new__(MeasurementGuest)
