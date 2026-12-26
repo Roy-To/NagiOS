@@ -4,14 +4,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
-use servo::{RenderingContext, RgbaImage, ServoBuilder, SoftwareRenderingContext, WebViewBuilder};
+use servo::{
+    DevicePoint, InputEvent, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent,
+    RenderingContext, RgbaImage, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
+    WebViewBuilder,
+};
 use url::Url;
 
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 32;
-const FIXTURE: &str = "data:text/html,<body%20style='margin:0;background:rgb(0,128,0)'><div%20style='width:32px;height:32px;background:rgb(255,0,0)'></div>";
+const FIXTURE: &str = r#"data:text/html,<body%20style='margin:0;background:rgb(0,128,0)'><div%20style='width:32px;height:32px;background:rgb(255,0,0)'%20onclick="this.style.background='rgb(0,0,255)'"></div>"#;
 
-fn capture_fixture() -> Result<RgbaImage, String> {
+fn load_fixture() -> Result<(Servo, WebView), String> {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| "could not install the TLS provider".to_owned())?;
@@ -26,6 +30,10 @@ fn capture_fixture() -> Result<RgbaImage, String> {
     let webview = WebViewBuilder::new(&servo, surface)
         .url(Url::parse(FIXTURE).expect("valid local fixture"))
         .build();
+    Ok((servo, webview))
+}
+
+fn capture_frame(servo: &Servo, webview: &WebView) -> Result<RgbaImage, String> {
     let captured = Rc::new(RefCell::new(None));
     let result = Rc::clone(&captured);
     webview.take_screenshot(None, move |image| {
@@ -48,10 +56,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_one_html_frame_into_memory() {
-        let frame = capture_fixture().expect("Servo screenshot");
+    fn renders_one_html_frame_into_memory_and_delivers_a_click() {
+        let (servo, webview) = load_fixture().expect("Servo fixture");
+        let frame = capture_frame(&servo, &webview).expect("Servo screenshot");
         assert_eq!(frame.dimensions(), (WIDTH, HEIGHT));
         assert_eq!(frame.get_pixel(16, 16).0, [255, 0, 0, 255]);
         assert_eq!(frame.get_pixel(48, 16).0, [0, 128, 0, 255]);
+
+        let point = DevicePoint::new(16.0, 16.0).into();
+        webview.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(point)));
+        for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
+            webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
+                action,
+                MouseButton::Primary,
+                point,
+            )));
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let frame = capture_frame(&servo, &webview).expect("post-click screenshot");
+            assert_eq!(frame.get_pixel(48, 16).0, [0, 128, 0, 255]);
+            if frame.get_pixel(16, 16).0 == [0, 0, 255, 255] {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Servo did not apply the click");
+        }
     }
 }

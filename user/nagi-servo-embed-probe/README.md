@@ -7,6 +7,6 @@ Servo workspace and adds its package entry to the existing lockfile.
 
 The test uses the Servo library with default features disabled, renders a
 network-free HTML fixture into an in-memory RGBA image, and checks the image
-size and two known pixels. GitHub Ubuntu uses Mesa software rendering under
+size and two known pixels. It then delivers a pointer click through the Servo WebView and checks the resulting change to the target pixel. GitHub Ubuntu uses Mesa software rendering under
 Xvfb and a network namespace without external connectivity. It verifies a GNU
-Host render only. Input, brokered TCP and product isolation are separate work.
+Host render and input path. Brokered TCP and product isolation are separate work.
