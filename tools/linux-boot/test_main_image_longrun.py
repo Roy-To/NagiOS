@@ -89,3 +89,26 @@ class LongRunBootTests(unittest.TestCase):
             self.assertEqual(result["artifacts"], digests)
             self.assertIn("Data copy", result["error"])
             self.assertFalse((output / "run/data.raw").exists())
+
+    def test_regressions_in_rss_and_latency_use_their_respective_limits(self):
+        run = LongRun(Path("unused"), Path("unused"), "en", 11)
+        for cycle in range(1, 12):
+            late = cycle >= 7
+            run.timings.append({
+                "cycle": cycle,
+                "to display taken": 1.0,
+                "unlock to desktop": 1.0,
+                "qemu rss mib at desktop": 126.0 if late else 100.0,
+                "open notes": 2.01 if late else 1.0,
+                "open calendar": 2.0 if late else 1.0,
+                "open files": 1.0,
+                "qemu rss mib after apps": 125.0 if late else 100.0,
+            })
+
+        report = run.trends()
+        self.assertEqual(report["qemu rss mib at desktop"]["limit"], 125.0)
+        self.assertEqual(report["open notes"]["limit"], 2.0)
+        self.assertFalse(run.checks["qemu rss mib at desktop does not grow with use"])
+        self.assertFalse(run.checks["open notes does not grow with use"])
+        self.assertTrue(run.checks["qemu rss mib after apps does not grow with use"])
+        self.assertTrue(run.checks["open calendar does not grow with use"])
