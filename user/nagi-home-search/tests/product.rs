@@ -1522,3 +1522,52 @@ fn search_pointer_keeps_one_owner_request_in_flight_until_the_surface_closes() {
         "a repeat Search click reached the owner"
     );
 }
+
+#[test]
+fn late_home_owner_listing_populates_only_the_current_search_query() {
+    let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut desktop = start_owner(home_owner);
+    let mut end = OwnerEnd::new();
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+    end.reply(&mut pid_one, &HomeResult::AppsUnavailable)
+        .unwrap();
+    desktop.frame();
+
+    desktop.press(ENTER);
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+    desktop.press(TAB);
+    desktop.press(FILES_INITIAL);
+    desktop.send(FILES_INITIAL, false);
+    desktop.press(BACKSPACE);
+    desktop.send(BACKSPACE, false);
+    let pending_notes = desktop.press(NOTES[0]);
+    desktop.send(NOTES[0], false);
+
+    end.reply(
+        &mut pid_one,
+        &HomeResult::Apps {
+            apps: vec![
+                owner_app("org.nagi.files", "Files"),
+                owner_app("org.nagi.notes", "Notes"),
+            ],
+        },
+    )
+    .unwrap();
+    let notes = desktop.frame();
+    assert!(
+        notes != pending_notes,
+        "the delayed listing did not populate Search"
+    );
+    let selected = desktop.press(DOWN);
+    desktop.pointer_button(1, true, 12, search_focus_row_bottom(&selected, 640) - 2);
+    desktop.frame();
+    assert_eq!(
+        end.receive(&mut pid_one).unwrap(),
+        HomeOperation::OpenApp {
+            id: "org.nagi.notes".to_owned()
+        }
+    );
+    end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
+    assert_eq!(desktop.end(), SessionEnd::Opened);
+}
