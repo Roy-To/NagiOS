@@ -160,6 +160,22 @@ fn repeating_a_cancel_does_not_repeat_the_terminal_reply() {
 }
 
 #[test]
+fn starting_a_completed_request_id_ends_the_fixture_without_a_second_answer() {
+    let mut fixture = Fixture::start(false);
+    fixture.start_work(1);
+    assert_eq!(
+        fixture.next(),
+        (
+            1,
+            Message::Terminal(Terminal::Answer("synthetic answer".into()))
+        )
+    );
+    fixture.send(1, Client::Start("repeated request".into()));
+    assert!(read_frame(&mut fixture.connection).unwrap().is_none());
+    fixture.wait(false);
+}
+
+#[test]
 fn held_work_expires_and_next_question_can_finish() {
     let mut fixture = Fixture::start(true);
     fixture.start_work(1);
