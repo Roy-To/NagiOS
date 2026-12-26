@@ -125,3 +125,29 @@ fn clicking_the_drawn_tab_rows_restores_each_pages_scroll_pixels() {
     assert_eq!(&first[page.clone()], &expected_first[page.clone()]);
     assert_eq!(second_again, second);
 }
+
+#[test]
+fn clicking_a_scrolled_history_row_in_the_cli_uses_the_visible_offset() {
+    let visits = "\
+address https://example.test/1\n\
+address https://example.test/2\n\
+address https://example.test/3\n\
+address https://example.test/4\n\
+address https://example.test/ja\n\
+address https://example.test/6\n\
+address https://example.test/7\n\
+address https://example.test/en\n\
+click 24 177\n";
+    let unscrolled = render_preview(&format!("{visits}click 42 93\n"));
+    let scrolled = render_preview(&format!("{visits}wheel -840\n"));
+    let opened = render_preview(&format!("{visits}wheel -840\nclick 42 93\n"));
+    let japanese_page = render_preview("address https://example.test/ja\n");
+    let english_page = render_preview("address https://example.test/en\n");
+
+    let selected = 150 * RGB_STRIDE + 295 * 3;
+    assert_eq!(&scrolled[selected..selected + 3], &[192, 223, 220]);
+    let page = 100 * RGB_STRIDE..160 * RGB_STRIDE;
+    assert_ne!(&opened[page.clone()], &unscrolled[page.clone()]);
+    assert_eq!(&unscrolled[page.clone()], &english_page[page.clone()]);
+    assert_eq!(&opened[page.clone()], &japanese_page[page]);
+}
