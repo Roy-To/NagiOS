@@ -115,3 +115,29 @@ fn renewal_replaces_the_lease_generation_and_expiry_as_one_state() {
         Command::Start { child: replacement, .. } if replacement != child
     ));
 }
+
+#[test]
+fn another_link_at_the_same_generation_cannot_publish_or_reap() {
+    let mut service = NetworkService::new(LINK);
+    let mut unrelated = NetworkService::new(OTHER_LINK);
+    let Command::Start { child, .. } = service.link_up(LINK, 1, 10) else {
+        panic!("expected selected-link child");
+    };
+    let Command::Start { child: other, .. } = unrelated.link_up(OTHER_LINK, 1, 10) else {
+        panic!("expected unrelated child");
+    };
+
+    assert_eq!(
+        service.client_event(other, 2, Event::Bound(LEASE, 30)),
+        Command::None
+    );
+    assert!(matches!(service.state(), State::Acquiring { .. }));
+    service.child_reaped(other);
+    assert!(matches!(service.state(), State::Acquiring { .. }));
+    assert_eq!(service.link_up(LINK, 3, 10), Command::None);
+    assert_eq!(
+        service.client_event(child, 4, Event::Bound(LEASE, 30)),
+        Command::None
+    );
+    assert!(matches!(service.state(), State::Online { .. }));
+}

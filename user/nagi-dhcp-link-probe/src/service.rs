@@ -5,7 +5,10 @@ use std::num::NonZeroU32;
 use crate::{Event, Generation, Link, State};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Child(Generation);
+pub struct Child {
+    link_id: NonZeroU32,
+    generation: Generation,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command {
@@ -50,7 +53,10 @@ impl NetworkService {
         let Some(generation) = self.link.start(now, deadline) else {
             return Command::None;
         };
-        let child = Child(generation);
+        let child = Child {
+            link_id,
+            generation,
+        };
         self.owner = Ownership::Active { child, generation };
         Command::Start {
             child,
