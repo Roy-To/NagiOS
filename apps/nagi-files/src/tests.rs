@@ -4954,6 +4954,101 @@ fn sandbox_permanent_delete_requires_confirmation_and_removes_trash_data() {
 }
 
 #[test]
+fn sandbox_search_tracks_moved_duplicate_and_confirmed_permanent_delete() {
+    let temp = TempSandbox::new();
+    let source_path = Location::parse("report.txt").unwrap();
+    let destination = Location::parse("archive").unwrap();
+    let hidden = Location::parse("archive/hidden-report.txt").unwrap();
+    fs::create_dir(temp.path().join(destination.as_str())).unwrap();
+    fs::write(temp.path().join(source_path.as_str()), b"original report").unwrap();
+    fs::write(temp.path().join(hidden.as_str()), b"restricted").unwrap();
+
+    let mut capabilities = full_capabilities();
+    capabilities.grant(CapabilityGrant::deny(hidden, CapabilityRight::Read));
+    let activity = ActivityRecorder::default();
+    let events = activity.0.clone();
+    let checkpoints = CheckpointRecorder::default();
+    let requests = checkpoints.0.clone();
+    let mut service = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        capabilities.clone(),
+    )
+    .with_activity_sink(activity)
+    .with_checkpoint_hook(checkpoints);
+    let source = service.metadata(&source_path).unwrap();
+    let (duplicate, copied) = service
+        .duplicate(&source, Actor::User, &CancellationToken::new())
+        .unwrap();
+    assert_ne!(duplicate.id, source.id);
+    let (moved, moved_result) = service
+        .move_item(&duplicate, &destination, &duplicate.name, Actor::User)
+        .unwrap();
+    assert_eq!(moved.id, duplicate.id);
+    assert!(matches!(copied.checkpoint, HookStatus::Created(_)));
+    assert!(matches!(moved_result.checkpoint, HookStatus::Created(_)));
+
+    let (trashed, _) = {
+        let search = FilesSearchProvider::default();
+        let results = search
+            .search(&mut service, &destination, "report", 10)
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].resource_id, duplicate.id);
+        assert_eq!(results[0].location, moved.child_location());
+        assert_eq!(
+            service.read_file(&results[0].location).unwrap(),
+            b"original report"
+        );
+        service.trash(&moved, Actor::User).unwrap()
+    };
+    let confirmation = service.request_permanent_delete(trashed.id).unwrap();
+    assert_eq!(service.list_trash().unwrap().len(), 1);
+    let deleted = service
+        .confirm_permanent_delete(confirmation, Actor::User)
+        .unwrap();
+    assert_eq!(deleted.reversibility, Reversibility::Irreversible);
+    assert_eq!(deleted.checkpoint, HookStatus::NotApplicable);
+    drop(service);
+
+    let mut reopened = FilesService::new(SandboxProvider::new(temp.path()).unwrap(), capabilities);
+    let results = FilesSearchProvider::default()
+        .search(&mut reopened, &Location::root(), "report", 10)
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].resource_id, source.id);
+    assert_eq!(results[0].location, source_path);
+    assert_eq!(
+        reopened.read_file(&source_path).unwrap(),
+        b"original report"
+    );
+    assert!(reopened.list_trash().unwrap().is_empty());
+
+    let events = events.lock().unwrap();
+    for result in [&copied, &moved_result, &deleted] {
+        let matching: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event.transaction_id == result.transaction_id
+                    && event.result == ActivityOutcome::Succeeded
+            })
+            .collect();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].action_id, result.action_id);
+        assert_eq!(
+            matching[0].reversible,
+            result.reversibility == Reversibility::Reversible
+        );
+    }
+    let requests = requests.lock().unwrap();
+    assert!(requests
+        .iter()
+        .any(|request| request.transaction_id == moved_result.transaction_id));
+    assert!(!requests
+        .iter()
+        .any(|request| request.transaction_id == deleted.transaction_id));
+}
+
+#[test]
 fn localization_resources_include_navigation_error_selection_and_conflict_strings() {
     for required in [
         "files.sidebar.home",
