@@ -37,6 +37,25 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 type End = Result<SessionEnd, SurfaceClientError>;
 
+fn surface_pair((max_width, max_height): (u16, u16)) -> (UnixStream, SurfaceServer) {
+    let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
+    desktop_stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let ready = SurfaceReady {
+        surface_id: 5,
+        surface_generation: 2,
+        max_width,
+        max_height,
+    };
+    let owner = SurfaceOwnerBinding::new("home-test-session", 40, 3, 5, 2).unwrap();
+    let config = SurfaceClientConfig {
+        app_id: nagi_sdk::AppId::from_identifier(APP_IDENTIFIER),
+        desktop_id: DESKTOP_SURFACE_APP_ID,
+        correlation_id: ready.correlation_id(),
+    };
+    let server = SurfaceServer::new(desktop_stream, owner, config, ready).unwrap();
+    (app_stream, server)
+}
+
 struct Desktop {
     server: SurfaceServer,
     app: Receiver<End>,
@@ -53,21 +72,7 @@ impl Desktop {
         registry: impl AppRegistry + 'static,
         capabilities: CapabilityContext,
     ) -> Self {
-        let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
-        desktop_stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-        let ready = SurfaceReady {
-            surface_id: 5,
-            surface_generation: 2,
-            max_width,
-            max_height,
-        };
-        let owner = SurfaceOwnerBinding::new("home-test-session", 40, 3, 5, 2).unwrap();
-        let config = SurfaceClientConfig {
-            app_id: nagi_sdk::AppId::from_identifier(APP_IDENTIFIER),
-            desktop_id: DESKTOP_SURFACE_APP_ID,
-            correlation_id: ready.correlation_id(),
-        };
-        let mut server = SurfaceServer::new(desktop_stream, owner, config, ready).unwrap();
+        let (app_stream, mut server) = surface_pair((max_width, max_height));
         server.initialize().unwrap();
         server.focus(1).unwrap();
         let (ended, app) = channel();
@@ -107,21 +112,7 @@ impl Desktop {
         owner_stream: UnixStream,
         capabilities: CapabilityContext,
     ) -> Self {
-        let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
-        desktop_stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-        let ready = SurfaceReady {
-            surface_id: 5,
-            surface_generation: 2,
-            max_width,
-            max_height,
-        };
-        let owner = SurfaceOwnerBinding::new("home-test-session", 40, 3, 5, 2).unwrap();
-        let config = SurfaceClientConfig {
-            app_id: nagi_sdk::AppId::from_identifier(APP_IDENTIFIER),
-            desktop_id: DESKTOP_SURFACE_APP_ID,
-            correlation_id: ready.correlation_id(),
-        };
-        let mut server = SurfaceServer::new(desktop_stream, owner, config, ready).unwrap();
+        let (app_stream, mut server) = surface_pair((max_width, max_height));
         let (ended, app) = channel();
         std::thread::spawn(move || {
             let _ = ended.send(run_owner_surface(
@@ -433,6 +424,72 @@ fn start_owner(owner: UnixStream) -> Desktop {
         owner,
         CapabilityContext::default(),
     )
+}
+
+/// U-9 also checks the exit status of the executable that PID 1 launches.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_product_exits_unsuccessfully_when_closed_before_the_owner_answers() {
+    use std::os::fd::OwnedFd;
+    use std::process::{Command, Stdio};
+
+    for open_pending in [false, true] {
+        let (surface, mut desktop) = surface_pair((320, 200));
+        let (owner, mut pid_one) = UnixStream::pair().unwrap();
+        pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+        // Assign the inherited streams in the child without changing parent descriptors.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", r#"exec 3<&0 4<&1 0<&- 1>&-; exec "$@""#, "sh"])
+            .arg(env!("CARGO_BIN_EXE_nagi-home-product"))
+            .args(["--locale", "en-US"])
+            .stdin(Stdio::from(OwnedFd::from(surface)))
+            .stdout(Stdio::from(OwnedFd::from(owner)))
+            .spawn()
+            .unwrap();
+
+        desktop.initialize().unwrap();
+        desktop.focus(1).unwrap();
+        let mut end = OwnerEnd::new();
+        assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+        let id = "org.nagi.files";
+        let apps = vec![owner_app(id, "Files")];
+        end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
+        while desktop.receive_frame().unwrap() != Some(true) {}
+
+        let mut press = |code| {
+            assert!(desktop
+                .dispatch_input(
+                    InputSecurityMode::Ordinary,
+                    SurfaceInputKind::Key {
+                        code,
+                        pressed: true,
+                    },
+                )
+                .unwrap());
+        };
+        if open_pending {
+            press(ENTER);
+            assert_eq!(
+                end.receive(&mut pid_one).unwrap(),
+                HomeOperation::OpenApp { id: id.to_owned() }
+            );
+        }
+        press(ESC);
+
+        let deadline = Instant::now() + TIMEOUT;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("Home did not exit after Escape, open_pending={open_pending}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.code(), Some(i32::from(open_pending)));
+    }
 }
 
 /// The picture after PID 1 refuses to open the first app.
