@@ -782,6 +782,28 @@ fn sandbox_directory_rename_keeps_children_without_claiming_a_wayback_snapshot()
     );
 }
 
+#[test]
+fn sandbox_rename_preserves_a_file_beyond_the_wayback_capture_limit() {
+    use std::io::{Read, Write};
+
+    const FILE_SIZE: u64 = 16 * 1024 * 1024 + 1;
+    let temp = TempSandbox::new();
+    let mut fixture = File::create(temp.path().join("old")).unwrap();
+    fixture.write_all(b"large fixture").unwrap();
+    fixture.set_len(FILE_SIZE).unwrap();
+    drop(fixture);
+
+    let reopened = rename_without_checkpoint(&temp, full_capabilities(), "FileTooLarge");
+    let new = Location::parse("new").unwrap();
+    assert_eq!(reopened.metadata(&new).unwrap().size_bytes, Some(FILE_SIZE));
+    let mut prefix = [0; b"large fixture".len()];
+    File::open(temp.path().join(new.as_str()))
+        .unwrap()
+        .read_exact(&mut prefix)
+        .unwrap();
+    assert_eq!(&prefix, b"large fixture");
+}
+
 fn rename_without_checkpoint(
     temp: &TempSandbox,
     grants: CapabilitySet,
