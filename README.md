@@ -84,7 +84,7 @@ reviewer independent of the author. People set project policy, decide what
 to release, and handle signing. We tie test results to the tested revision
 and record host checks and QEMU guest acceptance separately.
 
-For the pinned toolchain, source setup (`./nagi fetch` and `./nagi build`), host
+For the pinned toolchain, host preparation and build (`./nagi fetch` and `./nagi build`), host
 checks, and development-image boot, see the
 [developer guide (Japanese)](docs/developer-preview/README.md).
 
