@@ -48,7 +48,13 @@ of the model image. The prototype tests missing image rejection, not OS boot.
 verity helper code with e2fsprogs. It creates a real ext4 image from three
 inert fixtures, emits an unsigned descriptor and prints its digest. The verify
 command takes the digest and expected generation, checks the image/tree and
-reads all three fixed payloads from ext4 via read-only debugfs commands. The
+reads all three fixed payloads from the same private image snapshot via
+read-only debugfs commands. The optional `select-runtime` command runs those
+checks before returning the generation, descriptor digest, selected profile
+and the two payload digests. Its supplied CPU flags are synthetic test input.
+An incomplete next image yields no selection and leaves the previous fixture
+intact. This exercises reopen and selection across fixture generations
+without implementing a product installation transaction. The
 fixture JSON is intentionally segregated from the production signer and mount
 path. Run it in a private development directory with stable inputs.
 
