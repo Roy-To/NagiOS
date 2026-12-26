@@ -2261,7 +2261,11 @@ mod tests {
 
                 with_files_service(
                     root,
-                    owner_grants(&[CapabilityRight::Read, CapabilityRight::Restore]),
+                    owner_grants(&[
+                        CapabilityRight::Enumerate,
+                        CapabilityRight::Read,
+                        CapabilityRight::Restore,
+                    ]),
                     |reopened| {
                         assert_eq!(reopened.list_trash().unwrap()[0].id, id);
                         assert_eq!(
@@ -2288,6 +2292,7 @@ mod tests {
         let original = Location::parse("report.txt").unwrap();
         let recovered = Location::parse("recovered.txt").unwrap();
         let rights = owner_grants(&[
+            CapabilityRight::Enumerate,
             CapabilityRight::Read,
             CapabilityRight::Delete,
             CapabilityRight::Restore,
@@ -2339,6 +2344,61 @@ mod tests {
                     assert_eq!(reopened.read_file(&original).unwrap(), b"replacement");
                     assert_eq!(reopened.read_file(&recovered).unwrap(), b"original");
                     assert_eq!(reopened.metadata(&recovered).unwrap().id, id);
+                    assert!(reopened.list_trash().unwrap().is_empty());
+                });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_confirmed_recursive_delete_preserves_a_sibling_trash_entry() {
+        use crate::{Actor, CapabilityRight};
+
+        let folder = Location::parse("folder").unwrap();
+        let sibling = Location::parse("keep.txt").unwrap();
+        let rights = owner_grants(&[
+            CapabilityRight::Enumerate,
+            CapabilityRight::Read,
+            CapabilityRight::Delete,
+            CapabilityRight::PermanentDelete,
+            CapabilityRight::Restore,
+        ]);
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_directory(Path::new("folder"))?;
+                root.create_directory(Path::new("folder/nested"))?;
+                root.create_file_new(Path::new("folder/nested/remove.txt"), b"remove")?;
+                root.create_file_new(Path::new(sibling.as_str()), b"retain")?;
+                Ok(())
+            },
+            |root| {
+                let sibling_id = with_files_service(root, rights.clone(), |files| {
+                    let folder_entry = files.metadata(&folder).unwrap();
+                    let sibling_entry = files.metadata(&sibling).unwrap();
+                    let (folder_trash, _) = files.trash(&folder_entry, Actor::User).unwrap();
+                    let (sibling_trash, _) = files.trash(&sibling_entry, Actor::User).unwrap();
+                    let confirmation = files.request_permanent_delete(folder_trash.id).unwrap();
+                    files
+                        .confirm_permanent_delete(confirmation, Actor::User)
+                        .unwrap();
+                    sibling_trash.id
+                });
+
+                root.with_active_root(|view| {
+                    let remaining = view.list(&internal_path(TRASH_DIR)).unwrap();
+                    assert_eq!(remaining.len(), 1);
+                    assert_eq!(resource_id(remaining[0].metadata), sibling_id);
+                })
+                .unwrap();
+
+                with_files_service(root, rights, |reopened| {
+                    let remaining = reopened.list_trash().unwrap();
+                    assert_eq!(remaining.len(), 1);
+                    assert_eq!(remaining[0].id, sibling_id);
+                    let (restored, _) = reopened.restore(sibling_id, Actor::User).unwrap();
+                    assert_eq!(restored.child_location(), sibling);
+                    assert_eq!(reopened.read_file(&sibling).unwrap(), b"retain");
                     assert!(reopened.list_trash().unwrap().is_empty());
                 });
             },
