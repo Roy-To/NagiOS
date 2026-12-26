@@ -705,8 +705,14 @@ def data_full(s: Scenario) -> dict[str, bool]:
         checks[f"earlier item intact {when}"] = "kept-item" in data.files
     full_note = full.note("full note")
     s.info["note saved with Data almost full"] = full_note is not None
-    checks["note saved with Data full is whole or absent"] = (
-        full_note is None or full_note.body == "written when data was almost full")
+    recovered_note = last.note("full note")
+    checks["note saved with Data full is whole or absent"] = all(
+        note is None or (note.body == "written when data was almost full" and not note.deleted)
+        for note in (full_note, recovered_note)
+    )
+    checks["note on Data before freeing space stays saved"] = (
+        full_note is None or recovered_note == full_note
+    )
     again = last.note("after cleanup")
     checks["saving works again after space is freed"] = (
         again is not None and again.body == "saved again")

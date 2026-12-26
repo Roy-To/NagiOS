@@ -215,3 +215,19 @@ class ScenarioEvidenceTests(unittest.TestCase):
                     scenarios.free_blocks_after_run(image)
             count.assert_not_called()
             self.assertEqual(image.read_bytes(), FIXTURE)
+
+    def test_notes_confirmed_before_space_recovery_are_not_lost(self):
+        original = Note("full note", "written when data was almost full", False, 2)
+        for notes, kept in (({"id": original}, True), ({}, False)):
+            with self.subTest(kept=kept):
+                scenario = Mock(steps=[], info={})
+                with (patch.object(scenarios, "reserved_blocks", return_value=4),
+                      patch.object(scenarios, "fill_data", return_value=([], [])),
+                      patch.object(scenarios, "free_blocks", return_value=0),
+                      patch.object(scenarios, "free_blocks_after_run", return_value=0),
+                      patch.object(scenarios, "free_space", return_value=[]),
+                      patch.object(scenarios, "read_data", side_effect=[
+                          DataView(notes={"id": original}), DataView(notes=notes),
+                      ])):
+                    checks = scenarios.data_full(scenario)
+                self.assertIs(checks["note on Data before freeing space stays saved"], kept)
