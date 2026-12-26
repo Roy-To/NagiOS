@@ -5450,3 +5450,34 @@ fn sandbox_preview_reader_enforces_the_requested_byte_limit() {
         .unwrap_err();
     assert_eq!(error.kind, FilesErrorKind::FileTooLarge);
 }
+
+#[test]
+fn in_memory_listing_keeps_folders_first_and_preserves_equal_folded_names() {
+    let mut provider = InMemoryProvider::new();
+    for folder in ["Zulu", "alpha-folder"] {
+        provider
+            .insert_folder(&Location::parse(folder).unwrap())
+            .unwrap();
+    }
+    for file in ["alpha.txt", "Été.txt", "Beta.txt", "Alpha.txt"] {
+        provider
+            .insert_file(&Location::parse(file).unwrap(), b"")
+            .unwrap();
+    }
+
+    let entries = provider.list(&Location::root()).unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "alpha-folder",
+            "Zulu",
+            "Alpha.txt",
+            "alpha.txt",
+            "Beta.txt",
+            "Été.txt"
+        ]
+    );
+}
