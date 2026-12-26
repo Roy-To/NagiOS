@@ -6,7 +6,7 @@ use super::{
     drive_surface, run_product_surface_session_with_store, NotesProductView, INPUT_KEY_BACKSPACE,
     INPUT_KEY_HOME, INPUT_KEY_LEFT_SHIFT, MAX_BODY_INPUT_BYTES, MAX_KEYS_PER_FRAME,
 };
-use crate::owner_channel::{dispatch, read_request, write_reply, OwnerChannelNoteStore};
+use crate::owner_channel::{dispatch, read_request, write_reply, OwnerChannelNoteStore, Request};
 use crate::{surface::PRODUCT_NOTES_APP_ID, InMemoryNoteStore, NoteStore, ObjectId};
 use nagi_abi::{INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB, INPUT_KEY_UP};
 use nagi_desktop_surface_contract::{
@@ -156,6 +156,52 @@ fn product_session_reports_unconfirmed_save_when_surface_input_ends() {
     );
     assert_eq!(store.load_revision(initial.id, 2).unwrap(), None);
     assert_eq!(store.load(initial.id).unwrap(), Some(initial));
+}
+
+#[test]
+fn product_session_reports_an_unconfirmed_final_save_if_the_owner_reply_is_lost() {
+    use std::time::Duration;
+
+    let store = Arc::new(InMemoryNoteStore::new());
+    let initial = store.commit(&note(1, Some("body")), 0).unwrap();
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    let owner_store = store.clone();
+    let owner = thread::spawn(move || {
+        while let Ok(request) = read_request(&mut peer) {
+            let save = matches!(request, Request::Commit { .. });
+            let reply = dispatch(&*owner_store, request);
+            if save {
+                return;
+            }
+            write_reply(&mut peer, &reply).unwrap();
+        }
+    });
+    let client = Arc::new(OwnerChannelNoteStore::new(client).unwrap());
+    let (app, stream) = UnixStream::pair().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (mut server, session) = desktop_after_start(app, stream, LOCALES[0], client);
+    frame(&mut server).unwrap();
+    send(&mut server, INPUT_KEY_TAB, true);
+    frame(&mut server).unwrap();
+    send(&mut server, KEY_A, true);
+    frame(&mut server).unwrap();
+    assert_eq!(store.load(initial.id).unwrap(), Some(initial.clone()));
+
+    server.revoke().unwrap();
+    assert_eq!(
+        session.join().unwrap().unwrap_err().to_string(),
+        "Notes closed with an unconfirmed save"
+    );
+    owner.join().unwrap();
+    assert_eq!(
+        store.load_revision(initial.id, 1).unwrap(),
+        Some(initial.clone())
+    );
+    let saved = store.load(initial.id).unwrap().unwrap();
+    assert_eq!((saved.revision, saved.search_text().as_str()), (2, "bodya"));
+    assert_eq!(store.load_revision(initial.id, 3).unwrap(), None);
 }
 
 fn owner_channel(
