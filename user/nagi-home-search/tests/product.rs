@@ -443,19 +443,24 @@ fn start_owner(owner: UnixStream) -> Desktop {
 }
 
 #[cfg(target_os = "linux")]
-fn start_home_product(surface: UnixStream, owner: UnixStream) -> std::process::Child {
+fn home_product_command(surface: UnixStream, owner: UnixStream) -> std::process::Command {
     use std::os::fd::OwnedFd;
     use std::process::{Command, Stdio};
 
     // Assign the inherited streams in the child without changing parent descriptors.
-    Command::new("/bin/sh")
+    let mut command = Command::new("/bin/sh");
+    command
         .args(["-c", r#"exec 3<&0 4<&1 0<&- 1>&-; exec "$@""#, "sh"])
         .arg(env!("CARGO_BIN_EXE_nagi-home-product"))
         .args(["--locale", "en-US"])
         .stdin(Stdio::from(OwnedFd::from(surface)))
-        .stdout(Stdio::from(OwnedFd::from(owner)))
-        .spawn()
-        .unwrap()
+        .stdout(Stdio::from(OwnedFd::from(owner)));
+    command
+}
+
+#[cfg(target_os = "linux")]
+fn start_home_product(surface: UnixStream, owner: UnixStream) -> std::process::Child {
+    home_product_command(surface, owner).spawn().unwrap()
 }
 
 #[cfg(target_os = "linux")]
@@ -472,6 +477,69 @@ fn wait_for_home(mut child: std::process::Child) -> std::process::ExitStatus {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn executable_negotiates_wheel_and_clicks_the_app_revealed_by_scrolling() {
+    use nagi_desktop_surface_contract::POINTER_WHEEL_LAUNCH_ENV;
+
+    let (surface, mut desktop) = surface_pair((320, 120));
+    let (owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let child = home_product_command(surface, owner)
+        .env(POINTER_WHEEL_LAUNCH_ENV, "1")
+        .spawn()
+        .unwrap();
+
+    desktop.initialize().unwrap();
+    desktop.focus(1).unwrap();
+    let mut end = OwnerEnd::new();
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+    let apps: Vec<_> = (0..8)
+        .map(|index| {
+            owner_app(
+                &format!("org.nagi.fixture{index}"),
+                &format!("Fixture {index}"),
+            )
+        })
+        .collect();
+    let target = apps.last().unwrap().id.clone();
+    end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
+    while desktop.receive_frame().unwrap() != Some(true) {}
+
+    // The compact frame has room for only the first few apps. Scroll from
+    // inside its first row by seven notches, without any key input.
+    let wheel = SurfaceInputKind::PointerWheel {
+        x: 12,
+        y: 38,
+        horizontal: 0,
+        vertical: -7 * 120,
+    };
+    assert!(desktop
+        .dispatch_input(InputSecurityMode::Ordinary, wheel)
+        .unwrap());
+    while desktop.receive_frame().unwrap() != Some(true) {}
+    let pixels = &desktop.presented_frame().unwrap().pixels;
+    let row = home_focus_row_top(pixels, 320);
+    assert!(desktop
+        .dispatch_input(
+            InputSecurityMode::Ordinary,
+            SurfaceInputKind::PointerButton {
+                button: 1,
+                pressed: true,
+                x: 12,
+                y: row + 2,
+            },
+        )
+        .unwrap());
+    assert_eq!(
+        end.receive(&mut pid_one).unwrap(),
+        HomeOperation::OpenApp { id: target }
+    );
+    end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
+    while desktop.receive_frame().unwrap() != Some(true) {}
+    assert!(wait_for_home(child).success());
 }
 
 /// U-7: the Linux executable counts the list wait from entry, even when the
