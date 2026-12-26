@@ -164,7 +164,12 @@ fn serve<M: MemoryMeasurement>(
         }
     });
 
-    let result = serve_requests(&stream, &rx, hold_first, engine, measurement);
+    let work_limit = if engine.is_some() {
+        LLAMA_WORK_LIMIT
+    } else {
+        WORK_LIMIT
+    };
+    let result = serve_requests(&stream, &rx, hold_first, engine, measurement, work_limit);
     // Release both possible waits: a socket read and a send to the bounded queue.
     let _ = stream.shutdown(Shutdown::Both);
     drop(rx);
@@ -182,6 +187,7 @@ fn serve_requests<M: MemoryMeasurement>(
     mut hold_first: bool,
     engine: Option<llama::Llama>,
     measurement: M,
+    work_limit: Duration,
 ) -> Result<(), FrameError> {
     let mut lifecycle = Lifecycle::default();
     let resources = MemoryAdmissionAccount::new(measurement, 0);
@@ -205,12 +211,7 @@ fn serve_requests<M: MemoryMeasurement>(
             Ok(Err(error)) => return Err(error),
             Ok(Ok(Some((id, Message::Client(Client::Start(prompt)))))) => {
                 let now = Instant::now();
-                let deadline = now
-                    + if engine.is_some() {
-                        LLAMA_WORK_LIMIT
-                    } else {
-                        WORK_LIMIT
-                    };
+                let deadline = now + work_limit;
                 match lifecycle.start(id, deadline) {
                     Admission::Accepted => {
                         let reservation = if engine.is_some() {
@@ -230,6 +231,18 @@ fn serve_requests<M: MemoryMeasurement>(
                         } else {
                             None
                         };
+                        let before_spawn = Instant::now();
+                        if !lifecycle.stage_allowed(id, before_spawn) {
+                            drop(reservation);
+                            reject_before_start(
+                                stream,
+                                &mut lifecycle,
+                                id,
+                                Failure::Deadline,
+                                before_spawn,
+                            )?;
+                            continue;
+                        }
                         let inference = match engine
                             .as_ref()
                             .map(|engine| engine.start(prompt))
