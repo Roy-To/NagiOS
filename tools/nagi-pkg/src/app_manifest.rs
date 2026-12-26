@@ -27,6 +27,13 @@ pub struct ValidatedManifest {
 }
 
 pub fn load_manifest(path: &Path) -> Result<ValidatedManifest, String> {
+    with_manifest_contract(path, summarize_manifest)
+}
+
+fn with_manifest_contract<T>(
+    path: &Path,
+    consume: impl FnOnce(&AppManifestContract<'_>) -> Result<T, String>,
+) -> Result<T, String> {
     let file = File::open(path).map_err(|error| format!("manifest cannot be opened: {error}"))?;
     let mut limited: Take<File> = file.take(MAX_APP_MANIFEST_BYTES + 1);
     let mut bytes = Vec::new();
@@ -45,7 +52,7 @@ pub fn load_manifest(path: &Path) -> Result<ValidatedManifest, String> {
             error.column()
         )
     })?;
-    validate_manifest_document(&document)
+    with_manifest_document(&document, consume)
 }
 
 struct UniqueJsonValue(Value);
@@ -129,7 +136,15 @@ impl<'de> Visitor<'de> for UniqueJsonVisitor {
     }
 }
 
+#[cfg(test)]
 fn validate_manifest_document(document: &Value) -> Result<ValidatedManifest, String> {
+    with_manifest_document(document, summarize_manifest)
+}
+
+fn with_manifest_document<T>(
+    document: &Value,
+    consume: impl FnOnce(&AppManifestContract<'_>) -> Result<T, String>,
+) -> Result<T, String> {
     let root = object(document, "manifest")?;
     ensure_fields(
         root,
@@ -365,13 +380,18 @@ fn validate_manifest_document(document: &Value) -> Result<ValidatedManifest, Str
         .validate_detailed()
         .map_err(|error| error.to_string())?;
 
+    consume(&contract)
+}
+
+fn summarize_manifest(contract: &AppManifestContract<'_>) -> Result<ValidatedManifest, String> {
+    let identity = contract.identity;
     Ok(ValidatedManifest {
         app_id: identity.app_id(),
-        identifier: identifier.to_owned(),
-        version: app_version.to_owned(),
-        origin,
-        publisher_id: publisher_id.map(str::to_owned),
-        sdk_contract_version,
+        identifier: identity.identifier().to_owned(),
+        version: identity.version().to_owned(),
+        origin: identity.origin(),
+        publisher_id: identity.publisher_id().map(str::to_owned),
+        sdk_contract_version: contract.sdk_contract_version,
     })
 }
 
