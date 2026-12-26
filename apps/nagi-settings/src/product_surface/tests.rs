@@ -560,6 +560,29 @@ fn initial_frame_uses_desktop_assigned_correlation_id_for_product_pointer_input(
 }
 
 #[test]
+fn keypad_enter_activates_the_focused_settings_control_only_on_press() {
+    use nagi_desktop_surface_contract::SurfaceInputKind;
+
+    let mut open = || Ok(UnavailableStore);
+    let mut mirror = |_locale| Ok(());
+    let mut change_password = |_current: &[u8], _next: &[u8]| PasswordResult::Unavailable;
+    let mut settings = ProductSettings::open(SettingsRuntime {
+        pre_login_locale: Locale::EnUs,
+        open: &mut open,
+        mirror_locale: &mut mirror,
+        change_password: &mut change_password,
+    });
+    settings.handle_input(ProductSettingsInput::FocusPrevious);
+    assert_eq!(settings.presentation().focus(), 6);
+    let mut keyboard = ProductSettingsKeyboard::default();
+    let mut keypad = |pressed| {
+        settings.handle_surface_input(&mut keyboard, SurfaceInputKind::Key { code: 96, pressed })
+    };
+    assert_eq!(keypad(false), ProductSettingsAction::Ignored);
+    assert_eq!(keypad(true), ProductSettingsAction::Close);
+}
+
+#[test]
 fn shift_tab_moves_focus_backward_and_tracks_both_shift_keys() {
     let mut keyboard = ProductSettingsKeyboard::default();
     assert_eq!(

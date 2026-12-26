@@ -27,6 +27,7 @@ const ROW_HEIGHT: i32 = 18;
 const ROW_STEP: i32 = 20;
 const STATUS_TOP: i32 = 168;
 const STATUS_LINE_HEIGHT: i32 = 10;
+const INPUT_KEY_KEYPAD_ENTER: u16 = 96;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ProductCanvasRect {
@@ -96,7 +97,9 @@ impl ProductSettingsKeyboard {
             INPUT_KEY_TAB if self.shift.contains(&true) => ProductSettingsInput::FocusPrevious,
             INPUT_KEY_TAB | INPUT_KEY_DOWN => ProductSettingsInput::FocusNext,
             INPUT_KEY_UP => ProductSettingsInput::FocusPrevious,
-            INPUT_KEY_ENTER | INPUT_KEY_SPACE => ProductSettingsInput::Activate,
+            INPUT_KEY_ENTER | INPUT_KEY_KEYPAD_ENTER | INPUT_KEY_SPACE => {
+                ProductSettingsInput::Activate
+            }
             INPUT_KEY_ESCAPE => ProductSettingsInput::Cancel,
             _ => return ProductSettingsKeyInput::Ignored,
         };
