@@ -2202,6 +2202,48 @@ mod tests {
 
     #[test]
     #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_reopen_requires_a_fresh_confirmation_before_permanent_delete() {
+        use crate::{Actor, CapabilityRight};
+
+        let location = Location::parse("confirm.txt").unwrap();
+        let rights = [
+            CapabilityRight::Enumerate,
+            CapabilityRight::Read,
+            CapabilityRight::Delete,
+            CapabilityRight::PermanentDelete,
+        ];
+        with_owner_scoped_root(
+            |_, root| root.create_file_new(Path::new(location.as_str()), b"pending confirmation"),
+            |root| {
+                let (id, old_confirmation) =
+                    with_files_service(root, owner_grants(&rights), |files| {
+                        let entry = files.metadata(&location).unwrap();
+                        let (trash, _) = files.trash(&entry, Actor::User).unwrap();
+                        (trash.id, files.request_permanent_delete(trash.id).unwrap())
+                    });
+                with_files_service(root, owner_grants(&rights), |reopened| {
+                    assert_eq!(
+                        reopened
+                            .confirm_permanent_delete(old_confirmation, Actor::User)
+                            .unwrap_err()
+                            .kind,
+                        FilesErrorKind::InvalidConfirmation
+                    );
+                    let entries = reopened.list_trash().unwrap();
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].id, id);
+                    let confirmation = reopened.request_permanent_delete(id).unwrap();
+                    reopened
+                        .confirm_permanent_delete(confirmation, Actor::User)
+                        .unwrap();
+                    assert!(reopened.list_trash().unwrap().is_empty());
+                });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
     fn owner_scoped_trash_index_failure_leaves_original_in_place() {
         with_owner_scoped_root(
             |_, root| {
