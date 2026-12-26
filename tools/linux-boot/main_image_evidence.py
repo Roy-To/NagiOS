@@ -16,6 +16,8 @@ DIGEST = re.compile(r"[0-9a-f]{64}")
 
 def evidence(bundle, expected_source):
     build = json.loads((bundle / "build.json").read_text())
+    if not isinstance(build, dict):
+        raise ValueError("bundle manifest must be a JSON object")
     if not SOURCE.fullmatch(expected_source) or build.get("source") != expected_source:
         raise ValueError("bundle source does not match the expected checkout")
     artifacts = {}

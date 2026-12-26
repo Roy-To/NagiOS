@@ -1,0 +1,93 @@
+"""Host-only checks for scenario result classification."""
+
+import contextlib
+import hashlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import run_main_image_scenarios as scenarios
+
+
+SOURCE = "1" * 40
+FIXTURE = b"fixture"
+IDENTITY = {"source": SOURCE, "artifacts": {
+    "data-template.raw": hashlib.sha256(FIXTURE).hexdigest(),
+}}
+
+
+class ScenarioEvidenceTests(unittest.TestCase):
+    def test_unverified_bundle_never_reaches_scenario(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "build.json").write_text('{"source": "unverified"}')
+            (root / "data-template.raw").write_bytes(FIXTURE)
+            body = Mock(return_value={"saved": True})
+            with patch.dict(scenarios.SCENARIOS, {"fixture": body}):
+                result = scenarios.run_scenario("fixture", root, root / "output", "en", SOURCE)
+            body.assert_not_called()
+            self.assertIs(result["passed"], False)
+            self.assertIn("source", result["error"])
+
+    def test_empty_or_non_boolean_observations_never_pass(self):
+        for observations in ({}, {"saved": "unobserved"}, {"saved": True}):
+            with self.subTest(observations=observations), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "data-template.raw").write_bytes(FIXTURE)
+                output = root / "output"
+                with (patch.dict(scenarios.SCENARIOS, {"fixture": lambda _: observations}),
+                      patch.object(scenarios, "evidence", return_value=IDENTITY)):
+                    result = scenarios.run_scenario("fixture", root, output, "en", SOURCE)
+                self.assertEqual(result["source"], SOURCE)
+                self.assertEqual(result["scope"], "development_guest")
+                self.assertIs(result["passed"], observations == {"saved": True})
+
+    def test_known_failure_requires_an_explicit_false_observation(self):
+        with patch.dict(scenarios.KNOWN_FAILURES, {"fixture": ("#1", {"saved"})}):
+            for recorded, expected_exit in ((False, 0), (None, 1), ("unobserved", 1)):
+                with self.subTest(recorded=recorded), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(scenarios.exit_code("fixture", {
+                        "passed": False, "locale": "en", "checks": {"saved": recorded},
+                    }), expected_exit)
+
+    def test_missing_data_template_produces_a_failure_receipt_without_boot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "output"
+            with (patch.dict(scenarios.SCENARIOS, {"fixture": self.fail}),
+                  patch.object(scenarios, "evidence", return_value=IDENTITY)):
+                result = scenarios.run_scenario("fixture", root, output, "ja", SOURCE)
+            self.assertIs(result["passed"], False)
+            self.assertIn("data-template.raw", result["error"])
+            self.assertEqual(json.loads((output / "result.json").read_text()), result)
+
+    def test_only_known_explicit_failures_are_exempt(self):
+        with patch.dict(scenarios.KNOWN_FAILURES, {"fixture": ("#1", {"saved"})}):
+            for checks, error, expected in (
+                ({"saved": False, "booted": True}, None, 0),
+                ({"saved": False, "booted": False}, None, 1),
+                ({"saved": False}, "test stops before readback", 1),
+                ({}, None, 1),
+            ):
+                with self.subTest(checks=checks, error=error), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(scenarios.exit_code("fixture", {
+                        "passed": False, "locale": "en", "checks": checks, "error": error,
+                    }), expected)
+
+    def test_copied_data_must_match_the_fixed_template_before_the_scenario(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "data-template.raw").write_bytes(FIXTURE)
+            body = Mock(return_value={"saved": True})
+            with (patch.dict(scenarios.SCENARIOS, {"fixture": body}),
+                  patch.object(scenarios, "evidence", return_value=IDENTITY),
+                  patch.object(scenarios.shutil, "copyfile",
+                               side_effect=lambda _source, dest: dest.write_bytes(b"wrong"))):
+                result = scenarios.run_scenario("fixture", root, root / "output", "en", SOURCE)
+            body.assert_not_called()
+            self.assertIs(result["passed"], False)
+            self.assertIn("Data copy", result["error"])
+            self.assertEqual(result["artifacts"], IDENTITY["artifacts"])
