@@ -526,3 +526,28 @@ fn host_preview_clears_moved_selection_after_nested_parent_return() {
         .join(SIBLING_NAME)
         .is_file());
 }
+
+#[test]
+fn host_preview_search_respects_the_current_folder_and_read_permission() {
+    let sandbox = PreviewSandbox::new();
+    let name = "日本語 plan.txt";
+    for folder in ["team", "outside"] {
+        fs::create_dir(sandbox.path().join(folder)).unwrap();
+        fs::write(sandbox.path().join(folder).join(name), b"contents").unwrap();
+    }
+    let commands = "cd team\nsearch 日本語　ＰＬＡＮ\nquit\n";
+    let visible_result = format!("team/{name}  (File, 8 B)");
+    let outside_result = format!("outside/{name}  (File, 8 B)");
+    let allowed = run_host_preview(sandbox.path(), "enumerate,read", commands.as_bytes());
+    let stdout = String::from_utf8_lossy(&allowed.stdout);
+    assert!(allowed.status.success(), "{stdout}");
+    assert_eq!(stdout.matches(&visible_result).count(), 1, "{stdout}");
+    assert!(!stdout.contains(&outside_result), "{stdout}");
+
+    let denied = run_host_preview(sandbox.path(), "enumerate", commands.as_bytes());
+    let stdout = String::from_utf8_lossy(&denied.stdout);
+    assert!(denied.status.success(), "{stdout}");
+    assert!(stdout.contains(&format!("[F] {name}")), "{stdout}");
+    assert!(!stdout.contains(&visible_result), "{stdout}");
+    assert!(!stdout.contains(&outside_result), "{stdout}");
+}

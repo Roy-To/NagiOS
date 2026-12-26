@@ -109,6 +109,7 @@ fn memory_service() -> FilesService<InMemoryProvider, CapabilitySet> {
 #[derive(Default)]
 struct ScopedProbeProvider {
     inner: InMemoryProvider,
+    list_error: Option<(Location, FilesErrorKind)>,
     scopes: Arc<AtomicU64>,
     primitive_calls: Arc<AtomicU64>,
 }
@@ -132,6 +133,9 @@ impl FilesystemProvider for ScopedProbeProvider {
 
     fn list(&self, location: &Location) -> Result<Vec<crate::FileEntry>, crate::FilesError> {
         self.primitive_calls.fetch_add(1, Ordering::Relaxed);
+        if let Some((_, kind)) = self.list_error.as_ref().filter(|(path, _)| path == location) {
+            return Err(crate::FilesError::new(*kind).at(location.clone()));
+        }
         self.inner.list(location)
     }
 
@@ -228,6 +232,7 @@ fn one_service_operation_uses_one_scope_for_multiple_provider_calls() {
     let scopes = Arc::new(AtomicU64::new(0));
     let primitive_calls = Arc::new(AtomicU64::new(0));
     let provider = ScopedProbeProvider {
+        list_error: None,
         inner,
         scopes: Arc::clone(&scopes),
         primitive_calls: Arc::clone(&primitive_calls),
@@ -5449,4 +5454,91 @@ fn sandbox_preview_reader_enforces_the_requested_byte_limit() {
         .read_file(&Location::parse("bounded.txt").unwrap(), 16)
         .unwrap_err();
     assert_eq!(error.kind, FilesErrorKind::FileTooLarge);
+}
+
+#[test]
+fn search_omits_a_listed_folder_when_the_provider_refuses_to_follow_it() {
+    let mut inner = InMemoryProvider::new();
+    let folder = Location::parse("archive").unwrap();
+    let stable = Location::parse("current plan.txt").unwrap();
+    inner.insert_folder(&folder).unwrap();
+    inner
+        .insert_file(&Location::parse("archive/old plan.txt").unwrap(), b"")
+        .unwrap();
+    let unchanged = inner.insert_file(&stable, b"").unwrap();
+    let provider = ScopedProbeProvider {
+        inner,
+        list_error: Some((folder.clone(), FilesErrorKind::SymlinkNotAllowed)),
+        ..ScopedProbeProvider::default()
+    };
+    let mut service = FilesService::new(provider, full_capabilities());
+    let search = FilesSearchProvider::default();
+    let records = search
+        .search(&mut service, &Location::root(), "plan", 10)
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].resource_id, unchanged.id);
+    assert_eq!(
+        search
+            .search(&mut service, &folder, "plan", 10)
+            .unwrap_err()
+            .kind,
+        FilesErrorKind::SymlinkNotAllowed
+    );
+}
+
+#[test]
+fn sandbox_search_keeps_current_hits_when_a_listed_file_moves_before_metadata_readback() {
+    struct MoveBeforeFirstRead {
+        grants: CapabilitySet,
+        location: Location,
+        source: PathBuf,
+        destination: PathBuf,
+        moved: std::cell::Cell<bool>,
+    }
+
+    impl CapabilityAuthorizer for MoveBeforeFirstRead {
+        fn decide(&self, request: &crate::CapabilityRequest) -> PermissionDecision {
+            let decision = self.grants.decide(request);
+            if decision == PermissionDecision::Allow
+                && request.right == CapabilityRight::Read
+                && request.location == self.location
+                && !self.moved.replace(true)
+            {
+                fs::rename(&self.source, &self.destination).unwrap();
+            }
+            decision
+        }
+    }
+
+    let temp = TempSandbox::new();
+    let source = temp.path().join("plan.txt");
+    let destination = temp.path().join("renamed.txt");
+    fs::write(&source, b"moved contents").unwrap();
+    fs::write(temp.path().join("current plan.txt"), b"stable contents").unwrap();
+    let provider = SandboxProvider::new(temp.path()).unwrap();
+    let location = Location::parse("plan.txt").unwrap();
+    let moving = provider.metadata(&location).unwrap();
+    let stable = provider
+        .metadata(&Location::parse("current plan.txt").unwrap())
+        .unwrap();
+    let mut service = FilesService::new(
+        provider,
+        MoveBeforeFirstRead {
+            grants: full_capabilities(),
+            location,
+            source,
+            destination,
+            moved: std::cell::Cell::new(false),
+        },
+    );
+    let search = FilesSearchProvider::default();
+    let hits = search
+        .search(&mut service, &Location::root(), "plan", 10)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].resource_id, stable.id);
+    let moved = Location::parse("renamed.txt").unwrap();
+    assert_eq!(service.metadata(&moved).unwrap().id, moving.id);
+    assert_eq!(service.read_file(&moved).unwrap(), b"moved contents");
 }
