@@ -254,3 +254,59 @@ fn document_permissions_do_not_follow_the_object_into_the_selection_field() {
         selection_only
     );
 }
+
+#[test]
+fn checkpoint_restores_only_logical_identity_in_a_fresh_process() {
+    const CHILD: &str = "NAGI_CONTEXT_CONTRACT_CHILD";
+    const TEST: &str = "checkpoint_restores_only_logical_identity_in_a_fresh_process";
+    if let Ok(id) = std::env::var(CHILD) {
+        let saved = LogicalSession {
+            scope: OWNER,
+            id: AppSessionId(id.parse().expect("synthetic logical session ID")),
+        };
+        let resumed = ContextSession::resume(saved, OWNER, NEW).unwrap();
+        assert_eq!(resumed.checkpoint(), saved);
+        let mut checked = Vec::new();
+        let view = resumed
+            .acquire(ContextFields::Objects, |scope, target| {
+                assert_eq!(scope, OWNER);
+                checked.push(target);
+                true
+            })
+            .unwrap();
+        assert_eq!(view.session.id, LOGICAL);
+        assert_eq!(view.context, PublishedContext::default());
+        assert_eq!(checked, [ContextTarget::Application]);
+        return;
+    }
+
+    let mut previous = ContextSession::open(OWNER, LOGICAL, OLD);
+    previous
+        .publish(
+            OLD,
+            PublishedContext {
+                document: Some(DOCUMENT),
+                selection: Some(SELECTION),
+            },
+        )
+        .unwrap();
+    let saved = previous.checkpoint();
+    drop(previous);
+    // Pass only the logical ID as a fixture argument. The authenticated
+    // scope is supplied independently. This is not a storage encoding.
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST])
+        .env(CHILD, saved.id.0.to_string())
+        .output()
+        .expect("start the exact Host fixture");
+    assert!(
+        child.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+        "the child must run the selected fixture"
+    );
+}
