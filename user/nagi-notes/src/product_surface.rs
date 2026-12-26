@@ -1789,6 +1789,9 @@ impl<'a> ScreenContent<'a> {
                     wrap_text(text("product.restore_rejected"), text_width)
                 }
                 DeleteState::Rejected => wrap_text(text("product.delete_rejected"), text_width),
+                _ if !editing && view.write_outcome_unknown => {
+                    wrap_text(text("product.save_unconfirmed_reopen"), text_width)
+                }
                 _ => view
                     .autosave
                     .failure()
@@ -3690,6 +3693,20 @@ mod tests {
         let persisted = store.inner.load(initial.id).unwrap().unwrap();
         assert_eq!(persisted.revision, initial.revision + 1);
         assert_eq!(persisted.search_text(), "existing bodya");
+
+        let warning = view.localizer.text("product.save_unconfirmed_reopen");
+        assert!(!warning.is_empty());
+        let expected_warning = super::wrap_text(warning, 300);
+        assert_eq!(discard(&mut view), ProductInputOutcome::Refresh);
+        assert!(view.body_draft.is_none());
+        let reading = super::ScreenContent::new(&view, 300, super::OptionalHints::default());
+        assert_eq!(reading.error, expected_warning);
+        assert_eq!(store.commits.load(Ordering::SeqCst), 1);
+
+        let reopened = NotesProductView::with_store(Locale::EnUs, store);
+        assert_eq!(reopened.selected_document.as_ref(), Some(&persisted));
+        let reading = super::ScreenContent::new(&reopened, 300, super::OptionalHints::default());
+        assert!(reading.error.is_empty());
     }
 
     #[test]
