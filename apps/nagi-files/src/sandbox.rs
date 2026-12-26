@@ -32,6 +32,7 @@ const TEMP_TAG_INDEX_FILE: &str = "tags-v1.tmp";
 struct CopyActivity<'a> {
     cancellation: &'a CancellationToken,
     check_active: &'a mut dyn FnMut() -> Result<(), FilesError>,
+    created_destination: bool,
 }
 
 impl CopyActivity<'_> {
@@ -285,6 +286,7 @@ impl SandboxProvider {
             return Err(FilesError::new(FilesErrorKind::Conflict));
         }
         let mut destination_file = create_new_write_file(destination_parent, destination_name)?;
+        activity.created_destination = true;
         self.ensure_file_mount(&destination_file)?;
         let mut buffer = Box::new([0_u8; 64 * 1024]);
         loop {
@@ -340,6 +342,7 @@ impl SandboxProvider {
         destination_parent
             .create_dir(destination_name)
             .map_err(map_io_error)?;
+        activity.created_destination = true;
         let source_directory = open_directory_relative(source_parent, source_name)?;
         self.ensure_dir_mount(&source_directory)?;
         let opened_metadata = source_directory.dir_metadata().map_err(map_io_error)?;
@@ -436,6 +439,32 @@ impl SandboxProvider {
         Ok(())
     }
 
+    fn copy_tree_with_rollback(
+        &self,
+        source_parent: &Dir,
+        source_name: &str,
+        destination_parent: &Dir,
+        destination_name: &str,
+        activity: &mut CopyActivity<'_>,
+    ) -> Result<(), FilesError> {
+        let result = self.copy_tree(
+            source_parent,
+            source_name,
+            destination_parent,
+            destination_name,
+            activity,
+        );
+        if result.is_err()
+            && activity.created_destination
+            && self
+                .remove_tree(destination_parent, destination_name)
+                .is_err()
+        {
+            return Err(FilesError::new(FilesErrorKind::PartialFailure));
+        }
+        result
+    }
+
     fn copy_checked(
         &mut self,
         source: &Location,
@@ -447,6 +476,7 @@ impl SandboxProvider {
         let mut activity = CopyActivity {
             cancellation,
             check_active,
+            created_destination: false,
         };
         activity.poll()?;
         let (source_parent, source_name) = self.public_parent(source)?;
@@ -458,19 +488,15 @@ impl SandboxProvider {
         }
         self.ensure_path_mount(&source_parent, &source_name, &source_metadata)?;
         let (target_parent, target_location) = self.checked_destination(destination, name)?;
-        match self.copy_tree(
+        self.copy_tree_with_rollback(
             &source_parent,
             &source_name,
             &target_parent,
             name.as_str(),
             &mut activity,
-        ) {
-            Ok(()) => self.entry_from_directory(destination, &target_parent, name),
-            Err(error) => match self.remove_tree(&target_parent, name.as_str()) {
-                Ok(()) => Err(error.at(target_location)),
-                Err(_) => Err(FilesError::new(FilesErrorKind::PartialFailure).at(target_location)),
-            },
-        }
+        )
+        .map_err(|error| error.at(target_location))?;
+        self.entry_from_directory(destination, &target_parent, name)
     }
 
     fn from_root_dir(root_dir: Dir, root_path: Option<PathBuf>) -> Result<Self, FilesError> {
@@ -1109,33 +1135,21 @@ impl FilesystemProvider for SandboxProvider {
                 let mut activity = CopyActivity {
                     cancellation: &cancellation,
                     check_active: &mut check_active,
+                    created_destination: false,
                 };
-                match self.copy_tree(
+                self.copy_tree_with_rollback(
                     &source_parent,
                     &source_name,
                     &target_parent,
                     name.as_str(),
                     &mut activity,
-                ) {
-                    Ok(()) => {
-                        if self.remove_tree(&source_parent, &source_name).is_err() {
-                            // Keep the complete destination if source removal
-                            // partially fails; deleting both copies could lose
-                            // data. Surface the partial move for user review.
-                            return Err(
-                                FilesError::new(FilesErrorKind::PartialFailure).at(source.clone())
-                            );
-                        }
-                        self.entry_from_directory(destination, &target_parent, name)
-                    }
-                    Err(copy_error) => {
-                        if self.remove_tree(&target_parent, name.as_str()).is_err() {
-                            Err(FilesError::new(FilesErrorKind::PartialFailure).at(target_location))
-                        } else {
-                            Err(copy_error.at(target_location))
-                        }
-                    }
+                )
+                .map_err(|error| error.at(target_location))?;
+                if self.remove_tree(&source_parent, &source_name).is_err() {
+                    // Keep the complete destination if source removal partially fails.
+                    return Err(FilesError::new(FilesErrorKind::PartialFailure).at(source.clone()));
                 }
+                self.entry_from_directory(destination, &target_parent, name)
             }
             Err(error) => Err(map_destination_error(error).at(target_location)),
         }
@@ -1346,6 +1360,45 @@ fn rename_without_replace(
     #[cfg(not(target_os = "linux"))]
     {
         source_parent.rename(source_name, destination_parent, destination_name)
+    }
+}
+
+#[cfg(test)]
+mod copy_rollback_tests {
+    use super::*;
+    use crate::tests::TempSandbox;
+
+    #[test]
+    fn rollback_preserves_an_existing_destination_after_creation_is_refused() {
+        let temp = TempSandbox::new();
+        std::fs::write(temp.path().join("source"), b"source body").unwrap();
+        std::fs::write(temp.path().join("destination"), b"existing body").unwrap();
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        let mut activity = CopyActivity {
+            cancellation: &CancellationToken::new(),
+            check_active: &mut || Ok(()),
+            created_destination: false,
+        };
+        let error = provider
+            .copy_tree_with_rollback(
+                &provider.root_dir,
+                "source",
+                &provider.root_dir,
+                "destination",
+                &mut activity,
+            )
+            .unwrap_err();
+
+        assert_eq!(error.kind, FilesErrorKind::AlreadyExists);
+        assert!(!activity.created_destination);
+        assert_eq!(
+            std::fs::read(temp.path().join("source")).unwrap(),
+            b"source body"
+        );
+        assert_eq!(
+            std::fs::read(temp.path().join("destination")).unwrap(),
+            b"existing body"
+        );
     }
 }
 
