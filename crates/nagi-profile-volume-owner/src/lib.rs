@@ -2124,6 +2124,25 @@ mod tests {
     }
 
     #[test]
+    fn terminal_refusal_does_not_skip_revocation_of_the_next_session() {
+        let (mut owners, [_, _, _, terminal]) = app_storage_fixture();
+        poison(&terminal);
+        owners.end_for_next_session().unwrap();
+
+        let settings = attach_fixture(&mut owners.settings);
+        let calendar = attach_fixture(&mut owners.calendar);
+        owners.revoke().unwrap();
+        owners.end().unwrap();
+        for bundle in [settings, calendar] {
+            assert_eq!(
+                bundle.with_active(|| panic!("revoked storage effect")),
+                Err::<(), _>(ProfileVolumeNotesOwnerError::Revoked)
+            );
+        }
+        assert!(owners.terminal_is_refused());
+    }
+
+    #[test]
     fn any_other_failed_logout_still_stops() {
         for failed in 0..3 {
             let (mut owners, bundles) = app_storage_fixture();
