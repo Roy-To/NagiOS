@@ -347,3 +347,42 @@ fn successful_autosave_dismisses_the_discard_question() {
     assert_eq!((saved.revision, saved.search_text().as_str()), (2, "bodya"));
     assert_eq!(store.load_revision(initial.id, 1).unwrap(), Some(initial));
 }
+
+#[test]
+fn discard_question_survives_an_autosave_refusal_until_the_retry_succeeds() {
+    use nagi_abi::INPUT_KEY_ESCAPE;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let inner = InMemoryNoteStore::new();
+    let original = inner.commit(&note(1, Some("body")), 0).unwrap();
+    let store = Arc::new(FullStore {
+        inner,
+        full: AtomicBool::new(true),
+    });
+    let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+    press(&mut view, INPUT_KEY_TAB);
+    press(&mut view, KEY_A);
+    assert_eq!(
+        press(&mut view, INPUT_KEY_ESCAPE),
+        ProductInputOutcome::Refresh
+    );
+
+    let attempted = view.autosave.deadline().unwrap();
+    view.save_pending_draft(attempted);
+    assert!(view.discard_asked);
+    assert!(view.body_draft.is_some());
+    assert_eq!(view.autosave.failure(), Some(super::Refusal::Unconfirmed));
+    assert_eq!(store.load(original.id).unwrap(), Some(original.clone()));
+    let retry = view.autosave.deadline().unwrap();
+    assert_eq!(retry, attempted + Duration::from_secs(5));
+
+    store.full.store(false, Ordering::SeqCst);
+    view.save_pending_draft(retry);
+    assert!(!view.discard_asked);
+    assert!(view.body_draft.is_some());
+    assert_eq!(view.autosave.failure(), None);
+    assert_eq!(view.autosave.deadline(), None);
+    let saved = store.load(original.id).unwrap().unwrap();
+    assert_eq!((saved.revision, saved.search_text().as_str()), (2, "bodya"));
+}
