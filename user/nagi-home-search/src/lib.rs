@@ -6,7 +6,11 @@ pub mod actions;
 pub mod fixtures;
 pub mod home;
 pub mod home_screen;
+#[cfg(all(target_os = "linux", feature = "linux-product-entry"))]
+pub mod inherited;
 pub mod localization;
+#[cfg(all(unix, feature = "linux-product-entry"))]
+pub mod product;
 pub mod registry;
 pub mod screen;
 pub mod search;

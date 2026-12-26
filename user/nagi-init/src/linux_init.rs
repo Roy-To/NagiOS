@@ -533,6 +533,21 @@ mod linux_task24_identity_ready;
 #[path = "linux_owner_registration_console.rs"]
 mod linux_owner_registration_console;
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    nagi_release_build,
+    linux_boot_identity_runtime,
+    linux_task24_initial_login_runtime,
+    linux_boot_owner_registration,
+    linux_task24_owner_co_location,
+    feature = "system-service-readiness",
+    feature = "desktop-login",
+    not(linux_dev_preview_smoke)
+))]
+#[path = "linux_startup_stop.rs"]
+mod linux_startup_stop;
+
 #[cfg(not(all(
     linux_dev_system_mount,
     linux_dev_system_verity,
@@ -729,6 +744,35 @@ pub(crate) fn run() -> ExitCode {
     let mut backend = LinuxDevPreviewBackend::new();
     #[cfg(not(target_os = "linux"))]
     let mut backend = UnconnectedBackend::new();
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        nagi_release_build,
+        linux_boot_identity_runtime,
+        linux_task24_initial_login_runtime,
+        linux_boot_owner_registration,
+        linux_task24_owner_co_location,
+        feature = "system-service-readiness",
+        feature = "desktop-login",
+        not(linux_dev_preview_smoke)
+    ))]
+    run_pid1_lifecycle_then(
+        &mut backend,
+        |backend| show_startup_stop(backend.startup_stop),
+        wait_for_pid1_os_event,
+    );
+    #[cfg(not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        nagi_release_build,
+        linux_boot_identity_runtime,
+        linux_task24_initial_login_runtime,
+        linux_boot_owner_registration,
+        linux_task24_owner_co_location,
+        feature = "system-service-readiness",
+        feature = "desktop-login",
+        not(linux_dev_preview_smoke)
+    )))]
     run_pid1_lifecycle(&mut backend, wait_for_pid1_os_event)
 }
 
@@ -889,7 +933,46 @@ fn wait_in_pid1(mut wait_for_os_event: impl FnMut()) -> ! {
     }
 }
 
-fn run_pid1_lifecycle<B: InitBackend>(backend: &mut B, mut wait_for_os_event: impl FnMut()) -> ! {
+/// Best effort: the stop itself, and the wait after it, do not depend on the
+/// display. Keep the returned screen for as long as PID 1 waits.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    nagi_release_build,
+    linux_boot_identity_runtime,
+    linux_task24_initial_login_runtime,
+    linux_boot_owner_registration,
+    linux_task24_owner_co_location,
+    feature = "system-service-readiness",
+    feature = "desktop-login",
+    not(linux_dev_preview_smoke)
+))]
+fn show_startup_stop(
+    stop: Option<linux_startup_stop::StartupStop>,
+) -> Option<linux_owner_registration_console::StartupStopScreen> {
+    let stop = stop?;
+    let screen = linux_owner_registration_console::StartupStopScreen::show(stop);
+    match &screen {
+        Ok(_) => pid1_log!("nagi-init: startup stop shown reason={}", stop.code()),
+        Err(error) => pid1_log!(
+            "nagi-init: startup stop not shown reason={} ({error})",
+            stop.code()
+        ),
+    }
+    screen.ok()
+}
+
+fn run_pid1_lifecycle<B: InitBackend>(backend: &mut B, wait_for_os_event: impl FnMut()) -> ! {
+    run_pid1_lifecycle_then(backend, |_| (), wait_for_os_event)
+}
+
+/// `stopped` runs once the lifecycle has ended, and PID 1 holds its result
+/// for the rest of the wait.
+fn run_pid1_lifecycle_then<B: InitBackend, Retained>(
+    backend: &mut B,
+    stopped: impl FnOnce(&mut B) -> Retained,
+    mut wait_for_os_event: impl FnMut(),
+) -> ! {
     let lifecycle =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_lifecycle(backend)));
     match lifecycle {
@@ -900,6 +983,7 @@ fn run_pid1_lifecycle<B: InitBackend>(backend: &mut B, mut wait_for_os_event: im
             "nagi-init: lifecycle panicked; session was dropped, service cleanup is unknown, and PID 1 will remain alive"
         )),
     }
+    let _retained = stopped(backend);
     wait_in_pid1(&mut wait_for_os_event)
 }
 
@@ -10804,6 +10888,26 @@ impl ReleaseIdentityData {
         })
     }
 
+    /// Read after a stop, only to choose the message on the screen.
+    #[cfg(all(
+        linux_boot_owner_registration,
+        linux_task24_owner_co_location,
+        feature = "desktop-login"
+    ))]
+    fn startup_stop(&self, previous_start_unconfirmed: bool) -> linux_startup_stop::StartupStop {
+        let space = self
+            .storage
+            .verified_boot_volume()
+            .and_then(|volume| volume.selected_data_root())
+            .and_then(|root| Ok(rustix::fs::fstatvfs(root.as_fd())?))
+            .ok()
+            .map(|stat| linux_startup_stop::DataSpace {
+                blocks: stat.f_blocks,
+                free: stat.f_bfree,
+            });
+        linux_startup_stop::StartupStop::classify(space, previous_start_unconfirmed)
+    }
+
     /// Keep the application inventory on the same verified Data mount used
     /// for Identity recovery. The initramfs store remains the boot-service
     /// source and is never used as a fallback for this inventory.
@@ -10877,6 +10981,20 @@ struct UnconnectedBackend {
     release_identity_data: Option<ReleaseIdentityData>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_release_build))]
     release_system_root: Option<std::fs::File>,
+    /// Why nobody can sign in, until the login screen takes over the display.
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        nagi_release_build,
+        linux_boot_identity_runtime,
+        linux_task24_initial_login_runtime,
+        linux_boot_owner_registration,
+        linux_task24_owner_co_location,
+        feature = "system-service-readiness",
+        feature = "desktop-login",
+        not(linux_dev_preview_smoke)
+    ))]
+    startup_stop: Option<linux_startup_stop::StartupStop>,
     #[cfg(test)]
     wait_calls: usize,
 }
@@ -10909,6 +11027,19 @@ impl UnconnectedBackend {
             release_identity_data: None,
             #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_release_build))]
             release_system_root: None,
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                nagi_release_build,
+                linux_boot_identity_runtime,
+                linux_task24_initial_login_runtime,
+                linux_boot_owner_registration,
+                linux_task24_owner_co_location,
+                feature = "system-service-readiness",
+                feature = "desktop-login",
+                not(linux_dev_preview_smoke)
+            ))]
+            startup_stop: Some(linux_startup_stop::StartupStop::Other),
             #[cfg(test)]
             wait_calls: 0,
         }
@@ -11268,6 +11399,19 @@ impl InitBackend for UnconnectedBackend {
                                 pid1_log!(
                                     "nagi-init: release Identity authentication rejected ({error})"
                                 );
+                                #[cfg(all(
+                                    linux_boot_owner_registration,
+                                    linux_task24_owner_co_location,
+                                    feature = "desktop-login"
+                                ))]
+                                {
+                                    self.startup_stop =
+                                        self.release_identity_data.as_ref().map(|data| {
+                                            data.startup_stop(
+                                                linux_init_c3_system_service_owner::is_c3_journal_outcome_unknown(&error),
+                                            )
+                                        });
+                                }
                                 BackendError::IdentityRejected
                             })?;
                         let recovery = (|| {
@@ -11347,6 +11491,7 @@ impl InitBackend for UnconnectedBackend {
                                             .ok_or(BackendError::Unavailable)?,
                                         &app_persistence,
                                         &mut data.storage,
+                                        &mut self.startup_stop,
                                     )
                                 })();
                                 #[cfg(not(all(
@@ -11358,12 +11503,34 @@ impl InitBackend for UnconnectedBackend {
                                 login_finished = login.is_ok();
                                 if let Err(error) = login {
                                     pid1_log!("nagi-init: release Login stopped ({error:?})");
+                                    #[cfg(all(
+                                        linux_boot_owner_registration,
+                                        linux_task24_owner_co_location,
+                                        feature = "desktop-login"
+                                    ))]
+                                    if self.startup_stop.is_some() {
+                                        self.startup_stop = self
+                                            .release_identity_data
+                                            .as_ref()
+                                            .map(|data| data.startup_stop(false));
+                                    }
                                 }
                             }
                             Err(error) => {
                                 pid1_log!(
                                     "nagi-init: release Identity recovery rejected ({error:?})"
                                 );
+                                #[cfg(all(
+                                    linux_boot_owner_registration,
+                                    linux_task24_owner_co_location,
+                                    feature = "desktop-login"
+                                ))]
+                                {
+                                    self.startup_stop = self
+                                        .release_identity_data
+                                        .as_ref()
+                                        .map(|data| data.startup_stop(true));
+                                }
                             }
                         }
                         let retirement = authenticated.retire().map_err(|error| {
@@ -11379,10 +11546,11 @@ impl InitBackend for UnconnectedBackend {
                         ))]
                         if let (Err(error), Some(_)) = (&retirement, &identity_handshakes) {
                             pid1_log!("nagi-init: startup failed ({error:?}); no service is ready");
+                            let stop_screen = show_startup_stop(self.startup_stop);
                             // The quarantined child may still be alive. Keep its
                             // broker connection in the existing fail-closed wait.
                             wait_in_pid1(move || {
-                                let _retained = &identity_handshakes;
+                                let _retained = (&identity_handshakes, &stop_screen);
                                 wait_for_pid1_os_event();
                             });
                         }

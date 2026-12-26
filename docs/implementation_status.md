@@ -1,3 +1,162 @@
+## Activity and Home Host acceptance evidence — 2026-12-26
+
+Status: **PARTIAL for 0.2-M25 and 0.2-M26; Host acceptance evidence added with
+no product-code change.**
+`tests/first-party-integration/tests/m25_m26_host_acceptance.rs` now explicitly
+checks that failed and partial Activity results have truthful English and
+Japanese wording (M25.02), Activity detail rendering omits redacted document
+content and sensitive byte counts (M25.09), and Home search removes a private
+provider result before returning results unless the caller has its visibility
+capability (M26.04). All three tests passed on the unchanged product code, which
+records these Host presentation and coordination behaviors as implemented.
+
+The pinned `nightly-2025-08-01` aarch64 macOS Host passed the first-party
+integration package's 35 library tests and three new acceptance tests, plus
+warning-denied all-targets Clippy. The Activity and Home milestones remain
+PARTIAL: no product Linux or QEMU acceptance was run. The tests-only change does
+not alter public APIs, manifests, wire formats, saved formats, permissions,
+authentication, Session, signing, `nagi-init`, or workflows.
+
+## Action wire rejection coverage — 2026-12-25
+
+Status: **PARTIAL for 0.2-M17; Host wire tests only.** The ADR 0045
+`action@1` codec now has explicit negative coverage for intent length prefixes
+above 127 bytes, an empty intent with trailing bytes, truncated and invalid
+UTF-8 intents, unknown result statuses, object IDs on non-success results,
+counts above the 15-object wire limit, inconsistent result lengths, and
+trailing result bytes. The exact 128-byte maximum intent round trip remains
+covered.
+
+The existing codec already rejected these malformed inputs, so no public API,
+wire format, product code, manifest, storage format, or package was changed.
+The pinned `nightly-2025-08-01` aarch64 macOS Host passed all four
+`nagi-action-ipc` library tests and warning-denied all-targets Clippy.
+Product Linux and QEMU were not run.
+
+## Home has a product executable and session — 2026-12-24
+
+Status: **PARTIAL for 0.2-M26; not packaged and not started by any image.**
+`nagi-home-product` draws the Home app list and the search over app names on the
+Desktop surface, in English and Japanese, and reads the keyboard. The session
+ends with the typed action the user chose and starts nothing itself.
+
+Nothing hands the installed apps to the Home process yet. The executable says
+that the list could not be loaded, and shows no fixture data. How PID 1 passes
+the list and receives the chosen app needs a decision before the launch work.
+The session was tested on a macOS Host against the real Desktop side of the
+surface contract. Product Linux and QEMU were not run. See
+`docs/first_party/home-search.md`.
+
+## Public CI runs six standalone crates — 2026-12-24
+
+Status: **test coverage only; no product code changed.** Six crates outside the
+root workspace had tests that no workflow ran, although the 0.2 acceptance
+checklist cites them (Issue #1155): `nagi-capability`, `nagi-init-service-call`,
+`nagi-wayback`, `nagi-nipc-v1-stream`, `nagi-peer-authenticated-connection` and
+`provenance-sbom-contract`.
+
+`.github/workflows/standalone-crates-host.yml` tests each one with `--locked` on
+x86-64 Linux when it or a local dependency changes, and fails if fewer tests
+pass than when it was added. It has a read-only token, uses no secrets and boots
+nothing. These are Host tests: they do not replace product Linux or QEMU
+acceptance, which were not run.
+
+## C3 journal appends are all or nothing — 2026-12-24
+
+Status: **PARTIAL; draft held until boundary review resumes, because this
+changes PID 1's journal.** Refs #1119, plan B (cause 1) and tests U-1 and U-2 in
+`docs/architecture/data-full-boot-1119-investigation.md`.
+
+A full Data volume could cut a C3 journal record short, and a record that cannot
+be read stops every later start. `user/nagi-init/src/c3_journal_append.rs` now
+appends a record in one of two ways:
+
+- PID 1 reserves the record's blocks first, without changing the file length. If
+  there is no room, nothing is written. A record that precedes its effect is
+  then `RejectedBeforeWrite`, and the effect does not run.
+- If the write itself stops midway, PID 1 restores and syncs the original
+  length. The result stays `Unknown`, so this start still stops.
+
+A record that follows an effect stays `Unknown` in both cases, and the same boot
+still cannot reuse an unfinished launch. The record format, the reader, the
+receipt rules and Identity storage are unchanged.
+
+Not covered: Data that already holds a cut-short record, power loss between the
+short write and the restore (both plan C), and cause 2 (plan B part 2, D-4). A
+start on a full volume still stops.
+
+Real ENOSPC on ext4, product Linux and QEMU were not run.
+
+## PID 1 shows why startup stopped — 2026-12-24
+
+Status: **PARTIAL; Host rendering and Linux type checks only. Draft held until
+boundary review resumes, because this changes PID 1.** Refs #1119, plan S in
+`docs/architecture/data-full-boot-1119-investigation.md`.
+
+When the release start stops before the login screen, PID 1 now draws one
+screen in English and Japanese and keeps it while it waits. The saved language
+is not readable that early, so both are shown. There are three reasons:
+
+- `data_full`: Data has too little space for a start. PID 1 reads the free
+  blocks after the stop and allows for ext4's internal reserve. The threshold
+  is an estimate and only chooses the message.
+- `previous_start_unconfirmed`: the C3 journal outcome is unknown, or Identity
+  recovery was rejected, and space is not the problem.
+- `other`: anything else before the login screen.
+
+The decision to stop, the fail-closed wait, the journal, receipts, Data and the
+login are unchanged. The screen never opens the keyboard. If it cannot be drawn,
+PID 1 logs that and waits as before.
+
+The reason is dropped only once the sign-in screen was drawn. Opening the
+keyboard or the display, or reading the owner's name, can fail before that, and
+those stops now show the reason too.
+
+Not covered: stops before the lifecycle starts (boot packages, System or Data
+mount) and failures after the login screen has taken over the display. The
+advice to free space works for a stopped Data volume only once the journal
+fixes (plans B and C) are in; until then #1119 still stops after space returns.
+In these messages `v` and `,` are drawn upside down until #1111 is merged.
+
+The three screens were rendered on a macOS arm64 Host. Product Linux and QEMU
+were not run, so the screen has not been seen on a booted system.
+
+## PID 1 reads queued keys in batches — 2026-12-24
+
+Status: **PARTIAL; Host module tests only. Draft held until boundary review
+resumes, because this changes PID 1.** Refs #1128.
+
+While an app was open, the release Desktop loop in
+`user/nagi-init/src/linux_release_desktop.rs` read one evdev record per pass
+and could paint a whole frame before each read. One key edge is about three
+records and the kernel keeps 64 for this reader, so a slow painter could let
+the buffer overflow, and the kernel then drops everything unread.
+
+- Each pass now reads the records that are already waiting, in order, up to 64.
+  Only the first read may wait. The session, child and frame checks still run
+  once per pass, and the worker still checks the session for every key it sends.
+- Keys read before a sync loss are delivered first, then every key the app
+  still holds is released, so no key stays pressed.
+- A closing Escape ends the batch. Keys before it are handed to the app's
+  queue first; records after it stay unread for the Desktop, as before.
+- When the app closes, PID 1 logs `release app keyboard sync losses=N`. The
+  line holds the count only, including zero, never key codes or text.
+
+- If the keyboard cannot be read any more, the app closes as before, after the
+  keys read until then are handed to its queue.
+
+One behaviour differs: if an app exits by itself, the keys PID 1 has already
+read but the app has not handled are discarded with that app. That is up to one
+batch, plus what is still in the 16-key worker queue and the app's own channel.
+Before, the keys of that batch could reach the Desktop. The Desktop's own input loop, logout, authentication,
+Session, storage and permissions are unchanged.
+
+The seven new tests use a model of the 64-record kernel buffer. With the limit
+set back to one record, the model of typing 32 characters a second against an
+80 ms painter loses keys; with 64 it loses none. The 80 ms figure is an
+assumption, not a measurement. Product Linux and QEMU were not run, so whether
+the guest overflowed in #1128, and whether this fixes it, is unconfirmed.
+
 ## Files copy destination Japanese glyph coverage — 2026-12-24
 
 Status: **PARTIAL for 0.2-M07; the Files product wording now uses glyphs
