@@ -3,14 +3,16 @@ import hashlib
 import json
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from boot_acceptance import _parse_newc_records
 from build_main_image import newc
-from run_main_image_flow import FlowError, qemu_argv
-from run_m28_real_ai import MeasurementGuest, run, verify_test_bundle
+from run_main_image_flow import Flow, FlowError, qemu_argv
+from run_m28_real_ai import (READY, STOPPED, MeasurementFlow, MeasurementGuest, run,
+                            verify_test_bundle)
 
 
 class MeasurementRunTest(unittest.TestCase):
@@ -62,6 +64,28 @@ class MeasurementRunTest(unittest.TestCase):
             self.assertFalse(result["exact_reap_marker"])
             self.assertEqual(result["generation_samples"], 1)
             self.assertNotIn("arbitrary", json.dumps(result))
+
+    def test_open_sample_requires_the_settled_app_frame_before_engine_reap(self):
+        sample = "nagi-m28-ai: sample mem_available_kib=4000 engine_rss_kib=2000 output_bytes=20"
+        for stopped in (False, True):
+            with self.subTest(stopped=stopped), tempfile.TemporaryDirectory() as tmp:
+                flow = object.__new__(MeasurementFlow)
+                flow.samples = {}
+                guest = Mock(run=Path(tmp), last="desktop", input_started=time.monotonic())
+                guest.screen.return_value = "first-changed-frame"
+                settled_lines = [READY, sample, STOPPED] if stopped else [READY, sample]
+                guest.lines.side_effect = [
+                    [READY], [READY, sample], settled_lines,
+                ]
+                with patch.object(Flow, "shot", return_value="settled-app") as settle:
+                    if stopped:
+                        with self.assertRaisesRegex(FlowError, "engine stopped"):
+                            flow.shot(guest, "notes-empty", "Notes open")
+                        self.assertNotIn("notes", flow.samples)
+                    else:
+                        self.assertEqual(flow.shot(guest, "notes-empty", "Notes open"), "settled-app")
+                        self.assertEqual(flow.samples["notes"][0], 1)
+                    settle.assert_called_once_with(guest, "notes-empty", "Notes open")
 
     def test_preflight_rejects_a_substituted_product_init_or_engine(self):
         with tempfile.TemporaryDirectory() as tmp:

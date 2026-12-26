@@ -83,8 +83,11 @@ class MeasurementFlow(Flow):
                     raise FlowError(f"engine stopped during {name}")
                 for i in range(first_new_line, len(lines)):
                     if SAMPLE.fullmatch(lines[i]):
+                        image = super().shot(guest, name, step)
+                        if STOPPED in guest.lines():
+                            raise FlowError(f"engine stopped before the settled view for {name}")
                         self.samples[OPEN_SHOTS[name]] = (i, response_seconds)
-                        return super().shot(guest, name, step)
+                        return image
                 time.sleep(0.05)
             raise FlowError(f"no fresh generation sample for {name}")
         image = super().shot(guest, name, step)
