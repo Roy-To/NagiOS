@@ -1457,7 +1457,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_restore_conflict_opens_the_existing_alternate_name_editor() {
+    fn typed_restore_conflict_resolves_with_an_alternate_name_and_the_original_id() {
         use crate::FilesystemProvider;
         use std::fs;
 
@@ -1495,7 +1495,7 @@ mod tests {
         let server = thread::spawn(move || {
             let mut service =
                 FilesService::new(crate::SandboxProvider::new(server_root).unwrap(), rights);
-            for index in 0..4 {
+            for index in 0..7 {
                 let request = read_message(&mut owner, MAX_REQUEST).unwrap();
                 if index == 3 {
                     assert!(matches!(
@@ -1505,6 +1505,16 @@ mod tests {
                             name: Some(name),
                             ..
                         } if destination.is_empty() && name == "report.txt"
+                    ));
+                }
+                if index == 4 {
+                    assert!(matches!(
+                        &request,
+                        Request::Restore {
+                            destination: Some(destination),
+                            name: Some(name),
+                            ..
+                        } if destination.is_empty() && name == "new.txt"
                     ));
                 }
                 let reply = dispatch(&mut service, request);
@@ -1534,6 +1544,23 @@ mod tests {
             InputDisposition::StateChanged
         );
         assert!(view.restore_conflict);
+        for _ in 0.."report.txt".len() {
+            view.on_input(&mut app, key_input(14)).unwrap(); // Backspace
+        }
+        for code in [49, 18, 17, 52, 20, 45, 20] {
+            view.on_input(&mut app, key_input(code)).unwrap(); // new.txt
+        }
+        assert_eq!(view.name_input(), Some(("new.txt", false)));
+        view.on_input(&mut app, key_input(28)).unwrap();
+        assert!(!view.restore_conflict);
+        assert!(view.trash.is_empty());
+        assert!(app
+            .state
+            .entries
+            .iter()
+            .any(|entry| entry.id == trashed.id && entry.name.as_str() == "new.txt"));
+        assert_eq!(fs::read(root.0.join("report.txt")).unwrap(), b"current");
+        assert_eq!(fs::read(root.0.join("new.txt")).unwrap(), b"old");
         server.join().unwrap();
     }
 }
