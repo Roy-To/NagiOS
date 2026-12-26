@@ -911,8 +911,18 @@ fn a_refreshed_owner_list_accepts_a_click_on_the_newly_drawn_app() {
 /// The text typed while the list was on its way is searched again in it.
 #[test]
 fn a_search_opened_before_the_list_comes_finds_its_apps() {
+    open_search_result_after_list_refresh(false);
+}
+
+#[test]
+fn a_search_result_from_the_late_owner_list_can_be_clicked() {
+    open_search_result_after_list_refresh(true);
+}
+
+fn open_search_result_after_list_refresh(pointer: bool) {
     let apps = vec![owner_app("org.nagi.files", "Files")];
     let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
     let mut desktop = start_owner(home_owner);
     let mut end = OwnerEnd::new();
     end.receive(&mut pid_one).unwrap();
@@ -926,8 +936,14 @@ fn a_search_opened_before_the_list_comes_finds_its_apps() {
     end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
     assert!(desktop.frame() != nothing_found);
 
-    desktop.press(DOWN);
-    desktop.send(ENTER, true);
+    let selected = desktop.press(DOWN);
+    if pointer {
+        let row = search_focus_row_bottom(&selected, 640);
+        desktop.pointer_button(1, true, 12, row - 2);
+        desktop.frame();
+    } else {
+        desktop.send(ENTER, true);
+    }
     let id = "org.nagi.files".to_owned();
     assert_eq!(
         end.receive(&mut pid_one).unwrap(),
@@ -1179,6 +1195,17 @@ fn home_focus_row_top(pixels: &[u8], width: usize) -> u16 {
         .expect("selected app outline") as u16
 }
 
+fn search_focus_row_bottom(pixels: &[u8], width: usize) -> u16 {
+    let focus = nagi_ui::color(nagi_ui::ThemeMode::Light, nagi_ui::ColorRole::Focus);
+    let focus = [focus.red, focus.green, focus.blue, focus.alpha];
+    let row = pixels
+        .chunks_exact(width * 4)
+        .rposition(|row| row[8 * 4..9 * 4] == focus)
+        .expect("selected result outline") as u16;
+    assert!(row > 40, "focus outline should be below the search field");
+    row
+}
+
 #[test]
 fn home_primary_press_opens_the_drawn_app_by_identity() {
     let mut desktop = Desktop::start((320, 200), Locale::EnUs, apps());
@@ -1277,14 +1304,7 @@ fn search_primary_press_opens_the_drawn_result() {
     let selected = desktop.press(DOWN);
     let focus = nagi_ui::color(nagi_ui::ThemeMode::Light, nagi_ui::ColorRole::Focus);
     let focus = [focus.red, focus.green, focus.blue, focus.alpha];
-    let row_bottom = selected
-        .chunks_exact(320 * 4)
-        .rposition(|row| row[8 * 4..9 * 4] == focus)
-        .expect("selected result outline") as u16;
-    assert!(
-        row_bottom > 40,
-        "focus outline should be below the search field"
-    );
+    let row_bottom = search_focus_row_bottom(&selected, 320);
     // Editing the query drops selection. Restoring it draws the same result,
     // so the press must select the result before the existing open action runs.
     desktop.press(BACKSPACE);
@@ -1328,13 +1348,7 @@ fn search_pointer_refusal_returns_to_home_and_opens_only_the_next_clicked_app() 
             desktop.send(code, false);
         }
         let selected = desktop.press(DOWN);
-        let focus = nagi_ui::color(nagi_ui::ThemeMode::Light, nagi_ui::ColorRole::Focus);
-        let focus = [focus.red, focus.green, focus.blue, focus.alpha];
-        let row_bottom = selected
-            .chunks_exact(640 * 4)
-            .rposition(|row| row[8 * 4..9 * 4] == focus)
-            .expect("selected search result outline") as u16;
-        assert!(row_bottom > 40);
+        let row_bottom = search_focus_row_bottom(&selected, 640);
         desktop.pointer_button(1, true, 12, row_bottom - 2);
     }
 
