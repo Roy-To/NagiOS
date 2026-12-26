@@ -7,6 +7,7 @@
 
 pub mod address_bar;
 pub mod assistant_context;
+pub mod bookmark_list;
 pub mod bookmarks;
 pub mod browser_state;
 pub mod chrome_surface;
