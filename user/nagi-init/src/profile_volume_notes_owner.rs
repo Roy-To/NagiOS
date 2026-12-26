@@ -798,6 +798,23 @@ pub(crate) struct AuthorizedAppStorageSessionGuard {
 }
 
 impl AuthorizedAppStorageSessionGuard {
+    /// For an app that has no storage. The guard opens nothing; it only says
+    /// whether the C1 Session is still live.
+    #[cfg(all(
+        nagi_release_build,
+        feature = "linux-home-app",
+        linux_task24_initial_login_runtime
+    ))]
+    pub(crate) fn without_storage(
+        revalidation: std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
+    ) -> Self {
+        Self {
+            revalidation: Some(revalidation),
+            #[cfg(test)]
+            allow_unbound_for_test: false,
+        }
+    }
+
     pub(crate) fn with_live_session_effect<R>(
         &self,
         effect: impl FnOnce() -> R,
