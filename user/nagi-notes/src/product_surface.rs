@@ -7,10 +7,11 @@ use std::{
     ops::Range,
     os::unix::net::UnixStream,
     sync::{
-        mpsc::{self, Receiver, TryRecvError},
+        mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
         Arc,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -48,8 +49,14 @@ const INPUT_KEY_LEFT_SHIFT: u16 = 42;
 const INPUT_KEY_RIGHT_SHIFT: u16 = 54;
 /// The letter that starts a new note while no text is being typed.
 const NEW_NOTE_KEY: u8 = b'n';
+const INPUT_KEY_NEW_NOTE: u16 = 49;
 /// The letter that opens the trash, and leaves it again.
 const TRASH_KEY: u8 = b't';
+const INPUT_KEY_TRASH: u16 = 20;
+// The release Desktop numbers surface buttons separately from evdev.
+const SURFACE_PRIMARY_BUTTON: u16 = 1;
+const POINTER_CONTROL_HEIGHT: i32 = 12;
+const POINTER_CONTROL_GAP: i32 = 2;
 
 const DEFAULT_WIDTH: u16 = 640;
 const DEFAULT_HEIGHT: u16 = 480;
@@ -120,6 +127,9 @@ pub fn run_product_surface_session_with_store(
     let result = drive_surface(&mut view, &events, |view| {
         view.render_and_present(&mut canvas, &mut presenter)
     });
+    // A normal teardown may still have a live storage owner. The store's
+    // existing Session and write-outcome checks apply during the final attempt.
+    view.save_pending_draft(Instant::now());
     // Dropping the queue releases a reader that waits for room in it, and the
     // cancellation one that waits for the stream.
     drop(events);
@@ -141,8 +151,25 @@ fn drive_surface(
     draw(view)?;
     let mut undrawn_keys = 0;
     loop {
+        if view
+            .autosave
+            .deadline()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            view.save_pending_draft(Instant::now());
+            draw(view)?;
+            undrawn_keys = 0;
+        }
         let message = if undrawn_keys == 0 {
-            events.recv().ok()
+            if let Some(deadline) = view.autosave.deadline() {
+                match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(message) => Some(message),
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => None,
+                }
+            } else {
+                events.recv().ok()
+            }
         } else {
             match events.try_recv() {
                 Ok(message) => Some(message),
@@ -230,6 +257,49 @@ impl Refusal {
     }
 }
 
+#[derive(Default)]
+struct Autosave {
+    first_edit: Option<Instant>,
+    deadline: Option<Instant>,
+    retry_delay: Option<Duration>,
+    failure: Option<Refusal>,
+}
+
+impl Autosave {
+    fn edited(&mut self, now: Instant) {
+        // The next edit may correct invalid input. Keep the warning and
+        // schedule under the same idle and continuous input bounds.
+        if self.failure.is_none()
+            || matches!(
+                self.failure,
+                Some(Refusal::TitleRequired | Refusal::Unsupported)
+            )
+        {
+            let first = *self.first_edit.get_or_insert(now);
+            self.deadline =
+                Some((now + Duration::from_secs(2)).min(first + Duration::from_secs(10)));
+        }
+    }
+
+    fn failed(&mut self, now: Instant, refusal: Refusal, retryable: bool) {
+        let delay = self.retry_delay.map_or(Duration::from_secs(5), |last| {
+            (last * 2).min(Duration::from_secs(60))
+        });
+        self.first_edit = None;
+        self.failure = Some(refusal);
+        self.retry_delay = retryable.then_some(delay);
+        self.deadline = retryable.then_some(now + delay);
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    fn failure(&self) -> Option<Refusal> {
+        self.failure
+    }
+}
+
 struct NotesProductView {
     localizer: Localizer,
     store: Option<Arc<dyn NoteStore>>,
@@ -249,6 +319,8 @@ struct NotesProductView {
     caret_column: Option<i32>,
     refusal: Option<Refusal>,
     write_outcome_unknown: bool,
+    retryable_write_failure: bool,
+    autosave: Autosave,
     /// Escape was pressed on changed text. Pressed again at once it discards the
     /// text; any other key takes the question off the screen.
     discard_asked: bool,
@@ -268,6 +340,7 @@ struct NotesProductView {
     /// How the body was last drawn. The keys page through what is on screen.
     body_extent: BodyExtent,
     body_wheel_target: Option<WheelTarget>,
+    pointer_controls: Vec<PointerControl>,
     body_wheel: VerticalWheel,
     /// The selected note was last drawn with what tells it from the others.
     named_on_screen: bool,
@@ -324,6 +397,8 @@ impl NotesProductView {
             caret_column: None,
             refusal: None,
             write_outcome_unknown: false,
+            retryable_write_failure: false,
+            autosave: Autosave::default(),
             discard_asked: false,
             delete: DeleteState::Idle,
             trash: false,
@@ -333,6 +408,7 @@ impl NotesProductView {
             body_scroll: 0,
             body_extent: BodyExtent::default(),
             body_wheel_target: None,
+            pointer_controls: Vec::new(),
             body_wheel: VerticalWheel::default(),
             named_on_screen: false,
             shift: HeldShift::default(),
@@ -429,6 +505,7 @@ impl NotesProductView {
         self.title_draft = None;
         self.body_draft = None;
         self.refusal = None;
+        self.autosave = Autosave::default();
         self.reload_if_outdated();
         ProductInputOutcome::Refresh
     }
@@ -564,13 +641,35 @@ impl NotesProductView {
             return self.set_body_scroll(next);
         }
 
-        let SurfaceInputKind::Key { code, pressed } = event.kind else {
-            return ProductInputOutcome::Unchanged;
+        let code = match event.kind {
+            SurfaceInputKind::Key { code, pressed } => {
+                self.shift.follow(code, pressed);
+                if !pressed {
+                    return ProductInputOutcome::Unchanged;
+                }
+                code
+            }
+            SurfaceInputKind::PointerButton {
+                button: SURFACE_PRIMARY_BUTTON,
+                pressed: true,
+                x,
+                y,
+            } => {
+                let Some(control) = self
+                    .pointer_controls
+                    .iter()
+                    .find(|control| control.target.contains(x, y))
+                else {
+                    return ProductInputOutcome::Unchanged;
+                };
+                let Some(code) = control.code else {
+                    self.discard_asked = false;
+                    return ProductInputOutcome::Refresh;
+                };
+                code
+            }
+            _ => return ProductInputOutcome::Unchanged,
         };
-        self.shift.follow(code, pressed);
-        if !pressed {
-            return ProductInputOutcome::Unchanged;
-        }
         let code = match code {
             INPUT_KEY_KEYPAD_ENTER => INPUT_KEY_ENTER,
             code => code,
@@ -595,6 +694,66 @@ impl NotesProductView {
             }
             outcome => outcome,
         }
+    }
+
+    fn control_labels(&self) -> Vec<(Option<u16>, &'static str)> {
+        if !(self.lists_notes()
+            || self.storage_state == ProductStorageState::NewDraft
+            || self.trash)
+        {
+            return Vec::new();
+        }
+        if self.discard_asked {
+            return vec![
+                (None, "product.pointer_keep"),
+                (Some(INPUT_KEY_ESCAPE), "product.pointer_discard"),
+            ];
+        }
+        if matches!(self.delete, DeleteState::Asked | DeleteState::Shown) {
+            return vec![
+                (Some(INPUT_KEY_DELETE), "product.pointer_confirm"),
+                (Some(INPUT_KEY_ESCAPE), "product.pointer_cancel"),
+            ];
+        }
+        if self.title_draft.is_some() || self.body_draft.is_some() {
+            let mut controls = vec![
+                (Some(INPUT_KEY_ENTER), "product.pointer_save"),
+                (Some(INPUT_KEY_ESCAPE), "product.pointer_cancel"),
+            ];
+            if self.body_draft.is_some() {
+                controls.push((Some(INPUT_KEY_TAB), "product.pointer_paragraph"));
+            }
+            return controls;
+        }
+        let mut controls = Vec::new();
+        if self.notes.len() > 1 {
+            controls.extend([
+                (Some(INPUT_KEY_UP), "product.pointer_prev"),
+                (Some(INPUT_KEY_DOWN), "product.pointer_next"),
+            ]);
+        }
+        if self.trash {
+            if self.reads_saved_note() {
+                controls.push((Some(INPUT_KEY_ENTER), "product.pointer_restore"));
+            }
+            controls.push((Some(INPUT_KEY_ESCAPE), "product.pointer_back"));
+        } else {
+            if self.can_start_note() {
+                controls.push((Some(INPUT_KEY_NEW_NOTE), "product.pointer_new"));
+            }
+            if self.reads_saved_note() {
+                controls.extend([
+                    (Some(INPUT_KEY_ENTER), "product.pointer_title"),
+                    (Some(INPUT_KEY_TAB), "product.pointer_body"),
+                    (Some(INPUT_KEY_DELETE), "product.pointer_delete"),
+                ]);
+            }
+            if self.can_open_trash() {
+                controls.push((Some(INPUT_KEY_TRASH), "product.pointer_trash"));
+            }
+            controls.push((Some(INPUT_KEY_ESCAPE), "product.pointer_close"));
+        }
+        controls
     }
 
     fn apply_key(&mut self, code: u16) -> ProductInputOutcome {
@@ -798,6 +957,7 @@ impl NotesProductView {
                 }
                 draft.insert(caret, character);
                 self.place_caret(caret + character.len_utf8());
+                self.autosave.edited(Instant::now());
                 self.refusal = None;
                 return ProductInputOutcome::Refresh;
             }
@@ -807,6 +967,7 @@ impl NotesProductView {
         }
         draft.replace_range(removed.clone(), "");
         self.place_caret(removed.start);
+        self.autosave.edited(Instant::now());
         self.refusal = None;
         ProductInputOutcome::Refresh
     }
@@ -897,8 +1058,9 @@ impl NotesProductView {
         }
         let place = |note: &NoteDocument| note.blocks.iter().position(|block| block.id == block_id);
         let place_before = self.selected_document.as_ref().and_then(place);
+        self.retryable_write_failure = false;
         if let Err(refusal) = self.save_body_draft() {
-            return self.refuse(refusal);
+            return self.refuse_draft_save(Instant::now(), refusal);
         }
         if self.outdated {
             // The paragraphs on the screen are not those the storage has.
@@ -975,36 +1137,112 @@ impl NotesProductView {
     }
 
     fn commit_title_draft(&mut self) -> ProductInputOutcome {
-        let Some(title) = self.title_draft.clone() else {
+        if self.title_draft.is_none() {
             return ProductInputOutcome::Unchanged;
+        }
+        self.retryable_write_failure = false;
+        match self.save_title_draft() {
+            Ok(()) => self.end_edit(),
+            Err(refusal) => self.refuse_draft_save(Instant::now(), refusal),
+        }
+    }
+
+    fn save_title_draft(&mut self) -> Result<(), Refusal> {
+        let Some(title) = self.title_draft.clone() else {
+            return Ok(());
         };
-        let Some(current) = self.selected_document.clone() else {
-            return self.refuse(Refusal::Unconfirmed);
-        };
-        let Some(store) = self.store.clone() else {
-            return self.refuse(Refusal::Unconfirmed);
-        };
+        if self.write_outcome_unknown {
+            return Err(Refusal::Unconfirmed);
+        }
+        let current = self.selected_document.clone().ok_or(Refusal::Unconfirmed)?;
+        let store = self.store.clone().ok_or(Refusal::Unconfirmed)?;
         if title.trim().is_empty() {
-            return self.refuse(Refusal::TitleRequired);
+            return Err(Refusal::TitleRequired);
         }
         if !self.new_note_draft && title == current.title {
-            // Editing starts from the saved title, so nothing was changed.
-            return self.end_edit();
+            return Ok(());
         }
         let mut candidate = current.clone();
         candidate.title = title;
-        if let Err(refusal) = self.finish_revisioned_edit(&store, &current, candidate) {
-            return self.refuse(refusal);
+        self.finish_revisioned_edit(&store, &current, candidate)
+    }
+
+    fn save_pending_draft(&mut self, now: Instant) {
+        // The last displayed revision may be stale after an unknown write.
+        if self.write_outcome_unknown {
+            self.autosave.failed(now, Refusal::Unconfirmed, false);
+            return;
         }
-        self.title_draft = None;
-        self.refusal = None;
-        ProductInputOutcome::Refresh
+        if !self.has_unsaved_text() {
+            self.autosave = Autosave::default();
+            return;
+        }
+        self.retryable_write_failure = false;
+        let result = if self.title_draft.is_some() {
+            self.save_title_draft()
+        } else {
+            self.save_body_draft_in_place()
+        };
+        match result {
+            Ok(()) => {
+                self.autosave = Autosave::default();
+                self.refusal = None;
+            }
+            Err(refusal) => {
+                let retryable = self.retryable_write_failure && !self.outdated;
+                self.autosave.failed(now, refusal, retryable);
+            }
+        }
+    }
+
+    fn refuse_draft_save(&mut self, now: Instant, refusal: Refusal) -> ProductInputOutcome {
+        let retryable = self.retryable_write_failure && !self.outdated;
+        if refusal == Refusal::Unconfirmed {
+            self.autosave.failed(now, refusal, retryable);
+        } else {
+            self.autosave = Autosave::default();
+        }
+        self.refuse(refusal)
+    }
+
+    // Keep the field being edited usable even if a saved paragraph was inserted
+    // or erased. A later edit to an erased paragraph inserts it at the same place.
+    fn save_body_draft_in_place(&mut self) -> Result<(), Refusal> {
+        let insertion_anchor = self.body_draft.as_ref().and_then(|(id, _)| {
+            let blocks = &self.selected_document.as_ref()?.blocks;
+            let index = blocks.iter().position(|block| block.id == *id)?;
+            index.checked_sub(1).map(|previous| blocks[previous].id)
+        });
+        self.save_body_draft()?;
+        if let Some((id, draft)) = &mut self.body_draft {
+            let saved = self
+                .selected_document
+                .as_ref()
+                .and_then(|note| note.blocks.iter().find(|block| block.id == *id));
+            if let Some(crate::Block {
+                kind: BlockKind::Paragraph(body),
+                ..
+            }) = saved
+            {
+                self.new_paragraph_below = None;
+                if *draft != *body {
+                    *draft = body.clone();
+                    self.caret = draft.len();
+                }
+            } else {
+                self.new_paragraph_below = insertion_anchor.or(self.new_paragraph_below);
+                draft.clear();
+                self.caret = 0;
+            }
+        }
+        Ok(())
     }
 
     fn commit_body_draft(&mut self) -> ProductInputOutcome {
+        self.retryable_write_failure = false;
         match self.save_body_draft() {
             Ok(()) => self.end_edit(),
-            Err(refusal) => self.refuse(refusal),
+            Err(refusal) => self.refuse_draft_save(Instant::now(), refusal),
         }
     }
 
@@ -1014,6 +1252,9 @@ impl NotesProductView {
         let Some((block_id, mut body)) = self.body_draft.clone() else {
             return Ok(());
         };
+        if self.write_outcome_unknown {
+            return Err(Refusal::Unconfirmed);
+        }
         if body.trim().is_empty() {
             // The stored form keeps an empty paragraph, but not a blank one.
             body.clear();
@@ -1067,6 +1308,7 @@ impl NotesProductView {
             return Err(Refusal::Unconfirmed);
         }
         let saved = self.commit_confirmed(store, current, candidate)?;
+        self.autosave = Autosave::default();
 
         if let Some(summary) = self.notes.iter_mut().find(|summary| summary.id == saved.id) {
             summary.title = saved.title.clone();
@@ -1128,11 +1370,16 @@ impl NotesProductView {
         let mut expected_readback = candidate.clone();
         expected_readback.revision = next_revision;
 
+        self.retryable_write_failure = false;
         let refusal = match store.commit(&candidate, current.revision) {
             Ok(saved) if saved == expected_readback => return Ok(saved),
             Err(crate::StoreError::OutcomeUnknown) => {
                 self.write_outcome_unknown = true;
                 return Err(Refusal::Unconfirmed);
+            }
+            Err(crate::StoreError::SnapshotNotApplied) => {
+                self.retryable_write_failure = true;
+                Refusal::Unconfirmed
             }
             Err(crate::StoreError::InvalidDocument(_)) => Refusal::Unsupported,
             Ok(_) | Err(_) => Refusal::Unconfirmed,
@@ -1178,7 +1425,7 @@ impl NotesProductView {
     }
 
     fn field(&self, name: &'static str, enabled: bool, focused: bool) -> AccessibleField {
-        let refusal = self.refusal.filter(|_| focused);
+        let refusal = self.autosave.failure().or(self.refusal).filter(|_| focused);
         AccessibleField {
             control: AccessibleNode {
                 role: role_for_component(ComponentKind::TextField),
@@ -1207,6 +1454,7 @@ impl NotesProductView {
         }
         self.body_extent = shown.body;
         self.body_wheel_target = shown.body_wheel_target;
+        self.pointer_controls = shown.pointer_controls;
         self.named_on_screen = shown.names_note;
         if self.delete == DeleteState::Asked && shown.delete_question {
             self.delete = DeleteState::Shown;
@@ -1521,14 +1769,24 @@ impl<'a> ScreenContent<'a> {
             caret,
             error: match view.delete {
                 _ if asking => wrap_text(text("product.delete_confirm"), text_width),
-                _ if view.discard_asked => wrap_text(text("product.discard_confirm"), text_width),
+                _ if view.discard_asked => {
+                    let mut warning = wrap_text(text("product.discard_confirm"), text_width);
+                    if let Some(failure) = view.autosave.failure() {
+                        warning.extend(wrap_text(text(failure.message()), text_width));
+                    }
+                    warning
+                }
                 DeleteState::Rejected if view.trash => {
                     wrap_text(text("product.restore_rejected"), text_width)
                 }
                 DeleteState::Rejected => wrap_text(text("product.delete_rejected"), text_width),
-                _ => view.refusal.map_or_else(Vec::new, |refusal| {
-                    wrap_text(text(refusal.message()), text_width)
-                }),
+                _ => view
+                    .autosave
+                    .failure()
+                    .or(view.refusal)
+                    .map_or_else(Vec::new, |refusal| {
+                        wrap_text(text(refusal.message()), text_width)
+                    }),
             },
             lead_hint: wrap_entries(&lead_hint, text_width),
             key_hints: wrap_entries(&key_hints, text_width),
@@ -1729,11 +1987,19 @@ impl WheelTarget {
     }
 }
 
-/// What the next key has to know about the drawn screen.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PointerControl {
+    // The keep-editing button dismisses a question without typing a key.
+    code: Option<u16>,
+    target: WheelTarget,
+}
+
+/// What the next input has to know about the drawn screen.
+#[derive(Debug, Default, Eq, PartialEq)]
 struct Shown {
     body: BodyExtent,
     body_wheel_target: Option<WheelTarget>,
+    pointer_controls: Vec<PointerControl>,
     /// What names the note is on the screen.
     names_note: bool,
     /// So is the question whether to delete it.
@@ -1898,6 +2164,18 @@ impl NotesProductCanvas {
 
         let card_width = width - margin * 2;
         let text_width = card_width - CARD_PADDING * 2;
+        let controls: Vec<_> = view
+            .control_labels()
+            .into_iter()
+            .map(|(code, key)| {
+                let label = view.localizer.text(key);
+                (code, label, (text_advance(label) + 6).max(15))
+            })
+            .collect();
+        let controls_width: i32 = controls
+            .iter()
+            .map(|&(_, _, w)| w + POINTER_CONTROL_GAP)
+            .sum();
         let Arrangement {
             content,
             parts,
@@ -2005,12 +2283,63 @@ impl NotesProductCanvas {
                 height: body.extent.visible_lines as i32 * LINE_HEIGHT,
             })
         });
+        let delete_question = names_note && content.asking && parts.contains(&Part::Error);
+        let discard_question = view.discard_asked && parts.contains(&Part::Error);
+        let mut pointer_controls = Vec::new();
+        let control_y = if parts.contains(&Part::Heading) {
+            layout.card_y + 1
+        } else {
+            layout.card_y - POINTER_CONTROL_HEIGHT
+        };
+        if control_y >= 0 && controls_width <= text_width {
+            let mut x = line_x;
+            let y = control_y;
+            for (code, label, width) in controls {
+                if (view.trash && code == Some(INPUT_KEY_ENTER) && !names_note)
+                    || (view.delete == DeleteState::Asked
+                        && code == Some(INPUT_KEY_DELETE)
+                        && !delete_question)
+                    || (view.discard_asked && !discard_question)
+                {
+                    continue;
+                }
+                if view.discard_asked && code == Some(INPUT_KEY_ESCAPE) {
+                    // A second click at the editing Cancel button must not discard.
+                    x = line_x + text_width - width;
+                }
+                let target = WheelTarget {
+                    x,
+                    y,
+                    width,
+                    height: POINTER_CONTROL_HEIGHT,
+                };
+                self.fill_rect(
+                    x,
+                    y,
+                    width,
+                    POINTER_CONTROL_HEIGHT,
+                    rgba(color(LIGHT_THEME, ColorRole::Surface)),
+                );
+                self.frame_rect(
+                    x,
+                    y,
+                    width,
+                    POINTER_CONTROL_HEIGHT,
+                    rgba(color(LIGHT_THEME, ColorRole::Border)),
+                );
+                // Each button reserves the full advance of its label plus padding.
+                self.draw_text(x + 3, y + 1, label, 1, secondary);
+                pointer_controls.push(PointerControl { code, target });
+                x += width + POINTER_CONTROL_GAP;
+            }
+        }
         Shown {
             body: body.extent,
             body_wheel_target,
             names_note,
-            delete_question: names_note && content.asking && parts.contains(&Part::Error),
-            discard_question: view.discard_asked && parts.contains(&Part::Error),
+            delete_question,
+            discard_question,
+            pointer_controls,
         }
     }
 
@@ -2646,6 +2975,137 @@ mod tests {
     }
 
     #[test]
+    fn pointer_previous_and_next_glyphs_are_drawn_in_both_locales() {
+        use super::layout_tests::{note, open};
+        let ink = rgba(color(LIGHT_THEME, ColorRole::TextSecondary));
+        for locale in [Locale::EnUs, Locale::JaJp] {
+            let mut view = open(locale, &[note(1, Some("First")), note(2, Some("Second"))]);
+            let mut canvas = NotesProductCanvas::for_assignment(320, 200).unwrap();
+            view.draw(&mut canvas);
+
+            for (code, label) in [(INPUT_KEY_UP, '<'), (INPUT_KEY_DOWN, '>')] {
+                let target = view
+                    .pointer_controls
+                    .iter()
+                    .find(|button| button.code == Some(code))
+                    .unwrap()
+                    .target;
+                let expected = glyph(label);
+                let mut lit = 0;
+                for (dy, bits) in expected
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .take(usize::from(expected.height))
+                {
+                    for dx in 0..expected.width {
+                        let x = (target.x + 3 + i32::from(dx)) as usize;
+                        let y = (target.y + 1) as usize + dy;
+                        let offset = (y * usize::from(canvas.width) + x) * 4;
+                        if bits & (1 << (expected.width - dx - 1)) != 0 {
+                            assert_eq!(
+                                &canvas.pixels[offset..offset + 4],
+                                &ink,
+                                "{locale:?} {label}"
+                            );
+                            lit += 1;
+                        }
+                    }
+                }
+                assert!(lit > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn pointer_notes_controls_follow_the_drawn_view_and_confirmation() {
+        // The focused Desktop surface carries button 1, as sent by the release pointer reader.
+        const PRIMARY: u16 = 1;
+
+        let (mut view, _) = open_note(Locale::EnUs, "First", "Body");
+        let mut canvas = NotesProductCanvas::for_assignment(320, 200).unwrap();
+        let click = |view: &mut NotesProductView, canvas: &mut NotesProductCanvas, code| {
+            view.draw(canvas);
+            let target = view
+                .pointer_controls
+                .iter()
+                .find(|control| control.code == code)
+                .unwrap_or_else(|| panic!("missing drawn button {code:?}"))
+                .target;
+            view.apply_input(SurfaceInputEvent {
+                kind: SurfaceInputKind::PointerButton {
+                    x: target.x as u16,
+                    y: target.y as u16,
+                    button: PRIMARY,
+                    pressed: true,
+                },
+                ..key(0, false)
+            })
+        };
+
+        view.draw(&mut canvas);
+        let target = view
+            .pointer_controls
+            .iter()
+            .find(|control| control.code == Some(INPUT_KEY_ENTER))
+            .unwrap()
+            .target;
+        for (button, pressed) in [(PRIMARY, false), (2, true), (0x110, true)] {
+            let event = SurfaceInputEvent {
+                kind: SurfaceInputKind::PointerButton {
+                    x: target.x as u16,
+                    y: target.y as u16,
+                    button,
+                    pressed,
+                },
+                ..key(0, false)
+            };
+            assert_eq!(view.apply_input(event), ProductInputOutcome::Unchanged);
+        }
+
+        assert_eq!(
+            click(&mut view, &mut canvas, Some(super::INPUT_KEY_NEW_NOTE)),
+            ProductInputOutcome::Refresh
+        );
+        assert!(view.title_draft.is_some());
+        assert_eq!(
+            view.apply_input(key(30, true)),
+            ProductInputOutcome::Refresh
+        );
+        click(&mut view, &mut canvas, Some(INPUT_KEY_ENTER));
+        assert_eq!(view.notes.len(), 2);
+
+        let newest = view.selected_index;
+        click(&mut view, &mut canvas, Some(INPUT_KEY_DOWN));
+        assert_ne!(view.selected_index, newest);
+        click(&mut view, &mut canvas, Some(INPUT_KEY_TAB));
+        assert!(view.body_draft.is_some());
+        press(&mut view, 30);
+        click(&mut view, &mut canvas, Some(INPUT_KEY_ESCAPE));
+        assert!(view.discard_asked);
+        click(&mut view, &mut canvas, None);
+        assert!(view.has_unsaved_text() && !view.discard_asked);
+        click(&mut view, &mut canvas, Some(INPUT_KEY_ESCAPE));
+        click(&mut view, &mut canvas, Some(INPUT_KEY_ESCAPE));
+        assert!(view.body_draft.is_none());
+
+        click(&mut view, &mut canvas, Some(super::INPUT_KEY_DELETE));
+        assert_eq!(view.notes.len(), 2);
+        click(&mut view, &mut canvas, Some(INPUT_KEY_ESCAPE));
+        assert_eq!(view.notes.len(), 2);
+        click(&mut view, &mut canvas, Some(super::INPUT_KEY_DELETE));
+        click(&mut view, &mut canvas, Some(super::INPUT_KEY_DELETE));
+        assert_eq!(view.notes.len(), 1);
+        click(&mut view, &mut canvas, Some(super::INPUT_KEY_TRASH));
+        assert!(view.trash);
+        click(&mut view, &mut canvas, Some(INPUT_KEY_ENTER));
+        assert!(view.trash);
+        click(&mut view, &mut canvas, Some(INPUT_KEY_ESCAPE));
+        assert!(!view.trash);
+        assert_eq!(view.notes.len(), 2);
+    }
+
+    #[test]
     fn wheel_scrolls_visible_note_body_only_and_drops_old_focus_remainder() {
         use super::{BodyExtent, WheelTarget};
 
@@ -2961,6 +3421,220 @@ mod tests {
         assert_eq!(saved.title, "Saved title");
         assert_eq!(saved.revision, initial.revision + 1);
         assert_eq!(saved.search_text(), "existing bodyas");
+    }
+
+    #[test]
+    fn product_autosave_saves_dirty_body_without_another_input() {
+        let store = Arc::new(InMemoryNoteStore::new());
+        let mut original = NoteDocument::new(ObjectId(0x25), "Saved title", Timestamp(1));
+        original.blocks.push(Block::new(
+            ObjectId(0x125),
+            BlockKind::Paragraph("before".to_owned()),
+        ));
+        let original = store.commit(&original, 0).unwrap();
+        let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender.send(Ok(Some(key(INPUT_KEY_TAB, true)))).unwrap();
+        sender.send(Ok(Some(key(30, true)))).unwrap();
+        let mut sender = Some(sender);
+        let start = std::time::Instant::now();
+        super::drive_surface(&mut view, &receiver, |view| {
+            if view
+                .selected_document
+                .as_ref()
+                .is_some_and(|note| note.revision == 2)
+            {
+                assert!(view.body_draft.is_some());
+                assert_eq!(view.caret, "beforea".len());
+                sender.take();
+            } else {
+                assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            store.load_revision(original.id, 1).unwrap(),
+            Some(original.clone())
+        );
+        assert_eq!(
+            store.load(original.id).unwrap().unwrap().search_text(),
+            "beforea"
+        );
+    }
+
+    #[test]
+    fn product_autosave_rechecks_a_corrected_title() {
+        let store = Arc::new(InMemoryNoteStore::new());
+        let original = store
+            .commit(&NoteDocument::new(ObjectId(0x28), "a", Timestamp(1)), 0)
+            .unwrap();
+        let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+        view.apply_input(key(INPUT_KEY_ENTER, true));
+        view.apply_input(key(super::INPUT_KEY_BACKSPACE, true));
+        let now = std::time::Instant::now();
+        view.save_pending_draft(now);
+        assert_eq!(view.autosave.failure(), Some(super::Refusal::TitleRequired));
+        assert_eq!(view.autosave.deadline(), None);
+        view.apply_input(key(31, true));
+        let next = view
+            .autosave
+            .deadline()
+            .expect("corrected title is scheduled");
+        view.save_pending_draft(next);
+        assert_eq!(view.autosave.failure(), None);
+        assert_eq!(view.title_draft.as_deref(), Some("s"));
+        assert_eq!(store.load(original.id).unwrap().unwrap().title, "s");
+    }
+
+    #[test]
+    fn product_autosave_bounds_continuous_edits_after_an_invalid_draft() {
+        use std::time::{Duration, Instant};
+
+        let mut autosave = super::Autosave::default();
+        let start = Instant::now();
+        autosave.failed(start, super::Refusal::TitleRequired, false);
+        for second in 1..=10 {
+            autosave.edited(start + Duration::from_secs(second));
+        }
+
+        assert_eq!(autosave.deadline(), Some(start + Duration::from_secs(11)));
+        assert_eq!(autosave.failure(), Some(super::Refusal::TitleRequired));
+    }
+
+    #[test]
+    fn product_autosave_keeps_the_draft_and_never_retries_an_unknown_write() {
+        let seed = InMemoryNoteStore::new();
+        let mut initial = NoteDocument::new(ObjectId(0x27), "Saved title", Timestamp(1));
+        initial.blocks.push(Block::new(
+            ObjectId(0x127),
+            BlockKind::Paragraph("before".to_owned()),
+        ));
+        let initial = seed.commit(&initial, 0).unwrap();
+        let store = Arc::new(BodyReadbackUnknownStore {
+            inner: seed,
+            commits: AtomicUsize::new(0),
+        });
+        let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+        view.apply_input(key(INPUT_KEY_TAB, true));
+        view.apply_input(key(30, true));
+        let now = std::time::Instant::now();
+        view.save_pending_draft(now);
+        assert_eq!(view.autosave.failure(), Some(super::Refusal::Unconfirmed));
+        assert_eq!(view.autosave.deadline(), None);
+        view.apply_input(key(31, true));
+        assert_eq!(view.autosave.failure(), Some(super::Refusal::Unconfirmed));
+        assert_eq!(view.body_draft.as_ref().unwrap().1, "beforeas");
+        // Even the final attempt on teardown cannot resend this write.
+        view.save_pending_draft(now + std::time::Duration::from_secs(60));
+        assert_eq!(store.commits.load(Ordering::SeqCst), 1);
+        assert_eq!(view.selected_document.as_ref(), Some(&initial));
+        assert_eq!(
+            store.load(initial.id).unwrap().unwrap().search_text(),
+            "beforea"
+        );
+    }
+
+    #[test]
+    fn product_enter_keeps_unknown_save_warning_after_reverting_the_draft() {
+        check_reverted_draft_after_unknown_write(false);
+    }
+
+    #[test]
+    fn product_pending_save_keeps_unknown_save_warning_after_reverting_the_draft() {
+        check_reverted_draft_after_unknown_write(true);
+    }
+
+    fn check_reverted_draft_after_unknown_write(pending: bool) {
+        for edit_key in [INPUT_KEY_ENTER, INPUT_KEY_TAB] {
+            let seed = InMemoryNoteStore::new();
+            let mut initial = NoteDocument::new(ObjectId(0x27), "Saved title", Timestamp(1));
+            initial.blocks.push(Block::new(
+                ObjectId(0x127),
+                BlockKind::Paragraph("before".to_owned()),
+            ));
+            let initial = seed.commit(&initial, 0).unwrap();
+            let store = Arc::new(BodyReadbackUnknownStore {
+                inner: seed,
+                commits: AtomicUsize::new(0),
+            });
+            let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+            assert_eq!(
+                view.apply_input(key(edit_key, true)),
+                ProductInputOutcome::Refresh
+            );
+            assert_eq!(
+                view.apply_input(key(30, true)),
+                ProductInputOutcome::Refresh
+            );
+            let now = std::time::Instant::now();
+            view.save_pending_draft(now);
+            assert_eq!(view.autosave.failure(), Some(super::Refusal::Unconfirmed));
+
+            view.apply_input(key(INPUT_KEY_BACKSPACE, true));
+            assert!(
+                !view.has_unsaved_text(),
+                "editor now matches the stale view"
+            );
+            if pending {
+                view.save_pending_draft(now + std::time::Duration::from_secs(60));
+            } else {
+                assert_eq!(
+                    view.apply_input(key(INPUT_KEY_ENTER, true)),
+                    ProductInputOutcome::SaveRejected
+                );
+            }
+
+            assert_eq!(view.autosave.failure(), Some(super::Refusal::Unconfirmed));
+            assert_eq!(view.autosave.deadline(), None);
+            assert_eq!(view.selected_document.as_ref(), Some(&initial));
+            let saved = store.load(initial.id).unwrap().unwrap();
+            assert_eq!(saved.revision, initial.revision + 1);
+            if edit_key == INPUT_KEY_ENTER {
+                assert_eq!(view.title_draft.as_deref(), Some("Saved title"));
+                assert_eq!(saved.title, "Saved titlea");
+            } else {
+                assert_eq!(view.body_draft.as_ref().unwrap().1, "before");
+                assert_eq!(saved.search_text(), "beforea");
+            }
+            assert_eq!(store.commits.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn product_autosave_uses_idle_and_continuous_input_deadlines() {
+        let start = std::time::Instant::now();
+        let mut autosave = super::Autosave::default();
+        autosave.edited(start);
+        assert_eq!(
+            autosave.deadline(),
+            Some(start + std::time::Duration::from_secs(2))
+        );
+        for second in 1..=9 {
+            autosave.edited(start + std::time::Duration::from_secs(second));
+        }
+        assert_eq!(
+            autosave.deadline(),
+            Some(start + std::time::Duration::from_secs(10))
+        );
+    }
+
+    #[test]
+    fn product_autosave_failure_backs_off_and_new_input_does_not_hide_it() {
+        let start = std::time::Instant::now();
+        let mut autosave = super::Autosave::default();
+        autosave.edited(start);
+        let mut attempted = start + std::time::Duration::from_secs(2);
+        for delay in [5, 10, 20, 40, 60, 60] {
+            autosave.failed(attempted, super::Refusal::Unconfirmed, true);
+            autosave.edited(attempted + std::time::Duration::from_secs(1));
+            assert_eq!(autosave.failure(), Some(super::Refusal::Unconfirmed));
+            attempted += std::time::Duration::from_secs(delay);
+            assert_eq!(autosave.deadline(), Some(attempted));
+        }
+        autosave.failed(attempted, super::Refusal::Unconfirmed, false);
+        assert_eq!(autosave.deadline(), None);
+        assert_eq!(autosave.failure(), Some(super::Refusal::Unconfirmed));
     }
 
     #[test]

@@ -18,6 +18,7 @@ use serde::Serialize;
 
 const HTML: &str = include_str!("../../preview/index.html");
 const CSS: &str = include_str!("../../preview/app.css");
+const ASK_JS: &str = include_str!("../../preview/ask.js");
 const JS: &str = include_str!("../../preview/app.js");
 const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024;
 
@@ -104,6 +105,10 @@ fn handle_connection(mut stream: TcpStream, controller: Arc<HomeController>) {
         }
         ("GET", "/app.css") => {
             respond(&mut stream, 200, "text/css; charset=utf-8", CSS);
+            return;
+        }
+        ("GET", "/ask.js") => {
+            respond(&mut stream, 200, "text/javascript; charset=utf-8", ASK_JS);
             return;
         }
         ("GET", "/app.js") => {

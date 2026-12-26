@@ -179,6 +179,34 @@ impl HomeScreen {
         HomeKeyAction::Redraw
     }
 
+    #[cfg(all(unix, feature = "linux-product-entry"))]
+    pub(crate) fn select_app(&mut self, id: AppId) -> bool {
+        if !self.apps.iter().any(|app| app.descriptor.app_id == id) {
+            return false;
+        }
+        if self.selected != Some(id) {
+            self.selected = Some(id);
+            self.refused = false;
+            self.open_refused = false;
+        }
+        true
+    }
+
+    #[cfg(all(unix, feature = "linux-product-entry"))]
+    pub(crate) fn scroll_wheel(
+        &mut self,
+        wheel: &mut nagi_desktop_surface_contract::VerticalWheel,
+        focus_generation: u64,
+        vertical: i16,
+    ) -> bool {
+        let Some(last) = self.apps.len().checked_sub(1) else {
+            return false;
+        };
+        let current = self.selected_index().unwrap_or(0);
+        let next = wheel.scroll_position(focus_generation, vertical, current, last);
+        next != current && self.select_app(self.apps[next].descriptor.app_id)
+    }
+
     fn selected_index(&self) -> Option<usize> {
         let selected = self.selected?;
         self.apps
@@ -251,6 +279,13 @@ impl HomeScreen {
             keys,
             search_key: text("home.key_search"),
         }
+    }
+
+    /// Accessibility items for the current frame. Unlike the frame-only
+    /// helper in the surface module, this includes the owner's refusal as an
+    /// alert while the list remains visible.
+    pub fn items(&self) -> Vec<crate::surface::ScreenItem> {
+        crate::surface::home_items_with_refusal(&self.frame(), self.open_refused)
     }
 }
 
