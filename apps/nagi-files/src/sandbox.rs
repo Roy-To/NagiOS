@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -790,16 +790,21 @@ impl SandboxProvider {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(map_io_error(error)),
         }
-        let mut file = create_new_write_file(internal_dir, TEMP_TAG_INDEX_FILE)?;
+        let mut file = BufWriter::new(create_new_write_file(internal_dir, TEMP_TAG_INDEX_FILE)?);
         for (id, tags) in &self.tags {
-            let encoded = tags
-                .iter()
-                .map(|tag| hex_encode(tag.as_bytes()))
-                .collect::<Vec<_>>()
-                .join(",");
-            writeln!(file, "{id}\t{encoded}").map_err(map_io_error)?;
+            write!(file, "{id}\t").map_err(map_io_error)?;
+            for (index, tag) in tags.iter().enumerate() {
+                if index != 0 {
+                    file.write_all(b",").map_err(map_io_error)?;
+                }
+                file.write_all(hex_encode(tag.as_bytes()).as_bytes())
+                    .map_err(map_io_error)?;
+            }
+            file.write_all(b"\n").map_err(map_io_error)?;
         }
-        file.sync_all().map_err(map_io_error)?;
+        file.flush().map_err(map_io_error)?;
+        file.get_ref().sync_all().map_err(map_io_error)?;
+        drop(file);
         internal_dir
             .rename(TEMP_TAG_INDEX_FILE, internal_dir, TAG_INDEX_FILE)
             .map_err(map_io_error)?;
@@ -1420,6 +1425,23 @@ mod save_crash_tests {
         let index = load_tags_index(&internal).unwrap();
         assert_eq!(index.get(&ResourceId(1)).unwrap(), &["abc"]);
         assert_eq!(index.get(&ResourceId(2)).unwrap(), &["def"]);
+    }
+
+    #[test]
+    fn buffered_tag_index_writer_preserves_v1_bytes_and_reopens_japanese_tags() {
+        let temp = TempSandbox::new();
+        fs::write(temp.path().join("item"), b"item").unwrap();
+        let location = Location::parse("item").unwrap();
+        let tags = ["日本語".into(), "work".into()];
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let entry = provider.set_tags(&location, &tags).unwrap();
+        let index = temp.path().join(INTERNAL_DIR).join(TAG_INDEX_FILE);
+        assert_eq!(
+            fs::read_to_string(index).unwrap(),
+            format!("{}\te697a5e69cace8aa9e,776f726b\n", entry.id)
+        );
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(reopened.metadata(&location).unwrap().tags, tags);
     }
 
     #[test]
