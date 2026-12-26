@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -72,7 +73,24 @@ def create(output: Path, generation: int, mke2fs: str) -> str:
     return digest(raw)
 
 
-def verify(output: Path, pin: str, generation: int, debugfs: str) -> None:
+@dataclass(frozen=True)
+class VerifiedFixture:
+    generation: int
+    descriptor_sha256: str
+
+    def select_runtime(self, features: set[str]) -> dict:
+        profile = "avx2" if features.issuperset(PROFILES["avx2"]["features"]) else "baseline"
+        engine = PROFILES[profile]["path"]
+        return {
+            "generation": self.generation,
+            "descriptor_sha256": self.descriptor_sha256,
+            "profile": profile,
+            "engine_sha256": digest(PAYLOADS[engine]),
+            "model_sha256": digest(PAYLOADS["model.gguf"]),
+        }
+
+
+def verify(output: Path, pin: str, generation: int, debugfs: str) -> VerifiedFixture:
     raw = read_descriptor(output / DESCRIPTOR)
     if digest(raw) != pin:
         raise ValueError("fixture descriptor does not match the supplied pin")
@@ -106,6 +124,7 @@ def verify(output: Path, pin: str, generation: int, debugfs: str) -> None:
             with (Path(temporary) / name).open("rb") as observed:
                 if observed.read(len(expected) + 1) != expected:
                     raise ValueError(f"synthetic payload mismatch: {name}")
+    return VerifiedFixture(generation, pin)
 
 
 def main() -> None:
@@ -114,9 +133,12 @@ def main() -> None:
     build = commands.add_parser("create")
     build.add_argument("--mke2fs", default="mke2fs")
     read = commands.add_parser("verify")
-    read.add_argument("--debugfs", default="debugfs")
-    read.add_argument("--descriptor-sha256", required=True)
-    for command in (build, read):
+    select = commands.add_parser("select-runtime")
+    select.add_argument("--cpu-feature", action="append", default=[])
+    for command in (read, select):
+        command.add_argument("--debugfs", default="debugfs")
+        command.add_argument("--descriptor-sha256", required=True)
+    for command in (build, read, select):
         command.add_argument("output", type=Path)
         command.add_argument("--generation", type=int, required=True)
     args = parser.parse_args()
@@ -126,7 +148,9 @@ def main() -> None:
         if args.command == "create":
             print(create(args.output, args.generation, args.mke2fs))
         else:
-            verify(args.output, args.descriptor_sha256, args.generation, args.debugfs)
+            verified = verify(args.output, args.descriptor_sha256, args.generation, args.debugfs)
+            if args.command == "select-runtime":
+                print(json.dumps(verified.select_runtime(set(args.cpu_feature)), sort_keys=True))
     except (OSError, ValueError, KeyError, TypeError, system.VerityError, subprocess.SubprocessError) as exc:
         parser.exit(1, f"{exc}\n")
 

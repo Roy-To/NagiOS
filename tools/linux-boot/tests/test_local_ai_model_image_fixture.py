@@ -1,6 +1,7 @@
 """Exercise the synthetic local AI image with actual e2fsprogs tools."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -73,6 +74,30 @@ class LocalAiImageTests(unittest.TestCase):
             self.assertEqual(len(observed), 1)
             self.assertFalse(observed[0].exists())
             self.assertTrue((output / fixture.system.IMAGE_NAME).is_file())
+
+    def test_verified_profile_requires_every_avx2_and_os_feature(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "profiles"
+            pin = fixture.create(output, 11, MKE2FS)
+            required = fixture.PROFILES["avx2"]["features"]
+            all_features = [arg for feature in required for arg in ("--cpu-feature", feature)]
+            arguments = ("select-runtime", str(output), "--descriptor-sha256", pin,
+                         "--generation", "11", "--debugfs", DEBUGFS)
+            selected = self.run_tool(*arguments, *all_features)
+            self.assertEqual(selected.returncode, 0, selected.stderr)
+            record = json.loads(selected.stdout)
+            self.assertEqual(record["generation"], 11)
+            self.assertEqual(record["descriptor_sha256"], pin)
+            self.assertEqual(record["profile"], "avx2")
+            self.assertEqual(record["engine_sha256"], fixture.digest(fixture.PAYLOADS["engine-x86_64-avx2"]))
+            verified = fixture.verify(output, pin, 11, DEBUGFS)
+            for feature in required:
+                with self.subTest(missing=feature):
+                    features = set(required) - {feature}
+                    fallback = verified.select_runtime(features)
+                    self.assertEqual(fallback["profile"], "baseline")
+                    self.assertEqual(fallback["engine_sha256"], fixture.digest(fixture.PAYLOADS["engine-x86_64"]))
+                    self.assertEqual(fallback["model_sha256"], record["model_sha256"])
 
     def test_missing_image_rejects_fixture_without_creating_output(self):
         with tempfile.TemporaryDirectory() as root:
