@@ -291,6 +291,17 @@ class MeasurementRunTest(unittest.TestCase):
                         self.assertEqual(flow.samples["notes"][0], 1)
                     settle.assert_called_once_with(guest, "notes-empty", "Notes open")
 
+    def test_transient_frame_does_not_count_when_the_app_view_returns_to_baseline(self):
+        sample = "nagi-m28-ai: sample mem_available_kib=4000 engine_rss_kib=2000 output_bytes=20"
+        flow = MeasurementFlow(Path("bundle"), Path("evidence"), "en")
+        guest = Mock(run=Path("run"), last=b"desktop", input_started=time.monotonic())
+        guest.screen.return_value = b"transient"
+        guest.lines.side_effect = [[READY], [READY, sample], [READY, sample]]
+        with patch.object(Flow, "shot", return_value=b"desktop"):
+            with self.assertRaisesRegex(FlowError, "settled view returned to the prior frame"):
+                flow.shot(guest, "notes-empty", "Notes open")
+        self.assertEqual(flow.samples, {})
+
     def test_preflight_rejects_a_substituted_product_init_or_engine(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

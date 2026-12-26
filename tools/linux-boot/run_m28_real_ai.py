@@ -175,7 +175,8 @@ class MeasurementFlow(Flow):
         if name in OPEN_SHOTS:
             deadline = time.monotonic() + 30
             screen = guest.run / "pending.png"
-            while guest.screen(screen) == guest.last:
+            prior_frame = guest.last
+            while guest.screen(screen) == prior_frame:
                 if time.monotonic() >= deadline:
                     raise FlowError(f"no screen change for {name}")
                 time.sleep(0.05)
@@ -193,6 +194,8 @@ class MeasurementFlow(Flow):
                         image = super().shot(guest, name, step)
                         if STOPPED in guest.lines():
                             raise FlowError(f"engine stopped before the settled view for {name}")
+                        if image == prior_frame:
+                            raise FlowError(f"settled view returned to the prior frame for {name}")
                         self.samples[OPEN_SHOTS[name]] = (i, response_seconds)
                         return image
                 time.sleep(0.05)
