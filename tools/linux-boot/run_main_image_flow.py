@@ -327,7 +327,12 @@ class Flow:
         try:
             identity = evidence(self.bundle, expected_source)
             result.update(identity)
-            shutil.copyfile(self.bundle / "data-template.raw", run / "data.raw")
+            data = run / "data.raw"
+            shutil.copyfile(self.bundle / "data-template.raw", data)
+            with data.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if digest != identity["artifacts"]["data-template.raw"]:
+                raise ValueError("initial Data copy differs from the verified template")
             for boot, phase in ((1, self.first_boot), (2, self.second_boot)):
                 guest = Guest(self.bundle, run, boot)
                 try:
