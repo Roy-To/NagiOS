@@ -47,14 +47,20 @@ fn checked_endpoint_returns_the_supplied_stream() {
 
 #[test]
 fn denied_address_never_dials() {
-    let outcome = connect::<()>(
-        REQUEST,
-        BINDING,
-        || BINDING,
-        || Ok(vec![Ipv4Addr::LOCALHOST]),
-        |_| panic!("must not dial"),
-    );
-    assert_eq!(outcome, Err(Error::DestinationDenied));
+    for address in [
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::BROADCAST,
+    ] {
+        let outcome = connect::<()>(
+            REQUEST,
+            BINDING,
+            || BINDING,
+            || Ok(vec![ADDRESS, address]),
+            |_| panic!("must not dial for a reply containing {address}"),
+        );
+        assert_eq!(outcome, Err(Error::DestinationDenied));
+    }
 }
 
 #[test]
