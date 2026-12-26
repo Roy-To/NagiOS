@@ -1,15 +1,27 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
-use servo::{RenderingContext, RgbaImage, ServoBuilder, SoftwareRenderingContext, WebViewBuilder};
+use servo::{
+    RenderingContext, RgbaImage, ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder,
+    WebViewDelegate,
+};
 use url::Url;
 
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 32;
 const FIXTURE: &str = "data:text/html,<body%20style='margin:0;background:rgb(0,128,0)'><div%20style='width:32px;height:32px;background:rgb(255,0,0)'></div>";
+
+#[derive(Default)]
+struct FrameReady(Cell<bool>);
+
+impl WebViewDelegate for FrameReady {
+    fn notify_new_frame_ready(&self, _: WebView) {
+        self.0.set(true);
+    }
+}
 
 fn capture_fixture() -> Result<RgbaImage, String> {
     rustls::crypto::aws_lc_rs::default_provider()
@@ -23,8 +35,10 @@ fn capture_fixture() -> Result<RgbaImage, String> {
         .make_current()
         .map_err(|error| format!("could not make the CPU surface current: {error:?}"))?;
     let servo = ServoBuilder::default().build();
-    let webview = WebViewBuilder::new(&servo, surface)
+    let frame_ready = Rc::new(FrameReady::default());
+    let webview = WebViewBuilder::new(&servo, surface.clone())
         .url(Url::parse(FIXTURE).expect("valid local fixture"))
+        .delegate(frame_ready.clone())
         .build();
     let captured = Rc::new(RefCell::new(None));
     let result = Rc::clone(&captured);
@@ -35,6 +49,10 @@ fn capture_fixture() -> Result<RgbaImage, String> {
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         servo.spin_event_loop();
+        if frame_ready.0.replace(false) {
+            webview.paint();
+            surface.present();
+        }
         if let Some(image) = captured.borrow_mut().take() {
             return image;
         }
