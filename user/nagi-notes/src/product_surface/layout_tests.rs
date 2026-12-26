@@ -37,6 +37,21 @@ pub(super) fn press(view: &mut NotesProductView, code: u16) -> ProductInputOutco
     })
 }
 
+fn click(view: &mut NotesProductView, x: i32, y: i32) -> ProductInputOutcome {
+    view.apply_input(SurfaceInputEvent {
+        surface_id: 1,
+        surface_generation: 1,
+        focus_generation: 1,
+        sequence: 1,
+        kind: SurfaceInputKind::PointerButton {
+            x: x as u16,
+            y: y as u16,
+            button: 1,
+            pressed: true,
+        },
+    })
+}
+
 /// Leaves a field whose text was changed: Escape asks first, then discards.
 pub(super) fn discard(view: &mut NotesProductView) -> ProductInputOutcome {
     assert_eq!(press(view, INPUT_KEY_ESCAPE), ProductInputOutcome::Refresh);
@@ -927,6 +942,68 @@ fn a_title_of_spaces_only_is_not_saved() {
     );
     assert_eq!(view.title_draft.as_deref(), Some("  "));
     assert!(store.list(true).unwrap().is_empty());
+}
+
+#[test]
+fn clicking_the_old_cancel_position_never_discards_an_edited_note() {
+    for locale in LOCALES {
+        let store = Arc::new(InMemoryNoteStore::new());
+        let original = store.commit(&note(1, Some("body")), 0).unwrap();
+        let mut view = NotesProductView::with_store(locale, store.clone());
+        press(&mut view, INPUT_KEY_ENTER);
+        press(&mut view, KEY_A);
+        show(&mut view, (320, 200));
+        let former_cancel = view
+            .pointer_controls
+            .iter()
+            .find(|control| control.code == Some(INPUT_KEY_ESCAPE))
+            .unwrap()
+            .target;
+        assert_eq!(
+            click(&mut view, former_cancel.x, former_cancel.y),
+            ProductInputOutcome::Refresh
+        );
+        assert!(view.discard_asked);
+        show(&mut view, (320, 200));
+        let discard = view
+            .pointer_controls
+            .iter()
+            .find(|control| control.code == Some(INPUT_KEY_ESCAPE))
+            .unwrap()
+            .target;
+        assert!(!discard.contains(former_cancel.x as u16, former_cancel.y as u16));
+        click(&mut view, former_cancel.x, former_cancel.y);
+        assert_eq!(view.title_draft.as_deref(), Some("Titlea"));
+        assert_eq!(store.load(original.id).unwrap().unwrap(), original);
+
+        if view.discard_asked {
+            let keep = view
+                .pointer_controls
+                .iter()
+                .find(|control| control.code.is_none())
+                .unwrap()
+                .target;
+            assert_eq!(
+                click(&mut view, keep.x, keep.y),
+                ProductInputOutcome::Refresh
+            );
+        }
+        show(&mut view, (320, 200));
+        let save = view
+            .pointer_controls
+            .iter()
+            .find(|control| control.code == Some(INPUT_KEY_ENTER))
+            .unwrap()
+            .target;
+        assert_eq!(
+            click(&mut view, save.x, save.y),
+            ProductInputOutcome::Refresh
+        );
+        let updated = store.load(original.id).unwrap().unwrap();
+        assert_eq!(updated.title, "Titlea");
+        assert_eq!(updated.blocks, original.blocks);
+        assert_eq!(updated.revision, original.revision + 1);
+    }
 }
 
 #[test]
