@@ -106,6 +106,13 @@ mod host {
 
         struct TestRoot(PathBuf);
 
+        impl TestRoot {
+            fn create(path: PathBuf) -> std::io::Result<Self> {
+                fs::create_dir(&path)?;
+                Ok(Self(path))
+            }
+        }
+
         impl Drop for TestRoot {
             fn drop(&mut self) {
                 let _ = fs::remove_dir_all(&self.0);
@@ -147,12 +154,31 @@ mod host {
         }
 
         #[test]
+        fn creating_a_fixture_preserves_an_existing_directory_and_its_contents() {
+            let root = TestRoot::create(std::env::temp_dir().join(format!(
+                "nagi-receipt-fixture-collision-{}",
+                std::process::id()
+            )))
+            .unwrap();
+            let existing = root.0.join("existing");
+            fs::create_dir(&existing).unwrap();
+            let retained = existing.join("data");
+            fs::write(&retained, b"existing fixture data").unwrap();
+
+            match TestRoot::create(existing) {
+                Ok(_) => panic!("expected existing directory to block fixture creation"),
+                Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists),
+            }
+            assert_eq!(fs::read(retained).unwrap(), b"existing fixture data");
+        }
+
+        #[test]
         fn receipt_reports_the_reopened_generation_and_rejects_missing_authority() {
-            let root = TestRoot(std::env::temp_dir().join(format!(
+            let root = TestRoot::create(std::env::temp_dir().join(format!(
                 "nagi-signed-receipt-fixture-{}",
                 std::process::id()
-            )));
-            fs::create_dir(&root.0).unwrap();
+            )))
+            .unwrap();
             let uid = fs::metadata(&root.0).unwrap().uid();
             let storage = || {
                 LinuxInstalledPackagePersistence::from_trusted_directory(
