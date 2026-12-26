@@ -394,7 +394,9 @@ mod tests {
         }
 
         let (mut client, server) = UnixStream::pair().unwrap();
-        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         let worker = std::thread::spawn(move || {
             serve(
                 server,
@@ -403,14 +405,22 @@ mod tests {
                 SlowMemory,
             )
         });
-        write_frame(&mut client, 1, &Message::Client(Client::Start("fixture".into()))).unwrap();
+        write_frame(
+            &mut client,
+            1,
+            &Message::Client(Client::Start("fixture".into())),
+        )
+        .unwrap();
         assert_eq!(
             read_frame(&mut client).unwrap(),
             Some((1, Message::Stage(Stage::LoadingModel)))
         );
         assert_eq!(
             read_frame(&mut client).unwrap(),
-            Some((1, Message::Terminal(Terminal::Failed(Failure::EngineExited))))
+            Some((
+                1,
+                Message::Terminal(Terminal::Failed(Failure::EngineExited))
+            ))
         );
         client.shutdown(Shutdown::Both).unwrap();
         worker.join().unwrap().unwrap();

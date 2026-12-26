@@ -6,6 +6,10 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::thread::{self, JoinHandle};
 
 const MODEL_LOCK: &str = include_str!("../../../third_party/models.lock");
@@ -104,25 +108,34 @@ impl Llama {
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let input = thread::spawn(move || stdin.write_all(prompt.as_bytes()));
-        let output = thread::spawn(move || {
-            let mut bytes = Vec::new();
-            stdout
-                .take(MAX_ANSWER_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            Ok(bytes)
-        });
+        let output_too_large = Arc::new(AtomicBool::new(false));
+        let reported_limit = output_too_large.clone();
+        let output = thread::spawn(move || capture_output(stdout, &reported_limit));
         Ok(Inference {
             child,
             input: Some(input),
             output: Some(output),
+            output_too_large,
         })
     }
+}
+
+fn capture_output(output: impl Read, limit_reached: &AtomicBool) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    output
+        .take(MAX_ANSWER_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_ANSWER_BYTES {
+        limit_reached.store(true, Ordering::Relaxed);
+    }
+    Ok(bytes)
 }
 
 pub struct Inference {
     child: Child,
     input: Option<JoinHandle<io::Result<()>>>,
     output: Option<JoinHandle<io::Result<Vec<u8>>>>,
+    output_too_large: Arc<AtomicBool>,
 }
 
 impl Inference {
@@ -143,6 +156,10 @@ impl Inference {
     }
 
     pub fn result(&mut self) -> io::Result<Option<Terminal>> {
+        if self.output_too_large.load(Ordering::Relaxed) {
+            self.stop()?;
+            return Ok(Some(Terminal::Failed(Failure::OutputTooLarge)));
+        }
         let Some(status) = self.child.try_wait()? else {
             return Ok(None);
         };
@@ -213,11 +230,32 @@ mod tests {
             child,
             input: Some(thread::spawn(|| Err(io::ErrorKind::BrokenPipe.into()))),
             output: Some(thread::spawn(|| Err(io::ErrorKind::BrokenPipe.into()))),
+            output_too_large: Arc::new(AtomicBool::new(false)),
         };
         work.stop().expect("process is reaped despite pipe error");
         assert!(work.child.try_wait().unwrap().is_some());
         assert!(work.input.is_none());
         assert!(work.output.is_none());
+    }
+
+    #[test]
+    fn oversized_output_stops_a_still_running_child() {
+        let mut work = Inference {
+            child: Command::new("/bin/sleep").arg("10").spawn().unwrap(),
+            input: Some(thread::spawn(|| Ok(()))),
+            output: None,
+            output_too_large: Arc::new(AtomicBool::new(false)),
+        };
+        let data = vec![b'x'; MAX_ANSWER_BYTES + 2];
+        let captured = capture_output(data.as_slice(), &work.output_too_large).unwrap();
+        assert_eq!(captured.len(), MAX_ANSWER_BYTES + 1);
+        work.output = Some(thread::spawn(move || Ok(captured)));
+        assert!(work.child.try_wait().unwrap().is_none());
+        assert_eq!(
+            work.result().unwrap(),
+            Some(Terminal::Failed(Failure::OutputTooLarge))
+        );
+        assert!(work.child.try_wait().unwrap().is_some());
     }
 
     #[test]
