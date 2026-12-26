@@ -1,14 +1,56 @@
+# Home stops waiting for its owner — 2026-12-25
+
+Status: **PARTIAL for 0.2-M26; PID 1 does not answer Home yet.** Home gives up
+on the app list 2 seconds after its process started, and on opening an app after
+3 seconds. It goes on reading keys and drawing while it waits. After a limit it
+closes the owner channel, says that the list could not be loaded or that the app
+could not be opened, and stays open.
+
+If Home ends without having read the answer to an open, it exits with a code
+other than 0, so PID 1 must not start the app. Both limits are first guesses, to
+be measured in boot tests. The tests ran on a macOS host against a simulated
+owner. Product Linux and QEMU were not run.
+
+# Home owner-channel client — 2026-12-25
+
+Status: **PARTIAL for 0.2-M26; client only, with no PID 1 connection yet.**
+`nagi-home-product` now adopts an optional connected AF_UNIX owner stream on
+descriptor 4 and uses `nagi-home-owner-channel` version 1 to list apps and send
+the selected app back. The product keeps its existing unreadable-list state
+when PID 1 supplies no owner stream or answers `apps_unavailable`; it renders a
+successful empty list separately. `open_refused` keeps Home open on that app
+with localized English and Japanese text, and `open_accepted` exits cleanly so
+PID 1 can start the app after Home is gone.
+
+A successful owner listing supplies Home's local `apps.discover` filter so the
+listed apps can be found in Search and sent back for opening; PID 1 still
+decides whether to accept the open. An unavailable listing supplies no search
+permission. Known Settings and Calendar IDs use the Home catalog's English and
+Japanese names instead of the owner-supplied manifest name.
+
+The Host tests cover both listing states, refusal followed by a different
+accepted app, search and opening through the owner channel, the unavailable
+listing remaining unauthorized, known-name localization in both languages,
+and the localized refusal status and its glyphs. The pinned
+`nightly-2025-08-01` aarch64 macOS Host passed 152 tests and warning-denied
+all-targets Clippy. The x86-64 Linux all-targets check passed; product Linux
+execution and QEMU were not run. PID 1, manifests, images, storage, Session and
+workflows are unchanged, and the current image still supplies no descriptor 4.
+
 ## Home owner channel contract, version 1 — 2026-12-25
 
-Status: **PARTIAL for 0.2-M26; a contract crate that nothing uses yet.**
+Status: **PARTIAL for 0.2-M26; used by the feature-gated Home client.**
 `crates/nagi-home-owner-channel` holds the frames, types, limits and message
-order for listing apps and opening one, between Home and PID 1. Search is not
-in it. It checks form only: PID 1 still has to decide whether an app is
-installed, startable and permitted.
+order for listing apps, opening one and searching files and notes, between Home
+and PID 1. It also keeps the order of the answers when a request overtakes a
+search. It checks form only: PID 1 still has to decide whether an app is
+installed, startable and permitted, and no search runs behind it yet.
 
-The contract is not final until its boundary review. Home and `nagi-init` do
-not depend on the crate, and no manifest or image changed. The tests ran on a
-macOS Host; product Linux and QEMU were not run.
+The Home product's `linux-product-entry` feature enables the dependency,
+and the Home surface uses the client to list and open apps. The PID 1
+responder and the package/image provision of the owner descriptor are still
+pending in this change.
+The contract tests ran on macOS Host; product Linux and QEMU were not run.
 
 # PID 1's reap receipt says how an app ended — 2026-12-25
 
@@ -119,91 +161,6 @@ pass than when it was added. It has a read-only token, uses no secrets and boots
 nothing. These are Host tests: they do not replace product Linux or QEMU
 acceptance, which were not run.
 
-## The release Desktop uses the saved language and theme — 2026-12-24
-
-Status: **PARTIAL; draft held until boundary review resumes.** PR 6 of
-`docs/architecture/settings-persistence-0.2-design.md`.
-
-The release Desktop reads the owner's saved Settings right after sign-in, before
-its first frame, and again when Settings closes. It then draws in that language
-and theme and starts later apps in that language. If Settings are missing,
-unreadable or hold an unknown value, the matching current value stays and the
-Desktop keeps running.
-
-At the same two moments PID 1 compares the login screen's own copy of the
-language with the saved one and writes it again if they differ, so a copy that
-failed earlier is repaired. After sign-out the login screen reads that copy
-again instead of using the language from startup.
-
-Notes, Files and Calendar still take only the language, not the theme, and the
-login screen stays Light (K-4). The Settings area on Data is now reserved at the
-first sign-in rather than when Settings is first opened; if that fails, the
-current values stay. Boot tests B-1 to B-7, product Linux and QEMU were not run.
-
-## PID 1 stores Settings for the release Settings app — 2026-12-24
-
-Status: **PARTIAL; draft held until boundary review resumes, because PID 1 now
-hands Settings a storage channel.** PR 5 of
-`docs/architecture/settings-persistence-0.2-design.md`.
-
-The release Desktop now gives the Settings child FD 4, as it does for Calendar,
-and serves it with `linux_release_settings_owner.rs`:
-
-- **Read** returns the owner's stored Settings snapshot.
-- **Replace** is refused unless the snapshot is complete, has a language and
-  theme this version knows, and directly follows the expected revision. Storage
-  then compares that revision with the current one.
-- **Mirror** copies the language in the *stored* snapshot, not one the app names,
-  for the next login screen. The Desktop loop does it through the existing
-  Session-checked `mirror_settings_locale`, now also built with
-  `linux-settings-surface`.
-
-Closing Settings during a save waits for the write to finish. After the Session
-or the child is lost, the app gets no "applied" reply. The storage format,
-manifest and signing are unchanged.
-
-Applying the saved values to the Desktop is the section above. Boot tests B-1 to
-B-7, product Linux and QEMU were not run.
-
-## The previous C1 operation survives a cancelled start — 2026-12-24
-
-Status: **PARTIAL; draft held until boundary review resumes, because this
-changes which receipts PID 1's journal gives to C1.** Refs #1119, cause 2 (D-4)
-in `docs/architecture/data-full-boot-1119-investigation.md`.
-
-After a reboot, the first start clears the slot and tells C1 which operation the
-earlier boot left open. If that start ended before C1 took over, the next one no
-longer knew the operation, and Identity refused every later start, even with
-space freed. The journal now keeps naming that operation:
-
-- when PID 1 cancels a start, the cleared row carries the operation number;
-- the prior-boot clear of the next boot carries it, whether the start before it
-  was cancelled, cut off at any of its records, quarantined, or stopped right
-  after its own clear.
-
-It is carried only while no later record names a C1 operation. The first record
-that does, even an intent alone, ends it for good. The row must name exactly the
-operation it inherited, or the journal is unreadable.
-
-**Receipt rule change:** `previous_boot_id` can now be two or more boots back.
-Everything else that ties a receipt together is unchanged: the clear belongs to
-the current boot, the launch right after it is the live one, and operation and
-scope digest must equal what C1 holds. C1's code is unchanged. It already accepts
-the same prior-boot settlement again and refuses any other. The record layout is
-unchanged, but a PID 1 without this change cannot read a cancelled row that
-carries an operation, so going back to an older image after one stops the start.
-
-**Text on the stop screen:** "Free up space on Data, then start again" is meant
-to be true for new stops once #1149, #1151, #1152, #1153 and this change are all
-in. That is from the code and host tests, not from a booted system.
-
-Not covered: a volume on which an older build already wrote a cancelled row
-without the operation still stops (D-7); so does a start whose Identity process
-exited by itself before C1 took over, because that row is written elsewhere.
-A start that stopped after C1 saved the intent for its own new operation, but
-before the journal named it, is refused by C1 as well.
-Tests T-2, T-5 and T-10, product Linux and QEMU were not run.
-
 ## Recovery of an unfinished last C3 journal record — 2026-12-24
 
 Status: **PARTIAL; draft held until boundary review resumes, because this
@@ -232,7 +189,7 @@ This alone is not expected to bring back the observed `data-full-start` volume.
 Its record was cut short during a launch, after an earlier prior-boot clear that
 carried C1's previous operation. Clearing again does not carry that operation
 over, so the journal becomes readable but Identity is expected to refuse the
-unresolved operation. That is cause 2, covered by the section above. This comes from
+unresolved operation. That is cause 2 and needs the D-4 decision. This comes from
 reading the code; it was not run.
 
 Not covered: a tail of zeros or other bytes that no append writes, a journal that

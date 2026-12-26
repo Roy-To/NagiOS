@@ -42,6 +42,8 @@ pub(super) struct ShellModel {
     focus: ShellFocus,
     locale: Locale,
     theme: ThemeMode,
+    #[cfg(nagi_release_build)]
+    pointer: Option<(u16, u16)>,
     #[cfg(all(linux_task24_settings, not(nagi_release_build)))]
     settings: bool,
 }
@@ -85,12 +87,29 @@ const FILES_TILE: Rect = Rect::new(112, 104, 96, 70);
 const NOTES_TILE: Rect = Rect::new(167, 24, 145, 70);
 const LOGOUT_BUTTON: Rect = Rect::new(244, 1, 74, 18);
 
+#[cfg(any(test, nagi_release_build))]
+fn visible_routes() -> Vec<(AppId, Rect)> {
+    let mut routes = vec![(AppId::Notes, NOTES_TILE)];
+    #[cfg(any(
+        all(linux_task24_calendar_app, not(nagi_release_build)),
+        all(nagi_release_build, feature = "linux-calendar-app")
+    ))]
+    routes.push((AppId::Calendar, CALENDAR_TILE));
+    #[cfg(any(nagi_release_build, feature = "linux-files-desktop"))]
+    routes.push((AppId::Files, FILES_TILE));
+    #[cfg(all(nagi_release_build, feature = "linux-settings-surface"))]
+    routes.push((AppId::Settings, SETTINGS_TILE));
+    routes
+}
+
 impl ShellModel {
     pub(super) const fn new(locale: Locale) -> Self {
         Self {
             focus: ShellFocus::App(AppId::Notes),
             locale,
             theme: ThemeMode::Light,
+            #[cfg(nagi_release_build)]
+            pointer: None,
             #[cfg(all(linux_task24_settings, not(nagi_release_build)))]
             settings: false,
         }
@@ -167,6 +186,38 @@ impl ShellModel {
         }
     }
 
+    #[cfg(nagi_release_build)]
+    pub(super) fn pointer_motion(&mut self, x: u16, y: u16) -> ShellAction {
+        if self.pointer.replace((x, y)) == Some((x, y)) {
+            ShellAction::Ignored
+        } else {
+            ShellAction::Redraw
+        }
+    }
+
+    #[cfg(nagi_release_build)]
+    pub(super) fn pointer_button(
+        &mut self,
+        button: u16,
+        pressed: bool,
+        x: u16,
+        y: u16,
+    ) -> ShellAction {
+        if button != 1 || !pressed {
+            return ShellAction::Ignored;
+        }
+        let point = (i32::from(x), i32::from(y));
+        if let Some((app, _)) = visible_routes()
+            .into_iter()
+            .find(|(_, rect)| rect.contains(point.0, point.1))
+        {
+            self.focus = ShellFocus::App(app);
+            ShellAction::Launch(app)
+        } else {
+            ShellAction::Ignored
+        }
+    }
+
     pub(super) fn render(&self, painter: &mut Painter<'_>) {
         draw_top_bar(painter, self.theme, self.locale);
         #[cfg(any(
@@ -233,6 +284,14 @@ impl ShellModel {
                 self.theme,
             );
         }
+        #[cfg(nagi_release_build)]
+        if let Some((x, y)) = self.pointer {
+            let (x, y) = (i32::from(x), i32::from(y));
+            painter.fill(Rect::new(x - 1, y - 1, 7, 3), 0);
+            painter.fill(Rect::new(x - 1, y - 1, 3, 7), 0);
+            painter.fill(Rect::new(x, y, 5, 1), 0x00ff_ffff);
+            painter.fill(Rect::new(x, y, 1, 5), 0x00ff_ffff);
+        }
     }
 }
 
@@ -247,20 +306,6 @@ mod tests {
             code,
             value,
         }
-    }
-
-    fn visible_routes() -> Vec<(AppId, Rect)> {
-        let mut routes = vec![(AppId::Notes, NOTES_TILE)];
-        #[cfg(any(
-            all(linux_task24_calendar_app, not(nagi_release_build)),
-            all(nagi_release_build, feature = "linux-calendar-app")
-        ))]
-        routes.push((AppId::Calendar, CALENDAR_TILE));
-        #[cfg(any(nagi_release_build, feature = "linux-files-desktop"))]
-        routes.push((AppId::Files, FILES_TILE));
-        #[cfg(all(nagi_release_build, feature = "linux-settings-surface"))]
-        routes.push((AppId::Settings, SETTINGS_TILE));
-        routes
     }
 
     #[test]
@@ -316,6 +361,29 @@ mod tests {
             assert!(!seen.contains(&pixels));
             seen.push(pixels);
         }
+    }
+
+    #[cfg(nagi_release_build)]
+    #[test]
+    fn desktop_pointer_opens_the_visible_tile_only_on_primary_press() {
+        let mut model = ShellModel::new(Locale::EnUs);
+        let x = NOTES_TILE.x as u16;
+        let y = NOTES_TILE.y as u16;
+        assert_eq!(model.pointer_button(1, false, x, y), ShellAction::Ignored);
+        assert_eq!(model.pointer_button(2, true, x, y), ShellAction::Ignored);
+        assert_eq!(model.pointer_button(1, true, 0, 0), ShellAction::Ignored);
+        assert_eq!(
+            model.pointer_button(1, true, x, y),
+            ShellAction::Launch(AppId::Notes)
+        );
+        assert_eq!(
+            model.on_key(InputEvent {
+                event_type: INPUT_EVENT_KEY,
+                code: INPUT_KEY_ENTER,
+                value: 1
+            }),
+            ShellAction::Launch(AppId::Notes)
+        );
     }
 
     #[test]

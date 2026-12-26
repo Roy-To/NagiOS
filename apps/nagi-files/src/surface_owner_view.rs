@@ -2,7 +2,7 @@
 
 use std::{io, os::unix::net::UnixStream};
 
-use nagi_desktop_surface_contract::{SurfaceInputEvent, SurfaceInputKind};
+use nagi_desktop_surface_contract::{SurfaceInputEvent, SurfaceInputKind, VerticalWheel};
 use nagi_ui::{ColorRole, TypeRole};
 
 use crate::key_input::{BrokeredFilesKeyAction, FilesKeyAction, FilesKeys};
@@ -30,6 +30,9 @@ pub(super) struct OwnerView {
     restore_conflict: bool,
     has_previous_page: bool,
     has_next_page: bool,
+    panes_bounds: Option<FilesCanvasRect>,
+    resource_scroll: Option<usize>,
+    wheel: VerticalWheel,
 }
 
 impl OwnerView {
@@ -44,6 +47,9 @@ impl OwnerView {
             restore_conflict: false,
             has_previous_page: false,
             has_next_page: false,
+            panes_bounds: None,
+            resource_scroll: None,
+            wheel: VerticalWheel::default(),
         }
     }
 
@@ -92,6 +98,8 @@ impl OwnerView {
             .map(|entry| entry.into_file())
             .collect::<io::Result<Vec<_>>>()?;
         app.state.navigate_to(directory);
+        self.resource_scroll = None;
+        self.wheel = VerticalWheel::default();
         app.state.load_state = if entries.is_empty() {
             ViewLoadState::Empty
         } else {
@@ -125,11 +133,54 @@ impl OwnerView {
         }
     }
 
+    pub(super) fn set_panes_bounds(&mut self, bounds: FilesCanvasRect) {
+        self.panes_bounds = Some(bounds);
+    }
+
+    pub(super) fn resource_scroll(&self) -> Option<usize> {
+        self.resource_scroll
+    }
+
+    fn scroll_resources(
+        &mut self,
+        app: &FilesApp,
+        event: SurfaceInputEvent,
+        x: u16,
+        y: u16,
+        vertical: i16,
+    ) -> InputDisposition {
+        let bounds = self
+            .panes_bounds
+            .filter(|_| self.keys.name_input().is_none() && !self.keys.in_trash());
+        let Some((bounds, max_scroll)) = bounds.and_then(|bounds| {
+            crate::canvas::resource_wheel_scroll(bounds, x, y, app.state.entries.len())
+                .map(|max_scroll| (bounds, max_scroll))
+        }) else {
+            self.wheel = VerticalWheel::default();
+            return InputDisposition::Unchanged;
+        };
+        let current = self
+            .resource_scroll
+            .unwrap_or_else(|| crate::canvas::focused_resource_scroll(bounds, &app.state.layout()))
+            .min(max_scroll);
+        let next =
+            self.wheel
+                .scroll_position(event.focus_generation, vertical, current, max_scroll);
+        if next == current {
+            return InputDisposition::Unchanged;
+        }
+        self.resource_scroll = Some(next);
+        InputDisposition::StateChanged
+    }
+
     pub(super) fn on_input(
         &mut self,
         app: &mut FilesApp,
         input: SurfaceInputEvent,
     ) -> io::Result<InputDisposition> {
+        if let SurfaceInputKind::PointerWheel { x, y, vertical, .. } = input.kind {
+            return Ok(self.scroll_resources(app, input, x, y, vertical));
+        }
         if let SurfaceInputKind::Key {
             code,
             pressed: true,
@@ -206,6 +257,8 @@ impl OwnerView {
         ) {
             return Ok(InputDisposition::Close);
         }
+        self.resource_scroll = None;
+        self.wheel = VerticalWheel::default();
         self.preview.clear();
         self.rejected = false;
         self.copy_conflict = false;
@@ -540,6 +593,92 @@ mod tests {
                 pressed: true,
             },
         }
+    }
+
+    #[test]
+    fn wheel_scrolls_the_drawn_resources_without_changing_selection() {
+        let (stream, _owner) = UnixStream::pair().unwrap();
+        let mut view = OwnerView::new(stream);
+        let mut app = FilesApp::new(Location::root());
+        let mut provider = InMemoryProvider::new();
+        for index in 0..8 {
+            provider
+                .insert_file(&Location::parse(&format!("row-{index}")).unwrap(), b"x")
+                .unwrap();
+        }
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        )]);
+        app.state.entries = FilesService::new(provider, rights)
+            .list(&Location::root())
+            .unwrap();
+        let selected = app.state.entries[0].id;
+        app.state.select(selected, false).unwrap();
+        view.panes_bounds = Some(FilesCanvasRect::new(0, 0, 320, 110));
+        let wheel = |x, vertical| SurfaceInputEvent {
+            kind: SurfaceInputKind::PointerWheel {
+                x,
+                y: 60,
+                horizontal: 0,
+                vertical,
+            },
+            ..key_input(0)
+        };
+        assert_eq!(
+            view.on_input(&mut app, wheel(10, -120)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, -60)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, -60)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(view.resource_scroll, Some(3));
+        assert_eq!(app.state.focused, Some(selected));
+        let mut canvas = OverlayCanvas::default();
+        crate::canvas::draw_three_pane_at(
+            &mut canvas,
+            view.panes_bounds.unwrap(),
+            &app.state.layout(),
+            "",
+            Locale::EnUs,
+            view.resource_scroll(),
+        );
+        assert!(canvas.texts.iter().any(|text| text.ends_with("row-3")));
+
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, 120)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(view.resource_scroll, Some(0));
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, 60)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, -120)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(view.resource_scroll, Some(3));
+
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, -32768)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(view.resource_scroll, Some(5));
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, -60)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, 120)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(view.resource_scroll, Some(2));
     }
 
     #[test]

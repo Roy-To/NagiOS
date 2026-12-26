@@ -596,7 +596,12 @@ mod identity_ready {
                         &event,
                         |_registration, _endpoint| publish_ready(),
                     )
-                })
+                })?;
+                crate::linux_init::linux_c3_boot_launch::log_service_observation(
+                    self.recovery_admission(),
+                    crate::linux_init::linux_service_lifecycle_log::Observation::Ready,
+                );
+                Ok(())
             })
         }
 
