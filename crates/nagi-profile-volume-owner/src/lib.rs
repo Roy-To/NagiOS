@@ -2101,6 +2101,29 @@ mod tests {
     }
 
     #[test]
+    fn terminal_and_settings_logout_failures_still_end_notes_and_calendar() {
+        let (mut owners, [notes, settings, calendar, terminal]) = app_storage_fixture();
+        poison(&terminal);
+        poison(&settings);
+
+        assert_eq!(
+            owners.end_for_next_session(),
+            Err(ProfileVolumeNotesOwnerError::Unavailable)
+        );
+        for bundle in [notes, calendar] {
+            assert_eq!(
+                bundle.with_active(|| panic!("bundle from failed logout")),
+                Err::<(), _>(ProfileVolumeNotesOwnerError::Ended)
+            );
+        }
+        assert!(owners.terminal_is_refused());
+        assert_eq!(
+            owners.settings().status(),
+            ProfileVolumeNotesOwnerStatus::Ended
+        );
+    }
+
+    #[test]
     fn any_other_failed_logout_still_stops() {
         for failed in 0..3 {
             let (mut owners, bundles) = app_storage_fixture();
