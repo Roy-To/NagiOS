@@ -8,7 +8,7 @@ use nagi_ui::{ColorRole, TypeRole};
 
 use crate::{
     localization::{self, entry_kind_text, inspector_tab_text, Locale},
-    EntryKind, FileEntry, FilesLayout, InspectorTab, ResourceId,
+    EntryKind, FileEntry, FilesLayout, ResourceId,
 };
 
 const OUTER_INSET: i32 = 5;
